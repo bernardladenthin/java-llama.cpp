@@ -439,6 +439,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b12841** (from b12840, one upstream commit; master, pinned by commit). b12841 moves the
+  vendored cpp-httplib to 0.68.0 (#33259): idle keep-alive connections can be parked on a poller (off
+  by default), and WebSocket connections set `TCP_NODELAY`. The embedded server, its TLS and the
+  realtime WebSocket pass the C++ suite; no source of the binding changed, and the 38 patches apply
+  unchanged.
 - **llama.cpp b12840** (from b12839, one upstream commit; master, pinned by commit). b12840 lets the
   Metal backend fuse a chain of ADDs only when every addend lives in the same backend buffer, also in
   the structural check that orders the graph (#33217): a bias add next to a residual add was packed for
