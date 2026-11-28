@@ -23,8 +23,9 @@ namespace jllama_train {
 // `j.value(key, default)`, which falls back to the default when the key is absent -- so a rename
 // on either side does not fail, it silently reverts one knob to its default. Java's
 // `parameters.TrainingField` declares the same names and `test_wire_contracts.cpp` asserts the two
-// sets are equal; without that, nothing runnable covers this boundary at all, because
-// `LlamaTrainerIntegrationTest` is gated on a system property no CI job sets.
+// sets are equal. LlamaTrainerIntegrationTest (every Java test job, CI's stories260K) and the CApi
+// finetune tests run a training, but neither would notice a knob that silently fell back to its
+// default.
 namespace keys {
 inline constexpr const char *MODEL_PATH = "model_path";
 inline constexpr const char *TRAINING_TEXT = "training_text";
@@ -66,8 +67,8 @@ struct finetune_config {
     int n_ctx;                 // context size; 0 = the model's trained context
     int n_gpu_layers;          // layers offloaded to the GPU; -1 = auto
     float val_split;           // fraction of the corpus held out for validation
-    int n_batch;               // logical batch size; 0 = native default
-    int n_ubatch;              // physical (micro) batch size; 0 = native default
+    int n_batch;               // logical batch size; 0 = the whole (padded) context
+    int n_ubatch;              // physical (micro) batch size; 0 = the batch
 };
 
 // Run one fine-tuning job end to end. Returns true on success; on failure returns false and sets

@@ -25,8 +25,8 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   preserved token the template never writes. `c_abi`'s matrix check (`kquant_matmul.h`) moves its
   activations off the grid to hold the activation quantizer's rounding direction (a truncating Q8_0 or
   Q8_1 quantizer passed before, on s390x and x86), keeps random activations away from rounding
-  boundaries (a fused multiply-add in GCC's gnu11 on aarch64 could otherwise round one quant
-  otherwise), adds eight columns (x86's tiled K-quant kernel), Q1_0 and the repacked Q2_K, Q5_K, Q6_K
+  boundaries (a fused multiply-add in GCC's gnu11 on aarch64 could round one quant the other
+  way), adds eight columns (x86's tiled K-quant kernel), Q1_0 and the repacked Q2_K, Q5_K, Q6_K
   and Q1_0, fails when a CPU with AVX2, DOTPROD or VXE repacks nothing, and fails in
   `build-linux-s390x` unless ggml loaded a module with VXE (`JLLAMA_C_ABI_REQUIRE_CPU_FEATURE`).
   Measured on x86 (AVX-512), s390x z15 and aarch64 armv8.6 under qemu.
@@ -1273,9 +1273,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 - **A fine-tuning batch that does not divide the context is refused instead of ending the process.**
   `llama_opt_init` asserts that the batch divides the context and the micro-batch the batch
   (`GGML_ASSERT`). With the old defaults (a batch of the asked context, at most 2048, and a micro-batch of
-  512) that ended the process for every `nCtx` above 256 that 256 does not divide (300: a batch of 300 in a
-  context of 512), for 768, 1280 and the other odd multiples of 256 (a micro-batch of 512), and for a
-  context above 2048 that 2048 does not divide; and for an `nBatch` of 100 in a context of 512. The new defaults divide by construction; sizes a caller sets are checked
+  at most 512, in the context rounded up to a multiple of 256) only these `nCtx` trained: up to 256 the
+  divisors of 256, then 512, the multiples of 512 up to 2048, and above 2048 a context that rounds up to a
+  multiple of 2048. Every other ended the process -- 100 (a batch of 100 in a context of 256), 300 (a batch
+  of 300 in a context of 512), 768 (a micro-batch of 512 in a batch of 768) --, and so did an `nBatch` of 100
+  in a context of 512. The new defaults divide by construction; sizes a caller sets are checked
   against the loaded context's own (`llama_n_batch` / `llama_n_ubatch`, so a non-causal model's rules
   apply) and refused by name before training. A negative `nCtx` is refused too.
 - **A model with a fused `attn_qkv` weight trains instead of ending the process, and so does every graph
@@ -1286,9 +1288,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   first as soon as the trainer trained K and V (its value heads are a view of the QKV product, which the
   attention transposes). ggml now stores every gradient contiguous; `0044`'s walk, which refused the
   build-time cases since b12835, no longer needs to. `CApiTrainer.AModelWithAFusedQkvWeightTrainsItsProjections`
-  and `CApiTrainer.AGradientThatArrivesTransposedOrPermutedIsComputedRight` (ten graphs whose gradients
-  are held to finite differences of the loss; seven of them aborted without the patch, at six
-  assertions, and three are controls).
+  and `CApiTrainer.AGradientThatArrivesTransposedOrPermutedIsComputedRight` (twelve graphs whose gradients
+  are held to finite differences of the loss; eight of them aborted without the patch, at six
+  assertions, among them a PERMUTE of a 3-D tensor that keeps its first axis, the shape of attention's
+  heads, whose gradient has contiguous rows and is not contiguous; four are controls, one of them
+  upstream's subtracting branch of `ggml_sub_or_set`).
 - **A training step that fails ends the run with its reason (`patches/0050`).** A step whose compute
   buffers did not fit in memory ended the process (`ggml_opt_alloc` ignored the failed allocation, and a
   failed output buffer was a `GGML_ABORT`), so did gradients and an optimizer state that did not fit
@@ -1298,10 +1302,39 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   was a null dereference. Each is now an error (`LlamaException`, `JLLAMA_STATUS_ERROR`): "fine-tuning
   failed: not enough memory for the compute buffers of a training step of <n> tokens ...", "... for the
   gradients and the optimizer state of the trainable weights ...", "cannot train this model: it keeps no
-  KV cache (an encoder)". `CApiTrainer.ATrainingStepThatDoesNotFitInMemoryFailsTheRun`,
-  `CApiTrainer.AnOptimizerStateThatDoesNotFitInMemoryFailsTheRun` (Linux, each under an address-space limit,
-  skipped where the limit does not take: qemu-user ignores it) and
-  `CApiTrainer.AnEncoderIsRefusedAndTheProcessGoesOn`.
+  KV cache (an encoder)". With static graphs `ggml_opt_alloc` refuses buffers `ggml_opt_init` could not
+  allocate before it resets the accumulators of a period of several steps (which asserted on them), and
+  the static buffers are allocated all or none: a backend whose buffers have a maximum size (Vulkan,
+  Metal, OpenCL, SYCL) allocates in chunks, and a failure part way left the tensors placed so far in the
+  freed chunks, which the next try skipped as allocated. Before the first step, the trainer reports a
+  training graph `llama_opt_init` cannot reserve ("fine-tuning failed: could not prepare the training graph
+  of <n> tokens (...)", where an exception skipped the trainer's cleanup) and a context it cannot create
+  ("failed to create the training context of <n> tokens (batch <b>, ubatch <u>) ...", which read "failed to
+  load model for training"). `CApiTrainer.ATrainingStepThatDoesNotFitInMemoryFailsTheRun`,
+  `CApiTrainer.AnOptimizerStateThatDoesNotFitInMemoryFailsTheRun`,
+  `CApiTrainer.ATrainingGraphOrContextThatDoesNotFitInMemoryFailsTheRunByName`,
+  `CApiTrainer.StaticGraphsWhoseBuffersDoNotFitAreRefusedByGgmlOptAlloc` (Linux, each under an
+  address-space limit, skipped where the limit does not take: qemu-user ignores it),
+  `CApiTrainer.AStaticAllocationThatFailsPartWayLeavesNoTensorInAFreedBuffer` (a buffer type of 1 MB
+  buffers whose n-th allocation fails) and `CApiTrainer.AnEncoderIsRefusedAndTheProcessGoesOn`.
+- **A CPU work buffer that cannot be allocated is not freed twice (`patches/0051`).** The CPU backend grows
+  its work buffer with `delete[]` and `new[]`, which throws `std::bad_alloc`; the throw left the pointer
+  at the deleted buffer, and the next compute and the backend's free wrote into and deleted it again
+  ("double free or corruption"). The trainer catches the exception and frees its context, so a step
+  whose work buffer did not fit ended the process there. The pointer is reset before the allocation.
+  `CApiTrainer.ACpuWorkBufferThatCannotBeAllocatedIsNotFreedTwice` (Linux: a Q8_0 matmul whose work
+  buffer does not fit under an address-space limit; aborts without the patch).
+- **A training configuration the trainer cannot run is refused instead of ending the process.** A learning
+  rate of 0 or below ended the process at the first optimizer step (`GGML_ASSERT(opt_pars.adamw.alpha > 0.0f)` in
+  `ggml_opt_eval`), and so did a weight decay outside [0, 1]; a negative `nBatch` or `nUbatch` counted as unset, an `nCtx` whose
+  rounding to a multiple of 256 overflows kept the unrounded value, both corpora were accepted (the file
+  won), and neither was reported only after the model had loaded, as a corpus of too few tokens. `jllama_finetune` refuses each by name, and
+  `TrainingParameters` those of its fields before the native trainer runs: a learning rate that is not a finite number above 0, an `lrMin` or `decayEpochs` that is
+  not finite, a weight decay outside [0, 1], an `nCtx` outside [0, 2147483392], a negative `nBatch` or
+  `nUbatch`, a `valSplit` outside [0, 1), fewer than one epoch, an optimizer other than AdamW (0) or SGD
+  (1), both `training_text` and `training_file`, or neither. `CApi.FinetuneRefusesAConfigurationItCannotRunAndTheProcessGoesOn`
+  (an abort without the check), `TrainParams.AConfigurationTheTrainerCannotRunIsRefusedByName` and
+  `TrainingParametersTest`.
 - **The MSVC build of llama compiles again.** llama.cpp b12669's target quantizer reads a `constexpr`
   local of its function in a constant expression inside a lambda, which GCC and clang accept and MSVC
   14.52 refuses (`C2131`); `build-windows-x86_64-msvc` and its Java suite failed in run 45233019300.

@@ -1,6 +1,6 @@
 llama : a training step that fails ends the epoch with its reason
 
-llama_context::opt_epoch_iter (src/llama-context.cpp) has three ways to fail a training step that are not a
+llama_context::opt_epoch_iter (src/llama-context.cpp) has four ways to fail a training step that are not a
 graph patches/0044 refuses, and none of them reported anything:
 
   * ggml_opt_alloc (ggml/src/ggml-opt.cpp) ignored the result of ggml_backend_sched_alloc_graph, so a step whose
@@ -9,7 +9,7 @@ graph patches/0044 refuses, and none of them reported anything:
     GGML_ABORT("TODO: handle this error");
   * ggml_opt_build ignored a failed allocation of the static buffers -- the gradient accumulators and the AdamW
     moments, three times the trainable F32 weights, the likelier allocation to fail for a real model -- and
-    ggml_graph_reset asserted on the missing accumulators (GGML_ASSERT(grad_acc->data) in ggml.c);
+    ggml_graph_reset asserted on the missing accumulators (GGML_ASSERT(tensor->data) in ggml_set_zero);
   * a batch the memory could not take, or a memory context that could not be applied, broke out of the loop,
     and a batch that could not be initialized returned: the epoch trained nothing, or part of it, and
     llama_opt_epoch returned as if it had trained;
@@ -18,7 +18,12 @@ graph patches/0044 refuses, and none of them reported anything:
 
 ggml_opt_build returns whether its buffers were allocated, ggml_opt_alloc returns whether the graph was (bool,
 was void; ggml's own ggml_opt_epoch ignores it and still ends the process, now at GGML_ASSERT(opt_ctx->eval_ready)
-in ggml_opt_eval instead of in a kernel), and the new ggml_opt_static_allocated() tells which of the two failed.
+in ggml_opt_eval instead of in a kernel), and the new ggml_opt_static_allocated() tells which of the two failed;
+for static graphs ggml_opt_alloc checks it before it resets the accumulators of a period of several steps. The
+static buffers are allocated all or none (ggml_opt_alloc_ctx_tensors_all_or_none): an allocation in chunks -- a
+backend whose buffers have a maximum size -- that failed part way left the tensors of the chunks it had made
+pointing into the buffers it then freed, and a caller that tries again (upstream's examples/training/finetune
+loops over llama_opt_epoch without looking at it) zeroed them through the freed memory.
 Each failure sets llama_context::opt_error, which patches/0044 added and llama_opt_error() reports: "fine-tuning
 failed: not enough memory for the gradients and the optimizer state of the trainable weights ...", "... for the
 compute buffers of a training step of <n> tokens; ..." (of an evaluation step in the evaluation part of an
@@ -27,8 +32,9 @@ no KV cache (an encoder)", and so on.
 
 Not covered: ggml_opt_eval drops the status of ggml_backend_sched_graph_compute. On the CPU no compute of a
 training graph returns a failing status (a work buffer that cannot be allocated throws std::bad_alloc, which
-java-llama.cpp's trainer catches, and the trainer sets no abort callback); on Linux the kernel may also grant a
-buffer it later cannot back (overcommit), and the process is then killed when the memory is touched.
+java-llama.cpp's trainer catches -- patches/0051 keeps the CPU backend from freeing that buffer a second time --,
+and the trainer sets no abort callback); on Linux the kernel may also grant a buffer it later cannot back
+(overcommit), and the process is then killed when the memory is touched.
 
 java-llama.cpp's trainer makes the whole context one ubatch by default (so that the key and value projections
 are trained), which needs memory in proportion to the context squared: a large trained context is where the
@@ -38,8 +44,12 @@ Guards in java-llama.cpp's src/test/cpp/test_c_api.cpp, each red without the pat
 CApiTrainer.ATrainingStepThatDoesNotFitInMemoryFailsTheRun (Linux: a model with a context of 12288 under an
 address-space limit; a SIGABRT of the child), CApiTrainer.AnOptimizerStateThatDoesNotFitInMemoryFailsTheRun (Linux:
 a 168 MB F32 model under a limit with room for twice its size besides, not for the three times AdamW keeps; a
-SIGABRT of the child) and CApiTrainer.AnEncoderIsRefusedAndTheProcessGoesOn (the random BERT model; a SIGSEGV).
-The two limit tests skip where the limit does not take (qemu-user accepts setrlimit(RLIMIT_AS) and ignores it).
+SIGABRT of the child), CApiTrainer.StaticGraphsWhoseBuffersDoNotFitAreRefusedByGgmlOptAlloc (Linux: ggml-opt alone,
+static graphs over periods of one and two steps; a SIGABRT of the child with two),
+CApiTrainer.AStaticAllocationThatFailsPartWayLeavesNoTensorInAFreedBuffer (a buffer type of 1 MB chunks whose second
+fails; the first tensor pointed into the freed chunk) and CApiTrainer.AnEncoderIsRefusedAndTheProcessGoesOn (the
+random BERT model; a SIGSEGV). The limit tests skip where the limit does not take (qemu-user accepts
+setrlimit(RLIMIT_AS) and ignores it).
 
 Drop-check on every bump: read ggml_opt_build, ggml_opt_alloc and opt_epoch_iter -- once a failed allocation and
 each failed step are reported to the caller, drop the patch and read upstream's way in train_engine.cpp.
@@ -64,7 +74,7 @@ diff --git a/ggml/include/ggml-opt.h b/ggml/include/ggml-opt.h
 diff --git a/ggml/src/ggml-opt.cpp b/ggml/src/ggml-opt.cpp
 --- a/ggml/src/ggml-opt.cpp
 +++ b/ggml/src/ggml-opt.cpp
-@@ -319,7 +319,20 @@
+@@ -319,7 +319,48 @@
      return dst;
  }
  
@@ -80,13 +90,41 @@ diff --git a/ggml/src/ggml-opt.cpp b/ggml/src/ggml-opt.cpp
 +    return true;
 +}
 +
++// jllama: the tensors of ctx in one allocation, or none of them. ggml_backend_alloc_ctx_tensors frees the buffers of
++// an allocation that failed part way -- a backend whose buffers have a maximum size (Vulkan, Metal, OpenCL, SYCL)
++// allocates in chunks -- but leaves the tensors it had placed in them pointing into the freed memory; the next try
++// skipped them as allocated, and ggml_graph_reset zeroed them through the freed buffer. External linkage for
++// java-llama.cpp's tests (test_c_api.cpp).
++ggml_backend_buffer_t ggml_opt_alloc_ctx_tensors_all_or_none(struct ggml_context * ctx, ggml_backend_buffer_type_t buft);
++ggml_backend_buffer_t ggml_opt_alloc_ctx_tensors_all_or_none(struct ggml_context * ctx, ggml_backend_buffer_type_t buft) {
++    std::vector<struct ggml_tensor *> unallocated;
++    for (struct ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
++        if (t->data == nullptr && t->view_src == nullptr) {
++            unallocated.push_back(t);
++        }
++    }
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
++    if (!ggml_opt_ctx_allocated(ctx)) {
++        for (struct ggml_tensor * t : unallocated) {
++            t->data   = nullptr;
++            t->buffer = nullptr;
++        }
++    }
++    return buf;
++}
++
++static ggml_backend_buffer_t ggml_opt_alloc_static(ggml_opt_context_t opt_ctx) {
++    return ggml_opt_alloc_ctx_tensors_all_or_none(
++        opt_ctx->ctx_static, ggml_backend_get_default_buffer_type(ggml_backend_sched_get_backend(opt_ctx->backend_sched, 0)));
++}
++
 +// jllama: false when the static buffers (gradient accumulators, optimizer momenta) or the CPU buffer of the
 +// optimizer parameters could not be allocated; ggml_graph_reset then asserted on the missing accumulators
 +static bool ggml_opt_build(ggml_opt_context_t opt_ctx) {
      GGML_ASSERT(opt_ctx->ctx_compute && "no compute context set, either use static graphs or set one with ggml_opt_prepare_alloc");
      GGML_ASSERT((!opt_ctx->static_graphs || opt_ctx->inputs->data) && "when using static graphs the inputs must be allocated statically");
  
-@@ -447,12 +460,12 @@
+@@ -447,12 +488,11 @@
  
      if (opt_ctx->buf_static) {
          if (opt_ctx->build_type == GGML_OPT_BUILD_TYPE_FORWARD) {
@@ -94,14 +132,15 @@ diff --git a/ggml/src/ggml-opt.cpp b/ggml/src/ggml-opt.cpp
 +            return true;
          }
      } else if (opt_ctx->build_type_alloc == GGML_OPT_BUILD_TYPE_FORWARD) {
-         opt_ctx->buf_static = ggml_backend_alloc_ctx_tensors(
-             opt_ctx->ctx_static, ggml_backend_sched_get_backend(opt_ctx->backend_sched, 0));
+-        opt_ctx->buf_static = ggml_backend_alloc_ctx_tensors(
+-            opt_ctx->ctx_static, ggml_backend_sched_get_backend(opt_ctx->backend_sched, 0));
 -        return;
++        opt_ctx->buf_static = ggml_opt_alloc_static(opt_ctx);
 +        return ggml_opt_ctx_allocated(opt_ctx->ctx_static);
      }
  
      if (opt_ctx->grad_accs.empty()) {
-@@ -491,10 +504,13 @@
+@@ -491,10 +531,13 @@
  
      if (opt_ctx->buf_static) {
          if (opt_ctx->build_type == GGML_OPT_BUILD_TYPE_GRAD) {
@@ -109,17 +148,21 @@ diff --git a/ggml/src/ggml-opt.cpp b/ggml/src/ggml-opt.cpp
 +            return true;
          }
      } else if (opt_ctx->build_type_alloc == GGML_OPT_BUILD_TYPE_GRAD) {
-         opt_ctx->buf_static = ggml_backend_alloc_ctx_tensors(opt_ctx->ctx_static, ggml_backend_sched_get_backend(opt_ctx->backend_sched, 0));
+-        opt_ctx->buf_static = ggml_backend_alloc_ctx_tensors(opt_ctx->ctx_static, ggml_backend_sched_get_backend(opt_ctx->backend_sched, 0));
++        opt_ctx->buf_static = ggml_opt_alloc_static(opt_ctx);
 +        if (!ggml_opt_ctx_allocated(opt_ctx->ctx_static)) {
 +            return false;
 +        }
          ggml_graph_reset(opt_ctx->gb_grad);
      }
  
-@@ -540,10 +556,14 @@
+@@ -538,12 +581,15 @@
+     }
+ 
      if (!opt_ctx->buf_static) {
-         opt_ctx->buf_static = ggml_backend_alloc_ctx_tensors(
-             opt_ctx->ctx_static, ggml_backend_sched_get_backend(opt_ctx->backend_sched, 0));
+-        opt_ctx->buf_static = ggml_backend_alloc_ctx_tensors(
+-            opt_ctx->ctx_static, ggml_backend_sched_get_backend(opt_ctx->backend_sched, 0));
++        opt_ctx->buf_static = ggml_opt_alloc_static(opt_ctx);
 +        if (!ggml_opt_ctx_allocated(opt_ctx->ctx_static)) {
 +            return false;
 +        }
@@ -131,7 +174,7 @@ diff --git a/ggml/src/ggml-opt.cpp b/ggml/src/ggml-opt.cpp
  }
  
  ggml_opt_context_t ggml_opt_init(struct ggml_opt_params params) {
-@@ -576,7 +596,10 @@
+@@ -576,7 +622,10 @@
      result->gf = ggml_new_graph_custom(result->ctx_compute, GGML_DEFAULT_GRAPH_SIZE, /*grads =*/ true); // Forward pass.
      ggml_build_forward_expand(result->gf, result->outputs);
  
@@ -143,20 +186,28 @@ diff --git a/ggml/src/ggml-opt.cpp b/ggml/src/ggml-opt.cpp
  
      return result;
  }
-@@ -722,7 +745,11 @@
+@@ -722,8 +771,19 @@
      opt_ctx->outputs     = outputs;
  }
  
 -void ggml_opt_alloc(ggml_opt_context_t opt_ctx, bool backward) {
 +bool ggml_opt_static_allocated(ggml_opt_context_t opt_ctx) {
-+    return ggml_opt_ctx_allocated(opt_ctx->ctx_static) && (opt_ctx->ctx_cpu == nullptr || ggml_opt_ctx_allocated(opt_ctx->ctx_cpu));
++    // a context without static graphs creates its static tensors at the first ggml_opt_alloc
++    return opt_ctx->ctx_static != nullptr && ggml_opt_ctx_allocated(opt_ctx->ctx_static) &&
++           (opt_ctx->ctx_cpu == nullptr || ggml_opt_ctx_allocated(opt_ctx->ctx_cpu));
 +}
 +
 +bool ggml_opt_alloc(ggml_opt_context_t opt_ctx, bool backward) {
      GGML_ASSERT(!opt_ctx->eval_ready);
++    // jllama: static graphs whose buffers ggml_opt_init could not allocate -- before the reset below, which zeroes
++    // the gradient accumulators of a period of several steps and asserted on the missing ones
++    if (opt_ctx->static_graphs && !ggml_opt_static_allocated(opt_ctx)) {
++        return false;
++    }
      if (opt_ctx->build_type == GGML_OPT_BUILD_TYPE_OPT && opt_ctx->opt_period > 1 && opt_ctx->opt_i == 0) {
          ggml_graph_reset(opt_ctx->gb_grad);
-@@ -735,7 +762,12 @@
+     }
+@@ -735,7 +795,10 @@
      }
  
      if (!opt_ctx->static_graphs) {
@@ -165,12 +216,10 @@ diff --git a/ggml/src/ggml-opt.cpp b/ggml/src/ggml-opt.cpp
 +            GGML_LOG_ERROR("%s: failed to allocate the gradient accumulators and the optimizer state\n", __func__);
 +            return false;
 +        }
-+    } else if (!ggml_opt_static_allocated(opt_ctx)) {
-+        return false;
      }
  
      struct ggml_cgraph * graph = nullptr;
-@@ -754,7 +786,7 @@
+@@ -754,7 +817,7 @@
  
      if (opt_ctx->allocated_graph == graph) {
          opt_ctx->eval_ready = true;
@@ -179,7 +228,7 @@ diff --git a/ggml/src/ggml-opt.cpp b/ggml/src/ggml-opt.cpp
      }
  
      ggml_backend_sched_reset(opt_ctx->backend_sched); // clear allocation of previous graph
-@@ -773,10 +805,15 @@
+@@ -773,10 +836,15 @@
          opt_ctx->allocated_graph_copy = graph;
      }
  

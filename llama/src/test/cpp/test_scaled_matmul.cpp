@@ -15,10 +15,12 @@
 //     (conversion/inkling2.py, _repack_nvfp4_rows: four UE4M3 scales per 64 values, then per 16 values 8 bytes
 //     whose low nibble is value j and high nibble value 8 + j, E2M1 with the sign in bit 3; FP8 E4M3 as OCP
 //     defines it), which must agree with ggml's to_float bit for bit and lie close to the values quantized;
+//   * besides values ggml quantized, every code of the format is written byte by byte (every UE4M3 block
+//     scale, every E4M3 byte but the NaNs): quantized values reach only a few exponents, a checkpoint all;
 //   * the matmuls are held to a double-precision product of those decoded weights, the activations and the
 //     scales. The activations are multiples of 2^-7 below 128 * 2^-7 with one peak of 127 * 2^-7 per 32
 //     values, which Q8_0 (NVFP4's activation type) holds exactly, so the reference is exact and the
-//     tolerance only covers float summation.
+//     tolerance only covers float summation, per output against the magnitude of its own terms.
 
 #include "ggml-cpu.h"
 #include "ggml.h"
@@ -102,6 +104,57 @@ Weights quantized(ggml_type type, int64_t rows, uint32_t seed) {
     return w;
 }
 
+// Weights written byte by byte so that every code of the format occurs: quantizing normal-distributed values
+// reaches only a few exponents (the NVFP4 block scales of quantized() are UE4M3 exponents 2 to 5, the FP8
+// values E4M3 exponents 0 to 7), while a checkpoint uses the whole range up to 448 -- where E4M3 differs from
+// IEEE (exponent 15 is a number up to 448, only 0x7F/0xFF are NaN). Row r keeps one exponent, r % 16, so that a
+// wrong decode of it moves that row's products by much more than the float rounding of its other terms; the
+// mantissas, the signs and the E2M1 codes vary. The NaN code (exponent 15, mantissa 7) is left out.
+Weights every_code(ggml_type type, int64_t rows, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int> byte(0, 255);
+    Weights w;
+    const size_t row_size = ggml_row_size(type, K);
+    w.bytes.resize(row_size * rows);
+    for (int64_t r = 0; r < rows; ++r) {
+        uint8_t *row = w.bytes.data() + r * row_size;
+        const int e = static_cast<int>(r % 16);
+        auto code = [e](int mantissa) {
+            const int m = e == 15 && mantissa == 7 ? 6 : mantissa;
+            return static_cast<uint8_t>((e << 3) | m);
+        };
+        if (type == GGML_TYPE_NVFP4) {
+            for (int64_t b = 0; b < K / 64; ++b) {
+                uint8_t *block = row + b * 36;
+                for (int s = 0; s < 4; ++s) {
+                    block[s] = code(static_cast<int>((b * 4 + s + r) % 8)); // UE4M3: no sign bit
+                }
+                for (int j = 4; j < 36; ++j) {
+                    block[j] = static_cast<uint8_t>(byte(rng));
+                }
+            }
+        } else {
+            for (int64_t k = 0; k < K; ++k) {
+                const int b = byte(rng);
+                row[k] = static_cast<uint8_t>((b & 0x80) | code(b & 7));
+            }
+        }
+        const std::vector<double> value = decode(type, row, K);
+        w.value.insert(w.value.end(), value.begin(), value.end());
+    }
+    return w;
+}
+
+// The weights a matmul test runs over: values quantized by ggml, and every code of the format.
+struct WeightSet {
+    const char *name;
+    Weights weights;
+};
+
+std::vector<WeightSet> weight_sets(ggml_type type, int64_t rows, uint32_t seed) {
+    return {{"quantized weights", quantized(type, rows, seed)}, {"every code", every_code(type, rows, seed + 100)}};
+}
+
 // Activations Q8_0 holds exactly: multiples of 2^-7 of magnitude at most 127 * 2^-7, one of them the peak in
 // every block of 32, so the block scale is 2^-7 and every quant the integer.
 std::vector<float> activations(int64_t rows, uint32_t seed) {
@@ -122,24 +175,36 @@ double dot(const double *w, const float *x) {
     return sum;
 }
 
-void expect_close(const std::vector<float> &actual, const std::vector<double> &expected, const std::string &what) {
-    ASSERT_EQ(actual.size(), expected.size()) << what;
-    double scale = 0.0;
-    for (double v : expected) {
-        scale = std::max(scale, std::fabs(v));
+// The sum of the terms' magnitudes, which bounds the float rounding of a dot product of them.
+double magnitude(const double *w, const float *x) {
+    double sum = 0.0;
+    for (int64_t k = 0; k < K; ++k) {
+        sum += std::fabs(w[k] * static_cast<double>(x[k]));
     }
-    ASSERT_GT(scale, 0.0) << what;
+    return sum;
+}
+
+// Every output within 1e-5 of its own terms' magnitude: rows of very different size (every_code's 2^-9 to 448)
+// are each held to their own rounding, not to the largest row's. An output without terms (a slot of -1) is
+// held to the largest magnitude.
+void expect_close(const std::vector<float> &actual, const std::vector<double> &expected,
+                  const std::vector<double> &magnitudes, const std::string &what) {
+    ASSERT_EQ(actual.size(), expected.size()) << what;
+    ASSERT_EQ(magnitudes.size(), expected.size()) << what;
+    const double largest = *std::max_element(magnitudes.begin(), magnitudes.end());
+    ASSERT_GT(largest, 0.0) << what;
     size_t worst = 0;
-    double worst_diff = 0.0;
+    double worst_ratio = 0.0;
     for (size_t i = 0; i < actual.size(); ++i) {
-        const double diff = std::isfinite(actual[i]) ? std::fabs(actual[i] - expected[i]) : INFINITY;
-        if (!(diff <= worst_diff)) {
-            worst_diff = diff;
+        const double bound = 1e-5 * (magnitudes[i] > 0.0 ? magnitudes[i] : largest);
+        const double ratio = std::isfinite(actual[i]) ? std::fabs(actual[i] - expected[i]) / bound : INFINITY;
+        if (!(ratio <= worst_ratio)) {
+            worst_ratio = ratio;
             worst = i;
         }
     }
-    EXPECT_LE(worst_diff, 1e-5 * scale) << what << ": element " << worst << " is " << actual[worst]
-                                        << ", the reference " << expected[worst];
+    EXPECT_LE(worst_ratio, 1.0) << what << ": element " << worst << " is " << actual[worst] << ", the reference "
+                                << expected[worst] << " (terms of magnitude " << magnitudes[worst] << ")";
 }
 
 // The weight scales of every shape the matmul accepts.
@@ -227,14 +292,24 @@ TEST_P(ScaledWeights, TheBytesDecodeAsTheConverterLaysThemOutAndHoldTheValuesQua
         ASSERT_EQ(ggml_type_size(type), 1u);
     }
     const int64_t rows = N * N_EXPERT;
+    auto expect_decoded_as_the_format = [type, rows](const Weights &w, const char *what) {
+        std::vector<float> ggml_value(rows * K);
+        ggml_get_type_traits(type)->to_float(w.bytes.data(), ggml_value.data(), rows * K);
+        int differ = 0;
+        int64_t first = -1;
+        for (int64_t i = 0; i < rows * K; ++i) {
+            if (static_cast<float>(w.value[i]) != ggml_value[i]) {
+                differ += 1;
+                first = first < 0 ? i : first;
+            }
+        }
+        EXPECT_EQ(differ, 0) << what << ": ggml's to_float decodes " << differ << " values otherwise than the format"
+                             << (first < 0 ? std::string()
+                                           : ", the first " + std::to_string(ggml_value[first]) + " for " +
+                                                 std::to_string(w.value[first]));
+    };
     const Weights w = quantized(type, rows, 11);
-    std::vector<float> ggml_value(rows * K);
-    ggml_get_type_traits(type)->to_float(w.bytes.data(), ggml_value.data(), rows * K);
-    int differ = 0;
-    for (int64_t i = 0; i < rows * K; ++i) {
-        differ += static_cast<float>(w.value[i]) != ggml_value[i];
-    }
-    EXPECT_EQ(differ, 0) << "ggml's to_float decodes " << differ << " values otherwise than the format";
+    expect_decoded_as_the_format(w, "quantized weights");
 
     // and the decoded values are the ones quantized, up to the format's rounding: within the widest gap of
     // E2M1 times the block scale (2 x, so 1 x either way), or within an E4M3 mantissa step
@@ -255,82 +330,143 @@ TEST_P(ScaledWeights, TheBytesDecodeAsTheConverterLaysThemOutAndHoldTheValuesQua
         worst = std::max(worst, std::fabs(w.value[i] - x) / allowed);
     }
     EXPECT_LE(worst, 1.0) << "a value lies farther from its source than the format's rounding allows";
+
+    // every code of the format: each UE4M3 block scale (0x00 to 0x7E), or each E4M3 byte but the two NaNs
+    const Weights all = every_code(type, rows, 111);
+    std::vector<bool> seen(256, false);
+    for (int64_t r = 0; r < rows; ++r) {
+        const uint8_t *row = all.bytes.data() + r * ggml_row_size(type, K);
+        if (type == GGML_TYPE_NVFP4) {
+            for (int64_t b = 0; b < K / 64; ++b) {
+                for (int s = 0; s < 4; ++s) {
+                    seen[row[b * 36 + s]] = true;
+                }
+            }
+        } else {
+            for (int64_t k = 0; k < K; ++k) {
+                seen[row[k]] = true;
+            }
+        }
+    }
+    int missing = 0;
+    for (int c = 0; c < 256; ++c) {
+        const bool wanted = type == GGML_TYPE_NVFP4 ? c < 0x7F : (c & 0x7F) != 0x7F;
+        missing += wanted && !seen[c];
+    }
+    EXPECT_EQ(missing, 0) << "every_code leaves " << missing << " codes out";
+    expect_decoded_as_the_format(all, "every code");
+}
+
+// An activation scale is divided out of the activations before they are quantized and multiplied back into the
+// product (ggml.h), so it leaves the product as it is. The ones used are powers of two, which keep the
+// activations exact in Q8_0 after the division too. The CPU backend reads none (measured at b12843): what this
+// holds is that a backend which does reads it as the contract says, and not as a second factor.
+ggml_tensor *activation_scale(ggml_context *ctx, const std::vector<float> &s) {
+    ggml_tensor *t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, static_cast<int64_t>(s.size()));
+    std::memcpy(t->data, s.data(), s.size() * sizeof(float));
+    return t;
 }
 
 TEST_P(ScaledWeights, AMatmulWithAWeightScaleIsTheScaledProductOfTheDecodedWeights) {
     const ggml_type type = GetParam();
-    const Weights w = quantized(type, N, 12);
+    // five tokens: 3 threads do not divide them, so a split of the scale pass that drops the rest shows
     const int64_t n_tokens = 5;
     const std::vector<float> x = activations(n_tokens, 13);
-    for (ScaleShape shape : {ScaleShape::TENSOR, ScaleShape::CHANNEL}) {
-        const std::vector<float> s = scales_of(shape);
-        std::vector<double> expected(n_tokens * N);
-        for (int64_t t = 0; t < n_tokens; ++t) {
-            for (int64_t n = 0; n < N; ++n) {
-                expected[t * N + n] = scale_at(shape, s, n, 0) * dot(&w.value[n * K], &x[t * K]);
+    for (const WeightSet &set : weight_sets(type, N, 12)) {
+        const Weights &w = set.weights;
+        for (ScaleShape shape : {ScaleShape::TENSOR, ScaleShape::CHANNEL}) {
+            const std::vector<float> s = scales_of(shape);
+            std::vector<double> expected(n_tokens * N);
+            std::vector<double> magnitudes(n_tokens * N);
+            for (int64_t t = 0; t < n_tokens; ++t) {
+                for (int64_t n = 0; n < N; ++n) {
+                    const double scale = scale_at(shape, s, n, 0);
+                    expected[t * N + n] = scale * dot(&w.value[n * K], &x[t * K]);
+                    magnitudes[t * N + n] = std::fabs(scale) * magnitude(&w.value[n * K], &x[t * K]);
+                }
             }
-        }
-        for (int n_threads : {1, 3}) {
-            ggml_init_params ip = {8u * 1024 * 1024, nullptr, false};
-            ggml_context *ctx = ggml_init(ip);
-            ggml_tensor *weight = ggml_new_tensor_2d(ctx, type, K, N);
-            std::memcpy(weight->data, w.bytes.data(), w.bytes.size());
-            ggml_tensor *input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, n_tokens);
-            std::memcpy(input->data, x.data(), x.size() * sizeof(float));
-            ggml_tensor *out = ggml_mul_mat_ext(ctx, weight, input, scale_tensor(ctx, shape, s), nullptr);
-            expect_close(compute(ctx, out, n_threads), expected,
-                         std::string(shape_name(shape)) + ", " + std::to_string(n_threads) + " thread(s)");
-            ggml_free(ctx);
+            for (bool with_activation_scale : {false, true}) {
+                for (int n_threads : {1, 3}) {
+                    ggml_init_params ip = {8u * 1024 * 1024, nullptr, false};
+                    ggml_context *ctx = ggml_init(ip);
+                    ggml_tensor *weight = ggml_new_tensor_2d(ctx, type, K, N);
+                    std::memcpy(weight->data, w.bytes.data(), w.bytes.size());
+                    ggml_tensor *input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, n_tokens);
+                    std::memcpy(input->data, x.data(), x.size() * sizeof(float));
+                    ggml_tensor *out =
+                        ggml_mul_mat_ext(ctx, weight, input, scale_tensor(ctx, shape, s),
+                                         with_activation_scale ? activation_scale(ctx, {4.0f}) : nullptr);
+                    expect_close(compute(ctx, out, n_threads), expected, magnitudes,
+                                 std::string(set.name) + ", " + shape_name(shape) +
+                                     (with_activation_scale ? ", an activation scale of 4, " : ", ") +
+                                     std::to_string(n_threads) + " thread(s)");
+                    ggml_free(ctx);
+                }
+            }
         }
     }
 }
 
 TEST_P(ScaledWeights, AnExpertMatmulWithAWeightScaleIsTheScaledProductOfEachTokensExperts) {
     const ggml_type type = GetParam();
-    const Weights w = quantized(type, N * N_EXPERT, 14);
-    // ids[token][slot]: every expert, an expert twice in one token, a slot of -1 (its row stays zero)
-    const std::vector<std::vector<int32_t>> ids = {{0, 3}, {1, 2}, {3, 3}, {2, -1}, {0, 1}, {2, 0}};
+    // ids[token][slot]: every expert, an expert twice in one token, a slot of -1 (its row stays zero); seven
+    // tokens, so that neither 3 nor 5 threads divide the 14 slots and a split of the scale pass that drops
+    // the rest shows
+    const std::vector<std::vector<int32_t>> ids = {{0, 3}, {1, 2}, {3, 3}, {2, -1}, {0, 1}, {2, 0}, {3, 1}};
     const int64_t n_tokens = static_cast<int64_t>(ids.size());
     const int64_t n_used = 2;
-    for (bool row_per_slot : {false, true}) {
-        const int64_t ne11 = row_per_slot ? n_used : 1;
-        const std::vector<float> x = activations(ne11 * n_tokens, 15);
-        for (ScaleShape shape : {ScaleShape::TENSOR, ScaleShape::EXPERT, ScaleShape::CHANNEL_AND_EXPERT}) {
-            const std::vector<float> s = scales_of(shape);
-            std::vector<double> expected(n_tokens * n_used * N, 0.0);
-            for (int64_t t = 0; t < n_tokens; ++t) {
-                for (int64_t slot = 0; slot < n_used; ++slot) {
-                    const int32_t e = ids[t][slot];
-                    if (e < 0) {
-                        continue;
-                    }
-                    const float *row = &x[(t * ne11 + (row_per_slot ? slot : 0)) * K];
-                    for (int64_t n = 0; n < N; ++n) {
-                        expected[(t * n_used + slot) * N + n] =
-                            scale_at(shape, s, n, e) * dot(&w.value[(e * N + n) * K], row);
-                    }
-                }
-            }
-            for (int n_threads : {1, 3}) {
-                ggml_init_params ip = {8u * 1024 * 1024, nullptr, false};
-                ggml_context *ctx = ggml_init(ip);
-                ggml_tensor *weight = ggml_new_tensor_3d(ctx, type, K, N, N_EXPERT);
-                std::memcpy(weight->data, w.bytes.data(), w.bytes.size());
-                ggml_tensor *input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, ne11, n_tokens);
-                std::memcpy(input->data, x.data(), x.size() * sizeof(float));
-                ggml_tensor *routing = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
+    for (const WeightSet &set : weight_sets(type, N * N_EXPERT, 14)) {
+        const Weights &w = set.weights;
+        for (bool row_per_slot : {false, true}) {
+            const int64_t ne11 = row_per_slot ? n_used : 1;
+            const std::vector<float> x = activations(ne11 * n_tokens, 15);
+            for (ScaleShape shape : {ScaleShape::TENSOR, ScaleShape::EXPERT, ScaleShape::CHANNEL_AND_EXPERT}) {
+                const std::vector<float> s = scales_of(shape);
+                std::vector<double> expected(n_tokens * n_used * N, 0.0);
+                std::vector<double> magnitudes(n_tokens * n_used * N, 0.0);
                 for (int64_t t = 0; t < n_tokens; ++t) {
                     for (int64_t slot = 0; slot < n_used; ++slot) {
-                        static_cast<int32_t *>(routing->data)[t * n_used + slot] = ids[t][slot];
+                        const int32_t e = ids[t][slot];
+                        if (e < 0) {
+                            continue;
+                        }
+                        const float *row = &x[(t * ne11 + (row_per_slot ? slot : 0)) * K];
+                        for (int64_t n = 0; n < N; ++n) {
+                            const double scale = scale_at(shape, s, n, e);
+                            expected[(t * n_used + slot) * N + n] = scale * dot(&w.value[(e * N + n) * K], row);
+                            magnitudes[(t * n_used + slot) * N + n] =
+                                std::fabs(scale) * magnitude(&w.value[(e * N + n) * K], row);
+                        }
                     }
                 }
-                ggml_tensor *out =
-                    ggml_mul_mat_id_ext(ctx, weight, input, routing, scale_tensor(ctx, shape, s), nullptr);
-                expect_close(compute(ctx, out, n_threads), expected,
-                             std::string(shape_name(shape)) +
-                                 (row_per_slot ? ", a row per slot, " : ", a row per token, ") +
-                                 std::to_string(n_threads) + " thread(s)");
-                ggml_free(ctx);
+                // an activation scale per expert, with the weight scale of one value
+                const std::vector<bool> activation_scales =
+                    shape == ScaleShape::TENSOR ? std::vector<bool>{false, true} : std::vector<bool>{false};
+                for (bool with_activation_scale : activation_scales) {
+                    for (int n_threads : {1, 3, 5}) {
+                        ggml_init_params ip = {8u * 1024 * 1024, nullptr, false};
+                        ggml_context *ctx = ggml_init(ip);
+                        ggml_tensor *weight = ggml_new_tensor_3d(ctx, type, K, N, N_EXPERT);
+                        std::memcpy(weight->data, w.bytes.data(), w.bytes.size());
+                        ggml_tensor *input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, ne11, n_tokens);
+                        std::memcpy(input->data, x.data(), x.size() * sizeof(float));
+                        ggml_tensor *routing = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
+                        for (int64_t t = 0; t < n_tokens; ++t) {
+                            for (int64_t slot = 0; slot < n_used; ++slot) {
+                                static_cast<int32_t *>(routing->data)[t * n_used + slot] = ids[t][slot];
+                            }
+                        }
+                        ggml_tensor *out = ggml_mul_mat_id_ext(
+                            ctx, weight, input, routing, scale_tensor(ctx, shape, s),
+                            with_activation_scale ? activation_scale(ctx, {2.0f, 0.5f, 4.0f, 0.25f}) : nullptr);
+                        expect_close(compute(ctx, out, n_threads), expected, magnitudes,
+                                     std::string(set.name) + ", " + shape_name(shape) +
+                                         (row_per_slot ? ", a row per slot, " : ", a row per token, ") +
+                                         (with_activation_scale ? "activation scales per expert, " : "") +
+                                         std::to_string(n_threads) + " thread(s)");
+                        ggml_free(ctx);
+                    }
+                }
             }
         }
     }

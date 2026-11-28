@@ -34,6 +34,10 @@ public final class TrainingParameters {
     // to satisfy fb-contrib's IMC_IMMATURE_CLASS_WRONG_FIELD_ORDER (static members come first).
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
+    // The largest nCtx the rounding up to a multiple of 256 keeps in an int (the native trainer's
+    // MAX_TRAINING_CONTEXT); a larger one overflowed there.
+    static final int MAX_N_CTX = Integer.MAX_VALUE / 256 * 256;
+
     // Base GGUF model to fine-tune.
     private final Path modelPath;
 
@@ -50,19 +54,22 @@ public final class TrainingParameters {
     @Builder.Default
     private final int epochs = 2;
 
-    // Learning rate at the first epoch.
+    // Learning rate at the first epoch, a finite number above 0.
     @Builder.Default
     private final float learningRate = 1e-5f;
 
-    // Minimum learning rate for decay, or -1 to disable decay.
+    // Minimum learning rate for decay, or 0 or below to disable decay. Between 0 and learningRate the
+    // rate halves its way from learningRate down to lrMin over decayEpochs; at or above learningRate the
+    // whole run trains at lrMin (llama.cpp's lr_opt).
     @Builder.Default
     private final float lrMin = -1f;
 
-    // If > 0, decay the learning rate from learningRate to lrMin over this many epochs.
+    // Epochs over which the learning rate decays from learningRate to lrMin (when 0 < lrMin <
+    // learningRate); 0 or below, or more than epochs: over the whole run.
     @Builder.Default
     private final float decayEpochs = -1f;
 
-    // Weight decay (0 disables it).
+    // Weight decay, in [0, 1] (0 disables it).
     @Builder.Default
     private final float weightDecay = 0f;
 
@@ -85,7 +92,8 @@ public final class TrainingParameters {
     @Builder.Default
     private final float valSplit = 0.05f;
 
-    // Logical batch size, or 0 for the whole (rounded) context; must divide the context.
+    // Logical batch size, or 0 for the whole (rounded) context; a larger one is capped at the context,
+    // one that does not divide it is refused by the native trainer.
     @Builder.Default
     private final int nBatch = 0;
 
@@ -100,7 +108,11 @@ public final class TrainingParameters {
      *
      * @return a compact JSON string
      * @throws IllegalArgumentException if {@code epochs} is below 1, {@code valSplit} is outside
-     *     {@code [0, 1)}, or not exactly one of {@code trainingText} and {@code trainingFile} is set
+     *     {@code [0, 1)}, {@code learningRate} is not a finite number above 0, {@code weightDecay} is
+     *     outside {@code [0, 1]}, {@code lrMin} or {@code decayEpochs} is not finite, {@code nCtx} is
+     *     negative or larger than the rounding to 256 keeps in an {@code int}, {@code nBatch} or
+     *     {@code nUbatch} is negative, or not exactly one of {@code trainingText} and
+     *     {@code trainingFile} is set
      * @throws NullPointerException if {@code modelPath} or {@code outputPath} was left unset on the
      *     builder (the message names the field)
      */
@@ -147,9 +159,14 @@ public final class TrainingParameters {
         return escaped.toString();
     }
 
-    // The native trainer reads the JSON with defaults and checks none of these: epochs below 1 wrote the
+    // What the native trainer refuses too (train_params.hpp, training_config_refusal), checked here so
+    // that a caller gets an IllegalArgumentException before the native trainer is asked: a learning rate
+    // of 0 or below and a weight decay outside [0, 1] ended the process at the first optimizer step, a
+    // NaN or infinite rate trained garbage (and crossed as a JSON string the native parser refused
+    // without naming the field), a negative batch size counted as unset, epochs below 1 wrote the
     // untouched model as a successful run, both corpora set silently dropped trainingText, and a
-    // validation split outside [0, 1) left no training data.
+    // validation split outside [0, 1) left no training data. A batch that does not divide the context
+    // is refused natively, by the context llama.cpp makes.
     private void validate() {
         Objects.requireNonNull(modelPath, "modelPath");
         Objects.requireNonNull(outputPath, "outputPath");
@@ -162,6 +179,28 @@ public final class TrainingParameters {
         }
         if (!(valSplit >= 0f && valSplit < 1f)) {
             throw new IllegalArgumentException("valSplit must be in [0, 1), was " + valSplit);
+        }
+        if (!(Float.isFinite(learningRate) && learningRate > 0f)) {
+            throw new IllegalArgumentException("learningRate must be a finite number above 0, was " + learningRate);
+        }
+        if (!Float.isFinite(lrMin)) {
+            throw new IllegalArgumentException("lrMin must be finite (0 or below: no decay), was " + lrMin);
+        }
+        if (!Float.isFinite(decayEpochs)) {
+            throw new IllegalArgumentException("decayEpochs must be finite (0 or below: no decay), was " + decayEpochs);
+        }
+        if (!(Float.isFinite(weightDecay) && weightDecay >= 0f && weightDecay <= 1f)) {
+            throw new IllegalArgumentException("weightDecay must be in [0, 1], was " + weightDecay);
+        }
+        if (nCtx < 0 || nCtx > MAX_N_CTX) {
+            throw new IllegalArgumentException(
+                    "nCtx must be in [0, " + MAX_N_CTX + "] (0: the model's trained context), was " + nCtx);
+        }
+        if (nBatch < 0) {
+            throw new IllegalArgumentException("nBatch must not be negative (0: the whole context), was " + nBatch);
+        }
+        if (nUbatch < 0) {
+            throw new IllegalArgumentException("nUbatch must not be negative (0: the batch), was " + nUbatch);
         }
     }
 }

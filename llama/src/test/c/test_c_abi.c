@@ -101,6 +101,11 @@ static int implicit_load(const char * dir) {
     if (!answered) {
         return fail("implicit: jllama_completions");
     }
+    /* the CPU module the C API's own load chose, held to the same reference (and to
+     * JLLAMA_C_ABI_REQUIRE_CPU_FEATURE) as the one the program's own load chose */
+    if (jllama_check_kquant_matmul() != 0) {
+        return fail("implicit: MUL_MAT over quantized weights on the CPU backend differs from the reference");
+    }
     printf("c_abi: implicit: the C API loaded the modules of %s itself; %zu device(s)\n", dir, ggml_backend_dev_count());
     printf("c_abi: OK\n");
     return 0;

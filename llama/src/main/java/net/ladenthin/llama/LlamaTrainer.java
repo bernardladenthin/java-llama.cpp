@@ -50,7 +50,7 @@ public final class LlamaTrainer {
      *
      * @param parameters the training configuration (model, corpus, output, optimizer, schedule, ...)
      * @throws IllegalArgumentException if {@code parameters} violate the documented bounds (see
-     *     {@link TrainingParameters#toJson()}); checked before anything native runs
+     *     {@link TrainingParameters#toJson()}); checked before the native trainer runs
      * @throws NullPointerException if {@code parameters} was built without {@code modelPath} or
      *     {@code outputPath}
      * @throws LlamaException if the model cannot be loaded or training fails

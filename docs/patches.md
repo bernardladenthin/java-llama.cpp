@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**38 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**39 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -60,6 +60,7 @@ match a binary to this page.
 | 0048 | [`0048-server-a-named-tool-choice-reaches-every-chat-format-and-route.patch`](#0048-server-a-named-tool-choice-reaches-every-chat-format-and-routepatch) | server : a named tool choice reaches every chat format and every route | 2 | 3 |
 | 0049 | [`0049-ggml-every-gradient-the-backward-pass-stores-is-contiguous.patch`](#0049-ggml-every-gradient-the-backward-pass-stores-is-contiguouspatch) | ggml : every gradient the backward pass stores is contiguous | 1 | 4 |
 | 0050 | [`0050-llama-a-training-step-that-fails-ends-the-epoch-with-its-reason.patch`](#0050-llama-a-training-step-that-fails-ends-the-epoch-with-its-reasonpatch) | llama : a training step that fails ends the epoch with its reason | 4 | 18 |
+| 0051 | [`0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twice.patch`](#0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twicepatch) | ggml-cpu : a work buffer that cannot be allocated is not freed twice | 1 | 1 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -1615,7 +1616,7 @@ The patch's own header, verbatim:
 ```text
 llama : a training step that fails ends the epoch with its reason
 
-llama_context::opt_epoch_iter (src/llama-context.cpp) has three ways to fail a training step that are not a
+llama_context::opt_epoch_iter (src/llama-context.cpp) has four ways to fail a training step that are not a
 graph patches/0044 refuses, and none of them reported anything:
 
   * ggml_opt_alloc (ggml/src/ggml-opt.cpp) ignored the result of ggml_backend_sched_alloc_graph, so a step whose
@@ -1624,7 +1625,7 @@ graph patches/0044 refuses, and none of them reported anything:
     GGML_ABORT("TODO: handle this error");
   * ggml_opt_build ignored a failed allocation of the static buffers -- the gradient accumulators and the AdamW
     moments, three times the trainable F32 weights, the likelier allocation to fail for a real model -- and
-    ggml_graph_reset asserted on the missing accumulators (GGML_ASSERT(grad_acc->data) in ggml.c);
+    ggml_graph_reset asserted on the missing accumulators (GGML_ASSERT(tensor->data) in ggml_set_zero);
   * a batch the memory could not take, or a memory context that could not be applied, broke out of the loop,
     and a batch that could not be initialized returned: the epoch trained nothing, or part of it, and
     llama_opt_epoch returned as if it had trained;
@@ -1633,7 +1634,12 @@ graph patches/0044 refuses, and none of them reported anything:
 
 ggml_opt_build returns whether its buffers were allocated, ggml_opt_alloc returns whether the graph was (bool,
 was void; ggml's own ggml_opt_epoch ignores it and still ends the process, now at GGML_ASSERT(opt_ctx->eval_ready)
-in ggml_opt_eval instead of in a kernel), and the new ggml_opt_static_allocated() tells which of the two failed.
+in ggml_opt_eval instead of in a kernel), and the new ggml_opt_static_allocated() tells which of the two failed;
+for static graphs ggml_opt_alloc checks it before it resets the accumulators of a period of several steps. The
+static buffers are allocated all or none (ggml_opt_alloc_ctx_tensors_all_or_none): an allocation in chunks -- a
+backend whose buffers have a maximum size -- that failed part way left the tensors of the chunks it had made
+pointing into the buffers it then freed, and a caller that tries again (upstream's examples/training/finetune
+loops over llama_opt_epoch without looking at it) zeroed them through the freed memory.
 Each failure sets llama_context::opt_error, which patches/0044 added and llama_opt_error() reports: "fine-tuning
 failed: not enough memory for the gradients and the optimizer state of the trainable weights ...", "... for the
 compute buffers of a training step of <n> tokens; ..." (of an evaluation step in the evaluation part of an
@@ -1642,8 +1648,9 @@ no KV cache (an encoder)", and so on.
 
 Not covered: ggml_opt_eval drops the status of ggml_backend_sched_graph_compute. On the CPU no compute of a
 training graph returns a failing status (a work buffer that cannot be allocated throws std::bad_alloc, which
-java-llama.cpp's trainer catches, and the trainer sets no abort callback); on Linux the kernel may also grant a
-buffer it later cannot back (overcommit), and the process is then killed when the memory is touched.
+java-llama.cpp's trainer catches -- patches/0051 keeps the CPU backend from freeing that buffer a second time --,
+and the trainer sets no abort callback); on Linux the kernel may also grant a buffer it later cannot back
+(overcommit), and the process is then killed when the memory is touched.
 
 java-llama.cpp's trainer makes the whole context one ubatch by default (so that the key and value projections
 are trained), which needs memory in proportion to the context squared: a large trained context is where the
@@ -1653,9 +1660,43 @@ Guards in java-llama.cpp's src/test/cpp/test_c_api.cpp, each red without the pat
 CApiTrainer.ATrainingStepThatDoesNotFitInMemoryFailsTheRun (Linux: a model with a context of 12288 under an
 address-space limit; a SIGABRT of the child), CApiTrainer.AnOptimizerStateThatDoesNotFitInMemoryFailsTheRun (Linux:
 a 168 MB F32 model under a limit with room for twice its size besides, not for the three times AdamW keeps; a
-SIGABRT of the child) and CApiTrainer.AnEncoderIsRefusedAndTheProcessGoesOn (the random BERT model; a SIGSEGV).
-The two limit tests skip where the limit does not take (qemu-user accepts setrlimit(RLIMIT_AS) and ignores it).
+SIGABRT of the child), CApiTrainer.StaticGraphsWhoseBuffersDoNotFitAreRefusedByGgmlOptAlloc (Linux: ggml-opt alone,
+static graphs over periods of one and two steps; a SIGABRT of the child with two),
+CApiTrainer.AStaticAllocationThatFailsPartWayLeavesNoTensorInAFreedBuffer (a buffer type of 1 MB chunks whose second
+fails; the first tensor pointed into the freed chunk) and CApiTrainer.AnEncoderIsRefusedAndTheProcessGoesOn (the
+random BERT model; a SIGSEGV). The limit tests skip where the limit does not take (qemu-user accepts
+setrlimit(RLIMIT_AS) and ignores it).
 
 Drop-check on every bump: read ggml_opt_build, ggml_opt_alloc and opt_epoch_iter -- once a failed allocation and
 each failed step are reported to the caller, drop the patch and read upstream's way in train_engine.cpp.
+```
+
+## 0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twice.patch
+
+**Files (1):** `ggml/src/ggml-cpu/ggml-cpu.cpp`
+
+The patch's own header, verbatim:
+
+```text
+ggml-cpu : a work buffer that cannot be allocated is not freed twice
+
+ggml_backend_cpu_graph_compute (ggml/src/ggml-cpu/ggml-cpu.cpp) grows its work buffer with
+`delete[] work_data; work_data = new uint8_t[size];` and then checks the new pointer for NULL. A plain new[] does
+not return NULL, it throws std::bad_alloc, so the check is dead and the throw left work_data pointing at the buffer
+just deleted: the next compute on the backend wrote into it, and ggml_backend_cpu_free deleted it a second time
+(glibc: "double free or corruption", the process ends). A caller that catches the exception reaches both --
+java-llama.cpp's trainer does, and unwinding out of it frees the context and with it the backend. The pointer and
+the size are reset before the allocation, so a failed one leaves an empty buffer, which the next compute grows
+again.
+
+Rare for a training graph of F32 weights, whose work buffers are small; a graph that converts large activations
+(a quantized weight times F32 activations, which it quantizes there) needs one of their size.
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiTrainer.ACpuWorkBufferThatCannotBeAllocatedIsNotFreedTwice
+(Linux: a Q8_0 matmul whose work buffer does not fit under an address-space limit, the std::bad_alloc caught, a
+small graph computed and the backend freed; a SIGABRT of the child without the patch; skipped where the limit does
+not take).
+
+Drop-check on every bump: read ggml_backend_cpu_graph_compute in ggml/src/ggml-cpu/ggml-cpu.cpp -- once a failed
+allocation of the work buffer no longer leaves work_data pointing at the deleted one, drop the patch.
 ```

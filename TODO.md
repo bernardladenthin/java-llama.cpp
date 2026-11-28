@@ -196,9 +196,39 @@ Kept as a list because each entry names the machine it needs -- the harness is
   `ggml_opt_eval` drops the status of `ggml_backend_sched_graph_compute`, and on Linux the kernel may
   grant a buffer it cannot back later (overcommit), so the process is killed while it trains. No CPU
   compute of a training graph returns a failing status today (a work buffer that cannot be allocated
-  throws `std::bad_alloc`, which the trainer catches, and the trainer sets no abort callback), so the
+  throws `std::bad_alloc`, which the trainer catches -- since `patches/0051` without freeing the buffer
+  twice --, and the trainer sets no abort callback), so the
   first needs a GPU backend that returns one; reporting it means a status out of `ggml_opt_eval`
   (void today). The second is outside a process's reach.
+
+- **The Javadoc of the Lombok value classes is not what the classes are** (found by the trainer review of
+  2026-11-28, `TrainingParameters`): the javadoc jar is built from the sources as written, never passed
+  through delombok, so it lists a `public TrainingParameters()` constructor that does not exist (`javap`
+  shows a package-private all-args one), has no `builder()`, getters or builder setters, and the `//`
+  comments on the fields -- the rounding of `nCtx` to 256, the defaults, the memory growing with the
+  context squared -- reach no published page. Every `@Builder`/`@Getter` class of the core has the same
+  shape. Fix: `lombok-maven-plugin`'s delombok into `target/delombok` as javadoc's source path (the
+  module-info / classpath-mode constraints of `../workspace/policies/jpms-module-descriptor.md` apply), and
+  the field comments as Javadoc, which `@Builder` copies onto the builder setters. Until then the Javadoc
+  of `LlamaTrainer` and `TrainingParameters`' class comment carry the rules.
+
+- **`CApiLoadErrors.AFailedLoadNamesItsReasonWhileAnotherThreadLoads` failed once** in a full
+  `ctest -j4` run on 2026-11-28 (b12843, next to the address-space-limit cases of `CApiTrainer`); its
+  output was overwritten before it was read, and 60 runs (four in parallel) plus three `ctest -j4`
+  repeats next to the trainer cases passed. Either the reason of a failed load is still lost in a rare
+  interleaving, or the other thread did not load 40 times within the minute on a loaded machine (both
+  are assertions of the test). Next time: keep `LastTest.log`, and count which of the two failed.
+
+- **No test stops the embedded server while a TLS client never sends its ClientHello** (from the review of
+  the b12841 bump, cpp-httplib 0.68.0): the new cpp-httplib stops such a server at once (0.8 ms, was 19.8 s
+  measured by the review), and nothing here would see it return to the old wait. A `CApiServer` case with
+  `--ssl-key-file` / `--ssl-cert-file` and a raw socket that connects and stays silent while
+  `jllama_server_stop` is timed would.
+
+- **The activation scale of `ggml_mul_mat_ext` is tested only on the CPU**, which ignores it (measured at
+  b12843: a scale of 3 gives bit-identical output for NVFP4 and FP8). `test_scaled_matmul.cpp` holds the
+  contract -- divided out before quantizing, multiplied back after, so the product is unchanged -- with a
+  scale of 4 and per-expert scales; a backend that reads it (CUDA's FP8 path) runs in no job here.
 
 - **Smaller findings of the patch review of 2026-11-19, not fixed:** the engine sets the slot-prompt
   similarity (`patches/0003`'s accessor) from the caller's thread, which the accessor's comment rules

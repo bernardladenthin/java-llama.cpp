@@ -359,7 +359,7 @@ public final class Jllama {
 
     /**
      * Runs a fine-tuning job from the trainer's JSON configuration (the keys {@code LlamaTrainer}
-     * writes, see the core's {@code TrainingField}).
+     * writes, see the core's {@code TrainingParameters#toJson()}).
      *
      * @param configJson the configuration object
      * @throws LlamaException when the run fails

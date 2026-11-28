@@ -25,6 +25,7 @@
 #include "train_engine.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -121,6 +122,58 @@ namespace jllama_train {
     }
     if (n_batch % n_ubatch != 0) {
         return "n_ubatch " + std::to_string(n_ubatch) + " must divide n_batch " + std::to_string(n_batch);
+    }
+    return {};
+}
+
+// The largest n_ctx padded_training_context rounds up without leaving an int (2147483392); a larger one
+// overflowed in build_train_params, which then kept the unpadded context and the native batch sizes.
+inline constexpr int64_t MAX_TRAINING_CONTEXT = (static_cast<int64_t>(std::numeric_limits<int32_t>::max()) / 256) * 256;
+
+// The configuration fine-tuning refuses before it reads a file or loads the model -- what
+// TrainingParameters refuses on the Java side, and what a C or FFM caller reaches unchecked. Without
+// it, a learning rate of 0 or below and a weight decay outside [0, 1] ended the process at the first
+// optimizer step (GGML_ASSERT in ggml_opt_eval), a NaN or infinite rate trained garbage, a negative
+// batch size counted as unset, a split outside [0, 1) asserted in llama_opt_epoch, 0 epochs wrote the
+// untouched model as a success, an unknown optimizer trained with AdamW, and both corpora set read the
+// file and dropped the text. Empty when the configuration may train, else the reason.
+[[nodiscard]] inline std::string training_config_refusal(const finetune_config &cfg) {
+    if (!(cfg.val_split >= 0.0f && cfg.val_split < 1.0f)) {
+        return "val_split must be in [0, 1), was " + std::to_string(cfg.val_split);
+    }
+    if (cfg.epochs < 1) {
+        return "epochs must be at least 1, was " + std::to_string(cfg.epochs);
+    }
+    if (cfg.optimizer != 0 && cfg.optimizer != 1) {
+        return "optimizer must be 0 (AdamW) or 1 (SGD), was " + std::to_string(cfg.optimizer);
+    }
+    if (!(std::isfinite(cfg.learning_rate) && cfg.learning_rate > 0.0f)) {
+        return "learning_rate must be a finite number above 0, was " + std::to_string(cfg.learning_rate);
+    }
+    if (!std::isfinite(cfg.lr_min)) {
+        return "lr_min must be finite (0 or below: no decay), was " + std::to_string(cfg.lr_min);
+    }
+    if (!std::isfinite(cfg.decay_epochs)) {
+        return "decay_epochs must be finite (0 or below: no decay), was " + std::to_string(cfg.decay_epochs);
+    }
+    if (!(std::isfinite(cfg.weight_decay) && cfg.weight_decay >= 0.0f && cfg.weight_decay <= 1.0f)) {
+        return "weight_decay must be in [0, 1], was " + std::to_string(cfg.weight_decay);
+    }
+    if (cfg.n_ctx < 0 || cfg.n_ctx > MAX_TRAINING_CONTEXT) {
+        return "n_ctx must be in [0, " + std::to_string(MAX_TRAINING_CONTEXT) +
+               "] (0: the model's trained context), was " + std::to_string(cfg.n_ctx);
+    }
+    if (cfg.n_batch < 0) {
+        return "n_batch must not be negative (0: the whole context), was " + std::to_string(cfg.n_batch);
+    }
+    if (cfg.n_ubatch < 0) {
+        return "n_ubatch must not be negative (0: the batch), was " + std::to_string(cfg.n_ubatch);
+    }
+    if (!cfg.training_text.empty() && !cfg.training_file.empty()) {
+        return "give the corpus as training_text or as training_file, not both";
+    }
+    if (cfg.training_text.empty() && cfg.training_file.empty()) {
+        return "no training corpus: training_text and training_file are both empty";
     }
     return {};
 }

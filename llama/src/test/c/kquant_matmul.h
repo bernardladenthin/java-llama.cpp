@@ -363,8 +363,10 @@ static int jllama_kq_cpu_has_feature(ggml_backend_reg_t reg, const char * name) 
  * tinyBLAS_Q0_VXE takes only even row and column counts, tinyBLAS_QK_VXE any -- times column counts
  * that take each of tinyBLAS_QK_VXE's tile widths (4, 2, 1) and the one-column path ggml keeps for
  * itself; two columns reach tinyBLAS_Q0_VXE, one and seven the type's dot product, eight x86's tiled
- * kernel of the K-quants and IQ4_XS. Then the types a CPU may repack, through the CPU_REPACK buffer, for
- * one column (gemv) and seven (gemm). Returns 0 on success. */
+ * kernel of the K-quants and IQ4_XS. Then the types a CPU may repack, through the CPU_REPACK buffer, over 64
+ * rows for one column (gemv), seven (gemm's tail of 4 columns) and 24 (its main loop of 16 columns and a
+ * tail), on three threads and on one, where a call spans several groups of interleaved rows. Returns 0 on
+ * success. */
 static int jllama_check_kquant_matmul(void) {
     ggml_backend_t backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, NULL);
     if (backend == NULL) {
@@ -404,7 +406,9 @@ static int jllama_check_kquant_matmul(void) {
                                            GGML_TYPE_Q1_0};
     const enum jllama_kq_mode modes[] = {JLLAMA_KQ_GRID, JLLAMA_KQ_OFFSET, JLLAMA_KQ_EXTREME};
     const int64_t columns[] = {1, 2, 7, 8};
-    const int64_t repack_columns[] = {1, 7};
+    /* {threads, columns}: on three threads the CPU_REPACK buffer hands each gemm and gemv call 8 rows, one group of
+     * interleaved rows; on one thread a call gets all 64, so a kernel that reads the wrong group shows there */
+    const int repack_runs[][2] = {{3, 1}, {3, 7}, {3, 24}, {1, 1}, {1, 24}};
     int ran = 0;
     for (size_t t = 0; t < sizeof(k_types) / sizeof(k_types[0]); t++) {
         for (size_t c = 0; c < sizeof(columns) / sizeof(columns[0]); c++) {
@@ -425,12 +429,18 @@ static int jllama_check_kquant_matmul(void) {
         printf("c_abi: matmul: this build has no CPU_REPACK buffer\n");
     } else {
         int repacked = 0;
-        for (size_t t = 0; t < sizeof(repack_types) / sizeof(repack_types[0]); t++) {
-            for (size_t c = 0; c < sizeof(repack_columns) / sizeof(repack_columns[0]); c++) {
+        for (size_t r = 0; r < sizeof(repack_runs) / sizeof(repack_runs[0]); r++) {
+            if (set_threads == NULL && repack_runs[r][0] != 3) {
+                continue;
+            }
+            if (set_threads != NULL) {
+                set_threads(backend, repack_runs[r][0]);
+            }
+            for (size_t t = 0; t < sizeof(repack_types) / sizeof(repack_types[0]); t++) {
                 for (size_t md = 0; md < sizeof(modes) / sizeof(modes[0]); md++) {
-                    failed |= jllama_kq_check_type(backend, repack, repack_types[t], modes[md], 16, repack_columns[c],
-                                                   2 * JLLAMA_KQ_BLOCK, (uint32_t) (307 + 31 * t + 7 * c + 1000 * md),
-                                                   &repacked);
+                    failed |= jllama_kq_check_type(backend, repack, repack_types[t], modes[md], 64,
+                                                   repack_runs[r][1], 2 * JLLAMA_KQ_BLOCK,
+                                                   (uint32_t) (307 + 31 * t + 7 * r + 1000 * md), &repacked);
                 }
             }
         }

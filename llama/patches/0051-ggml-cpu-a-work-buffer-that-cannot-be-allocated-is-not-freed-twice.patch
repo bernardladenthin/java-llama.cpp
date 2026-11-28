@@ -1,0 +1,36 @@
+ggml-cpu : a work buffer that cannot be allocated is not freed twice
+
+ggml_backend_cpu_graph_compute (ggml/src/ggml-cpu/ggml-cpu.cpp) grows its work buffer with
+`delete[] work_data; work_data = new uint8_t[size];` and then checks the new pointer for NULL. A plain new[] does
+not return NULL, it throws std::bad_alloc, so the check is dead and the throw left work_data pointing at the buffer
+just deleted: the next compute on the backend wrote into it, and ggml_backend_cpu_free deleted it a second time
+(glibc: "double free or corruption", the process ends). A caller that catches the exception reaches both --
+java-llama.cpp's trainer does, and unwinding out of it frees the context and with it the backend. The pointer and
+the size are reset before the allocation, so a failed one leaves an empty buffer, which the next compute grows
+again.
+
+Rare for a training graph of F32 weights, whose work buffers are small; a graph that converts large activations
+(a quantized weight times F32 activations, which it quantizes there) needs one of their size.
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiTrainer.ACpuWorkBufferThatCannotBeAllocatedIsNotFreedTwice
+(Linux: a Q8_0 matmul whose work buffer does not fit under an address-space limit, the std::bad_alloc caught, a
+small graph computed and the backend freed; a SIGABRT of the child without the patch; skipped where the limit does
+not take).
+
+Drop-check on every bump: read ggml_backend_cpu_graph_compute in ggml/src/ggml-cpu/ggml-cpu.cpp -- once a failed
+allocation of the work buffer no longer leaves work_data pointing at the deleted one, drop the patch.
+
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -174,6 +174,10 @@
+ 
+     if (cpu_ctx->work_size < cplan.work_size) {
+         delete[] cpu_ctx->work_data;
++        // jllama: the new[] below throws std::bad_alloc instead of returning NULL, which left work_data pointing at
++        // the buffer just deleted: the next compute wrote into it and ggml_backend_cpu_free deleted it again
++        cpu_ctx->work_data = nullptr;
++        cpu_ctx->work_size = 0;
+         cpu_ctx->work_data = new uint8_t[cplan.work_size];
+         if (cpu_ctx->work_data == NULL) {
+             cpu_ctx->work_size = 0;

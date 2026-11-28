@@ -26,8 +26,9 @@ import org.junit.jupiter.api.io.TempDir;
  * build without that model skips cleanly.
  *
  * <p>The fixture must be <strong>F32</strong>: {@code llama_set_param} silently ignores any tensor
- * that is not {@code GGML_TYPE_F32}, so a quantized model trains nothing and still produces an
- * output file. The final assertion below is what makes that visible instead of green.
+ * that is not {@code GGML_TYPE_F32}, so a quantized model trains only its F32 tensors (the norms),
+ * not its matrices, and still produces an output file. The final assertion below is what makes
+ * that visible instead of green.
  */
 class LlamaTrainerIntegrationTest {
 
@@ -50,12 +51,11 @@ class LlamaTrainerIntegrationTest {
                 .modelPath(Paths.get(modelPath))
                 .trainingText(corpus.toString())
                 .outputPath(output)
-                // Pin nCtx rather than inheriting the model's n_ctx_train. common_opt_dataset_init
-                // computes ndata as (tokens - n_ctx - 1) / (n_ctx/2) on a size_t: a corpus shorter
-                // than n_ctx + 1 wraps unsigned, and anything short of ~1.5x n_ctx yields ndata 0,
-                // which trips GGML_ASSERT(ndata > 0) — a GGML_ABORT that kills the JVM rather than
-                // failing the test. The corpus above is comfortably longer than 1.5 * 128, so this
-                // keeps the test self-contained instead of depending on the fixture's metadata.
+                // Pin nCtx rather than inheriting the model's n_ctx_train. The trainer rounds it up to
+                // 256 (the context llama.cpp makes) and needs one window of n_ctx + 1 tokens and a
+                // stride of n_ctx / 2, 385 tokens; a shorter corpus is refused (a LlamaException)
+                // rather than aborting in common_opt_dataset_init as it once did. The corpus above
+                // tokenizes to well over that, so the test does not depend on the fixture's metadata.
                 .nCtx(128)
                 // CPU-only on purpose. The default is -1 (offload every layer), and upstream's
                 // training README says to build without additional backends for CPU training —

@@ -17,6 +17,10 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+
+#include <functional>
+
 namespace {
 
 // ---------------------------------------------------------------------------
@@ -340,6 +344,59 @@ TEST(TrainParams, BatchSizesThatWouldEndTheProcessAreRefusedByName) {
     EXPECT_EQ(training_batch_refusal(512, 512, 200), "n_ubatch 200 must divide n_batch 512");
     EXPECT_EQ(training_batch_refusal(0, 512, 512),
               "the training context, batch and ubatch must be positive, were 0, 512 and 512");
+}
+
+TEST(TrainParams, AConfigurationTheTrainerCannotRunIsRefusedByName) {
+    // what TrainingParameters refuses, refused natively too (a C or FFM caller reaches it unchecked): a learning
+    // rate of 0 or below and a weight decay outside [0, 1] ended the process at the first optimizer step, a
+    // negative batch size counted as unset, both corpora set read the file and dropped the text
+    using jllama_train::training_config_refusal;
+    jllama_train::finetune_config cfg = minimal_train_config();
+    cfg.training_text = "a corpus";
+    EXPECT_EQ(training_config_refusal(cfg), "");
+    const auto refused = [&cfg](const std::function<void(jllama_train::finetune_config &)> &change) {
+        jllama_train::finetune_config changed = cfg;
+        change(changed);
+        return training_config_refusal(changed);
+    };
+    const auto starts = [](const std::string &reason, const std::string &prefix) {
+        return reason.rfind(prefix, 0) == 0;
+    };
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    for (const float rate : {0.0f, -1e-4f, nan, inf}) {
+        EXPECT_TRUE(starts(refused([rate](auto &c) { c.learning_rate = rate; }), "learning_rate must be")) << rate;
+    }
+    for (const float decay : {-0.1f, 1.5f, nan}) {
+        EXPECT_TRUE(starts(refused([decay](auto &c) { c.weight_decay = decay; }), "weight_decay must be")) << decay;
+    }
+    EXPECT_TRUE(starts(refused([nan](auto &c) { c.lr_min = nan; }), "lr_min must be finite"));
+    EXPECT_TRUE(starts(refused([inf](auto &c) { c.decay_epochs = -inf; }), "decay_epochs must be finite"));
+    EXPECT_TRUE(starts(refused([](auto &c) { c.n_ctx = -1; }), "n_ctx must be in"));
+    EXPECT_TRUE(starts(refused([](auto &c) { c.n_ctx = std::numeric_limits<int>::max(); }), "n_ctx must be in"));
+    EXPECT_TRUE(starts(refused([](auto &c) { c.n_batch = -5; }), "n_batch must not be negative"));
+    EXPECT_TRUE(starts(refused([](auto &c) { c.n_ubatch = -7; }), "n_ubatch must not be negative"));
+    EXPECT_TRUE(starts(refused([](auto &c) { c.epochs = 0; }), "epochs must be at least 1"));
+    EXPECT_TRUE(starts(refused([](auto &c) { c.optimizer = 2; }), "optimizer must be 0"));
+    EXPECT_TRUE(starts(refused([](auto &c) { c.val_split = 1.0f; }), "val_split must be in"));
+    EXPECT_EQ(refused([](auto &c) { c.training_file = "corpus.txt"; }),
+              "give the corpus as training_text or as training_file, not both");
+    EXPECT_EQ(refused([](auto &c) { c.training_text.clear(); }),
+              "no training corpus: training_text and training_file are both empty");
+    // the bounds train: the largest context the rounding keeps in an int, a weight decay of 0 and 1, lr_min and
+    // decay_epochs below 0 (no decay), every size 0 (the defaults)
+    EXPECT_EQ(refused([](auto &c) { c.n_ctx = static_cast<int>(jllama_train::MAX_TRAINING_CONTEXT); }), "");
+    EXPECT_EQ(jllama_train::MAX_TRAINING_CONTEXT, 2147483392);
+    EXPECT_EQ(jllama_train::padded_training_context(jllama_train::MAX_TRAINING_CONTEXT), 2147483392);
+    EXPECT_EQ(refused([](auto &c) { c.weight_decay = 1.0f; }), "");
+    EXPECT_EQ(refused([](auto &c) {
+                  c.lr_min = -1.0f;
+                  c.decay_epochs = -1.0f;
+                  c.n_ctx = 0;
+                  c.n_batch = 0;
+                  c.n_ubatch = 0;
+              }),
+              "");
 }
 
 TEST(TrainParams, EpochsBelowOneAreClampedSoTheOptimizerRunsAtLeastOnce) {

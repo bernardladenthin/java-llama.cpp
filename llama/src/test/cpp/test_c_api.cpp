@@ -28,7 +28,11 @@
 #include "build-info.h"
 #include "log.h"
 #include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml-backend-impl.h" // a buffer type of the test's own (chunked_buffer_type)
 #include "ggml-cpu.h"
+#include "ggml-opt.h"
 #include "gguf.h"
 #include "llama.h"
 #include "mtmd-helper.h"
@@ -10788,6 +10792,64 @@ TEST_F(CApi, FinetuneRefusesABatchThatDoesNotDivideTheContextAndTheProcessGoesOn
     std::filesystem::remove(out, ec);
 }
 
+TEST_F(CApi, FinetuneRefusesAConfigurationItCannotRunAndTheProcessGoesOn) {
+    // A learning rate of 0 or below and a weight decay outside [0, 1] reached the first optimizer step and ended
+    // the process there (GGML_ASSERT(opt_pars.adamw.alpha > 0.0f) and the weight-decay bounds in ggml_opt_eval,
+    // for SGD too); a negative batch size counted as unset, both corpora read the file and dropped the text,
+    // neither one complained about too few tokens. Each is refused by name before anything is loaded.
+    const std::string out = path_ + ".refused-config.gguf";
+    std::error_code ec;
+    std::filesystem::remove(out, ec);
+    const std::filesystem::path corpus_file = std::filesystem::path(path_ + ".corpus.txt");
+    {
+        std::ofstream f(corpus_file, std::ios::binary);
+        f << training_corpus(24);
+    }
+    const auto finetune = [&out](json changes) {
+        json config = {{"model_path", path_},   {"training_text", training_corpus(24)},
+                       {"output_path", out},    {"epochs", 1},
+                       {"learning_rate", 1e-4}, {"n_ctx", 64},
+                       {"n_gpu_layers", 0},     {"val_split", 0.0}};
+        for (auto it = changes.begin(); it != changes.end(); ++it) {
+            if (it.value().is_null()) {
+                config.erase(it.key());
+            } else {
+                config[it.key()] = it.value();
+            }
+        }
+        const jllama_status status = jllama_finetune(config.dump().c_str());
+        return std::make_pair(status, std::string(status == JLLAMA_STATUS_OK ? "" : jllama_last_error()));
+    };
+    const std::vector<std::pair<json, std::string>> refusals = {
+        {{{"learning_rate", 0.0}}, "learning_rate must be a finite number above 0"},
+        {{{"learning_rate", -1e-4}}, "learning_rate must be a finite number above 0"},
+        {{{"learning_rate", 0.0}, {"optimizer", 1}}, "learning_rate must be a finite number above 0"},
+        {{{"weight_decay", -0.1}}, "weight_decay must be in [0, 1]"},
+        {{{"weight_decay", 2.0}}, "weight_decay must be in [0, 1]"},
+        {{{"n_batch", -5}}, "n_batch must not be negative"},
+        {{{"n_ubatch", -7}}, "n_ubatch must not be negative"},
+        {{{"n_ctx", std::numeric_limits<int>::max()}}, "n_ctx must be in [0, 2147483392]"},
+        {{{"training_file", corpus_file.string()}}, "not both"},
+        {{{"training_text", nullptr}}, "no training corpus"},
+    };
+    for (const auto &[changes, reason] : refusals) {
+        SCOPED_TRACE(changes.dump());
+        const auto [status, error] = finetune(changes);
+        EXPECT_EQ(status, JLLAMA_STATUS_ERROR);
+        EXPECT_NE(error.find(reason), std::string::npos) << error;
+        EXPECT_FALSE(std::filesystem::exists(out));
+    }
+    // and the bounds train: a weight decay of 1, the file as the only corpus
+    EXPECT_EQ(finetune({{"weight_decay", 1.0}}).first, JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_TRUE(std::filesystem::exists(out));
+    std::filesystem::remove(out, ec);
+    EXPECT_EQ(finetune({{"training_text", nullptr}, {"training_file", corpus_file.string()}}).first, JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_TRUE(std::filesystem::exists(out));
+    std::filesystem::remove(out, ec);
+    std::filesystem::remove(corpus_file, ec);
+}
+
 // DISABLED: a machine check of a known defect (TODO.md, "Fine-tuning does not train the token
 // embedding"). llama.cpp leaves token_embd.weight out of the trained parameters on purpose
 // (llama_set_param in src/llama-context.cpp: `return; // FIXME`, since #10544), so a fine-tuned model
@@ -15665,7 +15727,9 @@ bool address_space_limit_takes(rlim_t limit, size_t size) {
     if (pid == 0) {
         rlimit l{};
         l.rlim_cur = l.rlim_max = limit;
-        setrlimit(RLIMIT_AS, &l);
+        if (setrlimit(RLIMIT_AS, &l) != 0) {
+            _exit(2);
+        }
         void *p = std::malloc(size);
         _exit(p == nullptr ? 0 : 1);
     }
@@ -15685,26 +15749,75 @@ size_t address_space_in_use() {
     return 0;
 }
 
+// The address space the threads of a run may map besides: a stack of RLIMIT_STACK each (8 MiB when it is
+// unlimited), one thread per hardware thread, which the trainer and ggml start after the limit is set.
+size_t thread_stacks() {
+    rlimit stack{};
+    size_t each = 8u << 20;
+    if (getrlimit(RLIMIT_STACK, &stack) == 0 && stack.rlim_cur != RLIM_INFINITY) {
+        each = std::max<size_t>(each, static_cast<size_t>(stack.rlim_cur));
+    }
+    return (std::max(1u, std::thread::hardware_concurrency()) + 4) * each;
+}
+
+// A soft address-space limit (the hard one stays, so the child can lift it again); false when it is refused.
+bool limit_address_space(rlim_t bytes) {
+    rlimit l{};
+    if (getrlimit(RLIMIT_AS, &l) != 0) {
+        return false;
+    }
+    l.rlim_cur = bytes;
+    return setrlimit(RLIMIT_AS, &l) == 0;
+}
+
+void lift_address_space_limit() {
+    rlimit l{};
+    getrlimit(RLIMIT_AS, &l);
+    l.rlim_cur = l.rlim_max;
+    setrlimit(RLIMIT_AS, &l);
+}
+
+// A death test's child runs the whole test again; the model its parent wrote reaches it through this variable,
+// so that the child writes none of its own (which only it could remove, and a red run left behind).
+constexpr const char *DEATH_TEST_MODEL = "JLLAMA_TEST_DEATH_TEST_MODEL";
+
+std::string death_test_model(const tiny_model_spec &spec) {
+    if (const char *inherited = std::getenv(DEATH_TEST_MODEL)) {
+        return inherited;
+    }
+    const std::string model = write_tiny_llama_gguf(spec);
+    if (!model.empty()) {
+        setenv(DEATH_TEST_MODEL, model.c_str(), 1);
+    }
+    return model;
+}
+
 // Runs jllama_finetune(config) in a death-test child under an address-space limit of `limit(in use)` bytes and
-// exits 0 when the run failed with `reason`; the child removes the model it wrote (it runs the test again).
-void expect_finetune_fails_under_a_limit(const std::string &config, const std::string &model,
-                                         const std::function<rlim_t(size_t)> &limit, const std::string &reason) {
+// exits 0 when the run failed with `reason`.
+void expect_finetune_fails_under_a_limit(const std::string &config, const std::function<rlim_t(size_t)> &limit,
+                                         const std::string &reason) {
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
     const auto child = [&]() {
 #if defined(__GLIBC__)
         mallopt(M_ARENA_MAX, 1); // a malloc arena per thread reserves 64 MB of address space each
 #endif
-        rlimit l{};
-        l.rlim_cur = l.rlim_max = limit(address_space_in_use());
-        setrlimit(RLIMIT_AS, &l);
+        if (!limit_address_space(limit(address_space_in_use()))) {
+            std::fprintf(stderr, "setrlimit failed\n");
+            std::_Exit(2);
+        }
         const jllama_status status = jllama_finetune(config.c_str());
         const std::string error = jllama_last_error();
         std::fprintf(stderr, "finetune: %d %s\n", static_cast<int>(status), error.c_str());
-        std::error_code ec;
-        std::filesystem::remove(model, ec);
         std::_Exit(status == JLLAMA_STATUS_ERROR && error.find(reason) != std::string::npos ? 0 : 1);
     };
     EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), reason);
+}
+
+void remove_death_test_model(const std::string &model) {
+    unsetenv(DEATH_TEST_MODEL);
+    std::error_code ec;
+    std::filesystem::remove(model, ec);
+    std::filesystem::remove(model + ".trained.gguf", ec);
 }
 
 } // namespace
@@ -15713,57 +15826,190 @@ TEST(CApiTrainer, ATrainingStepThatDoesNotFitInMemoryFailsTheRun) {
     // patches/0050: ggml_opt_alloc ignored a failed allocation of the step's compute buffers, and the step ended
     // the process in the first kernel without a buffer (GGML_ASSERT in ggml-backend.cpp). A context of 12288
     // tokens in one ubatch -- the trainer's default for an n_ctx of 0 is the model's trained context -- needs
-    // some 7.5 GB for its backward pass; under an address-space limit of 6 GB the run fails by name instead.
+    // 7.9 GB (7902363648 bytes) for its backward pass, after a forward reserve of 2.9 GB; under an address-space
+    // limit of 6 GB the run fails by name instead.
     if (!address_space_limit_takes(6ull << 30, 7ull << 30)) {
         GTEST_SKIP() << "an address-space limit does not take here (qemu-user ignores RLIMIT_AS)";
     }
     tiny_model_spec spec;
     spec.prefix = "jllama-c-api-train-oom";
     spec.n_ctx_train = 12288;
-    const std::string model = write_tiny_llama_gguf(spec);
+    const std::string model = death_test_model(spec);
     ASSERT_FALSE(model.empty());
-    const std::string out = model + ".trained.gguf";
     std::string corpus;
     while (corpus.size() < 20000) {
         corpus += training_corpus(24);
     }
-    const json cfg = {{"model_path", model}, {"training_text", corpus}, {"output_path", out},
+    const json cfg = {{"model_path", model}, {"training_text", corpus}, {"output_path", model + ".trained.gguf"},
                       {"epochs", 1},         {"learning_rate", 1e-4},   {"n_ctx", 0},
                       {"n_gpu_layers", 0},   {"val_split", 0.0}};
     expect_finetune_fails_under_a_limit(
-        cfg.dump(), model, [](size_t) { return static_cast<rlim_t>(6ull << 30); },
+        cfg.dump(), [](size_t) { return static_cast<rlim_t>(6ull << 30); },
         "not enough memory for the compute buffers of a training step of 12288 tokens");
-    std::error_code ec;
-    std::filesystem::remove(out, ec);
-    std::filesystem::remove(model, ec);
+    remove_death_test_model(model);
+}
+
+TEST(CApiTrainer, ATrainingGraphOrContextThatDoesNotFitInMemoryFailsTheRunByName) {
+    // Two failures before the first step, which a run of the trainer's default -- the whole context one ubatch,
+    // memory in proportion to its square -- reaches first. llama_opt_init reserves the compute buffers of the
+    // forward graph (2.9 GB for 12288 tokens without flash attention) and throws "failed to allocate compute pp
+    // buffers", which skipped the trainer's cleanup; and a context that cannot be created at all (its KV cache and
+    // output buffer, 2 and 8 GB for 8388608 tokens) was reported as "failed to load model for training". Under a
+    // limit of 1 GB besides the address space in use and a stack for every thread each fails by name. A limit of
+    // 3.2 GB lets the reserve through and fails the step (ATrainingStepThatDoesNotFitInMemoryFailsTheRun).
+    if (!address_space_limit_takes(6ull << 30, 7ull << 30)) {
+        GTEST_SKIP() << "an address-space limit does not take here (qemu-user ignores RLIMIT_AS)";
+    }
+    tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-train-graph-oom";
+    spec.n_ctx_train = 12288;
+    const std::string model = death_test_model(spec);
+    ASSERT_FALSE(model.empty());
+    std::string corpus;
+    while (corpus.size() < 20000) {
+        corpus += training_corpus(24);
+    }
+    const size_t stacks = thread_stacks();
+    const auto limit = [stacks](size_t in_use) { return static_cast<rlim_t>(in_use + stacks + (1ull << 30)); };
+    for (const int64_t n_ctx : {int64_t{0}, int64_t{8388608}}) {
+        SCOPED_TRACE(n_ctx);
+        const json cfg = {{"model_path", model}, {"training_text", corpus}, {"output_path", model + ".trained.gguf"},
+                          {"epochs", 1},         {"learning_rate", 1e-4},   {"n_ctx", n_ctx},
+                          {"n_gpu_layers", 0},   {"val_split", 0.0}};
+        expect_finetune_fails_under_a_limit(
+            cfg.dump(), limit,
+            n_ctx == 0 ? "fine-tuning failed: could not prepare the training graph of 12288 tokens"
+                       : "failed to create the training context of 8388608 tokens");
+    }
+    remove_death_test_model(model);
 }
 
 TEST(CApiTrainer, AnOptimizerStateThatDoesNotFitInMemoryFailsTheRun) {
     // patches/0050: ggml_opt_build ignored a failed allocation of the static buffers -- the gradient
     // accumulators and the AdamW moments, three times the trainable F32 weights -- and ggml_graph_reset asserted
-    // on the missing accumulators (GGML_ASSERT(grad_acc->data) in ggml.c). The model below holds 42 million F32
-    // weights (168 MB, mapped); the limit leaves room for twice that besides the model, which the load, the
-    // context and the threads fit in, and not for the 504 MB the optimizer state needs.
+    // on the missing accumulators (GGML_ASSERT(tensor->data) in ggml_set_zero). The model below holds 42 million F32
+    // weights (168 MB, read into memory: the trainer loads without mmap); the limit leaves room for twice that
+    // besides the model and a stack for every thread, which the load, the context and the threads fit in, and not
+    // for the 504 MB the optimizer state needs.
     tiny_model_spec spec = tiny_model_spec::wide(2048, "jllama-c-api-train-state-oom");
     spec.n_layer = 1;
-    const std::string model = write_tiny_llama_gguf(spec);
+    const std::string model = death_test_model(spec);
     ASSERT_FALSE(model.empty());
     const size_t model_size = std::filesystem::file_size(model);
     ASSERT_GT(model_size, 160u << 20);
-    if (!address_space_limit_takes(static_cast<rlim_t>(address_space_in_use() + 3 * model_size), 4 * model_size)) {
+    const size_t stacks = thread_stacks();
+    if (!address_space_limit_takes(static_cast<rlim_t>(address_space_in_use() + 3 * model_size + stacks),
+                                   4 * model_size + stacks)) {
         GTEST_SKIP() << "an address-space limit does not take here (qemu-user ignores RLIMIT_AS)";
     }
-    const std::string out = model + ".trained.gguf";
-    const json cfg = {{"model_path", model},   {"training_text", training_corpus(48)},
-                      {"output_path", out},    {"epochs", 1},
-                      {"learning_rate", 1e-4}, {"n_ctx", 64},
-                      {"n_gpu_layers", 0},     {"val_split", 0.0}};
+    const json cfg = {{"model_path", model},
+                      {"training_text", training_corpus(48)},
+                      {"output_path", model + ".trained.gguf"},
+                      {"epochs", 1},
+                      {"learning_rate", 1e-4},
+                      {"n_ctx", 64},
+                      {"n_gpu_layers", 0},
+                      {"val_split", 0.0}};
     expect_finetune_fails_under_a_limit(
-        cfg.dump(), model, [model_size](size_t in_use) { return static_cast<rlim_t>(in_use + 3 * model_size); },
+        cfg.dump(),
+        [model_size, stacks](size_t in_use) { return static_cast<rlim_t>(in_use + 3 * model_size + stacks); },
         "not enough memory for the gradients and the optimizer state of the trainable weights");
-    std::error_code ec;
-    std::filesystem::remove(out, ec);
-    std::filesystem::remove(model, ec);
+    remove_death_test_model(model);
+}
+
+TEST(CApiTrainer, StaticGraphsWhoseBuffersDoNotFitAreRefusedByGgmlOptAlloc) {
+    // patches/0050, ggml-opt alone: with static graphs ggml_opt_init allocates the gradient accumulators and the
+    // optimizer moments; when they do not fit, ggml_opt_alloc returns false -- also over a period of two steps,
+    // where it reset the accumulators first and asserted on the missing ones (GGML_ASSERT(tensor->data)). One
+    // parameter of 32 million F32 values (128 MB) whose state, 384 MB, does not fit under the limit.
+    constexpr int64_t n = 32 * 1024 * 1024;
+    if (!address_space_limit_takes(static_cast<rlim_t>(address_space_in_use() + (200u << 20)), 400u << 20)) {
+        GTEST_SKIP() << "an address-space limit does not take here (qemu-user ignores RLIMIT_AS)";
+    }
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    for (const int period : {1, 2}) {
+        SCOPED_TRACE(period);
+        const auto child = [period]() {
+            ggml_backend_t backend = ggml_backend_cpu_init();
+            ggml_backend_sched_t sched =
+                ggml_backend_sched_new(&backend, nullptr, 1, GGML_DEFAULT_GRAPH_SIZE, false, true);
+            ggml_context *ctx_w = ggml_init({4 * ggml_tensor_overhead(), nullptr, true});
+            ggml_tensor *w = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, n);
+            ggml_set_param(w);
+            ggml_tensor *x = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, n);
+            ggml_set_input(x);
+            ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, backend);
+            ggml_context *ctx =
+                ggml_init({64 * ggml_tensor_overhead() + 4 * ggml_graph_overhead_custom(GGML_DEFAULT_GRAPH_SIZE, true),
+                           nullptr, true});
+            ggml_opt_params params = ggml_opt_default_params(sched, GGML_OPT_LOSS_TYPE_SUM);
+            params.ctx_compute = ctx;
+            params.inputs = x;
+            params.outputs = ggml_sum(ctx, ggml_mul(ctx, w, x));
+            params.opt_period = period;
+            if (!limit_address_space(static_cast<rlim_t>(address_space_in_use() + (200u << 20)))) {
+                std::_Exit(2);
+            }
+            ggml_opt_context_t opt = ggml_opt_init(params);
+            lift_address_space_limit();
+            const bool refused = !ggml_opt_static_allocated(opt) && !ggml_opt_alloc(opt, true);
+            std::fprintf(stderr, "period %d: refused %d\n", period, refused ? 1 : 0);
+            ggml_opt_free(opt);
+            ggml_free(ctx);
+            ggml_backend_buffer_free(buf_w);
+            ggml_free(ctx_w);
+            ggml_backend_sched_free(sched);
+            ggml_backend_free(backend);
+            std::_Exit(refused ? 0 : 1);
+        };
+        EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "refused 1");
+    }
+}
+
+TEST(CApiTrainer, ACpuWorkBufferThatCannotBeAllocatedIsNotFreedTwice) {
+    // patches/0051: the CPU backend grows its work buffer with delete[] then new[], and the new[] throws
+    // std::bad_alloc instead of returning NULL, which left the pointer at the deleted buffer: the next compute
+    // wrote into it and ggml_backend_cpu_free deleted it again ("double free or corruption", an abort). The
+    // trainer catches the exception and frees the context with the backend. A Q8_0 matmul quantizes its 1 GB of
+    // F32 activations to Q8_0 in the work buffer, 272 MB, which does not fit under a limit of 128 MB besides what
+    // the process holds (an F16 matmul does not do: measured at b12843, its plan needs no work buffer).
+    if (!address_space_limit_takes(static_cast<rlim_t>(address_space_in_use() + (128u << 20)), 272u << 20)) {
+        GTEST_SKIP() << "an address-space limit does not take here (qemu-user ignores RLIMIT_AS)";
+    }
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    const auto child = []() {
+        ggml_backend_t backend = ggml_backend_cpu_init();
+        const auto matmul = [backend](int64_t columns, bool under_a_limit) {
+            ggml_context *ctx = ggml_init({16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
+            ggml_tensor *a = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 64, 4);
+            ggml_tensor *b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, columns);
+            ggml_cgraph *gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, ggml_mul_mat(ctx, a, b));
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+            ggml_backend_buffer_clear(buf, 0);
+            bool threw = false;
+            ggml_status status = GGML_STATUS_FAILED;
+            if (under_a_limit && !limit_address_space(static_cast<rlim_t>(address_space_in_use() + (128u << 20)))) {
+                std::_Exit(2);
+            }
+            try {
+                status = ggml_backend_graph_compute(backend, gf);
+            } catch (const std::bad_alloc &) {
+                threw = true;
+            }
+            lift_address_space_limit();
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return threw ? 1 : status == GGML_STATUS_SUCCESS ? 0 : 2;
+        };
+        const int small = matmul(16, false);
+        const int large = matmul(4 * 1024 * 1024, true);
+        const int again = matmul(16, false);
+        ggml_backend_free(backend);
+        std::fprintf(stderr, "small %d, large %d, again %d, freed\n", small, large, again);
+        std::_Exit(small == 0 && large == 1 && again == 0 ? 0 : 1);
+    };
+    EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "small 0, large 1, again 0, freed");
 }
 #endif
 
@@ -15888,10 +16134,12 @@ TEST(CApiTrainer, AGradientThatArrivesTransposedOrPermutedIsComputedRight) {
     // gradient, and every reader of a gradient assumed more: CONCAT, SET and ACC view it with explicit strides,
     // CONT asserts a contiguous one, SCALE and the NEG of a SUB's second gradient contiguous rows (GGML_ASSERT
     // while the backward graph is built), ACC -- the backward of VIEW -- reads it by rows and ADD reads a stored
-    // one by rows (GGML_ASSERT in the CPU kernels while it is computed). Without the patch seven of the bodies
-    // below end the process, at six assertions (the two CONCATs share one); the CONCAT behind a PERMUTE that
-    // keeps the first axis, the CONCAT next to a second consumer and the ADD of a transposed gradient to one that
-    // arrived first are controls. Each graph trains and its gradients are what the loss has.
+    // one by rows (GGML_ASSERT in the CPU kernels while it is computed). Without the patch eight of the bodies
+    // below end the process, at six assertions (the two CONCATs share one, the two CONTs another); the CONCAT
+    // behind a PERMUTE that keeps the first axis, the CONCAT next to a second consumer, the ADD of a transposed
+    // gradient to one that arrived first and the SUB whose second source has a second consumer (upstream's
+    // accumulating branch of ggml_sub_or_set, which subtracts) are controls. Each graph trains and its
+    // gradients are what the loss has.
     const std::vector<
         std::pair<const char *, std::function<ggml_tensor *(ggml_context *, ggml_tensor *, ggml_tensor *)>>>
         bodies = {
@@ -15950,12 +16198,80 @@ TEST(CApiTrainer, AGradientThatArrivesTransposedOrPermutedIsComputedRight) {
              [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *b) {
                  return weighted(ctx, ggml_transpose(ctx, ggml_sub(ctx, a, b)));
              }},
+            // and subtracted from one b already has (b's second consumer comes later, so its backward runs first)
+            {"a SUB whose second source has a second consumer",
+             [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *b) {
+                 return ggml_add(ctx, ggml_sum(ctx, weighted(ctx, ggml_sub(ctx, a, b))),
+                                 ggml_sum(ctx, weighted(ctx, b)));
+             }},
+            // the permutes of attention's heads: a PERMUTE of a 3-D tensor that keeps the first axis hands back a
+            // gradient whose rows are contiguous and which is not (a 2-D tensor cannot show it: a PERMUTE that
+            // keeps its first axis only moves axes of size 1)
+            {"a CONT behind a PERMUTE of a 3-D tensor that keeps the first axis",
+             [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *) {
+                 ggml_tensor *x = ggml_cont(ctx, ggml_reshape_3d(ctx, ggml_scale(ctx, a, 2.0f), 2, 2, 3));
+                 return weighted(ctx, ggml_permute(ctx, x, 0, 2, 1, 3));
+             }},
     };
     for (const auto &body : bodies) {
         SCOPED_TRACE(body.first);
         backward_graph g(body.second);
         expect_trains_with_the_right_gradients(g);
     }
+}
+
+// patches/0050: the static buffers of ggml-opt, allocated all or none (external linkage in ggml-opt.cpp for this test)
+ggml_backend_buffer_t ggml_opt_alloc_ctx_tensors_all_or_none(ggml_context *ctx, ggml_backend_buffer_type_t buft);
+
+namespace {
+
+// A buffer type whose buffers hold at most 1 MB, as Vulkan's, Metal's, OpenCL's and SYCL's have a maximum size, so
+// ggml allocates a context in chunks; the n-th allocation fails when fail_at is n.
+struct chunked_buffer_type {
+    static inline int allocations = 0;
+    static inline int fail_at = 0;
+    ggml_backend_buffer_type buft{};
+    chunked_buffer_type() {
+        buft.iface.get_name = [](ggml_backend_buffer_type_t) { return "CHUNKED"; };
+        buft.iface.alloc_buffer = [](ggml_backend_buffer_type_t, size_t size) -> ggml_backend_buffer_t {
+            return ++allocations == fail_at ? nullptr
+                                            : ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+        };
+        buft.iface.get_alignment = [](ggml_backend_buffer_type_t) -> size_t { return 64; };
+        buft.iface.get_max_size = [](ggml_backend_buffer_type_t) -> size_t { return 1u << 20; };
+        buft.iface.is_host = [](ggml_backend_buffer_type_t) { return true; };
+    }
+};
+
+} // namespace
+
+TEST(CApiTrainer, AStaticAllocationThatFailsPartWayLeavesNoTensorInAFreedBuffer) {
+    // patches/0050: ggml_backend_alloc_ctx_tensors frees the chunks of an allocation that failed part way and leaves
+    // the tensors it had placed in them pointing into the freed memory, so a second try skipped them as allocated
+    // and ggml_graph_reset zeroed them through the freed buffer. Three tensors of 800 KB in chunks of 1 MB, the
+    // second chunk failing: no tensor keeps an address, and the next try places all three.
+    chunked_buffer_type chunked;
+    ggml_context *ctx = ggml_init({8 * ggml_tensor_overhead(), nullptr, true});
+    ggml_tensor *t[3];
+    for (ggml_tensor *&x : t) {
+        x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 200000);
+    }
+    chunked_buffer_type::allocations = 0;
+    chunked_buffer_type::fail_at = 2;
+    EXPECT_EQ(ggml_opt_alloc_ctx_tensors_all_or_none(ctx, &chunked.buft), nullptr);
+    for (ggml_tensor *x : t) {
+        EXPECT_EQ(x->data, nullptr);
+        EXPECT_EQ(x->buffer, nullptr);
+    }
+    chunked_buffer_type::fail_at = 0;
+    ggml_backend_buffer_t buf = ggml_opt_alloc_ctx_tensors_all_or_none(ctx, &chunked.buft);
+    ASSERT_NE(buf, nullptr);
+    EXPECT_GE(ggml_backend_buffer_get_size(buf), 3 * ggml_nbytes(t[0]));
+    for (ggml_tensor *x : t) {
+        EXPECT_NE(x->data, nullptr);
+    }
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
 }
 
 TEST(CApiTrainer, GgmlDifferentiatesAConcatAlongEitherAxis) {

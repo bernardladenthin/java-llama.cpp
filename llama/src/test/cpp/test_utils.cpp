@@ -2239,16 +2239,18 @@ void expect_k2_horizon_parser(const common_chat_params &params, const std::strin
               params.preserved_tokens.end());
 }
 
-// The answer as the server feeds it: one character at a time through a chat session. The reasoning never
-// holds a part of the call section, also while its start is only half written; the message of the whole
-// answer is returned.
+// The answer as the server feeds it: one character at a time through a chat session. Neither the reasoning nor
+// the content ever holds a part of a tag -- an end tag or the call section's start, also while only its `<` is
+// written (the answers of these tests have no `<` of their own); the message of the whole answer is returned.
 common_chat_msg k2_horizon_streamed(const std::string &effort, const std::string &answer) {
     common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, K2_HORIZON_TEMPLATE, "");
     common_chat_session session(tmpls.get(), nullptr, k2_horizon_inputs(effort));
     for (size_t i = 0; i + 1 < answer.size(); ++i) {
         const common_chat_msg &msg = session.feed(common_chat_input(std::string(1, answer[i])));
-        EXPECT_EQ(msg.reasoning_content.find("<ifm"), std::string::npos)
-            << "after " << i + 1 << " characters: " << msg.reasoning_content;
+        EXPECT_EQ(msg.reasoning_content.find('<'), std::string::npos)
+            << "after " << i + 1 << " characters, the reasoning: " << msg.reasoning_content;
+        EXPECT_EQ(msg.content.find('<'), std::string::npos)
+            << "after " << i + 1 << " characters, the content: " << msg.content;
     }
     return session.finish(common_chat_input(answer.substr(answer.size() - 1)));
 }
@@ -2292,5 +2294,31 @@ TEST(K2HorizonToolCalls, ACallThatOpensBeforeTheThoughtIsClosedIsACall) {
         EXPECT_EQ(streamed.content, "");
         // The reasoning budget forces the first end tag, the real closer (expect_k2_horizon_parser holds the
         // order; CApiReasoningBudget runs the budget over this template).
+    }
+}
+
+TEST(K2HorizonToolCalls, AThoughtClosedByAnyOfItsEndTagsIsReasoningAndTheTextAfterItContent) {
+    // Medium effort opens its own think tag, and the model closes it with the generic
+    // `</ifm|think>` as well as with its own closer (the parser takes both). Each answer is a closed
+    // thought, a text and, in half of them, a call section after the text; whole and streamed.
+    const std::vector<std::pair<std::string, std::string>> closers = {
+        {"high", "</ifm|think>"}, {"medium", "</ifm|think_fast>"}, {"medium", "</ifm|think>"}};
+    for (const auto &closer : closers) {
+        for (bool with_call : {false, true}) {
+            SCOPED_TRACE(closer.first + ", " + closer.second + (with_call ? ", a call" : ", no call"));
+            const common_chat_params params = k2_horizon_params(closer.first);
+            expect_k2_horizon_parser(params, closer.first);
+            const std::string answer = "I'm\nthinking" + closer.second + "Sure" + (with_call ? K2_CALL_SECTION : "");
+            for (const common_chat_msg &msg :
+                 {parse_answer(params, answer), k2_horizon_streamed(closer.first, answer)}) {
+                EXPECT_EQ(msg.reasoning_content, "I'm\nthinking");
+                EXPECT_EQ(msg.content, "Sure");
+                if (with_call) {
+                    expect_one_call(msg, "special_function", R"({"arg1":1})");
+                } else {
+                    EXPECT_TRUE(msg.tool_calls.empty());
+                }
+            }
+        }
     }
 }

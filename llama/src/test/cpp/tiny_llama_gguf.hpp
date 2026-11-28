@@ -620,12 +620,15 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         }
     }
 
-    // the tensors are written from one context: 64 MB holds every small model, a wide one gets room for its
-    // matrices (the attention and feed-forward ones of every layer, twice for the gate and up halves of experts)
-    const size_t wide_weights = sizeof(float) * static_cast<size_t>(spec.n_layer) *
-                                (4 * static_cast<size_t>(spec.n_embd) * spec.n_embd +
-                                 3 * static_cast<size_t>(spec.n_embd) * spec.n_ff * std::max(1, spec.n_expert));
-    ggml_init_params ip = {std::max<size_t>(64u * 1024 * 1024, 2 * wide_weights + (64u << 20)), nullptr, false};
+    // the tensors are written from one context: 64 MB holds every small model, and a wide one gets twice its
+    // matrices besides -- per layer and MTP block five n_embd^2 of attention (a doubled query for qwen3next and
+    // qwen35) and three n_embd x n_ff of feed-forward per expert, and an MTP block's 2 n_embd x n_embd projection
+    const size_t n_embd = static_cast<size_t>(spec.n_embd);
+    const size_t wide_weights =
+        sizeof(float) * (static_cast<size_t>(spec.n_layer + spec.n_layer_nextn) *
+                             (5 * n_embd * n_embd + 3 * n_embd * spec.n_ff * std::max(1, spec.n_expert)) +
+                         static_cast<size_t>(spec.n_layer_nextn) * 2 * n_embd * n_embd);
+    ggml_init_params ip = {2 * wide_weights + (64u << 20), nullptr, false};
     ggml_context *ctx = ggml_init(ip);
     // a weight matrix with the scale llama.cpp's generic loader reads next to it (see weight_scale)
     const auto matrix = [&](gguf_context *to, const std::string &name, std::initializer_list<int64_t> ne) {
@@ -916,7 +919,13 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     }
     gguf_free(g);
     ggml_free(ctx);
-    return ok ? path : std::string();
+    if (!ok) {
+        // a write that failed part way (a full disk) leaves no partial file behind
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        return std::string();
+    }
+    return path;
 }
 
 // Inkling 2 (arch "inkling2", b12406, #32217): a hybrid of sliding-window and full attention without RoPE --

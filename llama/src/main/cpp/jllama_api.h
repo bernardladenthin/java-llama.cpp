@@ -715,12 +715,29 @@ JLLAMA_API void jllama_tts_free(jllama_tts_model *tts);
  * `training_file`, `output_path`, `epochs`, `learning_rate`, `lr_min`, `decay_epochs`,
  * `weight_decay`, `optimizer`, `n_ctx`, `n_gpu_layers`, `val_split`, `n_batch`, `n_ubatch`; the
  * keys of LlamaTrainer's TrainingParameters) and writes the fine-tuned GGUF. Blocks for the whole
- * run; needs no model handle. A configuration that does not parse is "invalid training config".
- * A model whose graph holds an op ggml has no backward pass for (MUL_MAT_ID, SSM_SCAN, NORM, GEGLU,
- * ...) is JLLAMA_STATUS_ERROR with "cannot train this model: ggml has no backward pass for <op>
- * (tensor '<name>')", before the first training step and without an output; so is a model with weight
- * scales ("<matrix>.scale" tensors), whose gradients ggml would compute as if every scale were 1
- * ("ggml's backward pass of MUL_MAT ignores the scale of its weight").
+ * run; needs no model handle. Every failure is JLLAMA_STATUS_ERROR (JLLAMA_STATUS_INVALID_ARGUMENT
+ * for a null configuration) with the reason in jllama_last_error():
+ * - a configuration that does not parse is "invalid training config";
+ * - before anything is read or loaded, a configuration the trainer cannot run is refused by name:
+ *   both corpora or neither, `epochs` below 1, `optimizer` other than 0 (AdamW) and 1 (SGD),
+ *   `learning_rate` not above 0 or not finite, `weight_decay` outside [0, 1], `lr_min` or
+ *   `decay_epochs` not finite, `val_split` outside [0, 1), a negative `n_ctx`, `n_batch` or
+ *   `n_ubatch`, an `n_ctx` the rounding to 256 would overflow;
+ * - `n_ctx` 0 is the model's trained context; the context is rounded up to a multiple of 256, and an
+ *   unset (0) `n_batch` is that context and an unset `n_ubatch` the batch, so that the key and value
+ *   projections are trained, at memory that grows with the context squared; a batch that does not
+ *   divide the context, or a ubatch that does not divide the batch, is refused once the context is
+ *   made, a larger batch is capped at the context;
+ * - a corpus shorter than one training window and a stride, a `val_split` that leaves no window,
+ *   an output that cannot be written are refused before training;
+ * - a model whose graph holds an op ggml has no backward pass for (MUL_MAT_ID, SSM_SCAN, NORM, GEGLU,
+ *   ...) is "cannot train this model: ggml has no backward pass for <op> (tensor '<name>')", before
+ *   the first training step and without an output; so is a model with weight scales
+ *   ("<matrix>.scale" tensors), whose gradients ggml would compute as if every scale were 1, and an
+ *   encoder ("it keeps no KV cache");
+ * - memory that does not suffice is named where the allocator reports it: the training context, the
+ *   training graph, the gradients and the optimizer state, a step's compute buffers. On Linux the
+ *   kernel may also grant memory it cannot back later (overcommit), which ends the process.
  */
 JLLAMA_API jllama_status jllama_finetune(const char *config_json);
 

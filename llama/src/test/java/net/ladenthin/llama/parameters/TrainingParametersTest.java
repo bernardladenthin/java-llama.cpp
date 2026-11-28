@@ -41,6 +41,10 @@ class TrainingParametersTest {
         assertThat(node.get("learning_rate").floatValue(), is(1e-5f));
         assertThat(node.get("n_gpu_layers").asInt(), is(-1));
         assertThat(node.get("n_batch").asInt(), is(0));
+        assertThat(node.get("n_ubatch").asInt(), is(0));
+        assertThat(node.get("n_ctx").asInt(), is(0));
+        assertThat(node.get("val_split").floatValue(), is(0.05f));
+        assertThat(node.get("weight_decay").floatValue(), is(0f));
         // training_file is omitted when only inline text is given.
         assertThat(node.has("training_file"), is(false));
     }
@@ -157,6 +161,62 @@ class TrainingParametersTest {
         assertThrows(
                 IllegalArgumentException.class,
                 () -> valid().trainingText(null).build().toJson());
+    }
+
+    /**
+     * A learning rate the optimizer cannot step with, or a weight decay outside [0, 1], passed both sides and
+     * ended the JVM at the first step (GGML_ASSERT in ggml_opt_eval); a NaN or an infinity crossed as a JSON
+     * string the native parser refused without naming the field.
+     */
+    @Test
+    void aLearningRateOrAWeightDecayTheOptimizerCannotStepWithIsRejected() {
+        for (float rate : new float[] {0f, -1e-4f, Float.NaN, Float.POSITIVE_INFINITY}) {
+            IllegalArgumentException e = assertThrows(
+                    IllegalArgumentException.class,
+                    () -> valid().learningRate(rate).build().toJson());
+            assertThat(e.getMessage(), containsString("learningRate"));
+        }
+        for (float decay : new float[] {-0.1f, 1.5f, Float.NaN}) {
+            IllegalArgumentException e = assertThrows(
+                    IllegalArgumentException.class,
+                    () -> valid().weightDecay(decay).build().toJson());
+            assertThat(e.getMessage(), containsString("weightDecay"));
+        }
+        IllegalArgumentException lrMin = assertThrows(
+                IllegalArgumentException.class,
+                () -> valid().lrMin(Float.NaN).build().toJson());
+        assertThat(lrMin.getMessage(), containsString("lrMin"));
+        IllegalArgumentException decayEpochs = assertThrows(
+                IllegalArgumentException.class,
+                () -> valid().decayEpochs(Float.NEGATIVE_INFINITY).build().toJson());
+        assertThat(decayEpochs.getMessage(), containsString("decayEpochs"));
+        // the bounds themselves train
+        valid().learningRate(Float.MIN_VALUE).weightDecay(0f).build().toJson();
+        valid().weightDecay(1f).lrMin(-1f).decayEpochs(-1f).build().toJson();
+    }
+
+    /** A negative size counted as unset natively, and a context the rounding to 256 overflows lost its default. */
+    @Test
+    void aNegativeOrOverflowingSizeIsRejected() {
+        IllegalArgumentException ctx = assertThrows(
+                IllegalArgumentException.class, () -> valid().nCtx(-1).build().toJson());
+        assertThat(ctx.getMessage(), containsString("nCtx"));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> valid().nCtx(Integer.MAX_VALUE).build().toJson());
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> valid().nCtx(TrainingParameters.MAX_N_CTX + 1).build().toJson());
+        IllegalArgumentException batch = assertThrows(
+                IllegalArgumentException.class, () -> valid().nBatch(-5).build().toJson());
+        assertThat(batch.getMessage(), containsString("nBatch"));
+        IllegalArgumentException ubatch = assertThrows(
+                IllegalArgumentException.class,
+                () -> valid().nUbatch(-7).build().toJson());
+        assertThat(ubatch.getMessage(), containsString("nUbatch"));
+        // the largest context, and 0 for every size, pass
+        valid().nCtx(TrainingParameters.MAX_N_CTX).nBatch(0).nUbatch(0).build().toJson();
+        assertThat(TrainingParameters.MAX_N_CTX, is(2147483392));
     }
 
     /** A missing path names the field instead of failing with a bare NullPointerException. */
