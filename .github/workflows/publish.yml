@@ -927,6 +927,11 @@ jobs:
       # backend.
       - name: Build libraries (cross-compile s390x)
         shell: bash
+        env:
+          # c_abi's matmul check (llama/src/test/c/kquant_matmul.h) fails unless the CPU module ggml
+          # loads under qemu reports VXE: without it ggml would take the scalar z13 module, and the
+          # check of the vector kernels would pass on scalar code
+          JLLAMA_C_ABI_REQUIRE_CPU_FEATURE: VXE
         run: |
           mvn --no-transfer-progress -f llama/pom.xml compile
           .github/build.sh "-DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DJLLAMA_BACKEND_DL=ON -DCMAKE_TOOLCHAIN_FILE=$GITHUB_WORKSPACE/.github/manylinux/s390x-toolchain.cmake -DOS_NAME=Linux -DOS_ARCH=s390x"

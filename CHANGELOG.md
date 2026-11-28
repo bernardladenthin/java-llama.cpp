@@ -10,6 +10,26 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **Scaled weights, K2 Horizon's reasoning budget and the s390x kernels are held more closely
+  (review of 2026-11-28).** `test_scaled_matmul.cpp` holds NVFP4 and FP8 E4M3 matmuls with a weight
+  scale of every shape ggml takes -- one value, one per channel, one per expert, one per channel of each
+  expert, `MUL_MAT` and `MUL_MAT_ID` -- to a double-precision product of weights decoded by a decoder of
+  its own, written from the layout llama.cpp's converter writes; ggml's `to_float` has to agree with it
+  bit for bit. The model-level NVFP4 test compares a file with its scales against one with them folded
+  in and cannot see a factor both share: a halved UE4M3 block scale left it green and reds the new test,
+  as do a factor in either dot product, a mixed-up expert index, a dropped expert scale and a dropped
+  channel scale. `CApiReasoningBudget.TheBudgetForcesK2HorizonsCloserAndNotItsCallSection` runs the
+  budget over the K2 Horizon template on the random model (the forced text is `</ifm|think>` or
+  `</ifm|think_fast>`, red with the call section first), and `K2HorizonToolCalls` streams the answer a
+  character at a time (red without #32993) and tells the K2 parser from the automatic one by a
+  preserved token the template never writes. `c_abi`'s matrix check (`kquant_matmul.h`) moves its
+  activations off the grid to hold the activation quantizer's rounding direction (a truncating Q8_0 or
+  Q8_1 quantizer passed before, on s390x and x86), keeps random activations away from rounding
+  boundaries (a fused multiply-add in GCC's gnu11 on aarch64 could otherwise round one quant
+  otherwise), adds eight columns (x86's tiled K-quant kernel), Q1_0 and the repacked Q2_K, Q5_K, Q6_K
+  and Q1_0, fails when a CPU with AVX2, DOTPROD or VXE repacks nothing, and fails in
+  `build-linux-s390x` unless ggml loaded a module with VXE (`JLLAMA_C_ABI_REQUIRE_CPU_FEATURE`).
+  Measured on x86 (AVX-512), s390x z15 and aarch64 armv8.6 under qemu.
 - **Speculative decoding with a trained MTP head is tested over JNI.** `MtpDraftIntegrationTest`
   loads llama.cpp's own server CI fixture `small-test` (b12838, #28815: a 95M Qwen3.5 with an MTP
   head, Apache-2.0, new in `.github/models.csv` as feature `mtp`, 191 MB) and holds that
@@ -1250,21 +1270,26 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   whose gradient arrives transposed (`patches/0049`).** ggml's backward of TRANSPOSE and PERMUTE hands its
   source a transposed view of its gradient, and the kernels and backward cases that read gradients
   assume rows: ACC (the backward of VIEW) and ADD aborted while the step was computed, CONCAT, SET, ACC,
-  CONT and CPY while the backward graph was built. A llama-architecture GGUF with `attn_qkv` reached the
+  CONT, CPY, SCALE and the NEG of a SUB's second gradient while the backward graph was built. A llama-architecture GGUF with `attn_qkv` reached the
   first as soon as the trainer trained K and V (its value heads are a view of the QKV product, which the
   attention transposes). ggml now stores every gradient contiguous; `0044`'s walk, which refused the
   build-time cases since b12835, no longer needs to. `CApiTrainer.AModelWithAFusedQkvWeightTrainsItsProjections`
-  and `CApiTrainer.AGradientThatArrivesTransposedOrPermutedIsComputedRight` (nine graphs whose gradients
-  are held to finite differences of the loss; six of them aborted without the patch, each at its own
-  assertion).
+  and `CApiTrainer.AGradientThatArrivesTransposedOrPermutedIsComputedRight` (ten graphs whose gradients
+  are held to finite differences of the loss; seven of them aborted without the patch, at six
+  assertions, and three are controls).
 - **A training step that fails ends the run with its reason (`patches/0050`).** A step whose compute
   buffers did not fit in memory ended the process (`ggml_opt_alloc` ignored the failed allocation, and a
-  failed output buffer was a `GGML_ABORT`), a batch the memory could not take ended the epoch silently as
-  if it had trained, and an encoder (BERT) was a null dereference. Each is now an error
-  (`LlamaException`, `JLLAMA_STATUS_ERROR`): "fine-tuning failed: not enough memory for the compute
-  buffers of a training step of <n> tokens ...", "cannot train this model: it keeps no KV cache (an
-  encoder)". `CApiTrainer.ATrainingStepThatDoesNotFitInMemoryFailsTheRun` (Linux, a context of 12288
-  under an address-space limit) and `CApiTrainer.AnEncoderIsRefusedAndTheProcessGoesOn`.
+  failed output buffer was a `GGML_ABORT`), so did gradients and an optimizer state that did not fit
+  (`ggml_opt_build` ignored that allocation too, and `ggml_graph_reset` asserted on the missing
+  accumulators -- for a real model the likelier one: AdamW keeps three times the trainable F32 weights),
+  a batch the memory could not take ended the epoch silently as if it had trained, and an encoder (BERT)
+  was a null dereference. Each is now an error (`LlamaException`, `JLLAMA_STATUS_ERROR`): "fine-tuning
+  failed: not enough memory for the compute buffers of a training step of <n> tokens ...", "... for the
+  gradients and the optimizer state of the trainable weights ...", "cannot train this model: it keeps no
+  KV cache (an encoder)". `CApiTrainer.ATrainingStepThatDoesNotFitInMemoryFailsTheRun`,
+  `CApiTrainer.AnOptimizerStateThatDoesNotFitInMemoryFailsTheRun` (Linux, each under an address-space limit,
+  skipped where the limit does not take: qemu-user ignores it) and
+  `CApiTrainer.AnEncoderIsRefusedAndTheProcessGoesOn`.
 - **The MSVC build of llama compiles again.** llama.cpp b12669's target quantizer reads a `constexpr`
   local of its function in a constant expression inside a lambda, which GCC and clang accept and MSVC
   14.52 refuses (`C2131`); `build-windows-x86_64-msvc` and its Java suite failed in run 45233019300.

@@ -620,7 +620,12 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         }
     }
 
-    ggml_init_params ip = {64u * 1024 * 1024, nullptr, false};
+    // the tensors are written from one context: 64 MB holds every small model, a wide one gets room for its
+    // matrices (the attention and feed-forward ones of every layer, twice for the gate and up halves of experts)
+    const size_t wide_weights = sizeof(float) * static_cast<size_t>(spec.n_layer) *
+                                (4 * static_cast<size_t>(spec.n_embd) * spec.n_embd +
+                                 3 * static_cast<size_t>(spec.n_embd) * spec.n_ff * std::max(1, spec.n_expert));
+    ggml_init_params ip = {std::max<size_t>(64u * 1024 * 1024, 2 * wide_weights + (64u << 20)), nullptr, false};
     ggml_context *ctx = ggml_init(ip);
     // a weight matrix with the scale llama.cpp's generic loader reads next to it (see weight_scale)
     const auto matrix = [&](gguf_context *to, const std::string &name, std::initializer_list<int64_t> ne) {

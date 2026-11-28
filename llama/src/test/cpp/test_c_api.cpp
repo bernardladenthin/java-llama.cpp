@@ -15,6 +15,7 @@
 #include "jllama_api.h"
 #include "jllama_java_enum_values.h"
 #include "rpc_support.hpp"
+#include "k2_horizon_template.hpp"
 #include "tiny_llama_gguf.hpp"
 #include "tts_params.hpp"
 #include "tts_wav.hpp"
@@ -82,6 +83,7 @@
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -2488,6 +2490,40 @@ TEST(CApiReasoningBudget, ARawCompletionWithMessagesRendersTheTemplatesSpecialTa
         expected += "<tool>";
     }
     EXPECT_EQ(json::parse(own.str()).at("content").get<std::string>(), expected) << own.str();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiReasoningBudget, TheBudgetForcesK2HorizonsCloserAndNotItsCallSection) {
+    // b12830 (#32993): K2 Horizon's parser ends the reasoning at the call section's start <ifm|tool_calls> too,
+    // as the last of its end tags; the reasoning budget forces the first one, which has to stay the real
+    // closer of the effort's think tag. The random model with an end-of-generation byte of its own, over this
+    // project's K2 Horizon template (k2_horizon_template.hpp): the raw completion with messages keeps the forced
+    // tag in its text.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-budget-k2", false, 4);
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_with_chat_template(path, K2_HORIZON_TEMPLATE);
+    ASSERT_NE(model, nullptr);
+    for (const std::string effort : {"high", "medium"}) {
+        SCOPED_TRACE(effort);
+        json request = without_prompt_cache(budget_request(1));
+        request["chat_template_kwargs"] = {{"reasoning_effort", effort}};
+        request["n_predict"] = 32; // "</ifm|think_fast>" is 17 bytes, a token each
+        Owned completion;
+        ASSERT_EQ(jllama_completions(model, request.dump().c_str(), &completion.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        const std::string content = json::parse(completion.str()).at("content").get<std::string>();
+        EXPECT_EQ(content.rfind(effort == "high" ? "</ifm|think>" : "</ifm|think_fast>", 0), 0u) << content;
+        EXPECT_EQ(content.find("<ifm|tool_calls>"), std::string::npos) << content;
+    }
+    // without a budget the random model writes neither: the tag above is the budget's
+    Owned unbounded;
+    ASSERT_EQ(jllama_completions(model, without_prompt_cache(budget_request(-1)).dump().c_str(), &unbounded.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(json::parse(unbounded.str()).at("content").get<std::string>().find("</ifm|think"), std::string::npos)
+        << unbounded.str();
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
@@ -5742,12 +5778,15 @@ TEST(CApiInkling2, Nvfp4ExpertsWithAScalePerExpertAnswerAsTheirScaledWeights) {
     // (unless asked for another type): it writes them as NVFP4 with each expert's outer scale as a per-expert
     // "<matrix>.scale", which llama.cpp has applied inside MUL_MAT_ID since b12818 (#28898). Such a file
     // has to load and compute what its weights times their expert's scale compute: without the scale it is
-    // refused by name (NVFP4 needs one), a scale with fewer values than experts is refused, and with the
-    // scales {1, 2, 4, 8} (one per expert, so a mix-up of two experts shows) it answers bit for bit like the
-    // file whose experts hold the weights times those scales (a scale of 1 each), its first token close to the
-    // F32 file of the same values (the CPU multiplies NVFP4 with Q8_0 activations; only the first token, since
-    // after a greedy step that differs between two files the later ones compare different prompts), and its
-    // answer unlike the file whose experts are all scaled by 1.
+    // refused by name (NVFP4 needs one), a scale with neither one value (a scale of the whole tensor) nor one
+    // per expert is refused (three for four experts), and with the scales {1, 2, 4, 8} (one per expert, so a
+    // mix-up of two experts shows) it answers bit for bit like the file whose experts hold the weights times
+    // those scales (a scale of 1 each), its first token close to the F32 file of the same values (the CPU
+    // multiplies NVFP4 with Q8_0 activations; only the first token, since after a greedy step that differs
+    // between two files the later ones compare different prompts; the top three values by rank), and its answer
+    // unlike the file whose experts are all scaled by 1. A factor the scaled and the folded file share -- a
+    // wrong decode of the UE4M3 block scales, one in the dot product -- cannot show here, and the comparison
+    // with the F32 file is too coarse for it: test_scaled_matmul.cpp holds ggml to the format itself.
     const std::string plain = write_tiny_inkling2_gguf("jllama-c-api-inkling2-nvfp4-plain", 8, 64);
     ASSERT_FALSE(plain.empty());
     const std::vector<float> scales = {1.0f, 2.0f, 4.0f, 8.0f};
@@ -5771,7 +5810,7 @@ TEST(CApiInkling2, Nvfp4ExpertsWithAScalePerExpertAnswerAsTheirScaledWeights) {
     const std::string missing = jllama_last_error();
     EXPECT_NE(missing.find("requires a weight scale"), std::string::npos) << missing;
     EXPECT_NE(missing.find("ffn_gate_up_exps.scale"), std::string::npos) << missing;
-    EXPECT_EQ(load_tiny(short_scale, {}), nullptr) << "a scale with fewer values than experts loaded";
+    EXPECT_EQ(load_tiny(short_scale, {}), nullptr) << "a scale of three values for four experts loaded";
     const std::string wrong = jllama_last_error();
     EXPECT_NE(wrong.find("per expert"), std::string::npos) << wrong;
 
@@ -15617,11 +15656,67 @@ TEST(CApiTrainer, AnEncoderIsRefusedAndTheProcessGoesOn) {
 }
 
 #if defined(__linux__)
+namespace {
+
+// Whether an address-space limit of `limit` bytes makes an allocation of `size` bytes fail in this process:
+// qemu-user, which runs test-cpp-linux-s390x, accepts setrlimit(RLIMIT_AS) and does not apply it.
+bool address_space_limit_takes(rlim_t limit, size_t size) {
+    const pid_t pid = fork();
+    if (pid == 0) {
+        rlimit l{};
+        l.rlim_cur = l.rlim_max = limit;
+        setrlimit(RLIMIT_AS, &l);
+        void *p = std::malloc(size);
+        _exit(p == nullptr ? 0 : 1);
+    }
+    int status = 0;
+    return pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+// The address space this process holds now (VmSize of /proc/self/status), in bytes; 0 when it cannot be read.
+size_t address_space_in_use() {
+    std::ifstream status("/proc/self/status");
+    std::string line;
+    while (std::getline(status, line)) {
+        if (line.rfind("VmSize:", 0) == 0) {
+            return static_cast<size_t>(std::stoull(line.substr(7))) * 1024;
+        }
+    }
+    return 0;
+}
+
+// Runs jllama_finetune(config) in a death-test child under an address-space limit of `limit(in use)` bytes and
+// exits 0 when the run failed with `reason`; the child removes the model it wrote (it runs the test again).
+void expect_finetune_fails_under_a_limit(const std::string &config, const std::string &model,
+                                         const std::function<rlim_t(size_t)> &limit, const std::string &reason) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    const auto child = [&]() {
+#if defined(__GLIBC__)
+        mallopt(M_ARENA_MAX, 1); // a malloc arena per thread reserves 64 MB of address space each
+#endif
+        rlimit l{};
+        l.rlim_cur = l.rlim_max = limit(address_space_in_use());
+        setrlimit(RLIMIT_AS, &l);
+        const jllama_status status = jllama_finetune(config.c_str());
+        const std::string error = jllama_last_error();
+        std::fprintf(stderr, "finetune: %d %s\n", static_cast<int>(status), error.c_str());
+        std::error_code ec;
+        std::filesystem::remove(model, ec);
+        std::_Exit(status == JLLAMA_STATUS_ERROR && error.find(reason) != std::string::npos ? 0 : 1);
+    };
+    EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), reason);
+}
+
+} // namespace
+
 TEST(CApiTrainer, ATrainingStepThatDoesNotFitInMemoryFailsTheRun) {
     // patches/0050: ggml_opt_alloc ignored a failed allocation of the step's compute buffers, and the step ended
     // the process in the first kernel without a buffer (GGML_ASSERT in ggml-backend.cpp). A context of 12288
     // tokens in one ubatch -- the trainer's default for an n_ctx of 0 is the model's trained context -- needs
     // some 7.5 GB for its backward pass; under an address-space limit of 6 GB the run fails by name instead.
+    if (!address_space_limit_takes(6ull << 30, 7ull << 30)) {
+        GTEST_SKIP() << "an address-space limit does not take here (qemu-user ignores RLIMIT_AS)";
+    }
     tiny_model_spec spec;
     spec.prefix = "jllama-c-api-train-oom";
     spec.n_ctx_train = 12288;
@@ -15635,18 +15730,37 @@ TEST(CApiTrainer, ATrainingStepThatDoesNotFitInMemoryFailsTheRun) {
     const json cfg = {{"model_path", model}, {"training_text", corpus}, {"output_path", out},
                       {"epochs", 1},         {"learning_rate", 1e-4},   {"n_ctx", 0},
                       {"n_gpu_layers", 0},   {"val_split", 0.0}};
-    const std::string config = cfg.dump();
-    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    const auto child = [&config]() {
-        rlimit limit{};
-        limit.rlim_cur = limit.rlim_max = 6ull << 30;
-        setrlimit(RLIMIT_AS, &limit);
-        const jllama_status status = jllama_finetune(config.c_str());
-        const std::string error = jllama_last_error();
-        std::fprintf(stderr, "finetune: %d %s\n", static_cast<int>(status), error.c_str());
-        std::_Exit(status == JLLAMA_STATUS_ERROR && error.find("not enough memory") != std::string::npos ? 0 : 1);
-    };
-    EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "not enough memory");
+    expect_finetune_fails_under_a_limit(
+        cfg.dump(), model, [](size_t) { return static_cast<rlim_t>(6ull << 30); },
+        "not enough memory for the compute buffers of a training step of 12288 tokens");
+    std::error_code ec;
+    std::filesystem::remove(out, ec);
+    std::filesystem::remove(model, ec);
+}
+
+TEST(CApiTrainer, AnOptimizerStateThatDoesNotFitInMemoryFailsTheRun) {
+    // patches/0050: ggml_opt_build ignored a failed allocation of the static buffers -- the gradient
+    // accumulators and the AdamW moments, three times the trainable F32 weights -- and ggml_graph_reset asserted
+    // on the missing accumulators (GGML_ASSERT(grad_acc->data) in ggml.c). The model below holds 42 million F32
+    // weights (168 MB, mapped); the limit leaves room for twice that besides the model, which the load, the
+    // context and the threads fit in, and not for the 504 MB the optimizer state needs.
+    tiny_model_spec spec = tiny_model_spec::wide(2048, "jllama-c-api-train-state-oom");
+    spec.n_layer = 1;
+    const std::string model = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(model.empty());
+    const size_t model_size = std::filesystem::file_size(model);
+    ASSERT_GT(model_size, 160u << 20);
+    if (!address_space_limit_takes(static_cast<rlim_t>(address_space_in_use() + 3 * model_size), 4 * model_size)) {
+        GTEST_SKIP() << "an address-space limit does not take here (qemu-user ignores RLIMIT_AS)";
+    }
+    const std::string out = model + ".trained.gguf";
+    const json cfg = {{"model_path", model},   {"training_text", training_corpus(48)},
+                      {"output_path", out},    {"epochs", 1},
+                      {"learning_rate", 1e-4}, {"n_ctx", 64},
+                      {"n_gpu_layers", 0},     {"val_split", 0.0}};
+    expect_finetune_fails_under_a_limit(
+        cfg.dump(), model, [model_size](size_t in_use) { return static_cast<rlim_t>(in_use + 3 * model_size); },
+        "not enough memory for the gradients and the optimizer state of the trainable weights");
     std::error_code ec;
     std::filesystem::remove(out, ec);
     std::filesystem::remove(model, ec);
@@ -15771,11 +15885,13 @@ void expect_trains_with_the_right_gradients(backward_graph &g) {
 
 TEST(CApiTrainer, AGradientThatArrivesTransposedOrPermutedIsComputedRight) {
     // patches/0049: the backward of TRANSPOSE and PERMUTE hands its source a transposed or permuted view of its
-    // gradient, and every reader of a gradient assumed more: CONCAT, SET and ACC view it with explicit strides and
-    // CONT asserts a contiguous one (GGML_ASSERT while the backward graph is built), ACC -- the backward of VIEW --
-    // reads it by rows and ADD reads a stored one by rows (GGML_ASSERT in the CPU kernels while it is computed).
-    // Each ended the process. ggml stores every gradient contiguous now; each graph trains and its gradients are
-    // what the loss has.
+    // gradient, and every reader of a gradient assumed more: CONCAT, SET and ACC view it with explicit strides,
+    // CONT asserts a contiguous one, SCALE and the NEG of a SUB's second gradient contiguous rows (GGML_ASSERT
+    // while the backward graph is built), ACC -- the backward of VIEW -- reads it by rows and ADD reads a stored
+    // one by rows (GGML_ASSERT in the CPU kernels while it is computed). Without the patch seven of the bodies
+    // below end the process, at six assertions (the two CONCATs share one); the CONCAT behind a PERMUTE that
+    // keeps the first axis, the CONCAT next to a second consumer and the ADD of a transposed gradient to one that
+    // arrived first are controls. Each graph trains and its gradients are what the loss has.
     const std::vector<
         std::pair<const char *, std::function<ggml_tensor *(ggml_context *, ggml_tensor *, ggml_tensor *)>>>
         bodies = {
@@ -15823,11 +15939,16 @@ TEST(CApiTrainer, AGradientThatArrivesTransposedOrPermutedIsComputedRight) {
                  return ggml_add(ctx, ggml_sum(ctx, weighted(ctx, ggml_transpose(ctx, x))),
                                  ggml_sum(ctx, weighted(ctx, x)));
              }},
-            {"a SUB whose first gradient arrives transposed",
+            {"a SCALE whose gradient arrives transposed",
              [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *b) {
                  ggml_tensor *x = ggml_sub(ctx, a, b);
                  return ggml_add(ctx, ggml_sum(ctx, weighted(ctx, ggml_transpose(ctx, ggml_scale(ctx, x, 3.0f)))),
                                  ggml_sum(ctx, weighted(ctx, x)));
+             }},
+            // the gradient of a SUB's second source is the negated one (ggml_sub_or_set)
+            {"a SUB whose gradient arrives transposed",
+             [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *b) {
+                 return weighted(ctx, ggml_transpose(ctx, ggml_sub(ctx, a, b)));
              }},
     };
     for (const auto &body : bodies) {

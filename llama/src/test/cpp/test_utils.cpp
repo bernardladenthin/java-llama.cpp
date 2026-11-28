@@ -19,11 +19,14 @@
 //   - token_piece_value  (native /tokenize wire format)
 
 #include <gtest/gtest.h>
+
 #include <algorithm>
 #include <regex>
 
 // Pull in all utils.hpp definitions.  No JNI headers needed.
 #include "utils.hpp"
+
+#include "k2_horizon_template.hpp"
 
 // ============================================================
 // server_grammar_trigger
@@ -2190,44 +2193,19 @@ TEST(InklingToolCalls, ACallOfAToolThatWasNotOfferedIsReadWithSpacesInItsJson) {
 //   The model sometimes opens that section without closing the thought; until b12829 the parser
 //   read everything up to the missing closer as reasoning, so the call was lost. Now the section
 //   start ends the reasoning too. The real closer stays the first end tag, since the reasoning
-//   budget forces the first one. The template is this project's own in the shape of upstream's
-//   models/templates/IFM-K2-Horizon.jinja (51 KB): turns, calls in a `<ifm|tool_calls>` section
-//   and the generation prompt of each effort. The parser is chosen by the two markers
-//   `<|ifm|im_start|>` and `<ifm|tool_calls>` and builds its grammar in code; the tests assert that
-//   it was chosen (its think tag of the effort and its preserved tokens) before they parse.
+//   budget forces the first one (CApiReasoningBudget runs the budget over this template). The
+//   template (k2_horizon_template.hpp) is this project's own in the shape of upstream's; the parser is
+//   chosen by its two markers `<|ifm|im_start|>` and `<ifm|tool_calls>` and builds its grammar in
+//   code. The tests assert that it was chosen (its think tag of the effort, its end tags and a
+//   preserved token the template never writes) before they parse, and parse the answer whole and as
+//   the server streams it.
 // ============================================================
 
 namespace {
 
-constexpr const char *K2_HORIZON_TEMPLATE =
-    R"K2({%- for message in messages -%}
-    {{- '<|ifm|im_start|>' + message.role + '\n' + (message.content or '') -}}
-    {%- if message.tool_calls -%}
-        {{- '<ifm|tool_calls>\n' -}}
-        {%- for call in message.tool_calls -%}
-            {{- '<ifm|tool_call>' + call.function.name + '\n' -}}
-            {%- for key, value in call.function.arguments | items -%}
-                {{- '<ifm|arg_key>' + key + '</ifm|arg_key>\n<ifm|arg_value>' + (value | string) + '</ifm|arg_value>\n' -}}
-            {%- endfor -%}
-            {{- '</ifm|tool_call>\n' -}}
-        {%- endfor -%}
-        {{- '</ifm|tool_calls>' -}}
-    {%- endif -%}
-    {{- '<|ifm|im_end|>\n' -}}
-{%- endfor -%}
-{%- if add_generation_prompt -%}
-    {%- set effort = reasoning_effort | default('high') -%}
-    {%- if effort == 'high' -%}
-        {{- '<|ifm|im_start|>assistant\n<ifm|think>\n' -}}
-    {%- elif effort == 'medium' -%}
-        {{- '<|ifm|im_start|>assistant\n<ifm|think_fast>\n' -}}
-    {%- else -%}
-        {{- '<|ifm|im_start|>assistant\n<ifm|think_faster>\n' -}}
-    {%- endif -%}
-{%- endif -%})K2";
+using jllama_test::K2_HORIZON_TEMPLATE;
 
-common_chat_params k2_horizon_params(const std::string &effort) {
-    common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, K2_HORIZON_TEMPLATE, "");
+common_chat_templates_inputs k2_horizon_inputs(const std::string &effort) {
     common_chat_msg user;
     user.role = "user";
     user.content = "Hey";
@@ -2239,14 +2217,40 @@ common_chat_params k2_horizon_params(const std::string &effort) {
     inputs.chat_template_kwargs["reasoning_effort"] = "\"" + effort + "\"";
     inputs.add_generation_prompt = true;
     inputs.use_jinja = true;
-    return common_chat_templates_apply(tmpls.get(), inputs);
+    return inputs;
 }
 
-// The K2 Horizon parser chose the think tag of `effort` and keeps its argument tags as tokens.
+common_chat_params k2_horizon_params(const std::string &effort) {
+    common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, K2_HORIZON_TEMPLATE, "");
+    return common_chat_templates_apply(tmpls.get(), k2_horizon_inputs(effort));
+}
+
+// The K2 Horizon parser was chosen, not the automatic one: the think tag of `effort` and its end tags in
+// order -- the real closer first, the generic one next for medium, the section start last -- and the
+// <ifm|arg_type> tag among the preserved tokens, which the template never writes, so only the parser's code
+// can name it (the automatic parser preserves the template's own argument tags too).
 void expect_k2_horizon_parser(const common_chat_params &params, const std::string &effort) {
     EXPECT_EQ(params.thinking_start_tag, effort == "high" ? "<ifm|think>" : "<ifm|think_fast>");
-    EXPECT_NE(std::find(params.preserved_tokens.begin(), params.preserved_tokens.end(), "<ifm|arg_key>"),
+    const std::vector<std::string> end_tags =
+        effort == "high" ? std::vector<std::string>{"</ifm|think>", "<ifm|tool_calls>"}
+                         : std::vector<std::string>{"</ifm|think_fast>", "</ifm|think>", "<ifm|tool_calls>"};
+    EXPECT_EQ(params.thinking_end_tags, end_tags);
+    EXPECT_NE(std::find(params.preserved_tokens.begin(), params.preserved_tokens.end(), "<ifm|arg_type>"),
               params.preserved_tokens.end());
+}
+
+// The answer as the server feeds it: one character at a time through a chat session. The reasoning never
+// holds a part of the call section, also while its start is only half written; the message of the whole
+// answer is returned.
+common_chat_msg k2_horizon_streamed(const std::string &effort, const std::string &answer) {
+    common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, K2_HORIZON_TEMPLATE, "");
+    common_chat_session session(tmpls.get(), nullptr, k2_horizon_inputs(effort));
+    for (size_t i = 0; i + 1 < answer.size(); ++i) {
+        const common_chat_msg &msg = session.feed(common_chat_input(std::string(1, answer[i])));
+        EXPECT_EQ(msg.reasoning_content.find("<ifm"), std::string::npos)
+            << "after " << i + 1 << " characters: " << msg.reasoning_content;
+    }
+    return session.finish(common_chat_input(answer.substr(answer.size() - 1)));
 }
 
 const std::string K2_CALL_SECTION = "<ifm|tool_calls>\n"
@@ -2266,6 +2270,7 @@ TEST(K2HorizonToolCalls, ACallAfterAClosedThoughtIsACall) {
     const common_chat_msg msg = parse_answer(params, "I'm\nthinking</ifm|think>" + K2_CALL_SECTION);
     expect_one_call(msg, "special_function", R"({"arg1":1})");
     EXPECT_EQ(msg.reasoning_content, "I'm\nthinking");
+    EXPECT_EQ(msg.content, "");
 }
 
 TEST(K2HorizonToolCalls, ACallThatOpensBeforeTheThoughtIsClosedIsACall) {
@@ -2273,15 +2278,19 @@ TEST(K2HorizonToolCalls, ACallThatOpensBeforeTheThoughtIsClosedIsACall) {
         SCOPED_TRACE(effort);
         const common_chat_params params = k2_horizon_params(effort);
         expect_k2_horizon_parser(params, effort);
+        EXPECT_EQ(params.generation_prompt, std::string("<|ifm|im_start|>assistant\n") +
+                                                (effort == "high" ? "<ifm|think>\n" : "<ifm|think_fast>\n"));
         const common_chat_msg msg = parse_answer(params, "I'm\nthinking" + K2_CALL_SECTION);
         expect_one_call(msg, "special_function", R"({"arg1":1})");
         EXPECT_EQ(msg.reasoning_content, "I'm\nthinking");
         EXPECT_EQ(msg.content, "");
 
-        // The reasoning budget forces the first end tag: the real closer, never the section start.
-        ASSERT_FALSE(params.thinking_end_tags.empty());
-        EXPECT_EQ(params.thinking_end_tags.front(), effort == "high" ? "</ifm|think>" : "</ifm|think_fast>");
-        EXPECT_NE(std::find(params.thinking_end_tags.begin(), params.thinking_end_tags.end(), "<ifm|tool_calls>"),
-                  params.thinking_end_tags.end());
+        // and streamed: the same message, the section start never read as reasoning on the way
+        const common_chat_msg streamed = k2_horizon_streamed(effort, "I'm\nthinking" + K2_CALL_SECTION);
+        expect_one_call(streamed, "special_function", R"({"arg1":1})");
+        EXPECT_EQ(streamed.reasoning_content, "I'm\nthinking");
+        EXPECT_EQ(streamed.content, "");
+        // The reasoning budget forces the first end tag, the real closer (expect_k2_horizon_parser holds the
+        // order; CApiReasoningBudget runs the budget over this template).
     }
 }

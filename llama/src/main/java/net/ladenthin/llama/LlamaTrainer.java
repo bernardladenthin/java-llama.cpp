@@ -31,8 +31,11 @@ import org.jspecify.annotations.Nullable;
  * factors, which llama.cpp leaves out of the trained parameters ({@code llama_set_param}, marked FIXME
  * upstream). The key and value projections get a gradient only while one micro-batch is the whole
  * context, which is the default here (see {@link TrainingParameters}); a smaller {@code nUbatch} saves
- * memory and leaves them as they were. A model without a KV cache (an encoder such as BERT) is refused,
- * and so is a training step that does not fit in memory, each with a {@link LlamaException}.
+ * memory and leaves them as they were. A model without a KV cache (an encoder such as BERT) is refused
+ * with a {@link LlamaException}, and so is a run whose gradients and optimizer state (three times the
+ * trainable weights with AdamW, once with SGD) or whose step's compute buffers the allocator cannot get.
+ * On Linux the kernel may also grant memory it cannot back later (overcommit); the process is then
+ * killed while it trains, which no exception can report.
  */
 public final class LlamaTrainer {
 

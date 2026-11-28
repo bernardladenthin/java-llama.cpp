@@ -1491,6 +1491,7 @@ if(BUILD_TESTING)
         src/test/cpp/test_lora_cache.cpp
         src/test/cpp/test_engine_tuning.cpp
         src/test/cpp/test_moe_repack.cpp
+        src/test/cpp/test_scaled_matmul.cpp
         ${llama.cpp_SOURCE_DIR}/tools/server/server-common.cpp
         ${llama.cpp_SOURCE_DIR}/tools/server/server-chat.cpp
         ${llama.cpp_SOURCE_DIR}/tools/server/server-context.cpp

@@ -192,6 +192,14 @@ Kept as a list because each entry names the machine it needs -- the harness is
   Javadoc; whether to report it is open -- not before the release (policy). (The key and value
   projections were not trained either until 2026-11-28; that half was this project's, see CHANGELOG.)
 
+- **Fine-tuning: two failures `patches/0050` does not report** (read, not measured, 2026-11-28):
+  `ggml_opt_eval` drops the status of `ggml_backend_sched_graph_compute`, and on Linux the kernel may
+  grant a buffer it cannot back later (overcommit), so the process is killed while it trains. No CPU
+  compute of a training graph returns a failing status today (a work buffer that cannot be allocated
+  throws `std::bad_alloc`, which the trainer catches, and the trainer sets no abort callback), so the
+  first needs a GPU backend that returns one; reporting it means a status out of `ggml_opt_eval`
+  (void today). The second is outside a process's reach.
+
 - **Smaller findings of the patch review of 2026-11-19, not fixed:** the engine sets the slot-prompt
   similarity (`patches/0003`'s accessor) from the caller's thread, which the accessor's comment rules
   out -- a formal data race with the worker's slot selection over one float, benign in practice;

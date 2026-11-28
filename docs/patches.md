@@ -59,7 +59,7 @@ match a binary to this page.
 | 0046 | [`0046-server-a-failed-download-or-load-lets-models-sse-send-its-last-event.patch`](#0046-server-a-failed-download-or-load-lets-models-sse-send-its-last-eventpatch) | server : a failed download or load lets /models/sse send its last event | 3 | 7 |
 | 0048 | [`0048-server-a-named-tool-choice-reaches-every-chat-format-and-route.patch`](#0048-server-a-named-tool-choice-reaches-every-chat-format-and-routepatch) | server : a named tool choice reaches every chat format and every route | 2 | 3 |
 | 0049 | [`0049-ggml-every-gradient-the-backward-pass-stores-is-contiguous.patch`](#0049-ggml-every-gradient-the-backward-pass-stores-is-contiguouspatch) | ggml : every gradient the backward pass stores is contiguous | 1 | 4 |
-| 0050 | [`0050-llama-a-training-step-that-fails-ends-the-epoch-with-its-reason.patch`](#0050-llama-a-training-step-that-fails-ends-the-epoch-with-its-reasonpatch) | llama : a training step that fails ends the epoch with its reason | 4 | 12 |
+| 0050 | [`0050-llama-a-training-step-that-fails-ends-the-epoch-with-its-reason.patch`](#0050-llama-a-training-step-that-fails-ends-the-epoch-with-its-reasonpatch) | llama : a training step that fails ends the epoch with its reason | 4 | 18 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -1577,7 +1577,8 @@ it came or accumulated into it. Kernels and backward cases that read a gradient 
   * ADD and SUB read their first source by rows (the CPU binary-op kernel asserts nb00 == the element size),
     which is the stored gradient once a second one arrives;
   * the backward of CONCAT, SET and ACC views the gradient with explicit strides (ggml_view_4d asserts that the
-    first is the element's), the backward of CPY and CONT reshapes it, and CONT asserts a contiguous gradient.
+    first is the element's), the backward of CPY and CONT reshapes it, and CONT asserts a contiguous gradient;
+  * SCALE, and the NEG of ggml_sub_or_set (the gradient of a SUB's second source), assert contiguous rows.
 
 Every one of those ended the process (GGML_ASSERT) when a gradient arrived as such a view. One a real model
 reaches: a llama-architecture GGUF with a fused attn_qkv weight, whose value heads are a ggml_view of the QKV
@@ -1588,13 +1589,18 @@ backward makes its gradient contiguous itself.
 
 The three helpers now make a non-contiguous gradient contiguous (ggml_cont) before they store or accumulate
 it: every stored gradient is contiguous, so every backward case and kernel reads one the way it reads a
-contiguous one. The values are the same; a gradient that is contiguous already is not copied.
+contiguous one. The values are the same; a gradient that is contiguous already is not copied. Not measured:
+the cost. In a llama training graph the copies are the permuted gradients of the RoPE outputs of Q and K and
+of the attention output, one n_tokens x n_embd tensor each per layer, which kernels could have read as views;
+small next to the n_ctx^2 attention, and freed by the allocator.
 
 Guards in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiTrainer.AModelWithAFusedQkvWeightTrainsItsProjections
 (the random llama model with attn_qkv: an abort of the test process without the patch, and the rows of the
-key and value heads change), and the graph tests next to it, which compute ggml's backward pass through a VIEW
-whose gradient arrives transposed, an ADD whose first gradient arrives transposed, and a CONCAT and a CONT
-behind a TRANSPOSE, and hold every gradient to its expected value.
+key and value heads change), and CApiTrainer.AGradientThatArrivesTransposedOrPermutedIsComputedRight next to it,
+ten graphs from ggml ops whose gradients are held to a finite difference of the loss: seven end the process
+without the patch, at six assertions (a CONCAT behind a TRANSPOSE and behind a PERMUTE, a CONT, two VIEWs of one
+tensor, an ADD to a gradient that arrived transposed, a SCALE and a SUB whose gradients arrive transposed), three
+are controls.
 
 Drop-check on every bump: read ggml_add_or_set, ggml_acc_or_set and ggml_sub_or_set in ggml/src/ggml.c -- once
 they (or the backward of TRANSPOSE and PERMUTE) make the gradient contiguous, drop the patch.
@@ -1602,7 +1608,7 @@ they (or the backward of TRANSPOSE and PERMUTE) make the gradient contiguous, dr
 
 ## 0050-llama-a-training-step-that-fails-ends-the-epoch-with-its-reason.patch
 
-**Files (4):** `ggml/include/ggml-opt.h`, `ggml/src/ggml-opt.cpp`, `src/llama-context.h`, `src/llama-context.cpp`
+**Files (4):** `ggml/include/ggml-opt.h`, `ggml/src/ggml-opt.cpp`, `src/llama-context.cpp`, `src/llama-context.h`
 
 The patch's own header, verbatim:
 
@@ -1616,26 +1622,40 @@ graph patches/0044 refuses, and none of them reported anything:
     compute buffers did not fit in memory went on and ended the process in the first kernel without a buffer
     (GGML_ASSERT(buf != NULL && "tensor buffer not set") in ggml-backend.cpp); a failed output buffer was a
     GGML_ABORT("TODO: handle this error");
+  * ggml_opt_build ignored a failed allocation of the static buffers -- the gradient accumulators and the AdamW
+    moments, three times the trainable F32 weights, the likelier allocation to fail for a real model -- and
+    ggml_graph_reset asserted on the missing accumulators (GGML_ASSERT(grad_acc->data) in ggml.c);
   * a batch the memory could not take, or a memory context that could not be applied, broke out of the loop,
     and a batch that could not be initialized returned: the epoch trained nothing, or part of it, and
     llama_opt_epoch returned as if it had trained;
   * a model that keeps no memory (an encoder such as BERT: create_memory returns none) was dereferenced at the
     first step (memory->clear), a segmentation fault.
 
-ggml_opt_alloc returns whether the graph was allocated (bool, was void; a caller that ignores it is unchanged),
-and each failure sets llama_context::opt_error, which patches/0044 added and llama_opt_error() reports: "fine-
-tuning failed: not enough memory for the compute buffers of a training step of <n> tokens; ...", "... could not
-initialize a batch", "cannot train this model: it keeps no KV cache (an encoder)", and so on. The evaluation
-part of an epoch stops on the same errors.
+ggml_opt_build returns whether its buffers were allocated, ggml_opt_alloc returns whether the graph was (bool,
+was void; ggml's own ggml_opt_epoch ignores it and still ends the process, now at GGML_ASSERT(opt_ctx->eval_ready)
+in ggml_opt_eval instead of in a kernel), and the new ggml_opt_static_allocated() tells which of the two failed.
+Each failure sets llama_context::opt_error, which patches/0044 added and llama_opt_error() reports: "fine-tuning
+failed: not enough memory for the gradients and the optimizer state of the trainable weights ...", "... for the
+compute buffers of a training step of <n> tokens; ..." (of an evaluation step in the evaluation part of an
+epoch, which stops on the same errors), "... could not initialize a batch", "cannot train this model: it keeps
+no KV cache (an encoder)", and so on.
+
+Not covered: ggml_opt_eval drops the status of ggml_backend_sched_graph_compute. On the CPU no compute of a
+training graph returns a failing status (a work buffer that cannot be allocated throws std::bad_alloc, which
+java-llama.cpp's trainer catches, and the trainer sets no abort callback); on Linux the kernel may also grant a
+buffer it later cannot back (overcommit), and the process is then killed when the memory is touched.
 
 java-llama.cpp's trainer makes the whole context one ubatch by default (so that the key and value projections
 are trained), which needs memory in proportion to the context squared: a large trained context is where the
 first case is reached.
 
-Guards in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiTrainer.ATrainingStepThatDoesNotFitInMemoryFailsTheRun
-(Linux: a model with a context of 12288 under an address-space limit; a SIGABRT of the child without the
-patch) and CApiTrainer.AnEncoderIsRefusedAndTheProcessGoesOn (the random BERT model; a SIGSEGV without it).
+Guards in java-llama.cpp's src/test/cpp/test_c_api.cpp, each red without the patch:
+CApiTrainer.ATrainingStepThatDoesNotFitInMemoryFailsTheRun (Linux: a model with a context of 12288 under an
+address-space limit; a SIGABRT of the child), CApiTrainer.AnOptimizerStateThatDoesNotFitInMemoryFailsTheRun (Linux:
+a 168 MB F32 model under a limit with room for twice its size besides, not for the three times AdamW keeps; a
+SIGABRT of the child) and CApiTrainer.AnEncoderIsRefusedAndTheProcessGoesOn (the random BERT model; a SIGSEGV).
+The two limit tests skip where the limit does not take (qemu-user accepts setrlimit(RLIMIT_AS) and ignores it).
 
-Drop-check on every bump: read ggml_opt_alloc and opt_epoch_iter -- once a failed allocation and each failed
-step are reported to the caller, drop the patch and read upstream's way in train_engine.cpp.
+Drop-check on every bump: read ggml_opt_build, ggml_opt_alloc and opt_epoch_iter -- once a failed allocation and
+each failed step are reported to the caller, drop the patch and read upstream's way in train_engine.cpp.
 ```
