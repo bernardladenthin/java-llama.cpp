@@ -439,6 +439,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b12843** (from b12842, one upstream commit; master, pinned by commit). b12843 makes
+  `llama-perplexity --kl-divergence` honour `--chunks` (#32257), a tool the binding does not ship. The
+  38 patches apply unchanged.
 - **llama.cpp b12842** (from b12841, one upstream commit; master, pinned by commit). b12842 speeds up
   tokenization (#33164): the BPE byte encoding no longer decodes and re-encodes every word, and the
   byte table is an array. The tokenizer tests pass unchanged; no source of the binding changed, and the
