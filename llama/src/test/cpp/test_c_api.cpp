@@ -17169,6 +17169,62 @@ TEST(CApiTrainer, AGradientThatArrivesTransposedOrPermutedIsComputedRight) {
     }
 }
 
+TEST(CApiTrainer, AViewOfATensorThatIsNotContiguousGetsTheGradientOfItsOwnElements) {
+    // patches/0056: the backward of VIEW accumulates the gradient at the view's offset and strides, which address
+    // the memory of its source; since patches/0049 the source's gradient is contiguous in the source's shape, so for
+    // a source that is a strided view, or a PERMUTE of attention's heads, the gradient landed on other elements --
+    // or reached past the end of the gradient, on which the CPU kernel of ACC asserts. A NoPE layer over a fused
+    // attn_qkv weight takes such a view of its query heads. Without the patch the three views of a strided view end
+    // the process (GGML_ASSERT in ggml_compute_forward_acc_f32) and the view of the PERMUTE computes six of its 24
+    // gradient values wrong; the view of a contiguous tensor is the control. Each graph trains and its gradients
+    // are what the loss has.
+    const std::vector<
+        std::pair<const char *, std::function<ggml_tensor *(ggml_context *, ggml_tensor *, ggml_tensor *)>>>
+        bodies = {
+            // the second column of the query part of each row of a fused product
+            {"a VIEW of a strided VIEW",
+             [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *b) {
+                 ggml_tensor *x = ggml_add(ctx, a, b); // 4 x 3, not a parameter
+                 ggml_tensor *q = ggml_view_2d(ctx, x, 2, 3, x->nb[1], 0);
+                 return weighted(ctx, ggml_cont(ctx, ggml_view_2d(ctx, q, 1, 3, q->nb[1], sizeof(float))));
+             }},
+            // the same rows, the last two of them
+            {"a VIEW of a strided VIEW that starts at its second row",
+             [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *b) {
+                 ggml_tensor *x = ggml_scale(ctx, ggml_add(ctx, a, b), 2.0f);
+                 ggml_tensor *v = ggml_view_2d(ctx, x, 2, 3, x->nb[1], 2 * sizeof(float));
+                 return weighted(ctx, ggml_cont(ctx, ggml_view_2d(ctx, v, 2, 2, v->nb[1], v->nb[1])));
+             }},
+            // one head of a PERMUTE of a 3-D tensor that keeps the first axis (rows contiguous, the tensor not)
+            {"a VIEW of a PERMUTE of attention's heads",
+             [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *) {
+                 ggml_tensor *x = ggml_cont(ctx, ggml_reshape_3d(ctx, ggml_scale(ctx, a, 2.0f), 2, 2, 3));
+                 ggml_tensor *p = ggml_permute(ctx, x, 0, 2, 1, 3); // 2 x 3 x 2
+                 return weighted(ctx, ggml_cont(ctx, ggml_view_2d(ctx, p, 2, 3, p->nb[1], p->nb[2])));
+             }},
+            // a 3-D VIEW of a strided VIEW next to a second consumer of the strided one
+            {"a VIEW of a strided VIEW next to a second consumer",
+             [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *b) {
+                 ggml_tensor *x = ggml_sub(ctx, a, b);
+                 ggml_tensor *q = ggml_view_2d(ctx, x, 2, 3, x->nb[1], sizeof(float));
+                 ggml_tensor *h = ggml_view_3d(ctx, q, 1, 2, 3, sizeof(float), q->nb[1], 0);
+                 return ggml_add(ctx, ggml_sum(ctx, weighted(ctx, ggml_cont(ctx, h))),
+                                 ggml_sum(ctx, weighted(ctx, ggml_cont(ctx, q))));
+             }},
+            // a control: a VIEW of a contiguous tensor
+            {"a VIEW of a contiguous tensor",
+             [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *b) {
+                 ggml_tensor *x = ggml_add(ctx, a, b);
+                 return weighted(ctx, ggml_cont(ctx, ggml_view_2d(ctx, x, 3, 2, x->nb[1], x->nb[1] + sizeof(float))));
+             }},
+    };
+    for (const auto &body : bodies) {
+        SCOPED_TRACE(body.first);
+        backward_graph g(body.second);
+        expect_trains_with_the_right_gradients(g);
+    }
+}
+
 // patches/0050: the static buffers of ggml-opt, allocated all or none (external linkage in ggml-opt.cpp for this test)
 ggml_backend_buffer_t ggml_opt_alloc_ctx_tensors_all_or_none(ggml_context *ctx, ggml_backend_buffer_type_t buft);
 

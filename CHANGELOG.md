@@ -1369,6 +1369,15 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   (for a constant gradient: W 10 -> 9, 7, 4, 0, -5), and AdamW's normalized steps hid it partly. Every
   `LlamaTrainer` / `jllama_finetune` run since this project trains was affected. Guard:
   `CApiTrainer.EveryOptimizerStepUsesTheGradientsOfItsOwnPeriodOnly`.
+- **Fine-tuning through a view of a view gets the gradient of the right elements (`patches/0056`).** The
+  backward of a ggml VIEW put its gradient at the view's offset and strides, which address the memory of
+  its source, into the source's gradient, which is contiguous in the source's shape: for a source that is
+  itself a strided view or a PERMUTE of attention's heads the gradient landed on other elements, and where
+  it reached past the gradient's end the CPU kernel asserted and the process ended. A NoPE layer over a
+  fused `attn_qkv` weight takes such a view of its query heads. The gradient is now accumulated in the
+  layout of the source's memory and read back with the source's strides. Guard:
+  `CApiTrainer.AViewOfATensorThatIsNotContiguousGetsTheGradientOfItsOwnElements` (three of its graphs end
+  the process without the patch, one computes six of 24 gradient values wrong).
 - **`NativeServer.main` ends its process with an error status when llama-server fails.** A model that did
   not load (or a port that could not be bound) ended the worker, and `main` returned normally: the JVM
   exited with 0, so a router that had started it as a model worker read a clean stop and reported the

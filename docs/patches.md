@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**43 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**44 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -65,6 +65,7 @@ match a binary to this page.
 | 0053 | [`0053-server-an-embedded-server-leaves-the-hosts-backend-alone-when-it-stops.patch`](#0053-server-an-embedded-server-leaves-the-hosts-backend-alone-when-it-stopspatch) | server : an embedded server leaves the host's backend alone when it stops | 1 | 2 |
 | 0054 | [`0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refused.patch`](#0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refusedpatch) | server : a multimodal prompt that ends with its media is refused, not asserted on | 1 | 1 |
 | 0055 | [`0055-ggml-opt-the-gradient-accumulators-of-a-graph-built-per-step-are-zeroed-every-period.patch`](#0055-ggml-opt-the-gradient-accumulators-of-a-graph-built-per-step-are-zeroed-every-periodpatch) | ggml-opt : the gradient accumulators of a graph built for every step are zeroed every period | 1 | 1 |
+| 0056 | [`0056-ggml-the-gradient-of-a-view-of-a-strided-tensor-lands-on-its-own-elements.patch`](#0056-ggml-the-gradient-of-a-view-of-a-strided-tensor-lands-on-its-own-elementspatch) | ggml : the gradient of a view of a tensor that is not contiguous lands on its own elements | 1 | 1 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -1813,4 +1814,40 @@ growing steps above without the patch).
 
 Drop-check on every bump: read ggml_opt_alloc in ggml/src/ggml-opt.cpp -- once the accumulators of a graph
 built per step are zeroed at the start of each period, drop the patch.
+```
+
+## 0056-ggml-the-gradient-of-a-view-of-a-strided-tensor-lands-on-its-own-elements.patch
+
+**Files (1):** `ggml/src/ggml.c`
+
+The patch's own header, verbatim:
+
+```text
+ggml : the gradient of a view of a tensor that is not contiguous lands on its own elements
+
+The backward of VIEW (ggml_compute_backward in ggml/src/ggml.c) accumulates the view's gradient into its
+source's at the view's offset and strides (ggml_acc_or_set, an ACC). Those address the memory of the source.
+The source's gradient is contiguous in the source's shape (since patches/0049 every stored gradient is), so for
+a source that is itself a strided view, a TRANSPOSE or a PERMUTE the offset and the strides name other elements
+of the gradient than the ones the view read, or reach past its end, on which the CPU kernel of ACC asserts
+(GGML_ASSERT in ggml_compute_forward_acc_f32, the process ends during the training step). A training graph
+reaches it wherever a view is taken of a view: a NoPE layer over a fused attn_qkv weight views its query heads
+out of the strided view of the QKV product, and a head of a PERMUTE of attention's heads is one too.
+
+For an F32 source that is not contiguous the backward now accumulates the view's gradient in a tensor laid
+out like the memory the source spans (a zeroed copy of it, as ggml_acc_or_set zeroes its first gradient, with
+the same FIXME for an inf or NaN in that memory), where the view's offset and strides are right, and reads the
+source's elements out of it with the source's own strides (a view with the source's nb[0..3], made
+contiguous). A contiguous source, and a source of another type (whose gradient ACC cannot take anyway), keep
+upstream's path.
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp:
+CApiTrainer.AViewOfATensorThatIsNotContiguousGetsTheGradientOfItsOwnElements -- five graphs from ggml ops
+whose gradients are held to a finite difference of the loss. Without the patch (measured one at a time) a
+VIEW of a strided VIEW, the same starting at the second row and a 3-D VIEW of a strided VIEW next to a second
+consumer end the process at that assertion, and a VIEW of a PERMUTE of attention's heads computes six of its
+24 gradient values wrong; a VIEW of a contiguous tensor is the control.
+
+Drop-check on every bump: read the GGML_OP_VIEW case of ggml_compute_backward -- once it maps the view's offset
+and strides onto the source's own layout for a source that is not contiguous, drop the patch.
 ```
