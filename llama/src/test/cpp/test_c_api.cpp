@@ -14472,6 +14472,209 @@ TEST(CApiServer, AStopDoesNotWaitForAResumableStreamWhoseClientLeft) {
         ::testing::ExitedWithCode(0), "");
 }
 
+#ifndef _WIN32
+namespace {
+
+// A client that connects and sends the start of a request header, then nothing. The worker that took the
+// connection reads the rest until the read timeout (--timeout, 3600 s by default), and the server is then stopped.
+// The child process ends with 0 when the stop returned within its deadline; a watchdog ends it with 5 should
+// anything else hang.
+void stop_while_a_client_sends_half_a_header(int port, const std::function<int()> &stop) {
+    std::thread([]() {
+        std::this_thread::sleep_for(std::chrono::seconds(120));
+        std::fprintf(stderr, "the scenario did not end\n");
+        std::fflush(stderr);
+        std::_Exit(5);
+    }).detach();
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    if (fd < 0 || ::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
+        std::fprintf(stderr, "no connection to the server\n");
+        std::fflush(stderr);
+        std::_Exit(2);
+    }
+    const std::string half = "POST /completion HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n";
+    if (::send(fd, half.data(), half.size(), 0) != static_cast<ssize_t>(half.size())) {
+        std::_Exit(2);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(500)); // a worker has taken the connection
+    auto stopped = std::make_shared<std::atomic<int>>(-1);
+    std::thread([stopped, stop]() { stopped->store(stop()); }).detach();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (stopped->load() == -1 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (stopped->load() == -1) {
+        std::fprintf(stderr, "the stop waited for the client that sent half a header\n");
+        std::fflush(stderr);
+        std::_Exit(3);
+    }
+    if (stopped->load() != JLLAMA_STATUS_OK) {
+        std::fprintf(stderr, "the stop failed: %s\n", jllama_last_error());
+        std::fflush(stderr);
+        std::_Exit(4);
+    }
+    ::close(fd);
+}
+
+} // namespace
+
+TEST(CApiServer, AStopDoesNotWaitForAClientThatSentHalfAHeader) {
+    // patches/0058: cpp-httplib reads a request on the worker of its thread pool that took the connection, with the
+    // server's read timeout (llama-server's --timeout), and the HTTP server's stop joins the workers: a client that
+    // sent the start of a request header and then nothing held the stop of a classic or an attached server for the
+    // read timeout. Each scenario runs in a child process.
+    const auto own_model = []() {
+        const std::string path = write_tiny_llama_gguf("jllama-c-api-half-header-stop");
+        const int port = free_loopback_port();
+        const std::string port_text = std::to_string(port);
+        const std::vector<const char *> argv = {"llama-server",   "-m", path.c_str(), "-c",        "64",
+                                                "-ngl",           "0",  "--host",     "127.0.0.1", "--port",
+                                                port_text.c_str()};
+        jllama_server *server = nullptr;
+        if (jllama_server_start(static_cast<int>(argv.size()), argv.data(), &server) != JLLAMA_STATUS_OK) {
+            std::_Exit(6);
+        }
+        httplib::Client health("127.0.0.1", port);
+        for (int i = 0; i < 200; i++) {
+            const auto res = health.Get("/health");
+            if (res && res->status == 200) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        stop_while_a_client_sends_half_a_header(port, [server]() { return jllama_server_stop(server); });
+    };
+    const auto attached_to_a_model = []() {
+        const std::string path = write_tiny_llama_gguf("jllama-c-api-half-header-stop-attached");
+        jllama_model *model = load_tiny(path, {"-c", "64"});
+        if (model == nullptr) {
+            std::_Exit(6);
+        }
+        auto *attached = new AttachedServer(model);
+        const int port = attached->port;
+        jllama_server *server = attached->server;
+        attached->server = nullptr; // the scenario stops it
+        stop_while_a_client_sends_half_a_header(port, [server]() { return jllama_server_stop(server); });
+        jllama_model_free(model);
+    };
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    EXPECT_EXIT(
+        {
+            own_model();
+            std::_Exit(0);
+        },
+        ::testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(
+        {
+            attached_to_a_model();
+            std::_Exit(0);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+
+#ifdef CPPHTTPLIB_SSL_ENABLED
+TEST(CApiServer, AStopOfAServerBehindTlsDoesNotWaitForAClientThatSentHalfABody) {
+    // patches/0058 for TLS connections (process_server_socket_ssl): a client that completed the handshake and sent
+    // half of a request's body held the worker that reads the body for the read timeout, and with it the stop. The
+    // certificate comes from the openssl command, which the test needs.
+    if (std::system("openssl version > /dev/null 2>&1") != 0) {
+        GTEST_SKIP() << "no openssl command for a certificate";
+    }
+    const auto behind_tls = []() {
+        std::thread([]() {
+            std::this_thread::sleep_for(std::chrono::seconds(120));
+            std::fprintf(stderr, "the scenario did not end\n");
+            std::fflush(stderr);
+            std::_Exit(5);
+        }).detach();
+        const std::string path = write_tiny_llama_gguf("jllama-c-api-half-body-tls");
+        const std::filesystem::path dir =
+            std::filesystem::temp_directory_path() / ("jllama-c-api-tls-" + std::to_string(std::random_device{}()));
+        std::filesystem::create_directories(dir);
+        const std::string key = (dir / "key.pem").string();
+        const std::string cert = (dir / "cert.pem").string();
+        const std::string make_cert =
+            "openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 -keyout '" + key + "' -out '" +
+            cert + "' > /dev/null 2>&1";
+        if (std::system(make_cert.c_str()) != 0) {
+            std::_Exit(7);
+        }
+        const int port = free_loopback_port();
+        const std::string port_text = std::to_string(port);
+        const std::vector<const char *> argv = {"llama-server",
+                                                "-m",
+                                                path.c_str(),
+                                                "-c",
+                                                "64",
+                                                "-ngl",
+                                                "0",
+                                                "--host",
+                                                "127.0.0.1",
+                                                "--port",
+                                                port_text.c_str(),
+                                                "--ssl-key-file",
+                                                key.c_str(),
+                                                "--ssl-cert-file",
+                                                cert.c_str()};
+        jllama_server *server = nullptr;
+        if (jllama_server_start(static_cast<int>(argv.size()), argv.data(), &server) != JLLAMA_STATUS_OK) {
+            std::_Exit(6);
+        }
+        bool ready = false;
+        for (int i = 0; i < 200 && !ready; i++) {
+            httplib::SSLClient health("127.0.0.1", port);
+            health.enable_server_certificate_verification(false);
+            const auto res = health.Get("/health");
+            ready = res && res->status == 200;
+            if (!ready) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        }
+        if (!ready) {
+            std::_Exit(8);
+        }
+        // a client that sends 10 of the 100 bytes of its body, then nothing (until its own thread is gone)
+        std::thread([port]() {
+            httplib::SSLClient client("127.0.0.1", port);
+            client.enable_server_certificate_verification(false);
+            client.set_write_timeout(std::chrono::seconds(120));
+            client.Post(
+                "/completion", 100,
+                [](size_t offset, size_t, httplib::DataSink &sink) {
+                    if (offset == 0) {
+                        sink.write("{\"prompt\":", 10);
+                    }
+                    std::this_thread::sleep_for(std::chrono::seconds(120));
+                    return false;
+                },
+                "application/json");
+        }).detach();
+        std::this_thread::sleep_for(std::chrono::milliseconds(800)); // the worker reads the body
+        auto stopped = std::make_shared<std::atomic<int>>(-1);
+        std::thread([stopped, server]() { stopped->store(jllama_server_stop(server)); }).detach();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (stopped->load() == -1 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        if (stopped->load() == -1) {
+            std::fprintf(stderr, "the stop waited for the client that sent half a body\n");
+            std::fflush(stderr);
+            std::_Exit(3);
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::_Exit(stopped->load() == JLLAMA_STATUS_OK ? 0 : 4);
+    };
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    EXPECT_EXIT(behind_tls(), ::testing::ExitedWithCode(0), "");
+}
+#endif
+#endif
+
 TEST(CApiServer, ASingleModelServerWhoseDownloadFailsSaysSoOverModelsSseAndEnds) {
     // The other failure path of a single-model server: the model URL answers 404, held until the SSE
     // client is connected. The stream reports the failed download and then the model unloaded with

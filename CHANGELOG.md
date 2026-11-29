@@ -1384,6 +1384,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   the server waited for that work: a classic server for ever, an attached one until the model's generation
   ended (without a limit under context shift). The stop now cancels the stream sessions first. Guard:
   `CApiServer.AStopDoesNotWaitForAResumableStreamWhoseClientLeft`.
+- **Stopping a `NativeServer` does not wait for a client that sent half a request (`patches/0058`).** A
+  client that connected and sent the start of a request header -- or, behind TLS, half a body -- and then
+  nothing held the stop for the server's read timeout (`--timeout`, 3600 s by default), because
+  cpp-httplib's workers read without looking at the stop. A server read now ends within 100 ms of a stop.
+  Guards: `CApiServer.AStopDoesNotWaitForAClientThatSentHalfAHeader` and
+  `CApiServer.AStopOfAServerBehindTlsDoesNotWaitForAClientThatSentHalfABody`.
 - **`NativeServer.main` ends its process with an error status when llama-server fails.** A model that did
   not load (or a port that could not be bound) ended the worker, and `main` returned normally: the JVM
   exited with 0, so a router that had started it as a model worker read a clean stop and reported the
