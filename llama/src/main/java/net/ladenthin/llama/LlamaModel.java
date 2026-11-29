@@ -766,13 +766,17 @@ public class LlamaModel implements AutoCloseable {
     public ChatResponse chat(ChatRequest request) {
         InferenceParameters params = InferenceParameters.empty().withMessagesJson(request.buildMessagesJson());
         Optional<String> toolsJsonOpt = request.buildToolsJson();
+        Optional<String> toolChoiceFunction = request.getToolChoiceFunction();
+        if (toolChoiceFunction.isPresent()) {
+            // forwarded with or without tools: llama.cpp refuses a function no supplied tool has, which the
+            // Javadoc of ChatRequest.withToolChoiceFunction promises -- dropped, the request was answered as if
+            // nothing had been asked
+            params = params.withToolChoiceFunction(toolChoiceFunction.get());
+        }
         if (toolsJsonOpt.isPresent()) {
             params = params.withToolsJson(toolsJsonOpt.get());
-            Optional<String> toolChoiceFunction = request.getToolChoiceFunction();
             Optional<String> toolChoice = request.getToolChoice();
-            if (toolChoiceFunction.isPresent()) {
-                params = params.withToolChoiceFunction(toolChoiceFunction.get());
-            } else if (toolChoice.isPresent()) {
+            if (!toolChoiceFunction.isPresent() && toolChoice.isPresent()) {
                 params = params.withToolChoice(toolChoice.get());
             }
             Optional<Boolean> parallelToolCalls = request.getParallelToolCalls();

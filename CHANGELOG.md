@@ -1342,6 +1342,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   CheckJNI and fatal under Android's. Each getter is called only while no exception is pending, and
   the request is refused as before. Guard: `VideoDecoderCheckJniIntegrationTest` (a child JVM with
   `-Xcheck:jni`; it printed "JNI call made with exception pending" twice before).
+- **A chat request naming a function without tools is refused, as `ChatRequest` promises.**
+  `LlamaModel.chat()` forwarded `ChatRequest.withToolChoiceFunction(name)` only together with tools, so
+  a request that named a function and supplied none was answered as if nothing had been asked; llama.cpp
+  refuses a named function no supplied tool has (b12731), and `OpenAiCompatServer` answers such a body
+  `400`. The name is forwarded either way now and the request is an `InvalidRequestException`. Guard:
+  `NullArrayArgumentIntegrationTest.aNamedFunctionWithoutToolsIsRefusedNotIgnored` (answered before).
 - **`toString()` of `ModelParameters` and `NativeServer` no longer prints secrets.** Both render
   the argument vector, which ends up in log lines and exception messages, and showed the value of
   `--hf-token` (`ModelParameters.setHfToken`) and of `--api-key` in clear. The value of `--api-key`,
