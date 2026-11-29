@@ -1322,6 +1322,25 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   loaded; the engine, a raw pointer, leaked them (about 12 MB per attempt for the tiny pair, measured),
   and the error read "std::exception" (upstream rethrows it sliced). Guard:
   `CApiTtsLoad.ABackboneWhoseChatTemplateDoesNotParseFailsTheLoadByNameAndLeaksNothing`.
+- **A chat prompt that ends with its media is refused instead of ending the process.** A chat
+  template that renders no text after the last message (`{% for m in messages %}{{ m['content'] }}{% endfor %}`)
+  ends the prompt of a message whose last part is an image with the media marker; the server then
+  evaluated an empty text batch after the image (`GGML_ASSERT(batch.size() > 0)` in
+  `server-context.cpp`) -- the engine refused that only for upstream's raw prompt object, not for the
+  rendered chat prompt. Such a request is `JLLAMA_STATUS_INVALID_REQUEST` (`InvalidRequestException`)
+  on the chat, raw-with-messages and stream paths. Guard:
+  `CApiVisionTemplate.AChatPromptThatEndsWithItsMediaIsRefusedAndTheModelGoesOn`.
+- **A WAV of one sample is refused instead of ending the process** (`patches/0052`). mtmd's helper
+  refused a clip without samples and took one of a single sample, on which `mtmd_tokenize` asserts
+  (`GGML_ASSERT(buf.size() > sizeof(float))`): a one-sample WAV as chat input, in a raw multimodal
+  prompt, as a transcription or as a TTS speaker reference ended the process, for the embedded server
+  at the request of any client. Guards: `CApiAudio.AClipOfOneSampleIsRefusedAndTheModelGoesOn` and
+  `CApiQwen3TtsClone.AReferenceClipOfOneSampleIsTheCallersMistakeAndTheModelGoesOn`.
+- **Stopping a `NativeServer` leaves a quantization of the same process running** (`patches/0053`).
+  Upstream's server frees the llama backend when it stops, and with it ggml's IQ1/IQ2/IQ3 grids: a
+  classic or router server stopped while another thread quantized to an IQ2 type ended the process
+  (SIGSEGV in `iq2_find_best_neighbour_cached`). The embedded server leaves the backend to the host.
+  Guard: `CApiServer.StoppingAnEmbeddedServerLeavesAQuantizationOnAnotherThreadRunning`.
 - **Four checks of the pipeline checked less than they said (review of 2026-11-29).**
   `merge-native-artifacts.sh` read five of the six columns of `natives.csv`, so `kind` was
   "module,no" and the rule that a GPU module directory holds its module, the two lists and the BOM

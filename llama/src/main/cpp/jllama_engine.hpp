@@ -365,8 +365,17 @@ void quantize_to_target(const std::string &input_path, const std::string &output
     if (!prompt.is_string()) {
         throw std::invalid_argument("Multimodal chat prompt must be a string");
     }
+    // A prompt that ends with its media leaves the slot no text token to take the logits from, and the server
+    // ends the process on it (GGML_ASSERT(batch.size() > 0) in update_slots): a template without text after
+    // the last message (a base model's, a user's own) rendered one from a chat whose last part is an image.
+    // Every path that hands media to the worker comes through here.
+    std::string rendered = prompt.get<std::string>();
+    if (string_ends_with(rendered, get_media_marker())) {
+        throw std::invalid_argument("a multimodal prompt must have text after its last media marker (the chat "
+                                    "template renders none after the last message)");
+    }
     task.cli = true;
-    task.cli_prompt = prompt.get<std::string>();
+    task.cli_prompt = std::move(rendered);
     task.cli_files = std::move(files);
     return true;
 }

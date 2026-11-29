@@ -1,0 +1,34 @@
+mtmd-helper : an audio clip of fewer than two samples is refused, not asserted on
+
+mtmd_helper_bitmap_init (tools/mtmd/mtmd-helper.cpp) decodes a WAV, MP3 or FLAC and refuses one that decodes to no
+sample at all, but takes one of a single sample, and mtmd_tokenize asserts on it
+(GGML_ASSERT(buf.size() > sizeof(float)) in tools/mtmd/mtmd.cpp): a one-sample WAV in a chat request's input_audio
+part, a raw multimodal prompt, an audio transcription or a TTS speaker reference ended the process -- for the
+embedded server, at the request of any HTTP client (measured with an ultravox and a Qwen3-A projector and with
+Qwen3-TTS). The helper refuses a clip of fewer than two samples as it refuses one it cannot read, which the server
+answers as an invalid request.
+
+Guards in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiAudio.AClipOfOneSampleIsRefusedAndTheModelGoesOn
+(a chat request with a one-sample WAV is the caller's mistake; an abort of the test process without the patch) and
+CApiQwen3TtsClone.AReferenceClipOfOneSampleIsTheCallersMistakeAndTheModelGoesOn (the same clip as a TTS speaker
+reference).
+
+Drop-check on every bump: read the audio branch of mtmd_helper_bitmap_init_impl and the assertion in mtmd_tokenize --
+once a clip of one sample is refused there or tokenized without the assertion, drop the patch.
+
+diff --git a/tools/mtmd/mtmd-helper.cpp b/tools/mtmd/mtmd-helper.cpp
+--- a/tools/mtmd/mtmd-helper.cpp
++++ b/tools/mtmd/mtmd-helper.cpp
+@@ -453,6 +453,12 @@
+             LOG_ERR("Unable to read WAV audio file from buffer\n");
+             return {nullptr, nullptr};
+         }
++        // jllama: a clip of a single sample passed here, and mtmd_tokenize asserted that the audio holds more than
++        // one float (GGML_ASSERT(buf.size() > sizeof(float))): a one-sample WAV from a request ended the process
++        if (pcmf32.size() < 2) {
++            LOG_ERR("The audio holds fewer than two samples\n");
++            return {nullptr, nullptr};
++        }
+         result = mtmd_bitmap_init_from_audio(pcmf32.size(), placeholder ? nullptr : pcmf32.data());
+         mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());
+         return {result, nullptr};

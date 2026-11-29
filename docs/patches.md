@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**39 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**41 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -61,6 +61,8 @@ match a binary to this page.
 | 0049 | [`0049-ggml-every-gradient-the-backward-pass-stores-is-contiguous.patch`](#0049-ggml-every-gradient-the-backward-pass-stores-is-contiguouspatch) | ggml : every gradient the backward pass stores is contiguous | 1 | 4 |
 | 0050 | [`0050-llama-a-training-step-that-fails-ends-the-epoch-with-its-reason.patch`](#0050-llama-a-training-step-that-fails-ends-the-epoch-with-its-reasonpatch) | llama : a training step that fails ends the epoch with its reason | 4 | 18 |
 | 0051 | [`0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twice.patch`](#0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twicepatch) | ggml-cpu : a work buffer that cannot be allocated is not freed twice | 1 | 1 |
+| 0052 | [`0052-mtmd-helper-an-audio-clip-of-fewer-than-two-samples-is-refused.patch`](#0052-mtmd-helper-an-audio-clip-of-fewer-than-two-samples-is-refusedpatch) | mtmd-helper : an audio clip of fewer than two samples is refused, not asserted on | 1 | 1 |
+| 0053 | [`0053-server-an-embedded-server-leaves-the-hosts-backend-alone-when-it-stops.patch`](#0053-server-an-embedded-server-leaves-the-hosts-backend-alone-when-it-stopspatch) | server : an embedded server leaves the host's backend alone when it stops | 1 | 2 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -1699,4 +1701,57 @@ not take).
 
 Drop-check on every bump: read ggml_backend_cpu_graph_compute in ggml/src/ggml-cpu/ggml-cpu.cpp -- once a failed
 allocation of the work buffer no longer leaves work_data pointing at the deleted one, drop the patch.
+```
+
+## 0052-mtmd-helper-an-audio-clip-of-fewer-than-two-samples-is-refused.patch
+
+**Files (1):** `tools/mtmd/mtmd-helper.cpp`
+
+The patch's own header, verbatim:
+
+```text
+mtmd-helper : an audio clip of fewer than two samples is refused, not asserted on
+
+mtmd_helper_bitmap_init (tools/mtmd/mtmd-helper.cpp) decodes a WAV, MP3 or FLAC and refuses one that decodes to no
+sample at all, but takes one of a single sample, and mtmd_tokenize asserts on it
+(GGML_ASSERT(buf.size() > sizeof(float)) in tools/mtmd/mtmd.cpp): a one-sample WAV in a chat request's input_audio
+part, a raw multimodal prompt, an audio transcription or a TTS speaker reference ended the process -- for the
+embedded server, at the request of any HTTP client (measured with an ultravox and a Qwen3-A projector and with
+Qwen3-TTS). The helper refuses a clip of fewer than two samples as it refuses one it cannot read, which the server
+answers as an invalid request.
+
+Guards in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiAudio.AClipOfOneSampleIsRefusedAndTheModelGoesOn
+(a chat request with a one-sample WAV is the caller's mistake; an abort of the test process without the patch) and
+CApiQwen3TtsClone.AReferenceClipOfOneSampleIsTheCallersMistakeAndTheModelGoesOn (the same clip as a TTS speaker
+reference).
+
+Drop-check on every bump: read the audio branch of mtmd_helper_bitmap_init_impl and the assertion in mtmd_tokenize --
+once a clip of one sample is refused there or tokenized without the assertion, drop the patch.
+```
+
+## 0053-server-an-embedded-server-leaves-the-hosts-backend-alone-when-it-stops.patch
+
+**Files (1):** `tools/server/server.cpp`
+
+The patch's own header, verbatim:
+
+```text
+server : an embedded server leaves the host's backend alone when it stops
+
+Both role functions of tools/server/server.cpp end with a clean_up that calls llama_backend_free(), which frees
+ggml's quantization tables (ggml_quantize_free: the IQ1/IQ2/IQ3 grids). Embedded in a host process the backend is
+the host's: java-llama.cpp's quantizer, trainer and models keep running next to a NativeServer, and a classic or
+router server stopped while an IQ2 quantization ran took the grids from under it (a SIGSEGV in
+iq2_find_best_neighbour_cached, measured right after the server's "cleaning up before exit"). The host owns the
+backend, as it owns common_log (patches/0006), and the embedded server no longer frees it; llama_backend_init stays
+idempotent for both.
+
+Applies after 0006 (g_llama_server_embedded) and 0046 (the clean_up context of the instance).
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp:
+CApiServer.StoppingAnEmbeddedServerLeavesAQuantizationOnAnotherThreadRunning (a router server started and stopped
+while another thread quantizes to IQ2_XXS in a loop; a SIGSEGV of the test process without the patch).
+
+Drop-check on every bump: the two clean_up lambdas of server_run_router and server_run_instance -- once they no
+longer free the backend (or upstream leaves that to the caller), drop the patch; it is jllama's own otherwise.
 ```

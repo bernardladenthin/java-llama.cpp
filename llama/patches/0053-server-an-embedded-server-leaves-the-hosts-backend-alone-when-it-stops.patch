@@ -1,0 +1,48 @@
+server : an embedded server leaves the host's backend alone when it stops
+
+Both role functions of tools/server/server.cpp end with a clean_up that calls llama_backend_free(), which frees
+ggml's quantization tables (ggml_quantize_free: the IQ1/IQ2/IQ3 grids). Embedded in a host process the backend is
+the host's: java-llama.cpp's quantizer, trainer and models keep running next to a NativeServer, and a classic or
+router server stopped while an IQ2 quantization ran took the grids from under it (a SIGSEGV in
+iq2_find_best_neighbour_cached, measured right after the server's "cleaning up before exit"). The host owns the
+backend, as it owns common_log (patches/0006), and the embedded server no longer frees it; llama_backend_init stays
+idempotent for both.
+
+Applies after 0006 (g_llama_server_embedded) and 0046 (the clean_up context of the instance).
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp:
+CApiServer.StoppingAnEmbeddedServerLeavesAQuantizationOnAnotherThreadRunning (a router server started and stopped
+while another thread quantizes to IQ2_XXS in a loop; a SIGSEGV of the test process without the patch).
+
+Drop-check on every bump: the two clean_up lambdas of server_run_router and server_run_instance -- once they no
+longer free the backend (or upstream leaves that to the caller), drop the patch; it is jllama's own otherwise.
+
+diff --git a/tools/server/server.cpp b/tools/server/server.cpp
+--- a/tools/server/server.cpp
++++ b/tools/server/server.cpp
+@@ -629,7 +629,12 @@
+             models_routes->models.unload_all();
+         }
+         mcp_mgr.shutdown();
+-        llama_backend_free();
++        // [jllama] embedded, the backend is the host's: llama_backend_free() frees the quantization tables
++        // (ggml_quantize_free) a quantizer of the same process may be using -- a SIGSEGV in
++        // iq2_find_best_neighbour_cached when a NativeServer stopped next to an IQ2 quantization
++        if (!g_llama_server_embedded.load()) {
++            llama_backend_free();
++        }
+     };
+ 
+     if (!ctx_http.start()) {
+@@ -745,7 +750,10 @@
+         ctx_http.stop();
+         ctx_server.terminate();
+         mcp_mgr.shutdown();
+-        llama_backend_free();
++        // [jllama] embedded, the backend is the host's (see the router's clean_up above)
++        if (!g_llama_server_embedded.load()) {
++            llama_backend_free();
++        }
+     };
+ 
+     // [jllama] before a failed download or load stops the HTTP server: let the SSE clients send the

@@ -2816,6 +2816,48 @@ std::vector<std::string> leftovers_of(const std::string &path) {
 
 } // namespace
 
+TEST(CApiVisionTemplate, AChatPromptThatEndsWithItsMediaIsRefusedAndTheModelGoesOn) {
+    // A template without text after the last message (a base model's, a user's own) renders a prompt that
+    // ends with the image's marker: the slot then has no text token to take the logits from, and the server
+    // ended the process (GGML_ASSERT(batch.size() > 0) in update_slots). The raw prompt object was refused
+    // already; the chat path and the raw path with messages are now too, before the task is posted.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-vision-bare-template");
+    const std::string mmproj = write_tiny_mmproj_gguf();
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(mmproj.empty());
+    jllama_model *model = load_tiny(path, {"--mmproj", mmproj, "--jinja", "--chat-template",
+                                           "{% for m in messages %}{{ m['content'] }}{% endfor %}"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const json image_part = {{"type", "image_url"},
+                             {"image_url", {{"url", std::string("data:image/png;base64,") + TINY_PNG_BASE64}}}};
+    const json ends_with_image = json::array(
+        {json{{"role", "user"}, {"content", json::array({json{{"type", "text"}, {"text", "look"}}, image_part})}}});
+    const json request = {{"messages", ends_with_image}, {"n_predict", 2}, {"temperature", 0}};
+    Owned chat;
+    EXPECT_EQ(jllama_chat_completions(model, request.dump().c_str(), &chat.s), JLLAMA_STATUS_INVALID_REQUEST);
+    EXPECT_NE(std::string(jllama_last_error()).find("after its last media"), std::string::npos) << jllama_last_error();
+    Owned raw;
+    EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &raw.s), JLLAMA_STATUS_INVALID_REQUEST);
+    int task = -1;
+    EXPECT_EQ(jllama_chat_completions_stream_request(model, request.dump().c_str(), &task),
+              JLLAMA_STATUS_INVALID_REQUEST);
+    // text after the image: answered
+    const json text_after =
+        json::array({json{{"role", "user"},
+                          {"content", json::array({json{{"type", "text"}, {"text", "look"}}, image_part,
+                                                   json{{"type", "text"}, {"text", " now"}}})}}});
+    Owned answered;
+    EXPECT_EQ(
+        jllama_chat_completions(
+            model, json{{"messages", text_after}, {"n_predict", 2}, {"temperature", 0}}.dump().c_str(), &answered.s),
+        JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(mmproj, ignored);
+}
+
 // llama-quant writes its output with an ofstream, which truncates the file it names before it reads a byte
 // of the input: an output that is the input truncated the model being read, and the quantizer read pages
 // that were gone (SIGBUS, the input destroyed). Refused by name, as upstream's llama-quantize does.
@@ -4348,6 +4390,55 @@ TEST(CApiAudio, AStackStrideThatIsAPowerOfTwoAbortsTheProcess) {
     // llama.cpp counts and builds the same rows; then the count above says which of the two it chose.
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
     EXPECT_DEATH(embeddings_of_a_chunk(16, 8), "Invalid number of output tokens");
+}
+
+TEST(CApiAudio, AClipOfOneSampleIsRefusedAndTheModelGoesOn) {
+    // mtmd's helper took a WAV of a single sample and mtmd_tokenize asserted that the audio holds more than one
+    // float (GGML_ASSERT(buf.size() > sizeof(float))): a one-sample clip from a request ended the process
+    // (patches/0052). Refused as the caller's mistake, on the chat path and the raw prompt object alike.
+    tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-audio-one-sample";
+    spec.n_ctx_train = 512;
+    const std::string path = write_tiny_llama_gguf(spec);
+    const std::string mmproj = write_tiny_audio_mmproj_gguf();
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(mmproj.empty());
+    jllama_model *model = load_tiny(path, {"--mmproj", mmproj, "-c", "512"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const std::string one_sample = base64_of(jllama_tts::pcm_to_wav16_bytes(std::vector<float>{0.25f}, 16000));
+    const json chat = {
+        {"messages",
+         json::array({{{"role", "user"},
+                       {"content", json::array({{{"type", "text"}, {"text", "What is this?"}},
+                                                {{"type", "input_audio"},
+                                                 {"input_audio", {{"data", one_sample}, {"format", "wav"}}}}})}}})},
+        {"max_tokens", 2},
+        {"temperature", 0}};
+    Owned refused;
+    EXPECT_EQ(jllama_chat_completions(model, chat.dump().c_str(), &refused.s), JLLAMA_STATUS_INVALID_REQUEST);
+    Owned meta;
+    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    const std::string marker = json::parse(meta.str()).value("media_marker", std::string());
+    const json raw = {
+        {"prompt", {{"prompt_string", "hear " + marker + " now"}, {"multimodal_data", json::array({one_sample})}}},
+        {"n_predict", 1}};
+    Owned raw_refused;
+    EXPECT_EQ(jllama_completions(model, raw.dump().c_str(), &raw_refused.s), JLLAMA_STATUS_INVALID_REQUEST);
+    // a clip of two samples does not end the process either, and a tenth of a second is answered
+    const std::string two_samples = base64_of(jllama_tts::pcm_to_wav16_bytes(std::vector<float>{0.25f, -0.25f}, 16000));
+    json two = raw;
+    two["prompt"]["multimodal_data"] = json::array({two_samples});
+    Owned two_answer;
+    (void)jllama_completions(model, two.dump().c_str(), &two_answer.s);
+    json tenth = raw;
+    tenth["prompt"]["multimodal_data"] =
+        json::array({base64_of(jllama_tts::pcm_to_wav16_bytes(std::vector<float>(1600, 0.25f), 16000))});
+    Owned answered;
+    EXPECT_EQ(jllama_completions(model, tenth.dump().c_str(), &answered.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(mmproj, ignored);
 }
 
 TEST(CApiAudio, AModelWithAnAudioProjectorHearsAClipInAPrompt) {
@@ -6817,6 +6908,52 @@ TEST(CApiSlotFiles, ASlidingWindowModelsSlotFileCarriesItsContextCheckpoints) {
 // ---------------------------------------------------------------------------
 
 #ifdef JLLAMA_HAS_NATIVE_SERVER
+TEST(CApiServer, StoppingAnEmbeddedServerLeavesAQuantizationOnAnotherThreadRunning) {
+    // The server's clean_up called llama_backend_free(), which frees ggml's quantization tables: a NativeServer
+    // stopped while an IQ2 quantization ran on another thread of the same process ended it (SIGSEGV in
+    // iq2_find_best_neighbour_cached, measured). patches/0053 leaves the host's backend alone.
+    tiny_model_spec spec = tiny_model_spec::wide(256, "jllama-c-api-server-quantize");
+    spec.n_layer = 1;
+    const std::string model = write_tiny_llama_gguf(spec);
+    const std::string imatrix = write_tiny_imatrix_gguf(spec);
+    ASSERT_FALSE(model.empty());
+    ASSERT_FALSE(imatrix.empty());
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / ("jllama-c-api-models-q-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir);
+    const std::string models_dir = dir.string();
+    std::atomic<bool> done{false};
+    std::atomic<int> quantized{0};
+    std::atomic<int> failed{0};
+    std::thread quantizer([&] {
+        const std::string out = model + ".iq2.gguf";
+        while (!done.load()) {
+            if (jllama_quantize_imatrix(model.c_str(), out.c_str(), /*IQ2_XXS*/ 19, 2, false, imatrix.c_str()) ==
+                JLLAMA_STATUS_OK) {
+                quantized++;
+            } else {
+                failed++;
+            }
+        }
+        std::remove(out.c_str());
+    });
+    const char *argv[] = {"llama-server", "--host", "127.0.0.1", "--port", "0", "--models-dir", models_dir.c_str()};
+    for (int round = 0; round < 6; ++round) {
+        jllama_server *server = nullptr;
+        ASSERT_EQ(jllama_server_start(7, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK) << jllama_last_error();
+    }
+    done.store(true);
+    quantizer.join();
+    EXPECT_GT(quantized.load(), 0);
+    EXPECT_EQ(failed.load(), 0) << jllama_last_error();
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+    std::filesystem::remove(model, ignored);
+    std::filesystem::remove(imatrix, ignored);
+}
+
 TEST(CApiServer, TheEmbeddedServerStartsInRouterModeAndStops) {
     const std::filesystem::path dir =
         std::filesystem::temp_directory_path() / ("jllama-c-api-models-" + std::to_string(std::random_device{}()));
@@ -16871,6 +17008,36 @@ TEST(CApiQwen3TtsClone, AnImageAsTheSpeakerReferenceIsTheCallersMistake) {
     jllama_bytes_free(wav);
     jllama_tts_free(tts);
     for (const std::string &p : {backbone, mmproj, png}) {
+        std::remove(p.c_str());
+    }
+}
+
+TEST(CApiQwen3TtsClone, AReferenceClipOfOneSampleIsTheCallersMistakeAndTheModelGoesOn) {
+    // a one-sample WAV reached mtmd_tokenize, which asserted that the audio holds more than one float and
+    // ended the process (patches/0052 refuses it in mtmd's helper, as a clip it cannot read)
+    const std::string backbone = jllama_test::write_tiny_qwen3tts_gguf("jllama-qwen3tts-clone-one-sample");
+    const std::string mmproj =
+        jllama_test::write_tiny_qwen3tts_mmproj_gguf("jllama-qwen3tts-clone-one-sample-mmproj", true);
+    jllama_tts_model *tts = nullptr;
+    ASSERT_EQ(jllama_tts_load(backbone.c_str(), mmproj.c_str(), 0, 2, &tts), JLLAMA_STATUS_OK) << jllama_last_error();
+    const std::string clip = (std::filesystem::temp_directory_path() / "jllama-qwen3tts-one-sample.wav").string();
+    const std::vector<uint8_t> one_sample = jllama_tts::pcm_to_wav16_bytes(std::vector<float>{0.25f}, 16000);
+    write_bytes(clip, std::string(one_sample.begin(), one_sample.end()));
+    jllama_tts_options options;
+    jllama_tts_options_init(&options);
+    options.max_frames = 10;
+    options.speaker_reference_path = clip.c_str();
+    unsigned char *wav = nullptr;
+    size_t length = 0;
+    EXPECT_EQ(jllama_tts_synthesize_options(tts, "hello", &options, &wav, &length), JLLAMA_STATUS_INVALID_REQUEST)
+        << jllama_last_error();
+    EXPECT_NE(std::string(jllama_last_error()).find("speaker reference"), std::string::npos) << jllama_last_error();
+    options.speaker_reference_path = nullptr;
+    ASSERT_EQ(jllama_tts_synthesize_options(tts, "hello", &options, &wav, &length), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    jllama_bytes_free(wav);
+    jllama_tts_free(tts);
+    for (const std::string &p : {backbone, mmproj, clip}) {
         std::remove(p.c_str());
     }
 }
