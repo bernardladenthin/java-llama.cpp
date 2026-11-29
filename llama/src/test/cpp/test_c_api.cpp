@@ -5041,6 +5041,162 @@ TEST(CApiZaya1, TwoSlotsAtOnceAnswerAsEachAlone) {
     std::filesystem::remove(path, ignored);
 }
 
+// MiniCPM5 MoE (b12847, #32644): llama attention whose output is gated by sigmoid(attn_gate x) before the output
+// projection, a leading dense block and experts behind a sigmoid router with a selection bias and a shared expert.
+TEST(CApiMiniCpm5Moe, AMiniCpm5MoeModelAnswersAndRestoresItsSlot) {
+    // The generator's MiniCPM5 MoE has to load -- every tensor in the layout upstream's loader asks for, the dense
+    // layer 0 without experts --, answer, answer the same over the cached prompt, and the same from a slot saved,
+    // erased and restored.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::minicpm5_moe("jllama-c-api-minicpm5"));
+    ASSERT_FALSE(path.empty());
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / ("jllama-slots-minicpm5-" + std::to_string(std::random_device{}()));
+    ASSERT_TRUE(std::filesystem::create_directories(dir));
+    jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string()});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+
+    Owned meta;
+    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(json::parse(meta.str()).at("architecture").get<std::string>(), "minicpm5_moe") << meta.str();
+
+    const auto answer = [model]() {
+        Owned completion;
+        const std::string request = R"({"prompt":"Hello there","temperature":0,"n_predict":16})";
+        EXPECT_EQ(jllama_completions(model, request.c_str(), &completion.s), JLLAMA_STATUS_OK) << jllama_last_error();
+        return completion.s != nullptr ? json::parse(completion.str()) : json::object();
+    };
+    const auto timing = [](const json &response, const char *key) { return response.at("timings").at(key).get<int>(); };
+    const json first = answer();
+    EXPECT_FALSE(first.at("content").get<std::string>().empty());
+    const json second = answer();
+    const json third = answer();
+    EXPECT_GT(timing(second, "cache_n"), 0) << second.dump();
+    EXPECT_EQ(timing(third, "cache_n"), timing(second, "cache_n")) << third.dump();
+    EXPECT_EQ(second.at("content"), third.at("content")); // both over the cached prompt
+
+    Owned saved;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "minicpm5.bin", &saved.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const json saved_json = json::parse(saved.str());
+    EXPECT_GT(saved_json.at("n_written").get<size_t>(), 0u);
+    Owned erased;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 0, nullptr, &erased.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    Owned restored;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "minicpm5.bin", &restored.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(json::parse(restored.str()).at("n_read").get<size_t>(), saved_json.at("n_written").get<size_t>());
+    const json after_restore = answer();
+    EXPECT_EQ(timing(after_restore, "cache_n"), timing(third, "cache_n")) << after_restore.dump();
+    EXPECT_EQ(after_restore.at("content"), third.at("content"));
+
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove_all(dir, ignored);
+}
+
+TEST(CApiMiniCpm5Moe, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
+    // The experts of a token are chosen from its own router scores whatever else is in the batch, and the gate is
+    // per token: the prompt evaluated whole and one token at a time (-ub 1) give the same answer and the same
+    // probabilities of its first token up to rounding.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::minicpm5_moe("jllama-c-api-minicpm5-ubatch"));
+    ASSERT_FALSE(path.empty());
+    const json request = {{"prompt", "Yellow paint, how are you"},
+                          {"n_predict", 6},
+                          {"temperature", 0},
+                          {"n_probs", 3},
+                          {"ignore_eos", true},
+                          {"cache_prompt", false}};
+    std::vector<json> answers;
+    for (const std::vector<std::string> extra : {std::vector<std::string>{}, std::vector<std::string>{"-ub", "1"}}) {
+        jllama_model *model = load_tiny(path, extra);
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        Owned response;
+        ASSERT_EQ(jllama_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        answers.push_back(json::parse(response.str()));
+        jllama_model_free(model);
+    }
+    EXPECT_EQ(answers[0].at("content"), answers[1].at("content"));
+    const json &batched = answers[0].at("completion_probabilities").at(0).at("top_logprobs");
+    const json &stepped = answers[1].at("completion_probabilities").at(0).at("top_logprobs");
+    ASSERT_EQ(batched.size(), stepped.size());
+    for (size_t i = 0; i < batched.size(); ++i) {
+        EXPECT_EQ(batched[i].at("id"), stepped[i].at("id")) << i;
+        EXPECT_NEAR(batched[i].at("logprob").get<double>(), stepped[i].at("logprob").get<double>(), 1e-3) << i;
+    }
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiMiniCpm5Moe, TwoSlotsAtOnceAnswerAsEachAlone) {
+    // Two requests on two slots are decoded in one batch: their tokens are routed to the experts together, each
+    // sequence attends to its own KV rows. Compared by the probabilities of the answers, which tell the prompts
+    // apart where the random model's text may not.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::minicpm5_moe("jllama-c-api-minicpm5-slots"));
+    ASSERT_FALSE(path.empty());
+    const std::vector<std::string> prompts = {"Hello there, how are you", "Yellow paint, how are you"};
+    const auto request = [](const std::string &prompt) {
+        return json{{"prompt", prompt}, {"n_predict", 4},     {"temperature", 0},
+                    {"n_probs", 3},     {"ignore_eos", true}, {"cache_prompt", false}}
+            .dump();
+    };
+    const auto logprobs = [](const Owned &response) {
+        std::vector<double> out;
+        const json steps = json::parse(response.str()).at("completion_probabilities");
+        for (size_t s = 0; s < steps.size(); ++s) {
+            for (const json &top : steps[s].at("top_logprobs")) {
+                out.push_back(top.at("logprob").get<double>());
+            }
+        }
+        return out;
+    };
+    std::vector<std::vector<double>> alone;
+    {
+        jllama_model *model = load_tiny(path, {"-c", "128"});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        for (const std::string &prompt : prompts) {
+            Owned response;
+            ASSERT_EQ(jllama_completions(model, request(prompt).c_str(), &response.s), JLLAMA_STATUS_OK)
+                << jllama_last_error();
+            alone.push_back(logprobs(response));
+        }
+        jllama_model_free(model);
+    }
+    ASSERT_EQ(alone[0].size(), 12u); // 4 steps of 3
+    ASSERT_EQ(alone[1].size(), 12u);
+    double apart = 0.0;
+    for (size_t i = 0; i < alone[0].size(); ++i) {
+        apart = std::max(apart, std::fabs(alone[0][i] - alone[1][i]));
+    }
+    EXPECT_GT(apart, 1e-3) << "the two prompts are answered with other probabilities";
+
+    jllama_model *model = load_tiny(path, {"-c", "128", "-np", "2"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    std::vector<Owned> together(prompts.size());
+    std::vector<jllama_status> status(prompts.size(), JLLAMA_STATUS_ERROR);
+    std::vector<std::thread> threads;
+    for (size_t i = 0; i < prompts.size(); ++i) {
+        threads.emplace_back(
+            [&, i]() { status[i] = jllama_completions(model, request(prompts[i]).c_str(), &together[i].s); });
+    }
+    for (auto &thread : threads) {
+        thread.join();
+    }
+    for (size_t p = 0; p < prompts.size(); ++p) {
+        ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p;
+        const std::vector<double> got = logprobs(together[p]);
+        ASSERT_EQ(got.size(), alone[p].size()) << p;
+        for (size_t i = 0; i < got.size(); ++i) {
+            EXPECT_NEAR(got[i], alone[p][i], 1e-3) << "prompt " << p << ", value " << i;
+        }
+    }
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 // Inkling 2 (b12406, #32217) through the server, on the random model of write_tiny_inkling2_gguf(): a
 // hybrid memory of KV rows with their relative positions (the attention has no RoPE; a learned bias
 // over the distance carries the positions) and a recurrent state per sequence (the last three inputs
@@ -16773,6 +16929,7 @@ TEST(CApiTrainer, AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAnd
         {"gemma4", tiny_model_spec::gemma4(8, "jllama-c-api-train-gemma4"), "GEGLU"},
         {"qwen3next", tiny_model_spec::qwen3next("jllama-c-api-train-qwen3next"), "MUL_MAT_ID"},
         {"zaya1", tiny_model_spec::zaya1("jllama-c-api-train-zaya1"), "MUL_MAT_ID"},
+        {"minicpm5_moe", tiny_model_spec::minicpm5_moe("jllama-c-api-train-minicpm5"), "MUL_MAT_ID"},
         {"cohere2", tiny_model_spec::swa(16, "jllama-c-api-train-cohere2"), "NORM"},
     };
     const std::filesystem::path dir = fresh_dir("jllama-c-api-train-refused");

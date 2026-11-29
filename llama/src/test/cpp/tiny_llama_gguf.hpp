@@ -351,6 +351,19 @@ struct tiny_model_spec {
         return spec;
     }
 
+    // MiniCPM5 MoE (b12847): llama attention whose output is gated by sigmoid(attn_gate x) before the output
+    // projection, a leading dense block (layer 0) and a mixture of four experts behind a sigmoid router with a
+    // selection bias (exp_probs_b) and a shared expert (layer 1). Top-2 routing, 2 kv heads.
+    static tiny_model_spec minicpm5_moe(const std::string &prefix = "jllama-minicpm5-moe") {
+        tiny_model_spec spec;
+        spec.prefix = prefix;
+        spec.arch = "minicpm5_moe";
+        spec.n_head_kv = 2;
+        spec.n_expert = 4;
+        spec.n_expert_used = 2;
+        return spec;
+    }
+
     // A decision model of type "openjev" (see decision_type).
     static tiny_model_spec decision(const std::string &prefix = "jllama-decision") {
         tiny_model_spec spec;
@@ -389,6 +402,7 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     const bool zaya1 = spec.arch == "zaya1";
     const bool domyn = spec.arch == "domynedge";
     const bool gemma4 = spec.arch == "gemma4";
+    const bool minicpm5 = spec.arch == "minicpm5_moe";
     constexpr int SSM_CONV = 4, SSM_STATE = 8, SSM_DT_RANK = 4;
     constexpr int ZAYA_CONV = 2;         // the only kernel llama.cpp's CCA takes
     const int ZAYA_ROUTER = spec.n_embd; // the router's hidden width, as upstream's own arch test has it
@@ -441,6 +455,13 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         gguf_set_val_u32(g, (a + ".ssm.time_step_rank").c_str(), GDN_HEADS);
         gguf_set_val_u32(g, (a + ".ssm.group_count").c_str(), GDN_HEADS);
         gguf_set_val_u32(g, (a + ".full_attention_interval").c_str(), 2);
+    }
+    if (minicpm5) {
+        gguf_set_val_u32(g, (a + ".leading_dense_block_count").c_str(), 1);
+        gguf_set_val_u32(g, (a + ".expert_feed_forward_length").c_str(), static_cast<uint32_t>(spec.n_ff));
+        gguf_set_val_u32(g, (a + ".expert_shared_count").c_str(), 1);
+        gguf_set_val_f32(g, (a + ".expert_weights_scale").c_str(), 2.0f);
+        gguf_set_val_bool(g, (a + ".expert_weights_norm").c_str(), true);
     }
     if (zaya1) {
         gguf_set_val_u32(g, (a + ".ssm.conv_kernel").c_str(), ZAYA_CONV);
@@ -862,6 +883,10 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
             matrix(to, p + "attn_v.weight", {spec.n_embd, spec.n_head_kv * spec.head_dim});
         }
         matrix(to, p + "attn_output.weight", {spec.n_head * spec.head_dim, spec.n_embd});
+        if (minicpm5) {
+            // the attention output's gate, sigmoid(attn_gate x), applied before the output projection
+            matrix(to, p + "attn_gate.weight", {spec.n_embd, spec.n_head * spec.head_dim});
+        }
         if (spec.cache_scales) {
             // constants, so the random weights are those of the same model without scales
             for (const auto &scale : {std::pair<const char *, float>{"attn_k.k_scale", spec.k_cache_scale},
@@ -875,12 +900,19 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         if (!cohere2) {
             add_random_tensor(to, ctx, rng, p + "ffn_norm.weight", {spec.n_embd}, 1.0f);
         }
-        if (spec.n_expert > 0) {
+        if (spec.n_expert > 0 && !(minicpm5 && il == 0)) { // minicpm5_moe's layer 0 is its leading dense block
             // the router needs spread-out logits, or every token takes the same experts
             add_random_tensor(to, ctx, rng, p + "ffn_gate_inp.weight", {spec.n_embd, spec.n_expert}, 1.0f);
             matrix(to, p + "ffn_gate_exps.weight", {spec.n_embd, spec.n_ff, spec.n_expert});
             matrix(to, p + "ffn_down_exps.weight", {spec.n_ff, spec.n_embd, spec.n_expert});
             matrix(to, p + "ffn_up_exps.weight", {spec.n_embd, spec.n_ff, spec.n_expert});
+            if (minicpm5) {
+                // the selection bias of the sigmoid router, and one shared expert (expert_shared_count)
+                add_random_tensor(to, ctx, rng, p + "exp_probs_b.bias", {spec.n_expert}, 0.1f);
+                matrix(to, p + "ffn_gate_shexp.weight", {spec.n_embd, spec.n_ff});
+                matrix(to, p + "ffn_up_shexp.weight", {spec.n_embd, spec.n_ff});
+                matrix(to, p + "ffn_down_shexp.weight", {spec.n_ff, spec.n_embd});
+            }
             continue;
         }
         matrix(to, p + "ffn_gate.weight", {spec.n_embd, spec.n_ff});
