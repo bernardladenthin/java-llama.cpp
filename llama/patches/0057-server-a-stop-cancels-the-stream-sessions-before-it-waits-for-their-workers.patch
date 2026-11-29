@@ -1,0 +1,60 @@
+server : a stop cancels the stream sessions before it waits for their workers
+
+A streamed response with an X-Conversation-Id header is resumable (tools/server/server-stream.cpp): its
+generation is teed into a stream session, and when the client leaves, the HTTP worker that answered it drains
+the rest of the generation into the session (server_res_spipe::on_complete) until the generation ends or the
+session is cancelled. The WebUI sends the header. On a stop, stream_session_manager::stop_gc() finalized the live
+sessions -- which wakes their readers -- but did not cancel them, and the HTTP server's stop waits for its
+workers: a single-model server whose client had left during such a stream waited for ever (its generation ends
+with the task queue, so the draining worker's reader never got another result), and one attached to a loaded
+model (java-llama.cpp's patches/0007) waited until the model's generation ended, without a limit when the
+request asked for no token limit and the context shifts.
+
+stop_gc() now cancels every live session before it finalizes it, so a draining worker stops at its next poll of
+the session; and the attached server's shutdown handler stops the session manager before the HTTP server, whose
+stop it would otherwise wait for first (the single-model server's clean_up() already stops the session manager
+before the HTTP server).
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp:
+CApiServer.AStopDoesNotWaitForAResumableStreamWhoseClientLeft (a streamed /completion with the header, the client
+gone after its first chunk, then the stop, in child processes with deadlines; both the single-model and the
+attached server waited more than 20 s without the patch).
+
+Drop-check on every bump: read stream_session_manager::stop_gc() -- once it cancels the sessions it takes, drop
+the server-stream.cpp hunks; the attach hunk goes with patches/0007's handler.
+
+diff --git a/tools/server/server-stream.cpp b/tools/server/server-stream.cpp
+--- a/tools/server/server-stream.cpp
++++ b/tools/server/server-stream.cpp
+@@ -338,7 +338,9 @@
+             gc_thread.join();
+         }
+     }
+-    // finalize all live sessions so no reader ever hangs
++    // cancel and finalize all live sessions so no reader ever hangs, and no producer either: a resumable
++    // stream whose client left keeps draining its generation into the session (server_res_spipe::on_complete)
++    // until the session is cancelled, and the HTTP server's stop waits for that worker
+     std::vector<stream_session_ptr> snapshot;
+     {
+         std::unique_lock<std::shared_mutex> lock(map_mu);
+@@ -349,6 +351,7 @@
+         sessions.clear();
+     }
+     for (auto & s : snapshot) {
++        s->cancel();
+         s->finalize();
+     }
+ }
+diff --git a/tools/server/server.cpp b/tools/server/server.cpp
+--- a/tools/server/server.cpp
++++ b/tools/server/server.cpp
+@@ -1106,6 +1106,9 @@
+     ctx_http.is_ready.store(true);
+ 
+     llama_server_set_shutdown_handler([&](int) {
++        // [jllama] cancel the stream sessions before the HTTP server stops: its stop waits for a worker that
++        // drains a resumable stream into its session, and the model's generation goes on after the stop
++        server_stream_session_manager_stop();
+         ctx_http.stop();
+     });
+ 

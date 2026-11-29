@@ -14361,6 +14361,117 @@ TEST(CApiServer, TheExitCodeIsMinusOneWhileTheServerRunsAndForNull) {
     std::filesystem::remove_all(dir, ec);
 }
 
+namespace {
+
+// A streamed completion with an X-Conversation-Id -- a resumable stream, which the WebUI asks for -- whose
+// client reads its first chunk and leaves. The stream keeps producing into its session (that is what makes it
+// resumable), and the server is then stopped. The child process ends with 0 when the stop returned within its
+// deadline; a watchdog ends it with 5 should anything else hang.
+void stop_after_a_resumable_stream_whose_client_left(int port, const std::function<int()> &stop) {
+    std::thread([]() {
+        std::this_thread::sleep_for(std::chrono::seconds(120));
+        std::fprintf(stderr, "the scenario did not end\n");
+        std::fflush(stderr);
+        std::_Exit(5);
+    }).detach();
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(std::chrono::seconds(30));
+    const std::string body = R"({"prompt": "hello", "n_predict": -1, "stream": true, "ignore_eos": true})";
+    bool got = false;
+    const httplib::Headers headers = {{"X-Conversation-Id", "jllama-resumable-stream"}};
+    client.Post(
+        "/completion", headers, body.size(),
+        [&body](size_t offset, size_t length, httplib::DataSink &sink) {
+            sink.write(body.data() + offset, length);
+            return true;
+        },
+        "application/json",
+        [&got](const char *, size_t) {
+            got = true;
+            return false; // the client leaves after its first chunk
+        },
+        nullptr);
+    if (!got) {
+        std::fprintf(stderr, "no chunk before the client left\n");
+        std::fflush(stderr);
+        std::_Exit(2);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(500)); // the session keeps producing
+    auto stopped = std::make_shared<std::atomic<int>>(-1);
+    std::thread([stopped, stop]() { stopped->store(stop()); }).detach();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (stopped->load() == -1 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (stopped->load() == -1) {
+        std::fprintf(stderr, "the stop waited for the stream whose client left\n");
+        std::fflush(stderr);
+        std::_Exit(3);
+    }
+    if (stopped->load() != JLLAMA_STATUS_OK) {
+        std::fprintf(stderr, "the stop failed: %s\n", jllama_last_error());
+        std::fflush(stderr);
+        std::_Exit(4);
+    }
+}
+
+} // namespace
+
+TEST(CApiServer, AStopDoesNotWaitForAResumableStreamWhoseClientLeft) {
+    // A worker of the HTTP server that answered a resumable stream drains the generation into its session after
+    // the client left (server_res_spipe::on_complete) until the session is cancelled, and the stop finalized the
+    // sessions without cancelling them: the stop then waited for the worker -- for ever on a server that loads its
+    // own model (its generation ends with the queue), until the generation ended on one attached to a model. With
+    // context shift and no token limit it does not end. Each scenario runs in a child process.
+    const auto own_model = []() {
+        const std::string path = write_tiny_llama_gguf("jllama-c-api-resumable-stop");
+        const int port = free_loopback_port();
+        const std::string port_text = std::to_string(port);
+        const std::vector<const char *> argv = {
+            "llama-server", "-m", path.c_str(), "-c",        "256",    "--context-shift", "-ngl", "0",
+            "-np",          "1",  "--host",     "127.0.0.1", "--port", port_text.c_str()};
+        jllama_server *server = nullptr;
+        if (jllama_server_start(static_cast<int>(argv.size()), argv.data(), &server) != JLLAMA_STATUS_OK) {
+            std::_Exit(6);
+        }
+        httplib::Client health("127.0.0.1", port);
+        for (int i = 0; i < 200; i++) {
+            const auto res = health.Get("/health");
+            if (res && res->status == 200) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        stop_after_a_resumable_stream_whose_client_left(port, [server]() { return jllama_server_stop(server); });
+    };
+    const auto attached_to_a_model = []() {
+        const std::string path = write_tiny_llama_gguf("jllama-c-api-resumable-stop-attached");
+        jllama_model *model = load_tiny(path, {"-c", "256", "--context-shift"});
+        if (model == nullptr) {
+            std::_Exit(6);
+        }
+        auto *attached = new AttachedServer(model);
+        const int port = attached->port;
+        jllama_server *server = attached->server;
+        attached->server = nullptr; // the scenario stops it
+        stop_after_a_resumable_stream_whose_client_left(port, [server]() { return jllama_server_stop(server); });
+        jllama_model_free(model);
+    };
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    EXPECT_EXIT(
+        {
+            own_model();
+            std::_Exit(0);
+        },
+        ::testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(
+        {
+            attached_to_a_model();
+            std::_Exit(0);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+
 TEST(CApiServer, ASingleModelServerWhoseDownloadFailsSaysSoOverModelsSseAndEnds) {
     // The other failure path of a single-model server: the model URL answers 404, held until the SSE
     // client is connected. The stream reports the failed download and then the model unloaded with

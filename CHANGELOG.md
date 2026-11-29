@@ -1378,6 +1378,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   layout of the source's memory and read back with the source's strides. Guard:
   `CApiTrainer.AViewOfATensorThatIsNotContiguousGetsTheGradientOfItsOwnElements` (three of its graphs end
   the process without the patch, one computes six of 24 gradient values wrong).
+- **Stopping a `NativeServer` does not wait for a resumable stream whose client left (`patches/0057`).**
+  A streamed response requested with an `X-Conversation-Id` header -- the WebUI sends one -- keeps
+  generating into its stream session after the client leaves, so that it can be resumed, and the stop of
+  the server waited for that work: a classic server for ever, an attached one until the model's generation
+  ended (without a limit under context shift). The stop now cancels the stream sessions first. Guard:
+  `CApiServer.AStopDoesNotWaitForAResumableStreamWhoseClientLeft`.
 - **`NativeServer.main` ends its process with an error status when llama-server fails.** A model that did
   not load (or a port that could not be bound) ended the worker, and `main` returned normally: the JVM
   exited with 0, so a router that had started it as a model worker read a clean stop and reported the

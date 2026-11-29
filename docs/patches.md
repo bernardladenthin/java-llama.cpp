@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**44 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**45 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -66,6 +66,7 @@ match a binary to this page.
 | 0054 | [`0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refused.patch`](#0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refusedpatch) | server : a multimodal prompt that ends with its media is refused, not asserted on | 1 | 1 |
 | 0055 | [`0055-ggml-opt-the-gradient-accumulators-of-a-graph-built-per-step-are-zeroed-every-period.patch`](#0055-ggml-opt-the-gradient-accumulators-of-a-graph-built-per-step-are-zeroed-every-periodpatch) | ggml-opt : the gradient accumulators of a graph built for every step are zeroed every period | 1 | 1 |
 | 0056 | [`0056-ggml-the-gradient-of-a-view-of-a-strided-tensor-lands-on-its-own-elements.patch`](#0056-ggml-the-gradient-of-a-view-of-a-strided-tensor-lands-on-its-own-elementspatch) | ggml : the gradient of a view of a tensor that is not contiguous lands on its own elements | 1 | 1 |
+| 0057 | [`0057-server-a-stop-cancels-the-stream-sessions-before-it-waits-for-their-workers.patch`](#0057-server-a-stop-cancels-the-stream-sessions-before-it-waits-for-their-workerspatch) | server : a stop cancels the stream sessions before it waits for their workers | 2 | 3 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -1850,4 +1851,37 @@ consumer end the process at that assertion, and a VIEW of a PERMUTE of attention
 
 Drop-check on every bump: read the GGML_OP_VIEW case of ggml_compute_backward -- once it maps the view's offset
 and strides onto the source's own layout for a source that is not contiguous, drop the patch.
+```
+
+## 0057-server-a-stop-cancels-the-stream-sessions-before-it-waits-for-their-workers.patch
+
+**Files (2):** `tools/server/server-stream.cpp`, `tools/server/server.cpp`
+
+The patch's own header, verbatim:
+
+```text
+server : a stop cancels the stream sessions before it waits for their workers
+
+A streamed response with an X-Conversation-Id header is resumable (tools/server/server-stream.cpp): its
+generation is teed into a stream session, and when the client leaves, the HTTP worker that answered it drains
+the rest of the generation into the session (server_res_spipe::on_complete) until the generation ends or the
+session is cancelled. The WebUI sends the header. On a stop, stream_session_manager::stop_gc() finalized the live
+sessions -- which wakes their readers -- but did not cancel them, and the HTTP server's stop waits for its
+workers: a single-model server whose client had left during such a stream waited for ever (its generation ends
+with the task queue, so the draining worker's reader never got another result), and one attached to a loaded
+model (java-llama.cpp's patches/0007) waited until the model's generation ended, without a limit when the
+request asked for no token limit and the context shifts.
+
+stop_gc() now cancels every live session before it finalizes it, so a draining worker stops at its next poll of
+the session; and the attached server's shutdown handler stops the session manager before the HTTP server, whose
+stop it would otherwise wait for first (the single-model server's clean_up() already stops the session manager
+before the HTTP server).
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp:
+CApiServer.AStopDoesNotWaitForAResumableStreamWhoseClientLeft (a streamed /completion with the header, the client
+gone after its first chunk, then the stop, in child processes with deadlines; both the single-model and the
+attached server waited more than 20 s without the patch).
+
+Drop-check on every bump: read stream_session_manager::stop_gc() -- once it cancels the sessions it takes, drop
+the server-stream.cpp hunks; the attach hunk goes with patches/0007's handler.
 ```
