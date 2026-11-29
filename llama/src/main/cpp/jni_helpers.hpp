@@ -33,6 +33,7 @@
 #include "jllama_engine.hpp"
 #include "jni_utf8.hpp"
 
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -123,14 +124,46 @@ template <typename JsonT>
 }
 
 // ---------------------------------------------------------------------------
+// jni_pending_exception / throw_null_pointer_impl
+//
+// A Java exception was raised and the native method has to return: thrown as a
+// C++ exception through the entry point's body, it reaches jni_guard_impl, which
+// leaves the pending Java exception in place (it never throws over one).
+// ---------------------------------------------------------------------------
+struct jni_pending_exception : std::runtime_error {
+    jni_pending_exception() : std::runtime_error("a Java exception is pending") {}
+};
+
+// Raises java.lang.NullPointerException naming what was null, then unwinds (see above). A null
+// array reached GetArrayLength before, which is undefined behaviour and ended the JVM with a
+// SIGSEGV (LlamaModel.decode((int[]) null), handleDetokenize, handleRerank).
+[[noreturn]] inline void throw_null_pointer_impl(JNIEnv *env, const char *what) {
+    if (!env->ExceptionCheck()) {
+        jclass npe = env->FindClass("java/lang/NullPointerException");
+        if (npe != nullptr) {
+            env->ThrowNew(npe, what);
+        }
+    }
+    throw jni_pending_exception();
+}
+
+// ---------------------------------------------------------------------------
 // jint_array_to_tokens_impl
 //
 // Reads a Java int array into a std::vector<int32_t> and releases the JNI
-// array elements with JNI_ABORT (read-only — no writeback needed).
+// array elements with JNI_ABORT (read-only — no writeback needed). A null array
+// is a NullPointerException; elements the JVM cannot hand out (OutOfMemoryError
+// pending) unwind as jni_pending_exception.
 // ---------------------------------------------------------------------------
 [[nodiscard]] inline std::vector<int32_t> jint_array_to_tokens_impl(JNIEnv *env, jintArray array) {
+    if (array == nullptr) {
+        throw_null_pointer_impl(env, "tokens must not be null");
+    }
     const jsize length = env->GetArrayLength(array);
     jint *elements = env->GetIntArrayElements(array, nullptr);
+    if (elements == nullptr) {
+        throw jni_pending_exception();
+    }
     std::vector<int32_t> tokens(elements, elements + length);
     env->ReleaseIntArrayElements(array, elements, JNI_ABORT);
     return tokens;

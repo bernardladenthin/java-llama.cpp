@@ -745,12 +745,29 @@ void *jni_video_open(void *user_data, const char * /*path*/, const unsigned char
             jobject global = env->NewGlobalRef(stream);
             if (global != nullptr) {
                 result = new jni_video_stream{owner, global};
-                const jint width = env->CallIntMethod(global, owner->m_width);
-                const jint height = env->CallIntMethod(global, owner->m_height);
-                const jfloat fps = env->CallFloatMethod(global, owner->m_fps);
-                const jint frames = env->CallIntMethod(global, owner->m_frame_count);
-                const jfloat duration = env->CallFloatMethod(global, owner->m_duration);
-                if (jni_video_failed(env) || width <= 0 || height <= 0 || !(fps > 0.0f)) {
+                // one getter at a time: a JNI call with an exception pending is undefined (CheckJNI,
+                // Android's included, aborts on it), so a getter that threw ends the questions
+                jint width = 0;
+                jint height = 0;
+                jfloat fps = 0.0f;
+                jint frames = 0;
+                jfloat duration = 0.0f;
+                bool failed = false;
+                const auto asked = [&]() { return !(failed = failed || jni_video_failed(env)); };
+                width = env->CallIntMethod(global, owner->m_width);
+                if (asked()) {
+                    height = env->CallIntMethod(global, owner->m_height);
+                }
+                if (asked()) {
+                    fps = env->CallFloatMethod(global, owner->m_fps);
+                }
+                if (asked()) {
+                    frames = env->CallIntMethod(global, owner->m_frame_count);
+                }
+                if (asked()) {
+                    duration = env->CallFloatMethod(global, owner->m_duration);
+                }
+                if (!asked() || width <= 0 || height <= 0 || !(fps > 0.0f)) {
                     // a stream that cannot say what it is: closed here, the request is refused
                     jni_video_close_stream(env, result);
                     result = nullptr;
@@ -1031,6 +1048,9 @@ JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_handleRerank(JNIEn
     return jni_guard_impl(env, c_llama_error, [&]() -> jstring {
         REQUIRE_SERVER_CONTEXT(nullptr);
         const std::string query = parse_jstring(env, jprompt);
+        if (documents == nullptr) {
+            throw_null_pointer_impl(env, "documents must not be null");
+        }
         const jsize amount_documents = env->GetArrayLength(documents);
         char **document_array = parse_string_array(env, documents, amount_documents);
         if (document_array == nullptr) {

@@ -229,7 +229,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 
 - [ ] **M1** bug regression: 0042 refuses schemas other values satisfy: type [integer,null] with empty int range; anyOf with an empty branch; type [array,string]; nullable property. Mark node empty, unions drop empty children, fail only at root/required. Measured.
 - [ ] **M2** bug upstream: allOf over string/array leaves -> empty-object grammar "{}"; contradictory sets not refused. Merge leaves, refuse empty intersections/mixed types. Measured.
-- [ ] **M3** bug: imatrix-loader.cpp:117-119 gguf_get_val_u32 on chunk_count/chunk_size/n_layer_nextn without type check -> GGML_ASSERT abort (quantize with imatrix, merge). 0038 pattern. Read.
+- [x] **M3** bug: imatrix-loader.cpp:117-119 gguf_get_val_u32 on chunk_count/chunk_size/n_layer_nextn without type check -> GGML_ASSERT abort (quantize with imatrix, merge). 0038 pattern. Read.
 - [ ] **M4** bug/perf: 0048 filtering tools removes them from the rendered prompt -> KV prefix invalidated each turn; count_tokens counts only allowed. Filter only for specialized parsers / pass restricted list to parser builders.
 - [ ] **M5** bug: native /v1/messages ignores tool_choice.disable_parallel_tool_use (Java honours it). Map in 0048 hunk + test.
 - [ ] **M6** test-gap: 0046 guard probabilistic (no 30 ms pause seam in committed test). Add delay hook.
@@ -242,8 +242,8 @@ item leaves this section once the round is committed. Duplicates across agents p
 #### J -- JNI (agent 12)
 
 - [x] **J1** bug high: JSON log format + verbosity 5 -> log_obj.dump() throws type_error 316 on invalid UTF-8 token piece on log worker -> std::terminate. Measured exit 134. dump with error_handler replace + try/catch in trampoline + test. log_helpers.hpp:41, jllama.cpp:423.
-- [ ] **J2** bug: null array to handleDetokenize/decode/handleRerank -> SIGSEGV GetArrayLength(NULL). jni_helpers.hpp:132, jllama.cpp:1024. Measured.
-- [ ] **J3** bug: jni_video_open calls 5 getters back to back with exception pending (CheckJNI abort). jllama.cpp:738-742.
+- [x] **J2** bug: null array to handleDetokenize/decode/handleRerank -> SIGSEGV GetArrayLength(NULL). jni_helpers.hpp:132, jllama.cpp:1024. Measured.
+- [x] **J3** bug: jni_video_open calls 5 getters back to back with exception pending (CheckJNI abort). jllama.cpp:738-742.
 - [ ] **J4** hygiene: progress trampoline no ExceptionCheck after CallBooleanMethod (112 -Xcheck:jni warnings). jllama.cpp:668.
 - [ ] **J5** latent: JNI_OnUnload deletes global refs before draining log sink. jllama.cpp:637-646; doc claim.
 - [ ] **J6** nit: OOM paths call JNI with exception pending (vec_to_jarray_impl, synthesizeNative, voicesNative, parse_string_array, parse_jstring null elements UB, bad_alloc into C frames).
@@ -460,7 +460,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 
 - [x] **Y1** bug (=J1/Lg1): JSON log invalid UTF-8 -> std::terminate; test_log_helpers has no non-UTF-8 case. Measured.
 - [ ] **Y2** bug: vec_to_jarray_impl ThrowNew over a pending OOM (jni_helpers.hpp:265-268), pinned by the mock (test_jni_helpers.cpp:654-661,718-725).
-- [ ] **Y3** bug: jint_array_to_tokens_impl no null array / null elements check (jni_helpers.hpp:131-137); decode((int[])null) crashes the JVM. Read.
+- [x] **Y3** bug: jint_array_to_tokens_impl no null array / null elements check (jni_helpers.hpp:131-137); decode((int[])null) crashes the JVM. Read.
 - [ ] **Y4** test-gap: test_moe_repack slot -1 zero check only on the generic path; fresh zeroed 64 MB contexts make a dropped memset invisible; same in test_scaled_matmul:415. Pre-fill mem_buffer with NaN.
 - [ ] **Y5** test-gap: test_rpc "port free again" proves nothing on Windows (SO_REUSEADDR); require connect refused.
 - [ ] **Y6** nits: kolibri discriminator only seed 1/renorm off; test_rpc.cpp:536 pins "OFF" (upstream refuses it); K2 tests pin the whole thinking_end_tags vector; test_native_server_cors destructor UAF on failure path, port race.

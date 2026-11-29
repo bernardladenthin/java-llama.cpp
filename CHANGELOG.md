@@ -1327,6 +1327,18 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   loaded; the engine, a raw pointer, leaked them (about 12 MB per attempt for the tiny pair, measured),
   and the error read "std::exception" (upstream rethrows it sliced). Guard:
   `CApiTtsLoad.ABackboneWhoseChatTemplateDoesNotParseFailsTheLoadByNameAndLeaksNothing`.
+- **A null array handed to `LlamaModel` is a `NullPointerException`, not a JVM crash.**
+  `decode((int[]) null)`, `handleDetokenize((int[]) null)` and `handleRerank(query, (String[]) null)`
+  reached `GetArrayLength` with the null reference, which ended the JVM with a SIGSEGV; an int array
+  whose elements the JVM cannot hand out (an `OutOfMemoryError` pending) was read from a null pointer.
+  Guards: `NullArrayArgumentIntegrationTest` (a SIGSEGV of the test fork before) and two
+  `ArrayFixture` cases of `test_jni_helpers.cpp`.
+- **A Java video stream whose property getter throws is asked nothing else.** The JNI bridge asked
+  the stream its width, height, frame rate, frame count and duration back to back, so a getter that
+  threw left its exception pending while the next four were called -- undefined in JNI, reported by
+  CheckJNI and fatal under Android's. Each getter is called only while no exception is pending, and
+  the request is refused as before. Guard: `VideoDecoderCheckJniIntegrationTest` (a child JVM with
+  `-Xcheck:jni`; it printed "JNI call made with exception pending" twice before).
 - **`toString()` of `ModelParameters` and `NativeServer` no longer prints secrets.** Both render
   the argument vector, which ends up in log lines and exception messages, and showed the value of
   `--hf-token` (`ModelParameters.setHfToken`) and of `--api-key` in clear. The value of `--api-key`,

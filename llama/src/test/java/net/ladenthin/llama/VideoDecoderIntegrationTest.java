@@ -80,6 +80,8 @@ public class VideoDecoderIntegrationTest {
         volatile boolean resamples;
         volatile boolean failToStart;
         volatile boolean throwOnOpen;
+        volatile boolean throwOnWidth;
+        final AtomicInteger askedAfterTheThrow = new AtomicInteger();
         volatile float rateAsked = -1.0f;
 
         void reset() {
@@ -93,6 +95,8 @@ public class VideoDecoderIntegrationTest {
             resamples = false;
             failToStart = false;
             throwOnOpen = false;
+            throwOnWidth = false;
+            askedAfterTheThrow.set(0);
             rateAsked = -1.0f;
         }
     }
@@ -124,27 +128,40 @@ public class VideoDecoderIntegrationTest {
 
                 @Override
                 public int getWidth() {
+                    if (recorder.throwOnWidth) {
+                        throw new IllegalStateException("this stream cannot say its width");
+                    }
                     return data[5];
                 }
 
                 @Override
                 public int getHeight() {
+                    countIfAskedAfterTheThrow();
                     return data[6];
                 }
 
                 @Override
                 public float getFramesPerSecond() {
+                    countIfAskedAfterTheThrow();
                     return rate;
                 }
 
                 @Override
                 public int getFrameCount() {
+                    countIfAskedAfterTheThrow();
                     return frames;
                 }
 
                 @Override
                 public float getDurationSeconds() {
+                    countIfAskedAfterTheThrow();
                     return frames / rate;
+                }
+
+                private void countIfAskedAfterTheThrow() {
+                    if (recorder.throwOnWidth) {
+                        recorder.askedAfterTheThrow.incrementAndGet();
+                    }
                 }
 
                 @Override
@@ -321,6 +338,17 @@ public class VideoDecoderIntegrationTest {
                 InvalidRequestException.class,
                 () -> promptTokens(model, question, ContentPart.videoBytes(fakeVideo(8, 4), "video/mp4")));
         RECORDER.throwOnOpen = false;
+
+        // a getter that throws ends the questions: the other getters were called with its exception
+        // still pending, which CheckJNI (Android's too) aborts on; the stream is closed and the request refused
+        RECORDER.throwOnWidth = true;
+        assertThrows(
+                InvalidRequestException.class,
+                () -> promptTokens(model, question, ContentPart.videoBytes(fakeVideo(8, 4), "video/mp4")));
+        assertThat(RECORDER.askedAfterTheThrow.get(), is(0));
+        assertThat(RECORDER.closed.get(), is(1));
+        RECORDER.throwOnWidth = false;
+        RECORDER.reset();
 
         // a stream that fails to start is closed, and the request refused
         RECORDER.failToStart = true;
