@@ -2882,6 +2882,61 @@ TEST_F(CApi, TheQuantizerRefusesToWriteOverItsInput) {
     std::filesystem::remove(in, ec);
 }
 
+#if !defined(_WIN32)
+// The output is written under a name of its own and renamed over the target; a target that is a symbolic
+// link was then replaced by a regular file while the file the link names kept its old content, and the
+// replaced file lost its permission bits (0444 came back 0644). The link is written through, as a stream
+// opened on it writes, also when the file it names does not exist yet, and the replaced file keeps its mode.
+TEST_F(CApi, AQuantizationWritesThroughASymbolicLinkAndKeepsTheModeOfTheFileItReplaces) {
+    const std::filesystem::path dir = std::filesystem::u8path(path_ + ".links");
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir / "sub", ec);
+    ASSERT_FALSE(ec) << ec.message();
+    const std::filesystem::path real = dir / "sub" / "real.gguf";
+    const std::filesystem::path link = dir / "link.gguf";
+    write_bytes(real.string(), "an older file");
+    std::filesystem::permissions(real,
+                                 std::filesystem::perms::owner_read | std::filesystem::perms::group_read |
+                                     std::filesystem::perms::others_read,
+                                 ec);
+    std::filesystem::create_symlink(std::filesystem::path("sub") / "real.gguf", link, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    ASSERT_EQ(jllama_quantize(path_.c_str(), link.string().c_str(), /*Q8_0*/ 7, 1, false), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_TRUE(std::filesystem::is_symlink(std::filesystem::symlink_status(link))) << "the link was replaced";
+    EXPECT_NE(file_contents(real.string()), "an older file") << "the file the link names was not written";
+    EXPECT_GT(std::filesystem::file_size(real), 1000u);
+    const auto mode = std::filesystem::status(real).permissions();
+    EXPECT_EQ(mode & std::filesystem::perms::all, std::filesystem::perms::owner_read |
+                                                      std::filesystem::perms::group_read |
+                                                      std::filesystem::perms::others_read)
+        << "the replaced file lost its mode";
+    EXPECT_EQ(leftovers_of(real.string()), std::vector<std::string>()) << "a temporary file was left behind";
+    // a read-only file replaced without a link stays read-only
+    const std::filesystem::path plain = dir / "plain.gguf";
+    write_bytes(plain.string(), "an older file");
+    std::filesystem::permissions(plain, std::filesystem::perms::owner_read, ec);
+    ASSERT_EQ(jllama_quantize(path_.c_str(), plain.string().c_str(), 7, 1, false), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_NE(file_contents(plain.string()), "an older file");
+    EXPECT_EQ(std::filesystem::status(plain).permissions() & std::filesystem::perms::all,
+              std::filesystem::perms::owner_read)
+        << "the replaced file lost its mode";
+    std::filesystem::permissions(plain, std::filesystem::perms::owner_all, ec);
+    // a link to a file that does not exist yet: the file is created where the link points
+    const std::filesystem::path dangling = dir / "dangling.gguf";
+    std::filesystem::create_symlink(std::filesystem::path("sub") / "new.gguf", dangling, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    ASSERT_EQ(jllama_quantize(path_.c_str(), dangling.string().c_str(), 7, 1, false), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_TRUE(std::filesystem::is_symlink(std::filesystem::symlink_status(dangling)));
+    EXPECT_TRUE(std::filesystem::is_regular_file(dir / "sub" / "new.gguf"));
+    std::filesystem::permissions(real, std::filesystem::perms::owner_all, ec);
+    std::filesystem::remove_all(dir, ec);
+}
+#endif
+
 // A quantization llama-quant refuses inside its tensor loop -- a model of quantized weights without the
 // opt-in to requantize -- left the output it had begun to write (49312 bytes of header and zeros,
 // measured), and destroyed a file of that name that was there before. The output is written under a name of

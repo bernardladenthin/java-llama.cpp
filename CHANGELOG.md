@@ -440,8 +440,8 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
 - **llama.cpp b12844** (from b12843, one upstream commit; master, pinned by commit). b12844 names a
-  Gemma 4 of 48 layers the 12B model (#33275), whose size label (`llama_model_desc`, the model meta,
-  `/props`) read "?B" until then; `Gemma4.FortyEightLayersAreThe12BModel` holds it on a generated
+  Gemma 4 of 48 layers the 12B model (#33275), whose size label (`llama_model_desc` and the load log's
+  "model type" line; the binding exposes neither) read "?B" until then; `Gemma4.FortyEightLayersAreThe12BModel` holds it on a generated
   48-layer model. The 39 patches apply unchanged.
 - **llama.cpp b12843** (from b12842, one upstream commit; master, pinned by commit). b12843 makes
   `llama-perplexity --kl-divergence` honour `--chunks` (#32257), a tool the binding does not ship. The
@@ -1284,6 +1284,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `FinetuneRefusesToWriteOverTheModelItTrainsAndOverItsCorpus`,
   `ATrainedModelTheFileSystemCutsShortFailsTheRunAndKeepsTheOldFile` (POSIX, under `RLIMIT_FSIZE`) and
   `CApiImatrix.TheOutputIsNeitherTheModelNorTheTextAndAFailedRunKeepsTheOldFile`, each red without the fix.
+  A symbolic link as the output is written through -- the file it names is replaced and the link
+  stays, also when that file does not exist yet -- and the replaced file keeps its permission bits;
+  the first form of this change replaced the link itself with a regular file and left the file it named
+  untouched, and a read-only output came back writable (found by the review after the b12844 bump).
+  Guard: `CApi.AQuantizationWritesThroughASymbolicLinkAndKeepsTheModeOfTheFileItReplaces` (POSIX).
 - **An importance matrix from elsewhere is input, and the merge no longer writes where the file says
   (review of 2026-11-29).** `jllama_imatrix_merge` (`LlamaQuantizer.mergeImportanceMatrices`, FFM
   `Jllama.mergeImportanceMatrices`) took an entry whose sums are no whole number of matrices: the GGUF

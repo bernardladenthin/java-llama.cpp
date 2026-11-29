@@ -15,7 +15,10 @@
 //     whoever maps it on POSIX; Windows refuses to replace a mapped file, which is an error and no crash.
 //
 // A target that exists and is not a regular file (/dev/null, a pipe) is written in place: there is nothing
-// to rename over. Paths are UTF-8 (std::filesystem::u8path, the active code page would be read on Windows).
+// to rename over. A target that is a symbolic link is written through, as a stream opened on it would be:
+// the file it names (resolved link by link, also when it does not exist yet) is the one replaced, and the
+// link stays. The replaced file keeps its permission bits. Paths are UTF-8 (std::filesystem::u8path, the
+// active code page would be read on Windows).
 
 #include <atomic>
 #include <chrono>
@@ -45,26 +48,32 @@ class staged_output {
         const auto status = std::filesystem::status(path, ec);
         in_place_ = !ec && std::filesystem::exists(status) && !std::filesystem::is_regular_file(status);
         if (in_place_) {
-            write_path_ = target_;
+            write_path_ = path;
+            final_path_ = path;
             return;
         }
-        // in the target's directory, so that the rename stays on one file system; the name starts with the
-        // target's, so that a temporary file a crashed process left behind is found next to its target
+        final_path_ = resolve_links(path);
+        // in the directory of the file replaced, so that the rename stays on one file system; the name starts
+        // with that file's, so that a temporary file a crashed process left behind is found next to it
         static std::atomic<unsigned long long> counter{0};
         const auto stamp = static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count());
-        write_path_ = target_ + ".jllama-part-" + std::to_string(stamp) + "-" + std::to_string(++counter);
+        write_path_ = final_path_;
+        write_path_ += ".jllama-part-" + std::to_string(stamp) + "-" + std::to_string(++counter);
     }
     staged_output(const staged_output &) = delete;
     staged_output &operator=(const staged_output &) = delete;
     ~staged_output() {
         if (!committed_ && !in_place_) {
             std::error_code ec;
-            std::filesystem::remove(std::filesystem::u8path(write_path_), ec);
+            std::filesystem::remove(write_path_, ec);
         }
     }
 
     // where the writer writes (UTF-8)
-    const std::string &path() const { return write_path_; }
+    std::string path() const {
+        const auto u8 = write_path_.u8string(); // std::u8string from C++20 on
+        return std::string(u8.begin(), u8.end());
+    }
     // whether the target is no regular file and is written in place (nothing to check or rename)
     bool in_place() const { return in_place_; }
 
@@ -76,11 +85,16 @@ class staged_output {
             return;
         }
         std::error_code ec;
-        const std::filesystem::path written = std::filesystem::u8path(write_path_);
-        if (!std::filesystem::is_regular_file(written, ec)) {
+        if (!std::filesystem::is_regular_file(write_path_, ec)) {
             throw std::runtime_error("could not write '" + target_ + "'");
         }
-        std::filesystem::rename(written, std::filesystem::u8path(target_), ec);
+        // the file replaced keeps its permission bits (a read-only model stays read-only)
+        const auto replaced = std::filesystem::status(final_path_, ec);
+        if (!ec && std::filesystem::is_regular_file(replaced)) {
+            std::filesystem::permissions(write_path_, replaced.permissions(), std::filesystem::perm_options::replace,
+                                         ec);
+        }
+        std::filesystem::rename(write_path_, final_path_, ec);
         if (ec) {
             throw std::runtime_error("could not replace '" + target_ + "': " + ec.message());
         }
@@ -88,8 +102,27 @@ class staged_output {
     }
 
   private:
+    // The file a path names once its symbolic links are followed, link by link, so that a link to a file
+    // that does not exist yet resolves too (std::filesystem::canonical requires the file to exist). A loop
+    // of links stops after 40 steps and replaces the last one reached, which the rename then reports.
+    static std::filesystem::path resolve_links(std::filesystem::path path) {
+        std::error_code ec;
+        for (int step = 0; step < 40; ++step) {
+            if (!std::filesystem::is_symlink(std::filesystem::symlink_status(path, ec)) || ec) {
+                break;
+            }
+            const std::filesystem::path link = std::filesystem::read_symlink(path, ec);
+            if (ec) {
+                break;
+            }
+            path = link.is_absolute() ? link : path.parent_path() / link;
+        }
+        return path;
+    }
+
     std::string target_;
-    std::string write_path_;
+    std::filesystem::path write_path_;
+    std::filesystem::path final_path_;
     bool in_place_ = false;
     bool committed_ = false;
 };

@@ -34,6 +34,13 @@ import org.jspecify.annotations.Nullable;
  * ({@link #quantizeToSize(String, String, long, String)}): llama.cpp then picks the type of every
  * tensor from the importance matrix, which these methods require.</p>
  *
+ * <p>Every file these methods write -- a quantized model, an importance matrix -- is written under a
+ * name of its own next to the output and renamed over it once it is whole: a run that fails leaves
+ * no partial file and keeps a file of that name that was there before. A symbolic link as the output
+ * is written through (the file it names is replaced, the link stays), and the replaced file keeps its
+ * permission bits. An output that is the same file as one the run reads (the input model, the
+ * importance matrix, the calibration text) is refused with a {@code LlamaException}.</p>
+ *
  * <p>Quantization is CPU-bound and can take minutes for large models; it initializes the shared
  * llama backend (a no-op if a {@link LlamaModel} is already loaded) and may safely run while
  * models are loaded in the same JVM.</p>

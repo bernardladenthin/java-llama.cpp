@@ -234,7 +234,7 @@ TEST(Gemma4, TheThreePromptsGiveDifferentLogits) {
 }
 
 // b12844 (#33275): a Gemma 4 of 48 layers is the 12B model, which llama.cpp named "?B" until then; the size
-// label is what llama_model_desc() -- and the C API's model meta, the server's /props -- reports.
+// label is what llama_model_desc() and the load log's "model type" line report (the binding exposes neither).
 TEST(Gemma4, FortyEightLayersAreThe12BModel) {
     jllama_test::tiny_model_spec spec = jllama_test::tiny_model_spec::gemma4(8, "jllama-gemma4-12b");
     spec.n_layer = 48;

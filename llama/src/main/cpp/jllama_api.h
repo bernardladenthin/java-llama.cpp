@@ -428,6 +428,15 @@ JLLAMA_API jllama_status jllama_json_schema_to_grammar(const char *schema_json, 
 /**
  * Quantises a GGUF file to `ftype` (a llama_ftype value) with `nthread` threads (0 = all);
  * `allow_requantize` permits a non-f32/f16 input. Needs no model; initialises the backend.
+ *
+ * The files the library writes for its caller -- a quantized model here and in the two functions
+ * below, an importance matrix (jllama_imatrix(), jllama_imatrix_merge()), a trained model
+ * (jllama_finetune()) -- are written under a name of their own next to the output and renamed over
+ * it once they are whole: a run that fails leaves no partial file and keeps a file of that name that
+ * was there before. A symbolic link as the output is written through (the file it names is
+ * replaced, the link stays), the replaced file keeps its permission bits, and an output that is no
+ * regular file (/dev/null) is written in place. An output that is the same file as one the run reads
+ * (the input model, the importance matrix, the calibration text, the training corpus) is refused.
  */
 JLLAMA_API jllama_status jllama_quantize(const char *input_path, const char *output_path, int ftype, int nthread,
                                          bool allow_requantize);
