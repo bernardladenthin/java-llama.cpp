@@ -349,6 +349,44 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **O9** nit: Anthropic tool_choice ignored when tools absent/empty (upstream 400).
 - [ ] **O10** nit: OpenAiBackend.streamCompletions default -> 500 instead of 501.
 
+#### W -- Windows non-ASCII paths (agent 6)
+
+- [ ] **W1** bug: RPC tensor cache does nothing on Windows under a non-ASCII directory (ggml-rpc.cpp:1918-1921,1974-1979 fs::path(narrow) from our UTF-8; ofstream failure unchecked; DBCS code page may throw system_error ending server). u8path at both sites in 0015; CApiNonAsciiPaths case with a >10 MB weight. Read.
+- [ ] **W2** bug/limit: router workers (java.exe) receive args via GetCommandLineA -> characters outside ANSI become '?'/best-fit; worker -cp too. Native GetCommandLineW in worker main or document/refuse. Read.
+- [ ] **W3** doc: command-line launchers (ServerLauncher, NativeServer, OpenAiCompatServer, RpcServer mains) have the same JVM limit; README:1101-1112 says "any path".
+- [ ] **W4** test-gap: slot file's LoRA section under non-ASCII dir untested (=L6).
+- [ ] **W5** doc: C API does not say every char* (paths, argv) is UTF-8; Windows hosts must convert.
+- [ ] **W6** bug: FFM serve / jllama_rpc_server_serve do not create the cache directory (RpcServer.java does); cache silently does nothing on every platform. Create it in jllama_rpc_server_serve.
+- [ ] **W7** doc: README omits known narrow-path exceptions (--ssl-*-file, --mcp-servers-config, file tools, --log-prompts-dir, RPC cache).
+- [ ] **W8** nit/test-gap: _putenv_s return ignored (native_server_engine.cpp:184); no non-ASCII case for TTS model/mmproj/speaker reference, quantize_target, draft model, --control-vector.
+
+#### Tp -- Training patches 0044/0049/0050 (agent 9)
+
+- [ ] **Tp1** bug high (upstream, on 0050's path): gradient accumulators never reset for non-static graphs (llama's training): accumulate true even with opt_period 1, in-place add each step; reset only for period > 1 and on gb_grad which ggml_opt_eval nulls. Every step uses the sum of all gradients since step one (SGD lr grows linearly). Measured W 9,7,4,0,-5 (expected 9,8,7). Fix: ggml_graph_reset(gb_grad) after ggml_opt_build when backward && opt_i==0; ggml-opt test: three SGD steps each move W by 1. ggml-opt.cpp:787-789,369.
+- [ ] **Tp2** bug high: VIEW of a non-contiguous tensor passes the walk; VIEW backward uses forward view strides for a contiguous gradient -> wrong gradients (14/24 measured) or ACC GGML_ASSERT abort (SmolLM3 arch with fused_qkv: NoPE layer takes view_4d of strided Q view). Refuse in walk or rebase strides; add permute+view body.
+- [ ] **Tp3** bug medium: evaluation-only epoch (idata_split 0) builds backward graph without the walk -> MUL_MAT_ID abort; not reachable from the Java trainer (split refused) but through llama_opt_epoch. 0044 header "evaluation builds no backward graph" false. Run walk when !train && !static_allocated.
+- [ ] **Tp4** bug low: SUB/DIV with broadcast second source needing a gradient passes the walk then same_shape assert aborts; mirror; get_rows_back asserts.
+- [ ] **Tp5** test-gap: graph harness never uses accumulators (ggml_build_backward_expand with nullptr) -> 0049's acc/sub-or-set with in-place accumulators untested in shipped mode. Run bodies with accumulators too.
+- [ ] **Tp6** doc: llama.h:1771 llama_opt_error description narrow; 0050 header claim about ggml_opt_epoch's abort point for loss types with labels.
+
+#### K -- langchain4j + Kotlin modules (agent 21)
+
+- [ ] **K1** bug: streaming adapter calls only the old onPartialResponse(String)/onPartialThinking/onPartialToolCall overloads, never the (..., PartialResponseContext) ones -> a handler overriding only the context overload gets nothing, and TokenStream's streamingHandle().cancel() throws UnsupportedFeatureException. StreamingChunkAssembler.java:120,125,179. Measured (probe got [] for "Hello"). Send the context overloads with a handle whose cancel() makes the sink throw a private sentinel.
+- [ ] **K2** bug: tool result with an image or several text parts throws IllegalStateException from tool.text() (LangChain4jMapping.java:259-260). Map contents() through toContentPart when !hasSingleText(). Measured.
+- [ ] **K3** bug/doc: supportedCapabilities() not overridden -> AiServices never sends the JSON schema (prompt-only POJO output). Return RESPONSE_FORMAT_JSON_SCHEMA from both adapters.
+- [ ] **K4** doc/gap: doChatAsync / the Flow.Publisher doChat fail with AsyncNotSupportedException; README lists only modelName(). Implement or document.
+- [ ] **K5** bug: assembler.complete() and onCompleteResponse run outside the try in JllamaStreamingChatModel.doChat (44-49): exception escapes to the caller instead of onError (Javadoc says onError).
+- [ ] **K6** bug low: Kotlin withCancellationToken cancels the token only when the cancelled await() resumes; on the caller's single-threaded dispatcher it never does; a Job in context escapes coroutineScope. LlamaSuspend.kt:122-134. invokeOnCompletion + context.minusKey(Job). Read.
+- [ ] **K7** test-gap: Kotlin tests only fakes; nothing runs generateFlow/completeSuspend/... against a real model.
+- [ ] **K8** test-gap: langchain4j integration job has no self-skip guard; streamed tool-call IT asserts no partial/complete tool-call events; scoring/embedding ITs assert sizes only.
+- [ ] **K9** bug low: nameless streamed tool call completed with name '' (StreamingChunkAssembler.java:224-230). Measured.
+- [ ] **K10** nit: content-less streamed answer text() null vs "" blocking.
+- [ ] **K11** perf/low: JllamaEmbeddingModel one native call per segment; overrides legacy embedAll so listeners fire only on embed(EmbeddingRequest).
+- [ ] **K12** low: history drops ToolExecutionResultMessage.toolName(), UserMessage.name(), AiMessage.thinking() (needs core ChatMessage fields).
+- [ ] **K13** low: slf4j-simple reaches langchain4j users (runtime dep of the core); exclude in llama-langchain4j/pom.xml and document.
+- [ ] **K14** doc: langchain4j README "langchain4j-core 1.18.0" (pom 1.24.0), "shared GGUF cache"; pom comments "no parent", "CI guard"; Kotlin pom "fat desktop JAR ~70 MB"; IT Javadocs "already-cached".
+- [ ] **K15** nit: parseRerankScores returns 0.0 for a missing index / non-array response; throw.
+
 ## Open — jllama-specific
 
 ### Deferred API features from the b11800–b11827 range
