@@ -439,6 +439,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b12849** (from b12848, one upstream commit; master, pinned by commit). b12849 fixes the
+  `CU_CHECK` macro of the HIP backend (#33227: a local `err` that shadowed the caller's, named in the commit
+  as the cause of an endless loop with virtual memory management), which reaches the ROCm module jars only;
+  the patches apply unchanged.
 - **llama.cpp b12848** (from b12847, one upstream commit; master, pinned by commit). b12848 moves the
   vendored cpp-httplib to 0.69.0 (#33310: the client's Digest authentication picks the first challenge
   whose algorithm it implements and prefers `auth` over `auth-int`, and a build with Mbed TLS must be
