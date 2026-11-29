@@ -31,12 +31,14 @@
     }
 }
 
-// Pure variant taking an explicit timestamp so tests are deterministic.
+// Pure variant taking an explicit timestamp so tests are deterministic. A message that is not valid UTF-8 -- a
+// token piece that is part of a multi-byte character, a GGUF key cut inside one -- has the invalid bytes replaced
+// by U+FFFD: the default handler threw type_error 316 on common_log's worker thread, which ended the process.
 [[nodiscard]] inline std::string format_log_as_json(ggml_log_level level, const char *text, std::time_t timestamp) {
     nlohmann::json log_obj = {
         {"timestamp", timestamp},
         {"level", log_level_name(level)},
         {"message", text ? text : ""},
     };
-    return log_obj.dump();
+    return log_obj.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }

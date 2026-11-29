@@ -8,6 +8,8 @@
 #include "ggml-opt.h"
 #include "gguf.h"
 #include "llama.h"
+#include "gguf_file_check.hpp"
+#include "output_file.hpp"
 #include "rpc_support.hpp"
 #include "train_params.hpp"
 #include "jllama_api.h"
@@ -119,6 +121,16 @@ bool finetune(const finetune_config &cfg, std::string &err) {
     // checked after the save.
     if (cfg.output_path.empty()) {
         err = "output_path is required";
+        return false;
+    }
+    // the trained model written over the model it was trained from, or over the corpus, would destroy what
+    // the run reads (the model is mapped: its truncation was a SIGBUS)
+    if (jllama::same_file(cfg.output_path, cfg.model_path)) {
+        err = "the output " + cfg.output_path + " is the model being trained: write the trained model to another file";
+        return false;
+    }
+    if (jllama::same_file(cfg.output_path, cfg.training_file)) {
+        err = "the output " + cfg.output_path + " is the training file: write the trained model to another file";
         return false;
     }
     const std::filesystem::path output = std::filesystem::u8path(cfg.output_path);
@@ -236,20 +248,21 @@ bool finetune(const finetune_config &cfg, std::string &err) {
         return false;
     }
 
-    // Gone before the save, so that a file afterwards is the save's and not an older one -- a regular
-    // file only: an output such as /dev/null is written to, never removed, and not checked.
-    std::error_code ec;
-    const bool regular = !std::filesystem::exists(output, ec) || std::filesystem::is_regular_file(output, ec);
-    if (regular) {
-        std::filesystem::remove(output, ec);
+    // Written next to the output and renamed over it once it is whole (output_file.hpp): a save cut short
+    // by the file system reported success (the saver drops gguf_write_to_file's false, and a partial file
+    // passed a check for an empty one), and a file of that name that was there before was removed before the
+    // save. An output such as /dev/null is written in place and not checked.
+    jllama::staged_output staged(cfg.output_path);
+    llama_model_save_to_file(model, staged.path().c_str());
+    if (!staged.in_place() && !jllama::gguf_file_is_complete(staged.path())) {
+        err = "could not write the trained model to " + cfg.output_path + " (a full disk or a file size limit?)";
+        return false;
     }
-    llama_model_save_to_file(model, params.out_file.c_str());
-    if (regular) {
-        const auto written = std::filesystem::file_size(output, ec);
-        if (ec || written == 0) {
-            err = "could not write the trained model to " + cfg.output_path;
-            return false;
-        }
+    try {
+        staged.commit();
+    } catch (const std::exception &e) {
+        err = e.what();
+        return false;
     }
 
     // Deliberately NOT calling llama_backend_free(): other live llama contexts in this JVM

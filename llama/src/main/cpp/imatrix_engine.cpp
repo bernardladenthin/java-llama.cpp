@@ -15,6 +15,7 @@
 #include "ggml.h"
 #include "gguf.h"
 #include "llama.h"
+#include "output_file.hpp" // staged_output, same_file
 #include "rpc_support.hpp" // exclude_stale_devices
 
 #include <algorithm>
@@ -180,10 +181,14 @@ struct collector {
     }
 };
 
-void save(const std::map<std::string, stats> &entries, const std::string &output_path,
+// write_path is where the file is written (a staged name, output_file.hpp), output_path the name errors give
+void save(const std::map<std::string, stats> &entries, const std::string &write_path, const std::string &output_path,
           const std::vector<std::string> &dataset_names, int n_chunks, int chunk_size) {
     size_t data_size = 0;
     for (const auto &[name, e] : entries) {
+        if (e.counts.empty() || e.sums.size() % e.counts.size() != 0) {
+            throw std::runtime_error("'" + name + "' has no whole number of sums per matrix");
+        }
         data_size += GGML_PAD(ggml_tensor_overhead() + sizeof(float) * e.sums.size(), GGML_MEM_ALIGN);
         data_size += GGML_PAD(ggml_tensor_overhead() + sizeof(float) * e.counts.size(), GGML_MEM_ALIGN);
     }
@@ -214,7 +219,7 @@ void save(const std::map<std::string, stats> &entries, const std::string &output
         gguf_add_tensor(g, sums);
         gguf_add_tensor(g, counts);
     }
-    const bool ok = gguf_write_to_file(g, output_path.c_str(), false);
+    const bool ok = gguf_write_to_file(g, write_path.c_str(), false);
     gguf_free(g);
     ggml_free(ctx);
     if (!ok) {
@@ -225,16 +230,19 @@ void save(const std::map<std::string, stats> &entries, const std::string &output
 // The binary format llama-imatrix wrote before GGUF and still reads: per entry the name, the number
 // of chunks, and per column the mean times that number; then the chunk count and the dataset name.
 // Fields are written in the byte order of the host, as upstream's writer does.
-void save_legacy(const std::map<std::string, stats> &entries, const std::string &output_path,
-                 const std::string &dataset, int n_chunks, int chunk_size) {
+void save_legacy(const std::map<std::string, stats> &entries, const std::string &write_path,
+                 const std::string &output_path, const std::string &dataset, int n_chunks, int chunk_size) {
     // u8path: the path is UTF-8, and a narrow string is read in the ANSI code page on Windows
-    std::ofstream out(std::filesystem::u8path(output_path), std::ios::binary);
+    std::ofstream out(std::filesystem::u8path(write_path), std::ios::binary);
     if (!out) {
         throw std::runtime_error("could not write the importance matrix to '" + output_path + "'");
     }
     auto put = [&out](int32_t v) { out.write(reinterpret_cast<const char *>(&v), sizeof(v)); };
     int32_t n_entries = 0;
     for (const auto &[name, e] : entries) {
+        if (e.counts.empty() || e.sums.size() % e.counts.size() != 0 || e.sums.size() < e.counts.size()) {
+            throw std::runtime_error("'" + name + "' has no whole number of sums per matrix");
+        }
         // an entry no chunk reached is left out, as upstream does (an expert set never routed to)
         n_entries += std::any_of(e.counts.begin(), e.counts.end(), [](int64_t c) { return c != 0; }) ? 1 : 0;
     }
@@ -276,6 +284,17 @@ int compute(const std::string &model_path, const std::string &text_path, const s
     if (opts.chunk_size < MIN_BATCH_TOKENS) {
         throw std::runtime_error("the chunk size of an importance matrix must be at least " +
                                  std::to_string(MIN_BATCH_TOKENS) + " tokens");
+    }
+    // the output written over the model (a mapped file) or the text would destroy what the run reads
+    if (jllama::same_file(output_path, model_path)) {
+        throw std::runtime_error("the output '" + output_path +
+                                 "' is the model: write the importance matrix to "
+                                 "another file");
+    }
+    if (jllama::same_file(output_path, text_path)) {
+        throw std::runtime_error("the output '" + output_path +
+                                 "' is the calibration text: write the importance "
+                                 "matrix to another file");
     }
     std::ifstream in(std::filesystem::u8path(text_path), std::ios::binary);
     if (!in) {
@@ -360,9 +379,59 @@ int compute(const std::string &model_path, const std::string &text_path, const s
         throw std::runtime_error("no weight matrix of '" + model_path + "' was reached by the calibration text");
     }
     const size_t slash = text_path.find_last_of("/\\");
-    save(collected.entries, output_path, {slash == std::string::npos ? text_path : text_path.substr(slash + 1)},
-         n_chunks, opts.chunk_size);
+    // written next to the output and renamed over it (output_file.hpp): a failed write leaves the old file
+    jllama::staged_output staged(output_path);
+    save(collected.entries, staged.path(), output_path,
+         {slash == std::string::npos ? text_path : text_path.substr(slash + 1)}, n_chunks, opts.chunk_size);
+    staged.commit();
     return n_chunks;
+}
+
+std::string file_refusal(const std::string &path) {
+    gguf_init_params params = {/*no_alloc =*/true, /*ctx =*/nullptr};
+    gguf_context *g = gguf_init_from_file(path.c_str(), params);
+    if (g == nullptr) {
+        return ""; // no GGUF: the legacy format, or nothing the loader reads either
+    }
+    std::string refusal;
+    for (const char *key : {LLM_KV_IMATRIX_CHUNK_COUNT, LLM_KV_IMATRIX_CHUNK_SIZE, LLM_KV_IMATRIX_N_LAYER_NEXTN}) {
+        const int64_t id = gguf_find_key(g, key);
+        if (id >= 0 && gguf_get_kv_type(g, id) != GGUF_TYPE_UINT32) {
+            refusal = std::string("its ") + key + " is no 32-bit unsigned integer";
+            break;
+        }
+    }
+    // the element counts of every entry's sums and counts, by the entry's name
+    std::map<std::string, std::pair<int64_t, int64_t>> shapes;
+    for (int64_t i = 0; refusal.empty() && i < gguf_get_n_tensors(g); ++i) {
+        const std::string name = gguf_get_tensor_name(g, i);
+        const ggml_type type = gguf_get_tensor_type(g, i);
+        const auto elements =
+            static_cast<int64_t>(gguf_get_tensor_size(g, i) / std::max<size_t>(1, ggml_type_size(type)) *
+                                 static_cast<size_t>(ggml_blck_size(type)));
+        const auto ends_with = [&name](const std::string &suffix) {
+            return name.size() > suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0;
+        };
+        if (ends_with(".in_sum") && type != GGML_TYPE_F32) {
+            refusal = "its column means '" + name + "' are not F32";
+        } else if (ends_with(".in_sum2")) {
+            shapes[name.substr(0, name.size() - 8)].first = elements;
+        } else if (ends_with(".counts")) {
+            shapes[name.substr(0, name.size() - 7)].second = elements;
+        }
+    }
+    for (const auto &[name, shape] : shapes) {
+        if (!refusal.empty()) {
+            break;
+        }
+        const auto [sums, counts] = shape;
+        if (sums > 0 && counts > 0 && sums % counts != 0) {
+            refusal = "'" + name + "' holds " + std::to_string(sums) + " sums for " + std::to_string(counts) +
+                      " matrices, which is no whole number of columns per matrix";
+        }
+    }
+    gguf_free(g);
+    return refusal.empty() ? refusal : "the importance matrix '" + path + "' cannot be read: " + refusal;
 }
 
 int merge(const std::vector<std::string> &input_paths, const std::string &output_path, bool legacy_format) {
@@ -372,6 +441,9 @@ int merge(const std::vector<std::string> &input_paths, const std::string &output
     std::vector<common_imatrix> loaded(input_paths.size());
     int chunk_size = 0;
     for (size_t i = 0; i < input_paths.size(); ++i) {
+        if (const std::string refusal = file_refusal(input_paths[i]); !refusal.empty()) {
+            throw std::runtime_error(refusal);
+        }
         if (!common_imatrix_load(input_paths[i], loaded[i])) {
             throw std::runtime_error("could not read the importance matrix '" + input_paths[i] + "'");
         }
@@ -404,6 +476,13 @@ int merge(const std::vector<std::string> &input_paths, const std::string &output
         for (const auto &[name, entry] : in.entries) {
             if (entry.counts.empty() || entry.sums.empty()) {
                 continue;
+            }
+            // the writers below lay the sums out as one row per matrix (the legacy format holds one matrix)
+            if (entry.sums.size() % entry.counts.size() != 0) {
+                throw std::runtime_error("the importance matrix '" + input_paths[i] + "' cannot be read: '" + name +
+                                         "' holds " + std::to_string(entry.sums.size()) + " sums for " +
+                                         std::to_string(entry.counts.size()) +
+                                         " matrices, which is no whole number of columns per matrix");
             }
             stats &e = entries[name];
             if (e.sums.empty()) {
@@ -443,11 +522,14 @@ int merge(const std::vector<std::string> &input_paths, const std::string &output
             datasets.insert(datasets.end(), in.datasets.begin(), in.datasets.end());
         }
     }
+    // every input is read: the output may be one of them, and is written next to it and renamed over it
+    jllama::staged_output staged(output_path);
     if (legacy_format) {
-        save_legacy(entries, output_path, datasets.back(), n_chunks, chunk_size);
+        save_legacy(entries, staged.path(), output_path, datasets.back(), n_chunks, chunk_size);
     } else {
-        save(entries, output_path, datasets, n_chunks, chunk_size);
+        save(entries, staged.path(), output_path, datasets, n_chunks, chunk_size);
     }
+    staged.commit();
     return n_chunks;
 }
 

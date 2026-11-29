@@ -761,6 +761,18 @@ SPDX-License-Identifier: MIT
 					  in CI without telling us which test was on fire).
 					-->
 					<redirectTestOutputToFile>true</redirectTestOutputToFile>
+					<!--
+					  Surefire's default patterns plus the jqwik property classes (*Properties), whose
+					  names match none of them: LlamaParameterProperties ran in no build until
+					  2026-11-29 (the defect streambuffer found in its own build on 2026-10-19).
+					-->
+					<includes>
+						<include>**/Test*.java</include>
+						<include>**/*Test.java</include>
+						<include>**/*Tests.java</include>
+						<include>**/*TestCase.java</include>
+						<include>**/*Properties.java</include>
+					</includes>
 				</configuration>
 			</plugin>
 			<plugin>

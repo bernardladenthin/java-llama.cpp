@@ -419,17 +419,27 @@ void log_callback_trampoline(ggml_log_level level, const char *text, void *user_
         }
     }
     if (cb != nullptr) {
-        if (json_mode) {
-            std::string json_text = format_log_as_json(level, text, std::time(nullptr));
-            cb(level, json_text.c_str(), user_data);
-        } else {
-            cb(level, text, user_data);
+        // runs on common_log's worker thread, where an exception ends the process (std::terminate): nothing
+        // leaves this function, and the active count is given back whatever the callback did
+        struct active_release {
+            ~active_release() {
+                {
+                    std::lock_guard<std::mutex> lk(g_log_mutex);
+                    --g_log_active;
+                }
+                g_log_cv.notify_all();
+            }
+        } release;
+        try {
+            if (json_mode) {
+                std::string json_text = format_log_as_json(level, text, std::time(nullptr));
+                cb(level, json_text.c_str(), user_data);
+            } else {
+                cb(level, text, user_data);
+            }
+        } catch (...) {
+            // the line is lost, the process goes on
         }
-        {
-            std::lock_guard<std::mutex> lk(g_log_mutex);
-            --g_log_active;
-        }
-        g_log_cv.notify_all();
     }
 }
 

@@ -17,6 +17,7 @@
 #include "mtmd.h"
 #include "sampling.h"
 
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -47,7 +48,11 @@ tts_engine *engine_init(const std::string &model_path, const std::string &mmproj
                         std::string &err) {
     llama_backend_init();
 
-    auto engine = new tts_engine();
+    // Owned until it is handed out: common_chat_templates_init below throws on a template it cannot parse
+    // (as may an allocation), after the backbone, its context and the projector were loaded, and a raw
+    // pointer leaked all of them.
+    std::unique_ptr<tts_engine, void (*)(tts_engine *)> owned(new tts_engine(), engine_free);
+    tts_engine *engine = owned.get();
     engine->n_threads = n_threads > 0 ? n_threads : 4;
 
     // Built by tts_params.hpp so the exact params the engine uses are unit-testable without a
@@ -61,7 +66,6 @@ tts_engine *engine_init(const std::string &model_path, const std::string &mmproj
     engine->ctx = engine->init ? engine->init->context() : nullptr;
     if (engine->model == nullptr || engine->ctx == nullptr) {
         err = "failed to load TTS backbone model: " + model_path;
-        engine_free(engine);
         return nullptr;
     }
 
@@ -74,13 +78,11 @@ tts_engine *engine_init(const std::string &model_path, const std::string &mmproj
     engine->mctx.reset(mtmd_init_from_file(mmproj_path.c_str(), engine->model, mtmd_params));
     if (!engine->mctx) {
         err = "failed to load TTS mmproj: " + mmproj_path;
-        engine_free(engine);
         return nullptr;
     }
     const mtmd_gen_audio_info info = mtmd_gen_audio_get_info(engine->mctx.get());
     if (info.type == MTMD_GEN_AUDIO_TYPE_NONE) {
         err = "mmproj does not support audio generation: " + mmproj_path;
-        engine_free(engine);
         return nullptr;
     }
     engine->channels = info.n_channels > 0 ? info.n_channels : 1;
@@ -93,9 +95,15 @@ tts_engine *engine_init(const std::string &model_path, const std::string &mmproj
     }
     // As llama-tts: the model's own templates, no override. A backbone without a chat template gets
     // the library's fallback, which has no "tts" variant, so its text is spoken as given.
-    engine->templates = common_chat_templates_init(engine->model, "");
+    try {
+        engine->templates = common_chat_templates_init(engine->model, "");
+    } catch (const std::exception &) {
+        // rethrown sliced as std::exception by upstream (throw e): the reason is in the log line before it
+        err = "the chat template of the TTS backbone does not parse: " + model_path;
+        return nullptr;
+    }
 
-    return engine;
+    return owned.release();
 }
 
 const std::vector<std::string> &engine_voices(const tts_engine *engine) {
@@ -186,9 +194,13 @@ bool engine_synthesize(tts_engine *engine, const std::string &text, const synthe
             return refuse("failed to load speaker reference audio: " + speaker_reference_path);
         }
         speaker_bitmap.reset(wrapper.bitmap);
+        // A video comes with its decoder, the caller's to close (as upstream's process_mtmd_prompt does with
+        // mtmd_helper::video_ptr): dropped, it left a running ffmpeg child, its pipes, a feeder thread and a
+        // copy of the file behind for every request.
+        const mtmd_helper::video_ptr video_decoder(wrapper.video_ctx);
         // the helper reads images too: an image named as the reference reached set_input, which
         // refused it with a message that said neither why nor that the request was at fault
-        if (!mtmd_bitmap_is_audio(speaker_bitmap.get())) {
+        if (video_decoder != nullptr || !mtmd_bitmap_is_audio(speaker_bitmap.get())) {
             return refuse("the speaker reference is no audio: " + speaker_reference_path);
         }
     }

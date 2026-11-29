@@ -248,6 +248,8 @@ struct tiny_model_spec {
     // Further metadata of the architecture, written as <arch>.<key>: a number (F32) or a string.
     std::vector<std::pair<std::string, float>> extra_f32 = {};
     std::vector<std::pair<std::string, std::string>> extra_str = {};
+    // Metadata written under its own key, without the architecture's prefix (general.sampling.*): INT32.
+    std::vector<std::pair<std::string, int32_t>> general_i32 = {};
 
     // A sliding-window decoder, for which the server writes context checkpoints.
     static tiny_model_spec swa(int window = 16, const std::string &prefix = "jllama-swa") {
@@ -413,6 +415,9 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     }
     for (const auto &kv : spec.extra_str) {
         gguf_set_val_str(g, (a + "." + kv.first).c_str(), kv.second.c_str());
+    }
+    for (const auto &kv : spec.general_i32) {
+        gguf_set_val_i32(g, kv.first.c_str(), kv.second);
     }
     if (qwen3vl || qwen35) {
         // half the head in four sections, as the real 24/20/20/0 of a head of 128
@@ -1768,7 +1773,8 @@ struct tiny_tts_dict {
 // dictionaries it may look up, listed by name in tokenizer.tts_dicts.
 inline std::string write_tiny_zonos3_gguf(const std::string &prefix = "jllama-zonos3",
                                           const std::string &tts_template = "",
-                                          const std::vector<tiny_tts_dict> &dicts = {}) {
+                                          const std::vector<tiny_tts_dict> &dicts = {},
+                                          const std::string &chat_template = "") {
     constexpr int EMBD = 32, N_HEAD_A = 2, HEAD = 16, FF = 64, GDN_HEADS = 2, GDN_HEAD_DIM = 8, GDN_KERNEL = 4;
     constexpr int D_INNER = GDN_HEADS * GDN_HEAD_DIM;
     static std::atomic<int> counter{0};
@@ -1834,6 +1840,9 @@ inline std::string write_tiny_zonos3_gguf(const std::string &prefix = "jllama-zo
     gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", 3);
     gguf_set_val_bool(g, "tokenizer.ggml.add_bos_token", true);
     gguf_set_val_bool(g, "tokenizer.ggml.add_eos_token", true);
+    if (!chat_template.empty()) { // the default chat template, which llama.cpp parses at every load
+        gguf_set_val_str(g, "tokenizer.chat_template", chat_template.c_str());
+    }
     if (!tts_template.empty()) {
         gguf_set_val_str(g, "tokenizer.chat_template.tts", tts_template.c_str());
     }

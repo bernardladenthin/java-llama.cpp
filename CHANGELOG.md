@@ -1255,6 +1255,91 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A quantization, an importance matrix and a trained model are written under a name of their own
+  and renamed over the output once they are whole (review of 2026-11-29).** The quantizer refused
+  inside its tensor loop -- a model of quantized weights without the opt-in to requantize, a matrix of
+  another model -- after it had written the header and the first tensors, and left that file (49312
+  bytes of header and zeros, measured); a file of that name that was there before was gone. The output
+  may also be the file of a model this process has mapped: truncated in place, the mapped weights went
+  away and the next completion of that model ended the process with SIGBUS (POSIX keeps the old file to
+  whoever maps it when another is renamed over it; Windows refuses to replace a mapped file, an error).
+  A quantization whose output is its input, or its importance matrix, is refused by name, as
+  upstream's `llama-quantize` refuses it (it truncated the input it was reading: SIGBUS, the input
+  lost); `jllama_imatrix` refuses an output that is its model or its calibration text, and the trainer
+  one that is the model it trains or its training file -- both overwrote the file they read, and a
+  trained model written over its base model reported success. A save the file system cut short (a
+  full disk, a file size limit) reported success: llama.cpp's model saver drops `gguf_write_to_file`'s
+  result and llama-quant does not check its stream, the partial file passed the trainer's check for an
+  empty one, and the old file had been removed before the save; the written file is now checked to hold
+  every tensor its header names before it is renamed over the output (`gguf_file_check.hpp`,
+  `output_file.hpp`). A failed quantization names llama-quant's reason ("requantizing from type q8_0 is
+  disabled") instead of "failed with code 1", and `quantize.imatrix.chunks_count` is written only when
+  the matrix says how many chunks it has, as upstream does. Guards:
+  `CApi.TheQuantizerRefusesToWriteOverItsInput` and `QuantizingOverTheFileOfALoadedModelLeavesThatModelAnswering`
+  (SIGBUS before), `ARefusedQuantizationLeavesNoFileKeepsTheOldOneAndNamesItsReason`,
+  `FinetuneRefusesToWriteOverTheModelItTrainsAndOverItsCorpus`,
+  `ATrainedModelTheFileSystemCutsShortFailsTheRunAndKeepsTheOldFile` (POSIX, under `RLIMIT_FSIZE`) and
+  `CApiImatrix.TheOutputIsNeitherTheModelNorTheTextAndAFailedRunKeepsTheOldFile`, each red without the fix.
+- **An importance matrix from elsewhere is input, and the merge no longer writes where the file says
+  (review of 2026-11-29).** `jllama_imatrix_merge` (`LlamaQuantizer.mergeImportanceMatrices`, FFM
+  `Jllama.mergeImportanceMatrices`) took an entry whose sums are no whole number of matrices: the GGUF
+  writer copied the sums over the counts tensor that follows them in its context and then wrote through
+  that tensor's data pointer, which the sums had overwritten -- a write to an address the file chose
+  (measured: a fault at `0x4141414141414141`); the legacy writer divided by zero. llama.cpp's loader
+  also reads an entry's column means (`.in_sum`) as F32 whatever their type (a heap over-read, SIGSEGV
+  with an I8 tensor) and a metadata number with `gguf_get_val_u32`, which ends the process on another
+  type. Every reader of a matrix -- the merge and the quantizer -- now asks
+  `jllama::imatrix::file_refusal` first, which reads the GGUF's metadata only and names what it refuses,
+  and both writers check the shape again. Guard: `CApiImatrix.ACraftedMatrixIsRefusedByNameOnTheMergeAndTheQuantizer`
+  (SIGSEGV without the fix).
+- **A model's loaded parameters reach every request (review of 2026-11-29).** `load_model()` hands
+  back what the load computed by assigning its parameters to the caller's (upstream ends it with
+  `params = params_base`): the sampling defaults the file recommends (`general.sampling.*`), the `-inf`
+  biases on the end-of-generation tokens `--ignore-eos` asks for -- the server stops at such a token
+  only through them --, `n_batch = n_ubatch` for `--embedding`. The engine loaded a copy and kept the
+  values from before the load, which every request of the C API, JNI and FFM and the routes of an
+  attached `NativeServer` read: a file's `top_k` never applied (40 instead of 7, measured), and
+  `ModelParameters.ignoreEos()` set at load did nothing. Guard:
+  `CApiLoadedParams.TheSamplingDefaultsOfTheFileAndTheBiasesOfIgnoreEosReachEveryRequest`.
+- **A decision request on a sleeping model whose file is gone fails instead of ending the process.**
+  `jllama_systemone` (`LlamaModel.handleSystemOne`) went to upstream's route handler, which wakes the
+  server itself, past the engine's check of the files a wake loads again, and upstream's reload ends the
+  process when one is gone (`GGML_ABORT "failed to reload model after sleeping"`, exit 134). The engine
+  wakes the model first and refuses the wake by name. Guard:
+  `CApiSleep.ADecisionOnASleepingModelWhoseFileIsGoneIsRefusedAndTheProcessGoesOn`.
+- **A video given as a TTS speaker reference no longer leaves its decoder running.** mtmd's helper
+  opens a video with ffmpeg and hands its decoder back next to the first frame; the engine kept the
+  frame, refused it, and left a running ffmpeg child, its pipes, a feeder thread and a copy of the file
+  behind for every request (three refused syntheses, three children after the free, measured) --
+  reachable over `/tts` and `/v1/audio/speech` of `OpenAiCompatServer`. Guard:
+  `CApiQwen3TtsClone.AVideoAsTheSpeakerReferenceIsRefusedAndLeavesNoDecoderRunning` (Linux, ffmpeg).
+- **A TTS backbone whose chat template does not parse fails the load by name and frees what it
+  loaded.** `common_chat_templates_init` throws after the backbone, its context and the projector were
+  loaded; the engine, a raw pointer, leaked them (about 12 MB per attempt for the tiny pair, measured),
+  and the error read "std::exception" (upstream rethrows it sliced). Guard:
+  `CApiTtsLoad.ABackboneWhoseChatTemplateDoesNotParseFailsTheLoadByNameAndLeaksNothing`.
+- **Four checks of the pipeline checked less than they said (review of 2026-11-29).**
+  `merge-native-artifacts.sh` read five of the six columns of `natives.csv`, so `kind` was
+  "module,no" and the rule that a GPU module directory holds its module, the two lists and the BOM
+  and nothing else never ran: a vendor runtime in a module artifact would have been written into
+  `jllama-extras.txt`, which `LlamaLoader` loads (measured with a staging tree of all 23 artifacts;
+  guarded by `buildcheck/tests/test_mergenatives.py`, red before). `verify-patches-applied.sh` looked
+  for each patch's name in the stamp and never compared its SHA-256, which is all `test-source-archive`
+  has for a tree that is no git work tree, and called that tree dirty; it compares the hashes now and
+  says the content was not examined (`test_verifypatches.py`, red before). The Java test jobs'
+  `--min-executed 1800` lay below a run without any model (about 2330 of 2770 executed; 2736 on the
+  Windows job of run 45555863304) and is 2600 now. The "Enable core dumps" steps set `ulimit -c` in
+  a shell of their own, which the test step never saw; the limit is set in the test step.
+  `LlamaParameterProperties` (jqwik) ran in no build -- its name matches none of Surefire's
+  patterns, which now include `*Properties` -- and checked the redacted debug view instead of the
+  request body.
+- **A JSON log line with bytes that are no UTF-8 no longer ends the process.** With
+  `setLogger(LogFormat.JSON, ...)` a line holding part of a multi-byte character -- a token piece of
+  the server's debug lines, a GGUF key cut inside a character -- made `format_log_as_json` throw
+  `type_error 316` on common_log's worker thread, which is `std::terminate` (measured exit 134). The
+  bytes are replaced by U+FFFD as the server's own `safe_json_to_str` does, and the JNI log trampoline
+  lets nothing out of the worker thread (a callback that throws loses its line). Guard:
+  `FormatLogAsJson.InvalidUtf8BecomesAReplacementCharacterAndDoesNotThrow`.
 - **Fine-tuning trains the key and value projections.** Since llama.cpp #28520 (b11304) the attention
   of a training step reads the keys and values of the step itself only when one micro-batch is the
   whole context; otherwise it reads them back from the KV cache, through which no gradient flows.

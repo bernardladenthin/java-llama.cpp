@@ -2786,6 +2786,120 @@ std::string greedy_answer(jllama_model *model, int n_predict = 8) {
 
 namespace {
 
+std::string file_contents(const std::string &path) {
+    std::ifstream in(path, std::ios::binary);
+    std::stringstream bytes;
+    bytes << in.rdbuf();
+    return bytes.str();
+}
+
+void write_bytes(const std::string &path, const std::string &bytes) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << bytes;
+}
+
+// Every file in the directory of `path` whose name starts with its name and is not it: what a staged
+// write would leave behind.
+std::vector<std::string> leftovers_of(const std::string &path) {
+    std::vector<std::string> found;
+    const std::filesystem::path target(path);
+    const std::string name = target.filename().string();
+    std::error_code ec;
+    for (const auto &entry : std::filesystem::directory_iterator(target.parent_path(), ec)) {
+        const std::string other = entry.path().filename().string();
+        if (other != name && other.rfind(name, 0) == 0) {
+            found.push_back(other);
+        }
+    }
+    return found;
+}
+
+} // namespace
+
+// llama-quant writes its output with an ofstream, which truncates the file it names before it reads a byte
+// of the input: an output that is the input truncated the model being read, and the quantizer read pages
+// that were gone (SIGBUS, the input destroyed). Refused by name, as upstream's llama-quantize does.
+TEST_F(CApi, TheQuantizerRefusesToWriteOverItsInput) {
+    const std::string in = path_ + ".same.gguf";
+    std::error_code ec;
+    std::filesystem::copy_file(path_, in, std::filesystem::copy_options::overwrite_existing, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    const std::string before = file_contents(in);
+    EXPECT_EQ(jllama_quantize(in.c_str(), in.c_str(), /*Q8_0*/ 7, 1, false), JLLAMA_STATUS_ERROR);
+    EXPECT_NE(std::string(jllama_last_error()).find("is its input"), std::string::npos) << jllama_last_error();
+    EXPECT_EQ(file_contents(in), before) << "the input was changed";
+    // the same file under another name (a hard link) is the same file
+    const std::string link = path_ + ".same-link.gguf";
+    std::filesystem::remove(link, ec);
+    std::filesystem::create_hard_link(in, link, ec);
+    if (!ec) {
+        EXPECT_EQ(jllama_quantize(in.c_str(), link.c_str(), 7, 1, false), JLLAMA_STATUS_ERROR);
+        EXPECT_EQ(file_contents(in), before) << "the input was changed through its other name";
+        std::filesystem::remove(link, ec);
+    }
+    std::filesystem::remove(in, ec);
+}
+
+// A quantization llama-quant refuses inside its tensor loop -- a model of quantized weights without the
+// opt-in to requantize -- left the output it had begun to write (49312 bytes of header and zeros,
+// measured), and destroyed a file of that name that was there before. The output is written under a name of
+// its own and renamed over the target once the quantizer succeeded; the reason llama-quant logged is the
+// error's.
+TEST_F(CApi, ARefusedQuantizationLeavesNoFileKeepsTheOldOneAndNamesItsReason) {
+    const std::string q8 = path_ + ".refused-q8.gguf";
+    ASSERT_EQ(jllama_quantize(path_.c_str(), q8.c_str(), 7, 1, false), JLLAMA_STATUS_OK) << jllama_last_error();
+    const std::string out = path_ + ".refused-out.gguf";
+    std::error_code ec;
+    std::filesystem::remove(out, ec);
+    EXPECT_EQ(jllama_quantize(q8.c_str(), out.c_str(), /*Q4_0*/ 2, 1, false), JLLAMA_STATUS_ERROR);
+    const std::string error = jllama_last_error();
+    EXPECT_NE(error.find("requantiz"), std::string::npos) << "the reason llama-quant gave is lost: " << error;
+    EXPECT_FALSE(std::filesystem::exists(out, ec)) << "a refused quantization left a file behind";
+    write_bytes(out, "an older file of that name");
+    EXPECT_EQ(jllama_quantize(q8.c_str(), out.c_str(), 2, 1, false), JLLAMA_STATUS_ERROR);
+    EXPECT_EQ(file_contents(out), "an older file of that name") << "a refused quantization destroyed the old file";
+    EXPECT_EQ(leftovers_of(out), std::vector<std::string>()) << "a temporary file was left behind";
+    std::filesystem::remove(out, ec);
+    std::filesystem::remove(q8, ec);
+}
+
+// The output may name the file of a model this process has loaded (CApi's own model): truncated in place, the
+// pages of the mapped weights went away, and the next completion of that model read memory that was gone
+// (SIGBUS). Written under a name of its own and renamed over it, the loaded model keeps its file (POSIX keeps
+// the old file while it is mapped); Windows refuses to replace a mapped file, an error and not a crash.
+TEST_F(CApi, QuantizingOverTheFileOfALoadedModelLeavesThatModelAnswering) {
+    // both answers with the whole prompt evaluated: never compared across a prompt-cache hit
+    const auto answer_uncached = [] {
+        Owned completion;
+        EXPECT_EQ(jllama_completions(model_,
+                                     R"({"prompt":"Hello there","temperature":0,"n_predict":8,"cache_prompt":false})",
+                                     &completion.s),
+                  JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        return completion.s != nullptr ? json::parse(completion.str()).at("content").get<std::string>() : std::string();
+    };
+    const std::string answer = answer_uncached();
+    const std::string original = path_ + ".loaded-original.gguf";
+    std::error_code ec;
+    std::filesystem::copy_file(path_, original, std::filesystem::copy_options::overwrite_existing, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    const jllama_status status = jllama_quantize(original.c_str(), path_.c_str(), /*Q8_0*/ 7, 1, false);
+#ifdef _WIN32
+    EXPECT_TRUE(status == JLLAMA_STATUS_OK || status == JLLAMA_STATUS_ERROR) << status;
+#else
+    EXPECT_EQ(status, JLLAMA_STATUS_OK) << jllama_last_error();
+#endif
+    EXPECT_EQ(answer_uncached(), answer) << "the loaded model changed under its file";
+    if (status == JLLAMA_STATUS_OK) { // CApi's later tests load path_ again: put the model back
+        std::filesystem::remove(path_, ec);
+        std::filesystem::copy_file(original, path_, std::filesystem::copy_options::overwrite_existing, ec);
+        ASSERT_FALSE(ec) << ec.message();
+    }
+    std::filesystem::remove(original, ec);
+}
+
+namespace {
+
 // The prompts of upstream's prompt-cache tests (tools/server/tests/unit/test_completion.py, b12686),
 // shortened for the random model's byte tokens: LONG starts with the text of SHORT, which covers more of it
 // than the default --slot-prompt-similarity (0.1), and OTHER shares nothing with either. SHORT ends with
@@ -6401,6 +6515,38 @@ TEST(CApiLocale, ANumberOfTheArgvIsReadWithADecimalPointUnderADecimalCommaLocale
     EXPECT_FLOAT_EQ(settings.at("temperature").get<float>(), 0.25f) << settings.dump();
     EXPECT_FLOAT_EQ(settings.at("top_p").get<float>(), 0.5f) << settings.dump();
     EXPECT_FLOAT_EQ(settings.at("repeat_penalty").get<float>(), 0.9f) << settings.dump();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+// load_model() hands back what the load computed -- the sampling defaults the file recommends
+// (general.sampling.*), the -inf biases on the end-of-generation tokens --ignore-eos asks for (the server stops
+// at such a token only through them) -- by assigning its parameters back to the caller's (upstream ends it with
+// params = params_base). The engine passed a copy and kept the values from before the load, which every request
+// and the attached server's routes read: the file's top_k never applied, and --ignore-eos at load did nothing.
+TEST(CApiLoadedParams, TheSamplingDefaultsOfTheFileAndTheBiasesOfIgnoreEosReachEveryRequest) {
+    tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-loaded-params";
+    spec.general_i32 = {{"general.sampling.top_k", 7}};
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"--ignore-eos"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    Owned completion;
+    ASSERT_EQ(jllama_completions(model, R"({"prompt":"Hello there","n_predict":2})", &completion.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const json settings = json::parse(completion.str()).at("generation_settings");
+    EXPECT_EQ(settings.at("top_k").get<int>(), 7) << settings.dump();
+    EXPECT_TRUE(settings.at("ignore_eos").get<bool>()) << settings.dump();
+    ASSERT_TRUE(settings.at("logit_bias").is_array()) << settings.dump();
+    EXPECT_FALSE(settings.at("logit_bias").empty()) << "no bias on the end-of-generation tokens: " << settings.dump();
+    // a request's own value still wins over the file's
+    Owned own;
+    ASSERT_EQ(jllama_completions(model, R"({"prompt":"Hello there","n_predict":2,"top_k":3})", &own.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(json::parse(own.str()).at("generation_settings").at("top_k").get<int>(), 3);
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
@@ -10614,6 +10760,119 @@ TEST_F(CApi, FinetuneTrainsTheRandomModelAndRefusesABadConfig) {
     std::filesystem::remove(out, ec);
 }
 
+// The trained model written over the model it was trained from destroyed the base model (the output was removed
+// and saved anew, the training run reported success), and over the corpus the corpus. Both refused before the
+// run.
+TEST_F(CApi, FinetuneRefusesToWriteOverTheModelItTrainsAndOverItsCorpus) {
+    const std::string model = path_ + ".train-same.gguf";
+    std::error_code ec;
+    std::filesystem::copy_file(path_, model, std::filesystem::copy_options::overwrite_existing, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    const std::string before = file_contents(model);
+    std::string corpus;
+    for (int i = 0; i < 16; ++i) {
+        corpus += "the quick brown fox jumps over the lazy dog. ";
+    }
+    const json config = {{"model_path", model}, {"training_text", corpus}, {"output_path", model},
+                         {"epochs", 1},         {"learning_rate", 1e-4},   {"n_ctx", 64},
+                         {"n_gpu_layers", 0},   {"val_split", 0.0}};
+    EXPECT_EQ(jllama_finetune(config.dump().c_str()), JLLAMA_STATUS_ERROR);
+    EXPECT_NE(std::string(jllama_last_error()).find("is the model being trained"), std::string::npos)
+        << jllama_last_error();
+    EXPECT_EQ(file_contents(model), before) << "the base model was changed";
+    const std::string text = path_ + ".train-same.txt";
+    write_bytes(text, corpus);
+    json from_file = config;
+    from_file.erase("training_text");
+    from_file["training_file"] = text;
+    from_file["output_path"] = text;
+    EXPECT_EQ(jllama_finetune(from_file.dump().c_str()), JLLAMA_STATUS_ERROR);
+    EXPECT_NE(std::string(jllama_last_error()).find("is the training file"), std::string::npos) << jllama_last_error();
+    EXPECT_EQ(file_contents(text), corpus) << "the corpus was changed";
+    std::filesystem::remove(model, ec);
+    std::filesystem::remove(text, ec);
+}
+
+#ifndef _WIN32
+namespace {
+
+// Whether a file size limit of `limit` bytes makes a longer write fail in a child of this process (with
+// SIGXFSZ ignored, as the tests below do); a run under an emulator may not apply it.
+bool file_size_limit_takes(const std::string &probe_path, rlim_t limit) {
+    const pid_t pid = fork();
+    if (pid == 0) {
+        signal(SIGXFSZ, SIG_IGN);
+        rlimit l{};
+        l.rlim_cur = l.rlim_max = limit;
+        if (setrlimit(RLIMIT_FSIZE, &l) != 0) {
+            _exit(2);
+        }
+        std::FILE *f = std::fopen(probe_path.c_str(), "wb");
+        if (f == nullptr) {
+            _exit(3);
+        }
+        const std::string bytes(static_cast<size_t>(limit) * 2, 'x');
+        const size_t written = std::fwrite(bytes.data(), 1, bytes.size(), f);
+        const bool failed = std::fflush(f) != 0 || written != bytes.size();
+        std::fclose(f);
+        _exit(failed ? 0 : 1);
+    }
+    int status = 0;
+    const bool takes = pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    std::error_code ec;
+    std::filesystem::remove(probe_path, ec);
+    return takes;
+}
+
+} // namespace
+
+// A save the file system cut short -- a full disk, a file size limit -- was reported as a success: the saver drops
+// gguf_write_to_file's false, the partial file passed the check for an empty one, and the file of that name that
+// was there before had been removed before the save. The trained model is written next to the output, checked to
+// be whole and renamed over it; under a file size limit below the model's size the run fails by name and the old
+// file stays.
+TEST_F(CApi, ATrainedModelTheFileSystemCutsShortFailsTheRunAndKeepsTheOldFile) {
+    std::error_code ec;
+    const auto model_size = static_cast<rlim_t>(std::filesystem::file_size(path_, ec));
+    ASSERT_FALSE(ec) << ec.message();
+    const rlim_t limit = model_size / 2;
+    if (!file_size_limit_takes(path_ + ".fsize-probe", limit)) {
+        GTEST_SKIP() << "a file size limit does not take here";
+    }
+    const std::string out = path_ + ".fsize-trained.gguf";
+    write_bytes(out, "an older file of that name");
+    std::string corpus;
+    for (int i = 0; i < 16; ++i) {
+        corpus += "the quick brown fox jumps over the lazy dog. ";
+    }
+    const json config = {{"model_path", path_}, {"training_text", corpus}, {"output_path", out},
+                         {"epochs", 1},         {"learning_rate", 1e-4},   {"n_ctx", 64},
+                         {"n_gpu_layers", 0},   {"val_split", 0.0}};
+    const std::string config_text = config.dump();
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    const auto child = [&]() {
+        signal(SIGXFSZ, SIG_IGN);
+        rlimit l{};
+        l.rlim_cur = l.rlim_max = limit;
+        if (setrlimit(RLIMIT_FSIZE, &l) != 0) {
+            std::_Exit(2);
+        }
+        const jllama_status status = jllama_finetune(config_text.c_str());
+        const std::string error = jllama_last_error();
+        const bool kept = file_contents(out) == "an older file of that name";
+        std::fprintf(stderr, "finetune: %d %s | old file kept: %d | leftovers: %zu\n", static_cast<int>(status),
+                     error.c_str(), kept ? 1 : 0, leftovers_of(out).size());
+        std::_Exit(status == JLLAMA_STATUS_ERROR &&
+                           error.find("could not write the trained model") != std::string::npos && kept &&
+                           leftovers_of(out).empty()
+                       ? 0
+                       : 1);
+    };
+    EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "could not write the trained model");
+    std::filesystem::remove(out, ec);
+}
+#endif
+
 namespace {
 
 // The tensors of a GGUF file, name -> data.
@@ -12738,6 +12997,134 @@ std::map<std::string, int64_t> imatrix_entries(const std::string &path) {
 }
 
 } // namespace
+
+namespace {
+
+// An importance matrix in llama-imatrix's GGUF layout with one entry of `n_sums` sums and `n_counts` counts, and
+// optionally column means of another type: what a file from elsewhere may hold.
+std::string write_crafted_imatrix(const std::string &prefix, int64_t n_sums, int64_t n_counts,
+                                  ggml_type in_sum_type = GGML_TYPE_COUNT, bool chunk_count_as_string = false) {
+    static const unsigned run = std::random_device{}();
+    const std::string path =
+        (std::filesystem::temp_directory_path() / (prefix + "-" + std::to_string(run) + ".gguf")).string();
+    const size_t bytes = 3 * ggml_tensor_overhead() + 8 * static_cast<size_t>(n_sums + n_counts) + 4096;
+    ggml_init_params ip = {bytes, nullptr, false};
+    ggml_context *ctx = ggml_init(ip);
+    gguf_context *g = gguf_init_empty();
+    const char *datasets[] = {"crafted.txt"};
+    gguf_set_val_str(g, "general.type", "imatrix");
+    gguf_set_arr_str(g, "imatrix.datasets", datasets, 1);
+    if (chunk_count_as_string) {
+        gguf_set_val_str(g, "imatrix.chunk_count", "one");
+    } else {
+        gguf_set_val_u32(g, "imatrix.chunk_count", 1);
+    }
+    gguf_set_val_u32(g, "imatrix.chunk_size", 32);
+    ggml_tensor *sums = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_sums);
+    ggml_set_name(sums, "blk.0.attn_q.weight.in_sum2");
+    for (int64_t i = 0; i < n_sums; ++i) {
+        static_cast<uint32_t *>(sums->data)[i] = 0x41414141u; // a pointer, should it land in one
+    }
+    ggml_tensor *counts = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_counts);
+    ggml_set_name(counts, "blk.0.attn_q.weight.counts");
+    for (int64_t i = 0; i < n_counts; ++i) {
+        static_cast<float *>(counts->data)[i] = 1.0f;
+    }
+    gguf_add_tensor(g, sums);
+    gguf_add_tensor(g, counts);
+    if (in_sum_type != GGML_TYPE_COUNT) {
+        ggml_tensor *means = ggml_new_tensor_1d(ctx, in_sum_type, n_sums);
+        ggml_set_name(means, "blk.0.attn_q.weight.in_sum");
+        std::memset(means->data, 0, ggml_nbytes(means));
+        gguf_add_tensor(g, means);
+    }
+    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    gguf_free(g);
+    ggml_free(ctx);
+    return ok ? path : std::string();
+}
+
+} // namespace
+
+// A matrix from elsewhere is input: one whose sums are no whole number of matrices made the merge write the sums
+// over the counts tensor and then through its data pointer, which the sums had overwritten (a write to an
+// address the file chose; SIGFPE in the legacy writer); column means of another type than F32 were read as F32
+// past their end; a metadata number of another type ended the process in gguf_get_val_u32. Each is refused by
+// name on the merge and on the quantizer, and the process goes on.
+TEST(CApiImatrix, ACraftedMatrixIsRefusedByNameOnTheMergeAndTheQuantizer) {
+    struct crafted {
+        const char *what;
+        std::string path;
+        const char *reason;
+    };
+    const std::vector<crafted> files = {
+        {"199 sums for 100 counts", write_crafted_imatrix("jllama-crafted-shape", 199, 100), "no whole number"},
+        {"1 sum for 2 counts", write_crafted_imatrix("jllama-crafted-one", 1, 2), "no whole number"},
+        {"I8 column means", write_crafted_imatrix("jllama-crafted-means", 4000000, 1, GGML_TYPE_I8), "are not F32"},
+        {"a chunk count as text", write_crafted_imatrix("jllama-crafted-count", 4, 1, GGML_TYPE_COUNT, true),
+         "imatrix.chunk_count"},
+    };
+    tiny_model_spec spec = tiny_model_spec::wide(256, "jllama-crafted-model");
+    spec.n_layer = 1;
+    const std::string model = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(model.empty());
+    for (const crafted &f : files) {
+        ASSERT_FALSE(f.path.empty()) << f.what;
+        const std::string out = f.path + ".merged.gguf";
+        for (const bool legacy : {false, true}) {
+            const char *inputs[] = {f.path.c_str()};
+            EXPECT_EQ(jllama_imatrix_merge(inputs, 1, out.c_str(), legacy, nullptr), JLLAMA_STATUS_ERROR) << f.what;
+            EXPECT_NE(std::string(jllama_last_error()).find(f.reason), std::string::npos)
+                << f.what << ": " << jllama_last_error();
+            std::error_code ec;
+            EXPECT_FALSE(std::filesystem::exists(out, ec)) << f.what;
+        }
+        const std::string quantized = f.path + ".q4.gguf";
+        EXPECT_EQ(jllama_quantize_imatrix(model.c_str(), quantized.c_str(), /*Q4_K_M*/ 15, 1, false, f.path.c_str()),
+                  JLLAMA_STATUS_ERROR)
+            << f.what;
+        EXPECT_NE(std::string(jllama_last_error()).find(f.reason), std::string::npos)
+            << f.what << ": " << jllama_last_error();
+        std::error_code ec;
+        std::filesystem::remove(quantized, ec);
+        std::filesystem::remove(f.path, ec);
+    }
+    std::error_code ec;
+    std::filesystem::remove(model, ec);
+}
+
+// An importance matrix written over the model it is computed from (a mapped file) or over its calibration
+// text destroyed what the run reads; both refused. A matrix that is there before survives a run that fails.
+TEST(CApiImatrix, TheOutputIsNeitherTheModelNorTheTextAndAFailedRunKeepsTheOldFile) {
+    tiny_model_spec spec = tiny_model_spec::wide(256, "jllama-imatrix-same");
+    spec.n_layer = 1;
+    const std::string model = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(model.empty());
+    const std::string text = write_calibration_text("jllama-imatrix-same", 200);
+    const std::string model_bytes = file_contents(model);
+    const std::string text_bytes = file_contents(text);
+    EXPECT_EQ(jllama_imatrix(model.c_str(), text.c_str(), model.c_str(), 32, 0, 2, 0, nullptr, nullptr, nullptr),
+              JLLAMA_STATUS_ERROR);
+    EXPECT_NE(std::string(jllama_last_error()).find("is the model"), std::string::npos) << jllama_last_error();
+    EXPECT_EQ(file_contents(model), model_bytes) << "the model was changed";
+    EXPECT_EQ(jllama_imatrix(model.c_str(), text.c_str(), text.c_str(), 32, 0, 2, 0, nullptr, nullptr, nullptr),
+              JLLAMA_STATUS_ERROR);
+    EXPECT_NE(std::string(jllama_last_error()).find("is the calibration text"), std::string::npos)
+        << jllama_last_error();
+    EXPECT_EQ(file_contents(text), text_bytes) << "the calibration text was changed";
+    // a run cancelled after its first chunk leaves the matrix that was there
+    const std::string out = model + ".old-imatrix.gguf";
+    write_bytes(out, "an older matrix");
+    const jllama_load_progress_fn cancel = [](float, void *) { return false; };
+    EXPECT_EQ(jllama_imatrix(model.c_str(), text.c_str(), out.c_str(), 32, 0, 2, 0, cancel, nullptr, nullptr),
+              JLLAMA_STATUS_ERROR);
+    EXPECT_EQ(file_contents(out), "an older matrix");
+    EXPECT_EQ(leftovers_of(out), std::vector<std::string>());
+    std::error_code ec;
+    std::filesystem::remove(out, ec);
+    std::filesystem::remove(model, ec);
+    std::filesystem::remove(text, ec);
+}
 
 TEST(CApiImatrix, AComputedImportanceMatrixCoversEveryLayerMatrixAndQuantizesTheTypesThatNeedOne) {
     tiny_model_spec spec = tiny_model_spec::wide(256, "jllama-imatrix-model");
@@ -16488,6 +16875,105 @@ TEST(CApiQwen3TtsClone, AnImageAsTheSpeakerReferenceIsTheCallersMistake) {
     }
 }
 
+#if defined(__linux__)
+namespace {
+
+// The processes this process has started and not yet reaped, from /proc/self/task/*/children.
+int child_processes() {
+    int n = 0;
+    std::error_code ec;
+    for (const auto &task : std::filesystem::directory_iterator("/proc/self/task", ec)) {
+        std::ifstream children(task.path() / "children");
+        std::string pid;
+        while (children >> pid) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+} // namespace
+
+TEST(CApiQwen3TtsClone, AVideoAsTheSpeakerReferenceIsRefusedAndLeavesNoDecoderRunning) {
+    // mtmd's helper opens a video named as the reference with ffmpeg and hands back its decoder next to the
+    // first frame, the caller's to close; the engine kept the frame and refused it, and the decoder -- a
+    // running ffmpeg child blocked on a pipe, a feeder thread, two descriptors, a copy of the file -- stayed
+    // for good, one per request (measured: three refused syntheses, three ffmpeg children after the free).
+    if (!ffmpeg_is_installed()) {
+        if (std::getenv("JLLAMA_REQUIRE_FFMPEG") != nullptr) {
+            FAIL() << "JLLAMA_REQUIRE_FFMPEG is set, and ffmpeg / ffprobe are not on PATH";
+        }
+        GTEST_SKIP() << "ffmpeg / ffprobe are not on PATH";
+    }
+    const std::vector<uint8_t> clip = ffmpeg_test_clip(2, 4);
+    ASSERT_FALSE(clip.empty());
+    const std::string mp4 = (std::filesystem::temp_directory_path() /
+                             ("jllama-qwen3tts-reference-" + std::to_string(std::random_device{}()) + ".mp4"))
+                                .string();
+    write_bytes(mp4, std::string(clip.begin(), clip.end()));
+    const std::string backbone = jllama_test::write_tiny_qwen3tts_gguf("jllama-qwen3tts-clone-video");
+    const std::string mmproj = jllama_test::write_tiny_qwen3tts_mmproj_gguf("jllama-qwen3tts-clone-video-mmproj", true);
+    jllama_tts_model *tts = nullptr;
+    ASSERT_EQ(jllama_tts_load(backbone.c_str(), mmproj.c_str(), 0, 2, &tts), JLLAMA_STATUS_OK) << jllama_last_error();
+    const int before = child_processes();
+    jllama_tts_options options;
+    jllama_tts_options_init(&options);
+    options.max_frames = 10;
+    options.speaker_reference_path = mp4.c_str();
+    for (int i = 0; i < 3; ++i) {
+        unsigned char *wav = nullptr;
+        size_t length = 0;
+        EXPECT_EQ(jllama_tts_synthesize_options(tts, "hello", &options, &wav, &length), JLLAMA_STATUS_INVALID_REQUEST);
+        EXPECT_NE(std::string(jllama_last_error()).find("is no audio"), std::string::npos) << jllama_last_error();
+    }
+    // a child the decoder's close ends is reaped there; give a slow machine a moment
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (child_processes() > before && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    EXPECT_EQ(child_processes(), before) << "a refused video reference left its decoder running";
+    jllama_tts_free(tts);
+    for (const std::string &p : {backbone, mmproj, mp4}) {
+        std::remove(p.c_str());
+    }
+}
+#endif
+
+TEST(CApiTtsLoad, ABackboneWhoseChatTemplateDoesNotParseFailsTheLoadByNameAndLeaksNothing) {
+    // common_chat_templates_init throws on a template it cannot parse (and rethrows it sliced, as
+    // std::exception), after the backbone, its context and the projector were loaded: the engine, a raw
+    // pointer, leaked all of it (about 12 MB per attempt for the tiny pair, measured), and the error said
+    // "std::exception".
+    const std::string backbone =
+        jllama_test::write_tiny_zonos3_gguf("jllama-zonos3-broken-template", "", {}, "{% if %}broken");
+    const std::string mmproj = jllama_test::write_tiny_zonos3_mmproj_gguf("jllama-zonos3-broken-template-mmproj");
+    ASSERT_FALSE(backbone.empty());
+    ASSERT_FALSE(mmproj.empty());
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || __GLIBC_MINOR__ >= 33)
+    const auto in_use = [] { return mallinfo2().uordblks; };
+#endif
+    size_t first = 0;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        jllama_tts_model *tts = nullptr;
+        EXPECT_EQ(jllama_tts_load(backbone.c_str(), mmproj.c_str(), 0, 2, &tts), JLLAMA_STATUS_ERROR);
+        EXPECT_EQ(tts, nullptr);
+        const std::string error = jllama_last_error();
+        EXPECT_NE(error.find("chat template"), std::string::npos) << error;
+        EXPECT_EQ(error.find("std::exception"), std::string::npos) << error;
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || __GLIBC_MINOR__ >= 33)
+        if (attempt == 0) {
+            first = in_use();
+        }
+#endif
+    }
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || __GLIBC_MINOR__ >= 33)
+    EXPECT_LT(in_use(), first + 4 * 1024 * 1024) << "every failed load kept the engine it built";
+#endif
+    (void)first;
+    std::remove(backbone.c_str());
+    std::remove(mmproj.c_str());
+}
+
 TEST(CApiLocale, TheNumericLocaleGuardLeaksNothing) {
     // Every C API call runs under jllama::c_numeric_locale. Apple's newlocale() copies its base and
     // leaves it to the caller (POSIX lets it consume the base), so the duplocale() the guard gave it
@@ -16889,8 +17375,9 @@ TEST(CApiSleep, AStreamDrainedAfterTheModelFellAsleepDeliversEveryChunk) {
 TEST(CApiSleep, ADecisionAsTheFirstCallAfterASleepLetsTheModelSleepAgain) {
     // /v1/systemone goes to upstream's route handler, which wakes the server itself
     // (server_res_generator: wait_until_no_sleep) and gives the wake back when its response is
-    // destroyed -- the engine does not wake it (jllama_engine.cpp, systemone). A decision as the first
-    // call after a sleep must answer and let the model sleep again, twice in a row.
+    // destroyed; the engine wakes it first (jllama_engine.cpp, systemone), which the call's user reference
+    // gives back. A decision as the first call after a sleep must answer and let the model sleep again,
+    // twice in a row.
     const std::string path = write_tiny_llama_gguf(tiny_model_spec::decision("jllama-c-api-sleep-decision"));
     ASSERT_FALSE(path.empty());
     SleepWatch watch;
@@ -16904,6 +17391,30 @@ TEST(CApiSleep, ADecisionAsTheFirstCallAfterASleepLetsTheModelSleepAgain) {
         EXPECT_EQ(json::parse(response.str()).at("answers").size(), 3u) << response.str();
         EXPECT_TRUE(watch.next_sleep()) << "the model did not sleep after jllama_systemone";
     }
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiSleep, ADecisionOnASleepingModelWhoseFileIsGoneIsRefusedAndTheProcessGoesOn) {
+    // The handler woke the server itself, past the engine's check of the files a wake loads again, and
+    // upstream's reload ends the process when one is gone (GGML_ABORT "failed to reload model after
+    // sleeping", measured exit 134). The engine wakes the model first, which refuses the wake by name.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::decision("jllama-c-api-sleep-decision-moved"));
+    ASSERT_FALSE(path.empty());
+    SleepWatch watch;
+    jllama_model *model = load_tiny(path, {"-c", "1024", "--sleep-idle-seconds", "1"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    ASSERT_TRUE(watch.next_sleep()) << "the decision model did not sleep after its load";
+    const std::string moved = path + ".moved";
+    std::filesystem::rename(path, moved);
+    Owned refused;
+    EXPECT_EQ(jllama_systemone(model, SYSTEMONE_REQUEST, &refused.s), JLLAMA_STATUS_ERROR);
+    EXPECT_NE(std::string(jllama_last_error()).find("cannot be woken"), std::string::npos) << jllama_last_error();
+    std::filesystem::rename(moved, path);
+    Owned response;
+    ASSERT_EQ(jllama_systemone(model, SYSTEMONE_REQUEST, &response.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(json::parse(response.str()).at("answers").size(), 3u) << response.str();
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);

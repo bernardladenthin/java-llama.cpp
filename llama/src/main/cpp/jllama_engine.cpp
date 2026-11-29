@@ -17,11 +17,14 @@
 #include "base64.hpp"
 #include "json-schema-to-grammar.h"
 #include "imatrix-loader.h"
+#include "imatrix_engine.h" // file_refusal
 #include "utils.hpp"
 #include "jllama_engine.hpp"
 #include "json_helpers.hpp"
 #include "rpc_support.hpp"
 #include "numeric_locale.hpp"
+#include "output_file.hpp"
+#include "gguf_file_check.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -55,38 +58,84 @@ namespace {
 // common_log_default_callback on every load, so a load on one thread dropped the reason of a load on
 // another (769 of 1000 reasons lost with a second thread loading in a loop, measured 2026-11-27), and the
 // fit's log scope (common/fit.cpp) saves and restores whatever logger is set, which is this one now.
-thread_local std::string *t_load_error = nullptr;
+//
+// The same callback keeps the reason of a failed quantization ("llama_model_quantize: failed to quantize:
+// <reason>"), which llama_model_quantize() catches and logs the same way: the scope names the marker.
+struct kept_log_error {
+    const char *marker;
+    std::string text;
+};
+thread_local kept_log_error *t_kept_error = nullptr;
 
-void llama_log_keeping_the_load_error(enum ggml_log_level level, const char *text, void *user_data) {
-    static const char marker[] = "error loading model: ";
-    if (t_load_error != nullptr && level == GGML_LOG_LEVEL_ERROR && text != nullptr) {
-        const char *reason = std::strstr(text, marker);
+constexpr const char *LOAD_ERROR_MARKER = "error loading model: ";
+constexpr const char *QUANTIZE_ERROR_MARKER = "failed to quantize: ";
+
+// Where the callback forwards every line: common_log (common_log_default_callback), which a load and a
+// log sink want, or the logger a host had set before a quantization installed the callback
+// (keep_llama_log_errors()). A target is never freed: a line in flight on another thread may still read it.
+struct llama_log_target {
+    ggml_log_callback callback;
+    void *user_data;
+};
+const llama_log_target COMMON_LOG_TARGET{common_log_default_callback, nullptr};
+std::atomic<const llama_log_target *> g_llama_log_target{&COMMON_LOG_TARGET};
+
+void llama_log_keeping_the_load_error(enum ggml_log_level level, const char *text, void *) {
+    if (t_kept_error != nullptr && level == GGML_LOG_LEVEL_ERROR && text != nullptr) {
+        const char *reason = std::strstr(text, t_kept_error->marker);
         if (reason != nullptr) {
-            std::string kept(reason + sizeof(marker) - 1);
+            std::string kept(reason + std::strlen(t_kept_error->marker));
             while (!kept.empty() && (kept.back() == '\n' || kept.back() == '\r')) {
                 kept.pop_back();
             }
-            *t_load_error = kept;
+            t_kept_error->text = kept;
         }
     }
-    common_log_default_callback(level, text, user_data);
+    const llama_log_target *target = g_llama_log_target.load(std::memory_order_acquire);
+    if (target->callback != nullptr) {
+        target->callback(level, text, target->user_data);
+    }
 }
 
-// Keeps the reason of a failed load on this thread for the scope of a load (see above). A scope opened
-// inside another on the same thread (a load from a load-progress callback) keeps its own reason and gives
-// the outer scope back its own when it ends.
+// The callback above as llama's logger, forwarding to common_log (a load, a log sink).
+void install_llama_logger_to_common_log() {
+    g_llama_log_target.store(&COMMON_LOG_TARGET, std::memory_order_release);
+    llama_log_set(llama_log_keeping_the_load_error, nullptr);
+}
+
+// The callback above as llama's logger, forwarding to the logger that was set (llama's own stderr logger
+// in a process that never loaded a model, or a host's): what a quantization does, so that its reason is
+// kept and its lines still go where they went.
+void keep_llama_log_errors() {
+    static std::mutex install_mutex;
+    std::lock_guard<std::mutex> lock(install_mutex);
+    ggml_log_callback callback = nullptr;
+    void *user_data = nullptr;
+    llama_log_get(&callback, &user_data);
+    if (callback == llama_log_keeping_the_load_error) {
+        return;
+    }
+    g_llama_log_target.store(new llama_log_target{callback, user_data}, std::memory_order_release);
+    llama_log_set(llama_log_keeping_the_load_error, nullptr);
+}
+
+// Keeps the reason of a failed load (or, with QUANTIZE_ERROR_MARKER, a failed quantization) on this thread
+// for the scope of the call (see above). A scope opened inside another on the same thread (a load from a
+// load-progress callback) keeps its own reason and gives the outer scope back its own when it ends.
 class load_error_scope {
   public:
-    load_error_scope() : previous_(t_load_error) { t_load_error = &error_; }
-    ~load_error_scope() { t_load_error = previous_; }
+    explicit load_error_scope(const char *marker = LOAD_ERROR_MARKER) : previous_(t_kept_error), kept_{marker, {}} {
+        t_kept_error = &kept_;
+    }
+    ~load_error_scope() { t_kept_error = previous_; }
     load_error_scope(const load_error_scope &) = delete;
     load_error_scope &operator=(const load_error_scope &) = delete;
     // ": <reason>" to append to the engine's own message, or nothing when the loader logged none
-    std::string suffix() const { return error_.empty() ? std::string() : ": " + error_; }
+    std::string suffix() const { return kept_.text.empty() ? std::string() : ": " + kept_.text; }
 
   private:
-    std::string *previous_;
-    std::string error_;
+    kept_log_error *previous_;
+    kept_log_error kept_;
 };
 
 // What common_init() does at the start of every load and server start, except that the llama logger stays
@@ -99,7 +148,7 @@ void init_common_for_load() {
     static std::once_flag once;
     std::call_once(once, [] {
         common_init();
-        llama_log_set(llama_log_keeping_the_load_error, nullptr);
+        install_llama_logger_to_common_log();
     });
     common_log_set_prefix(common_log_main(), true);
     common_log_set_timestamps(common_log_main(), true);
@@ -846,6 +895,16 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
         throw std::runtime_error("could not load model from given file path" + load_error_suffix);
     }
 
+    // load_model() assigned what the load computed back to `params` (upstream ends it with params =
+    // params_base): the sampling defaults the file recommends (general.sampling.*), the -inf biases on the
+    // end-of-generation tokens --ignore-eos asks for, n_batch = n_ubatch for --embedding. Every request of
+    // the engine and the routes of an attached server read jctx->params (the routes by reference), which
+    // held the values from before the load: the file's defaults never applied and --ignore-eos did nothing.
+    // The load-progress relay is the first load's and stays out of it.
+    params.load_progress_callback = nullptr;
+    params.load_progress_callback_user_data = nullptr;
+    jctx->params = params;
+
     jctx->vocab = llama_model_get_vocab(llama_get_model(jctx->server.get_llama_context()));
     // The handlers read the model's metadata from this copy; taken once, as upstream does after a load.
     jctx->routes->update_meta(jctx->server);
@@ -1312,7 +1371,7 @@ void set_log_sink(common_log_callback callback, void *user_data) {
         common_log_set_callback(common_log_main(), callback, user_data);
         // llama/ggml lines feed common_log even before the first model load (the callback forwards to
         // common_log_default_callback and keeps a load's reason, see init_common_for_load())
-        llama_log_set(llama_log_keeping_the_load_error, nullptr);
+        install_llama_logger_to_common_log();
     }
 }
 
@@ -1975,8 +2034,12 @@ std::string systemone(jllama_context *jctx, const std::string &body) {
     // Forwarded to upstream's route handler (b11361, #29818) rather than re-implemented: the request
     // parsing, the per-model prompt layout, the shared-prefix grouping and the answer formatting live
     // in server_decision_context, private to server_context_impl and reachable only through
-    // server_routes. The handler waits for the server to leave sleep itself (create_response()).
+    // server_routes. The handler waits for the server to leave sleep itself (create_response()), past the
+    // check of the files a wake loads again (hold_awake): a model whose file was gone while it slept ended
+    // the process in upstream's reload. The engine wakes it first; the call's user reference gives the wake
+    // back (jllama_hold_server_awake).
     require_server(jctx, "systemone");
+    wake_server(jctx);
     const std::function<bool()> should_stop = [jctx] { return jctx->closing.load(); };
     const server_http_req req{{}, {}, "/v1/systemone", "", body, {}, should_stop};
     server_http_res_ptr res;
@@ -2030,6 +2093,11 @@ struct imatrix_side_data {
 std::map<std::string, std::vector<float>> load_importance_matrix(const std::string &path, int32_t &chunk_count,
                                                                  std::string &dataset,
                                                                  imatrix_side_data *side = nullptr) {
+    // what the loader reads unchecked (a metadata number of another type ends the process, column means of
+    // another type are read past their end): refused before it reads
+    if (const std::string refusal = jllama::imatrix::file_refusal(path); !refusal.empty()) {
+        throw std::runtime_error(refusal);
+    }
     common_imatrix loaded;
     if (!common_imatrix_load(path, loaded)) {
         throw std::runtime_error("failed to load the importance matrix '" + path + "'");
@@ -2123,6 +2191,16 @@ namespace {
 
 void quantize_impl(const std::string &input_path, const std::string &output_path, int ftype, int nthread,
                    bool allow_requantize, const std::string &imatrix_path, const quantize_target *target) {
+    // llama-quant opens its output with an ofstream before it reads the input: the same file truncated the
+    // model it was reading (SIGBUS, the input lost). Refused as upstream's llama-quantize refuses it; an
+    // importance matrix as the output would be lost the same way, after it was read.
+    if (jllama::same_file(input_path, output_path)) {
+        throw std::runtime_error("The output '" + output_path + "' is its input: quantize into another file");
+    }
+    if (jllama::same_file(imatrix_path, output_path)) {
+        throw std::runtime_error("The output '" + output_path +
+                                 "' is its importance matrix: quantize into another file");
+    }
     // Idempotent; intentionally never paired with llama_backend_free here -- a model loaded in the
     // same process shares the backend and must not have it freed underneath it.
     llama_backend_init();
@@ -2187,13 +2265,28 @@ void quantize_impl(const std::string &input_path, const std::string &output_path
             overrides.push_back(string_override("quantize.imatrix.dataset", file_name(dataset)));
         }
         overrides.push_back(int_override("quantize.imatrix.entries_count", static_cast<int64_t>(importance.size())));
-        overrides.push_back(int_override("quantize.imatrix.chunks_count", chunk_count));
+        if (chunk_count > 0) { // as upstream's llama-quantize: a matrix that does not say how many it has
+            overrides.push_back(int_override("quantize.imatrix.chunks_count", chunk_count));
+        }
         overrides.emplace_back();
         overrides.back().key[0] = 0; // terminator
         qparams.kv_overrides = overrides.data();
     }
-    const uint32_t rc = llama_model_quantize(input_path.c_str(), output_path.c_str(), &qparams);
-    if (rc != 0) {
+    // written next to the output and renamed over it once llama-quant succeeded (output_file.hpp): a
+    // refusal inside its tensor loop left a half-written file, and the output may be the file of a model
+    // this process has mapped
+    jllama::staged_output staged(output_path);
+    keep_llama_log_errors();
+    load_error_scope reason(QUANTIZE_ERROR_MARKER);
+    const uint32_t rc = llama_model_quantize(input_path.c_str(), staged.path().c_str(), &qparams);
+    if (rc == 0) {
+        // llama-quant does not check its ofstream: a write the file system cut short reported success
+        if (!staged.in_place() && !jllama::gguf_file_is_complete(staged.path())) {
+            throw std::runtime_error("Quantization of '" + input_path + "' could not write the whole of '" +
+                                     output_path + "' (a full disk or a file size limit?)");
+        }
+        staged.commit();
+    } else {
         // The hint only where it can be the cause: llama.cpp reports every failure with one code, a
         // missing input file as much as a file type that needs a matrix.
         bool needs_imatrix = false;
@@ -2213,7 +2306,8 @@ void quantize_impl(const std::string &input_path, const std::string &output_path
             break;
         }
         throw std::runtime_error(
-            "Quantization of '" + input_path + "' failed with code " + std::to_string(rc) +
+            "Quantization of '" + input_path + "' failed" +
+            (reason.suffix().empty() ? " with code " + std::to_string(rc) : reason.suffix()) +
             (target != nullptr ? " (for a target, the size the tensors with a fixed type take may leave too little "
                                  "for the others; see the log)"
              : imatrix_path.empty() && needs_imatrix

@@ -82,3 +82,20 @@ TEST(FormatLogAsJson, KeysExactlyThree) {
     EXPECT_TRUE(j.contains("level"));
     EXPECT_TRUE(j.contains("message"));
 }
+
+TEST(FormatLogAsJson, InvalidUtf8BecomesAReplacementCharacterAndDoesNotThrow) {
+    // A log line may hold a token piece that is part of a multi-byte character (the server's "next token"
+    // debug line, a GGUF key cut inside a character): dump() threw type_error 316 there, on common_log's worker
+    // thread, which ended the process (std::terminate). The bytes are replaced by U+FFFD as the server's own
+    // safe_json_to_str does.
+    std::string out;
+    ASSERT_NO_THROW(out = format_log_as_json(GGML_LOG_LEVEL_DEBUG, "next token: 123 '\xE2\x82'\n", 0));
+    const json j = json::parse(out);
+    EXPECT_EQ(j.at("message").get<std::string>(), "next token: 123 '\xEF\xBF\xBD'\n");
+    // a lone continuation byte and a byte that never starts a character
+    ASSERT_NO_THROW(out = format_log_as_json(GGML_LOG_LEVEL_INFO, "a\x80z\xFF", 0));
+    EXPECT_EQ(json::parse(out).at("message").get<std::string>(), "a\xEF\xBF\xBDz\xEF\xBF\xBD");
+    // valid UTF-8 stays as it is
+    EXPECT_EQ(json::parse(format_log_as_json(GGML_LOG_LEVEL_INFO, "\xE6\x97\xA5", 0)).at("message").get<std::string>(),
+              "\xE6\x97\xA5");
+}
