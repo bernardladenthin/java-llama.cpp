@@ -189,7 +189,7 @@ public final class TrainingParameters {
         if (!Float.isFinite(decayEpochs)) {
             throw new IllegalArgumentException("decayEpochs must be finite (0 or below: no decay), was " + decayEpochs);
         }
-        if (!(Float.isFinite(weightDecay) && weightDecay >= 0f && weightDecay <= 1f)) {
+        if (!(weightDecay >= 0f && weightDecay <= 1f)) { // NaN and the infinities fail the comparisons
             throw new IllegalArgumentException("weightDecay must be in [0, 1], was " + weightDecay);
         }
         if (nCtx < 0 || nCtx > MAX_N_CTX) {

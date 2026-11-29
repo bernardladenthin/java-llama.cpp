@@ -6,6 +6,7 @@ package net.ladenthin.llama.args;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -50,7 +51,7 @@ public final class SecretArguments {
      * @param arguments the argument vector
      * @return the redacted copy
      */
-    public static List<String> redact(List<String> arguments) {
+    public static List<String> redact(Collection<String> arguments) {
         final List<String> redacted = new ArrayList<>(arguments.size());
         boolean secretNext = false;
         for (String argument : arguments) {
