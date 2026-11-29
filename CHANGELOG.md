@@ -439,6 +439,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b12848** (from b12847, one upstream commit; master, pinned by commit). b12848 moves the
+  vendored cpp-httplib to 0.69.0 (#33310: the client's Digest authentication picks the first challenge
+  whose algorithm it implements and prefers `auth` over `auth-int`, and a build with Mbed TLS must be
+  thread-safe; this project links BoringSSL). The server's reads still ignore a stop, so `patches/0058`
+  stays and applies unchanged, as do the other patches.
 - **llama.cpp b12847** (from b12846, one upstream commit; master, pinned by commit). b12847 adds the
   MiniCPM5 MoE architecture (#32644, `minicpm5_moe`): llama attention whose output is gated by
   `sigmoid(attn_gate x)` before the output projection, leading dense blocks and experts behind a sigmoid
