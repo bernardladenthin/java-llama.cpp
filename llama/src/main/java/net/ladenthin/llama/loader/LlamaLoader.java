@@ -891,6 +891,11 @@ public class LlamaLoader {
                         libPathDirectory, LlamaSystemProperties.PREFIX + ".lib.path", LlamaLoader::loadNativeLibrary)) {
                     return;
                 }
+                if (!Files.isRegularFile(libPathDirectory.resolve(nativeLibName))) {
+                    // the property names a library deliberately: falling back without a word ran another one
+                    System.err.println("[jllama] " + LlamaSystemProperties.PREFIX + ".lib.path=" + nativeLibPath
+                            + " holds no " + nativeLibName + "; looking in java.library.path and the natives jars");
+                }
                 triedPaths.add(nativeLibPath);
             }
         }

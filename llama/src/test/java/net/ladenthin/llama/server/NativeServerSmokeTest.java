@@ -44,9 +44,31 @@ public class NativeServerSmokeTest {
     }
 
     @Test
-    public void shortPortFlagParsed() {
+    public void shortPFlagIsThePromptNotThePort() {
+        // llama.cpp's -p is --prompt; the port has only --port
         NativeServer server = new NativeServer("-m", "m.gguf", "-p", "9099");
-        assertThat(server.getPort(), is(9099));
+        assertThat(server.getPort(), is(9931));
+    }
+
+    @Test
+    public void theLastPortAndHostWinAsInTheParse() {
+        NativeServer server = new NativeServer(
+                "-m", "m.gguf", "--port", "9099", "--host", "10.0.0.1", "--port", "9100", "--host", "10.0.0.2");
+        assertThat(server.getPort(), is(9100));
+        assertThat(server.getHosts(), contains("10.0.0.2"));
+    }
+
+    @Test
+    public void theEnvironmentGivesThePortAndHostTheArgvDoesNotName() {
+        // the parse applies LLAMA_ARG_PORT / LLAMA_ARG_HOST before the argv, so an argv value wins
+        String[] none = {"-m", "m.gguf"};
+        assertThat(NativeServer.portOf(none, "9200"), is(9200));
+        assertThat(NativeServer.portOf(new String[] {"--port", "9300"}, "9200"), is(9300));
+        assertThat(NativeServer.portOf(none, null), is(9931));
+        assertThat(NativeServer.portOf(none, "x"), is(9931));
+        assertThat(NativeServer.hostsOf(none, "0.0.0.0,::1"), contains("0.0.0.0", "::1"));
+        assertThat(NativeServer.hostsOf(new String[] {"--host", "10.0.0.3"}, "0.0.0.0"), contains("10.0.0.3"));
+        assertThat(NativeServer.hostsOf(none, null), contains("127.0.0.1"));
     }
 
     @Test

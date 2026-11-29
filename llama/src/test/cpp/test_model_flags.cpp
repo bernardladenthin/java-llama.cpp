@@ -288,3 +288,16 @@ TEST(ScaledFiles, APathWithAColonIsSplitFromItsScaleAtTheLastColon) {
     common_params empty_scale;
     EXPECT_FALSE(server_parser_accepts("--control-vector-scaled", "C:\\v.gguf:", empty_scale));
 }
+
+TEST(ScaledFiles, AScaleThatIsNoFiniteNumberIsRefused) {
+    // std::stof reads "nan" and "inf" as numbers and stops at the first character it cannot read, so a
+    // NaN scale reached the adapter (every logit of a NaN-scaled LoRA is NaN) and "0.5x" was 0.5
+    for (const char *option : {"--lora-scaled", "--control-vector-scaled"}) {
+        for (const char *value : {"a.gguf:nan", "a.gguf:inf", "a.gguf:-inf", "a.gguf:0.5x", "a.gguf:1e99"}) {
+            common_params params;
+            EXPECT_FALSE(server_parser_accepts(option, value, params)) << option << " " << value;
+        }
+        common_params ok;
+        EXPECT_TRUE(server_parser_accepts(option, "a.gguf:1e-3", ok)) << option;
+    }
+}

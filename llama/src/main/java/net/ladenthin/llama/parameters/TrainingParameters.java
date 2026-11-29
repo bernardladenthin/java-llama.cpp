@@ -41,7 +41,7 @@ public final class TrainingParameters {
     // Base GGUF model to fine-tune.
     private final Path modelPath;
 
-    // Training corpus supplied inline; mutually exclusive with trainingFile.
+    // Training corpus supplied inline; mutually exclusive with trainingFile. An empty text is no corpus.
     private final @Nullable String trainingText;
 
     // Training corpus read from a file by the native layer; mutually exclusive with trainingText.
@@ -59,8 +59,9 @@ public final class TrainingParameters {
     private final float learningRate = 1e-5f;
 
     // Minimum learning rate for decay, or 0 or below to disable decay. Between 0 and learningRate the
-    // rate halves its way from learningRate down to lrMin over decayEpochs; at or above learningRate the
-    // whole run trains at lrMin (llama.cpp's lr_opt).
+    // rate halves its way from learningRate down to lrMin over decayEpochs; at or above learningRate it
+    // does not decay (llama.cpp's lr_opt): without decayEpochs the whole run trains at lrMin, with it the
+    // first decayEpochs train at learningRate and the rest at lrMin.
     @Builder.Default
     private final float lrMin = -1f;
 
@@ -109,10 +110,10 @@ public final class TrainingParameters {
      * @return a compact JSON string
      * @throws IllegalArgumentException if {@code epochs} is below 1, {@code valSplit} is outside
      *     {@code [0, 1)}, {@code learningRate} is not a finite number above 0, {@code weightDecay} is
-     *     outside {@code [0, 1]}, {@code lrMin} or {@code decayEpochs} is not finite, {@code nCtx} is
-     *     negative or larger than the rounding to 256 keeps in an {@code int}, {@code nBatch} or
-     *     {@code nUbatch} is negative, or not exactly one of {@code trainingText} and
-     *     {@code trainingFile} is set
+     *     outside {@code [0, 1]}, {@code lrMin} or {@code decayEpochs} is not finite or the two give a
+     *     decay that is not finite, {@code nCtx} is negative or larger than the rounding to 256 keeps
+     *     in an {@code int}, {@code nBatch} or {@code nUbatch} is negative, or not exactly one of a
+     *     non-empty {@code trainingText} and {@code trainingFile} is set
      * @throws NullPointerException if {@code modelPath} or {@code outputPath} was left unset on the
      *     builder (the message names the field)
      */
@@ -120,8 +121,9 @@ public final class TrainingParameters {
         validate();
         ObjectNode node = MAPPER.createObjectNode();
         node.put(TrainingField.MODEL_PATH.getKey(), modelPath.toString());
-        if (trainingText != null) {
-            node.put(TrainingField.TRAINING_TEXT.getKey(), trainingText);
+        String text = trainingText;
+        if (text != null && !text.isEmpty()) {
+            node.put(TrainingField.TRAINING_TEXT.getKey(), text);
         }
         if (trainingFile != null) {
             node.put(TrainingField.TRAINING_FILE.getKey(), trainingFile.toString());
@@ -170,9 +172,12 @@ public final class TrainingParameters {
     private void validate() {
         Objects.requireNonNull(modelPath, "modelPath");
         Objects.requireNonNull(outputPath, "outputPath");
-        if ((trainingText == null) == (trainingFile == null)) {
+        // an empty text is no corpus, as natively: next to a file the file is the corpus
+        String text = trainingText;
+        boolean hasText = text != null && !text.isEmpty();
+        if (hasText == (trainingFile != null)) {
             throw new IllegalArgumentException("exactly one of trainingText and trainingFile must be set, got "
-                    + (trainingText == null ? "neither" : "both, trainingFile " + trainingFile));
+                    + (hasText ? "both, trainingFile " + trainingFile : "neither"));
         }
         if (epochs < 1) {
             throw new IllegalArgumentException("epochs must be at least 1, was " + epochs);
@@ -188,6 +193,17 @@ public final class TrainingParameters {
         }
         if (!Float.isFinite(decayEpochs)) {
             throw new IllegalArgumentException("decayEpochs must be finite (0 or below: no decay), was " + decayEpochs);
+        }
+        if (lrMin > 0f && lrMin < learningRate) {
+            // llama.cpp's lr_opt halves the rate log2(learningRate / lrMin) times over the decay
+            // epochs; a schedule that halves infinitely often per epoch made the first rate NaN
+            float halvings = (float) (Math.log(learningRate / lrMin) / Math.log(2.0));
+            float decay = decayEpochs > 0f && decayEpochs < epochs ? decayEpochs : epochs;
+            if (!Float.isFinite(halvings / decay)) {
+                throw new IllegalArgumentException("lrMin " + lrMin + " and decayEpochs " + decayEpochs
+                        + " give a learning rate schedule that is not finite: " + halvings
+                        + " halvings over " + decay + " epochs");
+            }
         }
         if (!(weightDecay >= 0f && weightDecay <= 1f)) { // NaN and the infinities fail the comparisons
             throw new IllegalArgumentException("weightDecay must be in [0, 1], was " + weightDecay);

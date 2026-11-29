@@ -1488,13 +1488,18 @@ Windows at all. Found by CI: the C API's control-vector test failed on Windows a
 Both options split at the last colon now (split_fname_scale); the scale holds none. An item without a
 colon, or with nothing after the last one, is refused as before.
 
-The guard is ScaledFiles.APathWithAColonIsSplitFromItsScaleAtTheLastColon in
+The scale itself is read as a finite number and nothing else (parse_fname_scale, since 2026-11-29):
+std::stof read "nan" and "inf" as numbers and stopped at the first character it could not read, so a NaN
+scale reached the adapter and "0.5x" was 0.5.
+
+The guards are ScaledFiles.APathWithAColonIsSplitFromItsScaleAtTheLastColon and
+ScaledFiles.AScaleThatIsNoFiniteNumberIsRefused in
 src/test/cpp/test_model_flags.cpp (the server parser over Windows paths and a POSIX name with a colon,
 on every platform; red without the patch); CApiControlVector holds the load with a real file on a
 Windows job.
 
 Drop-check on every bump: read the two handlers in common/arg.cpp -- once neither splits FNAME:SCALE at
-every colon, drop the patch.
+every colon and both refuse a scale that is no finite number, drop the patch.
 ```
 
 ## 0046-server-a-failed-download-or-load-lets-models-sse-send-its-last-event.patch

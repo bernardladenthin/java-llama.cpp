@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <string>
 
@@ -137,9 +138,16 @@ inline constexpr int64_t MAX_TRAINING_CONTEXT = (static_cast<int64_t>(std::numer
 // batch size counted as unset, a split outside [0, 1) asserted in llama_opt_epoch, 0 epochs wrote the
 // untouched model as a success, an unknown optimizer trained with AdamW, and both corpora set read the
 // file and dropped the text. Empty when the configuration may train, else the reason.
+// A number as %g writes it: std::to_string writes %f, which printed -1e-7 as "-0.000000".
+[[nodiscard]] inline std::string number_text(double value) {
+    char text[32];
+    std::snprintf(text, sizeof(text), "%g", value);
+    return text;
+}
+
 [[nodiscard]] inline std::string training_config_refusal(const finetune_config &cfg) {
     if (!(cfg.val_split >= 0.0f && cfg.val_split < 1.0f)) {
-        return "val_split must be in [0, 1), was " + std::to_string(cfg.val_split);
+        return "val_split must be in [0, 1), was " + number_text(cfg.val_split);
     }
     if (cfg.epochs < 1) {
         return "epochs must be at least 1, was " + std::to_string(cfg.epochs);
@@ -148,16 +156,29 @@ inline constexpr int64_t MAX_TRAINING_CONTEXT = (static_cast<int64_t>(std::numer
         return "optimizer must be 0 (AdamW) or 1 (SGD), was " + std::to_string(cfg.optimizer);
     }
     if (!(std::isfinite(cfg.learning_rate) && cfg.learning_rate > 0.0f)) {
-        return "learning_rate must be a finite number above 0, was " + std::to_string(cfg.learning_rate);
+        return "learning_rate must be a finite number above 0, was " + number_text(cfg.learning_rate);
     }
     if (!std::isfinite(cfg.lr_min)) {
-        return "lr_min must be finite (0 or below: no decay), was " + std::to_string(cfg.lr_min);
+        return "lr_min must be finite (0 or below: no decay), was " + number_text(cfg.lr_min);
     }
     if (!std::isfinite(cfg.decay_epochs)) {
-        return "decay_epochs must be finite (0 or below: no decay), was " + std::to_string(cfg.decay_epochs);
+        return "decay_epochs must be finite (0 or below: no decay), was " + number_text(cfg.decay_epochs);
+    }
+    if (cfg.lr_min > 0.0f && cfg.lr_min < cfg.learning_rate) {
+        // lr_opt::init (common/common.cpp) halves the rate log2(learning_rate / lr_min) times over the
+        // decay epochs, in float; a schedule that halves infinitely often per epoch made the first rate
+        // NaN, and ggml_opt_eval ended the process (GGML_ASSERT alpha > 0)
+        const float halvings = std::log(cfg.learning_rate / cfg.lr_min) / std::log(2.0f);
+        const auto epochs = static_cast<float>(cfg.epochs);
+        const float decay = cfg.decay_epochs > 0.0f && cfg.decay_epochs < epochs ? cfg.decay_epochs : epochs;
+        if (!std::isfinite(halvings / decay)) {
+            return "lr_min " + number_text(cfg.lr_min) + " and decay_epochs " + number_text(cfg.decay_epochs) +
+                   " give a learning rate schedule that is not finite: " + number_text(halvings) +
+                   " halvings over " + number_text(decay) + " epochs";
+        }
     }
     if (!(std::isfinite(cfg.weight_decay) && cfg.weight_decay >= 0.0f && cfg.weight_decay <= 1.0f)) {
-        return "weight_decay must be in [0, 1], was " + std::to_string(cfg.weight_decay);
+        return "weight_decay must be in [0, 1], was " + number_text(cfg.weight_decay);
     }
     if (cfg.n_ctx < 0 || cfg.n_ctx > MAX_TRAINING_CONTEXT) {
         return "n_ctx must be in [0, " + std::to_string(MAX_TRAINING_CONTEXT) +
@@ -174,6 +195,9 @@ inline constexpr int64_t MAX_TRAINING_CONTEXT = (static_cast<int64_t>(std::numer
     }
     if (cfg.training_text.empty() && cfg.training_file.empty()) {
         return "no training corpus: training_text and training_file are both empty";
+    }
+    if (cfg.model_path.empty()) {
+        return "model_path is required";
     }
     return {};
 }

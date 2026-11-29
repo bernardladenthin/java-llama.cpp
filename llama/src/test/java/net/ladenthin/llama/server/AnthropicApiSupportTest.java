@@ -617,6 +617,22 @@ public class AnthropicApiSupportTest {
     }
 
     @Test
+    public void aToolChoiceWithoutToolsIsTranslatedAsUpstreamDoesAndANamedOneIsRefused() throws IOException {
+        // upstream's convert_anthropic_to_oai translates tool_choice whether or not there are tools, and a
+        // named tool the request does not offer is a 400; the translation dropped tool_choice without tools
+        // and the request was answered as if it had none
+        JsonNode named = AnthropicApiSupport.toOpenAiChatRequest(read("{\"max_tokens\":16,"
+                + "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+                + "\"tool_choice\":{\"type\":\"tool\",\"name\":\"g\"}}"));
+        assertThat(named.path("tool_choice").path("function").path("name").asText(), is("g"));
+        assertThrows(IllegalArgumentException.class, () -> new OpenAiRequestMapper().toInferenceParameters(named));
+        JsonNode none = AnthropicApiSupport.toOpenAiChatRequest(read("{\"max_tokens\":16,"
+                + "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[],"
+                + "\"tool_choice\":{\"type\":\"none\"}}"));
+        assertThat(none.path("tool_choice").asText(), is("none"));
+    }
+
+    @Test
     public void toolChoiceToolWithoutANameIsRefused() throws IOException {
         JsonNode request = read("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
                 + "\"tools\":[{\"name\":\"f\",\"input_schema\":{\"type\":\"object\"}}],"

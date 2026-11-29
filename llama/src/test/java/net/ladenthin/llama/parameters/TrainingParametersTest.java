@@ -7,6 +7,7 @@ package net.ladenthin.llama.parameters;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -150,6 +151,41 @@ class TrainingParametersTest {
         assertThrows(
                 IllegalArgumentException.class,
                 () -> valid().valSplit(Float.NaN).build().toJson());
+    }
+
+    /**
+     * A finite lrMin or decayEpochs that the decay of llama.cpp's lr_opt halves an infinite number of
+     * times per epoch: the first step's learning rate was NaN and ggml_opt_eval ended the JVM
+     * (GGML_ASSERT alpha > 0).
+     */
+    @Test
+    void aDecayScheduleThatIsNotFiniteIsRejected() {
+        IllegalArgumentException minimum = assertThrows(
+                IllegalArgumentException.class,
+                () -> valid().lrMin(Float.MIN_VALUE).build().toJson());
+        assertThat(minimum.getMessage(), containsString("lrMin"));
+        IllegalArgumentException epochs = assertThrows(
+                IllegalArgumentException.class,
+                () -> valid().lrMin(1e-6f).decayEpochs(1e-39f).build().toJson());
+        assertThat(epochs.getMessage(), containsString("decayEpochs"));
+        // a schedule that halves a finite number of times trains
+        valid().lrMin(1e-6f).decayEpochs(0.5f).build().toJson();
+        valid().lrMin(1e-30f).build().toJson();
+    }
+
+    /** An empty trainingText is no corpus: next to a file the file is the corpus, alone it is none. */
+    @Test
+    void anEmptyTrainingTextCountsAsUnset() throws Exception {
+        String json = valid().trainingText("")
+                .trainingFile(Paths.get("corpus.txt"))
+                .build()
+                .toJson();
+        assertThat(json, not(containsString("training_text")));
+        assertThat(json, containsString("corpus.txt"));
+        IllegalArgumentException none = assertThrows(
+                IllegalArgumentException.class,
+                () -> valid().trainingText("").build().toJson());
+        assertThat(none.getMessage(), containsString("neither"));
     }
 
     /** Exactly one corpus: with both set the native layer silently ignored trainingText. */

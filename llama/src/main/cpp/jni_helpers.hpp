@@ -49,7 +49,7 @@
         return true;
     }
     env->ThrowNew(error_class,
-                  "Model was not loaded with embedding support (see ModelParameters#setEmbedding(boolean))");
+                  "Model was not loaded with embedding support (--embedding, ModelParameters#enableEmbedding())");
     return false;
 }
 

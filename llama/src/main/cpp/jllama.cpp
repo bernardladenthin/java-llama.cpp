@@ -708,7 +708,13 @@ struct load_progress_ud {
 
 bool jni_load_progress_trampoline(float progress, void *user_data) {
     auto *ud = static_cast<load_progress_ud *>(user_data);
-    return ud->env->CallBooleanMethod(ud->callback, ud->on_progress, progress) == JNI_TRUE;
+    const jboolean go_on = ud->env->CallBooleanMethod(ud->callback, ud->on_progress, progress);
+    // checked after every call (CheckJNI warned once per report without it); a callback that threw
+    // aborts the load, and its exception stays pending for the shell to leave in place
+    if (ud->env->ExceptionCheck() == JNI_TRUE) {
+        return false;
+    }
+    return go_on == JNI_TRUE;
 }
 } // namespace
 
@@ -1021,8 +1027,13 @@ JNIEXPORT jint JNICALL Java_net_ladenthin_llama_LlamaModel_requestCompletion(JNI
 
 JNIEXPORT void JNICALL Java_net_ladenthin_llama_LlamaModel_releaseTask(JNIEnv *env, jobject obj, jint id_task) {
     return jni_guard_impl(env, c_llama_error, [&]() -> void {
-        REQUIRE_SERVER_CONTEXT();
-        jllama_task_release(reinterpret_cast<jllama_model *>(jctx), static_cast<int>(id_task));
+        // a closed model took its tasks with it: nothing to release, and no "Model is not loaded" for
+        // an iterator's cancel() or a stream's clean-up after the model was closed
+        jllama_context_guard guard{acquire_jllama_context_impl(env, obj, model_pointer_field(env, obj))};
+        if (guard.ptr == nullptr) {
+            return;
+        }
+        jllama_task_release(reinterpret_cast<jllama_model *>(guard.ptr), static_cast<int>(id_task));
     });
 }
 
@@ -1253,8 +1264,13 @@ JNIEXPORT void JNICALL Java_net_ladenthin_llama_LlamaModel_delete(JNIEnv *env, j
 
 JNIEXPORT void JNICALL Java_net_ladenthin_llama_LlamaModel_cancelCompletion(JNIEnv *env, jobject obj, jint id_task) {
     return jni_guard_impl(env, c_llama_error, [&]() -> void {
-        REQUIRE_SERVER_CONTEXT();
-        jllama_task_release(reinterpret_cast<jllama_model *>(jctx), static_cast<int>(id_task));
+        // a closed model took its tasks with it: nothing to release, and no "Model is not loaded" for
+        // an iterator's cancel() or a stream's clean-up after the model was closed
+        jllama_context_guard guard{acquire_jllama_context_impl(env, obj, model_pointer_field(env, obj))};
+        if (guard.ptr == nullptr) {
+            return;
+        }
+        jllama_task_release(reinterpret_cast<jllama_model *>(guard.ptr), static_cast<int>(id_task));
     });
 }
 

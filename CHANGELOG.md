@@ -1281,6 +1281,30 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **More small fixes from the review backlog (2026-11-29), each with a test that was red before.**
+  The trainer refuses a learning-rate decay that llama.cpp's `lr_opt` halves infinitely often per
+  epoch (`lrMin` 1.4e-45, or `decayEpochs` 1e-39: the first rate was NaN and the process ended in
+  `ggml_opt_eval`), in `TrainingParameters` and natively; an empty `trainingText` counts as unset; an
+  empty model path, a model or a corpus that is a directory and a corpus that cannot be read are
+  refused by name, and the numbers of its refusals are written with `%g` (`-1e-07`, not
+  `-0.000000`). A WAV sample is rounded as llama.cpp rounds it (clamped to [-1, 1], `std::lround`),
+  a NaN sample is silence instead of undefined behaviour, a sample count the RIFF header cannot
+  describe is refused, and an infinite speech temperature is refused. A slot file name with a NUL
+  character is an `InvalidRequestException` (it wrote the file named by the text before the NUL).
+  `--lora-scaled` and `--control-vector-scaled` refuse a scale that is no finite number
+  (`patches/0045`). An embedding no longer logs its input at INFO, and the refusal of a model without
+  `--embedding` names that option and `ModelParameters#enableEmbedding()`. A load whose `--rpc` server
+  does not answer is `JLLAMA_STATUS_ERROR` / `LlamaException`, as a server start is (it was
+  `INVALID_REQUEST` / `InvalidRequestException`). The JNI load-progress trampoline checks for an
+  exception after every report (CheckJNI warned once per report). An interrupted model attaches no
+  server (`JLLAMA_STATUS_INTERRUPTED`). `NativeServer.getPort()` / `getHosts()` read the last
+  `--port` / `--host` and else `LLAMA_ARG_PORT` / `LLAMA_ARG_HOST`, as the parse does (`-p` was taken
+  as the port; it is `--prompt`). Cancelling or releasing a task of a closed model is a no-op, so
+  `LlamaIterator.cancel()` / `close()` stay quiet after the model was closed and a stream whose sink
+  failed keeps the sink's exception. `OpenAiCompatServer`'s `/v1/messages` translates `tool_choice` without
+  tools too, as upstream does, so a named tool the request does not offer is a `400`. A
+  `net.ladenthin.llama.lib.path` directory without the library is named on stderr before the loader
+  falls back to `java.library.path` and the jars.
 - **Small fixes from the review backlog (2026-11-29), each with a test that was red before.**
   `ModelParameters.enableContBatching()` / `disableContBatching()`, `enable/disableSlotsEndpoint()`
   and `enable/disableEscape()` replace an earlier call of the other one (both flags stayed, and the

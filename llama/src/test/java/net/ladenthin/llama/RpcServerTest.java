@@ -148,6 +148,9 @@ public class RpcServerTest {
                 new ModelParameters().setModel("does-not-matter.gguf").setRpcServers(nobody);
         LlamaException e = assertThrows(LlamaException.class, () -> new LlamaModel(params).close());
         assertThat(e.getMessage(), containsString(nobody.toString()));
+        // a server that does not answer is no request the caller could correct (it was an
+        // InvalidRequestException, while a NativeServer start with the same argv was not)
+        assertThat(e.getClass().getName(), is(LlamaException.class.getName()));
         // and the JVM is still here to run the next line
         assertThat(RpcServer.servedDevices(), is(not(empty())));
     }

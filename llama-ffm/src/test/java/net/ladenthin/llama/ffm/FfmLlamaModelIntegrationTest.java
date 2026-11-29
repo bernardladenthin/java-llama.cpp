@@ -283,6 +283,11 @@ class FfmLlamaModelIntegrationTest {
                     InvalidRequestException.class,
                     () -> withSlots.slotAction(SlotOp.RESTORE, 0, slotDir.resolve("slot0.bin").toString()));
             assertFalse(Files.exists(slotDir.getParent().resolve(escapedName)));
+            // the name crosses as a NUL-terminated string: "other\0.bin" wrote the file "other"
+            InvalidRequestException nul = assertThrows(
+                    InvalidRequestException.class, () -> withSlots.slotAction(SlotOp.SAVE, 0, "other\u0000.bin"));
+            assertTrue(nul.getMessage().contains("NUL"), nul.getMessage());
+            assertFalse(Files.exists(slotDir.resolve("other")));
         }
     }
 

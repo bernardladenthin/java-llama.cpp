@@ -539,6 +539,9 @@ TEST(TtsSynthesisOptions, ValuesNoModelCanTakeAreRefusedByName) {
         {[](jllama_tts::synthesis_options &o, float v) { o.repeat_penalty = v; }, 0.0f, "repeat_penalty"},
         {[](jllama_tts::synthesis_options &o, float v) { o.repeat_penalty = v; }, nan, "repeat_penalty"},
         {[](jllama_tts::synthesis_options &o, float v) { o.temperature = v; }, nan, "temperature"},
+        // an infinite temperature reached the sampler (2026-11-29): only a finite one is a temperature
+        {[](jllama_tts::synthesis_options &o, float v) { o.temperature = v; }, inf, "temperature"},
+        {[](jllama_tts::synthesis_options &o, float v) { o.temperature = v; }, -inf, "temperature"},
         {[](jllama_tts::synthesis_options &o, float v) { o.cfg_scale = v; }, -0.5f, "cfg_scale"},
         {[](jllama_tts::synthesis_options &o, float v) { o.cfg_scale = v; }, nan, "cfg_scale"},
         {[](jllama_tts::synthesis_options &o, float v) { o.cfg_scale = v; }, inf, "cfg_scale"},

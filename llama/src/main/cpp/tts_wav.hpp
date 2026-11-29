@@ -9,16 +9,30 @@
 #ifndef JLLAMA_TTS_WAV_HPP
 #define JLLAMA_TTS_WAV_HPP
 
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace jllama_tts {
 
+// Whether a WAV of `samples` 16-bit samples fits the 32-bit sizes of its RIFF header.
+inline bool wav16_fits(size_t samples) {
+    return samples <= (static_cast<size_t>(UINT32_MAX) - 36) / 2;
+}
+
 // Encode float PCM samples (range ~[-1, 1]) as a 16-bit WAV byte stream (returned, not written to a
-// file). Samples are scaled by 32767 and clamped to the int16 range. With more than one channel the
+// file). Samples are clamped to [-1, 1], scaled by 32767 and rounded, a NaN is 0. With more than one channel the
 // samples are interleaved (left, right, left, ...), as llama.cpp's PCM output is since b12459, and
 // the header says so; a channel count below 1 is mono.
 inline std::vector<uint8_t> pcm_to_wav16_bytes(const std::vector<float> &data, int sample_rate, int channels = 1) {
+    if (!wav16_fits(data.size())) {
+        throw std::length_error("the audio has " + std::to_string(data.size()) +
+                                " samples, more than a WAV file can describe");
+    }
     const uint16_t num_channels = (uint16_t)(channels > 0 ? channels : 1);
     const uint16_t bits_per_sample = 16;
     const uint32_t data_size = (uint32_t)(data.size() * (bits_per_sample / 8));
@@ -61,9 +75,10 @@ inline std::vector<uint8_t> pcm_to_wav16_bytes(const std::vector<float> &data, i
     put_u32(data_size);
 
     for (const float sample : data) {
-        double scaled = (double)sample * 32767.0;
-        scaled = scaled < -32768.0 ? -32768.0 : (scaled > 32767.0 ? 32767.0 : scaled);
-        int16_t pcm = (int16_t)scaled;
+        // as llama.cpp's own writers (mtmd-helper-gen.cpp, server-common.cpp): clamped to [-1, 1] and
+        // rounded; a NaN, which no clamp catches, is silence
+        const float clamped = std::isnan(sample) ? 0.0f : std::max(-1.0f, std::min(1.0f, sample));
+        const auto pcm = static_cast<int16_t>(std::lround(clamped * 32767.0f));
         out.push_back((uint8_t)(pcm & 0xff));
         out.push_back((uint8_t)((pcm >> 8) & 0xff));
     }

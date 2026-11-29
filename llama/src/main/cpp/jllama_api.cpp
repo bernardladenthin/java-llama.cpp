@@ -282,15 +282,22 @@ jllama_status jllama_model_load_video(int argc, const char *const *argv, jllama_
         release_unused();
         return fail(JLLAMA_STATUS_INVALID_ARGUMENT, "argv must hold at least the program name");
     }
+    if (decoder != nullptr &&
+        (decoder->open == nullptr || decoder->read_frame == nullptr || decoder->close == nullptr)) {
+        // the documented status of an incomplete decoder; checked here so that the other refusals of
+        // the load (an unreachable --rpc server is a std::invalid_argument too) stay errors below
+        release_unused();
+        return fail(JLLAMA_STATUS_INVALID_REQUEST, "a video decoder needs open, read_frame and close");
+    }
     try {
         // llama_progress_callback and jllama_load_progress_fn have the same shape on purpose.
         *out = reinterpret_cast<jllama_model *>(jllama::engine::load(
             to_strings(argc, argv), progress, progress_user_data, decoder != nullptr ? &engine_decoder : nullptr));
         t_last_error.clear();
         return JLLAMA_STATUS_OK;
-    } catch (const std::invalid_argument &e) {
-        return fail(JLLAMA_STATUS_INVALID_REQUEST, e.what());
     } catch (const std::exception &e) {
+        // a load that fails is no request the caller could correct by its body: JLLAMA_STATUS_ERROR, as
+        // for jllama_server_start (an unreachable --rpc server, a model that does not load)
         return fail(JLLAMA_STATUS_ERROR, e.what());
     } catch (...) {
         return fail(JLLAMA_STATUS_ERROR, "unknown C++ exception");

@@ -210,6 +210,26 @@ public class BackendLoadTest {
     }
 
     @Test
+    public void aLibPathWithoutTheLibraryIsNamedOnStderrBeforeTheJarsAreTried() throws IOException {
+        assumeLinuxFixtureTree();
+        // lib.path is a deliberate choice of a library; a directory without one fell back to the jars
+        // without a word, and the JVM ran another library than the one asked for
+        Path empty = java.nio.file.Files.createDirectory(tempDir.resolve("no-library-here"));
+        System.setProperty(LIB_PATH_PROP, empty.toString());
+        System.setProperty(BACKEND_PROP, "vulkan");
+        java.io.PrintStream previous = System.err;
+        java.io.ByteArrayOutputStream sink = new java.io.ByteArrayOutputStream();
+        System.setErr(new java.io.PrintStream(sink, true));
+        try {
+            assertThrows(UnsatisfiedLinkError.class, LlamaLoader::initialize);
+        } finally {
+            System.setErr(previous);
+        }
+        String stderr = sink.toString();
+        assertTrue(stderr.contains(empty.toString()) && stderr.contains("holds no"), stderr);
+    }
+
+    @Test
     public void anExtraOfAModuleThatFailsToLoadFailsTheStartBeforeTheLibrary() throws IOException {
         assumeLinuxFixtureTree();
         System.setProperty(BACKEND_PROP, "cuda13,vulkan");

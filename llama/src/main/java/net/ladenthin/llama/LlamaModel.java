@@ -18,6 +18,7 @@ import net.ladenthin.llama.callback.CancellationToken;
 import net.ladenthin.llama.callback.LoadProgressCallback;
 import net.ladenthin.llama.callback.ToolHandler;
 import net.ladenthin.llama.callback.VideoDecoder;
+import net.ladenthin.llama.exception.InvalidRequestException;
 import net.ladenthin.llama.exception.LlamaException;
 import net.ladenthin.llama.json.ChatResponseParser;
 import net.ladenthin.llama.json.ChatStreamChunkParser;
@@ -1194,12 +1195,12 @@ public class LlamaModel implements AutoCloseable {
      * @param filename the name of the file inside the slot directory
      * @return JSON with save result
      * @throws net.ladenthin.llama.exception.InvalidRequestException if {@code filename} is not a plain
-     *     file name
+     *     file name or contains a NUL character
      * @throws net.ladenthin.llama.exception.LlamaException if the model has no slot directory or the
      *     save fails
      */
     public String saveSlot(int slotId, String filename) {
-        return handleSlotAction(1, slotId, filename);
+        return handleSlotAction(1, slotId, requireNoNul(filename));
     }
 
     /**
@@ -1214,12 +1215,28 @@ public class LlamaModel implements AutoCloseable {
      * @param filename the name of the file inside the slot directory
      * @return JSON with restore result
      * @throws net.ladenthin.llama.exception.InvalidRequestException if {@code filename} is not a plain
-     *     file name
+     *     file name or contains a NUL character
      * @throws net.ladenthin.llama.exception.LlamaException if the model has no slot directory or the
      *     restore fails
      */
     public String restoreSlot(int slotId, String filename) {
-        return handleSlotAction(2, slotId, filename);
+        return handleSlotAction(2, slotId, requireNoNul(filename));
+    }
+
+    /**
+     * Refuse a slot file name with a NUL character: it crosses to C as a NUL-terminated string, and the
+     * server took the name cut at that character, another file than the one asked for.
+     *
+     * @param filename the name the caller gave
+     * @return {@code filename}
+     * @throws InvalidRequestException if it contains a NUL character
+     */
+    private static String requireNoNul(String filename) {
+        if (filename != null && filename.indexOf('\0') >= 0) {
+            throw new InvalidRequestException(
+                    "the slot file name contains a NUL character: " + filename.replace("\0", "\\0"));
+        }
+        return filename;
     }
 
     // ------------------------------------------------------------------

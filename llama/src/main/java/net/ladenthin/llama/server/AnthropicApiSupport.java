@@ -114,16 +114,18 @@ final class AnthropicApiSupport {
                     function.set("parameters", tool.path("input_schema").deepCopy());
                 }
             }
-            JsonNode toolChoice = toOpenAiToolChoice(request.path("tool_choice"));
-            if (toolChoice != null) {
-                openAi.set("tool_choice", toolChoice);
-            }
             // Anthropic expresses "no parallel tool use" via tool_choice.disable_parallel_tool_use;
             // OpenAI's equivalent is parallel_tool_calls=false. Map it so the shared chat core honors
             // a client's request to serialize tool calls (default stays parallel when unset/false).
             if (request.path("tool_choice").path("disable_parallel_tool_use").asBoolean(false)) {
                 openAi.put("parallel_tool_calls", false);
             }
+        }
+        // translated with or without tools, as upstream's convert_anthropic_to_oai does: a named tool the
+        // request does not offer is then refused by the chat core instead of being dropped
+        JsonNode toolChoice = toOpenAiToolChoice(request.path("tool_choice"));
+        if (toolChoice != null) {
+            openAi.set("tool_choice", toolChoice);
         }
 
         // As upstream's convert_anthropic_to_oai: the protocol requires max_tokens, a request without

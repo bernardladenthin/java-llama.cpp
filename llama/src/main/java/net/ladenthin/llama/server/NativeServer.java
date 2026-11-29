@@ -24,8 +24,10 @@ import org.jspecify.annotations.Nullable;
  * {@code llama-server} executable. It is the second of two server modes, the native counterpart to
  * the Java-transport {@link OpenAiCompatServer}.
  *
- * <p>The constructor takes the raw llama-server command-line arguments and forwards them verbatim
- * to the native entry point ({@code llama_server}), so <em>every</em> llama-server flag is supported
+ * <p>The constructor takes the raw llama-server command-line arguments and hands them to the native
+ * entry point, which parses them with llama-server's own parser (the {@code --rpc} servers are
+ * registered and the {@code --log-file} opened before that parse), so <em>every</em> llama-server flag
+ * is supported
  * ({@code -m}, {@code -c}, {@code -b}, {@code -ub}, {@code -ngl}, {@code -t}, {@code -tb},
  * {@code -ctk}, {@code -ctv}, {@code --jinja}, {@code --chat-template-kwargs}, {@code --host},
  * {@code --port}, {@code --ui}/{@code --no-ui}, …). Unlike {@link OpenAiCompatServer}, no per-flag
@@ -34,8 +36,10 @@ import org.jspecify.annotations.Nullable;
  * <p><strong>Two lifecycles.</strong> The classic constructor ({@link #NativeServer(String...)})
  * loads its <em>own</em> model from the forwarded arguments — exactly like running
  * {@code llama-server.exe} — and is unrelated to any {@link LlamaModel} you may also have open;
- * while it runs it owns the process-wide llama backend and routes llama.cpp logging to
- * stderr/file (llama-server's own logging), not the JNI log callback. The <em>attach</em>
+ * while it runs it owns the process-wide llama backend, and its log lines go where every other
+ * llama.cpp line goes: to the logger of {@link LlamaModel#setLogger} when one is set (llama.cpp's
+ * {@code common_log}, which patches/0014 gives a callback sink), else to stderr, and to a
+ * {@code --log-file} as well. The <em>attach</em>
  * constructor ({@link #NativeServer(LlamaModel, String...)}) instead serves an
  * <strong>already-loaded</strong> {@code LlamaModel} — no second copy of the weights, no second
  * model load: the model's own worker thread keeps driving inference and the HTTP routes post
@@ -73,8 +77,9 @@ import org.jspecify.annotations.Nullable;
  *
  * <p><strong>Platform note.</strong> The native methods are compiled into {@code libjllama} on all
  * platforms except Android (the upstream server pulls in {@code posix_spawn_*}, unavailable there);
- * on Android use {@link OpenAiCompatServer}. No SSL: the embedded server is plain HTTP — bind
- * localhost or front it with a TLS proxy.</p>
+ * on Android use {@link OpenAiCompatServer}. HTTPS is served with {@code --ssl-key-file} and
+ * {@code --ssl-cert-file} (BoringSSL is linked statically on every desktop platform); without them
+ * the server is plain HTTP.</p>
  */
 @ToString
 public final class NativeServer implements AutoCloseable {
@@ -84,6 +89,12 @@ public final class NativeServer implements AutoCloseable {
 
     /** Default bind host reported by {@link #getHost()} when {@code --host} is not passed. */
     private static final String DEFAULT_HOST = "127.0.0.1";
+
+    /** The environment variable the parse reads the bind addresses from when the argv names none. */
+    private static final String HOST_ENV = "LLAMA_ARG_HOST";
+
+    /** The environment variable the parse reads the port from when the argv names none. */
+    private static final String PORT_ENV = "LLAMA_ARG_PORT";
 
     /**
      * Default port reported by {@link #getPort()} when no port flag is passed: llama.cpp's own
@@ -341,8 +352,8 @@ public final class NativeServer implements AutoCloseable {
     }
 
     /**
-     * Returns every bind address parsed from the arguments ({@code --host}), or a single
-     * {@code 127.0.0.1} when absent. Since llama.cpp b11104 {@code --host} takes a comma-separated
+     * Returns every bind address parsed from the arguments (the last {@code --host}), else from
+     * {@code LLAMA_ARG_HOST}, or a single {@code 127.0.0.1} when neither names one. Since llama.cpp b11104 {@code --host} takes a comma-separated
      * list (IP addresses and/or UNIX socket paths ending in {@code .sock}) and the server listens on
      * all of them; blanks around the commas are ignored, as upstream does. Best-effort convenience for
      * logging, like {@link #getHost()}.
@@ -350,40 +361,81 @@ public final class NativeServer implements AutoCloseable {
      * @return the configured bind addresses, never empty
      */
     public List<String> getHosts() {
-        for (int i = 0; i < args.length - 1; i++) {
-            if ("--host".equals(args[i])) {
-                final List<String> hosts = new ArrayList<>();
-                for (final String host : args[i + 1].split(",", -1)) {
-                    final String trimmed = host.trim();
-                    if (!trimmed.isEmpty()) {
-                        hosts.add(trimmed);
-                    }
+        return hostsOf(args, System.getenv(HOST_ENV));
+    }
+
+    /**
+     * The bind addresses of {@code args}: the last {@code --host}, as the parse takes it, else
+     * {@code environmentHost} ({@code LLAMA_ARG_HOST}, which the parse applies before the argv), else
+     * {@code 127.0.0.1}.
+     *
+     * @param args the server's arguments
+     * @param environmentHost the value of {@code LLAMA_ARG_HOST}, or {@code null}
+     * @return the bind addresses, never empty
+     */
+    static List<String> hostsOf(String[] args, @Nullable String environmentHost) {
+        String value = lastValueOf(args, "--host");
+        if (value == null) {
+            value = environmentHost;
+        }
+        if (value != null) {
+            final List<String> hosts = new ArrayList<>();
+            for (final String host : value.split(",", -1)) {
+                final String trimmed = host.trim();
+                if (!trimmed.isEmpty()) {
+                    hosts.add(trimmed);
                 }
-                if (!hosts.isEmpty()) {
-                    return Collections.unmodifiableList(hosts);
-                }
+            }
+            if (!hosts.isEmpty()) {
+                return Collections.unmodifiableList(hosts);
             }
         }
         return Collections.singletonList(DEFAULT_HOST);
     }
 
+    /** The value after the last {@code flag} of {@code args}, or {@code null}: the parse keeps the last one. */
+    private static @Nullable String lastValueOf(String[] args, String flag) {
+        // searched from the end: the first match from there is the last one
+        for (int i = args.length - 2; i >= 0; i--) {
+            if (flag.equals(args[i])) {
+                return args[i + 1];
+            }
+        }
+        return null;
+    }
+
     /**
-     * Returns the port parsed from the arguments ({@code --port} / {@code -p}), or {@code 9931} (the
-     * upstream default since llama.cpp b11521) when absent or unparseable. Best-effort convenience for logging.
+     * Returns the port parsed from the arguments (the last {@code --port}; {@code -p} is
+     * {@code --prompt}), else {@code LLAMA_ARG_PORT}, else {@code 9931} (the upstream default since
+     * llama.cpp b11521), also when the value is no number. Best-effort convenience for logging.
      *
      * @return the configured port
      */
     public int getPort() {
-        for (int i = 0; i < args.length - 1; i++) {
-            if ("--port".equals(args[i]) || "-p".equals(args[i])) {
-                try {
-                    return Integer.parseInt(args[i + 1].trim());
-                } catch (final NumberFormatException e) {
-                    return DEFAULT_PORT;
-                }
-            }
+        return portOf(args, System.getenv(PORT_ENV));
+    }
+
+    /**
+     * The port of {@code args}: the last {@code --port}, else {@code environmentPort}
+     * ({@code LLAMA_ARG_PORT}, which the parse applies before the argv), else {@code 9931}.
+     *
+     * @param args the server's arguments
+     * @param environmentPort the value of {@code LLAMA_ARG_PORT}, or {@code null}
+     * @return the port
+     */
+    static int portOf(String[] args, @Nullable String environmentPort) {
+        String value = lastValueOf(args, "--port");
+        if (value == null) {
+            value = environmentPort;
         }
-        return DEFAULT_PORT;
+        if (value == null) {
+            return DEFAULT_PORT;
+        }
+        try {
+            return Integer.parseInt(value.trim());
+        } catch (final NumberFormatException e) {
+            return DEFAULT_PORT;
+        }
     }
 
     /**

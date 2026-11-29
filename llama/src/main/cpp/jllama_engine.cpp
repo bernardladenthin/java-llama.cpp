@@ -1769,9 +1769,10 @@ std::vector<float> embed(jllama_context *jctx, const std::string &prompt) {
     wake_server(jctx);
     if (!jctx->params.embedding) {
         throw std::runtime_error(
-            "Model was not loaded with embedding support (see ModelParameters#setEmbedding(boolean))");
+            "Model was not loaded with embedding support (--embedding, ModelParameters#enableEmbedding())");
     }
-    SRV_INF("Calling embedding '%s'\n", prompt.c_str());
+    // no text of the input in the log: the default verbosity passes INFO lines to every log sink
+    SRV_DBG("Calling embedding (%zu bytes)\n", prompt.size());
     llama_tokens tokens;
     try {
         tokens = naming_vocabulary_gaps([&]() { return tokenize_mixed(jctx->vocab, prompt, true, true); });
@@ -1806,7 +1807,7 @@ std::vector<float> embed(jllama_context *jctx, const std::string &prompt) {
 std::string embeddings(jllama_context *jctx, const std::string &body_text, bool oai_compat) {
     if (!jctx->params.embedding) {
         throw std::runtime_error(
-            "Model was not loaded with embedding support (see ModelParameters#setEmbedding(boolean))");
+            "Model was not loaded with embedding support (--embedding, ModelParameters#enableEmbedding())");
     }
     task_response_type res_type = oai_compat ? TASK_RESPONSE_TYPE_OAI_EMBD : TASK_RESPONSE_TYPE_NONE;
     // The name an OpenAI answer carries when the request names none: the server's (the alias, else

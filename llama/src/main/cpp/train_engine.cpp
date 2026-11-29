@@ -100,17 +100,42 @@ bool finetune(const finetune_config &cfg, std::string &err) {
         err = std::move(refusal);
         return false;
     }
+    // a path that exists and is no file (a directory) is refused by name; a missing one is named by the
+    // open or the load, as before
+    const auto no_file = [](const std::string &path) {
+        std::error_code ec;
+        const std::filesystem::path p = std::filesystem::u8path(path);
+        return std::filesystem::exists(p, ec) && !std::filesystem::is_regular_file(p, ec);
+    };
+    if (no_file(cfg.model_path)) {
+        err = "the model " + cfg.model_path + " is no file";
+        return false;
+    }
     common_params params = build_train_params(cfg, cfg.n_ctx > 0 ? 0 : gguf_context_length(cfg.model_path));
 
     // The corpus is either read from a file or supplied inline.
     if (!cfg.training_file.empty()) { // training_config_refusal: one of the two, not both
+        if (no_file(cfg.training_file)) {
+            err = "the training file " + cfg.training_file + " is no file";
+            return false;
+        }
         // u8path: the path is UTF-8, and a narrow string is read in the ANSI code page on Windows
         std::ifstream in(std::filesystem::u8path(cfg.training_file), std::ios::binary);
         if (!in) {
             err = "cannot open training file: " + cfg.training_file;
             return false;
         }
-        params.prompt.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        try {
+            // libstdc++'s filebuf throws on a read error whatever the stream's exception mask
+            params.prompt.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        } catch (const std::exception &e) {
+            err = "cannot read training file " + cfg.training_file + ": " + e.what();
+            return false;
+        }
+        if (in.bad()) {
+            err = "cannot read training file: " + cfg.training_file;
+            return false;
+        }
     } else {
         params.prompt = cfg.training_text;
     }

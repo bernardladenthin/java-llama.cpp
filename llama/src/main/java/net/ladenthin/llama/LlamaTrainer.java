@@ -70,7 +70,9 @@ public final class LlamaTrainer {
      * @param output the path the fine-tuned GGUF is written to
      * @param epochs number of passes over the corpus (at least 1)
      * @param learningRate the AdamW learning rate at the first epoch (e.g. {@code 1e-5f})
-     * @throws IllegalArgumentException if {@code epochs} is below 1
+     * @throws IllegalArgumentException if {@code epochs} is below 1, {@code learningRate} is not a
+     *     finite number above 0 or {@code trainingText} is empty (see {@link TrainingParameters#toJson()})
+     * @throws NullPointerException if {@code model} or {@code output} is null
      * @throws LlamaException if the model cannot be loaded or training fails
      */
     public static void finetune(Path model, String trainingText, Path output, int epochs, float learningRate) {
@@ -83,8 +85,9 @@ public final class LlamaTrainer {
                 .build());
     }
 
-    // The native layer returns null on success and a non-empty error message on failure, so the
-    // return is genuinely @Nullable — without this the module's @NullMarked default would treat it
+    // The native layer returns "" on success and a non-empty error message on failure. It is
+    // declared @Nullable because a JNI string allocation that fails returns null (with an
+    // OutOfMemoryError pending); without it the module's @NullMarked default would treat the result
     // as @NonNull and SpotBugs would flag the `error != null` guard as a redundant null check.
     private static native @Nullable String finetuneNative(String configJson);
 }

@@ -89,7 +89,8 @@ native_server *start(const std::vector<std::string> &argv) {
     const std::uint64_t log_file = jllama::engine::prepare_server_argv(owned->args, *owned->params, false);
     bind_argv(owned.get());
 
-    // Embedded mode: no process signal handlers, honour the forwarded argv (patches/0006).
+    // Embedded mode: no process signal handlers, the host's log and backend left alone (patches/0006,
+    // 0053); the worker runs on the parameters parsed above, so the argv is parsed once.
     llama_server_set_embedded(true);
     native_server *srv = owned.get();
     try {
@@ -121,6 +122,10 @@ native_server *start_attached(jllama_context *jctx, const std::vector<std::strin
     if (!jctx->routes) {
         throw std::runtime_error("a vocab-only model has no server context to attach to");
     }
+    if (jctx->closing.load()) {
+        // the server would hold a user reference the free() that follows the interrupt waits for
+        throw jllama_interrupted("the model was interrupted (jllama_model_interrupt): no server attaches to it");
+    }
     std::unique_ptr<native_server> owned(new native_server());
     live_server_claim claim(owned.get());
     // The parse below sees the argv without its --rpc pairs, so their servers are registered (and an
@@ -141,6 +146,12 @@ native_server *start_attached(jllama_context *jctx, const std::vector<std::strin
     // so a model is never freed under a running attach (close the server before the model). Taken
     // last: a start that fails before the worker runs gives it and the log file back.
     jllama_context *held = acquire_jllama_context(jctx);
+    if (jctx->closing.load()) {
+        // an interrupt between the check above and the reference: give it back, as a failed start does
+        release_jllama_context_impl(held);
+        jllama::engine::release_log_file_of_server(log_file);
+        throw jllama_interrupted("the model was interrupted (jllama_model_interrupt): no server attaches to it");
+    }
     try {
         srv->worker = std::thread([srv, ctx_server, routes, held, log_file]() {
             srv->exit_code = llama_server_attach_parsed(*srv->params, *ctx_server, *routes);

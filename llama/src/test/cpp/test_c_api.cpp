@@ -1441,6 +1441,9 @@ TEST_F(CApi, OperationsTheModelWasNotLoadedForAreServerErrors) {
     EXPECT_EQ(jllama_embed(model_, "Hi", &values, &count), JLLAMA_STATUS_ERROR);
     EXPECT_EQ(values, nullptr);
     EXPECT_NE(std::string(jllama_last_error()).find("embedding support"), std::string::npos);
+    // the option and the builder method that turn it on, not a setter that does not exist
+    EXPECT_NE(std::string(jllama_last_error()).find("--embedding"), std::string::npos) << jllama_last_error();
+    EXPECT_NE(std::string(jllama_last_error()).find("enableEmbedding()"), std::string::npos) << jllama_last_error();
     Owned response;
     EXPECT_EQ(jllama_embeddings(model_, R"({"content":"Hi"})", false, &response.s), JLLAMA_STATUS_ERROR);
     const char *docs[] = {"a", "b"};
@@ -6778,6 +6781,29 @@ TEST(CApiInterrupt, AnInterruptEndsAStreamInFlightAndRefusesANewOne) {
     std::filesystem::remove(path, ignored);
 }
 
+#ifndef __ANDROID__
+TEST(CApiInterrupt, AnInterruptedModelAttachesNoServer) {
+    // An attached server holds a user reference of the model for its worker's lifetime, and the
+    // model's free() waits for every user: an attach after jllama_model_interrupt started a server the
+    // host was about to free the model under, and the free waited for it until the server was stopped.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-interrupt-attach");
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    jllama_model_interrupt(model);
+    const char *argv[] = {"llama-server", "--host", "127.0.0.1", "--port", "0"};
+    jllama_server *server = nullptr;
+    EXPECT_EQ(jllama_server_start_attached(model, 5, argv, &server), JLLAMA_STATUS_INTERRUPTED);
+    EXPECT_EQ(server, nullptr);
+    if (server != nullptr) {
+        EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK) << jllama_last_error();
+    }
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+#endif
+
 namespace {
 // The process's LC_NUMERIC set to a locale with a decimal comma while it lives, as a JVM started in
 // such an environment leaves it; ok() is false when the machine has none.
@@ -7816,6 +7842,25 @@ TEST(CApiRpc, AStopDoesNotReachTheServeStartedAfterIt) {
 }
 
 // A stop while nothing serves stays a no-op: it must not end the next serve as well.
+TEST(CApiRpc, ALoadWithAnUnreachableRpcServerFailsAsAServerStartDoes) {
+    // jllama_model_load answered every std::invalid_argument of the load as the caller's request
+    // (JLLAMA_STATUS_INVALID_REQUEST, an InvalidRequestException over JNI), the unreachable --rpc server
+    // among them, while jllama_server_start answers the same argv JLLAMA_STATUS_ERROR: an RPC server
+    // that does not answer is no request of anybody's
+    const std::vector<std::string> args = {"jllama", "-m", "/nonexistent/jllama-rpc.gguf", "--rpc", "127.0.0.1:1"};
+    std::vector<const char *> argv;
+    for (const auto &a : args) {
+        argv.push_back(a.c_str());
+    }
+    jllama_model *model = nullptr;
+    EXPECT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model),
+              JLLAMA_STATUS_ERROR);
+    EXPECT_EQ(model, nullptr);
+    EXPECT_NE(std::string(jllama_last_error()).find("127.0.0.1:1"), std::string::npos) << jllama_last_error();
+    EXPECT_EQ(jllama_model_load_video(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, nullptr, &model),
+              JLLAMA_STATUS_ERROR);
+}
+
 TEST(CApiRpc, AStopWhileNoServeRunsDoesNotStopTheNextOne) {
     ASSERT_EQ(jllama_rpc_server_stop(), JLLAMA_STATUS_OK);
     bool served = false;
@@ -11497,6 +11542,18 @@ TEST_F(CApi, FinetuneRefusesAConfigurationItCannotRunAndTheProcessGoesOn) {
         {{{"n_ctx", std::numeric_limits<int>::max()}}, "n_ctx must be in [0, 2147483392]"},
         {{{"training_file", corpus_file.string()}}, "not both"},
         {{{"training_text", nullptr}}, "no training corpus"},
+        // a decay llama.cpp's lr_opt halves infinitely often per epoch: the first rate was NaN and the
+        // process ended in ggml_opt_eval (GGML_ASSERT alpha > 0)
+        {{{"lr_min", 1.4e-45}}, "give a learning rate schedule that is not finite"},
+        {{{"lr_min", 1e-6}, {"decay_epochs", 1e-39}}, "give a learning rate schedule that is not finite"},
+        // numbers are written with %g: std::to_string printed -1e-07 as -0.000000
+        {{{"learning_rate", -1e-7}}, "was -1e-07"},
+        // an empty model path was named only by the load, as a model of no name; a directory as the model
+        // or as the corpus failed later with a message without the field (basic_filebuf::underflow)
+        {{{"model_path", ""}}, "model_path is required"},
+        {{{"model_path", std::filesystem::temp_directory_path().string()}}, "is no file"},
+        {{{"training_text", nullptr}, {"training_file", std::filesystem::temp_directory_path().string()}},
+         "training file"},
     };
     for (const auto &[changes, reason] : refusals) {
         SCOPED_TRACE(changes.dump());
@@ -13060,6 +13117,27 @@ TEST(CApiBert, AnInputLongerThanTheUbatchIsRefusedAndTheEncoderGoesOn) {
     EXPECT_NE(jllama_embeddings(model, long_text.c_str(), false, &refused.s), JLLAMA_STATUS_OK);
     EXPECT_NE(std::string(jllama_last_error()).find("too large to process"), std::string::npos) << jllama_last_error();
     EXPECT_EQ(embedding_rows(model, "hello there world", 32).size(), 1u);
+    jllama_model_free(model);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(CApiBert, AnEmbeddingDoesNotLogItsInput) {
+    // jllama_embed logged every input whole at INFO ("Calling embedding '<text>'"), which the default
+    // verbosity passes to the log callback and the console: the text a caller embeds is often what it
+    // keeps out of logs (documents of a search index, user messages). The server's own embedding route
+    // logs no text.
+    const std::string path = write_tiny_bert_gguf(false, 2 /* LLAMA_POOLING_TYPE_CLS */, "jllama-bert-quiet");
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"--embedding"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    LogCapture log;
+    float *values = nullptr;
+    size_t count = 0;
+    EXPECT_EQ(jllama_embed(model, "hello private world", &values, &count), JLLAMA_STATUS_OK) << jllama_last_error();
+    jllama_floats_free(values);
+    log.stop();
+    EXPECT_EQ(log.text().find("private"), std::string::npos) << log.text();
     jllama_model_free(model);
     std::error_code ec;
     std::filesystem::remove(path, ec);

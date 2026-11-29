@@ -18,7 +18,8 @@ import net.ladenthin.llama.exception.LlamaException;
  * The embedded llama-server ({@code NativeServer}): upstream's full HTTP server, WebUI included, on a
  * worker thread inside the library. The argv is llama-server's own ({@code --port}, {@code -m}, ...);
  * {@link #startAttached} serves an already loaded {@link FfmLlamaModel} instead of loading its own.
- * One server per process; the Java side does not enforce it, a second start fails or misbehaves.
+ * One server per process: a second start while one runs fails with a {@code LlamaException}
+ * ({@code jllama_server_start*} refuses it).
  */
 public final class FfmNativeServer implements AutoCloseable {
 

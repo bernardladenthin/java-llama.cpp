@@ -328,7 +328,7 @@ TEST_F(MockJniFixture, RequireEmbeddingSupport_Disabled_ReturnsFalseAndThrows) {
     EXPECT_FALSE(require_embedding_support(env, false, dummy_class));
     EXPECT_TRUE(g_throw_called);
     EXPECT_NE(g_throw_message.find("embedding support"), std::string::npos);
-    EXPECT_NE(g_throw_message.find("setEmbedding"), std::string::npos);
+    EXPECT_NE(g_throw_message.find("enableEmbedding()"), std::string::npos) << "the builder method that exists";
 }
 
 // ============================================================
