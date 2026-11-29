@@ -439,6 +439,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b12846** (from b12845, one upstream commit; master, pinned by commit). b12846 speeds up
+  the WebGPU backend's flash-attention prefill (#33192: masked tiles skipped, K rows padded), which this project does not build; the
+  patches apply unchanged.
 - **llama.cpp b12845** (from b12844, one upstream commit; master, pinned by commit). b12845 makes the
   WebGPU backend apply the weight scale of a matmul (#33266), which this project does not build; the
   patches apply unchanged.
