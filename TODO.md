@@ -764,10 +764,10 @@ item leaves this section once the round is committed. Duplicates across agents p
   Not filed upstream (policy).
 
 - **Weight scales since b12818 (#28898) -- not measured.** (1) The scale is a source of `MUL_MAT` /
-  `MUL_MAT_ID` now, and the Vulkan, OpenCL, SYCL and OpenVINO modules (also BLAS, CANN, WebGPU) answer
+  `MUL_MAT_ID` now, and the Vulkan, OpenCL, SYCL and OpenVINO modules (also BLAS and CANN) answer
   `supports_op` false for a scaled matmul, so a GGUF with `<matrix>.scale` tensors (FP8 and NVFP4
   conversions) runs those matmuls on the CPU there; before b12818 the scale was a MUL of its own and the
-  matmul stayed on the GPU. Only CUDA/HIP and Metal apply the scale. Measure on a GPU before calling it a
+  matmul stayed on the GPU. Only CUDA/HIP, Metal and, since b12845 (#33266), WebGPU apply the scale (no WebGPU natives jar is built here). Measure on a GPU before calling it a
   regression (`docs/benchmarks/gpu-module-jars.md`). (2) Plain `ggml_mul_mat` aborts the process for a type
   that needs a scale; `tools/mtmd` has no such guard, so an FP8 or NVFP4 tensor in a projector would end
   the process (read from the code by the review of 2026-11-27, no such projector at hand). (3) An
