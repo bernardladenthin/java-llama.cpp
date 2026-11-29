@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**41 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**42 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -63,6 +63,7 @@ match a binary to this page.
 | 0051 | [`0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twice.patch`](#0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twicepatch) | ggml-cpu : a work buffer that cannot be allocated is not freed twice | 1 | 1 |
 | 0052 | [`0052-mtmd-helper-an-audio-clip-of-fewer-than-two-samples-is-refused.patch`](#0052-mtmd-helper-an-audio-clip-of-fewer-than-two-samples-is-refusedpatch) | mtmd-helper : an audio clip of fewer than two samples is refused, not asserted on | 1 | 1 |
 | 0053 | [`0053-server-an-embedded-server-leaves-the-hosts-backend-alone-when-it-stops.patch`](#0053-server-an-embedded-server-leaves-the-hosts-backend-alone-when-it-stopspatch) | server : an embedded server leaves the host's backend alone when it stops | 1 | 2 |
+| 0054 | [`0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refused.patch`](#0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refusedpatch) | server : a multimodal prompt that ends with its media is refused, not asserted on | 1 | 1 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -1754,4 +1755,32 @@ while another thread quantizes to IQ2_XXS in a loop; a SIGSEGV of the test proce
 
 Drop-check on every bump: the two clean_up lambdas of server_run_router and server_run_instance -- once they no
 longer free the backend (or upstream leaves that to the caller), drop the patch; it is jllama's own otherwise.
+```
+
+## 0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refused.patch
+
+**Files (1):** `tools/server/server-common.cpp`
+
+The patch's own header, verbatim:
+
+```text
+server : a multimodal prompt that ends with its media is refused, not asserted on
+
+process_mtmd_prompt (tools/server/server-common.cpp) tokenized a prompt whose last chunk is an image or a
+clip, and the slot then had no text token to take the logits from: update_slots asserted on the empty batch
+(GGML_ASSERT(batch.size() > 0) in server-context.cpp). A chat template that renders nothing after the last
+message (a base model's, a user's own) ends the prompt of a message whose last part is an image with the
+media marker, so a chat request to the embedded server ended the process at the request of any client; the
+raw prompt object with a marker at its end did the same. The prompt is refused as an invalid request now
+(std::invalid_argument, answered 400). Token counting (is_placeholder) is left as it was. java-llama.cpp's
+engine refuses such a prompt before it posts a task (jllama_engine.hpp, configure_multimodal_task_impl); this
+patch covers the server's own routes, which a NativeServer serves.
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp:
+CApiVisionTemplateServer.AnHttpChatPromptThatEndsWithItsMediaIsRefusedAndTheServerGoesOn (an attached server
+answers 400 to such a request and 200 to the same with text after the image; an abort of the test process
+without the patch).
+
+Drop-check on every bump: read process_mtmd_prompt and the GGML_ASSERT(batch.size() > 0) of update_slots --
+once a prompt ending with media is refused or evaluated without the assertion, drop the patch.
 ```

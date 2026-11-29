@@ -7175,6 +7175,51 @@ struct AttachedServer {
     }
 };
 
+// The engine refuses a chat prompt that ends with its media before it posts a task
+// (CApiVisionTemplate); the server's own routes, which an attached or classic NativeServer serves,
+// tokenized it and then asserted on the empty batch (GGML_ASSERT(batch.size() > 0)) -- the process
+// ended at the request of any HTTP client. patches/0054 refuses it in process_mtmd_prompt.
+TEST(CApiVisionTemplateServer, AnHttpChatPromptThatEndsWithItsMediaIsRefusedAndTheServerGoesOn) {
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-vision-bare-template-server");
+    const std::string mmproj = write_tiny_mmproj_gguf();
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(mmproj.empty());
+    jllama_model *model = load_tiny(path, {"--mmproj", mmproj, "--jinja", "--chat-template",
+                                           "{% for m in messages %}{{ m['content'] }}{% endfor %}"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    {
+        AttachedServer server(model);
+        ASSERT_NE(server.server, nullptr);
+        httplib::Client client = server.client();
+        const json image_part = {{"type", "image_url"},
+                                 {"image_url", {{"url", std::string("data:image/png;base64,") + TINY_PNG_BASE64}}}};
+        const json ends_with_image = json{
+            {"messages",
+             json::array({json{{"role", "user"},
+                               {"content", json::array({json{{"type", "text"}, {"text", "look"}}, image_part})}}})},
+            {"max_tokens", 2},
+            {"temperature", 0}};
+        const auto refused = client.Post("/v1/chat/completions", ends_with_image.dump(), "application/json");
+        ASSERT_TRUE(refused) << "no answer: the server's process is gone";
+        EXPECT_EQ(refused->status, 400) << refused->body;
+        EXPECT_NE(refused->body.find("after its last media"), std::string::npos) << refused->body;
+        const json text_after =
+            json{{"messages",
+                  json::array({json{{"role", "user"},
+                                    {"content", json::array({json{{"type", "text"}, {"text", "look"}}, image_part,
+                                                             json{{"type", "text"}, {"text", " now"}}})}}})},
+                 {"max_tokens", 2},
+                 {"temperature", 0}};
+        const auto answered = client.Post("/v1/chat/completions", text_after.dump(), "application/json");
+        ASSERT_TRUE(answered);
+        EXPECT_EQ(answered->status, 200) << answered->body;
+    }
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(mmproj, ignored);
+}
+
 int status_of(const httplib::Result &res) { return res ? res->status : -1; }
 
 const httplib::Headers BEARER_SECRET = {{"Authorization", "Bearer jllama-attach-secret"}};

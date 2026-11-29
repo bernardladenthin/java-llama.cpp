@@ -1352,8 +1352,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   evaluated an empty text batch after the image (`GGML_ASSERT(batch.size() > 0)` in
   `server-context.cpp`) -- the engine refused that only for upstream's raw prompt object, not for the
   rendered chat prompt. Such a request is `JLLAMA_STATUS_INVALID_REQUEST` (`InvalidRequestException`)
-  on the chat, raw-with-messages and stream paths. Guard:
-  `CApiVisionTemplate.AChatPromptThatEndsWithItsMediaIsRefusedAndTheModelGoesOn`.
+  on the chat, raw-with-messages and stream paths. The server's own routes, which a `NativeServer`
+  serves, asserted the same way at the request of any HTTP client; `patches/0054` refuses such a
+  prompt there with a 400. Guards:
+  `CApiVisionTemplate.AChatPromptThatEndsWithItsMediaIsRefusedAndTheModelGoesOn` and
+  `CApiVisionTemplateServer.AnHttpChatPromptThatEndsWithItsMediaIsRefusedAndTheServerGoesOn`.
 - **A WAV of one sample is refused instead of ending the process** (`patches/0052`). mtmd's helper
   refused a clip without samples and took one of a single sample, on which `mtmd_tokenize` asserts
   (`GGML_ASSERT(buf.size() > sizeof(float))`): a one-sample WAV as chat input, in a raw multimodal
