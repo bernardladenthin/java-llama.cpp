@@ -117,6 +117,17 @@ class FfmLlamaModelIntegrationTest {
     }
 
     @Test
+    void aStreamWhoseReceiveFailedHasNoNextResult() {
+        // a task the server does not know: the receive fails, and a caller looping on hasNext()
+        // would call next() again for ever
+        FfmTaskStream stream = new FfmTaskStream(model, 987654, JllamaNative.CHAT_COMPLETIONS_STREAM_RECEIVE);
+        assertThrows(LlamaException.class, stream::next);
+        assertFalse(stream.hasNext(), "a failed receive ends the stream");
+        assertThrows(java.util.NoSuchElementException.class, stream::next);
+        stream.close();
+    }
+
+    @Test
     void rawCompletionAndItsStream() throws IOException {
         String request = "{\"prompt\": \"Hello\", \"n_predict\": 3, \"temperature\": 0}";
         assertTrue(JSON.readTree(model.completions(request)).has("content"));

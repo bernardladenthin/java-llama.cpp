@@ -21,6 +21,7 @@ import java.lang.foreign.SymbolLookup;
 import java.lang.invoke.MethodHandle;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Objects;
 import java.util.function.BiConsumer;
 import net.ladenthin.llama.LlamaModel;
 import net.ladenthin.llama.exception.InvalidRequestException;
@@ -421,11 +422,17 @@ final class JllamaNative {
         return TTS_OPTIONS.byteOffset(MemoryLayout.PathElement.groupElement(field));
     }
 
-    /** A {@code const char *const *} of {@code strings} in {@code arena} (a null element is ""). */
+    /**
+     * A {@code const char *const *} of {@code strings} in {@code arena}.
+     *
+     * @throws NullPointerException if an element is null
+     */
     static MemorySegment cStrings(Arena arena, String[] strings) {
         MemorySegment array = arena.allocate(ADDRESS, Math.max(strings.length, 1));
         for (int i = 0; i < strings.length; i++) {
-            array.setAtIndex(ADDRESS, i, cString(arena, strings[i] == null ? "" : strings[i]));
+            // a null element was passed as "", which the C side then read as a document or an
+            // argument that was given
+            array.setAtIndex(ADDRESS, i, cString(arena, Objects.requireNonNull(strings[i], "element " + i + " is null")));
         }
         return array;
     }

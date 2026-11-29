@@ -1281,6 +1281,20 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **Small fixes from the review backlog (2026-11-29), each with a test that was red before.**
+  `ModelParameters.enableContBatching()` / `disableContBatching()`, `enable/disableSlotsEndpoint()`
+  and `enable/disableEscape()` replace an earlier call of the other one (both flags stayed, and the
+  parser's last one decided: `enable().disable().enable()` was disabled); `setPriority(-1)` is
+  upstream's low priority. `LlamaQuantizer` refuses a blank importance matrix path, which the native
+  side read as none and quantized without one. The loader skips a `java.library.path` or `lib.path`
+  entry that is no path (a quote in a Windows `PATH` entry made `initialize()` throw
+  `InvalidPathException` before the jars were reached) and names the opt-in GPU modules it leaves out
+  once per load instead of twice. `OpenAiCompatServer` refuses a body with data after its JSON value
+  (`400`) and answers a streamed `/v1/completions` the backend cannot stream with `501`. In
+  `llama-langchain4j` a rerank response that leaves a document unscored is an error instead of a score
+  of 0.0, and a streamed tool call that never got a name fails the stream through `onError`. In
+  `llama-ffm` a failed `FfmTaskStream.next()` ends the stream, and a `null` document or argument is a
+  `NullPointerException` instead of an empty string.
 - **A quantization, an importance matrix and a trained model are written under a name of their own
   and renamed over the output once they are whole (review of 2026-11-29).** The quantizer refused
   inside its tensor loop -- a model of quantized weights without the opt-in to requantize, a matrix of

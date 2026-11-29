@@ -190,6 +190,26 @@ public class BackendLoadTest {
     }
 
     @Test
+    public void aLibraryPathEntryThatIsNoPathIsSkippedAndTheJarsAreStillReached() throws IOException {
+        assumeLinuxFixtureTree();
+        // A quote in a Windows PATH entry (which the JVM puts into java.library.path) makes
+        // Paths.get throw InvalidPathException; on Linux a NUL character does. The entry was a
+        // RuntimeException out of initialize() and the jars were never reached.
+        String previousLibraryPath = System.getProperty("java.library.path");
+        System.setProperty("java.library.path", "not\u0000a path" + java.io.File.pathSeparator);
+        System.setProperty(BACKEND_PROP, "vulkan");
+        try {
+            UnsatisfiedLinkError error = assertThrows(UnsatisfiedLinkError.class, LlamaLoader::initialize);
+            String message = error.getMessage();
+            // the jars were reached: the fixture library was put in place and failed its load
+            assertTrue(message.contains("backend 'cpu' could not be loaded"), message);
+            assertTrue(message.contains("not a valid path"), message);
+        } finally {
+            restore("java.library.path", previousLibraryPath);
+        }
+    }
+
+    @Test
     public void anExtraOfAModuleThatFailsToLoadFailsTheStartBeforeTheLibrary() throws IOException {
         assumeLinuxFixtureTree();
         System.setProperty(BACKEND_PROP, "cuda13,vulkan");

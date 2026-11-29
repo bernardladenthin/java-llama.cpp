@@ -17,6 +17,7 @@ import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -578,6 +579,27 @@ public class LlamaLoader {
     }
 
     /**
+     * The opt-in module backends on the classpath that {@link #selectModules} leaves out because the
+     * {@code net.ladenthin.llama.backend} property is unset: a load names each once on stderr, so
+     * a jar that does nothing says why.
+     *
+     * @param present  the module backends on the classpath ({@link #presentModules})
+     * @param property the property value, or {@code null} when unset
+     * @return the opt-in backends left out, in the order of {@code present}
+     */
+    static List<String> optInModulesLeftOut(List<String> present, @Nullable String property) {
+        List<String> leftOut = new ArrayList<>();
+        if (property == null || property.trim().isEmpty()) {
+            for (String backend : present) {
+                if (OPT_IN_BACKENDS.contains(backend)) {
+                    leftOut.add(backend);
+                }
+            }
+        }
+        return leftOut;
+    }
+
+    /**
      * Which of the module backends present on the classpath are extracted next to the library: every
      * one, unless the {@code net.ladenthin.llama.backend} property names some. The property is a
      * comma-separated list of backend names. A module name selects that module, and only the named
@@ -596,14 +618,9 @@ public class LlamaLoader {
         if (property == null || property.trim().isEmpty()) {
             List<String> additive = new ArrayList<>(present.size());
             for (String backend : present) {
-                if (OPT_IN_BACKENDS.contains(backend)) {
-                    System.err.println("[jllama] GPU module '" + backend + "' is on the classpath but not"
-                            + " used: it is opt-in, because on a host without its accelerator llama.cpp's"
-                            + " device selection prefers it and it is far slower than the CPU modules."
-                            + " Enable it with -D" + LlamaSystemProperties.PREFIX + ".backend=" + backend);
-                    continue;
+                if (!OPT_IN_BACKENDS.contains(backend)) {
+                    additive.add(backend);
                 }
-                additive.add(backend);
             }
             return additive;
         }
@@ -841,6 +858,25 @@ public class LlamaLoader {
         }
     }
 
+    /**
+     * The directory a search entry names, or {@code null} when the entry is no path on this file
+     * system: a quote in a Windows {@code PATH} entry, which the JVM copies into
+     * {@code java.library.path}, made {@link Paths#get} throw out of {@link #initialize()}, and the
+     * jars were never reached. Such an entry is reported with the other places tried.
+     *
+     * @param entry the entry as given
+     * @param triedPaths the places tried so far, which an invalid entry is added to
+     * @return the directory, or {@code null} for an entry that is no path
+     */
+    static @Nullable Path directoryOf(String entry, Collection<String> triedPaths) {
+        try {
+            return Paths.get(entry);
+        } catch (InvalidPathException e) {
+            triedPaths.add(entry + " (not a valid path: " + e.getReason() + ")");
+            return null;
+        }
+    }
+
     private static void loadNativeLibrary(String name) {
         List<String> triedPaths = new ArrayList<>();
 
@@ -849,12 +885,12 @@ public class LlamaLoader {
         if (nativeLibPath != null) {
             // The natives directory contract (CLAUDE.md, "Natives jars"): a directory a consumer
             // unpacked from the natives jars, loaded with the jar branch's logic minus the extraction.
-            if (loadFromDirectory(
-                    Paths.get(nativeLibPath),
-                    LlamaSystemProperties.PREFIX + ".lib.path",
-                    LlamaLoader::loadNativeLibrary)) {
-                return;
-            } else {
+            Path libPathDirectory = directoryOf(nativeLibPath, triedPaths);
+            if (libPathDirectory != null) {
+                if (loadFromDirectory(
+                        libPathDirectory, LlamaSystemProperties.PREFIX + ".lib.path", LlamaLoader::loadNativeLibrary)) {
+                    return;
+                }
                 triedPaths.add(nativeLibPath);
             }
         }
@@ -884,7 +920,11 @@ public class LlamaLoader {
             if (ldPath.isEmpty()) {
                 continue;
             }
-            if (loadFromDirectory(Paths.get(ldPath), "java.library.path", LlamaLoader::loadNativeLibrary)) {
+            Path directory = directoryOf(ldPath, triedPaths);
+            if (directory == null) {
+                continue;
+            }
+            if (loadFromDirectory(directory, "java.library.path", LlamaLoader::loadNativeLibrary)) {
                 return;
             } else {
                 triedPaths.add(ldPath);
@@ -922,7 +962,15 @@ public class LlamaLoader {
                     // reason belongs in the one error the caller sees, not only on stderr.
                     reason == null ? "" : "; the last load attempt failed with: " + reason));
         }
-        List<String> modules = selectModules(presentModules(nativeResourcePath), systemProperties.getBackend());
+        List<String> presentModules = presentModules(nativeResourcePath);
+        String backendProperty = systemProperties.getBackend();
+        List<String> modules = selectModules(presentModules, backendProperty);
+        for (String backend : optInModulesLeftOut(presentModules, backendProperty)) {
+            System.err.println("[jllama] GPU module '" + backend + "' is on the classpath but not"
+                    + " used: it is opt-in, because on a host without its accelerator llama.cpp's"
+                    + " device selection prefers it and it is far slower than the CPU modules."
+                    + " Enable it with -D" + LlamaSystemProperties.PREFIX + ".backend=" + backend);
+        }
         if (!loadFromNativesJars(nativeResourcePath, library, modules)) {
             String reason = lastLoadFailure;
             throw new UnsatisfiedLinkError(String.format(

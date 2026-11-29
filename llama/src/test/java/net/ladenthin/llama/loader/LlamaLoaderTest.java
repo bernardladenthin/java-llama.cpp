@@ -221,6 +221,27 @@ public class LlamaLoaderTest {
     }
 
     @Test
+    public void selectingTheModulesPrintsNothingAndTheOptInModulesLeftOutAreNamedOnce() {
+        // A load selects the modules twice (for the cleanup's directory names and for the
+        // extraction), so a notice printed by the selection itself appeared twice per load.
+        final java.util.List<String> withOptIn = java.util.Arrays.asList("cuda13", "vulkan", "openvino");
+        java.io.PrintStream previous = System.err;
+        java.io.ByteArrayOutputStream sink = new java.io.ByteArrayOutputStream();
+        System.setErr(new java.io.PrintStream(sink, true));
+        try {
+            LlamaLoader.selectModules(withOptIn, null);
+        } finally {
+            System.setErr(previous);
+        }
+        assertEquals("", sink.toString(), "the selection itself must not print");
+        assertEquals(java.util.Collections.singletonList("openvino"), LlamaLoader.optInModulesLeftOut(withOptIn, null));
+        assertEquals(java.util.Collections.singletonList("openvino"), LlamaLoader.optInModulesLeftOut(withOptIn, " "));
+        assertTrue(LlamaLoader.optInModulesLeftOut(withOptIn, "openvino").isEmpty(), "a named module is not left out");
+        assertTrue(LlamaLoader.optInModulesLeftOut(withOptIn, "cpu").isEmpty(), "a filter that names none says why");
+        assertTrue(LlamaLoader.optInModulesLeftOut(PRESENT, null).isEmpty());
+    }
+
+    @Test
     public void selectModulesNarrowsToTheNamedModulesInListOrder() {
         assertEquals(java.util.Arrays.asList("cuda13", "opencl"), LlamaLoader.selectModules(PRESENT, "opencl, cuda13"));
         assertEquals(

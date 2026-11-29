@@ -157,7 +157,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **Q9** feature: quantize not cancellable/no progress (abort_callback unset). Audit detail: also remove the partial output on abort (covered by the staged output since Q2).
 - [x] **Q10** test-gap: requantize test checks no message/no leftover; no test for input==output, imatrix of another model.
 - [x] **Q11** nit: quantize.imatrix.chunks_count written when 0 (upstream only when >0). jllama_engine.cpp:2190.
-- [ ] **Q12** nit: LlamaQuantizer blank imatrix path -> LlamaException instead of IAE (LlamaQuantizer.java:113).
+- [x] **Q12** nit: LlamaQuantizer blank imatrix path -> LlamaException instead of IAE (LlamaQuantizer.java:113). Done 2026-11-29: a blank path is an `IllegalArgumentException` in all three entry points; measured before the fix, `quantize(..., "")` quantized without a matrix and reported success (`QuantizerIntegrationTest.quantize_blankImportanceMatrixPath_isRefusedBeforeTheNativeCall`). The C API keeps `""` as "none", as its header says.
 - [ ] **Q13** nit: merge passes imatrix.datasets through (absolute paths possible); file_name() splits at '\' on POSIX (jllama_engine.cpp:2181).
 #### T -- Trainer (agent 15)
 
@@ -264,7 +264,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 
 - [x] **Ld1** bug high: deadlock between INITIALIZE_LOCK and LlamaModel <clinit>: thread A initialize() via TTS/RPC/quantizer, thread B new LlamaModel -> A's JNI_OnLoad GetFieldID waits for B's clinit, B waits for lock. Measured hang. Initialize LlamaModel class before taking the lock, or lazy field lookup. **Done 2026-11-29:** JNI_OnLoad no longer looks up `LlamaModel` (HotSpot's `FindClass` initializes it too, so a lazy `GetFieldID` alone was not enough); `jllama.cpp` takes the `ctx` field from the object's class at the first native call. Lazy lookup rather than initializing `LlamaModel` first, which would have marked it erroneous after a failed load another class started and broken the retry of a later `new LlamaModel`. `LoaderClassInitDeadlockTest` (child JVM, the threads in that order through `LlamaLoader.initializeForTesting`), hung 120 s before.
 - [x] **Ld2** bug/security high (multi-user Linux): predictable extraction dir in shared temp, owner not checked: another user's dir locks out (setLastModifiedTime EPERM, no retry); symlink followed -> planted libggml-cpu-x.so dlopened (root JVM); cleanPath TOCTOU recursive delete. Per-user parent 0700, refuse symlink/foreign owner/group-writable, no recursion. **Done 2026-11-29 (the parts that do not need a new layout):** `prepareExtractionDirectory` creates the directory `rwx------` and uses it only when it is no link, a directory and owned by this user; one of this user that others can write to is locked and emptied first; otherwise a fresh `createTempDirectory` (not reused). The cleanup sweeps only this user's directories and locks each before it lists it (no swap of an entry between check and delete). `BackendLoadTest.aLinkAtTheExtractionDirectoryIsNotFollowed`, `aFileInThePlaceOfTheExtractionDirectoryDoesNotFailTheStart`, `anExtractionDirectoryOthersCanWriteToIsLockedAndEmptiedFirst`, `anExtractionDirectoryOfAnotherUserIsNotUsed` (root only), `LlamaLoaderTest.staleExtractionKeepsAnotherUsersDirectory` (root only), each red before. Not done: the per-user parent directory (the names stay predictable, so another user can still make this user fall back to an unreused directory at every start -- a nuisance, no longer a takeover).
-- [ ] **Ld3** bug: Windows PATH entry with quote -> Paths.get throws InvalidPathException out of initialize(). LlamaLoader.java:712. Catch per entry.
+- [x] **Ld3** bug: Windows PATH entry with quote -> Paths.get throws InvalidPathException out of initialize(). LlamaLoader.java:712. Catch per entry. Done 2026-11-29: `LlamaLoader.directoryOf` skips an entry that is no path and names it in the tried paths, for `lib.path` too (`BackendLoadTest.aLibraryPathEntryThatIsNoPathIsSkippedAndTheJarsAreStillReached`, a NUL character on Linux; red before with the `InvalidPathException`).
 - [ ] **Ld4** bug/doc: second classloader cannot load library ("already loaded in another classloader"); document + clear error. Measured.
 - [ ] **Ld5** bug: Windows two JVMs cold cache: B's move onto loaded DLL fails -> extractFile null -> start fails. Return target if resourceMatchesFile.
 - [ ] **Ld6** bug: cleanup race vs a starting JVM of the swept build (mtime check then delete). Lock file / rename-then-recheck.
@@ -275,7 +275,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **Ld11** bug low: lib.path without library falls back silently; warn/fail.
 - [ ] **Ld12** security/doc low: Windows jllama.dll in cwd/PATH wins over jars.
 - [ ] **Ld13** nit: OSInfo.isMusl false positive on "musl" in mapped paths. Audit detail: the per-call `uname -o` spawns come from the vendored sqlite-jdbc code (a performance nit).
-- [ ] **Ld14** nit: opt-in notice printed twice per load (selectModules twice).
+- [x] **Ld14** nit: opt-in notice printed twice per load (selectModules twice). Done 2026-11-29: `selectModules` prints nothing; the load names the left-out opt-in modules once (`optInModulesLeftOut`; `LlamaLoaderTest.selectingTheModulesPrintsNothingAndTheOptInModulesLeftOutAreNamedOnce`, red before).
 #### Jc -- Java core API (agent 17)
 
 - [ ] **Jc1** bug: withContinueFinalMessage fails every chat request (add_generation_prompt defaults true; no field). Add ADD_GENERATION_PROMPT (OAI_LAYER), continuation setters write false; model test. Measured.
@@ -284,10 +284,10 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **Jc4** bug: typed chat API drops reasoning_content (ChatResponseParser, ChatMessage, ParameterJsonSerializer) -> next round prompt differs; ChatMessage.assistantToolCalls doc calls content "optional reasoning text".
 - [ ] **Jc5** bug: LlamaIterator.cancel/close throws on closed model each time (not idempotent); streaming finally hides original error. LlamaIterator.java:102, LlamaModel.java:877,912. Measured.
 - [ ] **Jc6** doc: never-closed LlamaIterable keeps slot generating (generate() starts at once); cancel() note "slot may continue" wrong. Measured.
-- [ ] **Jc7** bug: enable/disable pairs (ContBatching, SlotsEndpoint, Escape) don't clear opposite flag -> enable().disable().enable() = disabled. Measured.
+- [x] **Jc7** bug: enable/disable pairs (ContBatching, SlotsEndpoint, Escape) don't clear opposite flag -> enable().disable().enable() = disabled. Measured. Done 2026-11-29: each of the six methods clears the opposite flag (`ModelParametersExtendedTest.testTheLaterCallOfEveryEnableDisablePairReplacesTheEarlierOne`, red before).
 - [ ] **Jc8** bug: embed() logs whole input at INFO (jllama_engine.cpp:1696 SRV_INF "Calling embedding '%s'"); error names setEmbedding(boolean) (is enableEmbedding()). Measured.
 - [ ] **Jc9** doc: setLoraAdapters Javadoc describes old 0021 map; restoreSlot @throws misses adapter refusal.
-- [ ] **Jc10** bug minor: setPriority(-1) refused, upstream accepts (GGML_SCHED_PRIO_LOW). ModelParameters.java:118.
+- [x] **Jc10** bug minor: setPriority(-1) refused, upstream accepts (GGML_SCHED_PRIO_LOW). ModelParameters.java:118. Done 2026-11-29: `setPriority` takes -1 (low), as upstream's `--prio`; `--prio-batch` still takes 0..3, as upstream (`ModelParametersTest.testSetPriorityLowIsUpstreamsMinusOne`, red before).
 - [ ] **Jc11** doc: wrong defaults in Javadoc (ubatch 512, keep 0, cont-batching enabled, special false, cache types, top_p 0.95, min_p 0.05, seed -1 only random), setGpuLayers -1/-2, enableLogPrefix reason, CancellationToken.reset "package-private", setMmprojDevice HashMap comment. Audit detail: also an API gap -- ModelParameters has enableLogPrefix() (--log-prefix) but no setter for --no-log-prefix, and the engine sets the prefix before parsing now.
 #### E -- Engine lifecycle (agent 10)
 
@@ -305,12 +305,12 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **F2** bug: FfmLlamaModel call during close() blocks on read lock instead of throwing (indefinitely with attached server); FfmTaskStream.close in finally hangs; interrupt invoke throwing would hang a second close. Check closed before lock; releaseTask early return; interrupt inside try. FfmLlamaModel.java:204-225,255,593. Measured.
 - [ ] **F3** doc: FfmLlamaModel.close blocks while attached server runs; document. Audit detail: alternative fix = startAttached registers with the model so close() can refuse or stop the server.
 - [ ] **F4** doc: FfmNativeServer.java:86 "Java side does not enforce" stale (C refuses); no FFM test.
-- [ ] **F5** nit: FfmTaskStream.hasNext stays true after failed next(); set finished.
+- [x] **F5** nit: FfmTaskStream.hasNext stays true after failed next(); set finished. Done 2026-11-29: a failed receive ends and releases the stream (`FfmLlamaModelIntegrationTest.aStreamWhoseReceiveFailedHasNoNextResult`, red before).
 - [ ] **F6** test-gap: no FFM test of successful embed/embeddings/rerank/infill/systemOne (takeFloats/jllama_floats_free unexercised).
 - [ ] **F7** test-gap: A->B log swap path untested in JllamaNativeTest.
 - [ ] **F8** hardening: FFM frame buffer usable after frame freed; per-call confined arena.
 - [ ] **F9** hardening: no check jllama_api_version vs llama-ffm Implementation-Version.
-- [ ] **F10** nit: cStrings null element -> "" silently (NativeServer rejects).
+- [x] **F10** nit: cStrings null element -> "" silently (NativeServer rejects). Done 2026-11-29: `cStrings` throws `NullPointerException` naming the element (`JllamaNativeTest.cStringsRefusesANullElementInsteadOfPassingAnEmptyString`, red before).
 - [ ] **F11** doc: "one handle per declaration" inaccurate (4 unbound); README Jllama table misses moe_batched functions.
 - [ ] **F12** = S7 doc (24 kHz mono) in FfmTextToSpeech, package-info.
 #### R -- RPC (agent 3)
@@ -345,9 +345,9 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **O5** bug: Anthropic/Responses translators drop defer_loading tools and tool_reference results (upstream keeps since b11940).
 - [ ] **O6** bug: /infill with stream:true answers one JSON object (upstream streams). Stream or 400.
 - [ ] **O7** low: error bodies lose exceed_context_size_error (n_prompt_tokens, n_ctx), code null, 401 typed invalid_request_error.
-- [ ] **O8** nit: malformed JSON with trailing tokens accepted (readBody); FAIL_ON_TRAILING_TOKENS.
+- [x] **O8** nit: malformed JSON with trailing tokens accepted (readBody); FAIL_ON_TRAILING_TOKENS. Done 2026-11-29: the body reader has `FAIL_ON_TRAILING_TOKENS` (`OpenAiCompatServerHttpTest.aBodyWithDataAfterItsJsonObjectReturns400`, red before: 200).
 - [ ] **O9** nit: Anthropic tool_choice ignored when tools absent/empty (upstream 400).
-- [ ] **O10** nit: OpenAiBackend.streamCompletions default -> 500 instead of 501.
+- [x] **O10** nit: OpenAiBackend.streamCompletions default -> 500 instead of 501. Done 2026-11-29: the streamed completion answers `501` with `not_supported_error` (`aStreamedCompletionTheBackendCannotStreamReturns501`, red before: 500).
 
 #### W -- Windows non-ASCII paths (agent 6)
 
@@ -375,17 +375,17 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **K2** bug: tool result with an image or several text parts throws IllegalStateException from tool.text() (LangChain4jMapping.java:259-260). Map contents() through toContentPart when !hasSingleText(). Measured.
 - [ ] **K3** bug/doc: supportedCapabilities() not overridden -> AiServices never sends the JSON schema (prompt-only POJO output). Return RESPONSE_FORMAT_JSON_SCHEMA from both adapters.
 - [ ] **K4** doc/gap: doChatAsync / the Flow.Publisher doChat fail with AsyncNotSupportedException; README lists only modelName(). Implement or document.
-- [ ] **K5** bug: assembler.complete() and onCompleteResponse run outside the try in JllamaStreamingChatModel.doChat (44-49): exception escapes to the caller instead of onError (Javadoc says onError). Audit detail: exceptions from the partial callbacks abort generation and go to onError, whereas langchain4j's own providers report them and continue; wrap complete() and onCompleteResponse the way InternalStreamingChatResponseHandlerUtils does.
+- [ ] **K5** bug: assembler.complete() and onCompleteResponse run outside the try in JllamaStreamingChatModel.doChat (44-49): exception escapes to the caller instead of onError (Javadoc says onError). Audit detail: exceptions from the partial callbacks abort generation and go to onError, whereas langchain4j's own providers report them and continue; wrap complete() and onCompleteResponse the way InternalStreamingChatResponseHandlerUtils does. Half done 2026-11-29: `complete()` runs inside the try, so a broken stream (K9) reaches `onError`; `onCompleteResponse` and the partial callbacks are unchanged.
 - [ ] **K6** bug low: Kotlin withCancellationToken cancels the token only when the cancelled await() resumes; on the caller's single-threaded dispatcher it never does; a Job in context escapes coroutineScope. LlamaSuspend.kt:122-134. invokeOnCompletion + context.minusKey(Job). Read.
 - [ ] **K7** test-gap: Kotlin tests only fakes; nothing runs generateFlow/completeSuspend/... against a real model. Audit detail: add a draft-model test -- take(1) followed by a second request that succeeds (slot released), and cancelling completeSuspend returns promptly.
 - [ ] **K8** test-gap: langchain4j integration job has no self-skip guard; streamed tool-call IT asserts no partial/complete tool-call events; scoring/embedding ITs assert sizes only.
-- [ ] **K9** bug low: nameless streamed tool call completed with name '' (StreamingChunkAssembler.java:224-230). Measured.
+- [x] **K9** bug low: nameless streamed tool call completed with name '' (StreamingChunkAssembler.java:224-230). Measured. Done 2026-11-29: `complete()` fails the stream naming the call, as the other contract violations do (`StreamingChunkAssemblerTest.aToolCallThatNeverGotANameFailsTheStream`, red before); with K5 it reaches `onError`.
 - [ ] **K10** nit: content-less streamed answer text() null vs "" blocking.
 - [ ] **K11** perf/low: JllamaEmbeddingModel one native call per segment; overrides legacy embedAll so listeners fire only on embed(EmbeddingRequest). Audit detail: override doEmbed and batch the call, after checking that embed(Collection) returns the same vectors (normalisation).
 - [ ] **K12** low: history drops ToolExecutionResultMessage.toolName(), UserMessage.name(), AiMessage.thinking() (needs core ChatMessage fields).
 - [ ] **K13** low: slf4j-simple reaches langchain4j users (runtime dep of the core); exclude in llama-langchain4j/pom.xml and document.
 - [ ] **K14** doc: langchain4j README "langchain4j-core 1.18.0" (pom 1.24.0), "shared GGUF cache"; pom comments "no parent", "CI guard"; Kotlin pom "fat desktop JAR ~70 MB"; IT Javadocs "already-cached".
-- [ ] **K15** nit: parseRerankScores returns 0.0 for a missing index / non-array response; throw.
+- [x] **K15** nit: parseRerankScores returns 0.0 for a missing index / non-array response; throw. Done 2026-11-29: a non-array response, a document without a score and an entry for no document are `IllegalStateException`s (`LangChain4jMappingTest.rerankScoresRefuseAResponseThatDoesNotScoreEveryDocument`, which replaced the test that pinned the 0.0, red before).
 
 #### P -- Server-embedding patches 0002/0003/0006/0007/0008 (agent 1)
 

@@ -46,7 +46,16 @@ public final class FfmTaskStream implements Iterator<String>, AutoCloseable {
             throw new NoSuchElementException("the task has delivered its last result");
         }
         boolean[] stop = new boolean[1];
-        String result = model.receive(receive, taskId, stop);
+        String result;
+        try {
+            result = model.receive(receive, taskId, stop);
+        } catch (RuntimeException | Error e) {
+            // a failed receive is the task's last result: a caller looping on hasNext() would
+            // otherwise ask again for ever
+            finished = true;
+            close();
+            throw e;
+        }
         if (stop[0]) {
             finished = true;
             close();

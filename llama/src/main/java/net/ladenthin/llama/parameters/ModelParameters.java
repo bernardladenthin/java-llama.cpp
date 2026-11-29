@@ -109,15 +109,15 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set process/thread priority: 0-normal, 1-medium, 2-high, 3-realtime (default: 0).
+     * Set process/thread priority: -1-low, 0-normal, 1-medium, 2-high, 3-realtime (default: 0).
      *
-     * @param priority process/thread priority (0=normal, 1=medium, 2=high, 3=realtime)
+     * @param priority process/thread priority (-1=low, 0=normal, 1=medium, 2=high, 3=realtime)
      * @return this builder
      */
     public ModelParameters setPriority(int priority) {
-        if (priority < 0 || priority > 3) {
-            throw new IllegalArgumentException(
-                    "Invalid value for priority: " + priority + " (allowed: 0=normal, 1=medium, 2=high, 3=realtime)");
+        if (priority < -1 || priority > 3) {
+            throw new IllegalArgumentException("Invalid value for priority: " + priority
+                    + " (allowed: -1=low, 0=normal, 1=medium, 2=high, 3=realtime)");
         }
         return putScalar(ModelOption.PRIO, priority);
     }
@@ -315,19 +315,25 @@ public final class ModelParameters extends CliParameters {
     /**
      * Process escape sequences (default: true).
      *
+     * <p>Replaces an earlier {@link #disableEscape()}.</p>
+     *
      * @return this builder
      */
     public ModelParameters enableEscape() {
-        return setFlag(ModelFlag.ESCAPE);
+        setFlag(ModelFlag.ESCAPE);
+        return clearFlag(ModelFlag.NO_ESCAPE);
     }
 
     /**
      * Do not process escape sequences (default: false).
      *
+     * <p>Replaces an earlier {@link #enableEscape()}.</p>
+     *
      * @return this builder
      */
     public ModelParameters disableEscape() {
-        return setFlag(ModelFlag.NO_ESCAPE);
+        setFlag(ModelFlag.NO_ESCAPE);
+        return clearFlag(ModelFlag.ESCAPE);
     }
 
     /**
@@ -817,19 +823,25 @@ public final class ModelParameters extends CliParameters {
     /**
      * Enable continuous batching (a.k.a dynamic batching) (default: disabled).
      *
+     * <p>Replaces an earlier {@link #disableContBatching()}.</p>
+     *
      * @return this builder
      */
     public ModelParameters enableContBatching() {
-        return setFlag(ModelFlag.CONT_BATCHING);
+        setFlag(ModelFlag.CONT_BATCHING);
+        return clearFlag(ModelFlag.NO_CONT_BATCHING);
     }
 
     /**
      * Disable continuous batching.
      *
+     * <p>Replaces an earlier {@link #enableContBatching()}.</p>
+     *
      * @return this builder
      */
     public ModelParameters disableContBatching() {
-        return setFlag(ModelFlag.NO_CONT_BATCHING);
+        setFlag(ModelFlag.NO_CONT_BATCHING);
+        return clearFlag(ModelFlag.CONT_BATCHING);
     }
 
     /**
@@ -1262,20 +1274,26 @@ public final class ModelParameters extends CliParameters {
      * Expose the slots monitoring endpoint {@code GET /slots} ({@code --slots}, upstream's default). HTTP
      * frontend only, see {@link #enableMetricsEndpoint()}.
      *
+     * <p>Replaces an earlier {@link #disableSlotsEndpoint()}.</p>
+     *
      * @return this builder
      */
     public ModelParameters enableSlotsEndpoint() {
-        return setFlag(ModelFlag.SLOTS);
+        setFlag(ModelFlag.SLOTS);
+        return clearFlag(ModelFlag.NO_SLOTS);
     }
 
     /**
      * Hide the slots monitoring endpoint {@code GET /slots} ({@code --no-slots}). HTTP frontend only, see
      * {@link #enableMetricsEndpoint()}.
      *
+     * <p>Replaces an earlier {@link #enableSlotsEndpoint()}.</p>
+     *
      * @return this builder
      */
     public ModelParameters disableSlotsEndpoint() {
-        return setFlag(ModelFlag.NO_SLOTS);
+        setFlag(ModelFlag.NO_SLOTS);
+        return clearFlag(ModelFlag.SLOTS);
     }
 
     /**

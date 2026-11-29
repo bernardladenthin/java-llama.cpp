@@ -273,6 +273,23 @@ class StreamingChunkAssemblerTest {
     }
 
     /**
+     * A call that never got a name is a native contract violation: a {@link CompleteToolCall} and a
+     * tool execution request with a blank name would reach the handler and the caller, who cannot
+     * execute it. It fails the stream instead, naming the call.
+     */
+    @Test
+    void aToolCallThatNeverGotANameFailsTheStream() {
+        RecordingHandler handler = new RecordingHandler();
+        StreamingChunkAssembler assembler = new StreamingChunkAssembler(handler);
+        assembler.accept("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,"
+                + "\"id\":\"a\",\"function\":{\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}");
+
+        IllegalStateException e = assertThrows(IllegalStateException.class, assembler::complete);
+        assertThat(e.getMessage(), containsString("tool call 0"));
+        assertThat(handler.completeToolCalls.isEmpty(), is(true));
+    }
+
+    /**
      * Arguments for a call that was already reported complete would make the final request differ
      * from the {@link CompleteToolCall} the handler got; that is a native contract violation and
      * fails the stream instead of being merged silently.

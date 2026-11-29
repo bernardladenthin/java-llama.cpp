@@ -210,6 +210,7 @@ final class StreamingChunkAssembler {
      * usage chunk).
      *
      * @return the assembled final response for {@code onCompleteResponse}
+     * @throws IllegalStateException if a tool call never got a name
      */
     ChatResponse complete() {
         AiMessage.Builder message = AiMessage.builder();
@@ -220,6 +221,13 @@ final class StreamingChunkAssembler {
             message.thinking(thinking.toString());
         }
         if (!toolsByIndex.isEmpty()) {
+            for (Map.Entry<Integer, PartialTool> entry : toolsByIndex.entrySet()) {
+                if (entry.getValue().name.isEmpty()) {
+                    // a native contract violation: nobody can execute a call without a name
+                    throw new IllegalStateException("The stream ended with tool call " + entry.getKey()
+                            + " still without a name (arguments: " + entry.getValue().arguments + ")");
+                }
+            }
             List<ToolExecutionRequest> requests = new ArrayList<>(toolsByIndex.size());
             for (Map.Entry<Integer, PartialTool> entry : toolsByIndex.entrySet()) {
                 PartialTool tool = entry.getValue();

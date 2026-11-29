@@ -42,7 +42,7 @@ import org.junit.jupiter.api.Test;
 public class ModelParametersTest {
 
     // -------------------------------------------------------------------------
-    // setPriority — validation (0-3 only)
+    // setPriority — validation (-1 to 3)
     // -------------------------------------------------------------------------
 
     @Test
@@ -58,8 +58,15 @@ public class ModelParametersTest {
     }
 
     @Test
-    public void testSetPriorityNegative() {
-        assertThrows(IllegalArgumentException.class, () -> new ModelParameters().setPriority(-1));
+    public void testSetPriorityLowIsUpstreamsMinusOne() {
+        // upstream's --prio takes low(-1) since GGML_SCHED_PRIO_LOW; --prio-batch does not
+        ModelParameters p = new ModelParameters().setPriority(-1);
+        assertThat(p.parameters.get("--prio"), is("-1"));
+    }
+
+    @Test
+    public void testSetPriorityBelowLow() {
+        assertThrows(IllegalArgumentException.class, () -> new ModelParameters().setPriority(-2));
     }
 
     @Test

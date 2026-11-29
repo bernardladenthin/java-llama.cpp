@@ -44,12 +44,15 @@ public final class JllamaStreamingChatModel implements StreamingChatModel {
     @Override
     public void doChat(ChatRequest chatRequest, StreamingChatResponseHandler handler) {
         StreamingChunkAssembler assembler = new StreamingChunkAssembler(handler);
+        ChatResponse response;
         try {
             model.streamChatCompletion(LangChain4jMapping.toStreamingParameters(chatRequest), assembler::accept);
+            // assembling the final response can fail on a broken stream too, which goes to onError
+            response = assembler.complete();
         } catch (Exception e) {
             handler.onError(e);
             return;
         }
-        handler.onCompleteResponse(assembler.complete());
+        handler.onCompleteResponse(response);
     }
 }

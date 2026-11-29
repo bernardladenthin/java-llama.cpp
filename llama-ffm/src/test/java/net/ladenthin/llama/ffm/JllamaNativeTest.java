@@ -51,6 +51,17 @@ class JllamaNativeTest {
      * {@code free()} aborts on passed through without a call).
      */
     @Test
+    void cStringsRefusesANullElementInsteadOfPassingAnEmptyString() {
+        // a null document or argument became "" and was ranked, or parsed, as if it were one
+        try (Arena arena = Arena.ofConfined()) {
+            NullPointerException e = assertThrows(
+                    NullPointerException.class, () -> JllamaNative.cStrings(arena, new String[] {"a", null}));
+            assertTrue(e.getMessage().contains("1"), e.getMessage());
+            assertEquals(2, JllamaNative.cStrings(arena, new String[] {"a", ""}).byteSize() / ADDRESS.byteSize());
+        }
+    }
+
+    @Test
     void takeStringsFreesANonNullArrayEvenWhenItIsEmpty() {
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment array = arena.allocate(ADDRESS);
