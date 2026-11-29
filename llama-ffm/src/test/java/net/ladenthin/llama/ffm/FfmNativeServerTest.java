@@ -31,6 +31,27 @@ class FfmNativeServerTest {
     private static final long CLOSE_GRACE_MILLIS = 500;
 
     @Test
+    void theExitCodeIsTheWorkersWhileTheHandleLivesAndMinusOneAfterClose() {
+        FfmNativeServer server = new FfmNativeServer(MemorySegment.NULL, new FfmNativeServer.Backend() {
+            @Override
+            public boolean isRunning(MemorySegment handle) {
+                return false;
+            }
+
+            @Override
+            public void stop(MemorySegment handle) {}
+
+            @Override
+            public int exitCode(MemorySegment handle) {
+                return 1;
+            }
+        });
+        assertThat(server.getExitCode(), is(1));
+        server.close();
+        assertThat("after close, which frees the handle", server.getExitCode(), is(-1));
+    }
+
+    @Test
     void closeWaitsForAnIsRunningCallInsideTheNativeCall() throws Exception {
         List<String> events = new CopyOnWriteArrayList<>();
         CountDownLatch insideIsRunning = new CountDownLatch(1);

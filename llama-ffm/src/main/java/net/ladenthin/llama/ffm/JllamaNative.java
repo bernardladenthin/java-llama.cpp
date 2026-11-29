@@ -156,6 +156,8 @@ final class JllamaNative {
     static final MethodHandle SERVER_STOP = downcall("jllama_server_stop", json(ADDRESS));
     static final MethodHandle SERVER_IS_RUNNING =
             downcall("jllama_server_is_running", FunctionDescriptor.of(JAVA_BOOLEAN, ADDRESS));
+    static final MethodHandle SERVER_EXIT_CODE =
+            downcall("jllama_server_exit_code", FunctionDescriptor.of(JAVA_INT, ADDRESS));
     static final MethodHandle SERVER_SET_WORKER_COMMAND = downcall("jllama_server_set_worker_command", json(ADDRESS));
 
     // -- the RPC server -------------------------------------------------------------------------------

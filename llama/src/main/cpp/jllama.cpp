@@ -51,7 +51,6 @@ namespace {
 JavaVM *g_vm = nullptr;
 
 // classes
-jclass c_llama_model = nullptr;
 jclass c_standard_charsets = nullptr;
 jclass c_string = nullptr;
 jclass c_hash_map = nullptr;
@@ -91,7 +90,12 @@ jmethodID m_float_value = nullptr;
 jmethodID m_biconsumer_accept = nullptr;
 
 // fields
-jfieldID f_model_pointer = nullptr;
+// LlamaModel.ctx, looked up at the first native call of a LlamaModel and not in JNI_OnLoad: FindClass and
+// GetFieldID both initialize the class on HotSpot, and JNI_OnLoad initializing LlamaModel deadlocked a load
+// another class started (TextToSpeech, RpcServer, LlamaQuantizer, ...) against a `new LlamaModel` on a
+// second thread -- the first held the loader's lock inside System.load and waited for LlamaModel's static
+// block, which waited for that lock (LoaderClassInitDeadlockTest). Racing first calls store the same id.
+std::atomic<jfieldID> g_model_pointer{nullptr};
 jfieldID f_utf_8 = nullptr;
 jfieldID f_log_level_debug = nullptr;
 jfieldID f_log_level_info = nullptr;
@@ -118,9 +122,20 @@ jobject o_log_callback = nullptr;
 // within each table only matters for the human reader.
 // ---------------------------------------------------------------------------
 static jclass *const g_global_class_refs[] = {
-    &c_llama_model, &c_string,     &c_hash_map,  &c_map,        &c_set,         &c_entry,
-    &c_iterator,    &c_integer,    &c_float,     &c_biconsumer, &c_llama_error, &c_llama_invalid_request,
-    &c_log_level,   &c_log_format, &c_error_oom,
+    &c_string,
+    &c_hash_map,
+    &c_map,
+    &c_set,
+    &c_entry,
+    &c_iterator,
+    &c_integer,
+    &c_float,
+    &c_biconsumer,
+    &c_llama_error,
+    &c_llama_invalid_request,
+    &c_log_level,
+    &c_log_format,
+    &c_error_oom,
 };
 
 static jobject *const g_global_object_refs[] = {
@@ -147,8 +162,28 @@ static const static_object_binding g_static_object_bindings[] = {
  * Used by the delete path and any method that needs jctx directly.
  * Returns nullptr silently on a null handle (valid no-op for a destructor).
  */
+/**
+ * The id of LlamaModel.ctx, from the class of the LlamaModel a native method was called on (initialized,
+ * since an instance exists). Throws jni_pending_exception with NoSuchFieldError pending when the classes
+ * jar and the library disagree about the field.
+ */
+[[nodiscard]] static jfieldID model_pointer_field(JNIEnv *env, jobject obj) {
+    jfieldID field = g_model_pointer.load(std::memory_order_acquire);
+    if (field != nullptr) {
+        return field;
+    }
+    jclass model_class = env->GetObjectClass(obj);
+    field = env->GetFieldID(model_class, "ctx", "J");
+    env->DeleteLocalRef(model_class);
+    if (field == nullptr) {
+        throw jni_pending_exception();
+    }
+    g_model_pointer.store(field, std::memory_order_release);
+    return field;
+}
+
 [[nodiscard]] static jllama_context *get_jllama_context(JNIEnv *env, jobject obj) {
-    return get_jllama_context_impl(env, obj, f_model_pointer);
+    return get_jllama_context_impl(env, obj, model_pointer_field(env, obj));
 }
 
 /**
@@ -492,7 +527,7 @@ std::string parse_jstring(JNIEnv *env, jstring java_string) {
 // `jctx` and `ctx_server` in the caller's scope; returns the given sentinel
 // (omit for void functions) if the model is not loaded.
 #define REQUIRE_SERVER_CONTEXT(...)                                                                                    \
-    jllama_context_guard _jctx_guard{acquire_jllama_context_impl(env, obj, f_model_pointer)};                          \
+    jllama_context_guard _jctx_guard{acquire_jllama_context_impl(env, obj, model_pointer_field(env, obj))};            \
     if (!_jctx_guard.ptr) {                                                                                            \
         env->ThrowNew(c_llama_error, "Model is not loaded");                                                           \
         return __VA_ARGS__;                                                                                            \
@@ -520,7 +555,6 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) try {
     jllama::load_backend_modules();
 
     // find classes
-    c_llama_model = env->FindClass("net/ladenthin/llama/LlamaModel");
     c_standard_charsets = env->FindClass("java/nio/charset/StandardCharsets");
     c_string = env->FindClass("java/lang/String");
     c_hash_map = env->FindClass("java/util/HashMap");
@@ -537,9 +571,9 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) try {
     c_log_format = env->FindClass("net/ladenthin/llama/args/LogFormat");
     c_error_oom = env->FindClass("java/lang/OutOfMemoryError");
 
-    if (!(c_llama_model && c_standard_charsets && c_string && c_hash_map && c_map && c_set && c_entry && c_iterator &&
-          c_integer && c_float && c_biconsumer && c_llama_error && c_llama_invalid_request && c_log_level &&
-          c_log_format && c_error_oom)) {
+    if (!(c_standard_charsets && c_string && c_hash_map && c_map && c_set && c_entry && c_iterator && c_integer &&
+          c_float && c_biconsumer && c_llama_error && c_llama_invalid_request && c_log_level && c_log_format &&
+          c_error_oom)) {
         goto error;
     }
 
@@ -579,7 +613,6 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) try {
     }
 
     // find fields
-    f_model_pointer = env->GetFieldID(c_llama_model, "ctx", "J");
     f_utf_8 = env->GetStaticFieldID(c_standard_charsets, "UTF_8", "Ljava/nio/charset/Charset;");
     f_log_level_debug = env->GetStaticFieldID(c_log_level, "DEBUG", "Lnet/ladenthin/llama/value/LogLevel;");
     f_log_level_info = env->GetStaticFieldID(c_log_level, "INFO", "Lnet/ladenthin/llama/value/LogLevel;");
@@ -588,8 +621,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) try {
     f_log_format_json = env->GetStaticFieldID(c_log_format, "JSON", "Lnet/ladenthin/llama/args/LogFormat;");
     f_log_format_text = env->GetStaticFieldID(c_log_format, "TEXT", "Lnet/ladenthin/llama/args/LogFormat;");
 
-    if (!(f_model_pointer && f_utf_8 && f_log_level_debug && f_log_level_info && f_log_level_warn &&
-          f_log_level_error && f_log_format_json && f_log_format_text)) {
+    if (!(f_utf_8 && f_log_level_debug && f_log_level_info && f_log_level_warn && f_log_level_error &&
+          f_log_format_json && f_log_format_text)) {
         goto error;
     }
 
@@ -891,6 +924,8 @@ bool make_jni_video_decoder(JNIEnv *env, jobject decoder, jllama_video_decoder *
 // jllama_context the Java field holds.
 static void load_model_impl(JNIEnv *env, jobject obj, jobjectArray jparams, jobject progress,
                             jobject video_decoder = nullptr) {
+    // Before anything is loaded, so that a field the library does not find leaks nothing.
+    const jfieldID model_pointer = model_pointer_field(env, obj);
     // First: once it exists, the C API owns the decoder and releases it on every way out of the load.
     jllama_video_decoder decoder = {};
     if (video_decoder != nullptr && !make_jni_video_decoder(env, video_decoder, &decoder)) {
@@ -935,7 +970,7 @@ static void load_model_impl(JNIEnv *env, jobject obj, jobjectArray jparams, jobj
         throw_utf8_impl(env, c_llama_error, jllama_last_error());
         return;
     }
-    env->SetLongField(obj, f_model_pointer, reinterpret_cast<jlong>(model));
+    env->SetLongField(obj, model_pointer, reinterpret_cast<jlong>(model));
 }
 
 JNIEXPORT void JNICALL Java_net_ladenthin_llama_LlamaModel_loadModel(JNIEnv *env, jobject obj, jobjectArray jparams) {
@@ -1206,7 +1241,7 @@ JNIEXPORT void JNICALL Java_net_ladenthin_llama_LlamaModel_delete(JNIEnv *env, j
         // hold a user reference keep running until they release on their own scope exit.
         {
             std::lock_guard<std::mutex> lk(g_ctx_mutex);
-            env->SetLongField(obj, f_model_pointer, 0);
+            env->SetLongField(obj, model_pointer_field(env, obj), 0);
         }
 
         // The rest -- closing flag, cancelling the readers, waiting for every in-flight call to

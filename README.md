@@ -1547,10 +1547,13 @@ What to know:
 - **Endpoints are IPv4 addresses or host names** (`host:port`); llama.cpp's RPC transport has no
   IPv6. `RpcServer` binds to an IPv4 literal (`127.0.0.1`, `0.0.0.0`, an interface address).
 - **Registered servers stay registered.** llama.cpp keeps RPC devices in a process-wide registry
-  with no way to remove them; this library therefore gives every later load that does not ask for a
-  server an explicit device list without it, so a model loaded without `--rpc` never offloads to a
+  with no way to remove them; this library therefore gives every load an explicit device list
+  without the servers it did not ask for, so a model loaded without `--rpc` never offloads to a
   server an earlier model used — the same holds for the multimodal projector, `TextToSpeech` and
-  `LlamaTrainer`. An explicit `setDevices(...)` / `--device` is never overridden.
+  `LlamaTrainer`, and for a model woken from its idle sleep (`setSleepIdleSeconds`), which keeps the
+  devices of its load. A sleeping model whose own RPC server no longer answers is not woken: the
+  request fails, naming the server. An explicit `setDevices(...)` / `--device` or a projector device
+  you named is never overridden.
 - **Android** needs the `android.permission.INTERNET` permission for RPC, even over loopback — the
   `llama-android` AAR does not request it, so an app that wants RPC must declare it itself.
 - `RpcServer.startLocal(port, threads, cacheDir)` enables upstream's tensor cache: a client that

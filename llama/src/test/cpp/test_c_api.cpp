@@ -318,6 +318,20 @@ TEST_F(CApi, AnInvalidRequestIsTheCallersFault) {
     EXPECT_EQ(response.s, nullptr);
 }
 
+TEST_F(CApi, AStreamRequestThatFailsReturnsNoTaskId) {
+    // ids start at 0, and a failed request wrote 0: a caller that released the id after the failure released
+    // the task of another stream (TODO C9). Every request function that returns a task id writes -1 now.
+    const auto refused = [this](jllama_status (*request)(jllama_model *, const char *, int *), const char *body) {
+        int task = 7;
+        EXPECT_EQ(request(model_, body, &task), JLLAMA_STATUS_INVALID_REQUEST);
+        return task;
+    };
+    EXPECT_EQ(refused(jllama_chat_completions_stream_request, "{not json"), -1);
+    EXPECT_EQ(refused(jllama_chat_completions_request, "{not json"), -1);
+    EXPECT_EQ(refused(jllama_completions_stream_request, "{not json"), -1);
+    EXPECT_EQ(refused(jllama_completions_oai_stream_request, "{not json"), -1);
+}
+
 TEST_F(CApi, StreamingDeliversChunksUntilStopAndReleasesTheTask) {
     const char *request =
         R"({"messages":[{"role":"user","content":"Hi"}],"max_tokens":3,"temperature":0,"stream":true})";
@@ -13712,6 +13726,135 @@ TEST(CApiRpc, TheImportanceMatrixAndTheTrainerRunAfterAnRpcServerWentAway) {
     std::filesystem::remove(path, ec);
 }
 
+namespace {
+
+// An RPC server of this process on a free loopback port (CApiRpc's pattern), stopped when it goes.
+struct loopback_rpc_server {
+    std::unique_ptr<rpc_serve_run> server;
+    int port = 0;
+
+    loopback_rpc_server() {
+        for (int attempt = 0; attempt < 50 && port == 0; ++attempt) {
+            const int candidate = rpc_test_port(attempt);
+            server.reset(new rpc_serve_run(candidate));
+            for (int i = 0;
+                 i < 500 && !jllama_rpc_server_listening() && !server->returned_within(std::chrono::milliseconds(0));
+                 ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            if (jllama_rpc_server_listening()) {
+                port = candidate;
+            } else {
+                server.reset();
+            }
+        }
+    }
+
+    std::string endpoint() const { return "127.0.0.1:" + std::to_string(port); }
+};
+
+// Counts the server's "entering sleeping state" lines through the log callback while it lives.
+struct sleep_lines {
+    std::atomic<int> n{0};
+
+    sleep_lines() {
+        jllama_set_log_callback(
+            [](int, const char *text, void *user) {
+                if (std::string(text).find("server is entering sleeping state") != std::string::npos) {
+                    static_cast<sleep_lines *>(user)->n++;
+                }
+            },
+            this);
+    }
+    ~sleep_lines() { jllama_set_log_callback(nullptr, nullptr); }
+
+    bool reached(int count) const {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (n.load() < count && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        return n.load() >= count;
+    }
+};
+
+} // namespace
+
+TEST(CApiRpc, APortOutOfRangeIsRefusedAndAServerThatNeverListenedIsAnError) {
+    // ggml-rpc writes the port into a 16-bit field (112659 bound 47123, 0 an ephemeral port nobody could name),
+    // and its serve function returns at once, saying nothing, when the socket cannot be bound: serve returned
+    // OK for a server that never ran, which a caller on one thread could not tell from a stop (TODO C2, C3).
+    for (const int port : {0, -1, 65536, 112659}) {
+        SCOPED_TRACE(port);
+        EXPECT_EQ(jllama_rpc_server_serve("127.0.0.1", port, 1, nullptr, "CPU"), JLLAMA_STATUS_INVALID_ARGUMENT);
+        EXPECT_NE(std::string(jllama_last_error()).find(std::to_string(port)), std::string::npos)
+            << jllama_last_error();
+    }
+    EXPECT_EQ(jllama_rpc_server_serve("999.1.1.1", rpc_test_port(0), 1, nullptr, "CPU"), JLLAMA_STATUS_ERROR);
+    EXPECT_NE(std::string(jllama_last_error()).find("did not listen"), std::string::npos) << jllama_last_error();
+    // a port another socket listens on
+    httplib::Server taken;
+    const int port = taken.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port, 0);
+    std::thread listening([&taken]() { taken.listen_after_bind(); });
+    EXPECT_EQ(jllama_rpc_server_serve("127.0.0.1", port, 1, nullptr, "CPU"), JLLAMA_STATUS_ERROR);
+    EXPECT_NE(std::string(jllama_last_error()).find("127.0.0.1:" + std::to_string(port)), std::string::npos)
+        << jllama_last_error();
+    taken.stop();
+    listening.join();
+    // and a server that listened and was stopped still returns OK
+    loopback_rpc_server server;
+    ASSERT_NE(server.port, 0);
+}
+
+TEST(CApiRpc, ASleepingModelWakesOnItsOwnDevicesAndNotOnAnRpcServerRegisteredWhileItSlept) {
+    // A wake from the idle sleep loads the model again over the load's params, and a load that named no
+    // device took llama.cpp's default list then -- with every RPC server registered since in front. A
+    // server another load registered and that went away while this model slept took the process with
+    // it on the next request (GGML_ABORT "failed to reload model after sleeping"). The devices a load
+    // takes are pinned in its params now (TODO R1).
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-rpc-wake-own");
+    ASSERT_FALSE(path.empty());
+    sleep_lines sleeps;
+    jllama_model *model = load_tiny(path, {"--sleep-idle-seconds", "1"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const std::string expected = greedy_answer(model);
+    ASSERT_TRUE(sleeps.reached(1));
+    {
+        loopback_rpc_server server;
+        ASSERT_NE(server.port, 0) << "no RPC server could bind";
+        jllama_model *other = load_tiny(path, {"--rpc", server.endpoint()});
+        ASSERT_NE(other, nullptr) << jllama_last_error();
+        jllama_model_free(other);
+    } // the server stops here; its device stays registered
+    EXPECT_EQ(greedy_answer(model), expected);
+    jllama_model_free(model);
+    std::remove(path.c_str());
+}
+
+TEST(CApiRpc, AModelWhoseRpcServerWentAwayWhileItSleptIsNotWokenAndTheProcessGoesOn) {
+    // The wake loads the model again onto the RPC server it asked for; once that server is gone the
+    // reload fails and upstream ends the process. The engine asks the server before the wake, as it
+    // looks for the model's files, and refuses the wake by the server's name (TODO R1).
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-rpc-wake-gone");
+    ASSERT_FALSE(path.empty());
+    sleep_lines sleeps;
+    std::unique_ptr<loopback_rpc_server> server(new loopback_rpc_server());
+    ASSERT_NE(server->port, 0) << "no RPC server could bind";
+    const std::string endpoint = server->endpoint();
+    jllama_model *model = load_tiny(path, {"--rpc", endpoint, "--sleep-idle-seconds", "1"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    EXPECT_FALSE(greedy_answer(model).empty());
+    ASSERT_TRUE(sleeps.reached(1));
+    server.reset();
+    Owned refused;
+    EXPECT_EQ(jllama_completions(model, R"({"prompt":"Hello there","temperature":0,"n_predict":8})", &refused.s),
+              JLLAMA_STATUS_ERROR);
+    EXPECT_NE(std::string(jllama_last_error()).find("cannot be woken"), std::string::npos) << jllama_last_error();
+    EXPECT_NE(std::string(jllama_last_error()).find(endpoint), std::string::npos) << jllama_last_error();
+    jllama_model_free(model);
+    std::remove(path.c_str());
+}
+
 // ---------------------------------------------------------------------------------------------------
 // Multi-token prediction: tiny_model_spec::mtp() is the smallest architecture llama.cpp has an MTP
 // graph for (hy_v3, dense), a second decoder architecture and the model --spec-type draft-mtp needs.
@@ -14191,6 +14334,28 @@ TEST(CApiServer, ASingleModelServerWhoseModelFailsToLoadSaysSoOverModelsSseAndEn
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     EXPECT_FALSE(jllama_server_is_running(server)) << "a server whose model failed to load still runs";
+    // what llama_server returned, which NativeServer.main makes its exit status (a router reads a
+    // worker's exit code: 0 was a clean stop)
+    EXPECT_EQ(jllama_server_exit_code(server), 1);
+    EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK) << jllama_last_error();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST(CApiServer, TheExitCodeIsMinusOneWhileTheServerRunsAndForNull) {
+    EXPECT_EQ(jllama_server_exit_code(nullptr), -1);
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / ("jllama-c-api-exit-code-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir / "models");
+    const int port = free_loopback_port();
+    const std::string port_text = std::to_string(port);
+    const std::string models_dir = (dir / "models").string();
+    const char *argv[] = {"llama-server",    "--host",       "127.0.0.1",       "--port",
+                          port_text.c_str(), "--models-dir", models_dir.c_str()};
+    jllama_server *server = nullptr;
+    ASSERT_EQ(jllama_server_start(7, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_TRUE(jllama_server_is_running(server));
+    EXPECT_EQ(jllama_server_exit_code(server), -1);
     EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK) << jllama_last_error();
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
@@ -14272,6 +14437,92 @@ TEST(CApiServer, ASingleModelServerWhoseDownloadFailsSaysSoOverModelsSseAndEnds)
 }
 
 #ifndef _WIN32
+TEST(CApiServer, ARouterHandsItsWorkersItsArgvWithoutADeviceListOfItsOwn) {
+    // With an RPC server registered in this process that the router's argv did not ask for, the argv got
+    // a --device list before its parse, and router mode hands its argv on to every worker -- a process of
+    // its own, which numbers its RPC devices itself, so a device name of this process named another
+    // server there, or none (TODO R5). The devices are pinned in the parsed params now, and the argv text
+    // stays as it was given. The worker is a script that writes its arguments and exits.
+    {
+        loopback_rpc_server rpc;
+        ASSERT_NE(rpc.port, 0) << "no RPC server could bind";
+        const std::string generated = write_tiny_llama_gguf("jllama-c-api-router-argv-rpc");
+        jllama_model *other = load_tiny(generated, {"--rpc", rpc.endpoint()});
+        ASSERT_NE(other, nullptr) << jllama_last_error();
+        jllama_model_free(other);
+        std::remove(generated.c_str());
+    } // the server stops here; its device stays registered, and the router below did not ask for it
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / ("jllama-c-api-router-argv-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path models = dir / "models";
+    std::filesystem::create_directories(models);
+    const std::string generated = write_tiny_llama_gguf("jllama-c-api-router-argv");
+    std::filesystem::copy_file(generated, models / "tiny.gguf");
+    std::filesystem::remove(generated);
+    const std::filesystem::path args = dir / "args";
+    const std::filesystem::path worker = dir / "worker.sh";
+    {
+        std::ofstream script(worker, std::ios::binary);
+        script << "#!/bin/sh\nfor a in \"$@\"; do echo \"$a\"; done > '" << args.string() << ".part'\nmv '"
+               << args.string() << ".part' '" << args.string() << "'\nexit 1\n";
+    }
+    std::filesystem::permissions(worker, std::filesystem::perms::owner_all);
+    ASSERT_EQ(jllama_server_set_worker_command(worker.string().c_str()), JLLAMA_STATUS_OK);
+    struct ResetWorkerCommand {
+        const std::filesystem::path &dir;
+        ~ResetWorkerCommand() {
+            jllama_server_set_worker_command("");
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } reset_worker_command{dir};
+
+    const int port = free_loopback_port();
+    const std::string port_text = std::to_string(port);
+    const std::string models_dir = models.string();
+    const char *argv[] = {"llama-server",    "--host",       "127.0.0.1",       "--port",
+                          port_text.c_str(), "--models-dir", models_dir.c_str()};
+    jllama_server *server = nullptr;
+    ASSERT_EQ(jllama_server_start(7, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
+    std::vector<std::string> worker_args;
+    {
+        struct StopOnExit {
+            jllama_server *&server;
+            ~StopOnExit() {
+                if (server != nullptr) {
+                    jllama_server_stop(server);
+                }
+            }
+        } stop_on_exit{server};
+        httplib::Client client("127.0.0.1", port);
+        client.set_read_timeout(std::chrono::seconds(30));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        int status = -1;
+        while (status != 200 && std::chrono::steady_clock::now() < deadline) {
+            const auto res = client.Post("/models/load", R"({"model":"tiny"})", "application/json");
+            status = res ? res->status : -1;
+            if (status != 200) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        }
+        ASSERT_EQ(status, 200) << "the router never took the load";
+        while (!std::filesystem::exists(args) && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        std::ifstream in(args);
+        for (std::string line; std::getline(in, line);) {
+            worker_args.push_back(line);
+        }
+    }
+    server = nullptr;
+    ASSERT_FALSE(worker_args.empty()) << "the router started no worker";
+    for (const auto &arg : worker_args) {
+        EXPECT_NE(arg, "--device");
+        EXPECT_NE(arg, "-dev");
+        EXPECT_EQ(arg.rfind("RPC", 0), std::string::npos) << arg;
+    }
+}
+
 TEST(CApiServer, ARouterCancelsTheLoadOfAModelWhoseWorkerHasNotComeUpAndCanLoadItAgain) {
     // b12652 (#32225) gives the WebUI a button that cancels a model's load: it posts /models/unload
     // while the model is loading, and waits on /models/sse for the model to go down. This is the router's
@@ -16539,6 +16790,80 @@ TEST(CApiTrainer, AnOptimizerStateThatDoesNotFitInMemoryFailsTheRun) {
         [model_size, stacks](size_t in_use) { return static_cast<rlim_t>(in_use + 3 * model_size + stacks); },
         "not enough memory for the gradients and the optimizer state of the trainable weights");
     remove_death_test_model(model);
+}
+
+TEST(CApiTrainer, EveryOptimizerStepUsesTheGradientsOfItsOwnPeriodOnly) {
+    // llama's training builds a new graph for every step (ggml_opt_prepare_alloc), and ggml-opt then keeps the
+    // gradients in accumulators -- also over a period of one step -- that it zeroed at the first step only:
+    // every later step added its gradient to the sum of all before, so the n-th SGD step moved the weights n
+    // times as far (TODO Tp1; W 10 -> 9, 7, 4 below). Here the gradient is the same at every step (the loss is
+    // W * 1), so every optimizer step must move W by the same amount; over a period of two physical steps W
+    // moves at every second one.
+    for (const int period : {1, 2}) {
+        SCOPED_TRACE(period);
+        ggml_backend_t backend = ggml_backend_cpu_init();
+        ggml_backend_sched_t sched = ggml_backend_sched_new(&backend, nullptr, 1, GGML_DEFAULT_GRAPH_SIZE, false, true);
+        ggml_context *ctx_w = ggml_init({4 * ggml_tensor_overhead(), nullptr, true});
+        ggml_tensor *w = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, 1);
+        ggml_set_param(w);
+        ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, backend);
+        const float start = 10.0f;
+        ggml_backend_tensor_set(w, &start, 0, sizeof(float));
+
+        ggml_opt_optimizer_params pars = ggml_opt_get_default_optimizer_params(nullptr);
+        pars.sgd.alpha = 1.0f;
+        pars.sgd.wd = 0.0f;
+        ggml_opt_params params = ggml_opt_default_params(sched, GGML_OPT_LOSS_TYPE_SUM);
+        params.opt_period = period;
+        params.optimizer = GGML_OPT_OPTIMIZER_TYPE_SGD;
+        params.get_opt_pars = ggml_opt_get_constant_optimizer_params;
+        params.get_opt_pars_ud = &pars;
+        ggml_opt_context_t opt = ggml_opt_init(params);
+
+        std::vector<float> trace = {start};
+        for (int step = 0; step < 6; ++step) {
+            const size_t size_gf = GGML_DEFAULT_GRAPH_SIZE;
+            ggml_context *ctx = ggml_init(
+                {4 * size_gf * ggml_tensor_overhead() + 2 * ggml_graph_overhead_custom(size_gf, true), nullptr, true});
+            ggml_tensor *x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+            ggml_set_input(x);
+            ggml_tensor *out = ggml_sum(ctx, ggml_mul(ctx, w, x));
+            ggml_cgraph *gf = ggml_new_graph_custom(ctx, size_gf, false);
+            ggml_build_forward_expand(gf, out);
+            ggml_opt_prepare_alloc(opt, ctx, gf, x, out);
+            ASSERT_TRUE(ggml_opt_alloc(opt, true));
+            const float one = 1.0f;
+            ggml_backend_tensor_set(x, &one, 0, sizeof(float));
+            ggml_opt_eval(opt, nullptr);
+            float value = 0.0f;
+            ggml_backend_tensor_get(w, &value, 0, sizeof(float));
+            trace.push_back(value);
+            ggml_free(ctx);
+        }
+        std::string shown;
+        for (float v : trace) {
+            shown += std::to_string(v) + " ";
+        }
+        // the steps W moved at, and by how much
+        std::vector<float> moves;
+        for (size_t i = 1; i < trace.size(); ++i) {
+            if (i % period == 0) {
+                moves.push_back(trace[i] - trace[i - 1]);
+            } else {
+                EXPECT_FLOAT_EQ(trace[i], trace[i - 1]) << "W moved inside a period: " << shown;
+            }
+        }
+        ASSERT_EQ(moves.size(), static_cast<size_t>(6 / period));
+        EXPECT_LT(moves.front(), 0.0f) << shown;
+        for (float move : moves) {
+            EXPECT_FLOAT_EQ(move, moves.front()) << "W: " << shown;
+        }
+        ggml_opt_free(opt);
+        ggml_backend_buffer_free(buf_w);
+        ggml_free(ctx_w);
+        ggml_backend_sched_free(sched);
+        ggml_backend_free(backend);
+    }
 }
 
 TEST(CApiTrainer, StaticGraphsWhoseBuffersDoNotFitAreRefusedByGgmlOptAlloc) {

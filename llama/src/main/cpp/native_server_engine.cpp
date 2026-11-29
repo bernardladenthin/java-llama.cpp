@@ -79,7 +79,8 @@ native_server *start(const std::vector<std::string> &argv) {
     // Same RPC preparation as a model load (rpc_support.hpp): an unreachable `--rpc` server fails
     // here with a clear message (std::invalid_argument), and RPC devices another model registered
     // in this process stay out of this server's model.
-    owned->args = jllama::rpc::prepare_argv(argv);
+    (void)jllama::rpc::register_requested_servers(argv);
+    owned->args = argv;
     // The argv is parsed here, once, and the worker runs on these params (llama_server_parsed): a
     // refused argv, or a batch llama.cpp would abort the process on, fails this call -- before the
     // argv's log file is opened. A --log-file is opened here too; the server owns the file until it
@@ -124,7 +125,8 @@ native_server *start_attached(jllama_context *jctx, const std::vector<std::strin
     live_server_claim claim(owned.get());
     // The parse below sees the argv without its --rpc pairs, so their servers are registered (and an
     // unreachable one refused) here, before it takes the log lock -- as for start().
-    owned->args = jllama::rpc::prepare_argv(argv);
+    (void)jllama::rpc::register_requested_servers(argv);
+    owned->args = argv;
     owned->params = std::make_shared<common_params>();
     const std::uint64_t log_file = jllama::engine::prepare_server_argv(owned->args, *owned->params, true);
     bind_argv(owned.get());
@@ -178,6 +180,11 @@ void stop(native_server *srv) {
 }
 
 bool running(const native_server *srv) { return srv != nullptr && !srv->finished.load(); }
+
+int returned_code(const native_server *srv) {
+    // the worker stores the code before it sets `finished`
+    return srv != nullptr && srv->finished.load() ? srv->exit_code.load() : -1;
+}
 
 void set_worker_command(const std::string &value) {
 #if defined(_WIN32)

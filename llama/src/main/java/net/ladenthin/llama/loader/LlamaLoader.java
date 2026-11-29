@@ -15,12 +15,18 @@ import java.net.URISyntaxException;
 import java.net.URL;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.nio.file.attribute.UserPrincipal;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -319,6 +325,19 @@ public class LlamaLoader {
     }
 
     /**
+     * For the loader tests: {@link #initialize()}, with {@code beforeLoad} run under the lock right before
+     * the library is searched for, so that a test can start another thread while this one holds the lock.
+     *
+     * @param beforeLoad what to run before the load
+     */
+    static void initializeForTesting(Runnable beforeLoad) {
+        runOnceOnThisThread(() -> {
+            beforeLoad.run();
+            loadOnce();
+        });
+    }
+
+    /**
      * Runs {@code body} under the initialization lock, unless this thread is already inside it.
      *
      * <p>Loading the library re-enters {@link #initialize()} on the same thread: the library's
@@ -488,7 +507,7 @@ public class LlamaLoader {
         if (keep.contains(name)) {
             return false;
         }
-        return isOlderThanTheStaleAge(path, now);
+        return isOlderThanTheStaleAge(path, now) && isOwnedByThisUser(path);
     }
 
     /** Whether {@code path} was last modified more than {@link #STALE_EXTRACTION_AGE} before {@code now}. */
@@ -651,11 +670,22 @@ public class LlamaLoader {
         return fileName.startsWith("jllama") || fileName.startsWith("llama") || fileName.startsWith("ggml");
     }
 
-    private static void cleanPath(Path path) {
+    /**
+     * Deletes {@code path}, a directory with what is in it. Backend extractions live in per-backend
+     * subdirectories ({@link #BACKEND_TEMP_DIR_PREFIX}), so directories are cleaned recursively, but only
+     * those of this user, and each only after the write rights of others are gone: until then another user
+     * could swap one of its entries for a link between the check and the delete, and the delete would
+     * follow it (TODO Ld2). Each delete stays individually best-effort.
+     *
+     * @param path an entry of the temp directory, or of a directory below it
+     */
+    static void cleanPath(Path path) {
         try {
-            // Backend extractions live in per-backend subdirectories (BACKEND_TEMP_DIR_PREFIX),
-            // so directories are cleaned recursively; each delete stays individually best-effort.
             if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+                if (!isOwnedByThisUser(path)) {
+                    return;
+                }
+                withoutWriteRightsOfOthers(path);
                 try (Stream<Path> entries = Files.list(path)) {
                     entries.forEach(LlamaLoader::cleanPath);
                 }
@@ -663,6 +693,151 @@ public class LlamaLoader {
             Files.delete(path);
         } catch (IOException | RuntimeException e) {
             System.err.println("Failed to delete old native lib: " + e.getMessage());
+        }
+    }
+
+    /** The user this JVM runs as, looked up once (POSIX only; {@code null} where the lookup fails). */
+    private static final AtomicReference<@Nullable UserPrincipal> THIS_USER = new AtomicReference<>();
+
+    /**
+     * The user this JVM runs as: the owner of a file it creates. Looked up by {@code user.name} first, which
+     * needs no file; a JVM whose uid has no name (a container started with an arbitrary uid) creates a probe
+     * file in {@code dir} instead.
+     *
+     * @param dir a directory this JVM may create a file in
+     * @return the user
+     * @throws IOException if neither works
+     */
+    private static UserPrincipal thisUser(Path dir) throws IOException {
+        UserPrincipal known = THIS_USER.get();
+        if (known != null) {
+            return known;
+        }
+        UserPrincipal user;
+        try {
+            user = dir.getFileSystem()
+                    .getUserPrincipalLookupService()
+                    .lookupPrincipalByName(System.getProperty("user.name", ""));
+        } catch (IOException | UnsupportedOperationException e) {
+            Path probe = Files.createTempFile(dir, "jllama-owner-", ".probe");
+            try {
+                user = Files.getOwner(probe, LinkOption.NOFOLLOW_LINKS);
+            } finally {
+                deleteProbe(probe);
+            }
+        }
+        THIS_USER.set(user);
+        return user;
+    }
+
+    /** Removes the probe file of {@link #thisUser}; a probe left behind is harmless. */
+    private static void deleteProbe(Path probe) {
+        try {
+            Files.deleteIfExists(probe);
+        } catch (IOException e) {
+            System.err.println("Failed to delete " + probe + ": " + e.getMessage());
+        }
+    }
+
+    /**
+     * Whether this user owns {@code path} (the entry itself, not what a link names). {@code true} on a file
+     * system without POSIX attributes (Windows: the temp directory is the user's own); {@code false} when
+     * the owner cannot be read.
+     */
+    static boolean isOwnedByThisUser(Path path) {
+        if (Files.getFileAttributeView(path, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS) == null) {
+            return true;
+        }
+        try {
+            Path parent = path.toAbsolutePath().getParent();
+            UserPrincipal owner = Files.getOwner(path, LinkOption.NOFOLLOW_LINKS);
+            return owner.equals(thisUser(parent != null ? parent : path));
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Takes the write rights of group and others from a directory of this user (POSIX only), so that from
+     * then on only this user can add, remove or swap its entries.
+     *
+     * @return whether others could write to it before
+     */
+    private static boolean withoutWriteRightsOfOthers(Path dir) throws IOException {
+        PosixFileAttributeView view =
+                Files.getFileAttributeView(dir, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS);
+        if (view == null) {
+            return false;
+        }
+        Set<PosixFilePermission> permissions = view.readAttributes().permissions();
+        if (!permissions.contains(PosixFilePermission.GROUP_WRITE)
+                && !permissions.contains(PosixFilePermission.OTHERS_WRITE)) {
+            return false;
+        }
+        Set<PosixFilePermission> locked = new HashSet<>(permissions);
+        locked.remove(PosixFilePermission.GROUP_WRITE);
+        locked.remove(PosixFilePermission.OTHERS_WRITE);
+        view.setPermissions(locked);
+        return true;
+    }
+
+    /**
+     * Makes {@code dir} the extraction directory, or says why it cannot be. The name is computed from the
+     * public jars, so on a machine several users share, another user can put something there first: a link
+     * to a directory of theirs (it was followed, and the natives went next to a module they had planted for
+     * ggml to load), a directory of their own (its time could not be set, which failed every start of
+     * everybody else), a file. A directory of this user that others could write to is locked first and then
+     * emptied, so the next start still reuses it (TODO Ld2).
+     *
+     * @param dir the extraction directory below the temp directory
+     * @return {@code null} when {@code dir} is ready, else why it is not used
+     */
+    static @Nullable String prepareExtractionDirectory(Path dir) {
+        try {
+            if (!Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) {
+                Path parent = dir.toAbsolutePath().getParent();
+                if (parent != null) {
+                    Files.createDirectories(parent);
+                }
+                try {
+                    if (dir.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+                        // created for this user alone whatever the umask (002 is common): nobody else uses it
+                        Files.createDirectory(
+                                dir,
+                                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+                    } else {
+                        Files.createDirectory(dir);
+                    }
+                } catch (FileAlreadyExistsException e) {
+                    // another JVM of this build is starting at the same time; what it made is checked below
+                }
+            }
+            BasicFileAttributes attributes =
+                    Files.readAttributes(dir, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (attributes.isSymbolicLink() || !attributes.isDirectory() || attributes.isOther()) {
+                return "it is a link or no directory";
+            }
+            if (!isOwnedByThisUser(dir)) {
+                return "another user owns it";
+            }
+            if (!withoutWriteRightsOfOthers(dir)) {
+                return null;
+            }
+            List<Path> left = new ArrayList<>();
+            try (Stream<Path> entries = Files.list(dir)) {
+                entries.forEach(entry -> {
+                    try {
+                        Files.delete(entry);
+                    } catch (IOException e) {
+                        left.add(entry);
+                    }
+                });
+            }
+            return left.isEmpty()
+                    ? null
+                    : "others could write to it, and what they left there cannot be removed: " + left;
+        } catch (IOException | RuntimeException e) {
+            return "it cannot be created: " + e;
         }
     }
 
@@ -1171,14 +1346,31 @@ public class LlamaLoader {
             requireSameBuild(libraryDir.backend, libraryDir.build, moduleDir.backend, moduleDir.build);
             claimDistinct(claimed, moduleDir);
         }
-        Path targetDirPath = getTempDir()
-                .toPath()
-                .resolve(extractionDirectoryName(
-                        library,
-                        resource(libraryDir.resourcePath + "/" + libraryFileName),
-                        moduleResources(nativeResourcePath, modules)));
+        final String directoryName = extractionDirectoryName(
+                library,
+                resource(libraryDir.resourcePath + "/" + libraryFileName),
+                moduleResources(nativeResourcePath, modules));
+        final Path tempDir = getTempDir().toPath();
+        Path targetDirPath = tempDir.resolve(directoryName);
+        String unusable = prepareExtractionDirectory(targetDirPath);
+        if (unusable != null) {
+            Path ownDirectory;
+            try {
+                // A fresh directory of this JVM (POSIX: rwx------), which a later start does not reuse;
+                // the cleanup of a later start removes it once it is stale.
+                ownDirectory = Files.createTempDirectory(tempDir, directoryName + "-");
+            } catch (IOException e) {
+                UnsatisfiedLinkError error =
+                        new UnsatisfiedLinkError("Failed to create the natives extraction directory " + targetDirPath
+                                + " (" + unusable + ") or one of its own: " + e.getMessage());
+                error.initCause(e);
+                throw error;
+            }
+            System.err.println("[jllama] not using the natives extraction directory " + targetDirPath + ": " + unusable
+                    + "; extracting into " + ownDirectory + " instead, which a later start does not reuse");
+            targetDirPath = ownDirectory;
+        }
         try {
-            Files.createDirectories(targetDirPath);
             // Mark the directory as in use before the first file is touched: cleanup() of a JVM
             // running another build spares a directory younger than STALE_EXTRACTION_AGE, so a start
             // that reuses an old directory is not swept from under it while it compares and loads.

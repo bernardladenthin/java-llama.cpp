@@ -128,6 +128,16 @@ public final class NativeServer implements AutoCloseable {
          * @return whether the worker is running
          */
         boolean isRunning(long handle);
+
+        /**
+         * What the server's worker returned once it has: llama-server's exit code.
+         *
+         * @param handle a handle returned by a start method
+         * @return the exit code, or {@code -1} while the worker runs
+         */
+        default int exitCode(long handle) {
+            return -1;
+        }
     }
 
     /** The real backend: loads libjllama lazily, then calls the JNI methods of this class. */
@@ -154,6 +164,11 @@ public final class NativeServer implements AutoCloseable {
         @Override
         public boolean isRunning(long handle) {
             return isRunningNative(handle);
+        }
+
+        @Override
+        public int exitCode(long handle) {
+            return exitCodeNative(handle);
         }
     };
 
@@ -299,6 +314,21 @@ public final class NativeServer implements AutoCloseable {
     }
 
     /**
+     * What the native server's worker returned once it has returned on its own: llama-server's exit
+     * code, {@code 0} for a clean stop and non-zero when it failed -- a model that does not load, a port
+     * it cannot bind (its log says why).
+     *
+     * @return the exit code, or {@code -1} while the worker runs, before {@link #start()} and after
+     *     {@link #close()}, which frees the native handle
+     */
+    public int getExitCode() {
+        synchronized (lifecycleLock) {
+            final long h = handle;
+            return h == 0 ? -1 : backend.exitCode(h);
+        }
+    }
+
+    /**
      * Returns the bind host parsed from the arguments ({@code --host}), or {@code 127.0.0.1} when
      * absent. Best-effort convenience for logging; the authoritative value is what the native server
      * parsed. When {@code --host} lists several addresses, this is the first of them — see
@@ -438,6 +468,15 @@ public final class NativeServer implements AutoCloseable {
             while (server.isRunning() && !stopSignal.await(200L, TimeUnit.MILLISECONDS)) {
                 // wait for the native worker to exit or the shutdown hook to fire
             }
+            // A worker that ended on its own with an error (a model that does not load) made this
+            // process exit with 0: a router that started it as a model worker read the 0 as a clean
+            // stop and reported the model unloaded rather than failed. An uncaught exception is the exit
+            // status a main has without System.exit (the noSystemExit rule).
+            final int exitCode = server.getExitCode();
+            if (exitCode > 0 && stopSignal.getCount() > 0) {
+                throw new IllegalStateException(
+                        "llama-server ended with exit code " + exitCode + " (its log above says why)");
+            }
         } finally {
             server.close();
         }
@@ -506,4 +545,7 @@ public final class NativeServer implements AutoCloseable {
 
     /** Whether the worker thread for the given handle is still running. */
     private static native boolean isRunningNative(long handle);
+
+    /** What the worker of the given handle returned, {@code -1} while it runs. */
+    private static native int exitCodeNative(long handle);
 }

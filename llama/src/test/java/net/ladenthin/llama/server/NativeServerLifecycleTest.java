@@ -100,6 +100,23 @@ public class NativeServerLifecycleTest {
     }
 
     @Test
+    public void getExitCode_isTheWorkersOnlyWhileTheHandleLives() {
+        FakeBackend backend = new FakeBackend() {
+            @Override
+            public int exitCode(long handle) {
+                return handle == HANDLE ? 3 : -2;
+            }
+        };
+        NativeServer server = new NativeServer(backend);
+        assertThat("before start", server.getExitCode(), is(-1));
+        server.start();
+        assertThat(server.getExitCode(), is(3));
+        server.close();
+        assertThat("after close, which frees the handle", server.getExitCode(), is(-1));
+        assertSlotIsFree();
+    }
+
+    @Test
     public void close_whileIsRunningIsInsideTheNativeCall_stopsOnlyAfterItReturned() throws Exception {
         FakeBackend backend = new FakeBackend();
         backend.holdIsRunning = true;

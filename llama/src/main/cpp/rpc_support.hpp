@@ -11,21 +11,23 @@
 // standalone llama-server that is harmless (one model, one argv, one process). In a JVM it is not:
 // a second model loaded WITHOUT `--rpc` would silently offload its layers to a server the first
 // model asked for, and if that server is gone by then, the first tensor upload aborts the whole
-// JVM (ggml-rpc treats a vanished server as fatal). So before an argv is parsed:
+// JVM (ggml-rpc treats a vanished server as fatal). So:
 //
-//   1. every endpoint it names in `--rpc` or LLAMA_ARG_RPC is registered here, up front and before
-//      the caller takes any lock, so an unreachable server fails the load with a clear message
-//      instead of reaching llama.cpp at all, and the parse after it -- which the engine runs under
-//      the lock of the process-wide log -- finds every endpoint registered and connects to none
-//      (the argv it parses has no `--rpc` left, see without_rpc_options; LLAMA_ARG_RPC's endpoints
-//      are answered from ggml-rpc's cache). An endpoint registered before is asked again, since
-//      ggml-rpc answers it from its cache even when its server has gone away;
-//   2. if the registry holds RPC devices this argv did NOT ask for, and the caller did not choose
-//      devices itself (`--device`/`-dev`), an explicit `--device` list is appended: the requested
-//      RPC devices plus the local GPUs, chosen the way llama.cpp's default would choose them.
+//   1. before an argv is parsed, every endpoint it names in `--rpc` or LLAMA_ARG_RPC is registered
+//      here (register_requested_servers), up front and before the caller takes any lock, so an
+//      unreachable server fails the load with a clear message instead of reaching llama.cpp at all,
+//      and the parse after it -- which the engine runs under the lock of the process-wide log --
+//      finds every endpoint registered and connects to none (the argv it parses has no `--rpc` left,
+//      see without_rpc_options; LLAMA_ARG_RPC's endpoints are answered from ggml-rpc's cache). An
+//      endpoint registered before is asked again, since ggml-rpc answers it from its cache even when
+//      its server has gone away;
+//   2. after the parse, the load's devices are pinned in its params (pin_devices): the devices
+//      llama.cpp's default would choose minus the RPC devices this load did not ask for, unless the
+//      caller named them, and the multimodal projector's the same way. Pinned at every load, because
+//      a wake from the idle sleep loads the model again over the same params.
 //
-// When no stale RPC device exists the argv is returned untouched, so a process that never uses RPC
-// sees exactly upstream's behaviour.
+// The argv text is never changed (an appended `--device` made the parse load every ggml module of
+// the working directory, and router mode handed it on to its workers).
 //
 // The first half of this header is pure (strings and plain structs, no ggml calls) so the selection
 // rules are unit-tested with literal inputs; the second half is the thin glue over the registry.
@@ -57,6 +59,7 @@ struct device_info {
     bool is_gpu = false;   // GGML_BACKEND_DEVICE_TYPE_GPU (RPC devices report GPU too)
     bool is_igpu = false;  // GGML_BACKEND_DEVICE_TYPE_IGPU
     std::string device_id; // ggml_backend_dev_props::device_id, used to drop duplicates; may be empty
+    std::string backend;   // ggml_backend_reg_name() of its backend, for the integrated-GPU rule
 };
 
 // Splits a comma-separated list and keeps empty entries out, so "a:1,,b:2" is two entries
@@ -116,7 +119,7 @@ struct device_info {
     return out;
 }
 
-// The argv without its `--rpc <servers>` pairs: the argv a parse sees once prepare_argv() has
+// The argv without its `--rpc <servers>` pairs: the argv a parse sees once register_requested_servers() has
 // registered those servers, so that the parse -- whose `--rpc` handler only registers devices --
 // does no network I/O. A `--rpc` without a value is left for the parse to refuse. Read by name, like
 // requested_endpoints().
@@ -133,22 +136,12 @@ struct device_info {
     return out;
 }
 
-// true when the caller chose the devices itself; its choice is never overridden.
-[[nodiscard]] inline bool has_device_option(const std::vector<std::string> &argv) {
-    for (const auto &arg : argv) {
-        if (arg == "--device" || arg == "-dev") {
-            return true;
-        }
-    }
-    return false;
-}
-
-// The `--device` value to append, or nullopt when the argv must be left as it is (no RPC device
-// this argv did not ask for). Mirrors llama.cpp's default selection (src/llama.cpp,
-// llama_model_load): requested RPC devices first, then the GPUs with duplicates by device id
-// dropped, and the integrated GPUs only when there is no discrete one. "none" = CPU only.
-[[nodiscard]] inline std::optional<std::string> device_override(const std::vector<device_info> &devices,
-                                                                const std::vector<std::string> &requested) {
+// The devices llama.cpp's default selection takes (src/llama.cpp, llama_prepare_model_devices) minus
+// the RPC devices of servers this load did not ask for: the requested RPC devices first, then the GPUs
+// with duplicates by device id dropped, and the integrated GPUs only when there is no discrete one --
+// those of the first integrated GPU's backend only, as upstream keeps them. Empty = CPU only.
+[[nodiscard]] inline std::vector<std::string> default_devices(const std::vector<device_info> &devices,
+                                                              const std::vector<std::string> &requested) {
     auto is_requested = [&requested](const std::string &endpoint) {
         for (const auto &r : requested) {
             if (r == endpoint) {
@@ -157,21 +150,11 @@ struct device_info {
         }
         return false;
     };
-
-    bool stale = false;
-    for (const auto &d : devices) {
-        if (!d.endpoint.empty() && !is_requested(d.endpoint)) {
-            stale = true;
-        }
-    }
-    if (!stale) {
-        return std::nullopt;
-    }
-
     std::vector<std::string> rpc;
     std::vector<std::string> gpus;
     std::vector<std::string> gpu_ids;
     std::vector<std::string> igpus;
+    std::string igpu_backend;
     for (const auto &d : devices) {
         if (!d.endpoint.empty()) {
             if (is_requested(d.endpoint)) {
@@ -191,15 +174,56 @@ struct device_info {
                 gpu_ids.push_back(d.device_id);
             }
         } else if (d.is_igpu) {
-            igpus.push_back(d.name);
+            // one integrated GPU is often seen by several backends (upstream #23897)
+            if (igpus.empty() || d.backend == igpu_backend) {
+                igpus.push_back(d.name);
+                igpu_backend = d.backend;
+            }
         }
     }
-
     std::vector<std::string> chosen = rpc;
     chosen.insert(chosen.end(), gpus.begin(), gpus.end());
     if (gpus.empty()) {
         chosen.insert(chosen.end(), igpus.begin(), igpus.end());
     }
+    return chosen;
+}
+
+// The devices llama.cpp takes for --split-mode tensor when none are named: every device with buffers
+// of its own -- the GPUs and integrated GPUs, in registry order -- minus the RPC devices of servers
+// this load did not ask for.
+[[nodiscard]] inline std::vector<std::string> tensor_split_devices(const std::vector<device_info> &devices,
+                                                                   const std::vector<std::string> &requested) {
+    std::vector<std::string> chosen;
+    for (const auto &d : devices) {
+        bool stale = !d.endpoint.empty();
+        for (const auto &r : requested) {
+            stale = stale && r != d.endpoint;
+        }
+        if ((d.is_gpu || d.is_igpu) && !stale) {
+            chosen.push_back(d.name);
+        }
+    }
+    return chosen;
+}
+
+// default_devices() as a `--device` value ("none" for CPU only), or nullopt when the registry holds no
+// RPC device this load did not ask for. What TextToSpeech, LlamaTrainer and the imatrix tool pin,
+// which build their parameters without an argv (exclude_stale_devices).
+[[nodiscard]] inline std::optional<std::string> device_override(const std::vector<device_info> &devices,
+                                                                const std::vector<std::string> &requested) {
+    bool stale = false;
+    for (const auto &d : devices) {
+        bool asked = false;
+        for (const auto &r : requested) {
+            asked = asked || r == d.endpoint;
+        }
+        stale = stale || (!d.endpoint.empty() && !asked);
+    }
+    if (!stale) {
+        return std::nullopt;
+    }
+    const auto chosen = default_devices(devices, requested);
     if (chosen.empty()) {
         return std::string("none");
     }
@@ -213,21 +237,38 @@ struct device_info {
     return joined;
 }
 
-// true when the caller chose the multimodal projector's device (or kept it off the GPU) itself.
-[[nodiscard]] inline bool has_mmproj_device_option(const std::vector<std::string> &argv) {
-    for (const auto &arg : argv) {
-        if (arg == "--mmproj-device" || arg == "-mmdev" || arg == "--no-mmproj-offload") {
-            return true;
-        }
-    }
-    return false;
-}
-
 // The multimodal projector does not go through the device list: when no device is named, clip
 // takes the FIRST registered device of type GPU, else IGPU (tools/mtmd/clip.cpp). RPC devices are
 // type GPU and are registered after every local backend, so on a host without a GPU a stale RPC
 // device is exactly what it would take. Returns the device name to pin, "" for "keep it on the
 // CPU", or nullopt when nothing is stale and the argv must be left alone.
+[[nodiscard]] inline std::string mmproj_default_device(const std::vector<device_info> &devices,
+                                                       const std::vector<std::string> &requested) {
+    auto is_stale = [&requested](const device_info &d) {
+        if (d.endpoint.empty()) {
+            return false;
+        }
+        for (const auto &r : requested) {
+            if (r == d.endpoint) {
+                return false;
+            }
+        }
+        return true;
+    };
+    for (const auto &d : devices) {
+        if (d.is_gpu && !is_stale(d)) {
+            return d.name;
+        }
+    }
+    for (const auto &d : devices) {
+        if (d.is_igpu && !is_stale(d)) {
+            return d.name;
+        }
+    }
+    return std::string();
+}
+
+// mmproj_default_device(), or nullopt when the registry holds no RPC device this load did not ask for.
 [[nodiscard]] inline std::optional<std::string> mmproj_device_override(const std::vector<device_info> &devices,
                                                                        const std::vector<std::string> &requested) {
     auto is_stale = [&requested](const device_info &d) {
@@ -248,17 +289,7 @@ struct device_info {
     if (!stale) {
         return std::nullopt;
     }
-    for (const auto &d : devices) {
-        if (d.is_gpu && !is_stale(d)) {
-            return d.name;
-        }
-    }
-    for (const auto &d : devices) {
-        if (d.is_igpu && !is_stale(d)) {
-            return d.name;
-        }
-    }
-    return std::string();
+    return mmproj_default_device(devices, requested);
 }
 
 // ---- glue over the ggml registry ------------------------------------------------------------
@@ -266,7 +297,7 @@ struct device_info {
 // ggml's backend registry has no lock, and an RPC registration appends to it. Every registration
 // and every read of the registry in this file holds this mutex, so two loads that register servers
 // at once do not race on its vectors. It is never held while the engine holds the log lock: the
-// engine calls prepare_argv() before it takes that lock. Not covered: llama.cpp's own reads of the
+// engine calls register_requested_servers() before it takes that lock. Not covered: llama.cpp's own reads of the
 // registry in a load that runs at the same time on another thread (TODO.md).
 inline std::recursive_mutex &registry_mutex() {
     static std::recursive_mutex mutex;
@@ -303,6 +334,10 @@ template <typename Fn> [[nodiscard]] Fn rpc_proc(const char *name) {
         const auto type = ggml_backend_dev_type(dev);
         info.is_gpu = type == GGML_BACKEND_DEVICE_TYPE_GPU;
         info.is_igpu = type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        if (reg != nullptr) {
+            info.backend = ggml_backend_reg_name(reg);
+        }
         if (is_rpc_device(dev)) {
             info.endpoint = ggml_backend_dev_description(dev);
         } else {
@@ -351,11 +386,14 @@ inline void register_server(const std::string &endpoint) {
     ggml_backend_register(reg);
 }
 
-// See the header comment. Returns the argv to parse: the input, possibly with `--device <list>`
-// appended (the caller parses it without its `--rpc` pairs, without_rpc_options). Throws
-// std::invalid_argument for an unreachable endpoint of `--rpc` or LLAMA_ARG_RPC. Takes no lock: the
-// connects happen here, before the caller's parse.
-[[nodiscard]] inline std::vector<std::string> prepare_argv(std::vector<std::string> argv) {
+// Registers every endpoint of `--rpc` and LLAMA_ARG_RPC (see the header comment) and returns them,
+// in order. Throws std::invalid_argument for an unreachable one. Takes no lock of the caller's: the
+// connects happen here, before the caller's parse (which sees the argv without its `--rpc` pairs,
+// without_rpc_options). The argv text is never changed: an appended `--device` made the parse call
+// ggml_backend_load_all(), which loads every ggml module in the working directory and next to `java`,
+// and router mode handed it on to its workers, whose RPC devices are numbered by their own process
+// (TODO R4, R5) -- the device list is set in the parsed params instead (pin_devices).
+[[nodiscard]] inline std::vector<std::string> register_requested_servers(const std::vector<std::string> &argv) {
     std::lock_guard<std::recursive_mutex> lock(registry_mutex());
     const auto requested = requested_endpoints(argv, std::getenv("LLAMA_ARG_RPC"));
     std::vector<std::string> registered;
@@ -369,38 +407,60 @@ inline void register_server(const std::string &endpoint) {
             registered.push_back(endpoint);
         }
     }
+    return registered;
+}
+
+// Pins the devices of a load in its parsed params (common_params::devices, ::mmproj_use_gpu,
+// ::mmproj_device), so that no RPC device the load did not ask for gets its layers or its projector
+// -- now or at a wake from the idle sleep, which loads the model again over the same params and, with
+// no device named, took llama.cpp's default list then: every RPC server registered since in front of
+// the local GPUs, and one that had gone away ended the process (TODO R1). A list the caller named
+// (`--device`, LLAMA_ARG_DEVICE) is kept, and the parse has made the projector follow it; a projector
+// device the caller named (`--mmproj-device`, MTMD_BACKEND_DEVICE) or kept on the CPU
+// (`--no-mmproj-offload`, LLAMA_ARG_MMPROJ_OFFLOAD) is kept (TODO R6). Otherwise the devices are the
+// ones llama.cpp's default takes (default_devices, or tensor_split_devices for --split-mode tensor,
+// where an empty list is left to llama.cpp, which refuses it by name), and the projector's the one
+// clip's default takes (mmproj_default_device), each without the RPC devices of other loads.
+inline void pin_devices(std::vector<ggml_backend_dev_t> &params_devices, bool tensor_split, bool &mmproj_use_gpu,
+                        ggml_backend_dev_t &mmproj_device, const std::vector<std::string> &requested) {
+    std::lock_guard<std::recursive_mutex> lock(registry_mutex());
     const auto devices = registered_devices();
-    // The parse applies the environment before the argv, so what is appended here overrides a choice
-    // the caller made through it as well: LLAMA_ARG_DEVICE is a device list like --device, and
-    // LLAMA_ARG_MMPROJ_OFFLOAD off keeps the projector on the CPU like --no-mmproj-offload (on, it
-    // names no device, as --mmproj-offload does not, and the projector is pinned as without it).
-    const auto env_value = [](const char *name) {
-        const char *value = std::getenv(name);
-        return value != nullptr ? std::string(value) : std::string();
-    };
-    std::string mmproj_offload = env_value("LLAMA_ARG_MMPROJ_OFFLOAD");
-    std::transform(mmproj_offload.begin(), mmproj_offload.end(), mmproj_offload.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    const bool mmproj_kept_off =
-        mmproj_offload == "0" || mmproj_offload == "false" || mmproj_offload == "off" || mmproj_offload == "disabled";
-    if (!has_mmproj_device_option(argv) && !mmproj_kept_off) {
-        auto mmproj = mmproj_device_override(devices, requested);
-        if (mmproj && mmproj->empty()) {
-            argv.emplace_back("--no-mmproj-offload");
-        } else if (mmproj) {
-            argv.emplace_back("--mmproj-device");
-            argv.push_back(*mmproj);
+    if (params_devices.empty()) {
+        const auto chosen =
+            tensor_split ? tensor_split_devices(devices, requested) : default_devices(devices, requested);
+        if (!(tensor_split && chosen.empty())) {
+            for (const auto &name : chosen) {
+                params_devices.push_back(ggml_backend_dev_by_name(name.c_str()));
+            }
+            params_devices.push_back(nullptr); // null-terminated, as parse_device_list builds it ("none": only it)
         }
     }
-    if (has_device_option(argv) || !env_value("LLAMA_ARG_DEVICE").empty()) {
-        return argv;
+    if (mmproj_use_gpu && mmproj_device == nullptr) {
+        const std::string name = mmproj_default_device(devices, requested);
+        if (name.empty()) {
+            mmproj_use_gpu = false;
+        } else {
+            mmproj_device = ggml_backend_dev_by_name(name.c_str());
+        }
     }
-    auto value = device_override(devices, requested);
-    if (value) {
-        argv.emplace_back("--device");
-        argv.push_back(*value);
+}
+
+// The endpoint of the first RPC device of a pinned device list whose server does not answer, or "".
+// A wake from the idle sleep loads the model onto those devices again, and upstream ends the process
+// when that fails (GGML_ABORT "failed to reload model after sleeping").
+[[nodiscard]] inline std::string unreachable_server(const std::vector<ggml_backend_dev_t> &params_devices) {
+    for (ggml_backend_dev_t dev : params_devices) {
+        if (dev == nullptr || !is_rpc_device(dev)) {
+            continue;
+        }
+        const std::string endpoint = ggml_backend_dev_description(dev);
+        try {
+            register_server(endpoint);
+        } catch (const std::exception &) {
+            return endpoint;
+        }
     }
-    return argv;
+    return std::string();
 }
 
 // The same guard for the entry points that build common_params themselves instead of parsing an

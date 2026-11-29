@@ -211,7 +211,8 @@ JLLAMA_API jllama_status jllama_chat_completions(jllama_model *model, const char
 
 /**
  * Starts a streaming OpenAI chat completion (`"stream": true` in the body makes the server emit
- * chat.completion.chunk deltas) and returns its task id in *task_id. Receive with
+ * chat.completion.chunk deltas) and returns its task id in *task_id (-1 when the call fails, as for
+ * every function below that returns a task id; ids start at 0). Receive with
  * jllama_chat_completions_stream_receive until it reports stop; a task not received to its end is
  * released with jllama_task_release. "n" > 1 is JLLAMA_STATUS_INVALID_REQUEST, as for
  * jllama_chat_completions.
@@ -525,6 +526,12 @@ JLLAMA_API jllama_status jllama_server_stop(jllama_server *server);
 JLLAMA_API bool jllama_server_is_running(const jllama_server *server);
 
 /**
+ * What the server's worker returned once it has (llama-server's exit code: 0 for a stop, non-zero when
+ * it failed -- a model that does not load, a port it cannot bind); -1 while it runs and for null.
+ */
+JLLAMA_API int jllama_server_exit_code(const jllama_server *server);
+
+/**
  * The command router mode spawns its model workers with (LLAMA_SERVER_WORKER_CMD, whitespace
  * split, replaces the binary-path token; patches/0008), e.g. `java -cp app.jar
  * net.ladenthin.llama.server.NativeServer`; "" clears it. Process-wide.
@@ -543,8 +550,9 @@ JLLAMA_API void jllama_strings_free(char **strings, size_t count);
 /**
  * Serves `devices` (comma-separated device names such as "CPU" or "CUDA0"; "" = every accelerator,
  * else the CPU, never an RPC device) on host:port, blocking until jllama_rpc_server_stop() is
- * called from another thread -- or returning at once when the socket cannot be bound, which
- * jllama_rpc_server_listening() tells apart. `host` is an IPv4 literal; `cache_dir` may be null.
+ * called from another thread -- or returning at once with JLLAMA_STATUS_ERROR when the server never
+ * listened (the socket cannot be bound, a host that is no IPv4 address of this machine). `host` is an
+ * IPv4 literal; `port` 1..65535 (else JLLAMA_STATUS_INVALID_ARGUMENT); `cache_dir` may be null.
  * JLLAMA_STATUS_ERROR for an unknown device name or no device to serve.
  */
 JLLAMA_API jllama_status jllama_rpc_server_serve(const char *host, int port, int threads, const char *cache_dir,

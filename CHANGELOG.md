@@ -1342,6 +1342,62 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   CheckJNI and fatal under Android's. Each getter is called only while no exception is pending, and
   the request is refused as before. Guard: `VideoDecoderCheckJniIntegrationTest` (a child JVM with
   `-Xcheck:jni`; it printed "JNI call made with exception pending" twice before).
+- **The natives extraction directory is used only when it can be trusted.** Its name is computed from
+  the public jars, so another user of the machine could create it first in the shared temp directory: a
+  link to a directory of theirs was followed (the natives went next to a module they had planted, which
+  ggml loads with the CPU modules -- in a root JVM, their code), a directory of theirs failed every start
+  of everybody else ("Failed to create the natives extraction directory"), and so did a file of that name.
+  The loader now creates the directory for this user alone and uses it only when it is no link, a
+  directory and (POSIX) owned by this user; a directory of this user that others can write to is locked
+  and emptied before the natives go in; otherwise it extracts into a fresh directory of its own and says
+  so. The cleanup of old extraction directories sweeps only this user's, each locked before it is listed.
+- **A failed stream request returns no task id.** It wrote 0, a valid id, and a C caller that released it
+  after the failure released the task of another stream; it writes -1 now.
+- **`jllama_rpc_server_serve` refuses a port outside 1..65535 and reports a server that never listened.**
+  ggml-rpc writes the port into 16 bits (112659 bound 47123, 0 an ephemeral port nobody could name), and
+  a socket that could not be bound -- a port in use, a host that is no IPv4 address of the machine --
+  returned OK, which a caller on one thread could not tell from a stop. Now
+  `JLLAMA_STATUS_INVALID_ARGUMENT` and `JLLAMA_STATUS_ERROR` naming the endpoint (FFM:
+  `IllegalArgumentException` / `LlamaException`; `RpcServer` names the cause).
+- **Fine-tuning takes every optimizer step with the gradients of its own period (`patches/0055`).**
+  llama's training builds a new graph for every step, and ggml-opt keeps such a graph's gradients in
+  accumulators -- also over a period of one step -- which it zeroed at the first step only: every later
+  step added its gradient to the sum of all before, so the n-th SGD step moved the weights n times as far
+  (for a constant gradient: W 10 -> 9, 7, 4, 0, -5), and AdamW's normalized steps hid it partly. Every
+  `LlamaTrainer` / `jllama_finetune` run since this project trains was affected. Guard:
+  `CApiTrainer.EveryOptimizerStepUsesTheGradientsOfItsOwnPeriodOnly`.
+- **`NativeServer.main` ends its process with an error status when llama-server fails.** A model that did
+  not load (or a port that could not be bound) ended the worker, and `main` returned normally: the JVM
+  exited with 0, so a router that had started it as a model worker read a clean stop and reported the
+  model unloaded rather than failed, and `RouterClient.awaitModelLoaded` waited out its timeout. `main`
+  now throws when the worker ended on its own with a non-zero exit code (status 1).
+  `NativeServer.getExitCode()`, `FfmNativeServer.getExitCode()` and the C API's `jllama_server_exit_code()`
+  report what the worker returned (-1 while it runs). Guard: `NativeServerMainExitCodeTest` (a child JVM over a file that is no GGUF;
+  exit status 0 before).
+- **A model woken from its idle sleep stays on its own devices.** A load that named no device took
+  llama.cpp's default list, and the wake from `--sleep-idle-seconds` loads the model again over the same
+  params -- taking the default anew, with every RPC server registered since in front of the local GPUs.
+  Once such a server had gone away, the next request to the sleeping model ended the process
+  (`GGML_ABORT "failed to reload model after sleeping"`); so did a model whose own `--rpc` server went
+  away while it slept. The engine pins the devices of every load in its parsed params (llama.cpp's default
+  without the RPC devices of other loads, and the projector's device by clip's rule) and refuses a wake
+  whose RPC server does not answer, naming it. The devices used to be appended to the argv as `--device`
+  and `--mmproj-device` when an RPC device of another load existed: that made the parse load every ggml
+  module of the working directory (`ggml_backend_load_all`), handed router mode's workers a device list
+  numbered by this process, and replaced a projector device named through `MTMD_BACKEND_DEVICE`; the argv
+  is not changed any more. Integrated GPUs follow upstream's rule (those of the first one's backend).
+  Guards: `CApiRpc.ASleepingModelWakesOnItsOwnDevicesAndNotOnAnRpcServerRegisteredWhileItSlept`,
+  `CApiRpc.AModelWhoseRpcServerWentAwayWhileItSleptIsNotWokenAndTheProcessGoesOn` (both the abort before),
+  `CApiServer.ARouterHandsItsWorkersItsArgvWithoutADeviceListOfItsOwn` (`--device` in the worker's argv
+  before).
+- **Loading the library through another class no longer deadlocks against a `new LlamaModel` on a second
+  thread.** A load started by `TextToSpeech`, `RpcServer`, `LlamaQuantizer`, `LlamaTrainer`, `NativeServer`
+  or `Diagnose` held the loader's lock inside `System.load`, where `JNI_OnLoad` looked up `LlamaModel`
+  (HotSpot's `FindClass` and `GetFieldID` both initialize the class) and so waited for `LlamaModel`'s
+  static block on the other thread, which waited for the lock: the application hung at startup, for
+  example when a TTS pipeline and a chat model were loaded in parallel. `JNI_OnLoad` no longer touches
+  `LlamaModel`; its `ctx` field is looked up at the first native call of a model. Guard:
+  `LoaderClassInitDeadlockTest` (a child JVM with the two threads in that order; it hung before).
 - **A chat request naming a function without tools is refused, as `ChatRequest` promises.**
   `LlamaModel.chat()` forwarded `ChatRequest.withToolChoiceFunction(name)` only together with tools, so
   a request that named a function and supplied none was answered as if nothing had been asked; llama.cpp

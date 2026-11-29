@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**42 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**43 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -64,6 +64,7 @@ match a binary to this page.
 | 0052 | [`0052-mtmd-helper-an-audio-clip-of-fewer-than-two-samples-is-refused.patch`](#0052-mtmd-helper-an-audio-clip-of-fewer-than-two-samples-is-refusedpatch) | mtmd-helper : an audio clip of fewer than two samples is refused, not asserted on | 1 | 1 |
 | 0053 | [`0053-server-an-embedded-server-leaves-the-hosts-backend-alone-when-it-stops.patch`](#0053-server-an-embedded-server-leaves-the-hosts-backend-alone-when-it-stopspatch) | server : an embedded server leaves the host's backend alone when it stops | 1 | 2 |
 | 0054 | [`0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refused.patch`](#0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refusedpatch) | server : a multimodal prompt that ends with its media is refused, not asserted on | 1 | 1 |
+| 0055 | [`0055-ggml-opt-the-gradient-accumulators-of-a-graph-built-per-step-are-zeroed-every-period.patch`](#0055-ggml-opt-the-gradient-accumulators-of-a-graph-built-per-step-are-zeroed-every-periodpatch) | ggml-opt : the gradient accumulators of a graph built for every step are zeroed every period | 1 | 1 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -1783,4 +1784,33 @@ without the patch).
 
 Drop-check on every bump: read process_mtmd_prompt and the GGML_ASSERT(batch.size() > 0) of update_slots --
 once a prompt ending with media is refused or evaluated without the assertion, drop the patch.
+```
+
+## 0055-ggml-opt-the-gradient-accumulators-of-a-graph-built-per-step-are-zeroed-every-period.patch
+
+**Files (1):** `ggml/src/ggml-opt.cpp`
+
+The patch's own header, verbatim:
+
+```text
+ggml-opt : the gradient accumulators of a graph built for every step are zeroed every period
+
+A training whose graph is built anew for every step (ggml_opt_prepare_alloc, which llama's opt_epoch_iter
+uses) keeps the gradients in accumulators also over a period of one step (ggml_opt_build: accumulate is
+false only for static graphs with a period of one), and ggml_opt_alloc zeroed them only in the first build
+and, before the build, for a static graph of a period of several steps -- for a graph built per step the
+graph it would reset is the previous one, which ggml_opt_eval dropped. Every later step therefore added its
+gradient to the sum of all before: the n-th optimizer step used the sum of n steps' gradients, and an SGD
+run moved the weights 1, 2, 3, ... times as far (measured: W 10 -> 9, 7, 4, 0, -5 for a constant gradient
+of 1 and a learning rate of 1; over a period of two steps 10, 8, 8, 4, 4, -2). AdamW's moments hid it
+partly, as its step size is normalized. The accumulators of a graph built per step are zeroed at the start
+of every period now, after the build, as those of a static graph are.
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp:
+CApiTrainer.EveryOptimizerStepUsesTheGradientsOfItsOwnPeriodOnly (ggml-opt driven the way opt_epoch_iter
+drives it, with a constant gradient: every optimizer step moves W by the same amount, periods 1 and 2; the
+growing steps above without the patch).
+
+Drop-check on every bump: read ggml_opt_alloc in ggml/src/ggml-opt.cpp -- once the accumulators of a graph
+built per step are zeroed at the start of each period, drop the patch.
 ```

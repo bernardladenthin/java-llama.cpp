@@ -39,6 +39,16 @@ public final class FfmNativeServer implements AutoCloseable {
          * @param handle the server handle
          */
         void stop(MemorySegment handle);
+
+        /**
+         * What the worker behind {@code handle} returned once it has: llama-server's exit code.
+         *
+         * @param handle the server handle
+         * @return the exit code, or {@code -1} while it runs
+         */
+        default int exitCode(MemorySegment handle) {
+            return -1;
+        }
     }
 
     /** The real calls into the library. */
@@ -51,6 +61,11 @@ public final class FfmNativeServer implements AutoCloseable {
         @Override
         public void stop(MemorySegment handle) {
             JllamaNative.call(JllamaNative.SERVER_STOP, handle);
+        }
+
+        @Override
+        public int exitCode(MemorySegment handle) {
+            return (int) invoke(JllamaNative.SERVER_EXIT_CODE, handle);
         }
     };
 
@@ -146,6 +161,18 @@ public final class FfmNativeServer implements AutoCloseable {
     public boolean isRunning() {
         synchronized (lifecycleLock) {
             return !closed && backend.isRunning(handle);
+        }
+    }
+
+    /**
+     * What the server's worker returned once it has returned on its own: llama-server's exit code,
+     * {@code 0} for a clean stop and non-zero when it failed (a model that does not load).
+     *
+     * @return the exit code, or {@code -1} while it runs and after {@link #close()}
+     */
+    public int getExitCode() {
+        synchronized (lifecycleLock) {
+            return closed ? -1 : backend.exitCode(handle);
         }
     }
 

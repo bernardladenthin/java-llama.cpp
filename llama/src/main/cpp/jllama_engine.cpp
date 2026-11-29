@@ -642,8 +642,9 @@ std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params 
     // --api-key-file /dev/stdin, a server without its key). LLAMA_ARG_LOG_FILE is applied by the
     // parse before the argv; the argv's --log-file is opened after it, as upstream orders them.
     const std::string path = take_log_file_option(argv);
-    // the `--rpc` servers are registered (rpc::prepare_argv, before this): the parse under the log
-    // lock connects to none of them
+    // the `--rpc` servers are registered (rpc::register_requested_servers, before this): the parse under
+    // the log lock connects to none of them
+    const std::vector<std::string> requested_rpc = jllama::rpc::requested_endpoints(argv, std::getenv("LLAMA_ARG_RPC"));
     std::vector<std::string> parse_args = jllama::rpc::without_rpc_options(argv);
     std::vector<char *> parse_argv;
     parse_argv.reserve(parse_args.size());
@@ -668,6 +669,11 @@ std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params 
             const jllama::c_numeric_locale numbers;
             parsed = common_params_parse(static_cast<int>(parse_argv.size()), parse_argv.data(), params,
                                          LLAMA_EXAMPLE_SERVER);
+        }
+        if (parsed && !attached) {
+            // the devices of the classic server's model (rpc_support.hpp); a router loads none
+            jllama::rpc::pin_devices(params.devices, params.split_mode == LLAMA_SPLIT_MODE_TENSOR,
+                                     params.mmproj_use_gpu, params.mmproj_device, requested_rpc);
         }
         refusal = parsed ? batch_refusal(params) : parse_refusal("Failed to parse server parameters");
         // a file the variable opened is this start's whatever happens; a refused start closes it
@@ -708,13 +714,13 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
     std::vector<char *> filtered_argv =
         strip_flag_from_argv(raw.data(), static_cast<int>(raw.size()), "--vocab-only", &vocab_only);
     // Register the `--rpc` servers up front (a clear error for an unreachable one, as
-    // std::invalid_argument) and keep RPC devices another model registered in this process out of
-    // this load -- see rpc_support.hpp.
-    std::vector<std::string> rpc_argv =
-        jllama::rpc::prepare_argv(std::vector<std::string>(filtered_argv.begin(), filtered_argv.end()));
+    // std::invalid_argument); the RPC devices another model registered in this process are kept out
+    // of this load after the parse (pin_devices) -- see rpc_support.hpp.
+    std::vector<std::string> rpc_argv(filtered_argv.begin(), filtered_argv.end());
+    const std::vector<std::string> requested_rpc = jllama::rpc::register_requested_servers(rpc_argv);
     const std::string log_file_path = take_log_file_option(rpc_argv);
     // the parse below holds the log lock, and its `--rpc` handler would register -- connect to -- the
-    // servers prepare_argv has registered already
+    // servers register_requested_servers has registered already
     std::vector<std::string> parse_args = jllama::rpc::without_rpc_options(rpc_argv);
     std::vector<char *> parse_argv;
     parse_argv.reserve(parse_args.size());
@@ -733,7 +739,8 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
         // leaves that to the load) and connects to no RPC server (see above), so it is short. It
         // registers LLAMA_ARG_RPC's servers again (answered from ggml-rpc's cache), so it holds the RPC
         // registry's mutex too -- taken first, so that a parse waiting for another load's connect
-        // (rpc::prepare_argv holds the mutex while it connects) does not hold the log lock meanwhile.
+        // (rpc::register_requested_servers holds the mutex while it connects) does not hold the log lock
+        // meanwhile.
         std::lock_guard<std::recursive_mutex> registry(jllama::rpc::registry_mutex());
         std::lock_guard<std::mutex> log_lock(g_common_log_mutex);
         {
@@ -746,6 +753,8 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
         if (!parsed) {
             refusal = parse_refusal("Failed to parse model parameters");
         } else if (!vocab_only) {
+            jllama::rpc::pin_devices(params.devices, params.split_mode == LLAMA_SPLIT_MODE_TENSOR,
+                                     params.mmproj_use_gpu, params.mmproj_device, requested_rpc);
             refusal = batch_refusal(params);
             if (refusal.empty()) {
                 refusal = rank_pooling_refusal(params);
@@ -1065,6 +1074,16 @@ static void hold_awake(jllama_context *jctx, server_queue &queue) {
         if (!missing.empty()) {
             throw std::runtime_error("the model is asleep (--sleep-idle-seconds) and cannot be woken: '" + missing +
                                      "', which the wake loads again, is gone");
+        }
+        // the RPC servers the load pinned (rpc::pin_devices), which the wake loads it onto again
+        std::vector<ggml_backend_dev_t> pinned = jctx->params.devices;
+        pinned.insert(pinned.end(), jctx->params.speculative.draft.devices.begin(),
+                      jctx->params.speculative.draft.devices.end());
+        pinned.push_back(jctx->params.mmproj_device);
+        const std::string gone = jllama::rpc::unreachable_server(pinned);
+        if (!gone.empty()) {
+            throw std::runtime_error("the model is asleep (--sleep-idle-seconds) and cannot be woken: the RPC server " +
+                                     gone + ", which the wake loads it onto again, does not answer");
         }
     }
     jllama_hold_server_awake(queue);

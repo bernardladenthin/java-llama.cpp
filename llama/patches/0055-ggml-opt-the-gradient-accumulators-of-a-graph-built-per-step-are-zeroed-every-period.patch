@@ -1,0 +1,38 @@
+ggml-opt : the gradient accumulators of a graph built for every step are zeroed every period
+
+A training whose graph is built anew for every step (ggml_opt_prepare_alloc, which llama's opt_epoch_iter
+uses) keeps the gradients in accumulators also over a period of one step (ggml_opt_build: accumulate is
+false only for static graphs with a period of one), and ggml_opt_alloc zeroed them only in the first build
+and, before the build, for a static graph of a period of several steps -- for a graph built per step the
+graph it would reset is the previous one, which ggml_opt_eval dropped. Every later step therefore added its
+gradient to the sum of all before: the n-th optimizer step used the sum of n steps' gradients, and an SGD
+run moved the weights 1, 2, 3, ... times as far (measured: W 10 -> 9, 7, 4, 0, -5 for a constant gradient
+of 1 and a learning rate of 1; over a period of two steps 10, 8, 8, 4, 4, -2). AdamW's moments hid it
+partly, as its step size is normalized. The accumulators of a graph built per step are zeroed at the start
+of every period now, after the build, as those of a static graph are.
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp:
+CApiTrainer.EveryOptimizerStepUsesTheGradientsOfItsOwnPeriodOnly (ggml-opt driven the way opt_epoch_iter
+drives it, with a constant gradient: every optimizer step moves W by the same amount, periods 1 and 2; the
+growing steps above without the patch).
+
+Drop-check on every bump: read ggml_opt_alloc in ggml/src/ggml-opt.cpp -- once the accumulators of a graph
+built per step are zeroed at the start of each period, drop the patch.
+
+diff --git a/ggml/src/ggml-opt.cpp b/ggml/src/ggml-opt.cpp
+--- a/ggml/src/ggml-opt.cpp
++++ b/ggml/src/ggml-opt.cpp
+@@ -799,6 +799,13 @@
+             GGML_LOG_ERROR("%s: failed to allocate the gradient accumulators and the optimizer state\n", __func__);
+             return false;
+         }
++        // jllama: a graph built for the step keeps its gradients in accumulators (also over a period of one step),
++        // which only the first build zeroed: every later step added its gradient to the sum of all before, and the
++        // n-th SGD step moved the weights n times as far. Zeroed at the start of every period, as the static graphs'
++        // accumulators are above.
++        if (backward && opt_ctx->opt_i == 0) {
++            ggml_graph_reset(opt_ctx->gb_grad);
++        }
+     }
+ 
+     struct ggml_cgraph * graph = nullptr;
