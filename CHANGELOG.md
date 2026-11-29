@@ -439,6 +439,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b12844** (from b12843, one upstream commit; master, pinned by commit). b12844 names a
+  Gemma 4 of 48 layers the 12B model (#33275), whose size label (`llama_model_desc`, the model meta,
+  `/props`) read "?B" until then; `Gemma4.FortyEightLayersAreThe12BModel` holds it on a generated
+  48-layer model. The 39 patches apply unchanged.
 - **llama.cpp b12843** (from b12842, one upstream commit; master, pinned by commit). b12843 makes
   `llama-perplexity --kl-divergence` honour `--chunks` (#32257), a tool the binding does not ship. The
   38 patches apply unchanged.

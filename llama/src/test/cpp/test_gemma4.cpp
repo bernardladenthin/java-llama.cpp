@@ -232,3 +232,30 @@ TEST(Gemma4, TheThreePromptsGiveDifferentLogits) {
     EXPECT_GT(max_abs_diff(last[0], last[1]), 1e-2);
     EXPECT_GT(max_abs_diff(last[1], last[2]), 1e-2);
 }
+
+// b12844 (#33275): a Gemma 4 of 48 layers is the 12B model, which llama.cpp named "?B" until then; the size
+// label is what llama_model_desc() -- and the C API's model meta, the server's /props -- reports.
+TEST(Gemma4, FortyEightLayersAreThe12BModel) {
+    jllama_test::tiny_model_spec spec = jllama_test::tiny_model_spec::gemma4(8, "jllama-gemma4-12b");
+    spec.n_layer = 48;
+    spec.swa_pattern.clear();
+    for (int il = 0; il < spec.n_layer; ++il) {
+        spec.swa_pattern.push_back(il % 2 == 0 ? 1 : 0);
+    }
+    const std::string path = jllama_test::write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    llama_backend_init();
+    llama_log_set(quiet_log, nullptr);
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    static ggml_backend_dev_t no_devices[] = {nullptr};
+    mp.devices = no_devices;
+    llama_model *model = llama_model_load_from_file(path.c_str(), mp);
+    llama_log_set(nullptr, nullptr);
+    ASSERT_NE(model, nullptr);
+    char desc[128] = {0};
+    llama_model_desc(model, desc, sizeof(desc));
+    EXPECT_NE(std::string(desc).find(" 12B "), std::string::npos) << desc;
+    llama_model_free(model);
+    std::remove(path.c_str());
+}
