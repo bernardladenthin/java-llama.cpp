@@ -989,4 +989,14 @@ public class ModelParametersTest {
     public void testAddShardRejectsAnEmptyPath() {
         assertThrows(IllegalArgumentException.class, () -> new ModelParameters().addShard(""));
     }
+
+    @Test
+    public void testToStringRedactsTheHuggingFaceTokenAndToArrayKeepsIt() {
+        // toString() ends up in log lines and exception messages; toArray() is what the parser gets
+        ModelParameters p = new ModelParameters().setModel("m.gguf").setHfToken("hf_secret_token");
+        assertThat(p.toString(), not(containsString("hf_secret_token")));
+        assertThat(p.toString(), containsString("--hf-token <redacted>"));
+        assertThat(p.toString(), containsString("m.gguf"));
+        assertThat(Arrays.asList(p.toArray()), hasItem("hf_secret_token"));
+    }
 }

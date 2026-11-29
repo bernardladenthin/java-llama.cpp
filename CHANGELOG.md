@@ -1322,6 +1322,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   loaded; the engine, a raw pointer, leaked them (about 12 MB per attempt for the tiny pair, measured),
   and the error read "std::exception" (upstream rethrows it sliced). Guard:
   `CApiTtsLoad.ABackboneWhoseChatTemplateDoesNotParseFailsTheLoadByNameAndLeaksNothing`.
+- **`toString()` of `ModelParameters` and `NativeServer` no longer prints secrets.** Both render
+  the argument vector, which ends up in log lines and exception messages, and showed the value of
+  `--hf-token` (`ModelParameters.setHfToken`) and of `--api-key` in clear. The value of `--api-key`,
+  `--hf-token` / `-hft` and `--mcp-servers-json` (whose servers may carry an `Authorization` header)
+  is shown as `<redacted>` now (`args.SecretArguments`); `toArray()`, the argument vector the native
+  parser gets, is unchanged. Guards: `ModelParametersTest.testToStringRedactsTheHuggingFaceTokenAndToArrayKeepsIt`,
+  `NativeServerLifecycleTest.toString_redactsTheApiKeyAndTheHuggingFaceToken`, `SecretArgumentsTest`.
 - **A chat prompt that ends with its media is refused instead of ending the process.** A chat
   template that renders no text after the last message (`{% for m in messages %}{{ m['content'] }}{% endfor %}`)
   ends the prompt of a message whose last part is an image with the media marker; the server then

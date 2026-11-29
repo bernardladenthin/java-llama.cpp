@@ -330,7 +330,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **N2** bug high: client with half-sent request header blocks stop for --timeout (3600 s) (cpp-httplib worker reading); attach close() blocked. Patch server-http to shut down accepted sockets on stop; test. Measured.
 - [ ] **N3** bug: SIGTERM/close during -hf/--model-url download waits whole download (handler installed after load). Early handler + abort via progress. Measured.
 - [ ] **N4** bug/API: start() reports success for a server that cannot bind; RUNNING stays true; --port 0 bound port unknown. Wait for listening or exit; expose addresses.
-- [ ] **N5** security: NativeServer.toString() prints --api-key (Lombok @ToString on args). Exclude/mask; test.
+- [x] **N5** security: NativeServer.toString() prints --api-key (Lombok @ToString on args). Exclude/mask; test.
 - [ ] **N6** doc: NativeServer.java:74-75 "No SSL" stale.
 - [ ] **N7** bug/test: getPort() treats -p as port (it's --prompt) + test pins it; first occurrence vs last-wins; ignores LLAMA_ARG_HOST/PORT. Measured.
 - [ ] **N8** bug low: documented worker command fails on Windows JDK path with space (setWorkerCommand refuses whitespace). Token list not split on whitespace.

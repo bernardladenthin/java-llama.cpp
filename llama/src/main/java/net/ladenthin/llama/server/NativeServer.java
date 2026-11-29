@@ -5,6 +5,7 @@
 package net.ladenthin.llama.server;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
@@ -13,6 +14,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.ToString;
 import net.ladenthin.llama.LlamaModel;
+import net.ladenthin.llama.args.SecretArguments;
 import net.ladenthin.llama.loader.LlamaLoader;
 import org.jspecify.annotations.Nullable;
 
@@ -155,7 +157,12 @@ public final class NativeServer implements AutoCloseable {
         }
     };
 
-    /** The llama-server argument vector, forwarded verbatim to the native entry point. */
+    /**
+     * The llama-server argument vector, forwarded verbatim to the native entry point. Excluded from
+     * {@code toString}, which shows {@link #redactedArgs()} instead: the vector may carry
+     * {@code --api-key} or {@code --hf-token}.
+     */
+    @ToString.Exclude
     private final String[] args;
 
     /**
@@ -371,6 +378,17 @@ public final class NativeServer implements AutoCloseable {
                 RUNNING.set(false);
             }
         }
+    }
+
+    /**
+     * The argument vector as {@code toString} shows it: the value of every secret option
+     * ({@link SecretArguments#isSecretOption}) replaced by {@link SecretArguments#REDACTED}.
+     *
+     * @return the redacted argument vector
+     */
+    @ToString.Include(name = "args")
+    List<String> redactedArgs() {
+        return SecretArguments.redact(Arrays.asList(args));
     }
 
     /**
