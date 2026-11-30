@@ -36,6 +36,30 @@ public class AnthropicStreamTranslatorTest {
     }
 
     @Test
+    public void theTimingsOfTheLastChunkRideOnTheMessageDelta() {
+        // As upstream's message_delta since b12855 (#30244); with timings_per_token every chunk carries
+        // them, and the last chunk's are the final ones.
+        AnthropicStreamTranslator translator = new AnthropicStreamTranslator("msg_1", "m");
+        String text =
+                translator.onChunk("{\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"timings\":{\"predicted_n\":1}}");
+        assertThat(text.contains("timings"), is(false));
+        translator.onChunk("{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}");
+        translator.onChunk("{\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2},"
+                + "\"timings\":{\"predicted_n\":2,\"prompt_n\":4}}");
+        String end = translator.end();
+        String messageDelta = end.substring(end.indexOf("event: message_delta"), end.indexOf("event: message_stop"));
+        assertThat(messageDelta, containsString("\"timings\":{\"predicted_n\":2,\"prompt_n\":4}"));
+        assertThat(end.substring(end.indexOf("event: message_stop")).contains("timings"), is(false));
+    }
+
+    @Test
+    public void aStreamWithoutTimingsHasNoneOnTheMessageDelta() {
+        AnthropicStreamTranslator translator = new AnthropicStreamTranslator("msg_1", "m");
+        translator.onChunk("{\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}");
+        assertThat(translator.end().contains("timings"), is(false));
+    }
+
+    @Test
     public void theMatchedStopWordIsTheStopSequenceOfTheMessageDelta() {
         // upstream puts __verbose on the first chunk of the final result (F183)
         AnthropicStreamTranslator translator = new AnthropicStreamTranslator("msg_1", "m");

@@ -458,7 +458,9 @@ final class AnthropicApiSupport {
     }
 
     /**
-     * Translate a non-streaming OpenAI {@code chat.completion} into an Anthropic message response.
+     * Translate a non-streaming OpenAI {@code chat.completion} into an Anthropic message response. The
+     * completion's llama.cpp {@code timings} become the message's, as upstream's {@code /v1/messages}
+     * reports them since b12855 (#30244), so a client can read the generation speed.
      *
      * @param openAiCompletionJson the OpenAI completion body
      * @param model the model id to echo
@@ -476,8 +478,10 @@ final class AnthropicApiSupport {
         ObjectNode usage = root.putObject("usage");
         usage.put("input_tokens", 0);
         usage.put("output_tokens", 0);
+        JsonNode timings = null;
         try {
             JsonNode completion = OBJECT_MAPPER.readTree(openAiCompletionJson);
+            timings = OpenAiSseFormatter.timingsOf(completion);
             JsonNode choice = completion.path("choices").path(0);
             JsonNode message = choice.path("message");
             // As upstream's to_json_anthropic: the reasoning comes first as a thinking block, with an
@@ -522,6 +526,9 @@ final class AnthropicApiSupport {
             root.put("stop_sequence", stopSequence);
         } else {
             root.putNull("stop_sequence");
+        }
+        if (timings != null) {
+            root.set("timings", timings);
         }
         return root.toString();
     }
@@ -732,12 +739,21 @@ final class AnthropicApiSupport {
 
     /** {@code message_delta} event carrying the final stop reason. */
     static String messageDeltaEvent(String stopReason) {
-        return messageDeltaEvent(stopReason, null, 0, 0, 0);
+        return messageDeltaEvent(stopReason, null, 0, 0, 0, null);
     }
 
-    /** Final message delta carrying token usage collected from the trailing OpenAI usage chunk. */
+    /**
+     * Final message delta carrying token usage collected from the trailing OpenAI usage chunk, and the
+     * llama.cpp {@code timings} of the last chunk that carried them (upstream's message_delta since
+     * b12855, #30244).
+     */
     static String messageDeltaEvent(
-            String stopReason, @Nullable String stopSequence, long inputTokens, long outputTokens, long cachedTokens) {
+            String stopReason,
+            @Nullable String stopSequence,
+            long inputTokens,
+            long outputTokens,
+            long cachedTokens,
+            @Nullable JsonNode timings) {
         ObjectNode data = OBJECT_MAPPER.createObjectNode();
         data.put("type", "message_delta");
         ObjectNode delta = data.putObject("delta");
@@ -751,6 +767,9 @@ final class AnthropicApiSupport {
         usage.put("input_tokens", inputTokens);
         usage.put("output_tokens", outputTokens);
         usage.put("cache_read_input_tokens", cachedTokens);
+        if (timings != null) {
+            data.set("timings", timings);
+        }
         return sseEvent("message_delta", data.toString());
     }
 

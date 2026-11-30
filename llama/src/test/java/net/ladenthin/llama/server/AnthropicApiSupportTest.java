@@ -577,6 +577,25 @@ public class AnthropicApiSupportTest {
     }
 
     @Test
+    public void theTimingsOfTheChatAnswerAreTheTimingsOfTheMessage() throws IOException {
+        // As upstream's /v1/messages since b12855 (#30244): a client reads the generation speed there.
+        JsonNode response = read(AnthropicApiSupport.toAnthropicResponse(
+                "{\"choices\":[{\"message\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}],"
+                        + "\"timings\":{\"prompt_n\":4,\"predicted_n\":3,\"predicted_per_second\":12.5}}",
+                "m"));
+        assertThat(response.path("timings").path("predicted_n").asInt(), is(3));
+        assertThat(response.path("timings").path("prompt_n").asInt(), is(4));
+        assertThat(response.path("timings").path("predicted_per_second").asDouble(), is(12.5));
+    }
+
+    @Test
+    public void anAnswerWithoutTimingsHasNone() throws IOException {
+        JsonNode response = read(AnthropicApiSupport.toAnthropicResponse(
+                "{\"choices\":[{\"message\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}]}", "m"));
+        assertThat(response.has("timings"), is(false));
+    }
+
+    @Test
     public void toolChoiceNoneForbidsToolCalls() throws IOException {
         // Anthropic's {"type":"none"} forbids tool use; left out, the request ran as "auto" and the model
         // could still call the tools it was given. OpenAI's equivalent is tool_choice "none".

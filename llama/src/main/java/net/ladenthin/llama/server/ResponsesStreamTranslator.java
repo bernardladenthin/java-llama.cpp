@@ -51,6 +51,8 @@ final class ResponsesStreamTranslator {
     private long inputTokens;
     private long outputTokens;
     private long cachedTokens;
+    /** The timings of the last chunk that carried them; the terminal event reports them. */
+    private @Nullable JsonNode timings;
     /** The last textual {@code finish_reason} seen; the trailing usage-only chunk carries none. */
     private String finishReason = "";
 
@@ -86,6 +88,10 @@ final class ResponsesStreamTranslator {
             JsonNode chunk = OBJECT_MAPPER.readTree(openAiChunkJson);
             accumulator.accept(chunk);
             captureUsage(chunk.path("usage"));
+            JsonNode chunkTimings = OpenAiSseFormatter.timingsOf(chunk);
+            if (chunkTimings != null) {
+                timings = chunkTimings;
+            }
             JsonNode chunkFinishReason = chunk.path("choices").path(0).path("finish_reason");
             if (chunkFinishReason.isTextual()) {
                 finishReason = chunkFinishReason.asText();
@@ -197,6 +203,10 @@ final class ResponsesStreamTranslator {
         usage.put("total_tokens", inputTokens + outputTokens);
         usage.putObject("input_tokens_details").put("cached_tokens", cachedTokens);
         completed.set("response", response);
+        if (timings != null) {
+            // as upstream's to_json_oaicompat_resp_stream: next to the response, not inside it
+            completed.set("timings", timings);
+        }
         out.append(ResponsesApiSupport.sseEvent(
                 truncated ? "response.incomplete" : "response.completed", sequence++, completed));
         return out.toString();

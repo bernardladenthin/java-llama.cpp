@@ -241,6 +241,8 @@ public class OpenAiCompatServerIntegrationTest extends OpenAiServerTestSupport {
         JsonNode json = MAPPER.readTree(response.body);
         assertThat(json.path("type").asText(), is("message"));
         assertThat(json.path("role").asText(), is("assistant"));
+        // llama.cpp's timings, as upstream's /v1/messages carries them since b12855 (#30244)
+        assertThat(json.toString(), json.path("timings").path("predicted_n").asInt(), greaterThan(0));
     }
 
     /**
@@ -295,6 +297,9 @@ public class OpenAiCompatServerIntegrationTest extends OpenAiServerTestSupport {
         assertThat(response.code, is(200));
         assertThat(response.body, containsString("event: message_start"));
         assertThat(response.body, containsString("event: message_stop"));
+        String messageDelta = response.body.substring(
+                response.body.indexOf("event: message_delta"), response.body.indexOf("event: message_stop"));
+        assertThat(messageDelta, containsString("\"timings\":{"));
     }
 
     /**
@@ -323,6 +328,9 @@ public class OpenAiCompatServerIntegrationTest extends OpenAiServerTestSupport {
         assertThat(response.body, containsString("event: response.created"));
         assertThat(response.body, containsString("event: response.incomplete"));
         assertThat(response.body, containsString("\"reason\":\"max_output_tokens\""));
+        assertThat(
+                response.body.substring(response.body.indexOf("event: response.incomplete")),
+                containsString("\"timings\":{"));
     }
 
     @Test

@@ -219,4 +219,15 @@ final class OpenAiSseFormatter {
         modalities.put("video", video);
         return root.toString();
     }
+
+    /**
+     * The llama.cpp {@code timings} object of an OpenAI answer or chunk, if it carries one.
+     *
+     * @param openAiAnswer an OpenAI completion or chunk
+     * @return the timings, or {@code null}
+     */
+    static @Nullable JsonNode timingsOf(JsonNode openAiAnswer) {
+        JsonNode timings = openAiAnswer.path("timings");
+        return timings.isObject() ? timings : null;
+    }
 }

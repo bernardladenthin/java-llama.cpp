@@ -1568,6 +1568,22 @@ TEST(CmplFinalAnthropic, ContentBlock_ToolUseBlock) {
     EXPECT_TRUE(found_tool);
 }
 
+// Since b12855 (upstream #30244) an Anthropic answer carries llama.cpp's timings, so a client of
+// /v1/messages can read the generation speed; a result without stats carries none.
+TEST(CmplFinalAnthropic, Timings_AbsentWithoutStats) {
+    const json j = make_oai_final().to_json_anthropic();
+    EXPECT_FALSE(j.contains("timings"));
+}
+
+TEST(CmplFinalAnthropic, Timings_PresentWhenStatsSet) {
+    auto f = make_oai_final();
+    f.stats.t_start = 1000000;
+    f.stats.n_gen = 3;
+    const json j = f.to_json_anthropic();
+    ASSERT_TRUE(j.contains("timings"));
+    EXPECT_EQ(j.at("timings").at("predicted_n").get<int>(), 3);
+}
+
 // ============================================================
 // server_task_result_cmpl_partial::to_json_oaicompat
 //   OAI /completions streaming chunk shape.
@@ -2316,6 +2332,26 @@ TEST(CmplFinalAnthropicStream, WithThinkingDiff_EmitsThinkingBlockEvents) {
         }
     }
     EXPECT_TRUE(found_thinking_start);
+}
+
+// b12855: the timings ride on the final message_delta event, never on message_stop.
+TEST(CmplFinalAnthropicStream, MessageDelta_CarriesTimingsWhenStatsSet) {
+    auto f = make_anthropic_stream_final();
+    f.stats.t_start = 1000000;
+    f.stats.n_gen = 2;
+    const json j = f.to_json_anthropic_stream();
+    ASSERT_GE(j.size(), 2u);
+    const json &md = j[j.size() - 2];
+    ASSERT_EQ(md.at("event").get<std::string>(), "message_delta");
+    ASSERT_TRUE(md.at("data").contains("timings"));
+    EXPECT_EQ(md.at("data").at("timings").at("predicted_n").get<int>(), 2);
+    EXPECT_FALSE(j.back().at("data").contains("timings"));
+}
+
+TEST(CmplFinalAnthropicStream, MessageDelta_NoTimingsWithoutStats) {
+    const json j = make_anthropic_stream_final().to_json_anthropic_stream();
+    ASSERT_GE(j.size(), 2u);
+    EXPECT_FALSE(j[j.size() - 2].at("data").contains("timings"));
 }
 
 // ============================================================

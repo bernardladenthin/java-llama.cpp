@@ -439,6 +439,17 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b12855** (from b12853, two upstream commits; pinned by commit). b12854 shares the
+  KV-cache type parser with llama-bench (`common_parse_kv_cache_type`, a refactor; the `CacheType`
+  sweep holds every value). b12855 (#30244) puts llama.cpp's `timings` into an Anthropic
+  `/v1/messages` answer and into the final `message_delta` of its stream, so a client reads the
+  generation speed there; `NativeServer` serves it as it is. **`OpenAiCompatServer` does the same now**,
+  and also puts the timings on the terminal event of a streamed `/v1/responses`
+  (`response.completed` / `response.incomplete`), as upstream's Responses stream has done for a long
+  time: the translators forward the `timings` of the chat answer, or of the last chunk that carried
+  them. `CmplFinalAnthropic.Timings_PresentWhenStatsSet` and
+  `CmplFinalAnthropicStream.MessageDelta_CarriesTimingsWhenStatsSet` (both red at b12853), and the
+  Java translator tests (red before the change).
 - **llama.cpp b12853** (from b12852, one upstream commit; pinned by commit). b12853 (#31862) applies
   `--json-schema` (`ModelParameters.setJsonSchema`) to a chat answer too, through the chat template,
   unless the request names its own `response_format`, `json_schema` or `grammar` or offers tools to
