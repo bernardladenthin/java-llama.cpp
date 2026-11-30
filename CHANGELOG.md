@@ -466,7 +466,8 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   into the model classes (DeepSeek-V2's special case unchanged; OLMo 2 takes a legacy
   `rope.scaling.attn_factor` as the final magnitude, untested here, TODO.md). b12860, b12866 and
   b12868-b12871 change the Metal, WebGPU, Vulkan (CONV_2D/3D, ADD_ID over more tokens than one
-  workgroup dimension holds), SYCL and Hexagon backends, b12874 the WebUI. Tests, each red before its
+  workgroup dimension holds), SYCL and Hexagon backends, b12874 the WebUI; upstream's `test-backend-ops`
+  from the b12874 tree passed CONV_2D (2004 cases), CONV_3D (310) and ADD_ID (73) on Mesa's lavapipe. Tests, each red before its
   commit: `CApiBert.ADenseProjectionMapsTheEmbeddingToItsOutputWidth` (the BERT generator's `dense_out`:
   every row the plain model's times the projection, the pooled ones normalised again),
   `CApiTemplate.AReplaceWithACountOfZeroReplacesNothingAndANegativeIndexCountsFromTheEnd`,

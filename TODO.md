@@ -708,9 +708,10 @@ item leaves this section once the round is committed. Duplicates across agents p
     `llama_decode` of one directly. Inkling 2, the other user of a bias, is held by
     `CApiInkling2.FlashAttentionWithTheIndexedBiasAnswersWhatTheDenseBiasAnswers`.
   - **Vulkan on lavapipe only in parts**: at b12859 upstream's `test-backend-ops -o FLASH_ATTN_EXT -b
-    Vulkan0` ran 4825 cases plus the indexed-bias and folded-row subsets, not to the end (4 cores); the
-    CONV_2D/3D rewrite (b12868, #32629) and ADD_ID over more tokens than one workgroup dimension holds
-    (b12871, #33232) were not run there. No CI job runs a Vulkan module on a GPU at all.
+    Vulkan0` ran 4825 cases plus the indexed-bias and folded-row subsets, not to the end (4 cores). At
+    b12874 CONV_2D (2004 cases), CONV_3D (310) and ADD_ID (73) passed there in full, but none of the ADD_ID
+    cases has more tokens than `maxComputeWorkGroupCount[1]` (65535), the case #33232 fixed, and upstream
+    added none; it would need a test of its own with 65536 rows. No CI job runs a Vulkan module on a GPU.
   - **The shell tool's Windows half** (b12872, #33367: a Job Object, created suspended, then assigned)
     is not tested here: `CApiServerTools.TheShellToolRunsTheCommandAsAJobItEndsWithEverythingItStarted`
     is POSIX only. Upstream's own test runs `start /b ping -n 30 127.0.0.1 & echo started` on Windows;
