@@ -209,6 +209,10 @@ struct tiny_model_spec {
     // ("rwkv": escaped tokens, no special ones of its own).
     enum class tokenizer_kind { BYTES, BPE_MERGES, SENTENCEPIECE, SENTENCEPIECE_BYTES, UNIGRAM, RWKV };
     tokenizer_kind tokenizer = tokenizer_kind::BYTES;
+    // More pieces of the SentencePiece kinds (normal, scored -0.5, above every piece they are built
+    // from), e.g. "\xE2\x96\x81<": a real Llama vocabulary joins the space prefix of a text with its
+    // first character into one piece, which a text starting with "<|im_start|>" then begins with.
+    std::vector<std::string> extra_pieces = {};
     // tokenizer.ggml.metaspace.prepend_scheme ("always", "first", "never"), written when not empty: since
     // b12747 an SPM vocabulary with "first" puts its space piece before the first text only, not after a
     // special token, and takes it off the first piece it detokenizes; since b12751 a BPE vocabulary with
@@ -556,6 +560,9 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
             for (size_t n = 1; n <= word.size(); ++n) {
                 piece(sp + word.substr(0, n), -1.0f + 0.1f * static_cast<float>(n));
             }
+        }
+        for (const std::string &extra : spec.extra_pieces) {
+            piece(extra, -0.5f);
         }
         if (spec.tokenizer == kind::SENTENCEPIECE_BYTES) {
             for (int byte = 0; byte < 256; ++byte) {

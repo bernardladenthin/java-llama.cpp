@@ -1,0 +1,51 @@
+common : the grammar keeps the first character of a generation prompt the vocabulary joins with its space prefix
+
+common_sampler_init feeds the template's generation prompt to an output-format or tool-call grammar,
+whose root starts with that prompt, as tokens, and skips a first token whose piece starts with a space
+the prompt does not: "some tokenizers will add a space before the first special token". A
+SentencePiece vocabulary tokenizes the prompt with its space prefix, and a Llama vocabulary joins that
+space with the first character into one piece: " <", the first token of "<|im_start|>assistant\n" when
+"<|im_start|>" is no token of the vocabulary -- every model without a chat template of its own
+(llama.cpp falls back to chatml) or with a template of other text. The skip took the "<" with the
+space, the grammar was fed "|im_start|>assistant\n" and refused it, and every chat request with a
+response_format, a json_schema, a server --json-schema or a required tool call failed with "Failed to
+initialize samplers" (measured with CI's AMD-Llama-135m draft model at b12853).
+
+The grammar is fed the token whose piece is what the first piece holds besides its space, when the
+prompt starts with it (found by a search of the vocabulary, only in this case). A vocabulary without
+such a token is left as it was.
+
+The guard is CApiStructuredSentencePiece.ASchemaHoldsTheChatAnswerOfAVocabularyThatJoinsTheSpacePrefixWithACharacter
+in src/test/cpp/test_c_api.cpp (a generated SentencePiece vocabulary with the piece " <"), and
+ServerJsonSchemaIntegrationTest over JNI with the draft model.
+
+Drop-check on every bump: read the generation-prompt prefill of common_sampler_init in
+common/sampling.cpp -- once a first piece that joins the space prefix with prompt text no longer drops
+that text, drop the patch.
+
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 078bfd984..94616761c 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -296,6 +296,21 @@ struct common_sampler * common_sampler_init(
+             std::string piece = common_token_to_piece(vocab, tokens[i], true);
+             if (i == 0 && std::isspace(piece[0]) && !std::isspace(params.generation_prompt[0])) {
+                 // Some tokenizers will add a space before the first special token, need to exclude
++                // jllama: a SentencePiece vocabulary may join that space with the first character of the
++                // prompt into one piece (" <" of a Llama vocabulary, for the "<" of "<|im_start|>"), which
++                // would take that character from the grammar too: feed it the token of the rest instead
++                const size_t      start = piece.find_first_not_of(" \t\n\r");
++                const std::string rest  = start == std::string::npos ? std::string() : piece.substr(start);
++                if (!rest.empty() && params.generation_prompt.compare(0, rest.size(), rest) == 0) {
++                    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
++                    for (llama_token id = 0; id < n_vocab; ++id) {
++                        if (common_token_to_piece(vocab, id, true) == rest) {
++                            LOG_DBG("%s: prefill token: %d = %s (for the first token %d)\n", __func__, id, rest.c_str(), tokens[i]);
++                            prefill_tokens.push_back(id);
++                            break;
++                        }
++                    }
++                }
+                 continue;
+             }
+             LOG_DBG("%s: prefill token: %d = %s\n", __func__, tokens[i], piece.c_str());

@@ -1302,6 +1302,15 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A chat answer held to a format works on a SentencePiece vocabulary that joins its space prefix with
+  the first character of the generation prompt** (`patches/0059`). llama.cpp feeds the template's
+  generation prompt to the grammar of a `response_format`, a `json_schema`, a server `--json-schema` or a
+  required tool call, and drops a first token that starts with a space the prompt lacks; a Llama
+  vocabulary spells `<|im_start|>` (llama.cpp's chatml fallback) starting with the piece ` <`, so the `<`
+  went with the space and every such chat request failed with "Failed to initialize samplers" --
+  measured with CI's AMD-Llama-135m draft model. The grammar is now fed the token of the rest of that
+  piece. Guards: `CApiStructuredSentencePiece` (a generated vocabulary with the piece ` <`) and
+  `ServerJsonSchemaIntegrationTest` (the draft model over JNI), each red before.
 - **Three more review findings (2026-11-30), each with a test that was red before.** A tool whose
   parameter schema admits no value (`minItems` above `maxItems`, ...) is a `400` on the embedded server
   for every chat format: a specialized parser (Qwen3-Coder, the Harmony formats, Gemma 4, ...) reads the

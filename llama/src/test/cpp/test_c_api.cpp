@@ -15835,6 +15835,37 @@ TEST_F(CApiStructured, AResponseFormatNextToToolsIsRefused) {
     EXPECT_TRUE(is_yes_or_no(content)) << content;
 }
 
+TEST(CApiStructuredSentencePiece, ASchemaHoldsTheChatAnswerOfAVocabularyThatJoinsTheSpacePrefixWithACharacter) {
+    // patches/0059: the grammar of a response_format starts with the template's generation prompt, which
+    // common_sampler_init feeds it as tokens. A SentencePiece vocabulary tokenizes that prompt with its
+    // space prefix, and a real Llama vocabulary has a piece "<space><" -- the first token of
+    // "<|im_start|>assistant\n" when "<|im_start|>" is no token of its own, as with every model that has
+    // no chat template (chatml) or a template of other tokens. That token was skipped as a leading space,
+    // the grammar got "|im_start|>..." and refused it: every chat request with a response_format,
+    // json_schema or a server --json-schema failed ("Failed to initialize samplers"; measured with CI's
+    // AMD-Llama-135m draft model). The grammar is fed the token of what the piece holds besides the space.
+    tiny_model_spec spec;
+    spec.prefix = "jllama-structured-spm";
+    spec.tokenizer = tiny_model_spec::tokenizer_kind::SENTENCEPIECE_BYTES;
+    spec.extra_pieces = {"\xE2\x96\x81<"};
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    // the generation prompt starts with the joined piece
+    Owned tokens;
+    ASSERT_EQ(jllama_tokenize_json(model, "<|im_start|>assistant\n", false, true, &tokens.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(json::parse(tokens.str()).at("tokens").at(0).at("piece"), " <") << tokens.str();
+    for (const char *format : {YES_NO_NESTED, YES_NO_TOP_LEVEL}) {
+        const std::string content = chat_content(model, format);
+        EXPECT_TRUE(is_yes_or_no(content)) << format << ": " << content;
+    }
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiServerJsonSchema, TheServersJsonSchemaHoldsAChatAnswerWithoutAFormatOfItsOwn) {
     // b12853 (#31862): --json-schema (ModelParameters.setJsonSchema) holds a chat answer too, through the
     // chat template's own grammar, unless the request names its own response_format, json_schema or

@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**46 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**47 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -68,6 +68,7 @@ match a binary to this page.
 | 0056 | [`0056-ggml-the-gradient-of-a-view-of-a-strided-tensor-lands-on-its-own-elements.patch`](#0056-ggml-the-gradient-of-a-view-of-a-strided-tensor-lands-on-its-own-elementspatch) | ggml : the gradient of a view of a tensor that is not contiguous lands on its own elements | 1 | 1 |
 | 0057 | [`0057-server-a-stop-cancels-the-stream-sessions-before-it-waits-for-their-workers.patch`](#0057-server-a-stop-cancels-the-stream-sessions-before-it-waits-for-their-workerspatch) | server : a stop cancels the stream sessions before it waits for their workers | 2 | 3 |
 | 0058 | [`0058-cpp-httplib-the-read-of-a-request-ends-when-the-server-stops.patch`](#0058-cpp-httplib-the-read-of-a-request-ends-when-the-server-stopspatch) | cpp-httplib : the read of a request ends when the server stops | 1 | 2 |
+| 0059 | [`0059-common-the-grammar-keeps-the-first-character-of-a-generation-prompt.patch`](#0059-common-the-grammar-keeps-the-first-character-of-a-generation-promptpatch) | common : the grammar keeps the first character of a generation prompt the vocabulary joins with its space prefix | 1 | 1 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -1933,4 +1934,37 @@ of its body). Each waited more than 20 s without its hunk.
 
 Drop-check on every bump: read process_server_socket() in vendor/cpp-httplib/httplib.cpp -- once a server read
 observes the stop, drop the patch.
+```
+
+## 0059-common-the-grammar-keeps-the-first-character-of-a-generation-prompt.patch
+
+**Files (1):** `common/sampling.cpp`
+
+The patch's own header, verbatim:
+
+```text
+common : the grammar keeps the first character of a generation prompt the vocabulary joins with its space prefix
+
+common_sampler_init feeds the template's generation prompt to an output-format or tool-call grammar,
+whose root starts with that prompt, as tokens, and skips a first token whose piece starts with a space
+the prompt does not: "some tokenizers will add a space before the first special token". A
+SentencePiece vocabulary tokenizes the prompt with its space prefix, and a Llama vocabulary joins that
+space with the first character into one piece: " <", the first token of "<|im_start|>assistant\n" when
+"<|im_start|>" is no token of the vocabulary -- every model without a chat template of its own
+(llama.cpp falls back to chatml) or with a template of other text. The skip took the "<" with the
+space, the grammar was fed "|im_start|>assistant\n" and refused it, and every chat request with a
+response_format, a json_schema, a server --json-schema or a required tool call failed with "Failed to
+initialize samplers" (measured with CI's AMD-Llama-135m draft model at b12853).
+
+The grammar is fed the token whose piece is what the first piece holds besides its space, when the
+prompt starts with it (found by a search of the vocabulary, only in this case). A vocabulary without
+such a token is left as it was.
+
+The guard is CApiStructuredSentencePiece.ASchemaHoldsTheChatAnswerOfAVocabularyThatJoinsTheSpacePrefixWithACharacter
+in src/test/cpp/test_c_api.cpp (a generated SentencePiece vocabulary with the piece " <"), and
+ServerJsonSchemaIntegrationTest over JNI with the draft model.
+
+Drop-check on every bump: read the generation-prompt prefill of common_sampler_init in
+common/sampling.cpp -- once a first piece that joins the space prefix with prompt text no longer drops
+that text, drop the patch.
 ```
