@@ -439,6 +439,20 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b12859** (from b12855, four upstream commits; pinned by commit). b12856 (Metal: one
+  pipeline cache lookup less, #32977), b12857 (Vulkan: speculative verify tokens and the query heads of
+  a KV group in one flash-attention row tile, #30190) and b12858 (SYCL: f32 to FP8 E4M3 without
+  `frexpf` in device code, #33035) change backends only. b12859 (#33178) cleans up flash attention's
+  bias API (`ggml_flash_attn_ext_set_bias` / `set_sinks`, the old names deprecated wrappers) and moves
+  the dense KQ bias of the path without flash attention into the mask, where the indexed bias already
+  was; no project source calls either. Inkling 2, the one generator architecture with such a bias,
+  answers with exactly the probabilities of b12855 with flash attention and without
+  (`CApiInkling2.FlashAttentionWithTheIndexedBiasAnswersWhatTheDenseBiasAnswers` records both paths
+  now); T5, the other user of a dense bias, is an encoder-decoder the server does not run.
+  No CI job runs a Vulkan module on a GPU; upstream's `test-backend-ops` from the b12859 tree passed
+  on Mesa's lavapipe: the 38 indexed-bias cases Vulkan supports (those with `kv_rows` run on the CPU),
+  the 16 new folded-row cases of b12857 (GQA groups of 2 to 16 with 5 to 8 query tokens, padded
+  masks) and 4825 further `FLASH_ATTN_EXT` cases, none failed.
 - **llama.cpp b12855** (from b12853, two upstream commits; pinned by commit). b12854 shares the
   KV-cache type parser with llama-bench (`common_parse_kv_cache_type`, a refactor; the `CacheType`
   sweep holds every value). b12855 (#30244) puts llama.cpp's `timings` into an Anthropic

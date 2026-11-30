@@ -2477,21 +2477,31 @@ TEST(CApiReasoningBudget, ARawCompletionWithMessagesRendersTheTemplatesSpecialTa
     Owned completion;
     ASSERT_EQ(jllama_completions(model, request.dump().c_str(), &completion.s), JLLAMA_STATUS_OK)
         << jllama_last_error();
-    const std::string blocking = json::parse(completion.str()).at("content").get<std::string>();
+    const json blocking_json = json::parse(completion.str());
+    const std::string blocking = blocking_json.at("content").get<std::string>();
     EXPECT_EQ(blocking.rfind("</think>", 0), 0u) << completion.str();
+    // the chat request evaluated the prompt; this one and the stream take all of it but the last token
+    // from the slot, so the two are compared over the same split of the prompt (F272)
+    const int prompt_tokens = blocking_json.at("tokens_evaluated").get<int>();
+    EXPECT_EQ(blocking_json.at("timings").at("cache_n").get<int>(), prompt_tokens - 1) << completion.str();
+    EXPECT_EQ(blocking_json.at("timings").at("prompt_n").get<int>(), 1) << completion.str();
 
     int task = -1;
     ASSERT_EQ(jllama_completions_stream_request(model, request.dump().c_str(), &task), JLLAMA_STATUS_OK)
         << jllama_last_error();
     std::string streamed;
+    json last_chunk;
     bool stop = false;
     for (int i = 0; i < 50 && !stop; ++i) {
         Owned chunk;
         ASSERT_EQ(jllama_completions_stream_receive(model, task, &chunk.s, &stop), JLLAMA_STATUS_OK)
             << jllama_last_error();
-        streamed += json::parse(chunk.str()).value("content", std::string());
+        last_chunk = json::parse(chunk.str());
+        streamed += last_chunk.value("content", std::string());
     }
     EXPECT_TRUE(stop);
+    EXPECT_EQ(last_chunk.at("timings").at("cache_n").get<int>(), prompt_tokens - 1) << last_chunk.dump();
+    EXPECT_EQ(last_chunk.at("timings").at("prompt_n").get<int>(), 1) << last_chunk.dump();
     EXPECT_EQ(streamed, blocking);
 
     // The request's own preserved tokens stay in force beside the template's: a third control token
@@ -4901,18 +4911,30 @@ TEST(CApiRecurrent, ARecurrentModelAnswersTheSameFromACachedPromptAndARestoredSl
     const std::filesystem::path dir =
         std::filesystem::temp_directory_path() / ("jllama-slots-mamba-" + std::to_string(std::random_device{}()));
     ASSERT_TRUE(std::filesystem::create_directories(dir));
-    jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string()});
+    // without the host-memory prompt cache, so the slot file is the only place the state can come from
+    jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string(), "--cache-ram", "0"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
 
     Owned meta;
     ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
     EXPECT_EQ(json::parse(meta.str()).at("architecture").get<std::string>(), "mamba") << meta.str();
 
-    const std::string first = greedy_answer(model, 16);
-    EXPECT_FALSE(first.empty());
-    const std::string second = greedy_answer(model, 16);
-    const std::string third = greedy_answer(model, 16);
-    EXPECT_EQ(second, third); // both over the cached prompt
+    const auto answer = [model]() {
+        Owned completion;
+        EXPECT_EQ(
+            jllama_completions(model, R"({"prompt":"Hello there","temperature":0,"n_predict":16})", &completion.s),
+            JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        return completion.s != nullptr ? json::parse(completion.str()) : json::object();
+    };
+    const auto timing = [](const json &response, const char *key) { return response.at("timings").at(key).get<int>(); };
+    const json first = answer();
+    EXPECT_FALSE(first.at("content").get<std::string>().empty());
+    const json second = answer();
+    const json third = answer();
+    EXPECT_GT(timing(second, "cache_n"), 0) << second.dump();
+    EXPECT_EQ(timing(third, "prompt_n"), timing(second, "prompt_n")) << third.dump();
+    EXPECT_EQ(second.at("content"), third.at("content")); // both over the cached prompt (F272)
 
     Owned saved;
     ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "mamba.bin", &saved.s), JLLAMA_STATUS_OK)
@@ -4928,7 +4950,12 @@ TEST(CApiRecurrent, ARecurrentModelAnswersTheSameFromACachedPromptAndARestoredSl
     const json restored_json = json::parse(restored.str());
     EXPECT_EQ(restored_json.at("n_read").get<size_t>(), saved_json.at("n_written").get<size_t>()) << restored.str();
     EXPECT_EQ(restored_json.at("n_restored").get<int>(), saved_json.at("n_saved").get<int>()) << restored.str();
-    EXPECT_EQ(greedy_answer(model, 16), third);
+    // the request continues from the restored state as the third did from the cached one, rather than
+    // evaluating the prompt again (which a restore that loaded nothing would also answer)
+    const json after_restore = answer();
+    EXPECT_EQ(timing(after_restore, "cache_n"), timing(third, "cache_n")) << after_restore.dump();
+    EXPECT_EQ(timing(after_restore, "prompt_n"), timing(third, "prompt_n")) << after_restore.dump();
+    EXPECT_EQ(after_restore.at("content"), third.at("content"));
 
     jllama_model_free(model);
     std::error_code ignored;
@@ -5435,9 +5462,20 @@ TEST(CApiInkling2, FlashAttentionWithTheIndexedBiasAnswersWhatTheDenseBiasAnswer
     }
     ASSERT_EQ(answers[0].size(), 18u);
     ASSERT_EQ(answers[1].size(), answers[0].size());
+    // Both paths are recorded (--gtest_output=xml), so two llama.cpp versions can be compared: b12859
+    // (#33178) moved the bias of the path without flash attention from the mask built in F32 into
+    // the mask's own type.
+    std::string recorded[2];
     for (size_t i = 0; i < answers[0].size(); ++i) {
         EXPECT_NEAR(answers[0][i], answers[1][i], 1e-2) << i;
+        for (int p = 0; p < 2; ++p) {
+            char value[32];
+            std::snprintf(value, sizeof(value), "%s%.6f", i == 0 ? "" : " ", answers[p][i]);
+            recorded[p] += value;
+        }
     }
+    RecordProperty("logprobs_fa_on", recorded[0]);
+    RecordProperty("logprobs_fa_off", recorded[1]);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -5912,7 +5950,8 @@ TEST(CApiDomynEdge, ADomynEdgeModelAnswersAndRestoresItsSlot) {
     const std::filesystem::path dir =
         std::filesystem::temp_directory_path() / ("jllama-slots-domyn-" + std::to_string(std::random_device{}()));
     ASSERT_TRUE(std::filesystem::create_directories(dir));
-    jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string()});
+    // without the host-memory prompt cache, so the slot file is the only place the state can come from
+    jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string(), "--cache-ram", "0"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
     Owned meta;
     ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
@@ -5921,7 +5960,7 @@ TEST(CApiDomynEdge, ADomynEdgeModelAnswersAndRestoresItsSlot) {
     const auto answer = [model]() {
         Owned completion;
         const std::string request =
-            R"({"prompt":"Hello there, a prompt longer than the window","temperature":0,"n_predict":8})";
+            R"({"prompt":"Hello there, a prompt longer than the window","temperature":0,"n_predict":8,"n_probs":3})";
         EXPECT_EQ(jllama_completions(model, request.c_str(), &completion.s), JLLAMA_STATUS_OK) << jllama_last_error();
         return completion.s != nullptr ? json::parse(completion.str()) : json::object();
     };
@@ -5957,7 +5996,26 @@ TEST(CApiDomynEdge, ADomynEdgeModelAnswersAndRestoresItsSlot) {
     EXPECT_LE(timing(after_restore, "prompt_n"), 2) << after_restore.dump();
     EXPECT_EQ(timing(after_restore, "cache_n") + timing(after_restore, "prompt_n"), prompt_tokens)
         << after_restore.dump();
-    EXPECT_EQ(after_restore.at("content"), third.at("content"));
+    // The restore continues from a checkpoint (two prompt tokens evaluated), the third answer from the
+    // slot (one): two splits of the prompt, whose logits differ by rounding, so the text is compared only
+    // between answers of one split (F272) -- a second restore -- and the probabilities with the third.
+    const std::vector<double> restored_probs = top_logprobs_of(after_restore);
+    const std::vector<double> third_probs = top_logprobs_of(third);
+    ASSERT_GE(restored_probs.size(), 3u) << after_restore.dump();
+    ASSERT_EQ(restored_probs.size(), third_probs.size());
+    for (size_t i = 0; i < 3; ++i) {
+        EXPECT_NEAR(restored_probs[i], third_probs[i], 1e-3) << i;
+    }
+    Owned erased_again;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 0, nullptr, &erased_again.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    Owned restored_again;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "domyn.bin", &restored_again.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const json after_second_restore = answer();
+    EXPECT_EQ(timing(after_second_restore, "prompt_n"), timing(after_restore, "prompt_n"))
+        << after_second_restore.dump();
+    EXPECT_EQ(after_second_restore.at("content"), after_restore.at("content"));
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
@@ -8643,10 +8701,13 @@ TEST_F(CApiPocketTts, APackWithoutVoicesSpeaksWithoutOne) {
 // A random Qwen3-TTS pair (tiny_llama_gguf.hpp), in the layout of CI's real 12Hz-1.7B-Base pair: the
 // backbone samples the first code of a frame from its codec head, the code predictor the other three,
 // code2wav turns them into 1920 samples a frame at 24 kHz. Without a speaker encoder it clones no voice.
+// The backbone cannot end its speech, so every synthesis runs to its frame cap on every platform: with
+// an end of speech about as likely as a random code, a seeded synthesis could end early wherever the
+// rounding of the platform moved one draw (a 150-frame one ended at frame 86 on Windows arm64 and macOS).
 class CApiQwen3Tts : public ::testing::Test {
   protected:
     static void SetUpTestSuite() {
-        backbone() = jllama_test::write_tiny_qwen3tts_gguf();
+        backbone() = jllama_test::write_tiny_qwen3tts_gguf("jllama-qwen3tts", false);
         mmproj() = jllama_test::write_tiny_qwen3tts_mmproj_gguf();
         ASSERT_FALSE(backbone().empty());
         ASSERT_FALSE(mmproj().empty());
@@ -14232,8 +14293,21 @@ TEST(CApiMtp, ASlotOfAModelDraftingWithItsMtpBlockIsSavedAndRestoredWhole) {
         SCOPED_TRACE(std::string("--spec-type ") + type);
         jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string(), "--spec-type", type});
         ASSERT_NE(model, nullptr) << jllama_last_error();
-        const std::string before = greedy_answer(model, 48);
-        EXPECT_FALSE(before.empty());
+        const bool drafts = std::string(type) == "draft-mtp";
+        const auto answer = [model]() {
+            Owned completion;
+            EXPECT_EQ(
+                jllama_completions(model, R"({"prompt":"Hello there","temperature":0,"n_predict":48})", &completion.s),
+                JLLAMA_STATUS_OK)
+                << jllama_last_error();
+            return completion.s != nullptr ? json::parse(completion.str()) : json::object();
+        };
+        const auto timing = [](const json &response, const char *key) { return response.at("timings").value(key, 0); };
+        EXPECT_FALSE(answer().at("content").get<std::string>().empty());
+        // the answer to compare with comes over the cached prompt, as the one after the restore will (F272)
+        const json before = answer();
+        const int prompt_tokens = before.at("tokens_evaluated").get<int>();
+        EXPECT_EQ(timing(before, "cache_n"), prompt_tokens - 1) << before.dump();
 
         const std::string name = std::string(type) + ".bin";
         Owned saved;
@@ -14245,14 +14319,25 @@ TEST(CApiMtp, ASlotOfAModelDraftingWithItsMtpBlockIsSavedAndRestoredWhole) {
         ASSERT_FALSE(ec) << ec.message();
         EXPECT_EQ(written[type], saved_json.at("n_written").get<size_t>()) << saved.str();
 
+        Owned erased;
+        ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 0, nullptr, &erased.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
         Owned restored;
         ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, name.c_str(), &restored.s), JLLAMA_STATUS_OK)
             << jllama_last_error();
         const json restored_json = json::parse(restored.str());
         EXPECT_EQ(restored_json.at("n_restored").get<int>(), saved_json.at("n_saved").get<int>()) << restored.str();
         EXPECT_EQ(restored_json.at("n_read").get<size_t>(), written[type]) << restored.str();
-        // the restored slot answers the same request the same way
-        EXPECT_EQ(greedy_answer(model, 48), before);
+        // the restored slot answers from the restored prompt, the same way, and the MTP block drafts
+        const json after = answer();
+        EXPECT_EQ(timing(after, "cache_n"), prompt_tokens - 1) << after.dump();
+        EXPECT_EQ(timing(after, "prompt_n"), 1) << after.dump();
+        EXPECT_EQ(after.at("content"), before.at("content"));
+        if (drafts) {
+            EXPECT_GT(timing(after, "draft_n"), 0) << after.dump();
+        } else {
+            EXPECT_EQ(timing(after, "draft_n"), 0) << after.dump();
+        }
         jllama_model_free(model);
     }
     std::error_code ignored;
