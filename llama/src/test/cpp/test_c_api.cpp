@@ -15816,12 +15816,56 @@ TEST_F(CApiStructured, AResponseFormatConstrainsTheAnswerInBothSpellingsOfTheSch
     EXPECT_TRUE(is_yes_or_no(chat_content(model_, YES_NO_TOP_LEVEL)));
 }
 
-TEST_F(CApiStructured, AResponseFormatNextToToolsStillConstrainsTheWholeAnswer) {
-    // llama.cpp b12242 (#31956): with tools the grammar used to be lazy -- in force only once the
-    // model began a tool call -- so a request with both got free text. The answer is held to the
-    // schema now whether or not tools are offered.
-    const std::string content = chat_content(model_, std::string(YES_NO_NESTED) + ONE_TOOL);
+TEST_F(CApiStructured, AResponseFormatNextToToolsIsRefused) {
+    // b12853 (#31862): a response_format or json_schema next to tools the model may call is refused, as
+    // a custom grammar next to them already was -- "only a few models natively support response_format
+    // and tools, but none have support yet". With tool_choice "none" the tools are no call to make, and
+    // the schema holds. From b12242 (#31956) to b12852 the schema held the whole answer next to tools,
+    // which were then never called (before b12242 the grammar was lazy and the answer free text).
+    Owned response;
+    const std::string request = std::string(R"({"messages":[{"role":"user","content":"Answer."}],"max_tokens":8)") +
+                                YES_NO_NESTED + ONE_TOOL + "}";
+    EXPECT_EQ(jllama_chat_completions(model_, request.c_str(), &response.s), JLLAMA_STATUS_INVALID_REQUEST)
+        << (response.s != nullptr ? response.str() : std::string());
+    EXPECT_NE(std::string(jllama_last_error()).find("Cannot use response_format or json_schema with tools"),
+              std::string::npos)
+        << jllama_last_error();
+    const std::string content =
+        chat_content(model_, std::string(YES_NO_NESTED) + ONE_TOOL + R"(,"tool_choice":"none")");
     EXPECT_TRUE(is_yes_or_no(content)) << content;
+}
+
+TEST(CApiServerJsonSchema, TheServersJsonSchemaHoldsAChatAnswerWithoutAFormatOfItsOwn) {
+    // b12853 (#31862): --json-schema (ModelParameters.setJsonSchema) holds a chat answer too, through the
+    // chat template's own grammar, unless the request names its own response_format, json_schema or
+    // grammar, or offers tools to call. A raw completion was held by it before as now.
+    tiny_model_spec spec;
+    spec.prefix = "jllama-server-json-schema";
+    spec.eos = 4;
+    spec.eos_is_control = true;
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"--json-schema", R"({"enum":["yes","no"]})"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    EXPECT_TRUE(is_yes_or_no(chat_content(model, ""))) << chat_content(model, "");
+    // the request's own format, schema or grammar wins
+    EXPECT_EQ(chat_content(model, R"(,"response_format":{"type":"json_schema","schema":{"enum":["maybe"]}})"),
+              "\"maybe\"");
+    EXPECT_EQ(chat_content(model, R"(,"json_schema":{"enum":["maybe"]})"), "\"maybe\"");
+    EXPECT_EQ(chat_content(model, R"(,"grammar":"root ::= \"ok\"")"), "ok");
+    // with tools to call the server's schema stays out of it (the random model does not happen to
+    // answer yes or no unconstrained, see AResponseFormatConstrainsTheAnswerInBothSpellingsOfTheSchema)
+    const std::string with_tools = chat_content(model, ONE_TOOL);
+    EXPECT_FALSE(is_yes_or_no(with_tools)) << with_tools;
+    // the raw path, as before
+    Owned raw;
+    ASSERT_EQ(jllama_completions(model, R"({"prompt":"Answer.","temperature":0,"n_predict":8})", &raw.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_TRUE(is_yes_or_no(json::parse(raw.str()).at("content").get<std::string>())) << raw.str();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
 }
 
 // patches/0042 on the request paths: a response_format (chat) and a json_schema (raw completion) whose

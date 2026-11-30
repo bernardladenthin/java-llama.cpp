@@ -439,6 +439,17 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b12853** (from b12852, one upstream commit; pinned by commit). b12853 (#31862) applies
+  `--json-schema` (`ModelParameters.setJsonSchema`) to a chat answer too, through the chat template,
+  unless the request names its own `response_format`, `json_schema` or `grammar` or offers tools to
+  call -- until b12852 every chat request of a model loaded with it failed ("Failed to initialize
+  samplers": the schema's grammar refused the generation prompt). **And a `response_format` or
+  `json_schema` next to tools the model may call is refused now** ("Cannot use response_format or
+  json_schema with tools", `InvalidRequestException`, a `400` on the servers), as a custom grammar next
+  to them always was; with `tool_choice` `none` the schema holds. From b12242 to b12852 the schema held
+  the whole answer and the tools were never called. `CApiServerJsonSchema` and
+  `CApiStructured.AResponseFormatNextToToolsIsRefused` (both red at b12852),
+  `ToolCallingIntegrationTest.aResponseFormatNextToToolsIsRefusedAndHoldsTheAnswerWithoutACallToMake`.
 - **llama.cpp b12852** (from b12849, three upstream commits; pinned by commit). b12851 lets a
   Qwen3-Omni projector carry a deepstack vision encoder next to its audio encoder (#33041): the audio
   rows are padded with zeros to the vision width, which the text model's deepstack layers then add as

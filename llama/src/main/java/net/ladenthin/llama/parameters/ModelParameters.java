@@ -668,7 +668,10 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Specify the JSON schema to constrain generations (default: empty).
+     * Specify the JSON schema to constrain generations (default: empty). It holds a raw completion and,
+     * since llama.cpp b12853, a chat answer, through the chat template; a request with a
+     * {@code response_format}, {@code json_schema} or {@code grammar} of its own, or with tools to
+     * call, is not held by it.
      *
      * @param schema the JSON schema string
      * @return this builder
