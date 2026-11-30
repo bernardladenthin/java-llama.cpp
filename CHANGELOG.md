@@ -439,6 +439,16 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b12852** (from b12849, three upstream commits; pinned by commit). b12851 lets a
+  Qwen3-Omni projector carry a deepstack vision encoder next to its audio encoder (#33041): the audio
+  rows are padded with zeros to the vision width, which the text model's deepstack layers then add as
+  nothing, where the load refused the pair before ("mismatch between vision and audio mmproj"); the
+  converter writes the text model's deepstack layers for Omni now too. `CApiQwen3Omni` writes such a
+  pair with the generator (a Qwen3-VL vision encoder of two layers, the first a deepstack layer, next
+  to the qwen3a audio encoder, and a `qwen3vl` text model with one deepstack layer) and holds that it
+  hears a clip exactly as the same text model without deepstack hears it through the audio encoder
+  alone, and sees an image (red at b12849: the load failed). b12850 is the converter only, b12852 a
+  sparse flash-attention kernel for GCN GPUs in the ROCm modules. The patches apply unchanged.
 - **llama.cpp b12849** (from b12848, one upstream commit; master, pinned by commit). b12849 fixes the
   `CU_CHECK` macro of the HIP backend (#33227: a local `err` that shadowed the caller's, named in the commit
   as the cause of an endless loop with virtual memory management), which reaches the ROCm module jars only;

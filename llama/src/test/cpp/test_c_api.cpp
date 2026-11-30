@@ -4398,6 +4398,101 @@ TEST(CApiQwen3Audio, AClipCostsTheEmbeddingsOfItsFramesWithoutThePaddingOfItsLas
     std::filesystem::remove(mmproj, ignored);
 }
 
+TEST(CApiQwen3Omni, AnOmniProjectorPadsItsAudioRowsToTheDeepstackVisionWidth) {
+    // Qwen3-Omni (b12851, #33041): one projector with a Qwen3-VL vision encoder whose rows carry a
+    // deepstack slice per deepstack layer, and a qwen3a audio encoder whose rows are as wide as the text
+    // model's embedding. mtmd pads the audio rows with zeros to the vision width, and the text model adds
+    // the deepstack slices (zeros for audio) to the outputs of its first layers -- so the omni pair hears
+    // exactly what the same text model without deepstack hears through the audio projector alone. Before,
+    // the load refused the pair ("mismatch between vision and audio mmproj").
+    const std::string omni_text = [] {
+        tiny_model_spec spec = tiny_model_spec::qwen3vl("jllama-c-api-qwen3omni");
+        spec.n_ctx_train = 1024;
+        spec.n_deepstack = 1;
+        return write_tiny_llama_gguf(spec);
+    }();
+    const std::string plain_text = [] {
+        tiny_model_spec spec = tiny_model_spec::qwen3vl("jllama-c-api-qwen3omni-plain");
+        spec.n_ctx_train = 1024;
+        return write_tiny_llama_gguf(spec);
+    }();
+    const std::string omni_mmproj = write_tiny_qwen3a_mmproj_gguf("jllama-mmproj-qwen3omni", true);
+    const std::string audio_mmproj = write_tiny_qwen3a_mmproj_gguf("jllama-mmproj-qwen3omni-audio");
+    ASSERT_FALSE(omni_text.empty());
+    ASSERT_FALSE(plain_text.empty());
+    ASSERT_FALSE(omni_mmproj.empty());
+    ASSERT_FALSE(audio_mmproj.empty());
+    const std::vector<std::string> args = {"-c", "1024", "-b", "1024", "-ub", "1024"};
+    const auto with_mmproj = [&](const std::string &mmproj) {
+        std::vector<std::string> a = {"--mmproj", mmproj};
+        a.insert(a.end(), args.begin(), args.end());
+        return a;
+    };
+    jllama_model *omni = load_tiny(omni_text, with_mmproj(omni_mmproj));
+    ASSERT_NE(omni, nullptr) << jllama_last_error();
+    jllama_model *plain = load_tiny(plain_text, with_mmproj(audio_mmproj));
+    ASSERT_NE(plain, nullptr) << jllama_last_error();
+    Owned meta;
+    ASSERT_EQ(jllama_model_meta(omni, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    const json m = json::parse(meta.str());
+    EXPECT_TRUE(m.at("modalities").value("vision", false)) << meta.str();
+    EXPECT_TRUE(m.at("modalities").value("audio", false)) << meta.str();
+    const std::string marker = m.value("media_marker", std::string());
+    ASSERT_FALSE(marker.empty());
+
+    std::vector<float> tone(16000);
+    for (size_t i = 0; i < tone.size(); ++i) {
+        tone[i] = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 16000.0f);
+    }
+    const std::string clip = base64_of(jllama_tts::pcm_to_wav16_bytes(tone, 16000));
+    // the probabilities of the first token after the clip
+    const auto heard = [&](jllama_model *model) {
+        const json request = {
+            {"prompt", {{"prompt_string", "hear " + marker + " now"}, {"multimodal_data", json::array({clip})}}},
+            {"n_predict", 1},
+            {"n_probs", 8},
+            {"temperature", 0},
+            {"cache_prompt", false}};
+        Owned completion;
+        EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &completion.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        return completion.s != nullptr ? json::parse(completion.str()) : json();
+    };
+    const json a = heard(omni);
+    const json b = heard(plain);
+    ASSERT_TRUE(a.is_object());
+    ASSERT_TRUE(b.is_object());
+    EXPECT_EQ(a.at("tokens_evaluated"), b.at("tokens_evaluated"));
+    const json pa = a.at("completion_probabilities").at(0).at("top_logprobs");
+    const json pb = b.at("completion_probabilities").at(0).at("top_logprobs");
+    ASSERT_EQ(pa.size(), 8u) << a.dump();
+    ASSERT_EQ(pa.size(), pb.size());
+    for (size_t i = 0; i < pa.size(); ++i) {
+        EXPECT_EQ(pa.at(i).at("id"), pb.at(i).at("id")) << i;
+        EXPECT_NEAR(pa.at(i).at("logprob").get<double>(), pb.at(i).at("logprob").get<double>(), 1e-4) << i;
+    }
+
+    // the vision encoder answers too: an image costs its merged patches
+    const auto evaluated = [&](const json &data) {
+        const json request = {{"prompt", {{"prompt_string", "look " + marker + " now"}, {"multimodal_data", data}}},
+                              {"n_predict", 1},
+                              {"temperature", 0},
+                              {"cache_prompt", false}};
+        Owned completion;
+        EXPECT_EQ(jllama_completions(omni, request.dump().c_str(), &completion.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        return completion.s != nullptr ? json::parse(completion.str()).at("tokens_evaluated").get<int>() : -1;
+    };
+    const int with_image = evaluated(json::array({TINY_PNG_BASE64}));
+    EXPECT_GT(with_image, a.at("tokens_evaluated").get<int>() - 13) << "an image of at least eight merged patches";
+    jllama_model_free(omni);
+    jllama_model_free(plain);
+    std::error_code ignored;
+    for (const std::string &f : {omni_text, plain_text, omni_mmproj, audio_mmproj}) {
+        std::filesystem::remove(f, ignored);
+    }
+}
+
 namespace {
 // The embeddings a 30 s tone adds to a raw prompt, for a projector of the given encoder width and
 // stack factor; -1 when the request failed.

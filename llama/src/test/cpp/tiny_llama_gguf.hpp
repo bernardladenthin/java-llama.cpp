@@ -142,6 +142,11 @@ struct tiny_model_spec {
     // block each, plus the projection that joins a token embedding with the trunk's hidden state.
     std::string arch = "llama";
     int n_layer_nextn = 0;
+    // qwen3vl: deepstack layers (<arch>.n_deepstack_layers). The model then takes input embeddings of
+    // n_embd * (1 + n_deepstack) values, whose slices 1..n_deepstack are added to the outputs of the
+    // first n_deepstack layers; a text token's are zero. No tensor changes, so the weights are the
+    // same as without.
+    int n_deepstack = 0;
     // A sliding attention window of n_swa positions, with arch "cohere2": the llama decoder without
     // the norm before the feed-forward and with the output tied to the token embedding, every layer
     // attending to the last n_swa positions only. Such a model cannot roll its memory back to an
@@ -432,6 +437,9 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     }
     for (const auto &kv : spec.general_i32) {
         gguf_set_val_i32(g, kv.first.c_str(), kv.second);
+    }
+    if (spec.n_deepstack > 0) {
+        gguf_set_val_u32(g, (a + ".n_deepstack_layers").c_str(), static_cast<uint32_t>(spec.n_deepstack));
     }
     if (qwen3vl || qwen35) {
         // half the head in four sections, as the real 24/20/20/0 of a head of 128
@@ -1711,7 +1719,17 @@ inline std::string write_tiny_audio_mmproj_gguf(const std::string &prefix = "jll
 // channels and bins to the encoder width, per-chunk position embeddings, one transformer layer and the
 // two-layer projector to the model's N_EMBD. The mel spectrogram is llama.cpp's own, at 16 kHz with a
 // hop of 160 samples: a clip of n samples is n / 160 frames (at least one), cut into windows of 800.
-inline std::string write_tiny_qwen3a_mmproj_gguf(const std::string &prefix = "jllama-mmproj-qwen3a") {
+//
+// with_vision makes it a Qwen3-Omni projector: the same audio encoder (the same keys and tensors, in the
+// same order and from the same random numbers) and, after it, a Qwen3-VL vision encoder (qwen3vl_merger)
+// in one file, the two projector types under clip.audio.projector_type and clip.vision.projector_type.
+// The vision encoder: 16x16 patches merged 2x2, two layers of width 16 with a fused QKV, M-RoPE and a
+// learned position grid of 4x4, its first layer a deepstack layer. Its rows are the projection's N_EMBD
+// values plus N_EMBD per deepstack layer -- twice the audio rows, which mtmd pads with zeros since b12851
+// (#33041) and refused as a "mismatch between vision and audio mmproj" before. The text model needs
+// n_deepstack 1 (tiny_model_spec::n_deepstack) to take them.
+inline std::string write_tiny_qwen3a_mmproj_gguf(const std::string &prefix = "jllama-mmproj-qwen3a",
+                                                 bool with_vision = false) {
     constexpr int A_EMBD = 16, A_HEAD = 2, A_FF = 32, A_LAYER = 1, A_MEL = 16, CONV = 4, A_POS = 100;
     constexpr int OUT_BINS = 2; // 16 mel bins after three stride-2 convolutions
     constexpr int HIDDEN = 32;
@@ -1723,7 +1741,7 @@ inline std::string write_tiny_qwen3a_mmproj_gguf(const std::string &prefix = "jl
     std::mt19937 rng(13);
     gguf_context *g = gguf_init_empty();
     gguf_set_val_str(g, "general.architecture", "clip");
-    gguf_set_val_str(g, "clip.projector_type", "qwen3a");
+    gguf_set_val_str(g, with_vision ? "clip.audio.projector_type" : "clip.projector_type", "qwen3a");
     gguf_set_val_bool(g, "clip.has_audio_encoder", true);
     gguf_set_val_u32(g, "clip.audio.num_mel_bins", A_MEL);
     gguf_set_val_u32(g, "clip.audio.embedding_length", A_EMBD);
@@ -1775,6 +1793,56 @@ inline std::string write_tiny_qwen3a_mmproj_gguf(const std::string &prefix = "jl
     add("mm.a.mlp.1.bias", {HIDDEN}, -1);
     add("mm.a.mlp.2.weight", {HIDDEN, N_EMBD}, -1);
     add("mm.a.mlp.2.bias", {N_EMBD}, -1);
+    if (with_vision) {
+        constexpr int IMG = 64, PATCH = 16, V_EMBD = 16, V_HEAD = 2, V_FF = 32, V_LAYER = 2, MERGED = 4 * V_EMBD;
+        constexpr int GRID = (IMG / PATCH) * (IMG / PATCH);
+        rng.seed(17);
+        gguf_set_val_bool(g, "clip.has_vision_encoder", true);
+        gguf_set_val_str(g, "clip.vision.projector_type", "qwen3vl_merger");
+        gguf_set_val_bool(g, "clip.use_gelu", true);
+        gguf_set_val_u32(g, "clip.vision.image_size", IMG);
+        gguf_set_val_u32(g, "clip.vision.patch_size", PATCH);
+        gguf_set_val_u32(g, "clip.vision.embedding_length", V_EMBD);
+        gguf_set_val_u32(g, "clip.vision.feed_forward_length", V_FF);
+        gguf_set_val_u32(g, "clip.vision.block_count", V_LAYER);
+        gguf_set_val_u32(g, "clip.vision.projection_dim", N_EMBD);
+        gguf_set_val_u32(g, "clip.vision.attention.head_count", V_HEAD);
+        gguf_set_val_f32(g, "clip.vision.attention.layer_norm_epsilon", 1e-6f);
+        const float mean_std[] = {0.5f, 0.5f, 0.5f};
+        gguf_set_arr_data(g, "clip.vision.image_mean", GGUF_TYPE_FLOAT32, mean_std, 3);
+        gguf_set_arr_data(g, "clip.vision.image_std", GGUF_TYPE_FLOAT32, mean_std, 3);
+        // the two frames of the temporal merge, a still image taken twice
+        add("v.patch_embd.weight", {PATCH, PATCH, 3, V_EMBD}, -1);
+        add("v.patch_embd.weight.1", {PATCH, PATCH, 3, V_EMBD}, -1);
+        add("v.patch_embd.bias", {V_EMBD}, -1);
+        add("v.position_embd.weight", {V_EMBD, GRID}, -1);
+        for (int il = 0; il < V_LAYER; ++il) {
+            const std::string p = "v.blk." + std::to_string(il) + ".";
+            add(p + "attn_qkv.weight", {V_EMBD, 3 * V_EMBD}, -1);
+            add(p + "attn_qkv.bias", {3 * V_EMBD}, -1);
+            add(p + "attn_out.weight", {V_EMBD, V_EMBD}, -1);
+            add(p + "attn_out.bias", {V_EMBD}, -1);
+            for (const char *n : {"ln1", "ln2"}) {
+                add(p + n + ".weight", {V_EMBD}, 1.0f);
+                add(p + n + ".bias", {V_EMBD}, 0.0f);
+            }
+            add(p + "ffn_up.weight", {V_EMBD, V_FF}, -1);
+            add(p + "ffn_up.bias", {V_FF}, -1);
+            add(p + "ffn_down.weight", {V_FF, V_EMBD}, -1);
+            add(p + "ffn_down.bias", {V_EMBD}, -1);
+        }
+        // the deepstack merger of layer 0: its output, merged 2x2, normed and projected to N_EMBD
+        add("v.deepstack.0.norm.weight", {MERGED}, 1.0f);
+        add("v.deepstack.0.norm.bias", {MERGED}, 0.0f);
+        add("v.deepstack.0.fc1.weight", {MERGED, HIDDEN}, -1);
+        add("v.deepstack.0.fc1.bias", {HIDDEN}, -1);
+        add("v.deepstack.0.fc2.weight", {HIDDEN, N_EMBD}, -1);
+        add("v.deepstack.0.fc2.bias", {N_EMBD}, -1);
+        add("mm.0.weight", {MERGED, HIDDEN}, -1);
+        add("mm.0.bias", {HIDDEN}, -1);
+        add("mm.2.weight", {HIDDEN, N_EMBD}, -1);
+        add("mm.2.bias", {N_EMBD}, -1);
+    }
     const bool ok = gguf_write_to_file(g, path.c_str(), false);
     gguf_free(g);
     ggml_free(ctx);
