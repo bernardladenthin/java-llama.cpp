@@ -1451,6 +1451,10 @@ std::string model_meta(jllama_context *jctx) {
         {"n_vocab", m.model_vocab_n_tokens},
         {"n_ctx_train", m.model_n_ctx_train},
         {"n_embd", m.model_n_embd_inp},
+        // The width of an embedding: n_embd, or the output of a dense projection after the pooling
+        // (a Sentence Transformers BERT since b12863, EmbeddingGemma). jllama_embeddings answers rows
+        // of this width.
+        {"n_embd_out", mdl != nullptr ? llama_model_n_embd_out(mdl) : m.model_n_embd_inp},
         {"n_params", m.model_n_params},
         {"size", m.model_size},
         // All three modalities upstream tracks, as its own /props emits them.

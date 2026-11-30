@@ -695,6 +695,48 @@ item leaves this section once the round is committed. Duplicates across agents p
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b12849-b12874 bumps (2026-11-30)** -- what the bumps' tests could not reach, and what is
+  left to decide:
+  - **OLMo 2's YaRN magnitude is untested** (b12865, #33314): `llama_model_olmo2::get_yarn_attn_factor`
+    takes a legacy `rope.scaling.attn_factor` as the final YaRN magnitude (old OLMo 3 converters stored
+    it there) and skips the default one. The generator has no OLMo 2 (norms after attention and
+    feed-forward, query and key norms over the full width); with one, a YaRN file with and without the
+    legacy factor would show it. DeepSeek-V2's special case moved into its model unchanged; no generator
+    architecture of ours has it either.
+  - **T5's dense KQ bias** (b12859, #33178, moved into the mask of the path without flash attention) is
+    not reached: the server does not run an encoder-decoder, and no test drives `llama_encode` /
+    `llama_decode` of one directly. Inkling 2, the other user of a bias, is held by
+    `CApiInkling2.FlashAttentionWithTheIndexedBiasAnswersWhatTheDenseBiasAnswers`.
+  - **Vulkan on lavapipe only in parts**: at b12859 upstream's `test-backend-ops -o FLASH_ATTN_EXT -b
+    Vulkan0` ran 4825 cases plus the indexed-bias and folded-row subsets, not to the end (4 cores); the
+    CONV_2D/3D rewrite (b12868, #32629) and ADD_ID over more tokens than one workgroup dimension holds
+    (b12871, #33232) were not run there. No CI job runs a Vulkan module on a GPU at all.
+  - **The shell tool's Windows half** (b12872, #33367: a Job Object, created suspended, then assigned)
+    is not tested here: `CApiServerTools.TheShellToolRunsTheCommandAsAJobItEndsWithEverythingItStarted`
+    is POSIX only. Upstream's own test runs `start /b ping -n 30 127.0.0.1 & echo started` on Windows;
+    the timing half of the test could do the same, red-checked on a Windows machine first.
+  - **Jinja's `replace` with a positive count** is still `NotImplemented` upstream (b12862 only made 0 a
+    no-op): a chat template with `x.replace(a, b, 2)` fails to load. A small patch to
+    `common/jinja/value.cpp` if a real template needs it; none of the CI models does.
+  - **stb_image 2.34's BMP check** (width or height 0, `bad size`) is not tested; the GIF and JPEG
+    refusals of the same update are (`CApiVision.AGifOfAnLzwCodeSizeAboveEightAndAJpegWithoutAScanAreRefused`).
+  - **An image stb refuses goes on to ffmpeg** (measured 2026-11-30): `mtmd_helper_bitmap_init_impl` hands
+    every buffer stb_image cannot read to the video decoder, and with `ffmpeg`/`ffprobe` installed that GIF
+    of LZW code size 9 is read after all, as a one-frame video. So the hardening of the image decoder is
+    no hardening on a machine with ffmpeg, which parses whatever bytes an HTTP client sends to a
+    `NativeServer`. The test above loads its model with an ffmpeg directory that holds none. Decide whether
+    to document it (an embedded server that wants only images can set `--video-ffmpeg-dir` to an empty
+    directory) or to ask for a way to keep still images off the video path.
+  - **`patches/0059` searches the vocabulary once per sampler** when the first piece of a generation
+    prompt joins the space prefix with prompt text (a SentencePiece vocabulary with ` <`): a linear scan
+    over every token, per request with a format grammar. Not measured on a large vocabulary (256k); if it
+    shows, keep the found token per model.
+  - **`NonAsciiPathIntegrationTest` errors under a POSIX locale**: with `LANG`/`LC_ALL` unset, the encoding the
+    JVM gives file names (`sun.jnu.encoding`, from the locale) cannot hold the test's directory name, and
+    the path throws `InvalidPathException` before the test reaches the library (measured 2026-11-30 in a background shell; green with `C.UTF-8`). CI's
+    runners have a UTF-8 locale. Decide: fail with a message that names the locale, or document the
+    requirement next to the model properties.
+
 - **Fine-tuning does not train the token embedding** (measured at b12838, 2026-11-28): llama.cpp
   leaves `token_embd.weight` out of the trained parameters on purpose -- `llama_set_param` in
   `src/llama-context.cpp` returns for it with `// FIXME`, and the call in `opt_init` is commented out

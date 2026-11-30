@@ -10,6 +10,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **The width of an embedding row in the model meta**: `n_embd_out` of `jllama_model_meta` and
+  `ModelMeta.getNEmbdOut()` -- `n_embd`, or the output width of a dense projection the model applies
+  after the pooling (a Sentence Transformers BERT since llama.cpp b12863, EmbeddingGemma), which is the
+  length of every vector `embed()` and `handleEmbeddings()` answer. A payload without the key answers
+  `getNEmbd()`.
 - **Scaled weights, K2 Horizon's reasoning budget and the s390x kernels are held more closely
   (review of 2026-11-28).** `test_scaled_matmul.cpp` holds NVFP4 and FP8 E4M3 matmuls with a weight
   scale of every shape ggml takes -- one value, one per channel, one per expert, one per channel of each
@@ -439,6 +444,36 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b12874** (from b12859, 15 upstream commits; pinned by commit; reached in three steps,
+  b12863, b12867, b12874). b12863 (#33280) loads a **BERT with a Sentence Transformers dense projection**
+  (`dense_2.weight` with `bert.embedding_length_out`, applied after the pooling, or to every row without
+  one) -- a model whose GGUF carries it failed to load before ("wrong number of tensors"); its embeddings
+  are `n_embd_out` wide, which the model meta now reports (see "Added"). b12862 and b12867 (#33319,
+  #33370) bring two Jinja fixes a chat template may rely on: `replace` with a count of 0 replaces nothing,
+  and a negative string index counts from the end (a template with one failed to load). b12864 (#33135)
+  gives a **Qwen3-ASR** template (recognised by `<asr_text>`) an ASR preset of its own:
+  `/v1/audio/transcriptions` puts the request's `prompt` (names, hotwords) into the system turn and the
+  clip alone into the user turn, where it used to send "Transcribe audio to text" or the prompt plus
+  "(language: de)" before the clip. b12861 (#33337) moves stb_image to 2.34, which refuses a GIF whose
+  LZW code size is outside 2..8, a JPEG without a scan and a BMP of width or height 0 -- on a machine
+  without ffmpeg: mtmd hands an image stb cannot read to its video decoder, and ffmpeg reads such a GIF
+  (TODO.md). b12872 (#33367)
+  runs a **server tool's shell command as a job**: a process the command leaves running is ended with
+  the shell, and a timeout ends the whole command -- `exec_shell_command` with a background process used
+  to wait until it ended, and a timeout killed only the shell, so the call waited for the rest. b12873
+  (#33355) refuses a GGUF whose key or tensor name holds a NUL byte, which llama.cpp read as a shorter
+  name (a key could shadow another for llama.cpp alone). b12865 (#33314) moves the YaRN attention factor
+  into the model classes (DeepSeek-V2's special case unchanged; OLMo 2 takes a legacy
+  `rope.scaling.attn_factor` as the final magnitude, untested here, TODO.md). b12860, b12866 and
+  b12868-b12871 change the Metal, WebGPU, Vulkan (CONV_2D/3D, ADD_ID over more tokens than one
+  workgroup dimension holds), SYCL and Hexagon backends, b12874 the WebUI. Tests, each red before its
+  commit: `CApiBert.ADenseProjectionMapsTheEmbeddingToItsOutputWidth` (the BERT generator's `dense_out`:
+  every row the plain model's times the projection, the pooled ones normalised again),
+  `CApiTemplate.AReplaceWithACountOfZeroReplacesNothingAndANegativeIndexCountsFromTheEnd`,
+  `CApiQwen3Asr.TheTranscriptionRoutePutsTheContextIntoTheSystemTurnAndTheClipAloneIntoTheUserTurn`,
+  `CApiVision.AGifOfAnLzwCodeSizeAboveEightAndAJpegWithoutAScanAreRefused`,
+  `CApiServerTools.TheShellToolRunsTheCommandAsAJobItEndsWithEverythingItStarted` (30 s instead of 2 at
+  b12871) and `CApiStatic.AGgufWhoseKeyOrTensorNameHoldsANulByteIsRefusedAndTheProcessGoesOn`.
 - **llama.cpp b12859** (from b12855, four upstream commits; pinned by commit). b12856 (Metal: one
   pipeline cache lookup less, #32977), b12857 (Vulkan: speculative verify tokens and the query heads of
   a KV group in one flash-attention row tile, #30190) and b12858 (SYCL: f32 to FP8 E4M3 without

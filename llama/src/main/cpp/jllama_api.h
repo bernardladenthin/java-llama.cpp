@@ -269,8 +269,9 @@ JLLAMA_API void jllama_tokens_free(int *tokens);
 
 /**
  * The model's metadata object (LlamaModel.getModelMeta()): vocab type and size, context length,
- * embedding size, parameter count, file size, modalities, name, architecture, chat template, the
- * special tokens and the full GGUF key/value map.
+ * embedding size (`n_embd`) and the width of an embedding row (`n_embd_out`: n_embd, or the output of
+ * a dense projection after the pooling), parameter count, file size, modalities, name, architecture,
+ * chat template, the special tokens and the full GGUF key/value map.
  */
 JLLAMA_API jllama_status jllama_model_meta(jllama_model *model, char **response_json);
 

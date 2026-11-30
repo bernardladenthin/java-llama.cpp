@@ -1540,6 +1540,9 @@ public class LlamaModelTest {
         assertTrue(meta.getNVocab() > 0, "n_vocab must be positive");
         assertTrue(meta.getNCtxTrain() > 0, "n_ctx_train must be positive");
         assertTrue(meta.getNEmbd() > 0, "n_embd must be positive");
+        // the library reports the width of an embedding row; CodeLlama has no dense projection after it
+        assertTrue(meta.asJson().has("n_embd_out"), "the meta carries n_embd_out");
+        assertEquals(meta.getNEmbd(), meta.getNEmbdOut(), "without a dense projection a row is n_embd wide");
         assertTrue(meta.getNParams() > 0, "n_params must be positive");
         assertTrue(meta.getSize() > 0, "size must be positive");
 

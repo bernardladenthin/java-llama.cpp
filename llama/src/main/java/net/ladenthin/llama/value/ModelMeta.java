@@ -81,6 +81,18 @@ public final class ModelMeta {
     }
 
     /**
+     * Width of one embedding vector: {@link #getNEmbd()}, or the output width of a dense projection
+     * the model applies after the pooling (a Sentence Transformers BERT with a {@code 2_Dense}
+     * module, EmbeddingGemma). Read from {@code n_embd_out}; a payload without it (an older library)
+     * answers {@link #getNEmbd()}.
+     *
+     * @return the number of values in each embedding row
+     */
+    public int getNEmbdOut() {
+        return node.path("n_embd_out").asInt(getNEmbd());
+    }
+
+    /**
      * Total number of model parameters.
      *
      * @return the parameter count

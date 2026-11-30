@@ -1407,8 +1407,12 @@ inline std::string write_tiny_eagle3_gguf(const tiny_model_spec &target, bool ow
 // With shard_path, the tensors of the last layer -- and the classification head, when there is one --
 // are written to a second GGUF in a directory of its own, as --shard takes it. The weights are the
 // same either way, so the split model answers what the whole one answers.
+// dense_out: above 0, a Sentence Transformers dense projection (dense_2.weight, {32, dense_out}, no bias)
+// after the pooling, and bert.embedding_length_out = dense_out (b12863, #33280). It is written last, so the
+// other weights are those of the same call without it.
 inline std::string write_tiny_bert_gguf(bool classifier = false, int pooling_type = 2,
-                                        const std::string &prefix = "jllama-bert", std::string *shard_path = nullptr) {
+                                        const std::string &prefix = "jllama-bert", std::string *shard_path = nullptr,
+                                        int dense_out = 0) {
     constexpr int B_EMBD = 32, B_HEAD = 4, B_FF = 64, B_LAYER = 2, B_CTX = 64;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
@@ -1428,6 +1432,9 @@ inline std::string write_tiny_bert_gguf(bool classifier = false, int pooling_typ
     gguf_set_val_bool(g, (a + ".attention.causal").c_str(), false);
     if (pooling_type >= 0) {
         gguf_set_val_u32(g, (a + ".pooling_type").c_str(), static_cast<uint32_t>(pooling_type));
+    }
+    if (dense_out > 0) {
+        gguf_set_val_u32(g, (a + ".embedding_length_out").c_str(), static_cast<uint32_t>(dense_out));
     }
 
     // WordPiece as the converter stores it: a word start carries U+2581, a continuation nothing
@@ -1503,6 +1510,9 @@ inline std::string write_tiny_bert_gguf(bool classifier = false, int pooling_typ
         bias("cls.bias", B_EMBD);
         add_random_tensor(to, ctx, rng, "cls.output.weight", {B_EMBD, 1}, 0.5f);
         bias("cls.output.bias", 1);
+    }
+    if (dense_out > 0) {
+        add_random_tensor(to, ctx, rng, "dense_2.weight", {B_EMBD, dense_out}, 0.3f);
     }
     bool ok = gguf_write_to_file(g, path.c_str(), false);
     if (shard != nullptr) {
