@@ -303,4 +303,38 @@ TEST(MoeRepackSwitch, IsReachableThroughTheCpuBackendAndRoundTrips) {
     set(initial);
 }
 
+// Sets an environment variable of this process.
+void set_env(const char *name, const char *value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+TEST(MoeRepackSwitch, TheEnvironmentTurnsItOffWithTheUsualSpellingsOfOff) {
+    // GGML_CPU_REPACK_MMID_BATCHED gives the switch its initial value, read at its first use. Until
+    // 2026-11-30 only "0" turned it off, and "false", "off" or "no" left it on, silently. Each spelling
+    // runs in a child process of its own (threadsafe death tests start the binary again), so the
+    // variable is read afresh there: exit code 3 means off, 4 on, 5 that the switch is missing.
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    struct spelling {
+        const char *value;
+        bool batched;
+    };
+    for (const spelling &s :
+         {spelling{"0", false}, spelling{"false", false}, spelling{"FALSE", false}, spelling{"off", false},
+          spelling{"Off", false}, spelling{"no", false}, spelling{"1", true}, spelling{"true", true},
+          spelling{"on", true}, spelling{"yes", true}}) {
+        SCOPED_TRACE(s.value);
+        EXPECT_EXIT(
+            {
+                set_env("GGML_CPU_REPACK_MMID_BATCHED", s.value);
+                auto get = cpu_proc<switch_get_fn>("ggml_backend_cpu_get_repack_mmid_batched");
+                std::exit(get == nullptr ? 5 : (get() ? 4 : 3));
+            },
+            ::testing::ExitedWithCode(s.batched ? 4 : 3), "");
+    }
+}
+
 } // namespace

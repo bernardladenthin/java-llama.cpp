@@ -507,8 +507,9 @@ public class LlamaModel implements AutoCloseable {
      *
      * <p>Process-wide, for every model, {@code NativeServer} included, from the next computation on;
      * a computation already running finishes on the path it started with. Setting the environment
-     * variable {@code GGML_CPU_REPACK_MMID_BATCHED=0} before the JVM starts makes {@code false} the
-     * initial value, also for a process that never calls this method.</p>
+     * variable {@code GGML_CPU_REPACK_MMID_BATCHED} to {@code 0}, {@code false}, {@code off} or
+     * {@code no} (in any case) before the JVM starts makes {@code false} the initial value, also for a
+     * process that never calls this method; any other value leaves it {@code true}.</p>
      *
      * @param batched {@code true} for the batched path, {@code false} for upstream's
      * @throws net.ladenthin.llama.exception.LlamaException if the loaded native library was built

@@ -1281,6 +1281,16 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **Three more review findings (2026-11-30), each with a test that was red before.** A tool whose
+  parameter schema admits no value (`minItems` above `maxItems`, ...) is a `400` on the embedded server
+  for every chat format: a specialized parser (Qwen3-Coder, the Harmony formats, Gemma 4, ...) reads the
+  tool's parameters and a `response_format` itself, and the schema parser's error reached the server as
+  a `500` (`patches/0042`; the C API, JNI and FFM answered an invalid request already). The environment
+  variable `GGML_CPU_REPACK_MMID_BATCHED` turns the batched MoE path off with `false`, `off` and `no`
+  in any case, not only with `0` (`patches/0022`). The langchain4j streaming adapter treats an
+  exception of a handler method the way langchain4j's own providers do: reported to `onError`, the
+  stream going on after a partial callback that threw; an exception of `onCompleteResponse` no longer
+  escapes `chat()`, and one of `onError` itself is logged and dropped.
 - **More small fixes from the review backlog (2026-11-29), each with a test that was red before.**
   The trainer refuses a learning-rate decay that llama.cpp's `lr_opt` halves infinitely often per
   epoch (`lrMin` 1.4e-45, or `decayEpochs` 1e-39: the first rate was NaN and the process ended in

@@ -20,6 +20,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Assembles the native OpenAI {@code chat.completion.chunk} stream
@@ -52,6 +54,39 @@ import java.util.TreeMap;
 final class StreamingChunkAssembler {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    private static final Logger LOGGER = LoggerFactory.getLogger(StreamingChunkAssembler.class);
+
+    /**
+     * Calls one handler method the way langchain4j's own providers do
+     * ({@code InternalStreamingChatResponseHandlerUtils}): an exception it throws is reported to the
+     * handler's {@code onError}, and the stream goes on.
+     *
+     * @param handler the handler whose method {@code call} invokes
+     * @param call the invocation
+     */
+    static void callHandler(StreamingChatResponseHandler handler, Runnable call) {
+        try {
+            call.run();
+        } catch (RuntimeException e) {
+            reportError(handler, e);
+        }
+    }
+
+    /**
+     * Hands an error to the handler's {@code onError}; an exception {@code onError} throws in turn is
+     * logged and dropped, as langchain4j's own providers do.
+     *
+     * @param handler the handler to tell
+     * @param error the error
+     */
+    static void reportError(StreamingChatResponseHandler handler, Throwable error) {
+        try {
+            handler.onError(error);
+        } catch (RuntimeException e) {
+            LOGGER.warn("StreamingChatResponseHandler.onError threw; the exception is ignored", e);
+        }
+    }
 
     /** Per-index accumulation state for one streamed tool call. */
     private static final class PartialTool {
@@ -117,12 +152,12 @@ final class StreamingChunkAssembler {
         JsonNode content = delta.path("content");
         if (content.isTextual() && !content.asText().isEmpty()) {
             text.append(content.asText());
-            handler.onPartialResponse(content.asText());
+            callHandler(handler, () -> handler.onPartialResponse(content.asText()));
         }
         JsonNode reasoning = delta.path("reasoning_content");
         if (reasoning.isTextual() && !reasoning.asText().isEmpty()) {
             thinking.append(reasoning.asText());
-            handler.onPartialThinking(new PartialThinking(reasoning.asText()));
+            callHandler(handler, () -> handler.onPartialThinking(new PartialThinking(reasoning.asText())));
         }
         JsonNode toolCalls = delta.path("tool_calls");
         if (toolCalls.isArray()) {
@@ -176,12 +211,13 @@ final class StreamingChunkAssembler {
         }
         String unreported = tool.arguments.substring(tool.reportedLength);
         tool.reportedLength = tool.arguments.length();
-        handler.onPartialToolCall(PartialToolCall.builder()
+        PartialToolCall partial = PartialToolCall.builder()
                 .index(index)
                 .id(tool.id)
                 .name(tool.name)
                 .partialArguments(unreported)
-                .build());
+                .build();
+        callHandler(handler, () -> handler.onPartialToolCall(partial));
     }
 
     /**
@@ -198,7 +234,8 @@ final class StreamingChunkAssembler {
             PartialTool tool = entry.getValue();
             if (!tool.completed && !tool.name.isEmpty()) {
                 tool.completed = true;
-                handler.onCompleteToolCall(new CompleteToolCall(entry.getKey(), tool.toRequest()));
+                CompleteToolCall call = new CompleteToolCall(entry.getKey(), tool.toRequest());
+                callHandler(handler, () -> handler.onCompleteToolCall(call));
             }
         }
     }
@@ -234,7 +271,8 @@ final class StreamingChunkAssembler {
                 ToolExecutionRequest request = tool.toRequest();
                 if (!tool.completed) {
                     tool.completed = true;
-                    handler.onCompleteToolCall(new CompleteToolCall(entry.getKey(), request));
+                    CompleteToolCall call = new CompleteToolCall(entry.getKey(), request);
+                    callHandler(handler, () -> handler.onCompleteToolCall(call));
                 }
                 requests.add(request);
             }

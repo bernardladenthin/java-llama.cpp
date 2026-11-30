@@ -245,7 +245,8 @@ JLLAMA_API jllama_status jllama_set_log_callback(jllama_log_fn callback, void *u
  * each expert's tokens through one gemm, the work handed out dynamically across the threads (true,
  * the default) -- or as upstream llama.cpp does, one gemv per token over a static split of the rows
  * (false); llama/patches/0022. Process-wide, from the next graph computed on; the environment
- * variable GGML_CPU_REPACK_MMID_BATCHED=0 makes false the initial value. It needs the CPU backend
+ * variable GGML_CPU_REPACK_MMID_BATCHED set to 0, false, off or no (in any case) makes false the
+ * initial value, any other value leaves it true. It needs the CPU backend
  * loaded, which a GGML_BACKEND_DL build does at its first model load (or, under Java, when the
  * library is loaded); JLLAMA_STATUS_ERROR before that.
  */

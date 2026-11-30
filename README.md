@@ -1887,8 +1887,9 @@ boolean batched = LlamaModel.isCpuMoeBatched();
 ```
 
 The switch is process-wide and takes effect from the next computation on, for `NativeServer` as well.
-`GGML_CPU_REPACK_MMID_BATCHED=0` in the environment starts a process on upstream's path without a
-line of code, e.g. for the server launched from the command line.
+`GGML_CPU_REPACK_MMID_BATCHED=0` (or `false`, `off`, `no`, in any case) in the environment starts a
+process on upstream's path without a line of code, e.g. for the server launched from the command line;
+any other value leaves the batched path on.
 
 ## Importing in Android
 

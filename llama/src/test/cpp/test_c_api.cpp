@@ -19633,6 +19633,98 @@ TEST(CApiChatTokens, TheServerRoutesHonourANamedToolChoice) {
 #endif
 
 #ifdef JLLAMA_HAS_NATIVE_SERVER
+TEST(CApiChatTokens, AToolWhoseParameterBoundsAdmitNoValueIsTheCallersFaultOnEveryRoute) {
+    // patches/0042 refuses a schema whose bounds admit no value (minItems above maxItems, ...). A tool's
+    // parameters are such a schema too, and the error has to be the caller's on every route: the
+    // automatic parser (the Hermes-style template) converts them through json_schema_to_grammar, which
+    // turns a schema error into std::invalid_argument, while a specialized parser (the
+    // Qwen3-Coder-style template) reads them with common_chat_schema_from_json itself, whose error was a
+    // std::runtime_error -- a 500 from the server, for a request the caller has to correct. The C API
+    // answers both as an invalid request; the attached server has to answer 400 for both too, and
+    // 400 for the same bounds in a response_format and a raw json_schema.
+    const json bad_tool = {
+        {"type", "function"},
+        {"function",
+         {{"name", "pick"},
+          {"description", "picks numbers"},
+          {"parameters",
+           {{"type", "object"},
+            {"properties",
+             {{"numbers", {{"type", "array"}, {"items", {{"type", "integer"}}}, {"minItems", 3}, {"maxItems", 2}}}}},
+            {"required", json::array({"numbers"})}}}}}};
+    const std::string hermes_path = write_named_tool_model("jllama-c-api-bad-tool-bounds-hermes");
+    ASSERT_FALSE(hermes_path.empty());
+    const std::string coder_path = write_tiny_llama_gguf("jllama-c-api-bad-tool-bounds-coder", false, 4,
+                                                         {"<think>", "</think>", "<tool_call>", "</tool_call>"});
+    ASSERT_FALSE(coder_path.empty());
+    const std::string coder_template =
+        "{#- a Qwen3-Coder template without thinking: <tool_call> <function= <parameter= -#}"
+        "{%- for message in messages -%}"
+        "{{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' -}}"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n' -}}{%- endif -%}";
+    struct route_case {
+        const char *what;
+        jllama_model *model;
+    };
+    jllama_model *hermes = load_tiny(hermes_path, {"-c", "2048", "--chat-template", hermes_tool_template()});
+    ASSERT_NE(hermes, nullptr) << jllama_last_error();
+    jllama_model *coder = load_with_chat_template(coder_path, coder_template);
+    ASSERT_NE(coder, nullptr);
+    const json chat_body = {{"messages", json::array({json{{"role", "user"}, {"content", "Hi"}}})},
+                            {"tools", json::array({bad_tool})},
+                            {"temperature", 0},
+                            {"max_tokens", 8}};
+    for (const route_case &c :
+         {route_case{"the automatic parser", hermes}, route_case{"a specialized parser", coder}}) {
+        SCOPED_TRACE(c.what);
+        Owned response;
+        EXPECT_EQ(jllama_chat_completions(c.model, chat_body.dump().c_str(), &response.s),
+                  JLLAMA_STATUS_INVALID_REQUEST)
+            << (response.s != nullptr ? response.str() : std::string());
+        EXPECT_NE(std::string(jllama_last_error()).find("minItems must not be greater than maxItems"),
+                  std::string::npos)
+            << jllama_last_error();
+        AttachedServer attached(c.model);
+        ASSERT_NE(attached.server, nullptr);
+        httplib::Client client = attached.client();
+        client.set_read_timeout(60, 0);
+        const auto status = [&](const char *route, const json &body) {
+            const auto result = client.Post(route, body.dump(), "application/json");
+            if (!result) {
+                return std::string("no response: ") + httplib::to_string(result.error());
+            }
+            return std::to_string(result->status) + " " + result->body;
+        };
+        const json schema = bad_tool.at("function").at("parameters");
+        const std::string tools = status("/v1/chat/completions", chat_body);
+        EXPECT_EQ(tools.rfind("400 ", 0), 0u) << tools;
+        EXPECT_NE(tools.find("minItems must not be greater than maxItems"), std::string::npos) << tools;
+        const std::string format =
+            status("/v1/chat/completions",
+                   {{"messages", json::array({json{{"role", "user"}, {"content", "Hi"}}})},
+                    {"response_format", {{"type", "json_schema"}, {"json_schema", {{"schema", schema}}}}},
+                    {"max_tokens", 8}});
+        EXPECT_EQ(format.rfind("400 ", 0), 0u) << format;
+        const std::string raw = status("/completion", {{"prompt", "Hi"}, {"json_schema", schema}, {"n_predict", 8}});
+        EXPECT_EQ(raw.rfind("400 ", 0), 0u) << raw;
+        // the server answers after the refusals
+        const std::string fine =
+            status("/v1/chat/completions", {{"messages", json::array({json{{"role", "user"}, {"content", "Hi"}}})},
+                                            {"tools", json::array({flag_tool("set")})},
+                                            {"temperature", 0},
+                                            {"max_tokens", 4}});
+        EXPECT_EQ(fine.rfind("200 ", 0), 0u) << fine;
+    }
+    jllama_model_free(hermes);
+    jllama_model_free(coder);
+    std::error_code ignored;
+    std::filesystem::remove(hermes_path, ignored);
+    std::filesystem::remove(coder_path, ignored);
+}
+#endif
+
+#ifdef JLLAMA_HAS_NATIVE_SERVER
 TEST(CApiServerTools, TheShellToolAsksForADescriptionFirstAndRunsWithoutOne) {
     // b12667 (#32894): exec_shell_command's schema asks for a short `description` of the command, as its
     // first and a required property, so that a client can show it while the call streams; the tool

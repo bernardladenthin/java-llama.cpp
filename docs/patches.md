@@ -53,7 +53,7 @@ match a binary to this page.
 | 0039 | [`0039-common-argument-files-and-lookup-caches-are-opened-by-their-utf8-names.patch`](#0039-common-argument-files-and-lookup-caches-are-opened-by-their-utf8-namespatch) | common : argument files and lookup caches are opened by their UTF-8 names | 3 | 6 |
 | 0040 | [`0040-common-closing-a-log-sink-does-not-turn-a-disabled-log-back-on.patch`](#0040-common-closing-a-log-sink-does-not-turn-a-disabled-log-back-onpatch) | common : closing a log sink does not turn a disabled log back on | 1 | 3 |
 | 0041 | [`0041-common-the-log-scope-of-the-fit-is-safe-for-loads-on-several-threads.patch`](#0041-common-the-log-scope-of-the-fit-is-safe-for-loads-on-several-threadspatch) | common : the log scope of the fit is safe for loads on several threads | 1 | 2 |
-| 0042 | [`0042-common-a-json-schema-whose-bounds-admit-no-value-is-refused.patch`](#0042-common-a-json-schema-whose-bounds-admit-no-value-is-refusedpatch) | common : a JSON schema whose bounds admit no value is refused | 1 | 3 |
+| 0042 | [`0042-common-a-json-schema-whose-bounds-admit-no-value-is-refused.patch`](#0042-common-a-json-schema-whose-bounds-admit-no-value-is-refusedpatch) | common : a JSON schema whose bounds admit no value is refused | 1 | 4 |
 | 0044 | [`0044-llama-fine-tuning-refuses-a-graph-op-without-a-backward-pass.patch`](#0044-llama-fine-tuning-refuses-a-graph-op-without-a-backward-passpatch) | llama : fine-tuning refuses a graph op without a backward pass | 3 | 10 |
 | 0045 | [`0045-common-a-scaled-files-path-is-split-from-its-scale-at-the-last-colon.patch`](#0045-common-a-scaled-files-path-is-split-from-its-scale-at-the-last-colonpatch) | common : a scaled file's path is split from its scale at the last colon | 1 | 3 |
 | 0046 | [`0046-server-a-failed-download-or-load-lets-models-sse-send-its-last-event.patch`](#0046-server-a-failed-download-or-load-lets-models-sse-send-its-last-eventpatch) | server : a failed download or load lets /models/sse send its last event | 3 | 7 |
@@ -672,7 +672,9 @@ compute cannot send the threads down different paths:
 
   ggml_backend_cpu_set_repack_mmid_batched(bool) / ggml_backend_cpu_get_repack_mmid_batched()
   (ggml-cpu.h, and in the CPU backend's get_proc_address table for a GGML_BACKEND_DL build).
-  On by default; GGML_CPU_REPACK_MMID_BATCHED=0 in the environment makes off the initial value.
+  On by default; GGML_CPU_REPACK_MMID_BATCHED=0 in the environment makes off the initial value, as do
+  "false", "off" and "no" in any case (until 2026-11-30 only "0", which left the others on silently;
+  MoeRepackSwitch.TheEnvironmentTurnsItOffWithTheUsualSpellingsOfOff in src/test/cpp/test_moe_repack.cpp).
 
 The batched path: thread 0 lists the experts that got rows and where each one's groups of four
 tokens start in a shared buffer. Every such group is gathered from src1 and quantized interleaved
@@ -1402,8 +1404,15 @@ the server answers as an invalid request -- the way the converter already refuse
 integer ranges do not meet (#31834). A number's bounds are not written into the grammar at all and stay
 as they are.
 
+The schema parser's errors are std::invalid_argument (were std::runtime_error): json_schema_to_grammar
+turned them into an invalid argument, but the specialized chat parsers (Qwen3-Coder, the Harmony formats,
+Gemma 4, ...) read a tool's parameters and a response_format with common_chat_schema_from_json
+themselves, so the same refusal reached the server as a std::runtime_error -- a 500 for a request the
+caller has to correct (measured with a Qwen3-Coder-style template over the attached server).
+
 The guard is CApiStatic.ASchemaWhoseBoundsAdmitNoValueIsRefused and
-CApiStructured.ARequestWithASchemaNoValueSatisfiesIsRefusedAndTheModelGoesOn in
+CApiStructured.ARequestWithASchemaNoValueSatisfiesIsRefusedAndTheModelGoesOn, and for the server's answer
+CApiChatTokens.AToolWhoseParameterBoundsAdmitNoValueIsTheCallersFaultOnEveryRoute, in
 src/test/cpp/test_c_api.cpp.
 
 Drop-check on every bump: read build_array, build_string and build_integer in common/json-schema.cpp --
