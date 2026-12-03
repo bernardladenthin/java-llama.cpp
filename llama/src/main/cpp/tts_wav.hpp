@@ -20,9 +20,7 @@
 namespace jllama_tts {
 
 // Whether a WAV of `samples` 16-bit samples fits the 32-bit sizes of its RIFF header.
-inline bool wav16_fits(size_t samples) {
-    return samples <= (static_cast<size_t>(UINT32_MAX) - 36) / 2;
-}
+inline bool wav16_fits(size_t samples) { return samples <= (static_cast<size_t>(UINT32_MAX) - 36) / 2; }
 
 // Encode float PCM samples (range ~[-1, 1]) as a 16-bit WAV byte stream (returned, not written to a
 // file). Samples are clamped to [-1, 1], scaled by 32767 and rounded, a NaN is 0. With more than one channel the

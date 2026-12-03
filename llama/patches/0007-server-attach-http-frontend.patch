@@ -6,8 +6,9 @@ the host's worker keeps driving the shared server_context and the HTTP routes po
 queue. The attach entry point registers upstream's own server_register_routes() (the route table and
 the GCP shim) plus the instance (non-router) resumable-streaming handlers through
 server_register_stream_routes(), exactly what server_run_instance() registers, so the two entry
-points cannot drift on the endpoint set; it answers /cors-proxy and /tools with 403 (the MCP/tools
-host belongs to a full llama-server), marks ready immediately and blocks in ctx_http.join() until
+points cannot drift on the endpoint set; it answers /cors-proxy, /tools and, since b12901 (#33391), the
+background-task routes /tools/tasks* with 403 (the MCP/tools host belongs to a full llama-server), marks
+ready immediately and blocks in ctx_http.join() until
 llama_server_request_shutdown(). It serves the caller's server_routes rather than a frame-local one:
 server_routes' constructor registers a sleeping-state callback on the model's task queue that
 outlives the attach call. Applies after 0006 (and builds only with it: it uses 0006's
@@ -39,7 +40,7 @@ index 97ad17901..b7a5b84d1 100644
  void llama_server_terminate();
  void llama_server_terminate() {
      if (shutdown_handler) {
-@@ -933,3 +936,103 @@ int llama_server(common_params & params, int argc, char ** argv) {
+@@ -933,3 +936,107 @@ int llama_server(common_params & params, int argc, char ** argv) {
      server_role role;
      return server_run(params, argc, argv, role, opts);
  }
@@ -118,6 +119,10 @@ index 97ad17901..b7a5b84d1 100644
 +    ctx_http.post("/cors-proxy",      ex_wrapper(res_403));
 +    ctx_http.get ("/tools",           ex_wrapper(res_403));
 +    ctx_http.post("/tools",           ex_wrapper(res_403));
++    ctx_http.get ("/tools/tasks/events", ex_wrapper(res_403));
++    ctx_http.get ("/tools/tasks/output", ex_wrapper(res_403));
++    ctx_http.post("/tools/tasks",        ex_wrapper(res_403));
++    ctx_http.del ("/tools/tasks",        ex_wrapper(res_403));
 +
 +    if (!ctx_http.start()) {
 +        SRV_ERR("%s", "exiting due to HTTP server error\n");

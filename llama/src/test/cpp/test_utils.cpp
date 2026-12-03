@@ -21,6 +21,8 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <fstream>
+#include <sstream>
 #include <regex>
 
 // Pull in all utils.hpp definitions.  No JNI headers needed.
@@ -2183,6 +2185,82 @@ TEST(InklingToolCalls, ACallOfAToolThatWasNotOfferedIsReadWithSpacesInItsJson) {
                          R"(unknown_tool<|content_invoke_tool_json|>{"name": "unknown_tool", "args": {"arg1": 1}})" +
                          INKLING_END),
         "unknown_tool", R"({"arg1": 1})");
+}
+
+// ============================================================
+// Olala: channels and XML tool calls with JSON arguments (b12935, #33514)
+//
+//   An Olala turn is a sequence of channels, `<|channel_start|>NAME<|content|>TEXT<|channel_end|>`:
+//   analysis (the reasoning, which the generation prompt opens), final (the answer) and, when the
+//   model calls tools, tools: `<toolcalls><call id="ID"><name>NAME</name><arguments>JSON</arguments>
+//   </call>...</toolcalls>`. Until b12935 no parser knew the format: the call stayed text in the
+//   answer. The template is upstream's own, read from the fetched llama.cpp tree
+//   (models/templates/OVHaiLLM-Olala-v1.0-mini.jinja, the one upstream's test uses).
+// ============================================================
+
+namespace {
+
+std::string olala_template() {
+    std::ifstream in(std::string(JLLAMA_LLAMA_CPP_SOURCE_DIR) + "/models/templates/OVHaiLLM-Olala-v1.0-mini.jinja",
+                     std::ios::binary);
+    std::stringstream text;
+    text << in.rdbuf();
+    return text.str();
+}
+
+common_chat_params olala_params(bool parallel) {
+    const std::string tmpl = olala_template();
+    EXPECT_FALSE(tmpl.empty()) << "the Olala template is not in the fetched llama.cpp tree";
+    common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, tmpl, "");
+    common_chat_msg user;
+    user.role = "user";
+    user.content = "Hey";
+    common_chat_templates_inputs inputs;
+    inputs.messages = {user};
+    inputs.tools = {tool_with_one_argument("special_function", "arg1", "integer"),
+                    tool_with_one_argument("other_function", "arg1", "integer")};
+    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    inputs.parallel_tool_calls = parallel;
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+    inputs.add_generation_prompt = true;
+    inputs.use_jinja = true;
+    return common_chat_templates_apply(tmpls.get(), inputs);
+}
+
+} // namespace
+
+TEST(OlalaToolCalls, ACallInTheToolsChannelIsReadWithItsId) {
+    const common_chat_params params = olala_params(false);
+    EXPECT_EQ(params.thinking_start_tag, "<|channel_start|>analysis<|content|>");
+    const common_chat_msg msg =
+        parse_answer(params, "I'm thinking<|channel_end|><|channel_start|>final<|content|><|channel_end|>"
+                             "<|channel_start|>tools<|content|><toolcalls><call id=\"call_0\"><name>special_function"
+                             "</name><arguments>{\"arg1\": 1}</arguments></call></toolcalls><|channel_end|>");
+    EXPECT_EQ(msg.reasoning_content, "I'm thinking");
+    ASSERT_EQ(msg.tool_calls.size(), 1u) << "content: " << msg.content;
+    EXPECT_EQ(msg.tool_calls[0].name, "special_function");
+    EXPECT_EQ(msg.tool_calls[0].id, "call_0");
+    EXPECT_EQ(json::parse(msg.tool_calls[0].arguments), json::parse(R"({"arg1": 1})"));
+}
+
+TEST(OlalaToolCalls, ParallelCallsOverSeveralLinesAndToolMarkupInTheAnswerIsText) {
+    const common_chat_msg calls =
+        parse_answer(olala_params(true), "<|channel_end|><|channel_start|>tools<|content|><toolcalls>\n"
+                                         "  <call id=\"call_1\">\n    <name>special_function</name>\n"
+                                         "    <arguments>{\"arg1\": 1}</arguments>\n  </call>\n"
+                                         "  <call id=\"call_2\">\n    <name>other_function</name>\n"
+                                         "    <arguments>{\"arg1\": 2}</arguments>\n  </call>\n"
+                                         "</toolcalls><|channel_end|>");
+    ASSERT_EQ(calls.tool_calls.size(), 2u) << "content: " << calls.content;
+    EXPECT_EQ(calls.tool_calls[0].name, "special_function");
+    EXPECT_EQ(calls.tool_calls[1].name, "other_function");
+    EXPECT_EQ(calls.tool_calls[1].id, "call_2");
+
+    const common_chat_msg text = parse_answer(
+        olala_params(false),
+        "<|channel_end|><|channel_start|>final<|content|>Call it like <toolcalls></toolcalls><|channel_end|>");
+    EXPECT_TRUE(text.tool_calls.empty());
+    EXPECT_EQ(text.content, "Call it like <toolcalls></toolcalls>");
 }
 
 // ============================================================

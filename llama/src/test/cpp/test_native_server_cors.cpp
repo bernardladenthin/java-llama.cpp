@@ -158,6 +158,41 @@ TEST(NativeServerCors, AnAllowedOriginListRefusesAForeignHostAndOrigin) {
     EXPECT_EQ(status_of(router.get({{"Origin", "http://127.0.0.1:" + port}})), 200);
 }
 
+TEST(NativeServerCors, AListOfOriginsIsAnsweredWithTheOriginThatAsked) {
+    // b12963 (#33602): Access-Control-Allow-Origin takes one origin, never a list, and a browser refuses
+    // the whole comma-separated value -- which is what a list of origins sent until then, so none of them
+    // could read an answer. The request's own origin is sent back when it is on the list, with
+    // Vary: Origin (a cache must not hand one origin's answer to another), and no header otherwise.
+    cors_router router({"--cors-origins", "http://a.example, http://b.example"});
+    ASSERT_TRUE(router.wait_until_listening());
+
+    for (const char *origin : {"http://a.example", "http://b.example"}) {
+        const httplib::Result asked = router.get({{"Origin", origin}});
+        ASSERT_TRUE(asked);
+        EXPECT_EQ(asked->status, 200);
+        EXPECT_EQ(asked->get_header_value("Access-Control-Allow-Origin"), origin);
+        EXPECT_NE(asked->get_header_value("Vary").find("Origin"), std::string::npos)
+            << "Vary: " << asked->get_header_value("Vary");
+    }
+    // a client without an Origin gets no header, a foreign origin is refused before any header
+    const httplib::Result plain = router.get({});
+    ASSERT_TRUE(plain);
+    EXPECT_EQ(plain->status, 200);
+    EXPECT_FALSE(plain->has_header("Access-Control-Allow-Origin"));
+    EXPECT_EQ(status_of(router.get({{"Origin", "http://evil.example"}})), 403);
+}
+
+TEST(NativeServerCors, AnyOriginWithoutCredentialsIsAnsweredWithTheWildcard) {
+    // the other half of #33602, unchanged by it: `*` without credentials sends `*` itself, with
+    // credentials the origin that asked (a browser refuses `*` there)
+    cors_router router({"--cors-origins", "*", "--no-cors-credentials"});
+    ASSERT_TRUE(router.wait_until_listening());
+    const httplib::Result asked = router.get({{"Origin", "http://evil.example"}});
+    ASSERT_TRUE(asked);
+    EXPECT_EQ(asked->status, 200);
+    EXPECT_EQ(asked->get_header_value("Access-Control-Allow-Origin"), "*");
+}
+
 TEST(NativeServerCors, TheValueLocalhostServesTheSameOriginOnly) {
     cors_router router({"--cors-origins", "localhost"});
     ASSERT_TRUE(router.wait_until_listening());

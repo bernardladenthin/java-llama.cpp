@@ -182,6 +182,25 @@ public class OpenAiCompatServerSpeechTest {
     }
 
     @Test
+    public void ttsReadsRepetitionPenaltyAsAnAliasOfRepeatPenalty() throws IOException {
+        // upstream's /tts schema reads repeat_penalty with repetition_penalty as an alias (b12903, #33439),
+        // repeat_penalty first when both are present
+        FakeSpeech speech = new FakeSpeech();
+        try (OpenAiCompatServer server = server(speech)) {
+            Answer alias = send(server.getPort(), "POST", "/tts", "{\"input\":\"Hi.\",\"repetition_penalty\":1.3}");
+            assertThat(alias.text(), alias.code, is(200));
+            Answer both = send(
+                    server.getPort(),
+                    "POST",
+                    "/tts",
+                    "{\"input\":\"Hi.\",\"repetition_penalty\":1.3,\"repeat_penalty\":1.1}");
+            assertThat(both.text(), both.code, is(200));
+            assertThat(speech.options.get(0).getRepeatPenalty(), is(1.3f));
+            assertThat(speech.options.get(1).getRepeatPenalty(), is(1.1f));
+        }
+    }
+
+    @Test
     public void ttsHandsTheSamplingAndTheSpeakerReferenceToTheEngine() throws IOException {
         FakeSpeech speech = new FakeSpeech();
         byte[] reference = {(byte) 0x52, (byte) 0x00, (byte) 0xFF, (byte) 0x80};

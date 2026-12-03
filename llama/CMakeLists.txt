@@ -366,8 +366,8 @@ endif()
 # hash, every other consumer keeps the number, and the pin check after FetchContent_MakeAvailable
 # asserts that the fetched commit's count IS the number. Clear it once the tag exists;
 # `llama-next-version.sh` says when, and `llama-next-version.sh --resolve b<nnnn>` prints the hash.
-set(JLLAMA_GIT_TAG    b12874)
-set(JLLAMA_GIT_COMMIT "2d48484127dcd5f2b3a48694cb84a123d37982fa")   # the commit the number b12874 names (the commit stays the pin)
+set(JLLAMA_GIT_TAG    b12967)
+set(JLLAMA_GIT_COMMIT "75d911fff3e880fda4d5eadb3bba22bcebbb7293")   # the commit the number b12967 names (the commit stays the pin)
 if(NOT JLLAMA_GIT_TAG MATCHES "^b[0-9]+$")
     message(FATAL_ERROR "JLLAMA_GIT_TAG must be a llama.cpp release number b<nnnn>, got '${JLLAMA_GIT_TAG}'")
 endif()
@@ -1566,6 +1566,9 @@ if(BUILD_TESTING)
         # and the version jllama_api_version() reports.
         JLLAMA_BUILD
         JLLAMA_VERSION_STRING="${JLLAMA_VERSION_RESOLVED}"
+        # upstream's chat templates (models/templates), which test_utils.cpp reads where a parser is chosen by
+        # a template too long to copy
+        JLLAMA_LLAMA_CPP_SOURCE_DIR="${llama.cpp_SOURCE_DIR}"
     )
 
     # gtest_discover_tests runs the freshly built jllama_test executable at build

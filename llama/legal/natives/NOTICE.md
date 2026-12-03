@@ -62,6 +62,6 @@ texts are not needed here.
 | OpenCL-Headers | v2026.05.29 (opencl jars); vcpkg / Ubuntu (openvino jars) | opencl-android-aarch64 + opencl-windows-{x86-64;aarch64} + openvino modules | Apache-2.0 | `opencl-headers` | https://github.com/KhronosGroup/OpenCL-Headers/blob/v2026.05.29/LICENSE |
 | OpenCL-ICD-Loader | v2026.05.29 | linked dynamically only; device/driver provides it; not shipped | Apache-2.0 | `(not shipped)` | - |
 | OpenCL-CLHPP (CL/opencl.hpp via OpenVINO ocl.hpp) | vcpkg opencl port (Windows) / Ubuntu opencl-clhpp-headers (Linux) | openvino modules (version) | Apache-2.0 | `opencl-clhpp` | https://github.com/KhronosGroup/OpenCL-CLHPP/blob/v2026.05.29/LICENSE.txt |
-| OpenVINO runtime headers + ggml-openvino Intel Apache-2.0 files | 2026.4.1 | openvino-linux-x86-64 + openvino-windows-x86-64 | Apache-2.0 | `openvino` | https://github.com/openvinotoolkit/openvino/blob/2026.4.1/LICENSE |
+| OpenVINO runtime headers + ggml-openvino Intel Apache-2.0 files | 2026.5 | openvino-linux-x86-64 + openvino-windows-x86-64 | Apache-2.0 | `openvino` | https://github.com/openvinotoolkit/openvino/blob/2026.5.0/LICENSE |
 | Static libc++ / compiler-rt (Android); system C/C++ runtimes elsewhere | toolchain | Android libraries | Apache-2.0 WITH LLVM-exception / runtime exceptions | `(not shipped)` | - |
 | java-llama.cpp (JNI layer, C API, patches) | this release | all 23 jars + both AARs | MIT | `java-llama.cpp` | https://github.com/bernardladenthin/java-llama.cpp |

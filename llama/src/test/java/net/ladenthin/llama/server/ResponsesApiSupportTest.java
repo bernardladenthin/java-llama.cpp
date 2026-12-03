@@ -359,6 +359,7 @@ public class ResponsesApiSupportTest {
                 "min_p|0.05",
                 "typical_p|0.9",
                 "repeat_penalty|1.1",
+                "repetition_penalty|1.1",
                 "repeat_last_n|32",
                 "top_n_sigma|1.5",
                 "xtc_probability|0.3",

@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**47 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**48 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -69,6 +69,7 @@ match a binary to this page.
 | 0057 | [`0057-server-a-stop-cancels-the-stream-sessions-before-it-waits-for-their-workers.patch`](#0057-server-a-stop-cancels-the-stream-sessions-before-it-waits-for-their-workerspatch) | server : a stop cancels the stream sessions before it waits for their workers | 2 | 3 |
 | 0058 | [`0058-cpp-httplib-the-read-of-a-request-ends-when-the-server-stops.patch`](#0058-cpp-httplib-the-read-of-a-request-ends-when-the-server-stopspatch) | cpp-httplib : the read of a request ends when the server stops | 1 | 2 |
 | 0059 | [`0059-common-the-grammar-keeps-the-first-character-of-a-generation-prompt.patch`](#0059-common-the-grammar-keeps-the-first-character-of-a-generation-promptpatch) | common : the grammar keeps the first character of a generation prompt the vocabulary joins with its space prefix | 1 | 1 |
+| 0060 | [`0060-cpp-httplib-a-request-in-flight-sees-its-connection-closed-when-the-server-stops.patch`](#0060-cpp-httplib-a-request-in-flight-sees-its-connection-closed-when-the-server-stopspatch) | cpp-httplib : a request in flight sees its connection closed when the server stops | 1 | 1 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -199,8 +200,9 @@ the host's worker keeps driving the shared server_context and the HTTP routes po
 queue. The attach entry point registers upstream's own server_register_routes() (the route table and
 the GCP shim) plus the instance (non-router) resumable-streaming handlers through
 server_register_stream_routes(), exactly what server_run_instance() registers, so the two entry
-points cannot drift on the endpoint set; it answers /cors-proxy and /tools with 403 (the MCP/tools
-host belongs to a full llama-server), marks ready immediately and blocks in ctx_http.join() until
+points cannot drift on the endpoint set; it answers /cors-proxy, /tools and, since b12901 (#33391), the
+background-task routes /tools/tasks* with 403 (the MCP/tools host belongs to a full llama-server), marks
+ready immediately and blocks in ctx_http.join() until
 llama_server_request_shutdown(). It serves the caller's server_routes rather than a frame-local one:
 server_routes' constructor registers a sleeping-state callback on the model's task queue that
 outlives the attach call. Applies after 0006 (and builds only with it: it uses 0006's
@@ -1967,4 +1969,36 @@ ServerJsonSchemaIntegrationTest over JNI with the draft model.
 Drop-check on every bump: read the generation-prompt prefill of common_sampler_init in
 common/sampling.cpp -- once a first piece that joins the space prefix with prompt text no longer drops
 that text, drop the patch.
+```
+
+## 0060-cpp-httplib-a-request-in-flight-sees-its-connection-closed-when-the-server-stops.patch
+
+**Files (1):** `vendor/cpp-httplib/httplib.cpp`
+
+The patch's own header, verbatim:
+
+```text
+cpp-httplib : a request in flight sees its connection closed when the server stops
+
+llama-server's handlers wait for their result in server_response_reader::wait_for_all() / next(), polling the
+request's should_stop every second, which server-http.cpp builds from cpp-httplib's Request::is_connection_closed:
+whether the client's socket is still open. Server::stop() closes only the listening socket, and llama-server's
+HTTP stop (server_http_context::join) shuts the thread pool down, which joins the workers. A worker whose client
+was still waiting for a generation without an end therefore held the stop for as long as the generation ran.
+Upstream #33404 (b12900) ends it for a server that runs its own model: stopping the server terminates its result
+queue, and the waiting reader gets "server is shutting down". A server attached to a model that keeps running
+(java-llama.cpp's attach mode, patches/0007) never terminates that queue -- the model is the caller's -- so a
+blocking request with context shift and no token limit held the attached server's stop for ever (measured).
+
+Request::is_connection_closed now also answers true once the server stops (Server::is_stopping(), the listening
+socket gone): the handler stops waiting, its reader cancels the task, and the worker returns. A streamed response
+ends the same way; cpp-httplib's chunked writer already stops asking for chunks then.
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiServer.AStopEndsARequestWhoseClientStillWaitsForItsGeneration
+(a blocking and a streamed endless generation whose client stays connected, then the stop of a classic and of an
+attached server, each in a child process with a deadline). The attached blocking case waited more than 20 s
+without this patch.
+
+Drop-check on every bump: read the `is_connection_closed` lambda of Server::process_request() in
+vendor/cpp-httplib/httplib.cpp -- once it observes the server's stop, drop the patch.
 ```

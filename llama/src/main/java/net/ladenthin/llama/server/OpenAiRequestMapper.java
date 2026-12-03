@@ -261,7 +261,12 @@ final class OpenAiRequestMapper {
     private InferenceParameters applyLlamaCppSampling(InferenceParameters params, JsonNode request) {
         params = withFloat(params, request, "min_p", InferenceParameters::withMinP);
         params = withFloat(params, request, "typical_p", InferenceParameters::withTypicalP);
-        params = withFloat(params, request, "repeat_penalty", InferenceParameters::withRepeatPenalty);
+        // repetition_penalty is upstream's alias (b12903), read when repeat_penalty is absent or null
+        params = withFloat(
+                params,
+                request,
+                request.hasNonNull("repeat_penalty") ? "repeat_penalty" : "repetition_penalty",
+                InferenceParameters::withRepeatPenalty);
         params = withFloat(params, request, "top_n_sigma", InferenceParameters::withTopNSigma);
         params = withFloat(params, request, "xtc_probability", InferenceParameters::withXtcProbability);
         params = withFloat(params, request, "xtc_threshold", InferenceParameters::withXtcThreshold);

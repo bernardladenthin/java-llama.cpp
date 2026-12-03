@@ -10,6 +10,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **`repetition_penalty` as an alias of `repeat_penalty` in `OpenAiCompatServer`**, as llama.cpp's own
+  request schema reads it since b12903 (the name Hugging Face's generation config and vLLM use): the chat
+  and completion routes, `/v1/responses` (passed through to the chat request) and `/tts`.
+  `repeat_penalty` wins when a request names both.
 - **The width of an embedding row in the model meta**: `n_embd_out` of `jllama_model_meta` and
   `ModelMeta.getNEmbdOut()` -- `n_embd`, or the output width of a dense projection the model applies
   after the pooling (a Sentence Transformers BERT since llama.cpp b12863, EmbeddingGemma), which is the
@@ -444,6 +448,47 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b12967** (from b12874, 93 upstream commits; pinned by commit; reached in three steps,
+  b12900, b12935, b12967). Jinja follows Python more closely: `%` takes the sign of the divisor (b12880,
+  #33336), a function is truthy and has no attributes, so `if param['items']` on a tool schema without
+  `items` reads the dict's `items()` as true (b12896, #33419), a `for` loop iterates over a string's
+  characters -- bytes, upstream's FIXME -- instead of failing the template's load (b12907, #33433), and
+  `strip`/`trim` remove Unicode whitespace and take characters of several bytes (b12917, #33461).
+  b12886 (#33403) makes `\p{Lu}` and `\p{Ll}` of a pre-tokenizer regex case-sensitive: Youtu, Tiny Aya
+  and FLINT split camel case into words as HF tokenizers does (GPT-4o's rewritten regex was not affected).
+  b12898 (#32880) loads **Apertus v1.5** (`<arch>.vocab_size_out`: an output layer smaller than the
+  vocabulary, the logits past it padded with -FLT_MAX; such a file failed to load). b12900 (#33404)
+  terminates the server's result queue on a stop, so a classic `NativeServer` no longer waits for a
+  request whose client still waits for an endless generation (the attached server needed `patches/0060`,
+  see "Fixed"). b12901 (#33391) gives the built-in shell tool **background tasks** (`background: true`
+  with an `X-Conversation-Id`, the `background_task` tool, `/tools/tasks*`), which the embedded server
+  stops with everything they started when it stops; an attached server answers the new routes 403 like
+  `/tools` (`patches/0007`). b12903 (#33439) reads `repetition_penalty` as an alias of `repeat_penalty`
+  (see "Added" for the Java server). b12895 (#29497) caps `maxItems` at `minItems` in the grammar
+  builder and refuses `{3,2}` in GBNF; `patches/0042` still refuses such a schema first, by name.
+  b12921 (#33305) replaces the decision models' batch API with pooled spans (`llama_batch_ext_set_pool_span`);
+  the server's decision route is unchanged (`CApiSystemOne` green). b12931 (#32532) moves **RPC to
+  protocol 11.0.0** and has the client ask its server which ops the served device runs
+  (`RPC_CMD_SUPPORTS_OP`) instead of claiming every op -- a served device that lacks an op no longer
+  takes it; both ends need this llama.cpp. b12935 (#33514) adds the **Olala** chat parser (channels,
+  `<toolcalls>` with JSON arguments). b12946 (#33172) makes `ggml_flash_attn_ext` assert that the query's
+  rows are a multiple of 16 bytes -- every real model's head is; two generated projectors with heads of
+  2 and 10 floats were widened (TODO.md). b12963 (#33602) answers a list of `--cors-origins` with the
+  origin that asked and `Vary: Origin` (the whole list before, which browsers refuse). OpenVINO moves to
+  2026.5 with upstream (#33505; both OpenVINO jobs). b12938 (#33485) loads **Ergo** (Amazon-FMR), held by a generated model of its own (`CApiErgo`). Rest: clef-omni (no generator, TODO.md),
+  LFM3 `prism.hadamard` weights, qwen4exp, KV cache SWA cell reuse across sequences (#32309), the
+  KV-rotation node budget, a view initialised after a split on a size-limited buffer type (#25584), BF16
+  refused in `supports_op` where no kernel takes it (#33190), ggml internal ops (#33000), and the CUDA,
+  Vulkan (fp8 and scaled matmul, kv rows in flash attention, SSM_SCAN), Metal, SYCL, OpenCL, WebGPU,
+  Hexagon and HRX backends. Tests, each red before its commit: `CApiTemplate.ModuloLoopsTruthinessAndStripFollowPython`,
+  `CApiTokenizers.ACaseSensitivePreTokenizerSplitsAWordWhereItsCaseChanges`,
+  `CApiApertus.AnOutputLayerSmallerThanTheVocabularyNeverPicksATokenPastIt` (the generator's Apertus,
+  `tiny_model_spec::apertus`), `CApiRequestAliases.RepetitionPenaltyIsAnAliasOfRepeatPenalty`,
+  `CApiServer.AStopEndsARequestWhoseClientStillWaitsForItsGeneration`,
+  `CApiServerTools.ABackgroundTaskOfTheShellToolOutlivesItsCallAndEndsWithTheServer`, the attached
+  server's `/tools/tasks*` stubs, `RpcLoopback.TheDeviceAnswersSupportsOpAsTheServedDeviceDoes`,
+  `OlalaToolCalls` (two, over upstream's template from the fetched tree) and
+  `NativeServerCors.AListOfOriginsIsAnsweredWithTheOriginThatAsked`.
 - **llama.cpp b12874** (from b12859, 15 upstream commits; pinned by commit; reached in three steps,
   b12863, b12867, b12874). b12863 (#33280) loads a **BERT with a Sentence Transformers dense projection**
   (`dense_2.weight` with `bert.embedding_length_out`, applied after the pooling, or to every row without
@@ -1363,6 +1408,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **Stopping an attached `NativeServer` does not wait for a request whose client still waits for its
+  generation** (`patches/0060`). A handler waits for its result polling whether its connection is closed,
+  and the stop of the HTTP server joins its workers; a blocking request with context shift and no token
+  limit kept its worker, and so the stop, for as long as the model generated -- for ever. Upstream ended
+  it at b12900 for a server that runs its own model (the result queue is terminated), not for one
+  attached to a model that keeps running. cpp-httplib's `is_connection_closed` now answers true once the
+  server stops, the handler returns and its task is cancelled.
 - **A chat answer held to a format works on a SentencePiece vocabulary that joins its space prefix with
   the first character of the generation prompt** (`patches/0059`). llama.cpp feeds the template's
   generation prompt to the grammar of a `response_format`, a `json_schema`, a server `--json-schema` or a

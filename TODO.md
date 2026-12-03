@@ -738,6 +738,32 @@ item leaves this section once the round is committed. Duplicates across agents p
     runners have a UTF-8 locale. Decide: fail with a message that names the locale, or document the
     requirement next to the model properties.
 
+- **From the b12874-b12967 bump (2026-12-03)** -- what the bump's tests could not reach, and what is left to
+  decide:
+  - **clef-omni (b12920, #33354) has no generator**: a decision head over Qwen3-VL-MoE, loaded through
+    upstream code no test of ours reaches; it needs a Qwen3-VL-MoE generator and a decision fixture of its
+    type. (Ergo, b12938, got one: `tiny_model_spec::ergo()`, `CApiErgo`.)
+  - **`ggml_flash_attn_ext` aborts the process on a query whose strides are no multiple of 16 bytes**
+    (b12946, #33172, a `GGML_ASSERT` at graph build, not a `supports_op` refusal). Every real model's head is
+    a multiple of 4 floats, so only our generated projectors hit it (the Qwen3-TTS code2wav with heads of 2
+    floats, an audio encoder 20 wide with heads of 10; both widened). A crafted GGUF with an odd head size
+    would end the JVM at load; whether llama.cpp should refuse such a file instead is upstream's to decide,
+    nothing filed.
+  - **Jinja iterates a string by bytes** (b12907, #33433, upstream's FIXME): `{% for c in 'é' %}` gives two
+    pieces of one character, where Python gives one. No CI template iterates over non-ASCII text.
+  - **The KV cache's SWA cell reuse across sequences** (b12891, #32309) is not reached by a test: the
+    server keeps one sequence per slot; sequences that share cells need `llama_memory_seq_cp`, which only
+    the server's prompt-cache restore and speculative paths call. Upstream's `test-kv-cache` holds it.
+  - **RPC protocol 11** (b12931): an `RpcServer` of this release and a `--rpc` client of an older one (or
+    the reverse) refuse each other at HELLO, as at every major protocol bump; both ends need this llama.cpp.
+    The per-op `SUPPORTS_OP` round trips during the first graph reserve are not measured over a real network.
+  - **OpenVINO 2026.5** (#33505): both OpenVINO jobs moved to the archive upstream's release uses
+    (`2026.5.0.23836.73088206582`); the archives could not be fetched from this sandbox (proxy), so the first
+    CI run is the check, as with every OpenVINO bump.
+  - **LFM3 `prism.hadamard` folded weights** (b12884, #33387) and qwen4exp's PLE convolution (b12892, #33380) change
+    loaders of architectures the generator does not write (LFM3's backbone is written, its prism tensors
+    are not).
+
 - **Fine-tuning does not train the token embedding** (measured at b12838, 2026-11-28): llama.cpp
   leaves `token_embd.weight` out of the trained parameters on purpose -- `llama_set_param` in
   `src/llama-context.cpp` returns for it with `// FIXME`, and the call in `opt_init` is commented out

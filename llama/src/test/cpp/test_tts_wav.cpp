@@ -76,10 +76,10 @@ TEST(TtsWav, ClampsAndEncodesSamplesLittleEndian) {
 // false for NaN), and a sample was truncated towards zero where llama.cpp rounds (std::lround).
 TEST(TtsWav, NaNIsSilenceAndSamplesAreRoundedAsLlamaCppRoundsThem) {
     const float lsb = 1.0f / 32767.0f;
-    std::vector<uint8_t> wav = pcm_to_wav16_bytes({std::nanf(""), 0.75f * lsb, -0.75f * lsb, 2.25f * lsb,
-                                                   std::numeric_limits<float>::infinity(),
-                                                   -std::numeric_limits<float>::infinity()},
-                                                  24000);
+    std::vector<uint8_t> wav =
+        pcm_to_wav16_bytes({std::nanf(""), 0.75f * lsb, -0.75f * lsb, 2.25f * lsb,
+                            std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()},
+                           24000);
     auto sample = [&](int i) -> int16_t {
         size_t off = 44 + i * 2;
         return (int16_t)((uint16_t)wav[off] | ((uint16_t)wav[off + 1] << 8));

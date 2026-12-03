@@ -209,9 +209,10 @@ namespace {
 // (a fixed port would collide with parallel jobs on one runner). stop() + the destructor end it.
 class loopback_server {
   public:
-    // Serves the CPU: ggml-rpc's client reports every operation as supported, so a served GPU that
-    // cannot run one aborts the server -- the paravirtual Metal device of the macOS CI runners has
-    // no MUL_MAT. The transport is what these tests are about, not the device behind it.
+    // Serves the CPU: until b12931 ggml-rpc's client reported every operation as supported, so a served
+    // GPU that could not run one aborted the server -- the paravirtual Metal device of the macOS CI
+    // runners has no MUL_MAT. It asks the server since (RPC_CMD_SUPPORTS_OP); the transport is what these
+    // tests are about, not the device behind it.
     loopback_server() {
         devices_ = jllama::rpc::server_devices({"CPU"});
         for (int attempt = 0; attempt < 50 && !listening_; ++attempt) {
@@ -369,6 +370,41 @@ TEST(RpcLoopback, TheSleepOperationRunsOnTheServerAndKeepsItsInput) {
     ggml_backend_buffer_free(buffer);
     ggml_free(ctx);
     ggml_backend_free(rpc);
+}
+
+// b12931 (#32532, protocol 11.0.0): the RPC device asks its server which operations the served
+// device can run (RPC_CMD_SUPPORTS_OP). Until then the client answered every supports_op with true, so
+// the scheduler put an operation on a served device that could not run it and the server aborted --
+// the reason every computing test here serves the CPU. The CPU refuses MUL_MAT_ID over Q4_0 experts
+// with F16 activations (it converts the activations to Q8_0 from F32 or BF16 only), and the RPC device
+// serving the CPU must refuse it too, while it takes the same op with F32 activations.
+TEST(RpcLoopback, TheDeviceAnswersSupportsOpAsTheServedDeviceDoes) {
+    loopback_server server;
+    ASSERT_TRUE(server.listening()) << "no free port found for the loopback RPC server";
+    ggml_backend_reg_t reg = ggml_backend_rpc_add_server(server.endpoint().c_str());
+    ASSERT_NE(reg, nullptr);
+    ASSERT_GE(ggml_backend_reg_dev_count(reg), 1u);
+    ggml_backend_dev_t rpc = ggml_backend_reg_dev_get(reg, 0);
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ASSERT_NE(cpu, nullptr);
+
+    ggml_init_params params = {ggml_tensor_overhead() * 16, nullptr, true};
+    ggml_context *ctx = ggml_init(params);
+    const int64_t k = 64;
+    const int64_t n = 8;
+    const int64_t n_expert = 2;
+    ggml_tensor *experts = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_0, k, n, n_expert);
+    ggml_tensor *ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, 1);
+    ggml_tensor *f32_in = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, 1, 1);
+    ggml_tensor *f16_in = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, k, 1, 1);
+    ggml_tensor *with_f32 = ggml_mul_mat_id(ctx, experts, f32_in, ids);
+    ggml_tensor *with_f16 = ggml_mul_mat_id(ctx, experts, f16_in, ids);
+
+    ASSERT_TRUE(ggml_backend_dev_supports_op(cpu, with_f32));
+    ASSERT_FALSE(ggml_backend_dev_supports_op(cpu, with_f16)) << "the CPU takes F16 activations now: pick another op";
+    EXPECT_TRUE(ggml_backend_dev_supports_op(rpc, with_f32));
+    EXPECT_FALSE(ggml_backend_dev_supports_op(rpc, with_f16)) << "the RPC device claims an op its server refuses";
+    ggml_free(ctx);
 }
 
 TEST(RpcLoopback, StopEndsTheServerAndFreesThePort) {

@@ -681,6 +681,18 @@ public class OpenAiRequestMapperTest {
     }
 
     @Test
+    public void repetitionPenaltyIsAnAliasOfRepeatPenaltyLikeUpstream() throws IOException {
+        // upstream reads repeat_penalty with repetition_penalty as an alias (b12903, #33439), the name
+        // Hugging Face's generation config and vLLM use; repeat_penalty first when both are present.
+        JsonNode alias =
+                mapAndSerialize("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"repetition_penalty\":1.3}");
+        assertThat(alias.path("repeat_penalty").asDouble(), is(closeTo(1.3, 1e-4)));
+        JsonNode both = mapAndSerialize("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+                + "\"repetition_penalty\":1.3,\"repeat_penalty\":1.1}");
+        assertThat(both.path("repeat_penalty").asDouble(), is(closeTo(1.1, 1e-4)));
+    }
+
+    @Test
     public void nPredictWinsOverMaxTokensLikeUpstream() throws IOException {
         // upstream reads n_predict with max_completion_tokens and max_tokens as aliases, n_predict first.
         JsonNode out = mapAndSerialize(

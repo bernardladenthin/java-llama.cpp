@@ -173,8 +173,8 @@ inline constexpr int64_t MAX_TRAINING_CONTEXT = (static_cast<int64_t>(std::numer
         const float decay = cfg.decay_epochs > 0.0f && cfg.decay_epochs < epochs ? cfg.decay_epochs : epochs;
         if (!std::isfinite(halvings / decay)) {
             return "lr_min " + number_text(cfg.lr_min) + " and decay_epochs " + number_text(cfg.decay_epochs) +
-                   " give a learning rate schedule that is not finite: " + number_text(halvings) +
-                   " halvings over " + number_text(decay) + " epochs";
+                   " give a learning rate schedule that is not finite: " + number_text(halvings) + " halvings over " +
+                   number_text(decay) + " epochs";
         }
     }
     if (!(std::isfinite(cfg.weight_decay) && cfg.weight_decay >= 0.0f && cfg.weight_decay <= 1.0f)) {

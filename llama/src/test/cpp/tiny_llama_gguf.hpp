@@ -228,6 +228,9 @@ struct tiny_model_spec {
     // RoPE and heads of head_dim_swa, 0 a full-attention layer without RoPE (NoPE) and heads of head_dim;
     // n_rot_swa (-1: head_dim_swa) is how many dimensions of a sliding-window head RoPE rotates.
     std::vector<uint32_t> swa_pattern = {};
+    // arch "apertus": the output layer's rows, <arch>.vocab_size_out (Apertus v1.5, b12898), when above 0
+    // and below the vocabulary; llama.cpp pads the logits of the tokens past it with -FLT_MAX.
+    int n_vocab_out = 0;
     int head_dim_swa = 0;
     int n_rot_swa = -1;
     // arch "gemma4": the last n_kv_shared layers keep no KV of their own and read the KV of the last
@@ -242,6 +245,17 @@ struct tiny_model_spec {
         tiny_model_spec spec;
         spec.prefix = prefix;
         spec.arch = "qwen3vl";
+        return spec;
+    }
+
+    // Apertus: the llama decoder with a norm on the query and key heads and a feed-forward without a
+    // gate, whose activation is xIELU with its four parameters per layer (written as arrays). With
+    // vocab_out above 0 the output layer covers the first vocab_out tokens only, as Apertus v1.5's.
+    static tiny_model_spec apertus(int vocab_out = 0, const std::string &prefix = "jllama-apertus") {
+        tiny_model_spec spec;
+        spec.prefix = prefix;
+        spec.arch = "apertus";
+        spec.n_vocab_out = vocab_out;
         return spec;
     }
 
@@ -373,6 +387,25 @@ struct tiny_model_spec {
         return spec;
     }
 
+    // Ergo (Amazon-FMR, b12938, #33485): a sliding-window layer with RoPE, a full-attention one without
+    // positions (NoPE), another sliding-window one; norms on the query and key heads, a norm after the attention
+    // and after the feed-forward (sandwich), each residual branch's input multiplied by a learned scale per
+    // channel (attn_resid_scale, ffn_resid_scale); a leading dense block (layer 0, up and down with ReLU^2, no
+    // gate) and behind it four experts with a norm on each expert's output (ffn_post_exp_norm) behind a sigmoid
+    // router with a selection bias, plus a shared expert with a norm of its own. Top-2 routing, 2 kv heads.
+    static tiny_model_spec ergo(int window = 8, const std::string &prefix = "jllama-ergo") {
+        tiny_model_spec spec;
+        spec.prefix = prefix;
+        spec.arch = "ergo";
+        spec.n_layer = 3;
+        spec.n_head_kv = 2;
+        spec.n_expert = 4;
+        spec.n_expert_used = 2;
+        spec.n_swa = window;
+        spec.swa_pattern = {1, 0, 1};
+        return spec;
+    }
+
     // A decision model of type "openjev" (see decision_type).
     static tiny_model_spec decision(const std::string &prefix = "jllama-decision") {
         tiny_model_spec spec;
@@ -412,6 +445,8 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     const bool domyn = spec.arch == "domynedge";
     const bool gemma4 = spec.arch == "gemma4";
     const bool minicpm5 = spec.arch == "minicpm5_moe";
+    const bool apertus = spec.arch == "apertus";
+    const bool ergo = spec.arch == "ergo";
     constexpr int SSM_CONV = 4, SSM_STATE = 8, SSM_DT_RANK = 4;
     constexpr int ZAYA_CONV = 2;         // the only kernel llama.cpp's CCA takes
     const int ZAYA_ROUTER = spec.n_embd; // the router's hidden width, as upstream's own arch test has it
@@ -475,6 +510,17 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         gguf_set_val_f32(g, (a + ".expert_weights_scale").c_str(), 2.0f);
         gguf_set_val_bool(g, (a + ".expert_weights_norm").c_str(), true);
     }
+    if (ergo) {
+        gguf_set_val_u32(g, (a + ".leading_dense_block_count").c_str(), 1);
+        gguf_set_val_u32(g, (a + ".expert_feed_forward_length").c_str(), static_cast<uint32_t>(spec.n_ff));
+        gguf_set_val_u32(g, (a + ".expert_shared_feed_forward_length").c_str(), static_cast<uint32_t>(spec.n_ff));
+        gguf_set_val_f32(g, (a + ".expert_weights_scale").c_str(), 2.0f);
+        gguf_set_val_bool(g, (a + ".expert_weights_norm").c_str(), true);
+        gguf_set_val_u32(g, (a + ".attention.sliding_window").c_str(), static_cast<uint32_t>(spec.n_swa));
+        // the full-attention layers are the ones without RoPE (rope_pattern = the sliding-window pattern)
+        gguf_set_arr_data(g, (a + ".attention.sliding_window_pattern").c_str(), GGUF_TYPE_UINT32,
+                          spec.swa_pattern.data(), spec.swa_pattern.size());
+    }
     if (zaya1) {
         gguf_set_val_u32(g, (a + ".ssm.conv_kernel").c_str(), ZAYA_CONV);
         gguf_set_val_u32(g, (a + ".router_hidden_size").c_str(), ZAYA_ROUTER);
@@ -506,6 +552,18 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         gguf_set_val_u32(g, (a + ".attention.value_length_swa").c_str(), static_cast<uint32_t>(spec.head_dim_swa));
         gguf_set_val_u32(g, (a + ".rope.dimension_count_swa").c_str(), static_cast<uint32_t>(spec.head_dim_swa));
         gguf_set_val_u32(g, (a + ".embedding_length_per_layer_input").c_str(), 0); // no per-layer embeddings
+    }
+    if (apertus) {
+        // xIELU's parameters per layer, from the ranges the real checkpoints have
+        const std::vector<float> alpha_n(n_layer_all, 0.8f), alpha_p(n_layer_all, 0.8f);
+        const std::vector<float> beta(n_layer_all, 0.5f), eps(n_layer_all, -1e-6f);
+        gguf_set_arr_data(g, "xielu.alpha_n", GGUF_TYPE_FLOAT32, alpha_n.data(), alpha_n.size());
+        gguf_set_arr_data(g, "xielu.alpha_p", GGUF_TYPE_FLOAT32, alpha_p.data(), alpha_p.size());
+        gguf_set_arr_data(g, "xielu.beta", GGUF_TYPE_FLOAT32, beta.data(), beta.size());
+        gguf_set_arr_data(g, "xielu.eps", GGUF_TYPE_FLOAT32, eps.data(), eps.size());
+        if (spec.n_vocab_out > 0) {
+            gguf_set_val_u32(g, (a + ".vocab_size_out").c_str(), static_cast<uint32_t>(spec.n_vocab_out));
+        }
     }
     if (spec.n_expert > 0) {
         gguf_set_val_u32(g, (a + ".expert_count").c_str(), static_cast<uint32_t>(spec.n_expert));
@@ -696,8 +754,10 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     ggml_tensor *token_embd = add_random_tensor(g, ctx, rng, "token_embd.weight", {spec.n_embd, n_vocab}, 0.1f);
     add_random_tensor(g, ctx, rng, "output_norm.weight", {spec.n_embd}, 1.0f);
     // cohere2 and gemma4 have no output layer of their own: the token embedding is the output
-    ggml_tensor *output =
-        cohere2 || gemma4 ? token_embd : add_random_tensor(g, ctx, rng, "output.weight", {spec.n_embd, n_vocab}, 0.1f);
+    const int n_output_rows = apertus && spec.n_vocab_out > 0 ? spec.n_vocab_out : n_vocab;
+    ggml_tensor *output = cohere2 || gemma4
+                              ? token_embd
+                              : add_random_tensor(g, ctx, rng, "output.weight", {spec.n_embd, n_output_rows}, 0.1f);
     if (gemma4) {
         // the frequency factors of the full-attention layers' RoPE, one tensor for all: plain RoPE
         ggml_tensor *freqs = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, spec.head_dim / 2);
@@ -827,6 +887,40 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
             add_random_tensor(to, ctx, rng, p + "post_ffw_norm.weight", {spec.n_embd}, 1.0f);
             continue;
         }
+        if (ergo) {
+            add_random_tensor(to, ctx, rng, p + "attn_norm.weight", {spec.n_embd}, 1.0f);
+            add_random_tensor(to, ctx, rng, p + "post_attention_norm.weight", {spec.n_embd}, 1.0f);
+            add_random_tensor(to, ctx, rng, p + "attn_resid_scale.weight", {spec.n_embd}, 1.0f);
+            matrix(to, p + "attn_q.weight", {spec.n_embd, spec.n_head * spec.head_dim});
+            matrix(to, p + "attn_k.weight", {spec.n_embd, spec.n_head_kv * spec.head_dim});
+            matrix(to, p + "attn_v.weight", {spec.n_embd, spec.n_head_kv * spec.head_dim});
+            matrix(to, p + "attn_output.weight", {spec.n_head * spec.head_dim, spec.n_embd});
+            add_random_tensor(to, ctx, rng, p + "attn_q_norm.weight", {spec.head_dim}, 1.0f);
+            add_random_tensor(to, ctx, rng, p + "attn_k_norm.weight", {spec.head_dim}, 1.0f);
+            add_random_tensor(to, ctx, rng, p + "ffn_norm.weight", {spec.n_embd}, 1.0f);
+            add_random_tensor(to, ctx, rng, p + "post_ffw_norm.weight", {spec.n_embd}, 1.0f);
+            add_random_tensor(to, ctx, rng, p + "ffn_resid_scale.weight", {spec.n_embd}, 1.0f);
+            if (il == 0) { // the leading dense block
+                matrix(to, p + "ffn_up.weight", {spec.n_embd, spec.n_ff});
+                matrix(to, p + "ffn_down.weight", {spec.n_ff, spec.n_embd});
+                continue;
+            }
+            add_random_tensor(to, ctx, rng, p + "ffn_gate_inp.weight", {spec.n_embd, spec.n_expert}, 1.0f);
+            add_random_tensor(to, ctx, rng, p + "exp_probs_b.bias", {spec.n_expert}, 0.1f);
+            matrix(to, p + "ffn_up_exps.weight", {spec.n_embd, spec.n_ff, spec.n_expert});
+            matrix(to, p + "ffn_down_exps.weight", {spec.n_ff, spec.n_embd, spec.n_expert});
+            // one norm weight per expert, ones like every other norm
+            ggml_tensor *post_exp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, spec.n_embd, spec.n_expert);
+            for (int64_t i = 0; i < ggml_nelements(post_exp); ++i) {
+                static_cast<float *>(post_exp->data)[i] = 1.0f;
+            }
+            ggml_set_name(post_exp, (p + "ffn_post_exp_norm.weight").c_str());
+            gguf_add_tensor(to, post_exp);
+            matrix(to, p + "ffn_up_shexp.weight", {spec.n_embd, spec.n_ff});
+            matrix(to, p + "ffn_down_shexp.weight", {spec.n_ff, spec.n_embd});
+            add_random_tensor(to, ctx, rng, p + "ffn_post_shexp_norm.weight", {spec.n_embd}, 1.0f);
+            continue;
+        }
         if (qwen3next || qwen35) {
             add_random_tensor(to, ctx, rng, p + "attn_norm.weight", {spec.n_embd}, 1.0f);
             add_random_tensor(to, ctx, rng, p + "post_attention_norm.weight", {spec.n_embd}, 1.0f);
@@ -880,7 +974,7 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
             matrix(to, p + "ffn_down_shexp.weight", {spec.n_ff, spec.n_embd});
             continue;
         }
-        if (hy_v3 || qwen3vl) {
+        if (hy_v3 || qwen3vl || apertus) {
             add_random_tensor(to, ctx, rng, p + "attn_q_norm.weight", {spec.head_dim}, 1.0f);
             add_random_tensor(to, ctx, rng, p + "attn_k_norm.weight", {spec.head_dim}, 1.0f);
         }
@@ -930,7 +1024,9 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
             }
             continue;
         }
-        matrix(to, p + "ffn_gate.weight", {spec.n_embd, spec.n_ff});
+        if (!apertus) { // Apertus's feed-forward has no gate: down(xielu(up x))
+            matrix(to, p + "ffn_gate.weight", {spec.n_embd, spec.n_ff});
+        }
         matrix(to, p + "ffn_up.weight", {spec.n_embd, spec.n_ff});
         matrix(to, p + "ffn_down.weight", {spec.n_ff, spec.n_embd});
     }
@@ -1658,8 +1754,9 @@ inline std::string write_tiny_mmproj_gguf(const std::string &prefix = "jllama-mm
 // chunk (measured at b12493, see CApiAudio): with a stack factor that divides 1500 every shape
 // agrees. With one that does not, llama.cpp counts align(3000, stack) / stack / 2 embeddings before
 // it builds the graph, and the graph pads with GGML_PAD, which rounds by bit mask and is right only
-// for a power of two: a stride a_embd * stack that is none (Ultravox v0.5: 1280 * 8) pads less than
-// a row and keeps the count, one that is (16 * 8) pads a whole row more and aborts the process.
+// for a power of two: a stride a_embd * stack whose masked rounding stays inside the last row
+// (Ultravox v0.5: 1280 * 8, and 20 * 8 or 40 * 8 here) keeps the count, another (16 * 8, also 24 * 8)
+// pads a whole row more and aborts the process.
 inline std::string write_tiny_audio_mmproj_gguf(const std::string &prefix = "jllama-mmproj-audio", int a_embd = 16,
                                                 int stack = 4) {
     const int A_EMBD = a_embd, STACK = stack;
@@ -2895,7 +2992,9 @@ inline std::string write_tiny_qwen3tts_gguf(const std::string &prefix = "jllama-
 // pooling, the projection to one backbone row), which makes the pair clone a voice from a clip.
 inline std::string write_tiny_qwen3tts_mmproj_gguf(const std::string &prefix = "jllama-qwen3tts-mmproj",
                                                    bool speaker_encoder = false) {
-    constexpr int EMBD = 32, CP = 16, CP_HEAD = 8, CP_FF = 32, N_AC = 3, QD = 8, H0 = 16, C1 = 16, W2 = 16, W_HEAD = 2,
+    // W_HEAD is code2wav's head size over llama.cpp's fixed 16 heads: 4 floats at least, since flash attention
+    // asserts that the query's rows are a multiple of 16 bytes (b12946, #33172)
+    constexpr int EMBD = 32, CP = 16, CP_HEAD = 8, CP_FF = 32, N_AC = 3, QD = 8, H0 = 16, C1 = 16, W2 = 16, W_HEAD = 4,
                   W_FF = 32, D0 = 32;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();

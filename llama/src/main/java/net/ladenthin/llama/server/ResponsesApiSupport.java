@@ -72,6 +72,7 @@ final class ResponsesApiSupport {
             "min_p",
             "typical_p",
             "repeat_penalty",
+            "repetition_penalty",
             "repeat_last_n",
             "top_n_sigma",
             "xtc_probability",
