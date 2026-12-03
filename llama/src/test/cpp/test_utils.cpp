@@ -2264,6 +2264,69 @@ TEST(OlalaToolCalls, ParallelCallsOverSeveralLinesAndToolMarkupInTheAnswerIsText
 }
 
 // ============================================================
+// Qwen4: Qwen3-Coder tool calls with a compact thought (b12969, #33626)
+//
+//   Qwen4 writes `<think>` + reasoning + `</think>` + content with no separators, where Qwen3.5 writes
+//   `<think>\n...\n</think>\n\n`; with thinking off its template renders an empty `<think></think>`.
+//   The Qwen3-Coder parser probes the template for that and then opens the thought without a newline
+//   and lets the reasoning budget force the bare `</think>`. Until b12968 the generation prompt was
+//   `<think>\n` and the budget's first end tag `\n</think>`, a newline the model never writes. The
+//   template is upstream's own, read from the fetched llama.cpp tree
+//   (models/templates/Qwen4-35B-A3B.jinja, the one upstream's test uses).
+// ============================================================
+
+namespace {
+
+std::string qwen4_template() {
+    std::ifstream in(std::string(JLLAMA_LLAMA_CPP_SOURCE_DIR) + "/models/templates/Qwen4-35B-A3B.jinja",
+                     std::ios::binary);
+    std::stringstream text;
+    text << in.rdbuf();
+    return text.str();
+}
+
+common_chat_params qwen4_params(bool enable_thinking) {
+    const std::string tmpl = qwen4_template();
+    EXPECT_FALSE(tmpl.empty()) << "the Qwen4 template is not in the fetched llama.cpp tree";
+    common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, tmpl, "");
+    common_chat_msg user;
+    user.role = "user";
+    user.content = "Hey";
+    common_chat_templates_inputs inputs;
+    inputs.messages = {user};
+    inputs.tools = {tool_with_one_argument("special_function", "arg1", "integer")};
+    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+    inputs.enable_thinking = enable_thinking;
+    inputs.add_generation_prompt = true;
+    inputs.use_jinja = true;
+    return common_chat_templates_apply(tmpls.get(), inputs);
+}
+
+bool ends_with(const std::string &text, const std::string &suffix) {
+    return text.size() >= suffix.size() && text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+} // namespace
+
+TEST(Qwen4ToolCalls, TheThoughtOpensAndClosesWithoutANewline) {
+    const common_chat_params params = qwen4_params(true);
+    EXPECT_EQ(params.thinking_start_tag, "<think>");
+    EXPECT_EQ(params.thinking_end_tags, (std::vector<std::string>{"</think>", "<tool_call>"}));
+    EXPECT_EQ(params.generation_prompt, "<|im_start|>assistant\n<think>");
+    EXPECT_TRUE(ends_with(params.prompt.str(), "<|im_start|>assistant\n<think>")) << params.prompt.str();
+
+    const common_chat_msg msg = parse_answer(params, "I'm\nthinking</think>Let me check.<tool_call>\n"
+                                                     "<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n"
+                                                     "</function>\n</tool_call>");
+    EXPECT_EQ(msg.reasoning_content, "I'm\nthinking");
+    EXPECT_EQ(msg.content, "Let me check.");
+    ASSERT_EQ(msg.tool_calls.size(), 1u) << "content: " << msg.content;
+    EXPECT_EQ(msg.tool_calls[0].name, "special_function");
+    EXPECT_EQ(json::parse(msg.tool_calls[0].arguments), json::parse(R"({"arg1": 1})"));
+}
+
+// ============================================================
 // K2 Horizon: a tool call that opens before the thought is closed (b12830, #32993)
 //
 //   K2 Horizon thinks in `<ifm|think>` (high), `<ifm|think_fast>` (medium) or `<ifm|think_faster>`

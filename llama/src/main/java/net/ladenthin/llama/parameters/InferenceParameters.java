@@ -941,8 +941,9 @@ public final class InferenceParameters extends JsonParameters {
 
     /**
      * Returns a new request with the reasoning effort replaced, the OpenAI {@code reasoning_effort} of a
-     * chat request. llama.cpp's chat parser applies it on the chat paths: {@code "none"} turns thinking
-     * off and, since b12624, also reaches a template that renders it as a level of its own; another
+     * chat request. llama.cpp's chat parser applies it on the chat paths: {@code "none"} (and since
+     * b12969 {@code "off"}) turns thinking off and, since b12624, also reaches a template that renders it
+     * as a level of its own; another
      * level becomes the template variable {@code reasoning_effort}, and a level the template raises on
      * is refused as an {@code InvalidRequestException} naming the levels it supports (b12431).
      * {@code ModelMeta.getReasoningEffortLevels()} lists the levels a template renders differently.

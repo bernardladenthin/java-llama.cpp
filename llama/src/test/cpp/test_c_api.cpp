@@ -2250,6 +2250,51 @@ TEST(CApiTemplate, AReasoningEffortOfNoneReachesATemplateThatRendersIt) {
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiTemplate, AReasoningEffortOfOffTurnsThinkingOffLikeNone) {
+    // Since b12969 (#33626) "off" turns thinking off as "none" does. Qwen4's template, upstream's own read
+    // from the fetched llama.cpp tree, knows the efforts xhigh, high, low and off, and refuses "off" next to
+    // enable_thinking=true; until b12968 the server passed "off" on as a level and left thinking on, so the
+    // template raised "Conflicting thinking settings". With thinking off it closes the thought at once.
+    std::ifstream in(std::string(JLLAMA_LLAMA_CPP_SOURCE_DIR) + "/models/templates/Qwen4-35B-A3B.jinja",
+                     std::ios::binary);
+    std::stringstream tmpl;
+    tmpl << in.rdbuf();
+    ASSERT_FALSE(tmpl.str().empty()) << "the Qwen4 template is not in the fetched llama.cpp tree";
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-effort-off");
+    ASSERT_FALSE(path.empty());
+    const std::vector<std::string> args = {"jllama",   "-m",   path, "-c",          "128", "--chat-template",
+                                           tmpl.str(), "-ngl", "0",  "--no-warmup", "-t",  "2"};
+    std::vector<const char *> argv;
+    for (const auto &a : args) {
+        argv.push_back(a.c_str());
+    }
+    jllama_model *model = nullptr;
+    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const auto render = [&](const char *effort) {
+        const json request = {{"messages", json::array({{{"role", "user"}, {"content", "Hi"}}})},
+                              {"reasoning_effort", effort}};
+        Owned prompt;
+        EXPECT_EQ(jllama_apply_template(model, request.dump().c_str(), &prompt.s), JLLAMA_STATUS_OK)
+            << effort << ": " << jllama_last_error();
+        return prompt.s != nullptr ? prompt.str() : std::string();
+    };
+    const auto ends_with = [](const std::string &text, const std::string &suffix) {
+        return text.size() >= suffix.size() && text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
+    };
+    for (const char *off : {"off", "none"}) {
+        const std::string prompt = render(off);
+        EXPECT_TRUE(ends_with(prompt, "<|im_start|>assistant\n<think></think>")) << off << ": " << prompt;
+    }
+    for (const char *thinking : {"low", "high"}) {
+        const std::string prompt = render(thinking);
+        EXPECT_TRUE(ends_with(prompt, "<|im_start|>assistant\n<think>")) << thinking << ": " << prompt;
+    }
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiTemplateStops, ARawCompletionWithMessagesStopsAtTheStopWordsOfTheChatTemplate) {
     // A chat template can add stop strings of its own (upstream's Laguna workaround adds
     // "</assistant>", which the model may spell out as text); the chat paths stop at them. The raw
@@ -2621,6 +2666,49 @@ TEST(CApiReasoningBudget, TheBudgetForcesK2HorizonsCloserAndNotItsCallSection) {
         << jllama_last_error();
     EXPECT_EQ(json::parse(unbounded.str()).at("content").get<std::string>().find("</ifm|think"), std::string::npos)
         << unbounded.str();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiReasoningBudget, TheBudgetForcesQwen4sBareCloserRightAfterTheThought) {
+    // b12969 (#33626): Qwen4 writes its thought as "<think>...</think>" with no newlines, and the Qwen3-Coder
+    // parser, which reads its template, ends the reasoning budget with the bare "</think>" now. Until b12968
+    // the budget forced "\n</think>", a newline the model never writes, after a generation prompt that opened
+    // the thought with "<think>\n". Upstream's own template, read from the fetched llama.cpp tree.
+    std::ifstream in(std::string(JLLAMA_LLAMA_CPP_SOURCE_DIR) + "/models/templates/Qwen4-35B-A3B.jinja",
+                     std::ios::binary);
+    std::stringstream tmpl;
+    tmpl << in.rdbuf();
+    ASSERT_FALSE(tmpl.str().empty()) << "the Qwen4 template is not in the fetched llama.cpp tree";
+    tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-budget-qwen4";
+    spec.eos = 4;
+    spec.n_ctx_train = 512; // the server caps a slot at the training context
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    // the template's system turn alone is some hundred bytes, a token each
+    const std::vector<std::string> args = {"jllama",   "-m",   path, "-c",          "512", "--chat-template",
+                                           tmpl.str(), "-ngl", "0",  "--no-warmup", "-t",  "2"};
+    std::vector<const char *> argv;
+    for (const auto &a : args) {
+        argv.push_back(a.c_str());
+    }
+    jllama_model *model = nullptr;
+    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    Owned prompt;
+    ASSERT_EQ(jllama_apply_template(model, budget_request(1).dump().c_str(), &prompt.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const std::string rendered = prompt.str();
+    ASSERT_GE(rendered.size(), 7u);
+    EXPECT_EQ(rendered.substr(rendered.size() - 7), "<think>") << rendered;
+    Owned completion;
+    ASSERT_EQ(jllama_completions(model, without_prompt_cache(budget_request(0)).dump().c_str(), &completion.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const std::string content = json::parse(completion.str()).at("content").get<std::string>();
+    EXPECT_EQ(content.rfind("</think>", 0), 0u) << completion.str();
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
@@ -16353,6 +16441,40 @@ TEST(CApiTokenizers, AnInkling2VocabularyTakesAWholeWordItHasAsOneTokenWithoutMe
     std::error_code ec;
     std::filesystem::remove(inkling_path, ec);
     std::filesystem::remove(gpt4o_path, ec);
+}
+
+TEST(CApiTokenizers, AQwen4VocabularyTakesAWholeWordItHasAsOneTokenWithoutMerges) {
+    // b12969 (#33626): the pre-tokenizer "qwen4" is Qwen3.5's regex with ignore_merges, as Qwen4's
+    // tiktoken-encoded tokenizer.json says; until b12968 it was unknown and the vocabulary did not load.
+    // No merge builds "hello" or "Ġworld", so "qwen35", the same regex without the flag, spells both
+    // words out byte by byte.
+    const auto write_with_pre = [](const char *pre, const char *prefix) {
+        tiny_model_spec spec;
+        spec.prefix = prefix;
+        spec.pre_tokenizer = pre;
+        spec.unmerged_tokens = {"hello", "\xC4\xA0world"}; // Ġ: GPT-2's byte-level space
+        return write_tiny_llama_gguf(spec);
+    };
+    const std::string qwen4_path = write_with_pre("qwen4", "jllama-bpe-qwen4");
+    const std::string qwen35_path = write_with_pre("qwen35", "jllama-bpe-qwen35");
+    jllama_model *qwen4 = load_tiny(qwen4_path, {});
+    ASSERT_NE(qwen4, nullptr) << jllama_last_error();
+    jllama_model *qwen35 = load_tiny(qwen35_path, {});
+    ASSERT_NE(qwen35, nullptr) << jllama_last_error();
+
+    const std::string text = "hello world";
+    EXPECT_EQ(token_ids(qwen4, text), (std::vector<int>{256, 257}));
+    EXPECT_EQ(token_ids(qwen35, text).size(), text.size()) << "without the flag a word no merge builds is bytes";
+    for (jllama_model *model : {qwen4, qwen35}) {
+        for (const std::string &round_trip : {text, std::string("hello there"), std::string("Hello, World!")}) {
+            EXPECT_EQ(detokenized(model, token_ids(model, round_trip)), round_trip);
+        }
+    }
+    jllama_model_free(qwen4);
+    jllama_model_free(qwen35);
+    std::error_code ec;
+    std::filesystem::remove(qwen4_path, ec);
+    std::filesystem::remove(qwen35_path, ec);
 }
 
 TEST(CApiTokenizers, ACaseSensitivePreTokenizerSplitsAWordWhereItsCaseChanges) {

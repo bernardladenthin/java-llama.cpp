@@ -764,6 +764,24 @@ item leaves this section once the round is committed. Duplicates across agents p
     loaders of architectures the generator does not write (LFM3's backbone is written, its prism tensors
     are not).
 
+- **From the b12967-b12972 bump (2026-12-03)**:
+  - **Qwen4's dense variant (b12969, #33626) has no generator**: `qwen4exp` now loads a layer without
+    experts (`ffn_gate`/`ffn_up`/`ffn_down`, `n_expert` 0, SiLU-gated) and names a 40-layer model 35B-A3B.
+    No generator writes `qwen4exp` at all -- DeepSeek-V4's hyper-connections around every mixer (`hc_*`, two
+    per layer plus the head's), QSA attention with its indexer and compress ratios, the gated-delta-net
+    layers, the optional PLE n-gram table, the MTP block: several hundred lines of generator --, so neither
+    the dense FFN nor the MoE one is reached. What
+    the same commit changed elsewhere is held: the compact-thought parser (`Qwen4ToolCalls`, over upstream's
+    own template), the reasoning budget's bare `</think>` (`CApiReasoningBudget`), `reasoning_effort`
+    `off` (`CApiTemplate`, `ReasoningEffortIntegrationTest`) and the `qwen4` pre-tokenizer
+    (`CApiTokenizers`, a generated BPE vocabulary, not Qwen4's tiktoken one). The parser's new tool-result
+    delimiter `<|im_start|>tool\n`, which a continued message needs, is not reached by our tests.
+  - **RPC alloc sizes (b12971, #33611)** are held by a stand-in server device whose TOP_K size grows with
+    its source (`RpcLoopback.TheAllocSizeOfAnOpIsAskedAgainForALargerSource`); the real growth -- Metal's
+    TOP_K, CUDA's and Metal's FLASH_ATTN_EXT with the KV length -- is not measured over RPC on a GPU. The key
+    now holds the sources' layouts, so a growing KV cache asks the server once per new length (upstream
+    traded that against the overrun); not measured over a real network.
+
 - **Fine-tuning does not train the token embedding** (measured at b12838, 2026-11-28): llama.cpp
   leaves `token_embd.weight` out of the trained parameters on purpose -- `llama_set_param` in
   `src/llama-context.cpp` returns for it with `// FIXME`, and the call in `opt_init` is commented out

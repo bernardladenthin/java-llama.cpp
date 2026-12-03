@@ -14,6 +14,7 @@
 #include "rpc_support.hpp"
 
 #include "ggml-alloc.h"
+#include "ggml-backend-impl.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml-rpc.h"
@@ -213,8 +214,9 @@ class loopback_server {
     // GPU that could not run one aborted the server -- the paravirtual Metal device of the macOS CI
     // runners has no MUL_MAT. It asks the server since (RPC_CMD_SUPPORTS_OP); the transport is what these
     // tests are about, not the device behind it.
-    loopback_server() {
-        devices_ = jllama::rpc::server_devices({"CPU"});
+    loopback_server() : loopback_server(jllama::rpc::server_devices({"CPU"})) {}
+
+    explicit loopback_server(std::vector<ggml_backend_dev_t> devices) : devices_(std::move(devices)) {
         for (int attempt = 0; attempt < 50 && !listening_; ++attempt) {
             // Below every default ephemeral range (Linux from 32768, Windows and macOS from 49152).
             port_ = 20000 +
@@ -404,6 +406,83 @@ TEST(RpcLoopback, TheDeviceAnswersSupportsOpAsTheServedDeviceDoes) {
     ASSERT_FALSE(ggml_backend_dev_supports_op(cpu, with_f16)) << "the CPU takes F16 activations now: pick another op";
     EXPECT_TRUE(ggml_backend_dev_supports_op(rpc, with_f32));
     EXPECT_FALSE(ggml_backend_dev_supports_op(rpc, with_f16)) << "the RPC device claims an op its server refuses";
+    ggml_free(ctx);
+}
+
+namespace {
+
+// A device for the RPC server that runs on the CPU and whose buffer type reports for TOP_K the output plus
+// four bytes per element of its source -- the shape of Metal's TOP_K, whose scratch scales with the source.
+// A CPU server reports ggml_nbytes for every tensor, so only such a device shows what the client caches.
+struct expanding_cpu_device {
+    static size_t get_alloc_size(ggml_backend_buffer_type_t, const ggml_tensor *tensor) {
+        size_t size = ggml_nbytes(tensor);
+        if (tensor->op == GGML_OP_TOP_K && tensor->src[0] != nullptr) {
+            size += static_cast<size_t>(ggml_nelements(tensor->src[0])) * sizeof(float);
+        }
+        return size;
+    }
+
+    static ggml_backend_buffer_type_t get_buffer_type(ggml_backend_dev_t) { return &instance().buft; }
+
+    static ggml_backend_t init_backend(ggml_backend_dev_t, const char *params) {
+        ggml_backend_t backend = ggml_backend_dev_init(instance().cpu, params);
+        if (backend != nullptr) {
+            backend->device = &instance().dev; // the server asks the backend's device for its buffer type
+        }
+        return backend;
+    }
+
+    static expanding_cpu_device &instance() {
+        static expanding_cpu_device device;
+        return device;
+    }
+
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ggml_backend_buffer_type buft{};
+    ggml_backend_device dev{};
+
+  private:
+    expanding_cpu_device() {
+        ggml_backend_buffer_type_t cpu_buft = ggml_backend_dev_buffer_type(cpu);
+        buft.iface = cpu_buft->iface;
+        buft.iface.get_alloc_size = get_alloc_size;
+        buft.device = &dev;
+        buft.context = cpu_buft->context;
+        dev.iface = cpu->iface;
+        dev.iface.get_buffer_type = get_buffer_type;
+        dev.iface.init_backend = init_backend;
+        dev.reg = cpu->reg;
+        dev.context = cpu->context;
+    }
+};
+
+} // namespace
+
+TEST(RpcLoopback, TheAllocSizeOfAnOpIsAskedAgainForALargerSource) {
+    // b12971 (#33611): the client caches the server's alloc size of an op whose size may grow with its
+    // sources (ggml_op_alloc_size_may_expand). The key held the op's own layout only, so a TOP_K over 4096
+    // values got the size cached for one over 64, and the server's compute buffer was overrun (Metal's TOP_K,
+    // CUDA's and Metal's FLASH_ATTN_EXT with the KV length). The key holds the sources' layouts now.
+    expanding_cpu_device &device = expanding_cpu_device::instance();
+    ASSERT_NE(device.cpu, nullptr);
+    loopback_server server(std::vector<ggml_backend_dev_t>{&device.dev});
+    ASSERT_TRUE(server.listening()) << "no free port found for the loopback RPC server";
+    ggml_backend_reg_t reg = ggml_backend_rpc_add_server(server.endpoint().c_str());
+    ASSERT_NE(reg, nullptr);
+    ASSERT_GE(ggml_backend_reg_dev_count(reg), 1u);
+    ggml_backend_buffer_type_t rpc_buft = ggml_backend_dev_buffer_type(ggml_backend_reg_dev_get(reg, 0));
+
+    ggml_init_params params = {ggml_tensor_overhead() * 8, nullptr, true};
+    ggml_context *ctx = ggml_init(params);
+    ggml_tensor *small = ggml_top_k(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64), 4);
+    ggml_tensor *large = ggml_top_k(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4096), 4);
+    ASSERT_EQ(ggml_nbytes(small), ggml_nbytes(large));
+    EXPECT_EQ(ggml_backend_buft_get_alloc_size(rpc_buft, small), ggml_nbytes(small) + 64 * sizeof(float));
+    EXPECT_EQ(ggml_backend_buft_get_alloc_size(rpc_buft, large), ggml_nbytes(large) + 4096 * sizeof(float))
+        << "the size cached for the smaller source came back for the larger one";
+    // the same layout again is answered from the cache, with the same size
+    EXPECT_EQ(ggml_backend_buft_get_alloc_size(rpc_buft, small), ggml_nbytes(small) + 64 * sizeof(float));
     ggml_free(ctx);
 }
 

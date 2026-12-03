@@ -222,8 +222,9 @@ public final class ModelMeta {
      * ignores is left out, and of levels that render the same only the highest is kept, so each entry is
      * a distinct setting worth offering.
      *
-     * <p>A {@code reasoning_effort} of {@code none} also turns thinking off: it reaches the template only
-     * when this list names it, and is dropped otherwise. Another level the template raises on is refused
+     * <p>A {@code reasoning_effort} of {@code none} also turns thinking off, and so does {@code off}
+     * (b12969, Qwen4's word for it): it reaches the template only when this list names it, and is dropped
+     * otherwise. Another level the template raises on is refused
      * as an invalid request naming these levels (b12431).</p>
      *
      * <p>Empty when the template has no reasoning effort ({@link #supportsReasoningEffort()} is

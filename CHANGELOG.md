@@ -448,6 +448,24 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b12972** (from b12967, five upstream commits; pinned by commit). b12969 (#33626) adds
+  **Qwen4**: the Qwen3-Coder parser reads a template that writes its thought as `<think>...</think>` with
+  no newlines, opens the generation prompt with a bare `<think>` and lets the reasoning budget force the
+  bare `</think>` (it forced `\n</think>`, a newline the model never writes); the pre-tokenizer `qwen4`
+  is Qwen3.5's regex with ignore_merges; `reasoning_effort` `off` turns thinking off as `none` does
+  (Qwen4's template raised on it before, since the server passed it on as a level next to thinking on);
+  and `qwen4exp` loads dense layers and names a 40-layer model 35B-A3B (no generator writes `qwen4exp`,
+  TODO.md). b12971 (#33611) keys the RPC client's cache of the server's alloc sizes on the layouts of an
+  op's sources: a size cached for a small source came back for a larger one and overran the server's
+  compute buffer (Metal's TOP_K, CUDA's and Metal's FLASH_ATTN_EXT with the KV length). Rest: gguf-py's
+  endian converter (F64 and integer tensors), the WebUI (one slideshow for every image of a conversation)
+  and a Vulkan subgroup shader for POOL_1D. All patches applied unchanged. Tests, each red before its
+  commit: `Qwen4ToolCalls.TheThoughtOpensAndClosesWithoutANewline` (upstream's template from the fetched
+  tree), `CApiReasoningBudget.TheBudgetForcesQwen4sBareCloserRightAfterTheThought`,
+  `CApiTemplate.AReasoningEffortOfOffTurnsThinkingOffLikeNone`,
+  `CApiTokenizers.AQwen4VocabularyTakesAWholeWordItHasAsOneTokenWithoutMerges` and
+  `RpcLoopback.TheAllocSizeOfAnOpIsAskedAgainForALargerSource` (a stand-in server device whose TOP_K size
+  grows with its source); `ReasoningEffortIntegrationTest` holds `off` over JNI.
 - **llama.cpp b12967** (from b12874, 93 upstream commits; pinned by commit; reached in three steps,
   b12900, b12935, b12967). Jinja follows Python more closely: `%` takes the sign of the divisor (b12880,
   #33336), a function is truthy and has no attributes, so `if param['items']` on a tool schema without
