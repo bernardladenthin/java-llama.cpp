@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**48 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**49 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -70,6 +70,7 @@ match a binary to this page.
 | 0058 | [`0058-cpp-httplib-the-read-of-a-request-ends-when-the-server-stops.patch`](#0058-cpp-httplib-the-read-of-a-request-ends-when-the-server-stopspatch) | cpp-httplib : the read of a request ends when the server stops | 1 | 2 |
 | 0059 | [`0059-common-the-grammar-keeps-the-first-character-of-a-generation-prompt.patch`](#0059-common-the-grammar-keeps-the-first-character-of-a-generation-promptpatch) | common : the grammar keeps the first character of a generation prompt the vocabulary joins with its space prefix | 1 | 1 |
 | 0060 | [`0060-cpp-httplib-a-request-in-flight-sees-its-connection-closed-when-the-server-stops.patch`](#0060-cpp-httplib-a-request-in-flight-sees-its-connection-closed-when-the-server-stopspatch) | cpp-httplib : a request in flight sees its connection closed when the server stops | 1 | 1 |
+| 0061 | [`0061-vendor-stb-image-a-top-down-bmp-is-read-again.patch`](#0061-vendor-stb-image-a-top-down-bmp-is-read-againpatch) | vendor : stb_image reads a top-down BMP again | 1 | 1 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -2001,4 +2002,31 @@ without this patch.
 
 Drop-check on every bump: read the `is_connection_closed` lambda of Server::process_request() in
 vendor/cpp-httplib/httplib.cpp -- once it observes the server's stop, drop the patch.
+```
+
+## 0061-vendor-stb-image-a-top-down-bmp-is-read-again.patch
+
+**Files (1):** `vendor/stb/stb_image.h`
+
+The patch's own header, verbatim:
+
+```text
+vendor : stb_image reads a top-down BMP again
+
+A BMP whose height is negative stores its rows from the top (a top-down DIB, what Windows' clipboard and
+several screenshot tools write). stb_image 2.34 (vendored at b12861, upstream #33337) replaced the two
+"too large" checks of stbi__bmp_load() with one size check, which compares the height against
+STBI_MAX_DIMENSIONS while it is still the unsigned stbi__uint32 the header gave: a negative height is a
+number above 2^31 there, so every top-down BMP was refused as "bad size" -- an image llama.cpp read
+until b12860 (measured with the same file against both headers). stb's own master carries the same line.
+
+The height is compared as the signed number the header holds, as the second half of the same condition
+already does; a height of 0, or one beyond STBI_MAX_DIMENSIONS in either direction, is still refused.
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiVision.ATopDownBmpIsTheSamePictureAsABottomUpOne
+(red over blue stored top-down gives the model the probabilities of the same picture stored bottom-up, and a
+flipped picture others; refused without this patch).
+
+Drop-check on every bump: read the size check at the start of stbi__bmp_load() in vendor/stb/stb_image.h --
+once the height is compared signed, drop the patch.
 ```

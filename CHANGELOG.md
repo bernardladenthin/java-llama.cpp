@@ -448,6 +448,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b12979** (from b12972, seven upstream commits; pinned by commit). CUDA batches the
+  contiguous slices of a concat into one launch (#33463), the OpenCL backend is split into one file per
+  operation (#29354), two Hexagon changes, and the version pairs move (llama.cpp 1.1.1, ggml 1.2.0). Nothing
+  of it runs on the CPU; all patches applied unchanged. The CUDA and OpenCL modules are built by CI and not
+  run on a GPU here (TODO.md).
 - **llama.cpp b12972** (from b12967, five upstream commits; pinned by commit). b12969 (#33626) adds
   **Qwen4**: the Qwen3-Coder parser reads a template that writes its thought as `<think>...</think>` with
   no newlines, opens the generation prompt with a bare `<think>` and lets the reasoning budget force the
@@ -1426,6 +1431,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A top-down BMP is read again** (`patches/0061`). A BMP whose height is negative stores its rows from
+  the top (Windows' clipboard, several screenshot tools). stb_image 2.34, which llama.cpp vendors since
+  b12861, compares that height unsigned against its maximum and refused every such file as "bad size", so a
+  chat or completion request with one was an invalid request. The height is compared signed again; a height
+  of 0 or beyond the maximum is still refused.
 - **Stopping an attached `NativeServer` does not wait for a request whose client still waits for its
   generation** (`patches/0060`). A handler waits for its result polling whether its connection is closed,
   and the stop of the HTTP server joins its workers; a blocking request with context shift and no token

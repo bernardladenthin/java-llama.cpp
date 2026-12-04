@@ -43,6 +43,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -4611,6 +4612,94 @@ TEST_F(CApiVision, AGifOfAnLzwCodeSizeAboveEightAndAJpegWithoutAScanAreRefused) 
     EXPECT_EQ(chat(no_scan, "image/jpeg", &jpeg), JLLAMA_STATUS_INVALID_REQUEST) << jpeg.str();
     Owned again;
     EXPECT_EQ(chat(two, "image/gif", &again), JLLAMA_STATUS_OK) << jllama_last_error();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove_all(no_ffmpeg, ignored);
+}
+
+namespace {
+
+// A 24-bit BMP of one column and two rows, stored in file order (a positive height stores the bottom row
+// first, a negative one the top row), each pixel given as R, G, B.
+std::vector<uint8_t> bmp_1x2(int32_t height, const std::array<uint8_t, 3> &first,
+                             const std::array<uint8_t, 3> &second) {
+    std::vector<uint8_t> b(62, 0);
+    const auto put32 = [&](size_t at, uint32_t v) {
+        for (int i = 0; i < 4; ++i) {
+            b[at + i] = static_cast<uint8_t>(v >> (8 * i));
+        }
+    };
+    b[0] = 'B';
+    b[1] = 'M';
+    put32(2, 62);  // the file size
+    put32(10, 54); // the offset of the pixels
+    put32(14, 40); // BITMAPINFOHEADER
+    put32(18, 1);
+    put32(22, static_cast<uint32_t>(height));
+    b[26] = 1;    // planes
+    b[28] = 24;   // bits per pixel
+    put32(34, 8); // two rows of three bytes, each padded to four
+    const auto pixel = [&](size_t at, const std::array<uint8_t, 3> &rgb) {
+        b[at] = rgb[2]; // a BMP stores blue, green, red
+        b[at + 1] = rgb[1];
+        b[at + 2] = rgb[0];
+    };
+    pixel(54, first);
+    pixel(58, second);
+    return b;
+}
+
+} // namespace
+
+TEST_F(CApiVision, ATopDownBmpIsTheSamePictureAsABottomUpOne) {
+    // A BMP whose height is negative stores its rows from the top. stb_image 2.34 (b12861, #33337) compares
+    // the height unsigned against its maximum and refused every such file as "bad size" (patches/0061);
+    // before that update, and with the patch, it is the picture its rows say. Three 1x2 BMPs, red over blue
+    // stored bottom-up, red over blue stored top-down, and blue over red: the first two give the model the
+    // same probabilities, the third others, so the picture reaches the model. What stb refuses, mtmd hands
+    // to its video decoder, which reads a BMP: the model is loaded with an ffmpeg directory that holds no
+    // ffmpeg, so that a refusal is stb's on every machine.
+    const std::filesystem::path no_ffmpeg = std::filesystem::temp_directory_path() /
+                                            ("jllama-c-api-bmp-no-ffmpeg-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(no_ffmpeg);
+    jllama_model *model = load_tiny(path_, {"--mmproj", mmproj_, "--video-ffmpeg-dir", no_ffmpeg.string()});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    Owned meta;
+    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    const std::string marker = json::parse(meta.str()).value("media_marker", std::string());
+    ASSERT_FALSE(marker.empty());
+    const std::array<uint8_t, 3> red = {255, 0, 0};
+    const std::array<uint8_t, 3> blue = {0, 0, 255};
+    // the probabilities of the first token after the picture
+    const auto seen = [&](const std::vector<uint8_t> &image) {
+        const json request = {
+            {"prompt",
+             {{"prompt_string", "look " + marker + " now"}, {"multimodal_data", json::array({base64_of(image)})}}},
+            {"n_predict", 1},
+            {"n_probs", 8},
+            {"temperature", 0},
+            {"cache_prompt", false}};
+        Owned completion;
+        if (jllama_completions(model, request.dump().c_str(), &completion.s) != JLLAMA_STATUS_OK) {
+            ADD_FAILURE() << jllama_last_error();
+            return json();
+        }
+        return json::parse(completion.str()).at("completion_probabilities").at(0).at("top_logprobs");
+    };
+    const json bottom_up = seen(bmp_1x2(2, blue, red));
+    const json top_down = seen(bmp_1x2(-2, red, blue));
+    const json flipped = seen(bmp_1x2(2, red, blue));
+    ASSERT_EQ(bottom_up.size(), 8u) << bottom_up.dump();
+    ASSERT_EQ(top_down.size(), bottom_up.size()) << top_down.dump();
+    ASSERT_EQ(flipped.size(), bottom_up.size()) << flipped.dump();
+    double largest_difference = 0;
+    for (size_t i = 0; i < bottom_up.size(); ++i) {
+        EXPECT_EQ(top_down.at(i).at("id"), bottom_up.at(i).at("id")) << i;
+        EXPECT_NEAR(top_down.at(i).at("logprob").get<double>(), bottom_up.at(i).at("logprob").get<double>(), 1e-4) << i;
+        largest_difference = std::max(largest_difference, std::abs(flipped.at(i).at("logprob").get<double>() -
+                                                                   bottom_up.at(i).at("logprob").get<double>()));
+    }
+    EXPECT_GT(largest_difference, 1e-3) << flipped.dump() << " / " << bottom_up.dump();
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove_all(no_ffmpeg, ignored);

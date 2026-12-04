@@ -12,7 +12,7 @@
 **Build:**  
 ![Java 8+](https://img.shields.io/badge/Java-8%2B-informational)  
 ![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Android-lightgrey)  
-[![llama.cpp b12972](https://img.shields.io/badge/llama.cpp-%23b12972-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b12972)  
+[![llama.cpp b12979](https://img.shields.io/badge/llama.cpp-%23b12979-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b12979)  
 [![JPMS](https://img.shields.io/badge/JPMS-modular%20JAR-25A162)](https://openjdk.org/projects/jigsaw/)  
 ![JUnit](https://img.shields.io/badge/tested%20with-JUnit6-25A162)  
 [![JSpecify](https://img.shields.io/badge/JSpecify-1.0.1%20%40NullMarked-25A162)](https://jspecify.dev)  
@@ -769,6 +769,11 @@ try (LlamaModel model = new LlamaModel(modelParams)) {
   per second reach the model, each as many prompt tokens as an image of its size;
   `setVideoTimestampInterval(long)` is how often a `[1m05.00s]` timestamp is put between them. A minute
   at the default is 240 images -- size the context for it or lower the rate.
+- **An image the image reader refuses goes to `ffmpeg` too.** llama.cpp hands every media file that is
+  neither audio nor an image stb_image reads to the video decoder, so on a machine with `ffmpeg` a corrupt
+  or exotic image (a GIF stb refuses, say) is read after all, as a video of one frame, and `ffmpeg` parses
+  whatever bytes a client sent. A server that should take images only can name an empty directory with
+  `setVideoFfmpegDir(String)` (`--video-ffmpeg-dir`): a refused image then stays refused.
 - The part is sent as `{"type":"video_url","video_url":{"url":...}}`; llama.cpp reads its own
   `input_video` (`{"data": ...}`) the same way. `OpenAiCompatServer` forwards both and reports
   `modalities.video` in `GET /props`; the LangChain4j adapter maps `VideoContent`.

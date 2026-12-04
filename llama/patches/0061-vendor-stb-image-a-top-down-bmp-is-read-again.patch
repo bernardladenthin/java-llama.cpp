@@ -1,0 +1,31 @@
+vendor : stb_image reads a top-down BMP again
+
+A BMP whose height is negative stores its rows from the top (a top-down DIB, what Windows' clipboard and
+several screenshot tools write). stb_image 2.34 (vendored at b12861, upstream #33337) replaced the two
+"too large" checks of stbi__bmp_load() with one size check, which compares the height against
+STBI_MAX_DIMENSIONS while it is still the unsigned stbi__uint32 the header gave: a negative height is a
+number above 2^31 there, so every top-down BMP was refused as "bad size" -- an image llama.cpp read
+until b12860 (measured with the same file against both headers). stb's own master carries the same line.
+
+The height is compared as the signed number the header holds, as the second half of the same condition
+already does; a height of 0, or one beyond STBI_MAX_DIMENSIONS in either direction, is still refused.
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiVision.ATopDownBmpIsTheSamePictureAsABottomUpOne
+(red over blue stored top-down gives the model the probabilities of the same picture stored bottom-up, and a
+flipped picture others; refused without this patch).
+
+Drop-check on every bump: read the size check at the start of stbi__bmp_load() in vendor/stb/stb_image.h --
+once the height is compared signed, drop the patch.
+
+diff --git a/vendor/stb/stb_image.h b/vendor/stb/stb_image.h
+--- a/vendor/stb/stb_image.h
++++ b/vendor/stb/stb_image.h
+@@ -5603,7 +5603,7 @@
+    if (stbi__bmp_parse_header(s, &info) == NULL)
+       return NULL; // error code already set
+ 
+-   if (s->img_y > STBI_MAX_DIMENSIONS || (int)s->img_y < -STBI_MAX_DIMENSIONS || !s->img_y ||
++   if ((int)s->img_y > STBI_MAX_DIMENSIONS || (int)s->img_y < -STBI_MAX_DIMENSIONS || !s->img_y ||
+        s->img_x > STBI_MAX_DIMENSIONS || s->img_x <= 0) {
+       return stbi__errpuc("bad size","Invalid image dimensions (corrupt?)");
+    }
