@@ -63,7 +63,7 @@ match a binary to this page.
 | 0051 | [`0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twice.patch`](#0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twicepatch) | ggml-cpu : a work buffer that cannot be allocated is not freed twice | 1 | 2 |
 | 0052 | [`0052-mtmd-helper-an-audio-clip-of-fewer-than-two-samples-is-refused.patch`](#0052-mtmd-helper-an-audio-clip-of-fewer-than-two-samples-is-refusedpatch) | mtmd-helper : an audio clip of fewer than two samples is refused, not asserted on | 1 | 1 |
 | 0053 | [`0053-server-an-embedded-server-leaves-the-hosts-backend-alone-when-it-stops.patch`](#0053-server-an-embedded-server-leaves-the-hosts-backend-alone-when-it-stopspatch) | server : an embedded server leaves the host's backend alone when it stops | 1 | 2 |
-| 0054 | [`0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refused.patch`](#0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refusedpatch) | server : a multimodal prompt that ends with its media is refused, not asserted on | 1 | 3 |
+| 0054 | [`0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refused.patch`](#0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refusedpatch) | server : a multimodal prompt that ends with its media is refused, not asserted on | 3 | 7 |
 | 0055 | [`0055-ggml-opt-the-gradient-accumulators-of-a-graph-built-per-step-are-zeroed-every-period.patch`](#0055-ggml-opt-the-gradient-accumulators-of-a-graph-built-per-step-are-zeroed-every-periodpatch) | ggml-opt : the gradient accumulators of a graph built for every step are zeroed every period | 1 | 1 |
 | 0056 | [`0056-ggml-the-gradient-of-a-view-of-a-strided-tensor-lands-on-its-own-elements.patch`](#0056-ggml-the-gradient-of-a-view-of-a-strided-tensor-lands-on-its-own-elementspatch) | ggml : the gradient of a view of a tensor that is not contiguous lands on its own elements | 1 | 1 |
 | 0057 | [`0057-server-a-stop-cancels-the-stream-sessions-before-it-waits-for-their-workers.patch`](#0057-server-a-stop-cancels-the-stream-sessions-before-it-waits-for-their-workerspatch) | server : a stop cancels the stream sessions before it waits for their workers | 2 | 3 |
@@ -1292,9 +1292,11 @@ host that embeds llama.cpp -- a JVM, a server with other models loaded -- answer
 - The n-gram lookup caches of --spec-type ngram-cache (-lcs, -lcd): a static cache that cannot be read,
   or a dynamic one that exists and cannot be read, was GGML_ABORT; common_ngram_cache_load() asserted
   on every short read, so a cache cut short or a file of another kind aborted as well. They throw now:
-  the server logs "failed to initialize speculative decoding context" and runs without that type, as
-  it does for every other speculative type that fails to start. An empty file is an empty cache, as
-  before; a file cut inside an n-gram is refused too (it used to read as the n-grams before the cut).
+  the server logs "failed to initialize speculative decoding context" and runs without speculative
+  decoding, as for any type that fails to start: common_speculative_init() starts every configured type
+  in one call, so a draft model next to such a cache drafts nothing either, and with synthetic draft
+  lengths (--spec-synth-*, has_synth()) the load fails. An empty file is an empty cache, as before; a
+  file cut inside an n-gram is refused too (it used to read as the n-grams before the cut).
 - The dynamic cache is saved when the server stops, with a plain std::ofstream over the file: a save
   cut short (the process killed, a full disk) left the truncated file that aborted the next load. It
   is written beside the file and renamed over it now.
@@ -1818,7 +1820,7 @@ longer free the backend (or upstream leaves that to the caller), drop the patch;
 
 ## 0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refused.patch
 
-**Files (1):** `tools/server/server-common.cpp`
+**Files (3):** `tools/server/server-common.cpp`, `tools/server/server-common.h`, `tools/server/server-decision.cpp`
 
 The patch's own header, verbatim:
 
@@ -1834,12 +1836,17 @@ raw prompt object with a marker at its end did the same. The prompt is refused a
 (std::invalid_argument, answered 400). Token counting (is_placeholder) is left as it was. java-llama.cpp's
 engine refuses such a prompt before it posts a task (jllama_engine.hpp, configure_multimodal_task_impl); this
 patch covers the server's own routes, which a NativeServer serves. Both functions call one check,
-refuse_media_at_the_end(): the chat route tokenizes through the second since b13000.
+refuse_media_at_the_end(): the chat route tokenizes through the second since b13000. The decision code
+(tools/server/server-decision.cpp) tokenizes the media alone and appends the text after them -- the media
+markers of an lfm2-d1-omni prompt, the head of a clef prompt -- so those two calls pass media_may_end, a
+parameter this patch adds to process_mtmd_prompt; until 2026-12-05 the check refused every decision of an
+lfm2-d1-omni model with an image or a clip.
 
 Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp:
 CApiVisionTemplateServer.AnHttpChatPromptThatEndsWithItsMediaIsRefusedAndTheServerGoesOn (an attached server
 answers 400 to such a request and 200 to the same with text after the image; an abort of the test process
-without the patch).
+without the patch). CApiSystemOne.AnLfm2D1OmniDecisionTakesAnImage (a generated lfm2-d1-omni model with the
+random vision projector answers a decision with an image; refused before media_may_end).
 
 Drop-check on every bump: read process_mtmd_prompt, process_mtmd_chat_prompt and the GGML_ASSERT(batch.size() > 0) of update_slots --
 once a prompt ending with media is refused or evaluated without the assertion, drop the patch.

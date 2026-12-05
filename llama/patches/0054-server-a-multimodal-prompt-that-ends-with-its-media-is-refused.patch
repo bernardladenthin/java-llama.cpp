@@ -9,18 +9,23 @@ raw prompt object with a marker at its end did the same. The prompt is refused a
 (std::invalid_argument, answered 400). Token counting (is_placeholder) is left as it was. java-llama.cpp's
 engine refuses such a prompt before it posts a task (jllama_engine.hpp, configure_multimodal_task_impl); this
 patch covers the server's own routes, which a NativeServer serves. Both functions call one check,
-refuse_media_at_the_end(): the chat route tokenizes through the second since b13000.
+refuse_media_at_the_end(): the chat route tokenizes through the second since b13000. The decision code
+(tools/server/server-decision.cpp) tokenizes the media alone and appends the text after them -- the media
+markers of an lfm2-d1-omni prompt, the head of a clef prompt -- so those two calls pass media_may_end, a
+parameter this patch adds to process_mtmd_prompt; until 2026-12-05 the check refused every decision of an
+lfm2-d1-omni model with an image or a clip.
 
 Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp:
 CApiVisionTemplateServer.AnHttpChatPromptThatEndsWithItsMediaIsRefusedAndTheServerGoesOn (an attached server
 answers 400 to such a request and 200 to the same with text after the image; an abort of the test process
-without the patch).
+without the patch). CApiSystemOne.AnLfm2D1OmniDecisionTakesAnImage (a generated lfm2-d1-omni model with the
+random vision projector answers a decision with an image; refused before media_may_end).
 
 Drop-check on every bump: read process_mtmd_prompt, process_mtmd_chat_prompt and the GGML_ASSERT(batch.size() > 0) of update_slots --
 once a prompt ending with media is refused or evaluated without the assertion, drop the patch.
 
 diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
-index af3df2937..c46fb9c97 100644
+index af3df29..e8c379f 100644
 --- a/tools/server/server-common.cpp
 +++ b/tools/server/server-common.cpp
 @@ -1169,6 +1169,17 @@ static void load_mtmd_bitmaps(
@@ -49,11 +54,60 @@ index af3df2937..c46fb9c97 100644
      return server_tokens(chunks, true);
  }
  
-@@ -1270,6 +1282,7 @@ server_tokens process_mtmd_prompt(
+@@ -1246,7 +1258,8 @@ server_tokens process_mtmd_prompt(
+         const std::string & prompt,
+         const std::vector<raw_buffer> & files,
+         const mtmd_helper_init_opt & init_opt,
+-        bool is_placeholder) {
++        bool is_placeholder,
++        bool media_may_end) {
+     // these will be freed upon going out of scope
+     mtmd::bitmaps bitmaps;
+     std::vector<mtmd_helper::video_ptr> videos;
+@@ -1270,6 +1283,9 @@ server_tokens process_mtmd_prompt(
      if (tokenized != 0) {
          throw std::runtime_error("Failed to tokenize prompt");
      }
-+    refuse_media_at_the_end(chunks, is_placeholder); // jllama
++    if (!media_may_end) {
++        refuse_media_at_the_end(chunks, is_placeholder); // jllama
++    }
      auto result = server_tokens(chunks, true);
      return result;
  }
+diff --git a/tools/server/server-common.h b/tools/server/server-common.h
+index 6762730..9a06beb 100644
+--- a/tools/server/server-common.h
++++ b/tools/server/server-common.h
+@@ -339,7 +339,9 @@ server_tokens process_mtmd_prompt(
+                                         const std::string & prompt,
+                                         const std::vector<raw_buffer> & files,
+                                          const mtmd_helper_init_opt & init_opt,
+-                                          bool is_placeholder = false);
++                                          bool is_placeholder = false,
++                                          // jllama: a prompt the caller appends text to may end with its media
++                                          bool media_may_end = false);
+ 
+ // same as process_mtmd_prompt(), but takes the prompt of the chat session
+ // only the session's media markers in COMMON_CHAT_MARK_MEDIA parts are replaced by files
+diff --git a/tools/server/server-decision.cpp b/tools/server/server-decision.cpp
+index bfe4b4a..4e55fec 100644
+--- a/tools/server/server-decision.cpp
++++ b/tools/server/server-decision.cpp
+@@ -1378,7 +1378,7 @@ void server_decision_context::fill_task_d1omni(
+         for (size_t i = 0; i < files.size(); i++) {
+             markers += get_media_marker();
+         }
+-        media = process_mtmd_prompt(mctx, markers, files, init_opt);
++        media = process_mtmd_prompt(mctx, markers, files, init_opt, false, /* media_may_end */ true); // jllama: the text follows
+         for (size_t i = 0; i < media.size(); i++) {
+             if (media[i] == LLAMA_TOKEN_NULL) {
+                 const auto & chunk = media.find_chunk(i);
+@@ -1626,7 +1626,7 @@ void server_decision_context::fill_task_joint(
+         if (head.find(get_media_marker()) == std::string::npos || head.find(CLEF_MARKER) != std::string::npos) {
+             throw invalid;
+         }
+-        task.tokens = process_mtmd_prompt(mctx, head, media, init_opt);
++        task.tokens = process_mtmd_prompt(mctx, head, media, init_opt, false, /* media_may_end */ true); // jllama: the text follows
+         task.decision.span.resize(task.tokens.size(), 0);
+     }
+ 

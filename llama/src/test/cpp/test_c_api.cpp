@@ -7538,10 +7538,12 @@ TEST(CApiBatchSize, AnEmbeddingContextWithAUbatchOfOneTokenLoads) {
 }
 
 TEST(CApiBatchSize, ADecoderWithoutCausalAttentionEvaluatesItsInputAUbatchAtATime) {
-    // Without causal attention a call must fit one ubatch (decode() asserts it), while the context's
-    // batch was --batch-size: the load's memory probe and warmup with -ub 1, and with -b 64 -ub 2 the
-    // first prompt longer than two tokens, ended the process (patches/0036). The batch of such a
-    // context is its ubatch now, and every caller that splits by llama_n_batch() takes it.
+    // Without causal attention a call must fit one ubatch, while the context's batch was --batch-size:
+    // the load's memory probe and warmup with -ub 1, and with -b 64 -ub 2 the first prompt longer than
+    // two tokens, made a call larger than the ubatch -- which ended the process until b12981 (decode()
+    // asserted) and fails the request since b12982 (#30523: decode() returns -1, "non-causal attention
+    // requires n_ubatch >= n_tokens"; patches/0036). The batch of such a context is its ubatch now, and
+    // every caller that splits by llama_n_batch() takes it.
     tiny_model_spec spec;
     spec.prefix = "jllama-c-api-non-causal";
     spec.causal = false;
@@ -8035,6 +8037,50 @@ TEST(CApiSystemOne, ADecisionModelAnswersEveryQuestionType) {
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiSystemOne, AnLfm2D1OmniDecisionTakesAnImage) {
+    // The decision type lfm2-d1-omni reads the score of each option at the mask token before it, and its
+    // prompt starts with the media: server-decision.cpp tokenizes the media markers alone
+    // (process_mtmd_prompt) and appends the tokens of the text after them. patches/0054 refused a prompt
+    // whose last chunk is media inside process_mtmd_prompt, so every decision of such a model with an image
+    // or a clip was refused ("a multimodal prompt must have text after its last media marker") although
+    // the task ends with text. The generator's decoder with the type, a mask token, a template in the
+    // layout the type parses (the media, then the state, the question and the options, each behind the
+    // type's separator and mark), and the random vision projector.
+    tiny_model_spec spec = tiny_model_spec::decision("jllama-c-api-d1omni");
+    spec.decision_type = "lfm2-d1-omni";
+    spec.special = {"<mask>"};
+    spec.mask_token = "<mask>";
+    spec.systemone_template = "{% for m in images %}{{ m }}{% endfor %}{{ sep }}{{ mark_state }}{{ state | tojson }}"
+                              "{{ sep }}{{ mark_question }}{{ instructions | tojson }}"
+                              "{% for o in options %}{{ sep }}{{ mark_option }}<mask>{{ o.key }}{% endfor %}";
+    const std::string path = write_tiny_llama_gguf(spec);
+    const std::string mmproj = write_tiny_mmproj_gguf("jllama-c-api-d1omni-mmproj");
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(mmproj.empty());
+    jllama_model *model = load_tiny(path, {"-c", "1024", "--mmproj", mmproj});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+
+    Owned text_only;
+    ASSERT_EQ(jllama_systemone(model, SYSTEMONE_REQUEST, &text_only.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    const json without = json::parse(text_only.str());
+    ASSERT_EQ(without.at("answers").size(), 3u) << text_only.str();
+
+    json request = json::parse(SYSTEMONE_REQUEST);
+    request["images"] = json::array({std::string("data:image/png;base64,") + TINY_PNG_BASE64});
+    Owned with_image;
+    ASSERT_EQ(jllama_systemone(model, request.dump().c_str(), &with_image.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    const json with = json::parse(with_image.str());
+    ASSERT_EQ(with.at("answers").size(), 3u) << with_image.str();
+    EXPECT_NEAR(sum_of(with.at("answers").at("route").at("probabilities")), 1.0, 1e-4);
+    // the image's four patch embeddings in front of every question's prompt
+    EXPECT_GT(with.at("usage").at("input_tokens").get<int>(), without.at("usage").at("input_tokens").get<int>())
+        << with_image.str();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(mmproj, ignored);
 }
 
 TEST(CApiSystemOne, SpokenInstructionsAreRefusedByEveryModelButLfm3D1OmniWithAudioInput) {
@@ -19632,6 +19678,20 @@ TEST(CApiSleep, ASleepingModelWhoseFileIsGoneIsNotWokenAndAnswersWhenItIsBack) {
     EXPECT_NE(std::string(jllama_last_error()).find(path), std::string::npos) << jllama_last_error();
     Owned meta;
     EXPECT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_ERROR);
+    // the chat paths wake the model inside the parse of their request, which mapped every error to the
+    // caller's fault (JLLAMA_STATUS_INVALID_REQUEST, an HTTP 400) until 2026-12-05: a file that is gone is not
+    const char *const chat = R"({"messages":[{"role":"user","content":"Hello"}],"max_tokens":4})";
+    const char *const raw_chat = R"({"messages":[{"role":"user","content":"Hello"}],"n_predict":4})";
+    Owned chat_refused;
+    EXPECT_EQ(jllama_chat_completions(model, chat, &chat_refused.s), JLLAMA_STATUS_ERROR) << jllama_last_error();
+    EXPECT_NE(std::string(jllama_last_error()).find(path), std::string::npos) << jllama_last_error();
+    int task = -1;
+    EXPECT_EQ(jllama_chat_completions_stream_request(model, chat, &task), JLLAMA_STATUS_ERROR) << jllama_last_error();
+    EXPECT_EQ(jllama_chat_completions_request(model, chat, &task), JLLAMA_STATUS_ERROR) << jllama_last_error();
+    Owned template_refused;
+    EXPECT_EQ(jllama_apply_template(model, chat, &template_refused.s), JLLAMA_STATUS_ERROR) << jllama_last_error();
+    Owned raw_refused;
+    EXPECT_EQ(jllama_completions(model, raw_chat, &raw_refused.s), JLLAMA_STATUS_ERROR) << jllama_last_error();
     std::filesystem::rename(moved, path);
     EXPECT_EQ(greedy_answer(model), expected);
     jllama_model_free(model);
@@ -20750,6 +20810,87 @@ TEST(CApiConcurrency, TwoModelsLoadedAtOnceOnTwoThreadsAnswerAsEachAlone) {
     std::error_code ignored;
     std::filesystem::remove(path_a, ignored);
     std::filesystem::remove(path_b, ignored);
+}
+
+TEST(CApiConcurrency, AQuantizationWhileAnotherThreadLoadsLeavesTheLlamaLoggerWorking) {
+    // A quantization makes the engine's logger llama's logger (keep_llama_log_errors), forwarding to the
+    // logger it finds. While a load on another thread is inside common_fit_params, the logger it finds is the
+    // fit's demoting one (patches/0041), which forwards to the logger the fit saved -- the engine's: the
+    // engine's logger then forwarded to the fit's and the fit's back to the engine's, and the next log line
+    // went round for good -- a loop where the two calls are tail calls, else a stack overflow -- also after
+    // the load: the fit restored the engine's logger, which still forwarded to the fit's. To hit the fit's
+    // scope deterministically, the engine's logger forwards to a hook of this test (what a quantization does
+    // to a logger a host set), which runs on the loading thread for every line of the fit's probe load: the
+    // first line inside the scope quantizes on a second thread and waits for it. The model loaded then
+    // answers, and a second load logs again.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-quantize-during-fit");
+    ASSERT_FALSE(path.empty());
+    const std::string out = path + ".q8_0.gguf";
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    const auto child = [&]() {
+        // the two loggers call each other as tail calls, so an optimised build loops instead of overflowing
+        std::thread([]() {
+            std::this_thread::sleep_for(std::chrono::seconds(60));
+            std::fprintf(stderr, "the llama logger looped for 60 s\n");
+            std::_Exit(5);
+        }).detach();
+        static ggml_log_callback engine_logger = nullptr;
+        static const std::string *in = nullptr;
+        static const std::string *quantized_to = nullptr;
+        static std::atomic<bool> armed{false};  // from the load of this test on
+        static std::atomic<int> quantized{0};   // 0 not yet, 1 inside the fit, 2 refused
+        static std::atomic<int> lines_after{0}; // lines that still reach the hook afterwards
+        in = &path;
+        quantized_to = &out;
+        jllama_model *first = load_tiny(path, {}); // the engine's logger is llama's logger from here on
+        if (first == nullptr) {
+            std::_Exit(2);
+        }
+        jllama_model_free(first);
+        const auto hook = [](ggml_log_level, const char *, void *) {
+            ggml_log_callback now = nullptr;
+            void *now_user_data = nullptr;
+            llama_log_get(&now, &now_user_data);
+            if (quantized.load() == 1) {
+                lines_after.fetch_add(1);
+            }
+            if (armed.load() && now != engine_logger && quantized.load() == 0) { // inside the fit's log scope
+                quantized.store(3);
+                std::thread quantize([]() {
+                    const bool ok =
+                        jllama_quantize(in->c_str(), quantized_to->c_str(), /*Q8_0*/ 7, 1, false) == JLLAMA_STATUS_OK;
+                    quantized.store(ok ? 1 : 2);
+                });
+                quantize.join();
+            }
+        };
+        llama_log_set(hook, nullptr);
+        // outside any scope: the engine's logger becomes llama's again, forwarding to the hook
+        if (jllama_quantize(path.c_str(), out.c_str(), /*Q8_0*/ 7, 1, false) != JLLAMA_STATUS_OK) {
+            std::_Exit(3);
+        }
+        void *ignored_user_data = nullptr;
+        llama_log_get(&engine_logger, &ignored_user_data);
+        armed.store(true);
+        jllama_model *model = load_tiny(path, {});
+        if (model == nullptr) {
+            std::_Exit(4);
+        }
+        const std::string answer = greedy_answer(model, 4);
+        jllama_model_free(model);
+        jllama_model *again = load_tiny(path, {});
+        const bool loaded_again = again != nullptr;
+        jllama_model_free(again);
+        // the lines still reach the logger they went to before (the hook), not only common_log
+        std::fprintf(stderr, "quantized during the fit: %d, answered: %d, loaded again: %d, lines kept: %d\n",
+                     quantized.load(), answer.empty() ? 0 : 1, loaded_again ? 1 : 0, lines_after.load() > 0 ? 1 : 0);
+        std::_Exit(quantized.load() == 1 && !answer.empty() && loaded_again && lines_after.load() > 0 ? 0 : 1);
+    };
+    EXPECT_EXIT(child(), ::testing::ExitedWithCode(0),
+                "quantized during the fit: 1, answered: 1, loaded again: 1, lines kept: 1");
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(out, ignored);
 }
 
 TEST(CApiKvUnified, APerSlotLimitIsTheContextOfEverySlotOfAUnifiedCache) {

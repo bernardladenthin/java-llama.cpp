@@ -182,6 +182,11 @@ struct tiny_model_spec {
     // is the type a plain decoder can be: the answer is the distribution over the label tokens A, B,
     // ... at the end of the prompt, one single-byte token each in this vocabulary.
     std::string decision_type = {};
+    // the "systemone" template of a decision model; empty is the openjev one below
+    std::string systemone_template = {};
+    // a token of `special` declared the vocabulary's mask token (tokenizer.ggml.mask_token_id), which
+    // the decision type lfm2-d1-omni reads its answers at
+    std::string mask_token = {};
     // KV cache scales: one F32 scalar per layer and side (blk.N.attn_k.k_scale, attn_v.v_scale), which
     // an 8-bit float cache (--cache-type-k/-v f8_e4m3) divides K and V by before it stores them and
     // multiplies back in the attention, so the stored values fit the format's range. No other cache
@@ -586,8 +591,10 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         gguf_set_val_str(g, (a + ".decision.type").c_str(), spec.decision_type.c_str());
         // the template gets the raw values of the request; what is no text is written as JSON
         gguf_set_val_str(g, "tokenizer.chat_template.systemone",
-                         "Question: {{ instructions | tojson }}\nState: {{ state | tojson }}\n"
-                         "Options: {{ options | tojson }}\nAnswer: ");
+                         !spec.systemone_template.empty()
+                             ? spec.systemone_template.c_str()
+                             : "Question: {{ instructions | tojson }}\nState: {{ state | tojson }}\n"
+                               "Options: {{ options | tojson }}\nAnswer: ");
     }
     if (!spec.causal) {
         gguf_set_val_bool(g, (a + ".attention.causal").c_str(), false);
@@ -675,6 +682,12 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     }
     tokens.insert(tokens.end(), spec.special.begin(), spec.special.end());
     const int n_vocab = static_cast<int>(tokens.size());
+    if (!spec.mask_token.empty()) {
+        const auto mask = std::find(tokens.begin(), tokens.end(), spec.mask_token);
+        if (mask != tokens.end()) {
+            gguf_set_val_u32(g, "tokenizer.ggml.mask_token_id", static_cast<uint32_t>(mask - tokens.begin()));
+        }
+    }
     token_types.resize(n_vocab, 3);
     if (spec.eos_is_control && !sentencepiece) {
         token_types[spec.eos] = 3;
