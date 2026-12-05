@@ -71,7 +71,7 @@ SPDX-License-Identifier: MIT
 		<hamcrest.version>3.0</hamcrest.version>
 		<jmh.version>1.37</jmh.version>
 		<jcstress.version>0.16</jcstress.version>
-		<lincheck.version>3.7</lincheck.version>
+		<lincheck.version>4.0</lincheck.version>
 		<logcaptor.version>2.13.0</logcaptor.version>
 		<!-- FLOOR GUARD, no longer an active fix. log4j-api / log4j-to-slf4j arrive ONLY as
 		     test-scope transitives of io.github.hakky54:logcaptor. When this pin was added,
