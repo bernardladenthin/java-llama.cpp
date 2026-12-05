@@ -778,11 +778,28 @@ item leaves this section once the round is committed. Duplicates across agents p
   - **Not run on a device**: HIP's Vega20 MMVQ-to-MMQ crossover for speculative verification (#33448, MI50
     gfx906 only). The ROCm modules are built by CI.
   - **No generator for these**, so their changes of b13013 (#33377) are unreached: Qwen4exp's control
-    vectors (#33786), Pixtral's image-break rows and the zero paddings built without uninitialised tensors (a
-    NaN of an earlier graph came out as NaN), Voxtral without average pooling, Soprano decoded in pieces,
+    vectors (#33786), Pixtral's image-break rows built without an uninitialised tensor (a NaN an earlier
+    graph left in the buffer came out as NaN), Voxtral without average pooling, Gemma 4's image cap of 280
+    tokens (1120 before) and Inkling 2 / Muse Glimmer vision's 1024 (4096 before), Soprano decoded in pieces,
     Chatterbox ending at 1000 speech tokens and capping its reference at 10 s, MiniMax Music 3's 200-frame
     window and YuE2's 160 VAE rows per call (the helper tiles within both, so `CApiYuE2` and `CApiMusic3`
     stay green), and VoxCPM2's rows in pieces of 64 (no generator prompt reaches 64 rows).
+  - **Chatterbox's zero paddings** (its flow, speaker-encoder and conditioning graphs) are built without
+    uninitialised tensors since b13013; CI's pair reaches them through `ChatterboxIntegrationTest`, but no
+    case leaves a non-finite value in the reused compute buffer first, so the fix itself is not held.
+  - **Long audio input is chunked since b13013**: the conformer encoder (LFM2-Audio), Parakeet and Muse
+    Spark audio cut a clip into equal chunks of at most 30 s, MiMo audio into 60 s segments (a tail under 3
+    frames dropped), each normalised and encoded on its own (lfm3-d1-omni's spoken instructions are cut to
+    30 s before it, unchanged). No generator or CI pair has these encoders; unmeasured.
+  - **Load memory of capped vision projectors**: Pixtral, LightOnOCR, KimiVL, Gemma 4, Phi4, SenseNova U1,
+    Youtu-VL, PaddleOCR and HunyuanVL warmed up with a smaller image "to avoid OOM" before b13013 and
+    reserve their whole default budget now, and with it the projector's estimate the server adds to the
+    `--fit` target. Unmeasured (no generator of these families); `setImageMaxTokens` lowers it.
+  - **New process-ending assertions on a crafted speech projector** (b13013): Soprano asserts `n_core > 0`
+    at its first synthesis when its convolutions' receptive field reaches about 64 frames, and Muse Spark
+    audio asserts `audio_patch_sizes[i] >= 1` and `hop <= 1 << 20` at load, where a refusal would have
+    let `mtmd_init_from_file` return null. No generator for either; a patch turning them into refusals
+    would need one for its red test.
   - **An LFM3-Audio clip longer than 30 s is encoded in pieces** with the encoder's streaming state (b13013);
     the count is the same and the pieces are meant to join without a seam. Not compared numerically with
     one pass (the generated pair takes a 31 s clip; one pass of b13012 against the pieces of b13015 would

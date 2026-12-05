@@ -714,10 +714,13 @@ llama.cpp resizes by pixel count) scales an image to fit its token budget; one w
 ignores it. Since llama.cpp b13013 most of the former cap an image below what the model
 supports, because the projector reserves its compute buffer once, at load, for the largest image it
 takes -- the Qwen-VL family at 2116 tokens (46 by 46 merged patches) where the model's own limit is
-4096, and the load logs "image max tokens is capped to 2116 by default". `setImageMaxTokens(int)`
-(`--image-max-tokens`) raises the budget again, at the cost of that buffer; `setImageMinTokens(int)`
-sets the floor (Qwen-VL logs a recommendation of 1024 for grounding tasks), and
-`setMtmdBatchMaxTokens(int)` how many image tokens the server encodes at once.
+4096, Gemma 4 at 280 instead of 1120; the load logs "image max tokens is capped to ... by default, the
+model supports up to ...". `setImageMaxTokens(int)` (`--image-max-tokens`) raises the budget again, at
+the cost of that buffer, and a lower value shrinks it: the projectors that warmed up with a smaller image
+before b13013 reserve their whole default budget at load now, which matters on a small GPU or a phone.
+`setImageMinTokens(int)` sets the floor (Qwen-VL logs a recommendation of 1024 for grounding tasks); a
+floor above the default maximum is lowered to it unless `setImageMaxTokens` raises the maximum too.
+`setMtmdBatchMaxTokens(int)` sets how many image tokens the server encodes at once.
 
 On a multi-GPU host the projector can be placed independently of the weights with
 `setMmprojDevice("CUDA1")` (llama.cpp `--mmproj-device`, added upstream in b10541). Exactly one

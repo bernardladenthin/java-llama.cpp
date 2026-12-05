@@ -1778,7 +1778,9 @@ public final class ModelParameters extends CliParameters {
     /**
      * The least number of tokens an image may take ({@code --image-min-tokens}). Read only by vision
      * projectors with a dynamic resolution (Qwen-VL and the others llama.cpp resizes by pixel count);
-     * a fixed-size projector ignores it. Unset, the projector's own minimum applies.
+     * a fixed-size projector ignores it. Unset, the projector's own minimum applies. Since llama.cpp
+     * b13013 a minimum above the projector's default maximum (Qwen-VL: 2116 tokens) is lowered to that
+     * maximum unless {@link #setImageMaxTokens(int)} raises it as well.
      *
      * @param tokens the minimum number of tokens per image; must be positive
      * @return this builder
@@ -1792,12 +1794,14 @@ public final class ModelParameters extends CliParameters {
      * The most tokens an image may take ({@code --image-max-tokens}). Read only by vision projectors
      * with a dynamic resolution; a larger image is scaled down to fit. Since llama.cpp b13013 (#33377)
      * most such projectors cap an image at a default below what the model itself supports -- for the
-     * Qwen-VL family 2116 tokens (46 by 46 merged patches) instead of the model's 4096 -- because the
+     * Qwen-VL family 2116 tokens (46 by 46 merged patches) instead of the model's 4096, Gemma 4 280
+     * instead of 1120, the default differs per family -- because the
      * projector reserves its compute buffer for the largest image once, at load; the load then logs
      * "image max tokens is capped to ... by default, the model supports up to ...". A larger value here
-     * gives large images their full resolution back, at the cost of that buffer. On a model that needs
-     * non-causal attention over an image, the server lowers the value to fit one ubatch
-     * ({@link #setUbatchSize(int)}).
+     * gives large images their full resolution back, at the cost of that buffer, and a smaller one
+     * shrinks the buffer the projector reserves at load. When a model needs non-causal attention over
+     * an image, the server lowers the value to fit one ubatch ({@link #setUbatchSize(int)}); when it
+     * processes the whole prompt in one ubatch, to half of one.
      *
      * @param tokens the maximum number of tokens per image; must be positive
      * @return this builder

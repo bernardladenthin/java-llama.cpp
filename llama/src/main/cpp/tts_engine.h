@@ -72,7 +72,8 @@ void engine_free(tts_engine *engine);
 // again before every synthesis: llama.cpp's server_context sets the logger to common_log_default_callback
 // (the same target, without the capture) whenever one is constructed -- every LlamaModel load, vocab-only
 // and failed ones included, and every NativeServer -- and mtmd_get_memory_usage() swaps in a stub for the
-// length of a server's load.
+// length of a server's load. A model loaded on another thread while a synthesis runs can therefore take
+// the reason of that synthesis' refusal away (its message is then the engine's own); see TODO.md.
 void install_mtmd_logger();
 
 } // namespace jllama_tts

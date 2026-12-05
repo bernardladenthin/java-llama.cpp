@@ -5042,7 +5042,8 @@ TEST(CApiImageCap, AQwenVlImageIsCappedAtTheDefaultTokensUnlessTheOptionRaisesIt
     ASSERT_FALSE(text.empty());
     ASSERT_FALSE(mmproj.empty());
     const std::string image = base64_of(bmp_solid(1504, 1504, {200, 40, 90}));
-    const auto evaluated = [&](const std::vector<std::string> &extra) {
+    const std::string small = base64_of(bmp_solid(64, 64, {200, 40, 90}));
+    const auto evaluated = [&](const std::vector<std::string> &extra, const std::string &picture) {
         std::vector<std::string> args = {"--mmproj", mmproj, "-c", "4096", "-b", "4096", "-ub", "1024"};
         args.insert(args.end(), extra.begin(), extra.end());
         jllama_model *model = load_tiny(text, args);
@@ -5054,7 +5055,7 @@ TEST(CApiImageCap, AQwenVlImageIsCappedAtTheDefaultTokensUnlessTheOptionRaisesIt
         EXPECT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
         const std::string marker = json::parse(meta.str()).value("media_marker", std::string());
         const json request = {
-            {"prompt", {{"prompt_string", "look " + marker + " now"}, {"multimodal_data", json::array({image})}}},
+            {"prompt", {{"prompt_string", "look " + marker + " now"}, {"multimodal_data", json::array({picture})}}},
             {"n_predict", 1},
             {"temperature", 0},
             {"cache_prompt", false}};
@@ -5065,12 +5066,24 @@ TEST(CApiImageCap, AQwenVlImageIsCappedAtTheDefaultTokensUnlessTheOptionRaisesIt
         jllama_model_free(model);
         return n;
     };
-    const int capped = evaluated({});
-    const int raised = evaluated({"--image-max-tokens", "2209"});
-    const int lowered = evaluated({"--image-max-tokens", "1024"});
+    // compared with runs that name the budget, not with literal counts: the 1504-pixel square scaled to the cap
+    // sits on a rounding boundary (46 merged patches a side in llama.cpp's float32 resize, 45 in double)
+    const int capped = evaluated({}, image);
+    const int asked = evaluated({"--image-max-tokens", "2116"}, image);
+    const int raised = evaluated({"--image-max-tokens", "2209"}, image);
+    const int lowered = evaluated({"--image-max-tokens", "1024"}, image);
     ASSERT_GT(capped, 0);
-    EXPECT_EQ(raised - capped, 2209 - 2116) << "the default cap is 46 by 46 merged patches";
-    EXPECT_EQ(capped - lowered, 2116 - 1024) << "32 by 32 merged patches";
+    EXPECT_EQ(capped, asked) << "the default cap is 2116 tokens (46 by 46 merged patches)";
+    EXPECT_GT(raised, capped) << "2209 tokens once the option allows them";
+    EXPECT_LT(lowered, capped);
+    // A minimum above the default cap is lowered to it (set_default_max_tokens clamps image_min_pixels; b13012
+    // scaled the small image up to the 2209 tokens asked for) unless the maximum is raised with it. A 64-pixel
+    // image scaled to 2116 or 2209 tokens is a whole square either way (46 or 47 a side).
+    const int floor_alone = evaluated({"--image-min-tokens", "2209"}, small);
+    const int floor_at_cap = evaluated({"--image-min-tokens", "2116"}, small);
+    const int floor_raised = evaluated({"--image-min-tokens", "2209", "--image-max-tokens", "2209"}, small);
+    EXPECT_EQ(floor_alone, floor_at_cap) << "a 64-pixel image scaled up to the cap, not to the floor";
+    EXPECT_EQ(floor_raised - floor_at_cap, 2209 - 2116) << "and to the floor once the maximum allows it";
     std::error_code ignored;
     std::filesystem::remove(text, ignored);
     std::filesystem::remove(mmproj, ignored);

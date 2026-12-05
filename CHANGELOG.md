@@ -456,12 +456,18 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 - **llama.cpp b13015** (from b13012, three upstream commits; pinned by commit). libmtmd reserves every
   compute graph once, at load, for the largest input it takes (b13013, #33377), and caps what it takes so
   that the reserve stays bounded: most vision projectors with a dynamic resolution now scale an image to a
-  default budget below the model's limit (the Qwen-VL family 2116 tokens instead of 4096, most others as
-  many tokens as 46 x 46 x 4 encoder patches make; `setImageMaxTokens` raises it, see "Added"), and the speech decoders refuse
+  default budget below the model's limit -- the Qwen-VL family 2116 tokens instead of 4096, Gemma 4 280
+  instead of 1120, Inkling 2 and Muse Glimmer vision 1024 instead of 4096, most others as many tokens as
+  46 x 46 x 4 encoder patches make; the load log names the cap -- and an explicit `--image-min-tokens`
+  above that cap is lowered to it unless the maximum is raised too (`setImageMaxTokens`, see "Added"); the
+  projectors that warmed up smaller before reserve their whole default budget at load. The speech
+  decoders refuse
   an utterance longer than their graph -- Kokoro 2048 frames ("split the text or raise the speed", reached
   by a long sentence at a low speed), tiny-voca 512 tokens (not reachable through `TextToSpeech`: the helper
   splits a text at 512 tokens), Chatterbox 1000 speech tokens (it ends there now). LFM3-Audio encodes a
-  clip longer than 30 s in pieces with its streaming state, VoxCPM2, YuE2, Soprano and MiniMax Music 3
+  clip longer than 30 s in pieces with its streaming state, the conformer encoder (LFM2-Audio), Parakeet
+  and Muse Spark audio cut a long clip into chunks of at most 30 s and MiMo
+  audio into 60 s segments, each normalised and encoded on its own, VoxCPM2, YuE2, Soprano and MiniMax Music 3
   decode in bounded pieces, and Pixtral's image-break rows and the zero paddings are built without
   uninitialised tensors (a NaN left by an earlier graph came out as NaN). Qwen4exp applies control
   vectors (#33786), HIP tunes Vega20's MMVQ-to-MMQ crossover (#33448). All patches applied unchanged;
