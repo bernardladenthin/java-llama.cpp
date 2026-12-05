@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**51 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**52 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -33,7 +33,7 @@ match a binary to this page.
 | 0018 | [`0018-ggml-amx-free-the-aligned-buffer.patch`](#0018-ggml-amx-free-the-aligned-bufferpatch) | ggml-cpu(amx): free the AMX weight buffer with ggml_aligned_free(), not free() | 1 | 1 |
 | 0020 | [`0020-ggml-alloc-validate-leafs-before-reusing-an-allocation.patch`](#0020-ggml-alloc-validate-leafs-before-reusing-an-allocationpatch) | ggml-alloc : validate the leafs before reusing a graph's allocation | 1 | 1 |
 | 0021 | [`0021-server-a-slot-file-carries-the-lora-config-its-state-was-computed-with.patch`](#0021-server-a-slot-file-carries-the-lora-config-its-state-was-computed-withpatch) | server : a slot file carries the LoRA config its state was computed with | 1 | 5 |
-| 0022 | [`0022-ggml-cpu-repack-batch-the-tokens-of-an-expert.patch`](#0022-ggml-cpu-repack-batch-the-tokens-of-an-expertpatch) | ggml-cpu : batch the tokens of an expert in the repack MUL_MAT_ID, and hand its work out dynamically | 3 | 7 |
+| 0022 | [`0022-ggml-cpu-repack-batch-the-tokens-of-an-expert.patch`](#0022-ggml-cpu-repack-batch-the-tokens-of-an-expertpatch) | ggml-cpu : batch the tokens of an expert in the repack MUL_MAT_ID, and hand its work out dynamically | 3 | 8 |
 | 0023 | [`0023-ggml-cpu-s390x-variants-build-with-clang-and-a-z13-baseline.patch`](#0023-ggml-cpu-s390x-variants-build-with-clang-and-a-z13-baselinepatch) | ggml-cpu(s390x): CPU variants that build with clang, and a scalar z13 baseline | 3 | 3 |
 | 0024 | [`0024-common-fs-is-directory-reads-utf8.patch`](#0024-common-fs-is-directory-reads-utf8patch) | common: read the directory of --slot-save-path and --media-path as UTF-8 on Windows | 1 | 1 |
 | 0025 | [`0025-server-slot-appendix-reads-utf8.patch`](#0025-server-slot-appendix-reads-utf8patch) | server: open the slot file's checkpoint and draft-state appendix as UTF-8 on Windows | 1 | 4 |
@@ -73,6 +73,7 @@ match a binary to this page.
 | 0061 | [`0061-vendor-stb-image-a-top-down-bmp-is-read-again.patch`](#0061-vendor-stb-image-a-top-down-bmp-is-read-againpatch) | vendor : stb_image reads a top-down BMP again | 1 | 1 |
 | 0062 | [`0062-server-a-task-the-embedding-host-renders-from-a-chat-takes-its-media-from-the-chat-session.patch`](#0062-server-a-task-the-embedding-host-renders-from-a-chat-takes-its-media-from-the-chat-sessionpatch) | server : a task the embedding host renders from a chat takes its media from the chat session | 2 | 2 |
 | 0063 | [`0063-mtmd-the-stacked-audio-frames-are-padded-by-division.patch`](#0063-mtmd-the-stacked-audio-frames-are-padded-by-divisionpatch) | mtmd : the stacked audio frames are padded by division, not by bit mask | 1 | 1 |
+| 0064 | [`0064-common-every-parse-replaces-the-default-dry-sequence-breakers.patch`](#0064-common-every-parse-replaces-the-default-dry-sequence-breakerspatch) | common : every parse replaces the default DRY sequence breakers | 2 | 2 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -411,7 +412,10 @@ address through one new static inline helper, ggml/src/ggml-cpu/arch/x86/prefetc
 sites change from a raw expression to ggml_prefetch_at(&x[ib], sizeof(block_q4_0)) and nothing
 else moves. The helper is header-only and included relatively, so no CMake change is needed.
 
-1. Type -- this breaks the build on a current clang. MSVC declares the intrinsic as
+1. Type -- this broke the build on a current clang until b12525, when upstream cast the four calls
+   to `const char *` itself (#32548); the cast is around the whole expression, so it compiles and
+   keeps the address of defect 2, which is why the patch stays. What follows is the history of that
+   half. MSVC declares the intrinsic as
    `void _mm_prefetch(char const *, int)`. Clang's own xmmintrin.h defines a macro that casts to
    `const void *`, but it sits behind `#ifndef _MSC_VER`: on a *-windows-msvc target clang leaves
    the declaration to Microsoft. Passing `const block_q4_0 *` is then
@@ -429,8 +433,8 @@ else moves. The helper is header-only and included relatively, so no CMake chang
      clang 23.1.3   unpatched -> 4 errors,   no object file         patched -> 0 errors, 0 warnings
 
    (20.1.8 and 23.1.3 locally with MSVC 14.44.35207 headers; 20.1.8 and 22.1.3 on a
-   windows-2025-vs2026 runner, which carries both.) The practical consequence is that
-   -DGGML_CPU_ALL_VARIANTS=ON cannot be built
+   windows-2025-vs2026 runner, which carries both.) The practical consequence until b12525 was that
+   -DGGML_CPU_ALL_VARIANTS=ON could not be built
    with a current plain clang on Windows, because the `sse42` variant compiles this branch: ggml
    passes it -msse4.2 (its `/arch:` branch is behind `if (MSVC)`, false for plain clang), which
    defines __SSSE3__ without __AVX__ and so selects `#elif defined(__SSSE3__)`. It is the only
@@ -725,12 +729,19 @@ The switch is this project's addition, for A/B measurements on a user's own mach
 (LlamaModel.setCpuMoeBatched, jllama_set_cpu_moe_batched, the environment variable); an upstream
 submission would offer the batched path alone.
 
-The guard is src/test/cpp/test_moe_repack.cpp: MUL_MAT_ID over repacked weights of five types (Q8_0,
-repacked on ARM only, among them), with both settings of the switch and 1, 3 and 4 threads, against the
-generic path over the same weights in a plain buffer, for routings that give an expert 0, 1, 3, 4, 15
-and 17 tokens, a slot of -1, one token alone, duplicate expert ids in one token (b12557, #32505) and one
-input row per slot; and the switch is resolved through the CPU backend's
-get_proc_address, so a bump that drops the patch reds the test at once.
+The row map of an expert holds n_ids*ne12 rows, not ne12 (upstream's count, kept by the first form of this
+patch): since b12557 (#32505) a token may name one expert in several of its slots, so an expert can get more
+rows than there are tokens, and the rows past the ne12-th landed on the next expert's -- for the last
+expert past the map, where this patch keeps its state word and upstream's work buffer ends (a heap
+overflow there). work_size() reserves the larger map.
+
+The guard is src/test/cpp/test_moe_repack.cpp: MUL_MAT_ID over repacked weights of eight types (Q8_0, Q5_K
+and Q6_K repacked on ARM only, Q2_K with AVX-512 only), with both settings of the switch and 1, 3 and 4
+threads, against the generic path over the same weights in a plain buffer, for routings that give an
+expert 0, 1, 3, 4, 15 and 17 tokens, a slot of -1, one token alone, duplicate expert ids in one token
+(b12557, #32505), more rows for an expert than there are tokens next to an expert with rows and for the
+last expert (red with the map of ne12 rows per expert), and one input row per slot; and the switch is
+resolved through the CPU backend's get_proc_address, so a bump that drops the patch reds the test at once.
 
 Drop-check on every bump: read forward_mul_mat_id() in ggml/src/ggml-cpu/repack.cpp at the new tag
 -- once upstream calls gemm for an expert's batched rows and hands the work out through
@@ -2123,4 +2134,28 @@ CI's Ultravox pair.
 
 Drop-check on every bump: read build_stack() in tools/mtmd/mtmd-graph.cpp -- once it pads without GGML_PAD
 (or GGML_PAD rounds by division), drop the patch.
+```
+
+## 0064-common-every-parse-replaces-the-default-dry-sequence-breakers.patch
+
+**Files (2):** `common/arg.cpp`, `common/common.h`
+
+The patch's own header, verbatim:
+
+```text
+common : every parse replaces the default DRY sequence breakers
+
+--dry-sequence-breaker clears llama.cpp's default breakers ("\n", ":", "\"", "*") at its first occurrence
+(common/arg.cpp), and the handler remembered that in a static: only the first parse of the process cleared
+them. A second parse with breakers of its own -- in java-llama.cpp every model load after the first, and every
+embedded server start -- kept the defaults in front of them, so DRY sampling also broke at ':' and '\n' where
+the caller had named other breakers. Whether the defaults were cleared now belongs to the parameters of the
+parse (common_params_sampling::dry_sequence_breakers_set, false in a fresh one).
+
+Guard in java-llama.cpp's src/test/cpp/test_model_flags.cpp: DrySequenceBreakers.EveryParseReplacesTheDefaultsWithTheBreakersItNames
+(three rounds of parses with one breaker, two breakers, "none" after a breaker and a breaker after "none": the
+second round and every later one kept the defaults without the patch).
+
+Drop-check on every bump: read the --dry-sequence-breaker handler in common/arg.cpp -- once it no longer keeps
+its state in a static, drop the patch.
 ```

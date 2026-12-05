@@ -28,14 +28,15 @@ or the POSIX read_raw() refuses a read past the end of the file as Windows' does
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -4037,7 +4037,16 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
+@@ -4037,7 +4037,17 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
              LLAMA_LOG_ERROR("%s: failed to restore sequence state\n", __func__);
              return 0;
          }
 -        GGML_ASSERT(nread <= state_size);
-+        // a read past the end of the file is no error in llama_file, on any platform -- the buffered read stops
-+        // short and leaves the rest of the buffer as it was, the direct-I/O read fills it with zeros --
-+        // and counts the whole length, so a truncated file arrives here as a state larger than the file
++        // on POSIX a read past the end of the file is no error in llama_file -- the buffered read stops short
++        // and leaves the rest of the buffer as it was, the direct-I/O read fills it with zeros -- and counts
++        // the whole length, so a truncated file arrives here as a state larger than the file (on Windows
++        // read_raw throws first)
 +        if (nread > state_size) {
 +            LLAMA_LOG_ERROR("%s: the sequence state file is truncated: %zu bytes of state, %zu needed\n", __func__, state_size, nread);
 +            if (memory) {
