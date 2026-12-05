@@ -12777,6 +12777,73 @@ TEST_F(CApi, FinetuneRefusesACorpusShorterThanOneTrainingWindowAndASplitWithoutT
     ASSERT_EQ(finetune(exact, 0.0), JLLAMA_STATUS_OK) << jllama_last_error();
     EXPECT_TRUE(std::filesystem::exists(out));
     std::filesystem::remove(out, ec);
+    // Under a split the minimum holds as many windows as the split needs to leave one to train on: under
+    // the default 0.05 that is two, and the refusal named the one window of a split of 0 -- a corpus of the
+    // size it named was then refused again, for its split (TODO T5).
+    for (const double val_split : {0.05, 0.5, 0.8}) {
+        SCOPED_TRACE(val_split);
+        EXPECT_EQ(finetune("abc", val_split), JLLAMA_STATUS_ERROR);
+        const std::string split_message = jllama_last_error();
+        std::smatch split_need;
+        ASSERT_TRUE(std::regex_search(split_message, split_need, std::regex("need at least ([0-9]+)")))
+            << split_message;
+        const size_t split_minimum = std::stoul(split_need[1].str());
+        EXPECT_GT(split_minimum, minimum);
+        EXPECT_EQ(finetune(std::string(split_minimum - specials - 1, 'a'), val_split), JLLAMA_STATUS_ERROR);
+        EXPECT_NE(std::string(jllama_last_error()).find("too few tokens"), std::string::npos) << jllama_last_error();
+        EXPECT_FALSE(std::filesystem::exists(out));
+        EXPECT_EQ(finetune(std::string(split_minimum - specials, 'a'), val_split), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        EXPECT_TRUE(std::filesystem::exists(out));
+        std::filesystem::remove(out, ec);
+    }
+}
+
+TEST_F(CApi, FinetuneReadsEveryConfigValueAsItsTypeAndNamesTheKeyOfOneThatIsNot) {
+    // The configuration was read with nlohmann's value(), which converts silently: an n_ctx of 4294967552
+    // wrapped to 256 and trained, 2.5 epochs were 2 and `true` 1, a float out of a float's range was cast
+    // (undefined), and a value of the wrong type was refused without naming its key (TODO T4).
+    const std::string out = path_ + ".typed-config.gguf";
+    std::error_code ec;
+    std::filesystem::remove(out, ec);
+    const auto finetune = [&out](json changes) {
+        json config = {{"model_path", path_},   {"training_text", training_corpus(24)},
+                       {"output_path", out},    {"epochs", 1},
+                       {"learning_rate", 1e-4}, {"n_ctx", 64},
+                       {"n_gpu_layers", 0},     {"val_split", 0.0}};
+        for (auto it = changes.begin(); it != changes.end(); ++it) {
+            config[it.key()] = it.value();
+        }
+        const jllama_status status = jllama_finetune(config.dump().c_str());
+        return std::make_pair(status, std::string(status == JLLAMA_STATUS_OK ? "" : jllama_last_error()));
+    };
+    const std::vector<std::pair<json, std::string>> refusals = {
+        {{{"n_ctx", 4294967552ull}}, "n_ctx must be an integer"},
+        {{{"n_ctx", -4294967296ll}}, "n_ctx must be an integer"},
+        {{{"epochs", 2.5}}, "epochs must be an integer"},
+        {{{"epochs", true}}, "epochs must be an integer"},
+        {{{"epochs", "2"}}, "epochs must be an integer"},
+        {{{"n_batch", 1.0}}, "n_batch must be an integer"},
+        {{{"optimizer", "sgd"}}, "optimizer must be an integer"},
+        {{{"learning_rate", 1e300}}, "learning_rate must be a number"},
+        {{{"learning_rate", "1e-4"}}, "learning_rate must be a number"},
+        {{{"val_split", false}}, "val_split must be a number"},
+        {{{"model_path", 5}}, "model_path must be a string"},
+        {{{"training_text", json::array({"a"})}}, "training_text must be a string"},
+    };
+    for (const auto &[changes, reason] : refusals) {
+        SCOPED_TRACE(changes.dump());
+        const auto [status, error] = finetune(changes);
+        EXPECT_EQ(status, JLLAMA_STATUS_ERROR);
+        EXPECT_NE(error.find(reason), std::string::npos) << error;
+        EXPECT_FALSE(std::filesystem::exists(out));
+        std::filesystem::remove(out, ec);
+    }
+    // an integer where a float is read is a number like any other, and a key set to null is unset
+    EXPECT_EQ(finetune({{"learning_rate", 1}, {"weight_decay", 0}, {"lr_min", nullptr}}).first, JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_TRUE(std::filesystem::exists(out));
+    std::filesystem::remove(out, ec);
 }
 
 TEST_F(CApi, TheLogCallbackSeesTheServersLinesAndNullFlushesSynchronously) {
@@ -15244,6 +15311,15 @@ TEST(CApiRpc, APortOutOfRangeIsRefusedAndAServerThatNeverListenedIsAnError) {
     EXPECT_NE(std::string(jllama_last_error()).find("did not listen"), std::string::npos) << jllama_last_error();
     // a port another socket listens on
     httplib::Server taken;
+#ifdef _WIN32
+    // Windows lets a socket with SO_REUSEADDR -- ggml-rpc's -- bind a port an active listener holds, unless the
+    // listener took it with SO_EXCLUSIVEADDRUSE: the serve then listened and blocked, and the test with it
+    taken.set_socket_options([](socket_t sock) {
+        BOOL exclusive = TRUE;
+        setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char *>(&exclusive),
+                   sizeof(exclusive));
+    });
+#endif
     const int port = taken.bind_to_any_port("127.0.0.1");
     ASSERT_GT(port, 0);
     std::thread listening([&taken]() { taken.listen_after_bind(); });
