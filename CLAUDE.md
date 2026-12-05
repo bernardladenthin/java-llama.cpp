@@ -209,7 +209,8 @@ measurements behind the Windows step are in `docs/handover/local-agent-report-b1
   shared) whose only consumer here is the server code compiled into `jllama`. `common/` reads the
   build-info values (`b<number>-<hash>`, compiler, target) and the version pair from the root's
   directory scope, which is not visible from ours, so the configure sets them itself from the
-  fetched tree (or from the archived tree's patch stamp, see "Source archive"). `mtmd` is added in
+  fetched tree (or from the archived tree's patch stamp, see "Source archive"; a shallow clone takes the
+  pin's number, see there too). `mtmd` is added in
   its own block as before, shared in this build (`libmtmd.so`, `mtmd.h`). Both are unversioned like
   ggml and get the `$ORIGIN` run path; the configure refuses a `llama`/`mtmd` that came out static or
   a `llama-common`/`cpp-httplib` that came out shared (one more file to ship). On the static
@@ -1687,9 +1688,11 @@ used to exist only transiently in each build job's `_deps/`. Two jobs of `publis
   aborted on `0001`, carried until b12014, whose region `0006`/`0007` rewrote). The two build-info writers read the commit
   from the stamp when `.git` is absent (`jllama_archived_llama_commit` in `llama/CMakeLists.txt`), so
   `llama_build_info()` and `jllama-build.txt` of an archive build name `b<nnnn>-<commit>` rather than
-  `unknown`. A shallow clone (`.git/shallow`, e.g. a `git clone --depth 1` handed in the same way) gets
-  the same treatment: its commit count is the clone's depth, so the number comes from `JLLAMA_GIT_TAG` and
-  the commit from its HEAD (before it, `llama_build_info()` read `b1-<hash>` and the Java pin test failed).
+  `unknown`. A shallow clone (git's `rev-parse --is-shallow-repository`, so a worktree counts too; e.g. a
+  patched `git clone --depth 1` handed in the same way) gets the same treatment: its commit count is the
+  clone's depth, so the number comes from `JLLAMA_GIT_TAG` and the commit from its HEAD, and the pin check
+  compares that HEAD with `JLLAMA_GIT_COMMIT` instead of counting, so a shallow tree of another commit fails
+  the configure (before 2026-12-05 `llama_build_info()` read `b1-<hash>` there and the pin check skipped it).
 - The publish jobs sign the archive with the release key (`gpg --detach-sign --armor`, the key
   `setup-java` imported, the same passphrase name as maven-gpg) and collect it next to the Maven
   artifacts: a GitHub-only file of the signed publication, so the gate verifies its signature and
@@ -2101,7 +2104,8 @@ To change the llama.cpp version, update the following **four** files (and re-ver
    number names -- `llama-next-version.sh --resolve b<nnnn>` prints it. Only the two fetches
    (`FetchContent`, the `build-webui` checkout) read the hash; `jllama-build.txt`, the loader,
    `LlamaCppVersion`, README and this file keep the number, and the configure asserts that the
-   fetched commit's `git rev-list --count` is the number (upstream's own tag-numbering rule, and
+   fetched commit's `git rev-list --count` is the number (for a shallow clone, whose count is its
+   depth, that its HEAD is the pinned commit; upstream's own tag-numbering rule, and
    also how llama.cpp's `build-info` derives `b<nnnn>-<commit>` -- so the Java pin check holds
    against a virtual number too). **Keep `JLLAMA_GIT_COMMIT` after upstream publishes the tag**: a
    tag name is a moving reference, so the commit is the pin and the tag only the display name, and

@@ -454,9 +454,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
 - **llama.cpp b13016** (from b13015, one upstream commit; pinned by commit). The locals of the CPU's FP8
-  E4M3 dot product (the x86 kernel of b13008, #33714) are declared inside its AVX guard, so a non-AVX x86
-  build (the `x64` and `sse42` CPU modules) no longer warns about unused variables (#33810); the code is
-  unchanged. All patches applied unchanged.
+  E4M3 dot product (its x86 kernel, which #33714 moved into `arch/x86/quants.c` at b13008) are declared
+  inside its AVX2 / AVX-512 guard, so an x86 build without AVX2 -- the `x64`, `sse42`, `sandybridge`,
+  `ivybridge` and `piledriver` CPU modules of every x86 library jar -- no longer warns about unused
+  variables (#33810); the code is unchanged. All patches applied unchanged.
 - **llama.cpp b13015** (from b13012, three upstream commits; pinned by commit). libmtmd reserves every
   compute graph once, at load, for the largest input it takes (b13013, #33377), and caps what it takes so
   that the reserve stays bounded: most vision projectors with a dynamic resolution now scale an image to a
@@ -488,7 +489,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `attention.layer_norm_epsilon` loads (b12990); a Qwen3.5 MTP sidecar may carry a trimmed draft
   vocabulary, `d2t` (b13009); Qwen3-Coder's parser honours a named `tool_choice` itself (b12999), and
   `patches/0048` stays for the other specialized parsers; s390x sums two K-quant groups in 16 bits in its
-  tinyBLAS kernel (b12988); the server's signal handler became async-signal-safe (b12981; the embedded
+  tinyBLAS kernel (b12988); the CPU's FP8 E4M3 dot product became a generic kernel plus an x86 one for
+  AVX2 and AVX-512 (#33714, b13008; held by `ScaledWeights`' FP8 cases, which run whichever of the
+  two the build compiled); the server's signal handler became async-signal-safe (b12981; the embedded
   server installs none), and RPC gained an rdma_cm setup path (b13011; RDMA is off in these builds).
   `patches/0006` and `0015` were refreshed (context only), `0054` covers the new chat tokenization too.
   The CUDA, Vulkan, Metal, OpenCL, OpenVINO and Hexagon changes are built by CI and not run on a device
@@ -1476,14 +1479,21 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
-- **A build from a shallow llama.cpp clone names the pinned number in its build info.** The configure
-  skipped its pin check for a shallow clone (its commit count is the clone's depth), and the build info
-  then took exactly that count: built with `-DFETCHCONTENT_SOURCE_DIR_LLAMA.CPP=<git clone --depth 1>`,
-  `LlamaModel.getLlamaCppBuildInfo()` reported `b1-<hash>`, `NativeLibraryLoadSmokeTest` failed and the
-  version warning of `LlamaModel`'s static block fired. A shallow tree's build info takes its number from
-  `JLLAMA_GIT_TAG` and its commit from the tree's HEAD (the pinned commit when FetchContent checks it out),
-  as an archived source tree already did; measured with a `--depth 1` clone of b13016: `b1-fac2b15` before,
-  `b13016-fac2b1567` after, in the static and the modular configure.
+- **A build from a shallow llama.cpp clone names the pinned number in its build info, and is held to the
+  pinned commit.** A shallow clone's commit count is its depth: built with
+  `-DFETCHCONTENT_SOURCE_DIR_LLAMA.CPP=<git clone --depth 1>` (patched with
+  `cmake/apply-llama-patches.cmake`, which FetchContent does not run for a tree handed in),
+  `LlamaModel.getLlamaCppBuildInfo()` reported `b1-<hash>` and `NativeLibraryLoadSmokeTest` failed, while
+  the pin check skipped the tree, so a shallow clone of another commit was not refused either. A shallow
+  tree's build info now takes its number from `JLLAMA_GIT_TAG` and its commit from the tree's HEAD (the
+  pinned commit when FetchContent checks it out), as an archived source tree already did, and the pin check
+  compares the tree's HEAD with `JLLAMA_GIT_COMMIT` instead of counting: a shallow tree of another commit
+  fails the configure as a full clone does. Git is asked whether a tree is shallow, so a worktree or a
+  submodule (whose `.git` is a file) counts too; before, the pin check counted such a shallow worktree and
+  failed with its depth. Measured with depth-1 clones: b13016 handed in `b1-fac2b15` before,
+  `b13016-fac2b1567` after (static and modular configure, also as a worktree); b13015 handed in under the
+  pin b13016 configured as `b13016-db7654fe6` before and is refused now, as is a stale b13015 tree in
+  `_deps` with `FETCHCONTENT_FULLY_DISCONNECTED`, which was labelled `b13016-fac2b1567`.
 - **An audio request to Ultravox v0.5 does not end the process at llama.cpp b13013 and later**
   (`patches/0063`). llama.cpp stacks eight encoder frames of a 30 s chunk into one token and padded them
   with a bit-mask rounding that is right only for a power of two: Ultravox's stride of 1280 x 8 kept 187
