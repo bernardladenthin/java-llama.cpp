@@ -828,10 +828,9 @@ jobs:
       - name: Build libraries from the archive
         shell: bash
         run: |
-          mvn -q --no-transfer-progress -f llama/pom.xml compile
-          .github/build.sh "-DBUILD_TESTING=ON -DFETCHCONTENT_SOURCE_DIR_LLAMA.CPP=$RUNNER_TEMP/llama-src"
+          .github/build.sh "-DOS_NAME=Linux -DOS_ARCH=x86_64 -DBUILD_TESTING=ON -DFETCHCONTENT_SOURCE_DIR_LLAMA.CPP=$RUNNER_TEMP/llama-src"
       - name: Run C++ unit tests
-        run: ctest --test-dir llama/build --no-tests=error --output-on-failure
+        run: ctest --test-dir llama/build --no-tests=error --timeout 1800 --output-on-failure
 
   crosscompile-linux-aarch64:
     name: Build manylinux_2_28 aarch64 (CPU variants)
@@ -967,7 +966,7 @@ jobs:
     # the artifact portable across x86_64 CPU generations. Trade-off vs the manylinux CPU jar: the
     # glibc floor rises to the ubuntu-latest baseline (same as the native aarch64 job). build.sh
     # self-fetches sccache; the probe guards it (a miss just builds uncached).
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
     steps:
@@ -1700,7 +1699,7 @@ jobs:
           mvn --no-transfer-progress -f llama/pom.xml compile
           .github/build.sh -DGGML_METAL=OFF -DGGML_NATIVE=OFF -DBUILD_TESTING=ON
       - name: Run C++ unit tests
-        run: ctest --test-dir llama/build --no-tests=error --output-on-failure
+        run: ctest --test-dir llama/build --no-tests=error --timeout 1800 --output-on-failure
       - name: Upload artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         timeout-minutes: ${{ fromJSON(env.ARTIFACT_TIMEOUT_MINUTES) }}
@@ -1739,7 +1738,7 @@ jobs:
           mvn --no-transfer-progress -f llama/pom.xml compile
           .github/build.sh -DLLAMA_METAL_EMBED_LIBRARY=ON -DBUILD_TESTING=ON
       - name: Run C++ unit tests
-        run: ctest --test-dir llama/build --no-tests=error --output-on-failure
+        run: ctest --test-dir llama/build --no-tests=error --timeout 1800 --output-on-failure
       - name: Upload artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         timeout-minutes: ${{ fromJSON(env.ARTIFACT_TIMEOUT_MINUTES) }}
@@ -1772,7 +1771,7 @@ jobs:
         run: |
           .github\build.bat -G "Visual Studio 18 2026" -A "x64" -DGGML_OPENMP=OFF -DOS_NAME=Windows -DOS_ARCH=x86_64 -DBUILD_TESTING=ON
       - name: Run C++ unit tests
-        run: ctest --test-dir llama/build -C Release --no-tests=error --output-on-failure
+        run: ctest --test-dir llama/build -C Release --no-tests=error --timeout 1800 --output-on-failure
       - name: Upload artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         timeout-minutes: ${{ fromJSON(env.ARTIFACT_TIMEOUT_MINUTES) }}
@@ -2143,7 +2142,7 @@ jobs:
   build-linux-x86_64-rocm:
     name: Build Linux x86_64 ROCm/HIP (AMD)
     needs: [startgate, build-webui]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
     steps:
@@ -2598,7 +2597,7 @@ jobs:
   build-linux-x86_64-openvino:
     name: Build Linux x86_64 OpenVINO (Intel)
     needs: [startgate, build-webui]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
     steps:
@@ -2736,8 +2735,7 @@ jobs:
         uses: bernardladenthin/actions/common/print-host-info@e7554f8d2e3f2e59dac55c5f6a7cb5be7b6d8606 # v1.2.3
       - name: Build libraries
         run: |
-          mvn -q --no-transfer-progress -f llama/pom.xml compile
-          .github/build.sh -DBUILD_TESTING=ON
+          .github/build.sh "-DOS_NAME=Linux -DOS_ARCH=x86_64 -DBUILD_TESTING=ON"
       # Every patch has a runnable guard that reds this job if it goes missing (a link error, or
       # test_utils.cpp / test_common_log_callback.cpp / test_rpc.cpp). This is the second
       # line: it asserts the applier actually ran and nothing reverted the patched tree, which no
@@ -2763,7 +2761,7 @@ jobs:
         env:
           JLLAMA_REQUIRE_FFMPEG: "1"
           JLLAMA_REQUIRE_DECIMAL_COMMA_LOCALE: "1"
-        run: ctest --test-dir llama/build --no-tests=error --output-on-failure
+        run: ctest --test-dir llama/build --no-tests=error --timeout 1800 --output-on-failure
 
   test-cpp-linux-aarch64:
     name: C++ Tests Ubuntu 24.04 aarch64
@@ -2797,7 +2795,7 @@ jobs:
       - name: Verify llama.cpp patches are applied
         run: .github/verify-patches-applied.sh
       - name: Run C++ unit tests
-        run: ctest --test-dir llama/build --no-tests=error --output-on-failure
+        run: ctest --test-dir llama/build --no-tests=error --timeout 1800 --output-on-failure
 
   test-cpp-linux-s390x:
     name: C++ Tests Linux s390x (big-endian, qemu)
@@ -2838,7 +2836,7 @@ jobs:
       - name: Verify llama.cpp patches are applied
         run: .github/verify-patches-applied.sh
       - name: Run C++ unit tests under qemu-s390x (big-endian gate)
-        run: ctest --test-dir llama/build --no-tests=error --output-on-failure
+        run: ctest --test-dir llama/build --no-tests=error --timeout 3600 --output-on-failure
 
   test-cpp-windows-x86_64:
     name: C++ Tests Windows 2025 x86_64 (clang)
@@ -2878,7 +2876,7 @@ jobs:
         shell: bash
         run: .github/verify-patches-applied.sh
       - name: Run C++ unit tests
-        run: ctest --test-dir llama/build -C Release --no-tests=error --output-on-failure
+        run: ctest --test-dir llama/build -C Release --no-tests=error --timeout 1800 --output-on-failure
 
   # The static arm64 build with the C++ suite: the shipped arm64 artifact is modular (see
   # build-windows-arm64), where jllama_test cannot link the CPU and RPC backends it calls directly,
@@ -2904,7 +2902,7 @@ jobs:
         shell: bash
         run: .github/verify-patches-applied.sh
       - name: Run C++ unit tests
-        run: ctest --test-dir llama/build -C Release --no-tests=error --output-on-failure
+        run: ctest --test-dir llama/build -C Release --no-tests=error --timeout 1800 --output-on-failure
 
   build-macos-arm64-metal-15:
     name: Build and Test macOS 15 arm64 (Metal)
@@ -2937,7 +2935,7 @@ jobs:
           mvn --no-transfer-progress -f llama/pom.xml compile
           .github/build.sh -DLLAMA_METAL_EMBED_LIBRARY=ON -DGGML_NATIVE=OFF -DBUILD_TESTING=ON
       - name: Run C++ unit tests
-        run: ctest --test-dir llama/build --no-tests=error --output-on-failure
+        run: ctest --test-dir llama/build --no-tests=error --timeout 1800 --output-on-failure
       - name: Upload artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         timeout-minutes: ${{ fromJSON(env.ARTIFACT_TIMEOUT_MINUTES) }}
