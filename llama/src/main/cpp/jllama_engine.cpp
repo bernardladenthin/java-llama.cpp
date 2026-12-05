@@ -73,15 +73,25 @@ constexpr const char *QUANTIZE_ERROR_MARKER = "failed to quantize: ";
 // Where the callback forwards every line: common_log (common_log_default_callback), which a load and a
 // log sink want, or the logger a host had set before a quantization installed the callback
 // (keep_llama_log_errors()). A target is never freed: a line in flight on another thread may still read it.
+//
+// The logger a quantization finds may forward back to this callback: while a load on another thread is in
+// the fit's log scope (patches/0041), llama's logger is the fit's, which forwards to the logger the fit
+// saved -- this one. Wrapped as the target, it made the two call each other for good (a loop where both
+// calls are tail calls, else a stack overflow), also after the fit restored this callback. So each target
+// remembers the one before it, and a line that comes back to this callback on the same thread goes one
+// target further back: to where the fit's logger would have sent it had this callback not been wrapped
+// around it (CApiConcurrency.AQuantizationWhileAnotherThreadLoadsLeavesTheLlamaLoggerWorking).
 struct llama_log_target {
     ggml_log_callback callback;
     void *user_data;
+    const llama_log_target *previous;
 };
-const llama_log_target COMMON_LOG_TARGET{common_log_default_callback, nullptr};
+const llama_log_target COMMON_LOG_TARGET{common_log_default_callback, nullptr, nullptr};
 std::atomic<const llama_log_target *> g_llama_log_target{&COMMON_LOG_TARGET};
+thread_local int t_llama_log_depth = 0; // how often this thread is inside the callback below
 
 void llama_log_keeping_the_load_error(enum ggml_log_level level, const char *text, void *) {
-    if (t_kept_error != nullptr && level == GGML_LOG_LEVEL_ERROR && text != nullptr) {
+    if (t_llama_log_depth == 0 && t_kept_error != nullptr && level == GGML_LOG_LEVEL_ERROR && text != nullptr) {
         const char *reason = std::strstr(text, t_kept_error->marker);
         if (reason != nullptr) {
             std::string kept(reason + std::strlen(t_kept_error->marker));
@@ -92,8 +102,16 @@ void llama_log_keeping_the_load_error(enum ggml_log_level level, const char *tex
         }
     }
     const llama_log_target *target = g_llama_log_target.load(std::memory_order_acquire);
+    for (int back = 0; back < t_llama_log_depth && target != nullptr; ++back) {
+        target = target->previous;
+    }
+    if (target == nullptr) {
+        target = &COMMON_LOG_TARGET;
+    }
     if (target->callback != nullptr) {
+        ++t_llama_log_depth;
         target->callback(level, text, target->user_data);
+        --t_llama_log_depth;
     }
 }
 
@@ -115,7 +133,9 @@ void keep_llama_log_errors() {
     if (callback == llama_log_keeping_the_load_error) {
         return;
     }
-    g_llama_log_target.store(new llama_log_target{callback, user_data}, std::memory_order_release);
+    g_llama_log_target.store(
+        new llama_log_target{callback, user_data, g_llama_log_target.load(std::memory_order_acquire)},
+        std::memory_order_release);
     llama_log_set(llama_log_keeping_the_load_error, nullptr);
 }
 
@@ -1120,8 +1140,10 @@ server_context_meta wake_and_get_meta(jllama_context *jctx) {
 
 json parse_oai_chat_params(jllama_context *jctx, json &body, std::vector<raw_buffer> &files,
                            common_chat_session &session) {
+    // outside the try: a model that cannot be woken (its file is gone, its RPC server does not answer) is
+    // no fault of the request (CApiSleep.ASleepingModelWhoseFileIsGoneIsNotWokenAndAnswersWhenItIsBack)
+    auto meta = wake_and_get_meta(jctx);
     try {
-        auto meta = wake_and_get_meta(jctx);
         return oaicompat_chat_params_parse(jctx->vocab, body, meta.chat_params, files, session);
     } catch (const jllama_invalid_request &) {
         throw;

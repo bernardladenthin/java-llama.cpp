@@ -574,14 +574,15 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Add sequence breaker for DRY sampling, clearing out default breakers (default: none).
+     * Add a sequence breaker for DRY sampling ({@code --dry-sequence-breaker}). Every call adds one; the
+     * first replaces llama.cpp's default breakers ({@code \n}, {@code :}, {@code "}, {@code *}), and
+     * {@code "none"} clears every breaker added before it.
      *
      * @param drySequenceBreaker the sequence breaker string for DRY sampling
      * @return this builder
      */
     public ModelParameters setDrySequenceBreaker(String drySequenceBreaker) {
-        putString(ModelOption.DRY_SEQUENCE_BREAKER, drySequenceBreaker);
-        return this;
+        return appendRepeated(ModelOption.DRY_SEQUENCE_BREAKER, drySequenceBreaker);
     }
 
     /**
@@ -635,14 +636,14 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Modify the likelihood of token appearing in the completion.
+     * Modify the likelihood of a token appearing in the completion ({@code --logit-bias}), as
+     * {@code TOKEN_ID+BIAS} or {@code TOKEN_ID-BIAS}, e.g. {@code "15043+1"}. Every call adds one bias.
      *
      * @param tokenIdAndBias token id and bias value as a formatted string
      * @return this builder
      */
     public ModelParameters setLogitBias(String tokenIdAndBias) {
-        putString(ModelOption.LOGIT_BIAS, tokenIdAndBias);
-        return this;
+        return appendRepeated(ModelOption.LOGIT_BIAS, tokenIdAndBias);
     }
 
     /**
@@ -1063,14 +1064,17 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Override model metadata by key. This option can be specified multiple times.
+     * Override model metadata by key ({@code --override-kv}): one {@code KEY=TYPE:VALUE} per call, the type
+     * {@code int}, {@code float}, {@code bool} or {@code str}, e.g. {@code
+     * "tokenizer.ggml.add_bos_token=bool:false"}. Every call adds one override; a {@code str} value may hold
+     * commas.
      *
      * @param keyValue the key-value metadata override string
      * @return this builder
+     * @throws IllegalArgumentException if {@code keyValue} is empty
      */
     public ModelParameters setOverrideKv(String keyValue) {
-        putString(ModelOption.OVERRIDE_KV, keyValue);
-        return this;
+        return appendCsvField(ModelOption.OVERRIDE_KV, keyValue, "KEY=TYPE:VALUE");
     }
 
     /**

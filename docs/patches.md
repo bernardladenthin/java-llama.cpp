@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**51 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**52 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -33,7 +33,7 @@ match a binary to this page.
 | 0018 | [`0018-ggml-amx-free-the-aligned-buffer.patch`](#0018-ggml-amx-free-the-aligned-bufferpatch) | ggml-cpu(amx): free the AMX weight buffer with ggml_aligned_free(), not free() | 1 | 1 |
 | 0020 | [`0020-ggml-alloc-validate-leafs-before-reusing-an-allocation.patch`](#0020-ggml-alloc-validate-leafs-before-reusing-an-allocationpatch) | ggml-alloc : validate the leafs before reusing a graph's allocation | 1 | 1 |
 | 0021 | [`0021-server-a-slot-file-carries-the-lora-config-its-state-was-computed-with.patch`](#0021-server-a-slot-file-carries-the-lora-config-its-state-was-computed-withpatch) | server : a slot file carries the LoRA config its state was computed with | 1 | 5 |
-| 0022 | [`0022-ggml-cpu-repack-batch-the-tokens-of-an-expert.patch`](#0022-ggml-cpu-repack-batch-the-tokens-of-an-expertpatch) | ggml-cpu : batch the tokens of an expert in the repack MUL_MAT_ID, and hand its work out dynamically | 3 | 7 |
+| 0022 | [`0022-ggml-cpu-repack-batch-the-tokens-of-an-expert.patch`](#0022-ggml-cpu-repack-batch-the-tokens-of-an-expertpatch) | ggml-cpu : batch the tokens of an expert in the repack MUL_MAT_ID, and hand its work out dynamically | 3 | 8 |
 | 0023 | [`0023-ggml-cpu-s390x-variants-build-with-clang-and-a-z13-baseline.patch`](#0023-ggml-cpu-s390x-variants-build-with-clang-and-a-z13-baselinepatch) | ggml-cpu(s390x): CPU variants that build with clang, and a scalar z13 baseline | 3 | 3 |
 | 0024 | [`0024-common-fs-is-directory-reads-utf8.patch`](#0024-common-fs-is-directory-reads-utf8patch) | common: read the directory of --slot-save-path and --media-path as UTF-8 on Windows | 1 | 1 |
 | 0025 | [`0025-server-slot-appendix-reads-utf8.patch`](#0025-server-slot-appendix-reads-utf8patch) | server: open the slot file's checkpoint and draft-state appendix as UTF-8 on Windows | 1 | 4 |
@@ -60,10 +60,10 @@ match a binary to this page.
 | 0048 | [`0048-server-a-named-tool-choice-reaches-every-chat-format-and-route.patch`](#0048-server-a-named-tool-choice-reaches-every-chat-format-and-routepatch) | server : a named tool choice reaches every chat format and every route | 2 | 3 |
 | 0049 | [`0049-ggml-every-gradient-the-backward-pass-stores-is-contiguous.patch`](#0049-ggml-every-gradient-the-backward-pass-stores-is-contiguouspatch) | ggml : every gradient the backward pass stores is contiguous | 1 | 4 |
 | 0050 | [`0050-llama-a-training-step-that-fails-ends-the-epoch-with-its-reason.patch`](#0050-llama-a-training-step-that-fails-ends-the-epoch-with-its-reasonpatch) | llama : a training step that fails ends the epoch with its reason | 4 | 18 |
-| 0051 | [`0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twice.patch`](#0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twicepatch) | ggml-cpu : a work buffer that cannot be allocated is not freed twice | 1 | 1 |
+| 0051 | [`0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twice.patch`](#0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twicepatch) | ggml-cpu : a work buffer that cannot be allocated is not freed twice | 1 | 2 |
 | 0052 | [`0052-mtmd-helper-an-audio-clip-of-fewer-than-two-samples-is-refused.patch`](#0052-mtmd-helper-an-audio-clip-of-fewer-than-two-samples-is-refusedpatch) | mtmd-helper : an audio clip of fewer than two samples is refused, not asserted on | 1 | 1 |
 | 0053 | [`0053-server-an-embedded-server-leaves-the-hosts-backend-alone-when-it-stops.patch`](#0053-server-an-embedded-server-leaves-the-hosts-backend-alone-when-it-stopspatch) | server : an embedded server leaves the host's backend alone when it stops | 1 | 2 |
-| 0054 | [`0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refused.patch`](#0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refusedpatch) | server : a multimodal prompt that ends with its media is refused, not asserted on | 1 | 3 |
+| 0054 | [`0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refused.patch`](#0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refusedpatch) | server : a multimodal prompt that ends with its media is refused, not asserted on | 3 | 7 |
 | 0055 | [`0055-ggml-opt-the-gradient-accumulators-of-a-graph-built-per-step-are-zeroed-every-period.patch`](#0055-ggml-opt-the-gradient-accumulators-of-a-graph-built-per-step-are-zeroed-every-periodpatch) | ggml-opt : the gradient accumulators of a graph built for every step are zeroed every period | 1 | 1 |
 | 0056 | [`0056-ggml-the-gradient-of-a-view-of-a-strided-tensor-lands-on-its-own-elements.patch`](#0056-ggml-the-gradient-of-a-view-of-a-strided-tensor-lands-on-its-own-elementspatch) | ggml : the gradient of a view of a tensor that is not contiguous lands on its own elements | 1 | 1 |
 | 0057 | [`0057-server-a-stop-cancels-the-stream-sessions-before-it-waits-for-their-workers.patch`](#0057-server-a-stop-cancels-the-stream-sessions-before-it-waits-for-their-workerspatch) | server : a stop cancels the stream sessions before it waits for their workers | 2 | 3 |
@@ -73,6 +73,7 @@ match a binary to this page.
 | 0061 | [`0061-vendor-stb-image-a-top-down-bmp-is-read-again.patch`](#0061-vendor-stb-image-a-top-down-bmp-is-read-againpatch) | vendor : stb_image reads a top-down BMP again | 1 | 1 |
 | 0062 | [`0062-server-a-task-the-embedding-host-renders-from-a-chat-takes-its-media-from-the-chat-session.patch`](#0062-server-a-task-the-embedding-host-renders-from-a-chat-takes-its-media-from-the-chat-sessionpatch) | server : a task the embedding host renders from a chat takes its media from the chat session | 2 | 2 |
 | 0063 | [`0063-mtmd-the-stacked-audio-frames-are-padded-by-division.patch`](#0063-mtmd-the-stacked-audio-frames-are-padded-by-divisionpatch) | mtmd : the stacked audio frames are padded by division, not by bit mask | 1 | 1 |
+| 0064 | [`0064-common-every-parse-replaces-the-default-dry-sequence-breakers.patch`](#0064-common-every-parse-replaces-the-default-dry-sequence-breakerspatch) | common : every parse replaces the default DRY sequence breakers | 2 | 2 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -411,7 +412,10 @@ address through one new static inline helper, ggml/src/ggml-cpu/arch/x86/prefetc
 sites change from a raw expression to ggml_prefetch_at(&x[ib], sizeof(block_q4_0)) and nothing
 else moves. The helper is header-only and included relatively, so no CMake change is needed.
 
-1. Type -- this breaks the build on a current clang. MSVC declares the intrinsic as
+1. Type -- this broke the build on a current clang until b12525, when upstream cast the four calls
+   to `const char *` itself (#32548); the cast is around the whole expression, so it compiles and
+   keeps the address of defect 2, which is why the patch stays. What follows is the history of that
+   half. MSVC declares the intrinsic as
    `void _mm_prefetch(char const *, int)`. Clang's own xmmintrin.h defines a macro that casts to
    `const void *`, but it sits behind `#ifndef _MSC_VER`: on a *-windows-msvc target clang leaves
    the declaration to Microsoft. Passing `const block_q4_0 *` is then
@@ -429,8 +433,8 @@ else moves. The helper is header-only and included relatively, so no CMake chang
      clang 23.1.3   unpatched -> 4 errors,   no object file         patched -> 0 errors, 0 warnings
 
    (20.1.8 and 23.1.3 locally with MSVC 14.44.35207 headers; 20.1.8 and 22.1.3 on a
-   windows-2025-vs2026 runner, which carries both.) The practical consequence is that
-   -DGGML_CPU_ALL_VARIANTS=ON cannot be built
+   windows-2025-vs2026 runner, which carries both.) The practical consequence until b12525 was that
+   -DGGML_CPU_ALL_VARIANTS=ON could not be built
    with a current plain clang on Windows, because the `sse42` variant compiles this branch: ggml
    passes it -msse4.2 (its `/arch:` branch is behind `if (MSVC)`, false for plain clang), which
    defines __SSSE3__ without __AVX__ and so selects `#elif defined(__SSSE3__)`. It is the only
@@ -725,12 +729,19 @@ The switch is this project's addition, for A/B measurements on a user's own mach
 (LlamaModel.setCpuMoeBatched, jllama_set_cpu_moe_batched, the environment variable); an upstream
 submission would offer the batched path alone.
 
-The guard is src/test/cpp/test_moe_repack.cpp: MUL_MAT_ID over repacked weights of five types (Q8_0,
-repacked on ARM only, among them), with both settings of the switch and 1, 3 and 4 threads, against the
-generic path over the same weights in a plain buffer, for routings that give an expert 0, 1, 3, 4, 15
-and 17 tokens, a slot of -1, one token alone, duplicate expert ids in one token (b12557, #32505) and one
-input row per slot; and the switch is resolved through the CPU backend's
-get_proc_address, so a bump that drops the patch reds the test at once.
+The row map of an expert holds n_ids*ne12 rows, not ne12 (upstream's count, kept by the first form of this
+patch): since b12557 (#32505) a token may name one expert in several of its slots, so an expert can get more
+rows than there are tokens, and the rows past the ne12-th landed on the next expert's -- for the last
+expert past the map, where this patch keeps its state word and upstream's work buffer ends (a heap
+overflow there). work_size() reserves the larger map.
+
+The guard is src/test/cpp/test_moe_repack.cpp: MUL_MAT_ID over repacked weights of eight types (Q8_0, Q5_K
+and Q6_K repacked on ARM only, Q2_K with AVX-512 only), with both settings of the switch and 1, 3 and 4
+threads, against the generic path over the same weights in a plain buffer, for routings that give an
+expert 0, 1, 3, 4, 15 and 17 tokens, a slot of -1, one token alone, duplicate expert ids in one token
+(b12557, #32505), more rows for an expert than there are tokens next to an expert with rows and for the
+last expert (red with the map of ne12 rows per expert), and one input row per slot; and the switch is
+resolved through the CPU backend's get_proc_address, so a bump that drops the patch reds the test at once.
 
 Drop-check on every bump: read forward_mul_mat_id() in ggml/src/ggml-cpu/repack.cpp at the new tag
 -- once upstream calls gemm for an expert's batched rows and hands the work out through
@@ -1281,9 +1292,11 @@ host that embeds llama.cpp -- a JVM, a server with other models loaded -- answer
 - The n-gram lookup caches of --spec-type ngram-cache (-lcs, -lcd): a static cache that cannot be read,
   or a dynamic one that exists and cannot be read, was GGML_ABORT; common_ngram_cache_load() asserted
   on every short read, so a cache cut short or a file of another kind aborted as well. They throw now:
-  the server logs "failed to initialize speculative decoding context" and runs without that type, as
-  it does for every other speculative type that fails to start. An empty file is an empty cache, as
-  before; a file cut inside an n-gram is refused too (it used to read as the n-grams before the cut).
+  the server logs "failed to initialize speculative decoding context" and runs without speculative
+  decoding, as for any type that fails to start: common_speculative_init() starts every configured type
+  in one call, so a draft model next to such a cache drafts nothing either, and with synthetic draft
+  lengths (--spec-synth-*, has_synth()) the load fails. An empty file is an empty cache, as before; a
+  file cut inside an n-gram is refused too (it used to read as the n-grams before the cut).
 - The dynamic cache is saved when the server stops, with a plain std::ofstream over the file: a save
   cut short (the process killed, a full disk) left the truncated file that aborted the next load. It
   is written beside the file and renamed over it now.
@@ -1726,20 +1739,30 @@ ggml_backend_cpu_graph_compute (ggml/src/ggml-cpu/ggml-cpu.cpp) grows its work b
 not return NULL, it throws std::bad_alloc, so the check is dead and the throw left work_data pointing at the buffer
 just deleted: the next compute on the backend wrote into it, and ggml_backend_cpu_free deleted it a second time
 (glibc: "double free or corruption", the process ends). A caller that catches the exception reaches both --
-java-llama.cpp's trainer does, and unwinding out of it frees the context and with it the backend. The pointer and
-the size are reset before the allocation, so a failed one leaves an empty buffer, which the next compute grows
-again.
+java-llama.cpp's trainer does, and unwinding out of it frees the context and with it the backend.
+
+The buffer is allocated with a nothrow new[], the pointer and the size are reset from its result, and the
+std::bad_alloc callers catch is thrown afterwards, so a failed allocation leaves an empty buffer, which the next
+compute grows again. The first form of this patch stored nullptr and 0 before a plain new[]; GCC 15 drops those
+stores (-fassume-sane-operators-new-delete, on by default since GCC 15, lets it assume the operator reads no memory,
+and it then treats the stores as dead although the exception path observes them), so the defect stayed in every
+build with GCC 15 -- measured in Ubuntu 26.04 (GCC 15.2.0): the stores are gone from the object code, and the
+sequence below ends with "double free or corruption (!prev)"; with -fno-assume-sane-operators-new-delete they are
+there. The nothrow form needs no store before a call that can throw. Throwing keeps the behaviour callers had
+(the compute status of a training step is dropped by ggml_opt_eval, so a returned GGML_STATUS_ALLOC_FAILED would
+let a run go on with a step that was not computed).
 
 Rare for a training graph of F32 weights, whose work buffers are small; a graph that converts large activations
 (a quantized weight times F32 activations, which it quantizes there) needs one of their size.
 
 Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiTrainer.ACpuWorkBufferThatCannotBeAllocatedIsNotFreedTwice
 (Linux: a Q8_0 matmul whose work buffer does not fit under an address-space limit, the std::bad_alloc caught, a
-small graph computed and the backend freed; a SIGABRT of the child without the patch; skipped where the limit does
-not take).
+small graph computed and the backend freed; a SIGABRT of the child without the patch, and with its first form
+under GCC 15; skipped where the limit does not take).
 
 Drop-check on every bump: read ggml_backend_cpu_graph_compute in ggml/src/ggml-cpu/ggml-cpu.cpp -- once a failed
-allocation of the work buffer no longer leaves work_data pointing at the deleted one, drop the patch.
+allocation of the work buffer no longer leaves work_data pointing at the deleted one (with GCC 15 too), drop the
+patch.
 ```
 
 ## 0052-mtmd-helper-an-audio-clip-of-fewer-than-two-samples-is-refused.patch
@@ -1797,7 +1820,7 @@ longer free the backend (or upstream leaves that to the caller), drop the patch;
 
 ## 0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refused.patch
 
-**Files (1):** `tools/server/server-common.cpp`
+**Files (3):** `tools/server/server-common.cpp`, `tools/server/server-common.h`, `tools/server/server-decision.cpp`
 
 The patch's own header, verbatim:
 
@@ -1813,12 +1836,17 @@ raw prompt object with a marker at its end did the same. The prompt is refused a
 (std::invalid_argument, answered 400). Token counting (is_placeholder) is left as it was. java-llama.cpp's
 engine refuses such a prompt before it posts a task (jllama_engine.hpp, configure_multimodal_task_impl); this
 patch covers the server's own routes, which a NativeServer serves. Both functions call one check,
-refuse_media_at_the_end(): the chat route tokenizes through the second since b13000.
+refuse_media_at_the_end(): the chat route tokenizes through the second since b13000. The decision code
+(tools/server/server-decision.cpp) tokenizes the media alone and appends the text after them -- the media
+markers of an lfm2-d1-omni prompt, the head of a clef prompt -- so those two calls pass media_may_end, a
+parameter this patch adds to process_mtmd_prompt; until 2026-12-05 the check refused every decision of an
+lfm2-d1-omni model with an image or a clip.
 
 Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp:
 CApiVisionTemplateServer.AnHttpChatPromptThatEndsWithItsMediaIsRefusedAndTheServerGoesOn (an attached server
 answers 400 to such a request and 200 to the same with text after the image; an abort of the test process
-without the patch).
+without the patch). CApiSystemOne.AnLfm2D1OmniDecisionTakesAnImage (a generated lfm2-d1-omni model with the
+random vision projector answers a decision with an image; refused before media_may_end).
 
 Drop-check on every bump: read process_mtmd_prompt, process_mtmd_chat_prompt and the GGML_ASSERT(batch.size() > 0) of update_slots --
 once a prompt ending with media is refused or evaluated without the assertion, drop the patch.
@@ -2113,4 +2141,28 @@ CI's Ultravox pair.
 
 Drop-check on every bump: read build_stack() in tools/mtmd/mtmd-graph.cpp -- once it pads without GGML_PAD
 (or GGML_PAD rounds by division), drop the patch.
+```
+
+## 0064-common-every-parse-replaces-the-default-dry-sequence-breakers.patch
+
+**Files (2):** `common/arg.cpp`, `common/common.h`
+
+The patch's own header, verbatim:
+
+```text
+common : every parse replaces the default DRY sequence breakers
+
+--dry-sequence-breaker clears llama.cpp's default breakers ("\n", ":", "\"", "*") at its first occurrence
+(common/arg.cpp), and the handler remembered that in a static: only the first parse of the process cleared
+them. A second parse with breakers of its own -- in java-llama.cpp every model load after the first, and every
+embedded server start -- kept the defaults in front of them, so DRY sampling also broke at ':' and '\n' where
+the caller had named other breakers. Whether the defaults were cleared now belongs to the parameters of the
+parse (common_params_sampling::dry_sequence_breakers_set, false in a fresh one).
+
+Guard in java-llama.cpp's src/test/cpp/test_model_flags.cpp: DrySequenceBreakers.EveryParseReplacesTheDefaultsWithTheBreakersItNames
+(three rounds of parses with one breaker, two breakers, "none" after a breaker and a breaker after "none": the
+second round and every later one kept the defaults without the patch).
+
+Drop-check on every bump: read the --dry-sequence-breaker handler in common/arg.cpp -- once it no longer keeps
+its state in a static, drop the patch.
 ```

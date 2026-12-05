@@ -11,9 +11,11 @@ host that embeds llama.cpp -- a JVM, a server with other models loaded -- answer
 - The n-gram lookup caches of --spec-type ngram-cache (-lcs, -lcd): a static cache that cannot be read,
   or a dynamic one that exists and cannot be read, was GGML_ABORT; common_ngram_cache_load() asserted
   on every short read, so a cache cut short or a file of another kind aborted as well. They throw now:
-  the server logs "failed to initialize speculative decoding context" and runs without that type, as
-  it does for every other speculative type that fails to start. An empty file is an empty cache, as
-  before; a file cut inside an n-gram is refused too (it used to read as the n-grams before the cut).
+  the server logs "failed to initialize speculative decoding context" and runs without speculative
+  decoding, as for any type that fails to start: common_speculative_init() starts every configured type
+  in one call, so a draft model next to such a cache drafts nothing either, and with synthetic draft
+  lengths (--spec-synth-*, has_synth()) the load fails. An empty file is an empty cache, as before; a
+  file cut inside an n-gram is refused too (it used to read as the n-grams before the cut).
 - The dynamic cache is saved when the server stops, with a plain std::ofstream over the file: a save
   cut short (the process killed, a full disk) left the truncated file that aborted the next load. It
   is written beside the file and renamed over it now.

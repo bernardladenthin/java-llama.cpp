@@ -310,6 +310,33 @@ public class OpenAiCompatServerHttpTest extends OpenAiServerTestSupport {
         }
     }
 
+    /**
+     * llama.cpp's rerank answer names the request's model, else the server's
+     * ({@code json_value(request, "model", model_name)} in {@code format_response_rerank}); a request
+     * without one was answered without a {@code model} key.
+     */
+    @Test
+    public void aRerankRequestWithoutAModelIsAnsweredWithTheServersModel() throws IOException {
+        RecordingBackend backend = new RecordingBackend();
+        try (OpenAiCompatServer server = new OpenAiCompatServer(backend, config()).start()) {
+            assertThat(
+                    post(server.getPort(), "/v1/rerank", "{\"query\":\"q\",\"documents\":[\"a\"]}", "").code, is(200));
+            assertThat(backend.called, is("rerank"));
+            assertThat(backend.request.path("model").asText(), is("test-model"));
+            assertThat(
+                    post(server.getPort(), "/v1/rerank", "{\"model\":\"x\",\"query\":\"q\",\"documents\":[\"a\"]}", "")
+                            .code,
+                    is(200));
+            assertThat(backend.request.path("model").asText(), is("x"));
+            // a model that is no string is the server's, as upstream's json_value falls back on a wrong type
+            assertThat(
+                    post(server.getPort(), "/v1/rerank", "{\"model\":5,\"query\":\"q\",\"documents\":[\"a\"]}", "")
+                            .code,
+                    is(200));
+            assertThat(backend.request.path("model").asText(), is("test-model"));
+        }
+    }
+
     @Test
     public void ollamaVersionTagsAndShowRespond() throws IOException {
         try (OpenAiCompatServer server = new OpenAiCompatServer(new FakeBackend(), config()).start()) {
@@ -1690,6 +1717,13 @@ public class OpenAiCompatServerHttpTest extends OpenAiServerTestSupport {
             this.called = "stream";
             this.request = request;
             super.stream(request, sink);
+        }
+
+        @Override
+        public String rerank(JsonNode request) {
+            this.called = "rerank";
+            this.request = request;
+            return super.rerank(request);
         }
     }
 

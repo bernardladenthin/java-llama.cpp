@@ -62,6 +62,17 @@ abstract class CliParameters {
     final Map<String, List<String>> valueLists = new HashMap<>();
 
     /**
+     * The values of the options llama.cpp reads once per occurrence and accumulates ({@code
+     * --logit-bias}, {@code --dry-sequence-breaker}), by name: each is rendered as the option and the value,
+     * as often as there are values. Only {@link #appendRepeated} writes an entry, and every other write or
+     * removal of the same name drops it.
+     *
+     * <p>Until 2026-12-05 these options were stored like every other one, and a second call replaced the
+     * first: only the last logit bias or sequence breaker reached llama.cpp.
+     */
+    final Map<String, List<String>> repeatedValues = new HashMap<>();
+
+    /**
      * Store a scalar value (typically a primitive: int, long, float, double, boolean)
      * for the given option using {@link String#valueOf(Object)} and return this builder
      * typed as the concrete subtype so callers can collapse the
@@ -140,6 +151,28 @@ abstract class CliParameters {
     }
 
     /**
+     * Add one occurrence of an option llama.cpp reads once per occurrence and accumulates: {@link #toArray()}
+     * renders the option and the value for every value added, in the order they were added. {@link #getOption}
+     * reads the values joined by a space. Setting or removing the option any other way replaces them.
+     *
+     * @param option the option to add an occurrence of
+     * @param value  its value, as one argument
+     * @param <T>    the concrete subtype of this builder
+     * @return this builder
+     */
+    // Self-typing builder idiom — see putScalar above.
+    @SuppressWarnings({"unchecked", "TypeParameterUnusedInFormals"})
+    protected final <T extends CliParameters> T appendRepeated(ModelOption option, String value) {
+        final String key = option.getCliOption();
+        final List<String> present = repeatedValues.get(key);
+        final List<String> list = new ArrayList<>(present == null ? Collections.<String>emptyList() : present);
+        list.add(value);
+        put(key, String.join(" ", list));
+        repeatedValues.put(key, Collections.unmodifiableList(list));
+        return (T) this;
+    }
+
+    /**
      * Append one value to an option llama.cpp reads as a comma-separated list, so that a builder
      * method documented as repeatable really is.
      *
@@ -164,9 +197,26 @@ abstract class CliParameters {
     // Self-typing builder idiom — see putScalar above.
     @SuppressWarnings({"unchecked", "TypeParameterUnusedInFormals"})
     protected final <T extends CliParameters> T appendCsvValue(ModelOption option, String value) {
+        return appendCsvField(option, value, "file path");
+    }
+
+    /**
+     * {@link #appendCsvValue} for a value that is not a file path: the same CSV field, with {@code what}
+     * naming the value in the refusal of an empty one.
+     *
+     * @param option the option to append to
+     * @param value  the single value to append, unescaped
+     * @param what   what the value is, for the message
+     * @param <T>    the concrete subtype of this builder
+     * @return this builder
+     * @throws IllegalArgumentException if {@code value} is empty; the message names the option
+     */
+    // Self-typing builder idiom — see putScalar above.
+    @SuppressWarnings({"unchecked", "TypeParameterUnusedInFormals"})
+    protected final <T extends CliParameters> T appendCsvField(ModelOption option, String value, String what) {
         final String key = option.getCliOption();
         if (value.isEmpty()) {
-            throw new IllegalArgumentException(key + " needs a non-empty file path");
+            throw new IllegalArgumentException(key + " needs a non-empty " + what);
         }
         final String field =
                 value.indexOf(',') < 0 && value.indexOf('"') < 0 ? value : '"' + value.replace("\"", "\"\"") + '"';
@@ -212,6 +262,7 @@ abstract class CliParameters {
      */
     private void put(String name, @Nullable String value) {
         valueLists.remove(name);
+        repeatedValues.remove(name);
         parameters.put(name, value);
     }
 
@@ -222,6 +273,7 @@ abstract class CliParameters {
      */
     private void remove(String name) {
         valueLists.remove(name);
+        repeatedValues.remove(name);
         parameters.remove(name);
     }
 
@@ -258,14 +310,19 @@ abstract class CliParameters {
 
     /**
      * The arguments as llama.cpp's parser reads them: every name, followed by its value unless it is a
-     * flag, or by each of its values for an option of several ({@link #putValues}). A value is never
-     * split.
+     * flag, or by each of its values for an option of several ({@link #putValues}), or once per value
+     * for a repeated option ({@link #appendRepeated}). A value is never split.
      *
      * @return a new, modifiable list
      */
     private List<String> arguments() {
         List<String> arguments = new ArrayList<>(2 * parameters.size() + 1);
         parameters.forEach((name, value) -> {
+            final List<String> repeated = repeatedValues.get(name);
+            if (repeated != null) {
+                repeated.forEach(occurrence -> arguments.addAll(Arrays.asList(name, occurrence)));
+                return;
+            }
             arguments.add(name);
             final List<String> values = valueLists.get(name);
             if (values != null) {

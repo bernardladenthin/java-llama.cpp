@@ -475,14 +475,14 @@ TEST(RpcLoopback, TheAllocSizeOfAnOpIsAskedAgainForALargerSource) {
 
     ggml_init_params params = {ggml_tensor_overhead() * 8, nullptr, true};
     ggml_context *ctx = ggml_init(params);
-    ggml_tensor *small = ggml_top_k(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64), 4);
+    ggml_tensor *small_top_k = ggml_top_k(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64), 4);
     ggml_tensor *large = ggml_top_k(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4096), 4);
-    ASSERT_EQ(ggml_nbytes(small), ggml_nbytes(large));
-    EXPECT_EQ(ggml_backend_buft_get_alloc_size(rpc_buft, small), ggml_nbytes(small) + 64 * sizeof(float));
+    ASSERT_EQ(ggml_nbytes(small_top_k), ggml_nbytes(large));
+    EXPECT_EQ(ggml_backend_buft_get_alloc_size(rpc_buft, small_top_k), ggml_nbytes(small_top_k) + 64 * sizeof(float));
     EXPECT_EQ(ggml_backend_buft_get_alloc_size(rpc_buft, large), ggml_nbytes(large) + 4096 * sizeof(float))
         << "the size cached for the smaller source came back for the larger one";
     // the same layout again is answered from the cache, with the same size
-    EXPECT_EQ(ggml_backend_buft_get_alloc_size(rpc_buft, small), ggml_nbytes(small) + 64 * sizeof(float));
+    EXPECT_EQ(ggml_backend_buft_get_alloc_size(rpc_buft, small_top_k), ggml_nbytes(small_top_k) + 64 * sizeof(float));
     ggml_free(ctx);
 }
 

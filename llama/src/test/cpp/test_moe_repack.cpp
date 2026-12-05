@@ -125,6 +125,19 @@ Routing duplicates() {
     return r;
 }
 
+// 10 tokens, 3 slots, more rows for one expert than there are tokens: e3 gets 12 rows from 6 tokens next to
+// e4's 6, and e5, the last expert, 12 rows from 4 tokens. The repack path kept ne12 rows (one per token) per
+// expert in its row map, so e3's rows past the tenth landed on e4's and e5's past the end of the map -- where
+// 0022 keeps its state word, and upstream's buffer ends (TODO G1). duplicates() never gives an expert more
+// rows than tokens next to one that has rows, which is why it passed.
+Routing duplicates_beyond_one_row_per_token() {
+    Routing r{"duplicates_beyond_one_row_per_token", 3, {}};
+    for (int t = 0; t < 10; ++t) {
+        r.ids.push_back(t < 6 ? std::vector<int32_t>{3, 3, 4} : std::vector<int32_t>{5, 5, 5});
+    }
+    return r;
+}
+
 struct Case {
     ggml_type type;
     Routing routing;
@@ -277,7 +290,8 @@ std::vector<Case> cases() {
     std::vector<Case> out;
     for (ggml_type type : {GGML_TYPE_MXFP4, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0,
                            GGML_TYPE_Q2_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
-        for (const Routing &routing : {spread(false), spread(true), single_token(), duplicates()}) {
+        for (const Routing &routing :
+             {spread(false), spread(true), single_token(), duplicates(), duplicates_beyond_one_row_per_token()}) {
             for (bool row_per_slot : {false, true}) {
                 out.push_back({type, routing, row_per_slot});
             }

@@ -1057,13 +1057,28 @@ public final class InferenceParameters extends JsonParameters {
     }
 
     /**
+     * Returns a new request whose chat prompt ends (or does not end) with the template's generation
+     * prompt, the opening of the assistant's turn. llama.cpp adds it unless a request turns it off; a
+     * request that continues the final message must not have it, which
+     * {@link #withContinueFinalMessage(boolean)} sees to.
+     *
+     * @param addGenerationPrompt {@code false} to end the prompt after the last message
+     * @return a new instance; this instance is unchanged
+     */
+    public InferenceParameters withAddGenerationPrompt(boolean addGenerationPrompt) {
+        return withScalar(RequestField.ADD_GENERATION_PROMPT, addGenerationPrompt);
+    }
+
+    /**
      * Returns a new request with the boolean continue-final-message flag replaced.
      *
      * @param continueFinalMessage {@code true} to continue the last assistant message
      * @return a new instance; this instance is unchanged
      */
     public InferenceParameters withContinueFinalMessage(boolean continueFinalMessage) {
-        return withScalar(RequestField.CONTINUE_FINAL_MESSAGE, continueFinalMessage);
+        InferenceParameters next = withScalar(RequestField.CONTINUE_FINAL_MESSAGE, continueFinalMessage);
+        // llama.cpp refuses a continuation next to a generation prompt, which is on by default
+        return continueFinalMessage ? next.withAddGenerationPrompt(false) : next;
     }
 
     /**
@@ -1073,7 +1088,8 @@ public final class InferenceParameters extends JsonParameters {
      * @return a new instance; this instance is unchanged
      */
     public InferenceParameters withContinueFinalMessage(ContinuationMode mode) {
-        return withRaw(RequestField.CONTINUE_FINAL_MESSAGE, toJsonString(mode.getValue()));
+        return this.<InferenceParameters>withRaw(RequestField.CONTINUE_FINAL_MESSAGE, toJsonString(mode.getValue()))
+                .withAddGenerationPrompt(false);
     }
 
     /**

@@ -738,6 +738,8 @@ JLLAMA_API void jllama_tts_free(jllama_tts_model *tts);
  * for a null configuration) with the reason in jllama_last_error():
  * - a configuration that does not parse is "invalid training config";
  * - before anything is read or loaded, a configuration the trainer cannot run is refused by name:
+ *   a value of another JSON type than its key's or out of its range, named by its key (an integer
+ *   key takes a JSON integer of int's range, a float key any number a float holds; null is unset),
  *   both corpora or neither, `epochs` below 1, `optimizer` other than 0 (AdamW) and 1 (SGD),
  *   `learning_rate` not above 0 or not finite, `weight_decay` outside [0, 1], `lr_min` or
  *   `decay_epochs` not finite, `val_split` outside [0, 1), a negative `n_ctx`, `n_batch` or
@@ -747,7 +749,8 @@ JLLAMA_API void jllama_tts_free(jllama_tts_model *tts);
  *   projections are trained, at memory that grows with the context squared; a batch that does not
  *   divide the context, or a ubatch that does not divide the batch, is refused once the context is
  *   made, a larger batch is capped at the context;
- * - a corpus shorter than one training window and a stride, a `val_split` that leaves no window,
+ * - a corpus shorter than the windows the split needs to leave one to train on (windows of n_ctx + 1
+ *   tokens, one every n_ctx / 2; two under the default `val_split` 0.05), a `val_split` that leaves no window,
  *   an output that cannot be written are refused before training;
  * - a model whose graph holds an op ggml has no backward pass for (MUL_MAT_ID, SSM_SCAN, NORM, GEGLU,
  *   ...) is "cannot train this model: ggml has no backward pass for <op> (tensor '<name>')", before
