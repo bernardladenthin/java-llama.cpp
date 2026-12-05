@@ -774,6 +774,27 @@ item leaves this section once the round is committed. Duplicates across agents p
     now holds the sources' layouts, so a growing KV cache asks the server once per new length (upstream
     traded that against the overrun); not measured over a real network.
 
+- **From the CI run of 2026-12-05 (bernardladenthin/java-llama.cpp#642)**:
+  - **Kotlin stays at 2.4.21 until CodeQL can extract 2.5**: CodeQL 2.27.6 refuses Kotlin 2.5.0 ("too
+    recent ... supports versions below 2.4.30") and fails the whole Java analysis. Dependabot's weekly
+    `maven` group will propose `kotlin-stdlib` / `kotlin-maven-plugin` 2.5.x again; leave it unmerged (or
+    take it together with a CodeQL release whose changelog names Kotlin 2.5) -- `llama-kotlin/pom.xml`
+    says the same next to the version. The CodeQL workflow is the reusable one of bernardladenthin/actions.
+  - **GCC 15 drops stores before a throwing `new`** (`-fassume-sane-operators-new-delete`, its default):
+    `patches/0051` relied on that and did nothing in a GCC 15 build, found on the `ubuntu-26.04` runner
+    image. No other place of ours resets state before a throwing allocation on purpose (the review round
+    of the same day searched for it); the shipped Linux natives are GCC 14 (manylinux_2_28) and not
+    affected. Whether GCC means the exception path to be covered by that option is not settled; not
+    reported upstream (policy).
+  - **A Windows-header macro check before the Windows jobs**: two test variables named `small` / `OUT`
+    reached main because #641 was merged while its run was going; both Windows C++ jobs then failed to
+    compile. `x86_64-w64-mingw32-g++ -fsyntax-only` over every C++ source with the test target's flags
+    (the Windows JNI headers) finds such names in a minute on Linux -- measured: red with the old
+    `test_c_api.cpp`, clean now. Not wired into CI: it needs the configured tree (FetchContent + generated
+    headers), i.e. a job of its own after a configure.
+  - **FOSSA's "License Compliance" status is red on main** ("26 issues found"), independent of the diff;
+    the license gate is the owner's decision (see "License compliance gate").
+
 - **From the b13016-b13019 bump (2026-12-05)**:
   - **Not run on a device**: Vulkan's coopmat1 flash-attention flip shader for head widths divisible by
     eight and partial KV tiles, and its aligned fp16 matmul pipeline with a K tail (#33800, AMD RDNA3/4
