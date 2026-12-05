@@ -282,8 +282,9 @@ public final class TextToSpeech implements AutoCloseable {
      *
      * <p>A model whose GGUF carries a {@code "tts"} chat template (LFM3-Audio) speaks the prompt
      * rendered from that template with {@code text}, {@code language} and {@code voice}, as llama.cpp's
-     * own {@code /tts} route and {@code llama-tts} do (b11941); the other pipelines (Qwen3-TTS, Pocket
-     * TTS, Soprano) speak {@code text} itself and ignore an unknown voice.</p>
+     * own {@code /tts} route and {@code llama-tts} do (b11941); the pipelines without such a template
+     * and without predefined voices (Qwen3-TTS, Soprano) speak {@code text} itself and ignore
+     * {@code voice}.</p>
      *
      * <p>A model that ships predefined voices in its projector (Pocket TTS without voice cloning,
      * llama.cpp b12061) only speaks with one of them: {@code voice} names it, an unknown name fails

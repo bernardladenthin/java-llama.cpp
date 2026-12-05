@@ -39,4 +39,12 @@ int compute(const std::string &model_path, const std::string &text_path, const s
 // std::runtime_error naming the file that could not be read or does not fit.
 int merge(const std::vector<std::string> &input_paths, const std::string &output_path, bool legacy_format);
 
+// What makes the importance matrix at `path` unreadable for llama.cpp's loader (common_imatrix_load) without
+// it failing safely, or "" when nothing does: a GGUF file is read with the metadata only. The loader reads a
+// metadata number with gguf_get_val_u32, which ends the process on another type, and the column means
+// (.in_sum) as F32 whatever their type (a heap over-read), and an entry whose sums are no whole number of
+// matrices made the merge write through a pointer the file chose. Every reader of an importance matrix asks
+// this first; a file that is no GGUF (the legacy format) is left to the loader.
+std::string file_refusal(const std::string &path);
+
 } // namespace jllama::imatrix

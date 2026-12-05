@@ -11,21 +11,21 @@
 # model-gated class aborted in its @BeforeAll assumption — on every test-java-* job, for months,
 # while the pipeline stayed green. Several stale assertions rode along unnoticed.
 #
-# The shape is what defeats the obvious guard: a CLASS-LEVEL assumption failure makes Surefire
-# record tests="0" errors="0" failures="0" skipped="0" for that class. It contributes NO test
-# entries at all, so "did this run skip anything?" is structurally blind to it — a skipped test is
-# still a reported test. Three checks catch it:
+# The shape is what defeats the obvious guard. Three checks:
 #
-#   1. Any testsuite reporting tests="0". This is the exact signature above, it is precise, and it
-#      is platform-independent: a class that runs nowhere is a bug on every OS.
-#   2. A floor on the number of tests EXECUTED (run minus skipped). This is the other shape of the
-#      same failure: a METHOD-LEVEL assumption (Assume.assumeTrue inside a test) does report the
-#      test, as skipped. Measured on a green run at b11529, every test-java-* job runs 1869 tests
-#      and skips 4 (Linux), 11 (macOS, all three jobs) or 13 (Windows, Ninja and MSVC), i.e. it
-#      executes 1856 to 1865; the same tree in a checkout WITHOUT the models runs 1869 and skips
-#      280, i.e. executes 1589. The jobs pass --min-executed 1800: that catches the model set going
-#      missing (or a resolver regression) with a margin of ~200 either way, and tolerates ordinary
-#      test removals of up to ~56 tests before someone has to lower it, deliberately.
+#   1. Any testsuite reporting tests="0". Surefire 2 reported a class whose @BeforeAll assumption failed
+#      that way (no entries at all, invisible to a skip check); surefire 3 (report schema 3.0.2) reports
+#      every test of such a class as skipped instead (measured: LlamaModelTest tests="66" skipped="66"
+#      without its model), so this check now catches a class file that runs nothing for another reason
+#      only, and check 2 carries the model case.
+#   2. A floor on the number of tests EXECUTED (run minus skipped). Measured on run 45555863304
+#      (b12723): the Windows job runs 2770 tests and skips 34, i.e. executes 2736; the same tree in a
+#      checkout WITHOUT the models executes about 2330 (2790 run, 317 skipped locally with six of the
+#      models missing, and about 145 more in the classes of the others). The jobs pass --min-executed
+#      2600: that catches the model set going missing (or a resolver regression) and tolerates
+#      ordinary removals of about 130 tests before someone has to lower it, deliberately. Until
+#      2026-11-29 the floor was 1800, set at b11529 when the suite had 1869 tests, and a run without
+#      any model passed it.
 #   3. A floor on the total (--min-total), the backstop for a whole class file going missing from
 #      the run rather than reporting zero. Implied by check 2 when both are given.
 #

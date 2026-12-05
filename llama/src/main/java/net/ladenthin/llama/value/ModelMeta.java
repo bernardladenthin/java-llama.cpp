@@ -81,6 +81,18 @@ public final class ModelMeta {
     }
 
     /**
+     * Width of one embedding vector: {@link #getNEmbd()}, or the output width of a dense projection
+     * the model applies after the pooling (a Sentence Transformers BERT with a {@code 2_Dense}
+     * module, EmbeddingGemma). Read from {@code n_embd_out}; a payload without it (an older library)
+     * answers {@link #getNEmbd()}.
+     *
+     * @return the number of values in each embedding row
+     */
+    public int getNEmbdOut() {
+        return node.path("n_embd_out").asInt(getNEmbd());
+    }
+
+    /**
      * Total number of model parameters.
      *
      * @return the parameter count
@@ -210,8 +222,9 @@ public final class ModelMeta {
      * ignores is left out, and of levels that render the same only the highest is kept, so each entry is
      * a distinct setting worth offering.
      *
-     * <p>A {@code reasoning_effort} of {@code none} also turns thinking off: it reaches the template only
-     * when this list names it, and is dropped otherwise. Another level the template raises on is refused
+     * <p>A {@code reasoning_effort} of {@code none} also turns thinking off, and so does {@code off}
+     * (b12969, Qwen4's word for it): it reaches the template only when this list names it, and is dropped
+     * otherwise. Another level the template raises on is refused
      * as an invalid request naming these levels (b12431).</p>
      *
      * <p>Empty when the template has no reasoning effort ({@link #supportsReasoningEffort()} is

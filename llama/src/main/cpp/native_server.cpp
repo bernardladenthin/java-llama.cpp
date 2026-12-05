@@ -105,6 +105,11 @@ JNIEXPORT jboolean JNICALL Java_net_ladenthin_llama_server_NativeServer_isRunnin
     });
 }
 
+JNIEXPORT jint JNICALL Java_net_ladenthin_llama_server_NativeServer_exitCodeNative(JNIEnv *env, jclass, jlong handle) {
+    return jni_guard_impl(env, llama_exception_class(env),
+                          [&]() -> jint { return jllama_server_exit_code(reinterpret_cast<jllama_server *>(handle)); });
+}
+
 JNIEXPORT jlong JNICALL Java_net_ladenthin_llama_server_NativeServer_startAttachedNativeServer(JNIEnv *env, jclass,
                                                                                                jobject jmodel,
                                                                                                jobjectArray jargs) {

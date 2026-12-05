@@ -9,7 +9,9 @@ import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.model.chat.response.StreamingChatResponseHandler;
 import java.util.Objects;
+import java.util.function.Consumer;
 import net.ladenthin.llama.LlamaModel;
+import net.ladenthin.llama.parameters.InferenceParameters;
 
 /**
  * langchain4j {@link StreamingChatModel} backed by an in-process java-llama.cpp model.
@@ -24,13 +26,27 @@ import net.ladenthin.llama.LlamaModel;
  * {@link ChatResponse} as {@code AiMessage.toolExecutionRequests()} (finish reason
  * {@code TOOL_EXECUTION}). JSON {@code responseFormat()} and multimodal user content are
  * forwarded like in the blocking adapter. Any failure during generation is reported via
- * {@link StreamingChatResponseHandler#onError}.
+ * {@link StreamingChatResponseHandler#onError}, and so is an exception a handler method throws, as
+ * langchain4j's own providers do: the stream goes on after a partial callback that threw, and an
+ * exception of {@code onError} itself is logged and dropped, so {@code chat()} returns normally.
  *
  * <p>The model is <em>borrowed</em> (never closed here) — see {@link JllamaChatModel}.
  */
 public final class JllamaStreamingChatModel implements StreamingChatModel {
 
-    private final LlamaModel model;
+    /** The native stream the adapter reads: {@code LlamaModel::streamChatCompletion}, or a test's chunks. */
+    @FunctionalInterface
+    interface ChunkStream {
+        /**
+         * Streams one chat completion.
+         *
+         * @param parameters the request
+         * @param chunkSink receives every {@code chat.completion.chunk} JSON in order
+         */
+        void stream(InferenceParameters parameters, Consumer<String> chunkSink);
+    }
+
+    private final ChunkStream stream;
 
     /**
      * Creates a streaming chat model over a borrowed {@link LlamaModel}.
@@ -38,18 +54,31 @@ public final class JllamaStreamingChatModel implements StreamingChatModel {
      * @param model the loaded model to drive; not closed by this adapter
      */
     public JllamaStreamingChatModel(LlamaModel model) {
-        this.model = Objects.requireNonNull(model, "model");
+        this(Objects.requireNonNull(model, "model")::streamChatCompletion);
+    }
+
+    /**
+     * Creates a streaming chat model over any chunk stream, which the tests use without a model.
+     *
+     * @param stream the stream to read
+     */
+    JllamaStreamingChatModel(ChunkStream stream) {
+        this.stream = Objects.requireNonNull(stream, "stream");
     }
 
     @Override
     public void doChat(ChatRequest chatRequest, StreamingChatResponseHandler handler) {
         StreamingChunkAssembler assembler = new StreamingChunkAssembler(handler);
+        ChatResponse response;
         try {
-            model.streamChatCompletion(LangChain4jMapping.toStreamingParameters(chatRequest), assembler::accept);
+            stream.stream(LangChain4jMapping.toStreamingParameters(chatRequest), assembler::accept);
+            // assembling the final response can fail on a broken stream too, which goes to onError
+            response = assembler.complete();
         } catch (Exception e) {
-            handler.onError(e);
+            StreamingChunkAssembler.reportError(handler, e);
             return;
         }
-        handler.onCompleteResponse(assembler.complete());
+        // as langchain4j's own providers: an exception of the handler goes to its onError, not to the caller
+        StreamingChunkAssembler.callHandler(handler, () -> handler.onCompleteResponse(response));
     }
 }

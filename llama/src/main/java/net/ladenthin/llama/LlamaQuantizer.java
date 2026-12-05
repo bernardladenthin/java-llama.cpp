@@ -34,6 +34,13 @@ import org.jspecify.annotations.Nullable;
  * ({@link #quantizeToSize(String, String, long, String)}): llama.cpp then picks the type of every
  * tensor from the importance matrix, which these methods require.</p>
  *
+ * <p>Every file these methods write -- a quantized model, an importance matrix -- is written under a
+ * name of its own next to the output and renamed over it once it is whole: a run that fails leaves
+ * no partial file and keeps a file of that name that was there before. A symbolic link as the output
+ * is written through (the file it names is replaced, the link stays), and the replaced file keeps its
+ * permission bits. An output that is the same file as one the run reads (the input model, the
+ * importance matrix, the calibration text) is refused with a {@code LlamaException}.</p>
+ *
  * <p>Quantization is CPU-bound and can take minutes for large models; it initializes the shared
  * llama backend (a no-op if a {@link LlamaModel} is already loaded) and may safely run while
  * models are loaded in the same JVM.</p>
@@ -48,6 +55,20 @@ public final class LlamaQuantizer {
     }
 
     private LlamaQuantizer() {}
+
+    /**
+     * Refuse an importance matrix path that names no file: the native side read an empty one as no
+     * matrix at all and quantized without it.
+     *
+     * @param importanceMatrixPath the path the caller gave
+     * @throws IllegalArgumentException if the path is empty or only white space
+     */
+    private static void requireNonBlankImportanceMatrixPath(String importanceMatrixPath) {
+        if (importanceMatrixPath.trim().isEmpty()) {
+            throw new IllegalArgumentException(IMPORTANCE_MATRIX_PATH + " is blank ('" + importanceMatrixPath
+                    + "'); pass null for no importance matrix");
+        }
+    }
 
     /**
      * Quantize {@code inputPath} to {@code outputPath} with default settings (all available
@@ -97,7 +118,8 @@ public final class LlamaQuantizer {
      * @param allowRequantize whether to permit quantizing an already-quantized input
      * @param importanceMatrixPath path of the importance matrix (GGUF or the legacy format), or
      *     {@code null} for none
-     * @throws IllegalArgumentException if {@code type} requires an importance matrix and none is given
+     * @throws IllegalArgumentException if {@code type} requires an importance matrix and none is
+     *     given, or if {@code importanceMatrixPath} is blank
      * @throws net.ladenthin.llama.exception.LlamaException if quantization fails
      */
     public static void quantize(
@@ -110,6 +132,9 @@ public final class LlamaQuantizer {
         Objects.requireNonNull(inputPath, "inputPath");
         Objects.requireNonNull(outputPath, OUTPUT_PATH);
         Objects.requireNonNull(type, "type");
+        if (importanceMatrixPath != null) {
+            requireNonBlankImportanceMatrixPath(importanceMatrixPath);
+        }
         if (importanceMatrixPath == null && type.requiresImportanceMatrix()) {
             throw new IllegalArgumentException(type + " cannot be quantized to without an importance matrix");
         }
@@ -131,7 +156,8 @@ public final class LlamaQuantizer {
      *     {@value #MAX_TARGET_BITS_PER_WEIGHT}
      * @param importanceMatrixPath path of the importance matrix of this model (GGUF or the legacy
      *     format); required
-     * @throws IllegalArgumentException if {@code bitsPerWeight} is out of range
+     * @throws IllegalArgumentException if {@code bitsPerWeight} is out of range or
+     *     {@code importanceMatrixPath} is blank
      * @throws net.ladenthin.llama.exception.LlamaException if quantization fails, also when the
      *     tensors of a fixed type leave too little room for the others
      * @see #quantizeToBitsPerWeight(String, String, double, String, int, boolean)
@@ -155,7 +181,8 @@ public final class LlamaQuantizer {
      * @param importanceMatrixPath path of the importance matrix of this model; required
      * @param threads number of threads to use; {@code <= 0} lets llama.cpp pick
      * @param allowRequantize whether to permit quantizing an already-quantized input
-     * @throws IllegalArgumentException if {@code bitsPerWeight} is out of range
+     * @throws IllegalArgumentException if {@code bitsPerWeight} is out of range or
+     *     {@code importanceMatrixPath} is blank
      * @throws net.ladenthin.llama.exception.LlamaException if quantization fails
      */
     public static void quantizeToBitsPerWeight(
@@ -167,7 +194,7 @@ public final class LlamaQuantizer {
             boolean allowRequantize) {
         Objects.requireNonNull(inputPath, "inputPath");
         Objects.requireNonNull(outputPath, OUTPUT_PATH);
-        Objects.requireNonNull(importanceMatrixPath, IMPORTANCE_MATRIX_PATH);
+        requireNonBlankImportanceMatrixPath(Objects.requireNonNull(importanceMatrixPath, IMPORTANCE_MATRIX_PATH));
         if (!(bitsPerWeight > 0.0 && bitsPerWeight <= MAX_TARGET_BITS_PER_WEIGHT)) {
             throw new IllegalArgumentException("bitsPerWeight must be above 0 and at most " + MAX_TARGET_BITS_PER_WEIGHT
                     + ", not " + bitsPerWeight);
@@ -185,7 +212,8 @@ public final class LlamaQuantizer {
      * @param outputPath path the quantized GGUF file is written to
      * @param sizeBytes the file size in bytes, above 0
      * @param importanceMatrixPath path of the importance matrix of this model; required
-     * @throws IllegalArgumentException if {@code sizeBytes} is not above 0
+     * @throws IllegalArgumentException if {@code sizeBytes} is not above 0 or
+     *     {@code importanceMatrixPath} is blank
      * @throws net.ladenthin.llama.exception.LlamaException if quantization fails, also when the size
      *     leaves too little room for the tensors of a fixed type
      * @see #quantizeToSize(String, String, long, String, int, boolean)
@@ -206,7 +234,8 @@ public final class LlamaQuantizer {
      * @param importanceMatrixPath path of the importance matrix of this model; required
      * @param threads number of threads to use; {@code <= 0} lets llama.cpp pick
      * @param allowRequantize whether to permit quantizing an already-quantized input
-     * @throws IllegalArgumentException if {@code sizeBytes} is not above 0
+     * @throws IllegalArgumentException if {@code sizeBytes} is not above 0 or
+     *     {@code importanceMatrixPath} is blank
      * @throws net.ladenthin.llama.exception.LlamaException if quantization fails
      */
     public static void quantizeToSize(
@@ -218,7 +247,7 @@ public final class LlamaQuantizer {
             boolean allowRequantize) {
         Objects.requireNonNull(inputPath, "inputPath");
         Objects.requireNonNull(outputPath, OUTPUT_PATH);
-        Objects.requireNonNull(importanceMatrixPath, IMPORTANCE_MATRIX_PATH);
+        requireNonBlankImportanceMatrixPath(Objects.requireNonNull(importanceMatrixPath, IMPORTANCE_MATRIX_PATH));
         if (sizeBytes <= 0) {
             throw new IllegalArgumentException("sizeBytes must be above 0, not " + sizeBytes);
         }

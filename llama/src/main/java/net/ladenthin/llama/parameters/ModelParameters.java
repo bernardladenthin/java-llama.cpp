@@ -109,15 +109,15 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set process/thread priority: 0-normal, 1-medium, 2-high, 3-realtime (default: 0).
+     * Set process/thread priority: -1-low, 0-normal, 1-medium, 2-high, 3-realtime (default: 0).
      *
-     * @param priority process/thread priority (0=normal, 1=medium, 2=high, 3=realtime)
+     * @param priority process/thread priority (-1=low, 0=normal, 1=medium, 2=high, 3=realtime)
      * @return this builder
      */
     public ModelParameters setPriority(int priority) {
-        if (priority < 0 || priority > 3) {
-            throw new IllegalArgumentException(
-                    "Invalid value for priority: " + priority + " (allowed: 0=normal, 1=medium, 2=high, 3=realtime)");
+        if (priority < -1 || priority > 3) {
+            throw new IllegalArgumentException("Invalid value for priority: " + priority
+                    + " (allowed: -1=low, 0=normal, 1=medium, 2=high, 3=realtime)");
         }
         return putScalar(ModelOption.PRIO, priority);
     }
@@ -315,19 +315,25 @@ public final class ModelParameters extends CliParameters {
     /**
      * Process escape sequences (default: true).
      *
+     * <p>Replaces an earlier {@link #disableEscape()}.</p>
+     *
      * @return this builder
      */
     public ModelParameters enableEscape() {
-        return setFlag(ModelFlag.ESCAPE);
+        setFlag(ModelFlag.ESCAPE);
+        return clearFlag(ModelFlag.NO_ESCAPE);
     }
 
     /**
      * Do not process escape sequences (default: false).
      *
+     * <p>Replaces an earlier {@link #enableEscape()}.</p>
+     *
      * @return this builder
      */
     public ModelParameters disableEscape() {
-        return setFlag(ModelFlag.NO_ESCAPE);
+        setFlag(ModelFlag.NO_ESCAPE);
+        return clearFlag(ModelFlag.ESCAPE);
     }
 
     /**
@@ -662,7 +668,10 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Specify the JSON schema to constrain generations (default: empty).
+     * Specify the JSON schema to constrain generations (default: empty). It holds a raw completion and,
+     * since llama.cpp b12853, a chat answer, through the chat template; a request with a
+     * {@code response_format}, {@code json_schema} or {@code grammar} of its own, or with tools to
+     * call, is not held by it.
      *
      * @param schema the JSON schema string
      * @return this builder
@@ -817,19 +826,25 @@ public final class ModelParameters extends CliParameters {
     /**
      * Enable continuous batching (a.k.a dynamic batching) (default: disabled).
      *
+     * <p>Replaces an earlier {@link #disableContBatching()}.</p>
+     *
      * @return this builder
      */
     public ModelParameters enableContBatching() {
-        return setFlag(ModelFlag.CONT_BATCHING);
+        setFlag(ModelFlag.CONT_BATCHING);
+        return clearFlag(ModelFlag.NO_CONT_BATCHING);
     }
 
     /**
      * Disable continuous batching.
      *
+     * <p>Replaces an earlier {@link #enableContBatching()}.</p>
+     *
      * @return this builder
      */
     public ModelParameters disableContBatching() {
-        return setFlag(ModelFlag.NO_CONT_BATCHING);
+        setFlag(ModelFlag.NO_CONT_BATCHING);
+        return clearFlag(ModelFlag.CONT_BATCHING);
     }
 
     /**
@@ -1262,20 +1277,26 @@ public final class ModelParameters extends CliParameters {
      * Expose the slots monitoring endpoint {@code GET /slots} ({@code --slots}, upstream's default). HTTP
      * frontend only, see {@link #enableMetricsEndpoint()}.
      *
+     * <p>Replaces an earlier {@link #disableSlotsEndpoint()}.</p>
+     *
      * @return this builder
      */
     public ModelParameters enableSlotsEndpoint() {
-        return setFlag(ModelFlag.SLOTS);
+        setFlag(ModelFlag.SLOTS);
+        return clearFlag(ModelFlag.NO_SLOTS);
     }
 
     /**
      * Hide the slots monitoring endpoint {@code GET /slots} ({@code --no-slots}). HTTP frontend only, see
      * {@link #enableMetricsEndpoint()}.
      *
+     * <p>Replaces an earlier {@link #enableSlotsEndpoint()}.</p>
+     *
      * @return this builder
      */
     public ModelParameters disableSlotsEndpoint() {
-        return setFlag(ModelFlag.NO_SLOTS);
+        setFlag(ModelFlag.NO_SLOTS);
+        return clearFlag(ModelFlag.SLOTS);
     }
 
     /**
@@ -1755,6 +1776,62 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
+     * The least number of tokens an image may take ({@code --image-min-tokens}). Read only by vision
+     * projectors with a dynamic resolution (Qwen-VL and the others llama.cpp resizes by pixel count);
+     * a fixed-size projector ignores it. Unset, the projector's own minimum applies. Since llama.cpp
+     * b13013 a minimum above the projector's default maximum (Qwen-VL: 2116 tokens) is lowered to that
+     * maximum unless {@link #setImageMaxTokens(int)} raises it as well.
+     *
+     * @param tokens the minimum number of tokens per image; must be positive
+     * @return this builder
+     * @throws IllegalArgumentException if {@code tokens} is not positive
+     */
+    public ModelParameters setImageMinTokens(int tokens) {
+        return putScalar(ModelOption.IMAGE_MIN_TOKENS, requirePositiveTokens("image-min-tokens", tokens));
+    }
+
+    /**
+     * The most tokens an image may take ({@code --image-max-tokens}). Read only by vision projectors
+     * with a dynamic resolution; a larger image is scaled down to fit. Since llama.cpp b13013 (#33377)
+     * most such projectors cap an image at a default below what the model itself supports -- for the
+     * Qwen-VL family 2116 tokens (46 by 46 merged patches) instead of the model's 4096, Gemma 4 280
+     * instead of 1120, the default differs per family -- because the
+     * projector reserves its compute buffer for the largest image once, at load; the load then logs
+     * "image max tokens is capped to ... by default, the model supports up to ...". A larger value here
+     * gives large images their full resolution back, at the cost of that buffer, and a smaller one
+     * shrinks the buffer the projector reserves at load. When a model needs non-causal attention over
+     * an image, the server lowers the value to fit one ubatch ({@link #setUbatchSize(int)}); when it
+     * processes the whole prompt in one ubatch, to half of one.
+     *
+     * @param tokens the maximum number of tokens per image; must be positive
+     * @return this builder
+     * @throws IllegalArgumentException if {@code tokens} is not positive
+     */
+    public ModelParameters setImageMaxTokens(int tokens) {
+        return putScalar(ModelOption.IMAGE_MAX_TOKENS, requirePositiveTokens("image-max-tokens", tokens));
+    }
+
+    /**
+     * The most image tokens encoded in one batch ({@code --mtmd-batch-max-tokens}, server only). Several
+     * images of one request are encoded together up to this many tokens; unset, llama.cpp's default
+     * applies.
+     *
+     * @param tokens the maximum number of image tokens per encoder batch; must be positive
+     * @return this builder
+     * @throws IllegalArgumentException if {@code tokens} is not positive
+     */
+    public ModelParameters setMtmdBatchMaxTokens(int tokens) {
+        return putScalar(ModelOption.MTMD_BATCH_MAX_TOKENS, requirePositiveTokens("mtmd-batch-max-tokens", tokens));
+    }
+
+    private static int requirePositiveTokens(String option, int tokens) {
+        if (tokens <= 0) {
+            throw new IllegalArgumentException("Invalid " + option + " value: " + tokens + " (must be positive)");
+        }
+        return tokens;
+    }
+
+    /**
      * Interval between the text timestamps interleaved into a decoded video (upstream
      * {@code --video-timestamp-interval}, llama.cpp b10647; default 5000&nbsp;ms).
      *
@@ -1829,6 +1906,21 @@ public final class ModelParameters extends CliParameters {
      */
     public ModelParameters allowUnauthenticatedTools() {
         return setFlag(ModelFlag.ALLOW_UNAUTHENTICATED_TOOLS);
+    }
+
+    /**
+     * Turn the WebUI's agent mode on without server tools and without the MCP proxy (upstream
+     * {@code --ui-agent}, llama.cpp b12724): the chat then offers the tools that run in the browser
+     * and the MCP servers the browser reaches itself, and {@code GET /props} reports
+     * {@code "ui_agent": true}. Since b12700 the WebUI shows a plain chat for a server that lists no
+     * built-in tools and no MCP proxy, which an attached {@link net.ladenthin.llama.server.NativeServer}
+     * never does; its routes read the model's parameters, so the flag is set here and not in the
+     * attach argv. Not needed next to {@code --agent}, {@code --tools} or {@code --ui-mcp-proxy}.
+     *
+     * @return this builder
+     */
+    public ModelParameters enableUiAgent() {
+        return setFlag(ModelFlag.UI_AGENT);
     }
 
     /**

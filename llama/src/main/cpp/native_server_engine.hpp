@@ -36,7 +36,7 @@ struct native_server {
     std::shared_ptr<common_params> params; // the one parse of args (jllama::engine::prepare_server_argv)
     std::thread worker;
     std::atomic<bool> finished{false};
-    int exit_code = -1;
+    std::atomic<int> exit_code{-1}; // llama_server's return value, once it has returned
 };
 
 /**
@@ -56,6 +56,9 @@ struct native_server {
 
 /** Signals shutdown until the worker has returned, joins it and deletes the handle; null is ignored. */
 void stop(native_server *srv);
+
+/** llama_server's return value once the worker has returned (0: a clean stop), -1 while it runs and for null. */
+[[nodiscard]] int returned_code(const native_server *srv);
 
 /** True while the worker runs (false for null and after the server returned on its own). */
 [[nodiscard]] bool running(const native_server *srv);

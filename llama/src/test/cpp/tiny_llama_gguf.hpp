@@ -20,6 +20,7 @@
 #include <random>
 #include <cstdio>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace jllama_test {
@@ -141,6 +142,20 @@ struct tiny_model_spec {
     // block each, plus the projection that joins a token embedding with the trunk's hidden state.
     std::string arch = "llama";
     int n_layer_nextn = 0;
+    // With n_layer_nextn: only the MTP blocks, the token embedding and the output -- the sidecar file a
+    // draft-mtp draft model is (-md), whose trunk layers llama.cpp does not require. With draft_vocab
+    // (qwen35, b13009) the output has one row per entry, and the I64 tensor d2t maps those rows to token
+    // ids: the MTP head's logits of every other token are -inf.
+    bool mtp_only = false;
+    std::vector<int64_t> draft_vocab = {};
+    // The RMS norm's epsilon under <arch>.attention.layer_norm_epsilon, the key of a LayerNorm, instead of
+    // layer_norm_rms_epsilon: what some converted Qwen (v1) and EXAONE files carry (b12990 reads it there).
+    bool rms_eps_under_layer_norm_key = false;
+    // qwen3vl: deepstack layers (<arch>.n_deepstack_layers). The model then takes input embeddings of
+    // n_embd * (1 + n_deepstack) values, whose slices 1..n_deepstack are added to the outputs of the
+    // first n_deepstack layers; a text token's are zero. No tensor changes, so the weights are the
+    // same as without.
+    int n_deepstack = 0;
     // A sliding attention window of n_swa positions, with arch "cohere2": the llama decoder without
     // the norm before the feed-forward and with the output tied to the token embedding, every layer
     // attending to the last n_swa positions only. Such a model cannot roll its memory back to an
@@ -187,6 +202,10 @@ struct tiny_model_spec {
     // qwen3next only: the legacy layout of the delta net, one ssm_in for the queries, keys, values and
     // the gate, where a current conversion writes attn_qkv and attn_gate
     bool qwen3next_legacy = false;
+    // The attention projections as one attn_qkv weight (the query, key and value rows one after the other),
+    // which llama.cpp's loader accepts for every architecture that goes through create_tensor_qkv; its value
+    // heads are then a view of the QKV product instead of a reshape of their own
+    bool fused_qkv = false;
     // The vocabulary. BYTES is one GPT-2 byte token per byte and no merge that ever applies, so a
     // text is as many tokens as bytes. BPE_MERGES adds the merges that make "hello" and " world" one
     // token each (ids 256 + 3 and 256 + 8), the way a real BPE vocabulary works. SENTENCEPIECE is the
@@ -199,6 +218,15 @@ struct tiny_model_spec {
     // ("rwkv": escaped tokens, no special ones of its own).
     enum class tokenizer_kind { BYTES, BPE_MERGES, SENTENCEPIECE, SENTENCEPIECE_BYTES, UNIGRAM, RWKV };
     tokenizer_kind tokenizer = tokenizer_kind::BYTES;
+    // More pieces of the SentencePiece kinds (normal, scored -0.5, above every piece they are built
+    // from), e.g. "\xE2\x96\x81<": a real Llama vocabulary joins the space prefix of a text with its
+    // first character into one piece, which a text starting with "<|im_start|>" then begins with.
+    std::vector<std::string> extra_pieces = {};
+    // tokenizer.ggml.metaspace.prepend_scheme ("always", "first", "never"), written when not empty: since
+    // b12747 an SPM vocabulary with "first" puts its space piece before the first text only, not after a
+    // special token, and takes it off the first piece it detokenizes; since b12751 a BPE vocabulary with
+    // "always" starts every word with U+2581.
+    std::string metaspace_prepend_scheme = {};
     // The BPE kinds (BYTES, BPE_MERGES): tokenizer.ggml.pre, which selects llama.cpp's pre-tokenizer
     // and its flags ("inkling2": GPT-4o's regex, no BOS, ignore_merges since b12641), and normal tokens
     // after the bytes and the merged ones that no merge builds -- in byte-level form, "Ġworld" for
@@ -209,6 +237,9 @@ struct tiny_model_spec {
     // RoPE and heads of head_dim_swa, 0 a full-attention layer without RoPE (NoPE) and heads of head_dim;
     // n_rot_swa (-1: head_dim_swa) is how many dimensions of a sliding-window head RoPE rotates.
     std::vector<uint32_t> swa_pattern = {};
+    // arch "apertus": the output layer's rows, <arch>.vocab_size_out (Apertus v1.5, b12898), when above 0
+    // and below the vocabulary; llama.cpp pads the logits of the tokens past it with -FLT_MAX.
+    int n_vocab_out = 0;
     int head_dim_swa = 0;
     int n_rot_swa = -1;
     // arch "gemma4": the last n_kv_shared layers keep no KV of their own and read the KV of the last
@@ -226,6 +257,17 @@ struct tiny_model_spec {
         return spec;
     }
 
+    // Apertus: the llama decoder with a norm on the query and key heads and a feed-forward without a
+    // gate, whose activation is xIELU with its four parameters per layer (written as arrays). With
+    // vocab_out above 0 the output layer covers the first vocab_out tokens only, as Apertus v1.5's.
+    static tiny_model_spec apertus(int vocab_out = 0, const std::string &prefix = "jllama-apertus") {
+        tiny_model_spec spec;
+        spec.prefix = prefix;
+        spec.arch = "apertus";
+        spec.n_vocab_out = vocab_out;
+        return spec;
+    }
+
     // A decoder with one MTP block, which --spec-type draft-mtp drafts with.
     static tiny_model_spec mtp(const std::string &prefix = "jllama-mtp") {
         tiny_model_spec spec;
@@ -234,6 +276,12 @@ struct tiny_model_spec {
         spec.n_layer_nextn = 1;
         return spec;
     }
+
+    // Further metadata of the architecture, written as <arch>.<key>: a number (F32) or a string.
+    std::vector<std::pair<std::string, float>> extra_f32 = {};
+    std::vector<std::pair<std::string, std::string>> extra_str = {};
+    // Metadata written under its own key, without the architecture's prefix (general.sampling.*): INT32.
+    std::vector<std::pair<std::string, int32_t>> general_i32 = {};
 
     // A sliding-window decoder, for which the server writes context checkpoints.
     static tiny_model_spec swa(int window = 16, const std::string &prefix = "jllama-swa") {
@@ -335,6 +383,38 @@ struct tiny_model_spec {
         return spec;
     }
 
+    // MiniCPM5 MoE (b12847): llama attention whose output is gated by sigmoid(attn_gate x) before the output
+    // projection, a leading dense block (layer 0) and a mixture of four experts behind a sigmoid router with a
+    // selection bias (exp_probs_b) and a shared expert (layer 1). Top-2 routing, 2 kv heads.
+    static tiny_model_spec minicpm5_moe(const std::string &prefix = "jllama-minicpm5-moe") {
+        tiny_model_spec spec;
+        spec.prefix = prefix;
+        spec.arch = "minicpm5_moe";
+        spec.n_head_kv = 2;
+        spec.n_expert = 4;
+        spec.n_expert_used = 2;
+        return spec;
+    }
+
+    // Ergo (Amazon-FMR, b12938, #33485): a sliding-window layer with RoPE, a full-attention one without
+    // positions (NoPE), another sliding-window one; norms on the query and key heads, a norm after the attention
+    // and after the feed-forward (sandwich), each residual branch's input multiplied by a learned scale per
+    // channel (attn_resid_scale, ffn_resid_scale); a leading dense block (layer 0, up and down with ReLU^2, no
+    // gate) and behind it four experts with a norm on each expert's output (ffn_post_exp_norm) behind a sigmoid
+    // router with a selection bias, plus a shared expert with a norm of its own. Top-2 routing, 2 kv heads.
+    static tiny_model_spec ergo(int window = 8, const std::string &prefix = "jllama-ergo") {
+        tiny_model_spec spec;
+        spec.prefix = prefix;
+        spec.arch = "ergo";
+        spec.n_layer = 3;
+        spec.n_head_kv = 2;
+        spec.n_expert = 4;
+        spec.n_expert_used = 2;
+        spec.n_swa = window;
+        spec.swa_pattern = {1, 0, 1};
+        return spec;
+    }
+
     // A decision model of type "openjev" (see decision_type).
     static tiny_model_spec decision(const std::string &prefix = "jllama-decision") {
         tiny_model_spec spec;
@@ -373,6 +453,9 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     const bool zaya1 = spec.arch == "zaya1";
     const bool domyn = spec.arch == "domynedge";
     const bool gemma4 = spec.arch == "gemma4";
+    const bool minicpm5 = spec.arch == "minicpm5_moe";
+    const bool apertus = spec.arch == "apertus";
+    const bool ergo = spec.arch == "ergo";
     constexpr int SSM_CONV = 4, SSM_STATE = 8, SSM_DT_RANK = 4;
     constexpr int ZAYA_CONV = 2;         // the only kernel llama.cpp's CCA takes
     const int ZAYA_ROUTER = spec.n_embd; // the router's hidden width, as upstream's own arch test has it
@@ -392,8 +475,24 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     gguf_set_val_u32(g, (a + ".feed_forward_length").c_str(), spec.n_ff);
     gguf_set_val_u32(g, (a + ".attention.head_count").c_str(), spec.n_head);
     gguf_set_val_u32(g, (a + ".attention.head_count_kv").c_str(), spec.n_head_kv);
-    gguf_set_val_f32(g, (a + ".attention.layer_norm_rms_epsilon").c_str(), 1e-5f);
+    gguf_set_val_f32(g,
+                     (a + (spec.rms_eps_under_layer_norm_key ? ".attention.layer_norm_epsilon"
+                                                             : ".attention.layer_norm_rms_epsilon"))
+                         .c_str(),
+                     1e-5f);
     gguf_set_val_u32(g, (a + ".rope.dimension_count").c_str(), spec.head_dim);
+    for (const auto &kv : spec.extra_f32) {
+        gguf_set_val_f32(g, (a + "." + kv.first).c_str(), kv.second);
+    }
+    for (const auto &kv : spec.extra_str) {
+        gguf_set_val_str(g, (a + "." + kv.first).c_str(), kv.second.c_str());
+    }
+    for (const auto &kv : spec.general_i32) {
+        gguf_set_val_i32(g, kv.first.c_str(), kv.second);
+    }
+    if (spec.n_deepstack > 0) {
+        gguf_set_val_u32(g, (a + ".n_deepstack_layers").c_str(), static_cast<uint32_t>(spec.n_deepstack));
+    }
     if (qwen3vl || qwen35) {
         // half the head in four sections, as the real 24/20/20/0 of a head of 128
         const int32_t sections[4] = {spec.head_dim / 4, spec.head_dim / 8, spec.head_dim / 8, 0};
@@ -416,6 +515,24 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         gguf_set_val_u32(g, (a + ".ssm.time_step_rank").c_str(), GDN_HEADS);
         gguf_set_val_u32(g, (a + ".ssm.group_count").c_str(), GDN_HEADS);
         gguf_set_val_u32(g, (a + ".full_attention_interval").c_str(), 2);
+    }
+    if (minicpm5) {
+        gguf_set_val_u32(g, (a + ".leading_dense_block_count").c_str(), 1);
+        gguf_set_val_u32(g, (a + ".expert_feed_forward_length").c_str(), static_cast<uint32_t>(spec.n_ff));
+        gguf_set_val_u32(g, (a + ".expert_shared_count").c_str(), 1);
+        gguf_set_val_f32(g, (a + ".expert_weights_scale").c_str(), 2.0f);
+        gguf_set_val_bool(g, (a + ".expert_weights_norm").c_str(), true);
+    }
+    if (ergo) {
+        gguf_set_val_u32(g, (a + ".leading_dense_block_count").c_str(), 1);
+        gguf_set_val_u32(g, (a + ".expert_feed_forward_length").c_str(), static_cast<uint32_t>(spec.n_ff));
+        gguf_set_val_u32(g, (a + ".expert_shared_feed_forward_length").c_str(), static_cast<uint32_t>(spec.n_ff));
+        gguf_set_val_f32(g, (a + ".expert_weights_scale").c_str(), 2.0f);
+        gguf_set_val_bool(g, (a + ".expert_weights_norm").c_str(), true);
+        gguf_set_val_u32(g, (a + ".attention.sliding_window").c_str(), static_cast<uint32_t>(spec.n_swa));
+        // the full-attention layers are the ones without RoPE (rope_pattern = the sliding-window pattern)
+        gguf_set_arr_data(g, (a + ".attention.sliding_window_pattern").c_str(), GGUF_TYPE_UINT32,
+                          spec.swa_pattern.data(), spec.swa_pattern.size());
     }
     if (zaya1) {
         gguf_set_val_u32(g, (a + ".ssm.conv_kernel").c_str(), ZAYA_CONV);
@@ -448,6 +565,18 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         gguf_set_val_u32(g, (a + ".attention.value_length_swa").c_str(), static_cast<uint32_t>(spec.head_dim_swa));
         gguf_set_val_u32(g, (a + ".rope.dimension_count_swa").c_str(), static_cast<uint32_t>(spec.head_dim_swa));
         gguf_set_val_u32(g, (a + ".embedding_length_per_layer_input").c_str(), 0); // no per-layer embeddings
+    }
+    if (apertus) {
+        // xIELU's parameters per layer, from the ranges the real checkpoints have
+        const std::vector<float> alpha_n(n_layer_all, 0.8f), alpha_p(n_layer_all, 0.8f);
+        const std::vector<float> beta(n_layer_all, 0.5f), eps(n_layer_all, -1e-6f);
+        gguf_set_arr_data(g, "xielu.alpha_n", GGUF_TYPE_FLOAT32, alpha_n.data(), alpha_n.size());
+        gguf_set_arr_data(g, "xielu.alpha_p", GGUF_TYPE_FLOAT32, alpha_p.data(), alpha_p.size());
+        gguf_set_arr_data(g, "xielu.beta", GGUF_TYPE_FLOAT32, beta.data(), beta.size());
+        gguf_set_arr_data(g, "xielu.eps", GGUF_TYPE_FLOAT32, eps.data(), eps.size());
+        if (spec.n_vocab_out > 0) {
+            gguf_set_val_u32(g, (a + ".vocab_size_out").c_str(), static_cast<uint32_t>(spec.n_vocab_out));
+        }
     }
     if (spec.n_expert > 0) {
         gguf_set_val_u32(g, (a + ".expert_count").c_str(), static_cast<uint32_t>(spec.n_expert));
@@ -502,6 +631,9 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
             for (size_t n = 1; n <= word.size(); ++n) {
                 piece(sp + word.substr(0, n), -1.0f + 0.1f * static_cast<float>(n));
             }
+        }
+        for (const std::string &extra : spec.extra_pieces) {
+            piece(extra, -0.5f);
         }
         if (spec.tokenizer == kind::SENTENCEPIECE_BYTES) {
             for (int byte = 0; byte < 256; ++byte) {
@@ -569,6 +701,9 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         gguf_set_val_u32(g, "tokenizer.ggml.unknown_token_id", 2);
     } else if (sentencepiece) {
         gguf_set_val_str(g, "tokenizer.ggml.model", "llama");
+        if (!spec.metaspace_prepend_scheme.empty()) {
+            gguf_set_val_str(g, "tokenizer.ggml.metaspace.prepend_scheme", spec.metaspace_prepend_scheme.c_str());
+        }
         gguf_set_arr_data(g, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
         gguf_set_val_u32(g, "tokenizer.ggml.unknown_token_id", 0);
         gguf_set_val_u32(g, "tokenizer.ggml.bos_token_id", 1);
@@ -580,6 +715,9 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     } else {
         gguf_set_val_str(g, "tokenizer.ggml.model", "gpt2");
         gguf_set_val_str(g, "tokenizer.ggml.pre", spec.pre_tokenizer.c_str());
+        if (!spec.metaspace_prepend_scheme.empty()) {
+            gguf_set_val_str(g, "tokenizer.ggml.metaspace.prepend_scheme", spec.metaspace_prepend_scheme.c_str());
+        }
         gguf_set_arr_str(g, "tokenizer.ggml.merges", merge_ptrs.data(), merge_ptrs.size());
         gguf_set_val_u32(g, "tokenizer.ggml.bos_token_id", '<');
         gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", spec.eos);
@@ -594,7 +732,15 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         }
     }
 
-    ggml_init_params ip = {64u * 1024 * 1024, nullptr, false};
+    // the tensors are written from one context: 64 MB holds every small model, and a wide one gets twice its
+    // matrices besides -- per layer and MTP block five n_embd^2 of attention (a doubled query for qwen3next and
+    // qwen35) and three n_embd x n_ff of feed-forward per expert, and an MTP block's 2 n_embd x n_embd projection
+    const size_t n_embd = static_cast<size_t>(spec.n_embd);
+    const size_t wide_weights =
+        sizeof(float) * (static_cast<size_t>(spec.n_layer + spec.n_layer_nextn) *
+                             (5 * n_embd * n_embd + 3 * n_embd * spec.n_ff * std::max(1, spec.n_expert)) +
+                         static_cast<size_t>(spec.n_layer_nextn) * 2 * n_embd * n_embd);
+    ggml_init_params ip = {2 * wide_weights + (64u << 20), nullptr, false};
     ggml_context *ctx = ggml_init(ip);
     // a weight matrix with the scale llama.cpp's generic loader reads next to it (see weight_scale)
     const auto matrix = [&](gguf_context *to, const std::string &name, std::initializer_list<int64_t> ne) {
@@ -621,8 +767,12 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     ggml_tensor *token_embd = add_random_tensor(g, ctx, rng, "token_embd.weight", {spec.n_embd, n_vocab}, 0.1f);
     add_random_tensor(g, ctx, rng, "output_norm.weight", {spec.n_embd}, 1.0f);
     // cohere2 and gemma4 have no output layer of their own: the token embedding is the output
-    ggml_tensor *output =
-        cohere2 || gemma4 ? token_embd : add_random_tensor(g, ctx, rng, "output.weight", {spec.n_embd, n_vocab}, 0.1f);
+    const int n_output_rows = apertus && spec.n_vocab_out > 0 ? spec.n_vocab_out
+                              : !spec.draft_vocab.empty()     ? static_cast<int>(spec.draft_vocab.size())
+                                                              : n_vocab;
+    ggml_tensor *output = cohere2 || gemma4
+                              ? token_embd
+                              : add_random_tensor(g, ctx, rng, "output.weight", {spec.n_embd, n_output_rows}, 0.1f);
     if (gemma4) {
         // the frequency factors of the full-attention layers' RoPE, one tensor for all: plain RoPE
         ggml_tensor *freqs = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, spec.head_dim / 2);
@@ -632,8 +782,14 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         ggml_set_name(freqs, "rope_freqs.weight");
         gguf_add_tensor(g, freqs);
     }
-    if (!sentencepiece) {
+    if (!sentencepiece && spec.draft_vocab.empty()) {
         confine_output_to_ascii(output); // token ids are bytes there; every SentencePiece piece is printable
+    }
+    if (!spec.draft_vocab.empty()) {
+        ggml_tensor *d2t = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, static_cast<int64_t>(spec.draft_vocab.size()));
+        std::copy(spec.draft_vocab.begin(), spec.draft_vocab.end(), static_cast<int64_t *>(d2t->data));
+        ggml_set_name(d2t, "d2t");
+        gguf_add_tensor(g, d2t);
     }
     // llama.cpp refuses an output scale on a tied output ("output scales require a separate output weight")
     if (!cohere2 && !gemma4 && spec.weight_scale != 0.0f) {
@@ -656,6 +812,9 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     const bool split = !spec.split_dir.empty();
     gguf_context *shard = shard_path != nullptr || split ? gguf_init_empty() : nullptr;
     for (int il = 0; il < n_layer_all; ++il) {
+        if (spec.mtp_only && il < spec.n_layer) {
+            continue;
+        }
         const std::string p = "blk." + std::to_string(il) + ".";
         gguf_context *to = shard != nullptr && il == spec.n_layer - 1 ? shard : g;
         if (mamba) {
@@ -752,6 +911,40 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
             add_random_tensor(to, ctx, rng, p + "post_ffw_norm.weight", {spec.n_embd}, 1.0f);
             continue;
         }
+        if (ergo) {
+            add_random_tensor(to, ctx, rng, p + "attn_norm.weight", {spec.n_embd}, 1.0f);
+            add_random_tensor(to, ctx, rng, p + "post_attention_norm.weight", {spec.n_embd}, 1.0f);
+            add_random_tensor(to, ctx, rng, p + "attn_resid_scale.weight", {spec.n_embd}, 1.0f);
+            matrix(to, p + "attn_q.weight", {spec.n_embd, spec.n_head * spec.head_dim});
+            matrix(to, p + "attn_k.weight", {spec.n_embd, spec.n_head_kv * spec.head_dim});
+            matrix(to, p + "attn_v.weight", {spec.n_embd, spec.n_head_kv * spec.head_dim});
+            matrix(to, p + "attn_output.weight", {spec.n_head * spec.head_dim, spec.n_embd});
+            add_random_tensor(to, ctx, rng, p + "attn_q_norm.weight", {spec.head_dim}, 1.0f);
+            add_random_tensor(to, ctx, rng, p + "attn_k_norm.weight", {spec.head_dim}, 1.0f);
+            add_random_tensor(to, ctx, rng, p + "ffn_norm.weight", {spec.n_embd}, 1.0f);
+            add_random_tensor(to, ctx, rng, p + "post_ffw_norm.weight", {spec.n_embd}, 1.0f);
+            add_random_tensor(to, ctx, rng, p + "ffn_resid_scale.weight", {spec.n_embd}, 1.0f);
+            if (il == 0) { // the leading dense block
+                matrix(to, p + "ffn_up.weight", {spec.n_embd, spec.n_ff});
+                matrix(to, p + "ffn_down.weight", {spec.n_ff, spec.n_embd});
+                continue;
+            }
+            add_random_tensor(to, ctx, rng, p + "ffn_gate_inp.weight", {spec.n_embd, spec.n_expert}, 1.0f);
+            add_random_tensor(to, ctx, rng, p + "exp_probs_b.bias", {spec.n_expert}, 0.1f);
+            matrix(to, p + "ffn_up_exps.weight", {spec.n_embd, spec.n_ff, spec.n_expert});
+            matrix(to, p + "ffn_down_exps.weight", {spec.n_ff, spec.n_embd, spec.n_expert});
+            // one norm weight per expert, ones like every other norm
+            ggml_tensor *post_exp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, spec.n_embd, spec.n_expert);
+            for (int64_t i = 0; i < ggml_nelements(post_exp); ++i) {
+                static_cast<float *>(post_exp->data)[i] = 1.0f;
+            }
+            ggml_set_name(post_exp, (p + "ffn_post_exp_norm.weight").c_str());
+            gguf_add_tensor(to, post_exp);
+            matrix(to, p + "ffn_up_shexp.weight", {spec.n_embd, spec.n_ff});
+            matrix(to, p + "ffn_down_shexp.weight", {spec.n_ff, spec.n_embd});
+            add_random_tensor(to, ctx, rng, p + "ffn_post_shexp_norm.weight", {spec.n_embd}, 1.0f);
+            continue;
+        }
         if (qwen3next || qwen35) {
             add_random_tensor(to, ctx, rng, p + "attn_norm.weight", {spec.n_embd}, 1.0f);
             add_random_tensor(to, ctx, rng, p + "post_attention_norm.weight", {spec.n_embd}, 1.0f);
@@ -805,7 +998,7 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
             matrix(to, p + "ffn_down_shexp.weight", {spec.n_ff, spec.n_embd});
             continue;
         }
-        if (hy_v3 || qwen3vl) {
+        if (hy_v3 || qwen3vl || apertus) {
             add_random_tensor(to, ctx, rng, p + "attn_q_norm.weight", {spec.head_dim}, 1.0f);
             add_random_tensor(to, ctx, rng, p + "attn_k_norm.weight", {spec.head_dim}, 1.0f);
         }
@@ -815,10 +1008,18 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
             add_random_tensor(to, ctx, rng, p + "nextn.hnorm.weight", {spec.n_embd}, 1.0f);
         }
         add_random_tensor(to, ctx, rng, p + "attn_norm.weight", {spec.n_embd}, 1.0f);
-        matrix(to, p + "attn_q.weight", {spec.n_embd, spec.n_head * spec.head_dim});
-        matrix(to, p + "attn_k.weight", {spec.n_embd, spec.n_head_kv * spec.head_dim});
-        matrix(to, p + "attn_v.weight", {spec.n_embd, spec.n_head_kv * spec.head_dim});
+        if (spec.fused_qkv) {
+            matrix(to, p + "attn_qkv.weight", {spec.n_embd, (spec.n_head + 2 * spec.n_head_kv) * spec.head_dim});
+        } else {
+            matrix(to, p + "attn_q.weight", {spec.n_embd, spec.n_head * spec.head_dim});
+            matrix(to, p + "attn_k.weight", {spec.n_embd, spec.n_head_kv * spec.head_dim});
+            matrix(to, p + "attn_v.weight", {spec.n_embd, spec.n_head_kv * spec.head_dim});
+        }
         matrix(to, p + "attn_output.weight", {spec.n_head * spec.head_dim, spec.n_embd});
+        if (minicpm5) {
+            // the attention output's gate, sigmoid(attn_gate x), applied before the output projection
+            matrix(to, p + "attn_gate.weight", {spec.n_embd, spec.n_head * spec.head_dim});
+        }
         if (spec.cache_scales) {
             // constants, so the random weights are those of the same model without scales
             for (const auto &scale : {std::pair<const char *, float>{"attn_k.k_scale", spec.k_cache_scale},
@@ -832,15 +1033,24 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         if (!cohere2) {
             add_random_tensor(to, ctx, rng, p + "ffn_norm.weight", {spec.n_embd}, 1.0f);
         }
-        if (spec.n_expert > 0) {
+        if (spec.n_expert > 0 && !(minicpm5 && il == 0)) { // minicpm5_moe's layer 0 is its leading dense block
             // the router needs spread-out logits, or every token takes the same experts
             add_random_tensor(to, ctx, rng, p + "ffn_gate_inp.weight", {spec.n_embd, spec.n_expert}, 1.0f);
             matrix(to, p + "ffn_gate_exps.weight", {spec.n_embd, spec.n_ff, spec.n_expert});
             matrix(to, p + "ffn_down_exps.weight", {spec.n_ff, spec.n_embd, spec.n_expert});
             matrix(to, p + "ffn_up_exps.weight", {spec.n_embd, spec.n_ff, spec.n_expert});
+            if (minicpm5) {
+                // the selection bias of the sigmoid router, and one shared expert (expert_shared_count)
+                add_random_tensor(to, ctx, rng, p + "exp_probs_b.bias", {spec.n_expert}, 0.1f);
+                matrix(to, p + "ffn_gate_shexp.weight", {spec.n_embd, spec.n_ff});
+                matrix(to, p + "ffn_up_shexp.weight", {spec.n_embd, spec.n_ff});
+                matrix(to, p + "ffn_down_shexp.weight", {spec.n_ff, spec.n_embd});
+            }
             continue;
         }
-        matrix(to, p + "ffn_gate.weight", {spec.n_embd, spec.n_ff});
+        if (!apertus) { // Apertus's feed-forward has no gate: down(xielu(up x))
+            matrix(to, p + "ffn_gate.weight", {spec.n_embd, spec.n_ff});
+        }
         matrix(to, p + "ffn_up.weight", {spec.n_embd, spec.n_ff});
         matrix(to, p + "ffn_down.weight", {spec.n_ff, spec.n_embd});
     }
@@ -881,7 +1091,13 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     }
     gguf_free(g);
     ggml_free(ctx);
-    return ok ? path : std::string();
+    if (!ok) {
+        // a write that failed part way (a full disk) leaves no partial file behind
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        return std::string();
+    }
+    return path;
 }
 
 // Inkling 2 (arch "inkling2", b12406, #32217): a hybrid of sliding-window and full attention without RoPE --
@@ -1027,9 +1243,17 @@ inline std::string write_tiny_inkling2_gguf(const std::string &prefix = "jllama-
 // With markov_context false, has_markov_context is written false and the rnn and f_rnn tensors are left
 // out: the plain Markov head, a chain of markov_w1 rows through markov_w2 from the argmax of each
 // position. With stale_markov_norm, markov_ctx_norm is written anyway, which the loader refuses.
+// With dflash2, the draft is a DFlash2 one instead (Inkling-2-Mini's, b12785, #33073): no Markov head and no
+// mask embedding (the masked positions take the target's embedding of the mask token), but per layer a
+// dynamic convolution after the attention and after the feed-forward (kernel 3 over groups of 8 channels,
+// attn/ffn_conv_base and _proj), and a selector that scores the top-4 candidates of every block position
+// with the transitions from the candidates before (selector_predecessor / successor, rank 8, gated by
+// selector_hidden of the hidden state); softcap_post writes selector_softcap_after_correction, which
+// moves the final logit softcapping from the logits onto those scores.
 inline std::string write_tiny_inkling2_dspark_gguf(const std::string &prefix = "jllama-inkling2-dspark", int embd = 160,
                                                    int n_swa = 8, bool markov_context = true,
-                                                   bool stale_markov_norm = false) {
+                                                   bool stale_markov_norm = false, bool dflash2 = false,
+                                                   bool softcap_post = false) {
     constexpr int N_HEAD_D = 4, N_HEAD_KV_D = 2, HEAD = 8, FF_D = 32, N_LAYER_D = 2, BLOCK = 4, RANK = 8;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
@@ -1061,7 +1285,17 @@ inline std::string write_tiny_inkling2_dspark_gguf(const std::string &prefix = "
     gguf_set_arr_data(g, (a + ".target_layers").c_str(), GGUF_TYPE_INT32, target_layers, 2);
     gguf_set_val_bool(g, (a + ".sample_from_anchor").c_str(), false);
     gguf_set_val_bool(g, (a + ".has_confidence_head").c_str(), false);
-    gguf_set_val_bool(g, (a + ".has_markov_context").c_str(), markov_context);
+    gguf_set_val_bool(g, (a + ".has_markov_context").c_str(), markov_context && !dflash2);
+    constexpr int CONV_KERNEL = 3, CONV_GROUP = 8, SELECTOR_TOP_K = 4;
+    if (dflash2) {
+        gguf_set_val_u32(g, (a + ".conv_kernel_size").c_str(), CONV_KERNEL);
+        gguf_set_val_u32(g, (a + ".conv_group_size").c_str(), CONV_GROUP);
+        gguf_set_val_u32(g, (a + ".selector_rank").c_str(), RANK);
+        gguf_set_val_u32(g, (a + ".selector_top_k").c_str(), SELECTOR_TOP_K);
+        if (softcap_post) {
+            gguf_set_val_bool(g, (a + ".selector_softcap_after_correction").c_str(), true);
+        }
+    }
 
     std::vector<std::string> tokens = byte_tokens();
     std::vector<int32_t> token_types(tokens.size(), 1);
@@ -1085,11 +1319,17 @@ inline std::string write_tiny_inkling2_dspark_gguf(const std::string &prefix = "
     ggml_context *ctx = ggml_init(ip);
     add_random_tensor(g, ctx, rng, "token_embd_norm.weight", {embd}, 1.0f);
     add_random_tensor(g, ctx, rng, "output_norm.weight", {embd}, 1.0f);
-    add_random_tensor(g, ctx, rng, "mask_embd.weight", {embd, BLOCK - 1}, 0.1f);
-    add_random_tensor(g, ctx, rng, "markov_w1.weight", {RANK, n_vocab}, 0.1f);
-    add_random_tensor(g, ctx, rng, "markov_w2.weight", {RANK, n_vocab}, 0.1f);
-    add_random_tensor(g, ctx, rng, "markov_w2.bias", {n_vocab}, 1.0f);
-    if (markov_context) {
+    if (dflash2) {
+        add_random_tensor(g, ctx, rng, "selector_predecessor.weight", {RANK, n_vocab}, 0.1f);
+        add_random_tensor(g, ctx, rng, "selector_successor.weight", {RANK, n_vocab}, 0.1f);
+        add_random_tensor(g, ctx, rng, "selector_hidden.weight", {embd, RANK}, 0.1f);
+    } else {
+        add_random_tensor(g, ctx, rng, "mask_embd.weight", {embd, BLOCK - 1}, 0.1f);
+        add_random_tensor(g, ctx, rng, "markov_w1.weight", {RANK, n_vocab}, 0.1f);
+        add_random_tensor(g, ctx, rng, "markov_w2.weight", {RANK, n_vocab}, 0.1f);
+        add_random_tensor(g, ctx, rng, "markov_w2.bias", {n_vocab}, 1.0f);
+    }
+    if (markov_context && !dflash2) {
         // the rnn head reads [state | markov_w1[prev] | hidden | f_rnn] and answers gate, candidate and output
         add_random_tensor(g, ctx, rng, "joint_proj.weight", {2 * embd + 2 * RANK, 3 * RANK}, 0.1f);
         add_random_tensor(g, ctx, rng, "joint_proj.bias", {3 * RANK}, 1.0f);
@@ -1117,6 +1357,13 @@ inline std::string write_tiny_inkling2_dspark_gguf(const std::string &prefix = "
         add_random_tensor(g, ctx, rng, p + "attn_k_ctx.weight", {embd, HEAD * N_HEAD_KV_D}, 0.1f);
         add_random_tensor(g, ctx, rng, p + "attn_v_ctx.weight", {embd, HEAD * N_HEAD_KV_D}, 0.1f);
         add_random_tensor(g, ctx, rng, p + "attn_k_ctx_norm.weight", {HEAD}, 1.0f);
+        if (dflash2) {
+            const int projected = 2 * CONV_KERNEL * (embd / CONV_GROUP);
+            add_random_tensor(g, ctx, rng, p + "attn_conv_base", {embd, CONV_KERNEL, 2}, 0.1f);
+            add_random_tensor(g, ctx, rng, p + "attn_conv_proj.weight", {embd, projected}, 0.1f);
+            add_random_tensor(g, ctx, rng, p + "ffn_conv_base", {embd, CONV_KERNEL, 2}, 0.1f);
+            add_random_tensor(g, ctx, rng, p + "ffn_conv_proj.weight", {embd, projected}, 0.1f);
+        }
     }
     const bool ok = gguf_write_to_file(g, path.c_str(), false);
     gguf_free(g);
@@ -1280,8 +1527,12 @@ inline std::string write_tiny_eagle3_gguf(const tiny_model_spec &target, bool ow
 // With shard_path, the tensors of the last layer -- and the classification head, when there is one --
 // are written to a second GGUF in a directory of its own, as --shard takes it. The weights are the
 // same either way, so the split model answers what the whole one answers.
+// dense_out: above 0, a Sentence Transformers dense projection (dense_2.weight, {32, dense_out}, no bias)
+// after the pooling, and bert.embedding_length_out = dense_out (b12863, #33280). It is written last, so the
+// other weights are those of the same call without it.
 inline std::string write_tiny_bert_gguf(bool classifier = false, int pooling_type = 2,
-                                        const std::string &prefix = "jllama-bert", std::string *shard_path = nullptr) {
+                                        const std::string &prefix = "jllama-bert", std::string *shard_path = nullptr,
+                                        int dense_out = 0) {
     constexpr int B_EMBD = 32, B_HEAD = 4, B_FF = 64, B_LAYER = 2, B_CTX = 64;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
@@ -1301,6 +1552,9 @@ inline std::string write_tiny_bert_gguf(bool classifier = false, int pooling_typ
     gguf_set_val_bool(g, (a + ".attention.causal").c_str(), false);
     if (pooling_type >= 0) {
         gguf_set_val_u32(g, (a + ".pooling_type").c_str(), static_cast<uint32_t>(pooling_type));
+    }
+    if (dense_out > 0) {
+        gguf_set_val_u32(g, (a + ".embedding_length_out").c_str(), static_cast<uint32_t>(dense_out));
     }
 
     // WordPiece as the converter stores it: a word start carries U+2581, a continuation nothing
@@ -1376,6 +1630,9 @@ inline std::string write_tiny_bert_gguf(bool classifier = false, int pooling_typ
         bias("cls.bias", B_EMBD);
         add_random_tensor(to, ctx, rng, "cls.output.weight", {B_EMBD, 1}, 0.5f);
         bias("cls.output.bias", 1);
+    }
+    if (dense_out > 0) {
+        add_random_tensor(to, ctx, rng, "dense_2.weight", {B_EMBD, dense_out}, 0.3f);
     }
     bool ok = gguf_write_to_file(g, path.c_str(), false);
     if (shard != nullptr) {
@@ -1521,8 +1778,9 @@ inline std::string write_tiny_mmproj_gguf(const std::string &prefix = "jllama-mm
 // chunk (measured at b12493, see CApiAudio): with a stack factor that divides 1500 every shape
 // agrees. With one that does not, llama.cpp counts align(3000, stack) / stack / 2 embeddings before
 // it builds the graph, and the graph pads with GGML_PAD, which rounds by bit mask and is right only
-// for a power of two: a stride a_embd * stack that is none (Ultravox v0.5: 1280 * 8) pads less than
-// a row and keeps the count, one that is (16 * 8) pads a whole row more and aborts the process.
+// for a power of two: a stride a_embd * stack whose masked rounding stays inside the last row
+// (Ultravox v0.5: 1280 * 8, and 20 * 8 or 40 * 8 here) keeps the count, another (16 * 8, also 24 * 8)
+// pads a whole row more and aborts the process.
 inline std::string write_tiny_audio_mmproj_gguf(const std::string &prefix = "jllama-mmproj-audio", int a_embd = 16,
                                                 int stack = 4) {
     const int A_EMBD = a_embd, STACK = stack;
@@ -1599,7 +1857,17 @@ inline std::string write_tiny_audio_mmproj_gguf(const std::string &prefix = "jll
 // channels and bins to the encoder width, per-chunk position embeddings, one transformer layer and the
 // two-layer projector to the model's N_EMBD. The mel spectrogram is llama.cpp's own, at 16 kHz with a
 // hop of 160 samples: a clip of n samples is n / 160 frames (at least one), cut into windows of 800.
-inline std::string write_tiny_qwen3a_mmproj_gguf(const std::string &prefix = "jllama-mmproj-qwen3a") {
+//
+// with_vision makes it a Qwen3-Omni projector: the same audio encoder (the same keys and tensors, in the
+// same order and from the same random numbers) and, after it, a Qwen3-VL vision encoder (qwen3vl_merger)
+// in one file, the two projector types under clip.audio.projector_type and clip.vision.projector_type.
+// The vision encoder: 16x16 patches merged 2x2, two layers of width 16 with a fused QKV, M-RoPE and a
+// learned position grid of 4x4, its first layer a deepstack layer. Its rows are the projection's N_EMBD
+// values plus N_EMBD per deepstack layer -- twice the audio rows, which mtmd pads with zeros since b12851
+// (#33041) and refused as a "mismatch between vision and audio mmproj" before. The text model needs
+// n_deepstack 1 (tiny_model_spec::n_deepstack) to take them.
+inline std::string write_tiny_qwen3a_mmproj_gguf(const std::string &prefix = "jllama-mmproj-qwen3a",
+                                                 bool with_vision = false) {
     constexpr int A_EMBD = 16, A_HEAD = 2, A_FF = 32, A_LAYER = 1, A_MEL = 16, CONV = 4, A_POS = 100;
     constexpr int OUT_BINS = 2; // 16 mel bins after three stride-2 convolutions
     constexpr int HIDDEN = 32;
@@ -1611,7 +1879,7 @@ inline std::string write_tiny_qwen3a_mmproj_gguf(const std::string &prefix = "jl
     std::mt19937 rng(13);
     gguf_context *g = gguf_init_empty();
     gguf_set_val_str(g, "general.architecture", "clip");
-    gguf_set_val_str(g, "clip.projector_type", "qwen3a");
+    gguf_set_val_str(g, with_vision ? "clip.audio.projector_type" : "clip.projector_type", "qwen3a");
     gguf_set_val_bool(g, "clip.has_audio_encoder", true);
     gguf_set_val_u32(g, "clip.audio.num_mel_bins", A_MEL);
     gguf_set_val_u32(g, "clip.audio.embedding_length", A_EMBD);
@@ -1663,6 +1931,56 @@ inline std::string write_tiny_qwen3a_mmproj_gguf(const std::string &prefix = "jl
     add("mm.a.mlp.1.bias", {HIDDEN}, -1);
     add("mm.a.mlp.2.weight", {HIDDEN, N_EMBD}, -1);
     add("mm.a.mlp.2.bias", {N_EMBD}, -1);
+    if (with_vision) {
+        constexpr int IMG = 64, PATCH = 16, V_EMBD = 16, V_HEAD = 2, V_FF = 32, V_LAYER = 2, MERGED = 4 * V_EMBD;
+        constexpr int GRID = (IMG / PATCH) * (IMG / PATCH);
+        rng.seed(17);
+        gguf_set_val_bool(g, "clip.has_vision_encoder", true);
+        gguf_set_val_str(g, "clip.vision.projector_type", "qwen3vl_merger");
+        gguf_set_val_bool(g, "clip.use_gelu", true);
+        gguf_set_val_u32(g, "clip.vision.image_size", IMG);
+        gguf_set_val_u32(g, "clip.vision.patch_size", PATCH);
+        gguf_set_val_u32(g, "clip.vision.embedding_length", V_EMBD);
+        gguf_set_val_u32(g, "clip.vision.feed_forward_length", V_FF);
+        gguf_set_val_u32(g, "clip.vision.block_count", V_LAYER);
+        gguf_set_val_u32(g, "clip.vision.projection_dim", N_EMBD);
+        gguf_set_val_u32(g, "clip.vision.attention.head_count", V_HEAD);
+        gguf_set_val_f32(g, "clip.vision.attention.layer_norm_epsilon", 1e-6f);
+        const float mean_std[] = {0.5f, 0.5f, 0.5f};
+        gguf_set_arr_data(g, "clip.vision.image_mean", GGUF_TYPE_FLOAT32, mean_std, 3);
+        gguf_set_arr_data(g, "clip.vision.image_std", GGUF_TYPE_FLOAT32, mean_std, 3);
+        // the two frames of the temporal merge, a still image taken twice
+        add("v.patch_embd.weight", {PATCH, PATCH, 3, V_EMBD}, -1);
+        add("v.patch_embd.weight.1", {PATCH, PATCH, 3, V_EMBD}, -1);
+        add("v.patch_embd.bias", {V_EMBD}, -1);
+        add("v.position_embd.weight", {V_EMBD, GRID}, -1);
+        for (int il = 0; il < V_LAYER; ++il) {
+            const std::string p = "v.blk." + std::to_string(il) + ".";
+            add(p + "attn_qkv.weight", {V_EMBD, 3 * V_EMBD}, -1);
+            add(p + "attn_qkv.bias", {3 * V_EMBD}, -1);
+            add(p + "attn_out.weight", {V_EMBD, V_EMBD}, -1);
+            add(p + "attn_out.bias", {V_EMBD}, -1);
+            for (const char *n : {"ln1", "ln2"}) {
+                add(p + n + ".weight", {V_EMBD}, 1.0f);
+                add(p + n + ".bias", {V_EMBD}, 0.0f);
+            }
+            add(p + "ffn_up.weight", {V_EMBD, V_FF}, -1);
+            add(p + "ffn_up.bias", {V_FF}, -1);
+            add(p + "ffn_down.weight", {V_FF, V_EMBD}, -1);
+            add(p + "ffn_down.bias", {V_EMBD}, -1);
+        }
+        // the deepstack merger of layer 0: its output, merged 2x2, normed and projected to N_EMBD
+        add("v.deepstack.0.norm.weight", {MERGED}, 1.0f);
+        add("v.deepstack.0.norm.bias", {MERGED}, 0.0f);
+        add("v.deepstack.0.fc1.weight", {MERGED, HIDDEN}, -1);
+        add("v.deepstack.0.fc1.bias", {HIDDEN}, -1);
+        add("v.deepstack.0.fc2.weight", {HIDDEN, N_EMBD}, -1);
+        add("v.deepstack.0.fc2.bias", {N_EMBD}, -1);
+        add("mm.0.weight", {MERGED, HIDDEN}, -1);
+        add("mm.0.bias", {HIDDEN}, -1);
+        add("mm.2.weight", {HIDDEN, N_EMBD}, -1);
+        add("mm.2.bias", {N_EMBD}, -1);
+    }
     const bool ok = gguf_write_to_file(g, path.c_str(), false);
     gguf_free(g);
     ggml_free(ctx);
@@ -1693,7 +2011,8 @@ struct tiny_tts_dict {
 // dictionaries it may look up, listed by name in tokenizer.tts_dicts.
 inline std::string write_tiny_zonos3_gguf(const std::string &prefix = "jllama-zonos3",
                                           const std::string &tts_template = "",
-                                          const std::vector<tiny_tts_dict> &dicts = {}) {
+                                          const std::vector<tiny_tts_dict> &dicts = {},
+                                          const std::string &chat_template = "") {
     constexpr int EMBD = 32, N_HEAD_A = 2, HEAD = 16, FF = 64, GDN_HEADS = 2, GDN_HEAD_DIM = 8, GDN_KERNEL = 4;
     constexpr int D_INNER = GDN_HEADS * GDN_HEAD_DIM;
     static std::atomic<int> counter{0};
@@ -1759,6 +2078,9 @@ inline std::string write_tiny_zonos3_gguf(const std::string &prefix = "jllama-zo
     gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", 3);
     gguf_set_val_bool(g, "tokenizer.ggml.add_bos_token", true);
     gguf_set_val_bool(g, "tokenizer.ggml.add_eos_token", true);
+    if (!chat_template.empty()) { // the default chat template, which llama.cpp parses at every load
+        gguf_set_val_str(g, "tokenizer.chat_template", chat_template.c_str());
+    }
     if (!tts_template.empty()) {
         gguf_set_val_str(g, "tokenizer.chat_template.tts", tts_template.c_str());
     }
@@ -2694,7 +3016,9 @@ inline std::string write_tiny_qwen3tts_gguf(const std::string &prefix = "jllama-
 // pooling, the projection to one backbone row), which makes the pair clone a voice from a clip.
 inline std::string write_tiny_qwen3tts_mmproj_gguf(const std::string &prefix = "jllama-qwen3tts-mmproj",
                                                    bool speaker_encoder = false) {
-    constexpr int EMBD = 32, CP = 16, CP_HEAD = 8, CP_FF = 32, N_AC = 3, QD = 8, H0 = 16, C1 = 16, W2 = 16, W_HEAD = 2,
+    // W_HEAD is code2wav's head size over llama.cpp's fixed 16 heads: 4 floats at least, since flash attention
+    // asserts that the query's rows are a multiple of 16 bytes (b12946, #33172)
+    constexpr int EMBD = 32, CP = 16, CP_HEAD = 8, CP_FF = 32, N_AC = 3, QD = 8, H0 = 16, C1 = 16, W2 = 16, W_HEAD = 4,
                   W_FF = 32, D0 = 32;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();

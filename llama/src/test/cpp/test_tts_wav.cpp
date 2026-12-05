@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <gtest/gtest.h>
 #include <vector>
+#include <limits>
+#include <cmath>
 
 using namespace jllama_tts;
 
@@ -58,7 +60,8 @@ TEST(TtsWav, HeaderAndPayloadAreWellFormed) {
 
 TEST(TtsWav, ClampsAndEncodesSamplesLittleEndian) {
     std::vector<uint8_t> wav = pcm_to_wav16_bytes({0.0f, 1.0f, -1.0f, -2.0f}, 24000);
-    // 0 -> 0; 1.0 -> 32767; -1.0 -> -32767 (= -1.0*32767, floor clamp not reached); -2.0 clamps to -32768.
+    // 0 -> 0; 1.0 -> 32767; -1.0 -> -32767; -2.0 clamps to -1.0 first, as llama.cpp's own writers
+    // (mtmd-helper-gen.cpp, server-common.cpp) do, so -32767 too (until 2026-11-29 -32768).
     auto sample = [&](int i) -> int16_t {
         size_t off = 44 + i * 2;
         return (int16_t)((uint16_t)wav[off] | ((uint16_t)wav[off + 1] << 8));
@@ -66,7 +69,37 @@ TEST(TtsWav, ClampsAndEncodesSamplesLittleEndian) {
     EXPECT_EQ(sample(0), 0);
     EXPECT_EQ(sample(1), 32767);
     EXPECT_EQ(sample(2), -32767);
-    EXPECT_EQ(sample(3), -32768);
+    EXPECT_EQ(sample(3), -32767);
+}
+
+// A NaN sample was cast to int16_t unclamped (undefined behaviour: the comparisons of the clamp are
+// false for NaN), and a sample was truncated towards zero where llama.cpp rounds (std::lround).
+TEST(TtsWav, NaNIsSilenceAndSamplesAreRoundedAsLlamaCppRoundsThem) {
+    const float lsb = 1.0f / 32767.0f;
+    std::vector<uint8_t> wav =
+        pcm_to_wav16_bytes({std::nanf(""), 0.75f * lsb, -0.75f * lsb, 2.25f * lsb,
+                            std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()},
+                           24000);
+    auto sample = [&](int i) -> int16_t {
+        size_t off = 44 + i * 2;
+        return (int16_t)((uint16_t)wav[off] | ((uint16_t)wav[off + 1] << 8));
+    };
+    EXPECT_EQ(sample(0), 0);
+    EXPECT_EQ(sample(1), 1);
+    EXPECT_EQ(sample(2), -1);
+    EXPECT_EQ(sample(3), 2);
+    EXPECT_EQ(sample(4), 32767);
+    EXPECT_EQ(sample(5), -32767);
+}
+
+// The RIFF sizes are 32-bit: past 2^31 - 18 samples data_size and chunk_size wrapped and the header
+// described another file.
+TEST(TtsWav, ASampleCountTheHeaderCannotDescribeIsRefused) {
+    const size_t largest = (static_cast<size_t>(UINT32_MAX) - 36) / 2;
+    EXPECT_TRUE(wav16_fits(0));
+    EXPECT_TRUE(wav16_fits(largest));
+    EXPECT_FALSE(wav16_fits(largest + 1));
+    EXPECT_FALSE(wav16_fits(static_cast<size_t>(UINT32_MAX)));
 }
 
 // b12459: llama.cpp's PCM output is interleaved by channel (YuE2 is stereo). A stereo file must say
@@ -85,10 +118,11 @@ TEST(TtsWav, StereoSamplesStayInterleavedAndTheHeaderSaysTwoChannels) {
         const size_t off = 44 + i * 2;
         return (int16_t)((uint16_t)wav[off] | ((uint16_t)wav[off + 1] << 8));
     };
-    EXPECT_EQ(sample(0), 16383);
-    EXPECT_EQ(sample(1), -16383);
-    EXPECT_EQ(sample(2), 8191);
-    EXPECT_EQ(sample(3), -8191);
+    // rounded as llama.cpp rounds: 0.5 * 32767 = 16383.5, 0.25 * 32767 = 8191.75
+    EXPECT_EQ(sample(0), 16384);
+    EXPECT_EQ(sample(1), -16384);
+    EXPECT_EQ(sample(2), 8192);
+    EXPECT_EQ(sample(3), -8192);
     // a count below one is mono, the one-argument call too
     EXPECT_EQ(read_u16(pcm_to_wav16_bytes(lr, 44100, 0), 22), 1u);
     EXPECT_EQ(read_u16(pcm_to_wav16_bytes(lr, 44100), 22), 1u);

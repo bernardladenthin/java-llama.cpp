@@ -960,6 +960,32 @@ public class OpenAiCompatServerHttpTest extends OpenAiServerTestSupport {
         }
     }
 
+    @Test
+    public void aBodyWithDataAfterItsJsonObjectReturns400() throws IOException {
+        // readTree reads the first value and ignored the rest, so a body that is no JSON document was
+        // answered as if it were its first object
+        try (OpenAiCompatServer server = new OpenAiCompatServer(new FakeBackend(), config()).start()) {
+            for (String body : new String[] {CHAT_BODY + " trailing", CHAT_BODY + CHAT_BODY, CHAT_BODY + " ]"}) {
+                Response response = post(server.getPort(), "/v1/chat/completions", body, "");
+                assertThat(body, response.code, is(400));
+            }
+            Response whole = post(server.getPort(), "/v1/chat/completions", "  " + CHAT_BODY + " \n ", "");
+            assertThat(whole.body, whole.code, is(200));
+        }
+    }
+
+    @Test
+    public void aStreamedCompletionTheBackendCannotStreamReturns501() throws IOException {
+        // the backend's default refuses with UnsupportedOperationException, a missing capability like
+        // the other defaults, which every other route answers 501
+        try (OpenAiCompatServer server =
+                new OpenAiCompatServer(new SlowFakeBackend(new CountDownLatch(0)), config()).start()) {
+            Response response = post(server.getPort(), "/v1/completions", "{\"prompt\":\"hi\",\"stream\":true}", "");
+            assertThat(response.body, response.code, is(501));
+            assertThat(READER.readTree(response.body).path("error").path("type").asText(), is("not_supported_error"));
+        }
+    }
+
     // -------------------------------------------------------------------------
     // A request the NATIVE layer rejects (InvalidRequestException, thrown by the JNI layer where
     // llama.cpp's own server answers 400) is the client's fault on every surface; a plain

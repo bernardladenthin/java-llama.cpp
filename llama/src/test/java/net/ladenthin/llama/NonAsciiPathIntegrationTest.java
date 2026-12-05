@@ -14,6 +14,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -69,9 +70,27 @@ public class NonAsciiPathIntegrationTest {
                 .setFit(false);
     }
 
+    /**
+     * {@code parent.resolve(name)} for a name outside ASCII. On Linux and macOS the JVM names files in
+     * the encoding of its locale ({@code sun.jnu.encoding}, from {@code LANG} / {@code LC_ALL}); under
+     * the POSIX locale that is ASCII, and the path throws {@link InvalidPathException} before the
+     * library is reached. The test then fails naming the locale, not with the bare exception.
+     */
+    private static Path resolveOutsideAscii(Path parent, String name) {
+        try {
+            return parent.resolve(name);
+        } catch (InvalidPathException e) {
+            throw new AssertionError(
+                    "The JVM cannot name the file '" + name + "' in its locale (sun.jnu.encoding="
+                            + System.getProperty("sun.jnu.encoding")
+                            + "): run the tests under a UTF-8 locale, e.g. LANG=C.UTF-8",
+                    e);
+        }
+    }
+
     /** A directory outside ASCII holding a copy of the draft model under a name outside ASCII. */
     private Path modelUnderNonAsciiPath() throws IOException {
-        Path dir = Files.createDirectories(tempDir.resolve("d-" + NON_ASCII));
+        Path dir = Files.createDirectories(resolveOutsideAscii(tempDir, "d-" + NON_ASCII));
         Path model = dir.resolve("m-" + NON_ASCII + ".gguf");
         Files.copy(new File(TestConstants.DRAFT_MODEL_PATH).toPath(), model);
         return model;
@@ -110,7 +129,7 @@ public class NonAsciiPathIntegrationTest {
         Path model = modelUnderNonAsciiPath();
         String[][] places = {{"slots-" + NON_ASCII, "slot.bin"}, {"slots-ascii", "s-" + NON_ASCII + ".bin"}};
         for (String[] place : places) {
-            Path dir = Files.createDirectories(tempDir.resolve(place[0]));
+            Path dir = Files.createDirectories(resolveOutsideAscii(tempDir, place[0]));
             String name = place[1];
             try (LlamaModel loaded = new LlamaModel(parameters(model).setSlotSavePath(dir.toString()))) {
                 loaded.complete(

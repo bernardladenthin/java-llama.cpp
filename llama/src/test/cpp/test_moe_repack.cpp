@@ -21,9 +21,11 @@
 // on): the batched path then gathers one token twice into a gemm group. Each runs with one input row per token (the
 // gate/up projections) and one per slot (the down projection), on 1, 3 and 4 threads -- 3 does not divide the column
 // blocks evenly, and 1 thread leaves units past the last column. Four weight types reach the repack path on AVX2 (MXFP4
-// of gpt-oss, Q4_0, IQ4_NL, Q4_K with its Q8_K activations), and Q8_0 does on ARM -- with dotprod or i8mm, and since
-// llama.cpp b12711 (#32142) on an ARMv8.0 core without dotprod too, which also repacks Q4_0 there; a type the running
-// CPU does not repack is skipped, not passed.
+// of gpt-oss, Q4_0, IQ4_NL, Q4_K with its Q8_K activations), Q2_K does on AVX-512, and Q8_0, Q5_K and Q6_K do on ARM --
+// with dotprod or i8mm, and Q8_0 since llama.cpp b12711 (#32142) on an ARMv8.0 core without dotprod too, which also
+// repacks Q4_0 there. Q5_K's gemv has an SVE kernel for a 256-bit vector length with i8mm since b13018 (#31736), which
+// the Q5_K cases reach on such a core (a Graviton3, or qemu-aarch64 with sve-default-vector-length=32); a type the
+// running CPU does not repack is skipped, not passed.
 //
 // The switch is resolved through the CPU backend's get_proc_address, the way libjllama reaches it in a
 // GGML_BACKEND_DL build, so a llama.cpp bump that drops the patch reds this file at once.
@@ -273,7 +275,8 @@ TEST_P(MoeRepack, BothPathsComputeWhatTheGenericPathComputes) {
 
 std::vector<Case> cases() {
     std::vector<Case> out;
-    for (ggml_type type : {GGML_TYPE_MXFP4, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0}) {
+    for (ggml_type type : {GGML_TYPE_MXFP4, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0,
+                           GGML_TYPE_Q2_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
         for (const Routing &routing : {spread(false), spread(true), single_token(), duplicates()}) {
             for (bool row_per_slot : {false, true}) {
                 out.push_back({type, routing, row_per_slot});
@@ -301,6 +304,40 @@ TEST(MoeRepackSwitch, IsReachableThroughTheCpuBackendAndRoundTrips) {
     set(true);
     EXPECT_TRUE(get());
     set(initial);
+}
+
+// Sets an environment variable of this process.
+void set_env(const char *name, const char *value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+TEST(MoeRepackSwitch, TheEnvironmentTurnsItOffWithTheUsualSpellingsOfOff) {
+    // GGML_CPU_REPACK_MMID_BATCHED gives the switch its initial value, read at its first use. Until
+    // 2026-11-30 only "0" turned it off, and "false", "off" or "no" left it on, silently. Each spelling
+    // runs in a child process of its own (threadsafe death tests start the binary again), so the
+    // variable is read afresh there: exit code 3 means off, 4 on, 5 that the switch is missing.
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    struct spelling {
+        const char *value;
+        bool batched;
+    };
+    for (const spelling &s :
+         {spelling{"0", false}, spelling{"false", false}, spelling{"FALSE", false}, spelling{"off", false},
+          spelling{"Off", false}, spelling{"no", false}, spelling{"1", true}, spelling{"true", true},
+          spelling{"on", true}, spelling{"yes", true}}) {
+        SCOPED_TRACE(s.value);
+        EXPECT_EXIT(
+            {
+                set_env("GGML_CPU_REPACK_MMID_BATCHED", s.value);
+                auto get = cpu_proc<switch_get_fn>("ggml_backend_cpu_get_repack_mmid_batched");
+                std::exit(get == nullptr ? 5 : (get() ? 4 : 3));
+            },
+            ::testing::ExitedWithCode(s.batched ? 4 : 3), "");
+    }
 }
 
 } // namespace

@@ -660,6 +660,43 @@ public class ModelParametersExtendedTest {
     }
 
     @Test
+    public void testTheLaterCallOfEveryEnableDisablePairReplacesTheEarlierOne() {
+        // the parser takes the last of two opposite flags, so a flag left behind by an earlier call
+        // decides the outcome: enable().disable().enable() was disabled
+        assertLaterCallWins(
+                new ModelParameters().enableContBatching().disableContBatching().enableContBatching(),
+                "--cont-batching",
+                "--no-cont-batching");
+        assertLaterCallWins(
+                new ModelParameters().disableContBatching().enableContBatching().disableContBatching(),
+                "--no-cont-batching",
+                "--cont-batching");
+        assertLaterCallWins(
+                new ModelParameters()
+                        .enableSlotsEndpoint()
+                        .disableSlotsEndpoint()
+                        .enableSlotsEndpoint(),
+                "--slots",
+                "--no-slots");
+        assertLaterCallWins(
+                new ModelParameters()
+                        .disableSlotsEndpoint()
+                        .enableSlotsEndpoint()
+                        .disableSlotsEndpoint(),
+                "--no-slots",
+                "--slots");
+        assertLaterCallWins(
+                new ModelParameters().enableEscape().disableEscape().enableEscape(), "--escape", "--no-escape");
+        assertLaterCallWins(
+                new ModelParameters().disableEscape().enableEscape().disableEscape(), "--no-escape", "--escape");
+    }
+
+    private static void assertLaterCallWins(ModelParameters p, String kept, String replaced) {
+        assertThat(p.parameters, hasKey(kept));
+        assertThat(p.parameters, not(hasKey(replaced)));
+    }
+
+    @Test
     public void testSetFlashAttnRendersEveryMode() {
         // Every mode the enum declares must reach argv as its own CLI string; a mode added later is
         // then covered without touching this test.
@@ -1199,5 +1236,11 @@ public class ModelParametersExtendedTest {
     public void testAllowUnauthenticatedTools() {
         ModelParameters p = new ModelParameters().allowUnauthenticatedTools();
         assertThat(p.parameters.containsKey("--allow-unauthenticated-tools"), is(true));
+    }
+
+    @Test
+    public void testEnableUiAgent() {
+        ModelParameters p = new ModelParameters().enableUiAgent();
+        assertThat(p.parameters.containsKey("--ui-agent"), is(true));
     }
 }

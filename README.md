@@ -12,7 +12,7 @@
 **Build:**  
 ![Java 8+](https://img.shields.io/badge/Java-8%2B-informational)  
 ![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Android-lightgrey)  
-[![llama.cpp b12723](https://img.shields.io/badge/llama.cpp-%23b12723-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b12723)  
+[![llama.cpp b13019](https://img.shields.io/badge/llama.cpp-%23b13019-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b13019)  
 [![JPMS](https://img.shields.io/badge/JPMS-modular%20JAR-25A162)](https://openjdk.org/projects/jigsaw/)  
 ![JUnit](https://img.shields.io/badge/tested%20with-JUnit6-25A162)  
 [![JSpecify](https://img.shields.io/badge/JSpecify-1.0.1%20%40NullMarked-25A162)](https://jspecify.dev)  
@@ -553,6 +553,7 @@ Every `net.ladenthin.llama.*` system property recognised by the library, deep-sc
 | `net.ladenthin.llama.vision.mmproj` | `models/mmproj-SmolVLM-500M-Instruct-Q8_0.gguf` (test self-skips if missing) | test | `MultimodalIntegrationTest` | Matching mmproj GGUF for the vision model. |
 | `net.ladenthin.llama.vision.image` | `llama/src/test/resources/images/test-image.jpg` (a CC-BY-4.0 / MIT-granted photo committed to the repo) | test | `MultimodalIntegrationTest` | Visual prompt image. Any png/jpeg/webp/gif works; the extension drives MIME detection. |
 | `net.ladenthin.llama.decision.model` | `models/tinylaya-for-testing-Q8_0.gguf` | test | `SystemOneIntegrationTest` | Path to a decision model GGUF (laya, julia-1, lev, openjev, kev, MiniCPM-OCR-Jev, LFM3 d1, ...) for the `/v1/systemone` tests of `LlamaModel.handleSystemOne`; the default is upstream's own test model (`ggml-org/tinylaya-for-testing-gguf`, in CI's set). While the file is missing only the rejection of a non-decision model runs. |
+| `net.ladenthin.llama.mtp.model` | `models/small-test-f16.gguf` | test | `MtpDraftIntegrationTest` | Path to a GGUF with a trained multi-token-prediction head for speculative decoding with `--spec-type draft-mtp`; the default is llama.cpp's own server CI fixture (`ggml-org-dev/small-test`, a 95M Qwen3.5, in CI's set). The test self-skips while the file is missing. |
 | `net.ladenthin.llama.audio.model` | `models/Llama-3.2-1B-Instruct-Q4_K_M.gguf` (CI's Ultravox pair) | test | `AudioInputIntegrationTest` (llama.cpp discussion #13759) | Path to an audio-input model GGUF (e.g. Ultravox, Qwen2.5-Omni). |
 | `net.ladenthin.llama.audio.mmproj` | `models/mmproj-ultravox-v0_5-llama-3_2-1b-f16.gguf` | test | `AudioInputIntegrationTest` | Matching audio mmproj (encoder) GGUF. |
 | `net.ladenthin.llama.audio.input` | `src/test/resources/audios/sample.wav` (committed) | test | `AudioInputIntegrationTest` | `.wav`/`.mp3` audio prompt clip; the extension drives format detection. |
@@ -574,7 +575,7 @@ Every `net.ladenthin.llama.*` system property recognised by the library, deep-sc
 | `net.ladenthin.llama.tts.tinyvoca.mmproj` | `models/mmproj-tiny-voca-F32.gguf` (test self-skips if missing) | test | `TinyVocaTtsIntegrationTest` | Path to its mmproj. |
 | `net.ladenthin.llama.realtime.model` | `models/LFM3-Audio-2B-Q4_0.gguf` (test self-skips if missing) | test | `RealtimeNativeServerIntegrationTest` | Path to a model that holds a spoken conversation on `NativeServer`'s `/v1/realtime` (audio in, text and audio out), CI's is LFM3-Audio. |
 | `net.ladenthin.llama.realtime.mmproj` | `models/mmproj-LFM3-Audio-2B-Q8_0.gguf` (test self-skips if missing) | test | `RealtimeNativeServerIntegrationTest` | Path to its mmproj (e.g. `mmproj-LFM3-Audio-2B-Q8_0.gguf`). |
-| `net.ladenthin.llama.train.model` | `models/stories260K.gguf` (test self-skips if missing) | test | `LlamaTrainerIntegrationTest` | Path to the model the fine-tuning smoke trains. Must be **F32**: `llama_set_param` skips every other tensor type, so a quantized model would train nothing. |
+| `net.ladenthin.llama.train.model` | `models/stories260K.gguf` (test self-skips if missing) | test | `LlamaTrainerIntegrationTest` | Path to the model the fine-tuning smoke trains. Must be **F32**: `llama_set_param` skips every other tensor type, so a quantized model would train only its F32 tensors (the norms), not its matrices. |
 | `net.ladenthin.llama.model.path` | the `reasoning.model` path (`models/Qwen3-0.6B-Q4_K_M.gguf`; tests self-skip if missing) | test | `IdleSleepWakeIntegrationTest`, `SessionForkRewindIntegrationTest` | Path to the model these two tests load; unset, they use the reasoning model. |
 | `net.ladenthin.llama.server.model` | the `text.model` path (`models/codellama-7b.Q2_K.gguf`) | test | `examples.OpenAiServerExample` (a `@Disabled` demo, run by hand) | GGUF the demo's OpenAI-compatible endpoint serves. |
 | `net.ladenthin.llama.server.port` | `9931` | test | `examples.OpenAiServerExample` | Port of the demo's endpoint. |
@@ -708,6 +709,19 @@ OpenAI-compatible `/v1/chat/completions` server. For a strictly CPU-only run, us
 `setDevices("none").setMmprojOffload(false)` in addition to `setGpuLayers(0)`; projector offload
 has its own upstream default.
 
+**How many tokens an image costs.** A projector with a dynamic resolution (Qwen-VL and the others
+llama.cpp resizes by pixel count) scales an image to fit its token budget; one with a fixed input size
+ignores it. Since llama.cpp b13013 most of the former cap an image below what the model
+supports, because the projector reserves its compute buffer once, at load, for the largest image it
+takes -- the Qwen-VL family at 2116 tokens (46 by 46 merged patches) where the model's own limit is
+4096, Gemma 4 at 280 instead of 1120; the load logs "image max tokens is capped to ... by default, the
+model supports up to ...". `setImageMaxTokens(int)` (`--image-max-tokens`) raises the budget again, at
+the cost of that buffer, and a lower value shrinks it: the projectors that warmed up with a smaller image
+before b13013 reserve their whole default budget at load now, which matters on a small GPU or a phone.
+`setImageMinTokens(int)` sets the floor (Qwen-VL logs a recommendation of 1024 for grounding tasks); a
+floor above the default maximum is lowered to it unless `setImageMaxTokens` raises the maximum too.
+`setMtmdBatchMaxTokens(int)` sets how many image tokens the server encodes at once.
+
 On a multi-GPU host the projector can be placed independently of the weights with
 `setMmprojDevice("CUDA1")` (llama.cpp `--mmproj-device`, added upstream in b10541). Exactly one
 device may be named; the literal `"none"` keeps the projector on the CPU. `OpenAiCompatServer`'s CLI
@@ -768,6 +782,11 @@ try (LlamaModel model = new LlamaModel(modelParams)) {
   per second reach the model, each as many prompt tokens as an image of its size;
   `setVideoTimestampInterval(long)` is how often a `[1m05.00s]` timestamp is put between them. A minute
   at the default is 240 images -- size the context for it or lower the rate.
+- **An image the image reader refuses goes to `ffmpeg` too.** llama.cpp hands every media file that is
+  neither audio nor an image stb_image reads to the video decoder, so on a machine with `ffmpeg` a corrupt
+  or exotic image (a GIF stb refuses, say) is read after all, as a video of one frame, and `ffmpeg` parses
+  whatever bytes a client sent. A server that should take images only can name an empty directory with
+  `setVideoFfmpegDir(String)` (`--video-ffmpeg-dir`): a refused image then stays refused.
 - The part is sent as `{"type":"video_url","video_url":{"url":...}}`; llama.cpp reads its own
   `input_video` (`{"data": ...}`) the same way. `OpenAiCompatServer` forwards both and reports
   `modalities.video` in `GET /props`; the LangChain4j adapter maps `VideoContent`.
@@ -837,7 +856,11 @@ try (LlamaModel model = new LlamaModel(new ModelParameters()
 }
 ```
 
-`tool_choice` is the OpenAI-compatible string form (`auto`, `none`, or `required`). Set
+`tool_choice` is the OpenAI-compatible string form (`auto`, `none`, or `required`);
+`withToolChoiceFunction("name")` names the one tool the model must call (on `ChatRequest` and on
+`InferenceParameters`, which also has `withAllowedTools(mode, names...)`, OpenAI's `allowed_tools`). In
+`chatWithTools` a choice that forces a call -- `required` or a named tool -- holds for the first round; the
+rounds after it run with `auto`, so that the model can answer the tool results. Set
 `parallel_tool_calls` to `false` when handlers should be issued one at a time. Handler failures and
 unknown tool names are returned to the model as valid `{"error":"..."}` tool-result JSON.
 
@@ -1248,11 +1271,17 @@ where it does; where llama-server would drop part of a request without a word, t
   llama-server logs a warning and uses the default.
 - `tool_choice` naming one tool (OpenAI `{"type":"function","function":{"name":…}}`, Responses
   `{"type":"function","name":…}`, Anthropic `{"type":"tool","name":…}`) forwards that tool alone with
-  `required`, so the model can call no other; a name no tool carries is refused. llama-server reads the
-  first two as `auto` and the Anthropic one as `required` over every tool. A `tool_choice` object of any
-  other type (`allowed_tools`, `custom`, `mcp`, a hosted tool) cannot be expressed in llama.cpp's
-  `auto`/`none`/`required` and is refused, where llama-server runs the request as `auto`; so is a value
-  that is neither a string nor an object (on Anthropic, one that is no object).
+  `required`, so the model can call no other, and OpenAI's `allowed_tools` (chat and Responses shapes)
+  forwards the tools it names with its mode (`auto` or `required`; an empty `auto` set is `none`); a name
+  that no tool or more than one carries is refused, also when the request carries no tools. llama-server
+  reads both chat objects itself since b12731; this project's `patches/0048` makes it offer the named tools
+  alone for every chat format (its Qwen3-Coder, Inkling and Harmony parsers offered every tool) and read
+  the Responses and Anthropic shapes on `/v1/responses` and `/v1/messages` (the first was a 400, the
+  second `required` over every tool), so `NativeServer`, the C API, JNI and FFM honour a named tool as this
+  server does. A
+  `tool_choice` object of any other type (`custom`, `mcp`, a hosted tool) is refused, as llama-server
+  refuses it; so is a value that is neither a string nor an object (on Anthropic, one that is no object,
+  and `allowed_tools`, which the Messages API does not have).
 - `logprobs: true` on a streamed chat request with tools is refused with llama-server's own message
   (`logprobs is not supported with tools + stream`); blocking, or without tools, it is answered.
 - An Anthropic `base64` image without `media_type` is named by its bytes (PNG, JPEG, GIF, WebP) and as
@@ -1536,10 +1565,13 @@ What to know:
 - **Endpoints are IPv4 addresses or host names** (`host:port`); llama.cpp's RPC transport has no
   IPv6. `RpcServer` binds to an IPv4 literal (`127.0.0.1`, `0.0.0.0`, an interface address).
 - **Registered servers stay registered.** llama.cpp keeps RPC devices in a process-wide registry
-  with no way to remove them; this library therefore gives every later load that does not ask for a
-  server an explicit device list without it, so a model loaded without `--rpc` never offloads to a
+  with no way to remove them; this library therefore gives every load an explicit device list
+  without the servers it did not ask for, so a model loaded without `--rpc` never offloads to a
   server an earlier model used — the same holds for the multimodal projector, `TextToSpeech` and
-  `LlamaTrainer`. An explicit `setDevices(...)` / `--device` is never overridden.
+  `LlamaTrainer`, and for a model woken from its idle sleep (`setSleepIdleSeconds`), which keeps the
+  devices of its load. A sleeping model whose own RPC server no longer answers is not woken: the
+  request fails, naming the server. An explicit `setDevices(...)` / `--device` or a projector device
+  you named is never overridden.
 - **Android** needs the `android.permission.INTERNET` permission for RPC, even over loopback — the
   `llama-android` AAR does not request it, so an app that wants RPC must declare it itself.
 - `RpcServer.startLocal(port, threads, cacheDir)` enables upstream's tensor cache: a client that
@@ -1873,8 +1905,9 @@ boolean batched = LlamaModel.isCpuMoeBatched();
 ```
 
 The switch is process-wide and takes effect from the next computation on, for `NativeServer` as well.
-`GGML_CPU_REPACK_MMID_BATCHED=0` in the environment starts a process on upstream's path without a
-line of code, e.g. for the server launched from the command line.
+`GGML_CPU_REPACK_MMID_BATCHED=0` (or `false`, `off`, `no`, in any case) in the environment starts a
+process on upstream's path without a line of code, e.g. for the server launched from the command line;
+any other value leaves the batched path on.
 
 ## Importing in Android
 

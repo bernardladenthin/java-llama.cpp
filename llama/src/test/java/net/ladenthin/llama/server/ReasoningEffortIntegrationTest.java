@@ -29,10 +29,11 @@ import org.junit.jupiter.api.Test;
  * {@code reasoning_effort} reaches llama.cpp's chat parser as the field itself, from
  * {@link InferenceParameters#withReasoningEffort(String)} and from {@code OpenAiCompatServer}'s chat
  * mapping alike, so the parser's rules apply: {@code "none"} reaches a template that renders it as a level
- * of its own (b12624), and a level the template raises on is refused naming the levels it supports
- * (b12431). Until 2026-11-22 the server's mapping translated the field into {@code chat_template_kwargs},
- * the rule before both, and {@code LlamaModel} had no way to set it. CI's draft model with a template
- * that prints the level and raises on {@code max}.
+ * of its own (b12624), {@code "off"} turns thinking off without reaching it (b12969), and a level the
+ * template raises on is refused naming the levels it supports (b12431). Until 2026-11-22 the server's
+ * mapping translated the field into {@code chat_template_kwargs}, the rule before both, and
+ * {@code LlamaModel} had no way to set it. CI's draft model with a template that prints the level and
+ * raises on {@code max}.
  */
 @ClaudeGenerated(
         purpose = "Pin that reasoning_effort reaches llama.cpp's chat parser as the field itself, from the "
@@ -71,6 +72,9 @@ public class ReasoningEffortIntegrationTest {
             assertThat(model.applyTemplate(hi()), containsString("[unset]"));
             assertThat(model.applyTemplate(hi().withReasoningEffort("none")), containsString("[none]"));
             assertThat(model.applyTemplate(hi().withReasoningEffort("high")), containsString("[high]"));
+            // "off" turns thinking off as "none" does (b12969); no template is probed with it, so it is not
+            // passed on as a level -- until b12968 it reached the template as "[off]"
+            assertThat(model.applyTemplate(hi().withReasoningEffort("off")), containsString("[unset]"));
 
             // the server's mapping of an OpenAI chat request takes the same way
             OpenAiRequestMapper mapper = new OpenAiRequestMapper();

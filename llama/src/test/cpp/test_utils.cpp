@@ -19,10 +19,16 @@
 //   - token_piece_value  (native /tokenize wire format)
 
 #include <gtest/gtest.h>
+
+#include <algorithm>
+#include <fstream>
+#include <sstream>
 #include <regex>
 
 // Pull in all utils.hpp definitions.  No JNI headers needed.
 #include "utils.hpp"
+
+#include "k2_horizon_template.hpp"
 
 // ============================================================
 // server_grammar_trigger
@@ -2179,4 +2185,281 @@ TEST(InklingToolCalls, ACallOfAToolThatWasNotOfferedIsReadWithSpacesInItsJson) {
                          R"(unknown_tool<|content_invoke_tool_json|>{"name": "unknown_tool", "args": {"arg1": 1}})" +
                          INKLING_END),
         "unknown_tool", R"({"arg1": 1})");
+}
+
+// ============================================================
+// Olala: channels and XML tool calls with JSON arguments (b12935, #33514)
+//
+//   An Olala turn is a sequence of channels, `<|channel_start|>NAME<|content|>TEXT<|channel_end|>`:
+//   analysis (the reasoning, which the generation prompt opens), final (the answer) and, when the
+//   model calls tools, tools: `<toolcalls><call id="ID"><name>NAME</name><arguments>JSON</arguments>
+//   </call>...</toolcalls>`. Until b12935 no parser knew the format: the call stayed text in the
+//   answer. The template is upstream's own, read from the fetched llama.cpp tree
+//   (models/templates/OVHaiLLM-Olala-v1.0-mini.jinja, the one upstream's test uses).
+// ============================================================
+
+namespace {
+
+std::string olala_template() {
+    std::ifstream in(std::string(JLLAMA_LLAMA_CPP_SOURCE_DIR) + "/models/templates/OVHaiLLM-Olala-v1.0-mini.jinja",
+                     std::ios::binary);
+    std::stringstream text;
+    text << in.rdbuf();
+    return text.str();
+}
+
+common_chat_params olala_params(bool parallel) {
+    const std::string tmpl = olala_template();
+    EXPECT_FALSE(tmpl.empty()) << "the Olala template is not in the fetched llama.cpp tree";
+    common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, tmpl, "");
+    common_chat_msg user;
+    user.role = "user";
+    user.content = "Hey";
+    common_chat_templates_inputs inputs;
+    inputs.messages = {user};
+    inputs.tools = {tool_with_one_argument("special_function", "arg1", "integer"),
+                    tool_with_one_argument("other_function", "arg1", "integer")};
+    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    inputs.parallel_tool_calls = parallel;
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+    inputs.add_generation_prompt = true;
+    inputs.use_jinja = true;
+    return common_chat_templates_apply(tmpls.get(), inputs);
+}
+
+} // namespace
+
+TEST(OlalaToolCalls, ACallInTheToolsChannelIsReadWithItsId) {
+    const common_chat_params params = olala_params(false);
+    EXPECT_EQ(params.thinking_start_tag, "<|channel_start|>analysis<|content|>");
+    const common_chat_msg msg =
+        parse_answer(params, "I'm thinking<|channel_end|><|channel_start|>final<|content|><|channel_end|>"
+                             "<|channel_start|>tools<|content|><toolcalls><call id=\"call_0\"><name>special_function"
+                             "</name><arguments>{\"arg1\": 1}</arguments></call></toolcalls><|channel_end|>");
+    EXPECT_EQ(msg.reasoning_content, "I'm thinking");
+    ASSERT_EQ(msg.tool_calls.size(), 1u) << "content: " << msg.content;
+    EXPECT_EQ(msg.tool_calls[0].name, "special_function");
+    EXPECT_EQ(msg.tool_calls[0].id, "call_0");
+    EXPECT_EQ(json::parse(msg.tool_calls[0].arguments), json::parse(R"({"arg1": 1})"));
+}
+
+TEST(OlalaToolCalls, ParallelCallsOverSeveralLinesAndToolMarkupInTheAnswerIsText) {
+    const common_chat_msg calls =
+        parse_answer(olala_params(true), "<|channel_end|><|channel_start|>tools<|content|><toolcalls>\n"
+                                         "  <call id=\"call_1\">\n    <name>special_function</name>\n"
+                                         "    <arguments>{\"arg1\": 1}</arguments>\n  </call>\n"
+                                         "  <call id=\"call_2\">\n    <name>other_function</name>\n"
+                                         "    <arguments>{\"arg1\": 2}</arguments>\n  </call>\n"
+                                         "</toolcalls><|channel_end|>");
+    ASSERT_EQ(calls.tool_calls.size(), 2u) << "content: " << calls.content;
+    EXPECT_EQ(calls.tool_calls[0].name, "special_function");
+    EXPECT_EQ(calls.tool_calls[1].name, "other_function");
+    EXPECT_EQ(calls.tool_calls[1].id, "call_2");
+
+    const common_chat_msg text = parse_answer(
+        olala_params(false),
+        "<|channel_end|><|channel_start|>final<|content|>Call it like <toolcalls></toolcalls><|channel_end|>");
+    EXPECT_TRUE(text.tool_calls.empty());
+    EXPECT_EQ(text.content, "Call it like <toolcalls></toolcalls>");
+}
+
+// ============================================================
+// Qwen4: Qwen3-Coder tool calls with a compact thought (b12969, #33626)
+//
+//   Qwen4 writes `<think>` + reasoning + `</think>` + content with no separators, where Qwen3.5 writes
+//   `<think>\n...\n</think>\n\n`; with thinking off its template renders an empty `<think></think>`.
+//   The Qwen3-Coder parser probes the template for that and then opens the thought without a newline
+//   and lets the reasoning budget force the bare `</think>`. Until b12968 the generation prompt was
+//   `<think>\n` and the budget's first end tag `\n</think>`, a newline the model never writes. The
+//   template is upstream's own, read from the fetched llama.cpp tree
+//   (models/templates/Qwen4-35B-A3B.jinja, the one upstream's test uses).
+// ============================================================
+
+namespace {
+
+std::string qwen4_template() {
+    std::ifstream in(std::string(JLLAMA_LLAMA_CPP_SOURCE_DIR) + "/models/templates/Qwen4-35B-A3B.jinja",
+                     std::ios::binary);
+    std::stringstream text;
+    text << in.rdbuf();
+    return text.str();
+}
+
+common_chat_params qwen4_params(bool enable_thinking) {
+    const std::string tmpl = qwen4_template();
+    EXPECT_FALSE(tmpl.empty()) << "the Qwen4 template is not in the fetched llama.cpp tree";
+    common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, tmpl, "");
+    common_chat_msg user;
+    user.role = "user";
+    user.content = "Hey";
+    common_chat_templates_inputs inputs;
+    inputs.messages = {user};
+    inputs.tools = {tool_with_one_argument("special_function", "arg1", "integer")};
+    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+    inputs.enable_thinking = enable_thinking;
+    inputs.add_generation_prompt = true;
+    inputs.use_jinja = true;
+    return common_chat_templates_apply(tmpls.get(), inputs);
+}
+
+bool ends_with(const std::string &text, const std::string &suffix) {
+    return text.size() >= suffix.size() && text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+} // namespace
+
+TEST(Qwen4ToolCalls, TheThoughtOpensAndClosesWithoutANewline) {
+    const common_chat_params params = qwen4_params(true);
+    EXPECT_EQ(params.thinking_start_tag, "<think>");
+    EXPECT_EQ(params.thinking_end_tags, (std::vector<std::string>{"</think>", "<tool_call>"}));
+    EXPECT_EQ(params.generation_prompt, "<|im_start|>assistant\n<think>");
+    EXPECT_TRUE(ends_with(params.prompt.str(), "<|im_start|>assistant\n<think>")) << params.prompt.str();
+
+    const common_chat_msg msg = parse_answer(params, "I'm\nthinking</think>Let me check.<tool_call>\n"
+                                                     "<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n"
+                                                     "</function>\n</tool_call>");
+    EXPECT_EQ(msg.reasoning_content, "I'm\nthinking");
+    EXPECT_EQ(msg.content, "Let me check.");
+    ASSERT_EQ(msg.tool_calls.size(), 1u) << "content: " << msg.content;
+    EXPECT_EQ(msg.tool_calls[0].name, "special_function");
+    EXPECT_EQ(json::parse(msg.tool_calls[0].arguments), json::parse(R"({"arg1": 1})"));
+}
+
+// ============================================================
+// K2 Horizon: a tool call that opens before the thought is closed (b12830, #32993)
+//
+//   K2 Horizon thinks in `<ifm|think>` (high), `<ifm|think_fast>` (medium) or `<ifm|think_faster>`
+//   (low), which the generation prompt opens, and writes its calls in a `<ifm|tool_calls>` section.
+//   The model sometimes opens that section without closing the thought; until b12829 the parser
+//   read everything up to the missing closer as reasoning, so the call was lost. Now the section
+//   start ends the reasoning too. The real closer stays the first end tag, since the reasoning
+//   budget forces the first one (CApiReasoningBudget runs the budget over this template). The
+//   template (k2_horizon_template.hpp) is this project's own in the shape of upstream's; the parser is
+//   chosen by its two markers `<|ifm|im_start|>` and `<ifm|tool_calls>` and builds its grammar in
+//   code. The tests assert that it was chosen (its think tag of the effort, its end tags and a
+//   preserved token the template never writes) before they parse, and parse the answer whole and as
+//   the server streams it.
+// ============================================================
+
+namespace {
+
+using jllama_test::K2_HORIZON_TEMPLATE;
+
+common_chat_templates_inputs k2_horizon_inputs(const std::string &effort) {
+    common_chat_msg user;
+    user.role = "user";
+    user.content = "Hey";
+    common_chat_templates_inputs inputs;
+    inputs.messages = {user};
+    inputs.tools = {tool_with_one_argument("special_function", "arg1", "integer")};
+    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+    inputs.chat_template_kwargs["reasoning_effort"] = "\"" + effort + "\"";
+    inputs.add_generation_prompt = true;
+    inputs.use_jinja = true;
+    return inputs;
+}
+
+common_chat_params k2_horizon_params(const std::string &effort) {
+    common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, K2_HORIZON_TEMPLATE, "");
+    return common_chat_templates_apply(tmpls.get(), k2_horizon_inputs(effort));
+}
+
+// The K2 Horizon parser was chosen, not the automatic one: the think tag of `effort` and its end tags in
+// order -- the real closer first, the generic one next for medium, the section start last -- and the
+// <ifm|arg_type> tag among the preserved tokens, which the template never writes, so only the parser's code
+// can name it (the automatic parser preserves the template's own argument tags too).
+void expect_k2_horizon_parser(const common_chat_params &params, const std::string &effort) {
+    EXPECT_EQ(params.thinking_start_tag, effort == "high" ? "<ifm|think>" : "<ifm|think_fast>");
+    const std::vector<std::string> end_tags =
+        effort == "high" ? std::vector<std::string>{"</ifm|think>", "<ifm|tool_calls>"}
+                         : std::vector<std::string>{"</ifm|think_fast>", "</ifm|think>", "<ifm|tool_calls>"};
+    EXPECT_EQ(params.thinking_end_tags, end_tags);
+    EXPECT_NE(std::find(params.preserved_tokens.begin(), params.preserved_tokens.end(), "<ifm|arg_type>"),
+              params.preserved_tokens.end());
+}
+
+// The answer as the server feeds it: one character at a time through a chat session. Neither the reasoning nor
+// the content ever holds a part of a tag -- an end tag or the call section's start, also while only its `<` is
+// written (the answers of these tests have no `<` of their own); the message of the whole answer is returned.
+common_chat_msg k2_horizon_streamed(const std::string &effort, const std::string &answer) {
+    common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, K2_HORIZON_TEMPLATE, "");
+    common_chat_session session(tmpls.get(), nullptr, k2_horizon_inputs(effort));
+    for (size_t i = 0; i + 1 < answer.size(); ++i) {
+        const common_chat_msg &msg = session.feed(common_chat_input(std::string(1, answer[i])));
+        EXPECT_EQ(msg.reasoning_content.find('<'), std::string::npos)
+            << "after " << i + 1 << " characters, the reasoning: " << msg.reasoning_content;
+        EXPECT_EQ(msg.content.find('<'), std::string::npos)
+            << "after " << i + 1 << " characters, the content: " << msg.content;
+    }
+    return session.finish(common_chat_input(answer.substr(answer.size() - 1)));
+}
+
+const std::string K2_CALL_SECTION = "<ifm|tool_calls>\n"
+                                    "<ifm|tool_call>special_function\n"
+                                    "<ifm|arg_key>arg1</ifm|arg_key>\n"
+                                    "<ifm|arg_value>1</ifm|arg_value>\n"
+                                    "</ifm|tool_call>\n"
+                                    "</ifm|tool_calls>";
+
+} // namespace
+
+TEST(K2HorizonToolCalls, ACallAfterAClosedThoughtIsACall) {
+    // The control: what the parser read before b12830 too.
+    const common_chat_params params = k2_horizon_params("high");
+    expect_k2_horizon_parser(params, "high");
+    EXPECT_EQ(params.generation_prompt, "<|ifm|im_start|>assistant\n<ifm|think>\n");
+    const common_chat_msg msg = parse_answer(params, "I'm\nthinking</ifm|think>" + K2_CALL_SECTION);
+    expect_one_call(msg, "special_function", R"({"arg1":1})");
+    EXPECT_EQ(msg.reasoning_content, "I'm\nthinking");
+    EXPECT_EQ(msg.content, "");
+}
+
+TEST(K2HorizonToolCalls, ACallThatOpensBeforeTheThoughtIsClosedIsACall) {
+    for (const std::string effort : {"high", "medium"}) {
+        SCOPED_TRACE(effort);
+        const common_chat_params params = k2_horizon_params(effort);
+        expect_k2_horizon_parser(params, effort);
+        EXPECT_EQ(params.generation_prompt, std::string("<|ifm|im_start|>assistant\n") +
+                                                (effort == "high" ? "<ifm|think>\n" : "<ifm|think_fast>\n"));
+        const common_chat_msg msg = parse_answer(params, "I'm\nthinking" + K2_CALL_SECTION);
+        expect_one_call(msg, "special_function", R"({"arg1":1})");
+        EXPECT_EQ(msg.reasoning_content, "I'm\nthinking");
+        EXPECT_EQ(msg.content, "");
+
+        // and streamed: the same message, the section start never read as reasoning on the way
+        const common_chat_msg streamed = k2_horizon_streamed(effort, "I'm\nthinking" + K2_CALL_SECTION);
+        expect_one_call(streamed, "special_function", R"({"arg1":1})");
+        EXPECT_EQ(streamed.reasoning_content, "I'm\nthinking");
+        EXPECT_EQ(streamed.content, "");
+        // The reasoning budget forces the first end tag, the real closer (expect_k2_horizon_parser holds the
+        // order; CApiReasoningBudget runs the budget over this template).
+    }
+}
+
+TEST(K2HorizonToolCalls, AThoughtClosedByAnyOfItsEndTagsIsReasoningAndTheTextAfterItContent) {
+    // Medium effort opens its own think tag, and the model closes it with the generic
+    // `</ifm|think>` as well as with its own closer (the parser takes both). Each answer is a closed
+    // thought, a text and, in half of them, a call section after the text; whole and streamed.
+    const std::vector<std::pair<std::string, std::string>> closers = {
+        {"high", "</ifm|think>"}, {"medium", "</ifm|think_fast>"}, {"medium", "</ifm|think>"}};
+    for (const auto &closer : closers) {
+        for (bool with_call : {false, true}) {
+            SCOPED_TRACE(closer.first + ", " + closer.second + (with_call ? ", a call" : ", no call"));
+            const common_chat_params params = k2_horizon_params(closer.first);
+            expect_k2_horizon_parser(params, closer.first);
+            const std::string answer = "I'm\nthinking" + closer.second + "Sure" + (with_call ? K2_CALL_SECTION : "");
+            for (const common_chat_msg &msg :
+                 {parse_answer(params, answer), k2_horizon_streamed(closer.first, answer)}) {
+                EXPECT_EQ(msg.reasoning_content, "I'm\nthinking");
+                EXPECT_EQ(msg.content, "Sure");
+                if (with_call) {
+                    expect_one_call(msg, "special_function", R"({"arg1":1})");
+                } else {
+                    EXPECT_TRUE(msg.tool_calls.empty());
+                }
+            }
+        }
+    }
 }

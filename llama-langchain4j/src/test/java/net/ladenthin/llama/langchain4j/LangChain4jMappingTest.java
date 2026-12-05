@@ -163,13 +163,21 @@ class LangChain4jMappingTest {
     }
 
     @Test
-    void rerankScoresDefaultToZeroForMissingEntries() {
-        double[] scores = LangChain4jMapping.parseRerankScores("[]", 3);
-
-        assertThat(scores.length, is(3));
-        assertThat(scores[0], is(0.0));
-        assertThat(scores[1], is(0.0));
-        assertThat(scores[2], is(0.0));
+    void rerankScoresRefuseAResponseThatDoesNotScoreEveryDocument() {
+        // 0.0 is a score a document can have; a response without one for a document is broken, and
+        // reporting 0.0 for it ranked the document as if it had been scored
+        assertThrows(IllegalStateException.class, () -> LangChain4jMapping.parseRerankScores("[]", 3));
+        assertThrows(
+                IllegalStateException.class,
+                () -> LangChain4jMapping.parseRerankScores("[{\"index\":0,\"score\":0.5}]", 2));
+        assertThrows(
+                IllegalStateException.class,
+                () -> LangChain4jMapping.parseRerankScores("[{\"index\":0,\"score\":0.5},{\"index\":5,\"score\":0.1}]", 2));
+        assertThrows(
+                IllegalStateException.class,
+                () -> LangChain4jMapping.parseRerankScores("[{\"index\":0},{\"index\":1,\"score\":0.1}]", 2));
+        assertThrows(IllegalStateException.class, () -> LangChain4jMapping.parseRerankScores("{\"results\":[]}", 1));
+        assertThat(LangChain4jMapping.parseRerankScores("[]", 0).length, is(0));
     }
 
     @Test

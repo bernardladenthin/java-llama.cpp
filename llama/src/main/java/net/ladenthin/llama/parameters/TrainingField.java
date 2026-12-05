@@ -11,8 +11,8 @@ package net.ladenthin.llama.parameters;
  * {@code train_engine.cpp} reads the same names back. That does not make it safer — it reads them
  * with {@code j.value(key, default)}, which <em>silently falls back to the default</em> when a key
  * is missing, so a rename on one side turns a configured knob into its default with no error
- * anywhere. And nothing runnable covers it: {@code LlamaTrainerIntegrationTest} is gated on a
- * system property no CI job sets.
+ * anywhere. A training run does not notice it either: {@code LlamaTrainerIntegrationTest} (every
+ * Java test job) and the C API's finetune tests train with most knobs at their defaults.
  *
  * <p>So the registry exists for the same reason the other two do, and
  * {@code src/test/cpp/test_wire_contracts.cpp} checks it against

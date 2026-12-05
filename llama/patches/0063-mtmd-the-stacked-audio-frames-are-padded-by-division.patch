@@ -1,0 +1,39 @@
+mtmd : the stacked audio frames are padded by division, not by bit mask
+
+build_stack() pads the encoder frames of a Whisper-style audio encoder to whole groups of stack_factor frames
+with GGML_PAD(total_elements, n_embd * stack_factor), which rounds by bit mask and is right only when the
+stride is a power of two. Ultravox v0.5 over Whisper's 1280-wide encoder stacks 8 frames (a stride of
+10240): GGML_PAD rounded 1500 * 1280 = 1920000 to 1921024, which is no multiple of the stride, so the graph
+kept 1921024 / 10240 = 187 rows of a 30 s chunk and dropped the last 4 frames. Up to b13012 the token count
+agreed (it stacked before halving and floored), so the clip lost 80 ms and nothing else; b13013 (upstream
+#33377) counts as the reference does -- (3000 + 1) / 2 = 1500 encoder frames of the 3000 mel frames, padded
+to 1504, 188 tokens -- and the encode of every chunk now fails with "Invalid number of output
+tokens", a GGML_ABORT that ends the process (measured with CI's Ultravox pair). A stride that is a power of
+two (an encoder 16 or 64 wide, upstream's test models) built 188 rows and aborted up to b13012 instead.
+
+The padded length is computed by division, which is GGML_PAD's value for a power of two and the intended
+one otherwise: 188 rows, what the reference's StackAudioFrames gives. Voxtral Realtime, the other caller
+with a stride that is no power of two (1280 * 4), feeds whole groups and is unaffected.
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiAudio.AStackOfAnyStrideGivesTheReferencesCount
+(a 30 s chunk is 188 embeddings for an encoder 40 wide and one 16 wide stacking 8, 375 stacking 4; the first
+aborts the process without this patch at b13013 and later); the Java side is AudioInputIntegrationTest over
+CI's Ultravox pair.
+
+Drop-check on every bump: read build_stack() in tools/mtmd/mtmd-graph.cpp -- once it pads without GGML_PAD
+(or GGML_PAD rounds by division), drop the patch.
+
+diff --git a/tools/mtmd/mtmd-graph.cpp b/tools/mtmd/mtmd-graph.cpp
+--- a/tools/mtmd/mtmd-graph.cpp
++++ b/tools/mtmd/mtmd-graph.cpp
+@@ -687,8 +687,8 @@ ggml_tensor * mtmd_graph::build_stack(ggml_tensor * cur, int32_t stack_factor, i
+     int64_t total_elements = ggml_nelements(cur);
+     int64_t stride = n_embed * stack_factor;
+ 
+-    // Calculate padded length
+-    int64_t padded_len = GGML_PAD(total_elements, stride);
++    // Calculate padded length (by division: GGML_PAD rounds by bit mask, right only for a power of two)
++    int64_t padded_len = (total_elements + stride - 1) / stride * stride;
+     int64_t pad = padded_len - total_elements;
+ 
+     if (pad > 0) {

@@ -143,6 +143,30 @@ public class QuantizerIntegrationTest {
     }
 
     @Test
+    public void quantize_blankImportanceMatrixPath_isRefusedBeforeTheNativeCall() {
+        assumeDraftModel(); // gates on the native lib being present in this environment
+        Path output = tempDir.resolve("blank-imatrix.gguf");
+        for (String blank : new String[] {"", "  "}) {
+            IllegalArgumentException e = assertThrows(
+                    IllegalArgumentException.class,
+                    () -> LlamaQuantizer.quantize(
+                            TestConstants.DRAFT_MODEL_PATH, output.toString(), QuantizationType.Q4_0, 0, true, blank));
+            assertTrue(e.getMessage().contains("importanceMatrixPath"), e.getMessage());
+            e = assertThrows(
+                    IllegalArgumentException.class,
+                    () -> LlamaQuantizer.quantizeToBitsPerWeight(
+                            TestConstants.DRAFT_MODEL_PATH, output.toString(), 4.0, blank));
+            assertTrue(e.getMessage().contains("importanceMatrixPath"), e.getMessage());
+            e = assertThrows(
+                    IllegalArgumentException.class,
+                    () -> LlamaQuantizer.quantizeToSize(
+                            TestConstants.DRAFT_MODEL_PATH, output.toString(), 1_000_000L, blank));
+            assertTrue(e.getMessage().contains("importanceMatrixPath"), e.getMessage());
+        }
+        assertTrue(!Files.exists(output), "a refused quantization left a file behind");
+    }
+
+    @Test
     public void quantize_missingImportanceMatrix_throwsNamingIt() {
         assumeDraftModel();
         Path output = tempDir.resolve("iq2-missing-imatrix.gguf");

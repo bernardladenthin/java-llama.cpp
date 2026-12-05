@@ -240,7 +240,7 @@ final class SpeechApiSupport {
                         integerOrNull(request.path("seed"), "seed"),
                         temperature.isNumber() ? Float.valueOf((float) temperature.asDouble()) : null,
                         topP,
-                        floatOrNull(request.path("repeat_penalty"), "repeat_penalty"),
+                        repeatPenaltyOrNull(request),
                         floatOrNull(request.path("speed"), "speed"),
                         floatOrNull(request.path("loudness"), "loudness"))
                 .withSpeakerReferenceText(textOrNull(request.path("speaker_ref_text")))
@@ -265,6 +265,15 @@ final class SpeechApiSupport {
     private static @Nullable String textOrNull(JsonNode node) {
         String text = node.asText("");
         return text.isEmpty() ? null : text;
+    }
+
+    /**
+     * The repetition penalty: {@code repeat_penalty}, or upstream's alias {@code repetition_penalty}
+     * (b12903) when the first is absent or null.
+     */
+    private static @Nullable Float repeatPenaltyOrNull(JsonNode request) {
+        String name = request.hasNonNull("repeat_penalty") ? "repeat_penalty" : "repetition_penalty";
+        return floatOrNull(request.path(name), name);
     }
 
     /**

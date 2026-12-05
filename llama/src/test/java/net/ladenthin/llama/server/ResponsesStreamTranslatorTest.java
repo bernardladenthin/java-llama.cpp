@@ -210,6 +210,33 @@ public class ResponsesStreamTranslatorTest {
     }
 
     @Test
+    public void theTimingsOfTheLastChunkRideOnTheTerminalEvent() {
+        // As upstream's to_json_oaicompat_resp_stream: the timings on the data of response.completed,
+        // next to the response, not inside it -- and on response.incomplete for a cut-off answer.
+        for (String finish : new String[] {"stop", "length"}) {
+            ResponsesStreamTranslator translator = new ResponsesStreamTranslator("m", "resp_1");
+            String text = translator.onChunk("{\"choices\":[{\"delta\":{\"content\":\"hi\"},"
+                    + "\"finish_reason\":null}],\"timings\":{\"predicted_n\":1}}");
+            assertThat(text.contains("timings"), is(false));
+            translator.onChunk("{\"choices\":[{\"delta\":{},\"finish_reason\":\"" + finish + "\"}]}");
+            translator.onChunk("{\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2},"
+                    + "\"timings\":{\"predicted_n\":2}}");
+            String end = translator.end();
+            String event = "stop".equals(finish) ? "event: response.completed" : "event: response.incomplete";
+            String terminal = end.substring(end.indexOf(event));
+            assertThat(terminal, containsString("\"timings\":{\"predicted_n\":2}"));
+            assertThat(end.substring(0, end.indexOf(event)).contains("timings"), is(false));
+        }
+    }
+
+    @Test
+    public void aStreamWithoutTimingsEndsWithoutThem() {
+        ResponsesStreamTranslator translator = new ResponsesStreamTranslator("m", "resp_1");
+        translator.onChunk("{\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}");
+        assertThat(translator.end().contains("timings"), is(false));
+    }
+
+    @Test
     public void aStoppedAnswerStaysCompleted() {
         ResponsesStreamTranslator translator = new ResponsesStreamTranslator("m", "resp_1");
         translator.onChunk("{\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}");

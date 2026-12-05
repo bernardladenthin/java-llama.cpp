@@ -10,6 +10,9 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.nio.file.attribute.UserPrincipal;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -187,6 +190,46 @@ public class BackendLoadTest {
     }
 
     @Test
+    public void aLibraryPathEntryThatIsNoPathIsSkippedAndTheJarsAreStillReached() throws IOException {
+        assumeLinuxFixtureTree();
+        // A quote in a Windows PATH entry (which the JVM puts into java.library.path) makes
+        // Paths.get throw InvalidPathException; on Linux a NUL character does. The entry was a
+        // RuntimeException out of initialize() and the jars were never reached.
+        String previousLibraryPath = System.getProperty("java.library.path");
+        System.setProperty("java.library.path", "not\u0000a path" + java.io.File.pathSeparator);
+        System.setProperty(BACKEND_PROP, "vulkan");
+        try {
+            UnsatisfiedLinkError error = assertThrows(UnsatisfiedLinkError.class, LlamaLoader::initialize);
+            String message = error.getMessage();
+            // the jars were reached: the fixture library was put in place and failed its load
+            assertTrue(message.contains("backend 'cpu' could not be loaded"), message);
+            assertTrue(message.contains("not a valid path"), message);
+        } finally {
+            restore("java.library.path", previousLibraryPath);
+        }
+    }
+
+    @Test
+    public void aLibPathWithoutTheLibraryIsNamedOnStderrBeforeTheJarsAreTried() throws IOException {
+        assumeLinuxFixtureTree();
+        // lib.path is a deliberate choice of a library; a directory without one fell back to the jars
+        // without a word, and the JVM ran another library than the one asked for
+        Path empty = java.nio.file.Files.createDirectory(tempDir.resolve("no-library-here"));
+        System.setProperty(LIB_PATH_PROP, empty.toString());
+        System.setProperty(BACKEND_PROP, "vulkan");
+        java.io.PrintStream previous = System.err;
+        java.io.ByteArrayOutputStream sink = new java.io.ByteArrayOutputStream();
+        System.setErr(new java.io.PrintStream(sink, true));
+        try {
+            assertThrows(UnsatisfiedLinkError.class, LlamaLoader::initialize);
+        } finally {
+            System.setErr(previous);
+        }
+        String stderr = sink.toString();
+        assertTrue(stderr.contains(empty.toString()) && stderr.contains("holds no"), stderr);
+    }
+
+    @Test
     public void anExtraOfAModuleThatFailsToLoadFailsTheStartBeforeTheLibrary() throws IOException {
         assumeLinuxFixtureTree();
         System.setProperty(BACKEND_PROP, "cuda13,vulkan");
@@ -321,6 +364,104 @@ public class BackendLoadTest {
                         "cpu", LlamaLoader.resource("net/ladenthin/llama/Linux/backendtest-ok/cpu/libjllama.so")),
                 dir.getFileName().toString());
         assertEquals(java.util.Collections.singleton("libjllama.so"), names(dir));
+    }
+
+    /** The extraction directory name the forced-cpu start of {@code backendtest-ok} uses. */
+    private static String cpuOnlyExtractionName() {
+        return LlamaLoader.extractionDirectoryName(
+                "cpu", LlamaLoader.resource("net/ladenthin/llama/Linux/backendtest-ok/cpu/libjllama.so"));
+    }
+
+    /** The one real (not linked) extraction directory holding the library after the start. */
+    private Path theDirectoryThatHoldsTheLibrary() throws IOException {
+        List<Path> dirs = extractionDirs().stream()
+                .filter(p -> !Files.isSymbolicLink(p) && Files.isRegularFile(p.resolve("libjllama.so")))
+                .collect(Collectors.toList());
+        assertEquals(1, dirs.size(), "expected the library in exactly one extraction directory: " + extractionDirs());
+        return dirs.get(0);
+    }
+
+    /**
+     * The extraction directory's name is computed from the public jars, so another user of the machine can
+     * put something there first. A link to a directory of theirs was followed: the natives were written into
+     * it, next to whatever module they had planted for ggml to load (TODO Ld2).
+     */
+    @Test
+    @Order(1)
+    public void aLinkAtTheExtractionDirectoryIsNotFollowed() throws IOException {
+        assumeLinuxFixtureTree();
+        assumeX86_64();
+        System.setProperty(ARCH_PROP, "backendtest-ok");
+        System.setProperty(BACKEND_PROP, "cpu");
+        Path elsewhere = Files.createDirectory(tempDir.resolve("elsewhere"));
+        Files.createSymbolicLink(tempDir.resolve(cpuOnlyExtractionName()), elsewhere);
+        LlamaLoader.initialize();
+        assertEquals(java.util.Collections.emptySet(), names(elsewhere), "the loader wrote through the link");
+        assertTrue(theDirectoryThatHoldsTheLibrary().getFileName().toString().startsWith(cpuOnlyExtractionName()));
+    }
+
+    /** A file in the place of the extraction directory failed every start of everybody else (TODO Ld2). */
+    @Test
+    @Order(1)
+    public void aFileInThePlaceOfTheExtractionDirectoryDoesNotFailTheStart() throws IOException {
+        assumeLinuxFixtureTree();
+        assumeX86_64();
+        System.setProperty(ARCH_PROP, "backendtest-ok");
+        System.setProperty(BACKEND_PROP, "cpu");
+        Files.write(tempDir.resolve(cpuOnlyExtractionName()), new byte[] {1});
+        LlamaLoader.initialize();
+        theDirectoryThatHoldsTheLibrary();
+    }
+
+    /**
+     * An extraction directory of this user that others can write to may hold a module somebody else put
+     * there, which ggml would load with the CPU modules: it was used as it was. Its write rights for others
+     * are taken away and it is emptied before the natives go in, so the next start still reuses it.
+     */
+    @Test
+    @Order(1)
+    public void anExtractionDirectoryOthersCanWriteToIsLockedAndEmptiedFirst() throws IOException {
+        assumeLinuxFixtureTree();
+        assumeX86_64();
+        System.setProperty(ARCH_PROP, "backendtest-ok");
+        System.setProperty(BACKEND_PROP, "cpu");
+        Path planted = Files.createDirectory(tempDir.resolve(cpuOnlyExtractionName()));
+        Files.write(planted.resolve("libggml-cpu-planted.so"), new byte[] {1});
+        Files.setPosixFilePermissions(planted, PosixFilePermissions.fromString("rwxrwxrwx"));
+        LlamaLoader.initialize();
+        assertFalse(
+                Files.exists(planted.resolve("libggml-cpu-planted.so")), "a planted module stayed next to the library");
+        Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(planted);
+        assertFalse(permissions.contains(PosixFilePermission.GROUP_WRITE), permissions.toString());
+        assertFalse(permissions.contains(PosixFilePermission.OTHERS_WRITE), permissions.toString());
+        assertEquals(planted, theDirectoryThatHoldsTheLibrary());
+    }
+
+    /**
+     * An extraction directory another user owns is theirs: it locked everybody else out (its time could
+     * not be set) and, to a root JVM, handed whatever that user had put in it to ggml (TODO Ld2).
+     */
+    @Test
+    @Order(1)
+    public void anExtractionDirectoryOfAnotherUserIsNotUsed() throws IOException {
+        assumeLinuxFixtureTree();
+        assumeX86_64();
+        assumeTrue("root".equals(System.getProperty("user.name")), "only root can give a directory to another user");
+        UserPrincipal nobody;
+        try {
+            nobody = tempDir.getFileSystem().getUserPrincipalLookupService().lookupPrincipalByName("nobody");
+        } catch (IOException e) {
+            nobody = null;
+        }
+        assumeTrue(nobody != null, "no user 'nobody' here");
+        System.setProperty(ARCH_PROP, "backendtest-ok");
+        System.setProperty(BACKEND_PROP, "cpu");
+        Path foreign = Files.createDirectory(tempDir.resolve(cpuOnlyExtractionName()));
+        Files.setOwner(foreign, nobody);
+        LlamaLoader.initialize();
+        assertEquals(
+                java.util.Collections.emptySet(), names(foreign), "the loader wrote into another user's directory");
+        assertNotEquals(foreign, theDirectoryThatHoldsTheLibrary());
     }
 
     /**

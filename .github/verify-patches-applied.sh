@@ -51,12 +51,21 @@ fail() {
 # Count the patch lines by their own shape rather than by subtracting a fixed number of metadata
 # lines: that subtraction was "- 1" and silently went stale the moment the applier gained its
 # "tree" line, failing every correct build with "the build dir is stale".
+# The stamp records each patch with its SHA-256 (the applier's file(SHA256)); a patch edited after it was
+# applied -- or a stamp written for another patch set -- is named, not passed on its name alone. For a tree
+# that is no git work tree (the source archive test-source-archive builds) the stamp is the only evidence.
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi
+}
 on_disk=0
 for p in "$PATCH_DIR"/*.patch; do
     [ -e "$p" ] || fail "no *.patch files in $PATCH_DIR"
     on_disk=$((on_disk + 1))
     name="$(basename "$p")"
-    grep -qF "$name" "$STAMP" || fail "patch '$name' is on disk but absent from the stamp $STAMP"
+    recorded="$(tr -d '\r' < "$STAMP" | awk -v n="$name" '$1 == n { print $2 }')"
+    [ -n "$recorded" ] || fail "patch '$name' is on disk but absent from the stamp $STAMP"
+    [ "$recorded" = "$(sha256_of "$p")" ] \
+        || fail "the stamp $STAMP records another version of '$name' (sha256 $recorded) than the one on disk"
 done
 
 in_stamp="$(grep -cE '^[^[:space:]]+\.(patch|diff)[[:space:]]' "$STAMP" || true)"
@@ -65,10 +74,12 @@ in_stamp="$(grep -cE '^[^[:space:]]+\.(patch|diff)[[:space:]]' "$STAMP" || true)
 
 # --- 2. the tree is actually modified ------------------------------------------------------------
 # A valid stamp over a clean tree means the patches were reverted after the fact.
-if git -C "$SRC" rev-parse --git-dir >/dev/null 2>&1; then
+# Only a tree that is its own work tree: inside another repository rev-parse answers for the outer one.
+if [ "$(git -C "$SRC" rev-parse --show-toplevel 2>/dev/null)" = "$(cd "$SRC" && pwd -P)" ]; then
     if git -C "$SRC" diff --quiet; then
         fail "stamp says $on_disk patch(es) applied but '$SRC' is clean — the patched files were reverted"
     fi
+    echo "patches verified: $on_disk applied, tree dirty"
+else
+    echo "patches verified: $on_disk applied by the stamp's hashes ('$SRC' is not a git work tree: its content is not examined)"
 fi
-
-echo "patches verified: $on_disk applied, tree dirty"

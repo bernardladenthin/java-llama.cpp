@@ -8,6 +8,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -15,6 +16,7 @@ import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import net.ladenthin.llama.exception.InvalidRequestException;
 import net.ladenthin.llama.parameters.ChatRequest;
 import net.ladenthin.llama.parameters.InferenceParameters;
 import net.ladenthin.llama.parameters.ModelParameters;
@@ -100,6 +102,30 @@ public class ToolCallingIntegrationTest {
     }
 
     @Test
+    public void aNamedFunctionIsTheToolTheModelCalls() {
+        // b12731 (#31564) with patches/0048: a choice naming one of two tools of the same shape decides
+        // which one the model calls, for every chat format (the specialized parsers included)
+        ToolDefinition other = new ToolDefinition("other", "", TEST_TOOL.getParametersSchemaJson());
+        for (String name : new String[] {"test", "other"}) {
+            ChatRequest request = ChatRequest.empty()
+                    .appendMessage("system", "You are a coding assistant.")
+                    .appendMessage("user", "Call a tool with success set to true.")
+                    .appendTool(TEST_TOOL)
+                    .appendTool(other)
+                    .withToolChoiceFunction(name)
+                    .withParallelToolCalls(Boolean.FALSE)
+                    .withInferenceCustomizer(params -> params.withNPredict(512)
+                            .withTemperature(0.0f)
+                            .withTopK(1)
+                            .withTopP(1.0f));
+            ChatResponse response = model.chat(request);
+            List<ToolCall> calls = response.getFirstMessage().orElseThrow().getToolCalls();
+            assertThat("tool calls of " + response, calls, hasSize(1));
+            assertThat(calls.get(0).getName(), is(name));
+        }
+    }
+
+    @Test
     public void requiredToolCallIsParsedFromBlockingResponse() throws IOException {
         ChatResponse response = model.chat(toolRequest());
 
@@ -161,36 +187,40 @@ public class ToolCallingIntegrationTest {
     }
 
     /**
-     * A {@code response_format} next to {@code tools} constrains the whole answer (llama.cpp b12242,
-     * #31956). Before it, offering tools made the grammar lazy -- in force only once the model began a
-     * tool call -- so a request with both got free text. The model is asked something it would answer
-     * in a sentence; with the schema in force the content is one of the two words.
+     * A {@code response_format} next to {@code tools} the model may call is refused (llama.cpp b12853,
+     * #31862: "only a few models natively support response_format and tools, but none have support
+     * yet"), as a custom grammar next to them always was. With {@code tool_choice} {@code none} the
+     * tools are no call to make, and the schema holds the answer -- a question the model would answer
+     * in a sentence is answered with one of the two words. From b12242 (#31956) to b12852 the schema
+     * held the whole answer next to tools, which were then never called.
      */
     @Test
-    public void aResponseFormatNextToToolsConstrainsTheWholeAnswer() throws IOException {
+    public void aResponseFormatNextToToolsIsRefusedAndHoldsTheAnswerWithoutACallToMake() throws IOException {
+        String yesOrNo = "{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"answer\","
+                + "\"schema\":{\"enum\":[\"yes\",\"no\"]}}}";
+        ChatRequest refused = ChatRequest.empty()
+                .appendMessage("system", "You are a helpful assistant.")
+                .appendMessage("user", "Is water wet? Explain your reasoning in two sentences.")
+                .appendTool(TEST_TOOL)
+                .withInferenceCustomizer(params -> params.withNPredict(64).withResponseFormat(yesOrNo));
+        InvalidRequestException error = assertThrows(InvalidRequestException.class, () -> model.chat(refused));
+        assertThat(error.getMessage(), containsString("Cannot use response_format or json_schema with tools"));
+
         ChatRequest request = ChatRequest.empty()
                 .appendMessage("system", "You are a helpful assistant.")
                 .appendMessage("user", "Is water wet? Explain your reasoning in two sentences.")
                 .appendTool(TEST_TOOL)
+                .withToolChoice("none")
                 .withInferenceCustomizer(params -> params.withNPredict(64)
                         .withTemperature(0.0f)
                         .withTopK(1)
                         .withTopP(1.0f)
-                        .withResponseFormat("{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"answer\","
-                                + "\"schema\":{\"enum\":[\"yes\",\"no\"]}}}"));
-
+                        .withResponseFormat(yesOrNo));
         ChatResponse response = model.chat(request);
-
         ChatMessage message = response.getFirstMessage().orElseThrow();
-        // What the request must not get is the free text it asks for. A tool call would be the other
-        // constrained answer; the question gives the model no reason for one.
-        if (message.getToolCalls().isEmpty()) {
-            String answer = MAPPER.readTree(message.getContent()).asText();
-            assertThat("content of " + response, answer.equals("yes") || answer.equals("no"), is(true));
-        } else {
-            assertThat("tool calls of " + response, message.getToolCalls(), hasSize(1));
-            assertThat(message.getToolCalls().get(0).getName(), is("test"));
-        }
+        assertThat("tool calls of " + response, message.getToolCalls(), hasSize(0));
+        String answer = MAPPER.readTree(message.getContent()).asText();
+        assertThat("content of " + response, answer.equals("yes") || answer.equals("no"), is(true));
     }
 
     private static ChatRequest toolRequest() {

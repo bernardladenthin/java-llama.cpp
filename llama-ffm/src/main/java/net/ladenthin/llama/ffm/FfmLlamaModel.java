@@ -523,11 +523,16 @@ public final class FfmLlamaModel implements AutoCloseable {
      *     {@link SlotOp#RESTORE}; ignored for erase
      * @return the server's result object
      * @throws InvalidRequestException if {@code filename} has a directory part, contains {@code ..} or
-     *     is empty
+     *     a NUL character, or is empty
      * @throws LlamaException if the model was loaded without {@code --slot-save-path}, or the action fails
      */
     public String slotAction(SlotOp op, int slotId, String filename) {
         requireNonNull(op, "op");
+        if (filename != null && filename.indexOf('\0') >= 0) {
+            // the name crosses as a NUL-terminated string: the server took it cut at the NUL
+            throw new InvalidRequestException(
+                    "the slot file name contains a NUL character: " + filename.replace("\0", "\\0"));
+        }
         return stringOutRaw(JllamaNative.SLOT_ACTION, op.code(), slotId, filename == null ? "" : filename);
     }
 

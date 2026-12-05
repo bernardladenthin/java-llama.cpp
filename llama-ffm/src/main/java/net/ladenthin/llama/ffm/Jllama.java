@@ -100,8 +100,9 @@ public final class Jllama {
      * over repacked weights: batched per expert with the work handed out dynamically ({@code true}, the
      * default) or as upstream llama.cpp does, one multiplication per token over a fixed split
      * ({@code false}). Process-wide and the same switch as {@code LlamaModel.setCpuMoeBatched} of the
-     * core, whose documentation has the details; {@code GGML_CPU_REPACK_MMID_BATCHED=0} in the
-     * environment makes {@code false} the initial value.
+     * core, whose documentation has the details; {@code GGML_CPU_REPACK_MMID_BATCHED} set to
+     * {@code 0}, {@code false}, {@code off} or {@code no} in the environment makes {@code false} the
+     * initial value.
      *
      * @param batched {@code true} for the batched path, {@code false} for upstream's
      * @throws LlamaException if the loaded library was built without the switch
@@ -359,7 +360,7 @@ public final class Jllama {
 
     /**
      * Runs a fine-tuning job from the trainer's JSON configuration (the keys {@code LlamaTrainer}
-     * writes, see the core's {@code TrainingField}).
+     * writes, see the core's {@code TrainingParameters#toJson()}).
      *
      * @param configJson the configuration object
      * @throws LlamaException when the run fails

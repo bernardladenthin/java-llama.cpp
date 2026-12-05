@@ -17,11 +17,14 @@
 #include "base64.hpp"
 #include "json-schema-to-grammar.h"
 #include "imatrix-loader.h"
+#include "imatrix_engine.h" // file_refusal
 #include "utils.hpp"
 #include "jllama_engine.hpp"
 #include "json_helpers.hpp"
 #include "rpc_support.hpp"
 #include "numeric_locale.hpp"
+#include "output_file.hpp"
+#include "gguf_file_check.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -41,6 +44,116 @@
 #include <thread>
 
 namespace jllama::engine {
+
+namespace {
+// The reason a model failed to load. llama_model_load() catches the loader's exception and only logs it
+// ("llama_model_load: error loading model: <reason>"), so the engine's own error could only say that the
+// file did not load. While this thread loads a model, the llama/ggml log callback below keeps the last
+// such reason -- the load that failed, not a probe of the fit before it, whose reason is the same in the
+// common case; it forwards every line to common_log as common_log_default_callback does. Per thread,
+// since a load runs on the caller's thread and the callback is called there, synchronously.
+//
+// The callback is the process's llama logger for good (init_common_for_load(), set_log_sink()): another
+// thread's load must not take it away while this one is in its scope. common_init() pointed the logger at
+// common_log_default_callback on every load, so a load on one thread dropped the reason of a load on
+// another (769 of 1000 reasons lost with a second thread loading in a loop, measured 2026-11-27), and the
+// fit's log scope (common/fit.cpp) saves and restores whatever logger is set, which is this one now.
+//
+// The same callback keeps the reason of a failed quantization ("llama_model_quantize: failed to quantize:
+// <reason>"), which llama_model_quantize() catches and logs the same way: the scope names the marker.
+struct kept_log_error {
+    const char *marker;
+    std::string text;
+};
+thread_local kept_log_error *t_kept_error = nullptr;
+
+constexpr const char *LOAD_ERROR_MARKER = "error loading model: ";
+constexpr const char *QUANTIZE_ERROR_MARKER = "failed to quantize: ";
+
+// Where the callback forwards every line: common_log (common_log_default_callback), which a load and a
+// log sink want, or the logger a host had set before a quantization installed the callback
+// (keep_llama_log_errors()). A target is never freed: a line in flight on another thread may still read it.
+struct llama_log_target {
+    ggml_log_callback callback;
+    void *user_data;
+};
+const llama_log_target COMMON_LOG_TARGET{common_log_default_callback, nullptr};
+std::atomic<const llama_log_target *> g_llama_log_target{&COMMON_LOG_TARGET};
+
+void llama_log_keeping_the_load_error(enum ggml_log_level level, const char *text, void *) {
+    if (t_kept_error != nullptr && level == GGML_LOG_LEVEL_ERROR && text != nullptr) {
+        const char *reason = std::strstr(text, t_kept_error->marker);
+        if (reason != nullptr) {
+            std::string kept(reason + std::strlen(t_kept_error->marker));
+            while (!kept.empty() && (kept.back() == '\n' || kept.back() == '\r')) {
+                kept.pop_back();
+            }
+            t_kept_error->text = kept;
+        }
+    }
+    const llama_log_target *target = g_llama_log_target.load(std::memory_order_acquire);
+    if (target->callback != nullptr) {
+        target->callback(level, text, target->user_data);
+    }
+}
+
+// The callback above as llama's logger, forwarding to common_log (a load, a log sink).
+void install_llama_logger_to_common_log() {
+    g_llama_log_target.store(&COMMON_LOG_TARGET, std::memory_order_release);
+    llama_log_set(llama_log_keeping_the_load_error, nullptr);
+}
+
+// The callback above as llama's logger, forwarding to the logger that was set (llama's own stderr logger
+// in a process that never loaded a model, or a host's): what a quantization does, so that its reason is
+// kept and its lines still go where they went.
+void keep_llama_log_errors() {
+    static std::mutex install_mutex;
+    std::lock_guard<std::mutex> lock(install_mutex);
+    ggml_log_callback callback = nullptr;
+    void *user_data = nullptr;
+    llama_log_get(&callback, &user_data);
+    if (callback == llama_log_keeping_the_load_error) {
+        return;
+    }
+    g_llama_log_target.store(new llama_log_target{callback, user_data}, std::memory_order_release);
+    llama_log_set(llama_log_keeping_the_load_error, nullptr);
+}
+
+// Keeps the reason of a failed load (or, with QUANTIZE_ERROR_MARKER, a failed quantization) on this thread
+// for the scope of the call (see above). A scope opened inside another on the same thread (a load from a
+// load-progress callback) keeps its own reason and gives the outer scope back its own when it ends.
+class load_error_scope {
+  public:
+    explicit load_error_scope(const char *marker = LOAD_ERROR_MARKER) : previous_(t_kept_error), kept_{marker, {}} {
+        t_kept_error = &kept_;
+    }
+    ~load_error_scope() { t_kept_error = previous_; }
+    load_error_scope(const load_error_scope &) = delete;
+    load_error_scope &operator=(const load_error_scope &) = delete;
+    // ": <reason>" to append to the engine's own message, or nothing when the loader logged none
+    std::string suffix() const { return kept_.text.empty() ? std::string() : ": " + kept_.text; }
+
+  private:
+    kept_log_error *previous_;
+    kept_log_error kept_;
+};
+
+// What common_init() does at the start of every load and server start, except that the llama logger stays
+// the one that keeps the load's reason (see above). common_init() itself runs once per process, for the
+// rest of what it does (on Windows the console's UTF-8 code page); every other call sets only what it sets
+// on common_log -- the prefix and the timestamps, which --no-log-prefix / --no-log-timestamps of the
+// argv then turn off again. llama/cmake/check-common-init.cmake holds common_init()'s body to exactly
+// that, so a statement upstream adds there fails the configure instead of being skipped here.
+void init_common_for_load() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        common_init();
+        install_llama_logger_to_common_log();
+    });
+    common_log_set_prefix(common_log_main(), true);
+    common_log_set_timestamps(common_log_main(), true);
+}
+} // namespace
 
 namespace {
 
@@ -529,8 +642,9 @@ std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params 
     // --api-key-file /dev/stdin, a server without its key). LLAMA_ARG_LOG_FILE is applied by the
     // parse before the argv; the argv's --log-file is opened after it, as upstream orders them.
     const std::string path = take_log_file_option(argv);
-    // the `--rpc` servers are registered (rpc::prepare_argv, before this): the parse under the log
-    // lock connects to none of them
+    // the `--rpc` servers are registered (rpc::register_requested_servers, before this): the parse under
+    // the log lock connects to none of them
+    const std::vector<std::string> requested_rpc = jllama::rpc::requested_endpoints(argv, std::getenv("LLAMA_ARG_RPC"));
     std::vector<std::string> parse_args = jllama::rpc::without_rpc_options(argv);
     std::vector<char *> parse_argv;
     parse_argv.reserve(parse_args.size());
@@ -542,7 +656,7 @@ std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params 
     // does not call it, patches/0006). Not for an attached server: the model's load called it, and a
     // second call turned on what the model's argv had turned off (llama_server_attach() never calls it).
     if (!attached) {
-        common_init();
+        init_common_for_load();
     }
     log_file_claim log_file;
     bool parsed = false;
@@ -555,6 +669,11 @@ std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params 
             const jllama::c_numeric_locale numbers;
             parsed = common_params_parse(static_cast<int>(parse_argv.size()), parse_argv.data(), params,
                                          LLAMA_EXAMPLE_SERVER);
+        }
+        if (parsed && !attached) {
+            // the devices of the classic server's model (rpc_support.hpp); a router loads none
+            jllama::rpc::pin_devices(params.devices, params.split_mode == LLAMA_SPLIT_MODE_TENSOR,
+                                     params.mmproj_use_gpu, params.mmproj_device, requested_rpc);
         }
         refusal = parsed ? batch_refusal(params) : parse_refusal("Failed to parse server parameters");
         // a file the variable opened is this start's whatever happens; a refused start closes it
@@ -595,22 +714,22 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
     std::vector<char *> filtered_argv =
         strip_flag_from_argv(raw.data(), static_cast<int>(raw.size()), "--vocab-only", &vocab_only);
     // Register the `--rpc` servers up front (a clear error for an unreachable one, as
-    // std::invalid_argument) and keep RPC devices another model registered in this process out of
-    // this load -- see rpc_support.hpp.
-    std::vector<std::string> rpc_argv =
-        jllama::rpc::prepare_argv(std::vector<std::string>(filtered_argv.begin(), filtered_argv.end()));
+    // std::invalid_argument); the RPC devices another model registered in this process are kept out
+    // of this load after the parse (pin_devices) -- see rpc_support.hpp.
+    std::vector<std::string> rpc_argv(filtered_argv.begin(), filtered_argv.end());
+    const std::vector<std::string> requested_rpc = jllama::rpc::register_requested_servers(rpc_argv);
     const std::string log_file_path = take_log_file_option(rpc_argv);
     // the parse below holds the log lock, and its `--rpc` handler would register -- connect to -- the
-    // servers prepare_argv has registered already
+    // servers register_requested_servers has registered already
     std::vector<std::string> parse_args = jllama::rpc::without_rpc_options(rpc_argv);
     std::vector<char *> parse_argv;
     parse_argv.reserve(parse_args.size());
     for (auto &arg : parse_args) {
         parse_argv.push_back(const_cast<char *>(arg.c_str()));
     }
-    // before the parse, as llama_server() calls it: it turns common_log's prefix and timestamps on, and
-    // after the parse it turned off what --no-log-prefix / --no-log-timestamps had just set
-    common_init();
+    // before the parse, as llama_server() calls common_init(): it turns common_log's prefix and timestamps
+    // on, and after the parse it turned off what --no-log-prefix / --no-log-timestamps had just set
+    init_common_for_load();
     log_file_claim log_file;
     bool parsed = false;
     std::string refusal;
@@ -620,7 +739,8 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
         // leaves that to the load) and connects to no RPC server (see above), so it is short. It
         // registers LLAMA_ARG_RPC's servers again (answered from ggml-rpc's cache), so it holds the RPC
         // registry's mutex too -- taken first, so that a parse waiting for another load's connect
-        // (rpc::prepare_argv holds the mutex while it connects) does not hold the log lock meanwhile.
+        // (rpc::register_requested_servers holds the mutex while it connects) does not hold the log lock
+        // meanwhile.
         std::lock_guard<std::recursive_mutex> registry(jllama::rpc::registry_mutex());
         std::lock_guard<std::mutex> log_lock(g_common_log_mutex);
         {
@@ -633,6 +753,8 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
         if (!parsed) {
             refusal = parse_refusal("Failed to parse model parameters");
         } else if (!vocab_only) {
+            jllama::rpc::pin_devices(params.devices, params.split_mode == LLAMA_SPLIT_MODE_TENSOR,
+                                     params.mmproj_use_gpu, params.mmproj_device, requested_rpc);
             refusal = batch_refusal(params);
             if (refusal.empty()) {
                 refusal = rank_pooling_refusal(params);
@@ -720,9 +842,10 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
         SRV_INF("loading tokenizer from '%s'\n", params.model.path.c_str());
         llama_model_params mparams = llama_model_default_params();
         mparams.vocab_only = true;
+        load_error_scope load_error;
         jctx->vocab_only_model = llama_model_load_from_file(params.model.path.c_str(), mparams);
         if (!jctx->vocab_only_model) {
-            throw std::runtime_error("could not load tokenizer from given file path");
+            throw std::runtime_error("could not load tokenizer from given file path" + load_error.suffix());
         }
         jctx->vocab = llama_model_get_vocab(jctx->vocab_only_model);
         jctx->log_file_owner = log_file.owner;
@@ -764,16 +887,32 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
         jctx->server.set_video_decoder(&video_host->mtmd);
     }
 
-    const bool loaded = jctx->server.load_model(params);
+    bool loaded = false;
+    std::string load_error_suffix;
+    {
+        load_error_scope load_error;
+        loaded = jctx->server.load_model(params);
+        load_error_suffix = load_error.suffix();
+    }
     if (progress_relay != nullptr) {
         progress_relay->active.store(false);
     }
     if (!loaded) {
         // The failed load may have left a vocab-only model? No: that is the other branch. Nothing
         // to free besides the context (the server owns what it loaded and frees it in its
-        // destructor).
-        throw std::runtime_error("could not load model from given file path");
+        // destructor). The loader's reason, when it logged one, follows the message.
+        throw std::runtime_error("could not load model from given file path" + load_error_suffix);
     }
+
+    // load_model() assigned what the load computed back to `params` (upstream ends it with params =
+    // params_base): the sampling defaults the file recommends (general.sampling.*), the -inf biases on the
+    // end-of-generation tokens --ignore-eos asks for, n_batch = n_ubatch for --embedding. Every request of
+    // the engine and the routes of an attached server read jctx->params (the routes by reference), which
+    // held the values from before the load: the file's defaults never applied and --ignore-eos did nothing.
+    // The load-progress relay is the first load's and stays out of it.
+    params.load_progress_callback = nullptr;
+    params.load_progress_callback_user_data = nullptr;
+    jctx->params = params;
 
     jctx->vocab = llama_model_get_vocab(llama_get_model(jctx->server.get_llama_context()));
     // The handlers read the model's metadata from this copy; taken once, as upstream does after a load.
@@ -936,6 +1075,16 @@ static void hold_awake(jllama_context *jctx, server_queue &queue) {
             throw std::runtime_error("the model is asleep (--sleep-idle-seconds) and cannot be woken: '" + missing +
                                      "', which the wake loads again, is gone");
         }
+        // the RPC servers the load pinned (rpc::pin_devices), which the wake loads it onto again
+        std::vector<ggml_backend_dev_t> pinned = jctx->params.devices;
+        pinned.insert(pinned.end(), jctx->params.speculative.draft.devices.begin(),
+                      jctx->params.speculative.draft.devices.end());
+        pinned.push_back(jctx->params.mmproj_device);
+        const std::string gone = jllama::rpc::unreachable_server(pinned);
+        if (!gone.empty()) {
+            throw std::runtime_error("the model is asleep (--sleep-idle-seconds) and cannot be woken: the RPC server " +
+                                     gone + ", which the wake loads it onto again, does not answer");
+        }
     }
     jllama_hold_server_awake(queue);
 }
@@ -985,7 +1134,7 @@ json parse_oai_chat_params(jllama_context *jctx, json &body, std::vector<raw_buf
 
 void populate_completion_task(server_task &task, jllama_context *jctx,
                               const std::vector<llama_logit_bias> &logit_bias_eog, const json &data, bool has_mtmd,
-                              std::vector<raw_buffer> files) {
+                              std::vector<raw_buffer> files, std::shared_ptr<const common_chat_session> session) {
     // upstream's raw multimodal prompt, {"prompt_string": "...<marker>...", "multimodal_data": [base64]},
     // is tokenized by its HTTP handler with the projector, which this engine cannot reach; the task's
     // CLI fields carry it to the worker, which tokenizes it with the projector as the chat paths do.
@@ -1020,7 +1169,7 @@ void populate_completion_task(server_task &task, jllama_context *jctx,
         if (!configure_multimodal_task_impl(task, has_mtmd, multimodal, std::move(files))) {
             throw std::logic_error("a multimodal prompt carried no media");
         }
-    } else if (!configure_multimodal_task_impl(task, has_mtmd, data, std::move(files))) {
+    } else if (!configure_multimodal_task_impl(task, has_mtmd, data, std::move(files), std::move(session))) {
         auto tokenized_prompts = naming_vocabulary_gaps([&]() {
             return tokenize_input_prompts(jctx->vocab, nullptr, data.at("prompt"), true, true,
                                           mtmd_helper_init_opt_default());
@@ -1114,6 +1263,20 @@ static void apply_raw_chat_sampling(server_task &task, const raw_chat_sampling &
     task.params.sampling.preserved_tokens.insert(raw_chat.preserved_tokens.begin(), raw_chat.preserved_tokens.end());
 }
 
+// The session whose media parts the worker tokenizes (patches/0062): the chat's, or the one a raw
+// completion with "messages" was rendered by. Only a request with media needs it.
+static std::shared_ptr<const common_chat_session> media_session(const std::vector<raw_buffer> &files,
+                                                                const common_chat_session &session,
+                                                                const raw_chat_sampling &raw_chat) {
+    if (files.empty()) {
+        return nullptr;
+    }
+    if (session.has_template()) {
+        return std::make_shared<const common_chat_session>(session);
+    }
+    return raw_chat.session;
+}
+
 std::vector<server_task_result_ptr> blocking_completion(jllama_context *jctx, const json &data,
                                                         server_task_type task_type, task_response_type res_type,
                                                         std::vector<raw_buffer> files,
@@ -1124,7 +1287,9 @@ std::vector<server_task_result_ptr> blocking_completion(jllama_context *jctx, co
     server_task task(task_type);
     task.id = rd.get_new_id();
     try {
-        populate_completion_task(task, jctx, meta.logit_bias_eog, data, meta.has_mtmd, std::move(files));
+        auto with_media = media_session(files, session, raw_chat); // before files is moved
+        populate_completion_task(task, jctx, meta.logit_bias_eog, data, meta.has_mtmd, std::move(files),
+                                 std::move(with_media));
     } catch (const std::exception &e) {
         throw jllama_invalid_request(e.what());
     }
@@ -1156,7 +1321,9 @@ int streaming_request(jllama_context *jctx, const json &data, server_task_type t
     try {
         server_task task(task_type);
         task.id = tid;
-        populate_completion_task(task, jctx, meta.logit_bias_eog, data, meta.has_mtmd, std::move(files));
+        auto with_media = media_session(files, session, raw_chat); // before files is moved
+        populate_completion_task(task, jctx, meta.logit_bias_eog, data, meta.has_mtmd, std::move(files),
+                                 std::move(with_media));
         task.apply_chat_session(session);
         apply_raw_chat_sampling(task, raw_chat);
         task.params.res_type = res_type;
@@ -1239,9 +1406,9 @@ void set_log_sink(common_log_callback callback, void *user_data) {
     common_log_set_callback(common_log_main(), nullptr, nullptr);
     if (callback != nullptr) {
         common_log_set_callback(common_log_main(), callback, user_data);
-        // llama/ggml lines feed common_log even before the first model load runs common_init(),
-        // which re-points llama_log_set() at this same default callback anyway.
-        llama_log_set(common_log_default_callback, nullptr);
+        // llama/ggml lines feed common_log even before the first model load (the callback forwards to
+        // common_log_default_callback and keeps a load's reason, see init_common_for_load())
+        install_llama_logger_to_common_log();
     }
 }
 
@@ -1302,6 +1469,10 @@ std::string model_meta(jllama_context *jctx) {
         {"n_vocab", m.model_vocab_n_tokens},
         {"n_ctx_train", m.model_n_ctx_train},
         {"n_embd", m.model_n_embd_inp},
+        // The width of an embedding: n_embd, or the output of a dense projection after the pooling
+        // (a Sentence Transformers BERT since b12863, EmbeddingGemma). jllama_embeddings answers rows
+        // of this width.
+        {"n_embd_out", mdl != nullptr ? llama_model_n_embd_out(mdl) : m.model_n_embd_inp},
         {"n_params", m.model_n_params},
         {"size", m.model_size},
         // All three modalities upstream tracks, as its own /props emits them.
@@ -1524,6 +1695,9 @@ static raw_chat_sampling render_messages_into_prompt(jllama_context *jctx, json 
     data["prompt"] = chat.at("prompt");
     add_template_stops(jctx, data, session.additional_stops());
     raw_chat_sampling raw_chat;
+    if (!files.empty()) {
+        raw_chat.session = std::make_shared<const common_chat_session>(session);
+    }
     common_params_sampling applied; // the session's sampler fields, as apply_chat_session takes them
     session.apply_sampling(applied);
     raw_chat.preserved_tokens = std::move(applied.preserved_tokens);
@@ -1611,7 +1785,24 @@ std::string apply_template(jllama_context *jctx, const std::string &body_text) {
     if (!data.contains("prompt") || !data.at("prompt").is_string()) {
         throw std::runtime_error("applyTemplate did not produce a string prompt");
     }
-    const std::string prompt = data.at("prompt");
+    if (files.empty() || !session.has_template()) {
+        return data.at("prompt").get<std::string>();
+    }
+    // Since b13000 the media parts carry a marker of the request's own, which nothing outside this request
+    // knows. The rendered prompt names them with the model's media_marker (the model meta), so it is still
+    // a raw multimodal prompt ({"prompt_string", "multimodal_data"}); a marker typed into the text stays as
+    // it was.
+    std::string prompt;
+    const std::string &own = session.media_marker();
+    for (const auto &part : session.prompt().parts) {
+        if (!part.is_media() || own.empty()) {
+            prompt += part.text;
+            continue;
+        }
+        std::string text = part.text;
+        string_replace_all(text, own, get_media_marker());
+        prompt += text;
+    }
     return prompt;
 }
 
@@ -1620,9 +1811,10 @@ std::vector<float> embed(jllama_context *jctx, const std::string &prompt) {
     wake_server(jctx);
     if (!jctx->params.embedding) {
         throw std::runtime_error(
-            "Model was not loaded with embedding support (see ModelParameters#setEmbedding(boolean))");
+            "Model was not loaded with embedding support (--embedding, ModelParameters#enableEmbedding())");
     }
-    SRV_INF("Calling embedding '%s'\n", prompt.c_str());
+    // no text of the input in the log: the default verbosity passes INFO lines to every log sink
+    SRV_DBG("Calling embedding (%zu bytes)\n", prompt.size());
     llama_tokens tokens;
     try {
         tokens = naming_vocabulary_gaps([&]() { return tokenize_mixed(jctx->vocab, prompt, true, true); });
@@ -1657,7 +1849,7 @@ std::vector<float> embed(jllama_context *jctx, const std::string &prompt) {
 std::string embeddings(jllama_context *jctx, const std::string &body_text, bool oai_compat) {
     if (!jctx->params.embedding) {
         throw std::runtime_error(
-            "Model was not loaded with embedding support (see ModelParameters#setEmbedding(boolean))");
+            "Model was not loaded with embedding support (--embedding, ModelParameters#enableEmbedding())");
     }
     task_response_type res_type = oai_compat ? TASK_RESPONSE_TYPE_OAI_EMBD : TASK_RESPONSE_TYPE_NONE;
     // The name an OpenAI answer carries when the request names none: the server's (the alias, else
@@ -1904,8 +2096,12 @@ std::string systemone(jllama_context *jctx, const std::string &body) {
     // Forwarded to upstream's route handler (b11361, #29818) rather than re-implemented: the request
     // parsing, the per-model prompt layout, the shared-prefix grouping and the answer formatting live
     // in server_decision_context, private to server_context_impl and reachable only through
-    // server_routes. The handler waits for the server to leave sleep itself (create_response()).
+    // server_routes. The handler waits for the server to leave sleep itself (create_response()), past the
+    // check of the files a wake loads again (hold_awake): a model whose file was gone while it slept ended
+    // the process in upstream's reload. The engine wakes it first; the call's user reference gives the wake
+    // back (jllama_hold_server_awake).
     require_server(jctx, "systemone");
+    wake_server(jctx);
     const std::function<bool()> should_stop = [jctx] { return jctx->closing.load(); };
     const server_http_req req{{}, {}, "/v1/systemone", "", body, {}, should_stop};
     server_http_res_ptr res;
@@ -1959,6 +2155,11 @@ struct imatrix_side_data {
 std::map<std::string, std::vector<float>> load_importance_matrix(const std::string &path, int32_t &chunk_count,
                                                                  std::string &dataset,
                                                                  imatrix_side_data *side = nullptr) {
+    // what the loader reads unchecked (a metadata number of another type ends the process, column means of
+    // another type are read past their end): refused before it reads
+    if (const std::string refusal = jllama::imatrix::file_refusal(path); !refusal.empty()) {
+        throw std::runtime_error(refusal);
+    }
     common_imatrix loaded;
     if (!common_imatrix_load(path, loaded)) {
         throw std::runtime_error("failed to load the importance matrix '" + path + "'");
@@ -2052,6 +2253,16 @@ namespace {
 
 void quantize_impl(const std::string &input_path, const std::string &output_path, int ftype, int nthread,
                    bool allow_requantize, const std::string &imatrix_path, const quantize_target *target) {
+    // llama-quant opens its output with an ofstream before it reads the input: the same file truncated the
+    // model it was reading (SIGBUS, the input lost). Refused as upstream's llama-quantize refuses it; an
+    // importance matrix as the output would be lost the same way, after it was read.
+    if (jllama::same_file(input_path, output_path)) {
+        throw std::runtime_error("The output '" + output_path + "' is its input: quantize into another file");
+    }
+    if (jllama::same_file(imatrix_path, output_path)) {
+        throw std::runtime_error("The output '" + output_path +
+                                 "' is its importance matrix: quantize into another file");
+    }
     // Idempotent; intentionally never paired with llama_backend_free here -- a model loaded in the
     // same process shares the backend and must not have it freed underneath it.
     llama_backend_init();
@@ -2116,13 +2327,28 @@ void quantize_impl(const std::string &input_path, const std::string &output_path
             overrides.push_back(string_override("quantize.imatrix.dataset", file_name(dataset)));
         }
         overrides.push_back(int_override("quantize.imatrix.entries_count", static_cast<int64_t>(importance.size())));
-        overrides.push_back(int_override("quantize.imatrix.chunks_count", chunk_count));
+        if (chunk_count > 0) { // as upstream's llama-quantize: a matrix that does not say how many it has
+            overrides.push_back(int_override("quantize.imatrix.chunks_count", chunk_count));
+        }
         overrides.emplace_back();
         overrides.back().key[0] = 0; // terminator
         qparams.kv_overrides = overrides.data();
     }
-    const uint32_t rc = llama_model_quantize(input_path.c_str(), output_path.c_str(), &qparams);
-    if (rc != 0) {
+    // written next to the output and renamed over it once llama-quant succeeded (output_file.hpp): a
+    // refusal inside its tensor loop left a half-written file, and the output may be the file of a model
+    // this process has mapped
+    jllama::staged_output staged(output_path);
+    keep_llama_log_errors();
+    load_error_scope reason(QUANTIZE_ERROR_MARKER);
+    const uint32_t rc = llama_model_quantize(input_path.c_str(), staged.path().c_str(), &qparams);
+    if (rc == 0) {
+        // llama-quant does not check its ofstream: a write the file system cut short reported success
+        if (!staged.in_place() && !jllama::gguf_file_is_complete(staged.path())) {
+            throw std::runtime_error("Quantization of '" + input_path + "' could not write the whole of '" +
+                                     output_path + "' (a full disk or a file size limit?)");
+        }
+        staged.commit();
+    } else {
         // The hint only where it can be the cause: llama.cpp reports every failure with one code, a
         // missing input file as much as a file type that needs a matrix.
         bool needs_imatrix = false;
@@ -2142,7 +2368,8 @@ void quantize_impl(const std::string &input_path, const std::string &output_path
             break;
         }
         throw std::runtime_error(
-            "Quantization of '" + input_path + "' failed with code " + std::to_string(rc) +
+            "Quantization of '" + input_path + "' failed" +
+            (reason.suffix().empty() ? " with code " + std::to_string(rc) : reason.suffix()) +
             (target != nullptr ? " (for a target, the size the tensors with a fixed type take may leave too little "
                                  "for the others; see the log)"
              : imatrix_path.empty() && needs_imatrix

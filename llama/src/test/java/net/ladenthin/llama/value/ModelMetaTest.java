@@ -46,6 +46,19 @@ public class ModelMetaTest {
     }
 
     @Test
+    public void theEmbeddingWidthIsTheOutputOfTheDenseProjection() throws Exception {
+        ModelMeta dense = parse("{\"n_embd\":768,\"n_embd_out\":256}");
+        assertThat(dense.getNEmbd(), is(768));
+        assertThat(dense.getNEmbdOut(), is(256));
+    }
+
+    @Test
+    public void aPayloadWithoutAnOutputWidthAnswersTheEmbeddingDimension() throws Exception {
+        assertThat(parse("{\"n_embd\":512}").getNEmbdOut(), is(512));
+        assertThat(parse("{}").getNEmbdOut(), is(0));
+    }
+
+    @Test
     public void testModalityGetters() throws Exception {
         ModelMeta textOnly = parse("{\"vocab_type\":1,\"n_vocab\":100,\"n_ctx_train\":4096,"
                 + "\"n_embd\":512,\"n_params\":1000000,\"size\":500000,"

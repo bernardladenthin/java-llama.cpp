@@ -282,15 +282,22 @@ jllama_status jllama_model_load_video(int argc, const char *const *argv, jllama_
         release_unused();
         return fail(JLLAMA_STATUS_INVALID_ARGUMENT, "argv must hold at least the program name");
     }
+    if (decoder != nullptr &&
+        (decoder->open == nullptr || decoder->read_frame == nullptr || decoder->close == nullptr)) {
+        // the documented status of an incomplete decoder; checked here so that the other refusals of
+        // the load (an unreachable --rpc server is a std::invalid_argument too) stay errors below
+        release_unused();
+        return fail(JLLAMA_STATUS_INVALID_REQUEST, "a video decoder needs open, read_frame and close");
+    }
     try {
         // llama_progress_callback and jllama_load_progress_fn have the same shape on purpose.
         *out = reinterpret_cast<jllama_model *>(jllama::engine::load(
             to_strings(argc, argv), progress, progress_user_data, decoder != nullptr ? &engine_decoder : nullptr));
         t_last_error.clear();
         return JLLAMA_STATUS_OK;
-    } catch (const std::invalid_argument &e) {
-        return fail(JLLAMA_STATUS_INVALID_REQUEST, e.what());
     } catch (const std::exception &e) {
+        // a load that fails is no request the caller could correct by its body: JLLAMA_STATUS_ERROR, as
+        // for jllama_server_start (an unreachable --rpc server, a model that does not load)
         return fail(JLLAMA_STATUS_ERROR, e.what());
     } catch (...) {
         return fail(JLLAMA_STATUS_ERROR, "unknown C++ exception");
@@ -326,7 +333,7 @@ jllama_status jllama_chat_completions_stream_request(jllama_model *model, const 
     if (request_json == nullptr || task_id == nullptr) {
         return fail(JLLAMA_STATUS_INVALID_ARGUMENT, "request_json and task_id must not be null");
     }
-    *task_id = 0;
+    *task_id = -1; // no task: 0 is a valid id, which a caller releasing it after a failure took from another stream
     return guarded(model, __func__, [&](jllama_context *jctx) {
         *task_id = jllama::engine::chat_completions_stream_request(jctx, request_json, true);
     });
@@ -402,7 +409,7 @@ jllama_status jllama_completions_stream_request(jllama_model *model, const char 
     if (request_json == nullptr || task_id == nullptr) {
         return fail(JLLAMA_STATUS_INVALID_ARGUMENT, "request_json and task_id must not be null");
     }
-    *task_id = 0;
+    *task_id = -1; // no task: 0 is a valid id, which a caller releasing it after a failure took from another stream
     return guarded(model, __func__, [&](jllama_context *jctx) {
         *task_id = jllama::engine::completions_stream_request(jctx, request_json);
     });
@@ -412,7 +419,7 @@ jllama_status jllama_completions_oai_stream_request(jllama_model *model, const c
     if (request_json == nullptr || task_id == nullptr) {
         return fail(JLLAMA_STATUS_INVALID_ARGUMENT, "request_json and task_id must not be null");
     }
-    *task_id = 0;
+    *task_id = -1; // no task: 0 is a valid id, which a caller releasing it after a failure took from another stream
     return guarded(model, __func__, [&](jllama_context *jctx) {
         *task_id = jllama::engine::completions_oai_stream_request(jctx, request_json);
     });
@@ -422,7 +429,7 @@ jllama_status jllama_chat_completions_request(jllama_model *model, const char *r
     if (request_json == nullptr || task_id == nullptr) {
         return fail(JLLAMA_STATUS_INVALID_ARGUMENT, "request_json and task_id must not be null");
     }
-    *task_id = 0;
+    *task_id = -1; // no task: 0 is a valid id, which a caller releasing it after a failure took from another stream
     return guarded(model, __func__, [&](jllama_context *jctx) {
         *task_id = jllama::engine::chat_completions_stream_request(jctx, request_json, false);
     });
@@ -804,6 +811,10 @@ bool jllama_server_is_running(const jllama_server *server) {
     return jllama::server_engine::running(reinterpret_cast<const jllama::server_engine::native_server *>(server));
 }
 
+int jllama_server_exit_code(const jllama_server *server) {
+    return jllama::server_engine::returned_code(reinterpret_cast<const jllama::server_engine::native_server *>(server));
+}
+
 jllama_status jllama_server_set_worker_command(const char *command) {
     if (command == nullptr) {
         return fail(JLLAMA_STATUS_INVALID_ARGUMENT, "command must not be null (\"\" clears it)");
@@ -835,6 +846,12 @@ jllama_status jllama_rpc_server_serve(const char *host, int port, int threads, c
     if (host == nullptr || devices == nullptr) {
         return fail(JLLAMA_STATUS_INVALID_ARGUMENT, "host and devices must not be null");
     }
+    if (port < 1 || port > 65535) {
+        // ggml-rpc writes the port into a 16-bit field: 112659 bound 47123, and 0 an ephemeral port nobody
+        // could name (TODO C3)
+        return fail(JLLAMA_STATUS_INVALID_ARGUMENT,
+                    ("port must be between 1 and 65535, got " + std::to_string(port)).c_str());
+    }
     rpc_serving_scope serving;
     try {
         const std::string endpoint = std::string(host) + ":" + std::to_string(port);
@@ -849,10 +866,39 @@ jllama_status jllama_rpc_server_serve(const char *host, int port, int threads, c
             t_last_error.clear();
             return JLLAMA_STATUS_OK; // stopped before the server started
         }
-        // Blocks until jllama_rpc_server_stop(), or returns at once when the socket cannot be bound.
-        jllama::rpc::rpc_proc<decltype(&ggml_backend_rpc_start_server)>("ggml_backend_rpc_start_server")(
-            endpoint.c_str(), cache_dir != nullptr && cache_dir[0] != '\0' ? cache_dir : nullptr,
-            static_cast<size_t>(threads), selected.size(), selected.data());
+        // Blocks until jllama_rpc_server_stop(), or returns at once when the socket cannot be bound -- which
+        // ggml's void function does not say, and a caller on one thread could not tell from a stop: a server
+        // that never ran returned OK (TODO C2). A watcher notes whether it ever listened.
+        std::atomic<bool> listened{false};
+        std::atomic<bool> returned{false};
+        std::thread watcher([&listened, &returned]() {
+            while (!returned.load()) {
+                if (jllama_rpc_server_listening()) {
+                    listened.store(true);
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        });
+        struct watcher_join {
+            std::thread &thread;
+            std::atomic<bool> &done;
+            ~watcher_join() {
+                done.store(true);
+                thread.join();
+            }
+        };
+        {
+            watcher_join join{watcher, returned};
+            jllama::rpc::rpc_proc<decltype(&ggml_backend_rpc_start_server)>("ggml_backend_rpc_start_server")(
+                endpoint.c_str(), cache_dir != nullptr && cache_dir[0] != '\0' ? cache_dir : nullptr,
+                static_cast<size_t>(threads), selected.size(), selected.data());
+        }
+        if (!listened.load() && !serving.stop_requested()) {
+            const std::string message = "the RPC server did not listen on " + endpoint +
+                                        " (is the port in use, or the host not an IPv4 address of this machine?)";
+            return fail(JLLAMA_STATUS_ERROR, message.c_str());
+        }
         t_last_error.clear();
         return JLLAMA_STATUS_OK;
     } catch (const std::exception &e) {

@@ -211,7 +211,8 @@ JLLAMA_API jllama_status jllama_chat_completions(jllama_model *model, const char
 
 /**
  * Starts a streaming OpenAI chat completion (`"stream": true` in the body makes the server emit
- * chat.completion.chunk deltas) and returns its task id in *task_id. Receive with
+ * chat.completion.chunk deltas) and returns its task id in *task_id (-1 when the call fails, as for
+ * every function below that returns a task id; ids start at 0). Receive with
  * jllama_chat_completions_stream_receive until it reports stop; a task not received to its end is
  * released with jllama_task_release. "n" > 1 is JLLAMA_STATUS_INVALID_REQUEST, as for
  * jllama_chat_completions.
@@ -244,7 +245,8 @@ JLLAMA_API jllama_status jllama_set_log_callback(jllama_log_fn callback, void *u
  * each expert's tokens through one gemm, the work handed out dynamically across the threads (true,
  * the default) -- or as upstream llama.cpp does, one gemv per token over a static split of the rows
  * (false); llama/patches/0022. Process-wide, from the next graph computed on; the environment
- * variable GGML_CPU_REPACK_MMID_BATCHED=0 makes false the initial value. It needs the CPU backend
+ * variable GGML_CPU_REPACK_MMID_BATCHED set to 0, false, off or no (in any case) makes false the
+ * initial value, any other value leaves it true. It needs the CPU backend
  * loaded, which a GGML_BACKEND_DL build does at its first model load (or, under Java, when the
  * library is loaded); JLLAMA_STATUS_ERROR before that.
  */
@@ -267,8 +269,9 @@ JLLAMA_API void jllama_tokens_free(int *tokens);
 
 /**
  * The model's metadata object (LlamaModel.getModelMeta()): vocab type and size, context length,
- * embedding size, parameter count, file size, modalities, name, architecture, chat template, the
- * special tokens and the full GGUF key/value map.
+ * embedding size (`n_embd`) and the width of an embedding row (`n_embd_out`: n_embd, or the output of
+ * a dense projection after the pooling), parameter count, file size, modalities, name, architecture,
+ * chat template, the special tokens and the full GGUF key/value map.
  */
 JLLAMA_API jllama_status jllama_model_meta(jllama_model *model, char **response_json);
 
@@ -428,6 +431,15 @@ JLLAMA_API jllama_status jllama_json_schema_to_grammar(const char *schema_json, 
 /**
  * Quantises a GGUF file to `ftype` (a llama_ftype value) with `nthread` threads (0 = all);
  * `allow_requantize` permits a non-f32/f16 input. Needs no model; initialises the backend.
+ *
+ * The files the library writes for its caller -- a quantized model here and in the two functions
+ * below, an importance matrix (jllama_imatrix(), jllama_imatrix_merge()), a trained model
+ * (jllama_finetune()) -- are written under a name of their own next to the output and renamed over
+ * it once they are whole: a run that fails leaves no partial file and keeps a file of that name that
+ * was there before. A symbolic link as the output is written through (the file it names is
+ * replaced, the link stays), the replaced file keeps its permission bits, and an output that is no
+ * regular file (/dev/null) is written in place. An output that is the same file as one the run reads
+ * (the input model, the importance matrix, the calibration text, the training corpus) is refused.
  */
 JLLAMA_API jllama_status jllama_quantize(const char *input_path, const char *output_path, int ftype, int nthread,
                                          bool allow_requantize);
@@ -516,6 +528,12 @@ JLLAMA_API jllama_status jllama_server_stop(jllama_server *server);
 JLLAMA_API bool jllama_server_is_running(const jllama_server *server);
 
 /**
+ * What the server's worker returned once it has (llama-server's exit code: 0 for a stop, non-zero when
+ * it failed -- a model that does not load, a port it cannot bind); -1 while it runs and for null.
+ */
+JLLAMA_API int jllama_server_exit_code(const jllama_server *server);
+
+/**
  * The command router mode spawns its model workers with (LLAMA_SERVER_WORKER_CMD, whitespace
  * split, replaces the binary-path token; patches/0008), e.g. `java -cp app.jar
  * net.ladenthin.llama.server.NativeServer`; "" clears it. Process-wide.
@@ -534,8 +552,9 @@ JLLAMA_API void jllama_strings_free(char **strings, size_t count);
 /**
  * Serves `devices` (comma-separated device names such as "CPU" or "CUDA0"; "" = every accelerator,
  * else the CPU, never an RPC device) on host:port, blocking until jllama_rpc_server_stop() is
- * called from another thread -- or returning at once when the socket cannot be bound, which
- * jllama_rpc_server_listening() tells apart. `host` is an IPv4 literal; `cache_dir` may be null.
+ * called from another thread -- or returning at once with JLLAMA_STATUS_ERROR when the server never
+ * listened (the socket cannot be bound, a host that is no IPv4 address of this machine). `host` is an
+ * IPv4 literal; `port` 1..65535 (else JLLAMA_STATUS_INVALID_ARGUMENT); `cache_dir` may be null.
  * JLLAMA_STATUS_ERROR for an unknown device name or no device to serve.
  */
 JLLAMA_API jllama_status jllama_rpc_server_serve(const char *host, int port, int threads, const char *cache_dir,
@@ -715,10 +734,29 @@ JLLAMA_API void jllama_tts_free(jllama_tts_model *tts);
  * `training_file`, `output_path`, `epochs`, `learning_rate`, `lr_min`, `decay_epochs`,
  * `weight_decay`, `optimizer`, `n_ctx`, `n_gpu_layers`, `val_split`, `n_batch`, `n_ubatch`; the
  * keys of LlamaTrainer's TrainingParameters) and writes the fine-tuned GGUF. Blocks for the whole
- * run; needs no model handle. A configuration that does not parse is "invalid training config".
- * A model whose graph holds an op ggml has no backward pass for (MUL_MAT_ID, SSM_SCAN, NORM, TANH,
- * ...) is JLLAMA_STATUS_ERROR with "cannot train this model: ggml has no backward pass for <op>
- * (tensor '<name>')", before the first training step and without an output.
+ * run; needs no model handle. Every failure is JLLAMA_STATUS_ERROR (JLLAMA_STATUS_INVALID_ARGUMENT
+ * for a null configuration) with the reason in jllama_last_error():
+ * - a configuration that does not parse is "invalid training config";
+ * - before anything is read or loaded, a configuration the trainer cannot run is refused by name:
+ *   both corpora or neither, `epochs` below 1, `optimizer` other than 0 (AdamW) and 1 (SGD),
+ *   `learning_rate` not above 0 or not finite, `weight_decay` outside [0, 1], `lr_min` or
+ *   `decay_epochs` not finite, `val_split` outside [0, 1), a negative `n_ctx`, `n_batch` or
+ *   `n_ubatch`, an `n_ctx` the rounding to 256 would overflow;
+ * - `n_ctx` 0 is the model's trained context; the context is rounded up to a multiple of 256, and an
+ *   unset (0) `n_batch` is that context and an unset `n_ubatch` the batch, so that the key and value
+ *   projections are trained, at memory that grows with the context squared; a batch that does not
+ *   divide the context, or a ubatch that does not divide the batch, is refused once the context is
+ *   made, a larger batch is capped at the context;
+ * - a corpus shorter than one training window and a stride, a `val_split` that leaves no window,
+ *   an output that cannot be written are refused before training;
+ * - a model whose graph holds an op ggml has no backward pass for (MUL_MAT_ID, SSM_SCAN, NORM, GEGLU,
+ *   ...) is "cannot train this model: ggml has no backward pass for <op> (tensor '<name>')", before
+ *   the first training step and without an output; so is a model with weight scales
+ *   ("<matrix>.scale" tensors), whose gradients ggml would compute as if every scale were 1, and an
+ *   encoder ("it keeps no KV cache");
+ * - memory that does not suffice is named where the allocator reports it: the training context, the
+ *   training graph, the gradients and the optimizer state, a step's compute buffers. On Linux the
+ *   kernel may also grant memory it cannot back later (overcommit), which ends the process.
  */
 JLLAMA_API jllama_status jllama_finetune(const char *config_json);
 

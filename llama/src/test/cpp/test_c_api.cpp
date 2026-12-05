@@ -15,6 +15,7 @@
 #include "jllama_api.h"
 #include "jllama_java_enum_values.h"
 #include "rpc_support.hpp"
+#include "k2_horizon_template.hpp"
 #include "tiny_llama_gguf.hpp"
 #include "tts_params.hpp"
 #include "tts_wav.hpp"
@@ -27,6 +28,11 @@
 #include "build-info.h"
 #include "log.h"
 #include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml-backend-impl.h" // a buffer type of the test's own (chunked_buffer_type)
+#include "ggml-cpu.h"
+#include "ggml-opt.h"
 #include "gguf.h"
 #include "llama.h"
 #include "mtmd-helper.h"
@@ -37,6 +43,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -79,7 +86,9 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -308,6 +317,20 @@ TEST_F(CApi, AnInvalidRequestIsTheCallersFault) {
     // A well-formed body the server refuses: messages must be an array.
     EXPECT_EQ(jllama_chat_completions(model_, R"({"messages":"no"})", &response.s), JLLAMA_STATUS_INVALID_REQUEST);
     EXPECT_EQ(response.s, nullptr);
+}
+
+TEST_F(CApi, AStreamRequestThatFailsReturnsNoTaskId) {
+    // ids start at 0, and a failed request wrote 0: a caller that released the id after the failure released
+    // the task of another stream (TODO C9). Every request function that returns a task id writes -1 now.
+    const auto refused = [this](jllama_status (*request)(jllama_model *, const char *, int *), const char *body) {
+        int task = 7;
+        EXPECT_EQ(request(model_, body, &task), JLLAMA_STATUS_INVALID_REQUEST);
+        return task;
+    };
+    EXPECT_EQ(refused(jllama_chat_completions_stream_request, "{not json"), -1);
+    EXPECT_EQ(refused(jllama_chat_completions_request, "{not json"), -1);
+    EXPECT_EQ(refused(jllama_completions_stream_request, "{not json"), -1);
+    EXPECT_EQ(refused(jllama_completions_oai_stream_request, "{not json"), -1);
 }
 
 TEST_F(CApi, StreamingDeliversChunksUntilStopAndReleasesTheTask) {
@@ -1419,6 +1442,9 @@ TEST_F(CApi, OperationsTheModelWasNotLoadedForAreServerErrors) {
     EXPECT_EQ(jllama_embed(model_, "Hi", &values, &count), JLLAMA_STATUS_ERROR);
     EXPECT_EQ(values, nullptr);
     EXPECT_NE(std::string(jllama_last_error()).find("embedding support"), std::string::npos);
+    // the option and the builder method that turn it on, not a setter that does not exist
+    EXPECT_NE(std::string(jllama_last_error()).find("--embedding"), std::string::npos) << jllama_last_error();
+    EXPECT_NE(std::string(jllama_last_error()).find("enableEmbedding()"), std::string::npos) << jllama_last_error();
     Owned response;
     EXPECT_EQ(jllama_embeddings(model_, R"({"content":"Hi"})", false, &response.s), JLLAMA_STATUS_ERROR);
     const char *docs[] = {"a", "b"};
@@ -1697,6 +1723,51 @@ TEST_F(CApiVision, ARawCompletionWhoseMessagesCarryAnImageEvaluatesItsPatches) {
         << jllama_last_error();
     EXPECT_EQ(json::parse(chat_answer.str()).at("usage").at("prompt_tokens").get<int>(), with_image_tokens)
         << chat_answer.str();
+}
+
+TEST_F(CApiVision, TheMarkerTypedIntoAChatMessageIsText) {
+    // Since b13000 (#33555) a chat request marks its media with a marker of its own, and the model's
+    // media_marker typed into the text of a message is text, as upstream's
+    // test_vision_chat_completion_media_marker_in_text expects. At b12979 it was a media slot: one image
+    // and two markers were refused. The engine tokenizes a chat prompt through the session's marked parts
+    // (patches/0062), on the chat and the raw "messages" paths alike. Every byte is one token here, so
+    // the typed marker costs as many tokens as as many 'x' bytes, and the image its four patches.
+    const std::string marker = media_marker();
+    ASSERT_FALSE(marker.empty());
+    const json image_part = {{"type", "image_url"},
+                             {"image_url", {{"url", std::string("data:image/png;base64,") + TINY_PNG_BASE64}}}};
+    const auto messages = [&](const std::string &text, int n_images) {
+        json content = json::array({json{{"type", "text"}, {"text", text}}});
+        for (int i = 0; i < n_images; ++i) {
+            content.push_back(image_part);
+        }
+        return json::array({json{{"role", "user"}, {"content", content}}});
+    };
+    const auto prompt_tokens = [&](const std::string &text, int n_images) {
+        const json chat = {
+            {"messages", messages(text, n_images)}, {"max_tokens", 1}, {"temperature", 0}, {"cache_prompt", false}};
+        Owned answer;
+        if (jllama_chat_completions(model_, chat.dump().c_str(), &answer.s) != JLLAMA_STATUS_OK) {
+            ADD_FAILURE() << jllama_last_error();
+            return -1;
+        }
+        return json::parse(answer.str()).at("usage").at("prompt_tokens").get<int>();
+    };
+    const std::string typed = "props: " + marker + " here";
+    const std::string plain = "props: " + std::string(marker.size(), 'x') + " here";
+    for (int n_images : {1, 2}) {
+        SCOPED_TRACE(n_images);
+        const int with_marker = prompt_tokens(typed, n_images);
+        EXPECT_GT(with_marker, 4 * n_images);
+        EXPECT_EQ(with_marker, prompt_tokens(plain, n_images));
+        // the raw completion with "messages" takes the same prompt
+        const json raw = {
+            {"messages", messages(typed, n_images)}, {"n_predict", 1}, {"temperature", 0}, {"cache_prompt", false}};
+        Owned completion;
+        ASSERT_EQ(jllama_completions(model_, raw.dump().c_str(), &completion.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        EXPECT_EQ(json::parse(completion.str()).at("tokens_evaluated").get<int>(), with_marker) << completion.str();
+    }
 }
 
 TEST_F(CApi, AMultimodalPromptObjectOnAModelWithoutAProjectorIsTheCallersFault) {
@@ -2050,6 +2121,72 @@ TEST(CApiTemplate, AChatTemplateMayUseTheJinjaOfB12431) {
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiTemplate, AReplaceWithACountOfZeroReplacesNothingAndANegativeIndexCountsFromTheEnd) {
+    // Jinja of b12862 (#33319) and b12867 (#33370), as Python has it: str.replace with a count of 0
+    // replaces nothing (it replaced every occurrence, as a negative count does), and a negative index into
+    // a string counts from its end (it was refused, which failed the load of every template using one).
+    // A positive count stays unimplemented upstream: a template with one is refused.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-jinja-b12867");
+    ASSERT_FALSE(path.empty());
+    const std::string tmpl = "{%- for message in messages -%}{{ message.content }}{%- endfor -%}"
+                             "|{{ 'aaa'.replace('a', 'b', 0) }},{{ 'aaa'.replace('a', 'b', -1) }}"
+                             "|{{ 'abc'[-1] }}{{ 'abc'[-3] }}";
+    const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
+                                           tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
+    std::vector<const char *> argv;
+    for (const auto &a : args) {
+        argv.push_back(a.c_str());
+    }
+    jllama_model *model = nullptr;
+    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    Owned rendered;
+    EXPECT_EQ(jllama_apply_template(model, R"({"messages":[{"role":"user","content":"x"}]})", &rendered.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(rendered.str(), "x|aaa,bbb|ca");
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiTemplate, ModuloLoopsTruthinessAndStripFollowPython) {
+    // Jinja of b12880 (#33336): % takes the sign of the divisor, as Python's does (it took C's, the
+    // dividend's); b12896 (#33419): a function is truthy and has no attributes, so a dict without an
+    // "items" key answers the dict's items() function there -- which a tool schema's
+    // `if param['items']` reads as true; b12907 (#33433): a for loop iterates over a string's
+    // characters (it was refused, which failed the load of the template); b12917 (#33461): strip and
+    // trim remove Unicode whitespace (U+3000, U+00A0, U+2003), as Python's str.strip() does, and take
+    // characters of several bytes to strip.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-jinja-b12917");
+    ASSERT_FALSE(path.empty());
+    const std::string tmpl = "{%- for message in messages -%}{{ message.content }}{%- endfor -%}"
+                             "|{{ (0 - 7) % 3 }},{{ 7 % (0 - 3) }},{{ (0 - 7.5) % 2 }}"
+                             "|{% for c in 'abc' %}{{ loop.index }}{{ c }}{% endfor %}"
+                             "{% for c in '' %}x{% else %}empty{% endfor %}"
+                             "|{% set p = {'type': 'array'} %}{{ 'yes' if p['items'] else 'no' }}"
+                             "|[{{ '\xE3\x80\x80\xC2\xA0hi\xE2\x80\x83'|trim }}]"
+                             "[{{ '\xE3\x80\x80hi\xE3\x80\x80'.lstrip() }}]"
+                             "[{{ '\xE3\x80\x81hi\xE3\x80\x80'.strip('\xE3\x80\x80') }}]";
+    const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
+                                           tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
+    std::vector<const char *> argv;
+    for (const auto &a : args) {
+        argv.push_back(a.c_str());
+    }
+    jllama_model *model = nullptr;
+    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    Owned rendered;
+    EXPECT_EQ(jllama_apply_template(model, R"({"messages":[{"role":"user","content":"x"}]})", &rendered.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(rendered.str(), "x|2,-2,0.5|1a2b3cempty|yes|[hi][hi\xE3\x80\x80][\xE3\x80\x81hi]");
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiTemplate, AReasoningEffortTheTemplateRejectsIsTheCallersFaultAndNamesTheLevels) {
     // Since b12431 (upstream #32332) the template probe keeps the reasoning_effort levels a template
     // raises on, and the chat parser refuses such a level with an invalid_argument naming the levels
@@ -2155,6 +2292,51 @@ TEST(CApiTemplate, AReasoningEffortOfNoneReachesATemplateThatRendersIt) {
         << raises_levels.dump();
     EXPECT_NE(render(raises, "none").find("[unset]"), std::string::npos);
     jllama_model_free(raises);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiTemplate, AReasoningEffortOfOffTurnsThinkingOffLikeNone) {
+    // Since b12969 (#33626) "off" turns thinking off as "none" does. Qwen4's template, upstream's own read
+    // from the fetched llama.cpp tree, knows the efforts xhigh, high, low and off, and refuses "off" next to
+    // enable_thinking=true; until b12968 the server passed "off" on as a level and left thinking on, so the
+    // template raised "Conflicting thinking settings". With thinking off it closes the thought at once.
+    std::ifstream in(std::string(JLLAMA_LLAMA_CPP_SOURCE_DIR) + "/models/templates/Qwen4-35B-A3B.jinja",
+                     std::ios::binary);
+    std::stringstream tmpl;
+    tmpl << in.rdbuf();
+    ASSERT_FALSE(tmpl.str().empty()) << "the Qwen4 template is not in the fetched llama.cpp tree";
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-effort-off");
+    ASSERT_FALSE(path.empty());
+    const std::vector<std::string> args = {"jllama",   "-m",   path, "-c",          "128", "--chat-template",
+                                           tmpl.str(), "-ngl", "0",  "--no-warmup", "-t",  "2"};
+    std::vector<const char *> argv;
+    for (const auto &a : args) {
+        argv.push_back(a.c_str());
+    }
+    jllama_model *model = nullptr;
+    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const auto render = [&](const char *effort) {
+        const json request = {{"messages", json::array({{{"role", "user"}, {"content", "Hi"}}})},
+                              {"reasoning_effort", effort}};
+        Owned prompt;
+        EXPECT_EQ(jllama_apply_template(model, request.dump().c_str(), &prompt.s), JLLAMA_STATUS_OK)
+            << effort << ": " << jllama_last_error();
+        return prompt.s != nullptr ? prompt.str() : std::string();
+    };
+    const auto ends_with = [](const std::string &text, const std::string &suffix) {
+        return text.size() >= suffix.size() && text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
+    };
+    for (const char *off : {"off", "none"}) {
+        const std::string prompt = render(off);
+        EXPECT_TRUE(ends_with(prompt, "<|im_start|>assistant\n<think></think>")) << off << ": " << prompt;
+    }
+    for (const char *thinking : {"low", "high"}) {
+        const std::string prompt = render(thinking);
+        EXPECT_TRUE(ends_with(prompt, "<|im_start|>assistant\n<think>")) << thinking << ": " << prompt;
+    }
+    jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -2452,21 +2634,31 @@ TEST(CApiReasoningBudget, ARawCompletionWithMessagesRendersTheTemplatesSpecialTa
     Owned completion;
     ASSERT_EQ(jllama_completions(model, request.dump().c_str(), &completion.s), JLLAMA_STATUS_OK)
         << jllama_last_error();
-    const std::string blocking = json::parse(completion.str()).at("content").get<std::string>();
+    const json blocking_json = json::parse(completion.str());
+    const std::string blocking = blocking_json.at("content").get<std::string>();
     EXPECT_EQ(blocking.rfind("</think>", 0), 0u) << completion.str();
+    // the chat request evaluated the prompt; this one and the stream take all of it but the last token
+    // from the slot, so the two are compared over the same split of the prompt (F272)
+    const int prompt_tokens = blocking_json.at("tokens_evaluated").get<int>();
+    EXPECT_EQ(blocking_json.at("timings").at("cache_n").get<int>(), prompt_tokens - 1) << completion.str();
+    EXPECT_EQ(blocking_json.at("timings").at("prompt_n").get<int>(), 1) << completion.str();
 
     int task = -1;
     ASSERT_EQ(jllama_completions_stream_request(model, request.dump().c_str(), &task), JLLAMA_STATUS_OK)
         << jllama_last_error();
     std::string streamed;
+    json last_chunk;
     bool stop = false;
     for (int i = 0; i < 50 && !stop; ++i) {
         Owned chunk;
         ASSERT_EQ(jllama_completions_stream_receive(model, task, &chunk.s, &stop), JLLAMA_STATUS_OK)
             << jllama_last_error();
-        streamed += json::parse(chunk.str()).value("content", std::string());
+        last_chunk = json::parse(chunk.str());
+        streamed += last_chunk.value("content", std::string());
     }
     EXPECT_TRUE(stop);
+    EXPECT_EQ(last_chunk.at("timings").at("cache_n").get<int>(), prompt_tokens - 1) << last_chunk.dump();
+    EXPECT_EQ(last_chunk.at("timings").at("prompt_n").get<int>(), 1) << last_chunk.dump();
     EXPECT_EQ(streamed, blocking);
 
     // The request's own preserved tokens stay in force beside the template's: a third control token
@@ -2486,6 +2678,83 @@ TEST(CApiReasoningBudget, ARawCompletionWithMessagesRendersTheTemplatesSpecialTa
         expected += "<tool>";
     }
     EXPECT_EQ(json::parse(own.str()).at("content").get<std::string>(), expected) << own.str();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiReasoningBudget, TheBudgetForcesK2HorizonsCloserAndNotItsCallSection) {
+    // b12830 (#32993): K2 Horizon's parser ends the reasoning at the call section's start <ifm|tool_calls> too,
+    // as the last of its end tags; the reasoning budget forces the first one, which has to stay the real
+    // closer of the effort's think tag. The random model with an end-of-generation byte of its own, over this
+    // project's K2 Horizon template (k2_horizon_template.hpp): the raw completion with messages keeps the forced
+    // tag in its text.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-budget-k2", false, 4);
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_with_chat_template(path, K2_HORIZON_TEMPLATE);
+    ASSERT_NE(model, nullptr);
+    for (const std::string effort : {"high", "medium"}) {
+        SCOPED_TRACE(effort);
+        json request = without_prompt_cache(budget_request(1));
+        request["chat_template_kwargs"] = {{"reasoning_effort", effort}};
+        request["n_predict"] = 32; // "</ifm|think_fast>" is 17 bytes, a token each
+        Owned completion;
+        ASSERT_EQ(jllama_completions(model, request.dump().c_str(), &completion.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        const std::string content = json::parse(completion.str()).at("content").get<std::string>();
+        EXPECT_EQ(content.rfind(effort == "high" ? "</ifm|think>" : "</ifm|think_fast>", 0), 0u) << content;
+        EXPECT_EQ(content.find("<ifm|tool_calls>"), std::string::npos) << content;
+    }
+    // without a budget the random model writes neither: the tag above is the budget's
+    Owned unbounded;
+    ASSERT_EQ(jllama_completions(model, without_prompt_cache(budget_request(-1)).dump().c_str(), &unbounded.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(json::parse(unbounded.str()).at("content").get<std::string>().find("</ifm|think"), std::string::npos)
+        << unbounded.str();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiReasoningBudget, TheBudgetForcesQwen4sBareCloserRightAfterTheThought) {
+    // b12969 (#33626): Qwen4 writes its thought as "<think>...</think>" with no newlines, and the Qwen3-Coder
+    // parser, which reads its template, ends the reasoning budget with the bare "</think>" now. Until b12968
+    // the budget forced "\n</think>", a newline the model never writes, after a generation prompt that opened
+    // the thought with "<think>\n". Upstream's own template, read from the fetched llama.cpp tree.
+    std::ifstream in(std::string(JLLAMA_LLAMA_CPP_SOURCE_DIR) + "/models/templates/Qwen4-35B-A3B.jinja",
+                     std::ios::binary);
+    std::stringstream tmpl;
+    tmpl << in.rdbuf();
+    ASSERT_FALSE(tmpl.str().empty()) << "the Qwen4 template is not in the fetched llama.cpp tree";
+    tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-budget-qwen4";
+    spec.eos = 4;
+    spec.n_ctx_train = 512; // the server caps a slot at the training context
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    // the template's system turn alone is some hundred bytes, a token each
+    const std::vector<std::string> args = {"jllama",   "-m",   path, "-c",          "512", "--chat-template",
+                                           tmpl.str(), "-ngl", "0",  "--no-warmup", "-t",  "2"};
+    std::vector<const char *> argv;
+    for (const auto &a : args) {
+        argv.push_back(a.c_str());
+    }
+    jllama_model *model = nullptr;
+    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    Owned prompt;
+    ASSERT_EQ(jllama_apply_template(model, budget_request(1).dump().c_str(), &prompt.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const std::string rendered = prompt.str();
+    ASSERT_GE(rendered.size(), 7u);
+    EXPECT_EQ(rendered.substr(rendered.size() - 7), "<think>") << rendered;
+    Owned completion;
+    ASSERT_EQ(jllama_completions(model, without_prompt_cache(budget_request(0)).dump().c_str(), &completion.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const std::string content = json::parse(completion.str()).at("content").get<std::string>();
+    EXPECT_EQ(content.rfind("</think>", 0), 0u) << completion.str();
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
@@ -2634,6 +2903,30 @@ TEST(CApiStatic, ASchemaWhoseBoundsAdmitNoValueIsRefused) {
     }
 }
 
+TEST(CApiStatic, ABooleanTrueSchemaIsAnyValueAndFalseIsRefused) {
+    // b12729 (#32908): `true` is the JSON schema every value satisfies, as {} is -- clients such as
+    // RAGFlow send it for a property of any type. It converts to the grammar of {}, at the top level
+    // and as a property; `false`, which no value satisfies, is refused by name (the grammar has no
+    // way to say "nothing"). Until b12728 both were "schema must be an object".
+    const auto convert = [](const char *schema) {
+        Owned grammar;
+        EXPECT_EQ(jllama_json_schema_to_grammar(schema, &grammar.s), JLLAMA_STATUS_OK)
+            << schema << ": " << jllama_last_error();
+        return grammar.str();
+    };
+    EXPECT_EQ(convert("true"), convert("{}"));
+    EXPECT_EQ(convert(R"({"type":"object","properties":{"a":true},"required":["a"]})"),
+              convert(R"({"type":"object","properties":{"a":{}},"required":["a"]})"));
+    EXPECT_NE(convert(R"({"type":"object","properties":{"a":true},"required":["a"]})"),
+              convert(R"({"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]})"));
+    for (const char *schema : {"false", R"({"type":"object","properties":{"a":false},"required":["a"]})"}) {
+        Owned grammar;
+        EXPECT_EQ(jllama_json_schema_to_grammar(schema, &grammar.s), JLLAMA_STATUS_ERROR) << schema;
+        EXPECT_EQ(grammar.s, nullptr) << schema;
+        EXPECT_NE(std::string(jllama_last_error()).find("false schema"), std::string::npos) << jllama_last_error();
+    }
+}
+
 // patches/0022's switch through the C API: it reaches the CPU backend's entry points, round-trips,
 // and refuses a null out-pointer. What the two paths compute is test_moe_repack.cpp's business.
 TEST(CApiStatic, CpuMoeBatchedSwitchRoundTrips) {
@@ -2717,6 +3010,217 @@ std::string greedy_answer(jllama_model *model, int n_predict = 8) {
 }
 
 } // namespace
+
+namespace {
+
+std::string file_contents(const std::string &path) {
+    std::ifstream in(path, std::ios::binary);
+    std::stringstream bytes;
+    bytes << in.rdbuf();
+    return bytes.str();
+}
+
+void write_bytes(const std::string &path, const std::string &bytes) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << bytes;
+}
+
+// Every file in the directory of `path` whose name starts with its name and is not it: what a staged
+// write would leave behind.
+std::vector<std::string> leftovers_of(const std::string &path) {
+    std::vector<std::string> found;
+    const std::filesystem::path target(path);
+    const std::string name = target.filename().string();
+    std::error_code ec;
+    for (const auto &entry : std::filesystem::directory_iterator(target.parent_path(), ec)) {
+        const std::string other = entry.path().filename().string();
+        if (other != name && other.rfind(name, 0) == 0) {
+            found.push_back(other);
+        }
+    }
+    return found;
+}
+
+} // namespace
+
+TEST(CApiVisionTemplate, AChatPromptThatEndsWithItsMediaIsRefusedAndTheModelGoesOn) {
+    // A template without text after the last message (a base model's, a user's own) renders a prompt that
+    // ends with the image's marker: the slot then has no text token to take the logits from, and the server
+    // ended the process (GGML_ASSERT(batch.size() > 0) in update_slots). The raw prompt object was refused
+    // already; the chat path and the raw path with messages are now too, before the task is posted.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-vision-bare-template");
+    const std::string mmproj = write_tiny_mmproj_gguf();
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(mmproj.empty());
+    jllama_model *model = load_tiny(path, {"--mmproj", mmproj, "--jinja", "--chat-template",
+                                           "{% for m in messages %}{{ m['content'] }}{% endfor %}"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const json image_part = {{"type", "image_url"},
+                             {"image_url", {{"url", std::string("data:image/png;base64,") + TINY_PNG_BASE64}}}};
+    const json ends_with_image = json::array(
+        {json{{"role", "user"}, {"content", json::array({json{{"type", "text"}, {"text", "look"}}, image_part})}}});
+    const json request = {{"messages", ends_with_image}, {"n_predict", 2}, {"temperature", 0}};
+    Owned chat;
+    EXPECT_EQ(jllama_chat_completions(model, request.dump().c_str(), &chat.s), JLLAMA_STATUS_INVALID_REQUEST);
+    EXPECT_NE(std::string(jllama_last_error()).find("after its last media"), std::string::npos) << jllama_last_error();
+    Owned raw;
+    EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &raw.s), JLLAMA_STATUS_INVALID_REQUEST);
+    int task = -1;
+    EXPECT_EQ(jllama_chat_completions_stream_request(model, request.dump().c_str(), &task),
+              JLLAMA_STATUS_INVALID_REQUEST);
+    // text after the image: answered
+    const json text_after =
+        json::array({json{{"role", "user"},
+                          {"content", json::array({json{{"type", "text"}, {"text", "look"}}, image_part,
+                                                   json{{"type", "text"}, {"text", " now"}}})}}});
+    Owned answered;
+    EXPECT_EQ(
+        jllama_chat_completions(
+            model, json{{"messages", text_after}, {"n_predict", 2}, {"temperature", 0}}.dump().c_str(), &answered.s),
+        JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(mmproj, ignored);
+}
+
+// llama-quant writes its output with an ofstream, which truncates the file it names before it reads a byte
+// of the input: an output that is the input truncated the model being read, and the quantizer read pages
+// that were gone (SIGBUS, the input destroyed). Refused by name, as upstream's llama-quantize does.
+TEST_F(CApi, TheQuantizerRefusesToWriteOverItsInput) {
+    const std::string in = path_ + ".same.gguf";
+    std::error_code ec;
+    std::filesystem::copy_file(path_, in, std::filesystem::copy_options::overwrite_existing, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    const std::string before = file_contents(in);
+    EXPECT_EQ(jllama_quantize(in.c_str(), in.c_str(), /*Q8_0*/ 7, 1, false), JLLAMA_STATUS_ERROR);
+    EXPECT_NE(std::string(jllama_last_error()).find("is its input"), std::string::npos) << jllama_last_error();
+    EXPECT_EQ(file_contents(in), before) << "the input was changed";
+    // the same file under another name (a hard link) is the same file
+    const std::string link = path_ + ".same-link.gguf";
+    std::filesystem::remove(link, ec);
+    std::filesystem::create_hard_link(in, link, ec);
+    if (!ec) {
+        EXPECT_EQ(jllama_quantize(in.c_str(), link.c_str(), 7, 1, false), JLLAMA_STATUS_ERROR);
+        EXPECT_EQ(file_contents(in), before) << "the input was changed through its other name";
+        std::filesystem::remove(link, ec);
+    }
+    std::filesystem::remove(in, ec);
+}
+
+#if !defined(_WIN32)
+// The output is written under a name of its own and renamed over the target; a target that is a symbolic
+// link was then replaced by a regular file while the file the link names kept its old content, and the
+// replaced file lost its permission bits (0444 came back 0644). The link is written through, as a stream
+// opened on it writes, also when the file it names does not exist yet, and the replaced file keeps its mode.
+TEST_F(CApi, AQuantizationWritesThroughASymbolicLinkAndKeepsTheModeOfTheFileItReplaces) {
+    const std::filesystem::path dir = std::filesystem::u8path(path_ + ".links");
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir / "sub", ec);
+    ASSERT_FALSE(ec) << ec.message();
+    const std::filesystem::path real = dir / "sub" / "real.gguf";
+    const std::filesystem::path link = dir / "link.gguf";
+    write_bytes(real.string(), "an older file");
+    std::filesystem::permissions(real,
+                                 std::filesystem::perms::owner_read | std::filesystem::perms::group_read |
+                                     std::filesystem::perms::others_read,
+                                 ec);
+    std::filesystem::create_symlink(std::filesystem::path("sub") / "real.gguf", link, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    ASSERT_EQ(jllama_quantize(path_.c_str(), link.string().c_str(), /*Q8_0*/ 7, 1, false), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_TRUE(std::filesystem::is_symlink(std::filesystem::symlink_status(link))) << "the link was replaced";
+    EXPECT_NE(file_contents(real.string()), "an older file") << "the file the link names was not written";
+    EXPECT_GT(std::filesystem::file_size(real), 1000u);
+    const auto mode = std::filesystem::status(real).permissions();
+    EXPECT_EQ(mode & std::filesystem::perms::all, std::filesystem::perms::owner_read |
+                                                      std::filesystem::perms::group_read |
+                                                      std::filesystem::perms::others_read)
+        << "the replaced file lost its mode";
+    EXPECT_EQ(leftovers_of(real.string()), std::vector<std::string>()) << "a temporary file was left behind";
+    // a read-only file replaced without a link stays read-only
+    const std::filesystem::path plain = dir / "plain.gguf";
+    write_bytes(plain.string(), "an older file");
+    std::filesystem::permissions(plain, std::filesystem::perms::owner_read, ec);
+    ASSERT_EQ(jllama_quantize(path_.c_str(), plain.string().c_str(), 7, 1, false), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_NE(file_contents(plain.string()), "an older file");
+    EXPECT_EQ(std::filesystem::status(plain).permissions() & std::filesystem::perms::all,
+              std::filesystem::perms::owner_read)
+        << "the replaced file lost its mode";
+    std::filesystem::permissions(plain, std::filesystem::perms::owner_all, ec);
+    // a link to a file that does not exist yet: the file is created where the link points
+    const std::filesystem::path dangling = dir / "dangling.gguf";
+    std::filesystem::create_symlink(std::filesystem::path("sub") / "new.gguf", dangling, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    ASSERT_EQ(jllama_quantize(path_.c_str(), dangling.string().c_str(), 7, 1, false), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_TRUE(std::filesystem::is_symlink(std::filesystem::symlink_status(dangling)));
+    EXPECT_TRUE(std::filesystem::is_regular_file(dir / "sub" / "new.gguf"));
+    std::filesystem::permissions(real, std::filesystem::perms::owner_all, ec);
+    std::filesystem::remove_all(dir, ec);
+}
+#endif
+
+// A quantization llama-quant refuses inside its tensor loop -- a model of quantized weights without the
+// opt-in to requantize -- left the output it had begun to write (49312 bytes of header and zeros,
+// measured), and destroyed a file of that name that was there before. The output is written under a name of
+// its own and renamed over the target once the quantizer succeeded; the reason llama-quant logged is the
+// error's.
+TEST_F(CApi, ARefusedQuantizationLeavesNoFileKeepsTheOldOneAndNamesItsReason) {
+    const std::string q8 = path_ + ".refused-q8.gguf";
+    ASSERT_EQ(jllama_quantize(path_.c_str(), q8.c_str(), 7, 1, false), JLLAMA_STATUS_OK) << jllama_last_error();
+    const std::string out = path_ + ".refused-out.gguf";
+    std::error_code ec;
+    std::filesystem::remove(out, ec);
+    EXPECT_EQ(jllama_quantize(q8.c_str(), out.c_str(), /*Q4_0*/ 2, 1, false), JLLAMA_STATUS_ERROR);
+    const std::string error = jllama_last_error();
+    EXPECT_NE(error.find("requantiz"), std::string::npos) << "the reason llama-quant gave is lost: " << error;
+    EXPECT_FALSE(std::filesystem::exists(out, ec)) << "a refused quantization left a file behind";
+    write_bytes(out, "an older file of that name");
+    EXPECT_EQ(jllama_quantize(q8.c_str(), out.c_str(), 2, 1, false), JLLAMA_STATUS_ERROR);
+    EXPECT_EQ(file_contents(out), "an older file of that name") << "a refused quantization destroyed the old file";
+    EXPECT_EQ(leftovers_of(out), std::vector<std::string>()) << "a temporary file was left behind";
+    std::filesystem::remove(out, ec);
+    std::filesystem::remove(q8, ec);
+}
+
+// The output may name the file of a model this process has loaded (CApi's own model): truncated in place, the
+// pages of the mapped weights went away, and the next completion of that model read memory that was gone
+// (SIGBUS). Written under a name of its own and renamed over it, the loaded model keeps its file (POSIX keeps
+// the old file while it is mapped); Windows refuses to replace a mapped file, an error and not a crash.
+TEST_F(CApi, QuantizingOverTheFileOfALoadedModelLeavesThatModelAnswering) {
+    // both answers with the whole prompt evaluated: never compared across a prompt-cache hit
+    const auto answer_uncached = [] {
+        Owned completion;
+        EXPECT_EQ(jllama_completions(model_,
+                                     R"({"prompt":"Hello there","temperature":0,"n_predict":8,"cache_prompt":false})",
+                                     &completion.s),
+                  JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        return completion.s != nullptr ? json::parse(completion.str()).at("content").get<std::string>() : std::string();
+    };
+    const std::string answer = answer_uncached();
+    const std::string original = path_ + ".loaded-original.gguf";
+    std::error_code ec;
+    std::filesystem::copy_file(path_, original, std::filesystem::copy_options::overwrite_existing, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    const jllama_status status = jllama_quantize(original.c_str(), path_.c_str(), /*Q8_0*/ 7, 1, false);
+#ifdef _WIN32
+    EXPECT_TRUE(status == JLLAMA_STATUS_OK || status == JLLAMA_STATUS_ERROR) << status;
+#else
+    EXPECT_EQ(status, JLLAMA_STATUS_OK) << jllama_last_error();
+#endif
+    EXPECT_EQ(answer_uncached(), answer) << "the loaded model changed under its file";
+    if (status == JLLAMA_STATUS_OK) { // CApi's later tests load path_ again: put the model back
+        std::filesystem::remove(path_, ec);
+        std::filesystem::copy_file(original, path_, std::filesystem::copy_options::overwrite_existing, ec);
+        ASSERT_FALSE(ec) << ec.message();
+    }
+    std::filesystem::remove(original, ec);
+}
 
 namespace {
 
@@ -3091,22 +3595,28 @@ TEST(CApiWeightScales, EveryDecoderOfTheGeneratorAppliesItsScales) {
     // Since b12622 (#32669) the scale of a weight is applied by build_lora_mm itself, so an
     // architecture no longer has to pass it on: Gemma 4 (with its KV-shared layers and the output tied
     // to the token embedding, which carries no scale -- llama.cpp refuses one there), Domyn Edge,
-    // Cohere2 (sliding window, tied output) and Qwen3-VL.
+    // Cohere2 (sliding window, tied output) and Qwen3-VL; MiniCPM5 MoE (its gated attention, its experts and
+    // shared expert), Apertus v1.5 (an output layer smaller than the vocabulary) and Ergo (a dense lead block, its
+    // experts and shared expert), architectures added after b12622 that never had to pass a scale on.
     expect_weight_scales_applied(tiny_model_spec::gemma4(8, "jllama-c-api-scales-gemma4"));
     expect_weight_scales_applied(tiny_model_spec::domyn_edge(8, "jllama-c-api-scales-domyn"));
     expect_weight_scales_applied(tiny_model_spec::swa(16, "jllama-c-api-scales-cohere2"));
     expect_weight_scales_applied(tiny_model_spec::qwen3vl("jllama-c-api-scales-qwen3vl"));
+    expect_weight_scales_applied(tiny_model_spec::minicpm5_moe("jllama-c-api-scales-minicpm5"));
+    expect_weight_scales_applied(tiny_model_spec::apertus(128, "jllama-c-api-scales-apertus"));
+    expect_weight_scales_applied(tiny_model_spec::ergo(8, "jllama-c-api-scales-ergo"));
 }
 
 TEST(CApiWeightScales, AScaledModelWithAnMtpBlockLoadsWithoutMtpDrafting) {
-    // patches/0043. Without --spec-type draft-mtp llama.cpp skips the weights of an MTP block, and the
-    // generic pass that loads the scales loads one only next to a weight it has: the block's scales
+    // Without --spec-type draft-mtp llama.cpp skips the weights of an MTP block. Until b12818 the
+    // generic pass that loads the scales loaded one only next to a weight it had: the block's scales
     // counted as tensors of the file nobody loaded, and the model did not load at all ("wrong number
     // of tensors; expected 62, got 57") -- a model of the 18 architectures that skip an MTP block
     // this way (hy_v3, DeepSeek, GLM, Qwen3.5, Qwen3-Next, ...) whose block carries scales, as an
-    // NVFP4 or FP8 conversion of the whole checkpoint does, unless it drafted with that block. The
-    // generator's HY-V3 carries a scale next to every matrix, the MTP block's projection included;
-    // loaded without MTP drafting it answers like the folded model.
+    // NVFP4 or FP8 conversion of the whole checkpoint does, unless it drafted with that block. This
+    // project carried patches/0043 for it; since b12818 a skipped weight passes its skip on to its
+    // scales upstream. The generator's HY-V3 carries a scale next to every matrix, the MTP block's
+    // projection included; loaded without MTP drafting it answers like the folded model.
     expect_weight_scales_applied(tiny_model_spec::mtp("jllama-c-api-scales-hy-v3"));
 }
 
@@ -3217,6 +3727,64 @@ TEST(CApiStatic, AGgufWithATypeIdOutsideItsEnumIsRefusedAndTheProcessGoesOn) {
     jllama_model_free(model);
     std::error_code ec;
     for (const std::string &path : {good, tensor_type, kv_type}) {
+        std::filesystem::remove(path, ec);
+    }
+}
+
+TEST(CApiStatic, AGgufWhoseKeyOrTensorNameHoldsANulByteIsRefusedAndTheProcessGoesOn) {
+    // Since b12873 (#33355) the reader refuses a key or a tensor name with a NUL byte inside: llama.cpp
+    // looks both up as C strings, so "tokenizer.chat_template\0x" shadowed the real key for llama.cpp
+    // while other readers saw the original, and two tensor names that differ only after a NUL became
+    // one. Before, a key like that was loaded, and a tensor name was cut at the NUL.
+    tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-gguf-nul-good";
+    spec.extra_str = {{"jllama_extra", "x"}};
+    const std::string good = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(good.empty());
+    std::ifstream in(good, std::ios::binary);
+    const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    // a copy with one byte of the string `name` (as the file stores it) set to NUL
+    const auto with_nul = [&](const char *suffix, const std::string &name, size_t at) {
+        std::string copy = bytes;
+        const size_t where = copy.find(gguf_string(name));
+        EXPECT_NE(where, std::string::npos) << name;
+        if (where == std::string::npos) {
+            return std::string();
+        }
+        copy[where + 8 + at] = '\0';
+        const std::string path = good + "." + suffix + ".gguf";
+        std::ofstream(path, std::ios::binary) << copy;
+        return path;
+    };
+    // an extra key llama.cpp does not read, so that only the NUL can refuse the file
+    const std::string key = with_nul("key", "llama.jllama_extra", 12);
+    const std::string tensor = with_nul("tensor", "output_norm.weight", 11);
+    ASSERT_FALSE(key.empty());
+    ASSERT_FALSE(tensor.empty());
+    const struct {
+        const std::string &path;
+        const char *reason;
+    } refused[] = {{key, "contains a NUL byte"}, {tensor, "contains a NUL byte"}};
+    for (const auto &r : refused) {
+        LogCapture log;
+        jllama_model *model = load_tiny(r.path, {});
+        const std::string error = jllama_last_error(); // before log.stop(), a call of its own
+        log.stop();
+        EXPECT_EQ(model, nullptr) << r.path;
+        if (model != nullptr) {
+            jllama_model_free(model);
+        }
+        EXPECT_NE(log.text().find(r.reason), std::string::npos) << log.text();
+        // the loader's reason, as for every file the reader refuses
+        EXPECT_NE(error.find("failed to load model"), std::string::npos) << error;
+    }
+    jllama_model *model = load_tiny(good, {});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    EXPECT_FALSE(greedy_answer(model, 4).empty());
+    jllama_model_free(model);
+    std::error_code ec;
+    for (const std::string &path : {good, key, tensor}) {
         std::filesystem::remove(path, ec);
     }
 }
@@ -3598,6 +4166,92 @@ TEST(CApiQwen35, ARejectedDraftLeavesTheDeltaNetStateAsTheModelAloneHasIt) {
     jllama_model_free(drafted);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiQwen35, AnMtpSidecarWithATrimmedDraftVocabularyDrafts) {
+    // b13009 (#29143): a Qwen3.5 MTP sidecar -- the MTP block alone, the draft model (-md) of
+    // --spec-type draft-mtp -- may carry a draft vocabulary: an output head of fewer rows and the I64
+    // tensor d2t that maps them to token ids, the MTP head's logits of every other token -inf. At
+    // b13008 the head had to have a row per token, and the sidecar did not load. The target answers
+    // greedily as it does alone, and the MTP block drafts.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::qwen35("jllama-qwen35-trunk"));
+    ASSERT_FALSE(path.empty());
+    tiny_model_spec sidecar = tiny_model_spec::qwen35("jllama-qwen35-mtp-sidecar", 1);
+    sidecar.mtp_only = true;
+    for (int64_t token = 'a'; token <= 'z'; ++token) {
+        sidecar.draft_vocab.push_back(token);
+    }
+    const std::string mtp = write_tiny_llama_gguf(sidecar);
+    ASSERT_FALSE(mtp.empty());
+    jllama_model *alone = load_tiny(path, {});
+    ASSERT_NE(alone, nullptr) << jllama_last_error();
+    const std::string expected = greedy_answer(alone, 48);
+    jllama_model_free(alone);
+
+    struct Sink {
+        std::mutex m;
+        std::string text;
+    } sink;
+    ASSERT_EQ(jllama_set_log_callback(
+                  [](int, const char *text, void *ud) {
+                      auto *s = static_cast<Sink *>(ud);
+                      std::lock_guard<std::mutex> lk(s->m);
+                      s->text += text;
+                  },
+                  &sink),
+              JLLAMA_STATUS_OK);
+    jllama_model *drafted = load_tiny(path, {"-md", mtp, "--spec-type", "draft-mtp", "-lv", "4"});
+    ASSERT_EQ(jllama_set_log_callback(nullptr, nullptr), JLLAMA_STATUS_OK); // flushes
+    ASSERT_NE(drafted, nullptr) << jllama_last_error();
+    EXPECT_NE(sink.text.find("draft_vocab_size = 26"), std::string::npos) << "the sidecar's d2t was not read";
+    EXPECT_FALSE(expected.empty());
+    EXPECT_EQ(greedy_answer(drafted, 48), expected);
+    Owned metrics;
+    ASSERT_EQ(jllama_metrics(drafted, &metrics.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_GT(json::parse(metrics.str()).at("n_draft_tokens_total").get<int>(), 0);
+    jllama_model_free(drafted);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(mtp, ignored);
+}
+
+TEST(CApiExaone, AnEpsilonUnderTheLayerNormKeyIsTheRmsNormsEpsilon) {
+    // b12990 (#33693): some converted Qwen (v1) and EXAONE files carry the RMS norm's epsilon under
+    // attention.layer_norm_epsilon, the key of a LayerNorm, and did not load (the RMS key is required).
+    // llama.cpp reads it from there when the RMS key is missing. EXAONE has llama's tensors; the two files
+    // differ only in the key, and answer alike.
+    tiny_model_spec spec;
+    spec.prefix = "jllama-exaone-rms-key";
+    spec.arch = "exaone";
+    const std::string rms_key = write_tiny_llama_gguf(spec);
+    spec.prefix = "jllama-exaone-layer-norm-key";
+    spec.rms_eps_under_layer_norm_key = true;
+    const std::string layer_norm_key = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(rms_key.empty());
+    ASSERT_FALSE(layer_norm_key.empty());
+    const auto first_probs = [](jllama_model *model) {
+        Owned completion;
+        const json request = {{"prompt", "Hello there"}, {"n_predict", 1}, {"n_probs", 8}, {"temperature", 0}};
+        if (jllama_completions(model, request.dump().c_str(), &completion.s) != JLLAMA_STATUS_OK) {
+            ADD_FAILURE() << jllama_last_error();
+            return json();
+        }
+        return json::parse(completion.str()).at("completion_probabilities").at(0).at("top_logprobs");
+    };
+    jllama_model *a = load_tiny(rms_key, {});
+    ASSERT_NE(a, nullptr) << jllama_last_error();
+    const std::string answer = greedy_answer(a, 32);
+    const json probs = first_probs(a);
+    jllama_model_free(a);
+    jllama_model *b = load_tiny(layer_norm_key, {});
+    ASSERT_NE(b, nullptr) << jllama_last_error();
+    EXPECT_FALSE(answer.empty());
+    EXPECT_EQ(greedy_answer(b, 32), answer);
+    EXPECT_EQ(first_probs(b), probs);
+    jllama_model_free(b);
+    std::error_code ignored;
+    std::filesystem::remove(rms_key, ignored);
+    std::filesystem::remove(layer_norm_key, ignored);
 }
 
 TEST(CApiAlias, TheAliasIsTheModelOfEveryOpenAiAnswer) {
@@ -4039,6 +4693,180 @@ TEST(CApiAudio, AClipOfThirtySecondsIsOneChunkAndOneSampleMoreIsTwo) {
     std::filesystem::remove(mmproj, ignored);
 }
 
+TEST_F(CApiVision, AGifOfAnLzwCodeSizeAboveEightAndAJpegWithoutAScanAreRefused) {
+    // stb_image 2.33 (b12861, #33337) refuses a GIF whose LZW minimum code size is outside 2..8, which the
+    // GIF89a specification allows (literals of up to 8 bits; 1-bit images signal 2), and a JPEG that ends
+    // before its first scan; before, every code size up to 12 was decoded, and a JPEG of a frame header
+    // alone was an image of whatever the decoder's buffer held. The image is the caller's: a refusal is an
+    // invalid request, and the model answers the next one. A 1x1 GIF of one pixel, its raster the clear
+    // code, the pixel and the end code; a 1x1 JPEG of SOI, a baseline frame header and EOI.
+    // What stb refuses, mtmd hands to its video decoder, and ffmpeg reads that GIF: the model is loaded
+    // with an ffmpeg directory that holds no ffmpeg, so that the refusal is stb's on every machine.
+    const std::filesystem::path no_ffmpeg =
+        std::filesystem::temp_directory_path() / ("jllama-c-api-no-ffmpeg-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(no_ffmpeg);
+    jllama_model *model = load_tiny(path_, {"--mmproj", mmproj_, "--video-ffmpeg-dir", no_ffmpeg.string()});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const auto gif = [](uint8_t code_size, const std::vector<uint8_t> &raster) {
+        std::vector<uint8_t> g = {'G', 'I',  'F', '8', '9', 'a', 1,    0,         1,
+                                  0,   0x80, 0,   0, // 1x1, two colours
+                                  0,   0,    0,   255, 255, 255, 0x2C, 0,         0,
+                                  0,   0,    1,   0,   1,   0,   0,    code_size, static_cast<uint8_t>(raster.size())};
+        g.insert(g.end(), raster.begin(), raster.end());
+        g.push_back(0);    // the end of the image data
+        g.push_back(0x3B); // the trailer
+        return g;
+    };
+    // the codes LSB first: 3 bits each for code size 2 (clear 4, pixel 0, end 5), 10 bits for 9
+    const std::vector<uint8_t> two = gif(2, {0x44, 0x01});
+    const std::vector<uint8_t> nine = gif(9, {0x00, 0x02, 0x10, 0x20});
+    const std::vector<uint8_t> no_scan = {0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01,
+                                          0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xD9};
+    const auto chat = [&](const std::vector<uint8_t> &image, const char *mime, Owned *answer) {
+        const json body = {
+            {"messages",
+             json::array({json{{"role", "user"},
+                               {"content", json::array({json{{"type", "text"}, {"text", "look"}},
+                                                        json{{"type", "image_url"},
+                                                             {"image_url",
+                                                              {{"url", std::string("data:") + mime + ";base64," +
+                                                                           base64_of(image)}}}}})}}})},
+            {"max_tokens", 1},
+            {"temperature", 0}};
+        return jllama_chat_completions(model, body.dump().c_str(), &answer->s);
+    };
+    Owned accepted;
+    EXPECT_EQ(chat(two, "image/gif", &accepted), JLLAMA_STATUS_OK) << jllama_last_error();
+    Owned refused;
+    EXPECT_EQ(chat(nine, "image/gif", &refused), JLLAMA_STATUS_INVALID_REQUEST) << refused.str();
+    Owned jpeg;
+    EXPECT_EQ(chat(no_scan, "image/jpeg", &jpeg), JLLAMA_STATUS_INVALID_REQUEST) << jpeg.str();
+    Owned again;
+    EXPECT_EQ(chat(two, "image/gif", &again), JLLAMA_STATUS_OK) << jllama_last_error();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove_all(no_ffmpeg, ignored);
+}
+
+namespace {
+
+// A 24-bit BMP of one column and two rows, stored in file order (a positive height stores the bottom row
+// first, a negative one the top row), each pixel given as R, G, B.
+std::vector<uint8_t> bmp_1x2(int32_t height, const std::array<uint8_t, 3> &first,
+                             const std::array<uint8_t, 3> &second) {
+    std::vector<uint8_t> b(62, 0);
+    const auto put32 = [&](size_t at, uint32_t v) {
+        for (int i = 0; i < 4; ++i) {
+            b[at + i] = static_cast<uint8_t>(v >> (8 * i));
+        }
+    };
+    b[0] = 'B';
+    b[1] = 'M';
+    put32(2, 62);  // the file size
+    put32(10, 54); // the offset of the pixels
+    put32(14, 40); // BITMAPINFOHEADER
+    put32(18, 1);
+    put32(22, static_cast<uint32_t>(height));
+    b[26] = 1;    // planes
+    b[28] = 24;   // bits per pixel
+    put32(34, 8); // two rows of three bytes, each padded to four
+    const auto pixel = [&](size_t at, const std::array<uint8_t, 3> &rgb) {
+        b[at] = rgb[2]; // a BMP stores blue, green, red
+        b[at + 1] = rgb[1];
+        b[at + 2] = rgb[0];
+    };
+    pixel(54, first);
+    pixel(58, second);
+    return b;
+}
+
+// A 24-bit BMP of the given size in one colour, stored bottom-up.
+std::vector<uint8_t> bmp_solid(int32_t width, int32_t height, const std::array<uint8_t, 3> &rgb) {
+    const uint32_t row = (static_cast<uint32_t>(width) * 3 + 3) / 4 * 4;
+    const uint32_t pixels = row * static_cast<uint32_t>(height);
+    std::vector<uint8_t> b(54 + pixels, 0);
+    const auto put32 = [&](size_t at, uint32_t v) {
+        for (int i = 0; i < 4; ++i) {
+            b[at + i] = static_cast<uint8_t>(v >> (8 * i));
+        }
+    };
+    b[0] = 'B';
+    b[1] = 'M';
+    put32(2, static_cast<uint32_t>(b.size()));
+    put32(10, 54);
+    put32(14, 40);
+    put32(18, static_cast<uint32_t>(width));
+    put32(22, static_cast<uint32_t>(height));
+    b[26] = 1;
+    b[28] = 24;
+    put32(34, pixels);
+    for (int32_t y = 0; y < height; ++y) {
+        for (int32_t x = 0; x < width; ++x) {
+            const size_t at = 54 + static_cast<size_t>(y) * row + static_cast<size_t>(x) * 3;
+            b[at] = rgb[2];
+            b[at + 1] = rgb[1];
+            b[at + 2] = rgb[0];
+        }
+    }
+    return b;
+}
+
+} // namespace
+
+TEST_F(CApiVision, ATopDownBmpIsTheSamePictureAsABottomUpOne) {
+    // A BMP whose height is negative stores its rows from the top. stb_image 2.34 (b12861, #33337) compares
+    // the height unsigned against its maximum and refused every such file as "bad size" (patches/0061);
+    // before that update, and with the patch, it is the picture its rows say. Three 1x2 BMPs, red over blue
+    // stored bottom-up, red over blue stored top-down, and blue over red: the first two give the model the
+    // same probabilities, the third others, so the picture reaches the model. What stb refuses, mtmd hands
+    // to its video decoder, which reads a BMP: the model is loaded with an ffmpeg directory that holds no
+    // ffmpeg, so that a refusal is stb's on every machine.
+    const std::filesystem::path no_ffmpeg = std::filesystem::temp_directory_path() /
+                                            ("jllama-c-api-bmp-no-ffmpeg-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(no_ffmpeg);
+    jllama_model *model = load_tiny(path_, {"--mmproj", mmproj_, "--video-ffmpeg-dir", no_ffmpeg.string()});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    Owned meta;
+    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    const std::string marker = json::parse(meta.str()).value("media_marker", std::string());
+    ASSERT_FALSE(marker.empty());
+    const std::array<uint8_t, 3> red = {255, 0, 0};
+    const std::array<uint8_t, 3> blue = {0, 0, 255};
+    // the probabilities of the first token after the picture
+    const auto seen = [&](const std::vector<uint8_t> &image) {
+        const json request = {
+            {"prompt",
+             {{"prompt_string", "look " + marker + " now"}, {"multimodal_data", json::array({base64_of(image)})}}},
+            {"n_predict", 1},
+            {"n_probs", 8},
+            {"temperature", 0},
+            {"cache_prompt", false}};
+        Owned completion;
+        if (jllama_completions(model, request.dump().c_str(), &completion.s) != JLLAMA_STATUS_OK) {
+            ADD_FAILURE() << jllama_last_error();
+            return json();
+        }
+        return json::parse(completion.str()).at("completion_probabilities").at(0).at("top_logprobs");
+    };
+    const json bottom_up = seen(bmp_1x2(2, blue, red));
+    const json top_down = seen(bmp_1x2(-2, red, blue));
+    const json flipped = seen(bmp_1x2(2, red, blue));
+    ASSERT_EQ(bottom_up.size(), 8u) << bottom_up.dump();
+    ASSERT_EQ(top_down.size(), bottom_up.size()) << top_down.dump();
+    ASSERT_EQ(flipped.size(), bottom_up.size()) << flipped.dump();
+    double largest_difference = 0;
+    for (size_t i = 0; i < bottom_up.size(); ++i) {
+        EXPECT_EQ(top_down.at(i).at("id"), bottom_up.at(i).at("id")) << i;
+        EXPECT_NEAR(top_down.at(i).at("logprob").get<double>(), bottom_up.at(i).at("logprob").get<double>(), 1e-4) << i;
+        largest_difference = std::max(largest_difference, std::abs(flipped.at(i).at("logprob").get<double>() -
+                                                                   bottom_up.at(i).at("logprob").get<double>()));
+    }
+    EXPECT_GT(largest_difference, 1e-3) << flipped.dump() << " / " << bottom_up.dump();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove_all(no_ffmpeg, ignored);
+}
+
 TEST(CApiQwen3Audio, AClipCostsTheEmbeddingsOfItsFramesWithoutThePaddingOfItsLastChunk) {
     // Upstream #32697 (b12643): the qwen3a encoder (Qwen3-Omni, Qwen3-ASR) counts 13 embeddings for
     // every 100-frame chunk and, for a shorter last chunk, its frames halved three times (rounded up),
@@ -4103,6 +4931,164 @@ TEST(CApiQwen3Audio, AClipCostsTheEmbeddingsOfItsFramesWithoutThePaddingOfItsLas
     std::filesystem::remove(mmproj, ignored);
 }
 
+TEST(CApiQwen3Omni, AnOmniProjectorPadsItsAudioRowsToTheDeepstackVisionWidth) {
+    // Qwen3-Omni (b12851, #33041): one projector with a Qwen3-VL vision encoder whose rows carry a
+    // deepstack slice per deepstack layer, and a qwen3a audio encoder whose rows are as wide as the text
+    // model's embedding. mtmd pads the audio rows with zeros to the vision width, and the text model adds
+    // the deepstack slices (zeros for audio) to the outputs of its first layers -- so the omni pair hears
+    // exactly what the same text model without deepstack hears through the audio projector alone. Before,
+    // the load refused the pair ("mismatch between vision and audio mmproj").
+    const std::string omni_text = [] {
+        tiny_model_spec spec = tiny_model_spec::qwen3vl("jllama-c-api-qwen3omni");
+        spec.n_ctx_train = 1024;
+        spec.n_deepstack = 1;
+        return write_tiny_llama_gguf(spec);
+    }();
+    const std::string plain_text = [] {
+        tiny_model_spec spec = tiny_model_spec::qwen3vl("jllama-c-api-qwen3omni-plain");
+        spec.n_ctx_train = 1024;
+        return write_tiny_llama_gguf(spec);
+    }();
+    const std::string omni_mmproj = write_tiny_qwen3a_mmproj_gguf("jllama-mmproj-qwen3omni", true);
+    const std::string audio_mmproj = write_tiny_qwen3a_mmproj_gguf("jllama-mmproj-qwen3omni-audio");
+    ASSERT_FALSE(omni_text.empty());
+    ASSERT_FALSE(plain_text.empty());
+    ASSERT_FALSE(omni_mmproj.empty());
+    ASSERT_FALSE(audio_mmproj.empty());
+    const std::vector<std::string> args = {"-c", "1024", "-b", "1024", "-ub", "1024"};
+    const auto with_mmproj = [&](const std::string &mmproj) {
+        std::vector<std::string> a = {"--mmproj", mmproj};
+        a.insert(a.end(), args.begin(), args.end());
+        return a;
+    };
+    jllama_model *omni = load_tiny(omni_text, with_mmproj(omni_mmproj));
+    ASSERT_NE(omni, nullptr) << jllama_last_error();
+    jllama_model *plain = load_tiny(plain_text, with_mmproj(audio_mmproj));
+    ASSERT_NE(plain, nullptr) << jllama_last_error();
+    Owned meta;
+    ASSERT_EQ(jllama_model_meta(omni, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    const json m = json::parse(meta.str());
+    EXPECT_TRUE(m.at("modalities").value("vision", false)) << meta.str();
+    EXPECT_TRUE(m.at("modalities").value("audio", false)) << meta.str();
+    const std::string marker = m.value("media_marker", std::string());
+    ASSERT_FALSE(marker.empty());
+
+    std::vector<float> tone(16000);
+    for (size_t i = 0; i < tone.size(); ++i) {
+        tone[i] = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 16000.0f);
+    }
+    const std::string clip = base64_of(jllama_tts::pcm_to_wav16_bytes(tone, 16000));
+    // the probabilities of the first token after the clip
+    const auto heard = [&](jllama_model *model) {
+        const json request = {
+            {"prompt", {{"prompt_string", "hear " + marker + " now"}, {"multimodal_data", json::array({clip})}}},
+            {"n_predict", 1},
+            {"n_probs", 8},
+            {"temperature", 0},
+            {"cache_prompt", false}};
+        Owned completion;
+        EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &completion.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        return completion.s != nullptr ? json::parse(completion.str()) : json();
+    };
+    const json a = heard(omni);
+    const json b = heard(plain);
+    ASSERT_TRUE(a.is_object());
+    ASSERT_TRUE(b.is_object());
+    EXPECT_EQ(a.at("tokens_evaluated"), b.at("tokens_evaluated"));
+    const json pa = a.at("completion_probabilities").at(0).at("top_logprobs");
+    const json pb = b.at("completion_probabilities").at(0).at("top_logprobs");
+    ASSERT_EQ(pa.size(), 8u) << a.dump();
+    ASSERT_EQ(pa.size(), pb.size());
+    for (size_t i = 0; i < pa.size(); ++i) {
+        EXPECT_EQ(pa.at(i).at("id"), pb.at(i).at("id")) << i;
+        EXPECT_NEAR(pa.at(i).at("logprob").get<double>(), pb.at(i).at("logprob").get<double>(), 1e-4) << i;
+    }
+
+    // the vision encoder answers too: an image costs its merged patches
+    const auto evaluated = [&](const json &data) {
+        const json request = {{"prompt", {{"prompt_string", "look " + marker + " now"}, {"multimodal_data", data}}},
+                              {"n_predict", 1},
+                              {"temperature", 0},
+                              {"cache_prompt", false}};
+        Owned completion;
+        EXPECT_EQ(jllama_completions(omni, request.dump().c_str(), &completion.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        return completion.s != nullptr ? json::parse(completion.str()).at("tokens_evaluated").get<int>() : -1;
+    };
+    const int with_image = evaluated(json::array({TINY_PNG_BASE64}));
+    EXPECT_GT(with_image, a.at("tokens_evaluated").get<int>() - 13) << "an image of at least eight merged patches";
+    jllama_model_free(omni);
+    jllama_model_free(plain);
+    std::error_code ignored;
+    for (const std::string &f : {omni_text, plain_text, omni_mmproj, audio_mmproj}) {
+        std::filesystem::remove(f, ignored);
+    }
+}
+
+TEST(CApiImageCap, AQwenVlImageIsCappedAtTheDefaultTokensUnlessTheOptionRaisesIt) {
+    // b13013 (#33377, "mtmd: enforce no_realloc"): a projector reserves its compute buffer once, at load,
+    // for the largest image it takes, and most projectors with a dynamic resolution now cap an image at a
+    // default below what the model supports -- the Qwen-VL family at 46 by 46 merged patches (2116 tokens)
+    // where the model's limit is 4096. A 1504-pixel square is 47 by 47 merged patches of 32 pixels: 2209
+    // tokens up to b13012, scaled down to 46 by 46 since; --image-max-tokens gives it its 2209 back.
+    const std::string text = [] {
+        tiny_model_spec spec = tiny_model_spec::qwen3vl("jllama-c-api-image-cap");
+        spec.n_ctx_train = 4096;
+        spec.n_deepstack = 1;
+        return write_tiny_llama_gguf(spec);
+    }();
+    const std::string mmproj = write_tiny_qwen3a_mmproj_gguf("jllama-mmproj-image-cap", true);
+    ASSERT_FALSE(text.empty());
+    ASSERT_FALSE(mmproj.empty());
+    const std::string image = base64_of(bmp_solid(1504, 1504, {200, 40, 90}));
+    const std::string small = base64_of(bmp_solid(64, 64, {200, 40, 90}));
+    const auto evaluated = [&](const std::vector<std::string> &extra, const std::string &picture) {
+        std::vector<std::string> args = {"--mmproj", mmproj, "-c", "4096", "-b", "4096", "-ub", "1024"};
+        args.insert(args.end(), extra.begin(), extra.end());
+        jllama_model *model = load_tiny(text, args);
+        if (model == nullptr) {
+            ADD_FAILURE() << jllama_last_error();
+            return -1;
+        }
+        Owned meta;
+        EXPECT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+        const std::string marker = json::parse(meta.str()).value("media_marker", std::string());
+        const json request = {
+            {"prompt", {{"prompt_string", "look " + marker + " now"}, {"multimodal_data", json::array({picture})}}},
+            {"n_predict", 1},
+            {"temperature", 0},
+            {"cache_prompt", false}};
+        Owned completion;
+        EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &completion.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        const int n = completion.s != nullptr ? json::parse(completion.str()).at("tokens_evaluated").get<int>() : -1;
+        jllama_model_free(model);
+        return n;
+    };
+    // compared with runs that name the budget, not with literal counts: the 1504-pixel square scaled to the cap
+    // sits on a rounding boundary (46 merged patches a side in llama.cpp's float32 resize, 45 in double)
+    const int capped = evaluated({}, image);
+    const int asked = evaluated({"--image-max-tokens", "2116"}, image);
+    const int raised = evaluated({"--image-max-tokens", "2209"}, image);
+    const int lowered = evaluated({"--image-max-tokens", "1024"}, image);
+    ASSERT_GT(capped, 0);
+    EXPECT_EQ(capped, asked) << "the default cap is 2116 tokens (46 by 46 merged patches)";
+    EXPECT_GT(raised, capped) << "2209 tokens once the option allows them";
+    EXPECT_LT(lowered, capped);
+    // A minimum above the default cap is lowered to it (set_default_max_tokens clamps image_min_pixels; b13012
+    // scaled the small image up to the 2209 tokens asked for) unless the maximum is raised with it. A 64-pixel
+    // image scaled to 2116 or 2209 tokens is a whole square either way (46 or 47 a side).
+    const int floor_alone = evaluated({"--image-min-tokens", "2209"}, small);
+    const int floor_at_cap = evaluated({"--image-min-tokens", "2116"}, small);
+    const int floor_raised = evaluated({"--image-min-tokens", "2209", "--image-max-tokens", "2209"}, small);
+    EXPECT_EQ(floor_alone, floor_at_cap) << "a 64-pixel image scaled up to the cap, not to the floor";
+    EXPECT_EQ(floor_raised - floor_at_cap, 2209 - 2116) << "and to the floor once the maximum allows it";
+    std::error_code ignored;
+    std::filesystem::remove(text, ignored);
+    std::filesystem::remove(mmproj, ignored);
+}
+
 namespace {
 // The embeddings a 30 s tone adds to a raw prompt, for a projector of the given encoder width and
 // stack factor; -1 when the request failed.
@@ -4148,25 +5134,70 @@ int embeddings_of_a_chunk(int a_embd, int stack) {
 }
 } // namespace
 
-TEST(CApiAudio, AStackFactorThatDoesNotDivideTheFramesKeepsUpstreamsCount) {
-    // Ultravox v0.5 (CI's audio pair) stacks 8 of the 1500 encoder frames of a 30 s chunk: measured
-    // with the real pair, every chunk is 187 prompt tokens (a 2.6 s and a 35 s clip: 37, 224, 411).
-    // Python's StackAudioFrames pads 1500 to 1504 and gives 188; llama.cpp counts 187 and its graph
-    // keeps 187, dropping the last 4 frames (80 ms), because GGML_PAD rounds a stride that is no power
-    // of two (1280 * 8) by bit mask. An encoder 20 wide has the same property (160) and the same count.
-    EXPECT_EQ(embeddings_of_a_chunk(20, 8), 187);
-    // a stack factor that divides 1500 agrees in every shape
-    EXPECT_EQ(embeddings_of_a_chunk(20, 4), 375);
+TEST(CApiAudio, AStackOfAnyStrideGivesTheReferencesCount) {
+    // Ultravox v0.5 (CI's audio pair) stacks 8 of the 1500 encoder frames of a 30 s chunk. Python's
+    // StackAudioFrames pads 1500 to 1504 and gives 188 tokens, and llama.cpp counts so since b13013 (#33377).
+    // Its graph padded with GGML_PAD, which rounds by bit mask: for a stride that is no power of two (1280 * 8)
+    // it kept 187 rows -- the count of b13012 and earlier (measured with the real pair: 37, 224, 411 prompt
+    // tokens for a 2.6 s and a 35 s clip) -- and since b13013 the encode aborts the process, "Invalid number
+    // of output tokens"; for a power of two (16 * 8) it built 188 rows and aborted up to b13012
+    // (patches/0063 pads by division). An encoder 40 wide has the property of 1280 (320 is no power of two);
+    // 40 and not 20 since b12946 (#33172): flash attention asserts that the query's rows are a multiple of 16
+    // bytes, which a head of 10 (two heads over 20) is not -- every real encoder's head is.
+    EXPECT_EQ(embeddings_of_a_chunk(40, 8), 188);
+    EXPECT_EQ(embeddings_of_a_chunk(16, 8), 188);
+    // a stack factor that divides the 1500 encoder frames agrees in every shape (and agreed before)
+    EXPECT_EQ(embeddings_of_a_chunk(40, 4), 375);
     EXPECT_EQ(embeddings_of_a_chunk(16, 4), 375);
 }
 
-TEST(CApiAudio, AStackStrideThatIsAPowerOfTwoAbortsTheProcess) {
-    // The other half of the defect above: with 16 * 8 = 128 GGML_PAD pads a whole row, the graph gives
-    // 188 embeddings, llama.cpp expects 187 and calls GGML_ABORT -- the end of a JVM, for an Ultravox
-    // projector over a Whisper encoder 512 or 1024 wide. Not filed upstream. This test turns red once
-    // llama.cpp counts and builds the same rows; then the count above says which of the two it chose.
-    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    EXPECT_DEATH(embeddings_of_a_chunk(16, 8), "Invalid number of output tokens");
+TEST(CApiAudio, AClipOfOneSampleIsRefusedAndTheModelGoesOn) {
+    // mtmd's helper took a WAV of a single sample and mtmd_tokenize asserted that the audio holds more than one
+    // float (GGML_ASSERT(buf.size() > sizeof(float))): a one-sample clip from a request ended the process
+    // (patches/0052). Refused as the caller's mistake, on the chat path and the raw prompt object alike.
+    tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-audio-one-sample";
+    spec.n_ctx_train = 512;
+    const std::string path = write_tiny_llama_gguf(spec);
+    const std::string mmproj = write_tiny_audio_mmproj_gguf();
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(mmproj.empty());
+    jllama_model *model = load_tiny(path, {"--mmproj", mmproj, "-c", "512"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const std::string one_sample = base64_of(jllama_tts::pcm_to_wav16_bytes(std::vector<float>{0.25f}, 16000));
+    const json chat = {
+        {"messages",
+         json::array({{{"role", "user"},
+                       {"content", json::array({{{"type", "text"}, {"text", "What is this?"}},
+                                                {{"type", "input_audio"},
+                                                 {"input_audio", {{"data", one_sample}, {"format", "wav"}}}}})}}})},
+        {"max_tokens", 2},
+        {"temperature", 0}};
+    Owned refused;
+    EXPECT_EQ(jllama_chat_completions(model, chat.dump().c_str(), &refused.s), JLLAMA_STATUS_INVALID_REQUEST);
+    Owned meta;
+    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    const std::string marker = json::parse(meta.str()).value("media_marker", std::string());
+    const json raw = {
+        {"prompt", {{"prompt_string", "hear " + marker + " now"}, {"multimodal_data", json::array({one_sample})}}},
+        {"n_predict", 1}};
+    Owned raw_refused;
+    EXPECT_EQ(jllama_completions(model, raw.dump().c_str(), &raw_refused.s), JLLAMA_STATUS_INVALID_REQUEST);
+    // a clip of two samples does not end the process either, and a tenth of a second is answered
+    const std::string two_samples = base64_of(jllama_tts::pcm_to_wav16_bytes(std::vector<float>{0.25f, -0.25f}, 16000));
+    json two = raw;
+    two["prompt"]["multimodal_data"] = json::array({two_samples});
+    Owned two_answer;
+    (void)jllama_completions(model, two.dump().c_str(), &two_answer.s);
+    json tenth = raw;
+    tenth["prompt"]["multimodal_data"] =
+        json::array({base64_of(jllama_tts::pcm_to_wav16_bytes(std::vector<float>(1600, 0.25f), 16000))});
+    Owned answered;
+    EXPECT_EQ(jllama_completions(model, tenth.dump().c_str(), &answered.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(mmproj, ignored);
 }
 
 TEST(CApiAudio, AModelWithAnAudioProjectorHearsAClipInAPrompt) {
@@ -4254,6 +5285,57 @@ TEST(CApiAudio, AModelWithAnAudioProjectorHearsAClipInAPrompt) {
     std::filesystem::remove(path, ignored);
     std::filesystem::remove(mmproj, ignored);
 }
+
+namespace {
+// A copy of the GGUF at `src` whose attention and feed-forward matrices are F8_E4M3 (OCP FP8, the type of an
+// FP8 checkpoint's weights), each with an F32 scale of `scale` next to it as "<matrix>.scale" when
+// `with_scale`; the other tensors and every key as they were.
+std::string with_fp8_weights(const std::string &src, const std::string &prefix, bool with_scale, float scale = 1.0f) {
+    ggml_context *data = nullptr;
+    gguf_init_params params = {false, &data};
+    gguf_context *in = gguf_init_from_file(src.c_str(), params);
+    if (in == nullptr) {
+        return std::string();
+    }
+    gguf_context *out = gguf_init_empty();
+    gguf_set_kv(out, in);
+    ggml_init_params ip = {64u * 1024 * 1024, nullptr, false};
+    ggml_context *ctx = ggml_init(ip);
+    for (int64_t i = 0; i < gguf_get_n_tensors(in); ++i) {
+        const std::string name = gguf_get_tensor_name(in, i);
+        ggml_tensor *t = ggml_get_tensor(data, name.c_str());
+        const bool matrix = t->type == GGML_TYPE_F32 && ggml_n_dims(t) == 2 && name.rfind("blk.", 0) == 0 &&
+                            (name.find("attn_") != std::string::npos || name.find("ffn_") != std::string::npos);
+        if (!matrix) {
+            gguf_add_tensor(out, t);
+            continue;
+        }
+        ggml_tensor *q = ggml_new_tensor_2d(ctx, GGML_TYPE_F8_E4M3, t->ne[0], t->ne[1]);
+        ggml_quantize_chunk(GGML_TYPE_F8_E4M3, static_cast<const float *>(t->data), q->data, 0, t->ne[1], t->ne[0],
+                            nullptr);
+        ggml_set_name(q, name.c_str());
+        gguf_add_tensor(out, q);
+        if (with_scale) {
+            const std::string base = name.substr(0, name.size() - std::string("weight").size());
+            ggml_tensor *sc = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+            static_cast<float *>(sc->data)[0] = scale;
+            ggml_set_name(sc, (base + "scale").c_str());
+            gguf_add_tensor(out, sc);
+        }
+    }
+    static std::atomic<int> counter{0};
+    const std::string path =
+        (std::filesystem::temp_directory_path() /
+         (prefix + "-" + std::to_string(std::random_device{}()) + "-" + std::to_string(counter++) + ".gguf"))
+            .string();
+    const bool ok = gguf_write_to_file(out, path.c_str(), false);
+    gguf_free(out);
+    gguf_free(in);
+    ggml_free(ctx);
+    ggml_free(data);
+    return ok ? path : std::string();
+}
+} // namespace
 
 TEST(CApiFp8Cache, AModelWithCacheScalesRunsAnEightBitFloatCache) {
     // The 8-bit float KV cache (--cache-type-k/-v f8_e4m3, b12283; on CUDA since b12289) stores K and
@@ -4411,18 +5493,30 @@ TEST(CApiRecurrent, ARecurrentModelAnswersTheSameFromACachedPromptAndARestoredSl
     const std::filesystem::path dir =
         std::filesystem::temp_directory_path() / ("jllama-slots-mamba-" + std::to_string(std::random_device{}()));
     ASSERT_TRUE(std::filesystem::create_directories(dir));
-    jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string()});
+    // without the host-memory prompt cache, so the slot file is the only place the state can come from
+    jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string(), "--cache-ram", "0"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
 
     Owned meta;
     ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
     EXPECT_EQ(json::parse(meta.str()).at("architecture").get<std::string>(), "mamba") << meta.str();
 
-    const std::string first = greedy_answer(model, 16);
-    EXPECT_FALSE(first.empty());
-    const std::string second = greedy_answer(model, 16);
-    const std::string third = greedy_answer(model, 16);
-    EXPECT_EQ(second, third); // both over the cached prompt
+    const auto answer = [model]() {
+        Owned completion;
+        EXPECT_EQ(
+            jllama_completions(model, R"({"prompt":"Hello there","temperature":0,"n_predict":16})", &completion.s),
+            JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        return completion.s != nullptr ? json::parse(completion.str()) : json::object();
+    };
+    const auto timing = [](const json &response, const char *key) { return response.at("timings").at(key).get<int>(); };
+    const json first = answer();
+    EXPECT_FALSE(first.at("content").get<std::string>().empty());
+    const json second = answer();
+    const json third = answer();
+    EXPECT_GT(timing(second, "cache_n"), 0) << second.dump();
+    EXPECT_EQ(timing(third, "prompt_n"), timing(second, "prompt_n")) << third.dump();
+    EXPECT_EQ(second.at("content"), third.at("content")); // both over the cached prompt (F272)
 
     Owned saved;
     ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "mamba.bin", &saved.s), JLLAMA_STATUS_OK)
@@ -4438,7 +5532,12 @@ TEST(CApiRecurrent, ARecurrentModelAnswersTheSameFromACachedPromptAndARestoredSl
     const json restored_json = json::parse(restored.str());
     EXPECT_EQ(restored_json.at("n_read").get<size_t>(), saved_json.at("n_written").get<size_t>()) << restored.str();
     EXPECT_EQ(restored_json.at("n_restored").get<int>(), saved_json.at("n_saved").get<int>()) << restored.str();
-    EXPECT_EQ(greedy_answer(model, 16), third);
+    // the request continues from the restored state as the third did from the cached one, rather than
+    // evaluating the prompt again (which a restore that loaded nothing would also answer)
+    const json after_restore = answer();
+    EXPECT_EQ(timing(after_restore, "cache_n"), timing(third, "cache_n")) << after_restore.dump();
+    EXPECT_EQ(timing(after_restore, "prompt_n"), timing(third, "prompt_n")) << after_restore.dump();
+    EXPECT_EQ(after_restore.at("content"), third.at("content"));
 
     jllama_model_free(model);
     std::error_code ignored;
@@ -4649,6 +5748,207 @@ TEST(CApiZaya1, TwoSlotsAtOnceAnswerAsEachAlone) {
     std::filesystem::remove(path, ignored);
 }
 
+// MiniCPM5 MoE (b12847, #32644): llama attention whose output is gated by sigmoid(attn_gate x) before the output
+// projection, a leading dense block and experts behind a sigmoid router with a selection bias and a shared expert.
+// Apertus (write_tiny_llama_gguf with tiny_model_spec::apertus): the llama decoder with q/k norms and an
+// ungated xIELU feed-forward. Apertus v1.5 (b12898, #32880) adds <arch>.vocab_size_out: the output layer
+// covers the first vocab_size_out tokens, and the logits of the rest are padded with -FLT_MAX, so no
+// sampler -- not even a logit bias -- reaches a token past it. At b12897 such a file failed to load
+// (output.weight has the wrong shape).
+TEST(CApiApertus, AnOutputLayerSmallerThanTheVocabularyNeverPicksATokenPastIt) {
+    const std::string plain_path = write_tiny_llama_gguf(tiny_model_spec::apertus(0, "jllama-apertus"));
+    const std::string v15_path = write_tiny_llama_gguf(tiny_model_spec::apertus(128, "jllama-apertus-v15"));
+    ASSERT_FALSE(plain_path.empty());
+    ASSERT_FALSE(v15_path.empty());
+    jllama_model *plain = load_tiny(plain_path, {});
+    ASSERT_NE(plain, nullptr) << jllama_last_error();
+    EXPECT_FALSE(greedy_answer(plain, 4).empty());
+    jllama_model_free(plain);
+
+    jllama_model *v15 = load_tiny(v15_path, {});
+    ASSERT_NE(v15, nullptr) << jllama_last_error();
+    Owned meta;
+    ASSERT_EQ(jllama_model_meta(v15, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_GT(json::parse(meta.str()).at("n_vocab").get<int>(), 128) << meta.str();
+    const auto tokens_with_bias = [v15](int token, double bias) {
+        Owned completion;
+        const json request = {{"prompt", "Hello there"}, {"temperature", 0},
+                              {"n_predict", 4},          {"return_tokens", true},
+                              {"cache_prompt", false},   {"logit_bias", json::array({json::array({token, bias})})}};
+        EXPECT_EQ(jllama_completions(v15, request.dump().c_str(), &completion.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        return completion.s != nullptr ? json::parse(completion.str()).at("tokens").get<std::vector<int>>()
+                                       : std::vector<int>();
+    };
+    // a bias inside the output layer takes every step
+    EXPECT_EQ(tokens_with_bias('A', 100.0), (std::vector<int>{'A', 'A', 'A', 'A'}));
+    // the same bias on a token past it changes nothing: its logit is -FLT_MAX
+    const std::vector<int> past = tokens_with_bias(200, 100.0);
+    ASSERT_EQ(past.size(), 4u);
+    for (const int token : past) {
+        EXPECT_LT(token, 128) << "a token past the output layer was sampled";
+    }
+    EXPECT_EQ(past, tokens_with_bias(200, 0.0));
+    jllama_model_free(v15);
+    std::error_code ignored;
+    std::filesystem::remove(plain_path, ignored);
+    std::filesystem::remove(v15_path, ignored);
+}
+
+TEST(CApiMiniCpm5Moe, AMiniCpm5MoeModelAnswersAndRestoresItsSlot) {
+    // The generator's MiniCPM5 MoE has to load -- every tensor in the layout upstream's loader asks for, the dense
+    // layer 0 without experts --, answer, answer the same over the cached prompt, and the same from a slot saved,
+    // erased and restored.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::minicpm5_moe("jllama-c-api-minicpm5"));
+    ASSERT_FALSE(path.empty());
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / ("jllama-slots-minicpm5-" + std::to_string(std::random_device{}()));
+    ASSERT_TRUE(std::filesystem::create_directories(dir));
+    jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string()});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+
+    Owned meta;
+    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(json::parse(meta.str()).at("architecture").get<std::string>(), "minicpm5_moe") << meta.str();
+
+    const auto answer = [model]() {
+        Owned completion;
+        const std::string request = R"({"prompt":"Hello there","temperature":0,"n_predict":16})";
+        EXPECT_EQ(jllama_completions(model, request.c_str(), &completion.s), JLLAMA_STATUS_OK) << jllama_last_error();
+        return completion.s != nullptr ? json::parse(completion.str()) : json::object();
+    };
+    const auto timing = [](const json &response, const char *key) { return response.at("timings").at(key).get<int>(); };
+    const json first = answer();
+    EXPECT_FALSE(first.at("content").get<std::string>().empty());
+    const json second = answer();
+    const json third = answer();
+    EXPECT_GT(timing(second, "cache_n"), 0) << second.dump();
+    EXPECT_EQ(timing(third, "cache_n"), timing(second, "cache_n")) << third.dump();
+    EXPECT_EQ(second.at("content"), third.at("content")); // both over the cached prompt
+
+    Owned saved;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "minicpm5.bin", &saved.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const json saved_json = json::parse(saved.str());
+    EXPECT_GT(saved_json.at("n_written").get<size_t>(), 0u);
+    Owned erased;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 0, nullptr, &erased.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    Owned restored;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "minicpm5.bin", &restored.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(json::parse(restored.str()).at("n_read").get<size_t>(), saved_json.at("n_written").get<size_t>());
+    const json after_restore = answer();
+    EXPECT_EQ(timing(after_restore, "cache_n"), timing(third, "cache_n")) << after_restore.dump();
+    EXPECT_EQ(after_restore.at("content"), third.at("content"));
+
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove_all(dir, ignored);
+}
+
+TEST(CApiMiniCpm5Moe, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
+    // The experts of a token are chosen from its own router scores whatever else is in the batch, and the gate is
+    // per token: the prompt evaluated whole and one token at a time (-ub 1) give the same answer and the same
+    // probabilities of its first token up to rounding.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::minicpm5_moe("jllama-c-api-minicpm5-ubatch"));
+    ASSERT_FALSE(path.empty());
+    const json request = {{"prompt", "Yellow paint, how are you"},
+                          {"n_predict", 6},
+                          {"temperature", 0},
+                          {"n_probs", 3},
+                          {"ignore_eos", true},
+                          {"cache_prompt", false}};
+    std::vector<json> answers;
+    for (const std::vector<std::string> extra : {std::vector<std::string>{}, std::vector<std::string>{"-ub", "1"}}) {
+        jllama_model *model = load_tiny(path, extra);
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        Owned response;
+        ASSERT_EQ(jllama_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        answers.push_back(json::parse(response.str()));
+        jllama_model_free(model);
+    }
+    EXPECT_EQ(answers[0].at("content"), answers[1].at("content"));
+    const json &batched = answers[0].at("completion_probabilities").at(0).at("top_logprobs");
+    const json &stepped = answers[1].at("completion_probabilities").at(0).at("top_logprobs");
+    ASSERT_EQ(batched.size(), stepped.size());
+    for (size_t i = 0; i < batched.size(); ++i) {
+        EXPECT_EQ(batched[i].at("id"), stepped[i].at("id")) << i;
+        EXPECT_NEAR(batched[i].at("logprob").get<double>(), stepped[i].at("logprob").get<double>(), 1e-3) << i;
+    }
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiMiniCpm5Moe, TwoSlotsAtOnceAnswerAsEachAlone) {
+    // Two requests on two slots are decoded in one batch: their tokens are routed to the experts together, each
+    // sequence attends to its own KV rows. Compared by the probabilities of the answers, which tell the prompts
+    // apart where the random model's text may not.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::minicpm5_moe("jllama-c-api-minicpm5-slots"));
+    ASSERT_FALSE(path.empty());
+    const std::vector<std::string> prompts = {"Hello there, how are you", "Yellow paint, how are you"};
+    const auto request = [](const std::string &prompt) {
+        return json{{"prompt", prompt}, {"n_predict", 4},     {"temperature", 0},
+                    {"n_probs", 3},     {"ignore_eos", true}, {"cache_prompt", false}}
+            .dump();
+    };
+    const auto logprobs = [](const Owned &response) {
+        std::vector<double> out;
+        const json steps = json::parse(response.str()).at("completion_probabilities");
+        for (size_t s = 0; s < steps.size(); ++s) {
+            for (const json &top : steps[s].at("top_logprobs")) {
+                out.push_back(top.at("logprob").get<double>());
+            }
+        }
+        return out;
+    };
+    std::vector<std::vector<double>> alone;
+    {
+        jllama_model *model = load_tiny(path, {"-c", "128"});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        for (const std::string &prompt : prompts) {
+            Owned response;
+            ASSERT_EQ(jllama_completions(model, request(prompt).c_str(), &response.s), JLLAMA_STATUS_OK)
+                << jllama_last_error();
+            alone.push_back(logprobs(response));
+        }
+        jllama_model_free(model);
+    }
+    ASSERT_EQ(alone[0].size(), 12u); // 4 steps of 3
+    ASSERT_EQ(alone[1].size(), 12u);
+    double apart = 0.0;
+    for (size_t i = 0; i < alone[0].size(); ++i) {
+        apart = std::max(apart, std::fabs(alone[0][i] - alone[1][i]));
+    }
+    EXPECT_GT(apart, 1e-3) << "the two prompts are answered with other probabilities";
+
+    jllama_model *model = load_tiny(path, {"-c", "128", "-np", "2"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    std::vector<Owned> together(prompts.size());
+    std::vector<jllama_status> status(prompts.size(), JLLAMA_STATUS_ERROR);
+    std::vector<std::thread> threads;
+    for (size_t i = 0; i < prompts.size(); ++i) {
+        threads.emplace_back(
+            [&, i]() { status[i] = jllama_completions(model, request(prompts[i]).c_str(), &together[i].s); });
+    }
+    for (auto &thread : threads) {
+        thread.join();
+    }
+    for (size_t p = 0; p < prompts.size(); ++p) {
+        ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p;
+        const std::vector<double> got = logprobs(together[p]);
+        ASSERT_EQ(got.size(), alone[p].size()) << p;
+        for (size_t i = 0; i < got.size(); ++i) {
+            EXPECT_NEAR(got[i], alone[p][i], 1e-3) << "prompt " << p << ", value " << i;
+        }
+    }
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 // Inkling 2 (b12406, #32217) through the server, on the random model of write_tiny_inkling2_gguf(): a
 // hybrid memory of KV rows with their relative positions (the attention has no RoPE; a learned bias
 // over the distance carries the positions) and a recurrent state per sequence (the last three inputs
@@ -4763,6 +6063,46 @@ TEST(CApiInkling2, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
         recorded += value;
     }
     RecordProperty("logprobs", recorded);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiInkling2, FlashAttentionWithTheIndexedBiasAnswersWhatTheDenseBiasAnswers) {
+    // Since b12757 (#33053) the learned relative-position bias reaches the attention as flash
+    // attention's indexed bias (a table looked up by an index per key, b12670), which the CPU backend
+    // runs since b12735; without flash attention the graph builds the dense bias mask from the same
+    // table. Both paths give the same probabilities up to rounding (the mask goes to F16 under flash
+    // attention). Before b12757 flash attention was skipped for these layers.
+    const std::string path = write_tiny_inkling2_gguf("jllama-c-api-inkling2-fa");
+    ASSERT_FALSE(path.empty());
+    std::vector<std::vector<double>> answers;
+    for (const char *fa : {"on", "off"}) {
+        jllama_model *model = load_tiny(path, {"-fa", fa});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        Owned response;
+        ASSERT_EQ(
+            jllama_completions(model, inkling2_request("Yellow paint, how are you today", 6).c_str(), &response.s),
+            JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        answers.push_back(top_logprobs_of(json::parse(response.str())));
+        jllama_model_free(model);
+    }
+    ASSERT_EQ(answers[0].size(), 18u);
+    ASSERT_EQ(answers[1].size(), answers[0].size());
+    // Both paths are recorded (--gtest_output=xml), so two llama.cpp versions can be compared: b12859
+    // (#33178) moved the bias of the path without flash attention from the mask built in F32 into
+    // the mask's own type.
+    std::string recorded[2];
+    for (size_t i = 0; i < answers[0].size(); ++i) {
+        EXPECT_NEAR(answers[0][i], answers[1][i], 1e-2) << i;
+        for (int p = 0; p < 2; ++p) {
+            char value[32];
+            std::snprintf(value, sizeof(value), "%s%.6f", i == 0 ? "" : " ", answers[p][i]);
+            recorded[p] += value;
+        }
+    }
+    RecordProperty("logprobs_fa_on", recorded[0]);
+    RecordProperty("logprobs_fa_off", recorded[1]);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -4894,6 +6234,68 @@ void expect_dspark_drafts_and_answers_the_same(bool markov_context, const std::s
     std::filesystem::remove(draft, ec);
 }
 } // namespace
+
+TEST(CApiInkling2, ADFlash2DraftDraftsWithItsSelectorAndAnswersWhatTheTargetAnswersAlone) {
+    // Inkling-2-Mini's DFlash2 draft (b12785, #33073; Java SpecType.DRAFT_DFLASH2): the same draft layers
+    // with dynamic convolutions after the attention and the feed-forward, and a selector instead of the
+    // Markov head, which scores the top-4 candidates of every block position with their transitions; the
+    // speculative driver walks that lattice. Without a type the models handler reads draft-dflash from the
+    // architecture and the loaded draft's head picks the DFlash2 driver; draft-dflash2 names it, and
+    // draft-dspark does not match the draft: the server names the right type and runs without a draft. With and without
+    // selector_softcap_after_correction (the final logit softcapping on the selector scores instead of the
+    // logits, b12785) the draft drafts, and the target checks every draft, so the greedy answer is the
+    // target's alone. The case does not show that the flag is read: the softcap is monotonic, so a greedy
+    // draft picks the same candidates with it on the logits or on the scores.
+    const std::string path = write_tiny_inkling2_gguf("jllama-c-api-inkling2-dflash2-target", 8, 160);
+    ASSERT_FALSE(path.empty());
+    jllama_model *alone = load_tiny(path, {});
+    ASSERT_NE(alone, nullptr) << jllama_last_error();
+    const std::string expected = greedy_answer(alone, 48);
+    jllama_model_free(alone);
+    ASSERT_FALSE(expected.empty());
+    for (const bool softcap_post : {false, true}) {
+        SCOPED_TRACE(softcap_post ? "softcap after correction" : "softcap on the logits");
+        const std::string draft =
+            write_tiny_inkling2_dspark_gguf("jllama-c-api-inkling2-dflash2", 160, 8, false, false, true, softcap_post);
+        ASSERT_FALSE(draft.empty());
+        for (const char *type : {"", "draft-dflash2", "draft-dflash"}) {
+            SCOPED_TRACE(std::string("--spec-type ") + type);
+            // -lv 4: llama.cpp's own INFO lines, which name the DFlash2 head the loader found
+            std::vector<std::string> extra = {"--spec-draft-model", draft, "--spec-draft-ngl", "0", "-lv", "4"};
+            if (*type != 0) {
+                extra.insert(extra.end(), {"--spec-type", type});
+            }
+            DsparkLog log;
+            jllama_model *model = load_with_log(path, extra, log);
+            ASSERT_NE(model, nullptr) << jllama_last_error();
+            EXPECT_NE(log.text.find("DFlash2 conv kernel = 3, group = 8, selector rank = 8, top-k = 4"),
+                      std::string::npos)
+                << log.text;
+            if (*type == 0) {
+                EXPECT_NE(log.text.find("auto-detected speculative type 'draft-dflash'"), std::string::npos);
+            }
+            EXPECT_EQ(greedy_answer(model, 48), expected);
+            EXPECT_GT(drafted_tokens(model), 0) << "the DFlash2 draft drafted nothing";
+            jllama_model_free(model);
+        }
+        // draft-dspark does not match the draft's head: the server names the right type and runs without
+        // the draft
+        DsparkLog log;
+        jllama_model *dspark = load_with_log(
+            path, {"--spec-draft-model", draft, "--spec-draft-ngl", "0", "--spec-type", "draft-dspark"}, log);
+        ASSERT_NE(dspark, nullptr) << jllama_last_error();
+        EXPECT_NE(log.text.find("--spec-type draft-dspark does not match the draft model: use draft-dflash2"),
+                  std::string::npos)
+            << log.text;
+        EXPECT_EQ(greedy_answer(dspark, 48), expected);
+        EXPECT_EQ(drafted_tokens(dspark), 0);
+        jllama_model_free(dspark);
+        std::error_code ec;
+        std::filesystem::remove(draft, ec);
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
 
 TEST(CApiInkling2, ADSparkDraftWithItsMarkovContextDraftsAndAnswersWhatTheTargetAnswersAlone) {
     // The Inkling 2 head: the rnn Markov head that reads the context state f_rnn, which comes back from
@@ -5175,7 +6577,8 @@ TEST(CApiDomynEdge, ADomynEdgeModelAnswersAndRestoresItsSlot) {
     const std::filesystem::path dir =
         std::filesystem::temp_directory_path() / ("jllama-slots-domyn-" + std::to_string(std::random_device{}()));
     ASSERT_TRUE(std::filesystem::create_directories(dir));
-    jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string()});
+    // without the host-memory prompt cache, so the slot file is the only place the state can come from
+    jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string(), "--cache-ram", "0"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
     Owned meta;
     ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
@@ -5184,7 +6587,7 @@ TEST(CApiDomynEdge, ADomynEdgeModelAnswersAndRestoresItsSlot) {
     const auto answer = [model]() {
         Owned completion;
         const std::string request =
-            R"({"prompt":"Hello there, a prompt longer than the window","temperature":0,"n_predict":8})";
+            R"({"prompt":"Hello there, a prompt longer than the window","temperature":0,"n_predict":8,"n_probs":3})";
         EXPECT_EQ(jllama_completions(model, request.c_str(), &completion.s), JLLAMA_STATUS_OK) << jllama_last_error();
         return completion.s != nullptr ? json::parse(completion.str()) : json::object();
     };
@@ -5220,7 +6623,26 @@ TEST(CApiDomynEdge, ADomynEdgeModelAnswersAndRestoresItsSlot) {
     EXPECT_LE(timing(after_restore, "prompt_n"), 2) << after_restore.dump();
     EXPECT_EQ(timing(after_restore, "cache_n") + timing(after_restore, "prompt_n"), prompt_tokens)
         << after_restore.dump();
-    EXPECT_EQ(after_restore.at("content"), third.at("content"));
+    // The restore continues from a checkpoint (two prompt tokens evaluated), the third answer from the
+    // slot (one): two splits of the prompt, whose logits differ by rounding, so the text is compared only
+    // between answers of one split (F272) -- a second restore -- and the probabilities with the third.
+    const std::vector<double> restored_probs = top_logprobs_of(after_restore);
+    const std::vector<double> third_probs = top_logprobs_of(third);
+    ASSERT_GE(restored_probs.size(), 3u) << after_restore.dump();
+    ASSERT_EQ(restored_probs.size(), third_probs.size());
+    for (size_t i = 0; i < 3; ++i) {
+        EXPECT_NEAR(restored_probs[i], third_probs[i], 1e-3) << i;
+    }
+    Owned erased_again;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 0, nullptr, &erased_again.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    Owned restored_again;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "domyn.bin", &restored_again.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const json after_second_restore = answer();
+    EXPECT_EQ(timing(after_second_restore, "prompt_n"), timing(after_restore, "prompt_n"))
+        << after_second_restore.dump();
+    EXPECT_EQ(after_second_restore.at("content"), after_restore.at("content"));
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
@@ -5314,6 +6736,570 @@ TEST(CApiDomynEdge, ARotationWiderThanTheSlidingWindowHeadIsRefusedAndTheProcess
     std::error_code ignored;
     std::filesystem::remove(bad, ignored);
     std::filesystem::remove(good, ignored);
+}
+
+// Ergo (Amazon-FMR, b12938, #33485) on the generator's tiny_model_spec::ergo(): a sliding-window layer, a
+// full-attention one without positions and another sliding-window one, learned residual scales, a leading dense
+// block and four experts with a norm on each expert's output behind a sigmoid router, plus a shared expert.
+TEST(CApiErgo, AnErgoModelAnswersAndRestoresItsSlot) {
+    // It has to load -- every tensor in the layout upstream's loader asks for, the dense layer 0 without
+    // experts --, answer the same over the cached prompt, and from a slot saved, erased and restored, whose
+    // file carries the context checkpoints a sliding window needs (it cannot be rolled back); the request
+    // after the restore continues from one, evaluating at most the last two prompt tokens.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::ergo(8, "jllama-c-api-ergo"));
+    ASSERT_FALSE(path.empty());
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / ("jllama-slots-ergo-" + std::to_string(std::random_device{}()));
+    ASSERT_TRUE(std::filesystem::create_directories(dir));
+    jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string(), "--cache-ram", "0"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    Owned meta;
+    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(json::parse(meta.str()).at("architecture").get<std::string>(), "ergo") << meta.str();
+
+    const auto answer = [model]() {
+        Owned completion;
+        const std::string request =
+            R"({"prompt":"Hello there, a prompt longer than the window","temperature":0,"n_predict":8,"n_probs":3})";
+        EXPECT_EQ(jllama_completions(model, request.c_str(), &completion.s), JLLAMA_STATUS_OK) << jllama_last_error();
+        return completion.s != nullptr ? json::parse(completion.str()) : json::object();
+    };
+    const auto timing = [](const json &response, const char *key) { return response.at("timings").at(key).get<int>(); };
+    const json first = answer();
+    EXPECT_FALSE(first.at("content").get<std::string>().empty());
+    const json second = answer();
+    const json third = answer();
+    EXPECT_GT(timing(second, "cache_n"), 0) << second.dump();
+    EXPECT_EQ(timing(third, "cache_n"), timing(second, "cache_n")) << third.dump();
+    EXPECT_EQ(second.at("content"), third.at("content")); // both over the cached prompt (F272)
+
+    LogCapture lines;
+    Owned saved;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "ergo.bin", &saved.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const json saved_json = json::parse(saved.str());
+    Owned erased;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 0, nullptr, &erased.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    Owned restored;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "ergo.bin", &restored.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(json::parse(restored.str()).at("n_read").get<size_t>(), saved_json.at("n_written").get<size_t>())
+        << restored.str();
+    const json after_restore = answer();
+    lines.stop();
+    EXPECT_EQ(lines.count("context checkpoint(s) ("), 1) << "the save appended no checkpoints: " << lines.text();
+    EXPECT_EQ(lines.count("context checkpoint(s) from '"), 1) << "the restore read none: " << lines.text();
+    EXPECT_GE(timing(after_restore, "prompt_n"), 1) << after_restore.dump();
+    EXPECT_LE(timing(after_restore, "prompt_n"), 2) << after_restore.dump();
+    EXPECT_EQ(timing(after_restore, "cache_n") + timing(after_restore, "prompt_n"),
+              after_restore.at("tokens_evaluated").get<int>())
+        << after_restore.dump();
+    // two splits of the prompt, whose logits differ by rounding: compared by the probabilities (F272)
+    const std::vector<double> restored_probs = top_logprobs_of(after_restore);
+    const std::vector<double> third_probs = top_logprobs_of(third);
+    ASSERT_GE(restored_probs.size(), 3u) << after_restore.dump();
+    ASSERT_EQ(restored_probs.size(), third_probs.size());
+    for (size_t i = 0; i < 3; ++i) {
+        EXPECT_NEAR(restored_probs[i], third_probs[i], 1e-3) << i;
+    }
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove_all(dir, ignored);
+}
+
+TEST(CApiErgo, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
+    // The experts of a token are chosen from its own router scores whatever else is in the batch, and the
+    // sliding-window layers read the window from the batch or from the cache: the prompt evaluated whole and one
+    // token at a time (-ub 1) give the same answer and the same probabilities of its first token up to rounding.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::ergo(8, "jllama-c-api-ergo-ub"));
+    ASSERT_FALSE(path.empty());
+    const json request = {{"prompt", "Yellow paint on a long wall, how are you"},
+                          {"n_predict", 6},
+                          {"temperature", 0},
+                          {"n_probs", 3},
+                          {"ignore_eos", true},
+                          {"cache_prompt", false}};
+    std::vector<json> answers;
+    for (const std::vector<std::string> extra : {std::vector<std::string>{}, std::vector<std::string>{"-ub", "1"}}) {
+        jllama_model *model = load_tiny(path, extra);
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        Owned response;
+        ASSERT_EQ(jllama_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        answers.push_back(json::parse(response.str()));
+        jllama_model_free(model);
+    }
+    EXPECT_EQ(answers[0].at("content"), answers[1].at("content"));
+    const json &batched = answers[0].at("completion_probabilities").at(0).at("top_logprobs");
+    const json &stepped = answers[1].at("completion_probabilities").at(0).at("top_logprobs");
+    ASSERT_EQ(batched.size(), stepped.size());
+    for (size_t i = 0; i < batched.size(); ++i) {
+        EXPECT_EQ(batched[i].at("id"), stepped[i].at("id")) << i;
+        EXPECT_NEAR(batched[i].at("logprob").get<double>(), stepped[i].at("logprob").get<double>(), 1e-3) << i;
+    }
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiErgo, TheSlidingWindowLimitsWhatItsLayersSee) {
+    // The same weights with a window of 4 and of 512 (only the metadata differs): a prompt inside both windows
+    // gets the same probabilities, a longer one does not -- the sliding-window layers of the narrow model no
+    // longer see its beginning, while the full-attention layer between them does in both.
+    const std::string narrow = write_tiny_llama_gguf(tiny_model_spec::ergo(4, "jllama-c-api-ergo-w4"));
+    const std::string wide = write_tiny_llama_gguf(tiny_model_spec::ergo(512, "jllama-c-api-ergo-w512"));
+    ASSERT_FALSE(narrow.empty());
+    ASSERT_FALSE(wide.empty());
+    std::vector<std::vector<double>> got[2];
+    for (int w = 0; w < 2; ++w) {
+        jllama_model *model = load_tiny(w == 0 ? narrow : wide, {});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        got[w].push_back(domyn_first_logprobs(model, "Hi"));
+        got[w].push_back(domyn_first_logprobs(model, "Yellow paint on a long wall, how are you"));
+        jllama_model_free(model);
+    }
+    ASSERT_EQ(got[0][0].size(), 3u);
+    EXPECT_LT(max_difference(got[0][0], got[1][0]), 1e-5) << "a prompt inside both windows";
+    EXPECT_GT(max_difference(got[0][1], got[1][1]), 1e-3) << "a prompt longer than the narrow window";
+    std::error_code ignored;
+    std::filesystem::remove(narrow, ignored);
+    std::filesystem::remove(wide, ignored);
+}
+
+TEST(CApiErgo, TwoSlotsAtOnceAnswerAsEachAlone) {
+    // Two requests on two slots are decoded in one batch: their tokens are routed to the experts together, each
+    // sequence attends to its own KV rows of both caches (the sliding-window one and the full one).
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::ergo(8, "jllama-c-api-ergo-slots"));
+    ASSERT_FALSE(path.empty());
+    const std::vector<std::string> prompts = {"Hello there, how are you today", "Yellow paint, how are you today"};
+    const auto request = [](const std::string &prompt) {
+        return json{{"prompt", prompt}, {"n_predict", 4},     {"temperature", 0},
+                    {"n_probs", 3},     {"ignore_eos", true}, {"cache_prompt", false}}
+            .dump();
+    };
+    const auto logprobs = [](const Owned &response) {
+        std::vector<double> out;
+        const json steps = json::parse(response.str()).at("completion_probabilities");
+        for (size_t s = 0; s < steps.size(); ++s) {
+            for (const json &top : steps[s].at("top_logprobs")) {
+                out.push_back(top.at("logprob").get<double>());
+            }
+        }
+        return out;
+    };
+    std::vector<std::vector<double>> alone;
+    {
+        jllama_model *model = load_tiny(path, {"-c", "128"});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        for (const std::string &prompt : prompts) {
+            Owned response;
+            ASSERT_EQ(jllama_completions(model, request(prompt).c_str(), &response.s), JLLAMA_STATUS_OK)
+                << jllama_last_error();
+            alone.push_back(logprobs(response));
+        }
+        jllama_model_free(model);
+    }
+    ASSERT_EQ(alone[0].size(), 12u); // 4 steps of 3
+    ASSERT_EQ(alone[1].size(), 12u);
+    EXPECT_GT(max_difference(alone[0], alone[1]), 1e-3) << "the two prompts are answered with other probabilities";
+
+    jllama_model *model = load_tiny(path, {"-c", "128", "-np", "2"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    std::vector<Owned> together(prompts.size());
+    std::vector<jllama_status> status(prompts.size(), JLLAMA_STATUS_ERROR);
+    std::vector<std::thread> threads;
+    for (size_t i = 0; i < prompts.size(); ++i) {
+        threads.emplace_back(
+            [&, i]() { status[i] = jllama_completions(model, request(prompts[i]).c_str(), &together[i].s); });
+    }
+    for (auto &thread : threads) {
+        thread.join();
+    }
+    for (size_t p = 0; p < prompts.size(); ++p) {
+        ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p;
+        EXPECT_LT(max_difference(logprobs(together[p]), alone[p]), 1e-3) << "prompt " << p;
+    }
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiLoadErrors, AFailedLoadNamesTheLoadersReason) {
+    // llama_model_load() catches the loader's exception and only logs its message, so a failed load was
+    // "could not load model from given file path" whatever the file was; the engine keeps the reason the
+    // loader logged on the loading thread and appends it (jllama_last_error, a Java LlamaException).
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / ("jllama-c-api-load-errors-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir);
+    const std::string not_gguf = (dir / "not-a-model.gguf").string();
+    {
+        std::ofstream out(not_gguf, std::ios::binary);
+        out << "this is no GGUF file, only text that is long enough to have a header";
+    }
+    for (const bool vocab_only : {false, true}) {
+        SCOPED_TRACE(vocab_only ? "vocab only" : "model");
+        std::vector<std::string> extra;
+        if (vocab_only) {
+            extra.push_back("--vocab-only");
+        }
+        EXPECT_EQ(load_tiny(not_gguf, extra), nullptr);
+        const std::string error = jllama_last_error();
+        const std::string head = vocab_only ? "could not load tokenizer from given file path: "
+                                            : "could not load model from given file path: ";
+        EXPECT_EQ(error.rfind(head, 0), 0u) << error;
+        EXPECT_GT(error.size(), head.size()) << error;
+        EXPECT_EQ(error.find('\n'), std::string::npos) << error;
+    }
+    // the reason of one load is not the next one's: another file that does not load names its own reason,
+    // and a model that loads after a failure has no error
+    const std::string other = (dir / "another-file.gguf").string();
+    {
+        std::ofstream out(other, std::ios::binary);
+        out << "neither is this one, and it is long enough to have a header too";
+    }
+    EXPECT_EQ(load_tiny(other, {}), nullptr);
+    const std::string other_error = jllama_last_error();
+    EXPECT_NE(other_error.find("another-file.gguf"), std::string::npos) << other_error;
+    EXPECT_EQ(other_error.find("not-a-model.gguf"), std::string::npos) << other_error;
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-load-errors-ok");
+    jllama_model *model = load_tiny(path, {});
+    EXPECT_NE(model, nullptr) << jllama_last_error();
+    jllama_model_free(model);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::remove(path, ec);
+}
+
+TEST(CApiLoadErrors, AFailedLoadNamesItsReasonWhileAnotherThreadLoads) {
+    // The reason is kept by the process's llama logger. Every load used to run common_init(), which points
+    // that logger at common_log_default_callback, and the engine set its own again only at the start of its
+    // next load: while another thread was loading, a failed load on this one named no reason (769 of 1000
+    // tries, measured 2026-11-27). The other thread here loads in a loop -- mostly a file that is not there
+    // (a load that fails before the model), every eighth time the tiny model (a load that runs the fit's
+    // log scope, which saves and restores the logger) -- while this one fails to load a file that is no GGUF.
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() /
+                                      ("jllama-c-api-load-errors-threads-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir);
+    const std::string not_gguf = (dir / "not-a-model.gguf").string();
+    {
+        std::ofstream out(not_gguf, std::ios::binary);
+        out << "this is no GGUF file, only text that is long enough to have a header";
+    }
+    const std::string missing = (dir / "missing.gguf").string();
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-load-errors-threads");
+    ASSERT_FALSE(path.empty());
+    std::atomic<bool> stop{false};
+    std::atomic<int> other_loads{0};
+    std::thread other([&] {
+        for (int i = 0; !stop.load(); ++i) {
+            if (i % 8 == 7) {
+                jllama_model_free(load_tiny(path, {}));
+            } else {
+                load_tiny(missing, {"--vocab-only"});
+            }
+            other_loads.fetch_add(1);
+        }
+    });
+    // until the other thread has loaded 40 times (a loaded runner is slow; the bound is a minute) and this
+    // one at least 300 times
+    int without_reason = 0;
+    std::string first_without;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    for (int i = 0; (i < 300 || other_loads.load() < 40) && std::chrono::steady_clock::now() < deadline; ++i) {
+        EXPECT_EQ(load_tiny(not_gguf, {}), nullptr);
+        const std::string error = jllama_last_error();
+        if (error.find("not-a-model.gguf") == std::string::npos) {
+            if (without_reason++ == 0) {
+                first_without = error;
+            }
+        }
+    }
+    stop.store(true);
+    other.join();
+    EXPECT_GE(other_loads.load(), 40); // the other thread loaded while this one did
+    EXPECT_EQ(without_reason, 0) << "first message without the reason: " << first_without;
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::remove(path, ec);
+}
+
+TEST(CApiFp8Weights, AnFp8WeightNeedsItsScaleAndRunsWithIt) {
+    // b12818 (#28898): ggml's matmul takes the weight scales itself, and the two types whose values only mean
+    // something with a scale -- NVFP4 and FP8 E4M3 -- require one: a model with an FP8 weight but no
+    // "<matrix>.scale" is refused at load, naming the tensor and the missing scale ("re-convert the model"),
+    // where up to b12817 it loaded and computed with the unscaled values. With its scale (1 here, which
+    // leaves the weights as they are) the same file answers, and with 2 it answers differently -- the scale
+    // reaches the matmul. The process loads the next model after the refusal.
+    const std::string plain = write_tiny_llama_gguf("jllama-c-api-fp8-plain");
+    ASSERT_FALSE(plain.empty());
+    const std::string unscaled = with_fp8_weights(plain, "jllama-c-api-fp8-unscaled", false);
+    const std::string scaled = with_fp8_weights(plain, "jllama-c-api-fp8-scaled", true);
+    const std::string doubled = with_fp8_weights(plain, "jllama-c-api-fp8-doubled", true, 2.0f);
+    ASSERT_FALSE(unscaled.empty());
+    ASSERT_FALSE(scaled.empty());
+    ASSERT_FALSE(doubled.empty());
+    EXPECT_EQ(load_tiny(unscaled, {}), nullptr) << "an FP8 weight without its scale loaded";
+    const std::string error = jllama_last_error();
+    EXPECT_NE(error.find("requires a weight scale"), std::string::npos) << "[" << error << "]";
+    EXPECT_NE(error.find(".scale"), std::string::npos) << error;
+    const auto probs = [](const std::string &path) {
+        jllama_model *model = load_tiny(path, {});
+        EXPECT_NE(model, nullptr) << jllama_last_error();
+        if (model == nullptr) {
+            return std::vector<double>();
+        }
+        const std::vector<double> out = domyn_first_logprobs(model, "The quick brown fox");
+        jllama_model_free(model);
+        return out;
+    };
+    const std::vector<double> one = probs(scaled);
+    const std::vector<double> two = probs(doubled);
+    ASSERT_EQ(one.size(), 3u);
+    ASSERT_EQ(two.size(), 3u);
+    EXPECT_GT(max_difference(one, two), 1e-3) << "the scale did not reach the matmul";
+    // the FP8 model with scale 1 is the F32 model up to the rounding of the weights to FP8
+    EXPECT_LT(max_difference(one, probs(plain)), 0.5);
+    std::error_code ec;
+    for (const std::string &p : {plain, unscaled, scaled, doubled}) {
+        std::filesystem::remove(p, ec);
+    }
+}
+
+namespace {
+// What with_nvfp4_experts writes for the merged gate/up experts of an Inkling 2 GGUF.
+enum class Nvfp4Experts {
+    WITHOUT_SCALE, // NVFP4 of the weights, no "<matrix>.scale"
+    SCALED,        // NVFP4 of the weights, the scales as "<matrix>.scale", one value per expert
+    FOLDED,        // NVFP4 of the weights times their expert's scale, a scale of 1 for every expert
+    DEQUANTIZED,   // F32: the values SCALED holds, each times its expert's scale
+};
+
+// A copy of the Inkling 2 GGUF at `src` whose merged gate/up experts (blk.N.ffn_gate_up_exps.weight, n_embd x
+// 2 * n_ff x n_expert) are NVFP4, the layout conversion/inkling2.py writes since b12824 (#33062) for an NVFP4
+// checkpoint: the checkpoint's 4-bit values and UE4M3 block scales as they are, and each expert's outer scale
+// (amax / denominator) as a "<matrix>.scale" of one value per expert. The down experts stay F32, as the
+// converter dequantizes a matrix whose rows are not a multiple of 64 values (n_ff is 16 here). The weights are
+// multiplied by 4 first: every block scale is then a normal UE4M3 number, which a power-of-two factor moves
+// by its exponent alone, so SCALED and FOLDED hold the same values whenever the scales are powers of two.
+std::string with_nvfp4_experts(const std::string &src, const std::string &prefix, const std::vector<float> &scales,
+                               Nvfp4Experts mode) {
+    ggml_context *data = nullptr;
+    gguf_init_params params = {false, &data};
+    gguf_context *in = gguf_init_from_file(src.c_str(), params);
+    if (in == nullptr) {
+        return std::string();
+    }
+    gguf_context *out = gguf_init_empty();
+    gguf_set_kv(out, in);
+    ggml_init_params ip = {16u * 1024 * 1024, nullptr, false};
+    ggml_context *ctx = ggml_init(ip);
+    const std::string suffix = "ffn_gate_up_exps.weight";
+    bool ok = true;
+    for (int64_t i = 0; i < gguf_get_n_tensors(in); ++i) {
+        const std::string name = gguf_get_tensor_name(in, i);
+        ggml_tensor *t = ggml_get_tensor(data, name.c_str());
+        if (name.size() < suffix.size() || name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) {
+            gguf_add_tensor(out, t);
+            continue;
+        }
+        const int64_t n_per_row = t->ne[0];
+        const int64_t rows = t->ne[1];
+        const int64_t n_expert = t->ne[2];
+        const int64_t per_expert = n_per_row * rows;
+        const auto scale_of = [&](int64_t e) {
+            return static_cast<size_t>(e) < scales.size() ? scales[static_cast<size_t>(e)] : 1.0f;
+        };
+        std::vector<float> values(static_cast<const float *>(t->data),
+                                  static_cast<const float *>(t->data) + ggml_nelements(t));
+        for (int64_t e = 0; e < n_expert; ++e) {
+            const float factor = 4.0f * (mode == Nvfp4Experts::FOLDED ? scale_of(e) : 1.0f);
+            for (int64_t k = 0; k < per_expert; ++k) {
+                values[static_cast<size_t>(e * per_expert + k)] *= factor;
+            }
+        }
+        if (n_per_row % 64 != 0) { // NVFP4 blocks are 64 values; ggml_quantize_chunk would assert
+            ok = false;
+            break;
+        }
+        ggml_tensor *q = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, n_per_row, rows, n_expert);
+        ggml_quantize_chunk(GGML_TYPE_NVFP4, values.data(), q->data, 0, rows * n_expert, n_per_row, nullptr);
+        // every UE4M3 block scale (the first 4 bytes of a 36-byte block, exponent in bits 6..3) is 0 or normal,
+        // and not 15 (ggml's encoder saturates there): the exactness of a power-of-two scale rests on it
+        const auto *blocks = static_cast<const uint8_t *>(q->data);
+        for (size_t b = 0; b < ggml_nbytes(q) / 36; ++b) {
+            for (int sub = 0; sub < 4; ++sub) {
+                const uint8_t d = blocks[b * 36 + static_cast<size_t>(sub)];
+                const int exponent = (d >> 3) & 0xF;
+                if (d != 0 && (exponent == 0 || exponent == 15)) {
+                    std::fprintf(stderr, "%s: block %zu has the UE4M3 scale 0x%02x, which is not normal\n",
+                                 name.c_str(), b, d);
+                    ok = false;
+                }
+            }
+        }
+        const std::string base = name.substr(0, name.size() - std::string("weight").size());
+        if (mode == Nvfp4Experts::DEQUANTIZED) {
+            ggml_tensor *f = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_per_row, rows, n_expert);
+            ggml_get_type_traits(GGML_TYPE_NVFP4)->to_float(q->data, static_cast<float *>(f->data), ggml_nelements(f));
+            for (int64_t e = 0; e < n_expert; ++e) {
+                for (int64_t k = 0; k < per_expert; ++k) {
+                    static_cast<float *>(f->data)[e * per_expert + k] *= scale_of(e);
+                }
+            }
+            ggml_set_name(f, name.c_str());
+            gguf_add_tensor(out, f);
+            continue;
+        }
+        ggml_set_name(q, name.c_str());
+        gguf_add_tensor(out, q);
+        if (mode == Nvfp4Experts::WITHOUT_SCALE) {
+            continue;
+        }
+        ggml_tensor *sc = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, static_cast<int64_t>(scales.size()));
+        for (size_t e = 0; e < scales.size(); ++e) {
+            static_cast<float *>(sc->data)[e] = mode == Nvfp4Experts::FOLDED ? 1.0f : scales[e];
+        }
+        ggml_set_name(sc, (base + "scale").c_str());
+        gguf_add_tensor(out, sc);
+    }
+    static std::atomic<int> counter{0};
+    const std::string path =
+        (std::filesystem::temp_directory_path() /
+         (prefix + "-" + std::to_string(std::random_device{}()) + "-" + std::to_string(counter++) + ".gguf"))
+            .string();
+    ok = ok && gguf_write_to_file(out, path.c_str(), false);
+    gguf_free(out);
+    gguf_free(in);
+    ggml_free(ctx);
+    ggml_free(data);
+    return ok ? path : std::string();
+}
+} // namespace
+
+TEST(CApiInkling2, Nvfp4ExpertsWithAScalePerExpertAnswerAsTheirScaledWeights) {
+    // b12824 (#33062): conversion/inkling2.py no longer dequantizes the experts of an NVFP4 checkpoint to F32
+    // (unless asked for another type): it writes them as NVFP4 with each expert's outer scale as a per-expert
+    // "<matrix>.scale", which llama.cpp has applied inside MUL_MAT_ID since b12818 (#28898). Such a file
+    // has to load and compute what its weights times their expert's scale compute: without the scale it is
+    // refused by name (NVFP4 needs one), a scale with neither one value (a scale of the whole tensor) nor one
+    // per expert is refused (three for four experts), and with the scales {1, 2, 4, 8} (one per expert, so a
+    // mix-up of two experts shows) it answers bit for bit like the file whose experts hold the weights times
+    // those scales (a scale of 1 each), its first token close to the F32 file of the same values (the CPU
+    // multiplies NVFP4 with Q8_0 activations; only the first token, since after a greedy step that differs
+    // between two files the later ones compare different prompts; the top three values by rank), and its answer
+    // unlike the file whose experts are all scaled by 1. A factor the scaled and the folded file share -- a
+    // wrong decode of the UE4M3 block scales, one in the dot product -- cannot show here, and the comparison
+    // with the F32 file is too coarse for it: test_scaled_matmul.cpp holds ggml to the format itself.
+    const std::string plain = write_tiny_inkling2_gguf("jllama-c-api-inkling2-nvfp4-plain", 8, 64);
+    ASSERT_FALSE(plain.empty());
+    const std::vector<float> scales = {1.0f, 2.0f, 4.0f, 8.0f};
+    const std::vector<float> ones(scales.size(), 1.0f);
+    const std::string unscaled =
+        with_nvfp4_experts(plain, "jllama-c-api-inkling2-nvfp4-unscaled", scales, Nvfp4Experts::WITHOUT_SCALE);
+    const std::string short_scale =
+        with_nvfp4_experts(plain, "jllama-c-api-inkling2-nvfp4-short", {1.0f, 2.0f, 4.0f}, Nvfp4Experts::SCALED);
+    const std::string scaled =
+        with_nvfp4_experts(plain, "jllama-c-api-inkling2-nvfp4-scaled", scales, Nvfp4Experts::SCALED);
+    const std::string folded =
+        with_nvfp4_experts(plain, "jllama-c-api-inkling2-nvfp4-folded", scales, Nvfp4Experts::FOLDED);
+    const std::string reference =
+        with_nvfp4_experts(plain, "jllama-c-api-inkling2-nvfp4-f32", scales, Nvfp4Experts::DEQUANTIZED);
+    const std::string unit = with_nvfp4_experts(plain, "jllama-c-api-inkling2-nvfp4-ones", ones, Nvfp4Experts::SCALED);
+    for (const std::string &p : {unscaled, short_scale, scaled, folded, reference, unit}) {
+        ASSERT_FALSE(p.empty());
+    }
+
+    EXPECT_EQ(load_tiny(unscaled, {}), nullptr) << "NVFP4 experts without their scale loaded";
+    const std::string missing = jllama_last_error();
+    EXPECT_NE(missing.find("requires a weight scale"), std::string::npos) << missing;
+    EXPECT_NE(missing.find("ffn_gate_up_exps.scale"), std::string::npos) << missing;
+    EXPECT_EQ(load_tiny(short_scale, {}), nullptr) << "a scale of three values for four experts loaded";
+    const std::string wrong = jllama_last_error();
+    EXPECT_NE(wrong.find("per expert"), std::string::npos) << wrong;
+
+    const auto probs = [](const std::string &path) {
+        jllama_model *model = load_tiny(path, {"-c", "128"});
+        EXPECT_NE(model, nullptr) << jllama_last_error();
+        if (model == nullptr) {
+            return std::vector<double>();
+        }
+        Owned response;
+        EXPECT_EQ(jllama_completions(model, inkling2_request("Hello there, how are you today, my friend", 4).c_str(),
+                                     &response.s),
+                  JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        std::vector<double> out =
+            response.s != nullptr ? top_logprobs_of(json::parse(response.str())) : std::vector<double>();
+        jllama_model_free(model);
+        return out;
+    };
+    const std::vector<double> with_scales = probs(scaled);
+    ASSERT_EQ(with_scales.size(), 12u); // 4 steps of 3
+    for (double v : with_scales) {
+        EXPECT_TRUE(std::isfinite(v)) << v;
+    }
+    EXPECT_EQ(with_scales, probs(folded)) << "the per-expert scale is not what multiplying it into the weights gives";
+    const auto first_token = [](const std::vector<double> &v) {
+        return std::vector<double>(v.begin(), v.begin() + std::min<size_t>(3, v.size()));
+    };
+    const double to_f32 = max_difference(first_token(with_scales), first_token(probs(reference)));
+    // over every step: a greedy step that differs only makes the difference larger
+    const double to_ones = max_difference(with_scales, probs(unit));
+    std::printf("first token %.3g from the F32 values; %.3g from the scales of 1\n", to_f32, to_ones);
+    // the rounding of the activations to Q8_0 alone moves the first token by about 0.07
+    EXPECT_LT(to_f32, 0.3) << "NVFP4 experts and their F32 values";
+    EXPECT_GT(to_ones, 3 * to_f32) << "the scales do not reach the experts";
+
+    std::error_code ec;
+    for (const std::string &p : {plain, unscaled, short_scale, scaled, folded, reference, unit}) {
+        std::filesystem::remove(p, ec);
+    }
+}
+
+TEST(CApiYarn, ALlamaModelReadsTheYarnParametersOfItsFile) {
+    // b12746 (#33032): every architecture reads the YaRN parameters of its GGUF (rope.scaling.yarn_ext_factor,
+    // yarn_attn_factor, yarn_beta_fast, yarn_beta_slow); before, only some of them did, and a llama model
+    // ignored them. The random llama model with YaRN scaling (factor 4 over an original context of 16)
+    // and a prompt past that context: the file's extrapolation factor 0 changes the probabilities, and
+    // --yarn-ext-factor 1, the default, gives back those of the file without the key.
+    const auto write = [](const char *prefix, bool with_key) {
+        tiny_model_spec spec;
+        spec.prefix = prefix;
+        spec.n_ctx_train = 256;
+        spec.extra_str = {{"rope.scaling.type", "yarn"}};
+        spec.extra_f32 = {{"rope.scaling.factor", 4.0f}};
+        if (with_key) {
+            spec.extra_f32.push_back({"rope.scaling.yarn_ext_factor", 0.0f});
+        }
+        return write_tiny_llama_gguf(spec);
+    };
+    const std::string plain_path = write("jllama-c-api-yarn", false);
+    const std::string keyed_path = write("jllama-c-api-yarn-ext", true);
+    ASSERT_FALSE(plain_path.empty());
+    ASSERT_FALSE(keyed_path.empty());
+    const std::string prompt = "The quick brown fox jumps over the lazy dog, again and again and again.";
+    const auto probs = [&](const std::string &path, const std::vector<std::string> &extra) {
+        std::vector<std::string> args = {"-c", "256", "--yarn-orig-ctx", "16"};
+        args.insert(args.end(), extra.begin(), extra.end());
+        jllama_model *model = load_tiny(path, args);
+        EXPECT_NE(model, nullptr) << jllama_last_error();
+        if (model == nullptr) {
+            return std::vector<double>();
+        }
+        const std::vector<double> out = domyn_first_logprobs(model, prompt);
+        jllama_model_free(model);
+        return out;
+    };
+    const std::vector<double> plain = probs(plain_path, {});
+    const std::vector<double> keyed = probs(keyed_path, {});
+    const std::vector<double> overridden = probs(keyed_path, {"--yarn-ext-factor", "1"});
+    ASSERT_EQ(plain.size(), 3u);
+    EXPECT_GT(max_difference(plain, keyed), 1e-3) << "the file's yarn_ext_factor had no effect";
+    EXPECT_LT(max_difference(plain, overridden), 1e-5) << "--yarn-ext-factor did not override the file";
+    std::error_code ignored;
+    std::filesystem::remove(plain_path, ignored);
+    std::filesystem::remove(keyed_path, ignored);
 }
 
 TEST(CApiThreads, ALongPromptsEmbeddingLookupGivesTheSameAnswerOnOneAndOnFourThreads) {
@@ -5762,6 +7748,29 @@ TEST(CApiInterrupt, AnInterruptEndsAStreamInFlightAndRefusesANewOne) {
     std::filesystem::remove(path, ignored);
 }
 
+#ifndef __ANDROID__
+TEST(CApiInterrupt, AnInterruptedModelAttachesNoServer) {
+    // An attached server holds a user reference of the model for its worker's lifetime, and the
+    // model's free() waits for every user: an attach after jllama_model_interrupt started a server the
+    // host was about to free the model under, and the free waited for it until the server was stopped.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-interrupt-attach");
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    jllama_model_interrupt(model);
+    const char *argv[] = {"llama-server", "--host", "127.0.0.1", "--port", "0"};
+    jllama_server *server = nullptr;
+    EXPECT_EQ(jllama_server_start_attached(model, 5, argv, &server), JLLAMA_STATUS_INTERRUPTED);
+    EXPECT_EQ(server, nullptr);
+    if (server != nullptr) {
+        EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK) << jllama_last_error();
+    }
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+#endif
+
 namespace {
 // The process's LC_NUMERIC set to a locale with a decimal comma while it lives, as a JVM started in
 // such an environment leaves it; ok() is false when the machine has none.
@@ -5815,6 +7824,65 @@ TEST(CApiLocale, ANumberOfTheArgvIsReadWithADecimalPointUnderADecimalCommaLocale
     EXPECT_FLOAT_EQ(settings.at("temperature").get<float>(), 0.25f) << settings.dump();
     EXPECT_FLOAT_EQ(settings.at("top_p").get<float>(), 0.5f) << settings.dump();
     EXPECT_FLOAT_EQ(settings.at("repeat_penalty").get<float>(), 0.9f) << settings.dump();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiRequestAliases, RepetitionPenaltyIsAnAliasOfRepeatPenalty) {
+    // b12903 (#33439): a request may name the repetition penalty repetition_penalty, as Hugging Face's
+    // generation config and vLLM do; the schema ignored that key, so the penalty stayed off. The raw
+    // completion, the OpenAI completion and the chat path read the same schema.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-repetition-penalty");
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    Owned completion;
+    ASSERT_EQ(
+        jllama_completions(model, R"({"prompt":"Hello there","n_predict":2,"repetition_penalty":1.25})", &completion.s),
+        JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_FLOAT_EQ(json::parse(completion.str()).at("generation_settings").at("repeat_penalty").get<float>(), 1.25f)
+        << completion.str();
+    // the key upstream has always read is unchanged
+    Owned own;
+    ASSERT_EQ(jllama_completions(model, R"({"prompt":"Hello there","n_predict":2,"repeat_penalty":1.5})", &own.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_FLOAT_EQ(json::parse(own.str()).at("generation_settings").at("repeat_penalty").get<float>(), 1.5f)
+        << own.str();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+// load_model() hands back what the load computed -- the sampling defaults the file recommends
+// (general.sampling.*), the -inf biases on the end-of-generation tokens --ignore-eos asks for (the server stops
+// at such a token only through them) -- by assigning its parameters back to the caller's (upstream ends it with
+// params = params_base). The engine passed a copy and kept the values from before the load, which every request
+// and the attached server's routes read: the file's top_k never applied, and --ignore-eos at load did nothing.
+TEST(CApiLoadedParams, TheSamplingDefaultsOfTheFileAndTheBiasesOfIgnoreEosReachEveryRequest) {
+    tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-loaded-params";
+    spec.general_i32 = {{"general.sampling.top_k", 7}};
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"--ignore-eos"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    Owned completion;
+    ASSERT_EQ(jllama_completions(model, R"({"prompt":"Hello there","n_predict":2})", &completion.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const json settings = json::parse(completion.str()).at("generation_settings");
+    EXPECT_EQ(settings.at("top_k").get<int>(), 7) << settings.dump();
+    EXPECT_TRUE(settings.at("ignore_eos").get<bool>()) << settings.dump();
+    ASSERT_TRUE(settings.at("logit_bias").is_array()) << settings.dump();
+    EXPECT_FALSE(settings.at("logit_bias").empty()) << "no bias on the end-of-generation tokens: " << settings.dump();
+    // a request's own value still wins over the file's
+    Owned own;
+    ASSERT_EQ(jllama_completions(model, R"({"prompt":"Hello there","n_predict":2,"top_k":3})", &own.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(json::parse(own.str()).at("generation_settings").at("top_k").get<int>(), 3);
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
@@ -6085,6 +8153,52 @@ TEST(CApiSlotFiles, ASlidingWindowModelsSlotFileCarriesItsContextCheckpoints) {
 // ---------------------------------------------------------------------------
 
 #ifdef JLLAMA_HAS_NATIVE_SERVER
+TEST(CApiServer, StoppingAnEmbeddedServerLeavesAQuantizationOnAnotherThreadRunning) {
+    // The server's clean_up called llama_backend_free(), which frees ggml's quantization tables: a NativeServer
+    // stopped while an IQ2 quantization ran on another thread of the same process ended it (SIGSEGV in
+    // iq2_find_best_neighbour_cached, measured). patches/0053 leaves the host's backend alone.
+    tiny_model_spec spec = tiny_model_spec::wide(256, "jllama-c-api-server-quantize");
+    spec.n_layer = 1;
+    const std::string model = write_tiny_llama_gguf(spec);
+    const std::string imatrix = write_tiny_imatrix_gguf(spec);
+    ASSERT_FALSE(model.empty());
+    ASSERT_FALSE(imatrix.empty());
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / ("jllama-c-api-models-q-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir);
+    const std::string models_dir = dir.string();
+    std::atomic<bool> done{false};
+    std::atomic<int> quantized{0};
+    std::atomic<int> failed{0};
+    std::thread quantizer([&] {
+        const std::string out = model + ".iq2.gguf";
+        while (!done.load()) {
+            if (jllama_quantize_imatrix(model.c_str(), out.c_str(), /*IQ2_XXS*/ 19, 2, false, imatrix.c_str()) ==
+                JLLAMA_STATUS_OK) {
+                quantized++;
+            } else {
+                failed++;
+            }
+        }
+        std::remove(out.c_str());
+    });
+    const char *argv[] = {"llama-server", "--host", "127.0.0.1", "--port", "0", "--models-dir", models_dir.c_str()};
+    for (int round = 0; round < 6; ++round) {
+        jllama_server *server = nullptr;
+        ASSERT_EQ(jllama_server_start(7, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK) << jllama_last_error();
+    }
+    done.store(true);
+    quantizer.join();
+    EXPECT_GT(quantized.load(), 0);
+    EXPECT_EQ(failed.load(), 0) << jllama_last_error();
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+    std::filesystem::remove(model, ignored);
+    std::filesystem::remove(imatrix, ignored);
+}
+
 TEST(CApiServer, TheEmbeddedServerStartsInRouterModeAndStops) {
     const std::filesystem::path dir =
         std::filesystem::temp_directory_path() / ("jllama-c-api-models-" + std::to_string(std::random_device{}()));
@@ -6251,6 +8365,51 @@ struct AttachedServer {
     }
 };
 
+// The engine refuses a chat prompt that ends with its media before it posts a task
+// (CApiVisionTemplate); the server's own routes, which an attached or classic NativeServer serves,
+// tokenized it and then asserted on the empty batch (GGML_ASSERT(batch.size() > 0)) -- the process
+// ended at the request of any HTTP client. patches/0054 refuses it in process_mtmd_prompt.
+TEST(CApiVisionTemplateServer, AnHttpChatPromptThatEndsWithItsMediaIsRefusedAndTheServerGoesOn) {
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-vision-bare-template-server");
+    const std::string mmproj = write_tiny_mmproj_gguf();
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(mmproj.empty());
+    jllama_model *model = load_tiny(path, {"--mmproj", mmproj, "--jinja", "--chat-template",
+                                           "{% for m in messages %}{{ m['content'] }}{% endfor %}"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    {
+        AttachedServer server(model);
+        ASSERT_NE(server.server, nullptr);
+        httplib::Client client = server.client();
+        const json image_part = {{"type", "image_url"},
+                                 {"image_url", {{"url", std::string("data:image/png;base64,") + TINY_PNG_BASE64}}}};
+        const json ends_with_image = json{
+            {"messages",
+             json::array({json{{"role", "user"},
+                               {"content", json::array({json{{"type", "text"}, {"text", "look"}}, image_part})}}})},
+            {"max_tokens", 2},
+            {"temperature", 0}};
+        const auto refused = client.Post("/v1/chat/completions", ends_with_image.dump(), "application/json");
+        ASSERT_TRUE(refused) << "no answer: the server's process is gone";
+        EXPECT_EQ(refused->status, 400) << refused->body;
+        EXPECT_NE(refused->body.find("after its last media"), std::string::npos) << refused->body;
+        const json text_after =
+            json{{"messages",
+                  json::array({json{{"role", "user"},
+                                    {"content", json::array({json{{"type", "text"}, {"text", "look"}}, image_part,
+                                                             json{{"type", "text"}, {"text", " now"}}})}}})},
+                 {"max_tokens", 2},
+                 {"temperature", 0}};
+        const auto answered = client.Post("/v1/chat/completions", text_after.dump(), "application/json");
+        ASSERT_TRUE(answered);
+        EXPECT_EQ(answered->status, 200) << answered->body;
+    }
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(mmproj, ignored);
+}
+
 int status_of(const httplib::Result &res) { return res ? res->status : -1; }
 
 const httplib::Headers BEARER_SECRET = {{"Authorization", "Bearer jllama-attach-secret"}};
@@ -6299,6 +8458,21 @@ TEST_F(CApi, TheAttachedServerKeepsItsApiKeyAndItsCorsOriginsAndAnswersTheDisabl
         ASSERT_TRUE(post) << httplib::to_string(post.error());
         EXPECT_EQ(post->status, 403) << post->body;
     }
+    // b12901 (#33391): the background tasks of the shell tool have routes of their own, which a server
+    // without the built-in tools answers 403 like /tools (404 as routes nobody registered)
+    for (const char *path : {"/tools/tasks/events?conv_ids=c", "/tools/tasks/output?conv_id=c&id=1&from=0"}) {
+        SCOPED_TRACE(path);
+        const auto get = client.Get(path, BEARER_SECRET);
+        ASSERT_TRUE(get) << httplib::to_string(get.error());
+        EXPECT_EQ(get->status, 403) << get->body;
+    }
+    const auto moved =
+        client.Post("/tools/tasks", BEARER_SECRET, R"({"conv_id":"c","from_exec_id":1})", "application/json");
+    ASSERT_TRUE(moved) << httplib::to_string(moved.error());
+    EXPECT_EQ(moved->status, 403) << moved->body;
+    const auto deleted = client.Delete("/tools/tasks?conv_id=c&id=1", BEARER_SECRET);
+    ASSERT_TRUE(deleted) << httplib::to_string(deleted.error());
+    EXPECT_EQ(deleted->status, 403) << deleted->body;
 }
 
 TEST(CApiServer, TheEndpointTogglesOfTheAttachedServerAreTheModelsParameters) {
@@ -6329,6 +8503,37 @@ TEST(CApiServer, TheEndpointTogglesOfTheAttachedServerAreTheModelsParameters) {
     EXPECT_EQ(statuses(toggled, {}), opposite);
     EXPECT_EQ(statuses(toggled, {"--slots"}), opposite);
     jllama_model_free(toggled);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiServer, TheAttachedServerReportsTheUiAgentModeOfTheModel) {
+    // --ui-agent (b12724) turns the WebUI's agent mode on with nothing enabled on the server: the
+    // browser's own tools and the MCP servers the browser reaches itself. GET /props reports it as
+    // ui_agent; the attached frontend reads the model's parameters, like the endpoint toggles.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-attach-ui-agent");
+    ASSERT_FALSE(path.empty());
+    const auto ui_agent = [](jllama_model *model) {
+        AttachedServer attached(model);
+        EXPECT_NE(attached.server, nullptr);
+        httplib::Client client = attached.client();
+        const auto props = client.Get("/props");
+        EXPECT_TRUE(props) << httplib::to_string(props.error());
+        if (!props || props->status != 200) {
+            return std::string("no props");
+        }
+        const json j = json::parse(props->body);
+        return j.contains("ui_agent") ? j.at("ui_agent").dump() : std::string("missing");
+    };
+    jllama_model *plain = load_tiny(path, {});
+    ASSERT_NE(plain, nullptr) << jllama_last_error();
+    EXPECT_EQ(ui_agent(plain), "false");
+    jllama_model_free(plain);
+
+    jllama_model *agent = load_tiny(path, {"--ui-agent"});
+    ASSERT_NE(agent, nullptr) << jllama_last_error();
+    EXPECT_EQ(ui_agent(agent), "true");
+    jllama_model_free(agent);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -6646,6 +8851,25 @@ TEST(CApiRpc, AStopDoesNotReachTheServeStartedAfterIt) {
 }
 
 // A stop while nothing serves stays a no-op: it must not end the next serve as well.
+TEST(CApiRpc, ALoadWithAnUnreachableRpcServerFailsAsAServerStartDoes) {
+    // jllama_model_load answered every std::invalid_argument of the load as the caller's request
+    // (JLLAMA_STATUS_INVALID_REQUEST, an InvalidRequestException over JNI), the unreachable --rpc server
+    // among them, while jllama_server_start answers the same argv JLLAMA_STATUS_ERROR: an RPC server
+    // that does not answer is no request of anybody's
+    const std::vector<std::string> args = {"jllama", "-m", "/nonexistent/jllama-rpc.gguf", "--rpc", "127.0.0.1:1"};
+    std::vector<const char *> argv;
+    for (const auto &a : args) {
+        argv.push_back(a.c_str());
+    }
+    jllama_model *model = nullptr;
+    EXPECT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model),
+              JLLAMA_STATUS_ERROR);
+    EXPECT_EQ(model, nullptr);
+    EXPECT_NE(std::string(jllama_last_error()).find("127.0.0.1:1"), std::string::npos) << jllama_last_error();
+    EXPECT_EQ(jllama_model_load_video(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, nullptr, &model),
+              JLLAMA_STATUS_ERROR);
+}
+
 TEST(CApiRpc, AStopWhileNoServeRunsDoesNotStopTheNextOne) {
     ASSERT_EQ(jllama_rpc_server_stop(), JLLAMA_STATUS_OK);
     bool served = false;
@@ -7333,10 +9557,13 @@ TEST_F(CApiPocketTts, APackWithoutVoicesSpeaksWithoutOne) {
 // A random Qwen3-TTS pair (tiny_llama_gguf.hpp), in the layout of CI's real 12Hz-1.7B-Base pair: the
 // backbone samples the first code of a frame from its codec head, the code predictor the other three,
 // code2wav turns them into 1920 samples a frame at 24 kHz. Without a speaker encoder it clones no voice.
+// The backbone cannot end its speech, so every synthesis runs to its frame cap on every platform: with
+// an end of speech about as likely as a random code, a seeded synthesis could end early wherever the
+// rounding of the platform moved one draw (a 150-frame one ended at frame 86 on Windows arm64 and macOS).
 class CApiQwen3Tts : public ::testing::Test {
   protected:
     static void SetUpTestSuite() {
-        backbone() = jllama_test::write_tiny_qwen3tts_gguf();
+        backbone() = jllama_test::write_tiny_qwen3tts_gguf("jllama-qwen3tts", false);
         mmproj() = jllama_test::write_tiny_qwen3tts_mmproj_gguf();
         ASSERT_FALSE(backbone().empty());
         ASSERT_FALSE(mmproj().empty());
@@ -8030,6 +10257,90 @@ TEST_F(CApiLfm3Audio, TheTranscriptionRouteAsksTheLfm3AsrPromptInTheLanguage) {
         << answer.str();
 }
 
+TEST(CApiQwen3Asr, TheTranscriptionRoutePutsTheContextIntoTheSystemTurnAndTheClipAloneIntoTheUserTurn) {
+    // b12864 (#33135): a Qwen3-ASR template (it marks the transcript with <asr_text>) gets its own ASR
+    // preset -- the request's `prompt` (context such as names or hotwords) is the system turn, the user
+    // turn is the clip alone, and the language is left to the model. Before, it got the generic preset:
+    // the user turn "<prompt> (language: de)" or "Transcribe audio to text" before the clip, no system
+    // turn. The route's text is the chat answer to exactly the messages the preset makes.
+    tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-qwen3asr";
+    spec.n_ctx_train = 1024;
+    const std::string path = write_tiny_llama_gguf(spec);
+    const std::string mmproj = write_tiny_qwen3a_mmproj_gguf("jllama-mmproj-qwen3asr");
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(mmproj.empty());
+    const std::string tmpl = "{%- for m in messages -%}<{{ m.role }}>"
+                             "{%- if m.content is string -%}{{ m.content }}"
+                             "{%- else -%}{%- for p in m.content -%}{{ p.text }}{%- endfor -%}{%- endif -%}"
+                             "</{{ m.role }}>{%- endfor -%}"
+                             "{%- if add_generation_prompt -%}<assistant>language German<asr_text>{%- endif -%}";
+    // no host-memory prompt cache: an erased slot starts empty, so every prompt below is evaluated whole
+    jllama_model *model = load_tiny(path, {"--mmproj", mmproj, "-c", "1024", "-b", "1024", "-ub", "1024", "--cache-ram",
+                                           "0", "--chat-template", tmpl});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    std::vector<float> tone(16000);
+    for (size_t i = 0; i < tone.size(); ++i) {
+        tone[i] = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 16000.0f);
+    }
+    const std::vector<uint8_t> wav = jllama_tts::pcm_to_wav16_bytes(tone, 16000);
+    const json audio_part = {{"type", "input_audio"}, {"input_audio", {{"data", base64_of(wav)}, {"format", "wav"}}}};
+    // the chat answer and the prompt tokens of the messages the preset should make
+    const auto chat = [&](const json &messages) {
+        const json body = {{"messages", messages}, {"temperature", 0}, {"max_tokens", 6}, {"cache_prompt", false}};
+        Owned answer;
+        EXPECT_EQ(jllama_chat_completions(model, body.dump().c_str(), &answer.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        if (answer.s == nullptr) {
+            return std::make_pair(std::string(), -1);
+        }
+        const json j = json::parse(answer.str());
+        return std::make_pair(j.at("choices").at(0).at("message").at("content").get<std::string>(),
+                              j.at("usage").at("prompt_tokens").get<int>());
+    };
+    std::string with_context;
+    std::string without_context;
+    {
+        AttachedServer attached(model);
+        ASSERT_NE(attached.server, nullptr);
+        httplib::Client client("127.0.0.1", attached.port);
+        client.set_read_timeout(std::chrono::seconds(60));
+        const auto transcribe = [&](const char *prompt) {
+            httplib::UploadFormDataItems items = {
+                {"file", std::string(wav.begin(), wav.end()), "clip.wav", "audio/wav"},
+                {"language", "de", "", ""},
+                {"temperature", "0", "", ""},
+                {"max_tokens", "6", "", ""},
+            };
+            Owned erased; // the form has no boolean for cache_prompt: start from an empty slot instead
+            EXPECT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 0, nullptr, &erased.s), JLLAMA_STATUS_OK)
+                << jllama_last_error();
+            if (*prompt != 0) {
+                items.push_back({"prompt", prompt, "", ""});
+            }
+            const auto response = client.Post("/v1/audio/transcriptions", items);
+            if (!response || response->status != 200) {
+                ADD_FAILURE() << (response ? response->body : httplib::to_string(response.error()));
+                return std::string();
+            }
+            return json::parse(response->body).at("text").get<std::string>();
+        };
+        with_context = transcribe("Names: Ada Lovelace");
+        without_context = transcribe("");
+    }
+    const auto expected_with = chat(json::array({{{"role", "system"}, {"content", "Names: Ada Lovelace"}},
+                                                 {{"role", "user"}, {"content", json::array({audio_part})}}}));
+    const auto expected_without = chat(json::array({{{"role", "user"}, {"content", json::array({audio_part})}}}));
+    EXPECT_EQ(with_context, expected_with.first);
+    EXPECT_EQ(without_context, expected_without.first);
+    // the two layouts are not the same prompt, so the comparison above can tell them apart
+    EXPECT_NE(expected_with.second, expected_without.second);
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(mmproj, ignored);
+}
+
 TEST(CApiAudio, AStreamedTranscriptionCarriesTheTranscriptAndNotTheReasoning) {
     // b12597 (#32571): the streamed deltas of /v1/audio/transcriptions are the parsed content of the
     // answer, as the final event's text is; a reasoning part (Qwen3-ASR's "language ..." prefix) is not
@@ -8629,6 +10940,45 @@ TEST(CApiTinyVoca, EachSentenceEndedByEosIsOneSegment) {
     EXPECT_NE(slow.speak("h \xC9\x99 l o\xCA\x8A l", &wav), JLLAMA_STATUS_OK) << "8 tokens of 400 frames";
     EXPECT_EQ(slow.speak("h <eos> \xC9\x99 <eos>", &wav), JLLAMA_STATUS_OK) << jllama_last_error();
     EXPECT_EQ(wav_samples(wav), 6u * 400 * 256) << "two sentences of three tokens, each below the limit";
+}
+
+TEST(CApiTinyVoca, APipelinesRefusalNamesItsReasonAndReachesTheLogCallback) {
+    // A pipeline refuses inside libmtmd, which logs the reason and reports a bare failure of the call
+    // (tiny-voca's speed range, b12497; b13013's limits, "split the text or raise the speed"). The TTS engine
+    // points libmtmd's logger at common_log and names the error line of the synthesis in its message: before,
+    // a process that only speaks printed the line to stderr, past the log callback, and the caller read only
+    // "failed to read generated audio output".
+    LogCapture log;
+    TinyVocaPair pair("", 3, 1.0f, 0);
+    ASSERT_NE(pair.tts, nullptr);
+    std::vector<unsigned char> wav;
+    EXPECT_EQ(pair.speak(TINY_VOCA_HELLO, &wav, 5.0f), JLLAMA_STATUS_ERROR);
+    const std::string error = jllama_last_error();
+    EXPECT_NE(error.find("speed must be between 0.25 and 4"), std::string::npos) << error;
+    EXPECT_EQ(pair.speak(TINY_VOCA_HELLO, &wav), JLLAMA_STATUS_OK) << jllama_last_error();
+    log.stop();
+    EXPECT_NE(log.text().find("speed must be between 0.25 and 4"), std::string::npos) << log.text();
+}
+
+TEST(CApiTinyVoca, ARefusalNamesItsReasonAfterAnotherModelWasLoaded) {
+    // llama.cpp's server_context points libmtmd's logger at common_log_default_callback whenever one is
+    // constructed -- every model load, a vocab-only one included -- which replaced the TTS engine's logger and
+    // its capture: the next synthesis named no reason. The engine sets its logger before every synthesis.
+    TinyVocaPair pair("", 3, 1.0f, 0);
+    ASSERT_NE(pair.tts, nullptr);
+    tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-tiny-voca-other";
+    const std::string other = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(other.empty());
+    jllama_model *model = load_tiny(other, {"--vocab-only"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    std::vector<unsigned char> wav;
+    EXPECT_EQ(pair.speak(TINY_VOCA_HELLO, &wav, 5.0f), JLLAMA_STATUS_ERROR);
+    const std::string error = jllama_last_error();
+    EXPECT_NE(error.find("speed must be between 0.25 and 4"), std::string::npos) << error;
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(other, ignored);
 }
 
 TEST(CApiTinyVoca, AVoiceChangesTheAudioAndAnUnknownOneIsRefused) {
@@ -9997,6 +12347,119 @@ TEST_F(CApi, FinetuneTrainsTheRandomModelAndRefusesABadConfig) {
     std::filesystem::remove(out, ec);
 }
 
+// The trained model written over the model it was trained from destroyed the base model (the output was removed
+// and saved anew, the training run reported success), and over the corpus the corpus. Both refused before the
+// run.
+TEST_F(CApi, FinetuneRefusesToWriteOverTheModelItTrainsAndOverItsCorpus) {
+    const std::string model = path_ + ".train-same.gguf";
+    std::error_code ec;
+    std::filesystem::copy_file(path_, model, std::filesystem::copy_options::overwrite_existing, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    const std::string before = file_contents(model);
+    std::string corpus;
+    for (int i = 0; i < 16; ++i) {
+        corpus += "the quick brown fox jumps over the lazy dog. ";
+    }
+    const json config = {{"model_path", model}, {"training_text", corpus}, {"output_path", model},
+                         {"epochs", 1},         {"learning_rate", 1e-4},   {"n_ctx", 64},
+                         {"n_gpu_layers", 0},   {"val_split", 0.0}};
+    EXPECT_EQ(jllama_finetune(config.dump().c_str()), JLLAMA_STATUS_ERROR);
+    EXPECT_NE(std::string(jllama_last_error()).find("is the model being trained"), std::string::npos)
+        << jllama_last_error();
+    EXPECT_EQ(file_contents(model), before) << "the base model was changed";
+    const std::string text = path_ + ".train-same.txt";
+    write_bytes(text, corpus);
+    json from_file = config;
+    from_file.erase("training_text");
+    from_file["training_file"] = text;
+    from_file["output_path"] = text;
+    EXPECT_EQ(jllama_finetune(from_file.dump().c_str()), JLLAMA_STATUS_ERROR);
+    EXPECT_NE(std::string(jllama_last_error()).find("is the training file"), std::string::npos) << jllama_last_error();
+    EXPECT_EQ(file_contents(text), corpus) << "the corpus was changed";
+    std::filesystem::remove(model, ec);
+    std::filesystem::remove(text, ec);
+}
+
+#ifndef _WIN32
+namespace {
+
+// Whether a file size limit of `limit` bytes makes a longer write fail in a child of this process (with
+// SIGXFSZ ignored, as the tests below do); a run under an emulator may not apply it.
+bool file_size_limit_takes(const std::string &probe_path, rlim_t limit) {
+    const pid_t pid = fork();
+    if (pid == 0) {
+        signal(SIGXFSZ, SIG_IGN);
+        rlimit l{};
+        l.rlim_cur = l.rlim_max = limit;
+        if (setrlimit(RLIMIT_FSIZE, &l) != 0) {
+            _exit(2);
+        }
+        std::FILE *f = std::fopen(probe_path.c_str(), "wb");
+        if (f == nullptr) {
+            _exit(3);
+        }
+        const std::string bytes(static_cast<size_t>(limit) * 2, 'x');
+        const size_t written = std::fwrite(bytes.data(), 1, bytes.size(), f);
+        const bool failed = std::fflush(f) != 0 || written != bytes.size();
+        std::fclose(f);
+        _exit(failed ? 0 : 1);
+    }
+    int status = 0;
+    const bool takes = pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    std::error_code ec;
+    std::filesystem::remove(probe_path, ec);
+    return takes;
+}
+
+} // namespace
+
+// A save the file system cut short -- a full disk, a file size limit -- was reported as a success: the saver drops
+// gguf_write_to_file's false, the partial file passed the check for an empty one, and the file of that name that
+// was there before had been removed before the save. The trained model is written next to the output, checked to
+// be whole and renamed over it; under a file size limit below the model's size the run fails by name and the old
+// file stays.
+TEST_F(CApi, ATrainedModelTheFileSystemCutsShortFailsTheRunAndKeepsTheOldFile) {
+    std::error_code ec;
+    const auto model_size = static_cast<rlim_t>(std::filesystem::file_size(path_, ec));
+    ASSERT_FALSE(ec) << ec.message();
+    const rlim_t limit = model_size / 2;
+    if (!file_size_limit_takes(path_ + ".fsize-probe", limit)) {
+        GTEST_SKIP() << "a file size limit does not take here";
+    }
+    const std::string out = path_ + ".fsize-trained.gguf";
+    write_bytes(out, "an older file of that name");
+    std::string corpus;
+    for (int i = 0; i < 16; ++i) {
+        corpus += "the quick brown fox jumps over the lazy dog. ";
+    }
+    const json config = {{"model_path", path_}, {"training_text", corpus}, {"output_path", out},
+                         {"epochs", 1},         {"learning_rate", 1e-4},   {"n_ctx", 64},
+                         {"n_gpu_layers", 0},   {"val_split", 0.0}};
+    const std::string config_text = config.dump();
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    const auto child = [&]() {
+        signal(SIGXFSZ, SIG_IGN);
+        rlimit l{};
+        l.rlim_cur = l.rlim_max = limit;
+        if (setrlimit(RLIMIT_FSIZE, &l) != 0) {
+            std::_Exit(2);
+        }
+        const jllama_status status = jllama_finetune(config_text.c_str());
+        const std::string error = jllama_last_error();
+        const bool kept = file_contents(out) == "an older file of that name";
+        std::fprintf(stderr, "finetune: %d %s | old file kept: %d | leftovers: %zu\n", static_cast<int>(status),
+                     error.c_str(), kept ? 1 : 0, leftovers_of(out).size());
+        std::_Exit(status == JLLAMA_STATUS_ERROR &&
+                           error.find("could not write the trained model") != std::string::npos && kept &&
+                           leftovers_of(out).empty()
+                       ? 0
+                       : 1);
+    };
+    EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "could not write the trained model");
+    std::filesystem::remove(out, ec);
+}
+#endif
+
 namespace {
 
 // The tensors of a GGUF file, name -> data.
@@ -10074,6 +12537,188 @@ TEST_F(CApi, FinetuneChangesTheWeightsWithEitherOptimizerAndWithAValidationSplit
         std::error_code ec;
         std::filesystem::remove(out, ec);
     }
+}
+
+namespace {
+
+// The tensors of a trained file whose bytes are the input's, by name.
+std::vector<std::string> finetune_unchanged(const std::string &model, json config) {
+    const auto input = gguf_tensor_bytes(model);
+    const std::string out = model + ".unchanged.gguf";
+    config["model_path"] = model;
+    config["output_path"] = out;
+    config["training_text"] = training_corpus(24);
+    config["epochs"] = 1;
+    config["learning_rate"] = 1e-3;
+    config["n_gpu_layers"] = 0;
+    config["val_split"] = 0.0;
+    std::vector<std::string> unchanged;
+    if (jllama_finetune(config.dump().c_str()) != JLLAMA_STATUS_OK) {
+        ADD_FAILURE() << jllama_last_error();
+        return unchanged;
+    }
+    const auto output = gguf_tensor_bytes(out);
+    std::error_code ec;
+    std::filesystem::remove(out, ec);
+    EXPECT_EQ(output.size(), input.size());
+    for (const auto &tensor : input) {
+        const auto it = output.find(tensor.first);
+        if (it == output.end()) {
+            ADD_FAILURE() << tensor.first << " is missing from the trained file";
+        } else if (it->second == tensor.second) {
+            unchanged.push_back(tensor.first);
+        }
+    }
+    return unchanged;
+}
+
+std::string joined_names(const std::vector<std::string> &names) {
+    std::string out;
+    for (const std::string &name : names) {
+        out += " " + name;
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_F(CApi, FinetuneTrainsTheKeyAndValueProjections) {
+    // Since upstream #28520 the attention of a training step reads the keys and values of the step only
+    // when one ubatch is the whole context; otherwise it reads them back from the KV cache, through
+    // which no gradient flows. llama.cpp capped the batch at the n_ctx asked for (64) before it rounded
+    // the context up to 256, and kept a ubatch of 512 below a larger one, so only a context of 256 or 512
+    // trained attn_k and attn_v: the trainer passes the rounded context and makes it the batch and the ubatch.
+    // Measured red before (opt_init: "n_ubatch (64) != n_ctx (256), the K and V projections will not
+    // receive gradients", the four projections byte for byte the input's).
+    const auto projections = [](const std::vector<std::string> &names) {
+        std::vector<std::string> kv;
+        for (const std::string &name : names) {
+            if (name.find("attn_k.") != std::string::npos || name.find("attn_v.") != std::string::npos) {
+                kv.push_back(name);
+            }
+        }
+        return kv;
+    };
+    for (const int n_ctx : {64, 0}) { // 0 is the model's trained context (128)
+        SCOPED_TRACE(n_ctx);
+        const auto unchanged = finetune_unchanged(path_, {{"n_ctx", n_ctx}});
+        EXPECT_TRUE(projections(unchanged).empty()) << "unchanged:" << joined_names(unchanged);
+    }
+    // a ubatch below the context is the caller's choice: less memory, and no gradient for K and V
+    const auto smaller = finetune_unchanged(path_, {{"n_ctx", 64}, {"n_ubatch", 32}});
+    EXPECT_EQ(projections(smaller).size(), 4u) << "unchanged:" << joined_names(smaller);
+}
+
+TEST_F(CApi, FinetuneRefusesABatchThatDoesNotDivideTheContextAndTheProcessGoesOn) {
+    // llama_context::opt_init asserts that the batch divides the context and the ubatch the batch, which
+    // ended the process (a batch of 100 in a context of 256 or 512, measured as an abort before the check).
+    const std::string out = path_ + ".refused-batch.gguf";
+    std::error_code ec;
+    std::filesystem::remove(out, ec);
+    const auto finetune = [&out](int n_ctx, int n_batch, int n_ubatch) {
+        const json config = {{"model_path", path_},   {"training_text", training_corpus(24)},
+                             {"output_path", out},    {"epochs", 1},
+                             {"learning_rate", 1e-4}, {"n_ctx", n_ctx},
+                             {"n_batch", n_batch},    {"n_ubatch", n_ubatch},
+                             {"n_gpu_layers", 0},     {"val_split", 0.0}};
+        return jllama_finetune(config.dump().c_str());
+    };
+    EXPECT_EQ(finetune(256, 100, 0), JLLAMA_STATUS_ERROR);
+    EXPECT_NE(std::string(jllama_last_error()).find("n_batch 100 must divide the training context of 256"),
+              std::string::npos)
+        << jllama_last_error();
+    EXPECT_FALSE(std::filesystem::exists(out));
+    EXPECT_EQ(finetune(64, 0, 48), JLLAMA_STATUS_ERROR); // the context and the batch are 256
+    EXPECT_NE(std::string(jllama_last_error()).find("n_ubatch 48 must divide n_batch 256"), std::string::npos)
+        << jllama_last_error();
+    EXPECT_FALSE(std::filesystem::exists(out));
+    // sizes that divide train, and a batch larger than the context is capped at it as before
+    EXPECT_EQ(finetune(64, 1024, 128), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_TRUE(std::filesystem::exists(out));
+    std::filesystem::remove(out, ec);
+}
+
+TEST_F(CApi, FinetuneRefusesAConfigurationItCannotRunAndTheProcessGoesOn) {
+    // A learning rate of 0 or below and a weight decay outside [0, 1] reached the first optimizer step and ended
+    // the process there (GGML_ASSERT(opt_pars.adamw.alpha > 0.0f) and the weight-decay bounds in ggml_opt_eval,
+    // for SGD too); a negative batch size counted as unset, both corpora read the file and dropped the text,
+    // neither one complained about too few tokens. Each is refused by name before anything is loaded.
+    const std::string out = path_ + ".refused-config.gguf";
+    std::error_code ec;
+    std::filesystem::remove(out, ec);
+    const std::filesystem::path corpus_file = std::filesystem::path(path_ + ".corpus.txt");
+    {
+        std::ofstream f(corpus_file, std::ios::binary);
+        f << training_corpus(24);
+    }
+    const auto finetune = [&out](json changes) {
+        json config = {{"model_path", path_},   {"training_text", training_corpus(24)},
+                       {"output_path", out},    {"epochs", 1},
+                       {"learning_rate", 1e-4}, {"n_ctx", 64},
+                       {"n_gpu_layers", 0},     {"val_split", 0.0}};
+        for (auto it = changes.begin(); it != changes.end(); ++it) {
+            if (it.value().is_null()) {
+                config.erase(it.key());
+            } else {
+                config[it.key()] = it.value();
+            }
+        }
+        const jllama_status status = jllama_finetune(config.dump().c_str());
+        return std::make_pair(status, std::string(status == JLLAMA_STATUS_OK ? "" : jllama_last_error()));
+    };
+    const std::vector<std::pair<json, std::string>> refusals = {
+        {{{"learning_rate", 0.0}}, "learning_rate must be a finite number above 0"},
+        {{{"learning_rate", -1e-4}}, "learning_rate must be a finite number above 0"},
+        {{{"learning_rate", 0.0}, {"optimizer", 1}}, "learning_rate must be a finite number above 0"},
+        {{{"weight_decay", -0.1}}, "weight_decay must be in [0, 1]"},
+        {{{"weight_decay", 2.0}}, "weight_decay must be in [0, 1]"},
+        {{{"n_batch", -5}}, "n_batch must not be negative"},
+        {{{"n_ubatch", -7}}, "n_ubatch must not be negative"},
+        {{{"n_ctx", std::numeric_limits<int>::max()}}, "n_ctx must be in [0, 2147483392]"},
+        {{{"training_file", corpus_file.string()}}, "not both"},
+        {{{"training_text", nullptr}}, "no training corpus"},
+        // a decay llama.cpp's lr_opt halves infinitely often per epoch: the first rate was NaN and the
+        // process ended in ggml_opt_eval (GGML_ASSERT alpha > 0)
+        {{{"lr_min", 1.4e-45}}, "give a learning rate schedule that is not finite"},
+        {{{"lr_min", 1e-6}, {"decay_epochs", 1e-39}}, "give a learning rate schedule that is not finite"},
+        // numbers are written with %g: std::to_string printed -1e-07 as -0.000000
+        {{{"learning_rate", -1e-7}}, "was -1e-07"},
+        // an empty model path was named only by the load, as a model of no name; a directory as the model
+        // or as the corpus failed later with a message without the field (basic_filebuf::underflow)
+        {{{"model_path", ""}}, "model_path is required"},
+        {{{"model_path", std::filesystem::temp_directory_path().string()}}, "is no file"},
+        {{{"training_text", nullptr}, {"training_file", std::filesystem::temp_directory_path().string()}},
+         "training file"},
+    };
+    for (const auto &[changes, reason] : refusals) {
+        SCOPED_TRACE(changes.dump());
+        const auto [status, error] = finetune(changes);
+        EXPECT_EQ(status, JLLAMA_STATUS_ERROR);
+        EXPECT_NE(error.find(reason), std::string::npos) << error;
+        EXPECT_FALSE(std::filesystem::exists(out));
+    }
+    // and the bounds train: a weight decay of 1, the file as the only corpus
+    EXPECT_EQ(finetune({{"weight_decay", 1.0}}).first, JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_TRUE(std::filesystem::exists(out));
+    std::filesystem::remove(out, ec);
+    EXPECT_EQ(finetune({{"training_text", nullptr}, {"training_file", corpus_file.string()}}).first, JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_TRUE(std::filesystem::exists(out));
+    std::filesystem::remove(out, ec);
+    std::filesystem::remove(corpus_file, ec);
+}
+
+// DISABLED: a machine check of a known defect (TODO.md, "Fine-tuning does not train the token
+// embedding"). llama.cpp leaves token_embd.weight out of the trained parameters on purpose
+// (llama_set_param in src/llama-context.cpp: `return; // FIXME`, since #10544), so a fine-tuned model
+// keeps the embedding it had. Red today and kept registered so it can be run on demand -- which is
+// also how a bump finds out that upstream has changed it:
+//   jllama_test --gtest_also_run_disabled_tests --gtest_filter='CApi.DISABLED_FinetuneTrainsEveryWeight*'
+// Once it passes, drop the prefix and the TODO entry.
+TEST_F(CApi, DISABLED_FinetuneTrainsEveryWeightIncludingTheTokenEmbedding) {
+    const auto unchanged = finetune_unchanged(path_, {{"n_ctx", 64}});
+    EXPECT_TRUE(unchanged.empty()) << unchanged.size()
+                                   << " tensors were written back unchanged:" << joined_names(unchanged);
 }
 
 TEST_F(CApi, FinetuneRefusesACorpusShorterThanOneTrainingWindowAndASplitWithoutTrainingData) {
@@ -11593,6 +14238,88 @@ TEST(CApiBert, AnEncoderEmbedsWithEveryPoolingTypeAndItsOwnByDefault) {
     std::filesystem::remove(path, ec);
 }
 
+TEST(CApiBert, ADenseProjectionMapsTheEmbeddingToItsOutputWidth) {
+    // b12863 (#33280): a BERT whose Sentence Transformers model ends in a dense projection (2_Dense,
+    // no bias, identity activation) carries it as dense_2.weight with bert.embedding_length_out, and
+    // llama.cpp applies it after the pooling (build_dense_out), or to every token's row without one.
+    // Until then the tensor was one too many and the model did not load. The two models below share
+    // every other weight, so the projected rows are the plain rows times W -- the pooled ones then
+    // normalized again, as the server normalizes every pooled row (embd_normalize 2).
+    constexpr int OUT = 24;
+    const std::string plain_path = write_tiny_bert_gguf(false, 2, "jllama-bert-plain");
+    const std::string dense_path = write_tiny_bert_gguf(false, 2, "jllama-bert-dense", nullptr, OUT);
+    ASSERT_FALSE(plain_path.empty());
+    ASSERT_FALSE(dense_path.empty());
+    // W as the file stores it: ne0 = 32 (the input), ne1 = OUT; out[j] = sum_i W[j * 32 + i] * in[i]
+    std::vector<float> w;
+    {
+        ggml_context *data = nullptr;
+        gguf_init_params params = {false, &data};
+        gguf_context *g = gguf_init_from_file(dense_path.c_str(), params);
+        ASSERT_NE(g, nullptr);
+        const ggml_tensor *t = ggml_get_tensor(data, "dense_2.weight");
+        ASSERT_NE(t, nullptr);
+        ASSERT_EQ(t->type, GGML_TYPE_F32);
+        ASSERT_EQ(t->ne[0], 32);
+        ASSERT_EQ(t->ne[1], OUT);
+        w.assign(static_cast<const float *>(t->data), static_cast<const float *>(t->data) + 32 * OUT);
+        gguf_free(g);
+        ggml_free(data);
+    }
+    const auto project = [&](const json &row) {
+        std::vector<double> out(OUT, 0.0);
+        for (int j = 0; j < OUT; ++j) {
+            for (int i = 0; i < 32; ++i) {
+                out[j] += static_cast<double>(w[static_cast<size_t>(j) * 32 + i]) * row.at(i).get<double>();
+            }
+        }
+        return out;
+    };
+    const std::string text = "hello there world";
+    for (const char *pooling : {"none", "mean", "cls"}) {
+        SCOPED_TRACE(std::string("--pooling ") + pooling);
+        jllama_model *plain = load_tiny(plain_path, {"--embedding", "--pooling", pooling});
+        ASSERT_NE(plain, nullptr) << jllama_last_error();
+        jllama_model *dense = load_tiny(dense_path, {"--embedding", "--pooling", pooling});
+        ASSERT_NE(dense, nullptr) << jllama_last_error();
+        Owned meta;
+        ASSERT_EQ(jllama_model_meta(dense, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+        EXPECT_EQ(json::parse(meta.str()).value("n_embd", 0), 32) << meta.str();
+        EXPECT_EQ(json::parse(meta.str()).value("n_embd_out", 0), OUT) << meta.str();
+        Owned plain_meta;
+        ASSERT_EQ(jllama_model_meta(plain, &plain_meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+        EXPECT_EQ(json::parse(plain_meta.str()).value("n_embd_out", 0), 32) << plain_meta.str();
+        const std::vector<std::string> plain_rows = embedding_rows(plain, text, 32);
+        const std::vector<std::string> dense_rows = embedding_rows(dense, text, OUT);
+        ASSERT_EQ(plain_rows.size(), dense_rows.size());
+        ASSERT_FALSE(plain_rows.empty());
+        const bool pooled = std::string(pooling) != "none";
+        for (size_t r = 0; r < plain_rows.size(); ++r) {
+            std::vector<double> expected = project(json::parse(plain_rows[r]));
+            if (pooled) {
+                double norm = 0.0;
+                for (const double v : expected) {
+                    norm += v * v;
+                }
+                norm = std::sqrt(norm);
+                for (double &v : expected) {
+                    v /= norm;
+                }
+            }
+            const json got = json::parse(dense_rows[r]);
+            ASSERT_EQ(got.size(), static_cast<size_t>(OUT));
+            for (int j = 0; j < OUT; ++j) {
+                EXPECT_NEAR(got.at(j).get<double>(), expected[j], 1e-4) << "row " << r << ", column " << j;
+            }
+        }
+        jllama_model_free(dense);
+        jllama_model_free(plain);
+    }
+    std::error_code ec;
+    std::filesystem::remove(plain_path, ec);
+    std::filesystem::remove(dense_path, ec);
+}
+
 TEST(CApiBert, AnInputLongerThanTheUbatchIsRefusedAndTheEncoderGoesOn) {
     // An encoder reads its whole input in one ubatch. The server refuses a longer one before it
     // decodes ("input ... is too large to process"); below it llama.cpp asserted until b12525
@@ -11607,6 +14334,27 @@ TEST(CApiBert, AnInputLongerThanTheUbatchIsRefusedAndTheEncoderGoesOn) {
     EXPECT_NE(jllama_embeddings(model, long_text.c_str(), false, &refused.s), JLLAMA_STATUS_OK);
     EXPECT_NE(std::string(jllama_last_error()).find("too large to process"), std::string::npos) << jllama_last_error();
     EXPECT_EQ(embedding_rows(model, "hello there world", 32).size(), 1u);
+    jllama_model_free(model);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(CApiBert, AnEmbeddingDoesNotLogItsInput) {
+    // jllama_embed logged every input whole at INFO ("Calling embedding '<text>'"), which the default
+    // verbosity passes to the log callback and the console: the text a caller embeds is often what it
+    // keeps out of logs (documents of a search index, user messages). The server's own embedding route
+    // logs no text.
+    const std::string path = write_tiny_bert_gguf(false, 2 /* LLAMA_POOLING_TYPE_CLS */, "jllama-bert-quiet");
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"--embedding"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    LogCapture log;
+    float *values = nullptr;
+    size_t count = 0;
+    EXPECT_EQ(jllama_embed(model, "hello private world", &values, &count), JLLAMA_STATUS_OK) << jllama_last_error();
+    jllama_floats_free(values);
+    log.stop();
+    EXPECT_EQ(log.text().find("private"), std::string::npos) << log.text();
     jllama_model_free(model);
     std::error_code ec;
     std::filesystem::remove(path, ec);
@@ -11951,6 +14699,134 @@ std::map<std::string, int64_t> imatrix_entries(const std::string &path) {
 }
 
 } // namespace
+
+namespace {
+
+// An importance matrix in llama-imatrix's GGUF layout with one entry of `n_sums` sums and `n_counts` counts, and
+// optionally column means of another type: what a file from elsewhere may hold.
+std::string write_crafted_imatrix(const std::string &prefix, int64_t n_sums, int64_t n_counts,
+                                  ggml_type in_sum_type = GGML_TYPE_COUNT, bool chunk_count_as_string = false) {
+    static const unsigned run = std::random_device{}();
+    const std::string path =
+        (std::filesystem::temp_directory_path() / (prefix + "-" + std::to_string(run) + ".gguf")).string();
+    const size_t bytes = 3 * ggml_tensor_overhead() + 8 * static_cast<size_t>(n_sums + n_counts) + 4096;
+    ggml_init_params ip = {bytes, nullptr, false};
+    ggml_context *ctx = ggml_init(ip);
+    gguf_context *g = gguf_init_empty();
+    const char *datasets[] = {"crafted.txt"};
+    gguf_set_val_str(g, "general.type", "imatrix");
+    gguf_set_arr_str(g, "imatrix.datasets", datasets, 1);
+    if (chunk_count_as_string) {
+        gguf_set_val_str(g, "imatrix.chunk_count", "one");
+    } else {
+        gguf_set_val_u32(g, "imatrix.chunk_count", 1);
+    }
+    gguf_set_val_u32(g, "imatrix.chunk_size", 32);
+    ggml_tensor *sums = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_sums);
+    ggml_set_name(sums, "blk.0.attn_q.weight.in_sum2");
+    for (int64_t i = 0; i < n_sums; ++i) {
+        static_cast<uint32_t *>(sums->data)[i] = 0x41414141u; // a pointer, should it land in one
+    }
+    ggml_tensor *counts = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_counts);
+    ggml_set_name(counts, "blk.0.attn_q.weight.counts");
+    for (int64_t i = 0; i < n_counts; ++i) {
+        static_cast<float *>(counts->data)[i] = 1.0f;
+    }
+    gguf_add_tensor(g, sums);
+    gguf_add_tensor(g, counts);
+    if (in_sum_type != GGML_TYPE_COUNT) {
+        ggml_tensor *means = ggml_new_tensor_1d(ctx, in_sum_type, n_sums);
+        ggml_set_name(means, "blk.0.attn_q.weight.in_sum");
+        std::memset(means->data, 0, ggml_nbytes(means));
+        gguf_add_tensor(g, means);
+    }
+    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    gguf_free(g);
+    ggml_free(ctx);
+    return ok ? path : std::string();
+}
+
+} // namespace
+
+// A matrix from elsewhere is input: one whose sums are no whole number of matrices made the merge write the sums
+// over the counts tensor and then through its data pointer, which the sums had overwritten (a write to an
+// address the file chose; SIGFPE in the legacy writer); column means of another type than F32 were read as F32
+// past their end; a metadata number of another type ended the process in gguf_get_val_u32. Each is refused by
+// name on the merge and on the quantizer, and the process goes on.
+TEST(CApiImatrix, ACraftedMatrixIsRefusedByNameOnTheMergeAndTheQuantizer) {
+    struct crafted {
+        const char *what;
+        std::string path;
+        const char *reason;
+    };
+    const std::vector<crafted> files = {
+        {"199 sums for 100 counts", write_crafted_imatrix("jllama-crafted-shape", 199, 100), "no whole number"},
+        {"1 sum for 2 counts", write_crafted_imatrix("jllama-crafted-one", 1, 2), "no whole number"},
+        {"I8 column means", write_crafted_imatrix("jllama-crafted-means", 4000000, 1, GGML_TYPE_I8), "are not F32"},
+        {"a chunk count as text", write_crafted_imatrix("jllama-crafted-count", 4, 1, GGML_TYPE_COUNT, true),
+         "imatrix.chunk_count"},
+    };
+    tiny_model_spec spec = tiny_model_spec::wide(256, "jllama-crafted-model");
+    spec.n_layer = 1;
+    const std::string model = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(model.empty());
+    for (const crafted &f : files) {
+        ASSERT_FALSE(f.path.empty()) << f.what;
+        const std::string out = f.path + ".merged.gguf";
+        for (const bool legacy : {false, true}) {
+            const char *inputs[] = {f.path.c_str()};
+            EXPECT_EQ(jllama_imatrix_merge(inputs, 1, out.c_str(), legacy, nullptr), JLLAMA_STATUS_ERROR) << f.what;
+            EXPECT_NE(std::string(jllama_last_error()).find(f.reason), std::string::npos)
+                << f.what << ": " << jllama_last_error();
+            std::error_code ec;
+            EXPECT_FALSE(std::filesystem::exists(out, ec)) << f.what;
+        }
+        const std::string quantized = f.path + ".q4.gguf";
+        EXPECT_EQ(jllama_quantize_imatrix(model.c_str(), quantized.c_str(), /*Q4_K_M*/ 15, 1, false, f.path.c_str()),
+                  JLLAMA_STATUS_ERROR)
+            << f.what;
+        EXPECT_NE(std::string(jllama_last_error()).find(f.reason), std::string::npos)
+            << f.what << ": " << jllama_last_error();
+        std::error_code ec;
+        std::filesystem::remove(quantized, ec);
+        std::filesystem::remove(f.path, ec);
+    }
+    std::error_code ec;
+    std::filesystem::remove(model, ec);
+}
+
+// An importance matrix written over the model it is computed from (a mapped file) or over its calibration
+// text destroyed what the run reads; both refused. A matrix that is there before survives a run that fails.
+TEST(CApiImatrix, TheOutputIsNeitherTheModelNorTheTextAndAFailedRunKeepsTheOldFile) {
+    tiny_model_spec spec = tiny_model_spec::wide(256, "jllama-imatrix-same");
+    spec.n_layer = 1;
+    const std::string model = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(model.empty());
+    const std::string text = write_calibration_text("jllama-imatrix-same", 200);
+    const std::string model_bytes = file_contents(model);
+    const std::string text_bytes = file_contents(text);
+    EXPECT_EQ(jllama_imatrix(model.c_str(), text.c_str(), model.c_str(), 32, 0, 2, 0, nullptr, nullptr, nullptr),
+              JLLAMA_STATUS_ERROR);
+    EXPECT_NE(std::string(jllama_last_error()).find("is the model"), std::string::npos) << jllama_last_error();
+    EXPECT_EQ(file_contents(model), model_bytes) << "the model was changed";
+    EXPECT_EQ(jllama_imatrix(model.c_str(), text.c_str(), text.c_str(), 32, 0, 2, 0, nullptr, nullptr, nullptr),
+              JLLAMA_STATUS_ERROR);
+    EXPECT_NE(std::string(jllama_last_error()).find("is the calibration text"), std::string::npos)
+        << jllama_last_error();
+    EXPECT_EQ(file_contents(text), text_bytes) << "the calibration text was changed";
+    // a run cancelled after its first chunk leaves the matrix that was there
+    const std::string out = model + ".old-imatrix.gguf";
+    write_bytes(out, "an older matrix");
+    const jllama_load_progress_fn cancel = [](float, void *) { return false; };
+    EXPECT_EQ(jllama_imatrix(model.c_str(), text.c_str(), out.c_str(), 32, 0, 2, 0, cancel, nullptr, nullptr),
+              JLLAMA_STATUS_ERROR);
+    EXPECT_EQ(file_contents(out), "an older matrix");
+    EXPECT_EQ(leftovers_of(out), std::vector<std::string>());
+    std::error_code ec;
+    std::filesystem::remove(out, ec);
+    std::filesystem::remove(model, ec);
+    std::filesystem::remove(text, ec);
+}
 
 TEST(CApiImatrix, AComputedImportanceMatrixCoversEveryLayerMatrixAndQuantizesTheTypesThatNeedOne) {
     tiny_model_spec spec = tiny_model_spec::wide(256, "jllama-imatrix-model");
@@ -12301,6 +15177,135 @@ TEST(CApiRpc, TheImportanceMatrixAndTheTrainerRunAfterAnRpcServerWentAway) {
     std::filesystem::remove(path, ec);
 }
 
+namespace {
+
+// An RPC server of this process on a free loopback port (CApiRpc's pattern), stopped when it goes.
+struct loopback_rpc_server {
+    std::unique_ptr<rpc_serve_run> server;
+    int port = 0;
+
+    loopback_rpc_server() {
+        for (int attempt = 0; attempt < 50 && port == 0; ++attempt) {
+            const int candidate = rpc_test_port(attempt);
+            server.reset(new rpc_serve_run(candidate));
+            for (int i = 0;
+                 i < 500 && !jllama_rpc_server_listening() && !server->returned_within(std::chrono::milliseconds(0));
+                 ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            if (jllama_rpc_server_listening()) {
+                port = candidate;
+            } else {
+                server.reset();
+            }
+        }
+    }
+
+    std::string endpoint() const { return "127.0.0.1:" + std::to_string(port); }
+};
+
+// Counts the server's "entering sleeping state" lines through the log callback while it lives.
+struct sleep_lines {
+    std::atomic<int> n{0};
+
+    sleep_lines() {
+        jllama_set_log_callback(
+            [](int, const char *text, void *user) {
+                if (std::string(text).find("server is entering sleeping state") != std::string::npos) {
+                    static_cast<sleep_lines *>(user)->n++;
+                }
+            },
+            this);
+    }
+    ~sleep_lines() { jllama_set_log_callback(nullptr, nullptr); }
+
+    bool reached(int count) const {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (n.load() < count && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        return n.load() >= count;
+    }
+};
+
+} // namespace
+
+TEST(CApiRpc, APortOutOfRangeIsRefusedAndAServerThatNeverListenedIsAnError) {
+    // ggml-rpc writes the port into a 16-bit field (112659 bound 47123, 0 an ephemeral port nobody could name),
+    // and its serve function returns at once, saying nothing, when the socket cannot be bound: serve returned
+    // OK for a server that never ran, which a caller on one thread could not tell from a stop (TODO C2, C3).
+    for (const int port : {0, -1, 65536, 112659}) {
+        SCOPED_TRACE(port);
+        EXPECT_EQ(jllama_rpc_server_serve("127.0.0.1", port, 1, nullptr, "CPU"), JLLAMA_STATUS_INVALID_ARGUMENT);
+        EXPECT_NE(std::string(jllama_last_error()).find(std::to_string(port)), std::string::npos)
+            << jllama_last_error();
+    }
+    EXPECT_EQ(jllama_rpc_server_serve("999.1.1.1", rpc_test_port(0), 1, nullptr, "CPU"), JLLAMA_STATUS_ERROR);
+    EXPECT_NE(std::string(jllama_last_error()).find("did not listen"), std::string::npos) << jllama_last_error();
+    // a port another socket listens on
+    httplib::Server taken;
+    const int port = taken.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port, 0);
+    std::thread listening([&taken]() { taken.listen_after_bind(); });
+    EXPECT_EQ(jllama_rpc_server_serve("127.0.0.1", port, 1, nullptr, "CPU"), JLLAMA_STATUS_ERROR);
+    EXPECT_NE(std::string(jllama_last_error()).find("127.0.0.1:" + std::to_string(port)), std::string::npos)
+        << jllama_last_error();
+    taken.stop();
+    listening.join();
+    // and a server that listened and was stopped still returns OK
+    loopback_rpc_server server;
+    ASSERT_NE(server.port, 0);
+}
+
+TEST(CApiRpc, ASleepingModelWakesOnItsOwnDevicesAndNotOnAnRpcServerRegisteredWhileItSlept) {
+    // A wake from the idle sleep loads the model again over the load's params, and a load that named no
+    // device took llama.cpp's default list then -- with every RPC server registered since in front. A
+    // server another load registered and that went away while this model slept took the process with
+    // it on the next request (GGML_ABORT "failed to reload model after sleeping"). The devices a load
+    // takes are pinned in its params now (TODO R1).
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-rpc-wake-own");
+    ASSERT_FALSE(path.empty());
+    sleep_lines sleeps;
+    jllama_model *model = load_tiny(path, {"--sleep-idle-seconds", "1"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const std::string expected = greedy_answer(model);
+    ASSERT_TRUE(sleeps.reached(1));
+    {
+        loopback_rpc_server server;
+        ASSERT_NE(server.port, 0) << "no RPC server could bind";
+        jllama_model *other = load_tiny(path, {"--rpc", server.endpoint()});
+        ASSERT_NE(other, nullptr) << jllama_last_error();
+        jllama_model_free(other);
+    } // the server stops here; its device stays registered
+    EXPECT_EQ(greedy_answer(model), expected);
+    jllama_model_free(model);
+    std::remove(path.c_str());
+}
+
+TEST(CApiRpc, AModelWhoseRpcServerWentAwayWhileItSleptIsNotWokenAndTheProcessGoesOn) {
+    // The wake loads the model again onto the RPC server it asked for; once that server is gone the
+    // reload fails and upstream ends the process. The engine asks the server before the wake, as it
+    // looks for the model's files, and refuses the wake by the server's name (TODO R1).
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-rpc-wake-gone");
+    ASSERT_FALSE(path.empty());
+    sleep_lines sleeps;
+    std::unique_ptr<loopback_rpc_server> server(new loopback_rpc_server());
+    ASSERT_NE(server->port, 0) << "no RPC server could bind";
+    const std::string endpoint = server->endpoint();
+    jllama_model *model = load_tiny(path, {"--rpc", endpoint, "--sleep-idle-seconds", "1"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    EXPECT_FALSE(greedy_answer(model).empty());
+    ASSERT_TRUE(sleeps.reached(1));
+    server.reset();
+    Owned refused;
+    EXPECT_EQ(jllama_completions(model, R"({"prompt":"Hello there","temperature":0,"n_predict":8})", &refused.s),
+              JLLAMA_STATUS_ERROR);
+    EXPECT_NE(std::string(jllama_last_error()).find("cannot be woken"), std::string::npos) << jllama_last_error();
+    EXPECT_NE(std::string(jllama_last_error()).find(endpoint), std::string::npos) << jllama_last_error();
+    jllama_model_free(model);
+    std::remove(path.c_str());
+}
+
 // ---------------------------------------------------------------------------------------------------
 // Multi-token prediction: tiny_model_spec::mtp() is the smallest architecture llama.cpp has an MTP
 // graph for (hy_v3, dense), a second decoder architecture and the model --spec-type draft-mtp needs.
@@ -12349,8 +15354,21 @@ TEST(CApiMtp, ASlotOfAModelDraftingWithItsMtpBlockIsSavedAndRestoredWhole) {
         SCOPED_TRACE(std::string("--spec-type ") + type);
         jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string(), "--spec-type", type});
         ASSERT_NE(model, nullptr) << jllama_last_error();
-        const std::string before = greedy_answer(model, 48);
-        EXPECT_FALSE(before.empty());
+        const bool drafts = std::string(type) == "draft-mtp";
+        const auto answer = [model]() {
+            Owned completion;
+            EXPECT_EQ(
+                jllama_completions(model, R"({"prompt":"Hello there","temperature":0,"n_predict":48})", &completion.s),
+                JLLAMA_STATUS_OK)
+                << jllama_last_error();
+            return completion.s != nullptr ? json::parse(completion.str()) : json::object();
+        };
+        const auto timing = [](const json &response, const char *key) { return response.at("timings").value(key, 0); };
+        EXPECT_FALSE(answer().at("content").get<std::string>().empty());
+        // the answer to compare with comes over the cached prompt, as the one after the restore will (F272)
+        const json before = answer();
+        const int prompt_tokens = before.at("tokens_evaluated").get<int>();
+        EXPECT_EQ(timing(before, "cache_n"), prompt_tokens - 1) << before.dump();
 
         const std::string name = std::string(type) + ".bin";
         Owned saved;
@@ -12362,14 +15380,25 @@ TEST(CApiMtp, ASlotOfAModelDraftingWithItsMtpBlockIsSavedAndRestoredWhole) {
         ASSERT_FALSE(ec) << ec.message();
         EXPECT_EQ(written[type], saved_json.at("n_written").get<size_t>()) << saved.str();
 
+        Owned erased;
+        ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 0, nullptr, &erased.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
         Owned restored;
         ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, name.c_str(), &restored.s), JLLAMA_STATUS_OK)
             << jllama_last_error();
         const json restored_json = json::parse(restored.str());
         EXPECT_EQ(restored_json.at("n_restored").get<int>(), saved_json.at("n_saved").get<int>()) << restored.str();
         EXPECT_EQ(restored_json.at("n_read").get<size_t>(), written[type]) << restored.str();
-        // the restored slot answers the same request the same way
-        EXPECT_EQ(greedy_answer(model, 48), before);
+        // the restored slot answers from the restored prompt, the same way, and the MTP block drafts
+        const json after = answer();
+        EXPECT_EQ(timing(after, "cache_n"), prompt_tokens - 1) << after.dump();
+        EXPECT_EQ(timing(after, "prompt_n"), 1) << after.dump();
+        EXPECT_EQ(after.at("content"), before.at("content"));
+        if (drafts) {
+            EXPECT_GT(timing(after, "draft_n"), 0) << after.dump();
+        } else {
+            EXPECT_EQ(timing(after, "draft_n"), 0) << after.dump();
+        }
         jllama_model_free(model);
     }
     std::error_code ignored;
@@ -12780,10 +15809,483 @@ TEST(CApiServer, ASingleModelServerWhoseModelFailsToLoadSaysSoOverModelsSseAndEn
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     EXPECT_FALSE(jllama_server_is_running(server)) << "a server whose model failed to load still runs";
+    // what llama_server returned, which NativeServer.main makes its exit status (a router reads a
+    // worker's exit code: 0 was a clean stop)
+    EXPECT_EQ(jllama_server_exit_code(server), 1);
     EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK) << jllama_last_error();
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
+
+TEST(CApiServer, TheExitCodeIsMinusOneWhileTheServerRunsAndForNull) {
+    EXPECT_EQ(jllama_server_exit_code(nullptr), -1);
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / ("jllama-c-api-exit-code-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir / "models");
+    const int port = free_loopback_port();
+    const std::string port_text = std::to_string(port);
+    const std::string models_dir = (dir / "models").string();
+    const char *argv[] = {"llama-server",    "--host",       "127.0.0.1",       "--port",
+                          port_text.c_str(), "--models-dir", models_dir.c_str()};
+    jllama_server *server = nullptr;
+    ASSERT_EQ(jllama_server_start(7, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_TRUE(jllama_server_is_running(server));
+    EXPECT_EQ(jllama_server_exit_code(server), -1);
+    EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK) << jllama_last_error();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+namespace {
+
+// A streamed completion with an X-Conversation-Id -- a resumable stream, which the WebUI asks for -- whose
+// client reads its first chunk and leaves. The stream keeps producing into its session (that is what makes it
+// resumable), and the server is then stopped. The child process ends with 0 when the stop returned within its
+// deadline; a watchdog ends it with 5 should anything else hang.
+void stop_after_a_resumable_stream_whose_client_left(int port, const std::function<int()> &stop) {
+    std::thread([]() {
+        std::this_thread::sleep_for(std::chrono::seconds(120));
+        std::fprintf(stderr, "the scenario did not end\n");
+        std::fflush(stderr);
+        std::_Exit(5);
+    }).detach();
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(std::chrono::seconds(30));
+    const std::string body = R"({"prompt": "hello", "n_predict": -1, "stream": true, "ignore_eos": true})";
+    bool got = false;
+    const httplib::Headers headers = {{"X-Conversation-Id", "jllama-resumable-stream"}};
+    client.Post(
+        "/completion", headers, body.size(),
+        [&body](size_t offset, size_t length, httplib::DataSink &sink) {
+            sink.write(body.data() + offset, length);
+            return true;
+        },
+        "application/json",
+        [&got](const char *, size_t) {
+            got = true;
+            return false; // the client leaves after its first chunk
+        },
+        nullptr);
+    if (!got) {
+        std::fprintf(stderr, "no chunk before the client left\n");
+        std::fflush(stderr);
+        std::_Exit(2);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(500)); // the session keeps producing
+    auto stopped = std::make_shared<std::atomic<int>>(-1);
+    std::thread([stopped, stop]() { stopped->store(stop()); }).detach();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (stopped->load() == -1 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (stopped->load() == -1) {
+        std::fprintf(stderr, "the stop waited for the stream whose client left\n");
+        std::fflush(stderr);
+        std::_Exit(3);
+    }
+    if (stopped->load() != JLLAMA_STATUS_OK) {
+        std::fprintf(stderr, "the stop failed: %s\n", jllama_last_error());
+        std::fflush(stderr);
+        std::_Exit(4);
+    }
+}
+
+} // namespace
+
+TEST(CApiServer, AStopDoesNotWaitForAResumableStreamWhoseClientLeft) {
+    // A worker of the HTTP server that answered a resumable stream drains the generation into its session after
+    // the client left (server_res_spipe::on_complete) until the session is cancelled, and the stop finalized the
+    // sessions without cancelling them: the stop then waited for the worker -- for ever on a server that loads its
+    // own model (its generation ends with the queue), until the generation ended on one attached to a model. With
+    // context shift and no token limit it does not end. Each scenario runs in a child process.
+    const auto own_model = []() {
+        const std::string path = write_tiny_llama_gguf("jllama-c-api-resumable-stop");
+        const int port = free_loopback_port();
+        const std::string port_text = std::to_string(port);
+        const std::vector<const char *> argv = {
+            "llama-server", "-m", path.c_str(), "-c",        "256",    "--context-shift", "-ngl", "0",
+            "-np",          "1",  "--host",     "127.0.0.1", "--port", port_text.c_str()};
+        jllama_server *server = nullptr;
+        if (jllama_server_start(static_cast<int>(argv.size()), argv.data(), &server) != JLLAMA_STATUS_OK) {
+            std::_Exit(6);
+        }
+        httplib::Client health("127.0.0.1", port);
+        for (int i = 0; i < 200; i++) {
+            const auto res = health.Get("/health");
+            if (res && res->status == 200) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        stop_after_a_resumable_stream_whose_client_left(port, [server]() { return jllama_server_stop(server); });
+    };
+    const auto attached_to_a_model = []() {
+        const std::string path = write_tiny_llama_gguf("jllama-c-api-resumable-stop-attached");
+        jllama_model *model = load_tiny(path, {"-c", "256", "--context-shift"});
+        if (model == nullptr) {
+            std::_Exit(6);
+        }
+        auto *attached = new AttachedServer(model);
+        const int port = attached->port;
+        jllama_server *server = attached->server;
+        attached->server = nullptr; // the scenario stops it
+        stop_after_a_resumable_stream_whose_client_left(port, [server]() { return jllama_server_stop(server); });
+        jllama_model_free(model);
+    };
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    EXPECT_EXIT(
+        {
+            own_model();
+            std::_Exit(0);
+        },
+        ::testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(
+        {
+            attached_to_a_model();
+            std::_Exit(0);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+
+namespace {
+
+// A client that asks for a generation without an end -- context shift, no token limit -- streamed or blocking,
+// and stays connected; the server is stopped while it waits. The child process ends with 0 when the stop
+// returned within its deadline and the client's request ended after it; a watchdog ends it with 5 should
+// anything else hang.
+void stop_while_a_client_waits_for_a_generation(int port, bool stream, const std::function<int()> &stop) {
+    std::thread([]() {
+        std::this_thread::sleep_for(std::chrono::seconds(120));
+        std::fprintf(stderr, "the scenario did not end\n");
+        std::fflush(stderr);
+        std::_Exit(5);
+    }).detach();
+    auto chunks = std::make_shared<std::atomic<int>>(0);
+    auto ended = std::make_shared<std::atomic<bool>>(false);
+    std::thread([port, stream, chunks, ended]() {
+        httplib::Client client("127.0.0.1", port);
+        client.set_read_timeout(std::chrono::seconds(100));
+        const std::string body = std::string(R"({"prompt": "hello", "n_predict": -1, "ignore_eos": true, "stream": )") +
+                                 (stream ? "true" : "false") + "}";
+        client.Post(
+            "/completion", httplib::Headers{}, body.size(),
+            [&body](size_t offset, size_t length, httplib::DataSink &sink) {
+                sink.write(body.data() + offset, length);
+                return true;
+            },
+            "application/json",
+            [chunks](const char *, size_t) {
+                chunks->fetch_add(1);
+                return true; // the client stays and reads
+            },
+            nullptr);
+        ended->store(true);
+    }).detach();
+    // the request is in flight: a streamed one has sent chunks, a blocking one has been waiting a while
+    for (int i = 0; i < 200 && stream && chunks->load() < 2; i++) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    if (stream && chunks->load() < 2) {
+        std::fprintf(stderr, "no chunks of the stream\n");
+        std::fflush(stderr);
+        std::_Exit(2);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+    if (ended->load()) {
+        std::fprintf(stderr, "the request ended before the stop\n");
+        std::fflush(stderr);
+        std::_Exit(2);
+    }
+    auto stopped = std::make_shared<std::atomic<int>>(-1);
+    std::thread([stopped, stop]() { stopped->store(stop()); }).detach();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (stopped->load() == -1 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (stopped->load() == -1) {
+        std::fprintf(stderr, "the stop waited for the client of a %s generation\n", stream ? "streamed" : "blocking");
+        std::fflush(stderr);
+        std::_Exit(3);
+    }
+    if (stopped->load() != JLLAMA_STATUS_OK) {
+        std::fprintf(stderr, "the stop failed: %s\n", jllama_last_error());
+        std::fflush(stderr);
+        std::_Exit(4);
+    }
+    for (int i = 0; i < 200 && !ended->load(); i++) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    if (!ended->load()) {
+        std::fprintf(stderr, "the client's request did not end with the server\n");
+        std::fflush(stderr);
+        std::_Exit(7);
+    }
+}
+
+} // namespace
+
+TEST(CApiServer, AStopEndsARequestWhoseClientStillWaitsForItsGeneration) {
+    // b12900 (#33404): stopping the server terminates its result queue too, and a reader waiting for a result
+    // gets "server is shutting down". Until then only the task queue was terminated: the generation stopped,
+    // and the HTTP worker of a request whose client was still connected waited for a result that never came
+    // -- every second it asked whether the connection was closed, which it was not --, so the stop, which
+    // waits for its workers, never returned. Streamed and blocking, on a server that loads its own model.
+    // Attached to a model the server's stop leaves the model running, so a request keeps its generation; the
+    // stop must still not wait for it. Each scenario runs in a child process.
+    const auto own_model = [](bool stream) {
+        const std::string path = write_tiny_llama_gguf("jllama-c-api-stop-waiting-client");
+        const int port = free_loopback_port();
+        const std::string port_text = std::to_string(port);
+        const std::vector<const char *> argv = {
+            "llama-server", "-m", path.c_str(), "-c",        "256",    "--context-shift", "-ngl", "0",
+            "-np",          "1",  "--host",     "127.0.0.1", "--port", port_text.c_str()};
+        jllama_server *server = nullptr;
+        if (jllama_server_start(static_cast<int>(argv.size()), argv.data(), &server) != JLLAMA_STATUS_OK) {
+            std::_Exit(6);
+        }
+        httplib::Client health("127.0.0.1", port);
+        for (int i = 0; i < 200; i++) {
+            const auto res = health.Get("/health");
+            if (res && res->status == 200) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        stop_while_a_client_waits_for_a_generation(port, stream, [server]() { return jllama_server_stop(server); });
+    };
+    const auto attached_to_a_model = [](bool stream) {
+        const std::string path = write_tiny_llama_gguf("jllama-c-api-stop-waiting-client-attached");
+        jllama_model *model = load_tiny(path, {"-c", "256", "--context-shift"});
+        if (model == nullptr) {
+            std::_Exit(6);
+        }
+        auto *attached = new AttachedServer(model);
+        const int port = attached->port;
+        jllama_server *server = attached->server;
+        attached->server = nullptr; // the scenario stops it
+        stop_while_a_client_waits_for_a_generation(port, stream, [server]() { return jllama_server_stop(server); });
+        std::_Exit(0); // the model still generates for the request the server left behind
+    };
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    for (const bool stream : {true, false}) {
+        SCOPED_TRACE(stream ? "streamed" : "blocking");
+        EXPECT_EXIT(
+            {
+                own_model(stream);
+                std::_Exit(0);
+            },
+            ::testing::ExitedWithCode(0), "");
+        EXPECT_EXIT(
+            {
+                attached_to_a_model(stream);
+                std::_Exit(0);
+            },
+            ::testing::ExitedWithCode(0), "");
+    }
+}
+
+#ifndef _WIN32
+namespace {
+
+// A client that connects and sends the start of a request header, then nothing. The worker that took the
+// connection reads the rest until the read timeout (--timeout, 3600 s by default), and the server is then stopped.
+// The child process ends with 0 when the stop returned within its deadline; a watchdog ends it with 5 should
+// anything else hang.
+void stop_while_a_client_sends_half_a_header(int port, const std::function<int()> &stop) {
+    std::thread([]() {
+        std::this_thread::sleep_for(std::chrono::seconds(120));
+        std::fprintf(stderr, "the scenario did not end\n");
+        std::fflush(stderr);
+        std::_Exit(5);
+    }).detach();
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    if (fd < 0 || ::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
+        std::fprintf(stderr, "no connection to the server\n");
+        std::fflush(stderr);
+        std::_Exit(2);
+    }
+    const std::string half = "POST /completion HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n";
+    if (::send(fd, half.data(), half.size(), 0) != static_cast<ssize_t>(half.size())) {
+        std::_Exit(2);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(500)); // a worker has taken the connection
+    auto stopped = std::make_shared<std::atomic<int>>(-1);
+    std::thread([stopped, stop]() { stopped->store(stop()); }).detach();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (stopped->load() == -1 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (stopped->load() == -1) {
+        std::fprintf(stderr, "the stop waited for the client that sent half a header\n");
+        std::fflush(stderr);
+        std::_Exit(3);
+    }
+    if (stopped->load() != JLLAMA_STATUS_OK) {
+        std::fprintf(stderr, "the stop failed: %s\n", jllama_last_error());
+        std::fflush(stderr);
+        std::_Exit(4);
+    }
+    ::close(fd);
+}
+
+} // namespace
+
+TEST(CApiServer, AStopDoesNotWaitForAClientThatSentHalfAHeader) {
+    // patches/0058: cpp-httplib reads a request on the worker of its thread pool that took the connection, with the
+    // server's read timeout (llama-server's --timeout), and the HTTP server's stop joins the workers: a client that
+    // sent the start of a request header and then nothing held the stop of a classic or an attached server for the
+    // read timeout. Each scenario runs in a child process.
+    const auto own_model = []() {
+        const std::string path = write_tiny_llama_gguf("jllama-c-api-half-header-stop");
+        const int port = free_loopback_port();
+        const std::string port_text = std::to_string(port);
+        const std::vector<const char *> argv = {"llama-server",   "-m", path.c_str(), "-c",        "64",
+                                                "-ngl",           "0",  "--host",     "127.0.0.1", "--port",
+                                                port_text.c_str()};
+        jllama_server *server = nullptr;
+        if (jllama_server_start(static_cast<int>(argv.size()), argv.data(), &server) != JLLAMA_STATUS_OK) {
+            std::_Exit(6);
+        }
+        httplib::Client health("127.0.0.1", port);
+        for (int i = 0; i < 200; i++) {
+            const auto res = health.Get("/health");
+            if (res && res->status == 200) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        stop_while_a_client_sends_half_a_header(port, [server]() { return jllama_server_stop(server); });
+    };
+    const auto attached_to_a_model = []() {
+        const std::string path = write_tiny_llama_gguf("jllama-c-api-half-header-stop-attached");
+        jllama_model *model = load_tiny(path, {"-c", "64"});
+        if (model == nullptr) {
+            std::_Exit(6);
+        }
+        auto *attached = new AttachedServer(model);
+        const int port = attached->port;
+        jllama_server *server = attached->server;
+        attached->server = nullptr; // the scenario stops it
+        stop_while_a_client_sends_half_a_header(port, [server]() { return jllama_server_stop(server); });
+        jllama_model_free(model);
+    };
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    EXPECT_EXIT(
+        {
+            own_model();
+            std::_Exit(0);
+        },
+        ::testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(
+        {
+            attached_to_a_model();
+            std::_Exit(0);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+
+#ifdef CPPHTTPLIB_SSL_ENABLED
+TEST(CApiServer, AStopOfAServerBehindTlsDoesNotWaitForAClientThatSentHalfABody) {
+    // patches/0058 for TLS connections (process_server_socket_ssl): a client that completed the handshake and sent
+    // half of a request's body held the worker that reads the body for the read timeout, and with it the stop. The
+    // certificate comes from the openssl command, which the test needs.
+    if (std::system("openssl version > /dev/null 2>&1") != 0) {
+        GTEST_SKIP() << "no openssl command for a certificate";
+    }
+    const auto behind_tls = []() {
+        std::thread([]() {
+            std::this_thread::sleep_for(std::chrono::seconds(120));
+            std::fprintf(stderr, "the scenario did not end\n");
+            std::fflush(stderr);
+            std::_Exit(5);
+        }).detach();
+        const std::string path = write_tiny_llama_gguf("jllama-c-api-half-body-tls");
+        const std::filesystem::path dir =
+            std::filesystem::temp_directory_path() / ("jllama-c-api-tls-" + std::to_string(std::random_device{}()));
+        std::filesystem::create_directories(dir);
+        const std::string key = (dir / "key.pem").string();
+        const std::string cert = (dir / "cert.pem").string();
+        const std::string make_cert =
+            "openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 -keyout '" + key + "' -out '" +
+            cert + "' > /dev/null 2>&1";
+        if (std::system(make_cert.c_str()) != 0) {
+            std::_Exit(7);
+        }
+        const int port = free_loopback_port();
+        const std::string port_text = std::to_string(port);
+        const std::vector<const char *> argv = {"llama-server",
+                                                "-m",
+                                                path.c_str(),
+                                                "-c",
+                                                "64",
+                                                "-ngl",
+                                                "0",
+                                                "--host",
+                                                "127.0.0.1",
+                                                "--port",
+                                                port_text.c_str(),
+                                                "--ssl-key-file",
+                                                key.c_str(),
+                                                "--ssl-cert-file",
+                                                cert.c_str()};
+        jllama_server *server = nullptr;
+        if (jllama_server_start(static_cast<int>(argv.size()), argv.data(), &server) != JLLAMA_STATUS_OK) {
+            std::_Exit(6);
+        }
+        bool ready = false;
+        for (int i = 0; i < 200 && !ready; i++) {
+            httplib::SSLClient health("127.0.0.1", port);
+            health.enable_server_certificate_verification(false);
+            const auto res = health.Get("/health");
+            ready = res && res->status == 200;
+            if (!ready) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        }
+        if (!ready) {
+            std::_Exit(8);
+        }
+        // a client that sends 10 of the 100 bytes of its body, then nothing (until its own thread is gone)
+        std::thread([port]() {
+            httplib::SSLClient client("127.0.0.1", port);
+            client.enable_server_certificate_verification(false);
+            client.set_write_timeout(std::chrono::seconds(120));
+            client.Post(
+                "/completion", 100,
+                [](size_t offset, size_t, httplib::DataSink &sink) {
+                    if (offset == 0) {
+                        sink.write("{\"prompt\":", 10);
+                    }
+                    std::this_thread::sleep_for(std::chrono::seconds(120));
+                    return false;
+                },
+                "application/json");
+        }).detach();
+        std::this_thread::sleep_for(std::chrono::milliseconds(800)); // the worker reads the body
+        auto stopped = std::make_shared<std::atomic<int>>(-1);
+        std::thread([stopped, server]() { stopped->store(jllama_server_stop(server)); }).detach();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (stopped->load() == -1 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        if (stopped->load() == -1) {
+            std::fprintf(stderr, "the stop waited for the client that sent half a body\n");
+            std::fflush(stderr);
+            std::_Exit(3);
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::_Exit(stopped->load() == JLLAMA_STATUS_OK ? 0 : 4);
+    };
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    EXPECT_EXIT(behind_tls(), ::testing::ExitedWithCode(0), "");
+}
+#endif
+#endif
 
 TEST(CApiServer, ASingleModelServerWhoseDownloadFailsSaysSoOverModelsSseAndEnds) {
     // The other failure path of a single-model server: the model URL answers 404, held until the SSE
@@ -12861,6 +16363,92 @@ TEST(CApiServer, ASingleModelServerWhoseDownloadFailsSaysSoOverModelsSseAndEnds)
 }
 
 #ifndef _WIN32
+TEST(CApiServer, ARouterHandsItsWorkersItsArgvWithoutADeviceListOfItsOwn) {
+    // With an RPC server registered in this process that the router's argv did not ask for, the argv got
+    // a --device list before its parse, and router mode hands its argv on to every worker -- a process of
+    // its own, which numbers its RPC devices itself, so a device name of this process named another
+    // server there, or none (TODO R5). The devices are pinned in the parsed params now, and the argv text
+    // stays as it was given. The worker is a script that writes its arguments and exits.
+    {
+        loopback_rpc_server rpc;
+        ASSERT_NE(rpc.port, 0) << "no RPC server could bind";
+        const std::string generated = write_tiny_llama_gguf("jllama-c-api-router-argv-rpc");
+        jllama_model *other = load_tiny(generated, {"--rpc", rpc.endpoint()});
+        ASSERT_NE(other, nullptr) << jllama_last_error();
+        jllama_model_free(other);
+        std::remove(generated.c_str());
+    } // the server stops here; its device stays registered, and the router below did not ask for it
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / ("jllama-c-api-router-argv-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path models = dir / "models";
+    std::filesystem::create_directories(models);
+    const std::string generated = write_tiny_llama_gguf("jllama-c-api-router-argv");
+    std::filesystem::copy_file(generated, models / "tiny.gguf");
+    std::filesystem::remove(generated);
+    const std::filesystem::path args = dir / "args";
+    const std::filesystem::path worker = dir / "worker.sh";
+    {
+        std::ofstream script(worker, std::ios::binary);
+        script << "#!/bin/sh\nfor a in \"$@\"; do echo \"$a\"; done > '" << args.string() << ".part'\nmv '"
+               << args.string() << ".part' '" << args.string() << "'\nexit 1\n";
+    }
+    std::filesystem::permissions(worker, std::filesystem::perms::owner_all);
+    ASSERT_EQ(jllama_server_set_worker_command(worker.string().c_str()), JLLAMA_STATUS_OK);
+    struct ResetWorkerCommand {
+        const std::filesystem::path &dir;
+        ~ResetWorkerCommand() {
+            jllama_server_set_worker_command("");
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } reset_worker_command{dir};
+
+    const int port = free_loopback_port();
+    const std::string port_text = std::to_string(port);
+    const std::string models_dir = models.string();
+    const char *argv[] = {"llama-server",    "--host",       "127.0.0.1",       "--port",
+                          port_text.c_str(), "--models-dir", models_dir.c_str()};
+    jllama_server *server = nullptr;
+    ASSERT_EQ(jllama_server_start(7, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
+    std::vector<std::string> worker_args;
+    {
+        struct StopOnExit {
+            jllama_server *&server;
+            ~StopOnExit() {
+                if (server != nullptr) {
+                    jllama_server_stop(server);
+                }
+            }
+        } stop_on_exit{server};
+        httplib::Client client("127.0.0.1", port);
+        client.set_read_timeout(std::chrono::seconds(30));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        int status = -1;
+        while (status != 200 && std::chrono::steady_clock::now() < deadline) {
+            const auto res = client.Post("/models/load", R"({"model":"tiny"})", "application/json");
+            status = res ? res->status : -1;
+            if (status != 200) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        }
+        ASSERT_EQ(status, 200) << "the router never took the load";
+        while (!std::filesystem::exists(args) && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        std::ifstream in(args);
+        for (std::string line; std::getline(in, line);) {
+            worker_args.push_back(line);
+        }
+    }
+    server = nullptr;
+    ASSERT_FALSE(worker_args.empty()) << "the router started no worker";
+    for (const auto &arg : worker_args) {
+        EXPECT_NE(arg, "--device");
+        EXPECT_NE(arg, "-dev");
+        EXPECT_EQ(arg.rfind("RPC", 0), std::string::npos) << arg;
+    }
+}
+
 TEST(CApiServer, ARouterCancelsTheLoadOfAModelWhoseWorkerHasNotComeUpAndCanLoadItAgain) {
     // b12652 (#32225) gives the WebUI a button that cancels a model's load: it posts /models/unload
     // while the model is loading, and waits on /models/sse for the model to go down. This is the router's
@@ -13202,6 +16790,93 @@ TEST(CApiTokenizers, AnInkling2VocabularyTakesAWholeWordItHasAsOneTokenWithoutMe
     std::filesystem::remove(gpt4o_path, ec);
 }
 
+TEST(CApiTokenizers, AQwen4VocabularyTakesAWholeWordItHasAsOneTokenWithoutMerges) {
+    // b12969 (#33626): the pre-tokenizer "qwen4" is Qwen3.5's regex with ignore_merges, as Qwen4's
+    // tiktoken-encoded tokenizer.json says; until b12968 it was unknown and the vocabulary did not load.
+    // No merge builds "hello" or "Ġworld", so "qwen35", the same regex without the flag, spells both
+    // words out byte by byte.
+    const auto write_with_pre = [](const char *pre, const char *prefix) {
+        tiny_model_spec spec;
+        spec.prefix = prefix;
+        spec.pre_tokenizer = pre;
+        spec.unmerged_tokens = {"hello", "\xC4\xA0world"}; // Ġ: GPT-2's byte-level space
+        return write_tiny_llama_gguf(spec);
+    };
+    const std::string qwen4_path = write_with_pre("qwen4", "jllama-bpe-qwen4");
+    const std::string qwen35_path = write_with_pre("qwen35", "jllama-bpe-qwen35");
+    jllama_model *qwen4 = load_tiny(qwen4_path, {});
+    ASSERT_NE(qwen4, nullptr) << jllama_last_error();
+    jllama_model *qwen35 = load_tiny(qwen35_path, {});
+    ASSERT_NE(qwen35, nullptr) << jllama_last_error();
+
+    const std::string text = "hello world";
+    EXPECT_EQ(token_ids(qwen4, text), (std::vector<int>{256, 257}));
+    EXPECT_EQ(token_ids(qwen35, text).size(), text.size()) << "without the flag a word no merge builds is bytes";
+    for (jllama_model *model : {qwen4, qwen35}) {
+        for (const std::string &round_trip : {text, std::string("hello there"), std::string("Hello, World!")}) {
+            EXPECT_EQ(detokenized(model, token_ids(model, round_trip)), round_trip);
+        }
+    }
+    jllama_model_free(qwen4);
+    jllama_model_free(qwen35);
+    std::error_code ec;
+    std::filesystem::remove(qwen4_path, ec);
+    std::filesystem::remove(qwen35_path, ec);
+}
+
+TEST(CApiTokenizers, ACaseSensitivePreTokenizerSplitsAWordWhereItsCaseChanges) {
+    // b12886 (#33403): \p{Lu} and \p{Ll} of a pre-tokenizer regex match upper and lower case letters;
+    // until then both matched every letter. The pre-tokenizers whose regex llama.cpp runs as written
+    // (Youtu, Tiny Aya, FLINT; GPT-4o's is rewritten with [^a-z] lookaheads and was not affected)
+    // split camel case into words with it -- "getUserByID" is "get" "User" "By" "ID" in HF tokenizers --
+    // while llama.cpp kept the whole run of letters as one word. Youtu's vocabulary has ignore_merges, so
+    // a word that is a token of the vocabulary is that token and the split is visible in the token ids;
+    // the words here are tokens no merge builds.
+    const std::vector<std::string> bytes = byte_tokens();
+    const auto byte_level = [&bytes](const std::string &utf8) {
+        std::string out;
+        for (const unsigned char c : utf8) {
+            out += bytes[c];
+        }
+        return out;
+    };
+    tiny_model_spec spec;
+    spec.prefix = "jllama-bpe-youtu-case";
+    spec.pre_tokenizer = "youtu";
+    // 256 get, 257 User, 258 By, 259 ID, 260 " HTTPServer", 261 "\xC3\x80" "bc", 262 "D\xC3\x89" "f"
+    spec.unmerged_tokens = {"get",
+                            "User",
+                            "By",
+                            "ID",
+                            byte_level(" HTTPServer"),
+                            byte_level("\xC3\x80"
+                                       "bc"),
+                            byte_level("D\xC3\x89"
+                                       "f")};
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+
+    EXPECT_EQ(token_ids(model, "getUserByID"), (std::vector<int>{256, 257, 258, 259}));
+    // a run of capitals before a lower case letter stays one word with it, as HF tokenizers has it
+    EXPECT_EQ(token_ids(model, "getUserByID HTTPServer"), (std::vector<int>{256, 257, 258, 259, 260}));
+    // the case of letters outside ASCII (U+00C0 and U+00C9 are upper case)
+    EXPECT_EQ(token_ids(model, "\xC3\x80"
+                               "bcD\xC3\x89"
+                               "f"),
+              (std::vector<int>{261, 262}));
+    for (const std::string &text : {std::string("getUserByID HTTPServer"), std::string("\xC3\x80"
+                                                                                       "bcD\xC3\x89"
+                                                                                       "f stra\xC3\x9F"
+                                                                                       "e")}) {
+        EXPECT_EQ(detokenized(model, token_ids(model, text)), text);
+    }
+    jllama_model_free(model);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
 TEST(CApiTokenizers, ASentencePieceVocabularyTokenizesWordsAndRoundTrips) {
     tiny_model_spec spec;
     spec.prefix = "jllama-spm";
@@ -13241,6 +16916,91 @@ TEST(CApiTokenizers, ASentencePieceVocabularyTokenizesWordsAndRoundTrips) {
     jllama_model_free(model);
     std::error_code ec;
     std::filesystem::remove(path, ec);
+}
+
+TEST(CApiTokenizers, ASentencePieceVocabularyWithPrependSchemeFirstPutsItsSpaceBeforeTheFirstTextOnly) {
+    // b12747 (#31986): an SPM vocabulary honours tokenizer.ggml.metaspace.prepend_scheme. With "first"
+    // the space piece goes before the start of the text only, not before the text after a special
+    // token (Nanbeige 4.3's chat prompts); without the key (and up to b12746 with it) every text after
+    // a special token got the space piece. The detokenization joins the pieces, as llama-server's
+    // /detokenize does, so the first piece keeps its space either way; llama_detokenize() itself takes
+    // it off for "first".
+    const auto ids_and_text = [](const std::string &scheme) {
+        tiny_model_spec spec;
+        spec.prefix = "jllama-spm-prepend";
+        spec.tokenizer = tiny_model_spec::tokenizer_kind::SENTENCEPIECE;
+        spec.metaspace_prepend_scheme = scheme;
+        const std::string path = write_tiny_llama_gguf(spec);
+        EXPECT_FALSE(path.empty());
+        jllama_model *model = load_tiny(path, {});
+        EXPECT_NE(model, nullptr) << jllama_last_error();
+        std::pair<std::vector<int>, std::string> out;
+        if (model != nullptr) {
+            out.first = token_ids(model, "hello</s>world");
+            out.second = detokenized(model, token_ids(model, "hello world"));
+            jllama_model_free(model);
+        }
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        return out;
+    };
+    // <unk> <s> </s>, the space piece, 94 printable characters, then the pieces of the two words
+    const int hello = 3 + 1 + 94 + 4;
+    const int world = hello + 5;
+    const auto chars = [](const std::string &word) {
+        std::vector<int> ids;
+        for (const char c : word) {
+            ids.push_back(4 + (c - '!'));
+        }
+        return ids;
+    };
+    std::vector<int> first_ids = {hello, 2};
+    for (const int id : chars("world")) {
+        first_ids.push_back(id);
+    }
+    const auto always = ids_and_text("");
+    EXPECT_EQ(always.first, (std::vector<int>{hello, 2, world}));
+    EXPECT_EQ(always.second, " hello world");
+    const auto first = ids_and_text("first");
+    EXPECT_EQ(first.first, first_ids) << "the text after </s> got the space piece";
+    EXPECT_EQ(first.second, " hello world");
+}
+
+TEST(CApiTokenizers, ABpeVocabularyWithPrependSchemeAlwaysStartsEveryWordWithTheMetaspace) {
+    // b12751 (#33038): a BPE vocabulary with tokenizer.ggml.metaspace.prepend_scheme "always" loads and
+    // puts U+2581 in front of every word, the Metaspace pre-tokenizer only mmBERT had before; up to b12750
+    // the load was refused ("metaspace prepend_scheme 'always' is not supported for BPE vocab"). The
+    // metaspace is a token of such a vocabulary, as in the models that use this pre-tokenizer (in the
+    // byte vocabulary alone it would be dropped: the bytes of its raw UTF-8 are no tokens there).
+    const std::string metaspace = "\xE2\x96\x81";
+    const auto spec_with = [&](const char *prefix, const std::string &scheme) {
+        tiny_model_spec spec;
+        spec.prefix = prefix;
+        spec.unmerged_tokens = {metaspace};
+        spec.metaspace_prepend_scheme = scheme;
+        return spec;
+    };
+    const std::string plain_path = write_tiny_llama_gguf(spec_with("jllama-bpe-metaspace-plain", ""));
+    const std::string always_path = write_tiny_llama_gguf(spec_with("jllama-bpe-metaspace-always", "always"));
+    ASSERT_FALSE(plain_path.empty());
+    ASSERT_FALSE(always_path.empty());
+    jllama_model *plain = load_tiny(plain_path, {});
+    ASSERT_NE(plain, nullptr) << jllama_last_error();
+    jllama_model *always = load_tiny(always_path, {});
+    ASSERT_NE(always, nullptr) << jllama_last_error();
+    const std::vector<int> word = token_ids(plain, "hello");
+    const std::vector<int> prefixed = token_ids(always, "hello");
+    ASSERT_EQ(prefixed.size(), word.size() + 1) << "no metaspace in front of the word";
+    EXPECT_EQ(std::vector<int>(prefixed.begin() + 1, prefixed.end()), word);
+    EXPECT_GE(prefixed.front(), 256) << "the metaspace token, after the byte tokens";
+    // every word: "hi you" is two words, each with its metaspace
+    const std::vector<int> two = token_ids(always, "hi you");
+    EXPECT_EQ(std::count(two.begin(), two.end(), prefixed.front()), 2);
+    jllama_model_free(plain);
+    jllama_model_free(always);
+    std::error_code ec;
+    std::filesystem::remove(plain_path, ec);
+    std::filesystem::remove(always_path, ec);
 }
 
 TEST(CApiTokenizers, ASentencePieceVocabularyWithBytePiecesSpellsOutWhatItHasNoPieceFor) {
@@ -13426,12 +17186,87 @@ TEST_F(CApiStructured, AResponseFormatConstrainsTheAnswerInBothSpellingsOfTheSch
     EXPECT_TRUE(is_yes_or_no(chat_content(model_, YES_NO_TOP_LEVEL)));
 }
 
-TEST_F(CApiStructured, AResponseFormatNextToToolsStillConstrainsTheWholeAnswer) {
-    // llama.cpp b12242 (#31956): with tools the grammar used to be lazy -- in force only once the
-    // model began a tool call -- so a request with both got free text. The answer is held to the
-    // schema now whether or not tools are offered.
-    const std::string content = chat_content(model_, std::string(YES_NO_NESTED) + ONE_TOOL);
+TEST_F(CApiStructured, AResponseFormatNextToToolsIsRefused) {
+    // b12853 (#31862): a response_format or json_schema next to tools the model may call is refused, as
+    // a custom grammar next to them already was -- "only a few models natively support response_format
+    // and tools, but none have support yet". With tool_choice "none" the tools are no call to make, and
+    // the schema holds. From b12242 (#31956) to b12852 the schema held the whole answer next to tools,
+    // which were then never called (before b12242 the grammar was lazy and the answer free text).
+    Owned response;
+    const std::string request = std::string(R"({"messages":[{"role":"user","content":"Answer."}],"max_tokens":8)") +
+                                YES_NO_NESTED + ONE_TOOL + "}";
+    EXPECT_EQ(jllama_chat_completions(model_, request.c_str(), &response.s), JLLAMA_STATUS_INVALID_REQUEST)
+        << (response.s != nullptr ? response.str() : std::string());
+    EXPECT_NE(std::string(jllama_last_error()).find("Cannot use response_format or json_schema with tools"),
+              std::string::npos)
+        << jllama_last_error();
+    const std::string content =
+        chat_content(model_, std::string(YES_NO_NESTED) + ONE_TOOL + R"(,"tool_choice":"none")");
     EXPECT_TRUE(is_yes_or_no(content)) << content;
+}
+
+TEST(CApiStructuredSentencePiece, ASchemaHoldsTheChatAnswerOfAVocabularyThatJoinsTheSpacePrefixWithACharacter) {
+    // patches/0059: the grammar of a response_format starts with the template's generation prompt, which
+    // common_sampler_init feeds it as tokens. A SentencePiece vocabulary tokenizes that prompt with its
+    // space prefix, and a real Llama vocabulary has a piece "<space><" -- the first token of
+    // "<|im_start|>assistant\n" when "<|im_start|>" is no token of its own, as with every model that has
+    // no chat template (chatml) or a template of other tokens. That token was skipped as a leading space,
+    // the grammar got "|im_start|>..." and refused it: every chat request with a response_format,
+    // json_schema or a server --json-schema failed ("Failed to initialize samplers"; measured with CI's
+    // AMD-Llama-135m draft model). The grammar is fed the token of what the piece holds besides the space.
+    tiny_model_spec spec;
+    spec.prefix = "jllama-structured-spm";
+    spec.tokenizer = tiny_model_spec::tokenizer_kind::SENTENCEPIECE_BYTES;
+    spec.extra_pieces = {"\xE2\x96\x81<"};
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    // the generation prompt starts with the joined piece
+    Owned tokens;
+    ASSERT_EQ(jllama_tokenize_json(model, "<|im_start|>assistant\n", false, true, &tokens.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(json::parse(tokens.str()).at("tokens").at(0).at("piece"), " <") << tokens.str();
+    for (const char *format : {YES_NO_NESTED, YES_NO_TOP_LEVEL}) {
+        const std::string content = chat_content(model, format);
+        EXPECT_TRUE(is_yes_or_no(content)) << format << ": " << content;
+    }
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiServerJsonSchema, TheServersJsonSchemaHoldsAChatAnswerWithoutAFormatOfItsOwn) {
+    // b12853 (#31862): --json-schema (ModelParameters.setJsonSchema) holds a chat answer too, through the
+    // chat template's own grammar, unless the request names its own response_format, json_schema or
+    // grammar, or offers tools to call. A raw completion was held by it before as now.
+    tiny_model_spec spec;
+    spec.prefix = "jllama-server-json-schema";
+    spec.eos = 4;
+    spec.eos_is_control = true;
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"--json-schema", R"({"enum":["yes","no"]})"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    EXPECT_TRUE(is_yes_or_no(chat_content(model, ""))) << chat_content(model, "");
+    // the request's own format, schema or grammar wins
+    EXPECT_EQ(chat_content(model, R"(,"response_format":{"type":"json_schema","schema":{"enum":["maybe"]}})"),
+              "\"maybe\"");
+    EXPECT_EQ(chat_content(model, R"(,"json_schema":{"enum":["maybe"]})"), "\"maybe\"");
+    EXPECT_EQ(chat_content(model, R"(,"grammar":"root ::= \"ok\"")"), "ok");
+    // with tools to call the server's schema stays out of it (the random model does not happen to
+    // answer yes or no unconstrained, see AResponseFormatConstrainsTheAnswerInBothSpellingsOfTheSchema)
+    const std::string with_tools = chat_content(model, ONE_TOOL);
+    EXPECT_FALSE(is_yes_or_no(with_tools)) << with_tools;
+    // the raw path, as before
+    Owned raw;
+    ASSERT_EQ(jllama_completions(model, R"({"prompt":"Answer.","temperature":0,"n_predict":8})", &raw.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_TRUE(is_yes_or_no(json::parse(raw.str()).at("content").get<std::string>())) << raw.str();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
 }
 
 // patches/0042 on the request paths: a response_format (chat) and a json_schema (raw completion) whose
@@ -14708,9 +18543,12 @@ TEST(CApiTrainer, AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAnd
     } rows[] = {
         {"moe", moe, "MUL_MAT_ID"},
         {"mamba", tiny_model_spec::recurrent("jllama-c-api-train-mamba"), "SSM_SCAN"},
-        {"gemma4", tiny_model_spec::gemma4(8, "jllama-c-api-train-gemma4"), "TANH"},
+        // the TANH of its soft-capping until b12768, which gives TANH a backward pass
+        {"gemma4", tiny_model_spec::gemma4(8, "jllama-c-api-train-gemma4"), "GEGLU"},
         {"qwen3next", tiny_model_spec::qwen3next("jllama-c-api-train-qwen3next"), "MUL_MAT_ID"},
         {"zaya1", tiny_model_spec::zaya1("jllama-c-api-train-zaya1"), "MUL_MAT_ID"},
+        {"minicpm5_moe", tiny_model_spec::minicpm5_moe("jllama-c-api-train-minicpm5"), "MUL_MAT_ID"},
+        {"ergo", tiny_model_spec::ergo(8, "jllama-c-api-train-ergo"), "MUL_MAT_ID"},
         {"cohere2", tiny_model_spec::swa(16, "jllama-c-api-train-cohere2"), "NORM"},
     };
     const std::filesystem::path dir = fresh_dir("jllama-c-api-train-refused");
@@ -14727,6 +18565,33 @@ TEST(CApiTrainer, AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAnd
     const auto out = dir / "llama.gguf";
     ASSERT_EQ(finetune_spec(tiny_model_spec(), out), JLLAMA_STATUS_OK) << jllama_last_error();
     EXPECT_GT(std::filesystem::file_size(out), 0u);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST(CApiTrainer, AModelWithWeightScalesIsRefusedBecauseTheBackwardPassIgnoresThem) {
+    // Since b12818 (#28898) a weight's "<matrix>.scale" is a source of the matmul itself (src[2] of
+    // MUL_MAT), where before it was a MUL of its own after it; ggml_compute_backward's MUL_MAT case
+    // differentiates src[0] and src[1] only, as if the scale were 1, so every gradient through a scaled
+    // weight was off by its scale and such a model trained without an error, wrongly. patches/0044 refuses
+    // it now and names the matmul; the same model with the scale folded into its weights trains.
+    tiny_model_spec scaled;
+    scaled.prefix = "jllama-c-api-train-scaled";
+    scaled.weight_scale = 2.0f;
+    tiny_model_spec folded = scaled;
+    folded.prefix = "jllama-c-api-train-folded";
+    folded.weight_scale_folded = true;
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-train-scales");
+    const auto refused = dir / "scaled.gguf";
+    EXPECT_EQ(finetune_spec(scaled, refused), JLLAMA_STATUS_ERROR);
+    const std::string error = jllama_last_error();
+    EXPECT_NE(error.find("cannot train this model: ggml's backward pass of MUL_MAT ignores the scale of its weight"),
+              std::string::npos)
+        << error;
+    EXPECT_FALSE(std::filesystem::exists(refused));
+    const auto trained = dir / "folded.gguf";
+    ASSERT_EQ(finetune_spec(folded, trained), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_GT(std::filesystem::file_size(trained), 0u);
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
@@ -14750,6 +18615,835 @@ TEST(CApiTrainer, TheGeneratorsArchitecturesGgmlCanDifferentiateStillTrain) {
     }
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
+}
+
+TEST(CApiTrainer, AModelWithAFusedQkvWeightTrainsItsProjections) {
+    // patches/0049: with one attn_qkv weight the value heads are a view of the QKV product, and since the trainer
+    // makes the whole context one ubatch (the K and V projections get their gradient only then) the attention
+    // transposes them; the view's gradient came back transposed into ACC, whose CPU kernel ended the process
+    // (GGML_ASSERT(nb10 == sizeof(float))). It trains now, the rows of the query, key and value heads alike.
+    tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-train-qkv";
+    spec.fused_qkv = true;
+    const std::string model = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(model.empty());
+    const auto input = gguf_tensor_bytes(model);
+    ASSERT_EQ(input.count("blk.0.attn_qkv.weight"), 1u);
+    const std::filesystem::path out = std::filesystem::path(model + ".trained.gguf");
+    const json cfg = {{"model_path", model},         {"training_text", training_corpus(24)},
+                      {"output_path", out.string()}, {"epochs", 1},
+                      {"learning_rate", 1e-3},       {"n_ctx", 64},
+                      {"n_gpu_layers", 0},           {"val_split", 0.0}};
+    ASSERT_EQ(jllama_finetune(cfg.dump().c_str()), JLLAMA_STATUS_OK) << jllama_last_error();
+    const auto output = gguf_tensor_bytes(out.string());
+    const size_t row = static_cast<size_t>(spec.n_embd) * sizeof(float);
+    const size_t q_rows = static_cast<size_t>(spec.n_head * spec.head_dim);
+    const size_t kv_rows = static_cast<size_t>(spec.n_head_kv * spec.head_dim);
+    for (int il = 0; il < spec.n_layer; ++il) {
+        const std::string name = "blk." + std::to_string(il) + ".attn_qkv.weight";
+        ASSERT_EQ(output.count(name), 1u) << name;
+        const auto &before = input.at(name);
+        const auto &after = output.at(name);
+        ASSERT_EQ(before.size(), (q_rows + 2 * kv_rows) * row);
+        ASSERT_EQ(after.size(), before.size());
+        const auto part_changed = [&](size_t first, size_t rows) {
+            return !std::equal(before.begin() + first * row, before.begin() + (first + rows) * row,
+                               after.begin() + first * row);
+        };
+        EXPECT_TRUE(part_changed(0, q_rows)) << name << ": the query heads";
+        EXPECT_TRUE(part_changed(q_rows, kv_rows)) << name << ": the key heads";
+        EXPECT_TRUE(part_changed(q_rows + kv_rows, kv_rows)) << name << ": the value heads";
+    }
+    std::error_code ec;
+    std::filesystem::remove(out, ec);
+    std::filesystem::remove(model, ec);
+}
+
+TEST(CApiTrainer, AnEncoderIsRefusedAndTheProcessGoesOn) {
+    // patches/0050: an encoder keeps no memory (create_memory returns none for BERT), which opt_epoch_iter
+    // dereferenced at its first step -- a segmentation fault
+    const std::string encoder = write_tiny_bert_gguf(false, 2 /* LLAMA_POOLING_TYPE_CLS */, "jllama-bert-train");
+    ASSERT_FALSE(encoder.empty());
+    const std::filesystem::path out = std::filesystem::path(encoder + ".trained.gguf");
+    std::error_code ec;
+    std::filesystem::remove(out, ec);
+    const json cfg = {{"model_path", encoder},       {"training_text", training_corpus(48)},
+                      {"output_path", out.string()}, {"epochs", 1},
+                      {"learning_rate", 1e-4},       {"n_ctx", 64},
+                      {"n_gpu_layers", 0},           {"val_split", 0.0}};
+    EXPECT_EQ(jllama_finetune(cfg.dump().c_str()), JLLAMA_STATUS_ERROR);
+    EXPECT_NE(std::string(jllama_last_error()).find("it keeps no KV cache (an encoder)"), std::string::npos)
+        << jllama_last_error();
+    EXPECT_FALSE(std::filesystem::exists(out));
+    std::filesystem::remove(encoder, ec);
+    // and a decoder trains in the same process
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-train-after-encoder");
+    EXPECT_EQ(finetune_spec(tiny_model_spec(), dir / "llama.gguf"), JLLAMA_STATUS_OK) << jllama_last_error();
+    std::filesystem::remove_all(dir, ec);
+}
+
+#if defined(__linux__)
+namespace {
+
+// Whether an address-space limit of `limit` bytes makes an allocation of `size` bytes fail in this process:
+// qemu-user, which runs test-cpp-linux-s390x, accepts setrlimit(RLIMIT_AS) and does not apply it.
+bool address_space_limit_takes(rlim_t limit, size_t size) {
+    const pid_t pid = fork();
+    if (pid == 0) {
+        rlimit l{};
+        l.rlim_cur = l.rlim_max = limit;
+        if (setrlimit(RLIMIT_AS, &l) != 0) {
+            _exit(2);
+        }
+        void *p = std::malloc(size);
+        _exit(p == nullptr ? 0 : 1);
+    }
+    int status = 0;
+    return pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+// The address space this process holds now (VmSize of /proc/self/status), in bytes; 0 when it cannot be read.
+size_t address_space_in_use() {
+    std::ifstream status("/proc/self/status");
+    std::string line;
+    while (std::getline(status, line)) {
+        if (line.rfind("VmSize:", 0) == 0) {
+            return static_cast<size_t>(std::stoull(line.substr(7))) * 1024;
+        }
+    }
+    return 0;
+}
+
+// The address space the threads of a run may map besides: a stack of RLIMIT_STACK each (8 MiB when it is
+// unlimited), one thread per hardware thread, which the trainer and ggml start after the limit is set.
+size_t thread_stacks() {
+    rlimit stack{};
+    size_t each = 8u << 20;
+    if (getrlimit(RLIMIT_STACK, &stack) == 0 && stack.rlim_cur != RLIM_INFINITY) {
+        each = std::max<size_t>(each, static_cast<size_t>(stack.rlim_cur));
+    }
+    return (std::max(1u, std::thread::hardware_concurrency()) + 4) * each;
+}
+
+// A soft address-space limit (the hard one stays, so the child can lift it again); false when it is refused.
+bool limit_address_space(rlim_t bytes) {
+    rlimit l{};
+    if (getrlimit(RLIMIT_AS, &l) != 0) {
+        return false;
+    }
+    l.rlim_cur = bytes;
+    return setrlimit(RLIMIT_AS, &l) == 0;
+}
+
+void lift_address_space_limit() {
+    rlimit l{};
+    getrlimit(RLIMIT_AS, &l);
+    l.rlim_cur = l.rlim_max;
+    setrlimit(RLIMIT_AS, &l);
+}
+
+// A death test's child runs the whole test again; the model its parent wrote reaches it through this variable,
+// so that the child writes none of its own (which only it could remove, and a red run left behind).
+constexpr const char *DEATH_TEST_MODEL = "JLLAMA_TEST_DEATH_TEST_MODEL";
+
+std::string death_test_model(const tiny_model_spec &spec) {
+    if (const char *inherited = std::getenv(DEATH_TEST_MODEL)) {
+        return inherited;
+    }
+    const std::string model = write_tiny_llama_gguf(spec);
+    if (!model.empty()) {
+        setenv(DEATH_TEST_MODEL, model.c_str(), 1);
+    }
+    return model;
+}
+
+// Runs jllama_finetune(config) in a death-test child under an address-space limit of `limit(in use)` bytes and
+// exits 0 when the run failed with `reason`.
+void expect_finetune_fails_under_a_limit(const std::string &config, const std::function<rlim_t(size_t)> &limit,
+                                         const std::string &reason) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    const auto child = [&]() {
+#if defined(__GLIBC__)
+        mallopt(M_ARENA_MAX, 1); // a malloc arena per thread reserves 64 MB of address space each
+#endif
+        if (!limit_address_space(limit(address_space_in_use()))) {
+            std::fprintf(stderr, "setrlimit failed\n");
+            std::_Exit(2);
+        }
+        const jllama_status status = jllama_finetune(config.c_str());
+        const std::string error = jllama_last_error();
+        std::fprintf(stderr, "finetune: %d %s\n", static_cast<int>(status), error.c_str());
+        std::_Exit(status == JLLAMA_STATUS_ERROR && error.find(reason) != std::string::npos ? 0 : 1);
+    };
+    EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), reason);
+}
+
+void remove_death_test_model(const std::string &model) {
+    unsetenv(DEATH_TEST_MODEL);
+    std::error_code ec;
+    std::filesystem::remove(model, ec);
+    std::filesystem::remove(model + ".trained.gguf", ec);
+}
+
+} // namespace
+
+TEST(CApiTrainer, ATrainingStepThatDoesNotFitInMemoryFailsTheRun) {
+    // patches/0050: ggml_opt_alloc ignored a failed allocation of the step's compute buffers, and the step ended
+    // the process in the first kernel without a buffer (GGML_ASSERT in ggml-backend.cpp). A context of 12288
+    // tokens in one ubatch -- the trainer's default for an n_ctx of 0 is the model's trained context -- needs
+    // 7.9 GB (7902363648 bytes) for its backward pass, after a forward reserve of 2.9 GB; under an address-space
+    // limit of 6 GB the run fails by name instead.
+    if (!address_space_limit_takes(6ull << 30, 7ull << 30)) {
+        GTEST_SKIP() << "an address-space limit does not take here (qemu-user ignores RLIMIT_AS)";
+    }
+    tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-train-oom";
+    spec.n_ctx_train = 12288;
+    const std::string model = death_test_model(spec);
+    ASSERT_FALSE(model.empty());
+    std::string corpus;
+    while (corpus.size() < 20000) {
+        corpus += training_corpus(24);
+    }
+    const json cfg = {{"model_path", model}, {"training_text", corpus}, {"output_path", model + ".trained.gguf"},
+                      {"epochs", 1},         {"learning_rate", 1e-4},   {"n_ctx", 0},
+                      {"n_gpu_layers", 0},   {"val_split", 0.0}};
+    expect_finetune_fails_under_a_limit(
+        cfg.dump(), [](size_t) { return static_cast<rlim_t>(6ull << 30); },
+        "not enough memory for the compute buffers of a training step of 12288 tokens");
+    remove_death_test_model(model);
+}
+
+TEST(CApiTrainer, ATrainingGraphOrContextThatDoesNotFitInMemoryFailsTheRunByName) {
+    // Two failures before the first step, which a run of the trainer's default -- the whole context one ubatch,
+    // memory in proportion to its square -- reaches first. llama_opt_init reserves the compute buffers of the
+    // forward graph (2.9 GB for 12288 tokens without flash attention) and throws "failed to allocate compute pp
+    // buffers", which skipped the trainer's cleanup; and a context that cannot be created at all (its KV cache and
+    // output buffer, 2 and 8 GB for 8388608 tokens) was reported as "failed to load model for training". Under a
+    // limit of 1 GB besides the address space in use and a stack for every thread each fails by name. A limit of
+    // 3.2 GB lets the reserve through and fails the step (ATrainingStepThatDoesNotFitInMemoryFailsTheRun).
+    if (!address_space_limit_takes(6ull << 30, 7ull << 30)) {
+        GTEST_SKIP() << "an address-space limit does not take here (qemu-user ignores RLIMIT_AS)";
+    }
+    tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-train-graph-oom";
+    spec.n_ctx_train = 12288;
+    const std::string model = death_test_model(spec);
+    ASSERT_FALSE(model.empty());
+    std::string corpus;
+    while (corpus.size() < 20000) {
+        corpus += training_corpus(24);
+    }
+    const size_t stacks = thread_stacks();
+    const auto limit = [stacks](size_t in_use) { return static_cast<rlim_t>(in_use + stacks + (1ull << 30)); };
+    for (const int64_t n_ctx : {int64_t{0}, int64_t{8388608}}) {
+        SCOPED_TRACE(n_ctx);
+        const json cfg = {{"model_path", model}, {"training_text", corpus}, {"output_path", model + ".trained.gguf"},
+                          {"epochs", 1},         {"learning_rate", 1e-4},   {"n_ctx", n_ctx},
+                          {"n_gpu_layers", 0},   {"val_split", 0.0}};
+        expect_finetune_fails_under_a_limit(
+            cfg.dump(), limit,
+            n_ctx == 0 ? "fine-tuning failed: could not prepare the training graph of 12288 tokens"
+                       : "failed to create the training context of 8388608 tokens");
+    }
+    remove_death_test_model(model);
+}
+
+TEST(CApiTrainer, AnOptimizerStateThatDoesNotFitInMemoryFailsTheRun) {
+    // patches/0050: ggml_opt_build ignored a failed allocation of the static buffers -- the gradient
+    // accumulators and the AdamW moments, three times the trainable F32 weights -- and ggml_graph_reset asserted
+    // on the missing accumulators (GGML_ASSERT(tensor->data) in ggml_set_zero). The model below holds 42 million F32
+    // weights (168 MB, read into memory: the trainer loads without mmap); the limit leaves room for twice that
+    // besides the model and a stack for every thread, which the load, the context and the threads fit in, and not
+    // for the 504 MB the optimizer state needs.
+    tiny_model_spec spec = tiny_model_spec::wide(2048, "jllama-c-api-train-state-oom");
+    spec.n_layer = 1;
+    const std::string model = death_test_model(spec);
+    ASSERT_FALSE(model.empty());
+    const size_t model_size = std::filesystem::file_size(model);
+    ASSERT_GT(model_size, 160u << 20);
+    const size_t stacks = thread_stacks();
+    if (!address_space_limit_takes(static_cast<rlim_t>(address_space_in_use() + 3 * model_size + stacks),
+                                   4 * model_size + stacks)) {
+        GTEST_SKIP() << "an address-space limit does not take here (qemu-user ignores RLIMIT_AS)";
+    }
+    const json cfg = {{"model_path", model},
+                      {"training_text", training_corpus(48)},
+                      {"output_path", model + ".trained.gguf"},
+                      {"epochs", 1},
+                      {"learning_rate", 1e-4},
+                      {"n_ctx", 64},
+                      {"n_gpu_layers", 0},
+                      {"val_split", 0.0}};
+    expect_finetune_fails_under_a_limit(
+        cfg.dump(),
+        [model_size, stacks](size_t in_use) { return static_cast<rlim_t>(in_use + 3 * model_size + stacks); },
+        "not enough memory for the gradients and the optimizer state of the trainable weights");
+    remove_death_test_model(model);
+}
+
+TEST(CApiTrainer, EveryOptimizerStepUsesTheGradientsOfItsOwnPeriodOnly) {
+    // llama's training builds a new graph for every step (ggml_opt_prepare_alloc), and ggml-opt then keeps the
+    // gradients in accumulators -- also over a period of one step -- that it zeroed at the first step only:
+    // every later step added its gradient to the sum of all before, so the n-th SGD step moved the weights n
+    // times as far (TODO Tp1; W 10 -> 9, 7, 4 below). Here the gradient is the same at every step (the loss is
+    // W * 1), so every optimizer step must move W by the same amount; over a period of two physical steps W
+    // moves at every second one.
+    for (const int period : {1, 2}) {
+        SCOPED_TRACE(period);
+        ggml_backend_t backend = ggml_backend_cpu_init();
+        ggml_backend_sched_t sched = ggml_backend_sched_new(&backend, nullptr, 1, GGML_DEFAULT_GRAPH_SIZE, false, true);
+        ggml_context *ctx_w = ggml_init({4 * ggml_tensor_overhead(), nullptr, true});
+        ggml_tensor *w = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, 1);
+        ggml_set_param(w);
+        ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, backend);
+        const float start = 10.0f;
+        ggml_backend_tensor_set(w, &start, 0, sizeof(float));
+
+        ggml_opt_optimizer_params pars = ggml_opt_get_default_optimizer_params(nullptr);
+        pars.sgd.alpha = 1.0f;
+        pars.sgd.wd = 0.0f;
+        ggml_opt_params params = ggml_opt_default_params(sched, GGML_OPT_LOSS_TYPE_SUM);
+        params.opt_period = period;
+        params.optimizer = GGML_OPT_OPTIMIZER_TYPE_SGD;
+        params.get_opt_pars = ggml_opt_get_constant_optimizer_params;
+        params.get_opt_pars_ud = &pars;
+        ggml_opt_context_t opt = ggml_opt_init(params);
+
+        std::vector<float> trace = {start};
+        for (int step = 0; step < 6; ++step) {
+            const size_t size_gf = GGML_DEFAULT_GRAPH_SIZE;
+            ggml_context *ctx = ggml_init(
+                {4 * size_gf * ggml_tensor_overhead() + 2 * ggml_graph_overhead_custom(size_gf, true), nullptr, true});
+            ggml_tensor *x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+            ggml_set_input(x);
+            ggml_tensor *out = ggml_sum(ctx, ggml_mul(ctx, w, x));
+            ggml_cgraph *gf = ggml_new_graph_custom(ctx, size_gf, false);
+            ggml_build_forward_expand(gf, out);
+            ggml_opt_prepare_alloc(opt, ctx, gf, x, out);
+            ASSERT_TRUE(ggml_opt_alloc(opt, true));
+            const float one = 1.0f;
+            ggml_backend_tensor_set(x, &one, 0, sizeof(float));
+            ggml_opt_eval(opt, nullptr);
+            float value = 0.0f;
+            ggml_backend_tensor_get(w, &value, 0, sizeof(float));
+            trace.push_back(value);
+            ggml_free(ctx);
+        }
+        std::string shown;
+        for (float v : trace) {
+            shown += std::to_string(v) + " ";
+        }
+        // the steps W moved at, and by how much
+        std::vector<float> moves;
+        for (size_t i = 1; i < trace.size(); ++i) {
+            if (i % period == 0) {
+                moves.push_back(trace[i] - trace[i - 1]);
+            } else {
+                EXPECT_FLOAT_EQ(trace[i], trace[i - 1]) << "W moved inside a period: " << shown;
+            }
+        }
+        ASSERT_EQ(moves.size(), static_cast<size_t>(6 / period));
+        EXPECT_LT(moves.front(), 0.0f) << shown;
+        for (float move : moves) {
+            EXPECT_FLOAT_EQ(move, moves.front()) << "W: " << shown;
+        }
+        ggml_opt_free(opt);
+        ggml_backend_buffer_free(buf_w);
+        ggml_free(ctx_w);
+        ggml_backend_sched_free(sched);
+        ggml_backend_free(backend);
+    }
+}
+
+TEST(CApiTrainer, StaticGraphsWhoseBuffersDoNotFitAreRefusedByGgmlOptAlloc) {
+    // patches/0050, ggml-opt alone: with static graphs ggml_opt_init allocates the gradient accumulators and the
+    // optimizer moments; when they do not fit, ggml_opt_alloc returns false -- also over a period of two steps,
+    // where it reset the accumulators first and asserted on the missing ones (GGML_ASSERT(tensor->data)). One
+    // parameter of 32 million F32 values (128 MB) whose state, 384 MB, does not fit under the limit.
+    constexpr int64_t n = 32 * 1024 * 1024;
+    if (!address_space_limit_takes(static_cast<rlim_t>(address_space_in_use() + (200u << 20)), 400u << 20)) {
+        GTEST_SKIP() << "an address-space limit does not take here (qemu-user ignores RLIMIT_AS)";
+    }
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    for (const int period : {1, 2}) {
+        SCOPED_TRACE(period);
+        const auto child = [period]() {
+            ggml_backend_t backend = ggml_backend_cpu_init();
+            ggml_backend_sched_t sched =
+                ggml_backend_sched_new(&backend, nullptr, 1, GGML_DEFAULT_GRAPH_SIZE, false, true);
+            ggml_context *ctx_w = ggml_init({4 * ggml_tensor_overhead(), nullptr, true});
+            ggml_tensor *w = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, n);
+            ggml_set_param(w);
+            ggml_tensor *x = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, n);
+            ggml_set_input(x);
+            ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors(ctx_w, backend);
+            ggml_context *ctx =
+                ggml_init({64 * ggml_tensor_overhead() + 4 * ggml_graph_overhead_custom(GGML_DEFAULT_GRAPH_SIZE, true),
+                           nullptr, true});
+            ggml_opt_params params = ggml_opt_default_params(sched, GGML_OPT_LOSS_TYPE_SUM);
+            params.ctx_compute = ctx;
+            params.inputs = x;
+            params.outputs = ggml_sum(ctx, ggml_mul(ctx, w, x));
+            params.opt_period = period;
+            if (!limit_address_space(static_cast<rlim_t>(address_space_in_use() + (200u << 20)))) {
+                std::_Exit(2);
+            }
+            ggml_opt_context_t opt = ggml_opt_init(params);
+            lift_address_space_limit();
+            const bool refused = !ggml_opt_static_allocated(opt) && !ggml_opt_alloc(opt, true);
+            std::fprintf(stderr, "period %d: refused %d\n", period, refused ? 1 : 0);
+            ggml_opt_free(opt);
+            ggml_free(ctx);
+            ggml_backend_buffer_free(buf_w);
+            ggml_free(ctx_w);
+            ggml_backend_sched_free(sched);
+            ggml_backend_free(backend);
+            std::_Exit(refused ? 0 : 1);
+        };
+        EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "refused 1");
+    }
+}
+
+TEST(CApiTrainer, ACpuWorkBufferThatCannotBeAllocatedIsNotFreedTwice) {
+    // patches/0051: the CPU backend grows its work buffer with delete[] then new[], and the new[] throws
+    // std::bad_alloc instead of returning NULL, which left the pointer at the deleted buffer: the next compute
+    // wrote into it and ggml_backend_cpu_free deleted it again ("double free or corruption", an abort). The
+    // trainer catches the exception and frees the context with the backend. A Q8_0 matmul quantizes its 1 GB of
+    // F32 activations to Q8_0 in the work buffer, 272 MB, which does not fit under a limit of 128 MB besides what
+    // the process holds (an F16 matmul does not do: measured at b12843, its plan needs no work buffer).
+    if (!address_space_limit_takes(static_cast<rlim_t>(address_space_in_use() + (128u << 20)), 272u << 20)) {
+        GTEST_SKIP() << "an address-space limit does not take here (qemu-user ignores RLIMIT_AS)";
+    }
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    const auto child = []() {
+        ggml_backend_t backend = ggml_backend_cpu_init();
+        const auto matmul = [backend](int64_t columns, bool under_a_limit) {
+            ggml_context *ctx = ggml_init({16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
+            ggml_tensor *a = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 64, 4);
+            ggml_tensor *b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, columns);
+            ggml_cgraph *gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, ggml_mul_mat(ctx, a, b));
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+            ggml_backend_buffer_clear(buf, 0);
+            bool threw = false;
+            ggml_status status = GGML_STATUS_FAILED;
+            if (under_a_limit && !limit_address_space(static_cast<rlim_t>(address_space_in_use() + (128u << 20)))) {
+                std::_Exit(2);
+            }
+            try {
+                status = ggml_backend_graph_compute(backend, gf);
+            } catch (const std::bad_alloc &) {
+                threw = true;
+            }
+            lift_address_space_limit();
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return threw ? 1 : status == GGML_STATUS_SUCCESS ? 0 : 2;
+        };
+        const int small = matmul(16, false);
+        const int large = matmul(4 * 1024 * 1024, true);
+        const int again = matmul(16, false);
+        ggml_backend_free(backend);
+        std::fprintf(stderr, "small %d, large %d, again %d, freed\n", small, large, again);
+        std::_Exit(small == 0 && large == 1 && again == 0 ? 0 : 1);
+    };
+    EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "small 0, large 1, again 0, freed");
+}
+#endif
+
+// patches/0044: the walk opt_epoch_iter refuses a training graph with (src/llama-context.{h,cpp}). It has external
+// linkage, which the static library the test links keeps; the shipped library does not export it.
+const ggml_tensor *llama_opt_find_unsupported_backward(ggml_cgraph *gf, const ggml_tensor *output, std::string &reason);
+
+namespace {
+
+// A training graph built from ggml ops only: two parameters a and b of 4 x 3, what `body` makes of them, and
+// the sum of its result as the loss. Every tensor holds data, so the walk of patches/0044 judges the graph and
+// ggml's backward pass computes its gradients, which a finite difference of the loss checks (every body is
+// linear in a and b, so the central difference is exact up to rounding).
+struct backward_graph {
+    ggml_context *ctx = nullptr;
+    ggml_cgraph *gf = nullptr;
+    ggml_tensor *a = nullptr;
+    ggml_tensor *b = nullptr;
+    ggml_tensor *loss = nullptr;
+
+    explicit backward_graph(const std::function<ggml_tensor *(ggml_context *, ggml_tensor *, ggml_tensor *)> &body) {
+        const ggml_init_params ip = {64u * 1024 * 1024, nullptr, false};
+        ctx = ggml_init(ip);
+        a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 3);
+        b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 3);
+        ggml_set_param(a);
+        ggml_set_param(b);
+        loss = ggml_sum(ctx, body(ctx, a, b));
+        ggml_set_loss(loss);
+        gf = ggml_new_graph_custom(ctx, 512, true);
+        ggml_build_forward_expand(gf, loss);
+        // the parameters and every weight the body made
+        int k = 0;
+        for (ggml_tensor *t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_NONE && t->data != nullptr) {
+                for (int64_t i = 0; i < ggml_nelements(t); ++i) {
+                    static_cast<float *>(t->data)[i] = 0.125f * static_cast<float>((i * 5 + k * 3) % 11) - 0.5f;
+                }
+                ++k;
+            }
+        }
+    }
+    ~backward_graph() { ggml_free(ctx); }
+    backward_graph(const backward_graph &) = delete;
+    backward_graph &operator=(const backward_graph &) = delete;
+
+    // what the walk refuses, or "" when it lets the graph through
+    std::string refusal() {
+        std::string reason;
+        return llama_opt_find_unsupported_backward(gf, loss, reason) != nullptr ? reason : std::string();
+    }
+    // ggml's backward pass over the graph, computed: the gradients of a and b, element by element
+    std::vector<std::vector<float>> gradients() {
+        ggml_build_backward_expand(ctx, gf, nullptr);
+        ggml_graph_reset(gf); // the loss's gradient 1, every other 0
+        EXPECT_EQ(ggml_graph_compute_with_ctx(ctx, gf, 1), GGML_STATUS_SUCCESS);
+        std::vector<std::vector<float>> out;
+        for (const ggml_tensor *p : {a, b}) {
+            const ggml_tensor *g = ggml_graph_get_grad(gf, p);
+            std::vector<float> values;
+            for (int64_t i1 = 0; i1 < p->ne[1]; ++i1) {
+                for (int64_t i0 = 0; i0 < p->ne[0]; ++i0) {
+                    values.push_back(g == nullptr
+                                         ? 0.0f
+                                         : *reinterpret_cast<const float *>(static_cast<const char *>(g->data) +
+                                                                            i0 * g->nb[0] + i1 * g->nb[1]));
+                }
+            }
+            out.push_back(values);
+        }
+        return out;
+    }
+    // the same gradients as central differences of the loss, computed forward only
+    std::vector<std::vector<float>> finite_differences() {
+        ggml_cgraph *forward = ggml_new_graph_custom(ctx, 512, false);
+        ggml_build_forward_expand(forward, loss);
+        const auto loss_value = [&]() {
+            EXPECT_EQ(ggml_graph_compute_with_ctx(ctx, forward, 1), GGML_STATUS_SUCCESS);
+            return static_cast<double>(*static_cast<const float *>(loss->data));
+        };
+        std::vector<std::vector<float>> out;
+        for (ggml_tensor *p : {a, b}) {
+            std::vector<float> values;
+            float *x = static_cast<float *>(p->data);
+            for (int64_t i = 0; i < ggml_nelements(p); ++i) {
+                const float saved = x[i];
+                x[i] = saved + 0.25f;
+                const double plus = loss_value();
+                x[i] = saved - 0.25f;
+                const double minus = loss_value();
+                x[i] = saved;
+                values.push_back(static_cast<float>((plus - minus) / 0.5));
+            }
+            out.push_back(values);
+        }
+        return out;
+    }
+};
+
+// a weight of x's own shape times x (a MUL whose second source x may be any view: the CPU kernel reads its first
+// source by rows and its second element by element; every gradient it hands back is a new, contiguous tensor)
+ggml_tensor *weighted(ggml_context *ctx, ggml_tensor *x) {
+    return ggml_mul(ctx, ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, x->ne), x);
+}
+
+// the walk lets the graph through, and ggml's backward pass computes the gradients the loss has
+void expect_trains_with_the_right_gradients(backward_graph &g) {
+    EXPECT_EQ(g.refusal(), "");
+    const auto numeric = g.finite_differences();
+    const auto computed = g.gradients();
+    for (int k = 0; k < 2; ++k) {
+        for (size_t i = 0; i < numeric[k].size(); ++i) {
+            EXPECT_NEAR(computed[k][i], numeric[k][i], 1e-3f) << (k == 0 ? "a" : "b") << "[" << i << "]";
+        }
+    }
+}
+
+} // namespace
+
+TEST(CApiTrainer, AGradientThatArrivesTransposedOrPermutedIsComputedRight) {
+    // patches/0049: the backward of TRANSPOSE and PERMUTE hands its source a transposed or permuted view of its
+    // gradient, and every reader of a gradient assumed more: CONCAT, SET and ACC view it with explicit strides,
+    // CONT asserts a contiguous one, SCALE and the NEG of a SUB's second gradient contiguous rows (GGML_ASSERT
+    // while the backward graph is built), ACC -- the backward of VIEW -- reads it by rows and ADD reads a stored
+    // one by rows (GGML_ASSERT in the CPU kernels while it is computed). Without the patch eight of the bodies
+    // below end the process, at six assertions (the two CONCATs share one, the two CONTs another); the CONCAT
+    // behind a PERMUTE that keeps the first axis, the CONCAT next to a second consumer, the ADD of a transposed
+    // gradient to one that arrived first and the SUB whose second source has a second consumer (upstream's
+    // accumulating branch of ggml_sub_or_set, which subtracts) are controls. Each graph trains and its
+    // gradients are what the loss has.
+    const std::vector<
+        std::pair<const char *, std::function<ggml_tensor *(ggml_context *, ggml_tensor *, ggml_tensor *)>>>
+        bodies = {
+            {"a CONCAT behind a TRANSPOSE",
+             [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *b) {
+                 return weighted(ctx, ggml_transpose(ctx, ggml_concat(ctx, a, b, 0)));
+             }},
+            {"a CONCAT behind a PERMUTE that moves the first axis",
+             [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *b) {
+                 return weighted(ctx, ggml_permute(ctx, ggml_concat(ctx, a, b, 1), 1, 0, 2, 3));
+             }},
+            {"a CONCAT behind a PERMUTE that keeps it",
+             [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *b) {
+                 return weighted(ctx, ggml_permute(ctx, ggml_concat(ctx, a, b, 1), 0, 2, 1, 3));
+             }},
+            {"a CONCAT next to a second consumer",
+             [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *b) {
+                 ggml_tensor *c = ggml_concat(ctx, a, b, 0);
+                 return ggml_add(ctx, ggml_sum(ctx, weighted(ctx, ggml_transpose(ctx, c))),
+                                 ggml_sum(ctx, weighted(ctx, c)));
+             }},
+            {"a CONT behind a TRANSPOSE",
+             [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *) {
+                 return weighted(ctx, ggml_transpose(ctx, ggml_cont(ctx, ggml_scale(ctx, a, 2.0f))));
+             }},
+            // the value heads of a fused attn_qkv weight: views of one product, one of them transposed
+            {"two VIEWs of one tensor, one of them behind a TRANSPOSE",
+             [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *b) {
+                 ggml_tensor *x = ggml_add(ctx, a, b); // 4 x 3, not a parameter
+                 ggml_tensor *q = ggml_view_2d(ctx, x, 2, 3, x->nb[1], 0);
+                 ggml_tensor *v = ggml_view_2d(ctx, x, 2, 3, x->nb[1], 2 * sizeof(float));
+                 return ggml_add(ctx, ggml_sum(ctx, weighted(ctx, ggml_cont(ctx, q))),
+                                 ggml_sum(ctx, weighted(ctx, ggml_transpose(ctx, v))));
+             }},
+            // a tensor whose first gradient arrives transposed and whose second is added to it, in both orders
+            {"an ADD to a gradient that arrived transposed",
+             [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *b) {
+                 ggml_tensor *x = ggml_scale(ctx, ggml_add(ctx, a, b), 2.0f);
+                 return ggml_add(ctx, ggml_sum(ctx, weighted(ctx, x)),
+                                 ggml_sum(ctx, weighted(ctx, ggml_transpose(ctx, x))));
+             }},
+            {"an ADD of a transposed gradient to one that arrived first",
+             [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *b) {
+                 ggml_tensor *x = ggml_scale(ctx, ggml_add(ctx, a, b), 2.0f);
+                 return ggml_add(ctx, ggml_sum(ctx, weighted(ctx, ggml_transpose(ctx, x))),
+                                 ggml_sum(ctx, weighted(ctx, x)));
+             }},
+            {"a SCALE whose gradient arrives transposed",
+             [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *b) {
+                 ggml_tensor *x = ggml_sub(ctx, a, b);
+                 return ggml_add(ctx, ggml_sum(ctx, weighted(ctx, ggml_transpose(ctx, ggml_scale(ctx, x, 3.0f)))),
+                                 ggml_sum(ctx, weighted(ctx, x)));
+             }},
+            // the gradient of a SUB's second source is the negated one (ggml_sub_or_set)
+            {"a SUB whose gradient arrives transposed",
+             [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *b) {
+                 return weighted(ctx, ggml_transpose(ctx, ggml_sub(ctx, a, b)));
+             }},
+            // and subtracted from one b already has (b's second consumer comes later, so its backward runs first)
+            {"a SUB whose second source has a second consumer",
+             [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *b) {
+                 return ggml_add(ctx, ggml_sum(ctx, weighted(ctx, ggml_sub(ctx, a, b))),
+                                 ggml_sum(ctx, weighted(ctx, b)));
+             }},
+            // the permutes of attention's heads: a PERMUTE of a 3-D tensor that keeps the first axis hands back a
+            // gradient whose rows are contiguous and which is not (a 2-D tensor cannot show it: a PERMUTE that
+            // keeps its first axis only moves axes of size 1)
+            {"a CONT behind a PERMUTE of a 3-D tensor that keeps the first axis",
+             [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *) {
+                 ggml_tensor *x = ggml_cont(ctx, ggml_reshape_3d(ctx, ggml_scale(ctx, a, 2.0f), 2, 2, 3));
+                 return weighted(ctx, ggml_permute(ctx, x, 0, 2, 1, 3));
+             }},
+    };
+    for (const auto &body : bodies) {
+        SCOPED_TRACE(body.first);
+        backward_graph g(body.second);
+        expect_trains_with_the_right_gradients(g);
+    }
+}
+
+TEST(CApiTrainer, AViewOfATensorThatIsNotContiguousGetsTheGradientOfItsOwnElements) {
+    // patches/0056: the backward of VIEW accumulates the gradient at the view's offset and strides, which address
+    // the memory of its source; since patches/0049 the source's gradient is contiguous in the source's shape, so for
+    // a source that is a strided view, or a PERMUTE of attention's heads, the gradient landed on other elements --
+    // or reached past the end of the gradient, on which the CPU kernel of ACC asserts. A NoPE layer over a fused
+    // attn_qkv weight takes such a view of its query heads. Without the patch the three views of a strided view end
+    // the process (GGML_ASSERT in ggml_compute_forward_acc_f32) and the view of the PERMUTE computes six of its 24
+    // gradient values wrong; the view of a contiguous tensor is the control. Each graph trains and its gradients
+    // are what the loss has.
+    const std::vector<
+        std::pair<const char *, std::function<ggml_tensor *(ggml_context *, ggml_tensor *, ggml_tensor *)>>>
+        bodies = {
+            // the second column of the query part of each row of a fused product
+            {"a VIEW of a strided VIEW",
+             [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *b) {
+                 ggml_tensor *x = ggml_add(ctx, a, b); // 4 x 3, not a parameter
+                 ggml_tensor *q = ggml_view_2d(ctx, x, 2, 3, x->nb[1], 0);
+                 return weighted(ctx, ggml_cont(ctx, ggml_view_2d(ctx, q, 1, 3, q->nb[1], sizeof(float))));
+             }},
+            // the same rows, the last two of them
+            {"a VIEW of a strided VIEW that starts at its second row",
+             [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *b) {
+                 ggml_tensor *x = ggml_scale(ctx, ggml_add(ctx, a, b), 2.0f);
+                 ggml_tensor *v = ggml_view_2d(ctx, x, 2, 3, x->nb[1], 2 * sizeof(float));
+                 return weighted(ctx, ggml_cont(ctx, ggml_view_2d(ctx, v, 2, 2, v->nb[1], v->nb[1])));
+             }},
+            // one head of a PERMUTE of a 3-D tensor that keeps the first axis (rows contiguous, the tensor not)
+            {"a VIEW of a PERMUTE of attention's heads",
+             [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *) {
+                 ggml_tensor *x = ggml_cont(ctx, ggml_reshape_3d(ctx, ggml_scale(ctx, a, 2.0f), 2, 2, 3));
+                 ggml_tensor *p = ggml_permute(ctx, x, 0, 2, 1, 3); // 2 x 3 x 2
+                 return weighted(ctx, ggml_cont(ctx, ggml_view_2d(ctx, p, 2, 3, p->nb[1], p->nb[2])));
+             }},
+            // a 3-D VIEW of a strided VIEW next to a second consumer of the strided one
+            {"a VIEW of a strided VIEW next to a second consumer",
+             [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *b) {
+                 ggml_tensor *x = ggml_sub(ctx, a, b);
+                 ggml_tensor *q = ggml_view_2d(ctx, x, 2, 3, x->nb[1], sizeof(float));
+                 ggml_tensor *h = ggml_view_3d(ctx, q, 1, 2, 3, sizeof(float), q->nb[1], 0);
+                 return ggml_add(ctx, ggml_sum(ctx, weighted(ctx, ggml_cont(ctx, h))),
+                                 ggml_sum(ctx, weighted(ctx, ggml_cont(ctx, q))));
+             }},
+            // a control: a VIEW of a contiguous tensor
+            {"a VIEW of a contiguous tensor",
+             [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *b) {
+                 ggml_tensor *x = ggml_add(ctx, a, b);
+                 return weighted(ctx, ggml_cont(ctx, ggml_view_2d(ctx, x, 3, 2, x->nb[1], x->nb[1] + sizeof(float))));
+             }},
+    };
+    for (const auto &body : bodies) {
+        SCOPED_TRACE(body.first);
+        backward_graph g(body.second);
+        expect_trains_with_the_right_gradients(g);
+    }
+}
+
+// patches/0050: the static buffers of ggml-opt, allocated all or none (external linkage in ggml-opt.cpp for this test)
+ggml_backend_buffer_t ggml_opt_alloc_ctx_tensors_all_or_none(ggml_context *ctx, ggml_backend_buffer_type_t buft);
+
+namespace {
+
+// A buffer type whose buffers hold at most 1 MB, as Vulkan's, Metal's, OpenCL's and SYCL's have a maximum size, so
+// ggml allocates a context in chunks; the n-th allocation fails when fail_at is n.
+struct chunked_buffer_type {
+    static inline int allocations = 0;
+    static inline int fail_at = 0;
+    ggml_backend_buffer_type buft{};
+    chunked_buffer_type() {
+        buft.iface.get_name = [](ggml_backend_buffer_type_t) { return "CHUNKED"; };
+        buft.iface.alloc_buffer = [](ggml_backend_buffer_type_t, size_t size) -> ggml_backend_buffer_t {
+            return ++allocations == fail_at ? nullptr
+                                            : ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+        };
+        buft.iface.get_alignment = [](ggml_backend_buffer_type_t) -> size_t { return 64; };
+        buft.iface.get_max_size = [](ggml_backend_buffer_type_t) -> size_t { return 1u << 20; };
+        buft.iface.is_host = [](ggml_backend_buffer_type_t) { return true; };
+    }
+};
+
+} // namespace
+
+TEST(CApiTrainer, AStaticAllocationThatFailsPartWayLeavesNoTensorInAFreedBuffer) {
+    // patches/0050: ggml_backend_alloc_ctx_tensors frees the chunks of an allocation that failed part way and leaves
+    // the tensors it had placed in them pointing into the freed memory, so a second try skipped them as allocated
+    // and ggml_graph_reset zeroed them through the freed buffer. Three tensors of 800 KB in chunks of 1 MB, the
+    // second chunk failing: no tensor keeps an address, and the next try places all three.
+    chunked_buffer_type chunked;
+    ggml_context *ctx = ggml_init({8 * ggml_tensor_overhead(), nullptr, true});
+    ggml_tensor *t[3];
+    for (ggml_tensor *&x : t) {
+        x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 200000);
+    }
+    chunked_buffer_type::allocations = 0;
+    chunked_buffer_type::fail_at = 2;
+    EXPECT_EQ(ggml_opt_alloc_ctx_tensors_all_or_none(ctx, &chunked.buft), nullptr);
+    for (ggml_tensor *x : t) {
+        EXPECT_EQ(x->data, nullptr);
+        EXPECT_EQ(x->buffer, nullptr);
+    }
+    chunked_buffer_type::fail_at = 0;
+    ggml_backend_buffer_t buf = ggml_opt_alloc_ctx_tensors_all_or_none(ctx, &chunked.buft);
+    ASSERT_NE(buf, nullptr);
+    EXPECT_GE(ggml_backend_buffer_get_size(buf), 3 * ggml_nbytes(t[0]));
+    for (ggml_tensor *x : t) {
+        EXPECT_NE(x->data, nullptr);
+    }
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+}
+
+TEST(CApiChunkedBuffers, AViewOfATensorLargerThanTheMaximumBufferSizeIsInitialised) {
+    // b12959 (#25584): ggml plans the buffers of a buffer type with a maximum size tensor by tensor, and a view
+    // (size 0) after a tensor larger than the maximum started a new buffer of size 0, which the plan dropped when
+    // nothing followed -- the views at the end of a context, as the KV cache keeps its per-stream views of V after
+    // V, stayed without memory. Here a tensor of 1.2 MB in chunks of 1 MB and two views of it at the end: both
+    // views have memory, inside their source.
+    chunked_buffer_type chunked;
+    chunked_buffer_type::allocations = 0;
+    chunked_buffer_type::fail_at = 0;
+    ggml_context *ctx = ggml_init({8 * ggml_tensor_overhead(), nullptr, true});
+    ggml_tensor *parent = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 300000);
+    ggml_tensor *view0 = ggml_view_1d(ctx, parent, 1000, 0);
+    ggml_tensor *view1 = ggml_view_1d(ctx, parent, 1000, 150000 * sizeof(float));
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, &chunked.buft);
+    ASSERT_NE(buf, nullptr);
+    for (ggml_tensor *t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+        EXPECT_NE(t->data, nullptr);
+        EXPECT_NE(t->buffer, nullptr);
+    }
+    EXPECT_EQ(view0->data, parent->data);
+    EXPECT_EQ(static_cast<char *>(view1->data), static_cast<char *>(parent->data) + 150000 * sizeof(float));
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+}
+
+TEST(CApiTrainer, GgmlDifferentiatesAConcatAlongEitherAxis) {
+    // b12832 (#32151): ggml_compute_backward has a case for CONCAT, and patches/0044 lets it through. With the
+    // loss sum(concat(a, b) * w) the gradient of each source is the part of w over it -- along the first axis
+    // and along the second, with sources of different lengths. Before b12832 ggml_build_backward_expand ended
+    // the process on the CONCAT (GGML_ABORT). No architecture of the generator trains a CONCAT: in the
+    // training graph the keys and values go into the KV cache, through which no gradient flows.
+    for (const int dim : {0, 1}) {
+        SCOPED_TRACE(dim);
+        const ggml_init_params ip = {16u * 1024 * 1024, nullptr, false};
+        ggml_context *ctx = ggml_init(ip);
+        ASSERT_NE(ctx, nullptr);
+        ggml_tensor *a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 3);
+        ggml_tensor *b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, dim == 0 ? 2 : 4, dim == 0 ? 3 : 5);
+        ggml_set_param(a);
+        ggml_set_param(b);
+        ggml_tensor *c = ggml_concat(ctx, a, b, dim);
+        ggml_tensor *w = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, c->ne);
+        for (ggml_tensor *t : {a, b, w}) {
+            for (int64_t i = 0; i < ggml_nelements(t); ++i) {
+                static_cast<float *>(t->data)[i] = 0.25f * static_cast<float>(i % 7) + (t == w ? 1.0f : -0.5f);
+            }
+        }
+        ggml_tensor *loss = ggml_sum(ctx, ggml_mul(ctx, c, w));
+        ggml_set_loss(loss);
+        ggml_cgraph *gf = ggml_new_graph_custom(ctx, 256, true);
+        ggml_build_forward_expand(gf, loss);
+        std::string reason;
+        EXPECT_EQ(llama_opt_find_unsupported_backward(gf, loss, reason), nullptr) << reason;
+        ggml_build_backward_expand(ctx, gf, nullptr);
+        ggml_graph_reset(gf); // the loss's gradient 1
+        ASSERT_EQ(ggml_graph_compute_with_ctx(ctx, gf, 1), GGML_STATUS_SUCCESS);
+        const ggml_tensor *grads[] = {ggml_graph_get_grad(gf, a), ggml_graph_get_grad(gf, b)};
+        const int64_t offset[] = {0, dim == 0 ? a->ne[0] : a->ne[1]}; // where each source starts in c along dim
+        const ggml_tensor *sources[] = {a, b};
+        for (int k = 0; k < 2; ++k) {
+            ASSERT_NE(grads[k], nullptr);
+            const ggml_tensor *src = sources[k];
+            for (int64_t i1 = 0; i1 < src->ne[1]; ++i1) {
+                for (int64_t i0 = 0; i0 < src->ne[0]; ++i0) {
+                    const int64_t c0 = i0 + (dim == 0 ? offset[k] : 0);
+                    const int64_t c1 = i1 + (dim == 1 ? offset[k] : 0);
+                    const float expected = static_cast<const float *>(w->data)[c0 + c1 * c->ne[0]];
+                    const float got = *reinterpret_cast<const float *>(static_cast<const char *>(grads[k]->data) +
+                                                                       i0 * grads[k]->nb[0] + i1 * grads[k]->nb[1]);
+                    EXPECT_FLOAT_EQ(got, expected) << "source " << k << " at " << i0 << ", " << i1;
+                }
+            }
+        }
+        ggml_free(ctx);
+    }
 }
 
 TEST_F(CApiEnumSweep, ALongImatrixNameIsRecordedAsValidUtf8) {
@@ -14912,6 +19606,135 @@ TEST(CApiQwen3TtsClone, AnImageAsTheSpeakerReferenceIsTheCallersMistake) {
     for (const std::string &p : {backbone, mmproj, png}) {
         std::remove(p.c_str());
     }
+}
+
+TEST(CApiQwen3TtsClone, AReferenceClipOfOneSampleIsTheCallersMistakeAndTheModelGoesOn) {
+    // a one-sample WAV reached mtmd_tokenize, which asserted that the audio holds more than one float and
+    // ended the process (patches/0052 refuses it in mtmd's helper, as a clip it cannot read)
+    const std::string backbone = jllama_test::write_tiny_qwen3tts_gguf("jllama-qwen3tts-clone-one-sample");
+    const std::string mmproj =
+        jllama_test::write_tiny_qwen3tts_mmproj_gguf("jllama-qwen3tts-clone-one-sample-mmproj", true);
+    jllama_tts_model *tts = nullptr;
+    ASSERT_EQ(jllama_tts_load(backbone.c_str(), mmproj.c_str(), 0, 2, &tts), JLLAMA_STATUS_OK) << jllama_last_error();
+    const std::string clip = (std::filesystem::temp_directory_path() / "jllama-qwen3tts-one-sample.wav").string();
+    const std::vector<uint8_t> one_sample = jllama_tts::pcm_to_wav16_bytes(std::vector<float>{0.25f}, 16000);
+    write_bytes(clip, std::string(one_sample.begin(), one_sample.end()));
+    jllama_tts_options options;
+    jllama_tts_options_init(&options);
+    options.max_frames = 10;
+    options.speaker_reference_path = clip.c_str();
+    unsigned char *wav = nullptr;
+    size_t length = 0;
+    EXPECT_EQ(jllama_tts_synthesize_options(tts, "hello", &options, &wav, &length), JLLAMA_STATUS_INVALID_REQUEST)
+        << jllama_last_error();
+    EXPECT_NE(std::string(jllama_last_error()).find("speaker reference"), std::string::npos) << jllama_last_error();
+    options.speaker_reference_path = nullptr;
+    ASSERT_EQ(jllama_tts_synthesize_options(tts, "hello", &options, &wav, &length), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    jllama_bytes_free(wav);
+    jllama_tts_free(tts);
+    for (const std::string &p : {backbone, mmproj, clip}) {
+        std::remove(p.c_str());
+    }
+}
+
+#if defined(__linux__)
+namespace {
+
+// The processes this process has started and not yet reaped, from /proc/self/task/*/children.
+int child_processes() {
+    int n = 0;
+    std::error_code ec;
+    for (const auto &task : std::filesystem::directory_iterator("/proc/self/task", ec)) {
+        std::ifstream children(task.path() / "children");
+        std::string pid;
+        while (children >> pid) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+} // namespace
+
+TEST(CApiQwen3TtsClone, AVideoAsTheSpeakerReferenceIsRefusedAndLeavesNoDecoderRunning) {
+    // mtmd's helper opens a video named as the reference with ffmpeg and hands back its decoder next to the
+    // first frame, the caller's to close; the engine kept the frame and refused it, and the decoder -- a
+    // running ffmpeg child blocked on a pipe, a feeder thread, two descriptors, a copy of the file -- stayed
+    // for good, one per request (measured: three refused syntheses, three ffmpeg children after the free).
+    if (!ffmpeg_is_installed()) {
+        if (std::getenv("JLLAMA_REQUIRE_FFMPEG") != nullptr) {
+            FAIL() << "JLLAMA_REQUIRE_FFMPEG is set, and ffmpeg / ffprobe are not on PATH";
+        }
+        GTEST_SKIP() << "ffmpeg / ffprobe are not on PATH";
+    }
+    const std::vector<uint8_t> clip = ffmpeg_test_clip(2, 4);
+    ASSERT_FALSE(clip.empty());
+    const std::string mp4 = (std::filesystem::temp_directory_path() /
+                             ("jllama-qwen3tts-reference-" + std::to_string(std::random_device{}()) + ".mp4"))
+                                .string();
+    write_bytes(mp4, std::string(clip.begin(), clip.end()));
+    const std::string backbone = jllama_test::write_tiny_qwen3tts_gguf("jllama-qwen3tts-clone-video");
+    const std::string mmproj = jllama_test::write_tiny_qwen3tts_mmproj_gguf("jllama-qwen3tts-clone-video-mmproj", true);
+    jllama_tts_model *tts = nullptr;
+    ASSERT_EQ(jllama_tts_load(backbone.c_str(), mmproj.c_str(), 0, 2, &tts), JLLAMA_STATUS_OK) << jllama_last_error();
+    const int before = child_processes();
+    jllama_tts_options options;
+    jllama_tts_options_init(&options);
+    options.max_frames = 10;
+    options.speaker_reference_path = mp4.c_str();
+    for (int i = 0; i < 3; ++i) {
+        unsigned char *wav = nullptr;
+        size_t length = 0;
+        EXPECT_EQ(jllama_tts_synthesize_options(tts, "hello", &options, &wav, &length), JLLAMA_STATUS_INVALID_REQUEST);
+        EXPECT_NE(std::string(jllama_last_error()).find("is no audio"), std::string::npos) << jllama_last_error();
+    }
+    // a child the decoder's close ends is reaped there; give a slow machine a moment
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (child_processes() > before && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    EXPECT_EQ(child_processes(), before) << "a refused video reference left its decoder running";
+    jllama_tts_free(tts);
+    for (const std::string &p : {backbone, mmproj, mp4}) {
+        std::remove(p.c_str());
+    }
+}
+#endif
+
+TEST(CApiTtsLoad, ABackboneWhoseChatTemplateDoesNotParseFailsTheLoadByNameAndLeaksNothing) {
+    // common_chat_templates_init throws on a template it cannot parse (and rethrows it sliced, as
+    // std::exception), after the backbone, its context and the projector were loaded: the engine, a raw
+    // pointer, leaked all of it (about 12 MB per attempt for the tiny pair, measured), and the error said
+    // "std::exception".
+    const std::string backbone =
+        jllama_test::write_tiny_zonos3_gguf("jllama-zonos3-broken-template", "", {}, "{% if %}broken");
+    const std::string mmproj = jllama_test::write_tiny_zonos3_mmproj_gguf("jllama-zonos3-broken-template-mmproj");
+    ASSERT_FALSE(backbone.empty());
+    ASSERT_FALSE(mmproj.empty());
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || __GLIBC_MINOR__ >= 33)
+    const auto in_use = [] { return mallinfo2().uordblks; };
+#endif
+    size_t first = 0;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        jllama_tts_model *tts = nullptr;
+        EXPECT_EQ(jllama_tts_load(backbone.c_str(), mmproj.c_str(), 0, 2, &tts), JLLAMA_STATUS_ERROR);
+        EXPECT_EQ(tts, nullptr);
+        const std::string error = jllama_last_error();
+        EXPECT_NE(error.find("chat template"), std::string::npos) << error;
+        EXPECT_EQ(error.find("std::exception"), std::string::npos) << error;
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || __GLIBC_MINOR__ >= 33)
+        if (attempt == 0) {
+            first = in_use();
+        }
+#endif
+    }
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || __GLIBC_MINOR__ >= 33)
+    EXPECT_LT(in_use(), first + 4 * 1024 * 1024) << "every failed load kept the engine it built";
+#endif
+    (void)first;
+    std::remove(backbone.c_str());
+    std::remove(mmproj.c_str());
 }
 
 TEST(CApiLocale, TheNumericLocaleGuardLeaksNothing) {
@@ -15109,6 +19932,72 @@ TEST(CApiDownload, ARepositoryOfPresetsIsRefusedByItsCause) {
         << jllama_last_error();
     std::error_code ec;
     std::filesystem::remove_all(cache, ec);
+}
+
+TEST(CApiDownload, HfWithoutATagTakesAQ4KFileBeforeQ8_0) {
+    // b12987 (#33686): -hf without a tag takes the Q4_K_M file of a repository, else its Q8_0 one, so a
+    // repository shipping a bare Q4_K next to Q8_0 got the larger Q8_0. Q4_K comes between the two now. A
+    // loopback server answers the Hugging Face API for a repository of a BF16, a Q4_K and a Q8_0 file --
+    // each the tiny model -- and records which file is fetched.
+    const std::string tiny = write_tiny_llama_gguf("jllama-c-api-hf-q4k");
+    ASSERT_FALSE(tiny.empty());
+    std::string bytes;
+    {
+        std::ifstream in(tiny, std::ios::binary);
+        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    const std::string commit = "89abcdef0123456789abcdef0123456789abcdef";
+    const std::vector<std::string> files = {"model-BF16.gguf", "model-Q4_K.gguf", "model-Q8_0.gguf"};
+    httplib::Server hub;
+    std::mutex fetched_mutex;
+    std::set<std::string> fetched;
+    hub.Get("/api/models/jllama/q4k/refs", [&commit](const httplib::Request &, httplib::Response &res) {
+        res.set_content(json{{"branches", json::array({{{"name", "main"}, {"targetCommit", commit}}})}}.dump(),
+                        "application/json");
+    });
+    hub.Get("/api/models/jllama/q4k/tree/" + commit, [&](const httplib::Request &, httplib::Response &res) {
+        json tree = json::array();
+        for (const auto &file : files) {
+            tree.push_back({{"type", "file"}, {"path", file}, {"size", bytes.size()}});
+        }
+        res.set_content(tree.dump(), "application/json");
+    });
+    hub.Get(R"(/jllama/q4k/resolve/[0-9a-f]+/(.+))", [&](const httplib::Request &req, httplib::Response &res) {
+        if (req.method == "GET") {
+            std::lock_guard<std::mutex> lock(fetched_mutex);
+            fetched.insert(req.matches[1].str());
+        }
+        res.set_content(bytes, "application/octet-stream");
+    });
+    const int port = hub.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port, 0);
+    std::thread serving([&hub]() { hub.listen_after_bind(); });
+    struct stop_http {
+        httplib::Server &http;
+        std::thread &serving;
+        ~stop_http() {
+            http.stop();
+            serving.join();
+        }
+    } stop{hub, serving};
+    hub.wait_until_ready();
+    const std::filesystem::path cache = fresh_dir("jllama-c-api-hf-q4k-cache");
+    const std::string endpoint = "http://127.0.0.1:" + std::to_string(port) + "/";
+    const scoped_env model_endpoint("MODEL_ENDPOINT", endpoint.c_str());
+    const scoped_env hf_home("HF_HOME", cache.string().c_str());
+    const scoped_env llama_cache("LLAMA_CACHE", cache.string().c_str());
+    const std::vector<const char *> argv = {"jllama", "-hf", "jllama/q4k", "-c", "64", "-ngl", "0", "--no-warmup"};
+    jllama_model *model = nullptr;
+    EXPECT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    jllama_model_free(model);
+    {
+        std::lock_guard<std::mutex> lock(fetched_mutex);
+        EXPECT_EQ(fetched, std::set<std::string>({"model-Q4_K.gguf"}));
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(cache, ec);
+    std::filesystem::remove(tiny, ec);
 }
 #endif // JLLAMA_HAS_NATIVE_SERVER
 
@@ -15315,8 +20204,9 @@ TEST(CApiSleep, AStreamDrainedAfterTheModelFellAsleepDeliversEveryChunk) {
 TEST(CApiSleep, ADecisionAsTheFirstCallAfterASleepLetsTheModelSleepAgain) {
     // /v1/systemone goes to upstream's route handler, which wakes the server itself
     // (server_res_generator: wait_until_no_sleep) and gives the wake back when its response is
-    // destroyed -- the engine does not wake it (jllama_engine.cpp, systemone). A decision as the first
-    // call after a sleep must answer and let the model sleep again, twice in a row.
+    // destroyed; the engine wakes it first (jllama_engine.cpp, systemone), which the call's user reference
+    // gives back. A decision as the first call after a sleep must answer and let the model sleep again,
+    // twice in a row.
     const std::string path = write_tiny_llama_gguf(tiny_model_spec::decision("jllama-c-api-sleep-decision"));
     ASSERT_FALSE(path.empty());
     SleepWatch watch;
@@ -15330,6 +20220,30 @@ TEST(CApiSleep, ADecisionAsTheFirstCallAfterASleepLetsTheModelSleepAgain) {
         EXPECT_EQ(json::parse(response.str()).at("answers").size(), 3u) << response.str();
         EXPECT_TRUE(watch.next_sleep()) << "the model did not sleep after jllama_systemone";
     }
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiSleep, ADecisionOnASleepingModelWhoseFileIsGoneIsRefusedAndTheProcessGoesOn) {
+    // The handler woke the server itself, past the engine's check of the files a wake loads again, and
+    // upstream's reload ends the process when one is gone (GGML_ABORT "failed to reload model after
+    // sleeping", measured exit 134). The engine wakes the model first, which refuses the wake by name.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::decision("jllama-c-api-sleep-decision-moved"));
+    ASSERT_FALSE(path.empty());
+    SleepWatch watch;
+    jllama_model *model = load_tiny(path, {"-c", "1024", "--sleep-idle-seconds", "1"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    ASSERT_TRUE(watch.next_sleep()) << "the decision model did not sleep after its load";
+    const std::string moved = path + ".moved";
+    std::filesystem::rename(path, moved);
+    Owned refused;
+    EXPECT_EQ(jllama_systemone(model, SYSTEMONE_REQUEST, &refused.s), JLLAMA_STATUS_ERROR);
+    EXPECT_NE(std::string(jllama_last_error()).find("cannot be woken"), std::string::npos) << jllama_last_error();
+    std::filesystem::rename(moved, path);
+    Owned response;
+    ASSERT_EQ(jllama_systemone(model, SYSTEMONE_REQUEST, &response.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(json::parse(response.str()).at("answers").size(), 3u) << response.str();
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
@@ -16092,6 +21006,365 @@ TEST(CApiChatTokens, AQwen3CoderToolCallStartsAtItsTokenAndIsParsedIntoTheCall) 
     std::filesystem::remove(path, ignored);
 }
 
+namespace {
+// A Hermes-style template: a JSON call between <tool_call> tags, which no specialized parser claims, so
+// llama.cpp's automatic parser reads it. A content of parts (what the /v1/responses route makes of every
+// message) is rendered as its text.
+std::string hermes_tool_template() {
+    return "{%- if tools -%}{{- '<|im_start|>system\\n' -}}"
+           "{%- for t in tools -%}{{- t.function.name + '\\n' -}}{%- endfor -%}{{- '<|im_end|>\\n' -}}{%- endif -%}"
+           "{%- for message in messages -%}"
+           "{%- if message.role == 'assistant' and message.tool_calls is defined and message.tool_calls -%}"
+           "{{- '<|im_start|>assistant\\n' -}}"
+           "{%- for tc in message.tool_calls -%}"
+           "{{- '<tool_call>\\n{\"name\": \"' + tc.function.name + '\", \"arguments\": ' + (tc.function.arguments | "
+           "tojson) + '}\\n</tool_call>' -}}"
+           "{%- endfor -%}{{- '<|im_end|>\\n' -}}"
+           "{%- else -%}"
+           "{{- '<|im_start|>' + message.role + '\\n' -}}"
+           "{%- if message.content is string -%}{{- message.content -}}"
+           "{%- elif message.content -%}{%- for part in message.content -%}{{- part.text -}}{%- endfor -%}{%- endif -%}"
+           "{{- '<|im_end|>\\n' -}}"
+           "{%- endif -%}{%- endfor -%}"
+           "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n' -}}{%- endif -%}";
+}
+
+// A tool of one boolean parameter, as the chat API writes it.
+json flag_tool(const char *name) {
+    return json{{"type", "function"},
+                {"function",
+                 {{"name", name},
+                  {"description", "sets the flag"},
+                  {"parameters",
+                   {{"type", "object"},
+                    {"properties", {{"flag", {{"type", "boolean"}}}}},
+                    {"required", json::array({"flag"})}}}}}};
+}
+
+// The tiny model with the Hermes-style template, for the named tool choice.
+std::string write_named_tool_model(const std::string &prefix) {
+    tiny_model_spec spec;
+    spec.prefix = prefix;
+    spec.eos = 4;
+    spec.n_ctx_train = 2048;
+    return write_tiny_llama_gguf(spec);
+}
+} // namespace
+
+TEST(CApiChatTokens, ANamedToolChoiceCallsTheToolItNames) {
+    // b12731 (#31564): tool_choice names a function ({"type":"function","function":{"name":...}}) or a
+    // set of them ({"type":"allowed_tools",...}), and the grammar of a format llama.cpp's automatic
+    // parser reads admits a call to those tools only, required. A Hermes-style template (a JSON call
+    // between <tool_call> tags, which no specialized parser claims) and two tools of the same shape:
+    // whichever tool is named is the one called. At b12730 the object was read as "auto" and the
+    // greedy model answered without a call. A name no tool has, an empty allowed set that is required,
+    // and another type are the caller's fault. (The specialized parsers -- Qwen3-Coder, Inkling, the
+    // Harmony formats -- did not take the restriction at b12731 and offer every tool.)
+    const std::string path = write_named_tool_model("jllama-c-api-named-tool");
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"-c", "2048", "--chat-template", hermes_tool_template()});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    // The grammar of a required call admits text before it, which a random model writes for ever. The
+    // answer is therefore continued from an assistant message that opens the call ("<tool_call>\n"):
+    // the grammar is fed the prompt first, so the model writes the call itself, which the grammar
+    // fixes up to the tool's name.
+    const auto request = [&](const json &tool_choice) {
+        return json{{"messages", json::array({json{{"role", "user"}, {"content", "Hi"}},
+                                              json{{"role", "assistant"}, {"content", "<tool_call>\n"}}})},
+                    {"tools", json::array({flag_tool("set"), flag_tool("get")})},
+                    {"tool_choice", tool_choice},
+                    {"temperature", 0},
+                    {"n_predict", 200}}
+            .dump();
+    };
+    const auto called = [&](const json &tool_choice) {
+        Owned response;
+        EXPECT_EQ(jllama_chat_completions(model, request(tool_choice).c_str(), &response.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        if (response.s == nullptr) {
+            return std::string("no response");
+        }
+        // the tool every call of the answer names (a random model may call it more than once)
+        const json calls = json::parse(response.str()).at("choices").at(0).at("message").value("tool_calls", json());
+        std::set<std::string> names;
+        for (const auto &call : calls.is_array() ? calls : json::array()) {
+            names.insert(call.at("function").value("name", std::string()));
+        }
+        return names.size() == 1 ? *names.begin() : response.str();
+    };
+    const auto named = [](const char *name) { return json{{"type", "function"}, {"function", {{"name", name}}}}; };
+    const auto allowed = [](const char *mode, const json &names) {
+        json tools = json::array();
+        for (const auto &name : names) {
+            tools.push_back({{"type", "function"}, {"function", {{"name", name}}}});
+        }
+        return json{{"type", "allowed_tools"}, {"allowed_tools", {{"mode", mode}, {"tools", tools}}}};
+    };
+    EXPECT_EQ(called(named("set")), "set");
+    EXPECT_EQ(called(named("get")), "get");
+    EXPECT_EQ(called(allowed("required", json::array({"get"}))), "get");
+    EXPECT_EQ(called(allowed("required", json::array({"set"}))), "set");
+    for (const json &refused : {named("missing"), allowed("required", json::array()),
+                                json{{"type", "custom"}, {"custom", {{"name", "set"}}}}}) {
+        SCOPED_TRACE(refused.dump());
+        Owned response;
+        EXPECT_EQ(jllama_chat_completions(model, request(refused).c_str(), &response.s), JLLAMA_STATUS_INVALID_REQUEST);
+        EXPECT_EQ(response.s, nullptr);
+    }
+    // the model answers after the refusals
+    EXPECT_EQ(called(named("get")), "get");
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiChatTokens, ANamedToolChoiceHoldsForASpecializedParser) {
+    // The specialized parsers (MiniCPM5, the Harmony formats, Gemma 4, ...) build their grammar over every
+    // tool they are given and ignore which ones tool_choice names; patches/0048 offers them the named tools
+    // only. Qwen3-Coder's parser takes the restriction itself since b12999 (#33701), so the guard is
+    // MiniCPM5's (a template naming "Tool usage guidelines:", <function name=" and <param name="), with
+    // "<function" and "</function>" as control tokens: two tools of the same shape, the thinking block off,
+    // a logit bias on <function, a smaller one on </function> (its parameters would go on until n_predict)
+    // and one on the end-of-generation byte: whichever tool is named or allowed is the one called.
+    // Without the patch the greedy model called the same tool either way.
+    tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-minicpm5-named-tool";
+    spec.eos = 4;
+    spec.eos_is_control = true; // or the end byte is text after the call, which MiniCPM5's parser refuses
+    spec.special = {"<function", "</function>"};
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    const std::string tmpl = "{#- a MiniCPM5 template: Tool usage guidelines: <function name=\"\"><param name=\"\"> -#}"
+                             "{%- for message in messages -%}"
+                             "{{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' -}}"
+                             "{%- endfor -%}"
+                             "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n' -}}{%- endif -%}";
+    jllama_model *model = load_with_chat_template(path, tmpl);
+    ASSERT_NE(model, nullptr);
+    const int tool_call = N_VOCAB;
+    const int tool_close = N_VOCAB + 1;
+    const int eos = single_token(model, "\x04");
+    const auto called = [&](const json &tool_choice) {
+        const json request = {{"messages", json::array({json{{"role", "user"}, {"content", "Hi"}}})},
+                              {"tools", json::array({flag_tool("set"), flag_tool("get")})},
+                              {"tool_choice", tool_choice},
+                              {"reasoning_format", "none"},
+                              {"temperature", 0},
+                              {"n_predict", 200},
+                              {"logit_bias", json::array({json::array({tool_call, 100}), json::array({tool_close, 50}),
+                                                          json::array({eos, 100})})}};
+        Owned response;
+        EXPECT_EQ(jllama_chat_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        if (response.s == nullptr) {
+            return std::string("no response");
+        }
+        const json calls = json::parse(response.str()).at("choices").at(0).at("message").value("tool_calls", json());
+        std::set<std::string> names;
+        for (const auto &call : calls.is_array() ? calls : json::array()) {
+            names.insert(call.at("function").value("name", std::string()));
+        }
+        return names.size() == 1 ? *names.begin() : response.str();
+    };
+    const auto named = [](const char *name) { return json{{"type", "function"}, {"function", {{"name", name}}}}; };
+    const auto allowed = [](const char *name) {
+        return json{
+            {"type", "allowed_tools"},
+            {"allowed_tools",
+             {{"mode", "required"}, {"tools", json::array({{{"type", "function"}, {"function", {{"name", name}}}}})}}}};
+    };
+    EXPECT_EQ(called(named("set")), "set");
+    EXPECT_EQ(called(named("get")), "get");
+    EXPECT_EQ(called(allowed("set")), "set");
+    EXPECT_EQ(called(allowed("get")), "get");
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+#ifdef JLLAMA_HAS_NATIVE_SERVER
+TEST(CApiChatTokens, TheServerRoutesHonourANamedToolChoice) {
+    // The attached server's two routes that name a tool in another shape than the chat API
+    // (patches/0048): /v1/responses ({"type":"function","name":...} and allowed_tools with "mode" and
+    // "tools" at the top), which upstream passed on unchanged to a parser that refused it (a 400), and
+    // /v1/messages (Anthropic's {"type":"tool","name":...}), which upstream turned into "required", so the
+    // model called whichever tool it liked. The Hermes-style model of the cases above, continued from an
+    // assistant message that opens the call.
+    const std::string path = write_named_tool_model("jllama-c-api-named-tool-routes");
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"-c", "2048", "--chat-template", hermes_tool_template()});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    {
+        AttachedServer attached(model);
+        ASSERT_NE(attached.server, nullptr);
+        httplib::Client client = attached.client();
+        client.set_read_timeout(60, 0);
+        const auto responses_tool = [](const char *name) {
+            json tool = flag_tool(name).at("function");
+            tool["type"] = "function";
+            return tool;
+        };
+        const auto responses = [&](const json &tool_choice) {
+            const json body = {
+                {"input",
+                 json::array({json{{"role", "user"}, {"content", "Hi"}},
+                              json{{"type", "message"}, {"role", "assistant"}, {"content", "<tool_call>\n"}}})},
+                {"tools", json::array({responses_tool("set"), responses_tool("get")})},
+                {"tool_choice", tool_choice},
+                {"temperature", 0},
+                {"max_output_tokens", 200}};
+            const auto result = client.Post("/v1/responses", body.dump(), "application/json");
+            if (!result) {
+                return std::string("no response: ") + httplib::to_string(result.error());
+            }
+            if (result->status != 200) {
+                return std::to_string(result->status) + " " + result->body;
+            }
+            std::set<std::string> names;
+            for (const auto &item : json::parse(result->body).value("output", json::array())) {
+                if (item.value("type", std::string()) == "function_call") {
+                    names.insert(item.value("name", std::string()));
+                }
+            }
+            return names.size() == 1 ? *names.begin() : result->body;
+        };
+        EXPECT_EQ(responses({{"type", "function"}, {"name", "get"}}), "get");
+        EXPECT_EQ(responses({{"type", "function"}, {"name", "set"}}), "set");
+        EXPECT_EQ(responses({{"type", "allowed_tools"},
+                             {"mode", "required"},
+                             {"tools", json::array({{{"type", "function"}, {"name", "get"}}})}}),
+                  "get");
+
+        const auto anthropic_tool = [](const char *name) {
+            const json function = flag_tool(name).at("function");
+            return json{{"name", name},
+                        {"description", function.at("description")},
+                        {"input_schema", function.at("parameters")}};
+        };
+        const auto messages = [&](const json &tool_choice) {
+            const json body = {{"model", "tiny"},
+                               {"max_tokens", 200},
+                               {"temperature", 0},
+                               {"messages", json::array({json{{"role", "user"}, {"content", "Hi"}},
+                                                         json{{"role", "assistant"}, {"content", "<tool_call>\n"}}})},
+                               {"tools", json::array({anthropic_tool("set"), anthropic_tool("get")})},
+                               {"tool_choice", tool_choice}};
+            const auto result = client.Post("/v1/messages", body.dump(), "application/json");
+            if (!result) {
+                return std::string("no response: ") + httplib::to_string(result.error());
+            }
+            if (result->status != 200) {
+                return std::to_string(result->status) + " " + result->body;
+            }
+            std::set<std::string> names;
+            for (const auto &block : json::parse(result->body).value("content", json::array())) {
+                if (block.value("type", std::string()) == "tool_use") {
+                    names.insert(block.value("name", std::string()));
+                }
+            }
+            return names.size() == 1 ? *names.begin() : result->body;
+        };
+        EXPECT_EQ(messages({{"type", "tool"}, {"name", "get"}}), "get");
+        EXPECT_EQ(messages({{"type", "tool"}, {"name", "set"}}), "set");
+    }
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+#endif
+
+#ifdef JLLAMA_HAS_NATIVE_SERVER
+TEST(CApiChatTokens, AToolWhoseParameterBoundsAdmitNoValueIsTheCallersFaultOnEveryRoute) {
+    // patches/0042 refuses a schema whose bounds admit no value (minItems above maxItems, ...). A tool's
+    // parameters are such a schema too, and the error has to be the caller's on every route: the
+    // automatic parser (the Hermes-style template) converts them through json_schema_to_grammar, which
+    // turns a schema error into std::invalid_argument, while a specialized parser (the
+    // Qwen3-Coder-style template) reads them with common_chat_schema_from_json itself, whose error was a
+    // std::runtime_error -- a 500 from the server, for a request the caller has to correct. The C API
+    // answers both as an invalid request; the attached server has to answer 400 for both too, and
+    // 400 for the same bounds in a response_format and a raw json_schema.
+    const json bad_tool = {
+        {"type", "function"},
+        {"function",
+         {{"name", "pick"},
+          {"description", "picks numbers"},
+          {"parameters",
+           {{"type", "object"},
+            {"properties",
+             {{"numbers", {{"type", "array"}, {"items", {{"type", "integer"}}}, {"minItems", 3}, {"maxItems", 2}}}}},
+            {"required", json::array({"numbers"})}}}}}};
+    const std::string hermes_path = write_named_tool_model("jllama-c-api-bad-tool-bounds-hermes");
+    ASSERT_FALSE(hermes_path.empty());
+    const std::string coder_path = write_tiny_llama_gguf("jllama-c-api-bad-tool-bounds-coder", false, 4,
+                                                         {"<think>", "</think>", "<tool_call>", "</tool_call>"});
+    ASSERT_FALSE(coder_path.empty());
+    const std::string coder_template =
+        "{#- a Qwen3-Coder template without thinking: <tool_call> <function= <parameter= -#}"
+        "{%- for message in messages -%}"
+        "{{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' -}}"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n' -}}{%- endif -%}";
+    struct route_case {
+        const char *what;
+        jllama_model *model;
+    };
+    jllama_model *hermes = load_tiny(hermes_path, {"-c", "2048", "--chat-template", hermes_tool_template()});
+    ASSERT_NE(hermes, nullptr) << jllama_last_error();
+    jllama_model *coder = load_with_chat_template(coder_path, coder_template);
+    ASSERT_NE(coder, nullptr);
+    const json chat_body = {{"messages", json::array({json{{"role", "user"}, {"content", "Hi"}}})},
+                            {"tools", json::array({bad_tool})},
+                            {"temperature", 0},
+                            {"max_tokens", 8}};
+    for (const route_case &c :
+         {route_case{"the automatic parser", hermes}, route_case{"a specialized parser", coder}}) {
+        SCOPED_TRACE(c.what);
+        Owned response;
+        EXPECT_EQ(jllama_chat_completions(c.model, chat_body.dump().c_str(), &response.s),
+                  JLLAMA_STATUS_INVALID_REQUEST)
+            << (response.s != nullptr ? response.str() : std::string());
+        EXPECT_NE(std::string(jllama_last_error()).find("minItems must not be greater than maxItems"),
+                  std::string::npos)
+            << jllama_last_error();
+        AttachedServer attached(c.model);
+        ASSERT_NE(attached.server, nullptr);
+        httplib::Client client = attached.client();
+        client.set_read_timeout(60, 0);
+        const auto status = [&](const char *route, const json &body) {
+            const auto result = client.Post(route, body.dump(), "application/json");
+            if (!result) {
+                return std::string("no response: ") + httplib::to_string(result.error());
+            }
+            return std::to_string(result->status) + " " + result->body;
+        };
+        const json schema = bad_tool.at("function").at("parameters");
+        const std::string tools = status("/v1/chat/completions", chat_body);
+        EXPECT_EQ(tools.rfind("400 ", 0), 0u) << tools;
+        EXPECT_NE(tools.find("minItems must not be greater than maxItems"), std::string::npos) << tools;
+        const std::string format =
+            status("/v1/chat/completions",
+                   {{"messages", json::array({json{{"role", "user"}, {"content", "Hi"}}})},
+                    {"response_format", {{"type", "json_schema"}, {"json_schema", {{"schema", schema}}}}},
+                    {"max_tokens", 8}});
+        EXPECT_EQ(format.rfind("400 ", 0), 0u) << format;
+        const std::string raw = status("/completion", {{"prompt", "Hi"}, {"json_schema", schema}, {"n_predict", 8}});
+        EXPECT_EQ(raw.rfind("400 ", 0), 0u) << raw;
+        // the server answers after the refusals
+        const std::string fine =
+            status("/v1/chat/completions", {{"messages", json::array({json{{"role", "user"}, {"content", "Hi"}}})},
+                                            {"tools", json::array({flag_tool("set")})},
+                                            {"temperature", 0},
+                                            {"max_tokens", 4}});
+        EXPECT_EQ(fine.rfind("200 ", 0), 0u) << fine;
+    }
+    jllama_model_free(hermes);
+    jllama_model_free(coder);
+    std::error_code ignored;
+    std::filesystem::remove(hermes_path, ignored);
+    std::filesystem::remove(coder_path, ignored);
+}
+#endif
+
 #ifdef JLLAMA_HAS_NATIVE_SERVER
 TEST(CApiServerTools, TheShellToolAsksForADescriptionFirstAndRunsWithoutOne) {
     // b12667 (#32894): exec_shell_command's schema asks for a short `description` of the command, as its
@@ -16153,6 +21426,212 @@ TEST(CApiServerTools, TheShellToolAsksForADescriptionFirstAndRunsWithoutOne) {
 }
 
 #ifndef _WIN32
+TEST(CApiServerTools, TheShellToolRunsTheCommandAsAJobItEndsWithEverythingItStarted) {
+    // b12872 (#33367): exec_shell_command runs the command in a process group of its own and ends the
+    // whole group once the shell exits, times out or the request goes. Until then the tool read the
+    // output until EOF and its timeout killed only the shell: a process the command left running kept
+    // the pipe open, so the call waited for it -- a background `sleep 30` held a call for 30 s, and
+    // `sleep 30; echo done` with a timeout of 2 s answered after 30 s, with "done" in it.
+    const std::filesystem::path models =
+        std::filesystem::temp_directory_path() / ("jllama-c-api-shell-job-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(models);
+    const std::string models_dir = models.string();
+    httplib::Server probe;
+    const int port = probe.bind_to_any_port("127.0.0.1");
+    std::thread probe_listener([&probe]() { probe.listen_after_bind(); });
+    probe.wait_until_ready();
+    probe.stop();
+    probe_listener.join();
+    const std::string port_text = std::to_string(port);
+    const char *argv[] = {"llama-server",     "--host",          "127.0.0.1",
+                          "--port",           port_text.c_str(), "--models-dir",
+                          models_dir.c_str(), "--tools",         "exec_shell_command"};
+    jllama_server *server = nullptr;
+    ASSERT_EQ(jllama_server_start(9, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(60, 0);
+    httplib::Result health;
+    for (int i = 0; i < 100 && !(health && health->status == 200); i++) {
+        health = client.Get("/health");
+        if (!(health && health->status == 200)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
+    ASSERT_TRUE(health && health->status == 200);
+    // the tool's text and how long the call took
+    const auto run = [&](const std::string &command, int timeout, double *seconds) {
+        const json body = {{"tool", "exec_shell_command"}, {"params", {{"command", command}, {"timeout", timeout}}}};
+        const auto start = std::chrono::steady_clock::now();
+        const auto ran = client.Post("/tools", body.dump(), "application/json");
+        *seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        if (!ran || ran->status != 200) {
+            ADD_FAILURE() << command << ": " << (ran ? ran->body : httplib::to_string(ran.error()));
+            return std::string();
+        }
+        return json::parse(ran->body).value("plain_text_response", ran->body);
+    };
+
+    // a command that leaves a process running: the call ends with the shell, and the process with it
+    double seconds = 0;
+    const std::string started = run("sleep 30 & echo pid=$!; echo started", 20, &seconds);
+    EXPECT_LT(seconds, 10.0) << started;
+    EXPECT_NE(started.find("started"), std::string::npos) << started;
+    EXPECT_NE(started.find("[exit code: 0]"), std::string::npos) << started;
+    const size_t at = started.find("pid=");
+    ASSERT_NE(at, std::string::npos) << started;
+    const pid_t pid = static_cast<pid_t>(std::stol(started.substr(at + 4)));
+    ASSERT_GT(pid, 0);
+    // gone, or a zombie nobody reaped yet (a container's first process may not reap)
+    const auto running = [pid]() {
+        if (kill(pid, 0) != 0) {
+            return false;
+        }
+        std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+        std::string line;
+        if (std::getline(stat, line)) {
+            const size_t close = line.rfind(')');
+            return !(close != std::string::npos && close + 2 < line.size() && line[close + 2] == 'Z');
+        }
+        return true;
+    };
+    for (int i = 0; i < 100 && running(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    EXPECT_FALSE(running()) << "the background sleep (pid " << pid << ") outlived the call";
+    if (running()) {
+        kill(pid, SIGKILL);
+    }
+
+    // a command that outlives its timeout ends at the timeout, its last line never written
+    const std::string timed_out = run("sleep 30; echo done", 2, &seconds);
+    EXPECT_LT(seconds, 10.0) << timed_out;
+    EXPECT_NE(timed_out.find("[exit due to timed out]"), std::string::npos) << timed_out;
+    EXPECT_EQ(timed_out.find("done"), std::string::npos) << timed_out;
+
+    EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK) << jllama_last_error();
+    std::error_code ignored;
+    std::filesystem::remove_all(models, ignored);
+}
+
+TEST(CApiServerTools, ABackgroundTaskOfTheShellToolOutlivesItsCallAndEndsWithTheServer) {
+    // b12901 (#33391): exec_shell_command with background: true and a conversation (X-Conversation-Id)
+    // returns after background_after_seconds with the output so far and a task_id, and the command keeps
+    // running as a task of that conversation: GET /tools/tasks/output reads it, the background_task tool
+    // lists it, another conversation cannot read it, and DELETE /tools/tasks stops it. Everything still
+    // running is stopped when the server goes -- in a JVM that is the embedded server's stop, not the end
+    // of the process, so a task left behind would outlive it. Until b12901 the flag was ignored and the
+    // call waited for the command.
+    const std::filesystem::path models =
+        std::filesystem::temp_directory_path() / ("jllama-c-api-shell-tasks-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(models);
+    const std::string models_dir = models.string();
+    const int port = free_loopback_port();
+    const std::string port_text = std::to_string(port);
+    const char *argv[] = {"llama-server", "--host",           "127.0.0.1", "--port", port_text.c_str(),
+                          "--models-dir", models_dir.c_str(), "--tools",   "all"};
+    jllama_server *server = nullptr;
+    ASSERT_EQ(jllama_server_start(9, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(60, 0);
+    httplib::Result health;
+    for (int i = 0; i < 100 && !(health && health->status == 200); i++) {
+        health = client.Get("/health");
+        if (!(health && health->status == 200)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
+    ASSERT_TRUE(health && health->status == 200);
+    const httplib::Headers conversation = {{"X-Conversation-Id", "jllama-conv::some/model"}};
+    const auto call = [&](const char *tool, const json &params, const httplib::Headers &headers) {
+        const json body = {{"tool", tool}, {"params", params}};
+        const auto res = client.Post("/tools", headers, body.dump(), "application/json");
+        if (!res) {
+            ADD_FAILURE() << tool << ": " << httplib::to_string(res.error());
+            return json();
+        }
+        const json parsed = json::parse(res->body, nullptr, false);
+        return parsed.is_discarded() ? json(res->body) : parsed;
+    };
+
+    // without a conversation there is nobody to own the task
+    const json orphan = call("exec_shell_command", {{"command", "echo hi"}, {"background", true}}, {});
+    EXPECT_NE(orphan.dump().find("X-Conversation-Id"), std::string::npos) << orphan.dump();
+
+    // a command that ends in time returns like any other
+    const json quick = call("exec_shell_command", {{"command", "echo quick"}, {"background", true}}, conversation);
+    EXPECT_NE(quick.value("plain_text_response", "").find("quick"), std::string::npos) << quick.dump();
+    EXPECT_FALSE(quick.contains("task_id")) << quick.dump();
+
+    // one that runs on moves to the background with its output so far
+    const auto start = std::chrono::steady_clock::now();
+    const json moved =
+        call("exec_shell_command", {{"command", "echo hello; sleep 2; echo bye"}, {"background", true}}, conversation);
+    EXPECT_LT(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(), 2.0);
+    const std::string moved_text = moved.value("plain_text_response", "");
+    EXPECT_NE(moved_text.find("hello"), std::string::npos) << moved.dump();
+    EXPECT_NE(moved_text.find("moved to the background"), std::string::npos) << moved.dump();
+    ASSERT_TRUE(moved.contains("task_id")) << moved.dump();
+    const std::string task_id =
+        moved.at("task_id").is_string() ? moved.at("task_id").get<std::string>() : moved.at("task_id").dump();
+    const std::string output_path = "/tools/tasks/output?conv_id=jllama-conv&id=" + task_id + "&from=0";
+    json output;
+    for (int i = 0; i < 200; i++) {
+        const auto res = client.Get(output_path);
+        ASSERT_TRUE(res) << httplib::to_string(res.error());
+        ASSERT_EQ(res->status, 200) << res->body;
+        output = json::parse(res->body);
+        if (output.contains("exit_code")) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    EXPECT_NE(output.value("output", "").find("bye"), std::string::npos) << output.dump();
+    EXPECT_EQ(output.value("exit_code", -1), 0) << output.dump();
+    const json listed = call("background_task", {{"action", "list"}}, conversation);
+    EXPECT_NE(listed.value("plain_text_response", "").find(task_id), std::string::npos) << listed.dump();
+    const json foreign = call("background_task", {{"action", "output"}, {"task_id", moved.at("task_id")}},
+                              {{"X-Conversation-Id", "jllama-other-conv"}});
+    EXPECT_NE(foreign.dump().find("error"), std::string::npos) << foreign.dump();
+
+    // a task that runs until it is stopped
+    const json sleeper =
+        call("exec_shell_command", {{"command", "sleep 30 & echo pid=$!; wait"}, {"background", true}}, conversation);
+    ASSERT_TRUE(sleeper.contains("task_id")) << sleeper.dump();
+    const std::string sleeper_text = sleeper.value("plain_text_response", "");
+    const size_t at = sleeper_text.find("pid=");
+    ASSERT_NE(at, std::string::npos) << sleeper.dump();
+    const pid_t pid = static_cast<pid_t>(std::stol(sleeper_text.substr(at + 4)));
+    ASSERT_GT(pid, 0);
+    const auto running = [pid]() {
+        if (kill(pid, 0) != 0) {
+            return false;
+        }
+        std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+        std::string line;
+        if (std::getline(stat, line)) {
+            const size_t close = line.rfind(')');
+            return !(close != std::string::npos && close + 2 < line.size() && line[close + 2] == 'Z');
+        }
+        return true;
+    };
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    EXPECT_TRUE(running()) << "the background task ended with its call";
+
+    // the server's stop ends it
+    const auto stopping = std::chrono::steady_clock::now();
+    EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_LT(std::chrono::duration<double>(std::chrono::steady_clock::now() - stopping).count(), 15.0);
+    for (int i = 0; i < 100 && running(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    EXPECT_FALSE(running()) << "the background task (pid " << pid << ") outlived the server";
+    if (running()) {
+        kill(pid, SIGKILL);
+    }
+    std::error_code ignored;
+    std::filesystem::remove_all(models, ignored);
+}
+
 TEST(CApiServerTools, AnMcpToolResultCarriesItsImageAndAudioAsDataUris) {
     // A tool of an MCP server (--mcp-servers-json, a subprocess speaking JSON-RPC over stdio) is called
     // through POST /tools like a built-in one; its result's content parts are joined into

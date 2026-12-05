@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**36 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**51 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -53,11 +53,26 @@ match a binary to this page.
 | 0039 | [`0039-common-argument-files-and-lookup-caches-are-opened-by-their-utf8-names.patch`](#0039-common-argument-files-and-lookup-caches-are-opened-by-their-utf8-namespatch) | common : argument files and lookup caches are opened by their UTF-8 names | 3 | 6 |
 | 0040 | [`0040-common-closing-a-log-sink-does-not-turn-a-disabled-log-back-on.patch`](#0040-common-closing-a-log-sink-does-not-turn-a-disabled-log-back-onpatch) | common : closing a log sink does not turn a disabled log back on | 1 | 3 |
 | 0041 | [`0041-common-the-log-scope-of-the-fit-is-safe-for-loads-on-several-threads.patch`](#0041-common-the-log-scope-of-the-fit-is-safe-for-loads-on-several-threadspatch) | common : the log scope of the fit is safe for loads on several threads | 1 | 2 |
-| 0042 | [`0042-common-a-json-schema-whose-bounds-admit-no-value-is-refused.patch`](#0042-common-a-json-schema-whose-bounds-admit-no-value-is-refusedpatch) | common : a JSON schema whose bounds admit no value is refused | 1 | 3 |
-| 0043 | [`0043-llama-the-scales-of-a-skipped-weight-are-skipped-with-it.patch`](#0043-llama-the-scales-of-a-skipped-weight-are-skipped-with-itpatch) | llama : the scales of a skipped weight are skipped with it | 2 | 3 |
-| 0044 | [`0044-llama-fine-tuning-refuses-a-graph-op-without-a-backward-pass.patch`](#0044-llama-fine-tuning-refuses-a-graph-op-without-a-backward-passpatch) | llama : fine-tuning refuses a graph op without a backward pass | 3 | 9 |
+| 0042 | [`0042-common-a-json-schema-whose-bounds-admit-no-value-is-refused.patch`](#0042-common-a-json-schema-whose-bounds-admit-no-value-is-refusedpatch) | common : a JSON schema whose bounds admit no value is refused | 1 | 4 |
+| 0044 | [`0044-llama-fine-tuning-refuses-a-graph-op-without-a-backward-pass.patch`](#0044-llama-fine-tuning-refuses-a-graph-op-without-a-backward-passpatch) | llama : fine-tuning refuses a graph op without a backward pass | 3 | 10 |
 | 0045 | [`0045-common-a-scaled-files-path-is-split-from-its-scale-at-the-last-colon.patch`](#0045-common-a-scaled-files-path-is-split-from-its-scale-at-the-last-colonpatch) | common : a scaled file's path is split from its scale at the last colon | 1 | 3 |
 | 0046 | [`0046-server-a-failed-download-or-load-lets-models-sse-send-its-last-event.patch`](#0046-server-a-failed-download-or-load-lets-models-sse-send-its-last-eventpatch) | server : a failed download or load lets /models/sse send its last event | 3 | 7 |
+| 0048 | [`0048-server-a-named-tool-choice-reaches-every-chat-format-and-route.patch`](#0048-server-a-named-tool-choice-reaches-every-chat-format-and-routepatch) | server : a named tool choice reaches every chat format and every route | 2 | 3 |
+| 0049 | [`0049-ggml-every-gradient-the-backward-pass-stores-is-contiguous.patch`](#0049-ggml-every-gradient-the-backward-pass-stores-is-contiguouspatch) | ggml : every gradient the backward pass stores is contiguous | 1 | 4 |
+| 0050 | [`0050-llama-a-training-step-that-fails-ends-the-epoch-with-its-reason.patch`](#0050-llama-a-training-step-that-fails-ends-the-epoch-with-its-reasonpatch) | llama : a training step that fails ends the epoch with its reason | 4 | 18 |
+| 0051 | [`0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twice.patch`](#0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twicepatch) | ggml-cpu : a work buffer that cannot be allocated is not freed twice | 1 | 1 |
+| 0052 | [`0052-mtmd-helper-an-audio-clip-of-fewer-than-two-samples-is-refused.patch`](#0052-mtmd-helper-an-audio-clip-of-fewer-than-two-samples-is-refusedpatch) | mtmd-helper : an audio clip of fewer than two samples is refused, not asserted on | 1 | 1 |
+| 0053 | [`0053-server-an-embedded-server-leaves-the-hosts-backend-alone-when-it-stops.patch`](#0053-server-an-embedded-server-leaves-the-hosts-backend-alone-when-it-stopspatch) | server : an embedded server leaves the host's backend alone when it stops | 1 | 2 |
+| 0054 | [`0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refused.patch`](#0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refusedpatch) | server : a multimodal prompt that ends with its media is refused, not asserted on | 1 | 3 |
+| 0055 | [`0055-ggml-opt-the-gradient-accumulators-of-a-graph-built-per-step-are-zeroed-every-period.patch`](#0055-ggml-opt-the-gradient-accumulators-of-a-graph-built-per-step-are-zeroed-every-periodpatch) | ggml-opt : the gradient accumulators of a graph built for every step are zeroed every period | 1 | 1 |
+| 0056 | [`0056-ggml-the-gradient-of-a-view-of-a-strided-tensor-lands-on-its-own-elements.patch`](#0056-ggml-the-gradient-of-a-view-of-a-strided-tensor-lands-on-its-own-elementspatch) | ggml : the gradient of a view of a tensor that is not contiguous lands on its own elements | 1 | 1 |
+| 0057 | [`0057-server-a-stop-cancels-the-stream-sessions-before-it-waits-for-their-workers.patch`](#0057-server-a-stop-cancels-the-stream-sessions-before-it-waits-for-their-workerspatch) | server : a stop cancels the stream sessions before it waits for their workers | 2 | 3 |
+| 0058 | [`0058-cpp-httplib-the-read-of-a-request-ends-when-the-server-stops.patch`](#0058-cpp-httplib-the-read-of-a-request-ends-when-the-server-stopspatch) | cpp-httplib : the read of a request ends when the server stops | 1 | 2 |
+| 0059 | [`0059-common-the-grammar-keeps-the-first-character-of-a-generation-prompt.patch`](#0059-common-the-grammar-keeps-the-first-character-of-a-generation-promptpatch) | common : the grammar keeps the first character of a generation prompt the vocabulary joins with its space prefix | 1 | 1 |
+| 0060 | [`0060-cpp-httplib-a-request-in-flight-sees-its-connection-closed-when-the-server-stops.patch`](#0060-cpp-httplib-a-request-in-flight-sees-its-connection-closed-when-the-server-stopspatch) | cpp-httplib : a request in flight sees its connection closed when the server stops | 1 | 1 |
+| 0061 | [`0061-vendor-stb-image-a-top-down-bmp-is-read-again.patch`](#0061-vendor-stb-image-a-top-down-bmp-is-read-againpatch) | vendor : stb_image reads a top-down BMP again | 1 | 1 |
+| 0062 | [`0062-server-a-task-the-embedding-host-renders-from-a-chat-takes-its-media-from-the-chat-session.patch`](#0062-server-a-task-the-embedding-host-renders-from-a-chat-takes-its-media-from-the-chat-sessionpatch) | server : a task the embedding host renders from a chat takes its media from the chat session | 2 | 2 |
+| 0063 | [`0063-mtmd-the-stacked-audio-frames-are-padded-by-division.patch`](#0063-mtmd-the-stacked-audio-frames-are-padded-by-divisionpatch) | mtmd : the stacked audio frames are padded by division, not by bit mask | 1 | 1 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -168,9 +183,12 @@ Refreshed at b12637: #32398 serves /models/sse on a single-model server too, so
 server_run_instance's shutdown handler also stops the SSE clients (sse_stopping, a local declared
 before ctx_http like the others it captures); the hunk that guards it moved with it.
 
-Drop-check on every bump: none of this is upstream's yet. Read tools/server/server.cpp for an
-embedded mode of its own (no process signal handlers, an out-of-band shutdown, a parse the caller
-does) -- once it has one, port native_server.cpp to it and drop the patch.
+Drop-check on every bump: upstream has an embedded mode by now (install_signal_handlers off,
+llama_server_terminate(), llama_server(common_params &)), checked and not enough: its shutdown_handler
+is still never cleared, so a terminate after llama_server() returned runs a lambda over destroyed
+locals. Read tools/server/server.cpp -- once the handler is reset before the locals it captures are
+destroyed (or a terminate is serialised against the teardown), and a caller-parsed entry still resolves
+-hf models, port native_server.cpp to it and drop the patch.
 ```
 
 ## 0007-server-attach-http-frontend.patch
@@ -188,8 +206,9 @@ the host's worker keeps driving the shared server_context and the HTTP routes po
 queue. The attach entry point registers upstream's own server_register_routes() (the route table and
 the GCP shim) plus the instance (non-router) resumable-streaming handlers through
 server_register_stream_routes(), exactly what server_run_instance() registers, so the two entry
-points cannot drift on the endpoint set; it answers /cors-proxy and /tools with 403 (the MCP/tools
-host belongs to a full llama-server), marks ready immediately and blocks in ctx_http.join() until
+points cannot drift on the endpoint set; it answers /cors-proxy, /tools and, since b12901 (#33391), the
+background-task routes /tools/tasks* with 403 (the MCP/tools host belongs to a full llama-server), marks
+ready immediately and blocks in ctx_http.join() until
 llama_server_request_shutdown(). It serves the caller's server_routes rather than a frame-local one:
 server_routes' constructor registers a sleeping-state callback on the model's task queue that
 outlives the attach call. Applies after 0006 (and builds only with it: it uses 0006's
@@ -319,7 +338,7 @@ JVM) cannot use ggml-rpc as it is:
 
 Upstream-submittable; not filed upstream yet. The runnable guard is
 src/test/cpp/test_rpc.cpp: it links both new functions and exercises the registration and
-stop paths over loopback. test_rpc_comm.cpp drives protocol-v10 COMM_INIT through the C
+stop paths over loopback. test_rpc_comm.cpp drives protocol-v11 COMM_INIT through the C
 API: loopback/network binding, missing peer, stalled caps handshakes in both ranks,
 normal peer setup, socket cleanup and restart. Subprocess deadlines bound failures.
 
@@ -498,9 +517,10 @@ model's close(); the same job was green an hour earlier (run 38065017595) on an 
 runner, which has no AVX-512 and loads the haswell module. Upstream master still had the free()
 on 2026-10-10. Not yet reported upstream (nothing is filed before this project's release).
 
-Every other caller of ggml_aligned_malloc() in the tree pairs it correctly -- ggml-backend.cpp,
-ggml-cpu.c (twice), ggml-openvino.cpp, ggml-zdnn.cpp and ggml.c itself -- so this was the one
-mismatched pair, and ggml-backend.cpp:2464 is the line this fix copies.
+Every other caller of ggml_aligned_malloc() in the tree pairs it correctly -- at b11639
+ggml-backend.cpp, ggml-cpu.c (twice), ggml-openvino.cpp, ggml-zdnn.cpp and ggml.c itself; OpenVINO no
+longer calls it since -- so this was the one mismatched pair, and ggml_backend_cpu_buffer_free_buffer()
+in ggml-backend.cpp is what this fix copies.
 
 Reproduced deliberately afterwards, rather than waiting for CI to draw AMX hardware again: on a
 rented Granite Rapids machine, one CPU backend module staged at a time, same model, same binaries:
@@ -662,7 +682,9 @@ compute cannot send the threads down different paths:
 
   ggml_backend_cpu_set_repack_mmid_batched(bool) / ggml_backend_cpu_get_repack_mmid_batched()
   (ggml-cpu.h, and in the CPU backend's get_proc_address table for a GGML_BACKEND_DL build).
-  On by default; GGML_CPU_REPACK_MMID_BATCHED=0 in the environment makes off the initial value.
+  On by default; GGML_CPU_REPACK_MMID_BATCHED=0 in the environment makes off the initial value, as do
+  "false", "off" and "no" in any case (until 2026-11-30 only "0", which left the others on silently;
+  MoeRepackSwitch.TheEnvironmentTurnsItOffWithTheUsualSpellingsOfOff in src/test/cpp/test_moe_repack.cpp).
 
 The batched path: thread 0 lists the experts that got rows and where each one's groups of four
 tokens start in a shared buffer. Every such group is gathered from src1 and quantized interleaved
@@ -703,10 +725,11 @@ The switch is this project's addition, for A/B measurements on a user's own mach
 (LlamaModel.setCpuMoeBatched, jllama_set_cpu_moe_batched, the environment variable); an upstream
 submission would offer the batched path alone.
 
-The guard is src/test/cpp/test_moe_repack.cpp: MUL_MAT_ID over repacked weights of four types, with
-both settings of the switch and 1, 3 and 4 threads, against the generic path over the same weights
-in a plain buffer, for routings that give an expert 0, 1, 3, 4 and 17 tokens, a slot of -1, one
-token alone and one input row per slot; and the switch is resolved through the CPU backend's
+The guard is src/test/cpp/test_moe_repack.cpp: MUL_MAT_ID over repacked weights of five types (Q8_0,
+repacked on ARM only, among them), with both settings of the switch and 1, 3 and 4 threads, against the
+generic path over the same weights in a plain buffer, for routings that give an expert 0, 1, 3, 4, 15
+and 17 tokens, a slot of -1, one token alone, duplicate expert ids in one token (b12557, #32505) and one
+input row per slot; and the switch is resolved through the CPU backend's
 get_proc_address, so a bump that drops the patch reds the test at once.
 
 Drop-check on every bump: read forward_mul_mat_id() in ggml/src/ggml-cpu/repack.cpp at the new tag
@@ -840,12 +863,13 @@ narrow encoding is UTF-8.
 Measured on 2026-11-10 (Windows 11, MSVC 19.44, GetACP() 1252, tiny llama model with itself as the
 draft model, --spec-type draft-simple): with 0024 and this patch both shapes round-trip, with a single
 18564-byte file each, n_written = size on disk = n_read, and n_restored = n_saved. The checkpoint
-appendix shares these sites but is not exercised by the tiny model (no checkpoints): read, not
-measured. See docs/handover/local-agent-report-windows-non-ascii-paths.md.
+appendix shares these sites; the tiny model of that measurement wrote no checkpoints, and since
+2026-11-11 the generator's sliding-window model does: CApiSlotFiles.ASlidingWindowModelsSlotFileCarriesItsContextCheckpoints
+holds that half on a Windows job. See docs/handover/local-agent-report-windows-non-ascii-paths.md.
 
 Drop-check: drop this patch when the four streams in server-context.cpp no longer take the narrow
-filepath string -- CApiSlotFiles.ASlotFileNameWithNonAsciiCharactersIsOneFileThatRestoresWhole then
-stays green without it on a Windows job.
+filepath string -- CApiSlotFiles.ASlotFileNameWithNonAsciiCharactersIsOneFileThatRestoresWhole and
+ASlidingWindowModelsSlotFileCarriesItsContextCheckpoints then stay green without it on a Windows job.
 ```
 
 ## 0026-common-imatrix-legacy-reads-utf8.patch
@@ -1147,8 +1171,10 @@ llama : a truncated sequence state file fails the load
 llama_state_seq_load_file() reads the state of a sequence through llama_file, whose reads past the
 end of the file are no error: the buffered read (a state file is opened "rb", without direct I/O)
 stops short and leaves the rest of the destination as it was, the direct-I/O read fills it with
-zeros, and both count the whole length -- on POSIX, and on Windows too, where a buffered read is
-clamped to the rest of the file and throws only when it starts past the end (since b12232, #26014). state_seq_load_file() then asserted that it read no
+zeros, and both count the whole length -- on POSIX. On Windows llama_file::read_raw() refuses a read
+past the end since b12232 (#26014, only its read_raw_unsafe() clamps), so a cut file already failed the
+load there (llama_state_seq_load_file() catches the exception) and the guard can be red on POSIX only;
+an earlier version of this header said the opposite. state_seq_load_file() then asserted that it read no
 more than the file held, so a truncated or cut slot file -- an interrupted save, a disk that filled
 up, a copy that did not finish -- ended the process on its restore (GGML_ASSERT(nread <= state_size)):
 the server's /slots restore, LlamaModel.restoreSlot(), and the C API's slot action, all with a file
@@ -1160,12 +1186,12 @@ an invalid slot file. llama_state_load_file(), the whole-context loader, already
 read with the file.
 
 The guard is CApiSlotFiles in src/test/cpp/test_c_api.cpp: a slot file cut at its end and inside its
-state is refused, and the model answers the next request (an abort of the test process before, on
-every platform; the cut inside the header was refused by upstream already).
+state is refused, and the model answers the next request (an abort of the test process before on POSIX;
+the cut inside the header was refused by upstream already).
 
 Drop-check on every bump: read state_seq_load_file() in src/llama-context.cpp and the reads of
 llama_file in src/llama-mmap.cpp -- once a state larger than the file is an error and no assertion,
-or a read past the end of the file throws on every platform, drop the patch.
+or the POSIX read_raw() refuses a read past the end of the file as Windows' does, drop the patch.
 ```
 
 ## 0036-llama-a-non-causal-contexts-batch-is-its-ubatch.patch
@@ -1178,14 +1204,15 @@ The patch's own header, verbatim:
 llama : a non-causal context's batch is its ubatch
 
 Without causal attention every token of a call attends to every other, so llama_context::decode()
-asserts that a call fits one ubatch (GGML_ASSERT "non-causal attention requires n_ubatch >=
-n_tokens"). The context's batch, though, is --batch-size: for a causal context it is capped at
-n_ctx, for a non-causal one not at all, and llama_n_batch() then promises more tokens per call than
-a call may hold. Every caller that splits its input by llama_n_batch() ended the process on a
-decoder without causal attention (a diffusion model, or any GGUF with <arch>.attention.causal =
-false): the server's load at its two-token memory probe and its warmup with --ubatch-size 1, and
-with the defaults (-b 2048 -ub 512) the first prompt longer than 512 tokens. An encoder's
-embeddings were safe only because common_init_result sets n_batch to n_ubatch with --embedding.
+requires that a call fits one ubatch ("non-causal attention requires n_ubatch >= n_tokens": a
+GGML_ASSERT that ended the process until b12981, a failed call since b12982, #30523). The context's
+batch, though, is --batch-size: for a causal context it is capped at n_ctx, for a non-causal one not at
+all, and llama_n_batch() then promises more tokens per call than a call may hold. Every caller that
+splits its input by llama_n_batch() ended the process (failed its call since b12982) on a decoder
+without causal attention (a diffusion model, or any GGUF with <arch>.attention.causal = false): the
+server's load at its two-token memory probe and its warmup with --ubatch-size 1, and with the defaults
+(-b 2048 -ub 512) the first prompt longer than 512 tokens. An encoder's embeddings were safe only
+because common_init_result sets n_batch to n_ubatch with --embedding.
 
 A non-causal context's batch is now its ubatch, so llama_n_batch() is what a call may hold, and the
 server and the warmup evaluate a longer input a ubatch at a time. Nothing changes for a causal
@@ -1194,7 +1221,8 @@ context, or for a non-causal one whose batch already was its ubatch (every --emb
 The guard is CApiBatchSize in src/test/cpp/test_c_api.cpp: a random llama GGUF written with
 attention.causal = false loads with -ub 1 and answers a prompt longer than its ubatch with -ub 2,
 with the same answer as with -b 2 -ub 2 (an abort of the test process before, at the load or at the
-request).
+request; since b12982, #30523, decode() returns -1 instead of asserting, and the request fails with
+"non-causal attention requires n_ubatch >= n_tokens").
 
 Drop-check on every bump: read the n_batch lines of llama_context's constructor in
 src/llama-context.cpp -- once a non-causal context's n_batch is no larger than its n_ubatch, or
@@ -1392,46 +1420,19 @@ the server answers as an invalid request -- the way the converter already refuse
 integer ranges do not meet (#31834). A number's bounds are not written into the grammar at all and stay
 as they are.
 
+The schema parser's errors are std::invalid_argument (were std::runtime_error): json_schema_to_grammar
+turned them into an invalid argument, but the specialized chat parsers (Qwen3-Coder, the Harmony formats,
+Gemma 4, ...) read a tool's parameters and a response_format with common_chat_schema_from_json
+themselves, so the same refusal reached the server as a std::runtime_error -- a 500 for a request the
+caller has to correct (measured with a Qwen3-Coder-style template over the attached server).
+
 The guard is CApiStatic.ASchemaWhoseBoundsAdmitNoValueIsRefused and
-CApiStructured.ARequestWithASchemaNoValueSatisfiesIsRefusedAndTheModelGoesOn in
+CApiStructured.ARequestWithASchemaNoValueSatisfiesIsRefusedAndTheModelGoesOn, and for the server's answer
+CApiChatTokens.AToolWhoseParameterBoundsAdmitNoValueIsTheCallersFaultOnEveryRoute, in
 src/test/cpp/test_c_api.cpp.
 
 Drop-check on every bump: read build_array, build_string and build_integer in common/json-schema.cpp --
 once they compare the two bounds themselves, drop the patch.
-```
-
-## 0043-llama-the-scales-of-a-skipped-weight-are-skipped-with-it.patch
-
-**Files (2):** `src/llama-model-loader.cpp`, `src/llama-model-loader.h`
-
-The patch's own header, verbatim:
-
-```text
-llama : the scales of a skipped weight are skipped with it
-
-llama_model_base::load_tensors loads the weight scales of every architecture in one generic pass (NVFP4's
-second scale, an FP8 checkpoint's per-tensor scale: "<matrix>.scale", "<matrix>.input_scale"), and loads
-a scale only next to a weight the architecture has. The weights of an MTP block are created with
-TENSOR_SKIP when the model is loaded without MTP drafting (llama_model_base::nextn_flags: no
---spec-type draft-mtp), so they are null there, the pass loaded none of their scales, and the scales
-counted as tensors of the file nobody loaded: the model failed to load with "wrong number of tensors"
-(expected 62, got 57 for the test's HY-V3) -- any model of the 18 architectures that skip an MTP block
-that does not draft (17 through nextn_flags, xing4-0 in its own loader) whose block carries scales,
-unless it was loaded to draft with that block.
-
-The loader skips a skipped weight's scales with it now, and counts a skipped tensor once whoever skips
-it: nemotron-h creates its MTP block's expert scales itself with the block's flags, which would
-otherwise count them twice ("too many tensors").
-
-The guard is CApiWeightScales.AScaledModelWithAnMtpBlockLoadsWithoutMtpDrafting in
-src/test/cpp/test_c_api.cpp (the generator's HY-V3 with a scale next to every matrix, loaded without
-MTP drafting, answers like the model with the scales folded into its weights; a failed load without
-the patch); CApiWeightScales.AnMtpBlockDraftsWithTheScaleOfItsProjection holds the block's scales when
-it drafts.
-
-Drop-check on every bump: read the generic scale pass of llama_model_base::load_tensors in
-src/llama-model.cpp and the skip branch of llama_model_loader::create_tensor in
-src/llama-model-loader.cpp -- once a skipped weight's scales are skipped with it, drop the patch.
 ```
 
 ## 0044-llama-fine-tuning-refuses-a-graph-op-without-a-backward-pass.patch
@@ -1448,9 +1449,9 @@ compute: GGML_ABORT for an op ggml_compute_backward has no case for, GGML_ASSERT
 supported op it does not differentiate (the softmax mask, ROPE's frequency factors, the loss's labels).
 llama_opt_epoch builds that graph for every training step and returns nothing, so fine-tuning a model
 whose graph holds such an op ended the process that ran it -- measured over the test generator's
-architectures: a mixture of experts (MUL_MAT_ID; Qwen3-Next and ZAYA1 too), a recurrent model
-(SSM_SCAN), Gemma 4 (the unary TANH of its soft-capping) and Cohere2 (NORM). For an embedding host that
-is the JVM.
+architectures: a mixture of experts (MUL_MAT_ID; Qwen3-Next, ZAYA1, MiniCPM5 MoE and Ergo too), a recurrent model
+(SSM_SCAN), Gemma 4 (the unary TANH of its soft-capping; since b12768, which gives TANH a backward pass,
+the GEGLU of its feed-forward) and Cohere2 (NORM). For an embedding host that is the JVM.
 
 llama_context::opt_epoch_iter now walks the forward graph with the backward pass's own rules before it
 hands the graph to ggml_opt: which nodes need a gradient (ggml_build_backward_expand's first loop, its
@@ -1462,20 +1463,36 @@ llama.h, since llama_opt_epoch has no return value. The evaluation part of an ep
 graph and is not checked; the shape assertions of the supported cases are not mirrored, except
 MUL_MAT's broadcast over the fourth dimension.
 
+A MUL_MAT that carries a weight or activation scale (src[2] / src[3], b12818 #28898, where the scale of a
+"<matrix>.scale" tensor moved into the matmul) is refused too: ggml_compute_backward differentiates
+src[0] and src[1] as if both scales were 1, so a model with weight scales trained without an error and
+with every gradient through such a weight off by its scale. The message is "cannot train this model:
+ggml's backward pass of MUL_MAT ignores the scale of its weight (tensor '<name>')".
+
+Since b12832 (#32151) ggml differentiates CONCAT, which is in the op list. The layout a gradient arrives in
+needs no check here: patches/0049 makes every gradient ggml stores contiguous (a CONCAT behind a TRANSPOSE
+ended the process before it). The walk has external linkage (declared in src/llama-context.h) so that tests
+can drive it on graphs of their own.
+
 The op lists of llama_opt_backward_op_supported() sit between "jllama-backward-*-ops-begin/end" markers,
 and java-llama.cpp's llama/cmake/check-backward-ops.cmake holds them to the case labels of
-ggml_compute_backward at configure time: an op upstream gives a backward pass (b12635 added SIGMOID's)
-would otherwise be refused here although ggml could train it.
+ggml_compute_backward at configure time: an op upstream gives a backward pass (b12635 added SIGMOID's,
+b12768 TANH's, b12832 CONCAT's) would otherwise be refused here although ggml could train it.
 
 The guards are in src/test/cpp/test_c_api.cpp:
-CApiTrainer.AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAndTheProcessGoesOn (six
+CApiTrainer.AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAndTheProcessGoesOn (eight
 architectures refused by their op, then a llama model trains; an abort of the test process without the
-check) and CApiTrainer.TheGeneratorsArchitecturesGgmlCanDifferentiateStillTrain (Domyn Edge, HY-V3 and
-Qwen3-VL's text model).
+check), CApiTrainer.TheGeneratorsArchitecturesGgmlCanDifferentiateStillTrain (Domyn Edge, HY-V3 and
+Qwen3-VL's text model) and CApiTrainer.AModelWithWeightScalesIsRefusedBecauseTheBackwardPassIgnoresThem
+(refused, and the same model with the scale folded into its weights trains), and the graph tests next to
+them (CApiTrainer.GgmlDifferentiatesAConcatAlongEitherAxis and the ones of patches/0049), which ask the walk
+and then compute ggml's backward pass on the same graph.
 
 Drop-check on every bump: read ggml_build_backward_expand and ggml_compute_backward in ggml/src/ggml.c --
 once neither aborts on an op or a source it cannot differentiate (a status, or a checked variant
 llama_opt_epoch reports), drop the patch and read upstream's way of reporting it in train_engine.cpp.
+The scale half on its own: once the MUL_MAT case of ggml_compute_backward multiplies by src[2] / src[3],
+drop the scale check and let the test train the scaled model.
 ```
 
 ## 0045-common-a-scaled-files-path-is-split-from-its-scale-at-the-last-colon.patch
@@ -1496,13 +1513,18 @@ Windows at all. Found by CI: the C API's control-vector test failed on Windows a
 Both options split at the last colon now (split_fname_scale); the scale holds none. An item without a
 colon, or with nothing after the last one, is refused as before.
 
-The guard is ScaledFiles.APathWithAColonIsSplitFromItsScaleAtTheLastColon in
+The scale itself is read as a finite number and nothing else (parse_fname_scale, since 2026-11-29):
+std::stof read "nan" and "inf" as numbers and stopped at the first character it could not read, so a NaN
+scale reached the adapter and "0.5x" was 0.5.
+
+The guards are ScaledFiles.APathWithAColonIsSplitFromItsScaleAtTheLastColon and
+ScaledFiles.AScaleThatIsNoFiniteNumberIsRefused in
 src/test/cpp/test_model_flags.cpp (the server parser over Windows paths and a POSIX name with a colon,
 on every platform; red without the patch); CApiControlVector holds the load with a real file on a
 Windows job.
 
 Drop-check on every bump: read the two handlers in common/arg.cpp -- once neither splits FNAME:SCALE at
-every colon, drop the patch.
+every colon and both refuse a scale that is no finite number, drop the patch.
 ```
 
 ## 0046-server-a-failed-download-or-load-lets-models-sse-send-its-last-event.patch
@@ -1535,4 +1557,560 @@ patch and green with it.
 
 Drop-check on every bump: read the two failure paths of server_run_instance() in tools/server/server.cpp
 -- once the HTTP server is stopped only after the SSE clients have their last event, drop the patch.
+```
+
+## 0048-server-a-named-tool-choice-reaches-every-chat-format-and-route.patch
+
+**Files (2):** `tools/server/server-common.cpp`, `tools/server/server-chat.cpp`
+
+The patch's own header, verbatim:
+
+```text
+server : a named tool choice reaches every chat format and every route
+
+llama.cpp reads a named tool_choice ({"type":"function","function":{"name":...}}) and OpenAI's
+allowed_tools since b12731 (#31564), but only the automatic parser restricts its grammar to the tools
+they name (common_chat_foreach_tool). The specialized parsers -- Qwen3-Coder, the Harmony formats,
+DeepSeek, Kimi, Gemma 4, Inkling and others in common/parsers/ -- build their grammar over every tool
+they are given, so a model could call a tool the request did not allow (measured with the Qwen3-Coder
+format: naming "set" called "get"). oaicompat_chat_params_parse() now offers only the allowed tools,
+which restricts the call for every format; the chat template then renders only those tools, as a
+model may not call the others anyway.
+
+Two routes named the tool in another shape and lost it:
+- /v1/responses passed the Responses shape on unchanged ({"type":"function","name":...},
+  {"type":"allowed_tools","mode":...,"tools":[{"type":"function","name":...}]}), which the chat parser
+  refuses (it reads "function" / "allowed_tools"): a named choice there was a 400. It is converted to
+  the chat shape now.
+- /v1/messages turned Anthropic's {"type":"tool","name":...} into "required", so the model could call
+  any tool, and dropped {"type":"none"}, so it could call one. They become the named function and
+  "none".
+
+Since b12999 (#33701) Qwen3-Coder's parser restricts its grammar itself; the others still do not
+(`grep -ln foreach_function common/parsers/*.cpp` names them).
+
+The guards are in src/test/cpp/test_c_api.cpp: CApiChatTokens.ANamedToolChoiceHoldsForASpecializedParser
+(MiniCPM5's template, naming either of two tools; the Qwen3-Coder-style template until b12998), and the
+attached server's /v1/responses
+and /v1/messages with a named tool (CApiChatTokens.TheServerRoutesHonourANamedToolChoice); each red
+without the patch.
+
+Drop-check on every bump: read oaicompat_chat_params_parse() in tools/server/server-common.cpp and the
+tool_choice handling of server_chat_convert_responses_to_chatcmpl() and server_chat_convert_anthropic_to_oai()
+in tools/server/server-chat.cpp -- once every parser honours the allowed tools and both routes convert their
+named shapes, drop the patch.
+```
+
+## 0049-ggml-every-gradient-the-backward-pass-stores-is-contiguous.patch
+
+**Files (1):** `ggml/src/ggml.c`
+
+The patch's own header, verbatim:
+
+```text
+ggml : every gradient the backward pass stores is contiguous
+
+The backward of TRANSPOSE and PERMUTE hands its source a transposed or permuted view of its own gradient
+(ggml_compute_backward in ggml/src/ggml.c), and ggml_add_or_set / ggml_acc_or_set / ggml_sub_or_set stored it as
+it came or accumulated into it. Kernels and backward cases that read a gradient assume more than that:
+
+  * ACC (the backward of VIEW) reads its second source by rows -- the CPU kernel asserts nb10 == sizeof(float)
+    -- and ggml_acc_impl asserts a contiguous first one;
+  * ADD and SUB read their first source by rows (the CPU binary-op kernel asserts nb00 == the element size),
+    which is the stored gradient once a second one arrives;
+  * the backward of CONCAT, SET and ACC views the gradient with explicit strides (ggml_view_4d asserts that the
+    first is the element's), the backward of CPY and CONT reshapes it, and CONT asserts a contiguous gradient;
+  * SCALE, and the NEG of ggml_sub_or_set (the gradient of a SUB's second source), assert contiguous rows.
+
+Every one of those ended the process (GGML_ASSERT) when a gradient arrived as such a view. One a real model
+reaches: a llama-architecture GGUF with a fused attn_qkv weight, whose value heads are a ggml_view of the QKV
+product. Since upstream #28520 (b11304) the attention of a training step reads the step's own keys and values
+when one ubatch is the whole context, and transposes the values; the gradient of that view came back
+transposed into ACC, and the CPU kernel aborted. With separate projections a RESHAPE sits there instead, whose
+backward makes its gradient contiguous itself.
+
+The three helpers now make a non-contiguous gradient contiguous (ggml_cont) before they store or accumulate
+it: every stored gradient is contiguous, so every backward case and kernel reads one the way it reads a
+contiguous one. The values are the same; a gradient that is contiguous already is not copied. Not measured:
+the cost. In a llama training graph the copies are the permuted gradients of the RoPE outputs of Q and K and
+of the attention output, one n_tokens x n_embd tensor each per layer, which kernels could have read as views;
+small next to the n_ctx^2 attention, and freed by the allocator.
+
+Guards in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiTrainer.AModelWithAFusedQkvWeightTrainsItsProjections
+(the random llama model with attn_qkv: an abort of the test process without the patch, and the rows of the
+key and value heads change), and CApiTrainer.AGradientThatArrivesTransposedOrPermutedIsComputedRight next to it,
+twelve graphs from ggml ops whose gradients are held to a finite difference of the loss: eight end the process
+without the patch, at six assertions (a CONCAT behind a TRANSPOSE and behind a PERMUTE, two CONTs -- one behind a
+PERMUTE of a 3-D tensor that keeps its first axis --, two VIEWs of one tensor, an ADD to a gradient that arrived
+transposed, a SCALE and a SUB whose gradients arrive transposed), four are controls.
+
+Drop-check on every bump: read ggml_add_or_set, ggml_acc_or_set and ggml_sub_or_set in ggml/src/ggml.c -- once
+they (or the backward of TRANSPOSE and PERMUTE) make the gradient contiguous, drop the patch.
+```
+
+## 0050-llama-a-training-step-that-fails-ends-the-epoch-with-its-reason.patch
+
+**Files (4):** `ggml/include/ggml-opt.h`, `ggml/src/ggml-opt.cpp`, `src/llama-context.cpp`, `src/llama-context.h`
+
+The patch's own header, verbatim:
+
+```text
+llama : a training step that fails ends the epoch with its reason
+
+llama_context::opt_epoch_iter (src/llama-context.cpp) has four ways to fail a training step that are not a
+graph patches/0044 refuses, and none of them reported anything:
+
+  * ggml_opt_alloc (ggml/src/ggml-opt.cpp) ignored the result of ggml_backend_sched_alloc_graph, so a step whose
+    compute buffers did not fit in memory went on and ended the process in the first kernel without a buffer
+    (GGML_ASSERT(buf != NULL && "tensor buffer not set") in ggml-backend.cpp); a failed output buffer was a
+    GGML_ABORT("TODO: handle this error");
+  * ggml_opt_build ignored a failed allocation of the static buffers -- the gradient accumulators and the AdamW
+    moments, three times the trainable F32 weights, the likelier allocation to fail for a real model -- and
+    ggml_graph_reset asserted on the missing accumulators (GGML_ASSERT(tensor->data) in ggml_set_zero);
+  * a batch the memory could not take, or a memory context that could not be applied, broke out of the loop,
+    and a batch that could not be initialized returned: the epoch trained nothing, or part of it, and
+    llama_opt_epoch returned as if it had trained;
+  * a model that keeps no memory (an encoder such as BERT: create_memory returns none) was dereferenced at the
+    first step (memory->clear), a segmentation fault.
+
+ggml_opt_build returns whether its buffers were allocated, ggml_opt_alloc returns whether the graph was (bool,
+was void; ggml's own ggml_opt_epoch ignores it and still ends the process, now at GGML_ASSERT(opt_ctx->eval_ready)
+in ggml_opt_eval instead of in a kernel), and the new ggml_opt_static_allocated() tells which of the two failed;
+for static graphs ggml_opt_alloc checks it before it resets the accumulators of a period of several steps. The
+static buffers are allocated all or none (ggml_opt_alloc_ctx_tensors_all_or_none): an allocation in chunks -- a
+backend whose buffers have a maximum size -- that failed part way left the tensors of the chunks it had made
+pointing into the buffers it then freed, and a caller that tries again (upstream's examples/training/finetune
+loops over llama_opt_epoch without looking at it) zeroed them through the freed memory.
+Each failure sets llama_context::opt_error, which patches/0044 added and llama_opt_error() reports: "fine-tuning
+failed: not enough memory for the gradients and the optimizer state of the trainable weights ...", "... for the
+compute buffers of a training step of <n> tokens; ..." (of an evaluation step in the evaluation part of an
+epoch, which stops on the same errors), "... could not initialize a batch", "cannot train this model: it keeps
+no KV cache (an encoder)", and so on.
+
+Not covered: ggml_opt_eval drops the status of ggml_backend_sched_graph_compute. On the CPU no compute of a
+training graph returns a failing status (a work buffer that cannot be allocated throws std::bad_alloc, which
+java-llama.cpp's trainer catches -- patches/0051 keeps the CPU backend from freeing that buffer a second time --,
+and the trainer sets no abort callback); on Linux the kernel may also grant a buffer it later cannot back
+(overcommit), and the process is then killed when the memory is touched.
+
+java-llama.cpp's trainer makes the whole context one ubatch by default (so that the key and value projections
+are trained), which needs memory in proportion to the context squared: a large trained context is where the
+first case is reached.
+
+Guards in java-llama.cpp's src/test/cpp/test_c_api.cpp, each red without the patch:
+CApiTrainer.ATrainingStepThatDoesNotFitInMemoryFailsTheRun (Linux: a model with a context of 12288 under an
+address-space limit; a SIGABRT of the child), CApiTrainer.AnOptimizerStateThatDoesNotFitInMemoryFailsTheRun (Linux:
+a 168 MB F32 model under a limit with room for twice its size besides, not for the three times AdamW keeps; a
+SIGABRT of the child), CApiTrainer.StaticGraphsWhoseBuffersDoNotFitAreRefusedByGgmlOptAlloc (Linux: ggml-opt alone,
+static graphs over periods of one and two steps; a SIGABRT of the child with two),
+CApiTrainer.AStaticAllocationThatFailsPartWayLeavesNoTensorInAFreedBuffer (a buffer type of 1 MB chunks whose second
+fails; the first tensor pointed into the freed chunk) and CApiTrainer.AnEncoderIsRefusedAndTheProcessGoesOn (the
+random BERT model; a SIGSEGV). The limit tests skip where the limit does not take (qemu-user accepts
+setrlimit(RLIMIT_AS) and ignores it).
+
+Drop-check on every bump: read ggml_opt_build, ggml_opt_alloc and opt_epoch_iter -- once a failed allocation and
+each failed step are reported to the caller, drop the patch and read upstream's way in train_engine.cpp.
+```
+
+## 0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twice.patch
+
+**Files (1):** `ggml/src/ggml-cpu/ggml-cpu.cpp`
+
+The patch's own header, verbatim:
+
+```text
+ggml-cpu : a work buffer that cannot be allocated is not freed twice
+
+ggml_backend_cpu_graph_compute (ggml/src/ggml-cpu/ggml-cpu.cpp) grows its work buffer with
+`delete[] work_data; work_data = new uint8_t[size];` and then checks the new pointer for NULL. A plain new[] does
+not return NULL, it throws std::bad_alloc, so the check is dead and the throw left work_data pointing at the buffer
+just deleted: the next compute on the backend wrote into it, and ggml_backend_cpu_free deleted it a second time
+(glibc: "double free or corruption", the process ends). A caller that catches the exception reaches both --
+java-llama.cpp's trainer does, and unwinding out of it frees the context and with it the backend. The pointer and
+the size are reset before the allocation, so a failed one leaves an empty buffer, which the next compute grows
+again.
+
+Rare for a training graph of F32 weights, whose work buffers are small; a graph that converts large activations
+(a quantized weight times F32 activations, which it quantizes there) needs one of their size.
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiTrainer.ACpuWorkBufferThatCannotBeAllocatedIsNotFreedTwice
+(Linux: a Q8_0 matmul whose work buffer does not fit under an address-space limit, the std::bad_alloc caught, a
+small graph computed and the backend freed; a SIGABRT of the child without the patch; skipped where the limit does
+not take).
+
+Drop-check on every bump: read ggml_backend_cpu_graph_compute in ggml/src/ggml-cpu/ggml-cpu.cpp -- once a failed
+allocation of the work buffer no longer leaves work_data pointing at the deleted one, drop the patch.
+```
+
+## 0052-mtmd-helper-an-audio-clip-of-fewer-than-two-samples-is-refused.patch
+
+**Files (1):** `tools/mtmd/mtmd-helper.cpp`
+
+The patch's own header, verbatim:
+
+```text
+mtmd-helper : an audio clip of fewer than two samples is refused, not asserted on
+
+mtmd_helper_bitmap_init (tools/mtmd/mtmd-helper.cpp) decodes a WAV, MP3 or FLAC and refuses one that decodes to no
+sample at all, but takes one of a single sample, and mtmd_tokenize asserts on it
+(GGML_ASSERT(buf.size() > sizeof(float)) in tools/mtmd/mtmd.cpp): a one-sample WAV in a chat request's input_audio
+part, a raw multimodal prompt, an audio transcription or a TTS speaker reference ended the process -- for the
+embedded server, at the request of any HTTP client (measured with an ultravox and a Qwen3-A projector and with
+Qwen3-TTS). The helper refuses a clip of fewer than two samples as it refuses one it cannot read, which the server
+answers as an invalid request.
+
+Guards in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiAudio.AClipOfOneSampleIsRefusedAndTheModelGoesOn
+(a chat request with a one-sample WAV is the caller's mistake; an abort of the test process without the patch) and
+CApiQwen3TtsClone.AReferenceClipOfOneSampleIsTheCallersMistakeAndTheModelGoesOn (the same clip as a TTS speaker
+reference).
+
+Drop-check on every bump: read the audio branch of mtmd_helper_bitmap_init_impl and the assertion in mtmd_tokenize --
+once a clip of one sample is refused there or tokenized without the assertion, drop the patch.
+```
+
+## 0053-server-an-embedded-server-leaves-the-hosts-backend-alone-when-it-stops.patch
+
+**Files (1):** `tools/server/server.cpp`
+
+The patch's own header, verbatim:
+
+```text
+server : an embedded server leaves the host's backend alone when it stops
+
+Both role functions of tools/server/server.cpp end with a clean_up that calls llama_backend_free(), which frees
+ggml's quantization tables (ggml_quantize_free: the IQ1/IQ2/IQ3 grids). Embedded in a host process the backend is
+the host's: java-llama.cpp's quantizer, trainer and models keep running next to a NativeServer, and a classic or
+router server stopped while an IQ2 quantization ran took the grids from under it (a SIGSEGV in
+iq2_find_best_neighbour_cached, measured right after the server's "cleaning up before exit"). The host owns the
+backend, as it owns common_log (patches/0006), and the embedded server no longer frees it; llama_backend_init stays
+idempotent for both.
+
+Applies after 0006 (g_llama_server_embedded) and 0046 (the clean_up context of the instance).
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp:
+CApiServer.StoppingAnEmbeddedServerLeavesAQuantizationOnAnotherThreadRunning (a router server started and stopped
+while another thread quantizes to IQ2_XXS in a loop; a SIGSEGV of the test process without the patch).
+
+Drop-check on every bump: the two clean_up lambdas of server_run_router and server_run_instance -- once they no
+longer free the backend (or upstream leaves that to the caller), drop the patch; it is jllama's own otherwise.
+```
+
+## 0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refused.patch
+
+**Files (1):** `tools/server/server-common.cpp`
+
+The patch's own header, verbatim:
+
+```text
+server : a multimodal prompt that ends with its media is refused, not asserted on
+
+process_mtmd_prompt and, since b13000 (#33555), process_mtmd_chat_prompt (tools/server/server-common.cpp)
+tokenized a prompt whose last chunk is an image or a clip, and the slot then had no text token to take the logits from: update_slots asserted on the empty batch
+(GGML_ASSERT(batch.size() > 0) in server-context.cpp). A chat template that renders nothing after the last
+message (a base model's, a user's own) ends the prompt of a message whose last part is an image with the
+media marker, so a chat request to the embedded server ended the process at the request of any client; the
+raw prompt object with a marker at its end did the same. The prompt is refused as an invalid request now
+(std::invalid_argument, answered 400). Token counting (is_placeholder) is left as it was. java-llama.cpp's
+engine refuses such a prompt before it posts a task (jllama_engine.hpp, configure_multimodal_task_impl); this
+patch covers the server's own routes, which a NativeServer serves. Both functions call one check,
+refuse_media_at_the_end(): the chat route tokenizes through the second since b13000.
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp:
+CApiVisionTemplateServer.AnHttpChatPromptThatEndsWithItsMediaIsRefusedAndTheServerGoesOn (an attached server
+answers 400 to such a request and 200 to the same with text after the image; an abort of the test process
+without the patch).
+
+Drop-check on every bump: read process_mtmd_prompt, process_mtmd_chat_prompt and the GGML_ASSERT(batch.size() > 0) of update_slots --
+once a prompt ending with media is refused or evaluated without the assertion, drop the patch.
+```
+
+## 0055-ggml-opt-the-gradient-accumulators-of-a-graph-built-per-step-are-zeroed-every-period.patch
+
+**Files (1):** `ggml/src/ggml-opt.cpp`
+
+The patch's own header, verbatim:
+
+```text
+ggml-opt : the gradient accumulators of a graph built for every step are zeroed every period
+
+A training whose graph is built anew for every step (ggml_opt_prepare_alloc, which llama's opt_epoch_iter
+uses) keeps the gradients in accumulators also over a period of one step (ggml_opt_build: accumulate is
+false only for static graphs with a period of one), and ggml_opt_alloc zeroed them only in the first build
+and, before the build, for a static graph of a period of several steps -- for a graph built per step the
+graph it would reset is the previous one, which ggml_opt_eval dropped. Every later step therefore added its
+gradient to the sum of all before: the n-th optimizer step used the sum of n steps' gradients, and an SGD
+run moved the weights 1, 2, 3, ... times as far (measured: W 10 -> 9, 7, 4, 0, -5 for a constant gradient
+of 1 and a learning rate of 1; over a period of two steps 10, 8, 8, 4, 4, -2). AdamW's moments hid it
+partly, as its step size is normalized. The accumulators of a graph built per step are zeroed at the start
+of every period now, after the build, as those of a static graph are.
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp:
+CApiTrainer.EveryOptimizerStepUsesTheGradientsOfItsOwnPeriodOnly (ggml-opt driven the way opt_epoch_iter
+drives it, with a constant gradient: every optimizer step moves W by the same amount, periods 1 and 2; the
+growing steps above without the patch).
+
+Drop-check on every bump: read ggml_opt_alloc in ggml/src/ggml-opt.cpp -- once the accumulators of a graph
+built per step are zeroed at the start of each period, drop the patch.
+```
+
+## 0056-ggml-the-gradient-of-a-view-of-a-strided-tensor-lands-on-its-own-elements.patch
+
+**Files (1):** `ggml/src/ggml.c`
+
+The patch's own header, verbatim:
+
+```text
+ggml : the gradient of a view of a tensor that is not contiguous lands on its own elements
+
+The backward of VIEW (ggml_compute_backward in ggml/src/ggml.c) accumulates the view's gradient into its
+source's at the view's offset and strides (ggml_acc_or_set, an ACC). Those address the memory of the source.
+The source's gradient is contiguous in the source's shape (since patches/0049 every stored gradient is), so for
+a source that is itself a strided view, a TRANSPOSE or a PERMUTE the offset and the strides name other elements
+of the gradient than the ones the view read, or reach past its end, on which the CPU kernel of ACC asserts
+(GGML_ASSERT in ggml_compute_forward_acc_f32, the process ends during the training step). A training graph
+reaches it wherever a view is taken of a view: a NoPE layer over a fused attn_qkv weight views its query heads
+out of the strided view of the QKV product, and a head of a PERMUTE of attention's heads is one too.
+
+For an F32 source that is not contiguous the backward now accumulates the view's gradient in a tensor laid
+out like the memory the source spans (a zeroed copy of it, as ggml_acc_or_set zeroes its first gradient, with
+the same FIXME for an inf or NaN in that memory), where the view's offset and strides are right, and reads the
+source's elements out of it with the source's own strides (a view with the source's nb[0..3], made
+contiguous). A contiguous source, and a source of another type (whose gradient ACC cannot take anyway), keep
+upstream's path.
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp:
+CApiTrainer.AViewOfATensorThatIsNotContiguousGetsTheGradientOfItsOwnElements -- five graphs from ggml ops
+whose gradients are held to a finite difference of the loss. Without the patch (measured one at a time) a
+VIEW of a strided VIEW, the same starting at the second row and a 3-D VIEW of a strided VIEW next to a second
+consumer end the process at that assertion, and a VIEW of a PERMUTE of attention's heads computes six of its
+24 gradient values wrong; a VIEW of a contiguous tensor is the control.
+
+Drop-check on every bump: read the GGML_OP_VIEW case of ggml_compute_backward -- once it maps the view's offset
+and strides onto the source's own layout for a source that is not contiguous, drop the patch.
+```
+
+## 0057-server-a-stop-cancels-the-stream-sessions-before-it-waits-for-their-workers.patch
+
+**Files (2):** `tools/server/server-stream.cpp`, `tools/server/server.cpp`
+
+The patch's own header, verbatim:
+
+```text
+server : a stop cancels the stream sessions before it waits for their workers
+
+A streamed response with an X-Conversation-Id header is resumable (tools/server/server-stream.cpp): its
+generation is teed into a stream session, and when the client leaves, the HTTP worker that answered it drains
+the rest of the generation into the session (server_res_spipe::on_complete) until the generation ends or the
+session is cancelled. The WebUI sends the header. On a stop, stream_session_manager::stop_gc() finalized the live
+sessions -- which wakes their readers -- but did not cancel them, and the HTTP server's stop waits for its
+workers: a single-model server whose client had left during such a stream waited for ever (its generation ends
+with the task queue, so the draining worker's reader never got another result), and one attached to a loaded
+model (java-llama.cpp's patches/0007) waited until the model's generation ended, without a limit when the
+request asked for no token limit and the context shifts.
+
+stop_gc() now cancels every live session before it finalizes it, so a draining worker stops at its next poll of
+the session; and the attached server's shutdown handler stops the session manager before the HTTP server, whose
+stop it would otherwise wait for first (the single-model server's clean_up() already stops the session manager
+before the HTTP server).
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp:
+CApiServer.AStopDoesNotWaitForAResumableStreamWhoseClientLeft (a streamed /completion with the header, the client
+gone after its first chunk, then the stop, in child processes with deadlines; both the single-model and the
+attached server waited more than 20 s without the patch).
+
+Drop-check on every bump: read stream_session_manager::stop_gc() -- once it cancels the sessions it takes, drop
+the server-stream.cpp hunks; the attach hunk goes with patches/0007's handler.
+```
+
+## 0058-cpp-httplib-the-read-of-a-request-ends-when-the-server-stops.patch
+
+**Files (1):** `vendor/cpp-httplib/httplib.cpp`
+
+The patch's own header, verbatim:
+
+```text
+cpp-httplib : the read of a request ends when the server stops
+
+The server serves a connection on a worker of its thread pool (Server::process_and_close_socket ->
+detail::process_server_socket in vendor/cpp-httplib/httplib.cpp, and process_server_socket_ssl for TLS), which
+reads the request with the server's read timeout -- llama-server's --timeout, 3600 s by default -- and
+Server::stop() closes only the listening socket, while llama-server's HTTP stop (server_http_context::join) shuts
+the thread pool down, which joins the workers. A client that connected and sent the start of a request header,
+and then nothing, held the stop of the server for the whole read timeout: measured, the worker sits in poll()
+with a timeout of 3600000 ms under read_headers(). cpp-httplib has the means to end such a read
+(Stream::set_read_interrupt: select_until then waits in slices of 100 ms and gives up once the predicate holds),
+and its client uses it for the client's own stop; the server's streams never set it.
+
+process_server_socket() and process_server_socket_ssl() now set the stream's read interrupt to the listening
+socket being gone (what Server::is_stopping() reads): a read of a request ends within 100 ms of a stop, and the
+connection closes. The keep-alive parking path (KeepAliveConnection::serve_on, used with set_keep_alive_parking,
+which llama-server does not turn on) is left as it is.
+
+Guards in java-llama.cpp's src/test/cpp/test_c_api.cpp (POSIX, each scenario in a child process with a deadline):
+CApiServer.AStopDoesNotWaitForAClientThatSentHalfAHeader (a client sends half a header, then the stop of a
+classic and of an attached server) and CApiServer.AStopOfAServerBehindTlsDoesNotWaitForAClientThatSentHalfABody
+(--ssl-key-file / --ssl-cert-file with a certificate from the openssl command, a client sends 10 of the 100 bytes
+of its body). Each waited more than 20 s without its hunk.
+
+Drop-check on every bump: read process_server_socket() in vendor/cpp-httplib/httplib.cpp -- once a server read
+observes the stop, drop the patch.
+```
+
+## 0059-common-the-grammar-keeps-the-first-character-of-a-generation-prompt.patch
+
+**Files (1):** `common/sampling.cpp`
+
+The patch's own header, verbatim:
+
+```text
+common : the grammar keeps the first character of a generation prompt the vocabulary joins with its space prefix
+
+common_sampler_init feeds the template's generation prompt to an output-format or tool-call grammar,
+whose root starts with that prompt, as tokens, and skips a first token whose piece starts with a space
+the prompt does not: "some tokenizers will add a space before the first special token". A
+SentencePiece vocabulary tokenizes the prompt with its space prefix, and a Llama vocabulary joins that
+space with the first character into one piece: " <", the first token of "<|im_start|>assistant\n" when
+"<|im_start|>" is no token of the vocabulary -- every model without a chat template of its own
+(llama.cpp falls back to chatml) or with a template of other text. The skip took the "<" with the
+space, the grammar was fed "|im_start|>assistant\n" and refused it, and every chat request with a
+response_format, a json_schema, a server --json-schema or a required tool call failed with "Failed to
+initialize samplers" (measured with CI's AMD-Llama-135m draft model at b12853).
+
+The grammar is fed the token whose piece is what the first piece holds besides its space, when the
+prompt starts with it (found by a search of the vocabulary, only in this case). A vocabulary without
+such a token is left as it was.
+
+The guard is CApiStructuredSentencePiece.ASchemaHoldsTheChatAnswerOfAVocabularyThatJoinsTheSpacePrefixWithACharacter
+in src/test/cpp/test_c_api.cpp (a generated SentencePiece vocabulary with the piece " <"), and
+ServerJsonSchemaIntegrationTest over JNI with the draft model.
+
+Drop-check on every bump: read the generation-prompt prefill of common_sampler_init in
+common/sampling.cpp -- once a first piece that joins the space prefix with prompt text no longer drops
+that text, drop the patch.
+```
+
+## 0060-cpp-httplib-a-request-in-flight-sees-its-connection-closed-when-the-server-stops.patch
+
+**Files (1):** `vendor/cpp-httplib/httplib.cpp`
+
+The patch's own header, verbatim:
+
+```text
+cpp-httplib : a request in flight sees its connection closed when the server stops
+
+llama-server's handlers wait for their result in server_response_reader::wait_for_all() / next(), polling the
+request's should_stop every second, which server-http.cpp builds from cpp-httplib's Request::is_connection_closed:
+whether the client's socket is still open. Server::stop() closes only the listening socket, and llama-server's
+HTTP stop (server_http_context::join) shuts the thread pool down, which joins the workers. A worker whose client
+was still waiting for a generation without an end therefore held the stop for as long as the generation ran.
+Upstream #33404 (b12900) ends it for a server that runs its own model: stopping the server terminates its result
+queue, and the waiting reader gets "server is shutting down". A server attached to a model that keeps running
+(java-llama.cpp's attach mode, patches/0007) never terminates that queue -- the model is the caller's -- so a
+blocking request with context shift and no token limit held the attached server's stop for ever (measured).
+
+Request::is_connection_closed now also answers true once the server stops (Server::is_stopping(), the listening
+socket gone): the handler stops waiting, its reader cancels the task, and the worker returns. A streamed response
+ends the same way; cpp-httplib's chunked writer already stops asking for chunks then.
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiServer.AStopEndsARequestWhoseClientStillWaitsForItsGeneration
+(a blocking and a streamed endless generation whose client stays connected, then the stop of a classic and of an
+attached server, each in a child process with a deadline). The attached blocking case waited more than 20 s
+without this patch.
+
+Drop-check on every bump: read the `is_connection_closed` lambda of Server::process_request() in
+vendor/cpp-httplib/httplib.cpp -- once it observes the server's stop, drop the patch.
+```
+
+## 0061-vendor-stb-image-a-top-down-bmp-is-read-again.patch
+
+**Files (1):** `vendor/stb/stb_image.h`
+
+The patch's own header, verbatim:
+
+```text
+vendor : stb_image reads a top-down BMP again
+
+A BMP whose height is negative stores its rows from the top (a top-down DIB, what Windows' clipboard and
+several screenshot tools write). stb_image 2.34 (vendored at b12861, upstream #33337) replaced the two
+"too large" checks of stbi__bmp_load() with one size check, which compares the height against
+STBI_MAX_DIMENSIONS while it is still the unsigned stbi__uint32 the header gave: a negative height is a
+number above 2^31 there, so every top-down BMP was refused as "bad size" -- an image llama.cpp read
+until b12860 (measured with the same file against both headers). stb's own master carries the same line.
+
+The height is compared as the signed number the header holds, as the second half of the same condition
+already does; a height of 0, or one beyond STBI_MAX_DIMENSIONS in either direction, is still refused.
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiVision.ATopDownBmpIsTheSamePictureAsABottomUpOne
+(red over blue stored top-down gives the model the probabilities of the same picture stored bottom-up, and a
+flipped picture others; refused without this patch).
+
+Drop-check on every bump: read the size check at the start of stbi__bmp_load() in vendor/stb/stb_image.h --
+once the height is compared signed, drop the patch.
+```
+
+## 0062-server-a-task-the-embedding-host-renders-from-a-chat-takes-its-media-from-the-chat-session.patch
+
+**Files (2):** `tools/server/server-context.cpp`, `tools/server/server-task.h`
+
+The patch's own header, verbatim:
+
+```text
+server : a task the embedding host renders from a chat takes its media from the chat session
+
+Since b13000 (#33555, "mark media using jinja bitmask") oaicompat_chat_params_parse() gives every request a
+media marker of its own (get_media_marker(false)) and the chat route tokenizes the rendered prompt with
+process_mtmd_chat_prompt(), which takes media only from the session's parts marked COMMON_CHAT_MARK_MEDIA:
+the process-wide marker a user types into the text of a message stays text. java-llama.cpp's engine cannot
+reach the mtmd context (it is private inside server_context) and hands a multimodal prompt to the worker
+through the CLI fields of server_task; tokenize_cli_input() split it with process_mtmd_prompt() at the
+process-wide marker, which the request's own marker is not, so every chat request with an image, a clip or a
+video failed ("number of bitmaps does not match number of markers"), and the raw completion with "messages"
+with it. The task carries the session now (cli_session, shared because a task is copied), and
+tokenize_cli_input() tokenizes such a task as the chat route does. A raw prompt with the process-wide marker
+(the C API's {"prompt_string", "multimodal_data"} object) is still split at that marker.
+
+Guards in java-llama.cpp's src/test/cpp/test_c_api.cpp:
+CApiVision.ARawCompletionWhoseMessagesCarryAnImageEvaluatesItsPatches,
+CApiVisionTemplate.AChatPromptThatEndsWithItsMediaIsRefusedAndTheModelGoesOn,
+CApiAudio.AModelWithAnAudioProjectorHearsAClipInAPrompt and the other chat cases with media (each failed at
+b13012 without the patch), and CApiVision.TheMarkerTypedIntoAChatMessageIsText (the process-wide marker in a
+message's text is text, as upstream's test_vision_chat_completion_media_marker_in_text expects; red without
+the patch's tokenization).
+
+Drop-check on every bump: read tokenize_cli_input() in tools/server/server-context.cpp -- once a CLI task can
+be tokenized from a chat session (or the engine can reach process_mtmd_chat_prompt with the mtmd context),
+drop the patch and post the session through upstream's way.
+```
+
+## 0063-mtmd-the-stacked-audio-frames-are-padded-by-division.patch
+
+**Files (1):** `tools/mtmd/mtmd-graph.cpp`
+
+The patch's own header, verbatim:
+
+```text
+mtmd : the stacked audio frames are padded by division, not by bit mask
+
+build_stack() pads the encoder frames of a Whisper-style audio encoder to whole groups of stack_factor frames
+with GGML_PAD(total_elements, n_embd * stack_factor), which rounds by bit mask and is right only when the
+stride is a power of two. Ultravox v0.5 over Whisper's 1280-wide encoder stacks 8 frames (a stride of
+10240): GGML_PAD rounded 1500 * 1280 = 1920000 to 1921024, which is no multiple of the stride, so the graph
+kept 1921024 / 10240 = 187 rows of a 30 s chunk and dropped the last 4 frames. Up to b13012 the token count
+agreed (it stacked before halving and floored), so the clip lost 80 ms and nothing else; b13013 (upstream
+#33377) counts as the reference does -- (3000 + 1) / 2 = 1500 encoder frames of the 3000 mel frames, padded
+to 1504, 188 tokens -- and the encode of every chunk now fails with "Invalid number of output
+tokens", a GGML_ABORT that ends the process (measured with CI's Ultravox pair). A stride that is a power of
+two (an encoder 16 or 64 wide, upstream's test models) built 188 rows and aborted up to b13012 instead.
+
+The padded length is computed by division, which is GGML_PAD's value for a power of two and the intended
+one otherwise: 188 rows, what the reference's StackAudioFrames gives. Voxtral Realtime, the other caller
+with a stride that is no power of two (1280 * 4), feeds whole groups and is unaffected.
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiAudio.AStackOfAnyStrideGivesTheReferencesCount
+(a 30 s chunk is 188 embeddings for an encoder 40 wide and one 16 wide stacking 8, 375 stacking 4; the first
+aborts the process without this patch at b13013 and later); the Java side is AudioInputIntegrationTest over
+CI's Ultravox pair.
+
+Drop-check on every bump: read build_stack() in tools/mtmd/mtmd-graph.cpp -- once it pads without GGML_PAD
+(or GGML_PAD rounds by division), drop the patch.
 ```

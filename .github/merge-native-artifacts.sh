@@ -62,7 +62,9 @@ fi
 
 echo "Merging ${#artifacts[@]} native-library artifact(s) into $DEST"
 listed=0
-while IFS=, read -r classifier dir lib _platform kind; do
+# Every column read by name, the last one too: with one variable fewer than columns, read gives the
+# last variable the rest of the line, and `kind` was "module,no" -- the module check below never ran.
+while IFS=, read -r classifier dir lib _platform kind _optin; do
   listed=$((listed + 1))
   a="natives-$classifier"
   if [ ! -d "$STAGING/$a" ]; then

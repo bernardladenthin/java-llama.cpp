@@ -328,7 +328,7 @@ TEST_F(MockJniFixture, RequireEmbeddingSupport_Disabled_ReturnsFalseAndThrows) {
     EXPECT_FALSE(require_embedding_support(env, false, dummy_class));
     EXPECT_TRUE(g_throw_called);
     EXPECT_NE(g_throw_message.find("embedding support"), std::string::npos);
-    EXPECT_NE(g_throw_message.find("setEmbedding"), std::string::npos);
+    EXPECT_NE(g_throw_message.find("enableEmbedding()"), std::string::npos) << "the builder method that exists";
 }
 
 // ============================================================
@@ -410,6 +410,24 @@ JNIEnv *make_array_env(JNINativeInterface_ &table, JNIEnv_ &env_obj) {
     return &env_obj;
 }
 
+// Any non-null handle: the stubs ignore it.
+jintArray fake_int_array() { return reinterpret_cast<jintArray>(&g_array_data); }
+
+static int g_npe_thrown = 0;
+static std::string g_npe_message;
+static jclass JNICALL stub_FindClassNpe(JNIEnv *, const char *name) {
+    return std::string(name) == "java/lang/NullPointerException" ? reinterpret_cast<jclass>(&g_npe_thrown) : nullptr;
+}
+static jint JNICALL stub_ThrowNewNpe(JNIEnv *, jclass cls, const char *message) {
+    if (cls == reinterpret_cast<jclass>(&g_npe_thrown)) {
+        ++g_npe_thrown;
+        g_npe_message = message;
+    }
+    return 0;
+}
+static jboolean JNICALL stub_ExceptionCheckFalse(JNIEnv *) { return JNI_FALSE; }
+static jint *JNICALL stub_GetIntArrayElementsNull(JNIEnv *, jintArray, jboolean *) { return nullptr; }
+
 struct ArrayFixture : ::testing::Test {
     JNINativeInterface_ table{};
     JNIEnv_ env_obj{};
@@ -428,7 +446,7 @@ struct ArrayFixture : ::testing::Test {
 
 TEST_F(ArrayFixture, JintArrayToTokens_EmptyArray_ReturnsEmptyVector) {
     g_array_length = 0;
-    auto tokens = jint_array_to_tokens_impl(env, nullptr);
+    auto tokens = jint_array_to_tokens_impl(env, fake_int_array());
     EXPECT_TRUE(tokens.empty());
     EXPECT_TRUE(g_release_called);
     EXPECT_EQ(g_release_mode, JNI_ABORT);
@@ -439,17 +457,40 @@ TEST_F(ArrayFixture, JintArrayToTokens_ThreeElements_CopiedCorrectly) {
     g_array_data[1] = 20;
     g_array_data[2] = 30;
     g_array_length = 3;
-    auto tokens = jint_array_to_tokens_impl(env, nullptr);
+    auto tokens = jint_array_to_tokens_impl(env, fake_int_array());
     ASSERT_EQ(tokens.size(), 3u);
     EXPECT_EQ(tokens[0], 10);
     EXPECT_EQ(tokens[1], 20);
     EXPECT_EQ(tokens[2], 30);
 }
 
+// A null array reached GetArrayLength, which ended the JVM (LlamaModel.decode((int[]) null),
+// handleDetokenize): it is a NullPointerException now, raised before any array call, and the C++
+// side unwinds so the entry point returns at once.
+TEST_F(ArrayFixture, JintArrayToTokens_NullArray_RaisesANullPointerExceptionAndUnwinds) {
+    table.GetArrayLength = nullptr; // a call would crash the test: none may happen
+    table.FindClass = stub_FindClassNpe;
+    table.ThrowNew = stub_ThrowNewNpe;
+    table.ExceptionCheck = stub_ExceptionCheckFalse;
+    g_npe_thrown = 0;
+    g_npe_message.clear();
+    EXPECT_THROW((void)jint_array_to_tokens_impl(env, nullptr), jni_pending_exception);
+    EXPECT_EQ(g_npe_thrown, 1);
+    EXPECT_EQ(g_npe_message, "tokens must not be null");
+}
+
+// Elements the JVM cannot hand out (an OutOfMemoryError is pending) were read from a null pointer.
+TEST_F(ArrayFixture, JintArrayToTokens_ElementsUnavailable_UnwindsWithoutReading) {
+    g_array_length = 3;
+    table.GetIntArrayElements = stub_GetIntArrayElementsNull;
+    EXPECT_THROW((void)jint_array_to_tokens_impl(env, fake_int_array()), jni_pending_exception);
+    EXPECT_FALSE(g_release_called);
+}
+
 TEST_F(ArrayFixture, JintArrayToTokens_ReleasesWithAbortFlag) {
     g_array_length = 1;
     g_array_data[0] = 42;
-    (void)jint_array_to_tokens_impl(env, nullptr);
+    (void)jint_array_to_tokens_impl(env, fake_int_array());
     EXPECT_TRUE(g_release_called);
     EXPECT_EQ(g_release_mode, JNI_ABORT);
 }

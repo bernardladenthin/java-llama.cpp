@@ -366,8 +366,8 @@ endif()
 # hash, every other consumer keeps the number, and the pin check after FetchContent_MakeAvailable
 # asserts that the fetched commit's count IS the number. Clear it once the tag exists;
 # `llama-next-version.sh` says when, and `llama-next-version.sh --resolve b<nnnn>` prints the hash.
-set(JLLAMA_GIT_TAG    b12723)
-set(JLLAMA_GIT_COMMIT "abca6920035ed77c1d80eaf23d066e9d3a7c5b23")   # the commit the number b12723 names (not tagged yet; the commit stays the pin)
+set(JLLAMA_GIT_TAG    b13019)
+set(JLLAMA_GIT_COMMIT "7f6ead10de4fdc3ddd5028db4de6d1dd3d8694b2")   # the commit the number b13019 names (the commit stays the pin)
 if(NOT JLLAMA_GIT_TAG MATCHES "^b[0-9]+$")
     message(FATAL_ERROR "JLLAMA_GIT_TAG must be a llama.cpp release number b<nnnn>, got '${JLLAMA_GIT_TAG}'")
 endif()
@@ -443,6 +443,49 @@ if(_jllama_archived_commit)
     string(SUBSTRING "${_jllama_archived_commit}" 0 9 LLAMA_BUILD_COMMIT)
     message(STATUS "llama.cpp ${JLLAMA_GIT_TAG} from an archived source tree (no .git); build info b${LLAMA_BUILD_NUMBER}-${LLAMA_BUILD_COMMIT} from its patch stamp")
 endif()
+# A shallow clone (`git clone --depth`, typically one handed in with FETCHCONTENT_SOURCE_DIR_LLAMA.CPP;
+# FetchContent itself clones in full) has no meaningful `git rev-list --count`: it is the clone's depth,
+# and the build info would carry it as the number (`b1-<hash>` for --depth 1), which
+# NativeLibraryLoadSmokeTest holds against LlamaCppVersion (jllama-build.txt's `llama.cpp=` is the pin
+# either way). The number is the pin's, the commit the handed-in tree's own HEAD, or the pinned commit
+# when FetchContent checks the tree out (its HEAD may still be the previous pin here); the pin check
+# after FetchContent_MakeAvailable then compares the tree's HEAD with the pinned commit, so a shallow
+# tree of another commit fails the configure as a full one does. Set before FetchContent_MakeAvailable
+# for the same reason as the archived tree above. Git is asked rather than `.git/shallow` looked for,
+# so a worktree or a submodule (whose .git is a file) counts too.
+find_package(Git QUIET)
+function(jllama_shallow_git_tree out_var dir)
+    set(${out_var} FALSE PARENT_SCOPE)
+    if(GIT_EXECUTABLE AND EXISTS "${dir}/.git")
+        execute_process(COMMAND "${GIT_EXECUTABLE}" -c safe.directory=* -C "${dir}" rev-parse --is-shallow-repository
+            OUTPUT_VARIABLE _answer OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE _res ERROR_QUIET)
+        if(_res EQUAL 0 AND _answer STREQUAL "true")
+            set(${out_var} TRUE PARENT_SCOPE)
+        endif()
+    endif()
+endfunction()
+if(NOT _jllama_archived_commit)
+    if(FETCHCONTENT_SOURCE_DIR_LLAMA.CPP)
+        set(_jllama_llama_tree "${FETCHCONTENT_SOURCE_DIR_LLAMA.CPP}")
+    else()
+        set(_jllama_llama_tree "${FETCHCONTENT_BASE_DIR}/llama.cpp-src")
+    endif()
+    jllama_shallow_git_tree(_jllama_llama_shallow "${_jllama_llama_tree}")
+    if(_jllama_llama_shallow)
+        string(REGEX REPLACE "^b" "" LLAMA_BUILD_NUMBER "${JLLAMA_GIT_TAG}")
+        if(FETCHCONTENT_SOURCE_DIR_LLAMA.CPP)
+            execute_process(COMMAND "${GIT_EXECUTABLE}" -c safe.directory=* -C "${_jllama_llama_tree}" rev-parse HEAD
+                OUTPUT_VARIABLE _jllama_shallow_head OUTPUT_STRIP_TRAILING_WHITESPACE
+                RESULT_VARIABLE _jllama_shallow_head_res)
+            if(_jllama_shallow_head_res EQUAL 0)
+                string(SUBSTRING "${_jllama_shallow_head}" 0 9 LLAMA_BUILD_COMMIT)
+            endif()
+        elseif(JLLAMA_GIT_COMMIT)
+            string(SUBSTRING "${JLLAMA_GIT_COMMIT}" 0 9 LLAMA_BUILD_COMMIT)
+        endif()
+        message(STATUS "llama.cpp in a shallow clone (${_jllama_llama_tree}): build info number ${JLLAMA_GIT_TAG} from the pin, not from the clone's commit count")
+    endif()
+endif()
 
 FetchContent_MakeAvailable(llama.cpp)
 
@@ -451,10 +494,30 @@ FetchContent_MakeAvailable(llama.cpp)
 # JLLAMA_GIT_COMMIT, it is the proof that the hash resolves the number -- a wrong hash would otherwise
 # ship as b<nnnn> with another commit's code, and the Java pin check (NativeLibraryLoadSmokeTest
 # against build-info, which derives its number the same way) would see it only after the natives
-# were built. Skipped, with a message, where it cannot be answered: no git, a source tree that is not
-# a git checkout (-DFETCHCONTENT_SOURCE_DIR_LLAMA.CPP), or a shallow clone (count is meaningless).
-find_package(Git QUIET)
-if(GIT_EXECUTABLE AND EXISTS "${llama.cpp_SOURCE_DIR}/.git" AND NOT EXISTS "${llama.cpp_SOURCE_DIR}/.git/shallow")
+# were built. A shallow clone's count is its depth, so its HEAD is compared with the pinned commit
+# instead (JLLAMA_GIT_COMMIT, else the tag as the clone knows it): its build info names the pin (see the
+# shallow block above), so a shallow tree of another commit must not get through. Skipped, with a
+# message, where it cannot be answered: no git, or a source tree that is not a git checkout (an archived
+# tree, -DFETCHCONTENT_SOURCE_DIR_LLAMA.CPP).
+jllama_shallow_git_tree(_jllama_fetched_shallow "${llama.cpp_SOURCE_DIR}")
+if(_jllama_fetched_shallow)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" -c safe.directory=* -C "${llama.cpp_SOURCE_DIR}" rev-parse HEAD
+        OUTPUT_VARIABLE _jllama_head OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE _jllama_head_res)
+    set(_jllama_pinned_commit "${JLLAMA_GIT_COMMIT}")
+    if(NOT _jllama_pinned_commit)
+        execute_process(COMMAND "${GIT_EXECUTABLE}" -c safe.directory=* -C "${llama.cpp_SOURCE_DIR}" rev-parse --verify -q "${JLLAMA_GIT_TAG}^{commit}"
+            OUTPUT_VARIABLE _jllama_pinned_commit OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    endif()
+    if(NOT _jllama_head_res EQUAL 0)
+        message(WARNING "llama.cpp pin check skipped: `git rev-parse HEAD` failed in the shallow clone ${llama.cpp_SOURCE_DIR}")
+    elseif(NOT _jllama_pinned_commit)
+        message(WARNING "llama.cpp pin check skipped: ${llama.cpp_SOURCE_DIR} is a shallow clone, JLLAMA_GIT_COMMIT is not set and the clone does not know ${JLLAMA_GIT_TAG}; its build info names ${JLLAMA_GIT_TAG} unverified")
+    elseif(NOT _jllama_head STREQUAL _jllama_pinned_commit)
+        message(FATAL_ERROR "llama.cpp pin check: ${llama.cpp_SOURCE_DIR} is a shallow clone at ${_jllama_head}, but ${JLLAMA_GIT_TAG} is ${_jllama_pinned_commit}. Check out the pinned commit there (a tree handed in with FETCHCONTENT_SOURCE_DIR_LLAMA.CPP, or one FETCHCONTENT_FULLY_DISCONNECTED leaves as it is, is not updated by FetchContent), patched with cmake/apply-llama-patches.cmake.")
+    else()
+        message(STATUS "llama.cpp pin check: the shallow clone's HEAD is the pinned commit of ${JLLAMA_GIT_TAG}")
+    endif()
+elseif(GIT_EXECUTABLE AND EXISTS "${llama.cpp_SOURCE_DIR}/.git")
     string(REGEX REPLACE "^b" "" _jllama_tag_number "${JLLAMA_GIT_TAG}")
     execute_process(
         COMMAND "${GIT_EXECUTABLE}" rev-list --count HEAD
@@ -470,7 +533,7 @@ if(GIT_EXECUTABLE AND EXISTS "${llama.cpp_SOURCE_DIR}/.git" AND NOT EXISTS "${ll
         message(STATUS "llama.cpp pin check: fetched commit count ${_jllama_head_count} = ${JLLAMA_GIT_TAG}")
     endif()
 else()
-    message(STATUS "llama.cpp pin check skipped: no git, or ${llama.cpp_SOURCE_DIR} is not a full git checkout")
+    message(STATUS "llama.cpp pin check skipped: no git, or ${llama.cpp_SOURCE_DIR} is not a git checkout")
 endif()
 
 # Every ggml source allocating with ggml_aligned_malloc must also release with ggml_aligned_free.
@@ -489,6 +552,11 @@ jllama_check_prefetch_byte_offset(${llama.cpp_SOURCE_DIR})
 # instead of letting ggml_build_backward_expand end the process) are the case labels of ggml_compute_backward.
 include(cmake/check-backward-ops.cmake)
 jllama_check_backward_ops(${llama.cpp_SOURCE_DIR})
+
+# common_init() does what the engine repeats on every load without it (init_common_for_load() in
+# src/main/cpp/jllama_engine.cpp: the llama logger that keeps a failed load's reason stays installed).
+include(cmake/check-common-init.cmake)
+jllama_check_common_init(${llama.cpp_SOURCE_DIR})
 
 # nlohmann/json comes from upstream's vendored copy and from nowhere else (see the json block above).
 # Asserted here rather than left to the compiler: a missing header fails every TU that includes it
@@ -623,9 +691,12 @@ if(JLLAMA_BACKEND_DL)
                 OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE _jllama_common_number_res)
         endif()
         if(DEFINED LLAMA_BUILD_NUMBER AND DEFINED LLAMA_BUILD_COMMIT)
-            # An archived tree: the pair was set from its stamp above.
+            # An archived tree or a shallow clone: the pair was set above.
         elseif(_jllama_common_commit_res EQUAL 0 AND _jllama_common_number_res EQUAL 0)
-            set(LLAMA_BUILD_NUMBER ${_jllama_common_number})
+            # a shallow clone may have its number from the pin and no commit (JLLAMA_GIT_COMMIT unset)
+            if(NOT DEFINED LLAMA_BUILD_NUMBER)
+                set(LLAMA_BUILD_NUMBER ${_jllama_common_number})
+            endif()
             set(LLAMA_BUILD_COMMIT ${_jllama_common_commit})
         else()
             string(REGEX REPLACE "^b" "" LLAMA_BUILD_NUMBER "${JLLAMA_GIT_TAG}")
@@ -1486,6 +1557,7 @@ if(BUILD_TESTING)
         src/test/cpp/test_lora_cache.cpp
         src/test/cpp/test_engine_tuning.cpp
         src/test/cpp/test_moe_repack.cpp
+        src/test/cpp/test_scaled_matmul.cpp
         ${llama.cpp_SOURCE_DIR}/tools/server/server-common.cpp
         ${llama.cpp_SOURCE_DIR}/tools/server/server-chat.cpp
         ${llama.cpp_SOURCE_DIR}/tools/server/server-context.cpp
@@ -1560,6 +1632,9 @@ if(BUILD_TESTING)
         # and the version jllama_api_version() reports.
         JLLAMA_BUILD
         JLLAMA_VERSION_STRING="${JLLAMA_VERSION_RESOLVED}"
+        # upstream's chat templates (models/templates), which test_utils.cpp reads where a parser is chosen by
+        # a template too long to copy
+        JLLAMA_LLAMA_CPP_SOURCE_DIR="${llama.cpp_SOURCE_DIR}"
     )
 
     # gtest_discover_tests runs the freshly built jllama_test executable at build

@@ -18,6 +18,7 @@ import net.ladenthin.llama.callback.CancellationToken;
 import net.ladenthin.llama.callback.LoadProgressCallback;
 import net.ladenthin.llama.callback.ToolHandler;
 import net.ladenthin.llama.callback.VideoDecoder;
+import net.ladenthin.llama.exception.InvalidRequestException;
 import net.ladenthin.llama.exception.LlamaException;
 import net.ladenthin.llama.json.ChatResponseParser;
 import net.ladenthin.llama.json.ChatStreamChunkParser;
@@ -506,8 +507,9 @@ public class LlamaModel implements AutoCloseable {
      *
      * <p>Process-wide, for every model, {@code NativeServer} included, from the next computation on;
      * a computation already running finishes on the path it started with. Setting the environment
-     * variable {@code GGML_CPU_REPACK_MMID_BATCHED=0} before the JVM starts makes {@code false} the
-     * initial value, also for a process that never calls this method.</p>
+     * variable {@code GGML_CPU_REPACK_MMID_BATCHED} to {@code 0}, {@code false}, {@code off} or
+     * {@code no} (in any case) before the JVM starts makes {@code false} the initial value, also for a
+     * process that never calls this method; any other value leaves it {@code true}.</p>
      *
      * @param batched {@code true} for the batched path, {@code false} for upstream's
      * @throws net.ladenthin.llama.exception.LlamaException if the loaded native library was built
@@ -766,10 +768,17 @@ public class LlamaModel implements AutoCloseable {
     public ChatResponse chat(ChatRequest request) {
         InferenceParameters params = InferenceParameters.empty().withMessagesJson(request.buildMessagesJson());
         Optional<String> toolsJsonOpt = request.buildToolsJson();
+        Optional<String> toolChoiceFunction = request.getToolChoiceFunction();
+        if (toolChoiceFunction.isPresent()) {
+            // forwarded with or without tools: llama.cpp refuses a function no supplied tool has, which the
+            // Javadoc of ChatRequest.withToolChoiceFunction promises -- dropped, the request was answered as if
+            // nothing had been asked
+            params = params.withToolChoiceFunction(toolChoiceFunction.get());
+        }
         if (toolsJsonOpt.isPresent()) {
             params = params.withToolsJson(toolsJsonOpt.get());
             Optional<String> toolChoice = request.getToolChoice();
-            if (toolChoice.isPresent()) {
+            if (!toolChoiceFunction.isPresent() && toolChoice.isPresent()) {
                 params = params.withToolChoice(toolChoice.get());
             }
             Optional<Boolean> parallelToolCalls = request.getParallelToolCalls();
@@ -792,6 +801,12 @@ public class LlamaModel implements AutoCloseable {
      * Handler exceptions are caught and reported back to the model as
      * {@code {"error":"..."}} tool results so the loop can continue. Unknown tool names
      * produce {@code {"error":"unknown tool: <name>"}}.
+     * </p>
+     * <p>
+     * A tool choice that forces a call -- {@code required} or a named function
+     * ({@link net.ladenthin.llama.parameters.ChatRequest#withToolChoiceFunction(String)}) -- holds for the first
+     * round; the rounds after it run with {@code auto}, since a call forced in every round would leave the model
+     * no turn to answer the tool results.
      * </p>
      *
      * @param request  the typed request; must declare tools that the model can call
@@ -1181,12 +1196,12 @@ public class LlamaModel implements AutoCloseable {
      * @param filename the name of the file inside the slot directory
      * @return JSON with save result
      * @throws net.ladenthin.llama.exception.InvalidRequestException if {@code filename} is not a plain
-     *     file name
+     *     file name or contains a NUL character
      * @throws net.ladenthin.llama.exception.LlamaException if the model has no slot directory or the
      *     save fails
      */
     public String saveSlot(int slotId, String filename) {
-        return handleSlotAction(1, slotId, filename);
+        return handleSlotAction(1, slotId, requireNoNul(filename));
     }
 
     /**
@@ -1201,12 +1216,28 @@ public class LlamaModel implements AutoCloseable {
      * @param filename the name of the file inside the slot directory
      * @return JSON with restore result
      * @throws net.ladenthin.llama.exception.InvalidRequestException if {@code filename} is not a plain
-     *     file name
+     *     file name or contains a NUL character
      * @throws net.ladenthin.llama.exception.LlamaException if the model has no slot directory or the
      *     restore fails
      */
     public String restoreSlot(int slotId, String filename) {
-        return handleSlotAction(2, slotId, filename);
+        return handleSlotAction(2, slotId, requireNoNul(filename));
+    }
+
+    /**
+     * Refuse a slot file name with a NUL character: it crosses to C as a NUL-terminated string, and the
+     * server took the name cut at that character, another file than the one asked for.
+     *
+     * @param filename the name the caller gave
+     * @return {@code filename}
+     * @throws InvalidRequestException if it contains a NUL character
+     */
+    private static String requireNoNul(String filename) {
+        if (filename != null && filename.indexOf('\0') >= 0) {
+            throw new InvalidRequestException(
+                    "the slot file name contains a NUL character: " + filename.replace("\0", "\\0"));
+        }
+        return filename;
     }
 
     // ------------------------------------------------------------------

@@ -1,0 +1,62 @@
+server : a task the embedding host renders from a chat takes its media from the chat session
+
+Since b13000 (#33555, "mark media using jinja bitmask") oaicompat_chat_params_parse() gives every request a
+media marker of its own (get_media_marker(false)) and the chat route tokenizes the rendered prompt with
+process_mtmd_chat_prompt(), which takes media only from the session's parts marked COMMON_CHAT_MARK_MEDIA:
+the process-wide marker a user types into the text of a message stays text. java-llama.cpp's engine cannot
+reach the mtmd context (it is private inside server_context) and hands a multimodal prompt to the worker
+through the CLI fields of server_task; tokenize_cli_input() split it with process_mtmd_prompt() at the
+process-wide marker, which the request's own marker is not, so every chat request with an image, a clip or a
+video failed ("number of bitmaps does not match number of markers"), and the raw completion with "messages"
+with it. The task carries the session now (cli_session, shared because a task is copied), and
+tokenize_cli_input() tokenizes such a task as the chat route does. A raw prompt with the process-wide marker
+(the C API's {"prompt_string", "multimodal_data"} object) is still split at that marker.
+
+Guards in java-llama.cpp's src/test/cpp/test_c_api.cpp:
+CApiVision.ARawCompletionWhoseMessagesCarryAnImageEvaluatesItsPatches,
+CApiVisionTemplate.AChatPromptThatEndsWithItsMediaIsRefusedAndTheModelGoesOn,
+CApiAudio.AModelWithAnAudioProjectorHearsAClipInAPrompt and the other chat cases with media (each failed at
+b13012 without the patch), and CApiVision.TheMarkerTypedIntoAChatMessageIsText (the process-wide marker in a
+message's text is text, as upstream's test_vision_chat_completion_media_marker_in_text expects; red without
+the patch's tokenization).
+
+Drop-check on every bump: read tokenize_cli_input() in tools/server/server-context.cpp -- once a CLI task can
+be tokenized from a chat session (or the engine can reach process_mtmd_chat_prompt with the mtmd context),
+drop the patch and post the session through upstream's way.
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 9250824b6..12d022979 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2654,13 +2654,17 @@ private:
+     bool tokenize_cli_input(server_task & task) {
+         try {
+             auto & prompt = task.cli_prompt;
+-            if (mctx != nullptr) {
++            if (mctx != nullptr && task.cli_session && task.cli_session->has_template()) {
++                // jllama: only the session's marked media parts are media, as on the chat route
++                task.tokens = process_mtmd_chat_prompt(mctx, *task.cli_session, task.cli_files, init_opt);
++            } else if (mctx != nullptr) {
+                 task.tokens = process_mtmd_prompt(mctx, prompt, task.cli_files, init_opt);
+             } else {
+                 task.tokens = std::move(tokenize_input_prompts(vocab, mctx, prompt, true, true, init_opt)[0]);
+             }
+             task.cli_prompt.clear();
+             task.cli_files.clear();
++            task.cli_session.reset(); // jllama
+         } catch (const std::exception & e) {
+             send_error(task, std::string("Failed to format input: ") + e.what(), ERROR_TYPE_INVALID_REQUEST);
+             return false;
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index 865b4c94c..e011680be 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -190,6 +190,8 @@ struct server_task {
+     bool                    cli = false;
+     std::string             cli_prompt;
+     std::vector<raw_buffer> cli_files;
++    // jllama: the chat session the prompt was rendered by; its media parts carry a marker of their own
++    std::shared_ptr<const common_chat_session> cli_session;
+ 
+     server_task_type type;
+ 

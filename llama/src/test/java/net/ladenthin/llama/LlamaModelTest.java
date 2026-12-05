@@ -163,12 +163,17 @@ public class LlamaModelTest {
                 .withNPredict(24)
                 .withTopK(1) // greedy → deterministic given the seed
                 .withSeed(42)
+                // both requests evaluate the whole prompt: the second would otherwise take all but the
+                // last prompt token from the slot, and that one token alone can flip a greedy near-tie
+                // without DRY (CLAUDE.md, "Never compare two generations across a prompt-cache hit")
+                .withCachePrompt(false)
                 .withDryMultiplier(0.0f); // DRY disabled (llama.cpp default)
 
         InferenceParameters withDry = new InferenceParameters(repetitivePrompt)
                 .withNPredict(24)
                 .withTopK(1)
                 .withSeed(42)
+                .withCachePrompt(false)
                 .withDryMultiplier(4.0f)
                 .withDryBase(1.75f)
                 .withDryAllowedLength(2)
@@ -677,26 +682,6 @@ public class LlamaModelTest {
         ModelAssumptions.assumeEmbeddingDimension(model, 4096);
         float[] embedding = model.embed(prefix);
         assertEquals(4096, embedding.length);
-    }
-
-    @Disabled
-    /**
-     * To run this test download the model from here https://huggingface.co/mradermacher/jina-reranker-v1-tiny-en-GGUF/tree/main
-     * remove .enableEmbedding() from model setup and add .enableReRanking() and then enable the test.
-     */
-    public void testReRanking() {
-
-        String query = "Machine learning is";
-        String[] TEST_DOCUMENTS = new String[] {
-            "A machine is a physical system that uses power to apply forces and control movement to perform an action. The term is commonly applied to artificial devices, such as those employing engines or motors, but also to natural biological macromolecules, such as molecular machines.",
-            "Learning is the process of acquiring new understanding, knowledge, behaviors, skills, values, attitudes, and preferences. The ability to learn is possessed by humans, non-human animals, and some machines; there is also evidence for some kind of learning in certain plants.",
-            "Machine learning is a field of study in artificial intelligence concerned with the development and study of statistical algorithms that can learn from data and generalize to unseen data, and thus perform tasks without explicit instructions.",
-            "Paris, capitale de la France, est une grande ville européenne et un centre mondial de l'art, de la mode, de la gastronomie et de la culture. Son paysage urbain du XIXe siècle est traversé par de larges boulevards et la Seine."
-        };
-        LlamaOutput llamaOutput =
-                model.rerank(query, TEST_DOCUMENTS[0], TEST_DOCUMENTS[1], TEST_DOCUMENTS[2], TEST_DOCUMENTS[3]);
-
-        System.out.println(llamaOutput);
     }
 
     @Test
@@ -1555,6 +1540,9 @@ public class LlamaModelTest {
         assertTrue(meta.getNVocab() > 0, "n_vocab must be positive");
         assertTrue(meta.getNCtxTrain() > 0, "n_ctx_train must be positive");
         assertTrue(meta.getNEmbd() > 0, "n_embd must be positive");
+        // the library reports the width of an embedding row; CodeLlama has no dense projection after it
+        assertTrue(meta.asJson().has("n_embd_out"), "the meta carries n_embd_out");
+        assertEquals(meta.getNEmbd(), meta.getNEmbdOut(), "without a dense projection a row is n_embd wide");
         assertTrue(meta.getNParams() > 0, "n_params must be positive");
         assertTrue(meta.getSize() > 0, "size must be positive");
 

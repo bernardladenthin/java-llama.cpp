@@ -16,7 +16,8 @@ import org.jspecify.annotations.Nullable;
  * sequence: {@code message_start} → (a {@code thinking} block for {@code reasoning_content}, closed with an
  * empty {@code signature_delta}) → (a {@code text} content block with {@code content_block_start} +
  * {@code content_block_delta}s + {@code content_block_stop}) → one {@code tool_use} block per tool call
- * (start + {@code input_json_delta} + stop) → {@code message_delta} (stop reason) → {@code message_stop}.
+ * (start + {@code input_json_delta} + stop) → {@code message_delta} (stop reason, usage and the llama.cpp
+ * {@code timings} of the last chunk that carried them) → {@code message_stop}.
  *
  * <p>The blocks follow one another, at most one is open at a time: reasoning that arrives after text
  * closes the text block and opens a new thinking block, and text after it a new text block (a parser
@@ -48,6 +49,8 @@ final class AnthropicStreamTranslator {
     private long inputTokens;
     private long outputTokens;
     private long cachedTokens;
+    /** The timings of the last chunk that carried them; the message_delta reports them. */
+    private @Nullable JsonNode timings;
 
     AnthropicStreamTranslator(String id, String model) {
         this.id = id;
@@ -87,6 +90,10 @@ final class AnthropicStreamTranslator {
                         .asLong(0);
                 inputTokens = Math.max(0L, promptTokens - cachedTokens);
                 outputTokens = usage.path("completion_tokens").asLong(0);
+            }
+            JsonNode chunkTimings = OpenAiSseFormatter.timingsOf(chunk);
+            if (chunkTimings != null) {
+                timings = chunkTimings;
             }
             String word = AnthropicApiSupport.stopSequenceOf(chunk);
             if (word != null) {
@@ -151,7 +158,8 @@ final class AnthropicStreamTranslator {
                 stopSequence,
                 inputTokens,
                 outputTokens,
-                cachedTokens));
+                cachedTokens,
+                timings));
         out.append(AnthropicApiSupport.messageStopEvent());
         return out.toString();
     }

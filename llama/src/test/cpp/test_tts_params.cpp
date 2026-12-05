@@ -17,6 +17,10 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+
+#include <functional>
+
 namespace {
 
 // ---------------------------------------------------------------------------
@@ -174,8 +178,9 @@ TEST(CommonParamsCpuTrap, RoleModelMakesBatchInheritTheMainCount) {
 //   it through this one resolver. Delete either call site's resolve_cpu_params() and the JVM dies
 //   on memset(NULL, 0, huge) with no hs_err_pid log; these tests are the cheap, model-free way to
 //   notice. Each builder has its own guard above/below, because testing the resolver alone does
-//   NOT cover the call sites: train_engine.cpp is compiled into jllama only, and its integration
-//   test is gated on net.ladenthin.llama.train.model, which no CI job sets.
+//   NOT cover the call sites; the trainer's run is covered too (train_engine.cpp is in jllama_test,
+//   whose CApi finetune tests drive it, and LlamaTrainerIntegrationTest runs stories260K in CI), but
+//   a model-free test of the builder is the cheapest place to see the call go.
 // ============================================================
 
 TEST(ResolveCpuParams, LeavesBothThreadCountsUsable) {
@@ -215,10 +220,9 @@ TEST(ResolveCpuParams, BatchInheritsTheMainCountRatherThanResolvingAlone) {
 // ============================================================
 // build_train_params — the trainer's builder
 //
-//   The sibling of the TtsParams block. This is the only runnable guard on the trainer's
-//   resolve_cpu_params() call: train_engine.cpp is in the jllama target, not jllama_test, and
-//   LlamaTrainerIntegrationTest self-skips on every platform because its model is in no
-//   models.csv row.
+//   The sibling of the TtsParams block: the trainer's resolve_cpu_params() call, its context and
+//   batch sizes (the K and V projections are trained only when one ubatch is the whole context)
+//   and the batch refusal opt_init's assertions call for. The runs are CApi's finetune tests.
 // ============================================================
 
 namespace {
@@ -278,16 +282,121 @@ TEST(TrainParams, MapsTheConfigOntoTheOptimizerFields) {
     EXPECT_EQ(params.out_file, "tuned.gguf");
 }
 
-TEST(TrainParams, NonPositiveBatchSizesKeepTheNativeDefaults) {
-    const common_params defaults{};
+// Since upstream #28520 the K and V projections get a gradient only when one ubatch is the whole
+// context, and llama_context caps the batch at the context it is asked for before it rounds the
+// context up to a multiple of 256: the builder passes the rounded context and makes it the batch and
+// the ubatch the caller left unset (CApi.FinetuneTrainsTheKeyAndValueProjections is the run).
+TEST(TrainParams, UnsetBatchSizesAreTheContextRoundedUpToAMultipleOf256) {
     jllama_train::finetune_config cfg = minimal_train_config();
     cfg.n_batch = 0;
+    cfg.n_ubatch = -3; // non-positive is unset
+
+    for (const int asked : {1, 64, 256, 257, 512}) {
+        SCOPED_TRACE(asked);
+        cfg.n_ctx = asked;
+        const common_params params = jllama_train::build_train_params(cfg);
+        const int rounded = (asked + 255) / 256 * 256;
+        EXPECT_EQ(params.n_ctx, rounded);
+        EXPECT_EQ(params.n_batch, rounded);
+        EXPECT_EQ(params.n_ubatch, rounded);
+    }
+}
+
+TEST(TrainParams, AnUnsetContextIsTheModelsTrainedContextWhenItIsKnown) {
+    const common_params defaults{};
+    jllama_train::finetune_config cfg = minimal_train_config();
+    cfg.n_ctx = 0;
+
+    const common_params known = jllama_train::build_train_params(cfg, 128);
+    EXPECT_EQ(known.n_ctx, 256);
+    EXPECT_EQ(known.n_batch, 256);
+    EXPECT_EQ(known.n_ubatch, 256);
+    // an n_ctx the caller gave wins over the model's
+    cfg.n_ctx = 512;
+    EXPECT_EQ(jllama_train::build_train_params(cfg, 128).n_ctx, 512);
+    // not known: the model's context and llama.cpp's defaults, as before
+    cfg.n_ctx = 0;
+    const common_params unknown = jllama_train::build_train_params(cfg, 0);
+    EXPECT_EQ(unknown.n_ctx, 0);
+    EXPECT_EQ(unknown.n_batch, defaults.n_batch);
+    EXPECT_EQ(unknown.n_ubatch, defaults.n_ubatch);
+}
+
+TEST(TrainParams, ABatchTheCallerSetIsKeptAndTheUbatchDefaultsToIt) {
+    jllama_train::finetune_config cfg = minimal_train_config(); // n_ctx 512
+    cfg.n_batch = 128;
     cfg.n_ubatch = 0;
-
     const common_params params = jllama_train::build_train_params(cfg);
+    EXPECT_EQ(params.n_ctx, 512);
+    EXPECT_EQ(params.n_batch, 128);
+    EXPECT_EQ(params.n_ubatch, 128);
+}
 
-    EXPECT_EQ(params.n_batch, defaults.n_batch);
-    EXPECT_EQ(params.n_ubatch, defaults.n_ubatch);
+TEST(TrainParams, BatchSizesThatWouldEndTheProcessAreRefusedByName) {
+    // llama_context::opt_init asserts n_ctx % n_batch == 0 and n_batch % n_ubatch == 0, with the batch capped at
+    // the context and the ubatch at the batch; the values are the loaded context's
+    using jllama_train::training_batch_refusal;
+    EXPECT_EQ(training_batch_refusal(512, 512, 512), "");
+    EXPECT_EQ(training_batch_refusal(512, 256, 64), "");
+    EXPECT_EQ(training_batch_refusal(256, 4096, 1024), ""); // both capped at the context
+    EXPECT_EQ(training_batch_refusal(768, 192, 192), "");   // a non-causal context's batch is its ubatch
+    EXPECT_EQ(training_batch_refusal(512, 100, 100), "n_batch 100 must divide the training context of 512 tokens");
+    EXPECT_EQ(training_batch_refusal(512, 512, 200), "n_ubatch 200 must divide n_batch 512");
+    EXPECT_EQ(training_batch_refusal(0, 512, 512),
+              "the training context, batch and ubatch must be positive, were 0, 512 and 512");
+}
+
+TEST(TrainParams, AConfigurationTheTrainerCannotRunIsRefusedByName) {
+    // what TrainingParameters refuses, refused natively too (a C or FFM caller reaches it unchecked): a learning
+    // rate of 0 or below and a weight decay outside [0, 1] ended the process at the first optimizer step, a
+    // negative batch size counted as unset, both corpora set read the file and dropped the text
+    using jllama_train::training_config_refusal;
+    jllama_train::finetune_config cfg = minimal_train_config();
+    cfg.training_text = "a corpus";
+    EXPECT_EQ(training_config_refusal(cfg), "");
+    const auto refused = [&cfg](const std::function<void(jllama_train::finetune_config &)> &change) {
+        jllama_train::finetune_config changed = cfg;
+        change(changed);
+        return training_config_refusal(changed);
+    };
+    const auto starts = [](const std::string &reason, const std::string &prefix) {
+        return reason.rfind(prefix, 0) == 0;
+    };
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    for (const float rate : {0.0f, -1e-4f, nan, inf}) {
+        EXPECT_TRUE(starts(refused([rate](auto &c) { c.learning_rate = rate; }), "learning_rate must be")) << rate;
+    }
+    for (const float decay : {-0.1f, 1.5f, nan}) {
+        EXPECT_TRUE(starts(refused([decay](auto &c) { c.weight_decay = decay; }), "weight_decay must be")) << decay;
+    }
+    EXPECT_TRUE(starts(refused([nan](auto &c) { c.lr_min = nan; }), "lr_min must be finite"));
+    EXPECT_TRUE(starts(refused([inf](auto &c) { c.decay_epochs = -inf; }), "decay_epochs must be finite"));
+    EXPECT_TRUE(starts(refused([](auto &c) { c.n_ctx = -1; }), "n_ctx must be in"));
+    EXPECT_TRUE(starts(refused([](auto &c) { c.n_ctx = std::numeric_limits<int>::max(); }), "n_ctx must be in"));
+    EXPECT_TRUE(starts(refused([](auto &c) { c.n_batch = -5; }), "n_batch must not be negative"));
+    EXPECT_TRUE(starts(refused([](auto &c) { c.n_ubatch = -7; }), "n_ubatch must not be negative"));
+    EXPECT_TRUE(starts(refused([](auto &c) { c.epochs = 0; }), "epochs must be at least 1"));
+    EXPECT_TRUE(starts(refused([](auto &c) { c.optimizer = 2; }), "optimizer must be 0"));
+    EXPECT_TRUE(starts(refused([](auto &c) { c.val_split = 1.0f; }), "val_split must be in"));
+    EXPECT_EQ(refused([](auto &c) { c.training_file = "corpus.txt"; }),
+              "give the corpus as training_text or as training_file, not both");
+    EXPECT_EQ(refused([](auto &c) { c.training_text.clear(); }),
+              "no training corpus: training_text and training_file are both empty");
+    // the bounds train: the largest context the rounding keeps in an int, a weight decay of 0 and 1, lr_min and
+    // decay_epochs below 0 (no decay), every size 0 (the defaults)
+    EXPECT_EQ(refused([](auto &c) { c.n_ctx = static_cast<int>(jllama_train::MAX_TRAINING_CONTEXT); }), "");
+    EXPECT_EQ(jllama_train::MAX_TRAINING_CONTEXT, 2147483392);
+    EXPECT_EQ(jllama_train::padded_training_context(jllama_train::MAX_TRAINING_CONTEXT), 2147483392);
+    EXPECT_EQ(refused([](auto &c) { c.weight_decay = 1.0f; }), "");
+    EXPECT_EQ(refused([](auto &c) {
+                  c.lr_min = -1.0f;
+                  c.decay_epochs = -1.0f;
+                  c.n_ctx = 0;
+                  c.n_batch = 0;
+                  c.n_ubatch = 0;
+              }),
+              "");
 }
 
 TEST(TrainParams, EpochsBelowOneAreClampedSoTheOptimizerRunsAtLeastOnce) {
@@ -430,6 +539,9 @@ TEST(TtsSynthesisOptions, ValuesNoModelCanTakeAreRefusedByName) {
         {[](jllama_tts::synthesis_options &o, float v) { o.repeat_penalty = v; }, 0.0f, "repeat_penalty"},
         {[](jllama_tts::synthesis_options &o, float v) { o.repeat_penalty = v; }, nan, "repeat_penalty"},
         {[](jllama_tts::synthesis_options &o, float v) { o.temperature = v; }, nan, "temperature"},
+        // an infinite temperature reached the sampler (2026-11-29): only a finite one is a temperature
+        {[](jllama_tts::synthesis_options &o, float v) { o.temperature = v; }, inf, "temperature"},
+        {[](jllama_tts::synthesis_options &o, float v) { o.temperature = v; }, -inf, "temperature"},
         {[](jllama_tts::synthesis_options &o, float v) { o.cfg_scale = v; }, -0.5f, "cfg_scale"},
         {[](jllama_tts::synthesis_options &o, float v) { o.cfg_scale = v; }, nan, "cfg_scale"},
         {[](jllama_tts::synthesis_options &o, float v) { o.cfg_scale = v; }, inf, "cfg_scale"},

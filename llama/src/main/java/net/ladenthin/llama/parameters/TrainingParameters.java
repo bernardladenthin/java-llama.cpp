@@ -19,7 +19,9 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>Build with {@code builder()}; only {@code modelPath} and {@code outputPath} are required, and
  * exactly one of {@code trainingText} / {@code trainingFile} should be set. All other fields default
- * to values that mirror upstream llama.cpp's fine-tuning defaults. The configuration is serialized to
+ * to values that mirror upstream llama.cpp's fine-tuning defaults, except the batch sizes: they default
+ * to the whole context, as upstream's training example runs ({@code -c 512 -b 512 -ub 512}), because
+ * only then are the key and value projections trained. The configuration is serialized to
  * JSON via {@link #toJson()} and parsed by the native layer, the same way {@link ModelParameters} and
  * {@link InferenceParameters} cross the JNI boundary.
  */
@@ -32,10 +34,14 @@ public final class TrainingParameters {
     // to satisfy fb-contrib's IMC_IMMATURE_CLASS_WRONG_FIELD_ORDER (static members come first).
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
+    // The largest nCtx the rounding up to a multiple of 256 keeps in an int (the native trainer's
+    // MAX_TRAINING_CONTEXT); a larger one overflowed there.
+    static final int MAX_N_CTX = Integer.MAX_VALUE / 256 * 256;
+
     // Base GGUF model to fine-tune.
     private final Path modelPath;
 
-    // Training corpus supplied inline; mutually exclusive with trainingFile.
+    // Training corpus supplied inline; mutually exclusive with trainingFile. An empty text is no corpus.
     private final @Nullable String trainingText;
 
     // Training corpus read from a file by the native layer; mutually exclusive with trainingText.
@@ -48,19 +54,23 @@ public final class TrainingParameters {
     @Builder.Default
     private final int epochs = 2;
 
-    // Learning rate at the first epoch.
+    // Learning rate at the first epoch, a finite number above 0.
     @Builder.Default
     private final float learningRate = 1e-5f;
 
-    // Minimum learning rate for decay, or -1 to disable decay.
+    // Minimum learning rate for decay, or 0 or below to disable decay. Between 0 and learningRate the
+    // rate halves its way from learningRate down to lrMin over decayEpochs; at or above learningRate it
+    // does not decay (llama.cpp's lr_opt): without decayEpochs the whole run trains at lrMin, with it the
+    // first decayEpochs train at learningRate and the rest at lrMin.
     @Builder.Default
     private final float lrMin = -1f;
 
-    // If > 0, decay the learning rate from learningRate to lrMin over this many epochs.
+    // Epochs over which the learning rate decays from learningRate to lrMin (when 0 < lrMin <
+    // learningRate); 0 or below, or more than epochs: over the whole run.
     @Builder.Default
     private final float decayEpochs = -1f;
 
-    // Weight decay (0 disables it).
+    // Weight decay, in [0, 1] (0 disables it).
     @Builder.Default
     private final float weightDecay = 0f;
 
@@ -68,7 +78,10 @@ public final class TrainingParameters {
     @Builder.Default
     private final Optimizer optimizer = Optimizer.ADAMW;
 
-    // Context size in tokens, or 0 to use the model's trained context.
+    // Context size in tokens, or 0 to use the model's trained context; rounded up to a multiple of
+    // 256, the size llama.cpp makes of it and the length of every training window. With the default
+    // batch sizes the whole context is one micro-batch, whose memory grows with the context squared:
+    // 0 on a model trained for a long context (llama.cpp does not shrink it to fit) needs a lot.
     @Builder.Default
     private final int nCtx = 0;
 
@@ -80,11 +93,14 @@ public final class TrainingParameters {
     @Builder.Default
     private final float valSplit = 0.05f;
 
-    // Logical batch size, or 0 to use the native default.
+    // Logical batch size, or 0 for the whole (rounded) context; a larger one is capped at the context,
+    // one that does not divide it is refused by the native trainer.
     @Builder.Default
     private final int nBatch = 0;
 
-    // Physical (micro) batch size, or 0 to use the native default.
+    // Physical (micro) batch size, or 0 for the logical batch; must divide it. The key and value
+    // projections are trained only while one micro-batch is the whole context: a smaller one needs
+    // less memory and leaves them as they were.
     @Builder.Default
     private final int nUbatch = 0;
 
@@ -93,7 +109,11 @@ public final class TrainingParameters {
      *
      * @return a compact JSON string
      * @throws IllegalArgumentException if {@code epochs} is below 1, {@code valSplit} is outside
-     *     {@code [0, 1)}, or not exactly one of {@code trainingText} and {@code trainingFile} is set
+     *     {@code [0, 1)}, {@code learningRate} is not a finite number above 0, {@code weightDecay} is
+     *     outside {@code [0, 1]}, {@code lrMin} or {@code decayEpochs} is not finite or the two give a
+     *     decay that is not finite, {@code nCtx} is negative or larger than the rounding to 256 keeps
+     *     in an {@code int}, {@code nBatch} or {@code nUbatch} is negative, or not exactly one of a
+     *     non-empty {@code trainingText} and {@code trainingFile} is set
      * @throws NullPointerException if {@code modelPath} or {@code outputPath} was left unset on the
      *     builder (the message names the field)
      */
@@ -101,8 +121,9 @@ public final class TrainingParameters {
         validate();
         ObjectNode node = MAPPER.createObjectNode();
         node.put(TrainingField.MODEL_PATH.getKey(), modelPath.toString());
-        if (trainingText != null) {
-            node.put(TrainingField.TRAINING_TEXT.getKey(), trainingText);
+        String text = trainingText;
+        if (text != null && !text.isEmpty()) {
+            node.put(TrainingField.TRAINING_TEXT.getKey(), text);
         }
         if (trainingFile != null) {
             node.put(TrainingField.TRAINING_FILE.getKey(), trainingFile.toString());
@@ -140,21 +161,62 @@ public final class TrainingParameters {
         return escaped.toString();
     }
 
-    // The native trainer reads the JSON with defaults and checks none of these: epochs below 1 wrote the
+    // What the native trainer refuses too (train_params.hpp, training_config_refusal), checked here so
+    // that a caller gets an IllegalArgumentException before the native trainer is asked: a learning rate
+    // of 0 or below and a weight decay outside [0, 1] ended the process at the first optimizer step, a
+    // NaN or infinite rate trained garbage (and crossed as a JSON string the native parser refused
+    // without naming the field), a negative batch size counted as unset, epochs below 1 wrote the
     // untouched model as a successful run, both corpora set silently dropped trainingText, and a
-    // validation split outside [0, 1) left no training data.
+    // validation split outside [0, 1) left no training data. A batch that does not divide the context
+    // is refused natively, by the context llama.cpp makes.
     private void validate() {
         Objects.requireNonNull(modelPath, "modelPath");
         Objects.requireNonNull(outputPath, "outputPath");
-        if ((trainingText == null) == (trainingFile == null)) {
+        // an empty text is no corpus, as natively: next to a file the file is the corpus
+        String text = trainingText;
+        boolean hasText = text != null && !text.isEmpty();
+        if (hasText == (trainingFile != null)) {
             throw new IllegalArgumentException("exactly one of trainingText and trainingFile must be set, got "
-                    + (trainingText == null ? "neither" : "both, trainingFile " + trainingFile));
+                    + (hasText ? "both, trainingFile " + trainingFile : "neither"));
         }
         if (epochs < 1) {
             throw new IllegalArgumentException("epochs must be at least 1, was " + epochs);
         }
         if (!(valSplit >= 0f && valSplit < 1f)) {
             throw new IllegalArgumentException("valSplit must be in [0, 1), was " + valSplit);
+        }
+        if (!(Float.isFinite(learningRate) && learningRate > 0f)) {
+            throw new IllegalArgumentException("learningRate must be a finite number above 0, was " + learningRate);
+        }
+        if (!Float.isFinite(lrMin)) {
+            throw new IllegalArgumentException("lrMin must be finite (0 or below: no decay), was " + lrMin);
+        }
+        if (!Float.isFinite(decayEpochs)) {
+            throw new IllegalArgumentException("decayEpochs must be finite (0 or below: no decay), was " + decayEpochs);
+        }
+        if (lrMin > 0f && lrMin < learningRate) {
+            // llama.cpp's lr_opt halves the rate log2(learningRate / lrMin) times over the decay
+            // epochs; a schedule that halves infinitely often per epoch made the first rate NaN
+            float halvings = (float) (Math.log(learningRate / lrMin) / Math.log(2.0));
+            float decay = decayEpochs > 0f && decayEpochs < epochs ? decayEpochs : epochs;
+            if (!Float.isFinite(halvings / decay)) {
+                throw new IllegalArgumentException("lrMin " + lrMin + " and decayEpochs " + decayEpochs
+                        + " give a learning rate schedule that is not finite: " + halvings
+                        + " halvings over " + decay + " epochs");
+            }
+        }
+        if (!(weightDecay >= 0f && weightDecay <= 1f)) { // NaN and the infinities fail the comparisons
+            throw new IllegalArgumentException("weightDecay must be in [0, 1], was " + weightDecay);
+        }
+        if (nCtx < 0 || nCtx > MAX_N_CTX) {
+            throw new IllegalArgumentException(
+                    "nCtx must be in [0, " + MAX_N_CTX + "] (0: the model's trained context), was " + nCtx);
+        }
+        if (nBatch < 0) {
+            throw new IllegalArgumentException("nBatch must not be negative (0: the whole context), was " + nBatch);
+        }
+        if (nUbatch < 0) {
+            throw new IllegalArgumentException("nUbatch must not be negative (0: the batch), was " + nUbatch);
         }
     }
 }

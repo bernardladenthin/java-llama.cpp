@@ -19,7 +19,9 @@ compute cannot send the threads down different paths:
 
   ggml_backend_cpu_set_repack_mmid_batched(bool) / ggml_backend_cpu_get_repack_mmid_batched()
   (ggml-cpu.h, and in the CPU backend's get_proc_address table for a GGML_BACKEND_DL build).
-  On by default; GGML_CPU_REPACK_MMID_BATCHED=0 in the environment makes off the initial value.
+  On by default; GGML_CPU_REPACK_MMID_BATCHED=0 in the environment makes off the initial value, as do
+  "false", "off" and "no" in any case (until 2026-11-30 only "0", which left the others on silently;
+  MoeRepackSwitch.TheEnvironmentTurnsItOffWithTheUsualSpellingsOfOff in src/test/cpp/test_moe_repack.cpp).
 
 The batched path: thread 0 lists the experts that got rows and where each one's groups of four
 tokens start in a shared buffer. Every such group is gathered from src1 and quantized interleaved
@@ -60,10 +62,11 @@ The switch is this project's addition, for A/B measurements on a user's own mach
 (LlamaModel.setCpuMoeBatched, jllama_set_cpu_moe_batched, the environment variable); an upstream
 submission would offer the batched path alone.
 
-The guard is src/test/cpp/test_moe_repack.cpp: MUL_MAT_ID over repacked weights of four types, with
-both settings of the switch and 1, 3 and 4 threads, against the generic path over the same weights
-in a plain buffer, for routings that give an expert 0, 1, 3, 4 and 17 tokens, a slot of -1, one
-token alone and one input row per slot; and the switch is resolved through the CPU backend's
+The guard is src/test/cpp/test_moe_repack.cpp: MUL_MAT_ID over repacked weights of five types (Q8_0,
+repacked on ARM only, among them), with both settings of the switch and 1, 3 and 4 threads, against the
+generic path over the same weights in a plain buffer, for routings that give an expert 0, 1, 3, 4, 15
+and 17 tokens, a slot of -1, one token alone, duplicate expert ids in one token (b12557, #32505) and one
+input row per slot; and the switch is resolved through the CPU backend's
 get_proc_address, so a bump that drops the patch reds the test at once.
 
 Drop-check on every bump: read forward_mul_mat_id() in ggml/src/ggml-cpu/repack.cpp at the new tag
@@ -71,17 +74,18 @@ Drop-check on every bump: read forward_mul_mat_id() in ggml/src/ggml-cpu/repack.
 ggml_threadpool_chunk_add(), drop this patch (and with it the switch) rather than refreshing it.
 
 diff --git a/ggml/include/ggml-cpu.h b/ggml/include/ggml-cpu.h
-index dc6453c..2330c96 100644
+index dc6453c6e..eb10c7d08 100644
 --- a/ggml/include/ggml-cpu.h
 +++ b/ggml/include/ggml-cpu.h
-@@ -138,6 +138,13 @@ extern "C" {
+@@ -138,6 +138,14 @@ extern "C" {
  
      GGML_BACKEND_API void ggml_backend_cpu_set_use_ref(ggml_backend_t backend_cpu, bool use_ref);
  
 +    // MUL_MAT_ID over weights in the CPU_REPACK buffer: hand the work out as (expert, column chunk)
 +    // units and run every group of four or more tokens routed to one expert through gemm (true, the
 +    // default), or split the rows statically and run one gemv per token (false). Process-wide; the
-+    // environment variable GGML_CPU_REPACK_MMID_BATCHED=0 makes false the initial value.
++    // environment variable GGML_CPU_REPACK_MMID_BATCHED=0 (or false, off, no, in any case) makes false
++    // the initial value.
 +    GGML_BACKEND_API void ggml_backend_cpu_set_repack_mmid_batched(bool batched);
 +    GGML_BACKEND_API bool ggml_backend_cpu_get_repack_mmid_batched(void);
 +
@@ -106,24 +110,40 @@ index 81ff5d7..05738c6 100644
      // threadpool - TODO:  move to ggml-base
      if (strcmp(name, "ggml_threadpool_new") == 0) {
 diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
-index 9282ca2..9e9e86a 100644
+index f515c577c..0a5a37c2c 100644
 --- a/ggml/src/ggml-cpu/repack.cpp
 +++ b/ggml/src/ggml-cpu/repack.cpp
-@@ -15,9 +15,29 @@
+@@ -15,9 +15,45 @@
  #include <cstring>
  #include <cassert>
  #include <cstdio>  // for GGML_ASSERT
 +#include <atomic>
 +#include <cstdlib>
++#include <cctype>
  
  #include "repack.h"
  
++// GGML_CPU_REPACK_MMID_BATCHED gives the switch its initial value: "0", "false", "off" or "no" (in any
++// case) turn it off, anything else leaves it on
++static bool repack_mmid_batched_env_is_off(const char * env) {
++    for (const char * off : {"0", "false", "off", "no"}) {
++        size_t i = 0;
++        while (env[i] != '\0' && off[i] != '\0' && tolower((unsigned char) env[i]) == off[i]) {
++            i++;
++        }
++        if (env[i] == '\0' && off[i] == '\0') {
++            return true;
++        }
++    }
++    return false;
++}
++
 +// MUL_MAT_ID over repacked weights: batched (work units + gemm) or one gemv per token, see
 +// ggml_backend_cpu_set_repack_mmid_batched in ggml-cpu.h
 +static std::atomic<bool> & repack_mmid_batched() {
 +    static std::atomic<bool> batched{[] {
 +        const char * env = std::getenv("GGML_CPU_REPACK_MMID_BATCHED");
-+        return env == nullptr || strcmp(env, "0") != 0;
++        return env == nullptr || !repack_mmid_batched_env_is_off(env);
 +    }()};
 +    return batched;
 +}
@@ -139,7 +159,7 @@ index 9282ca2..9e9e86a 100644
  #if defined(__GNUC__)
  #pragma GCC diagnostic ignored "-Woverlength-strings"
  #endif
-@@ -4554,7 +4574,21 @@ class tensor_traits_base : public ggml::cpu::tensor_traits {
+@@ -4554,7 +4590,21 @@ class tensor_traits_base : public ggml::cpu::tensor_traits {
  
  template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE> class tensor_traits : public tensor_traits_base {
  
@@ -162,7 +182,7 @@ index 9282ca2..9e9e86a 100644
          // not realy a GGML_TYPE_Q8_0 but same size.
          switch (op->op) {
              case GGML_OP_MUL_MAT:
-@@ -4574,6 +4608,12 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4574,6 +4624,12 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
  
                      size += sizeof_mmid_row_mapping*ne02*(ne12 + 1);
  
@@ -175,7 +195,7 @@ index 9282ca2..9e9e86a 100644
                      return true;
                  }
              default:
-@@ -4845,6 +4885,10 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4845,6 +4901,10 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
  
  #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id) * ne12 + (i1)]
  
@@ -186,7 +206,7 @@ index 9282ca2..9e9e86a 100644
          if (ith == 0) {
              // initialize matrix_row_counts
              memset(matrix_row_counts, 0, n_as * sizeof(int64_t));
-@@ -4866,10 +4910,112 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4866,10 +4926,112 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                      matrix_row_counts[i02] += 1;
                  }
              }

@@ -73,9 +73,6 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: Get-CimInstance Win32_OperatingSystem | Select-Object FreePhysicalMemory,TotalVisibleMemorySize | Format-List
-      - name: Enable core dumps
-        if: runner.os != 'Windows'
-        run: ulimit -c unlimited
       - name: Enable WER LocalDumps for java.exe
         # Windows Error Reporting writes minidumps when java.exe (or any other registered process)
         # crashes via __fastfail / abort / unhandled SEH -- the Windows analogue of Linux core
@@ -110,15 +107,18 @@ jobs:
         env:
           MAVEN_ARGS_EXTRA: ${{ inputs.maven-args }}
         # MAVEN_ARGS_EXTRA is split on purpose: it carries zero or more separate arguments.
-        run: mvn -e --no-transfer-progress -f llama/pom.xml $MAVEN_ARGS_EXTRA test
-      # Green tests are not the same as tests that ran. A class-level @BeforeAll assumption that
-      # fails makes Surefire record tests="0" for that class -- no entries at all, so it is
-      # invisible to a skip check. That is exactly how every model-gated class stayed silently
-      # muted on every test-java-* job for months. The floor is deliberately slack; the per-class
-      # zero check is the sensitive half.
+        # the core size limit lasts as long as this step's shell, so it is set here and not in a step of
+        # its own (which changed nothing); Windows writes WER dumps instead (above)
+        run: |
+          if [ "$RUNNER_OS" != "Windows" ]; then ulimit -c unlimited; fi
+          mvn -e --no-transfer-progress -f llama/pom.xml $MAVEN_ARGS_EXTRA test
+      # Green tests are not the same as tests that ran: every model-gated class stayed silently muted on
+      # every test-java-* job for months once. The floor is the sensitive half: measured on run
+      # 45555863304 (b12723) the Windows job runs 2770 tests and skips 34 (2736 executed), a run
+      # without the models executes about 2330 -- 2600 lies between them (verify-test-counts.sh).
       - name: Verify tests actually ran
         shell: bash
-        run: .github/verify-test-counts.sh llama/target/surefire-reports --min-executed 1800
+        run: .github/verify-test-counts.sh llama/target/surefire-reports --min-executed 2600
       - name: Memory after tests
         if: always() && runner.os == 'macOS'
         run: vm_stat && sysctl hw.memsize hw.physmem

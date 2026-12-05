@@ -572,7 +572,10 @@ jobs:
           # ui.cpp.in / ui.h.in templates;
           # ui/lib/ui holds Llama UI, whose sources the app compiles since b12480 (#32468),
           # ui/lib/voice Llama Voice, which it compiles since b12587 (#32531, vite aliases), and
-          # ui/lib/harness Llama Harness, which it compiles since b12688 (#32927, a vite alias);
+          # ui/lib/harness Llama Harness, which it compiles since b12688 (#32927, a vite alias), and
+          # ui/lib/huggingface Llama Hugging Face, which it compiles since b12811 (#32608, a vite alias;
+          # this build has no sharing to Hugging Face, which stubs only the package's Svelte entry);
+          # ui/lib/demo, the demo harness (b12794), is a devDependency the build does not read.
           # scripts/ holds ui-assets.cmake, which consumes them. All are needed
           # since upstream #28445 replaced the embed.cpp host tool.
           sparse-checkout: |
@@ -580,6 +583,7 @@ jobs:
             ui/lib/ui
             ui/lib/voice
             ui/lib/harness
+            ui/lib/huggingface
             scripts
           sparse-checkout-cone-mode: true
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
@@ -923,6 +927,11 @@ jobs:
       # backend.
       - name: Build libraries (cross-compile s390x)
         shell: bash
+        env:
+          # c_abi's matmul check (llama/src/test/c/kquant_matmul.h) fails unless the CPU module ggml
+          # loads under qemu reports VXE: without it ggml would take the scalar z13 module, and the
+          # check of the vector kernels would pass on scalar code
+          JLLAMA_C_ABI_REQUIRE_CPU_FEATURE: VXE
         run: |
           mvn --no-transfer-progress -f llama/pom.xml compile
           .github/build.sh "-DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DJLLAMA_BACKEND_DL=ON -DCMAKE_TOOLCHAIN_FILE=$GITHUB_WORKSPACE/.github/manylinux/s390x-toolchain.cmake -DOS_NAME=Linux -DOS_ARCH=s390x"
@@ -2605,7 +2614,7 @@ jobs:
         with:
           distribution: 'temurin'
           java-version-file: .java-version
-      - name: Install OpenCL dev + Intel OpenVINO 2026.4.1 (archive)
+      - name: Install OpenCL dev + Intel OpenVINO 2026.5 (archive)
         run: |
           # Intel's OpenVINO APT repo only publishes up to ~2025 (the /openvino/2026 path 404s), and
           # 2025.x has the older ov::Allocator API that breaks ggml-openvino's template compile. So use
@@ -2616,11 +2625,11 @@ jobs:
           # OPENVINO_VERSION_FULL (.github/workflows/release.yml at the pinned GIT_TAG); ggml-openvino
           # is developed against that pair, so lagging it is what eventually breaks the compile. Both
           # OpenVINO jobs here (Linux + Windows) use the same two values — bump them together:
-          #   major = 2026.4.1   full = 2026.4.1.22982.07f9c262b05
+          #   major = 2026.5   full = 2026.5.0.23836.73088206582
           # OpenCL headers (incl. the C++ CL/cl2.hpp via opencl-clhpp-headers) come from Ubuntu's own repos.
           sudo apt-get update
           sudo apt-get install -y ocl-icd-opencl-dev opencl-headers opencl-clhpp-headers intel-opencl-icd
-          url="https://storage.openvinotoolkit.org/repositories/openvino/packages/2026.4.1/linux/openvino_toolkit_ubuntu24_2026.4.1.22982.07f9c262b05_x86_64.tgz"
+          url="https://storage.openvinotoolkit.org/repositories/openvino/packages/2026.5/linux/openvino_toolkit_ubuntu24_2026.5.0.23836.73088206582_x86_64.tgz"
           sudo mkdir -p /opt/intel/openvino
           # Verified against the .sha256 the toolkit server publishes next to the archive (pinned
           # into OPENVINO_LINUX_SHA256 once read; empty means "take the published value", which still
@@ -2662,16 +2671,16 @@ jobs:
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
         with:
           arch: x64
-      - name: Install OpenCL headers (vcpkg) + Intel OpenVINO 2026.4.1
+      - name: Install OpenCL headers (vcpkg) + Intel OpenVINO 2026.5
         shell: pwsh
         # vcpkg's opencl port ships the full C++ headers incl. CL/cl2.hpp that OpenVINO's
         # ocl_wrapper.hpp needs (the Khronos OpenCL-Headers dropped cl2.hpp) — same as upstream
-        # llama.cpp's windows-openvino job. OpenVINO 2026.4.1 matches ggml-openvino's target API.
+        # llama.cpp's windows-openvino job. OpenVINO 2026.5 matches ggml-openvino's target API.
         # Keep the version in sync with the Linux OpenVINO job above (and with upstream's
         # OPENVINO_VERSION_MAJOR / OPENVINO_VERSION_FULL) — see the note there.
         run: |
           C:\vcpkg\vcpkg install opencl:x64-windows
-          $url = "https://storage.openvinotoolkit.org/repositories/openvino/packages/2026.4.1/windows/openvino_toolkit_windows_2026.4.1.22982.07f9c262b05_x86_64.zip"
+          $url = "https://storage.openvinotoolkit.org/repositories/openvino/packages/2026.5/windows/openvino_toolkit_windows_2026.5.0.23836.73088206582_x86_64.zip"
           Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\openvino.zip"
           # Verified against the .sha256 the toolkit server publishes next to the archive (pinned
           # into OPENVINO_WINDOWS_SHA256 once read; empty takes the published value). TODO.md,
@@ -2965,9 +2974,10 @@ jobs:
           java-version-file: .java-version
       - name: Memory before tests
         run: free -h
-      - name: Enable core dumps
+      # The pattern is system-wide; the core size limit is not: a ulimit lasts as long as the shell of its
+      # step, so it is set in the step that runs the tests (a step of its own changed nothing).
+      - name: Set the core dump pattern
         run: |
-          ulimit -c unlimited
           echo "${{ github.workspace }}/core.%e.%p" | sudo tee /proc/sys/kernel/core_pattern
       # See the C++ test job: llama.cpp decodes video with ffmpeg, VideoInputIntegrationTest skips its
       # decoding cases without it, and this is the Java job where they must run.
@@ -2988,14 +2998,14 @@ jobs:
           JLLAMA_REQUIRE_FFMPEG: "1"
           JLLAMA_REQUIRE_DECIMAL_COMMA_LOCALE: "1"
         run: |
+          ulimit -c unlimited
           mvn -e --no-transfer-progress -f llama/pom.xml -P jcstress test
-      # Green tests are not the same as tests that ran. A class-level @BeforeAll assumption that
-      # fails makes Surefire record tests="0" for that class -- no entries at all, so it is
-      # invisible to a skip check. That is exactly how every model-gated class stayed silently
-      # muted on every test-java-* job for months. The floor is deliberately slack; the per-class
-      # zero check is the sensitive half.
+      # Green tests are not the same as tests that ran: every model-gated class stayed silently muted on
+      # every test-java-* job for months once. The floor is the sensitive half: measured on run
+      # 45555863304 (b12723) the Windows job runs 2770 tests and skips 34 (2736 executed), a run
+      # without the models executes about 2330 -- 2600 lies between them (verify-test-counts.sh).
       - name: Verify tests actually ran
-        run: .github/verify-test-counts.sh llama/target/surefire-reports --min-executed 1800
+        run: .github/verify-test-counts.sh llama/target/surefire-reports --min-executed 2600
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         timeout-minutes: ${{ fromJSON(env.ARTIFACT_TIMEOUT_MINUTES) }}
         if: success()

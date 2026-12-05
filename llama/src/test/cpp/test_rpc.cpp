@@ -14,6 +14,7 @@
 #include "rpc_support.hpp"
 
 #include "ggml-alloc.h"
+#include "ggml-backend-impl.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml-rpc.h"
@@ -33,7 +34,6 @@
 
 using jllama::rpc::device_info;
 using jllama::rpc::device_override;
-using jllama::rpc::has_mmproj_device_option;
 using jllama::rpc::mmproj_device_override;
 
 namespace {
@@ -46,10 +46,11 @@ device_info gpu(const std::string &name, const std::string &id = "") {
     return d;
 }
 
-device_info igpu(const std::string &name) {
+device_info igpu(const std::string &name, const std::string &backend = "Vulkan") {
     device_info d;
     d.name = name;
     d.is_igpu = true;
+    d.backend = backend;
     return d;
 }
 
@@ -95,12 +96,12 @@ TEST(RpcSupport, TheEnvironmentsEndpointsComeBeforeTheArgvs) {
 
 TEST(RpcSupport, AnEmptyEntryIsKeptAsUpstreamKeepsIt) {
     // upstream's add_rpc_devices splits with string_split, which keeps an empty entry, and fails to
-    // register it: "a:1," was refused by the parse, and is refused by prepare_argv now that the parse
-    // no longer sees --rpc
+    // register it: "a:1," was refused by the parse, and is refused by register_requested_servers now
+    // that the parse no longer sees --rpc
     EXPECT_EQ(jllama::rpc::requested_endpoints({"llama", "--rpc", "a:1,"}), (std::vector<std::string>{"a:1", ""}));
     EXPECT_EQ(jllama::rpc::requested_endpoints({"llama", "--rpc", ""}), (std::vector<std::string>{""}));
     try {
-        (void)jllama::rpc::prepare_argv({"llama", "--rpc", ","});
+        (void)jllama::rpc::register_requested_servers({"llama", "--rpc", ","});
         FAIL() << "expected std::invalid_argument";
     } catch (const std::invalid_argument &e) {
         EXPECT_NE(std::string(e.what()).find("empty RPC server"), std::string::npos) << e.what();
@@ -108,7 +109,8 @@ TEST(RpcSupport, AnEmptyEntryIsKeptAsUpstreamKeepsIt) {
 }
 
 TEST(RpcSupport, TheParsedArgvHasNoRpcOptionLeft) {
-    // prepare_argv has registered the servers; the parse, which runs under the log lock, connects to none
+    // register_requested_servers has registered the servers; the parse, which runs under the log lock,
+    // connects to none
     EXPECT_EQ(jllama::rpc::without_rpc_options({"llama", "--rpc", "a:1", "-m", "x.gguf", "--rpc", "b:2", "-ngl", "9"}),
               (std::vector<std::string>{"llama", "-m", "x.gguf", "-ngl", "9"}));
     // a --rpc without a value stays, for the parse to refuse
@@ -117,12 +119,6 @@ TEST(RpcSupport, TheParsedArgvHasNoRpcOptionLeft) {
     // read by name, not by position: a "--rpc" at the end stays even when it is another option's value
     EXPECT_EQ(jllama::rpc::without_rpc_options({"llama", "--alias", "--rpc"}),
               (std::vector<std::string>{"llama", "--alias", "--rpc"}));
-}
-
-TEST(RpcSupport, DeviceOptionIsRecognisedInBothSpellings) {
-    EXPECT_TRUE(jllama::rpc::has_device_option({"llama", "--device", "CUDA0"}));
-    EXPECT_TRUE(jllama::rpc::has_device_option({"llama", "-dev", "none"}));
-    EXPECT_FALSE(jllama::rpc::has_device_option({"llama", "--mmproj-device", "CUDA0"}));
 }
 
 TEST(RpcSupport, NoRpcDeviceLeavesTheArgvAlone) {
@@ -162,6 +158,34 @@ TEST(RpcSupport, IntegratedGpuOnlyWhenThereIsNoDiscreteOne) {
     EXPECT_EQ(device_override({rpc_dev("RPC0", "a:1"), igpu("iGPU0"), gpu("CUDA0")}, {}).value(), "CUDA0");
 }
 
+TEST(RpcSupport, TheIntegratedGpusOfTheFirstIntegratedGpusBackendOnly) {
+    // one integrated GPU is often seen by several backends (Vulkan and SYCL, upstream #23897): llama.cpp
+    // keeps the integrated GPUs of the first one's backend, and so does the list a load is pinned to
+    // (TODO R8; every iGPU was kept before)
+    const std::vector<device_info> devices = {igpu("Vulkan0", "Vulkan"), igpu("SYCL0", "SYCL"),
+                                              igpu("Vulkan1", "Vulkan")};
+    EXPECT_EQ(jllama::rpc::default_devices(devices, {}), (std::vector<std::string>{"Vulkan0", "Vulkan1"}));
+}
+
+TEST(RpcSupport, TheDefaultListIsLlamaCppsWithoutTheRpcDevicesOfOtherLoads) {
+    using jllama::rpc::default_devices;
+    EXPECT_TRUE(default_devices({cpu()}, {}).empty()) << "CPU only";
+    EXPECT_EQ(default_devices({cpu(), gpu("CUDA0"), gpu("CUDA1")}, {}), (std::vector<std::string>{"CUDA0", "CUDA1"}));
+    EXPECT_EQ(default_devices({cpu(), gpu("CUDA0"), rpc_dev("RPC0", "a:1"), rpc_dev("RPC1", "b:2")}, {"b:2"}),
+              (std::vector<std::string>{"RPC1", "CUDA0"}));
+}
+
+TEST(RpcSupport, TensorSplitTakesEveryDeviceWithBuffersOfItsOwn) {
+    // llama.cpp's default for --split-mode tensor: every device that is not the CPU's, in registry order,
+    // without deduplication -- here without the RPC devices of other loads
+    using jllama::rpc::tensor_split_devices;
+    EXPECT_EQ(tensor_split_devices({cpu(), gpu("CUDA0", "x"), gpu("Vulkan0", "x"), igpu("iGPU0"),
+                                    rpc_dev("RPC0", "a:1"), rpc_dev("RPC1", "b:2")},
+                                   {"b:2"}),
+              (std::vector<std::string>{"CUDA0", "Vulkan0", "iGPU0", "RPC1"}));
+    EXPECT_TRUE(tensor_split_devices({cpu(), rpc_dev("RPC0", "a:1")}, {}).empty());
+}
+
 TEST(RpcSupport, MmprojDeviceIsLeftAloneWithoutAStaleRpcDevice) {
     EXPECT_FALSE(mmproj_device_override({cpu(), gpu("CUDA0")}, {}).has_value());
     EXPECT_FALSE(mmproj_device_override({cpu(), rpc_dev("RPC0", "a:1")}, {"a:1"}).has_value());
@@ -176,13 +200,6 @@ TEST(RpcSupport, MmprojDeviceSkipsAStaleRpcDeviceTheWayClipWouldChoose) {
     EXPECT_EQ(mmproj_device_override({cpu(), rpc_dev("RPC0", "a:1"), rpc_dev("RPC1", "b:2")}, {"b:2"}).value(), "RPC1");
 }
 
-TEST(RpcSupport, MmprojDeviceOptionIsRecognisedInEverySpelling) {
-    EXPECT_TRUE(has_mmproj_device_option({"x", "--mmproj-device", "CUDA0"}));
-    EXPECT_TRUE(has_mmproj_device_option({"x", "-mmdev", "CUDA0"}));
-    EXPECT_TRUE(has_mmproj_device_option({"x", "--no-mmproj-offload"}));
-    EXPECT_FALSE(has_mmproj_device_option({"x", "--mmproj-offload", "--mmproj", "m.gguf"}));
-}
-
 // ---- the real client and server over loopback --------------------------------------------------
 
 TEST(RpcBuild, RpcBackendIsCompiledIn) { EXPECT_TRUE(llama_supports_rpc()); }
@@ -193,11 +210,13 @@ namespace {
 // (a fixed port would collide with parallel jobs on one runner). stop() + the destructor end it.
 class loopback_server {
   public:
-    // Serves the CPU: ggml-rpc's client reports every operation as supported, so a served GPU that
-    // cannot run one aborts the server -- the paravirtual Metal device of the macOS CI runners has
-    // no MUL_MAT. The transport is what these tests are about, not the device behind it.
-    loopback_server() {
-        devices_ = jllama::rpc::server_devices({"CPU"});
+    // Serves the CPU: until b12931 ggml-rpc's client reported every operation as supported, so a served
+    // GPU that could not run one aborted the server -- the paravirtual Metal device of the macOS CI
+    // runners has no MUL_MAT. It asks the server since (RPC_CMD_SUPPORTS_OP); the transport is what these
+    // tests are about, not the device behind it.
+    loopback_server() : loopback_server(jllama::rpc::server_devices({"CPU"})) {}
+
+    explicit loopback_server(std::vector<ggml_backend_dev_t> devices) : devices_(std::move(devices)) {
         for (int attempt = 0; attempt < 50 && !listening_; ++attempt) {
             // Below every default ephemeral range (Linux from 32768, Windows and macOS from 49152).
             port_ = 20000 +
@@ -355,6 +374,118 @@ TEST(RpcLoopback, TheSleepOperationRunsOnTheServerAndKeepsItsInput) {
     ggml_backend_free(rpc);
 }
 
+// b12931 (#32532, protocol 11.0.0): the RPC device asks its server which operations the served
+// device can run (RPC_CMD_SUPPORTS_OP). Until then the client answered every supports_op with true, so
+// the scheduler put an operation on a served device that could not run it and the server aborted --
+// the reason every computing test here serves the CPU. The CPU refuses MUL_MAT_ID over Q4_0 experts
+// with F16 activations (it converts the activations to Q8_0 from F32 or BF16 only), and the RPC device
+// serving the CPU must refuse it too, while it takes the same op with F32 activations.
+TEST(RpcLoopback, TheDeviceAnswersSupportsOpAsTheServedDeviceDoes) {
+    loopback_server server;
+    ASSERT_TRUE(server.listening()) << "no free port found for the loopback RPC server";
+    ggml_backend_reg_t reg = ggml_backend_rpc_add_server(server.endpoint().c_str());
+    ASSERT_NE(reg, nullptr);
+    ASSERT_GE(ggml_backend_reg_dev_count(reg), 1u);
+    ggml_backend_dev_t rpc = ggml_backend_reg_dev_get(reg, 0);
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ASSERT_NE(cpu, nullptr);
+
+    ggml_init_params params = {ggml_tensor_overhead() * 16, nullptr, true};
+    ggml_context *ctx = ggml_init(params);
+    const int64_t k = 64;
+    const int64_t n = 8;
+    const int64_t n_expert = 2;
+    ggml_tensor *experts = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_0, k, n, n_expert);
+    ggml_tensor *ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, 1);
+    ggml_tensor *f32_in = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, 1, 1);
+    ggml_tensor *f16_in = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, k, 1, 1);
+    ggml_tensor *with_f32 = ggml_mul_mat_id(ctx, experts, f32_in, ids);
+    ggml_tensor *with_f16 = ggml_mul_mat_id(ctx, experts, f16_in, ids);
+
+    ASSERT_TRUE(ggml_backend_dev_supports_op(cpu, with_f32));
+    ASSERT_FALSE(ggml_backend_dev_supports_op(cpu, with_f16)) << "the CPU takes F16 activations now: pick another op";
+    EXPECT_TRUE(ggml_backend_dev_supports_op(rpc, with_f32));
+    EXPECT_FALSE(ggml_backend_dev_supports_op(rpc, with_f16)) << "the RPC device claims an op its server refuses";
+    ggml_free(ctx);
+}
+
+namespace {
+
+// A device for the RPC server that runs on the CPU and whose buffer type reports for TOP_K the output plus
+// four bytes per element of its source -- the shape of Metal's TOP_K, whose scratch scales with the source.
+// A CPU server reports ggml_nbytes for every tensor, so only such a device shows what the client caches.
+struct expanding_cpu_device {
+    static size_t get_alloc_size(ggml_backend_buffer_type_t, const ggml_tensor *tensor) {
+        size_t size = ggml_nbytes(tensor);
+        if (tensor->op == GGML_OP_TOP_K && tensor->src[0] != nullptr) {
+            size += static_cast<size_t>(ggml_nelements(tensor->src[0])) * sizeof(float);
+        }
+        return size;
+    }
+
+    static ggml_backend_buffer_type_t get_buffer_type(ggml_backend_dev_t) { return &instance().buft; }
+
+    static ggml_backend_t init_backend(ggml_backend_dev_t, const char *params) {
+        ggml_backend_t backend = ggml_backend_dev_init(instance().cpu, params);
+        if (backend != nullptr) {
+            backend->device = &instance().dev; // the server asks the backend's device for its buffer type
+        }
+        return backend;
+    }
+
+    static expanding_cpu_device &instance() {
+        static expanding_cpu_device device;
+        return device;
+    }
+
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ggml_backend_buffer_type buft{};
+    ggml_backend_device dev{};
+
+  private:
+    expanding_cpu_device() {
+        ggml_backend_buffer_type_t cpu_buft = ggml_backend_dev_buffer_type(cpu);
+        buft.iface = cpu_buft->iface;
+        buft.iface.get_alloc_size = get_alloc_size;
+        buft.device = &dev;
+        buft.context = cpu_buft->context;
+        dev.iface = cpu->iface;
+        dev.iface.get_buffer_type = get_buffer_type;
+        dev.iface.init_backend = init_backend;
+        dev.reg = cpu->reg;
+        dev.context = cpu->context;
+    }
+};
+
+} // namespace
+
+TEST(RpcLoopback, TheAllocSizeOfAnOpIsAskedAgainForALargerSource) {
+    // b12971 (#33611): the client caches the server's alloc size of an op whose size may grow with its
+    // sources (ggml_op_alloc_size_may_expand). The key held the op's own layout only, so a TOP_K over 4096
+    // values got the size cached for one over 64, and the server's compute buffer was overrun (Metal's TOP_K,
+    // CUDA's and Metal's FLASH_ATTN_EXT with the KV length). The key holds the sources' layouts now.
+    expanding_cpu_device &device = expanding_cpu_device::instance();
+    ASSERT_NE(device.cpu, nullptr);
+    loopback_server server(std::vector<ggml_backend_dev_t>{&device.dev});
+    ASSERT_TRUE(server.listening()) << "no free port found for the loopback RPC server";
+    ggml_backend_reg_t reg = ggml_backend_rpc_add_server(server.endpoint().c_str());
+    ASSERT_NE(reg, nullptr);
+    ASSERT_GE(ggml_backend_reg_dev_count(reg), 1u);
+    ggml_backend_buffer_type_t rpc_buft = ggml_backend_dev_buffer_type(ggml_backend_reg_dev_get(reg, 0));
+
+    ggml_init_params params = {ggml_tensor_overhead() * 8, nullptr, true};
+    ggml_context *ctx = ggml_init(params);
+    ggml_tensor *small = ggml_top_k(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64), 4);
+    ggml_tensor *large = ggml_top_k(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4096), 4);
+    ASSERT_EQ(ggml_nbytes(small), ggml_nbytes(large));
+    EXPECT_EQ(ggml_backend_buft_get_alloc_size(rpc_buft, small), ggml_nbytes(small) + 64 * sizeof(float));
+    EXPECT_EQ(ggml_backend_buft_get_alloc_size(rpc_buft, large), ggml_nbytes(large) + 4096 * sizeof(float))
+        << "the size cached for the smaller source came back for the larger one";
+    // the same layout again is answered from the cache, with the same size
+    EXPECT_EQ(ggml_backend_buft_get_alloc_size(rpc_buft, small), ggml_nbytes(small) + 64 * sizeof(float));
+    ggml_free(ctx);
+}
+
 TEST(RpcLoopback, StopEndsTheServerAndFreesThePort) {
     loopback_server server;
     ASSERT_TRUE(server.listening());
@@ -397,9 +528,9 @@ TEST(RpcClient, MalformedEndpointIsAFailureNotAnAbort) {
     EXPECT_EQ(ggml_backend_rpc_add_server("no-port-here"), nullptr);
 }
 
-TEST(RpcClient, PrepareArgvRejectsAnUnreachableServerWithItsName) {
+TEST(RpcClient, TheRegistrationRejectsAnUnreachableServerWithItsName) {
     try {
-        (void)jllama::rpc::prepare_argv({"llama", "--rpc", closed_endpoint()});
+        (void)jllama::rpc::register_requested_servers({"llama", "--rpc", closed_endpoint()});
         FAIL() << "expected std::invalid_argument";
     } catch (const std::invalid_argument &e) {
         EXPECT_NE(std::string(e.what()).find(closed_endpoint()), std::string::npos) << e.what();
@@ -423,49 +554,86 @@ TEST(RpcClient, AStaleServerIsKeptOutOfALaterLoadThatDidNotAskForIt) {
         }
     }
 
-    // the load that asks for it registers it; with nothing stale it is left alone, otherwise it gets
-    // an explicit device list naming its own server and none of the stale ones
-    const auto with_rpc = jllama::rpc::prepare_argv({"llama", "--rpc", endpoint});
-    if (stale_names.empty()) {
-        EXPECT_FALSE(jllama::rpc::has_device_option(with_rpc));
-    } else {
-        ASSERT_TRUE(jllama::rpc::has_device_option(with_rpc));
-        const auto listed = jllama::rpc::split_endpoints(with_rpc.back());
-        std::string own_name;
-        for (const auto &info : jllama::rpc::registered_devices()) {
-            if (info.endpoint == endpoint) {
-                own_name = info.name;
+    // the load that asks for it registers it, and its pinned list names its own server and none of the
+    // stale ones
+    const auto requested = jllama::rpc::register_requested_servers({"llama", "--rpc", endpoint});
+    EXPECT_EQ(requested, (std::vector<std::string>{endpoint}));
+    std::string own_name;
+    for (const auto &info : jllama::rpc::registered_devices()) {
+        if (info.endpoint == endpoint) {
+            own_name = info.name;
+        }
+    }
+    ASSERT_FALSE(own_name.empty()) << endpoint;
+    const auto names = [](const std::vector<ggml_backend_dev_t> &list) {
+        std::vector<std::string> out;
+        for (ggml_backend_dev_t dev : list) {
+            if (dev != nullptr) {
+                out.push_back(ggml_backend_dev_name(dev));
             }
         }
-        ASSERT_FALSE(own_name.empty()) << endpoint;
-        EXPECT_NE(std::find(listed.begin(), listed.end(), own_name), listed.end()) << with_rpc.back();
+        return out;
+    };
+    {
+        std::vector<ggml_backend_dev_t> devices;
+        bool mmproj_gpu = true;
+        ggml_backend_dev_t mmproj = nullptr;
+        jllama::rpc::pin_devices(devices, false, mmproj_gpu, mmproj, requested);
+        ASSERT_FALSE(devices.empty());
+        EXPECT_EQ(devices.back(), nullptr) << "null-terminated like parse_device_list";
+        const auto listed = names(devices);
+        ASSERT_FALSE(listed.empty());
+        EXPECT_EQ(listed.front(), own_name) << "the requested RPC devices come first, as in llama.cpp's default";
         for (const auto &name : stale_names) {
-            EXPECT_EQ(std::find(listed.begin(), listed.end(), name), listed.end()) << with_rpc.back();
+            EXPECT_EQ(std::find(listed.begin(), listed.end(), name), listed.end()) << name;
+        }
+        // clip's default: the first GPU in registry order, which on this host may be the requested server
+        ASSERT_TRUE(!mmproj_gpu || mmproj != nullptr);
+        if (mmproj != nullptr) {
+            EXPECT_EQ(std::find(stale_names.begin(), stale_names.end(), std::string(ggml_backend_dev_name(mmproj))),
+                      stale_names.end());
         }
     }
 
-    // a later load without --rpc gets an explicit device list that leaves the RPC device out
-    const auto without = jllama::rpc::prepare_argv({"llama", "-m", "x.gguf"});
-    ASSERT_TRUE(jllama::rpc::has_device_option(without));
-    const std::string &devices = without.back();
-    for (const auto &info : jllama::rpc::registered_devices()) {
-        if (!info.endpoint.empty()) {
-            EXPECT_EQ(devices.find(info.name), std::string::npos) << devices;
+    // a later load without --rpc is pinned to a list without any RPC device, and so is its projector
+    {
+        std::vector<ggml_backend_dev_t> devices;
+        bool mmproj_gpu = true;
+        ggml_backend_dev_t mmproj = nullptr;
+        jllama::rpc::pin_devices(devices, false, mmproj_gpu, mmproj, {});
+        ASSERT_FALSE(devices.empty());
+        EXPECT_EQ(devices.back(), nullptr);
+        for (ggml_backend_dev_t dev : devices) {
+            if (dev != nullptr) {
+                EXPECT_FALSE(jllama::rpc::is_rpc_device(dev)) << ggml_backend_dev_name(dev);
+            }
+        }
+        if (mmproj != nullptr) {
+            EXPECT_FALSE(jllama::rpc::is_rpc_device(mmproj)) << ggml_backend_dev_name(mmproj);
         }
     }
 
-    // ...and the multimodal projector is pinned too: clip would otherwise take the stale RPC device
-    // on a host without a local GPU
-    ASSERT_TRUE(jllama::rpc::has_mmproj_device_option(without));
-    for (const auto &info : jllama::rpc::registered_devices()) {
-        if (!info.endpoint.empty()) {
-            EXPECT_EQ(std::find(without.begin(), without.end(), info.name), without.end()) << info.name;
-        }
+    // a choice the caller made is kept: a device list (--device, LLAMA_ARG_DEVICE; the parse made the
+    // projector follow it), a projector kept on the CPU (--no-mmproj-offload, LLAMA_ARG_MMPROJ_OFFLOAD)
+    // or named (--mmproj-device, MTMD_BACKEND_DEVICE)
+    {
+        std::vector<ggml_backend_dev_t> devices = {nullptr}; // -dev none
+        bool mmproj_gpu = false;
+        ggml_backend_dev_t mmproj = nullptr;
+        jllama::rpc::pin_devices(devices, false, mmproj_gpu, mmproj, {});
+        EXPECT_EQ(devices, (std::vector<ggml_backend_dev_t>{nullptr}));
+        EXPECT_FALSE(mmproj_gpu);
+        EXPECT_EQ(mmproj, nullptr);
     }
-
-    // an explicit --device from the caller is never overridden (the mmproj device still is pinned)
-    const auto explicit_devices = jllama::rpc::prepare_argv({"llama", "-dev", "none", "--no-mmproj-offload"});
-    EXPECT_EQ(explicit_devices, (std::vector<std::string>{"llama", "-dev", "none", "--no-mmproj-offload"}));
+    {
+        ggml_backend_dev_t own = ggml_backend_dev_by_name(own_name.c_str());
+        std::vector<ggml_backend_dev_t> devices;
+        bool mmproj_gpu = true;
+        ggml_backend_dev_t mmproj = own;
+        jllama::rpc::pin_devices(devices, false, mmproj_gpu, mmproj, {});
+        EXPECT_TRUE(mmproj_gpu);
+        EXPECT_EQ(mmproj, own) << "a projector device the caller named is not replaced";
+    }
 
     // the params-level guard for TextToSpeech / LlamaTrainer, which never parse an argv
     std::vector<ggml_backend_dev_t> params_devices;
@@ -504,45 +672,6 @@ TEST(RpcClient, AStaleServerIsKeptOutOfALaterLoadThatDidNotAskForIt) {
     EXPECT_GT(checked, 0u);
 }
 
-TEST(RpcClient, ADeviceChoiceMadeThroughTheEnvironmentIsNotOverridden) {
-    // The parse applies the environment before the argv, so what prepare_argv appends overrides a
-    // choice made through it: a LLAMA_ARG_DEVICE list was replaced by the --device prepare_argv wrote,
-    // and a LLAMA_ARG_MMPROJ_OFFLOAD that kept the projector on the CPU by its --mmproj-device. A
-    // registered server this argv does not ask for makes both appear without the variables.
-    loopback_server server;
-    ASSERT_TRUE(server.listening());
-    (void)jllama::rpc::prepare_argv({"llama", "--rpc", server.endpoint()});
-    const auto set = [](const char *name, const char *value) {
-#ifdef _WIN32
-        _putenv_s(name, value != nullptr ? value : "");
-#else
-        if (value != nullptr) {
-            setenv(name, value, 1);
-        } else {
-            unsetenv(name);
-        }
-#endif
-    };
-    const std::vector<std::string> argv = {"llama", "-m", "x.gguf"};
-    const auto plain = jllama::rpc::prepare_argv(argv);
-    ASSERT_TRUE(jllama::rpc::has_device_option(plain));
-    ASSERT_TRUE(jllama::rpc::has_mmproj_device_option(plain));
-
-    set("LLAMA_ARG_DEVICE", "none");
-    const auto with_device = jllama::rpc::prepare_argv(argv);
-    set("LLAMA_ARG_DEVICE", nullptr);
-    EXPECT_FALSE(jllama::rpc::has_device_option(with_device));
-
-    for (const char *off : {"0", "false", "off", "disabled", "OFF"}) {
-        set("LLAMA_ARG_MMPROJ_OFFLOAD", off);
-        EXPECT_FALSE(jllama::rpc::has_mmproj_device_option(jllama::rpc::prepare_argv(argv))) << off;
-    }
-    // on, it names no device -- as --mmproj-offload does not -- and the projector is pinned as without it
-    set("LLAMA_ARG_MMPROJ_OFFLOAD", "1");
-    EXPECT_TRUE(jllama::rpc::has_mmproj_device_option(jllama::rpc::prepare_argv(argv)));
-    set("LLAMA_ARG_MMPROJ_OFFLOAD", nullptr);
-}
-
 TEST(RpcClient, ARegisteredServerThatWentAwayIsReportedOnTheNextRegistration) {
     std::string endpoint;
     {
@@ -564,9 +693,9 @@ TEST(RpcClient, ARegisteredServerThatWentAwayIsReportedOnTheNextRegistration) {
     }
 }
 
-TEST(RpcClient, PrepareArgvRegistersTheEnvironmentsServersAndRefusesAnUnreachableOne) {
-    // upstream's parse registers LLAMA_ARG_RPC's servers itself, so prepare_argv registers them too:
-    // before the parse (outside its lock), with the same message for an unreachable one
+TEST(RpcClient, TheEnvironmentsServersAreRegisteredAndAnUnreachableOneIsRefused) {
+    // upstream's parse registers LLAMA_ARG_RPC's servers itself, so register_requested_servers registers
+    // them too: before the parse (outside its lock), with the same message for an unreachable one
     struct env_reset {
         ~env_reset() {
 #ifdef _WIN32
@@ -585,7 +714,7 @@ TEST(RpcClient, PrepareArgvRegistersTheEnvironmentsServersAndRefusesAnUnreachabl
     };
     set_env(closed_endpoint());
     try {
-        (void)jllama::rpc::prepare_argv({"llama", "-m", "x.gguf"});
+        (void)jllama::rpc::register_requested_servers({"llama", "-m", "x.gguf"});
         FAIL() << "expected std::invalid_argument";
     } catch (const std::invalid_argument &e) {
         EXPECT_NE(std::string(e.what()).find(closed_endpoint()), std::string::npos) << e.what();
@@ -593,10 +722,11 @@ TEST(RpcClient, PrepareArgvRegistersTheEnvironmentsServersAndRefusesAnUnreachabl
     loopback_server server;
     ASSERT_TRUE(server.listening());
     set_env(server.endpoint());
-    const auto argv = jllama::rpc::prepare_argv({"llama", "-m", "x.gguf"});
+    const auto requested = jllama::rpc::register_requested_servers({"llama", "-m", "x.gguf"});
+    EXPECT_EQ(requested, (std::vector<std::string>{server.endpoint()}));
     EXPECT_TRUE(jllama::rpc::is_registered(server.endpoint()));
-    // Other tests of this process leave RPC devices behind. If they are stale, the --device list that
-    // keeps them out must name the environment's server: this argv asked for it.
+    // Other tests of this process leave RPC devices behind; the pinned list keeps them out and names
+    // the environment's server: this load asked for it.
     std::string name;
     for (const auto &device : jllama::rpc::registered_devices()) {
         if (device.endpoint == server.endpoint()) {
@@ -604,12 +734,13 @@ TEST(RpcClient, PrepareArgvRegistersTheEnvironmentsServersAndRefusesAnUnreachabl
         }
     }
     ASSERT_FALSE(name.empty());
-    for (size_t i = 0; i + 1 < argv.size(); ++i) {
-        if (argv[i] == "--device") {
-            EXPECT_NE(jllama::rpc::split_endpoints(argv[i + 1]).front(), "none") << argv[i + 1];
-            EXPECT_NE(argv[i + 1].find(name), std::string::npos) << argv[i + 1];
-        }
-    }
+    std::vector<ggml_backend_dev_t> devices;
+    bool mmproj_gpu = true;
+    ggml_backend_dev_t mmproj = nullptr;
+    jllama::rpc::pin_devices(devices, false, mmproj_gpu, mmproj, requested);
+    ASSERT_FALSE(devices.empty());
+    ASSERT_NE(devices.front(), nullptr);
+    EXPECT_EQ(std::string(ggml_backend_dev_name(devices.front())), name);
 }
 
 TEST(RpcClient, AGoneServersDeviceReportsNoMemoryInsteadOfAborting) {

@@ -13,15 +13,57 @@
 #include "chat.h"
 #include "common.h"
 #include "llama.h"
+#include "log.h"
 #include "mtmd-helper.h"
 #include "mtmd.h"
 #include "sampling.h"
 
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
 namespace jllama_tts {
+
+namespace {
+// The first error line libmtmd or its helper logged on this thread while a synthesis runs, or nullptr
+// outside one. A pipeline's refusal (b13013's limits: "the utterance has 3597 frames, at most 2048 are
+// allowed, split the text or raise the speed") reaches the engine as a bare failure of the call; the line
+// is the reason, which engine_synthesize appends to its own message. The first and not the last: the
+// callers on the way out log their own failure after it ("encode failed (gen_wav)").
+thread_local std::string *t_mtmd_error = nullptr;
+
+// libmtmd's logger: what the server sets (common_log_default_callback, so that the lines reach common_log
+// and a host's log sink -- without it a process that only speaks printed them to stderr), keeping the
+// error lines of a running synthesis.
+void mtmd_log_keeping_the_error(enum ggml_log_level level, const char *text, void *user_data) {
+    if (t_mtmd_error != nullptr && level == GGML_LOG_LEVEL_ERROR && text != nullptr) {
+        std::string kept(text);
+        while (!kept.empty() && (kept.back() == '\n' || kept.back() == '\r')) {
+            kept.pop_back();
+        }
+        if (!kept.empty() && t_mtmd_error->empty()) {
+            *t_mtmd_error = kept;
+        }
+    }
+    common_log_default_callback(level, text, user_data);
+}
+
+class mtmd_error_scope {
+  public:
+    mtmd_error_scope() : previous_(t_mtmd_error) { t_mtmd_error = &kept_; }
+    ~mtmd_error_scope() { t_mtmd_error = previous_; }
+    mtmd_error_scope(const mtmd_error_scope &) = delete;
+    mtmd_error_scope &operator=(const mtmd_error_scope &) = delete;
+    const std::string &text() const { return kept_; }
+
+  private:
+    std::string *previous_;
+    std::string kept_;
+};
+} // namespace
+
+void install_mtmd_logger() { mtmd_helper_log_set(mtmd_log_keeping_the_error, nullptr); }
 
 struct tts_engine {
     common_init_result_ptr init;
@@ -46,8 +88,13 @@ struct tts_engine {
 tts_engine *engine_init(const std::string &model_path, const std::string &mmproj_path, int n_gpu_layers, int n_threads,
                         std::string &err) {
     llama_backend_init();
+    install_mtmd_logger();
 
-    auto engine = new tts_engine();
+    // Owned until it is handed out: common_chat_templates_init below throws on a template it cannot parse
+    // (as may an allocation), after the backbone, its context and the projector were loaded, and a raw
+    // pointer leaked all of them.
+    std::unique_ptr<tts_engine, void (*)(tts_engine *)> owned(new tts_engine(), engine_free);
+    tts_engine *engine = owned.get();
     engine->n_threads = n_threads > 0 ? n_threads : 4;
 
     // Built by tts_params.hpp so the exact params the engine uses are unit-testable without a
@@ -61,7 +108,6 @@ tts_engine *engine_init(const std::string &model_path, const std::string &mmproj
     engine->ctx = engine->init ? engine->init->context() : nullptr;
     if (engine->model == nullptr || engine->ctx == nullptr) {
         err = "failed to load TTS backbone model: " + model_path;
-        engine_free(engine);
         return nullptr;
     }
 
@@ -74,13 +120,11 @@ tts_engine *engine_init(const std::string &model_path, const std::string &mmproj
     engine->mctx.reset(mtmd_init_from_file(mmproj_path.c_str(), engine->model, mtmd_params));
     if (!engine->mctx) {
         err = "failed to load TTS mmproj: " + mmproj_path;
-        engine_free(engine);
         return nullptr;
     }
     const mtmd_gen_audio_info info = mtmd_gen_audio_get_info(engine->mctx.get());
     if (info.type == MTMD_GEN_AUDIO_TYPE_NONE) {
         err = "mmproj does not support audio generation: " + mmproj_path;
-        engine_free(engine);
         return nullptr;
     }
     engine->channels = info.n_channels > 0 ? info.n_channels : 1;
@@ -93,9 +137,15 @@ tts_engine *engine_init(const std::string &model_path, const std::string &mmproj
     }
     // As llama-tts: the model's own templates, no override. A backbone without a chat template gets
     // the library's fallback, which has no "tts" variant, so its text is spoken as given.
-    engine->templates = common_chat_templates_init(engine->model, "");
+    try {
+        engine->templates = common_chat_templates_init(engine->model, "");
+    } catch (const std::exception &) {
+        // rethrown sliced as std::exception by upstream (throw e): the reason is in the log line before it
+        err = "the chat template of the TTS backbone does not parse: " + model_path;
+        return nullptr;
+    }
 
-    return engine;
+    return owned.release();
 }
 
 const std::vector<std::string> &engine_voices(const tts_engine *engine) {
@@ -107,8 +157,9 @@ bool engine_supports_speaker_reference(const tts_engine *engine) {
     return engine != nullptr && engine->speaker_reference;
 }
 
-bool engine_synthesize(tts_engine *engine, const std::string &text, const synthesis_options &options,
-                       std::vector<uint8_t> &out_wav, std::string &err, bool *request_fault) {
+namespace {
+bool synthesize(tts_engine *engine, const std::string &text, const synthesis_options &options,
+                std::vector<uint8_t> &out_wav, std::string &err, bool *request_fault) {
     const std::string &speaker_reference_path = options.speaker_reference_path;
     const std::string &lang = options.lang;
     const std::string &voice = options.voice;
@@ -186,9 +237,13 @@ bool engine_synthesize(tts_engine *engine, const std::string &text, const synthe
             return refuse("failed to load speaker reference audio: " + speaker_reference_path);
         }
         speaker_bitmap.reset(wrapper.bitmap);
+        // A video comes with its decoder, the caller's to close (as upstream's process_mtmd_prompt does with
+        // mtmd_helper::video_ptr): dropped, it left a running ffmpeg child, its pipes, a feeder thread and a
+        // copy of the file behind for every request.
+        const mtmd_helper::video_ptr video_decoder(wrapper.video_ctx);
         // the helper reads images too: an image named as the reference reached set_input, which
         // refused it with a message that said neither why nor that the request was at fault
-        if (!mtmd_bitmap_is_audio(speaker_bitmap.get())) {
+        if (video_decoder != nullptr || !mtmd_bitmap_is_audio(speaker_bitmap.get())) {
             return refuse("the speaker reference is no audio: " + speaker_reference_path);
         }
     }
@@ -366,6 +421,19 @@ bool engine_synthesize(tts_engine *engine, const std::string &text, const synthe
 
     out_wav = pcm_to_wav16_bytes(audio, sample_rate, engine->channels);
     return true;
+}
+} // namespace
+
+bool engine_synthesize(tts_engine *engine, const std::string &text, const synthesis_options &options,
+                       std::vector<uint8_t> &out_wav, std::string &err, bool *request_fault) {
+    // the logger may have been replaced since the load (tts_engine.h)
+    install_mtmd_logger();
+    mtmd_error_scope reason;
+    const bool ok = synthesize(engine, text, options, out_wav, err, request_fault);
+    if (!ok && !reason.text().empty() && err.find(reason.text()) == std::string::npos) {
+        err += " (" + reason.text() + ")";
+    }
+    return ok;
 }
 
 void engine_free(tts_engine *engine) {

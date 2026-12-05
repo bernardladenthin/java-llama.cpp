@@ -42,7 +42,7 @@ import org.junit.jupiter.api.Test;
 public class ModelParametersTest {
 
     // -------------------------------------------------------------------------
-    // setPriority — validation (0-3 only)
+    // setPriority — validation (-1 to 3)
     // -------------------------------------------------------------------------
 
     @Test
@@ -58,8 +58,15 @@ public class ModelParametersTest {
     }
 
     @Test
-    public void testSetPriorityNegative() {
-        assertThrows(IllegalArgumentException.class, () -> new ModelParameters().setPriority(-1));
+    public void testSetPriorityLowIsUpstreamsMinusOne() {
+        // upstream's --prio takes low(-1) since GGML_SCHED_PRIO_LOW; --prio-batch does not
+        ModelParameters p = new ModelParameters().setPriority(-1);
+        assertThat(p.parameters.get("--prio"), is("-1"));
+    }
+
+    @Test
+    public void testSetPriorityBelowLow() {
+        assertThrows(IllegalArgumentException.class, () -> new ModelParameters().setPriority(-2));
     }
 
     @Test
@@ -635,6 +642,31 @@ public class ModelParametersTest {
     }
 
     // -------------------------------------------------------------------------
+    // Image token budget — llama.cpp b13013 caps large images by default
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testImageTokenBudgetRendersTheUpstreamNames() {
+        ModelParameters p = new ModelParameters()
+                .setImageMinTokens(256)
+                .setImageMaxTokens(4096)
+                .setMtmdBatchMaxTokens(2048);
+        assertThat(p.parameters.get("--image-min-tokens"), is("256"));
+        assertThat(p.parameters.get("--image-max-tokens"), is("4096"));
+        assertThat(p.parameters.get("--mtmd-batch-max-tokens"), is("2048"));
+    }
+
+    @Test
+    public void testImageTokenBudgetRejectsNonPositiveValues() {
+        // upstream reads 0 and below as "unset" (mtmd's custom_image_*_tokens <= 0), so a caller that
+        // passes one asked for something the option does not do
+        assertThrows(IllegalArgumentException.class, () -> new ModelParameters().setImageMinTokens(0));
+        assertThrows(IllegalArgumentException.class, () -> new ModelParameters().setImageMaxTokens(-1));
+        assertThrows(IllegalArgumentException.class, () -> new ModelParameters().setMtmdBatchMaxTokens(0));
+        assertThat(new ModelParameters().setImageMaxTokens(1).parameters.get("--image-max-tokens"), is("1"));
+    }
+
+    // -------------------------------------------------------------------------
     // Video decoding — the mmproj-gated knobs added in llama.cpp b10649
     // -------------------------------------------------------------------------
 
@@ -988,5 +1020,15 @@ public class ModelParametersTest {
     @Test
     public void testAddShardRejectsAnEmptyPath() {
         assertThrows(IllegalArgumentException.class, () -> new ModelParameters().addShard(""));
+    }
+
+    @Test
+    public void testToStringRedactsTheHuggingFaceTokenAndToArrayKeepsIt() {
+        // toString() ends up in log lines and exception messages; toArray() is what the parser gets
+        ModelParameters p = new ModelParameters().setModel("m.gguf").setHfToken("hf_secret_token");
+        assertThat(p.toString(), not(containsString("hf_secret_token")));
+        assertThat(p.toString(), containsString("--hf-token <redacted>"));
+        assertThat(p.toString(), containsString("m.gguf"));
+        assertThat(Arrays.asList(p.toArray()), hasItem("hf_secret_token"));
     }
 }

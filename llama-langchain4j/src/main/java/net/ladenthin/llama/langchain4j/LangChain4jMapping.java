@@ -166,26 +166,42 @@ final class LangChain4jMapping {
      *
      * @param json the raw native rerank JSON array
      * @param count the number of input documents (output length)
-     * @return scores indexed by input position; positions absent from the response stay {@code 0.0}
+     * @return scores indexed by input position
+     * @throws IllegalStateException if the response is no array, leaves a document unscored or has
+     *     an entry for no document
      */
     static double[] parseRerankScores(String json, int count) {
         double[] scores = new double[count];
+        boolean[] scored = new boolean[count];
+        JsonNode array;
         try {
-            JsonNode array = RerankResponseParser.OBJECT_MAPPER.readTree(json);
-            if (array.isArray()) {
-                int position = 0;
-                for (JsonNode entry : array) {
-                    // "index" is the input position; fall back to array order when the field is
-                    // absent so a response without it never silently yields all-zero scores.
-                    int index = entry.path("index").asInt(position);
-                    if (index >= 0 && index < count) {
-                        scores[index] = entry.path("score").asDouble(0.0);
-                    }
-                    position++;
-                }
-            }
+            array = RerankResponseParser.OBJECT_MAPPER.readTree(json);
         } catch (IOException e) {
             throw new IllegalStateException("Failed to parse rerank response", e);
+        }
+        // 0.0 is a score a document can have, so a response that leaves a document unscored is
+        // refused rather than read as one that scored it 0.0
+        if (!array.isArray()) {
+            throw new IllegalStateException("The rerank response is no array: " + json);
+        }
+        int position = 0;
+        for (JsonNode entry : array) {
+            // "index" is the input position; fall back to array order when the field is
+            // absent so a response without it never silently yields all-zero scores.
+            int index = entry.path("index").asInt(position);
+            JsonNode score = entry.path("score");
+            if (index < 0 || index >= count || !score.isNumber()) {
+                throw new IllegalStateException("The rerank response has an entry for no document of " + count
+                        + " or without a score: " + entry);
+            }
+            scores[index] = score.asDouble();
+            scored[index] = true;
+            position++;
+        }
+        for (int i = 0; i < count; i++) {
+            if (!scored[i]) {
+                throw new IllegalStateException("The rerank response has no score for document " + i + ": " + json);
+            }
         }
         return scores;
     }

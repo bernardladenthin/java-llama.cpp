@@ -100,6 +100,23 @@ public class NativeServerLifecycleTest {
     }
 
     @Test
+    public void getExitCode_isTheWorkersOnlyWhileTheHandleLives() {
+        FakeBackend backend = new FakeBackend() {
+            @Override
+            public int exitCode(long handle) {
+                return handle == HANDLE ? 3 : -2;
+            }
+        };
+        NativeServer server = new NativeServer(backend);
+        assertThat("before start", server.getExitCode(), is(-1));
+        server.start();
+        assertThat(server.getExitCode(), is(3));
+        server.close();
+        assertThat("after close, which frees the handle", server.getExitCode(), is(-1));
+        assertSlotIsFree();
+    }
+
+    @Test
     public void close_whileIsRunningIsInsideTheNativeCall_stopsOnlyAfterItReturned() throws Exception {
         FakeBackend backend = new FakeBackend();
         backend.holdIsRunning = true;
@@ -257,5 +274,17 @@ public class NativeServerLifecycleTest {
         NativeServer server = new NativeServer(probe).start();
         server.close();
         assertThat(probe.stops.get(), is(1));
+    }
+
+    @Test
+    public void toString_redactsTheApiKeyAndTheHuggingFaceToken() {
+        final NativeServer server = new NativeServer(
+                new FakeBackend(), "-m", "m.gguf", "--api-key", "sk-secret", "-hft", "hf_secret", "--port", "9931");
+        final String rendered = server.toString();
+        assertThat(rendered.contains("sk-secret"), is(false));
+        assertThat(rendered.contains("hf_secret"), is(false));
+        assertThat(rendered, containsString("--api-key, <redacted>"));
+        assertThat(rendered, containsString("m.gguf"));
+        assertThat(rendered, containsString("9931"));
     }
 }

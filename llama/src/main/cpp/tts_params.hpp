@@ -186,8 +186,8 @@ struct synthesis_options {
 // supports speed and loudness at all is mtmd_helper_gen_audio_set_input's answer (it returns 2);
 // the ranges are upstream's (set_input for speed and loudness, the /tts schema for top_p).
 [[nodiscard]] inline std::string synthesis_options_refusal(const synthesis_options &options) {
-    if (std::isnan(options.temperature)) {
-        return "temperature must be a number";
+    if (!std::isfinite(options.temperature)) {
+        return "temperature must be a finite number (< 0 = the model's default)";
     }
     if (!std::isfinite(options.top_p) || options.top_p < 0.0f || options.top_p > 1.0f) {
         return "top_p must be between 0 and 1";

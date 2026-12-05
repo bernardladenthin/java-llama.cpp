@@ -577,6 +577,25 @@ public class AnthropicApiSupportTest {
     }
 
     @Test
+    public void theTimingsOfTheChatAnswerAreTheTimingsOfTheMessage() throws IOException {
+        // As upstream's /v1/messages since b12855 (#30244): a client reads the generation speed there.
+        JsonNode response = read(AnthropicApiSupport.toAnthropicResponse(
+                "{\"choices\":[{\"message\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}],"
+                        + "\"timings\":{\"prompt_n\":4,\"predicted_n\":3,\"predicted_per_second\":12.5}}",
+                "m"));
+        assertThat(response.path("timings").path("predicted_n").asInt(), is(3));
+        assertThat(response.path("timings").path("prompt_n").asInt(), is(4));
+        assertThat(response.path("timings").path("predicted_per_second").asDouble(), is(12.5));
+    }
+
+    @Test
+    public void anAnswerWithoutTimingsHasNone() throws IOException {
+        JsonNode response = read(AnthropicApiSupport.toAnthropicResponse(
+                "{\"choices\":[{\"message\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}]}", "m"));
+        assertThat(response.has("timings"), is(false));
+    }
+
+    @Test
     public void toolChoiceNoneForbidsToolCalls() throws IOException {
         // Anthropic's {"type":"none"} forbids tool use; left out, the request ran as "auto" and the model
         // could still call the tools it was given. OpenAI's equivalent is tool_choice "none".
@@ -614,6 +633,22 @@ public class AnthropicApiSupportTest {
         assertThat(mapped.path("tools").size(), is(1));
         assertThat(mapped.path("tools").path(0).path("function").path("name").asText(), is("g"));
         assertThat(mapped.path("tool_choice").asText(), is("required"));
+    }
+
+    @Test
+    public void aToolChoiceWithoutToolsIsTranslatedAsUpstreamDoesAndANamedOneIsRefused() throws IOException {
+        // upstream's convert_anthropic_to_oai translates tool_choice whether or not there are tools, and a
+        // named tool the request does not offer is a 400; the translation dropped tool_choice without tools
+        // and the request was answered as if it had none
+        JsonNode named = AnthropicApiSupport.toOpenAiChatRequest(read("{\"max_tokens\":16,"
+                + "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+                + "\"tool_choice\":{\"type\":\"tool\",\"name\":\"g\"}}"));
+        assertThat(named.path("tool_choice").path("function").path("name").asText(), is("g"));
+        assertThrows(IllegalArgumentException.class, () -> new OpenAiRequestMapper().toInferenceParameters(named));
+        JsonNode none = AnthropicApiSupport.toOpenAiChatRequest(read("{\"max_tokens\":16,"
+                + "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[],"
+                + "\"tool_choice\":{\"type\":\"none\"}}"));
+        assertThat(none.path("tool_choice").asText(), is("none"));
     }
 
     @Test

@@ -6,7 +6,10 @@
 
 #include "common.h"
 #include "ggml-opt.h"
+#include "gguf.h"
 #include "llama.h"
+#include "gguf_file_check.hpp"
+#include "output_file.hpp"
 #include "rpc_support.hpp"
 #include "train_params.hpp"
 #include "jllama_api.h"
@@ -22,42 +25,117 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 using json = nlohmann::json;
 
 namespace jllama_train {
 
+namespace {
+
+// The model's trained context (<arch>.context_length) read from its GGUF, 0 when the file cannot be
+// read or carries none: an n_ctx of 0 trains with it, and build_train_params has to know it before
+// the load to make the whole context one ubatch.
+int gguf_context_length(const std::string &path) {
+    std::error_code ec;
+    if (path.empty() || !std::filesystem::is_regular_file(std::filesystem::u8path(path), ec)) {
+        return 0; // the load names the file
+    }
+    gguf_init_params ip{};
+    ip.no_alloc = true;
+    ip.ctx = nullptr;
+    gguf_context *gguf = gguf_init_from_file(path.c_str(), ip);
+    if (gguf == nullptr) {
+        return 0;
+    }
+    int64_t length = 0;
+    const int64_t arch = gguf_find_key(gguf, "general.architecture");
+    if (arch >= 0 && gguf_get_kv_type(gguf, arch) == GGUF_TYPE_STRING) {
+        const std::string key = std::string(gguf_get_val_str(gguf, arch)) + ".context_length";
+        const int64_t id = gguf_find_key(gguf, key.c_str());
+        if (id >= 0) {
+            switch (gguf_get_kv_type(gguf, id)) {
+            case GGUF_TYPE_UINT32:
+                length = gguf_get_val_u32(gguf, id);
+                break;
+            case GGUF_TYPE_INT32:
+                length = gguf_get_val_i32(gguf, id);
+                break;
+            case GGUF_TYPE_UINT64:
+                length = static_cast<int64_t>(std::min<uint64_t>(gguf_get_val_u64(gguf, id), INT32_MAX));
+                break;
+            case GGUF_TYPE_INT64:
+                length = gguf_get_val_i64(gguf, id);
+                break;
+            default:
+                break;
+            }
+        }
+    }
+    gguf_free(gguf);
+    return length > 0 && length <= INT32_MAX ? static_cast<int>(length) : 0;
+}
+
+} // namespace
+
+namespace {
+
+struct dataset_deleter {
+    void operator()(ggml_opt_dataset_t d) const { ggml_opt_dataset_free(d); }
+};
+struct result_deleter {
+    void operator()(ggml_opt_result_t r) const { ggml_opt_result_free(r); }
+};
+using dataset_ptr = std::unique_ptr<std::remove_pointer_t<ggml_opt_dataset_t>, dataset_deleter>;
+using result_ptr = std::unique_ptr<std::remove_pointer_t<ggml_opt_result_t>, result_deleter>;
+
+} // namespace
+
 bool finetune(const finetune_config &cfg, std::string &err) {
-    // llama_opt_epoch asserts 0 <= the training part <= the windows, so a split outside [0, 1) ended
-    // the process (a negative or a too large part), and 1 trained on nothing; LlamaTrainer's
-    // TrainingParameters refuses the same range, the C API did not.
-    if (!(cfg.val_split >= 0.0f && cfg.val_split < 1.0f)) {
-        err = "val_split must be in [0, 1), was " + std::to_string(cfg.val_split);
+    // what TrainingParameters refuses, refused before anything is read or loaded (train_params.hpp)
+    if (std::string refusal = training_config_refusal(cfg); !refusal.empty()) {
+        err = std::move(refusal);
         return false;
     }
-    // what TrainingParameters refuses, refused here too: build_train_params made 0 epochs one and an
-    // unknown optimizer AdamW, so a C caller's typo trained something else than it asked for
-    if (cfg.epochs < 1) {
-        err = "epochs must be at least 1, was " + std::to_string(cfg.epochs);
+    // a path that exists and is no file (a directory) is refused by name; a missing one is named by the
+    // open or the load, as before
+    const auto no_file = [](const std::string &path) {
+        std::error_code ec;
+        const std::filesystem::path p = std::filesystem::u8path(path);
+        return std::filesystem::exists(p, ec) && !std::filesystem::is_regular_file(p, ec);
+    };
+    if (no_file(cfg.model_path)) {
+        err = "the model " + cfg.model_path + " is no file";
         return false;
     }
-    if (cfg.optimizer != 0 && cfg.optimizer != 1) {
-        err = "optimizer must be 0 (AdamW) or 1 (SGD), was " + std::to_string(cfg.optimizer);
-        return false;
-    }
-    common_params params = build_train_params(cfg);
+    common_params params = build_train_params(cfg, cfg.n_ctx > 0 ? 0 : gguf_context_length(cfg.model_path));
 
     // The corpus is either read from a file or supplied inline.
-    if (!cfg.training_file.empty()) {
+    if (!cfg.training_file.empty()) { // training_config_refusal: one of the two, not both
+        if (no_file(cfg.training_file)) {
+            err = "the training file " + cfg.training_file + " is no file";
+            return false;
+        }
         // u8path: the path is UTF-8, and a narrow string is read in the ANSI code page on Windows
         std::ifstream in(std::filesystem::u8path(cfg.training_file), std::ios::binary);
         if (!in) {
             err = "cannot open training file: " + cfg.training_file;
             return false;
         }
-        params.prompt.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        try {
+            // libstdc++'s filebuf throws on a read error whatever the stream's exception mask
+            params.prompt.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        } catch (const std::exception &e) {
+            err = "cannot read training file " + cfg.training_file + ": " + e.what();
+            return false;
+        }
+        if (in.bad()) {
+            err = "cannot read training file: " + cfg.training_file;
+            return false;
+        }
     } else {
         params.prompt = cfg.training_text;
     }
@@ -68,6 +146,16 @@ bool finetune(const finetune_config &cfg, std::string &err) {
     // checked after the save.
     if (cfg.output_path.empty()) {
         err = "output_path is required";
+        return false;
+    }
+    // the trained model written over the model it was trained from, or over the corpus, would destroy what
+    // the run reads (the model is mapped: its truncation was a SIGBUS)
+    if (jllama::same_file(cfg.output_path, cfg.model_path)) {
+        err = "the output " + cfg.output_path + " is the model being trained: write the trained model to another file";
+        return false;
+    }
+    if (jllama::same_file(cfg.output_path, cfg.training_file)) {
+        err = "the output " + cfg.output_path + " is the training file: write the trained model to another file";
         return false;
     }
     const std::filesystem::path output = std::filesystem::u8path(cfg.output_path);
@@ -94,8 +182,22 @@ bool finetune(const finetune_config &cfg, std::string &err) {
     common_init_result_ptr llama_init = common_init_from_params(params);
     llama_model *model = llama_init->model();
     llama_context *ctx = llama_init->context();
-    if (model == nullptr || ctx == nullptr) {
+    if (model == nullptr) {
         err = "failed to load model for training: " + cfg.model_path;
+        return false;
+    }
+    if (ctx == nullptr) {
+        // the model loaded and its context did not: llama_init_from_model catches what the context's
+        // constructor throws (its KV cache, the reserve of its compute buffers) and returns none
+        err = "failed to create the training context of " + std::to_string(params.n_ctx) + " tokens (batch " +
+              std::to_string(params.n_batch) + ", ubatch " + std::to_string(params.n_ubatch) + ") for " +
+              cfg.model_path + ": not enough memory? A smaller n_ctx needs less";
+        return false;
+    }
+    // checked before the corpus is tokenized and the dataset built, which takes long for a large corpus
+    if (const std::string refusal = training_batch_refusal(llama_n_ctx(ctx), llama_n_batch(ctx), llama_n_ubatch(ctx));
+        !refusal.empty()) {
+        err = refusal;
         return false;
     }
 
@@ -115,12 +217,12 @@ bool finetune(const finetune_config &cfg, std::string &err) {
         return false;
     }
 
-    ggml_opt_dataset_t dataset = common_opt_dataset_init(ctx, tokens, stride);
+    // freed on every way out, an exception of llama_opt_init or of an epoch included
+    const dataset_ptr dataset(common_opt_dataset_init(ctx, tokens, stride));
     // a split that holds every window out leaves nothing to train on, and the run wrote the model it
     // was given as a success
-    const int64_t n_windows = ggml_opt_dataset_ndata(dataset);
+    const int64_t n_windows = ggml_opt_dataset_ndata(dataset.get());
     if (static_cast<int64_t>(n_windows * (1.0f - params.val_split)) < 1) {
-        ggml_opt_dataset_free(dataset);
         err = "val_split " + std::to_string(params.val_split) + " leaves no training window of the " +
               std::to_string(n_windows) + " the corpus gives (" + std::to_string(tokens.size()) + " tokens)";
         return false;
@@ -134,50 +236,58 @@ bool finetune(const finetune_config &cfg, std::string &err) {
         /*get_opt_pars_ud =*/&params.lr,
         /*optimizer_type  =*/params.optimizer,
     };
-    llama_opt_init(ctx, model, lopt_params);
+    try {
+        llama_opt_init(ctx, model, lopt_params);
+    } catch (const std::exception &e) {
+        // the reserve of the training graph's compute buffers: without flash attention it holds the
+        // attention of the whole context, n_ctx squared per head
+        err = "fine-tuning failed: could not prepare the training graph of " + std::to_string(n_ctx) + " tokens (" +
+              e.what() + "); not enough memory? A smaller n_ctx needs less";
+        return false;
+    }
 
-    const int64_t idata_split = ggml_opt_dataset_ndata(dataset) * (1.0f - params.val_split);
+    const int64_t idata_split = ggml_opt_dataset_ndata(dataset.get()) * (1.0f - params.val_split);
 
-    ggml_opt_result_t result_train = ggml_opt_result_init();
-    ggml_opt_result_t result_eval = ggml_opt_result_init();
+    const result_ptr result_train(ggml_opt_result_init());
+    const result_ptr result_eval(ggml_opt_result_init());
 
     // A model whose graph needs a gradient ggml cannot compute (MUL_MAT_ID of a mixture of experts, SSM_SCAN, NORM,
-    // TANH, ...) ended the process in ggml_build_backward_expand; patches/0044 stops the epoch before it and names the
-    // op through llama_opt_error.
+    // GEGLU, ...) ended the process in ggml_build_backward_expand, and one with weight scales trained with gradients
+    // off by its scales; patches/0044 stops the epoch before it and names the op through llama_opt_error. Through the
+    // same error patches/0050 reports a step that failed: its buffers did not fit (the gradients and optimizer state,
+    // or the compute buffers), a batch the memory could not take, an encoder, which keeps no memory.
     std::string refused;
     for (params.lr.epoch = 0; params.lr.epoch < params.lr.epochs; ++params.lr.epoch) {
-        llama_opt_epoch(ctx, dataset, result_train, result_eval, idata_split, ggml_opt_epoch_callback_progress_bar,
-                        ggml_opt_epoch_callback_progress_bar);
-        ggml_opt_result_reset(result_train);
-        ggml_opt_result_reset(result_eval);
+        llama_opt_epoch(ctx, dataset.get(), result_train.get(), result_eval.get(), idata_split,
+                        ggml_opt_epoch_callback_progress_bar, ggml_opt_epoch_callback_progress_bar);
+        ggml_opt_result_reset(result_train.get());
+        ggml_opt_result_reset(result_eval.get());
         if (const char *error = llama_opt_error(ctx)) {
             refused = error;
             break;
         }
     }
 
-    ggml_opt_result_free(result_train);
-    ggml_opt_result_free(result_eval);
-    ggml_opt_dataset_free(dataset);
     if (!refused.empty()) {
         err = refused;
         return false;
     }
 
-    // Gone before the save, so that a file afterwards is the save's and not an older one -- a regular
-    // file only: an output such as /dev/null is written to, never removed, and not checked.
-    std::error_code ec;
-    const bool regular = !std::filesystem::exists(output, ec) || std::filesystem::is_regular_file(output, ec);
-    if (regular) {
-        std::filesystem::remove(output, ec);
+    // Written next to the output and renamed over it once it is whole (output_file.hpp): a save cut short
+    // by the file system reported success (the saver drops gguf_write_to_file's false, and a partial file
+    // passed a check for an empty one), and a file of that name that was there before was removed before the
+    // save. An output such as /dev/null is written in place and not checked.
+    jllama::staged_output staged(cfg.output_path);
+    llama_model_save_to_file(model, staged.path().c_str());
+    if (!staged.in_place() && !jllama::gguf_file_is_complete(staged.path())) {
+        err = "could not write the trained model to " + cfg.output_path + " (a full disk or a file size limit?)";
+        return false;
     }
-    llama_model_save_to_file(model, params.out_file.c_str());
-    if (regular) {
-        const auto written = std::filesystem::file_size(output, ec);
-        if (ec || written == 0) {
-            err = "could not write the trained model to " + cfg.output_path;
-            return false;
-        }
+    try {
+        staged.commit();
+    } catch (const std::exception &e) {
+        err = e.what();
+        return false;
     }
 
     // Deliberately NOT calling llama_backend_free(): other live llama contexts in this JVM

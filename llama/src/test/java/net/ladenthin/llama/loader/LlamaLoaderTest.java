@@ -221,6 +221,27 @@ public class LlamaLoaderTest {
     }
 
     @Test
+    public void selectingTheModulesPrintsNothingAndTheOptInModulesLeftOutAreNamedOnce() {
+        // A load selects the modules twice (for the cleanup's directory names and for the
+        // extraction), so a notice printed by the selection itself appeared twice per load.
+        final java.util.List<String> withOptIn = java.util.Arrays.asList("cuda13", "vulkan", "openvino");
+        java.io.PrintStream previous = System.err;
+        java.io.ByteArrayOutputStream sink = new java.io.ByteArrayOutputStream();
+        System.setErr(new java.io.PrintStream(sink, true));
+        try {
+            LlamaLoader.selectModules(withOptIn, null);
+        } finally {
+            System.setErr(previous);
+        }
+        assertEquals("", sink.toString(), "the selection itself must not print");
+        assertEquals(java.util.Collections.singletonList("openvino"), LlamaLoader.optInModulesLeftOut(withOptIn, null));
+        assertEquals(java.util.Collections.singletonList("openvino"), LlamaLoader.optInModulesLeftOut(withOptIn, " "));
+        assertTrue(LlamaLoader.optInModulesLeftOut(withOptIn, "openvino").isEmpty(), "a named module is not left out");
+        assertTrue(LlamaLoader.optInModulesLeftOut(withOptIn, "cpu").isEmpty(), "a filter that names none says why");
+        assertTrue(LlamaLoader.optInModulesLeftOut(PRESENT, null).isEmpty());
+    }
+
+    @Test
     public void selectModulesNarrowsToTheNamedModulesInListOrder() {
         assertEquals(java.util.Arrays.asList("cuda13", "opencl"), LlamaLoader.selectModules(PRESENT, "opencl, cuda13"));
         assertEquals(
@@ -783,6 +804,40 @@ public class LlamaLoaderTest {
         }
         assumeTrue(created, "symbolic links cannot be created here");
         assertFalse(LlamaLoader.isStaleExtraction(link, Collections.<String>emptySet(), Instant.now()));
+    }
+
+    @Test
+    public void staleExtractionKeepsAnotherUsersDirectory(@TempDir Path dir) throws IOException {
+        // Another user's directory is theirs to sweep: a root JVM deleted it, recursively, through
+        // paths whose entries that user could swap for links between the check and the delete (TODO Ld2).
+        assumeTrue("root".equals(System.getProperty("user.name")), "only root can give a directory to another user");
+        java.nio.file.attribute.UserPrincipal nobody;
+        try {
+            nobody = dir.getFileSystem().getUserPrincipalLookupService().lookupPrincipalByName("nobody");
+        } catch (IOException e) {
+            nobody = null;
+        }
+        assumeTrue(nobody != null, "no user 'nobody' here");
+        Path other = Files.createDirectory(dir.resolve(LlamaLoader.BACKEND_TEMP_DIR_PREFIX + "cpu-ffff-0002"));
+        Files.setOwner(other, nobody);
+        Instant now = Instant.now();
+        Files.setLastModifiedTime(
+                other, FileTime.from(now.minus(LlamaLoader.STALE_EXTRACTION_AGE).minusSeconds(1)));
+        assertFalse(LlamaLoader.isStaleExtraction(other, Collections.<String>emptySet(), now));
+    }
+
+    @Test
+    public void cleanupLocksADirectoryBeforeItDeletesWhatIsInIt(@TempDir Path dir) throws IOException {
+        // A stale directory of this user that others can write to: its write rights for others go before
+        // its entries are listed, so nobody can swap one for a link while it is emptied.
+        assumeTrue(dir.getFileSystem().supportedFileAttributeViews().contains("posix"), "POSIX permissions only");
+        Path stale = Files.createDirectory(dir.resolve(LlamaLoader.BACKEND_TEMP_DIR_PREFIX + "cpu-ffff-0003"));
+        Path nested = Files.createDirectory(stale.resolve("nested"));
+        Files.write(nested.resolve("libjllama.so"), new byte[] {1});
+        Files.write(stale.resolve("libjllama.so"), new byte[] {1});
+        Files.setPosixFilePermissions(stale, java.nio.file.attribute.PosixFilePermissions.fromString("rwxrwxrwx"));
+        LlamaLoader.cleanPath(stale);
+        assertFalse(Files.exists(stale), "the stale directory stayed");
     }
 
     @Test

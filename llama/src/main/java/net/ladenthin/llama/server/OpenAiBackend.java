@@ -79,7 +79,8 @@ public interface OpenAiBackend {
      * Run a <em>streaming</em> text completion ({@code POST /v1/completions} with {@code stream:true}),
      * delivering each OpenAI {@code text_completion} chunk to {@code sink} in order. Implementations must
      * not emit the terminating {@code [DONE]} marker; the caller adds it. The default throws
-     * {@link UnsupportedOperationException}; backends that support streaming completions override it.
+     * {@link UnsupportedOperationException}, which the server answers {@code 501}; backends that support
+     * streaming completions override it.
      *
      * @param request the parsed OpenAI {@code /v1/completions} request (must contain {@code "prompt"})
      * @param sink receiver for each streamed chunk's JSON

@@ -5,8 +5,10 @@
 package net.ladenthin.llama.server;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectReader;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sun.net.httpserver.Filter;
 import com.sun.net.httpserver.HttpExchange;
@@ -86,6 +88,10 @@ public final class OpenAiCompatServer implements AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(OpenAiCompatServer.class);
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
+
+    /** Reads a request body, refusing data after its JSON value. */
+    private static final ObjectReader BODY_READER =
+            OBJECT_MAPPER.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
     /** The chat-completions route. */
     public static final String PATH_CHAT_COMPLETIONS = "/v1/chat/completions";
@@ -484,6 +490,12 @@ public final class OpenAiCompatServer implements AutoCloseable {
                         HTTP_BAD_REQUEST, OpenAiSseFormatter.errorJson(message(e), ERROR_TYPE_REQUEST, null))) {
                     out.writeQuietly(OpenAiSseFormatter.sseData(
                             OpenAiSseFormatter.errorJson(message(e), ERROR_TYPE_REQUEST, null)));
+                }
+            } catch (UnsupportedOperationException e) {
+                // the backend's default: a capability it lacks, upstream's 501
+                String error = OpenAiSseFormatter.errorJson(message(e), ERROR_TYPE_NOT_SUPPORTED, null);
+                if (!out.answerIfNotStarted(HTTP_NOT_IMPLEMENTED, error)) {
+                    out.writeQuietly(OpenAiSseFormatter.sseData(error));
                 }
             } catch (IOException | RuntimeException e) {
                 String error = OpenAiSseFormatter.errorJson(message(e), ERROR_TYPE_SERVER, null);
@@ -1260,7 +1272,8 @@ public final class OpenAiCompatServer implements AutoCloseable {
 
     private @Nullable JsonNode readBody(HttpExchange exchange) throws IOException {
         try (InputStream is = new BoundedInputStream(exchange.getRequestBody(), config.getMaxRequestBodyBytes())) {
-            return OBJECT_MAPPER.readTree(is);
+            // a body with data after its value is no JSON document; readTree alone reads the first value
+            return BODY_READER.readTree(is);
         } catch (JsonProcessingException e) {
             LOG.debug("malformed request body", e);
             return null;

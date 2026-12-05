@@ -10,6 +10,81 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **The image token budget of a vision projector**: `ModelParameters.setImageMinTokens(int)`,
+  `setImageMaxTokens(int)` (`--image-min-tokens`, `--image-max-tokens`) and `setMtmdBatchMaxTokens(int)`
+  (`--mtmd-batch-max-tokens`), each refusing a value below 1. Since llama.cpp b13013 a projector with a
+  dynamic resolution caps an image below the model's own limit by default (Qwen-VL: 2116 tokens instead of
+  4096, see "Changed"); `setImageMaxTokens` raises it again.
+- **`repetition_penalty` as an alias of `repeat_penalty` in `OpenAiCompatServer`**, as llama.cpp's own
+  request schema reads it since b12903 (the name Hugging Face's generation config and vLLM use): the chat
+  and completion routes, `/v1/responses` (passed through to the chat request) and `/tts`.
+  `repeat_penalty` wins when a request names both.
+- **The width of an embedding row in the model meta**: `n_embd_out` of `jllama_model_meta` and
+  `ModelMeta.getNEmbdOut()` -- `n_embd`, or the output width of a dense projection the model applies
+  after the pooling (a Sentence Transformers BERT since llama.cpp b12863, EmbeddingGemma), which is the
+  length of every vector `embed()` and `handleEmbeddings()` answer. A payload without the key answers
+  `getNEmbd()`.
+- **Scaled weights, K2 Horizon's reasoning budget and the s390x kernels are held more closely
+  (review of 2026-11-28).** `test_scaled_matmul.cpp` holds NVFP4 and FP8 E4M3 matmuls with a weight
+  scale of every shape ggml takes -- one value, one per channel, one per expert, one per channel of each
+  expert, `MUL_MAT` and `MUL_MAT_ID` -- to a double-precision product of weights decoded by a decoder of
+  its own, written from the layout llama.cpp's converter writes; ggml's `to_float` has to agree with it
+  bit for bit. The model-level NVFP4 test compares a file with its scales against one with them folded
+  in and cannot see a factor both share: a halved UE4M3 block scale left it green and reds the new test,
+  as do a factor in either dot product, a mixed-up expert index, a dropped expert scale and a dropped
+  channel scale. `CApiReasoningBudget.TheBudgetForcesK2HorizonsCloserAndNotItsCallSection` runs the
+  budget over the K2 Horizon template on the random model (the forced text is `</ifm|think>` or
+  `</ifm|think_fast>`, red with the call section first), and `K2HorizonToolCalls` streams the answer a
+  character at a time (red without #32993) and tells the K2 parser from the automatic one by a
+  preserved token the template never writes. `c_abi`'s matrix check (`kquant_matmul.h`) moves its
+  activations off the grid to hold the activation quantizer's rounding direction (a truncating Q8_0 or
+  Q8_1 quantizer passed before, on s390x and x86), keeps random activations away from rounding
+  boundaries (a fused multiply-add in GCC's gnu11 on aarch64 could round one quant the other
+  way), adds eight columns (x86's tiled K-quant kernel), Q1_0 and the repacked Q2_K, Q5_K, Q6_K
+  and Q1_0, fails when a CPU with AVX2, DOTPROD or VXE repacks nothing, and fails in
+  `build-linux-s390x` unless ggml loaded a module with VXE (`JLLAMA_C_ABI_REQUIRE_CPU_FEATURE`).
+  Measured on x86 (AVX-512), s390x z15 and aarch64 armv8.6 under qemu.
+- **Speculative decoding with a trained MTP head is tested over JNI.** `MtpDraftIntegrationTest`
+  loads llama.cpp's own server CI fixture `small-test` (b12838, #28815: a 95M Qwen3.5 with an MTP
+  head, Apache-2.0, new in `.github/models.csv` as feature `mtp`, 191 MB) and holds that
+  `--spec-type draft-mtp` drafts tokens the model takes (22 of 73 accepted, measured) while the greedy
+  answer stays the model's own, token for token; without a speculative type the head drafts nothing.
+  The C API tests drive the same paths over random weights, whose drafts are all rejected.
+- **A failed model load names the loader's reason.** llama.cpp logs why a file did not load and hands
+  back only a null model, so the message used to end at "could not load model from given file path";
+  the engine now keeps the last `error loading model:` line of the loading thread and appends it
+  (`LlamaException`, the C API's `jllama_last_error()`, a vocab-only load too) -- e.g. "could not load
+  model from given file path: llama_model_loader: failed to load model from <path>", or b12818's
+  "tensor '...' of type f8_e4m3 requires a weight scale, but '...scale' is missing; re-convert the
+  model". The logger that keeps it is the process's for good: the engine runs `common_init()` once and
+  sets common_log's prefix and timestamps itself on every load, because `common_init()` points the
+  logger at llama.cpp's default and so took the reason away from a load on another thread (769 of 1000
+  lost, measured by the review; `check-common-init.cmake` holds `common_init()`'s body to what the engine
+  repeats). `CApiLoadErrors` (also with a second thread loading), `CApiFp8Weights` and `LoadRefusalTest`
+  (over JNI, model-free).
+- **`ModelParameters.enableUiAgent()`** (`--ui-agent`, llama.cpp b12724, #33004): the WebUI's agent mode
+  with nothing enabled on the server -- the browser's own tools and the MCP servers the browser reaches
+  itself; `GET /props` reports it as `ui_agent`. A model parameter, since an attached `NativeServer`
+  serves the model's own routes (`CApiServer.TheAttachedServerReportsTheUiAgentModeOfTheModel`).
+- **`tool_choice` with `allowed_tools`** in `OpenAiCompatServer`'s chat and Responses translators
+  (OpenAI's shapes: `{"type":"allowed_tools","allowed_tools":{"mode":...,"tools":[...]}}` and the flat
+  Responses form), validated as llama.cpp b12731 (#31564) validates it: a name no supplied tool carries
+  (also in a request without tools, which used to drop the choice) or two supplied tools carry, an empty
+  `required` set and another type are `400`; an empty `auto` set is `none`. The server
+  keeps enforcing a named or allowed choice by forwarding those tools alone, which restricts the call
+  for every chat format (`ToolChoiceRestriction`); llama.cpp's own reading restricts it only for the
+  formats its automatic parser handles, which `patches/0048` widens to every format (see below).
+- **A named tool choice for every chat format and route** (`patches/0048`). llama.cpp restricted the call
+  to the named or allowed tools only for the formats its automatic parser handles; the specialized parsers
+  (Qwen3-Coder, the Harmony formats, DeepSeek, Kimi, Gemma 4, Inkling, ...) offered every tool, so the C
+  API, JNI, FFM and `NativeServer` could return a call to a tool the request did not allow (measured:
+  naming `set` called `get`). The patch offers only the allowed tools, and makes the embedded server read
+  the Responses shape on `/v1/responses` (a 400 before) and Anthropic's named tool and `none` on
+  `/v1/messages` (`required` over every tool, and dropped, before). `CApiChatTokens`, each red without it.
+- **`InferenceParameters.withToolChoiceFunction(name)` / `withAllowedTools(mode, names...)` and
+  `ChatRequest.withToolChoiceFunction(name)`**: OpenAI's named function and `allowed_tools`, which
+  `withToolChoice(String)` could not send (it encodes a string). `ToolCallingIntegrationTest` holds that
+  the named one of two tools of one shape is the one called.
 - **Quantization to a target** (llama.cpp b12669): `LlamaQuantizer.quantizeToBitsPerWeight` and
   `quantizeToSize` quantize a GGUF file to an average number of bits per weight or a file size, as
   `llama-quantize --target-bpw` / `--target-size` do: llama.cpp picks the type of every tensor so that
@@ -160,6 +235,14 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   Tests now feed every enum value to llama.cpp's parser and run it against a model.
 
 ### Changed
+- **`chatWithTools` forces a call in its first round only.** A tool choice that forces a call --
+  `required`, or a named function -- holds for the first round; the rounds after it run with `auto`.
+  Forced in every round, the model could never answer the tool results, and the loop ran to its cap with
+  a call as its last response (`ToolCallingAgentTest`).
+- **Fine-tuning refuses a model with weight scales** (`patches/0044`). Since b12818 a weight's
+  `<matrix>.scale` is a source of the matmul, whose backward pass ignores it: such a model (FP8 and NVFP4
+  conversions carry scales) trained without an error and with every gradient through a scaled weight off by
+  its scale. It is refused now, naming the matmul (`CApiTrainer`, red without the check).
 - **The LLM Service app targets API 36** (`targetSdk`, from 35), the level Google Play requires of
   every app update since 2026-08-31 (the extension ran to 2026-11-01), so the app can be updated in
   the Play Store again; the AAR consumer fixture follows. Of what API 36 changes for an app that
@@ -370,6 +453,324 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13019** (from b13016, three upstream commits; pinned by commit). Q5_K's repacked gemv has
+  an SVE kernel for a 256-bit vector length with i8mm (b13018, #31736: a Graviton3, i.e. a Neoverse V1),
+  which the `armv8.6_1` CPU module of the Linux aarch64 library jar compiles and other vector lengths
+  pass by. `MoeRepack` covers it: its weight types now include Q5_K and Q6_K, which ARM repacks, and Q2_K,
+  which AVX-512 repacks. Under qemu-aarch64 with a 256-bit vector length the Q5_K cases compute what ggml's
+  generic path computes on both paths of `patches/0022`, and a wrong shift in the new kernel fails them at
+  256 bits and not at 128. A wrong scale in the repacking of Q6_K or Q2_K fails theirs too.
+  `test-cpp-linux-aarch64` reaches the dotprod kernels of Q5_K and Q6_K. b13017 extends Vulkan's coopmat1
+  flash-attention flip shader to head widths divisible by eight and partial KV tiles and adds an aligned
+  fp16 matmul pipeline with a K tail, for vision encoders on AMD RDNA3/4 (#33800). b13019 fixes inline-asm
+  clobbers of ggml-et (#33689, not built here). Neither was run on a device. All patches applied unchanged.
+- **llama.cpp b13016** (from b13015, one upstream commit; pinned by commit). The locals of the CPU's FP8
+  E4M3 dot product (its x86 kernel, which #33714 moved into `arch/x86/quants.c` at b13008) are declared
+  inside its AVX2 / AVX-512 guard, so an x86 build without AVX2 -- the `x64`, `sse42`, `sandybridge`,
+  `ivybridge` and `piledriver` CPU modules of every x86 library jar -- no longer warns about unused
+  variables (#33810); the code is unchanged. All patches applied unchanged.
+- **llama.cpp b13015** (from b13012, three upstream commits; pinned by commit). libmtmd reserves every
+  compute graph once, at load, for the largest input it takes (b13013, #33377), and caps what it takes so
+  that the reserve stays bounded: most vision projectors with a dynamic resolution now scale an image to a
+  default budget below the model's limit -- the Qwen-VL family 2116 tokens instead of 4096, Gemma 4 280
+  instead of 1120, Inkling 2 and Muse Glimmer vision 1024 instead of 4096, most others as many tokens as
+  46 x 46 x 4 encoder patches make; the load log names the cap -- and an explicit `--image-min-tokens`
+  above that cap is lowered to it unless the maximum is raised too (`setImageMaxTokens`, see "Added"); the
+  projectors that warmed up smaller before reserve their whole default budget at load. The speech
+  decoders refuse
+  an utterance longer than their graph -- Kokoro 2048 frames ("split the text or raise the speed", reached
+  by a long sentence at a low speed), tiny-voca 512 tokens (not reachable through `TextToSpeech`: the helper
+  splits a text at 512 tokens), Chatterbox 1000 speech tokens (it ends there now). LFM3-Audio encodes a
+  clip longer than 30 s in pieces with its streaming state (measured with the generated pair and a chirp:
+  29 s bit-identical to b13012's single pass, 31 s and 45 s within 9.5e-7 in every log-probability, same
+  ranking and token count), the conformer encoder (LFM2-Audio), Parakeet
+  and Muse Spark audio cut a long clip into chunks of at most 30 s and MiMo
+  audio into 60 s segments, each normalised and encoded on its own, VoxCPM2, YuE2, Soprano and MiniMax Music 3
+  decode in bounded pieces, and Pixtral's image-break rows and the zero paddings are built without
+  uninitialised tensors (a NaN left by an earlier graph came out as NaN). Qwen4exp applies control
+  vectors (#33786), HIP tunes Vega20's MMVQ-to-MMQ crossover (#33448). All patches applied unchanged;
+  `patches/0063` is new (see "Fixed": the count of #33377 made every Ultravox request end the process).
+- **llama.cpp b13012** (from b12979, 33 upstream commits; pinned by commit). A chat marks its media with a
+  marker of the request's own (b13000, #33555): the model's `media_marker` typed into a message is text,
+  and `patches/0062` lets the engine tokenize a chat prompt through the session's marked parts (see
+  "Fixed"). `llama_decode` returns an error for a batch larger than its batch, or, without causal
+  attention, its ubatch, instead of ending the process (b12982, #30523); `patches/0036` stays, since a
+  decoder without causal attention still has to evaluate its input a ubatch at a time. `-hf` without a
+  tag takes a Q4_K file before a Q8_0 one (b12987); an EXAONE or Qwen (v1) file with the RMS epsilon under
+  `attention.layer_norm_epsilon` loads (b12990); a Qwen3.5 MTP sidecar may carry a trimmed draft
+  vocabulary, `d2t` (b13009); Qwen3-Coder's parser honours a named `tool_choice` itself (b12999), and
+  `patches/0048` stays for the other specialized parsers; s390x sums two K-quant groups in 16 bits in its
+  tinyBLAS kernel (b12988); the CPU's FP8 E4M3 dot product became a generic kernel plus an x86 one for
+  AVX2 and AVX-512 (#33714, b13008; held by `ScaledWeights`' FP8 cases, which run whichever of the
+  two the build compiled); the server's signal handler became async-signal-safe (b12981; the embedded
+  server installs none), and RPC gained an rdma_cm setup path (b13011; RDMA is off in these builds).
+  `patches/0006` and `0015` were refreshed (context only), `0054` covers the new chat tokenization too.
+  The CUDA, Vulkan, Metal, OpenCL, OpenVINO and Hexagon changes are built by CI and not run on a device
+  here (TODO.md).
+- **llama.cpp b12979** (from b12972, seven upstream commits; pinned by commit). CUDA batches the
+  contiguous slices of a concat into one launch (#33463), the OpenCL backend is split into one file per
+  operation (#29354), two Hexagon changes, and the version pairs move (llama.cpp 1.1.1, ggml 1.2.0). Nothing
+  of it runs on the CPU; all patches applied unchanged. The CUDA and OpenCL modules are built by CI and not
+  run on a GPU here (TODO.md).
+- **llama.cpp b12972** (from b12967, five upstream commits; pinned by commit). b12969 (#33626) adds
+  **Qwen4**: the Qwen3-Coder parser reads a template that writes its thought as `<think>...</think>` with
+  no newlines, opens the generation prompt with a bare `<think>` and lets the reasoning budget force the
+  bare `</think>` (it forced `\n</think>`, a newline the model never writes); the pre-tokenizer `qwen4`
+  is Qwen3.5's regex with ignore_merges; `reasoning_effort` `off` turns thinking off as `none` does
+  (Qwen4's template raised on it before, since the server passed it on as a level next to thinking on);
+  and `qwen4exp` loads dense layers and names a 40-layer model 35B-A3B (no generator writes `qwen4exp`,
+  TODO.md). b12971 (#33611) keys the RPC client's cache of the server's alloc sizes on the layouts of an
+  op's sources: a size cached for a small source came back for a larger one and overran the server's
+  compute buffer (Metal's TOP_K, CUDA's and Metal's FLASH_ATTN_EXT with the KV length). Rest: gguf-py's
+  endian converter (F64 and integer tensors), the WebUI (one slideshow for every image of a conversation)
+  and a Vulkan subgroup shader for POOL_1D. All patches applied unchanged. Tests, each red before its
+  commit: `Qwen4ToolCalls.TheThoughtOpensAndClosesWithoutANewline` (upstream's template from the fetched
+  tree), `CApiReasoningBudget.TheBudgetForcesQwen4sBareCloserRightAfterTheThought`,
+  `CApiTemplate.AReasoningEffortOfOffTurnsThinkingOffLikeNone`,
+  `CApiTokenizers.AQwen4VocabularyTakesAWholeWordItHasAsOneTokenWithoutMerges` and
+  `RpcLoopback.TheAllocSizeOfAnOpIsAskedAgainForALargerSource` (a stand-in server device whose TOP_K size
+  grows with its source); `ReasoningEffortIntegrationTest` holds `off` over JNI.
+- **llama.cpp b12967** (from b12874, 93 upstream commits; pinned by commit; reached in three steps,
+  b12900, b12935, b12967). Jinja follows Python more closely: `%` takes the sign of the divisor (b12880,
+  #33336), a function is truthy and has no attributes, so `if param['items']` on a tool schema without
+  `items` reads the dict's `items()` as true (b12896, #33419), a `for` loop iterates over a string's
+  characters -- bytes, upstream's FIXME -- instead of failing the template's load (b12907, #33433), and
+  `strip`/`trim` remove Unicode whitespace and take characters of several bytes (b12917, #33461).
+  b12886 (#33403) makes `\p{Lu}` and `\p{Ll}` of a pre-tokenizer regex case-sensitive: Youtu, Tiny Aya
+  and FLINT split camel case into words as HF tokenizers does (GPT-4o's rewritten regex was not affected).
+  b12898 (#32880) loads **Apertus v1.5** (`<arch>.vocab_size_out`: an output layer smaller than the
+  vocabulary, the logits past it padded with -FLT_MAX; such a file failed to load). b12900 (#33404)
+  terminates the server's result queue on a stop, so a classic `NativeServer` no longer waits for a
+  request whose client still waits for an endless generation (the attached server needed `patches/0060`,
+  see "Fixed"). b12901 (#33391) gives the built-in shell tool **background tasks** (`background: true`
+  with an `X-Conversation-Id`, the `background_task` tool, `/tools/tasks*`), which the embedded server
+  stops with everything they started when it stops; an attached server answers the new routes 403 like
+  `/tools` (`patches/0007`). b12903 (#33439) reads `repetition_penalty` as an alias of `repeat_penalty`
+  (see "Added" for the Java server). b12895 (#29497) caps `maxItems` at `minItems` in the grammar
+  builder and refuses `{3,2}` in GBNF; `patches/0042` still refuses such a schema first, by name.
+  b12921 (#33305) replaces the decision models' batch API with pooled spans (`llama_batch_ext_set_pool_span`);
+  the server's decision route is unchanged (`CApiSystemOne` green). b12931 (#32532) moves **RPC to
+  protocol 11.0.0** and has the client ask its server which ops the served device runs
+  (`RPC_CMD_SUPPORTS_OP`) instead of claiming every op -- a served device that lacks an op no longer
+  takes it; both ends need this llama.cpp. b12935 (#33514) adds the **Olala** chat parser (channels,
+  `<toolcalls>` with JSON arguments). b12946 (#33172) makes `ggml_flash_attn_ext` assert that the query's
+  rows are a multiple of 16 bytes -- every real model's head is; two generated projectors with heads of
+  2 and 10 floats were widened (TODO.md). b12963 (#33602) answers a list of `--cors-origins` with the
+  origin that asked and `Vary: Origin` (the whole list before, which browsers refuse). OpenVINO moves to
+  2026.5 with upstream (#33505; both OpenVINO jobs). b12938 (#33485) loads **Ergo** (Amazon-FMR), held by a generated model of its own (`CApiErgo`). Rest: clef-omni (no generator, TODO.md),
+  LFM3 `prism.hadamard` weights, qwen4exp, KV cache SWA cell reuse across sequences (#32309), the
+  KV-rotation node budget, a view initialised after a split on a size-limited buffer type (#25584), BF16
+  refused in `supports_op` where no kernel takes it (#33190), ggml internal ops (#33000), and the CUDA,
+  Vulkan (fp8 and scaled matmul, kv rows in flash attention, SSM_SCAN), Metal, SYCL, OpenCL, WebGPU,
+  Hexagon and HRX backends. Tests, each red before its commit: `CApiTemplate.ModuloLoopsTruthinessAndStripFollowPython`,
+  `CApiTokenizers.ACaseSensitivePreTokenizerSplitsAWordWhereItsCaseChanges`,
+  `CApiApertus.AnOutputLayerSmallerThanTheVocabularyNeverPicksATokenPastIt` (the generator's Apertus,
+  `tiny_model_spec::apertus`), `CApiRequestAliases.RepetitionPenaltyIsAnAliasOfRepeatPenalty`,
+  `CApiServer.AStopEndsARequestWhoseClientStillWaitsForItsGeneration`,
+  `CApiServerTools.ABackgroundTaskOfTheShellToolOutlivesItsCallAndEndsWithTheServer`, the attached
+  server's `/tools/tasks*` stubs, `RpcLoopback.TheDeviceAnswersSupportsOpAsTheServedDeviceDoes`,
+  `OlalaToolCalls` (two, over upstream's template from the fetched tree) and
+  `NativeServerCors.AListOfOriginsIsAnsweredWithTheOriginThatAsked`.
+- **llama.cpp b12874** (from b12859, 15 upstream commits; pinned by commit; reached in three steps,
+  b12863, b12867, b12874). b12863 (#33280) loads a **BERT with a Sentence Transformers dense projection**
+  (`dense_2.weight` with `bert.embedding_length_out`, applied after the pooling, or to every row without
+  one) -- a model whose GGUF carries it failed to load before ("wrong number of tensors"); its embeddings
+  are `n_embd_out` wide, which the model meta now reports (see "Added"). b12862 and b12867 (#33319,
+  #33370) bring two Jinja fixes a chat template may rely on: `replace` with a count of 0 replaces nothing,
+  and a negative string index counts from the end (a template with one failed to load). b12864 (#33135)
+  gives a **Qwen3-ASR** template (recognised by `<asr_text>`) an ASR preset of its own:
+  `/v1/audio/transcriptions` puts the request's `prompt` (names, hotwords) into the system turn and the
+  clip alone into the user turn, where it used to send "Transcribe audio to text" or the prompt plus
+  "(language: de)" before the clip. b12861 (#33337) moves stb_image to 2.34, which refuses a GIF whose
+  LZW code size is outside 2..8, a JPEG without a scan and a BMP of width or height 0 -- on a machine
+  without ffmpeg: mtmd hands an image stb cannot read to its video decoder, and ffmpeg reads such a GIF
+  (TODO.md). b12872 (#33367)
+  runs a **server tool's shell command as a job**: a process the command leaves running is ended with
+  the shell, and a timeout ends the whole command -- `exec_shell_command` with a background process used
+  to wait until it ended, and a timeout killed only the shell, so the call waited for the rest. b12873
+  (#33355) refuses a GGUF whose key or tensor name holds a NUL byte, which llama.cpp read as a shorter
+  name (a key could shadow another for llama.cpp alone). b12865 (#33314) moves the YaRN attention factor
+  into the model classes (DeepSeek-V2's special case unchanged; OLMo 2 takes a legacy
+  `rope.scaling.attn_factor` as the final magnitude, untested here, TODO.md). b12860, b12866 and
+  b12868-b12871 change the Metal, WebGPU, Vulkan (CONV_2D/3D, ADD_ID over more tokens than one
+  workgroup dimension holds), SYCL and Hexagon backends, b12874 the WebUI; upstream's `test-backend-ops`
+  from the b12874 tree passed CONV_2D (2004 cases), CONV_3D (310) and ADD_ID (73) on Mesa's lavapipe. Tests, each red before its
+  commit: `CApiBert.ADenseProjectionMapsTheEmbeddingToItsOutputWidth` (the BERT generator's `dense_out`:
+  every row the plain model's times the projection, the pooled ones normalised again),
+  `CApiTemplate.AReplaceWithACountOfZeroReplacesNothingAndANegativeIndexCountsFromTheEnd`,
+  `CApiQwen3Asr.TheTranscriptionRoutePutsTheContextIntoTheSystemTurnAndTheClipAloneIntoTheUserTurn`,
+  `CApiVision.AGifOfAnLzwCodeSizeAboveEightAndAJpegWithoutAScanAreRefused`,
+  `CApiServerTools.TheShellToolRunsTheCommandAsAJobItEndsWithEverythingItStarted` (30 s instead of 2 at
+  b12871) and `CApiStatic.AGgufWhoseKeyOrTensorNameHoldsANulByteIsRefusedAndTheProcessGoesOn`.
+- **llama.cpp b12859** (from b12855, four upstream commits; pinned by commit). b12856 (Metal: one
+  pipeline cache lookup less, #32977), b12857 (Vulkan: speculative verify tokens and the query heads of
+  a KV group in one flash-attention row tile, #30190) and b12858 (SYCL: f32 to FP8 E4M3 without
+  `frexpf` in device code, #33035) change backends only. b12859 (#33178) cleans up flash attention's
+  bias API (`ggml_flash_attn_ext_set_bias` / `set_sinks`, the old names deprecated wrappers) and moves
+  the dense KQ bias of the path without flash attention into the mask, where the indexed bias already
+  was; no project source calls either. Inkling 2, the one generator architecture with such a bias,
+  answers with exactly the probabilities of b12855 with flash attention and without
+  (`CApiInkling2.FlashAttentionWithTheIndexedBiasAnswersWhatTheDenseBiasAnswers` records both paths
+  now); T5, the other user of a dense bias, is an encoder-decoder the server does not run.
+  No CI job runs a Vulkan module on a GPU; upstream's `test-backend-ops` from the b12859 tree passed
+  on Mesa's lavapipe: the 38 indexed-bias cases Vulkan supports (those with `kv_rows` run on the CPU),
+  the 16 new folded-row cases of b12857 (GQA groups of 2 to 16 with 5 to 8 query tokens, padded
+  masks) and 4825 further `FLASH_ATTN_EXT` cases, none failed.
+- **llama.cpp b12855** (from b12853, two upstream commits; pinned by commit). b12854 shares the
+  KV-cache type parser with llama-bench (`common_parse_kv_cache_type`, a refactor; the `CacheType`
+  sweep holds every value). b12855 (#30244) puts llama.cpp's `timings` into an Anthropic
+  `/v1/messages` answer and into the final `message_delta` of its stream, so a client reads the
+  generation speed there; `NativeServer` serves it as it is. **`OpenAiCompatServer` does the same now**,
+  and also puts the timings on the terminal event of a streamed `/v1/responses`
+  (`response.completed` / `response.incomplete`), as upstream's Responses stream has done for a long
+  time: the translators forward the `timings` of the chat answer, or of the last chunk that carried
+  them. `CmplFinalAnthropic.Timings_PresentWhenStatsSet` and
+  `CmplFinalAnthropicStream.MessageDelta_CarriesTimingsWhenStatsSet` (both red at b12853), and the
+  Java translator tests (red before the change).
+- **llama.cpp b12853** (from b12852, one upstream commit; pinned by commit). b12853 (#31862) applies
+  `--json-schema` (`ModelParameters.setJsonSchema`) to a chat answer too, through the chat template,
+  unless the request names its own `response_format`, `json_schema` or `grammar` or offers tools to
+  call -- until b12852 every chat request of a model loaded with it failed ("Failed to initialize
+  samplers": the schema's grammar refused the generation prompt). **And a `response_format` or
+  `json_schema` next to tools the model may call is refused now** ("Cannot use response_format or
+  json_schema with tools", `InvalidRequestException`, a `400` on the servers), as a custom grammar next
+  to them always was; with `tool_choice` `none` the schema holds. From b12242 to b12852 the schema held
+  the whole answer and the tools were never called. `CApiServerJsonSchema` and
+  `CApiStructured.AResponseFormatNextToToolsIsRefused` (both red at b12852),
+  `ToolCallingIntegrationTest.aResponseFormatNextToToolsIsRefusedAndHoldsTheAnswerWithoutACallToMake`.
+- **llama.cpp b12852** (from b12849, three upstream commits; pinned by commit). b12851 lets a
+  Qwen3-Omni projector carry a deepstack vision encoder next to its audio encoder (#33041): the audio
+  rows are padded with zeros to the vision width, which the text model's deepstack layers then add as
+  nothing, where the load refused the pair before ("mismatch between vision and audio mmproj"); the
+  converter writes the text model's deepstack layers for Omni now too. `CApiQwen3Omni` writes such a
+  pair with the generator (a Qwen3-VL vision encoder of two layers, the first a deepstack layer, next
+  to the qwen3a audio encoder, and a `qwen3vl` text model with one deepstack layer) and holds that it
+  hears a clip exactly as the same text model without deepstack hears it through the audio encoder
+  alone, and sees an image (red at b12849: the load failed). b12850 is the converter only, b12852 a
+  sparse flash-attention kernel for GCN GPUs in the ROCm modules. The patches apply unchanged.
+- **llama.cpp b12849** (from b12848, one upstream commit; master, pinned by commit). b12849 fixes the
+  `CU_CHECK` macro of the HIP backend (#33227: a local `err` that shadowed the caller's, named in the commit
+  as the cause of an endless loop with virtual memory management), which reaches the ROCm module jars only;
+  the patches apply unchanged.
+- **llama.cpp b12848** (from b12847, one upstream commit; master, pinned by commit). b12848 moves the
+  vendored cpp-httplib to 0.69.0 (#33310: the client's Digest authentication picks the first challenge
+  whose algorithm it implements and prefers `auth` over `auth-int`, and a build with Mbed TLS must be
+  thread-safe; this project links BoringSSL). The server's reads still ignore a stop, so `patches/0058`
+  stays and applies unchanged, as do the other patches.
+- **llama.cpp b12847** (from b12846, one upstream commit; master, pinned by commit). b12847 adds the
+  MiniCPM5 MoE architecture (#32644, `minicpm5_moe`): llama attention whose output is gated by
+  `sigmoid(attn_gate x)` before the output projection, leading dense blocks and experts behind a sigmoid
+  router with a selection bias and shared experts. The test generator writes a random one
+  (`tiny_model_spec::minicpm5_moe`), and `CApiMiniCpm5Moe` holds that it loads, answers the same over the
+  cached prompt and from a restored slot, in one batch and one token at a time, and on two slots at once as
+  each alone; its fine-tuning is refused naming `MUL_MAT_ID`. The patches apply unchanged.
+- **llama.cpp b12846** (from b12845, one upstream commit; master, pinned by commit). b12846 speeds up
+  the WebGPU backend's flash-attention prefill (#33192: masked tiles skipped, K rows padded), which this project does not build; the
+  patches apply unchanged.
+- **llama.cpp b12845** (from b12844, one upstream commit; master, pinned by commit). b12845 makes the
+  WebGPU backend apply the weight scale of a matmul (#33266), which this project does not build; the
+  patches apply unchanged.
+- **llama.cpp b12844** (from b12843, one upstream commit; master, pinned by commit). b12844 names a
+  Gemma 4 of 48 layers the 12B model (#33275), whose size label (`llama_model_desc` and the load log's
+  "model type" line; the binding exposes neither) read "?B" until then; `Gemma4.FortyEightLayersAreThe12BModel` holds it on a generated
+  48-layer model. The 39 patches apply unchanged.
+- **llama.cpp b12843** (from b12842, one upstream commit; master, pinned by commit). b12843 makes
+  `llama-perplexity --kl-divergence` honour `--chunks` (#32257), a tool the binding does not ship. The
+  38 patches apply unchanged.
+- **llama.cpp b12842** (from b12841, one upstream commit; master, pinned by commit). b12842 speeds up
+  tokenization (#33164): the BPE byte encoding no longer decodes and re-encodes every word, and the
+  byte table is an array. The tokenizer tests pass unchanged; no source of the binding changed, and the
+  38 patches apply unchanged.
+- **llama.cpp b12841** (from b12840, one upstream commit; master, pinned by commit). b12841 moves the
+  vendored cpp-httplib to 0.68.0 (#33259): idle keep-alive connections can be parked on a poller (off
+  by default), and WebSocket connections set `TCP_NODELAY`. The embedded server, its TLS and the
+  realtime WebSocket pass the C++ suite; no source of the binding changed, and the 38 patches apply
+  unchanged.
+- **llama.cpp b12840** (from b12839, one upstream commit; master, pinned by commit). b12840 lets the
+  Metal backend fuse a chain of ADDs only when every addend lives in the same backend buffer, also in
+  the structural check that orders the graph (#33217): a bias add next to a residual add was packed for
+  a one-token batch and not for a larger one, so the node order depended on the ubatch and the scheduler
+  aborted on the unexpected reallocation (nemotron_h). It affects the macOS library only, which CI
+  builds and tests; no source of the binding changed, and the 38 patches apply unchanged.
+- **llama.cpp b12839** (from b12838, one upstream commit; master, pinned by commit). b12839 gives the
+  ROCm module a DPP and `ds_swizzle` path for the warp sums of ggml's CUDA/HIP kernels (#32215); for
+  CUDA the reduction is the same shuffle loop as before, and the vector matmuls (`mmvf`) write only lane
+  0 of each warp into shared memory. Neither module is measured on a GPU (TODO.md). No source of the
+  binding changed; the 36 patches apply unchanged.
+- **llama.cpp b12838** (from b12835, three upstream commits; master, pinned by commit). b12838 adds
+  `small-test` to llama.cpp's server tests (#28815), a 95M Qwen3.5 trained as a CI fixture with an
+  MTP head, which `MtpDraftIntegrationTest` drives over JNI too (see "Added"); b12836 gives the ROCm
+  module few-row matrix multiplications with WMMA on RDNA3.5 (#32224, not measured on a GPU) and
+  b12837 rewrites upstream's agent instructions. No source of the binding changed; the 36 patches
+  apply unchanged.
+- **llama.cpp b12835** (from b12828, seven upstream commits in one step; master, pinned by commit).
+  b12832 gives `CONCAT` a backward pass (#32151): `patches/0044`'s list of the ops fine-tuning accepts
+  names it now, which `check-backward-ops.cmake` demanded (the configure failed until it did);
+  `CApiTrainer.GgmlDifferentiatesAConcatAlongEitherAxis` computes the gradients through a CONCAT of two
+  sources along either axis and holds them to the slices they must be (red with the second source's
+  offset broken). No architecture of the generator trains one: in the training graph the keys and values
+  go into the KV cache, through which no gradient flows. That backward views its gradient with explicit
+  strides, and `ggml_view_4d` asserts that the first one is the element's: a CONCAT whose gradient comes
+  back through a TRANSPOSE ended the process (found by the review of the bump); `patches/0049` makes
+  every gradient ggml stores contiguous, which closes that and the other layout aborts of the backward
+  pass (see "Fixed"). b12830 lets K2 Horizon open a tool-call section before it
+  closes its thought (#32993): the section start ends the reasoning, so the call is read instead of
+  lost in it (`K2HorizonToolCalls`, a template of this project's own in the real one's shape; red
+  before it). b12831 rewrites the s390x dot products (#32253: pairs of products in 16-bit lanes for
+  Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, MXFP4, IQ4_NL and IQ4_XS, a saturating Q8_0 quantizer, tinyBLAS_Q0_VXE
+  and the Q4_0 4x4 repack); the matrix check of `c_abi` (`kquant_matmul.h`) multiplies all of them now,
+  with activations every quantizer reproduces exactly and an extreme pattern at the 16-bit lanes'
+  limit, through the plain and the CPU_REPACK buffer -- on s390x the `z15` module under qemu, whose CPU
+  model has no NNPA, so `z16` runs in no CI job (red with each of three helpers of the rewrite broken,
+  measured with a GCC cross build of ggml for z15). b12835 lets tensor parallelism keep a tensor on one
+  device (#32983, `GGML_BACKEND_SPLIT_AXIS_NONE` public), b12834 changes a CUDA compiler hint (#33064),
+  b12833 adds a WebGPU kernel and b12829 a test tolerance. The 36 patches apply.
+- **llama.cpp b12828** (from b12826, two upstream commits; master, pinned by commit). b12828 builds
+  Inkling 2's log-scaled positions after the token embeddings (#33186), so a GPU backend runs those six
+  ops itself instead of the CPU thread pool (upstream measured +23 % decode on a GB10 with CUDA, and the
+  same pattern on Vulkan and Metal); on the CPU the generator's Inkling 2 record is bitwise b12826's.
+  b12827 changes the CUDA module's flash-attention kernel selection (#32626). Not measured on a GPU.
+- **llama.cpp b12826** (from b12818, eight upstream commits in one step; the tag, pinned by commit).
+  b12824 lets `conversion/inkling2.py` keep the experts of an NVFP4 checkpoint NVFP4 instead of
+  dequantizing them to F32, each expert's outer scale a per-expert `<matrix>.scale` (#33062). Such a
+  file loads and computes what its weights times their expert's scale compute: refused by name without
+  the scale and with fewer values than experts, bit for bit like the same experts with the scales
+  multiplied in, close to their F32 values (`CApiInkling2`, a new case over the generator's model with
+  its gate/up experts rewritten). b12823 fixes the CUDA module's `ADD_ID` (gpt-oss's expert biases) for
+  more than 65535 tokens in a batch (#33162); the other steps change the CUDA, Vulkan and zDNN backends
+  (zDNN is not built here) and the WebUI (no npm package changed; it builds from CI's sparse checkout,
+  293 assets). The 36 patches apply unchanged.
+- **llama.cpp b12818** (from b12723, 95 upstream commits in thirty-five steps; master, pinned by commit).
+  b12724 adds `--ui-agent` (`ModelParameters.enableUiAgent()`, see "Added"). b12729 accepts the boolean
+  JSON schema `true` as any value and refuses `false` by name (#32908; `CApiStatic`, red before).
+  b12731 reads a named `tool_choice` and `allowed_tools` (#31564; `CApiChatTokens`, red before; the
+  Java server accepts `allowed_tools` now). b12746 reads the YaRN parameters of the GGUF for every
+  architecture (#33032), a llama model's included (`CApiYarn`, red before; the generator writes further
+  architecture keys, `tiny_model_spec::extra_f32`). b12747 and b12751 honour
+  `tokenizer.ggml.metaspace.prepend_scheme`: `first` on SentencePiece (#31986) and `always` on BPE
+  (#33038): the SentencePiece vocabulary read the key and ignored it, the BPE one refused the load (two
+  `CApiTokenizers` cases, red before). b12757 hands
+  Inkling 2's relative-position bias to flash attention as an indexed bias (#33053; flash attention on
+  and off agree, red with the CPU ignoring the bias; the recorded probabilities move by 1.7e-4). b12768
+  gives `TANH` a backward pass (#32136): `check-backward-ops.cmake` failed the configure until
+  `patches/0044` listed it, and Gemma 4 is now refused for fine-tuning by its `GEGLU`. b12785 supports
+  Inkling-2-Mini's DFlash2 draft (#33073); the DSpark draft generator writes a DFlash2 draft, which
+  drafts while the target answers as alone (`SpecType.DRAFT_DFLASH2` had no test before). b12775 and
+  b12794 change only the WebUI package and its demo harness (the license texts are the same 281
+  packages, the lockfile digest is regenerated); b12811 shares conversations to Hugging Face datasets
+  from a new library, `ui/lib/huggingface`, which `build-webui` and the license workflow check out now
+  (without it vite fails; sharing stays off). b12816 reads recurrent states in place (#30139; the
+  Inkling 2 record is bitwise unchanged). b12818 applies weight and activation scales inside the matrix
+  multiplication (#28898): a skipped weight's scales are skipped with it, which `patches/0043` fixed --
+  the patch is dropped (`docs/history/dropped-llama-patches.md`) -- and FP8 E4M3 / NVFP4 weights need
+  their scale (`CApiFp8Weights`); a GGUF converted without them fails the load now ("requires a weight
+  scale ... re-convert the model"). Since the scale is part of the matmul, the Vulkan, OpenCL, SYCL and
+  OpenVINO modules (which do not take it) leave such matmuls to the CPU; only CUDA, HIP and Metal apply it
+  (not measured, TODO.md). And an `RpcServer` of an older jar computes such a matmul without its scale for
+  a client of this one: the RPC protocol did not change, so keep both ends at the same version. The other steps change backends this project does not build here
+  (SYCL, Hexagon, OpenVINO, CUDA/HIP, Metal, Vulkan, WebGPU, OpenCL kernels), upstream's CI and tests,
+  or the WebUI without a dependency change. 35 patches remain, all applying at b12818; the WebUI builds
+  from CI's sparse checkout at every WebUI step (293 assets).
 - **llama.cpp b12723** (from b12652, one upstream commit at a time; pinned by commit). b12653 links
   ggml-base against `MATH_LIBRARY` only when it names a library (#32864): a parent project whose
   `find_library(MATH_LIBRARY)` found nothing set it to `MATH_LIBRARY-NOTFOUND`, which the `DEFINED`
@@ -1089,6 +1490,408 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A build from a shallow llama.cpp clone names the pinned number in its build info, and is held to the
+  pinned commit.** A shallow clone's commit count is its depth: built with
+  `-DFETCHCONTENT_SOURCE_DIR_LLAMA.CPP=<git clone --depth 1>` (patched with
+  `cmake/apply-llama-patches.cmake`, which FetchContent does not run for a tree handed in),
+  `LlamaModel.getLlamaCppBuildInfo()` reported `b1-<hash>` and `NativeLibraryLoadSmokeTest` failed, while
+  the pin check skipped the tree, so a shallow clone of another commit was not refused either. A shallow
+  tree's build info now takes its number from `JLLAMA_GIT_TAG` and its commit from the tree's HEAD (the
+  pinned commit when FetchContent checks it out), as an archived source tree already did, and the pin check
+  compares the tree's HEAD with `JLLAMA_GIT_COMMIT` instead of counting: a shallow tree of another commit
+  fails the configure as a full clone does. Git is asked whether a tree is shallow, so a worktree or a
+  submodule (whose `.git` is a file) counts too; before, the pin check counted such a shallow worktree and
+  failed with its depth. Measured with depth-1 clones: b13016 handed in `b1-fac2b15` before,
+  `b13016-fac2b1567` after (static and modular configure, also as a worktree); b13015 handed in under the
+  pin b13016 configured as `b13016-db7654fe6` before and is refused now, as is a stale b13015 tree in
+  `_deps` with `FETCHCONTENT_FULLY_DISCONNECTED`, which was labelled `b13016-fac2b1567`.
+- **An audio request to Ultravox v0.5 does not end the process at llama.cpp b13013 and later**
+  (`patches/0063`). llama.cpp stacks eight encoder frames of a 30 s chunk into one token and padded them
+  with a bit-mask rounding that is right only for a power of two: Ultravox's stride of 1280 x 8 kept 187
+  rows and dropped the last 80 ms. Since b13013 llama.cpp counts as the reference does, 188 tokens, and the
+  encode of every chunk aborted ("Invalid number of output tokens", measured with CI's Ultravox pair). The
+  frames are padded by division: 188 tokens, the clip's last 80 ms included, one prompt token more per 30 s
+  chunk than before.
+- **A speech pipeline's refusal names its reason, and libmtmd's lines reach the log callback in a process
+  that only speaks.** libmtmd refuses inside a pipeline (a speed out of range, b13013's limits) by logging
+  the reason and failing the call, and the TTS engine answered "failed to read generated audio output"
+  alone; in a process that had loaded no model with a projector, libmtmd's lines went straight to stderr,
+  past `LlamaModel.setLogger` and the C API's log callback. The engine points libmtmd's logger at
+  common_log, as llama.cpp's server does, before every synthesis (every model load resets it), and
+  appends the first error line of the synthesis to its message
+  ("... (encode_kokoro: the utterance has 3597 frames, at most 2048 are allowed, split the text or raise
+  the speed)").
+- **A chat with an image, a clip or a video works through the C API, JNI and FFM at llama.cpp b13000 and
+  later** (`patches/0062`). llama.cpp gives every chat request a media marker of its own since b13000, and
+  the engine, which hands a multimodal prompt to the server's worker as text, split it at the
+  process-wide marker: every chat request with media, and every raw completion whose `messages` carry
+  media, would have failed. The worker now takes the media from the chat session's marked parts, as
+  llama.cpp's own chat route does, so the model's `media_marker` typed into a message is text (at b12979 it
+  was a media slot, and the request was refused for a marker without an image). `applyTemplate` still
+  names the media with the model's `media_marker`, so its output remains a raw multimodal prompt.
+- **A top-down BMP is read again** (`patches/0061`). A BMP whose height is negative stores its rows from
+  the top (Windows' clipboard, several screenshot tools). stb_image 2.34, which llama.cpp vendors since
+  b12861, compares that height unsigned against its maximum and refused every such file as "bad size", so a
+  chat or completion request with one was an invalid request. The height is compared signed again; a height
+  of 0 or beyond the maximum is still refused.
+- **Stopping an attached `NativeServer` does not wait for a request whose client still waits for its
+  generation** (`patches/0060`). A handler waits for its result polling whether its connection is closed,
+  and the stop of the HTTP server joins its workers; a blocking request with context shift and no token
+  limit kept its worker, and so the stop, for as long as the model generated -- for ever. Upstream ended
+  it at b12900 for a server that runs its own model (the result queue is terminated), not for one
+  attached to a model that keeps running. cpp-httplib's `is_connection_closed` now answers true once the
+  server stops, the handler returns and its task is cancelled.
+- **A chat answer held to a format works on a SentencePiece vocabulary that joins its space prefix with
+  the first character of the generation prompt** (`patches/0059`). llama.cpp feeds the template's
+  generation prompt to the grammar of a `response_format`, a `json_schema`, a server `--json-schema` or a
+  required tool call, and drops a first token that starts with a space the prompt lacks; a Llama
+  vocabulary spells `<|im_start|>` (llama.cpp's chatml fallback) starting with the piece ` <`, so the `<`
+  went with the space and every such chat request failed with "Failed to initialize samplers" --
+  measured with CI's AMD-Llama-135m draft model. The grammar is now fed the token of the rest of that
+  piece. Guards: `CApiStructuredSentencePiece` (a generated vocabulary with the piece ` <`) and
+  `ServerJsonSchemaIntegrationTest` (the draft model over JNI), each red before.
+- **Three more review findings (2026-11-30), each with a test that was red before.** A tool whose
+  parameter schema admits no value (`minItems` above `maxItems`, ...) is a `400` on the embedded server
+  for every chat format: a specialized parser (Qwen3-Coder, the Harmony formats, Gemma 4, ...) reads the
+  tool's parameters and a `response_format` itself, and the schema parser's error reached the server as
+  a `500` (`patches/0042`; the C API, JNI and FFM answered an invalid request already). The environment
+  variable `GGML_CPU_REPACK_MMID_BATCHED` turns the batched MoE path off with `false`, `off` and `no`
+  in any case, not only with `0` (`patches/0022`). The langchain4j streaming adapter treats an
+  exception of a handler method the way langchain4j's own providers do: reported to `onError`, the
+  stream going on after a partial callback that threw; an exception of `onCompleteResponse` no longer
+  escapes `chat()`, and one of `onError` itself is logged and dropped.
+- **More small fixes from the review backlog (2026-11-29), each with a test that was red before.**
+  The trainer refuses a learning-rate decay that llama.cpp's `lr_opt` halves infinitely often per
+  epoch (`lrMin` 1.4e-45, or `decayEpochs` 1e-39: the first rate was NaN and the process ended in
+  `ggml_opt_eval`), in `TrainingParameters` and natively; an empty `trainingText` counts as unset; an
+  empty model path, a model or a corpus that is a directory and a corpus that cannot be read are
+  refused by name, and the numbers of its refusals are written with `%g` (`-1e-07`, not
+  `-0.000000`). A WAV sample is rounded as llama.cpp rounds it (clamped to [-1, 1], `std::lround`),
+  a NaN sample is silence instead of undefined behaviour, a sample count the RIFF header cannot
+  describe is refused, and an infinite speech temperature is refused. A slot file name with a NUL
+  character is an `InvalidRequestException` (it wrote the file named by the text before the NUL).
+  `--lora-scaled` and `--control-vector-scaled` refuse a scale that is no finite number
+  (`patches/0045`). An embedding no longer logs its input at INFO, and the refusal of a model without
+  `--embedding` names that option and `ModelParameters#enableEmbedding()`. A load whose `--rpc` server
+  does not answer is `JLLAMA_STATUS_ERROR` / `LlamaException`, as a server start is (it was
+  `INVALID_REQUEST` / `InvalidRequestException`). The JNI load-progress trampoline checks for an
+  exception after every report (CheckJNI warned once per report). An interrupted model attaches no
+  server (`JLLAMA_STATUS_INTERRUPTED`). `NativeServer.getPort()` / `getHosts()` read the last
+  `--port` / `--host` and else `LLAMA_ARG_PORT` / `LLAMA_ARG_HOST`, as the parse does (`-p` was taken
+  as the port; it is `--prompt`). Cancelling or releasing a task of a closed model is a no-op, so
+  `LlamaIterator.cancel()` / `close()` stay quiet after the model was closed and a stream whose sink
+  failed keeps the sink's exception. `OpenAiCompatServer`'s `/v1/messages` translates `tool_choice` without
+  tools too, as upstream does, so a named tool the request does not offer is a `400`. A
+  `net.ladenthin.llama.lib.path` directory without the library is named on stderr before the loader
+  falls back to `java.library.path` and the jars.
+- **Small fixes from the review backlog (2026-11-29), each with a test that was red before.**
+  `ModelParameters.enableContBatching()` / `disableContBatching()`, `enable/disableSlotsEndpoint()`
+  and `enable/disableEscape()` replace an earlier call of the other one (both flags stayed, and the
+  parser's last one decided: `enable().disable().enable()` was disabled); `setPriority(-1)` is
+  upstream's low priority. `LlamaQuantizer` refuses a blank importance matrix path, which the native
+  side read as none and quantized without one. The loader skips a `java.library.path` or `lib.path`
+  entry that is no path (a quote in a Windows `PATH` entry made `initialize()` throw
+  `InvalidPathException` before the jars were reached) and names the opt-in GPU modules it leaves out
+  once per load instead of twice. `OpenAiCompatServer` refuses a body with data after its JSON value
+  (`400`) and answers a streamed `/v1/completions` the backend cannot stream with `501`. In
+  `llama-langchain4j` a rerank response that leaves a document unscored is an error instead of a score
+  of 0.0, and a streamed tool call that never got a name fails the stream through `onError`. In
+  `llama-ffm` a failed `FfmTaskStream.next()` ends the stream, and a `null` document or argument is a
+  `NullPointerException` instead of an empty string.
+- **A quantization, an importance matrix and a trained model are written under a name of their own
+  and renamed over the output once they are whole (review of 2026-11-29).** The quantizer refused
+  inside its tensor loop -- a model of quantized weights without the opt-in to requantize, a matrix of
+  another model -- after it had written the header and the first tensors, and left that file (49312
+  bytes of header and zeros, measured); a file of that name that was there before was gone. The output
+  may also be the file of a model this process has mapped: truncated in place, the mapped weights went
+  away and the next completion of that model ended the process with SIGBUS (POSIX keeps the old file to
+  whoever maps it when another is renamed over it; Windows refuses to replace a mapped file, an error).
+  A quantization whose output is its input, or its importance matrix, is refused by name, as
+  upstream's `llama-quantize` refuses it (it truncated the input it was reading: SIGBUS, the input
+  lost); `jllama_imatrix` refuses an output that is its model or its calibration text, and the trainer
+  one that is the model it trains or its training file -- both overwrote the file they read, and a
+  trained model written over its base model reported success. A save the file system cut short (a
+  full disk, a file size limit) reported success: llama.cpp's model saver drops `gguf_write_to_file`'s
+  result and llama-quant does not check its stream, the partial file passed the trainer's check for an
+  empty one, and the old file had been removed before the save; the written file is now checked to hold
+  every tensor its header names before it is renamed over the output (`gguf_file_check.hpp`,
+  `output_file.hpp`). A failed quantization names llama-quant's reason ("requantizing from type q8_0 is
+  disabled") instead of "failed with code 1", and `quantize.imatrix.chunks_count` is written only when
+  the matrix says how many chunks it has, as upstream does. Guards:
+  `CApi.TheQuantizerRefusesToWriteOverItsInput` and `QuantizingOverTheFileOfALoadedModelLeavesThatModelAnswering`
+  (SIGBUS before), `ARefusedQuantizationLeavesNoFileKeepsTheOldOneAndNamesItsReason`,
+  `FinetuneRefusesToWriteOverTheModelItTrainsAndOverItsCorpus`,
+  `ATrainedModelTheFileSystemCutsShortFailsTheRunAndKeepsTheOldFile` (POSIX, under `RLIMIT_FSIZE`) and
+  `CApiImatrix.TheOutputIsNeitherTheModelNorTheTextAndAFailedRunKeepsTheOldFile`, each red without the fix.
+  A symbolic link as the output is written through -- the file it names is replaced and the link
+  stays, also when that file does not exist yet -- and the replaced file keeps its permission bits;
+  the first form of this change replaced the link itself with a regular file and left the file it named
+  untouched, and a read-only output came back writable (found by the review after the b12844 bump).
+  Guard: `CApi.AQuantizationWritesThroughASymbolicLinkAndKeepsTheModeOfTheFileItReplaces` (POSIX).
+- **An importance matrix from elsewhere is input, and the merge no longer writes where the file says
+  (review of 2026-11-29).** `jllama_imatrix_merge` (`LlamaQuantizer.mergeImportanceMatrices`, FFM
+  `Jllama.mergeImportanceMatrices`) took an entry whose sums are no whole number of matrices: the GGUF
+  writer copied the sums over the counts tensor that follows them in its context and then wrote through
+  that tensor's data pointer, which the sums had overwritten -- a write to an address the file chose
+  (measured: a fault at `0x4141414141414141`); the legacy writer divided by zero. llama.cpp's loader
+  also reads an entry's column means (`.in_sum`) as F32 whatever their type (a heap over-read, SIGSEGV
+  with an I8 tensor) and a metadata number with `gguf_get_val_u32`, which ends the process on another
+  type. Every reader of a matrix -- the merge and the quantizer -- now asks
+  `jllama::imatrix::file_refusal` first, which reads the GGUF's metadata only and names what it refuses,
+  and both writers check the shape again. Guard: `CApiImatrix.ACraftedMatrixIsRefusedByNameOnTheMergeAndTheQuantizer`
+  (SIGSEGV without the fix).
+- **A model's loaded parameters reach every request (review of 2026-11-29).** `load_model()` hands
+  back what the load computed by assigning its parameters to the caller's (upstream ends it with
+  `params = params_base`): the sampling defaults the file recommends (`general.sampling.*`), the `-inf`
+  biases on the end-of-generation tokens `--ignore-eos` asks for -- the server stops at such a token
+  only through them --, `n_batch = n_ubatch` for `--embedding`. The engine loaded a copy and kept the
+  values from before the load, which every request of the C API, JNI and FFM and the routes of an
+  attached `NativeServer` read: a file's `top_k` never applied (40 instead of 7, measured), and
+  `ModelParameters.ignoreEos()` set at load did nothing. Guard:
+  `CApiLoadedParams.TheSamplingDefaultsOfTheFileAndTheBiasesOfIgnoreEosReachEveryRequest`.
+- **A decision request on a sleeping model whose file is gone fails instead of ending the process.**
+  `jllama_systemone` (`LlamaModel.handleSystemOne`) went to upstream's route handler, which wakes the
+  server itself, past the engine's check of the files a wake loads again, and upstream's reload ends the
+  process when one is gone (`GGML_ABORT "failed to reload model after sleeping"`, exit 134). The engine
+  wakes the model first and refuses the wake by name. Guard:
+  `CApiSleep.ADecisionOnASleepingModelWhoseFileIsGoneIsRefusedAndTheProcessGoesOn`.
+- **A video given as a TTS speaker reference no longer leaves its decoder running.** mtmd's helper
+  opens a video with ffmpeg and hands its decoder back next to the first frame; the engine kept the
+  frame, refused it, and left a running ffmpeg child, its pipes, a feeder thread and a copy of the file
+  behind for every request (three refused syntheses, three children after the free, measured) --
+  reachable over `/tts` and `/v1/audio/speech` of `OpenAiCompatServer`. Guard:
+  `CApiQwen3TtsClone.AVideoAsTheSpeakerReferenceIsRefusedAndLeavesNoDecoderRunning` (Linux, ffmpeg).
+- **A TTS backbone whose chat template does not parse fails the load by name and frees what it
+  loaded.** `common_chat_templates_init` throws after the backbone, its context and the projector were
+  loaded; the engine, a raw pointer, leaked them (about 12 MB per attempt for the tiny pair, measured),
+  and the error read "std::exception" (upstream rethrows it sliced). Guard:
+  `CApiTtsLoad.ABackboneWhoseChatTemplateDoesNotParseFailsTheLoadByNameAndLeaksNothing`.
+- **A null array handed to `LlamaModel` is a `NullPointerException`, not a JVM crash.**
+  `decode((int[]) null)`, `handleDetokenize((int[]) null)` and `handleRerank(query, (String[]) null)`
+  reached `GetArrayLength` with the null reference, which ended the JVM with a SIGSEGV; an int array
+  whose elements the JVM cannot hand out (an `OutOfMemoryError` pending) was read from a null pointer.
+  Guards: `NullArrayArgumentIntegrationTest` (a SIGSEGV of the test fork before) and two
+  `ArrayFixture` cases of `test_jni_helpers.cpp`.
+- **A Java video stream whose property getter throws is asked nothing else.** The JNI bridge asked
+  the stream its width, height, frame rate, frame count and duration back to back, so a getter that
+  threw left its exception pending while the next four were called -- undefined in JNI, reported by
+  CheckJNI and fatal under Android's. Each getter is called only while no exception is pending, and
+  the request is refused as before. Guard: `VideoDecoderCheckJniIntegrationTest` (a child JVM with
+  `-Xcheck:jni`; it printed "JNI call made with exception pending" twice before).
+- **The natives extraction directory is used only when it can be trusted.** Its name is computed from
+  the public jars, so another user of the machine could create it first in the shared temp directory: a
+  link to a directory of theirs was followed (the natives went next to a module they had planted, which
+  ggml loads with the CPU modules -- in a root JVM, their code), a directory of theirs failed every start
+  of everybody else ("Failed to create the natives extraction directory"), and so did a file of that name.
+  The loader now creates the directory for this user alone and uses it only when it is no link, a
+  directory and (POSIX) owned by this user; a directory of this user that others can write to is locked
+  and emptied before the natives go in; otherwise it extracts into a fresh directory of its own and says
+  so. The cleanup of old extraction directories sweeps only this user's, each locked before it is listed.
+- **A failed stream request returns no task id.** It wrote 0, a valid id, and a C caller that released it
+  after the failure released the task of another stream; it writes -1 now.
+- **`jllama_rpc_server_serve` refuses a port outside 1..65535 and reports a server that never listened.**
+  ggml-rpc writes the port into 16 bits (112659 bound 47123, 0 an ephemeral port nobody could name), and
+  a socket that could not be bound -- a port in use, a host that is no IPv4 address of the machine --
+  returned OK, which a caller on one thread could not tell from a stop. Now
+  `JLLAMA_STATUS_INVALID_ARGUMENT` and `JLLAMA_STATUS_ERROR` naming the endpoint (FFM:
+  `IllegalArgumentException` / `LlamaException`; `RpcServer` names the cause).
+- **Fine-tuning takes every optimizer step with the gradients of its own period (`patches/0055`).**
+  llama's training builds a new graph for every step, and ggml-opt keeps such a graph's gradients in
+  accumulators -- also over a period of one step -- which it zeroed at the first step only: every later
+  step added its gradient to the sum of all before, so the n-th SGD step moved the weights n times as far
+  (for a constant gradient: W 10 -> 9, 7, 4, 0, -5), and AdamW's normalized steps hid it partly. Every
+  `LlamaTrainer` / `jllama_finetune` run since this project trains was affected. Guard:
+  `CApiTrainer.EveryOptimizerStepUsesTheGradientsOfItsOwnPeriodOnly`.
+- **Fine-tuning through a view of a view gets the gradient of the right elements (`patches/0056`).** The
+  backward of a ggml VIEW put its gradient at the view's offset and strides, which address the memory of
+  its source, into the source's gradient, which is contiguous in the source's shape: for a source that is
+  itself a strided view or a PERMUTE of attention's heads the gradient landed on other elements, and where
+  it reached past the gradient's end the CPU kernel asserted and the process ended. A NoPE layer over a
+  fused `attn_qkv` weight takes such a view of its query heads. The gradient is now accumulated in the
+  layout of the source's memory and read back with the source's strides. Guard:
+  `CApiTrainer.AViewOfATensorThatIsNotContiguousGetsTheGradientOfItsOwnElements` (three of its graphs end
+  the process without the patch, one computes six of 24 gradient values wrong).
+- **Stopping a `NativeServer` does not wait for a resumable stream whose client left (`patches/0057`).**
+  A streamed response requested with an `X-Conversation-Id` header -- the WebUI sends one -- keeps
+  generating into its stream session after the client leaves, so that it can be resumed, and the stop of
+  the server waited for that work: a classic server for ever, an attached one until the model's generation
+  ended (without a limit under context shift). The stop now cancels the stream sessions first. Guard:
+  `CApiServer.AStopDoesNotWaitForAResumableStreamWhoseClientLeft`.
+- **Stopping a `NativeServer` does not wait for a client that sent half a request (`patches/0058`).** A
+  client that connected and sent the start of a request header -- or, behind TLS, half a body -- and then
+  nothing held the stop for the server's read timeout (`--timeout`, 3600 s by default), because
+  cpp-httplib's workers read without looking at the stop. A server read now ends within 100 ms of a stop.
+  Guards: `CApiServer.AStopDoesNotWaitForAClientThatSentHalfAHeader` and
+  `CApiServer.AStopOfAServerBehindTlsDoesNotWaitForAClientThatSentHalfABody`.
+- **`NativeServer.main` ends its process with an error status when llama-server fails.** A model that did
+  not load (or a port that could not be bound) ended the worker, and `main` returned normally: the JVM
+  exited with 0, so a router that had started it as a model worker read a clean stop and reported the
+  model unloaded rather than failed, and `RouterClient.awaitModelLoaded` waited out its timeout. `main`
+  now throws when the worker ended on its own with a non-zero exit code (status 1).
+  `NativeServer.getExitCode()`, `FfmNativeServer.getExitCode()` and the C API's `jllama_server_exit_code()`
+  report what the worker returned (-1 while it runs). Guard: `NativeServerMainExitCodeTest` (a child JVM over a file that is no GGUF;
+  exit status 0 before).
+- **A model woken from its idle sleep stays on its own devices.** A load that named no device took
+  llama.cpp's default list, and the wake from `--sleep-idle-seconds` loads the model again over the same
+  params -- taking the default anew, with every RPC server registered since in front of the local GPUs.
+  Once such a server had gone away, the next request to the sleeping model ended the process
+  (`GGML_ABORT "failed to reload model after sleeping"`); so did a model whose own `--rpc` server went
+  away while it slept. The engine pins the devices of every load in its parsed params (llama.cpp's default
+  without the RPC devices of other loads, and the projector's device by clip's rule) and refuses a wake
+  whose RPC server does not answer, naming it. The devices used to be appended to the argv as `--device`
+  and `--mmproj-device` when an RPC device of another load existed: that made the parse load every ggml
+  module of the working directory (`ggml_backend_load_all`), handed router mode's workers a device list
+  numbered by this process, and replaced a projector device named through `MTMD_BACKEND_DEVICE`; the argv
+  is not changed any more. Integrated GPUs follow upstream's rule (those of the first one's backend).
+  Guards: `CApiRpc.ASleepingModelWakesOnItsOwnDevicesAndNotOnAnRpcServerRegisteredWhileItSlept`,
+  `CApiRpc.AModelWhoseRpcServerWentAwayWhileItSleptIsNotWokenAndTheProcessGoesOn` (both the abort before),
+  `CApiServer.ARouterHandsItsWorkersItsArgvWithoutADeviceListOfItsOwn` (`--device` in the worker's argv
+  before).
+- **Loading the library through another class no longer deadlocks against a `new LlamaModel` on a second
+  thread.** A load started by `TextToSpeech`, `RpcServer`, `LlamaQuantizer`, `LlamaTrainer`, `NativeServer`
+  or `Diagnose` held the loader's lock inside `System.load`, where `JNI_OnLoad` looked up `LlamaModel`
+  (HotSpot's `FindClass` and `GetFieldID` both initialize the class) and so waited for `LlamaModel`'s
+  static block on the other thread, which waited for the lock: the application hung at startup, for
+  example when a TTS pipeline and a chat model were loaded in parallel. `JNI_OnLoad` no longer touches
+  `LlamaModel`; its `ctx` field is looked up at the first native call of a model. Guard:
+  `LoaderClassInitDeadlockTest` (a child JVM with the two threads in that order; it hung before).
+- **A chat request naming a function without tools is refused, as `ChatRequest` promises.**
+  `LlamaModel.chat()` forwarded `ChatRequest.withToolChoiceFunction(name)` only together with tools, so
+  a request that named a function and supplied none was answered as if nothing had been asked; llama.cpp
+  refuses a named function no supplied tool has (b12731), and `OpenAiCompatServer` answers such a body
+  `400`. The name is forwarded either way now and the request is an `InvalidRequestException`. Guard:
+  `NullArrayArgumentIntegrationTest.aNamedFunctionWithoutToolsIsRefusedNotIgnored` (answered before).
+- **`toString()` of `ModelParameters` and `NativeServer` no longer prints secrets.** Both render
+  the argument vector, which ends up in log lines and exception messages, and showed the value of
+  `--hf-token` (`ModelParameters.setHfToken`) and of `--api-key` in clear. The value of `--api-key`,
+  `--hf-token` / `-hft` and `--mcp-servers-json` (whose servers may carry an `Authorization` header)
+  is shown as `<redacted>` now (`args.SecretArguments`); `toArray()`, the argument vector the native
+  parser gets, is unchanged. Guards: `ModelParametersTest.testToStringRedactsTheHuggingFaceTokenAndToArrayKeepsIt`,
+  `NativeServerLifecycleTest.toString_redactsTheApiKeyAndTheHuggingFaceToken`, `SecretArgumentsTest`.
+- **A chat prompt that ends with its media is refused instead of ending the process.** A chat
+  template that renders no text after the last message (`{% for m in messages %}{{ m['content'] }}{% endfor %}`)
+  ends the prompt of a message whose last part is an image with the media marker; the server then
+  evaluated an empty text batch after the image (`GGML_ASSERT(batch.size() > 0)` in
+  `server-context.cpp`) -- the engine refused that only for upstream's raw prompt object, not for the
+  rendered chat prompt. Such a request is `JLLAMA_STATUS_INVALID_REQUEST` (`InvalidRequestException`)
+  on the chat, raw-with-messages and stream paths. The server's own routes, which a `NativeServer`
+  serves, asserted the same way at the request of any HTTP client; `patches/0054` refuses such a
+  prompt there with a 400. Guards:
+  `CApiVisionTemplate.AChatPromptThatEndsWithItsMediaIsRefusedAndTheModelGoesOn` and
+  `CApiVisionTemplateServer.AnHttpChatPromptThatEndsWithItsMediaIsRefusedAndTheServerGoesOn`.
+- **A WAV of one sample is refused instead of ending the process** (`patches/0052`). mtmd's helper
+  refused a clip without samples and took one of a single sample, on which `mtmd_tokenize` asserts
+  (`GGML_ASSERT(buf.size() > sizeof(float))`): a one-sample WAV as chat input, in a raw multimodal
+  prompt, as a transcription or as a TTS speaker reference ended the process, for the embedded server
+  at the request of any client. Guards: `CApiAudio.AClipOfOneSampleIsRefusedAndTheModelGoesOn` and
+  `CApiQwen3TtsClone.AReferenceClipOfOneSampleIsTheCallersMistakeAndTheModelGoesOn`.
+- **Stopping a `NativeServer` leaves a quantization of the same process running** (`patches/0053`).
+  Upstream's server frees the llama backend when it stops, and with it ggml's IQ1/IQ2/IQ3 grids: a
+  classic or router server stopped while another thread quantized to an IQ2 type ended the process
+  (SIGSEGV in `iq2_find_best_neighbour_cached`). The embedded server leaves the backend to the host.
+  Guard: `CApiServer.StoppingAnEmbeddedServerLeavesAQuantizationOnAnotherThreadRunning`.
+- **Four checks of the pipeline checked less than they said (review of 2026-11-29).**
+  `merge-native-artifacts.sh` read five of the six columns of `natives.csv`, so `kind` was
+  "module,no" and the rule that a GPU module directory holds its module, the two lists and the BOM
+  and nothing else never ran: a vendor runtime in a module artifact would have been written into
+  `jllama-extras.txt`, which `LlamaLoader` loads (measured with a staging tree of all 23 artifacts;
+  guarded by `buildcheck/tests/test_mergenatives.py`, red before). `verify-patches-applied.sh` looked
+  for each patch's name in the stamp and never compared its SHA-256, which is all `test-source-archive`
+  has for a tree that is no git work tree, and called that tree dirty; it compares the hashes now and
+  says the content was not examined (`test_verifypatches.py`, red before). The Java test jobs'
+  `--min-executed 1800` lay below a run without any model (about 2330 of 2770 executed; 2736 on the
+  Windows job of run 45555863304) and is 2600 now. The "Enable core dumps" steps set `ulimit -c` in
+  a shell of their own, which the test step never saw; the limit is set in the test step.
+  `LlamaParameterProperties` (jqwik) ran in no build -- its name matches none of Surefire's
+  patterns, which now include `*Properties` -- and checked the redacted debug view instead of the
+  request body.
+- **A JSON log line with bytes that are no UTF-8 no longer ends the process.** With
+  `setLogger(LogFormat.JSON, ...)` a line holding part of a multi-byte character -- a token piece of
+  the server's debug lines, a GGUF key cut inside a character -- made `format_log_as_json` throw
+  `type_error 316` on common_log's worker thread, which is `std::terminate` (measured exit 134). The
+  bytes are replaced by U+FFFD as the server's own `safe_json_to_str` does, and the JNI log trampoline
+  lets nothing out of the worker thread (a callback that throws loses its line). Guard:
+  `FormatLogAsJson.InvalidUtf8BecomesAReplacementCharacterAndDoesNotThrow`.
+- **Fine-tuning trains the key and value projections.** Since llama.cpp #28520 (b11304) the attention
+  of a training step reads the keys and values of the step itself only when one micro-batch is the
+  whole context; otherwise it reads them back from the KV cache, through which no gradient flows.
+  llama.cpp caps the batch at the context it is asked for before it rounds the context up to a
+  multiple of 256, so `LlamaTrainer` / `jllama_finetune` with an `nCtx` of 64 trained with a batch of 64
+  in a context of 256, and with the native defaults (a micro-batch of 512) every context but 256 and 512
+  did the same: `attn_k` and `attn_v` stayed as they were unless the context asked for was 256 or 512 (measured on
+  the random llama model; llama.cpp logged "the K and V projections will not receive gradients"). The
+  trainer now passes the rounded context (an `nCtx` of 0 as the model's trained context, read from the
+  GGUF, which also means that llama.cpp's memory fit no longer lowers an automatic context) and makes it
+  the batch and the micro-batch a caller leaves unset -- what upstream's own example runs (`-c 512 -b 512
+  -ub 512`). That needs memory in proportion to the context squared; a smaller `nUbatch` needs less and
+  leaves the two projections as they were. The token embedding is still not trained: llama.cpp leaves
+  it out on purpose (TODO.md; the disabled `CApi.DISABLED_FinetuneTrainsEveryWeightIncludingTheTokenEmbedding`
+  checks it on demand).
+- **A fine-tuning batch that does not divide the context is refused instead of ending the process.**
+  `llama_opt_init` asserts that the batch divides the context and the micro-batch the batch
+  (`GGML_ASSERT`). With the old defaults (a batch of the asked context, at most 2048, and a micro-batch of
+  at most 512, in the context rounded up to a multiple of 256) only these `nCtx` trained: up to 256 the
+  divisors of 256, then 512, the multiples of 512 up to 2048, and above 2048 a context that rounds up to a
+  multiple of 2048. Every other ended the process -- 100 (a batch of 100 in a context of 256), 300 (a batch
+  of 300 in a context of 512), 768 (a micro-batch of 512 in a batch of 768) --, and so did an `nBatch` of 100
+  in a context of 512. The new defaults divide by construction; sizes a caller sets are checked
+  against the loaded context's own (`llama_n_batch` / `llama_n_ubatch`, so a non-causal model's rules
+  apply) and refused by name before training. A negative `nCtx` is refused too.
+- **A model with a fused `attn_qkv` weight trains instead of ending the process, and so does every graph
+  whose gradient arrives transposed (`patches/0049`).** ggml's backward of TRANSPOSE and PERMUTE hands its
+  source a transposed view of its gradient, and the kernels and backward cases that read gradients
+  assume rows: ACC (the backward of VIEW) and ADD aborted while the step was computed, CONCAT, SET, ACC,
+  CONT, CPY, SCALE and the NEG of a SUB's second gradient while the backward graph was built. A llama-architecture GGUF with `attn_qkv` reached the
+  first as soon as the trainer trained K and V (its value heads are a view of the QKV product, which the
+  attention transposes). ggml now stores every gradient contiguous; `0044`'s walk, which refused the
+  build-time cases since b12835, no longer needs to. `CApiTrainer.AModelWithAFusedQkvWeightTrainsItsProjections`
+  and `CApiTrainer.AGradientThatArrivesTransposedOrPermutedIsComputedRight` (twelve graphs whose gradients
+  are held to finite differences of the loss; eight of them aborted without the patch, at six
+  assertions, among them a PERMUTE of a 3-D tensor that keeps its first axis, the shape of attention's
+  heads, whose gradient has contiguous rows and is not contiguous; four are controls, one of them
+  upstream's subtracting branch of `ggml_sub_or_set`).
+- **A training step that fails ends the run with its reason (`patches/0050`).** A step whose compute
+  buffers did not fit in memory ended the process (`ggml_opt_alloc` ignored the failed allocation, and a
+  failed output buffer was a `GGML_ABORT`), so did gradients and an optimizer state that did not fit
+  (`ggml_opt_build` ignored that allocation too, and `ggml_graph_reset` asserted on the missing
+  accumulators -- for a real model the likelier one: AdamW keeps three times the trainable F32 weights),
+  a batch the memory could not take ended the epoch silently as if it had trained, and an encoder (BERT)
+  was a null dereference. Each is now an error (`LlamaException`, `JLLAMA_STATUS_ERROR`): "fine-tuning
+  failed: not enough memory for the compute buffers of a training step of <n> tokens ...", "... for the
+  gradients and the optimizer state of the trainable weights ...", "cannot train this model: it keeps no
+  KV cache (an encoder)". With static graphs `ggml_opt_alloc` refuses buffers `ggml_opt_init` could not
+  allocate before it resets the accumulators of a period of several steps (which asserted on them), and
+  the static buffers are allocated all or none: a backend whose buffers have a maximum size (Vulkan,
+  Metal, OpenCL, SYCL) allocates in chunks, and a failure part way left the tensors placed so far in the
+  freed chunks, which the next try skipped as allocated. Before the first step, the trainer reports a
+  training graph `llama_opt_init` cannot reserve ("fine-tuning failed: could not prepare the training graph
+  of <n> tokens (...)", where an exception skipped the trainer's cleanup) and a context it cannot create
+  ("failed to create the training context of <n> tokens (batch <b>, ubatch <u>) ...", which read "failed to
+  load model for training"). `CApiTrainer.ATrainingStepThatDoesNotFitInMemoryFailsTheRun`,
+  `CApiTrainer.AnOptimizerStateThatDoesNotFitInMemoryFailsTheRun`,
+  `CApiTrainer.ATrainingGraphOrContextThatDoesNotFitInMemoryFailsTheRunByName`,
+  `CApiTrainer.StaticGraphsWhoseBuffersDoNotFitAreRefusedByGgmlOptAlloc` (Linux, each under an
+  address-space limit, skipped where the limit does not take: qemu-user ignores it),
+  `CApiTrainer.AStaticAllocationThatFailsPartWayLeavesNoTensorInAFreedBuffer` (a buffer type of 1 MB
+  buffers whose n-th allocation fails) and `CApiTrainer.AnEncoderIsRefusedAndTheProcessGoesOn`.
+- **A CPU work buffer that cannot be allocated is not freed twice (`patches/0051`).** The CPU backend grows
+  its work buffer with `delete[]` and `new[]`, which throws `std::bad_alloc`; the throw left the pointer
+  at the deleted buffer, and the next compute and the backend's free wrote into and deleted it again
+  ("double free or corruption"). The trainer catches the exception and frees its context, so a step
+  whose work buffer did not fit ended the process there. The pointer is reset before the allocation.
+  `CApiTrainer.ACpuWorkBufferThatCannotBeAllocatedIsNotFreedTwice` (Linux: a Q8_0 matmul whose work
+  buffer does not fit under an address-space limit; aborts without the patch).
+- **A training configuration the trainer cannot run is refused instead of ending the process.** A learning
+  rate of 0 or below ended the process at the first optimizer step (`GGML_ASSERT(opt_pars.adamw.alpha > 0.0f)` in
+  `ggml_opt_eval`), and so did a weight decay outside [0, 1]; a negative `nBatch` or `nUbatch` counted as unset, an `nCtx` whose
+  rounding to a multiple of 256 overflows kept the unrounded value, both corpora were accepted (the file
+  won), and neither was reported only after the model had loaded, as a corpus of too few tokens. `jllama_finetune` refuses each by name, and
+  `TrainingParameters` those of its fields before the native trainer runs: a learning rate that is not a finite number above 0, an `lrMin` or `decayEpochs` that is
+  not finite, a weight decay outside [0, 1], an `nCtx` outside [0, 2147483392], a negative `nBatch` or
+  `nUbatch`, a `valSplit` outside [0, 1), fewer than one epoch, an optimizer other than AdamW (0) or SGD
+  (1), both `training_text` and `training_file`, or neither. `CApi.FinetuneRefusesAConfigurationItCannotRunAndTheProcessGoesOn`
+  (an abort without the check), `TrainParams.AConfigurationTheTrainerCannotRunIsRefusedByName` and
+  `TrainingParametersTest`.
 - **The MSVC build of llama compiles again.** llama.cpp b12669's target quantizer reads a `constexpr`
   local of its function in a constant expression inside a lambda, which GCC and clang accept and MSVC
   14.52 refuses (`C2131`); `build-windows-x86_64-msvc` and its Java suite failed in run 45233019300.
