@@ -1490,6 +1490,20 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A quantization while another thread loads a model no longer loops llama's logger.** The quantizer makes
+  the engine's logger llama's logger, forwarding to the logger it finds; inside a load's fit scope that is
+  the fit's (patches/0041), which forwards back to the engine's, and the next log line went round for good
+  -- the process hung (tail calls) or overflowed its stack, also after the load. A line that comes back to
+  the engine's logger on the same thread now goes on to the logger before it.
+- **An lfm2-d1-omni decision with an image or a clip** is answered again: patches/0054 refused the media the
+  decision code tokenizes alone before it appends the text ("a multimodal prompt must have text after its
+  last media marker"); those two calls skip the check now.
+- **A sleeping model that cannot be woken is no request error on the chat paths**: its file gone, a chat
+  completion, a chat stream, `applyTemplate` and a raw completion with `messages` answered
+  `JLLAMA_STATUS_INVALID_REQUEST` (`InvalidRequestException`, HTTP 400) where a completion answers an error.
+- **`OpenAiCompatServer`**: a rerank answer names the server's model when the request names none, as
+  llama.cpp's does; the completed response of a Responses stream lists its items in the order of their
+  `output_index` (the reasoning item came first even when the text did).
 - **The C++ test build fetches GoogleTest as its release archive** (v1.18.0, pinned by SHA-256, the same tree
   as the commit it was cloned at) instead of cloning it: on the macOS runners the clone failed in two runs in
   a row ("could not read Username for 'https://github.com'") while llama.cpp cloned in the same configure.

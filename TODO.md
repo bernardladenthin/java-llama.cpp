@@ -237,7 +237,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [x] **M8** bug low: 0042 bound errors in tool parameters of specialized parsers throw runtime_error -> HTTP 500 on NativeServer; throw invalid_argument from fail(). Done 2026-11-30: `fail()` throws `std::invalid_argument` (`patches/0042`), so every schema error of the parser is the caller's. `CApiChatTokens.AToolWhoseParameterBoundsAdmitNoValueIsTheCallersFaultOnEveryRoute` over the generator's Hermes-style (automatic parser) and Qwen3-Coder-style (specialized parser) models and the attached server: `tools` and `response_format` were `500` for the specialized parser before, `400` now; the automatic parser and the raw `json_schema` were `400` already.
 - [ ] **M9** nit: exclusiveMinimum with minimum ignored; prefixItems + bad minItems/maxItems accepted; exclusiveMinimum INT64_MAX +1 UB; floor(1e30) cast UB.
 - [ ] **M10** test-gap: Anthropic {"type":"none"}, Responses allowed_tools mode auto untested; of ~20 specialized parsers only MiniCPM5's is exercised with a named tool choice (Qwen3-Coder's until b12998; it honours the choice itself since b12999).
-- [ ] **M11** doc: 0038 header "runs without that type": a throwing ngram-cache constructor ends whole common_speculative_init (draft-simple lost too).
+- [x] **M11** doc: 0038 header "runs without that type": a throwing ngram-cache constructor ends whole common_speculative_init (draft-simple lost too). Done 2026-12-05: the 0038 header and its CLAUDE.md row say the server runs without speculative decoding then (and fails the load with synthetic draft lengths).
 - [ ] 0041 nit: static shared_state destroyed at exit while another thread logs.
 #### J -- JNI (agent 12)
 
@@ -295,7 +295,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **E2** bug: interrupt/free does not cut batched embeddings/rerank (reader next() checks should_stop only after 1 s without result); 150 inputs returned OK 7.85 s after interrupt. Engine loop checking closing per result. Measured.
 - [ ] **E3** bug: calls after interrupt wake sleeping model before checking closing; streaming_request inserts reader after closing check (race); reader_of reads closing outside lock. Measured partly.
 - [ ] **E4** bug (read): free() can hang forever right after load (start_loop writes running=true unlocked; terminate before it lost). Repeat terminate until loop returned flag.
-- [ ] **E5** bug: wake failure on chat paths reported as INVALID_REQUEST (catch-all in parse_oai_chat_params). jllama_engine.cpp:1043-1055. Measured.
+- [x] **E5** bug: wake failure on chat paths reported as INVALID_REQUEST (catch-all in parse_oai_chat_params). jllama_engine.cpp:1043-1055. Measured. Done 2026-12-05: the wake runs before the parse's try; `CApiSleep.ASleepingModelWhoseFileIsGoneIsNotWokenAndAnswersWhenItIsBack` holds the chat, chat-stream, chat-request, template and raw-`messages` paths to `JLLAMA_STATUS_ERROR` naming the file (each `INVALID_REQUEST` before).
 - [x] **E6** bug low: start_attached ignores closing. Done 2026-11-29: `start_attached` refuses an interrupted model with `JLLAMA_STATUS_INTERRUPTED`, checked before and after it takes its user reference (`CApiInterrupt.AnInterruptedModelAttachesNoServer`, red before: the server started).
 - [ ] **E7** doc/test-gap: two threads receiving one task id race on reader; document or serialize.
 - [ ] **E8** nit: embed()/rerank() wake before capability check; interrupt() catch comment misleading.
@@ -794,6 +794,27 @@ item leaves this section once the round is committed. Duplicates across agents p
     headers), i.e. a job of its own after a configure.
   - **FOSSA's "License Compliance" status is red on main** ("26 issues found"), independent of the diff;
     the license gate is the owner's decision (see "License compliance gate").
+  - **Review round of 2026-12-05 (ten agents over main, the patches and TODO.md)** -- fixed in the same
+    branch, each with a test that was red before: a quantization while another thread's load was inside
+    the fit's log scope made the engine's llama logger and the fit's forward to each other for good (a
+    loop with tail calls, else a stack overflow; `CApiConcurrency.AQuantizationWhileAnotherThreadLoadsLeavesTheLlamaLoggerWorking`);
+    `patches/0054` refused every lfm2-d1-omni decision with an image or a clip
+    (`CApiSystemOne.AnLfm2D1OmniDecisionTakesAnImage`); E5 below; `OpenAiCompatServer`'s rerank answer
+    without a request `model` (llama.cpp names the server's); the completed response of a Responses
+    stream listed the reasoning item first even when the text had output_index 0. Open from it:
+    - [ ] **Staged outputs append ~30 bytes to the file name** (`output_file.hpp`, `.jllama-part-<ns>-<n>`):
+      a legal output name of more than ~220 bytes fails quantize, imatrix and (after the whole run) the
+      trainer with ENAMETOOLONG; on Windows the suffix can push a path past MAX_PATH. Bound the staged name.
+    - [ ] **Responses: an unknown content part type, or `input_text` without `text`, is dropped** instead
+      of refused (upstream `convert_responses_to_chatcmpl` answers 400): `ResponsesApiSupport` keeps only
+      parts with a textual `text` or `input_image`.
+    - [ ] **`completeAsync(params, token)`: a future cancelled before its task started leaves the reusable
+      token cancelled** (nothing runs `complete()`'s finally); the next call with that token returns "".
+    - [ ] **`jllama_rpc_server_stop()` is `JLLAMA_STATUS_ERROR` in a C host of a modular build** when it is
+      the first RPC call (it resolves the RPC proc before `load_backend_modules()`); the header calls it a
+      no-op without a serve. Red only in the modular `c_abi` run.
+    - [ ] **A one-sample soundtrack slice of a video** (`mtmd_helper_video_seq::soundtrack_slice` checks
+      only `begin >= end`) reaches `mtmd_tokenize`'s assertion; `patches/0052` covers decoded files only.
 
 - **From the b13016-b13019 bump (2026-12-05)**:
   - **Not run on a device**: Vulkan's coopmat1 flash-attention flip shader for head widths divisible by

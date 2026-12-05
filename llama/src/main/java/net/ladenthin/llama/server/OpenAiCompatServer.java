@@ -534,11 +534,25 @@ public final class OpenAiCompatServer implements AutoCloseable {
         try {
             JsonNode request = requirePostJson(exchange);
             if (request != null) {
-                completeNonStreaming(exchange, request, backend::rerank);
+                completeNonStreaming(exchange, withServerModel(request), backend::rerank);
             }
         } finally {
             exchange.close();
         }
+    }
+
+    /**
+     * The request with the server's model id as its {@code model} when it names none (or no string), as
+     * llama.cpp's rerank answer names the request's model, else the server's
+     * ({@code json_value(request, "model", model_name)}).
+     */
+    private JsonNode withServerModel(JsonNode request) {
+        if (!request.isObject() || request.path("model").isTextual()) {
+            return request;
+        }
+        final ObjectNode copy = ((ObjectNode) request).deepCopy();
+        copy.put("model", config.getModelId());
+        return copy;
     }
 
     /**
