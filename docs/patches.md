@@ -60,7 +60,7 @@ match a binary to this page.
 | 0048 | [`0048-server-a-named-tool-choice-reaches-every-chat-format-and-route.patch`](#0048-server-a-named-tool-choice-reaches-every-chat-format-and-routepatch) | server : a named tool choice reaches every chat format and every route | 2 | 3 |
 | 0049 | [`0049-ggml-every-gradient-the-backward-pass-stores-is-contiguous.patch`](#0049-ggml-every-gradient-the-backward-pass-stores-is-contiguouspatch) | ggml : every gradient the backward pass stores is contiguous | 1 | 4 |
 | 0050 | [`0050-llama-a-training-step-that-fails-ends-the-epoch-with-its-reason.patch`](#0050-llama-a-training-step-that-fails-ends-the-epoch-with-its-reasonpatch) | llama : a training step that fails ends the epoch with its reason | 4 | 18 |
-| 0051 | [`0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twice.patch`](#0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twicepatch) | ggml-cpu : a work buffer that cannot be allocated is not freed twice | 1 | 1 |
+| 0051 | [`0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twice.patch`](#0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twicepatch) | ggml-cpu : a work buffer that cannot be allocated is not freed twice | 1 | 2 |
 | 0052 | [`0052-mtmd-helper-an-audio-clip-of-fewer-than-two-samples-is-refused.patch`](#0052-mtmd-helper-an-audio-clip-of-fewer-than-two-samples-is-refusedpatch) | mtmd-helper : an audio clip of fewer than two samples is refused, not asserted on | 1 | 1 |
 | 0053 | [`0053-server-an-embedded-server-leaves-the-hosts-backend-alone-when-it-stops.patch`](#0053-server-an-embedded-server-leaves-the-hosts-backend-alone-when-it-stopspatch) | server : an embedded server leaves the host's backend alone when it stops | 1 | 2 |
 | 0054 | [`0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refused.patch`](#0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refusedpatch) | server : a multimodal prompt that ends with its media is refused, not asserted on | 1 | 3 |
@@ -1726,20 +1726,30 @@ ggml_backend_cpu_graph_compute (ggml/src/ggml-cpu/ggml-cpu.cpp) grows its work b
 not return NULL, it throws std::bad_alloc, so the check is dead and the throw left work_data pointing at the buffer
 just deleted: the next compute on the backend wrote into it, and ggml_backend_cpu_free deleted it a second time
 (glibc: "double free or corruption", the process ends). A caller that catches the exception reaches both --
-java-llama.cpp's trainer does, and unwinding out of it frees the context and with it the backend. The pointer and
-the size are reset before the allocation, so a failed one leaves an empty buffer, which the next compute grows
-again.
+java-llama.cpp's trainer does, and unwinding out of it frees the context and with it the backend.
+
+The buffer is allocated with a nothrow new[], the pointer and the size are reset from its result, and the
+std::bad_alloc callers catch is thrown afterwards, so a failed allocation leaves an empty buffer, which the next
+compute grows again. The first form of this patch stored nullptr and 0 before a plain new[]; GCC 15 drops those
+stores (-fassume-sane-operators-new-delete, on by default since GCC 15, lets it assume the operator reads no memory,
+and it then treats the stores as dead although the exception path observes them), so the defect stayed in every
+build with GCC 15 -- measured in Ubuntu 26.04 (GCC 15.2.0): the stores are gone from the object code, and the
+sequence below ends with "double free or corruption (!prev)"; with -fno-assume-sane-operators-new-delete they are
+there. The nothrow form needs no store before a call that can throw. Throwing keeps the behaviour callers had
+(the compute status of a training step is dropped by ggml_opt_eval, so a returned GGML_STATUS_ALLOC_FAILED would
+let a run go on with a step that was not computed).
 
 Rare for a training graph of F32 weights, whose work buffers are small; a graph that converts large activations
 (a quantized weight times F32 activations, which it quantizes there) needs one of their size.
 
 Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiTrainer.ACpuWorkBufferThatCannotBeAllocatedIsNotFreedTwice
 (Linux: a Q8_0 matmul whose work buffer does not fit under an address-space limit, the std::bad_alloc caught, a
-small graph computed and the backend freed; a SIGABRT of the child without the patch; skipped where the limit does
-not take).
+small graph computed and the backend freed; a SIGABRT of the child without the patch, and with its first form
+under GCC 15; skipped where the limit does not take).
 
 Drop-check on every bump: read ggml_backend_cpu_graph_compute in ggml/src/ggml-cpu/ggml-cpu.cpp -- once a failed
-allocation of the work buffer no longer leaves work_data pointing at the deleted one, drop the patch.
+allocation of the work buffer no longer leaves work_data pointing at the deleted one (with GCC 15 too), drop the
+patch.
 ```
 
 ## 0052-mtmd-helper-an-audio-clip-of-fewer-than-two-samples-is-refused.patch

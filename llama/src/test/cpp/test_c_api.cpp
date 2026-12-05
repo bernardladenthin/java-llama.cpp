@@ -5042,7 +5042,7 @@ TEST(CApiImageCap, AQwenVlImageIsCappedAtTheDefaultTokensUnlessTheOptionRaisesIt
     ASSERT_FALSE(text.empty());
     ASSERT_FALSE(mmproj.empty());
     const std::string image = base64_of(bmp_solid(1504, 1504, {200, 40, 90}));
-    const std::string small = base64_of(bmp_solid(64, 64, {200, 40, 90}));
+    const std::string small_image = base64_of(bmp_solid(64, 64, {200, 40, 90}));
     const auto evaluated = [&](const std::vector<std::string> &extra, const std::string &picture) {
         std::vector<std::string> args = {"--mmproj", mmproj, "-c", "4096", "-b", "4096", "-ub", "1024"};
         args.insert(args.end(), extra.begin(), extra.end());
@@ -5079,9 +5079,9 @@ TEST(CApiImageCap, AQwenVlImageIsCappedAtTheDefaultTokensUnlessTheOptionRaisesIt
     // A minimum above the default cap is lowered to it (set_default_max_tokens clamps image_min_pixels; b13012
     // scaled the small image up to the 2209 tokens asked for) unless the maximum is raised with it. A 64-pixel
     // image scaled to 2116 or 2209 tokens is a whole square either way (46 or 47 a side).
-    const int floor_alone = evaluated({"--image-min-tokens", "2209"}, small);
-    const int floor_at_cap = evaluated({"--image-min-tokens", "2116"}, small);
-    const int floor_raised = evaluated({"--image-min-tokens", "2209", "--image-max-tokens", "2209"}, small);
+    const int floor_alone = evaluated({"--image-min-tokens", "2209"}, small_image);
+    const int floor_at_cap = evaluated({"--image-min-tokens", "2116"}, small_image);
+    const int floor_raised = evaluated({"--image-min-tokens", "2209", "--image-max-tokens", "2209"}, small_image);
     EXPECT_EQ(floor_alone, floor_at_cap) << "a 64-pixel image scaled up to the cap, not to the floor";
     EXPECT_EQ(floor_raised - floor_at_cap, 2209 - 2116) << "and to the floor once the maximum allows it";
     std::error_code ignored;
@@ -14245,12 +14245,12 @@ TEST(CApiBert, ADenseProjectionMapsTheEmbeddingToItsOutputWidth) {
     // Until then the tensor was one too many and the model did not load. The two models below share
     // every other weight, so the projected rows are the plain rows times W -- the pooled ones then
     // normalized again, as the server normalizes every pooled row (embd_normalize 2).
-    constexpr int OUT = 24;
+    constexpr int out_width = 24;
     const std::string plain_path = write_tiny_bert_gguf(false, 2, "jllama-bert-plain");
-    const std::string dense_path = write_tiny_bert_gguf(false, 2, "jllama-bert-dense", nullptr, OUT);
+    const std::string dense_path = write_tiny_bert_gguf(false, 2, "jllama-bert-dense", nullptr, out_width);
     ASSERT_FALSE(plain_path.empty());
     ASSERT_FALSE(dense_path.empty());
-    // W as the file stores it: ne0 = 32 (the input), ne1 = OUT; out[j] = sum_i W[j * 32 + i] * in[i]
+    // W as the file stores it: ne0 = 32 (the input), ne1 = out_width; out[j] = sum_i W[j * 32 + i] * in[i]
     std::vector<float> w;
     {
         ggml_context *data = nullptr;
@@ -14261,14 +14261,14 @@ TEST(CApiBert, ADenseProjectionMapsTheEmbeddingToItsOutputWidth) {
         ASSERT_NE(t, nullptr);
         ASSERT_EQ(t->type, GGML_TYPE_F32);
         ASSERT_EQ(t->ne[0], 32);
-        ASSERT_EQ(t->ne[1], OUT);
-        w.assign(static_cast<const float *>(t->data), static_cast<const float *>(t->data) + 32 * OUT);
+        ASSERT_EQ(t->ne[1], out_width);
+        w.assign(static_cast<const float *>(t->data), static_cast<const float *>(t->data) + 32 * out_width);
         gguf_free(g);
         ggml_free(data);
     }
     const auto project = [&](const json &row) {
-        std::vector<double> out(OUT, 0.0);
-        for (int j = 0; j < OUT; ++j) {
+        std::vector<double> out(out_width, 0.0);
+        for (int j = 0; j < out_width; ++j) {
             for (int i = 0; i < 32; ++i) {
                 out[j] += static_cast<double>(w[static_cast<size_t>(j) * 32 + i]) * row.at(i).get<double>();
             }
@@ -14285,12 +14285,12 @@ TEST(CApiBert, ADenseProjectionMapsTheEmbeddingToItsOutputWidth) {
         Owned meta;
         ASSERT_EQ(jllama_model_meta(dense, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
         EXPECT_EQ(json::parse(meta.str()).value("n_embd", 0), 32) << meta.str();
-        EXPECT_EQ(json::parse(meta.str()).value("n_embd_out", 0), OUT) << meta.str();
+        EXPECT_EQ(json::parse(meta.str()).value("n_embd_out", 0), out_width) << meta.str();
         Owned plain_meta;
         ASSERT_EQ(jllama_model_meta(plain, &plain_meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
         EXPECT_EQ(json::parse(plain_meta.str()).value("n_embd_out", 0), 32) << plain_meta.str();
         const std::vector<std::string> plain_rows = embedding_rows(plain, text, 32);
-        const std::vector<std::string> dense_rows = embedding_rows(dense, text, OUT);
+        const std::vector<std::string> dense_rows = embedding_rows(dense, text, out_width);
         ASSERT_EQ(plain_rows.size(), dense_rows.size());
         ASSERT_FALSE(plain_rows.empty());
         const bool pooled = std::string(pooling) != "none";
@@ -14307,8 +14307,8 @@ TEST(CApiBert, ADenseProjectionMapsTheEmbeddingToItsOutputWidth) {
                 }
             }
             const json got = json::parse(dense_rows[r]);
-            ASSERT_EQ(got.size(), static_cast<size_t>(OUT));
-            for (int j = 0; j < OUT; ++j) {
+            ASSERT_EQ(got.size(), static_cast<size_t>(out_width));
+            for (int j = 0; j < out_width; ++j) {
                 EXPECT_NEAR(got.at(j).get<double>(), expected[j], 1e-4) << "row " << r << ", column " << j;
             }
         }
@@ -19041,12 +19041,12 @@ TEST(CApiTrainer, ACpuWorkBufferThatCannotBeAllocatedIsNotFreedTwice) {
             ggml_free(ctx);
             return threw ? 1 : status == GGML_STATUS_SUCCESS ? 0 : 2;
         };
-        const int small = matmul(16, false);
+        const int first = matmul(16, false);
         const int large = matmul(4 * 1024 * 1024, true);
         const int again = matmul(16, false);
         ggml_backend_free(backend);
-        std::fprintf(stderr, "small %d, large %d, again %d, freed\n", small, large, again);
-        std::_Exit(small == 0 && large == 1 && again == 0 ? 0 : 1);
+        std::fprintf(stderr, "small %d, large %d, again %d, freed\n", first, large, again);
+        std::_Exit(first == 0 && large == 1 && again == 0 ? 0 : 1);
     };
     EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "small 0, large 1, again 0, freed");
 }

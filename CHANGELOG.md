@@ -1490,6 +1490,19 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A CPU work buffer that cannot be allocated is not freed twice in a GCC 15 build either
+  (`patches/0051`).** The patch reset the work buffer's pointer and size before a plain `new[]`, so that a
+  `std::bad_alloc` the trainer catches did not leave the pointer at the deleted buffer. GCC 15 drops those
+  stores (`-fassume-sane-operators-new-delete`, its default), and in a build with it the next compute wrote
+  into the freed buffer and freeing the backend ended the process with "double free or corruption" -- found
+  by the first CI run on GitHub's Ubuntu 26.04 runner image (GCC 15.2), where
+  `CApiTrainer.ACpuWorkBufferThatCannotBeAllocatedIsNotFreedTwice` failed, and reproduced in an Ubuntu 26.04
+  container. The buffer now comes from a nothrow `new[]`, the pointer is set from its result and the
+  exception is thrown afterwards. The shipped Linux natives are built with GCC 14 (manylinux_2_28), the other
+  platforms with clang or MSVC, so no published library carried it; a build from source with GCC 15 did.
+- **The C++ tests compile on Windows again**: three tests named a variable `small` or `OUT`, which the
+  Windows headers define as macros (`rpcndr.h`, `minwindef.h`); both Windows C++ jobs failed to compile
+  `test_c_api.cpp`.
 - **A build from a shallow llama.cpp clone names the pinned number in its build info, and is held to the
   pinned commit.** A shallow clone's commit count is its depth: built with
   `-DFETCHCONTENT_SOURCE_DIR_LLAMA.CPP=<git clone --depth 1>` (patched with
