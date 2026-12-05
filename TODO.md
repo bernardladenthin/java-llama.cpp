@@ -278,7 +278,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [x] **Ld14** nit: opt-in notice printed twice per load (selectModules twice). Done 2026-11-29: `selectModules` prints nothing; the load names the left-out opt-in modules once (`optInModulesLeftOut`; `LlamaLoaderTest.selectingTheModulesPrintsNothingAndTheOptInModulesLeftOutAreNamedOnce`, red before).
 #### Jc -- Java core API (agent 17)
 
-- [ ] **Jc1** bug: withContinueFinalMessage fails every chat request (add_generation_prompt defaults true; no field). Add ADD_GENERATION_PROMPT (OAI_LAYER), continuation setters write false; model test. Measured.
+- [x] **Jc1** bug: withContinueFinalMessage fails every chat request (add_generation_prompt defaults true; no field). Add ADD_GENERATION_PROMPT (OAI_LAYER), continuation setters write false; model test. Measured. Done 2026-12-05: `RequestField.ADD_GENERATION_PROMPT` (OAI_LAYER), `withAddGenerationPrompt`, and every continuation setter writes `add_generation_prompt: false` (`InferenceParametersTest.continuingTheFinalMessageTurnsTheGenerationPromptOff`, red before). Not yet run: the model-backed chat test and the C++ wire-contract test for the new key (CI runs both).
 - [x] **Jc2** bug upstream: --dry-sequence-breaker static defaults_cleared (arg.cpp:2203) -> second load keeps defaults. Patch + C++ test parsing twice. Measured. Done 2026-12-05: `patches/0064` keeps the cleared state in the parse's parameters (`dry_sequence_breakers_set`); `DrySequenceBreakers.EveryParseReplacesTheDefaultsWithTheBreakersItNames` was red from the second parse on.
 - [x] **Jc3** bug: setOverrideKv / setLogitBias / setDrySequenceBreaker replace previous (putString); override-kv CSV split on comma in str: value. appendCsvValue for --override-kv; repeated-option support for -l and breaker. Measured. Done 2026-12-05: `setLogitBias` and `setDrySequenceBreaker` add an option per call (`CliParameters.appendRepeated`, rendered once per value), `setOverrideKv` appends a CSV field (quoted when it holds a comma, so a `str` value with a comma stays one override); `ModelParametersExtendedTest` `everyLogitBiasIsAnOptionOfItsOwn`, `everyDrySequenceBreakerIsAnOptionOfItsOwn`, `everyOverrideKvIsKeptAndAStringValueWithACommaStaysOneOverride`, each red before.
 - [ ] **Jc4** bug: typed chat API drops reasoning_content (ChatResponseParser, ChatMessage, ParameterJsonSerializer) -> next round prompt differs; ChatMessage.assistantToolCalls doc calls content "optional reasoning text".
@@ -813,6 +813,15 @@ item leaves this section once the round is committed. Duplicates across agents p
     - [ ] **`jllama_rpc_server_stop()` is `JLLAMA_STATUS_ERROR` in a C host of a modular build** when it is
       the first RPC call (it resolves the RPC proc before `load_backend_modules()`); the header calls it a
       no-op without a serve. Red only in the modular `c_abi` run.
+    - **Where to resume (session stopped for budget, 2026-12-05):** PR bernardladenthin/java-llama.cpp#642's
+      CI was still running for the last push; check its result first (the macOS googletest archive, the
+      aarch64 shell-tool race and the Windows RPC port fix were not yet seen green in CI). Deferred from the
+      review round, in this order: E4 (free() can hang right after a load; a test seam in the worker plus a
+      repeated terminate), B2 (`--spec-draft-n-max 0` with a draft aborts; refuse at load, death test), L8
+      (Windows reserved slot names), the staged-output name length above, the Responses content-part
+      refusal above, the doc items S5/S6/S7/C8/Jc9, then the remaining "todo-feasible" items of the review
+      (L1, C1, R2, B1, B4, O1, O2, S1, G2, F2, P3 are rated high). The review workflow's agents for
+      todo-3/todo-4 and docs-tests had not reported; rerun them on a later state rather than resuming.
     - [ ] **A one-sample soundtrack slice of a video** (`mtmd_helper_video_seq::soundtrack_slice` checks
       only `begin >= end`) reaches `mtmd_tokenize`'s assertion; `patches/0052` covers decoded files only.
 

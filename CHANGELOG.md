@@ -1490,6 +1490,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **`InferenceParameters.withContinueFinalMessage` works**: llama.cpp refuses a continuation next to a
+  generation prompt, which is on by default, so every chat request with it failed. The continuation setters
+  now also write `add_generation_prompt: false`; `withAddGenerationPrompt(boolean)` sets it on its own.
 - **A quantization while another thread loads a model no longer loops llama's logger.** The quantizer makes
   the engine's logger llama's logger, forwarding to the logger it finds; inside a load's fit scope that is
   the fit's (patches/0041), which forwards back to the engine's, and the next log line went round for good
