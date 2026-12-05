@@ -13,6 +13,7 @@
 #include "chat.h"
 #include "common.h"
 #include "llama.h"
+#include "log.h"
 #include "mtmd-helper.h"
 #include "mtmd.h"
 #include "sampling.h"
@@ -23,6 +24,46 @@
 #include <vector>
 
 namespace jllama_tts {
+
+namespace {
+// The first error line libmtmd or its helper logged on this thread while a synthesis runs, or nullptr
+// outside one. A pipeline's refusal (b13013's limits: "the utterance has 3597 frames, at most 2048 are
+// allowed, split the text or raise the speed") reaches the engine as a bare failure of the call; the line
+// is the reason, which engine_synthesize appends to its own message. The first and not the last: the
+// callers on the way out log their own failure after it ("encode failed (gen_wav)").
+thread_local std::string *t_mtmd_error = nullptr;
+
+// libmtmd's logger: what the server sets (common_log_default_callback, so that the lines reach common_log
+// and a host's log sink -- without it a process that only speaks printed them to stderr), keeping the
+// error lines of a running synthesis.
+void mtmd_log_keeping_the_error(enum ggml_log_level level, const char *text, void *user_data) {
+    if (t_mtmd_error != nullptr && level == GGML_LOG_LEVEL_ERROR && text != nullptr) {
+        std::string kept(text);
+        while (!kept.empty() && (kept.back() == '\n' || kept.back() == '\r')) {
+            kept.pop_back();
+        }
+        if (!kept.empty() && t_mtmd_error->empty()) {
+            *t_mtmd_error = kept;
+        }
+    }
+    common_log_default_callback(level, text, user_data);
+}
+
+class mtmd_error_scope {
+  public:
+    mtmd_error_scope() : previous_(t_mtmd_error) { t_mtmd_error = &kept_; }
+    ~mtmd_error_scope() { t_mtmd_error = previous_; }
+    mtmd_error_scope(const mtmd_error_scope &) = delete;
+    mtmd_error_scope &operator=(const mtmd_error_scope &) = delete;
+    const std::string &text() const { return kept_; }
+
+  private:
+    std::string *previous_;
+    std::string kept_;
+};
+} // namespace
+
+void install_mtmd_logger() { mtmd_helper_log_set(mtmd_log_keeping_the_error, nullptr); }
 
 struct tts_engine {
     common_init_result_ptr init;
@@ -47,6 +88,7 @@ struct tts_engine {
 tts_engine *engine_init(const std::string &model_path, const std::string &mmproj_path, int n_gpu_layers, int n_threads,
                         std::string &err) {
     llama_backend_init();
+    install_mtmd_logger();
 
     // Owned until it is handed out: common_chat_templates_init below throws on a template it cannot parse
     // (as may an allocation), after the backbone, its context and the projector were loaded, and a raw
@@ -115,8 +157,9 @@ bool engine_supports_speaker_reference(const tts_engine *engine) {
     return engine != nullptr && engine->speaker_reference;
 }
 
-bool engine_synthesize(tts_engine *engine, const std::string &text, const synthesis_options &options,
-                       std::vector<uint8_t> &out_wav, std::string &err, bool *request_fault) {
+namespace {
+bool synthesize(tts_engine *engine, const std::string &text, const synthesis_options &options,
+                std::vector<uint8_t> &out_wav, std::string &err, bool *request_fault) {
     const std::string &speaker_reference_path = options.speaker_reference_path;
     const std::string &lang = options.lang;
     const std::string &voice = options.voice;
@@ -378,6 +421,17 @@ bool engine_synthesize(tts_engine *engine, const std::string &text, const synthe
 
     out_wav = pcm_to_wav16_bytes(audio, sample_rate, engine->channels);
     return true;
+}
+} // namespace
+
+bool engine_synthesize(tts_engine *engine, const std::string &text, const synthesis_options &options,
+                       std::vector<uint8_t> &out_wav, std::string &err, bool *request_fault) {
+    mtmd_error_scope reason;
+    const bool ok = synthesize(engine, text, options, out_wav, err, request_fault);
+    if (!ok && !reason.text().empty() && err.find(reason.text()) == std::string::npos) {
+        err += " (" + reason.text() + ")";
+    }
+    return ok;
 }
 
 void engine_free(tts_engine *engine) {

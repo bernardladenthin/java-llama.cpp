@@ -1776,6 +1776,58 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
+     * The least number of tokens an image may take ({@code --image-min-tokens}). Read only by vision
+     * projectors with a dynamic resolution (Qwen-VL and the others llama.cpp resizes by pixel count);
+     * a fixed-size projector ignores it. Unset, the projector's own minimum applies.
+     *
+     * @param tokens the minimum number of tokens per image; must be positive
+     * @return this builder
+     * @throws IllegalArgumentException if {@code tokens} is not positive
+     */
+    public ModelParameters setImageMinTokens(int tokens) {
+        return putScalar(ModelOption.IMAGE_MIN_TOKENS, requirePositiveTokens("image-min-tokens", tokens));
+    }
+
+    /**
+     * The most tokens an image may take ({@code --image-max-tokens}). Read only by vision projectors
+     * with a dynamic resolution; a larger image is scaled down to fit. Since llama.cpp b13013 (#33377)
+     * most such projectors cap an image at a default below what the model itself supports -- for the
+     * Qwen-VL family 2116 tokens (46 by 46 merged patches) instead of the model's 4096 -- because the
+     * projector reserves its compute buffer for the largest image once, at load; the load then logs
+     * "image max tokens is capped to ... by default, the model supports up to ...". A larger value here
+     * gives large images their full resolution back, at the cost of that buffer. On a model that needs
+     * non-causal attention over an image, the server lowers the value to fit one ubatch
+     * ({@link #setUbatchSize(int)}).
+     *
+     * @param tokens the maximum number of tokens per image; must be positive
+     * @return this builder
+     * @throws IllegalArgumentException if {@code tokens} is not positive
+     */
+    public ModelParameters setImageMaxTokens(int tokens) {
+        return putScalar(ModelOption.IMAGE_MAX_TOKENS, requirePositiveTokens("image-max-tokens", tokens));
+    }
+
+    /**
+     * The most image tokens encoded in one batch ({@code --mtmd-batch-max-tokens}, server only). Several
+     * images of one request are encoded together up to this many tokens; unset, llama.cpp's default
+     * applies.
+     *
+     * @param tokens the maximum number of image tokens per encoder batch; must be positive
+     * @return this builder
+     * @throws IllegalArgumentException if {@code tokens} is not positive
+     */
+    public ModelParameters setMtmdBatchMaxTokens(int tokens) {
+        return putScalar(ModelOption.MTMD_BATCH_MAX_TOKENS, requirePositiveTokens("mtmd-batch-max-tokens", tokens));
+    }
+
+    private static int requirePositiveTokens(String option, int tokens) {
+        if (tokens <= 0) {
+            throw new IllegalArgumentException("Invalid " + option + " value: " + tokens + " (must be positive)");
+        }
+        return tokens;
+    }
+
+    /**
      * Interval between the text timestamps interleaved into a decoded video (upstream
      * {@code --video-timestamp-interval}, llama.cpp b10647; default 5000&nbsp;ms).
      *

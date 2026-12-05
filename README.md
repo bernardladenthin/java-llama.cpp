@@ -12,7 +12,7 @@
 **Build:**  
 ![Java 8+](https://img.shields.io/badge/Java-8%2B-informational)  
 ![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Android-lightgrey)  
-[![llama.cpp b13012](https://img.shields.io/badge/llama.cpp-%23b13012-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b13012)  
+[![llama.cpp b13015](https://img.shields.io/badge/llama.cpp-%23b13015-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b13015)  
 [![JPMS](https://img.shields.io/badge/JPMS-modular%20JAR-25A162)](https://openjdk.org/projects/jigsaw/)  
 ![JUnit](https://img.shields.io/badge/tested%20with-JUnit6-25A162)  
 [![JSpecify](https://img.shields.io/badge/JSpecify-1.0.1%20%40NullMarked-25A162)](https://jspecify.dev)  
@@ -708,6 +708,16 @@ The same multipart `messages[].content` shape works through `ChatRequest` and th
 OpenAI-compatible `/v1/chat/completions` server. For a strictly CPU-only run, use
 `setDevices("none").setMmprojOffload(false)` in addition to `setGpuLayers(0)`; projector offload
 has its own upstream default.
+
+**How many tokens an image costs.** A projector with a dynamic resolution (Qwen-VL and the others
+llama.cpp resizes by pixel count) scales an image to fit its token budget; a fixed-size one (SmolVLM,
+LLaVA) ignores the budget. Since llama.cpp b13013 most of the former cap an image below what the model
+supports, because the projector reserves its compute buffer once, at load, for the largest image it
+takes -- the Qwen-VL family at 2116 tokens (46 by 46 merged patches) where the model's own limit is
+4096, and the load logs "image max tokens is capped to 2116 by default". `setImageMaxTokens(int)`
+(`--image-max-tokens`) raises the budget again, at the cost of that buffer; `setImageMinTokens(int)`
+sets the floor (Qwen-VL logs a recommendation of 1024 for grounding tasks), and
+`setMtmdBatchMaxTokens(int)` how many image tokens the server encodes at once.
 
 On a multi-GPU host the projector can be placed independently of the weights with
 `setMmprojDevice("CUDA1")` (llama.cpp `--mmproj-device`, added upstream in b10541). Exactly one

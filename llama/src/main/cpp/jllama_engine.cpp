@@ -22,6 +22,7 @@
 #include "jllama_engine.hpp"
 #include "json_helpers.hpp"
 #include "rpc_support.hpp"
+#include "tts_engine.h" // install_mtmd_logger
 #include "numeric_locale.hpp"
 #include "output_file.hpp"
 #include "gguf_file_check.hpp"
@@ -894,6 +895,9 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
         loaded = jctx->server.load_model(params);
         load_error_suffix = load_error.suffix();
     }
+    // A load with a projector set libmtmd's logger to common_log_default_callback; the TTS engine's points
+    // at the same target and keeps a synthesis' error lines (tts_engine.h)
+    jllama_tts::install_mtmd_logger();
     if (progress_relay != nullptr) {
         progress_relay->active.store(false);
     }

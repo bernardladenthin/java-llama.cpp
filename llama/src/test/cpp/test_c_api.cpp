@@ -4780,6 +4780,37 @@ std::vector<uint8_t> bmp_1x2(int32_t height, const std::array<uint8_t, 3> &first
     return b;
 }
 
+// A 24-bit BMP of the given size in one colour, stored bottom-up.
+std::vector<uint8_t> bmp_solid(int32_t width, int32_t height, const std::array<uint8_t, 3> &rgb) {
+    const uint32_t row = (static_cast<uint32_t>(width) * 3 + 3) / 4 * 4;
+    const uint32_t pixels = row * static_cast<uint32_t>(height);
+    std::vector<uint8_t> b(54 + pixels, 0);
+    const auto put32 = [&](size_t at, uint32_t v) {
+        for (int i = 0; i < 4; ++i) {
+            b[at + i] = static_cast<uint8_t>(v >> (8 * i));
+        }
+    };
+    b[0] = 'B';
+    b[1] = 'M';
+    put32(2, static_cast<uint32_t>(b.size()));
+    put32(10, 54);
+    put32(14, 40);
+    put32(18, static_cast<uint32_t>(width));
+    put32(22, static_cast<uint32_t>(height));
+    b[26] = 1;
+    b[28] = 24;
+    put32(34, pixels);
+    for (int32_t y = 0; y < height; ++y) {
+        for (int32_t x = 0; x < width; ++x) {
+            const size_t at = 54 + static_cast<size_t>(y) * row + static_cast<size_t>(x) * 3;
+            b[at] = rgb[2];
+            b[at + 1] = rgb[1];
+            b[at + 2] = rgb[0];
+        }
+    }
+    return b;
+}
+
 } // namespace
 
 TEST_F(CApiVision, ATopDownBmpIsTheSamePictureAsABottomUpOne) {
@@ -4995,6 +5026,56 @@ TEST(CApiQwen3Omni, AnOmniProjectorPadsItsAudioRowsToTheDeepstackVisionWidth) {
     }
 }
 
+TEST(CApiImageCap, AQwenVlImageIsCappedAtTheDefaultTokensUnlessTheOptionRaisesIt) {
+    // b13013 (#33377, "mtmd: enforce no_realloc"): a projector reserves its compute buffer once, at load,
+    // for the largest image it takes, and most projectors with a dynamic resolution now cap an image at a
+    // default below what the model supports -- the Qwen-VL family at 46 by 46 merged patches (2116 tokens)
+    // where the model's limit is 4096. A 1504-pixel square is 47 by 47 merged patches of 32 pixels: 2209
+    // tokens up to b13012, scaled down to 46 by 46 since; --image-max-tokens gives it its 2209 back.
+    const std::string text = [] {
+        tiny_model_spec spec = tiny_model_spec::qwen3vl("jllama-c-api-image-cap");
+        spec.n_ctx_train = 4096;
+        spec.n_deepstack = 1;
+        return write_tiny_llama_gguf(spec);
+    }();
+    const std::string mmproj = write_tiny_qwen3a_mmproj_gguf("jllama-mmproj-image-cap", true);
+    ASSERT_FALSE(text.empty());
+    ASSERT_FALSE(mmproj.empty());
+    const std::string image = base64_of(bmp_solid(1504, 1504, {200, 40, 90}));
+    const auto evaluated = [&](const std::vector<std::string> &extra) {
+        std::vector<std::string> args = {"--mmproj", mmproj, "-c", "4096", "-b", "4096", "-ub", "1024"};
+        args.insert(args.end(), extra.begin(), extra.end());
+        jllama_model *model = load_tiny(text, args);
+        if (model == nullptr) {
+            ADD_FAILURE() << jllama_last_error();
+            return -1;
+        }
+        Owned meta;
+        EXPECT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+        const std::string marker = json::parse(meta.str()).value("media_marker", std::string());
+        const json request = {
+            {"prompt", {{"prompt_string", "look " + marker + " now"}, {"multimodal_data", json::array({image})}}},
+            {"n_predict", 1},
+            {"temperature", 0},
+            {"cache_prompt", false}};
+        Owned completion;
+        EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &completion.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        const int n = completion.s != nullptr ? json::parse(completion.str()).at("tokens_evaluated").get<int>() : -1;
+        jllama_model_free(model);
+        return n;
+    };
+    const int capped = evaluated({});
+    const int raised = evaluated({"--image-max-tokens", "2209"});
+    const int lowered = evaluated({"--image-max-tokens", "1024"});
+    ASSERT_GT(capped, 0);
+    EXPECT_EQ(raised - capped, 2209 - 2116) << "the default cap is 46 by 46 merged patches";
+    EXPECT_EQ(capped - lowered, 2116 - 1024) << "32 by 32 merged patches";
+    std::error_code ignored;
+    std::filesystem::remove(text, ignored);
+    std::filesystem::remove(mmproj, ignored);
+}
+
 namespace {
 // The embeddings a 30 s tone adds to a raw prompt, for a projector of the given encoder width and
 // stack factor; -1 when the request failed.
@@ -5040,27 +5121,21 @@ int embeddings_of_a_chunk(int a_embd, int stack) {
 }
 } // namespace
 
-TEST(CApiAudio, AStackFactorThatDoesNotDivideTheFramesKeepsUpstreamsCount) {
-    // Ultravox v0.5 (CI's audio pair) stacks 8 of the 1500 encoder frames of a 30 s chunk: measured
-    // with the real pair, every chunk is 187 prompt tokens (a 2.6 s and a 35 s clip: 37, 224, 411).
-    // Python's StackAudioFrames pads 1500 to 1504 and gives 188; llama.cpp counts 187 and its graph
-    // keeps 187, dropping the last 4 frames (80 ms), because GGML_PAD rounds a stride that is no power
-    // of two (1280 * 8) by bit mask. An encoder 40 wide has the same property (320) and the same count;
-    // 40 and not 20 since b12946 (#33172): flash attention asserts that the query's rows are a multiple of
-    // 16 bytes, which a head of 10 (two heads over 20) is not -- every real encoder's head is.
-    EXPECT_EQ(embeddings_of_a_chunk(40, 8), 187);
-    // a stack factor that divides 1500 agrees in every shape
+TEST(CApiAudio, AStackOfAnyStrideGivesTheReferencesCount) {
+    // Ultravox v0.5 (CI's audio pair) stacks 8 of the 1500 encoder frames of a 30 s chunk. Python's
+    // StackAudioFrames pads 1500 to 1504 and gives 188 tokens, and llama.cpp counts so since b13013 (#33377).
+    // Its graph padded with GGML_PAD, which rounds by bit mask: for a stride that is no power of two (1280 * 8)
+    // it kept 187 rows -- the count of b13012 and earlier (measured with the real pair: 37, 224, 411 prompt
+    // tokens for a 2.6 s and a 35 s clip) -- and since b13013 the encode aborts the process, "Invalid number
+    // of output tokens"; for a power of two (16 * 8) it built 188 rows and aborted up to b13012
+    // (patches/0063 pads by division). An encoder 40 wide has the property of 1280 (320 is no power of two);
+    // 40 and not 20 since b12946 (#33172): flash attention asserts that the query's rows are a multiple of 16
+    // bytes, which a head of 10 (two heads over 20) is not -- every real encoder's head is.
+    EXPECT_EQ(embeddings_of_a_chunk(40, 8), 188);
+    EXPECT_EQ(embeddings_of_a_chunk(16, 8), 188);
+    // a stack factor that divides 750 agrees in every shape
     EXPECT_EQ(embeddings_of_a_chunk(40, 4), 375);
     EXPECT_EQ(embeddings_of_a_chunk(16, 4), 375);
-}
-
-TEST(CApiAudio, AStackStrideThatIsAPowerOfTwoAbortsTheProcess) {
-    // The other half of the defect above: with 16 * 8 = 128 GGML_PAD pads a whole row, the graph gives
-    // 188 embeddings, llama.cpp expects 187 and calls GGML_ABORT -- the end of a JVM, for an Ultravox
-    // projector over a Whisper encoder 512 or 1024 wide. Not filed upstream. This test turns red once
-    // llama.cpp counts and builds the same rows; then the count above says which of the two it chose.
-    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    EXPECT_DEATH(embeddings_of_a_chunk(16, 8), "Invalid number of output tokens");
 }
 
 TEST(CApiAudio, AClipOfOneSampleIsRefusedAndTheModelGoesOn) {
@@ -10852,6 +10927,24 @@ TEST(CApiTinyVoca, EachSentenceEndedByEosIsOneSegment) {
     EXPECT_NE(slow.speak("h \xC9\x99 l o\xCA\x8A l", &wav), JLLAMA_STATUS_OK) << "8 tokens of 400 frames";
     EXPECT_EQ(slow.speak("h <eos> \xC9\x99 <eos>", &wav), JLLAMA_STATUS_OK) << jllama_last_error();
     EXPECT_EQ(wav_samples(wav), 6u * 400 * 256) << "two sentences of three tokens, each below the limit";
+}
+
+TEST(CApiTinyVoca, APipelinesRefusalNamesItsReasonAndReachesTheLogCallback) {
+    // A pipeline refuses inside libmtmd, which logs the reason and reports a bare failure of the call
+    // (tiny-voca's speed range, b12497; b13013's limits, "split the text or raise the speed"). The TTS engine
+    // points libmtmd's logger at common_log and names the error line of the synthesis in its message: before,
+    // a process that only speaks printed the line to stderr, past the log callback, and the caller read only
+    // "failed to read generated audio output".
+    LogCapture log;
+    TinyVocaPair pair("", 3, 1.0f, 0);
+    ASSERT_NE(pair.tts, nullptr);
+    std::vector<unsigned char> wav;
+    EXPECT_EQ(pair.speak(TINY_VOCA_HELLO, &wav, 5.0f), JLLAMA_STATUS_ERROR);
+    const std::string error = jllama_last_error();
+    EXPECT_NE(error.find("speed must be between 0.25 and 4"), std::string::npos) << error;
+    EXPECT_EQ(pair.speak(TINY_VOCA_HELLO, &wav), JLLAMA_STATUS_OK) << jllama_last_error();
+    log.stop();
+    EXPECT_NE(log.text().find("speed must be between 0.25 and 4"), std::string::npos) << log.text();
 }
 
 TEST(CApiTinyVoca, AVoiceChangesTheAudioAndAnUnknownOneIsRefused) {

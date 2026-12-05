@@ -642,6 +642,31 @@ public class ModelParametersTest {
     }
 
     // -------------------------------------------------------------------------
+    // Image token budget — llama.cpp b13013 caps large images by default
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testImageTokenBudgetRendersTheUpstreamNames() {
+        ModelParameters p = new ModelParameters()
+                .setImageMinTokens(256)
+                .setImageMaxTokens(4096)
+                .setMtmdBatchMaxTokens(2048);
+        assertThat(p.parameters.get("--image-min-tokens"), is("256"));
+        assertThat(p.parameters.get("--image-max-tokens"), is("4096"));
+        assertThat(p.parameters.get("--mtmd-batch-max-tokens"), is("2048"));
+    }
+
+    @Test
+    public void testImageTokenBudgetRejectsNonPositiveValues() {
+        // upstream reads 0 and below as "unset" (mtmd's custom_image_*_tokens <= 0), so a caller that
+        // passes one asked for something the option does not do
+        assertThrows(IllegalArgumentException.class, () -> new ModelParameters().setImageMinTokens(0));
+        assertThrows(IllegalArgumentException.class, () -> new ModelParameters().setImageMaxTokens(-1));
+        assertThrows(IllegalArgumentException.class, () -> new ModelParameters().setMtmdBatchMaxTokens(0));
+        assertThat(new ModelParameters().setImageMaxTokens(1).parameters.get("--image-max-tokens"), is("1"));
+    }
+
+    // -------------------------------------------------------------------------
     // Video decoding — the mmproj-gated knobs added in llama.cpp b10649
     // -------------------------------------------------------------------------
 

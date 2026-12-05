@@ -774,6 +774,30 @@ item leaves this section once the round is committed. Duplicates across agents p
     now holds the sources' layouts, so a growing KV cache asks the server once per new length (upstream
     traded that against the overrun); not measured over a real network.
 
+- **From the b13012-b13015 bump (2026-12-05)**:
+  - **Not run on a device**: HIP's Vega20 MMVQ-to-MMQ crossover for speculative verification (#33448, MI50
+    gfx906 only). The ROCm modules are built by CI.
+  - **No generator for these**, so their changes of b13013 (#33377) are unreached: Qwen4exp's control
+    vectors (#33786), Pixtral's image-break rows and the zero paddings built without uninitialised tensors (a
+    NaN of an earlier graph came out as NaN), Voxtral without average pooling, Soprano decoded in pieces,
+    Chatterbox ending at 1000 speech tokens and capping its reference at 10 s, MiniMax Music 3's 200-frame
+    window and YuE2's 160 VAE rows per call (the helper tiles within both, so `CApiYuE2` and `CApiMusic3`
+    stay green), and VoxCPM2's rows in pieces of 64 (no generator prompt reaches 64 rows).
+  - **An LFM3-Audio clip longer than 30 s is encoded in pieces** with the encoder's streaming state (b13013);
+    the count is the same and the pieces are meant to join without a seam. Not compared numerically with
+    one pass (the generated pair takes a 31 s clip; one pass of b13012 against the pieces of b13015 would
+    show it).
+  - **Kokoro refuses an utterance of more than 2048 frames** (b13013), and the helper splits a text by its
+    tokens (at most 510 per segment), not by the frames they take: a long sentence at a low speed is refused
+    ("split the text or raise the speed", `KokoroTtsIntegrationTest`), where b13012 spoke it. Splitting by
+    frames would need the durations before the split (the helper's job, upstream); not done here.
+  - **The TTS engine's libmtmd logger after a `NativeServer` start**: `install_mtmd_logger()` runs after a
+    `LlamaModel` load and at a TTS load; a classic `NativeServer` (llama.cpp's own `llama_server()`) sets
+    libmtmd's logger to common_log's default callback when it loads a model with a projector, and a
+    synthesis after it names no reason (the lines still reach common_log). Unmeasured.
+  - **The default image cap is lower than the model's** for most dynamic-resolution projectors since b13013
+    (Qwen-VL: 2116 tokens instead of 4096). Measured with the generated Qwen3-VL projector only; what it
+    costs a real model on large images (answer quality against the old 4096) is not measured.
 - **From the b12979-b13012 bump (2026-12-05)**:
   - **Not run on a device**: CUDA's few-row MMQ for F8_E4M3 weights (#33584), Vulkan's clamped read of the
     fused rms_norm_mul_rope (#33705, an out-of-bounds read) and its flash-attention flip shader tuned for
@@ -1092,19 +1116,6 @@ the log lock)
   clips, not for long recordings.
 - Not measured: the answer quality of a real video model (Qwen3-VL, LFM3) on a real clip; CI checks
   that the frames arrive, with SmolVLM.
-
-**Upstream's, not patched here**
-- **Audio stacking** (measured at b12493 against the real Ultravox pair): llama.cpp stacks the 1500
-  encoder frames of a chunk with `build_stack` (`mtmd-graph.cpp`), which pads with `GGML_PAD` -- a
-  bit-mask rounding that is right only for a power of two -- and counts the embeddings first as
-  `align(3000, stack) / stack / 2`. Ultravox v0.5 (stack 8, stride 10240) gets 187 per chunk from
-  both and drops the last 4 frames (80 ms) Python's `StackAudioFrames` keeps (188). A projector whose
-  stride is a power of two (a Whisper encoder 512 or 1024 wide, stack 8) gets 188 from the graph and
-  aborts the process with "Invalid number of output tokens". Guards:
-  `CApiAudio.AStackFactorThatDoesNotDivideTheFramesKeepsUpstreamsCount` and
-  `AStackStrideThatIsAPowerOfTwoAbortsTheProcess`, the second a death test that turns red once
-  upstream fixes it. A local patch (count and pad both `ceil(1500 / stack)`) would add one embedding
-  per chunk for Ultravox v0.5 and was not made.
 
 **Not measured on a GPU or accelerator** (no runner has one): CUDA 13.5 on a GPU (built and cached:
 the warm Linux job of run 43687582684 hit 2170 of 3141, 60 min against 100 cold); the bf16 Vulkan

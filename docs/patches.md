@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**50 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**51 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -72,6 +72,7 @@ match a binary to this page.
 | 0060 | [`0060-cpp-httplib-a-request-in-flight-sees-its-connection-closed-when-the-server-stops.patch`](#0060-cpp-httplib-a-request-in-flight-sees-its-connection-closed-when-the-server-stopspatch) | cpp-httplib : a request in flight sees its connection closed when the server stops | 1 | 1 |
 | 0061 | [`0061-vendor-stb-image-a-top-down-bmp-is-read-again.patch`](#0061-vendor-stb-image-a-top-down-bmp-is-read-againpatch) | vendor : stb_image reads a top-down BMP again | 1 | 1 |
 | 0062 | [`0062-server-a-task-the-embedding-host-renders-from-a-chat-takes-its-media-from-the-chat-session.patch`](#0062-server-a-task-the-embedding-host-renders-from-a-chat-takes-its-media-from-the-chat-sessionpatch) | server : a task the embedding host renders from a chat takes its media from the chat session | 2 | 2 |
+| 0063 | [`0063-mtmd-the-stacked-audio-frames-are-padded-by-division.patch`](#0063-mtmd-the-stacked-audio-frames-are-padded-by-divisionpatch) | mtmd : the stacked audio frames are padded by division, not by bit mask | 1 | 1 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -2070,4 +2071,36 @@ the patch's tokenization).
 Drop-check on every bump: read tokenize_cli_input() in tools/server/server-context.cpp -- once a CLI task can
 be tokenized from a chat session (or the engine can reach process_mtmd_chat_prompt with the mtmd context),
 drop the patch and post the session through upstream's way.
+```
+
+## 0063-mtmd-the-stacked-audio-frames-are-padded-by-division.patch
+
+**Files (1):** `tools/mtmd/mtmd-graph.cpp`
+
+The patch's own header, verbatim:
+
+```text
+mtmd : the stacked audio frames are padded by division, not by bit mask
+
+build_stack() pads the encoder frames of a Whisper-style audio encoder to whole groups of stack_factor frames
+with GGML_PAD(total_elements, n_embd * stack_factor), which rounds by bit mask and is right only when the
+stride is a power of two. Ultravox v0.5 over Whisper's 1280-wide encoder stacks 8 frames (a stride of
+10240): GGML_PAD gave 1500 * 1280 a value below it, so the graph kept 187 rows of a 30 s chunk and dropped
+the last 4 frames. Up to b13012 the token count agreed (it stacked before halving and floored), so the clip
+lost 80 ms and nothing else; b13013 (upstream #33377) counts as the reference does -- (1500 + 1) / 2 frames,
+padded to 1504, 188 tokens -- and the encode of every chunk now fails with "Invalid number of output
+tokens", a GGML_ABORT that ends the process (measured with CI's Ultravox pair). A stride that is a power of
+two (an encoder 16 or 64 wide, upstream's test models) built 188 rows and aborted up to b13012 instead.
+
+The padded length is computed by division, which is GGML_PAD's value for a power of two and the intended
+one otherwise: 188 rows, what the reference's StackAudioFrames gives. Voxtral Realtime, the other caller
+with a stride that is no power of two (1280 * 4), feeds whole groups and is unaffected.
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiAudio.AStackOfAnyStrideGivesTheReferencesCount
+(a 30 s chunk is 188 embeddings for an encoder 40 wide and one 16 wide stacking 8, 375 stacking 4; the first
+aborts the process without this patch at b13013 and later); the Java side is AudioInputIntegrationTest over
+CI's Ultravox pair.
+
+Drop-check on every bump: read build_stack() in tools/mtmd/mtmd-graph.cpp -- once it pads without GGML_PAD
+(or GGML_PAD rounds by division), drop the patch.
 ```

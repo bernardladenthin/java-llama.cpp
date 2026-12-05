@@ -10,6 +10,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **The image token budget of a vision projector**: `ModelParameters.setImageMinTokens(int)`,
+  `setImageMaxTokens(int)` (`--image-min-tokens`, `--image-max-tokens`) and `setMtmdBatchMaxTokens(int)`
+  (`--mtmd-batch-max-tokens`), each refusing a value below 1. Since llama.cpp b13013 a projector with a
+  dynamic resolution caps an image below the model's own limit by default (Qwen-VL: 2116 tokens instead of
+  4096, see "Changed"); `setImageMaxTokens` raises it again.
 - **`repetition_penalty` as an alias of `repeat_penalty` in `OpenAiCompatServer`**, as llama.cpp's own
   request schema reads it since b12903 (the name Hugging Face's generation config and vLLM use): the chat
   and completion routes, `/v1/responses` (passed through to the chat request) and `/tts`.
@@ -448,6 +453,19 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13015** (from b13012, three upstream commits; pinned by commit). libmtmd reserves every
+  compute graph once, at load, for the largest input it takes (b13013, #33377), and caps what it takes so
+  that the reserve stays bounded: most vision projectors with a dynamic resolution now scale an image to a
+  default budget below the model's limit (the Qwen-VL family 2116 tokens instead of 4096, most others as
+  many tokens as 46 x 46 x 4 encoder patches make; `setImageMaxTokens` raises it, see "Added"), and the speech decoders refuse
+  an utterance longer than their graph -- Kokoro 2048 frames ("split the text or raise the speed", reached
+  by a long sentence at a low speed), tiny-voca 512 tokens (not reachable through `TextToSpeech`: the helper
+  splits a text at 512 tokens), Chatterbox 1000 speech tokens (it ends there now). LFM3-Audio encodes a
+  clip longer than 30 s in pieces with its streaming state, VoxCPM2, YuE2, Soprano and MiniMax Music 3
+  decode in bounded pieces, and Pixtral's image-break rows and the zero paddings are built without
+  uninitialised tensors (a NaN left by an earlier graph came out as NaN). Qwen4exp applies control
+  vectors (#33786), HIP tunes Vega20's MMVQ-to-MMQ crossover (#33448). All patches applied unchanged;
+  `patches/0063` is new (see "Fixed": the count of #33377 made every Ultravox request end the process).
 - **llama.cpp b13012** (from b12979, 33 upstream commits; pinned by commit). A chat marks its media with a
   marker of the request's own (b13000, #33555): the model's `media_marker` typed into a message is text,
   and `patches/0062` lets the engine tokenize a chat prompt through the session's marked parts (see
@@ -1446,6 +1464,21 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **An audio request to Ultravox v0.5 does not end the process at llama.cpp b13013 and later**
+  (`patches/0063`). llama.cpp stacks eight encoder frames of a 30 s chunk into one token and padded them
+  with a bit-mask rounding that is right only for a power of two: Ultravox's stride of 1280 x 8 kept 187
+  rows and dropped the last 80 ms. Since b13013 llama.cpp counts as the reference does, 188 tokens, and the
+  encode of every chunk aborted ("Invalid number of output tokens", measured with CI's Ultravox pair). The
+  frames are padded by division: 188 tokens, the clip's last 80 ms included, one prompt token more per 30 s
+  chunk than before.
+- **A speech pipeline's refusal names its reason, and libmtmd's lines reach the log callback in a process
+  that only speaks.** libmtmd refuses inside a pipeline (a speed out of range, b13013's limits) by logging
+  the reason and failing the call, and the TTS engine answered "failed to read generated audio output"
+  alone; in a process that had loaded no model with a projector, libmtmd's lines went straight to stderr,
+  past `LlamaModel.setLogger` and the C API's log callback. The engine points libmtmd's logger at
+  common_log, as llama.cpp's server does, and appends the error line of the synthesis to its message
+  ("... (encode_kokoro: the utterance has 3597 frames, at most 2048 are allowed, split the text or raise
+  the speed)").
 - **A chat with an image, a clip or a video works through the C API, JNI and FFM at llama.cpp b13000 and
   later** (`patches/0062`). llama.cpp gives every chat request a media marker of its own since b13000, and
   the engine, which hands a multimodal prompt to the server's worker as text, split it at the

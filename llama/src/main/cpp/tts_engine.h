@@ -67,6 +67,12 @@ bool engine_synthesize(tts_engine *engine, const std::string &text, const synthe
 // Release the loaded model/context. Safe on nullptr.
 void engine_free(tts_engine *engine);
 
+// Points libmtmd's logger (mtmd_helper_log_set, process-wide) at common_log, keeping the error lines of a
+// running synthesis on its thread for the engine's message. engine_init calls it; a model load calls it
+// again after llama.cpp's server set its own logger (common_log_default_callback, the same target), so that
+// a synthesis after the load still names its reason.
+void install_mtmd_logger();
+
 } // namespace jllama_tts
 
 #endif // JLLAMA_TTS_ENGINE_H

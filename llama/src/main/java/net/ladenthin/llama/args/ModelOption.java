@@ -131,6 +131,12 @@ public enum ModelOption {
     /** CLI option {@code --hf-token}. */
     HF_TOKEN("--hf-token"),
 
+    /** CLI option {@code --image-max-tokens}. */
+    IMAGE_MAX_TOKENS("--image-max-tokens"),
+
+    /** CLI option {@code --image-min-tokens}. */
+    IMAGE_MIN_TOKENS("--image-min-tokens"),
+
     /** CLI option {@code --json-schema}. */
     JSON_SCHEMA("--json-schema"),
 
@@ -196,6 +202,9 @@ public enum ModelOption {
 
     /** CLI option {@code --moe-cache-mib}. */
     MOE_CACHE_MIB("--moe-cache-mib"),
+
+    /** CLI option {@code --mtmd-batch-max-tokens}. */
+    MTMD_BATCH_MAX_TOKENS("--mtmd-batch-max-tokens"),
 
     /** CLI option {@code --n-cpu-ffn}. */
     N_CPU_FFN("--n-cpu-ffn"),
