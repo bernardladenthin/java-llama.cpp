@@ -800,10 +800,6 @@ item leaves this section once the round is committed. Duplicates across agents p
     audio asserts `audio_patch_sizes[i] >= 1` and `hop <= 1 << 20` at load, where a refusal would have
     let `mtmd_init_from_file` return null. No generator for either; a patch turning them into refusals
     would need one for its red test.
-  - **An LFM3-Audio clip longer than 30 s is encoded in pieces** with the encoder's streaming state (b13013);
-    the count is the same and the pieces are meant to join without a seam. Not compared numerically with
-    one pass (the generated pair takes a 31 s clip; one pass of b13012 against the pieces of b13015 would
-    show it).
   - **Kokoro refuses an utterance of more than 2048 frames** (b13013), and the helper splits a text by its
     tokens (at most 510 per segment), not by the frames they take: a long sentence at a low speed is refused
     ("split the text or raise the speed", `KokoroTtsIntegrationTest`), where b13012 spoke it. Splitting by

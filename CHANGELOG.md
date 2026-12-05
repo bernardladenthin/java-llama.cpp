@@ -469,7 +469,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   an utterance longer than their graph -- Kokoro 2048 frames ("split the text or raise the speed", reached
   by a long sentence at a low speed), tiny-voca 512 tokens (not reachable through `TextToSpeech`: the helper
   splits a text at 512 tokens), Chatterbox 1000 speech tokens (it ends there now). LFM3-Audio encodes a
-  clip longer than 30 s in pieces with its streaming state, the conformer encoder (LFM2-Audio), Parakeet
+  clip longer than 30 s in pieces with its streaming state (measured with the generated pair and a chirp:
+  29 s bit-identical to b13012's single pass, 31 s and 45 s within 9.5e-7 in every log-probability, same
+  ranking and token count), the conformer encoder (LFM2-Audio), Parakeet
   and Muse Spark audio cut a long clip into chunks of at most 30 s and MiMo
   audio into 60 s segments, each normalised and encoded on its own, VoxCPM2, YuE2, Soprano and MiniMax Music 3
   decode in bounded pieces, and Pixtral's image-break rows and the zero paddings are built without
