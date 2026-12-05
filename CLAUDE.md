@@ -2972,8 +2972,9 @@ shape, because it defeats the obvious guard: a class-level `@BeforeAll` assumpti
 record `tests="0" errors="0" skipped="0"` — the class contributes **no** test entries, so a check of
 the form "did this run skip anything?" is blind to it. The only thing that catches it directly is a
 floor on the number of tests actually executed -- `.github/verify-test-counts.sh`, run by every
-`test-java-*` job: no class with zero entries, and at least 1800 tests executed (run minus skipped;
-the jobs execute 1856 to 1872, a checkout without models 1589). It is why several stale
+`test-java-*` job: no class with zero entries, and at least 2600 tests executed (run minus skipped;
+measured at b12723, the Windows job executes 2736 and a checkout without the models about 2330; until
+2026-11-29 the floor was 1800, which a run without any model passed). It is why several stale
 assertions (e.g. `LlamaModelTest#testGetMetrics` against a payload shape upstream had dropped at
 b10408) never failed in CI. The fix is **`TestConstants.resolveModelPath` /
 `resolveModelProperty`**, which accept either layout — module-relative first, then the reactor root
