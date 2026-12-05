@@ -1500,6 +1500,26 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   container. The buffer now comes from a nothrow `new[]`, the pointer is set from its result and the
   exception is thrown afterwards. The shipped Linux natives are built with GCC 14 (manylinux_2_28), the other
   platforms with clang or MSVC, so no published library carried it; a build from source with GCC 15 did.
+- **Repeated model options keep every value**: `ModelParameters.setLogitBias` and `setDrySequenceBreaker` add an
+  option per call, and `setOverrideKv` appends to the CSV list llama.cpp reads (a `str` value with a comma stays
+  one override). Each call replaced the previous one, so only the last bias, breaker or override reached
+  llama.cpp, although the Javadoc of `setOverrideKv` promised it could be given several times.
+- **Every model load replaces the default DRY sequence breakers** (`patches/0064`): llama.cpp remembered in a
+  `static` that `--dry-sequence-breaker` had cleared its defaults, so only the first load of the process cleared
+  them and every later one kept them in front of the breakers it named.
+- **A MoE model whose tokens name one expert in several slots computes right over repacked CPU weights**
+  (`patches/0022`): an expert's row map held one row per token, and the rows past it landed on the next
+  expert's -- for the last expert past the map (a heap overflow in upstream's form). Since llama.cpp b12557 a
+  token may name an expert more than once.
+- **The trainer reads its configuration as typed values** (`jllama_finetune`, `LlamaTrainer`, the FFM
+  `Jllama.finetune`): an integer key takes a JSON integer of int's range and a float key a number a float
+  holds, and any other value is refused by its key. Before, an `n_ctx` of 4294967552 wrapped to 256 and
+  trained, 2.5 epochs were 2 and `true` 1, a float beyond a float's range was cast (undefined), and a value
+  of another type was refused without naming its key.
+- **The trainer's "too few tokens" names a corpus that trains**: the minimum counts the windows a
+  validation split needs to leave one to train on -- two under the default `val_split` 0.05, i.e. 513
+  tokens for a context of 256 where 385 was named, and a corpus of 385 tokens was then refused again for
+  its split.
 - **The C++ tests compile on Windows again**: three tests named a variable `small` or `OUT`, which the
   Windows headers define as macros (`rpcndr.h`, `minwindef.h`); both Windows C++ jobs failed to compile
   `test_c_api.cpp`.
