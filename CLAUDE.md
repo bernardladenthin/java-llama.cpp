@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Java bindings for [llama.cpp](https://github.com/ggerganov/llama.cpp) via JNI, providing a high-level API for LLM inference in Java. The Java layer communicates with a native C++ library through JNI.
 
-Current llama.cpp pinned version: **b13015**
+Current llama.cpp pinned version: **b13016**
 
 ## Natives jars: library jars and GPU module jars (`.github/natives.csv`)
 
@@ -1334,7 +1334,7 @@ cache lives in **Depot Cache** over sccache's **WebDAV** backend:
 - `SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}` — a Depot **organization** token, stored
   as the repo secret **`DEPOT_TOKEN`**.
 
-Because `sccache` is **content-addressed** and llama.cpp is pinned (`JLLAMA_GIT_TAG b13015`), the
+Because `sccache` is **content-addressed** and llama.cpp is pinned (`JLLAMA_GIT_TAG b13016`), the
 ~280 upstream object files are byte-identical every run, so a warm cache recompiles only the
 *changed* files. Depot's cache is **shared across all branches** (unlike GitHub's
 per-branch `actions/cache`), so every branch builds incrementally; a `b<nnnn>` version bump
@@ -1687,7 +1687,9 @@ used to exist only transiently in each build job's `_deps/`. Two jobs of `publis
   aborted on `0001`, carried until b12014, whose region `0006`/`0007` rewrote). The two build-info writers read the commit
   from the stamp when `.git` is absent (`jllama_archived_llama_commit` in `llama/CMakeLists.txt`), so
   `llama_build_info()` and `jllama-build.txt` of an archive build name `b<nnnn>-<commit>` rather than
-  `unknown`.
+  `unknown`. A shallow clone (`.git/shallow`, e.g. a `git clone --depth 1` handed in the same way) gets
+  the same treatment: its commit count is the clone's depth, so the number comes from `JLLAMA_GIT_TAG` and
+  the commit from its HEAD (before it, `llama_build_info()` read `b1-<hash>` and the Java pin test failed).
 - The publish jobs sign the archive with the release key (`gpg --detach-sign --armor`, the key
   `setup-java` imported, the same passphrase name as maven-gpg) and collect it next to the Maven
   artifacts: a GitHub-only file of the signed publication, so the gate verifies its signature and
@@ -3125,7 +3127,7 @@ the parameterized `CApiVocabOnly` case expands to 22 instances, `MoeRepack` to 4
 
 #### Upstream source location (in CMake build tree)
 
-llama.cpp is fetched via CMake FetchContent, pinned to `JLLAMA_GIT_TAG b13015`.
+llama.cpp is fetched via CMake FetchContent, pinned to `JLLAMA_GIT_TAG b13016`.
 
 **GoogleTest** is a separate `BUILD_TESTING`-only FetchContent (`GIT_TAG v1.18.0`), used solely
 by the `jllama_test` C++ unit-test binary — not by the shipped library, and not coupled to the

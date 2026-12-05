@@ -453,6 +453,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13016** (from b13015, one upstream commit; pinned by commit). The locals of the CPU's FP8
+  E4M3 dot product (the x86 kernel of b13008, #33714) are declared inside its AVX guard, so a non-AVX x86
+  build (the `x64` and `sse42` CPU modules) no longer warns about unused variables (#33810); the code is
+  unchanged. All patches applied unchanged.
 - **llama.cpp b13015** (from b13012, three upstream commits; pinned by commit). libmtmd reserves every
   compute graph once, at load, for the largest input it takes (b13013, #33377), and caps what it takes so
   that the reserve stays bounded: most vision projectors with a dynamic resolution now scale an image to a
@@ -1470,6 +1474,14 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A build from a shallow llama.cpp clone names the pinned number in its build info.** The configure
+  skipped its pin check for a shallow clone (its commit count is the clone's depth), and the build info
+  then took exactly that count: built with `-DFETCHCONTENT_SOURCE_DIR_LLAMA.CPP=<git clone --depth 1>`,
+  `LlamaModel.getLlamaCppBuildInfo()` reported `b1-<hash>`, `NativeLibraryLoadSmokeTest` failed and the
+  version warning of `LlamaModel`'s static block fired. A shallow tree's build info takes its number from
+  `JLLAMA_GIT_TAG` and its commit from the tree's HEAD (the pinned commit when FetchContent checks it out),
+  as an archived source tree already did; measured with a `--depth 1` clone of b13016: `b1-fac2b15` before,
+  `b13016-fac2b1567` after, in the static and the modular configure.
 - **An audio request to Ultravox v0.5 does not end the process at llama.cpp b13013 and later**
   (`patches/0063`). llama.cpp stacks eight encoder frames of a 30 s chunk into one token and padded them
   with a bit-mask rounding that is right only for a power of two: Ultravox's stride of 1280 x 8 kept 187

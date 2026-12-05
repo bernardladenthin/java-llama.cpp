@@ -366,8 +366,8 @@ endif()
 # hash, every other consumer keeps the number, and the pin check after FetchContent_MakeAvailable
 # asserts that the fetched commit's count IS the number. Clear it once the tag exists;
 # `llama-next-version.sh` says when, and `llama-next-version.sh --resolve b<nnnn>` prints the hash.
-set(JLLAMA_GIT_TAG    b13015)
-set(JLLAMA_GIT_COMMIT "db7654fe6d7538b54dd2fb055e362281edd88da4")   # the commit the number b13015 names (the commit stays the pin)
+set(JLLAMA_GIT_TAG    b13016)
+set(JLLAMA_GIT_COMMIT "fac2b1567e5ad734819fb2d30287d7e64721255d")   # the commit the number b13016 names (the commit stays the pin)
 if(NOT JLLAMA_GIT_TAG MATCHES "^b[0-9]+$")
     message(FATAL_ERROR "JLLAMA_GIT_TAG must be a llama.cpp release number b<nnnn>, got '${JLLAMA_GIT_TAG}'")
 endif()
@@ -442,6 +442,38 @@ if(_jllama_archived_commit)
     string(REGEX REPLACE "^b" "" LLAMA_BUILD_NUMBER "${JLLAMA_GIT_TAG}")
     string(SUBSTRING "${_jllama_archived_commit}" 0 9 LLAMA_BUILD_COMMIT)
     message(STATUS "llama.cpp ${JLLAMA_GIT_TAG} from an archived source tree (no .git); build info b${LLAMA_BUILD_NUMBER}-${LLAMA_BUILD_COMMIT} from its patch stamp")
+endif()
+# A shallow clone (`git clone --depth`, typically one handed in with FETCHCONTENT_SOURCE_DIR_LLAMA.CPP) has
+# no meaningful `git rev-list --count`: the pin check below skips it, and the build info would carry the
+# clone's depth as the number (`b1-<hash>` for --depth 1), which NativeLibraryLoadSmokeTest and the
+# version warning of LlamaModel's static block then hold against LlamaCppVersion. The number is the pin's;
+# the commit is the handed-in tree's own HEAD, or the pinned commit when FetchContent checks it out (the
+# tree's HEAD may still be the previous pin here). Read before FetchContent_MakeAvailable, for the same
+# reason as the archived tree above. A tree whose .git is a file (a worktree) is not recognised, as in the
+# pin check.
+if(NOT _jllama_archived_commit)
+    if(FETCHCONTENT_SOURCE_DIR_LLAMA.CPP)
+        set(_jllama_llama_tree "${FETCHCONTENT_SOURCE_DIR_LLAMA.CPP}")
+    else()
+        set(_jllama_llama_tree "${FETCHCONTENT_BASE_DIR}/llama.cpp-src")
+    endif()
+    if(EXISTS "${_jllama_llama_tree}/.git/shallow")
+        string(REGEX REPLACE "^b" "" LLAMA_BUILD_NUMBER "${JLLAMA_GIT_TAG}")
+        if(FETCHCONTENT_SOURCE_DIR_LLAMA.CPP)
+            find_package(Git QUIET)
+            if(GIT_EXECUTABLE)
+                execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse HEAD
+                    WORKING_DIRECTORY "${_jllama_llama_tree}" OUTPUT_VARIABLE _jllama_shallow_head
+                    OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE _jllama_shallow_head_res)
+                if(_jllama_shallow_head_res EQUAL 0)
+                    string(SUBSTRING "${_jllama_shallow_head}" 0 9 LLAMA_BUILD_COMMIT)
+                endif()
+            endif()
+        elseif(JLLAMA_GIT_COMMIT)
+            string(SUBSTRING "${JLLAMA_GIT_COMMIT}" 0 9 LLAMA_BUILD_COMMIT)
+        endif()
+        message(STATUS "llama.cpp in a shallow clone (${_jllama_llama_tree}): build info number ${JLLAMA_GIT_TAG} from the pin, not from the clone's commit count")
+    endif()
 endif()
 
 FetchContent_MakeAvailable(llama.cpp)
@@ -628,9 +660,12 @@ if(JLLAMA_BACKEND_DL)
                 OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE _jllama_common_number_res)
         endif()
         if(DEFINED LLAMA_BUILD_NUMBER AND DEFINED LLAMA_BUILD_COMMIT)
-            # An archived tree: the pair was set from its stamp above.
+            # An archived tree or a shallow clone: the pair was set above.
         elseif(_jllama_common_commit_res EQUAL 0 AND _jllama_common_number_res EQUAL 0)
-            set(LLAMA_BUILD_NUMBER ${_jllama_common_number})
+            # a shallow clone may have its number from the pin and no commit (JLLAMA_GIT_COMMIT unset)
+            if(NOT DEFINED LLAMA_BUILD_NUMBER)
+                set(LLAMA_BUILD_NUMBER ${_jllama_common_number})
+            endif()
             set(LLAMA_BUILD_COMMIT ${_jllama_common_commit})
         else()
             string(REGEX REPLACE "^b" "" LLAMA_BUILD_NUMBER "${JLLAMA_GIT_TAG}")
