@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**49 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**50 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -63,7 +63,7 @@ match a binary to this page.
 | 0051 | [`0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twice.patch`](#0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twicepatch) | ggml-cpu : a work buffer that cannot be allocated is not freed twice | 1 | 1 |
 | 0052 | [`0052-mtmd-helper-an-audio-clip-of-fewer-than-two-samples-is-refused.patch`](#0052-mtmd-helper-an-audio-clip-of-fewer-than-two-samples-is-refusedpatch) | mtmd-helper : an audio clip of fewer than two samples is refused, not asserted on | 1 | 1 |
 | 0053 | [`0053-server-an-embedded-server-leaves-the-hosts-backend-alone-when-it-stops.patch`](#0053-server-an-embedded-server-leaves-the-hosts-backend-alone-when-it-stopspatch) | server : an embedded server leaves the host's backend alone when it stops | 1 | 2 |
-| 0054 | [`0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refused.patch`](#0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refusedpatch) | server : a multimodal prompt that ends with its media is refused, not asserted on | 1 | 1 |
+| 0054 | [`0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refused.patch`](#0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refusedpatch) | server : a multimodal prompt that ends with its media is refused, not asserted on | 1 | 3 |
 | 0055 | [`0055-ggml-opt-the-gradient-accumulators-of-a-graph-built-per-step-are-zeroed-every-period.patch`](#0055-ggml-opt-the-gradient-accumulators-of-a-graph-built-per-step-are-zeroed-every-periodpatch) | ggml-opt : the gradient accumulators of a graph built for every step are zeroed every period | 1 | 1 |
 | 0056 | [`0056-ggml-the-gradient-of-a-view-of-a-strided-tensor-lands-on-its-own-elements.patch`](#0056-ggml-the-gradient-of-a-view-of-a-strided-tensor-lands-on-its-own-elementspatch) | ggml : the gradient of a view of a tensor that is not contiguous lands on its own elements | 1 | 1 |
 | 0057 | [`0057-server-a-stop-cancels-the-stream-sessions-before-it-waits-for-their-workers.patch`](#0057-server-a-stop-cancels-the-stream-sessions-before-it-waits-for-their-workerspatch) | server : a stop cancels the stream sessions before it waits for their workers | 2 | 3 |
@@ -71,6 +71,7 @@ match a binary to this page.
 | 0059 | [`0059-common-the-grammar-keeps-the-first-character-of-a-generation-prompt.patch`](#0059-common-the-grammar-keeps-the-first-character-of-a-generation-promptpatch) | common : the grammar keeps the first character of a generation prompt the vocabulary joins with its space prefix | 1 | 1 |
 | 0060 | [`0060-cpp-httplib-a-request-in-flight-sees-its-connection-closed-when-the-server-stops.patch`](#0060-cpp-httplib-a-request-in-flight-sees-its-connection-closed-when-the-server-stopspatch) | cpp-httplib : a request in flight sees its connection closed when the server stops | 1 | 1 |
 | 0061 | [`0061-vendor-stb-image-a-top-down-bmp-is-read-again.patch`](#0061-vendor-stb-image-a-top-down-bmp-is-read-againpatch) | vendor : stb_image reads a top-down BMP again | 1 | 1 |
+| 0062 | [`0062-server-a-task-the-embedding-host-renders-from-a-chat-takes-its-media-from-the-chat-session.patch`](#0062-server-a-task-the-embedding-host-renders-from-a-chat-takes-its-media-from-the-chat-sessionpatch) | server : a task the embedding host renders from a chat takes its media from the chat session | 2 | 2 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -1210,7 +1211,8 @@ context, or for a non-causal one whose batch already was its ubatch (every --emb
 The guard is CApiBatchSize in src/test/cpp/test_c_api.cpp: a random llama GGUF written with
 attention.causal = false loads with -ub 1 and answers a prompt longer than its ubatch with -ub 2,
 with the same answer as with -b 2 -ub 2 (an abort of the test process before, at the load or at the
-request).
+request; since b12982, #30523, decode() returns -1 instead of asserting, and the request fails with
+"non-causal attention requires n_ubatch >= n_tokens").
 
 Drop-check on every bump: read the n_batch lines of llama_context's constructor in
 src/llama-context.cpp -- once a non-causal context's n_batch is no larger than its n_ubatch, or
@@ -1574,8 +1576,12 @@ Two routes named the tool in another shape and lost it:
   any tool, and dropped {"type":"none"}, so it could call one. They become the named function and
   "none".
 
+Since b12999 (#33701) Qwen3-Coder's parser restricts its grammar itself; the others still do not
+(`grep -ln foreach_function common/parsers/*.cpp` names them).
+
 The guards are in src/test/cpp/test_c_api.cpp: CApiChatTokens.ANamedToolChoiceHoldsForASpecializedParser
-(the Qwen3-Coder-style template, naming the second of two tools), and the attached server's /v1/responses
+(MiniCPM5's template, naming either of two tools; the Qwen3-Coder-style template until b12998), and the
+attached server's /v1/responses
 and /v1/messages with a named tool (CApiChatTokens.TheServerRoutesHonourANamedToolChoice); each red
 without the patch.
 
@@ -1788,22 +1794,23 @@ The patch's own header, verbatim:
 ```text
 server : a multimodal prompt that ends with its media is refused, not asserted on
 
-process_mtmd_prompt (tools/server/server-common.cpp) tokenized a prompt whose last chunk is an image or a
-clip, and the slot then had no text token to take the logits from: update_slots asserted on the empty batch
+process_mtmd_prompt and, since b13000 (#33555), process_mtmd_chat_prompt (tools/server/server-common.cpp)
+tokenized a prompt whose last chunk is an image or a clip, and the slot then had no text token to take the logits from: update_slots asserted on the empty batch
 (GGML_ASSERT(batch.size() > 0) in server-context.cpp). A chat template that renders nothing after the last
 message (a base model's, a user's own) ends the prompt of a message whose last part is an image with the
 media marker, so a chat request to the embedded server ended the process at the request of any client; the
 raw prompt object with a marker at its end did the same. The prompt is refused as an invalid request now
 (std::invalid_argument, answered 400). Token counting (is_placeholder) is left as it was. java-llama.cpp's
 engine refuses such a prompt before it posts a task (jllama_engine.hpp, configure_multimodal_task_impl); this
-patch covers the server's own routes, which a NativeServer serves.
+patch covers the server's own routes, which a NativeServer serves. Both functions call one check,
+refuse_media_at_the_end(): the chat route tokenizes through the second since b13000.
 
 Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp:
 CApiVisionTemplateServer.AnHttpChatPromptThatEndsWithItsMediaIsRefusedAndTheServerGoesOn (an attached server
 answers 400 to such a request and 200 to the same with text after the image; an abort of the test process
 without the patch).
 
-Drop-check on every bump: read process_mtmd_prompt and the GGML_ASSERT(batch.size() > 0) of update_slots --
+Drop-check on every bump: read process_mtmd_prompt, process_mtmd_chat_prompt and the GGML_ASSERT(batch.size() > 0) of update_slots --
 once a prompt ending with media is refused or evaluated without the assertion, drop the patch.
 ```
 
@@ -2029,4 +2036,38 @@ flipped picture others; refused without this patch).
 
 Drop-check on every bump: read the size check at the start of stbi__bmp_load() in vendor/stb/stb_image.h --
 once the height is compared signed, drop the patch.
+```
+
+## 0062-server-a-task-the-embedding-host-renders-from-a-chat-takes-its-media-from-the-chat-session.patch
+
+**Files (2):** `tools/server/server-context.cpp`, `tools/server/server-task.h`
+
+The patch's own header, verbatim:
+
+```text
+server : a task the embedding host renders from a chat takes its media from the chat session
+
+Since b13000 (#33555, "mark media using jinja bitmask") oaicompat_chat_params_parse() gives every request a
+media marker of its own (get_media_marker(false)) and the chat route tokenizes the rendered prompt with
+process_mtmd_chat_prompt(), which takes media only from the session's parts marked COMMON_CHAT_MARK_MEDIA:
+the process-wide marker a user types into the text of a message stays text. java-llama.cpp's engine cannot
+reach the mtmd context (it is private inside server_context) and hands a multimodal prompt to the worker
+through the CLI fields of server_task; tokenize_cli_input() split it with process_mtmd_prompt() at the
+process-wide marker, which the request's own marker is not, so every chat request with an image, a clip or a
+video failed ("number of bitmaps does not match number of markers"), and the raw completion with "messages"
+with it. The task carries the session now (cli_session, shared because a task is copied), and
+tokenize_cli_input() tokenizes such a task as the chat route does. A raw prompt with the process-wide marker
+(the C API's {"prompt_string", "multimodal_data"} object) is still split at that marker.
+
+Guards in java-llama.cpp's src/test/cpp/test_c_api.cpp:
+CApiVision.ARawCompletionWhoseMessagesCarryAnImageEvaluatesItsPatches,
+CApiVisionTemplate.AChatPromptThatEndsWithItsMediaIsRefusedAndTheModelGoesOn,
+CApiAudio.AModelWithAnAudioProjectorHearsAClipInAPrompt and the other chat cases with media (each failed at
+b13012 without the patch), and CApiVision.TheMarkerTypedIntoAChatMessageIsText (the process-wide marker in a
+message's text is text, as upstream's test_vision_chat_completion_media_marker_in_text expects; red without
+the patch's tokenization).
+
+Drop-check on every bump: read tokenize_cli_input() in tools/server/server-context.cpp -- once a CLI task can
+be tokenized from a chat session (or the engine can reach process_mtmd_chat_prompt with the mtmd context),
+drop the patch and post the session through upstream's way.
 ```

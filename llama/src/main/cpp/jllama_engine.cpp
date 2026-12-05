@@ -1134,7 +1134,7 @@ json parse_oai_chat_params(jllama_context *jctx, json &body, std::vector<raw_buf
 
 void populate_completion_task(server_task &task, jllama_context *jctx,
                               const std::vector<llama_logit_bias> &logit_bias_eog, const json &data, bool has_mtmd,
-                              std::vector<raw_buffer> files) {
+                              std::vector<raw_buffer> files, std::shared_ptr<const common_chat_session> session) {
     // upstream's raw multimodal prompt, {"prompt_string": "...<marker>...", "multimodal_data": [base64]},
     // is tokenized by its HTTP handler with the projector, which this engine cannot reach; the task's
     // CLI fields carry it to the worker, which tokenizes it with the projector as the chat paths do.
@@ -1169,7 +1169,7 @@ void populate_completion_task(server_task &task, jllama_context *jctx,
         if (!configure_multimodal_task_impl(task, has_mtmd, multimodal, std::move(files))) {
             throw std::logic_error("a multimodal prompt carried no media");
         }
-    } else if (!configure_multimodal_task_impl(task, has_mtmd, data, std::move(files))) {
+    } else if (!configure_multimodal_task_impl(task, has_mtmd, data, std::move(files), std::move(session))) {
         auto tokenized_prompts = naming_vocabulary_gaps([&]() {
             return tokenize_input_prompts(jctx->vocab, nullptr, data.at("prompt"), true, true,
                                           mtmd_helper_init_opt_default());
@@ -1263,6 +1263,20 @@ static void apply_raw_chat_sampling(server_task &task, const raw_chat_sampling &
     task.params.sampling.preserved_tokens.insert(raw_chat.preserved_tokens.begin(), raw_chat.preserved_tokens.end());
 }
 
+// The session whose media parts the worker tokenizes (patches/0062): the chat's, or the one a raw
+// completion with "messages" was rendered by. Only a request with media needs it.
+static std::shared_ptr<const common_chat_session> media_session(const std::vector<raw_buffer> &files,
+                                                                const common_chat_session &session,
+                                                                const raw_chat_sampling &raw_chat) {
+    if (files.empty()) {
+        return nullptr;
+    }
+    if (session.has_template()) {
+        return std::make_shared<const common_chat_session>(session);
+    }
+    return raw_chat.session;
+}
+
 std::vector<server_task_result_ptr> blocking_completion(jllama_context *jctx, const json &data,
                                                         server_task_type task_type, task_response_type res_type,
                                                         std::vector<raw_buffer> files,
@@ -1273,7 +1287,9 @@ std::vector<server_task_result_ptr> blocking_completion(jllama_context *jctx, co
     server_task task(task_type);
     task.id = rd.get_new_id();
     try {
-        populate_completion_task(task, jctx, meta.logit_bias_eog, data, meta.has_mtmd, std::move(files));
+        auto with_media = media_session(files, session, raw_chat); // before files is moved
+        populate_completion_task(task, jctx, meta.logit_bias_eog, data, meta.has_mtmd, std::move(files),
+                                 std::move(with_media));
     } catch (const std::exception &e) {
         throw jllama_invalid_request(e.what());
     }
@@ -1305,7 +1321,9 @@ int streaming_request(jllama_context *jctx, const json &data, server_task_type t
     try {
         server_task task(task_type);
         task.id = tid;
-        populate_completion_task(task, jctx, meta.logit_bias_eog, data, meta.has_mtmd, std::move(files));
+        auto with_media = media_session(files, session, raw_chat); // before files is moved
+        populate_completion_task(task, jctx, meta.logit_bias_eog, data, meta.has_mtmd, std::move(files),
+                                 std::move(with_media));
         task.apply_chat_session(session);
         apply_raw_chat_sampling(task, raw_chat);
         task.params.res_type = res_type;
@@ -1677,6 +1695,9 @@ static raw_chat_sampling render_messages_into_prompt(jllama_context *jctx, json 
     data["prompt"] = chat.at("prompt");
     add_template_stops(jctx, data, session.additional_stops());
     raw_chat_sampling raw_chat;
+    if (!files.empty()) {
+        raw_chat.session = std::make_shared<const common_chat_session>(session);
+    }
     common_params_sampling applied; // the session's sampler fields, as apply_chat_session takes them
     session.apply_sampling(applied);
     raw_chat.preserved_tokens = std::move(applied.preserved_tokens);
@@ -1764,7 +1785,24 @@ std::string apply_template(jllama_context *jctx, const std::string &body_text) {
     if (!data.contains("prompt") || !data.at("prompt").is_string()) {
         throw std::runtime_error("applyTemplate did not produce a string prompt");
     }
-    const std::string prompt = data.at("prompt");
+    if (files.empty() || !session.has_template()) {
+        return data.at("prompt").get<std::string>();
+    }
+    // Since b13000 the media parts carry a marker of the request's own, which nothing outside this request
+    // knows. The rendered prompt names them with the model's media_marker (the model meta), so it is still
+    // a raw multimodal prompt ({"prompt_string", "multimodal_data"}); a marker typed into the text stays as
+    // it was.
+    std::string prompt;
+    const std::string &own = session.media_marker();
+    for (const auto &part : session.prompt().parts) {
+        if (!part.is_media() || own.empty()) {
+            prompt += part.text;
+            continue;
+        }
+        std::string text = part.text;
+        string_replace_all(text, own, get_media_marker());
+        prompt += text;
+    }
     return prompt;
 }
 

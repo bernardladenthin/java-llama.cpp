@@ -448,6 +448,21 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13012** (from b12979, 33 upstream commits; pinned by commit). A chat marks its media with a
+  marker of the request's own (b13000, #33555): the model's `media_marker` typed into a message is text,
+  and `patches/0062` lets the engine tokenize a chat prompt through the session's marked parts (see
+  "Fixed"). `llama_decode` returns an error for a batch larger than its batch, or, without causal
+  attention, its ubatch, instead of ending the process (b12982, #30523); `patches/0036` stays, since a
+  decoder without causal attention still has to evaluate its input a ubatch at a time. `-hf` without a
+  tag takes a Q4_K file before a Q8_0 one (b12987); an EXAONE or Qwen (v1) file with the RMS epsilon under
+  `attention.layer_norm_epsilon` loads (b12990); a Qwen3.5 MTP sidecar may carry a trimmed draft
+  vocabulary, `d2t` (b13009); Qwen3-Coder's parser honours a named `tool_choice` itself (b12999), and
+  `patches/0048` stays for the other specialized parsers; s390x sums two K-quant groups in 16 bits in its
+  tinyBLAS kernel (b12988); the server's signal handler became async-signal-safe (b12981; the embedded
+  server installs none), and RPC gained an rdma_cm setup path (b13011; RDMA is off in these builds).
+  `patches/0006` and `0015` were refreshed (context only), `0054` covers the new chat tokenization too.
+  The CUDA, Vulkan, Metal, OpenCL, OpenVINO and Hexagon changes are built by CI and not run on a device
+  here (TODO.md).
 - **llama.cpp b12979** (from b12972, seven upstream commits; pinned by commit). CUDA batches the
   contiguous slices of a concat into one launch (#33463), the OpenCL backend is split into one file per
   operation (#29354), two Hexagon changes, and the version pairs move (llama.cpp 1.1.1, ggml 1.2.0). Nothing
@@ -1431,6 +1446,14 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A chat with an image, a clip or a video works through the C API, JNI and FFM at llama.cpp b13000 and
+  later** (`patches/0062`). llama.cpp gives every chat request a media marker of its own since b13000, and
+  the engine, which hands a multimodal prompt to the server's worker as text, split it at the
+  process-wide marker: every chat request with media, and every raw completion whose `messages` carry
+  media, would have failed. The worker now takes the media from the chat session's marked parts, as
+  llama.cpp's own chat route does, so the model's `media_marker` typed into a message is text (at b12979 it
+  was a media slot, and the request was refused for a marker without an image). `applyTemplate` still
+  names the media with the model's `media_marker`, so its output remains a raw multimodal prompt.
 - **A top-down BMP is read again** (`patches/0061`). A BMP whose height is negative stores its rows from
   the top (Windows' clipboard, several screenshot tools). stb_image 2.34, which llama.cpp vendors since
   b12861, compares that height unsigned against its maximum and refused every such file as "bad size", so a

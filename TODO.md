@@ -236,7 +236,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **M7** bug low: lookup-cache count INT32_MAX -> signed overflow in merge, GGML_ASSERT(count>0) in save at free. Saturate / refuse.
 - [x] **M8** bug low: 0042 bound errors in tool parameters of specialized parsers throw runtime_error -> HTTP 500 on NativeServer; throw invalid_argument from fail(). Done 2026-11-30: `fail()` throws `std::invalid_argument` (`patches/0042`), so every schema error of the parser is the caller's. `CApiChatTokens.AToolWhoseParameterBoundsAdmitNoValueIsTheCallersFaultOnEveryRoute` over the generator's Hermes-style (automatic parser) and Qwen3-Coder-style (specialized parser) models and the attached server: `tools` and `response_format` were `500` for the specialized parser before, `400` now; the automatic parser and the raw `json_schema` were `400` already.
 - [ ] **M9** nit: exclusiveMinimum with minimum ignored; prefixItems + bad minItems/maxItems accepted; exclusiveMinimum INT64_MAX +1 UB; floor(1e30) cast UB.
-- [ ] **M10** test-gap: Anthropic {"type":"none"}, Responses allowed_tools mode auto untested; only Qwen3-Coder of ~20 specialized parsers exercised.
+- [ ] **M10** test-gap: Anthropic {"type":"none"}, Responses allowed_tools mode auto untested; of ~20 specialized parsers only MiniCPM5's is exercised with a named tool choice (Qwen3-Coder's until b12998; it honours the choice itself since b12999).
 - [ ] **M11** doc: 0038 header "runs without that type": a throwing ngram-cache constructor ends whole common_speculative_init (draft-simple lost too).
 - [ ] 0041 nit: static shared_state destroyed at exit while another thread logs.
 #### J -- JNI (agent 12)
@@ -402,12 +402,12 @@ item leaves this section once the round is committed. Duplicates across agents p
 
 - [ ] **B1** bug: recurrent/hybrid target with MTP/EAGLE3/DFlash/DSpark drafting aborts when ubatch <= n_max+1: need_n_rs_seq() returns the raw draft.n_max (common.h:417-428), GGML_ASSERT(n_ubatch > n_keep_tail) (llama-batch.cpp:764). Measured: Qwen3.5+MTP -ub 4, -b 4, -ub 8 --spec-draft-n-max 8, --spec-draft-n-max 300 -c 64; Inkling2+DFlash -ub 4. Patch llama_context to refuse/clamp; CApiBatchSize case.
 - [ ] **B2** bug: --spec-draft-n-max 0 with a draft model aborts at the first generated token (GGML_ASSERT n_outputs_max, llama-context.cpp:2791): outputs sized n_parallel*(1+0), draft-simple/MTP/EAGLE3 push a token before checking n_max, get_n_draft_max ignores n_max. Engine infers draft-simple for a draft without type -> path exists only here. Measured. Do not infer / refuse n_max 0, or cap in update_slots.
-- [ ] **B3** bug: DFlash/DSpark block drafts bounded by no batch (speculative.cpp:1480-1545, ignores dp.n_max which 0033 lowers): -np 2 -b 5 -ub 5 two requests -> "failed to add token"; --spec-draft-n-ubatch 2 (DFlash) / 1 (DSpark) -> non-causal assert (runtime toggle, 0036 decided at construction). Measured. 0033 header/setBatchSize javadoc overclaim. Audit detail: fix = bound each block by dp.n_max and decode the blocks in groups that fit llama_n_batch / llama_n_ubatch(ctx_dft), or refuse at load when n_parallel*(n_max+1) exceeds the draft context's ubatch for block types; CApiBatchSize has nothing for B1-B3.
+- [ ] **B3** bug: DFlash/DSpark block drafts bounded by no batch (speculative.cpp:1480-1545, ignores dp.n_max which 0033 lowers): -np 2 -b 5 -ub 5 two requests -> "failed to add token"; --spec-draft-n-ubatch 2 (DFlash) / 1 (DSpark) -> non-causal assert (runtime toggle, 0036 decided at construction). Measured. Since b12982 (#30523) `decode()` returns -1 for that call instead of asserting, so the non-causal half no longer ends the process (the draft fails; not re-measured); "failed to add token" is common_batch's `GGML_ABORT` and stays. 0033 header/setBatchSize javadoc overclaim. Audit detail: fix = bound each block by dp.n_max and decode the blocks in groups that fit llama_n_batch / llama_n_ubatch(ctx_dft), or refuse at load when n_parallel*(n_max+1) exceeds the draft context's ubatch for block types; CApiBatchSize has nothing for B1-B3.
 - [ ] **B4** bug: --override-kv reaches the loader's hparams asserts: llama.block_count=int:0 / 1000, llama.expert_count=int:4 -> SIGABRT (llama-model.cpp:1616,1649-1661). Measured. Extends the TODO block_count item.
 - [ ] **B5** bug/doc: context-creation failures report only "could not load model from given file path" (-np 300, -c -1, -ctk q4_0 -fa off, --embedding -ub 0); capture llama_init_from_model's error lines; refuse ub 0 with --embedding; ModelParameters.java:236 "default: 0" wrong (512). Measured.
 - [ ] **B6** bug: empty LLAMA_ARG_LOG_FILE: upstream get_env_utf8 treats set-but-empty as set -> common_log_set_file(log,"") closes another model's file; env_is_set (jllama_engine.cpp:394) treats it as unset; argv --log-file "" dropped by take_log_file_option. Read.
 - [ ] **B7** nit: has_mmproj_device_option misses --mmproj_device / --no_mmproj_offload spellings and MTMD_BACKEND_DEVICE / LLAMA_ARG_NO_MMPROJ_OFFLOAD (rpc_support.hpp:217-224,371-391). Read.
-- [ ] **B8** bug (read, unmeasured): fixed-token non-causal image projectors (gemma3, gemma4v, SenseNova, DeepSeek4V) with small -ub: mtmd_helper_decode_image_chunk toggles non-causal at runtime and decodes in n_batch chunks -> non-causal assert.
+- [ ] **B8** bug (read, unmeasured): fixed-token non-causal image projectors (gemma3, gemma4v, SenseNova, DeepSeek4V) with small -ub: mtmd_helper_decode_image_chunk toggles non-causal at runtime and decodes in n_batch chunks -> non-causal assert. Since b12982 (#30523) `decode()` returns -1 there instead of asserting: the image request fails rather than the process (read, unmeasured).
 - [x] **B9** nit (B report, 0045 notes): a NaN scale of --lora-scaled / --control-vector-scaled is accepted by stof; refuse it. Done 2026-11-29: `patches/0045` reads the scale with `parse_fname_scale` (the whole text, a finite number); `nan`, `inf`, `0.5x` and `1e99` are refused (`ScaledFiles.AScaleThatIsNoFiniteNumberIsRefused`, red before).
 
 #### X1 -- test_c_api.cpp lines 1-8000 test quality (agent 24)
@@ -773,6 +773,32 @@ item leaves this section once the round is committed. Duplicates across agents p
     TOP_K, CUDA's and Metal's FLASH_ATTN_EXT with the KV length -- is not measured over RPC on a GPU. The key
     now holds the sources' layouts, so a growing KV cache asks the server once per new length (upstream
     traded that against the overrun); not measured over a real network.
+
+- **From the b12979-b13012 bump (2026-12-05)**:
+  - **Not run on a device**: CUDA's few-row MMQ for F8_E4M3 weights (#33584), Vulkan's clamped read of the
+    fused rms_norm_mul_rope (#33705, an out-of-bounds read) and its flash-attention flip shader tuned for
+    RDNA3/4 (#33683), Metal's bf16 K/V cache and the fix of its flash attention's partial kv_rows chunks
+    (#33608), OpenCL's f16 fill (#33678), OpenVINO's Q2_0 and NPU changes (#33652), Hexagon's flash
+    attention, GLU and W8A8 changes and DSV4_HC_COMB (#33741, #33581, #33565) and ggml-et's barrier fix
+    (#33478). The CUDA, Vulkan, OpenCL and OpenVINO modules are built by CI; Metal is the shipped macOS
+    library; Hexagon and ggml-et are not built here. Vulkan's #33705 could be run on lavapipe with
+    `test-backend-ops -o RMS_NORM_MUL_ROPE` (as other Vulkan ops were, see the b12849-b12874 entry).
+  - **The s390x K-quant change** (#33260: Q4_K and Q5_K sum two groups in 16 bits in tinyBLAS_QK_VXE, IQ4_NL
+    accumulates in floats) is reached by `c_abi`'s matrix check in `build-linux-s390x` under qemu (the
+    extreme pattern at the 16-bit lanes' limit, 4 x 31 x 127 fits) and was not run locally this time.
+  - **No generator for these architectures**, so their changes are unreached: control vectors in HY-V4
+    and HY-V4-Flash (#33644), Qwen4exp's MTP (#33702, #33778), the early token crop in the last layer of
+    Spark 2.5, K2 Horizon, Muse Glimmer, Muse Spark and Ricursive (#33734; meant to change no output), and
+    the Qwen (v1) half of the RMS-epsilon key (#33693; EXAONE's half is held by
+    `CApiExaone.AnEpsilonUnderTheLayerNormKeyIsTheRmsNormsEpsilon`).
+  - **Gemma 4's assistant heads with `-sm tensor`** (#33659) need several GPUs; not reachable here.
+  - **`jllama_apply_template` with the model's `media_marker` typed into a message**: since b13000 the
+    marker in a message's text is text, but the rendered prompt names the media with that same marker
+    (`patches/0062`'s translation, so that the output stays a raw multimodal prompt), so its raw form has
+    one marker more than images. Upstream's `/apply-template` writes the request's own marker instead,
+    which nothing outside the request can use. Decide whether the typed marker should be escaped in the
+    output, or the translation dropped (an API change of `applyTemplate`).
+  - **`patches/0062` and the extension of `0054`** are this project's own; not filed upstream (policy).
 
 - **From the b12972-b12979 bump (2026-12-04)**:
   - **CUDA's batched concat** (#33463: contiguous slices in one launch) is built into the CUDA module by CI

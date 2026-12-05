@@ -18,8 +18,12 @@ Two routes named the tool in another shape and lost it:
   any tool, and dropped {"type":"none"}, so it could call one. They become the named function and
   "none".
 
+Since b12999 (#33701) Qwen3-Coder's parser restricts its grammar itself; the others still do not
+(`grep -ln foreach_function common/parsers/*.cpp` names them).
+
 The guards are in src/test/cpp/test_c_api.cpp: CApiChatTokens.ANamedToolChoiceHoldsForASpecializedParser
-(the Qwen3-Coder-style template, naming the second of two tools), and the attached server's /v1/responses
+(MiniCPM5's template, naming either of two tools; the Qwen3-Coder-style template until b12998), and the
+attached server's /v1/responses
 and /v1/messages with a named tool (CApiChatTokens.TheServerRoutesHonourANamedToolChoice); each red
 without the patch.
 

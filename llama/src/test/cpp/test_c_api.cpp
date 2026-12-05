@@ -1725,6 +1725,51 @@ TEST_F(CApiVision, ARawCompletionWhoseMessagesCarryAnImageEvaluatesItsPatches) {
         << chat_answer.str();
 }
 
+TEST_F(CApiVision, TheMarkerTypedIntoAChatMessageIsText) {
+    // Since b13000 (#33555) a chat request marks its media with a marker of its own, and the model's
+    // media_marker typed into the text of a message is text, as upstream's
+    // test_vision_chat_completion_media_marker_in_text expects. At b12979 it was a media slot: one image
+    // and two markers were refused. The engine tokenizes a chat prompt through the session's marked parts
+    // (patches/0062), on the chat and the raw "messages" paths alike. Every byte is one token here, so
+    // the typed marker costs as many tokens as as many 'x' bytes, and the image its four patches.
+    const std::string marker = media_marker();
+    ASSERT_FALSE(marker.empty());
+    const json image_part = {{"type", "image_url"},
+                             {"image_url", {{"url", std::string("data:image/png;base64,") + TINY_PNG_BASE64}}}};
+    const auto messages = [&](const std::string &text, int n_images) {
+        json content = json::array({json{{"type", "text"}, {"text", text}}});
+        for (int i = 0; i < n_images; ++i) {
+            content.push_back(image_part);
+        }
+        return json::array({json{{"role", "user"}, {"content", content}}});
+    };
+    const auto prompt_tokens = [&](const std::string &text, int n_images) {
+        const json chat = {
+            {"messages", messages(text, n_images)}, {"max_tokens", 1}, {"temperature", 0}, {"cache_prompt", false}};
+        Owned answer;
+        if (jllama_chat_completions(model_, chat.dump().c_str(), &answer.s) != JLLAMA_STATUS_OK) {
+            ADD_FAILURE() << jllama_last_error();
+            return -1;
+        }
+        return json::parse(answer.str()).at("usage").at("prompt_tokens").get<int>();
+    };
+    const std::string typed = "props: " + marker + " here";
+    const std::string plain = "props: " + std::string(marker.size(), 'x') + " here";
+    for (int n_images : {1, 2}) {
+        SCOPED_TRACE(n_images);
+        const int with_marker = prompt_tokens(typed, n_images);
+        EXPECT_GT(with_marker, 4 * n_images);
+        EXPECT_EQ(with_marker, prompt_tokens(plain, n_images));
+        // the raw completion with "messages" takes the same prompt
+        const json raw = {
+            {"messages", messages(typed, n_images)}, {"n_predict", 1}, {"temperature", 0}, {"cache_prompt", false}};
+        Owned completion;
+        ASSERT_EQ(jllama_completions(model_, raw.dump().c_str(), &completion.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        EXPECT_EQ(json::parse(completion.str()).at("tokens_evaluated").get<int>(), with_marker) << completion.str();
+    }
+}
+
 TEST_F(CApi, AMultimodalPromptObjectOnAModelWithoutAProjectorIsTheCallersFault) {
     Owned response;
     const std::string request = multimodal_prompt_request("look <__media__> now", 1, "n_predict");
@@ -4121,6 +4166,92 @@ TEST(CApiQwen35, ARejectedDraftLeavesTheDeltaNetStateAsTheModelAloneHasIt) {
     jllama_model_free(drafted);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiQwen35, AnMtpSidecarWithATrimmedDraftVocabularyDrafts) {
+    // b13009 (#29143): a Qwen3.5 MTP sidecar -- the MTP block alone, the draft model (-md) of
+    // --spec-type draft-mtp -- may carry a draft vocabulary: an output head of fewer rows and the I64
+    // tensor d2t that maps them to token ids, the MTP head's logits of every other token -inf. At
+    // b13008 the head had to have a row per token, and the sidecar did not load. The target answers
+    // greedily as it does alone, and the MTP block drafts.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::qwen35("jllama-qwen35-trunk"));
+    ASSERT_FALSE(path.empty());
+    tiny_model_spec sidecar = tiny_model_spec::qwen35("jllama-qwen35-mtp-sidecar", 1);
+    sidecar.mtp_only = true;
+    for (int64_t token = 'a'; token <= 'z'; ++token) {
+        sidecar.draft_vocab.push_back(token);
+    }
+    const std::string mtp = write_tiny_llama_gguf(sidecar);
+    ASSERT_FALSE(mtp.empty());
+    jllama_model *alone = load_tiny(path, {});
+    ASSERT_NE(alone, nullptr) << jllama_last_error();
+    const std::string expected = greedy_answer(alone, 48);
+    jllama_model_free(alone);
+
+    struct Sink {
+        std::mutex m;
+        std::string text;
+    } sink;
+    ASSERT_EQ(jllama_set_log_callback(
+                  [](int, const char *text, void *ud) {
+                      auto *s = static_cast<Sink *>(ud);
+                      std::lock_guard<std::mutex> lk(s->m);
+                      s->text += text;
+                  },
+                  &sink),
+              JLLAMA_STATUS_OK);
+    jllama_model *drafted = load_tiny(path, {"-md", mtp, "--spec-type", "draft-mtp", "-lv", "4"});
+    ASSERT_EQ(jllama_set_log_callback(nullptr, nullptr), JLLAMA_STATUS_OK); // flushes
+    ASSERT_NE(drafted, nullptr) << jllama_last_error();
+    EXPECT_NE(sink.text.find("draft_vocab_size = 26"), std::string::npos) << "the sidecar's d2t was not read";
+    EXPECT_FALSE(expected.empty());
+    EXPECT_EQ(greedy_answer(drafted, 48), expected);
+    Owned metrics;
+    ASSERT_EQ(jllama_metrics(drafted, &metrics.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_GT(json::parse(metrics.str()).at("n_draft_tokens_total").get<int>(), 0);
+    jllama_model_free(drafted);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(mtp, ignored);
+}
+
+TEST(CApiExaone, AnEpsilonUnderTheLayerNormKeyIsTheRmsNormsEpsilon) {
+    // b12990 (#33693): some converted Qwen (v1) and EXAONE files carry the RMS norm's epsilon under
+    // attention.layer_norm_epsilon, the key of a LayerNorm, and did not load (the RMS key is required).
+    // llama.cpp reads it from there when the RMS key is missing. EXAONE has llama's tensors; the two files
+    // differ only in the key, and answer alike.
+    tiny_model_spec spec;
+    spec.prefix = "jllama-exaone-rms-key";
+    spec.arch = "exaone";
+    const std::string rms_key = write_tiny_llama_gguf(spec);
+    spec.prefix = "jllama-exaone-layer-norm-key";
+    spec.rms_eps_under_layer_norm_key = true;
+    const std::string layer_norm_key = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(rms_key.empty());
+    ASSERT_FALSE(layer_norm_key.empty());
+    const auto first_probs = [](jllama_model *model) {
+        Owned completion;
+        const json request = {{"prompt", "Hello there"}, {"n_predict", 1}, {"n_probs", 8}, {"temperature", 0}};
+        if (jllama_completions(model, request.dump().c_str(), &completion.s) != JLLAMA_STATUS_OK) {
+            ADD_FAILURE() << jllama_last_error();
+            return json();
+        }
+        return json::parse(completion.str()).at("completion_probabilities").at(0).at("top_logprobs");
+    };
+    jllama_model *a = load_tiny(rms_key, {});
+    ASSERT_NE(a, nullptr) << jllama_last_error();
+    const std::string answer = greedy_answer(a, 32);
+    const json probs = first_probs(a);
+    jllama_model_free(a);
+    jllama_model *b = load_tiny(layer_norm_key, {});
+    ASSERT_NE(b, nullptr) << jllama_last_error();
+    EXPECT_FALSE(answer.empty());
+    EXPECT_EQ(greedy_answer(b, 32), answer);
+    EXPECT_EQ(first_probs(b), probs);
+    jllama_model_free(b);
+    std::error_code ignored;
+    std::filesystem::remove(rms_key, ignored);
+    std::filesystem::remove(layer_norm_key, ignored);
 }
 
 TEST(CApiAlias, TheAliasIsTheModelOfEveryOpenAiAnswer) {
@@ -19675,6 +19806,72 @@ TEST(CApiDownload, ARepositoryOfPresetsIsRefusedByItsCause) {
     std::error_code ec;
     std::filesystem::remove_all(cache, ec);
 }
+
+TEST(CApiDownload, HfWithoutATagTakesAQ4KFileBeforeQ8_0) {
+    // b12987 (#33686): -hf without a tag takes the Q4_K_M file of a repository, else its Q8_0 one, so a
+    // repository shipping a bare Q4_K next to Q8_0 got the larger Q8_0. Q4_K comes between the two now. A
+    // loopback server answers the Hugging Face API for a repository of a BF16, a Q4_K and a Q8_0 file --
+    // each the tiny model -- and records which file is fetched.
+    const std::string tiny = write_tiny_llama_gguf("jllama-c-api-hf-q4k");
+    ASSERT_FALSE(tiny.empty());
+    std::string bytes;
+    {
+        std::ifstream in(tiny, std::ios::binary);
+        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    const std::string commit = "89abcdef0123456789abcdef0123456789abcdef";
+    const std::vector<std::string> files = {"model-BF16.gguf", "model-Q4_K.gguf", "model-Q8_0.gguf"};
+    httplib::Server hub;
+    std::mutex fetched_mutex;
+    std::set<std::string> fetched;
+    hub.Get("/api/models/jllama/q4k/refs", [&commit](const httplib::Request &, httplib::Response &res) {
+        res.set_content(json{{"branches", json::array({{{"name", "main"}, {"targetCommit", commit}}})}}.dump(),
+                        "application/json");
+    });
+    hub.Get("/api/models/jllama/q4k/tree/" + commit, [&](const httplib::Request &, httplib::Response &res) {
+        json tree = json::array();
+        for (const auto &file : files) {
+            tree.push_back({{"type", "file"}, {"path", file}, {"size", bytes.size()}});
+        }
+        res.set_content(tree.dump(), "application/json");
+    });
+    hub.Get(R"(/jllama/q4k/resolve/[0-9a-f]+/(.+))", [&](const httplib::Request &req, httplib::Response &res) {
+        if (req.method == "GET") {
+            std::lock_guard<std::mutex> lock(fetched_mutex);
+            fetched.insert(req.matches[1].str());
+        }
+        res.set_content(bytes, "application/octet-stream");
+    });
+    const int port = hub.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port, 0);
+    std::thread serving([&hub]() { hub.listen_after_bind(); });
+    struct stop_http {
+        httplib::Server &http;
+        std::thread &serving;
+        ~stop_http() {
+            http.stop();
+            serving.join();
+        }
+    } stop{hub, serving};
+    hub.wait_until_ready();
+    const std::filesystem::path cache = fresh_dir("jllama-c-api-hf-q4k-cache");
+    const std::string endpoint = "http://127.0.0.1:" + std::to_string(port) + "/";
+    const scoped_env model_endpoint("MODEL_ENDPOINT", endpoint.c_str());
+    const scoped_env hf_home("HF_HOME", cache.string().c_str());
+    const scoped_env llama_cache("LLAMA_CACHE", cache.string().c_str());
+    const std::vector<const char *> argv = {"jllama", "-hf", "jllama/q4k", "-c", "64", "-ngl", "0", "--no-warmup"};
+    jllama_model *model = nullptr;
+    EXPECT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    jllama_model_free(model);
+    {
+        std::lock_guard<std::mutex> lock(fetched_mutex);
+        EXPECT_EQ(fetched, std::set<std::string>({"model-Q4_K.gguf"}));
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(cache, ec);
+    std::filesystem::remove(tiny, ec);
+}
 #endif // JLLAMA_HAS_NATIVE_SERVER
 
 #ifndef _WIN32
@@ -20795,31 +20992,40 @@ TEST(CApiChatTokens, ANamedToolChoiceCallsTheToolItNames) {
 }
 
 TEST(CApiChatTokens, ANamedToolChoiceHoldsForASpecializedParser) {
-    // The specialized parsers (Qwen3-Coder, the Harmony formats, ...) build their grammar over every tool
-    // they are given and ignore which ones tool_choice names; patches/0048 offers them the named tools
-    // only. The Qwen3-Coder-style template and vocabulary of the case above, two tools of the same shape,
-    // a logit bias on <tool_call> and on the end-of-generation byte: whichever tool is named or allowed is
-    // the one called. Without the patch the greedy model called the same tool either way ("get" for a
-    // choice naming "set", measured at b12731).
-    const std::string path = write_tiny_llama_gguf("jllama-c-api-qwen3-coder-named-tool", false, 4,
-                                                   {"<think>", "</think>", "<tool_call>", "</tool_call>"});
+    // The specialized parsers (MiniCPM5, the Harmony formats, Gemma 4, ...) build their grammar over every
+    // tool they are given and ignore which ones tool_choice names; patches/0048 offers them the named tools
+    // only. Qwen3-Coder's parser takes the restriction itself since b12999 (#33701), so the guard is
+    // MiniCPM5's (a template naming "Tool usage guidelines:", <function name=" and <param name="), with
+    // "<function" and "</function>" as control tokens: two tools of the same shape, the thinking block off,
+    // a logit bias on <function, a smaller one on </function> (its parameters would go on until n_predict)
+    // and one on the end-of-generation byte: whichever tool is named or allowed is the one called.
+    // Without the patch the greedy model called the same tool either way.
+    tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-minicpm5-named-tool";
+    spec.eos = 4;
+    spec.eos_is_control = true; // or the end byte is text after the call, which MiniCPM5's parser refuses
+    spec.special = {"<function", "</function>"};
+    const std::string path = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(path.empty());
-    const std::string tmpl = "{#- a Qwen3-Coder template without thinking: <tool_call> <function= <parameter= -#}"
+    const std::string tmpl = "{#- a MiniCPM5 template: Tool usage guidelines: <function name=\"\"><param name=\"\"> -#}"
                              "{%- for message in messages -%}"
                              "{{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' -}}"
                              "{%- endfor -%}"
                              "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n' -}}{%- endif -%}";
     jllama_model *model = load_with_chat_template(path, tmpl);
     ASSERT_NE(model, nullptr);
-    const int tool_call = N_VOCAB + 2;
+    const int tool_call = N_VOCAB;
+    const int tool_close = N_VOCAB + 1;
     const int eos = single_token(model, "\x04");
     const auto called = [&](const json &tool_choice) {
         const json request = {{"messages", json::array({json{{"role", "user"}, {"content", "Hi"}}})},
                               {"tools", json::array({flag_tool("set"), flag_tool("get")})},
                               {"tool_choice", tool_choice},
+                              {"reasoning_format", "none"},
                               {"temperature", 0},
                               {"n_predict", 200},
-                              {"logit_bias", json::array({json::array({tool_call, 100}), json::array({eos, 100})})}};
+                              {"logit_bias", json::array({json::array({tool_call, 100}), json::array({tool_close, 50}),
+                                                          json::array({eos, 100})})}};
         Owned response;
         EXPECT_EQ(jllama_chat_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
             << jllama_last_error();

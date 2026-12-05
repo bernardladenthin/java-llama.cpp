@@ -17,7 +17,8 @@ context, or for a non-causal one whose batch already was its ubatch (every --emb
 The guard is CApiBatchSize in src/test/cpp/test_c_api.cpp: a random llama GGUF written with
 attention.causal = false loads with -ub 1 and answers a prompt longer than its ubatch with -ub 2,
 with the same answer as with -b 2 -ub 2 (an abort of the test process before, at the load or at the
-request).
+request; since b12982, #30523, decode() returns -1 instead of asserting, and the request fails with
+"non-causal attention requires n_ubatch >= n_tokens").
 
 Drop-check on every bump: read the n_batch lines of llama_context's constructor in
 src/llama-context.cpp -- once a non-causal context's n_batch is no larger than its n_ubatch, or

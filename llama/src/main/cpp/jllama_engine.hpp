@@ -112,7 +112,8 @@ void wake_server(jllama_context *jctx);
 /** Tokenises the prompt of `data` and fills task.tokens and task.params. May throw (the schema). */
 void populate_completion_task(server_task &task, jllama_context *jctx,
                               const std::vector<llama_logit_bias> &logit_bias_eog, const json &data, bool has_mtmd,
-                              std::vector<raw_buffer> files = {});
+                              std::vector<raw_buffer> files = {},
+                              std::shared_ptr<const common_chat_session> session = nullptr);
 
 /** Wakes the queue, then posts (see the comment in the .cpp for why the wake is not optional). */
 void wake_and_post(jllama_context *jctx, server_response_reader &rd, server_task &&task, bool front = false);
@@ -128,6 +129,9 @@ void wake_and_post(jllama_context *jctx, server_response_reader &rd, std::vector
 struct raw_chat_sampling {
     std::string generation_prompt;
     std::set<llama_token> preserved_tokens;
+    // the session the prompt was rendered by, when the messages carry media: the worker takes the media
+    // from its marked parts (patches/0062)
+    std::shared_ptr<const common_chat_session> session;
 };
 
 /**
@@ -354,7 +358,8 @@ void quantize_to_target(const std::string &input_path, const std::string &output
 // retain their normal eager-tokenization path.
 // ---------------------------------------------------------------------------
 [[nodiscard]] inline bool configure_multimodal_task_impl(server_task &task, bool has_mtmd, const json &data,
-                                                         std::vector<raw_buffer> files) {
+                                                         std::vector<raw_buffer> files,
+                                                         std::shared_ptr<const common_chat_session> session = nullptr) {
     if (files.empty()) {
         return false;
     }
@@ -369,14 +374,21 @@ void quantize_to_target(const std::string &input_path, const std::string &output
     // ends the process on it (GGML_ASSERT(batch.size() > 0) in update_slots): a template without text after
     // the last message (a base model's, a user's own) rendered one from a chat whose last part is an image.
     // Every path that hands media to the worker comes through here.
+    // A prompt rendered from a chat marks its media with a marker of the request's own (b13000), which the
+    // worker finds in the session's media parts (patches/0062); a raw prompt carries the process-wide one.
+    if (session != nullptr && !session->has_template()) {
+        session = nullptr;
+    }
+    const std::string marker = session != nullptr ? session->media_marker() : get_media_marker();
     std::string rendered = prompt.get<std::string>();
-    if (string_ends_with(rendered, get_media_marker())) {
+    if (string_ends_with(rendered, marker)) {
         throw std::invalid_argument("a multimodal prompt must have text after its last media marker (the chat "
                                     "template renders none after the last message)");
     }
     task.cli = true;
     task.cli_prompt = std::move(rendered);
     task.cli_files = std::move(files);
+    task.cli_session = std::move(session);
     return true;
 }
 

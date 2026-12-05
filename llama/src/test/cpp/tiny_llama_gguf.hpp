@@ -142,6 +142,15 @@ struct tiny_model_spec {
     // block each, plus the projection that joins a token embedding with the trunk's hidden state.
     std::string arch = "llama";
     int n_layer_nextn = 0;
+    // With n_layer_nextn: only the MTP blocks, the token embedding and the output -- the sidecar file a
+    // draft-mtp draft model is (-md), whose trunk layers llama.cpp does not require. With draft_vocab
+    // (qwen35, b13009) the output has one row per entry, and the I64 tensor d2t maps those rows to token
+    // ids: the MTP head's logits of every other token are -inf.
+    bool mtp_only = false;
+    std::vector<int64_t> draft_vocab = {};
+    // The RMS norm's epsilon under <arch>.attention.layer_norm_epsilon, the key of a LayerNorm, instead of
+    // layer_norm_rms_epsilon: what some converted Qwen (v1) and EXAONE files carry (b12990 reads it there).
+    bool rms_eps_under_layer_norm_key = false;
     // qwen3vl: deepstack layers (<arch>.n_deepstack_layers). The model then takes input embeddings of
     // n_embd * (1 + n_deepstack) values, whose slices 1..n_deepstack are added to the outputs of the
     // first n_deepstack layers; a text token's are zero. No tensor changes, so the weights are the
@@ -466,7 +475,11 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     gguf_set_val_u32(g, (a + ".feed_forward_length").c_str(), spec.n_ff);
     gguf_set_val_u32(g, (a + ".attention.head_count").c_str(), spec.n_head);
     gguf_set_val_u32(g, (a + ".attention.head_count_kv").c_str(), spec.n_head_kv);
-    gguf_set_val_f32(g, (a + ".attention.layer_norm_rms_epsilon").c_str(), 1e-5f);
+    gguf_set_val_f32(g,
+                     (a + (spec.rms_eps_under_layer_norm_key ? ".attention.layer_norm_epsilon"
+                                                             : ".attention.layer_norm_rms_epsilon"))
+                         .c_str(),
+                     1e-5f);
     gguf_set_val_u32(g, (a + ".rope.dimension_count").c_str(), spec.head_dim);
     for (const auto &kv : spec.extra_f32) {
         gguf_set_val_f32(g, (a + "." + kv.first).c_str(), kv.second);
@@ -754,7 +767,9 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     ggml_tensor *token_embd = add_random_tensor(g, ctx, rng, "token_embd.weight", {spec.n_embd, n_vocab}, 0.1f);
     add_random_tensor(g, ctx, rng, "output_norm.weight", {spec.n_embd}, 1.0f);
     // cohere2 and gemma4 have no output layer of their own: the token embedding is the output
-    const int n_output_rows = apertus && spec.n_vocab_out > 0 ? spec.n_vocab_out : n_vocab;
+    const int n_output_rows = apertus && spec.n_vocab_out > 0 ? spec.n_vocab_out
+                              : !spec.draft_vocab.empty()     ? static_cast<int>(spec.draft_vocab.size())
+                                                              : n_vocab;
     ggml_tensor *output = cohere2 || gemma4
                               ? token_embd
                               : add_random_tensor(g, ctx, rng, "output.weight", {spec.n_embd, n_output_rows}, 0.1f);
@@ -767,8 +782,14 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         ggml_set_name(freqs, "rope_freqs.weight");
         gguf_add_tensor(g, freqs);
     }
-    if (!sentencepiece) {
+    if (!sentencepiece && spec.draft_vocab.empty()) {
         confine_output_to_ascii(output); // token ids are bytes there; every SentencePiece piece is printable
+    }
+    if (!spec.draft_vocab.empty()) {
+        ggml_tensor *d2t = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, static_cast<int64_t>(spec.draft_vocab.size()));
+        std::copy(spec.draft_vocab.begin(), spec.draft_vocab.end(), static_cast<int64_t *>(d2t->data));
+        ggml_set_name(d2t, "d2t");
+        gguf_add_tensor(g, d2t);
     }
     // llama.cpp refuses an output scale on a tied output ("output scales require a separate output weight")
     if (!cohere2 && !gemma4 && spec.weight_scale != 0.0f) {
@@ -791,6 +812,9 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     const bool split = !spec.split_dir.empty();
     gguf_context *shard = shard_path != nullptr || split ? gguf_init_empty() : nullptr;
     for (int il = 0; il < n_layer_all; ++il) {
+        if (spec.mtp_only && il < spec.n_layer) {
+            continue;
+        }
         const std::string p = "blk." + std::to_string(il) + ".";
         gguf_context *to = shard != nullptr && il == spec.n_layer - 1 ? shard : g;
         if (mamba) {
