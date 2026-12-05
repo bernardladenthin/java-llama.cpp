@@ -49,7 +49,7 @@ JVM) cannot use ggml-rpc as it is:
 
 Upstream-submittable; not filed upstream yet. The runnable guard is
 src/test/cpp/test_rpc.cpp: it links both new functions and exercises the registration and
-stop paths over loopback. test_rpc_comm.cpp drives protocol-v10 COMM_INIT through the C
+stop paths over loopback. test_rpc_comm.cpp drives protocol-v11 COMM_INIT through the C
 API: loopback/network binding, missing peer, stalled caps handshakes in both ranks,
 normal peer setup, socket cleanup and restart. Subprocess deadlines bound failures.
 

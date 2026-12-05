@@ -426,6 +426,8 @@ bool synthesize(tts_engine *engine, const std::string &text, const synthesis_opt
 
 bool engine_synthesize(tts_engine *engine, const std::string &text, const synthesis_options &options,
                        std::vector<uint8_t> &out_wav, std::string &err, bool *request_fault) {
+    // the logger may have been replaced since the load (tts_engine.h)
+    install_mtmd_logger();
     mtmd_error_scope reason;
     const bool ok = synthesize(engine, text, options, out_wav, err, request_fault);
     if (!ok && !reason.text().empty() && err.find(reason.text()) == std::string::npos) {

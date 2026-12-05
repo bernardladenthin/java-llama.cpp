@@ -29,10 +29,10 @@ small next to the n_ctx^2 attention, and freed by the allocator.
 Guards in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiTrainer.AModelWithAFusedQkvWeightTrainsItsProjections
 (the random llama model with attn_qkv: an abort of the test process without the patch, and the rows of the
 key and value heads change), and CApiTrainer.AGradientThatArrivesTransposedOrPermutedIsComputedRight next to it,
-ten graphs from ggml ops whose gradients are held to a finite difference of the loss: seven end the process
-without the patch, at six assertions (a CONCAT behind a TRANSPOSE and behind a PERMUTE, a CONT, two VIEWs of one
-tensor, an ADD to a gradient that arrived transposed, a SCALE and a SUB whose gradients arrive transposed), three
-are controls.
+twelve graphs from ggml ops whose gradients are held to a finite difference of the loss: eight end the process
+without the patch, at six assertions (a CONCAT behind a TRANSPOSE and behind a PERMUTE, two CONTs -- one behind a
+PERMUTE of a 3-D tensor that keeps its first axis --, two VIEWs of one tensor, an ADD to a gradient that arrived
+transposed, a SCALE and a SUB whose gradients arrive transposed), four are controls.
 
 Drop-check on every bump: read ggml_add_or_set, ggml_acc_or_set and ggml_sub_or_set in ggml/src/ggml.c -- once
 they (or the backward of TRANSPOSE and PERMUTE) make the gradient contiguous, drop the patch.

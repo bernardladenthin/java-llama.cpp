@@ -20,9 +20,10 @@ model's close(); the same job was green an hour earlier (run 38065017595) on an 
 runner, which has no AVX-512 and loads the haswell module. Upstream master still had the free()
 on 2026-10-10. Not yet reported upstream (nothing is filed before this project's release).
 
-Every other caller of ggml_aligned_malloc() in the tree pairs it correctly -- ggml-backend.cpp,
-ggml-cpu.c (twice), ggml-openvino.cpp, ggml-zdnn.cpp and ggml.c itself -- so this was the one
-mismatched pair, and ggml-backend.cpp:2464 is the line this fix copies.
+Every other caller of ggml_aligned_malloc() in the tree pairs it correctly -- at b11639
+ggml-backend.cpp, ggml-cpu.c (twice), ggml-openvino.cpp, ggml-zdnn.cpp and ggml.c itself; OpenVINO no
+longer calls it since -- so this was the one mismatched pair, and ggml_backend_cpu_buffer_free_buffer()
+in ggml-backend.cpp is what this fix copies.
 
 Reproduced deliberately afterwards, rather than waiting for CI to draw AMX hardware again: on a
 rented Granite Rapids machine, one CPU backend module staged at a time, same model, same binaries:

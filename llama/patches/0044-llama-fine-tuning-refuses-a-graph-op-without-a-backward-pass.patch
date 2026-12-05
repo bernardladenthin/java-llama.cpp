@@ -5,7 +5,7 @@ compute: GGML_ABORT for an op ggml_compute_backward has no case for, GGML_ASSERT
 supported op it does not differentiate (the softmax mask, ROPE's frequency factors, the loss's labels).
 llama_opt_epoch builds that graph for every training step and returns nothing, so fine-tuning a model
 whose graph holds such an op ended the process that ran it -- measured over the test generator's
-architectures: a mixture of experts (MUL_MAT_ID; Qwen3-Next and ZAYA1 too), a recurrent model
+architectures: a mixture of experts (MUL_MAT_ID; Qwen3-Next, ZAYA1, MiniCPM5 MoE and Ergo too), a recurrent model
 (SSM_SCAN), Gemma 4 (the unary TANH of its soft-capping; since b12768, which gives TANH a backward pass,
 the GEGLU of its feed-forward) and Cohere2 (NORM). For an embedding host that is the JVM.
 
@@ -36,7 +36,7 @@ ggml_compute_backward at configure time: an op upstream gives a backward pass (b
 b12768 TANH's, b12832 CONCAT's) would otherwise be refused here although ggml could train it.
 
 The guards are in src/test/cpp/test_c_api.cpp:
-CApiTrainer.AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAndTheProcessGoesOn (six
+CApiTrainer.AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAndTheProcessGoesOn (eight
 architectures refused by their op, then a llama model trains; an abort of the test process without the
 check), CApiTrainer.TheGeneratorsArchitecturesGgmlCanDifferentiateStillTrain (Domyn Edge, HY-V3 and
 Qwen3-VL's text model) and CApiTrainer.AModelWithWeightScalesIsRefusedBecauseTheBackwardPassIgnoresThem

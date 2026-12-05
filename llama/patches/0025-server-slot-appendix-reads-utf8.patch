@@ -24,12 +24,13 @@ narrow encoding is UTF-8.
 Measured on 2026-11-10 (Windows 11, MSVC 19.44, GetACP() 1252, tiny llama model with itself as the
 draft model, --spec-type draft-simple): with 0024 and this patch both shapes round-trip, with a single
 18564-byte file each, n_written = size on disk = n_read, and n_restored = n_saved. The checkpoint
-appendix shares these sites but is not exercised by the tiny model (no checkpoints): read, not
-measured. See docs/handover/local-agent-report-windows-non-ascii-paths.md.
+appendix shares these sites; the tiny model of that measurement wrote no checkpoints, and since
+2026-11-11 the generator's sliding-window model does: CApiSlotFiles.ASlidingWindowModelsSlotFileCarriesItsContextCheckpoints
+holds that half on a Windows job. See docs/handover/local-agent-report-windows-non-ascii-paths.md.
 
 Drop-check: drop this patch when the four streams in server-context.cpp no longer take the narrow
-filepath string -- CApiSlotFiles.ASlotFileNameWithNonAsciiCharactersIsOneFileThatRestoresWhole then
-stays green without it on a Windows job.
+filepath string -- CApiSlotFiles.ASlotFileNameWithNonAsciiCharactersIsOneFileThatRestoresWhole and
+ASlidingWindowModelsSlotFileCarriesItsContextCheckpoints then stay green without it on a Windows job.
 
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
 --- a/tools/server/server-context.cpp

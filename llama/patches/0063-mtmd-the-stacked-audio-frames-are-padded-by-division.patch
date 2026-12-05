@@ -3,10 +3,11 @@ mtmd : the stacked audio frames are padded by division, not by bit mask
 build_stack() pads the encoder frames of a Whisper-style audio encoder to whole groups of stack_factor frames
 with GGML_PAD(total_elements, n_embd * stack_factor), which rounds by bit mask and is right only when the
 stride is a power of two. Ultravox v0.5 over Whisper's 1280-wide encoder stacks 8 frames (a stride of
-10240): GGML_PAD gave 1500 * 1280 a value below it, so the graph kept 187 rows of a 30 s chunk and dropped
-the last 4 frames. Up to b13012 the token count agreed (it stacked before halving and floored), so the clip
-lost 80 ms and nothing else; b13013 (upstream #33377) counts as the reference does -- (1500 + 1) / 2 frames,
-padded to 1504, 188 tokens -- and the encode of every chunk now fails with "Invalid number of output
+10240): GGML_PAD rounded 1500 * 1280 = 1920000 to 1921024, which is no multiple of the stride, so the graph
+kept 1921024 / 10240 = 187 rows of a 30 s chunk and dropped the last 4 frames. Up to b13012 the token count
+agreed (it stacked before halving and floored), so the clip lost 80 ms and nothing else; b13013 (upstream
+#33377) counts as the reference does -- (3000 + 1) / 2 = 1500 encoder frames of the 3000 mel frames, padded
+to 1504, 188 tokens -- and the encode of every chunk now fails with "Invalid number of output
 tokens", a GGML_ABORT that ends the process (measured with CI's Ultravox pair). A stride that is a power of
 two (an encoder 16 or 64 wide, upstream's test models) built 188 rows and aborted up to b13012 instead.
 

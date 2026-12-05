@@ -791,10 +791,12 @@ item leaves this section once the round is committed. Duplicates across agents p
     tokens (at most 510 per segment), not by the frames they take: a long sentence at a low speed is refused
     ("split the text or raise the speed", `KokoroTtsIntegrationTest`), where b13012 spoke it. Splitting by
     frames would need the durations before the split (the helper's job, upstream); not done here.
-  - **The TTS engine's libmtmd logger after a `NativeServer` start**: `install_mtmd_logger()` runs after a
-    `LlamaModel` load and at a TTS load; a classic `NativeServer` (llama.cpp's own `llama_server()`) sets
-    libmtmd's logger to common_log's default callback when it loads a model with a projector, and a
-    synthesis after it names no reason (the lines still reach common_log). Unmeasured.
+  - **libmtmd's logger is process-wide and unsynchronised**: the TTS engine sets it before every synthesis
+    (llama.cpp's `server_context` constructor resets it at every model load, `NativeServer` included), and a
+    write while another thread logs through it is formally a data race -- the same class as llama.cpp's own
+    writes; both values have a valid callback and a null user pointer. A synthesis whose refusal falls into
+    another thread's `mtmd_get_memory_usage()` (a server load swaps in a stub logger for its length) names
+    no reason. A fix needs an atomic logger in libmtmd or a `mtmd_get_memory_usage()` that does not swap it.
   - **The default image cap is lower than the model's** for most dynamic-resolution projectors since b13013
     (Qwen-VL: 2116 tokens instead of 4096). Measured with the generated Qwen3-VL projector only; what it
     costs a real model on large images (answer quality against the old 4096) is not measured.

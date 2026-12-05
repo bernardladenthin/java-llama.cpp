@@ -1476,7 +1476,8 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   the reason and failing the call, and the TTS engine answered "failed to read generated audio output"
   alone; in a process that had loaded no model with a projector, libmtmd's lines went straight to stderr,
   past `LlamaModel.setLogger` and the C API's log callback. The engine points libmtmd's logger at
-  common_log, as llama.cpp's server does, and appends the error line of the synthesis to its message
+  common_log, as llama.cpp's server does, before every synthesis (every model load resets it), and
+  appends the first error line of the synthesis to its message
   ("... (encode_kokoro: the utterance has 3597 frames, at most 2048 are allowed, split the text or raise
   the speed)").
 - **A chat with an image, a clip or a video works through the C API, JNI and FFM at llama.cpp b13000 and

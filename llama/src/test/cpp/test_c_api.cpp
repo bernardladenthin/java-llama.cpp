@@ -5133,7 +5133,7 @@ TEST(CApiAudio, AStackOfAnyStrideGivesTheReferencesCount) {
     // bytes, which a head of 10 (two heads over 20) is not -- every real encoder's head is.
     EXPECT_EQ(embeddings_of_a_chunk(40, 8), 188);
     EXPECT_EQ(embeddings_of_a_chunk(16, 8), 188);
-    // a stack factor that divides 750 agrees in every shape
+    // a stack factor that divides the 1500 encoder frames agrees in every shape (and agreed before)
     EXPECT_EQ(embeddings_of_a_chunk(40, 4), 375);
     EXPECT_EQ(embeddings_of_a_chunk(16, 4), 375);
 }
@@ -10945,6 +10945,27 @@ TEST(CApiTinyVoca, APipelinesRefusalNamesItsReasonAndReachesTheLogCallback) {
     EXPECT_EQ(pair.speak(TINY_VOCA_HELLO, &wav), JLLAMA_STATUS_OK) << jllama_last_error();
     log.stop();
     EXPECT_NE(log.text().find("speed must be between 0.25 and 4"), std::string::npos) << log.text();
+}
+
+TEST(CApiTinyVoca, ARefusalNamesItsReasonAfterAnotherModelWasLoaded) {
+    // llama.cpp's server_context points libmtmd's logger at common_log_default_callback whenever one is
+    // constructed -- every model load, a vocab-only one included -- which replaced the TTS engine's logger and
+    // its capture: the next synthesis named no reason. The engine sets its logger before every synthesis.
+    TinyVocaPair pair("", 3, 1.0f, 0);
+    ASSERT_NE(pair.tts, nullptr);
+    tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-tiny-voca-other";
+    const std::string other = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(other.empty());
+    jllama_model *model = load_tiny(other, {"--vocab-only"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    std::vector<unsigned char> wav;
+    EXPECT_EQ(pair.speak(TINY_VOCA_HELLO, &wav, 5.0f), JLLAMA_STATUS_ERROR);
+    const std::string error = jllama_last_error();
+    EXPECT_NE(error.find("speed must be between 0.25 and 4"), std::string::npos) << error;
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(other, ignored);
 }
 
 TEST(CApiTinyVoca, AVoiceChangesTheAudioAndAnUnknownOneIsRefused) {

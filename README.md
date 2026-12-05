@@ -710,8 +710,8 @@ OpenAI-compatible `/v1/chat/completions` server. For a strictly CPU-only run, us
 has its own upstream default.
 
 **How many tokens an image costs.** A projector with a dynamic resolution (Qwen-VL and the others
-llama.cpp resizes by pixel count) scales an image to fit its token budget; a fixed-size one (SmolVLM,
-LLaVA) ignores the budget. Since llama.cpp b13013 most of the former cap an image below what the model
+llama.cpp resizes by pixel count) scales an image to fit its token budget; one with a fixed input size
+ignores it. Since llama.cpp b13013 most of the former cap an image below what the model
 supports, because the projector reserves its compute buffer once, at load, for the largest image it
 takes -- the Qwen-VL family at 2116 tokens (46 by 46 merged patches) where the model's own limit is
 4096, and the load logs "image max tokens is capped to 2116 by default". `setImageMaxTokens(int)`

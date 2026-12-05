@@ -183,9 +183,12 @@ Refreshed at b12637: #32398 serves /models/sse on a single-model server too, so
 server_run_instance's shutdown handler also stops the SSE clients (sse_stopping, a local declared
 before ctx_http like the others it captures); the hunk that guards it moved with it.
 
-Drop-check on every bump: none of this is upstream's yet. Read tools/server/server.cpp for an
-embedded mode of its own (no process signal handlers, an out-of-band shutdown, a parse the caller
-does) -- once it has one, port native_server.cpp to it and drop the patch.
+Drop-check on every bump: upstream has an embedded mode by now (install_signal_handlers off,
+llama_server_terminate(), llama_server(common_params &)), checked and not enough: its shutdown_handler
+is still never cleared, so a terminate after llama_server() returned runs a lambda over destroyed
+locals. Read tools/server/server.cpp -- once the handler is reset before the locals it captures are
+destroyed (or a terminate is serialised against the teardown), and a caller-parsed entry still resolves
+-hf models, port native_server.cpp to it and drop the patch.
 ```
 
 ## 0007-server-attach-http-frontend.patch
@@ -335,7 +338,7 @@ JVM) cannot use ggml-rpc as it is:
 
 Upstream-submittable; not filed upstream yet. The runnable guard is
 src/test/cpp/test_rpc.cpp: it links both new functions and exercises the registration and
-stop paths over loopback. test_rpc_comm.cpp drives protocol-v10 COMM_INIT through the C
+stop paths over loopback. test_rpc_comm.cpp drives protocol-v11 COMM_INIT through the C
 API: loopback/network binding, missing peer, stalled caps handshakes in both ranks,
 normal peer setup, socket cleanup and restart. Subprocess deadlines bound failures.
 
@@ -514,9 +517,10 @@ model's close(); the same job was green an hour earlier (run 38065017595) on an 
 runner, which has no AVX-512 and loads the haswell module. Upstream master still had the free()
 on 2026-10-10. Not yet reported upstream (nothing is filed before this project's release).
 
-Every other caller of ggml_aligned_malloc() in the tree pairs it correctly -- ggml-backend.cpp,
-ggml-cpu.c (twice), ggml-openvino.cpp, ggml-zdnn.cpp and ggml.c itself -- so this was the one
-mismatched pair, and ggml-backend.cpp:2464 is the line this fix copies.
+Every other caller of ggml_aligned_malloc() in the tree pairs it correctly -- at b11639
+ggml-backend.cpp, ggml-cpu.c (twice), ggml-openvino.cpp, ggml-zdnn.cpp and ggml.c itself; OpenVINO no
+longer calls it since -- so this was the one mismatched pair, and ggml_backend_cpu_buffer_free_buffer()
+in ggml-backend.cpp is what this fix copies.
 
 Reproduced deliberately afterwards, rather than waiting for CI to draw AMX hardware again: on a
 rented Granite Rapids machine, one CPU backend module staged at a time, same model, same binaries:
@@ -721,10 +725,11 @@ The switch is this project's addition, for A/B measurements on a user's own mach
 (LlamaModel.setCpuMoeBatched, jllama_set_cpu_moe_batched, the environment variable); an upstream
 submission would offer the batched path alone.
 
-The guard is src/test/cpp/test_moe_repack.cpp: MUL_MAT_ID over repacked weights of four types, with
-both settings of the switch and 1, 3 and 4 threads, against the generic path over the same weights
-in a plain buffer, for routings that give an expert 0, 1, 3, 4 and 17 tokens, a slot of -1, one
-token alone and one input row per slot; and the switch is resolved through the CPU backend's
+The guard is src/test/cpp/test_moe_repack.cpp: MUL_MAT_ID over repacked weights of five types (Q8_0,
+repacked on ARM only, among them), with both settings of the switch and 1, 3 and 4 threads, against the
+generic path over the same weights in a plain buffer, for routings that give an expert 0, 1, 3, 4, 15
+and 17 tokens, a slot of -1, one token alone, duplicate expert ids in one token (b12557, #32505) and one
+input row per slot; and the switch is resolved through the CPU backend's
 get_proc_address, so a bump that drops the patch reds the test at once.
 
 Drop-check on every bump: read forward_mul_mat_id() in ggml/src/ggml-cpu/repack.cpp at the new tag
@@ -858,12 +863,13 @@ narrow encoding is UTF-8.
 Measured on 2026-11-10 (Windows 11, MSVC 19.44, GetACP() 1252, tiny llama model with itself as the
 draft model, --spec-type draft-simple): with 0024 and this patch both shapes round-trip, with a single
 18564-byte file each, n_written = size on disk = n_read, and n_restored = n_saved. The checkpoint
-appendix shares these sites but is not exercised by the tiny model (no checkpoints): read, not
-measured. See docs/handover/local-agent-report-windows-non-ascii-paths.md.
+appendix shares these sites; the tiny model of that measurement wrote no checkpoints, and since
+2026-11-11 the generator's sliding-window model does: CApiSlotFiles.ASlidingWindowModelsSlotFileCarriesItsContextCheckpoints
+holds that half on a Windows job. See docs/handover/local-agent-report-windows-non-ascii-paths.md.
 
 Drop-check: drop this patch when the four streams in server-context.cpp no longer take the narrow
-filepath string -- CApiSlotFiles.ASlotFileNameWithNonAsciiCharactersIsOneFileThatRestoresWhole then
-stays green without it on a Windows job.
+filepath string -- CApiSlotFiles.ASlotFileNameWithNonAsciiCharactersIsOneFileThatRestoresWhole and
+ASlidingWindowModelsSlotFileCarriesItsContextCheckpoints then stay green without it on a Windows job.
 ```
 
 ## 0026-common-imatrix-legacy-reads-utf8.patch
@@ -1165,8 +1171,10 @@ llama : a truncated sequence state file fails the load
 llama_state_seq_load_file() reads the state of a sequence through llama_file, whose reads past the
 end of the file are no error: the buffered read (a state file is opened "rb", without direct I/O)
 stops short and leaves the rest of the destination as it was, the direct-I/O read fills it with
-zeros, and both count the whole length -- on POSIX, and on Windows too, where a buffered read is
-clamped to the rest of the file and throws only when it starts past the end (since b12232, #26014). state_seq_load_file() then asserted that it read no
+zeros, and both count the whole length -- on POSIX. On Windows llama_file::read_raw() refuses a read
+past the end since b12232 (#26014, only its read_raw_unsafe() clamps), so a cut file already failed the
+load there (llama_state_seq_load_file() catches the exception) and the guard can be red on POSIX only;
+an earlier version of this header said the opposite. state_seq_load_file() then asserted that it read no
 more than the file held, so a truncated or cut slot file -- an interrupted save, a disk that filled
 up, a copy that did not finish -- ended the process on its restore (GGML_ASSERT(nread <= state_size)):
 the server's /slots restore, LlamaModel.restoreSlot(), and the C API's slot action, all with a file
@@ -1178,12 +1186,12 @@ an invalid slot file. llama_state_load_file(), the whole-context loader, already
 read with the file.
 
 The guard is CApiSlotFiles in src/test/cpp/test_c_api.cpp: a slot file cut at its end and inside its
-state is refused, and the model answers the next request (an abort of the test process before, on
-every platform; the cut inside the header was refused by upstream already).
+state is refused, and the model answers the next request (an abort of the test process before on POSIX;
+the cut inside the header was refused by upstream already).
 
 Drop-check on every bump: read state_seq_load_file() in src/llama-context.cpp and the reads of
 llama_file in src/llama-mmap.cpp -- once a state larger than the file is an error and no assertion,
-or a read past the end of the file throws on every platform, drop the patch.
+or the POSIX read_raw() refuses a read past the end of the file as Windows' does, drop the patch.
 ```
 
 ## 0036-llama-a-non-causal-contexts-batch-is-its-ubatch.patch
@@ -1196,14 +1204,15 @@ The patch's own header, verbatim:
 llama : a non-causal context's batch is its ubatch
 
 Without causal attention every token of a call attends to every other, so llama_context::decode()
-asserts that a call fits one ubatch (GGML_ASSERT "non-causal attention requires n_ubatch >=
-n_tokens"). The context's batch, though, is --batch-size: for a causal context it is capped at
-n_ctx, for a non-causal one not at all, and llama_n_batch() then promises more tokens per call than
-a call may hold. Every caller that splits its input by llama_n_batch() ended the process on a
-decoder without causal attention (a diffusion model, or any GGUF with <arch>.attention.causal =
-false): the server's load at its two-token memory probe and its warmup with --ubatch-size 1, and
-with the defaults (-b 2048 -ub 512) the first prompt longer than 512 tokens. An encoder's
-embeddings were safe only because common_init_result sets n_batch to n_ubatch with --embedding.
+requires that a call fits one ubatch ("non-causal attention requires n_ubatch >= n_tokens": a
+GGML_ASSERT that ended the process until b12981, a failed call since b12982, #30523). The context's
+batch, though, is --batch-size: for a causal context it is capped at n_ctx, for a non-causal one not at
+all, and llama_n_batch() then promises more tokens per call than a call may hold. Every caller that
+splits its input by llama_n_batch() ended the process (failed its call since b12982) on a decoder
+without causal attention (a diffusion model, or any GGUF with <arch>.attention.causal = false): the
+server's load at its two-token memory probe and its warmup with --ubatch-size 1, and with the defaults
+(-b 2048 -ub 512) the first prompt longer than 512 tokens. An encoder's embeddings were safe only
+because common_init_result sets n_batch to n_ubatch with --embedding.
 
 A non-causal context's batch is now its ubatch, so llama_n_batch() is what a call may hold, and the
 server and the warmup evaluate a longer input a ubatch at a time. Nothing changes for a causal
@@ -1440,7 +1449,7 @@ compute: GGML_ABORT for an op ggml_compute_backward has no case for, GGML_ASSERT
 supported op it does not differentiate (the softmax mask, ROPE's frequency factors, the loss's labels).
 llama_opt_epoch builds that graph for every training step and returns nothing, so fine-tuning a model
 whose graph holds such an op ended the process that ran it -- measured over the test generator's
-architectures: a mixture of experts (MUL_MAT_ID; Qwen3-Next and ZAYA1 too), a recurrent model
+architectures: a mixture of experts (MUL_MAT_ID; Qwen3-Next, ZAYA1, MiniCPM5 MoE and Ergo too), a recurrent model
 (SSM_SCAN), Gemma 4 (the unary TANH of its soft-capping; since b12768, which gives TANH a backward pass,
 the GEGLU of its feed-forward) and Cohere2 (NORM). For an embedding host that is the JVM.
 
@@ -1471,7 +1480,7 @@ ggml_compute_backward at configure time: an op upstream gives a backward pass (b
 b12768 TANH's, b12832 CONCAT's) would otherwise be refused here although ggml could train it.
 
 The guards are in src/test/cpp/test_c_api.cpp:
-CApiTrainer.AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAndTheProcessGoesOn (six
+CApiTrainer.AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAndTheProcessGoesOn (eight
 architectures refused by their op, then a llama model trains; an abort of the test process without the
 check), CApiTrainer.TheGeneratorsArchitecturesGgmlCanDifferentiateStillTrain (Domyn Edge, HY-V3 and
 Qwen3-VL's text model) and CApiTrainer.AModelWithWeightScalesIsRefusedBecauseTheBackwardPassIgnoresThem
@@ -1630,10 +1639,10 @@ small next to the n_ctx^2 attention, and freed by the allocator.
 Guards in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiTrainer.AModelWithAFusedQkvWeightTrainsItsProjections
 (the random llama model with attn_qkv: an abort of the test process without the patch, and the rows of the
 key and value heads change), and CApiTrainer.AGradientThatArrivesTransposedOrPermutedIsComputedRight next to it,
-ten graphs from ggml ops whose gradients are held to a finite difference of the loss: seven end the process
-without the patch, at six assertions (a CONCAT behind a TRANSPOSE and behind a PERMUTE, a CONT, two VIEWs of one
-tensor, an ADD to a gradient that arrived transposed, a SCALE and a SUB whose gradients arrive transposed), three
-are controls.
+twelve graphs from ggml ops whose gradients are held to a finite difference of the loss: eight end the process
+without the patch, at six assertions (a CONCAT behind a TRANSPOSE and behind a PERMUTE, two CONTs -- one behind a
+PERMUTE of a 3-D tensor that keeps its first axis --, two VIEWs of one tensor, an ADD to a gradient that arrived
+transposed, a SCALE and a SUB whose gradients arrive transposed), four are controls.
 
 Drop-check on every bump: read ggml_add_or_set, ggml_acc_or_set and ggml_sub_or_set in ggml/src/ggml.c -- once
 they (or the backward of TRANSPOSE and PERMUTE) make the gradient contiguous, drop the patch.
@@ -2085,10 +2094,11 @@ mtmd : the stacked audio frames are padded by division, not by bit mask
 build_stack() pads the encoder frames of a Whisper-style audio encoder to whole groups of stack_factor frames
 with GGML_PAD(total_elements, n_embd * stack_factor), which rounds by bit mask and is right only when the
 stride is a power of two. Ultravox v0.5 over Whisper's 1280-wide encoder stacks 8 frames (a stride of
-10240): GGML_PAD gave 1500 * 1280 a value below it, so the graph kept 187 rows of a 30 s chunk and dropped
-the last 4 frames. Up to b13012 the token count agreed (it stacked before halving and floored), so the clip
-lost 80 ms and nothing else; b13013 (upstream #33377) counts as the reference does -- (1500 + 1) / 2 frames,
-padded to 1504, 188 tokens -- and the encode of every chunk now fails with "Invalid number of output
+10240): GGML_PAD rounded 1500 * 1280 = 1920000 to 1921024, which is no multiple of the stride, so the graph
+kept 1921024 / 10240 = 187 rows of a 30 s chunk and dropped the last 4 frames. Up to b13012 the token count
+agreed (it stacked before halving and floored), so the clip lost 80 ms and nothing else; b13013 (upstream
+#33377) counts as the reference does -- (3000 + 1) / 2 = 1500 encoder frames of the 3000 mel frames, padded
+to 1504, 188 tokens -- and the encode of every chunk now fails with "Invalid number of output
 tokens", a GGML_ABORT that ends the process (measured with CI's Ultravox pair). A stride that is a power of
 two (an encoder 16 or 64 wide, upstream's test models) built 188 rows and aborted up to b13012 instead.
 
