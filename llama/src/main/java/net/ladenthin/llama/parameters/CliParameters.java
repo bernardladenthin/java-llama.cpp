@@ -320,10 +320,7 @@ abstract class CliParameters {
         parameters.forEach((name, value) -> {
             final List<String> repeated = repeatedValues.get(name);
             if (repeated != null) {
-                for (String occurrence : repeated) {
-                    arguments.add(name);
-                    arguments.add(occurrence);
-                }
+                repeated.forEach(occurrence -> arguments.addAll(Arrays.asList(name, occurrence)));
                 return;
             }
             arguments.add(name);
