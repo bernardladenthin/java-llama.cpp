@@ -774,6 +774,19 @@ item leaves this section once the round is committed. Duplicates across agents p
     now holds the sources' layouts, so a growing KV cache asks the server once per new length (upstream
     traded that against the overrun); not measured over a real network.
 
+- **From the b13016-b13019 bump (2026-12-05)**:
+  - **Not run on a device**: Vulkan's coopmat1 flash-attention flip shader for head widths divisible by
+    eight and partial KV tiles, and its aligned fp16 matmul pipeline with a K tail (#33800, AMD RDNA3/4
+    vision encoders; lavapipe has no cooperative matrix, so it is not reachable here), and ggml-et's
+    inline-asm fix (#33689; ggml-et is not built). The Vulkan modules are built by CI.
+  - **Q5_K's SVE gemv (#31736) runs only at a 256-bit vector length with i8mm** (a Graviton3, i.e. a
+    Neoverse V1), which no CI runner has (`ubuntu-24.04-arm` is a Neoverse N2 with 128-bit SVE). It is
+    held by `MoeRepack`'s Q5_K cases under qemu-aarch64 only (`-cpu max,sve-default-vector-length=32`,
+    ggml cross-built for `armv8.6-a+dotprod+fp16+sve+i8mm`). Not run on such a core, and its speed is not
+    measured (upstream: 1.5-1.6x token generation on a Llama-3.1-8B Q5_K_S).
+  - **Q2_K's repacked kernels run only with AVX-512**, which the static test build's baseline (AVX2) does
+    not compile, so `MoeRepack`'s Q2_K cases skip in every CI job and ran in a local AVX-512 build only.
+
 - **From the b13012-b13015 bump (2026-12-05)**:
   - **Not run on a device**: HIP's Vega20 MMVQ-to-MMQ crossover for speculative verification (#33448, MI50
     gfx906 only). The ROCm modules are built by CI.

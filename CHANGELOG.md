@@ -453,6 +453,17 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13019** (from b13016, three upstream commits; pinned by commit). Q5_K's repacked gemv has
+  an SVE kernel for a 256-bit vector length with i8mm (b13018, #31736: a Graviton3, i.e. a Neoverse V1),
+  which the `armv8.6_1` CPU module of the Linux aarch64 library jar compiles and other vector lengths
+  pass by. `MoeRepack` covers it: its weight types now include Q5_K and Q6_K, which ARM repacks, and Q2_K,
+  which AVX-512 repacks. Under qemu-aarch64 with a 256-bit vector length the Q5_K cases compute what ggml's
+  generic path computes on both paths of `patches/0022`, and a wrong shift in the new kernel fails them at
+  256 bits and not at 128. A wrong scale in the repacking of Q6_K or Q2_K fails theirs too.
+  `test-cpp-linux-aarch64` reaches the dotprod kernels of Q5_K and Q6_K. b13017 extends Vulkan's coopmat1
+  flash-attention flip shader to head widths divisible by eight and partial KV tiles and adds an aligned
+  fp16 matmul pipeline with a K tail, for vision encoders on AMD RDNA3/4 (#33800). b13019 fixes inline-asm
+  clobbers of ggml-et (#33689, not built here). Neither was run on a device. All patches applied unchanged.
 - **llama.cpp b13016** (from b13015, one upstream commit; pinned by commit). The locals of the CPU's FP8
   E4M3 dot product (its x86 kernel, which #33714 moved into `arch/x86/quants.c` at b13008) are declared
   inside its AVX2 / AVX-512 guard, so an x86 build without AVX2 -- the `x64`, `sse42`, `sandybridge`,
