@@ -1490,6 +1490,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **The C++ test build fetches GoogleTest as its release archive** (v1.18.0, pinned by SHA-256, the same tree
+  as the commit it was cloned at) instead of cloning it: on the macOS runners the clone failed in two runs in
+  a row ("could not read Username for 'https://github.com'") while llama.cpp cloned in the same configure.
 - **A CPU work buffer that cannot be allocated is not freed twice in a GCC 15 build either
   (`patches/0051`).** The patch reset the work buffer's pointer and size before a plain `new[]`, so that a
   `std::bad_alloc` the trainer catches did not leave the pointer at the deleted buffer. GCC 15 drops those

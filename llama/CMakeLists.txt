@@ -1447,14 +1447,22 @@ endif()
 
 # BUILD_TESTING is declared at the top of this file, before any subproject (see there).
 if(BUILD_TESTING)
+    # The archive extracts with the time of extraction as every mtime (CMake's default since 3.24).
+    if(POLICY CMP0135)
+        cmake_policy(SET CMP0135 NEW)
+    endif()
     FetchContent_Declare(
         googletest
-        GIT_REPOSITORY https://github.com/google/googletest.git
         # No constraint behind this exact version — GoogleTest is only used by this repo's own
         # C++ unit tests (jllama_test), not by the shipped library and not tied to llama.cpp.
         # It is just "latest stable at the time"; bump it from time to time (see CLAUDE.md).
-        # Pinned by commit, not by the tag name it stands for (v1.18.0): tags move, commits do not.
-        GIT_TAG        063de7e9578f82b369302001269680b4b1553359 # v1.18.0
+        # The release archive of v1.18.0, pinned by its SHA-256: its tree is that of commit
+        # 063de7e9578f82b369302001269680b4b1553359. Not a git clone since 2026-12-05: on the macOS
+        # runners the clone of github.com/google/googletest failed in two runs in a row ("could not
+        # read Username for 'https://github.com'", three attempts each) while llama.cpp cloned fine in
+        # the same configure; a download names no git credentials, and the hash pins the content.
+        URL      https://github.com/google/googletest/releases/download/v1.18.0/googletest-1.18.0.tar.gz
+        URL_HASH SHA256=6e3191c1455468b3fc35a417fb565c1c5071aee1b7e7f85e30cf48a98d37d8b5
     )
     # Keep GTest on the same CRT as the rest of the project.
     # OFF means GTest respects CMAKE_MSVC_RUNTIME_LIBRARY (static /MT here).

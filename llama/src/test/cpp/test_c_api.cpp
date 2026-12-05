@@ -21502,6 +21502,24 @@ TEST(CApiServerTools, TheShellToolAsksForADescriptionFirstAndRunsWithoutOne) {
 }
 
 #ifndef _WIN32
+// Whether a process is still running: not gone, and not a zombie nobody reaped yet (a container's first
+// process may not reap). A zombie can be reaped between the kill() and the read of its /proc entry, so an
+// entry that cannot be read counts as gone when kill() no longer finds the process (until 2026-12-05 it
+// counted as running, and the shell-tool test failed on ubuntu-24.04-arm after its wait had seen the
+// zombie); without /proc (macOS) kill() alone decides.
+static bool process_still_runs(pid_t pid) {
+    if (kill(pid, 0) != 0) {
+        return false;
+    }
+    std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+    std::string line;
+    if (std::getline(stat, line)) {
+        const size_t close = line.rfind(')');
+        return !(close != std::string::npos && close + 2 < line.size() && line[close + 2] == 'Z');
+    }
+    return kill(pid, 0) == 0;
+}
+
 TEST(CApiServerTools, TheShellToolRunsTheCommandAsAJobItEndsWithEverythingItStarted) {
     // b12872 (#33367): exec_shell_command runs the command in a process group of its own and ends the
     // whole group once the shell exits, times out or the request goes. Until then the tool read the
@@ -21557,24 +21575,13 @@ TEST(CApiServerTools, TheShellToolRunsTheCommandAsAJobItEndsWithEverythingItStar
     ASSERT_NE(at, std::string::npos) << started;
     const pid_t pid = static_cast<pid_t>(std::stol(started.substr(at + 4)));
     ASSERT_GT(pid, 0);
-    // gone, or a zombie nobody reaped yet (a container's first process may not reap)
-    const auto running = [pid]() {
-        if (kill(pid, 0) != 0) {
-            return false;
-        }
-        std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
-        std::string line;
-        if (std::getline(stat, line)) {
-            const size_t close = line.rfind(')');
-            return !(close != std::string::npos && close + 2 < line.size() && line[close + 2] == 'Z');
-        }
-        return true;
-    };
+    const auto running = [pid]() { return process_still_runs(pid); };
     for (int i = 0; i < 100 && running(); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    EXPECT_FALSE(running()) << "the background sleep (pid " << pid << ") outlived the call";
-    if (running()) {
+    const bool outlived = running();
+    EXPECT_FALSE(outlived) << "the background sleep (pid " << pid << ") outlived the call";
+    if (outlived) {
         kill(pid, SIGKILL);
     }
 
@@ -21678,18 +21685,7 @@ TEST(CApiServerTools, ABackgroundTaskOfTheShellToolOutlivesItsCallAndEndsWithThe
     ASSERT_NE(at, std::string::npos) << sleeper.dump();
     const pid_t pid = static_cast<pid_t>(std::stol(sleeper_text.substr(at + 4)));
     ASSERT_GT(pid, 0);
-    const auto running = [pid]() {
-        if (kill(pid, 0) != 0) {
-            return false;
-        }
-        std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
-        std::string line;
-        if (std::getline(stat, line)) {
-            const size_t close = line.rfind(')');
-            return !(close != std::string::npos && close + 2 < line.size() && line[close + 2] == 'Z');
-        }
-        return true;
-    };
+    const auto running = [pid]() { return process_still_runs(pid); };
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     EXPECT_TRUE(running()) << "the background task ended with its call";
 
@@ -21700,8 +21696,9 @@ TEST(CApiServerTools, ABackgroundTaskOfTheShellToolOutlivesItsCallAndEndsWithThe
     for (int i = 0; i < 100 && running(); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    EXPECT_FALSE(running()) << "the background task (pid " << pid << ") outlived the server";
-    if (running()) {
+    const bool outlived = running();
+    EXPECT_FALSE(outlived) << "the background task (pid " << pid << ") outlived the server";
+    if (outlived) {
         kill(pid, SIGKILL);
     }
     std::error_code ignored;

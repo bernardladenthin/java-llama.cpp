@@ -3135,7 +3135,8 @@ the parameterized `CApiVocabOnly` case expands to 22 instances, `MoeRepack` to 8
 
 llama.cpp is fetched via CMake FetchContent, pinned to `JLLAMA_GIT_TAG b13019`.
 
-**GoogleTest** is a separate `BUILD_TESTING`-only FetchContent (`GIT_TAG v1.18.0`), used solely
+**GoogleTest** is a separate `BUILD_TESTING`-only FetchContent (the v1.18.0 release archive, `URL` +
+`URL_HASH`; a git clone of it failed on the macOS runners in two runs in a row on 2026-12-05), used solely
 by the `jllama_test` C++ unit-test binary — not by the shipped library, and not coupled to the
 llama.cpp pin or the bundled nlohmann/json. There is **no constraint behind the exact tag**; it
 is just the latest stable at the time it was last touched. Bump it from time to time (nothing
