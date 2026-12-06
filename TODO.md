@@ -196,7 +196,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **L5** doc: old files with adapters (<=6.0.x, llama-server) read as "no adapters"; README warn.
 - [ ] **L6** test-gap: no test with checkpoints+draft+LoRA section together; non-ASCII slot tests load no adapter (section u8path unguarded); no byte-flip corruption tests.
 - [ ] **L7** doc/nit: jllama_api.h:397-402 / LlamaModel.saveSlot don't say id wraps modulo slot count, refused restore empties slot; Javadoc says LlamaException, actually InvalidRequestException; Session.fork(slotId+n_parallel) lands on own slot (Session.java:257).
-- [ ] **L8** nit: Windows reserved names (NUL, CON, COM1) pass fs_validate_filename (upstream).
+- [x] **L8** nit: Windows reserved names (NUL, CON, COM1) pass fs_validate_filename (upstream). Done 2026-12-06: `patches/0066`.
 #### C -- C API (agent 11)
 
 - [ ] **C1** bug: log callback calling jllama_set_log_callback (or load/free/server) -> EDEADLK self-join, common_log left running=false joinable -> next resume std::terminate. Measured. thread_local "in log callback" flag, refuse; document on jllama_log_fn. jllama_api.cpp:126,1204.
@@ -294,7 +294,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [x] **E1** bug (the attached server's HTTP half is P3, still open): jllama_systemone on sleeping model whose file is gone -> GGML_ABORT (no wake_server); also configure() thread counts not reapplied; attached server's upstream routes abort too. wake_server at top; doc attach. Measured exit 134.
 - [ ] **E2** bug: interrupt/free does not cut batched embeddings/rerank (reader next() checks should_stop only after 1 s without result); 150 inputs returned OK 7.85 s after interrupt. Engine loop checking closing per result. Measured.
 - [ ] **E3** bug: calls after interrupt wake sleeping model before checking closing; streaming_request inserts reader after closing check (race); reader_of reads closing outside lock. Measured partly.
-- [ ] **E4** bug (read): free() can hang forever right after load (start_loop writes running=true unlocked; terminate before it lost). Repeat terminate until loop returned flag.
+- [x] **E4** bug (read): free() can hang forever right after load (start_loop writes running=true unlocked; terminate before it lost). Repeat terminate until loop returned flag. Done 2026-12-06: the worker reports when `start_loop()` returned (`worker_done`), and `free()` terminates every millisecond until it has; a test seam holds the worker between ready and the loop (`CApiLifecycle.AFreeRightAfterTheLoadStopsALoopThatHasNotStartedYet`, red before: the free hung until the 60 s watchdog).
 - [x] **E5** bug: wake failure on chat paths reported as INVALID_REQUEST (catch-all in parse_oai_chat_params). jllama_engine.cpp:1043-1055. Measured. Done 2026-12-05: the wake runs before the parse's try; `CApiSleep.ASleepingModelWhoseFileIsGoneIsNotWokenAndAnswersWhenItIsBack` holds the chat, chat-stream, chat-request, template and raw-`messages` paths to `JLLAMA_STATUS_ERROR` naming the file (each `INVALID_REQUEST` before).
 - [x] **E6** bug low: start_attached ignores closing. Done 2026-11-29: `start_attached` refuses an interrupted model with `JLLAMA_STATUS_INTERRUPTED`, checked before and after it takes its user reference (`CApiInterrupt.AnInterruptedModelAttachesNoServer`, red before: the server started).
 - [ ] **E7** doc/test-gap: two threads receiving one task id race on reader; document or serialize.
@@ -302,8 +302,8 @@ item leaves this section once the round is committed. Duplicates across agents p
 #### F -- FFM (agent 20)
 
 - [ ] **F1** = Lg2 (log swap drops lines) measured 213/300.
-- [ ] **F2** bug: FfmLlamaModel call during close() blocks on read lock instead of throwing (indefinitely with attached server); FfmTaskStream.close in finally hangs; interrupt invoke throwing would hang a second close. Check closed before lock; releaseTask early return; interrupt inside try. FfmLlamaModel.java:204-225,255,593. Measured.
-- [ ] **F3** doc: FfmLlamaModel.close blocks while attached server runs; document. Audit detail: alternative fix = startAttached registers with the model so close() can refuse or stop the server.
+- [x] **F2** bug: FfmLlamaModel call during close() blocks on read lock instead of throwing (indefinitely with attached server); FfmTaskStream.close in finally hangs; interrupt invoke throwing would hang a second close. Check closed before lock; releaseTask early return; interrupt inside try. FfmLlamaModel.java:204-225,255,593. Measured. Done 2026-12-06: a call during a close is refused before the lock, a stream's release returns, the interrupt sits in the try that frees and counts down (`FfmLlamaModelIntegrationTest.aCallAndAStreamCloseDuringACloseDoNotWaitForIt`, red before; the throwing interrupt has no test, nothing makes it throw).
+- [x] **F3** doc: FfmLlamaModel.close blocks while attached server runs; document. Done 2026-12-06 (close()'s Javadoc). Audit detail: alternative fix = startAttached registers with the model so close() can refuse or stop the server.
 - [x] **F4** doc: FfmNativeServer.java:86 "Java side does not enforce" stale (C refuses); no FFM test. Done 2026-11-29 (FfmNativeServer: a second start fails with a LlamaException).
 - [x] **F5** nit: FfmTaskStream.hasNext stays true after failed next(); set finished. Done 2026-11-29: a failed receive ends and releases the stream (`FfmLlamaModelIntegrationTest.aStreamWhoseReceiveFailedHasNoNextResult`, red before).
 - [ ] **F6** test-gap: no FFM test of successful embed/embeddings/rerank/infill/systemOne (takeFloats/jllama_floats_free unexercised).
@@ -401,7 +401,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 #### B -- Argument parsing and batch sizes, patches 0031-0036/0045 (agent 7)
 
 - [ ] **B1** bug: recurrent/hybrid target with MTP/EAGLE3/DFlash/DSpark drafting aborts when ubatch <= n_max+1: need_n_rs_seq() returns the raw draft.n_max (common.h:417-428), GGML_ASSERT(n_ubatch > n_keep_tail) (llama-batch.cpp:764). Measured: Qwen3.5+MTP -ub 4, -b 4, -ub 8 --spec-draft-n-max 8, --spec-draft-n-max 300 -c 64; Inkling2+DFlash -ub 4. Patch llama_context to refuse/clamp; CApiBatchSize case.
-- [ ] **B2** bug: --spec-draft-n-max 0 with a draft model aborts at the first generated token (GGML_ASSERT n_outputs_max, llama-context.cpp:2791): outputs sized n_parallel*(1+0), draft-simple/MTP/EAGLE3 push a token before checking n_max, get_n_draft_max ignores n_max. Engine infers draft-simple for a draft without type -> path exists only here. Measured. Do not infer / refuse n_max 0, or cap in update_slots.
+- [x] **B2** bug: --spec-draft-n-max 0 with a draft model aborts at the first generated token (GGML_ASSERT n_outputs_max, llama-context.cpp:2791): outputs sized n_parallel*(1+0), draft-simple/MTP/EAGLE3 push a token before checking n_max, get_n_draft_max ignores n_max. Engine infers draft-simple for a draft without type -> path exists only here. Measured. Do not infer / refuse n_max 0, or cap in update_slots. Done 2026-12-06: refused at load and at an embedded server's start for every type that drafts with a decoder (`draft_length_refusal`, `CApiDraft.ADraftOfNoTokensIsRefusedAndTheProcessGoesOn`). Not covered: a type the server's own models handler infers from the file (an MTP head, a DFlash family draft) in an embedded server, which the start sees as none.
 - [ ] **B3** bug: DFlash/DSpark block drafts bounded by no batch (speculative.cpp:1480-1545, ignores dp.n_max which 0033 lowers): -np 2 -b 5 -ub 5 two requests -> "failed to add token"; --spec-draft-n-ubatch 2 (DFlash) / 1 (DSpark) -> non-causal assert (runtime toggle, 0036 decided at construction). Measured. Since b12982 (#30523) `decode()` returns -1 for that call instead of asserting, so the non-causal half no longer ends the process (the draft fails; not re-measured); "failed to add token" is common_batch's `GGML_ABORT` and stays. 0033 header/setBatchSize javadoc overclaim. Audit detail: fix = bound each block by dp.n_max and decode the blocks in groups that fit llama_n_batch / llama_n_ubatch(ctx_dft), or refuse at load when n_parallel*(n_max+1) exceeds the draft context's ubatch for block types; CApiBatchSize has nothing for B1-B3.
 - [ ] **B4** bug: --override-kv reaches the loader's hparams asserts: llama.block_count=int:0 / 1000, llama.expert_count=int:4 -> SIGABRT (llama-model.cpp:1616,1649-1661). Measured. Extends the TODO block_count item.
 - [ ] **B5** bug/doc: context-creation failures report only "could not load model from given file path" (-np 300, -c -1, -ctk q4_0 -fa off, --embedding -ub 0); capture llama_init_from_model's error lines; refuse ub 0 with --embedding; ModelParameters.java:236 "default: 0" wrong (512). Measured.
@@ -802,9 +802,14 @@ item leaves this section once the round is committed. Duplicates across agents p
     (`CApiSystemOne.AnLfm2D1OmniDecisionTakesAnImage`); E5 below; `OpenAiCompatServer`'s rerank answer
     without a request `model` (llama.cpp names the server's); the completed response of a Responses
     stream listed the reasoning item first even when the text had output_index 0. Open from it:
-    - [ ] **Staged outputs append ~30 bytes to the file name** (`output_file.hpp`, `.jllama-part-<ns>-<n>`):
+    - [x] **Staged outputs append ~30 bytes to the file name** (`output_file.hpp`, `.jllama-part-<ns>-<n>`):
       a legal output name of more than ~220 bytes fails quantize, imatrix and (after the whole run) the
       trainer with ENAMETOOLONG; on Windows the suffix can push a path past MAX_PATH. Bound the staged name.
+      Done 2026-12-06: the staged name keeps as much of the target's name as fits 255 bytes, cut at a
+      character, and for a target shorter than MAX_PATH a staged path shorter than it too
+      (`CApi.AnOutputNameOfTheFileSystemsLengthIsWritten`,
+      `StagedOutput.TheStagedNameFitsTheFileSystemAndEndsAtACharacter`, both red before; the MAX_PATH half
+      can only fail on Windows).
     - [x] **Responses: an unknown content part type, or `input_text` without `text`, is dropped** instead
       of refused (upstream `convert_responses_to_chatcmpl` answers 400): `ResponsesApiSupport` keeps only
       parts with a textual `text` or `input_image`. Done 2026-12-06: every part is checked per role as
@@ -831,10 +836,9 @@ item leaves this section once the round is committed. Duplicates across agents p
       both fixed on 2026-12-06: the named-tool test (prompt, `patches/0065`) and Chatterbox's one voice
       past the per-voice budget on the macOS runners (budget 8 minutes; not slower than on 2026-11-23,
       the TTS classes take about ten times as long there as on Linux). Deferred from the
-      review round, in this order: E4 (free() can hang right after a load; a test seam in the worker plus a
-      repeated terminate), B2 (`--spec-draft-n-max 0` with a draft aborts; refuse at load, death test), L8
-      (Windows reserved slot names), the staged-output name length above, the Responses content-part
-      refusal above, the doc items S5/S6/S7/C8/Jc9 (done 2026-12-06), then the remaining "todo-feasible" items of the review
+      review round, in this order: E4 (done 2026-12-06), the staged-output name length above (done
+      2026-12-06), the Responses content-part
+      refusal above, the doc items S5/S6/S7/C8/Jc9 (done 2026-12-06, with B2 and L8), then the remaining "todo-feasible" items of the review
       (L1, C1, R2, B1, B4, O1, O2, S1, G2, F2, P3 are rated high); the Responses part check and
       `completeAsync`'s token are done (2026-12-06). The review workflow's agents for
       todo-3/todo-4 and docs-tests had not reported; rerun them on a later state rather than resuming.

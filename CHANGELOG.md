@@ -1495,6 +1495,23 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   calls, and CI's Qwen2.5-1.5B answered `tool_choice` `required` over two tools with a call to each.
   `patches/0065` admits one call unless parallel calls are on (the template's default when the request does
   not say).
+- **`FfmLlamaModel`: a call made while `close()` waits for the calls in flight is refused at once**
+  instead of waiting for the close (for ever while an attached server runs), and a stream closed then
+  returns; a close whose interrupt fails still frees the model and releases a second close.
+- **`--spec-draft-n-max 0` next to a decoder that drafts is refused at load** (and at an embedded
+  server's start) instead of ending the process at the first generated token: the server sizes its outputs
+  for one token per slot, and the draft pushes a token before it reads the limit.
+- **A slot file may not be named after a Windows device** (`NUL.bin`, `con`, `COM1`, ...): on Windows the
+  save opened the device and reported success without a file. `patches/0066` refuses such a name on every
+  platform, as llama.cpp already refuses a trailing dot or space.
+- **Freeing a model right after its load no longer can hang**: `start_loop()` sets its running flag
+  without looking at it, so a stop that landed between the worker's ready signal and the loop was lost and
+  `jllama_model_free` (`LlamaModel.close()`) waited for ever. The free now stops the loop until the worker
+  reports that it returned.
+- **An output name of up to 255 bytes is written**: the quantizer, the imatrix and the trainer write next
+  to the target under its name plus about 30 bytes, which a file system refused for a name of more than
+  ~220 bytes (the trainer after its whole run). The temporary name keeps as much of the target's name as
+  fits, and on Windows stays shorter than MAX_PATH wherever the target is.
 - **A refused speech delivery names what the request asked for**: Kokoro and tiny-voca take a speed and
   no loudness, which only ZONOS3 takes; the refusal said "does not support speed or loudness" whatever
   was set. The TTS documentation names the pipelines that read the speed, the loudness and the audio

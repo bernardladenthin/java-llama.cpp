@@ -20,6 +20,7 @@
 #include "tts_params.hpp"
 #include "tts_wav.hpp"
 #include "numeric_locale.hpp"
+#include "output_file.hpp"
 
 #ifdef JLLAMA_HAS_NATIVE_SERVER
 #include <cpp-httplib/httplib.h>
@@ -1303,8 +1304,10 @@ TEST(CApiSlotFiles, ASlotFileIsNamedInsideTheSlotSaveDirectory) {
     // A name with a directory, a parent reference or nothing at all is the caller's error, as upstream's
     // 400 "Invalid filename"; nothing is written outside the slot directory.
     const std::string absolute = (dir / "absolute.bin").string();
-    for (const std::string &name : {std::string("../escaped.bin"), std::string("sub/slot.bin"), absolute,
-                                    std::string("..\\escaped.bin"), std::string()}) {
+    // A Windows device name too (patches/0066): "NUL.bin" was the null device there, a save without a file.
+    for (const std::string &name :
+         {std::string("../escaped.bin"), std::string("sub/slot.bin"), absolute, std::string("..\\escaped.bin"),
+          std::string(), std::string("NUL.bin"), std::string("con")}) {
         Owned refused;
         EXPECT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, name.c_str(), &refused.s),
                   JLLAMA_STATUS_INVALID_REQUEST)
@@ -3164,6 +3167,117 @@ TEST_F(CApi, AQuantizationWritesThroughASymbolicLinkAndKeepsTheModeOfTheFileItRe
 }
 #endif
 
+// The quantizer, the imatrix and the trainer write their output under a name of its own next to the target
+// (output_file.hpp) -- the target's name plus ".jllama-part-<stamp>-<n>", about 30 bytes. An output name a
+// file system takes (255 bytes on ext4, NTFS and APFS) became a staged name it refused: a name of more than
+// about 220 bytes failed with ENAMETOOLONG ("could not write"), the trainer after its whole run. The staged
+// name keeps only as much of the target's name as fits, cut at a character.
+TEST_F(CApi, AnOutputNameOfTheFileSystemsLengthIsWritten) {
+    const std::filesystem::path dir = std::filesystem::u8path(path_ + ".long-names");
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    const std::string ascii = std::string(250, 'n') + ".gguf";
+    std::string umlauts;
+    for (int i = 0; i < 125; ++i) {
+        umlauts += "\xc3\xa4"; // ä, two bytes in UTF-8
+    }
+    umlauts += ".gguf";
+    for (const std::string &name : {ascii, umlauts}) {
+        ASSERT_EQ(name.size(), 255u);
+        const std::filesystem::path out = dir / std::filesystem::u8path(name);
+        const auto u8 = out.u8string();
+        ASSERT_EQ(jllama_quantize(path_.c_str(), std::string(u8.begin(), u8.end()).c_str(), /*Q8_0*/ 7, 1, false),
+                  JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        EXPECT_GT(std::filesystem::file_size(out, ec), 1000u) << ec.message();
+    }
+    std::vector<std::string> names;
+    for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+        const auto u8 = entry.path().filename().u8string();
+        names.emplace_back(u8.begin(), u8.end());
+    }
+    std::sort(names.begin(), names.end());
+    std::vector<std::string> expected = {ascii, umlauts};
+    std::sort(expected.begin(), expected.end());
+    EXPECT_EQ(names, expected) << "a temporary file was left behind";
+    std::filesystem::remove_all(dir, ec);
+}
+
+// The staged name itself: at most 255 bytes, a whole character at its end, the start of the target's name,
+// and -- for a target Windows can open without long paths -- a path shorter than MAX_PATH (260 UTF-16 code
+// units), which the suffix could push the staged path past.
+TEST(StagedOutput, TheStagedNameFitsTheFileSystemAndEndsAtACharacter) {
+    const auto staged_name = [](const jllama::staged_output &staged) {
+        const std::filesystem::path path = std::filesystem::u8path(staged.path());
+        const auto u8 = path.filename().u8string();
+        return std::string(u8.begin(), u8.end());
+    };
+    const auto whole_characters = [](const std::string &s) {
+        // valid UTF-8 of one- to four-byte sequences
+        for (size_t i = 0; i < s.size();) {
+            const auto c = static_cast<unsigned char>(s[i]);
+            const size_t n = c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : (c >> 3) == 0x1E ? 4 : 0;
+            if (n == 0 || i + n > s.size()) {
+                return false;
+            }
+            for (size_t k = 1; k < n; ++k) {
+                if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) {
+                    return false;
+                }
+            }
+            i += n;
+        }
+        return true;
+    };
+    const std::filesystem::path dir = std::filesystem::temp_directory_path();
+    const auto dir_u8 = dir.u8string();
+    const std::string dir_text(dir_u8.begin(), dir_u8.end());
+    // a short name keeps its whole name in front
+    {
+        jllama::staged_output staged(dir_text + "/short.gguf");
+        EXPECT_EQ(staged_name(staged).rfind("short.gguf.jllama-part-", 0), 0u) << staged_name(staged);
+    }
+    std::string umlauts;
+    for (int i = 0; i < 125; ++i) {
+        umlauts += "\xc3\xa4";
+    }
+    std::string emoji;
+    for (int i = 0; i < 62; ++i) {
+        emoji += "\xf0\x9f\x98\x80"; // four bytes, two UTF-16 code units
+    }
+    for (const std::string &name :
+         {std::string(250, 'n') + ".gguf", umlauts + ".gguf", emoji + ".bin", std::string(254, 'x') + "y"}) {
+        jllama::staged_output staged(dir_text + "/" + name);
+        const std::string got = staged_name(staged);
+        EXPECT_LE(got.size(), 255u) << got;
+        EXPECT_TRUE(whole_characters(got)) << got;
+        const size_t part = got.find(".jllama-part-");
+        ASSERT_NE(part, std::string::npos) << got;
+        EXPECT_GT(part, 0u) << "the staged name lost the target's name: " << got;
+        EXPECT_EQ(name.compare(0, part, got, 0, part), 0) << got;
+    }
+    // A target of 250 UTF-16 code units: Windows opens it without long paths, and its staged path is still
+    // shorter than 260 units.
+    const std::string base = dir_text + "/";
+    size_t base_units = 0;
+    for (const unsigned char c : base) {
+        base_units += (c & 0xC0) == 0x80 ? 0 : c >= 0xF0 ? 2 : 1;
+    }
+    if (base_units < 200) {
+        const std::string target = base + std::string(250 - base_units, 'p');
+        jllama::staged_output staged(target);
+        const std::string got = staged.path();
+        size_t units = 0;
+        for (const unsigned char c : got) {
+            units += (c & 0xC0) == 0x80 ? 0 : c >= 0xF0 ? 2 : 1;
+        }
+        EXPECT_LT(units, 260u) << got;
+        EXPECT_NE(got.find(".jllama-part-"), std::string::npos) << got;
+    }
+}
+
 // A quantization llama-quant refuses inside its tensor loop -- a model of quantized weights without the
 // opt-in to requantize -- left the output it had begun to write (49312 bytes of header and zeros,
 // measured), and destroyed a file of that name that was there before. The output is written under a name of
@@ -4095,6 +4209,57 @@ TEST(CApiDraft, TheDraftIsSampledOnTheBackendOrOnTheCpuWithTheSameAnswer) {
     }
     EXPECT_FALSE(answers[0].empty());
     EXPECT_EQ(answers[0], answers[1]);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiDraft, ADraftOfNoTokensIsRefusedAndTheProcessGoesOn) {
+    // --spec-draft-n-max 0 next to a decoder that drafts: the server sizes its outputs for one token per
+    // slot and the draft pushes a token before it reads n_max, so the first generated token ended the
+    // process (GGML_ASSERT in llama_context::output_reserve) -- with a draft model and no --spec-type,
+    // which the engine uses as draft-simple, and with the type given. The load refuses it by the option,
+    // as an embedded server's start does; without drafting the option is harmless.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-draft-none");
+    ASSERT_FALSE(path.empty());
+    for (const std::vector<std::string> &extra :
+         {std::vector<std::string>{}, std::vector<std::string>{"--spec-type", "draft-simple"}}) {
+        std::vector<std::string> args = {"--spec-draft-model", path, "--spec-draft-ngl", "0",
+                                         "--spec-draft-n-max", "0"};
+        args.insert(args.end(), extra.begin(), extra.end());
+        SCOPED_TRACE(extra.empty() ? "no type" : "draft-simple");
+        jllama_model *model = load_tiny(path, args);
+        EXPECT_EQ(model, nullptr);
+        EXPECT_NE(std::string(jllama_last_error()).find("--spec-draft-n-max 0"), std::string::npos)
+            << jllama_last_error();
+        jllama_model_free(model);
+    }
+    {
+        const char *argv[] = {"llama-server",
+                              "-m",
+                              path.c_str(),
+                              "--spec-draft-model",
+                              path.c_str(),
+                              "--spec-type",
+                              "draft-simple",
+                              "--spec-draft-n-max",
+                              "0",
+                              "--host",
+                              "127.0.0.1",
+                              "--port",
+                              "0"};
+        jllama_server *server = nullptr;
+        EXPECT_EQ(jllama_server_start(13, argv, &server), JLLAMA_STATUS_ERROR);
+        EXPECT_EQ(server, nullptr);
+        EXPECT_NE(std::string(jllama_last_error()).find("--spec-draft-n-max 0"), std::string::npos)
+            << jllama_last_error();
+    }
+    // no drafting: the option asks nothing, and the model answers
+    jllama_model *none = load_tiny(
+        path, {"--spec-draft-model", path, "--spec-draft-ngl", "0", "--spec-type", "none", "--spec-draft-n-max", "0"});
+    ASSERT_NE(none, nullptr) << jllama_last_error();
+    EXPECT_FALSE(greedy_answer(none, 8).empty());
+    EXPECT_EQ(drafted_tokens(none), 0);
+    jllama_model_free(none);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -20914,6 +21079,40 @@ TEST(CApiConcurrency, AQuantizationWhileAnotherThreadLoadsLeavesTheLlamaLoggerWo
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
     std::filesystem::remove(out, ignored);
+}
+
+namespace jllama::engine {
+void set_worker_start_hook_for_testing(void (*hook)()); // jllama_engine.hpp, not exported
+} // namespace jllama::engine
+
+TEST(CApiLifecycle, AFreeRightAfterTheLoadStopsALoopThatHasNotStartedYet) {
+    // The load returns once the worker reported ready, before the worker has entered the task loop, and
+    // start_loop() sets its running flag without looking at it: a free() whose terminate() landed in that
+    // window was lost, the loop ran for ever and the free hung in the join (TODO E4). Two terminate()
+    // calls a millisecond apart only made it unlikely; the seam holds the worker in the window.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-free-before-the-loop");
+    ASSERT_FALSE(path.empty());
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    const auto child = [&]() {
+        std::thread([]() {
+            std::this_thread::sleep_for(std::chrono::seconds(60));
+            std::fprintf(stderr, "the free hung for 60 s\n");
+            std::_Exit(5);
+        }).detach();
+        jllama::engine::set_worker_start_hook_for_testing(
+            []() { std::this_thread::sleep_for(std::chrono::milliseconds(200)); });
+        jllama_model *model = load_tiny(path, {});
+        if (model == nullptr) {
+            std::_Exit(2);
+        }
+        jllama_model_free(model);
+        jllama::engine::set_worker_start_hook_for_testing(nullptr);
+        std::fprintf(stderr, "freed\n");
+        std::_Exit(0);
+    };
+    EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "freed");
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
 }
 
 TEST(CApiKvUnified, APerSlotLimitIsTheContextOfEverySlotOfAUnifiedCache) {

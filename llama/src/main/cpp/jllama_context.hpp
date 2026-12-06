@@ -41,6 +41,9 @@ struct jllama_context {
     std::thread worker;
     bool vocab_only = false;
     std::atomic<bool> worker_ready{false};
+    // set by the worker once start_loop() has returned: free() terminates the loop until then, since a
+    // terminate() before start_loop() set its running flag is lost (start_loop sets it unconditionally)
+    std::atomic<bool> worker_done{false};
 
     // Cached after load_model() — valid for the lifetime of this context.
     const llama_vocab *vocab = nullptr;

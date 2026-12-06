@@ -251,6 +251,20 @@ void set_cpu_moe_batched(bool batched);
 [[nodiscard]] std::string batch_refusal(const common_params &params);
 
 /**
+ * Why llama.cpp would abort the process at the first generated token, or empty: a decoder that drafts
+ * (a draft model, an MTP head, an EAGLE-3 or DFlash family draft) with --spec-draft-n-max 0.
+ * `infers_a_draft_type`: the caller uses a draft model without --spec-type as a draft (the model load).
+ */
+[[nodiscard]] std::string draft_length_refusal(const common_params &params, bool infers_a_draft_type);
+
+/**
+ * Test seam: called by a model's worker thread after it reported ready and before the task loop starts,
+ * the window in which a free()'s terminate() used to be lost. nullptr (the default) for none. Not
+ * exported; only the C++ tests set it.
+ */
+void set_worker_start_hook_for_testing(void (*hook)());
+
+/**
  * Parses an embedded server's argv into `params` before its worker starts -- the only parse: the
  * worker runs llama_server_parsed() / llama_server_attach_parsed() (patches/0006, 0007) on them, so a
  * file option is read once. A refused argv or batch (batch_refusal) throws std::runtime_error with

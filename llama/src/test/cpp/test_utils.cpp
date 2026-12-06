@@ -2463,3 +2463,26 @@ TEST(K2HorizonToolCalls, AThoughtClosedByAnyOfItsEndTagsIsReasoningAndTheTextAft
         }
     }
 }
+
+// ============================================================
+// fs_validate_filename: patches/0066
+// ============================================================
+
+TEST(FsValidateFilename, AWindowsDeviceNameIsRefusedOnEveryPlatform) {
+    // A slot file "NUL.bin" opened the null device on Windows (the save reported success and wrote no
+    // file), "CON" the console. The function already refuses on every platform what Windows changes in
+    // a name (a trailing dot or space), so that a name means the same file everywhere; a device name joins.
+    for (const char *name : {"NUL", "nul.bin", "CON", "con .txt", "Aux", "PRN.x.y", "COM1", "com0", "lpt9.log",
+                             "COM\xC2\xB9", "lpt\xC2\xB3.bin", "CONIN$", "conout$.txt"}) {
+        EXPECT_FALSE(fs_validate_filename(name)) << name;
+    }
+    // every component of a path with subdirectories
+    for (const char *name : {"dir/NUL", "dir\\con.txt", "nul/file.bin"}) {
+        EXPECT_FALSE(fs_validate_filename(name, true)) << name;
+    }
+    // a name that only begins with one, or a longer device number, is a file
+    for (const char *name : {"CONSOLE", "nul1", "COM10", "COMX", "mynul.bin", "lpt", "auxiliary.txt", "slot0.bin"}) {
+        EXPECT_TRUE(fs_validate_filename(name)) << name;
+    }
+    EXPECT_TRUE(fs_validate_filename("dir/nulx.bin", true));
+}

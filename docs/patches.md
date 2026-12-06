@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**53 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**54 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -75,6 +75,7 @@ match a binary to this page.
 | 0063 | [`0063-mtmd-the-stacked-audio-frames-are-padded-by-division.patch`](#0063-mtmd-the-stacked-audio-frames-are-padded-by-divisionpatch) | mtmd : the stacked audio frames are padded by division, not by bit mask | 1 | 1 |
 | 0064 | [`0064-common-every-parse-replaces-the-default-dry-sequence-breakers.patch`](#0064-common-every-parse-replaces-the-default-dry-sequence-breakerspatch) | common : every parse replaces the default DRY sequence breakers | 2 | 2 |
 | 0065 | [`0065-common-a-json-call-format-makes-one-call-without-parallel-tool-calls.patch`](#0065-common-a-json-call-format-makes-one-call-without-parallel-tool-callspatch) | common : a JSON call format makes one call without parallel_tool_calls | 1 | 1 |
+| 0066 | [`0066-common-a-windows-device-name-is-no-valid-file-name.patch`](#0066-common-a-windows-device-name-is-no-valid-file-namepatch) | common : a Windows device name is no valid file name | 1 | 2 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -2190,4 +2191,28 @@ grammar lets it: one call without parallel calls -- two without the patch --, mo
 
 Drop-check on every bump: read build_tool_parser_json_native() in common/chat-auto-parser-generator.cpp --
 once the per-call branch repeats the call only with parallel_tool_calls, drop the patch.
+```
+
+## 0066-common-a-windows-device-name-is-no-valid-file-name.patch
+
+**Files (1):** `common/common.cpp`
+
+The patch's own header, verbatim:
+
+```text
+common : a Windows device name is no valid file name
+
+fs_validate_filename() (common/common.cpp) refuses on every platform what Windows changes in a name -- a
+leading or trailing space, a trailing dot -- so that a name means the same file everywhere, and let the
+names Windows reads as devices through: CON, PRN, AUX, NUL, COM0-9 and LPT0-9 (with the superscript
+digits too), CONIN$ and CONOUT$, with or without an extension. A slot file "NUL.bin" (the server's slots
+route, the C API's jllama_slot_action, LlamaModel.saveSlot) opened the null device on Windows: the save
+reported success and wrote no file, and "CON" wrote to the console. Such a component is refused now, as the
+other names are.
+
+Guard in java-llama.cpp's src/test/cpp/: FsValidateFilename.AWindowsDeviceNameIsRefusedOnEveryPlatform
+(test_utils.cpp) and the device names of CApiSlotFiles.ASlotFileIsNamedInsideTheSlotSaveDirectory
+(test_c_api.cpp), both red without the patch on every platform.
+
+Drop-check on every bump: read fs_validate_filename() -- once it refuses a device name, drop the patch.
 ```

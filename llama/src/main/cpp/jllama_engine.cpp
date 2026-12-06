@@ -656,6 +656,34 @@ std::string batch_refusal(const common_params &params) {
     return std::string();
 }
 
+namespace {
+// set_worker_start_hook_for_testing(): run by the worker between worker_ready and start_loop().
+std::atomic<void (*)()> g_worker_start_hook{nullptr};
+} // namespace
+
+void set_worker_start_hook_for_testing(void (*hook)()) { g_worker_start_hook.store(hook); }
+
+std::string draft_length_refusal(const common_params &params, bool infers_a_draft_type) {
+    // A decoder that drafts (a draft model, an MTP head, an EAGLE-3 or DFlash family draft) asked for
+    // drafts of no token: the server sizes its outputs for n_parallel * (1 + n_max) and the draft pushes a
+    // token before it looks at n_max, so the first generated token ended the process (GGML_ASSERT in
+    // llama_context::output_reserve) -- upstream's own server too. The n-gram types have limits of their
+    // own (--spec-ngram-*-n-max). infers_a_draft_type: the model load uses a draft model without
+    // --spec-type as draft-simple (or draft-eagle3) further down.
+    if (params.speculative.draft.n_max > 0) {
+        return std::string();
+    }
+    bool drafts = infers_a_draft_type && params.speculative.has_dft() &&
+                  params.speculative.types == std::vector<enum common_speculative_type>{COMMON_SPECULATIVE_TYPE_NONE};
+    for (const auto type : params.speculative.types) {
+        drafts =
+            drafts || (type >= COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE && type <= COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR);
+    }
+    return drafts ? "--spec-draft-n-max 0 drafts no token: leave the draft out (--spec-type none), or let it draft "
+                    "at least one"
+                  : std::string();
+}
+
 std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params &params, bool attached) {
     // The only parse of the server's argv: llama_server_parsed() (patches/0006) runs on these
     // params, so a file option is read once -- a second parse read one from a pipe empty (an
@@ -696,6 +724,9 @@ std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params 
                                      params.mmproj_use_gpu, params.mmproj_device, requested_rpc);
         }
         refusal = parsed ? batch_refusal(params) : parse_refusal("Failed to parse server parameters");
+        if (refusal.empty()) {
+            refusal = draft_length_refusal(params, false);
+        }
         // a file the variable opened is this start's whatever happens; a refused start closes it
         log_file.owner = open_log_file_locked(refusal.empty() ? path : std::string(), env_is_set("LLAMA_ARG_LOG_FILE"),
                                               has_long_option(argv, "--log-disable"));
@@ -778,6 +809,9 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
             refusal = batch_refusal(params);
             if (refusal.empty()) {
                 refusal = rank_pooling_refusal(params);
+            }
+            if (refusal.empty()) {
+                refusal = draft_length_refusal(params, true);
             }
         }
         // A parse in a process with LLAMA_ARG_LOG_FILE set opened that file before it read the argv;
@@ -959,7 +993,11 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
         // for the thread's life: the worker renders what the server does on its own thread
         const jllama::c_numeric_locale numbers;
         raw_ctx->worker_ready.store(true);
+        if (void (*hook)() = g_worker_start_hook.load()) {
+            hook();
+        }
         raw_ctx->server.start_loop();
+        raw_ctx->worker_done.store(true);
     });
 
     while (!jctx->worker_ready.load()) {
@@ -1011,11 +1049,14 @@ void free(jllama_context *jctx) {
         while (!jctx->worker_ready.load()) {
             std::this_thread::yield();
         }
-        // Signal the background thread to stop. Call twice with a brief sleep to close the race
-        // where the thread signalled ready but start_loop() hasn't yet set its internal running flag.
-        jctx->server.terminate();
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        jctx->server.terminate();
+        // Stop the task loop. start_loop() sets its running flag without looking at it, so a terminate()
+        // that lands between worker_ready and that store is lost and the loop runs for ever -- two calls
+        // a millisecond apart only made it unlikely, and free() then hung in the join. Terminate until
+        // the worker reports that start_loop() returned.
+        while (!jctx->worker_done.load()) {
+            jctx->server.terminate();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
         if (jctx->worker.joinable()) {
             jctx->worker.join();
         }
