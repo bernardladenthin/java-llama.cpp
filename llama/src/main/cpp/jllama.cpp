@@ -280,6 +280,11 @@ char **parse_string_array(JNIEnv *env, const jobjectArray string_array, const js
         } else {
             const jsize blen = env->GetArrayLength(bytes);
             jbyte *bytesElems = env->GetByteArrayElements(bytes, nullptr);
+            if (bytesElems == nullptr) {
+                // its OutOfMemoryError is pending: cleared, as the failed getBytes above, so the next element's
+                // GetObjectArrayElement is no JNI call with an exception pending (TODO J6)
+                env->ExceptionClear();
+            }
             if (bytesElems != nullptr) {
                 result[i] = static_cast<char *>(malloc(static_cast<size_t>(blen) + 1));
                 if (result[i] != nullptr) {
@@ -523,6 +528,13 @@ std::string parse_jstring(JNIEnv *env, jstring java_string) {
 
     auto length = (size_t)env->GetArrayLength(string_bytes);
     jbyte *byte_elements = env->GetByteArrayElements(string_bytes, nullptr);
+    if (byte_elements == nullptr) {
+        // the JVM could not hand out the bytes (its OutOfMemoryError is pending): a string built from the null
+        // pointer was undefined behaviour (TODO J6); handled like the failed getBytes above
+        env->ExceptionClear();
+        env->DeleteLocalRef(string_bytes);
+        return std::string();
+    }
 
     std::string string = std::string((char *)byte_elements, length);
 
@@ -1731,7 +1743,10 @@ JNIEXPORT jbyteArray JNICALL Java_net_ladenthin_llama_TextToSpeech_synthesizeNat
         jbyteArray out = env->NewByteArray(static_cast<jsize>(length));
         if (out == nullptr) {
             jllama_bytes_free(wav);
-            env->ThrowNew(c_error_oom, "could not allocate WAV byte array");
+            // the JVM's OutOfMemoryError is pending already; no JNI call over it (TODO J6)
+            if (!env->ExceptionCheck()) {
+                env->ThrowNew(c_error_oom, "could not allocate WAV byte array");
+            }
             return nullptr;
         }
         env->SetByteArrayRegion(out, 0, static_cast<jsize>(length), reinterpret_cast<const jbyte *>(wav));
@@ -1775,6 +1790,12 @@ JNIEXPORT jobjectArray JNICALL Java_net_ladenthin_llama_TextToSpeech_voicesNativ
             for (size_t i = 0; i < count; ++i) {
                 // a voice name comes out of the GGUF, so it crosses as UTF-8 bytes, not Modified UTF-8
                 jstring name = utf8_to_jstring(env, names[i]);
+                if (name == nullptr || env->ExceptionCheck()) {
+                    // the string could not be made (its exception is pending): no further JNI call over it
+                    // (TODO J6)
+                    jllama_strings_free(names, count);
+                    return nullptr;
+                }
                 env->SetObjectArrayElement(out, static_cast<jsize>(i), name);
                 env->DeleteLocalRef(name);
             }

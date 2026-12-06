@@ -287,7 +287,8 @@ template <typename Fn> auto jni_guard_impl(JNIEnv *env, jclass exception_class, 
 //
 // Generic helper: converts a C++ vector to a JNI primitive array.
 // Parameterized on JNI array/element types and the alloc/copy member fns.
-// On allocation failure: throws via JNI with oom_class and returns nullptr.
+// On allocation failure: returns nullptr with the JVM's OutOfMemoryError pending, or throws oom_class
+// when none is.
 // ---------------------------------------------------------------------------
 template <typename JArray, typename JElem, typename CppElem>
 [[nodiscard]] inline JArray vec_to_jarray_impl(JNIEnv *env, const std::vector<CppElem> &values, jclass oom_class,
@@ -296,7 +297,11 @@ template <typename JArray, typename JElem, typename CppElem>
     const jsize len = static_cast<jsize>(values.size());
     JArray arr = (env->*alloc)(len);
     if (arr == nullptr) {
-        env->ThrowNew(oom_class, oom_msg);
+        // a JVM that cannot allocate the array has its OutOfMemoryError pending already, and a ThrowNew
+        // over it is a JNI call with an exception pending (TODO J6)
+        if (!env->ExceptionCheck()) {
+            env->ThrowNew(oom_class, oom_msg);
+        }
         return nullptr;
     }
     (env->*copy)(arr, 0, len, reinterpret_cast<const JElem *>(values.data()));

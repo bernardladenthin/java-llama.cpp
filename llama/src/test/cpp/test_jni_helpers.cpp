@@ -663,6 +663,7 @@ struct FloatArrayFixture : MockJniFixture {
         g_float_copied_size = -1;
         table.NewFloatArray = stub_NewFloatArray;
         table.SetFloatArrayRegion = stub_SetFloatArrayRegion;
+        table.ExceptionCheck = [](JNIEnv *) -> jboolean { return JNI_FALSE; };
     }
 };
 
@@ -702,6 +703,17 @@ TEST_F(FloatArrayFixture, EmbeddingToJfloatArray_AllocFails_ThrowsOomAndReturnsN
     EXPECT_EQ(g_throw_message, "could not allocate embedding");
 }
 
+// A JVM that cannot allocate the array returns null with its OutOfMemoryError pending: a ThrowNew over it is a
+// JNI call with an exception pending, which the spec forbids (TODO J6). The pending error is left in place.
+TEST_F(FloatArrayFixture, EmbeddingToJfloatArray_AllocFailsWithTheJvmsErrorPending_LeavesItInPlace) {
+    table.NewFloatArray = [](JNIEnv *, jsize) -> jfloatArray { return nullptr; };
+    table.ExceptionCheck = [](JNIEnv *) -> jboolean { return JNI_TRUE; };
+    std::vector<float> v = {1.0f};
+    auto *result = embedding_to_jfloat_array_impl(env, v, dummy_class);
+    EXPECT_EQ(result, nullptr);
+    EXPECT_FALSE(g_throw_called) << "ThrowNew over the pending OutOfMemoryError";
+}
+
 // ============================================================
 // tokens_to_jint_array_impl
 // ============================================================
@@ -727,6 +739,7 @@ struct IntArrayFixture : MockJniFixture {
         g_int_copied_size = -1;
         table.NewIntArray = stub_NewIntArray;
         table.SetIntArrayRegion = stub_SetIntArrayRegion;
+        table.ExceptionCheck = [](JNIEnv *) -> jboolean { return JNI_FALSE; };
     }
 };
 
