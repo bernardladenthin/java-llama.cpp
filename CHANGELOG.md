@@ -1516,6 +1516,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   positions, so a real YuE2 (trained on 24576) failed every synthesis ("yue2 needs a context of 24576
   positions per sequence") and a song of Music 3 was cut at 8192. A backbone with classifier-free guidance
   now gets the context it was trained with; the others keep 8192.
+- **A log callback that sets the logger or loads a model is refused instead of hanging or ending the
+  process**: the callback runs on the logger's own thread, which a swap of the callback stops and every
+  log line passes through. `LlamaModel.setLogger`, `Jllama.setLogCallback` and the C API's log, load,
+  server and file-writing functions throw `LlamaException` (`JLLAMA_STATUS_ERROR`) from a callback; a
+  model closed from a callback is freed on a thread of its own. Before, the JVM hung, or ended at the next
+  swap of the logger (`std::terminate`).
 - **A refused speech delivery names what the request asked for**: Kokoro and tiny-voca take a speed and
   no loudness, which only ZONOS3 takes; the refusal said "does not support speed or loudness" whatever
   was set. The TTS documentation names the pipelines that read the speed, the loudness and the audio

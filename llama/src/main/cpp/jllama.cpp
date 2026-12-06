@@ -439,6 +439,10 @@ static std::mutex g_set_logger_mutex;
  * Invoke the log callback if there is any. When JSON mode is enabled,
  * the message is formatted as a JSON object before forwarding.
  */
+// Whether this thread is running the Java logger (log_callback_trampoline): setLogger from there would
+// wait for the callback it runs in (g_log_active) and stop the log worker from itself, so it is refused.
+thread_local bool t_in_java_logger = false;
+
 void log_callback_trampoline(ggml_log_level level, const char *text, void *user_data) {
     // Copy the (small) callback state under the lock so we don't hold it across the
     // user-provided callback, which may itself do arbitrary work. While the copy is
@@ -465,6 +469,10 @@ void log_callback_trampoline(ggml_log_level level, const char *text, void *user_
                 g_log_cv.notify_all();
             }
         } release;
+        struct logger_scope {
+            logger_scope() { t_in_java_logger = true; }
+            ~logger_scope() { t_in_java_logger = false; }
+        } scope;
         try {
             if (json_mode) {
                 std::string json_text = format_log_as_json(level, text, std::time(nullptr));
@@ -1277,6 +1285,10 @@ JNIEXPORT void JNICALL Java_net_ladenthin_llama_LlamaModel_cancelCompletion(JNIE
 JNIEXPORT void JNICALL Java_net_ladenthin_llama_LlamaModel_setLogger(JNIEnv *env, jclass clazz, jobject log_format,
                                                                      jobject jcallback) {
     return jni_guard_impl(env, c_llama_error, [&]() -> void {
+        if (t_in_java_logger) {
+            throw std::runtime_error("setLogger cannot be called from a log callback: the callback runs on the "
+                                     "logger's own thread, which this call would have to stop or wait for");
+        }
         // One swap at a time (see g_set_logger_mutex); the trampoline never takes this lock.
         std::lock_guard<std::mutex> swap_lock(g_set_logger_mutex);
 

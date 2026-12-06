@@ -32,6 +32,8 @@ public final class Jllama {
 
     /** The upcall stub of the current log callback, kept alive until the next swap. */
     private static Arena logArena;
+    /** Whether this thread runs the log callback (the logger's own thread, inside {@link #onLog}). */
+    private static final ThreadLocal<Boolean> IN_LOG_CALLBACK = ThreadLocal.withInitial(() -> Boolean.FALSE);
 
     private Jllama() {}
 
@@ -62,11 +64,24 @@ public final class Jllama {
      * callback runs on the logger's own worker thread, never on the thread that logged, and gets the bare
      * formatted message (no prefix, no timestamp; a {@code CONT} line arrives as {@link LogLevel#INFO}).
      * Anything it throws, an {@code Error} included, is swallowed: an exception crossing an FFM upcall
-     * would end the JVM.
+     * would end the JVM. A callback must not set the callback, load a model or start a server: those
+     * calls stop or fill the logger's thread the callback runs on, and are refused from it with a
+     * {@link LlamaException}; closing a model from it frees the model on a thread of its own.
      *
      * @param callback the sink, or {@code null} for the console
+     * @throws LlamaException when called from a log callback
      */
-    public static synchronized void setLogCallback(BiConsumer<LogLevel, String> callback) {
+    public static void setLogCallback(BiConsumer<LogLevel, String> callback) {
+        // Before the lock: a swap on another thread holds it while it waits for the callbacks in flight,
+        // and a callback that waited for it here would wait for itself.
+        if (IN_LOG_CALLBACK.get()) {
+            throw new LlamaException("setLogCallback cannot be called from a log callback: the callback runs on "
+                    + "the logger's own thread, which this call would have to stop or wait for");
+        }
+        swapLogCallback(callback);
+    }
+
+    private static synchronized void swapLogCallback(BiConsumer<LogLevel, String> callback) {
         Arena previous = logArena;
         if (callback == null) {
             call(JllamaNative.SET_LOG_CALLBACK, MemorySegment.NULL, MemorySegment.NULL);
@@ -129,10 +144,13 @@ public final class Jllama {
     @SuppressWarnings("unused") // the upcall target of setLogCallback
     private static void onLog(BiConsumer<LogLevel, String> callback, int level, MemorySegment text,
             MemorySegment userData) {
+        IN_LOG_CALLBACK.set(Boolean.TRUE);
         try {
             callback.accept(logLevel(level), readString(text));
         } catch (Throwable ignored) {
             // Nothing may cross the upcall boundary: a RuntimeException or an Error alike would end the JVM.
+        } finally {
+            IN_LOG_CALLBACK.set(Boolean.FALSE);
         }
     }
 

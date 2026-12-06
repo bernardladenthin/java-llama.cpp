@@ -5,14 +5,17 @@
 package net.ladenthin.llama;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasKey;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.not;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -21,6 +24,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -28,7 +32,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import net.ladenthin.llama.args.LogFormat;
 import net.ladenthin.llama.exception.LlamaException;
@@ -282,5 +288,49 @@ class LlamaLoggerTest {
         }
         System.out.println("[LlamaLoggerTest] " + atReturn + " lines delivered on " + deliveringThreads.size()
                 + " distinct Thread object(s)");
+    }
+
+    /**
+     * A logger runs on llama.cpp's log worker thread. Setting the logger from there waited for the very
+     * callback it ran in (the swap drains the callbacks in flight) and stopped the worker from itself,
+     * and a load from there logs into the queue that worker has to drain: the JVM hung, or ended at the
+     * next swap of the logger (std::terminate). Both are refused from a logger now.
+     */
+    @Test
+    void aLoggerThatSetsTheLoggerOrLoadsAModelIsRefusedAndTheLogGoesOn() throws Exception {
+        assumeTrue(NativeLibraryPresence.onClasspath(), "libjllama not on classpath — skipping logger guard");
+        Path file = notAGguf();
+        AtomicBoolean first = new AtomicBoolean(true);
+        AtomicReference<Throwable> fromSetLogger = new AtomicReference<>();
+        AtomicReference<Throwable> fromLoad = new AtomicReference<>();
+        assertTimeoutPreemptively(Duration.ofSeconds(60), () -> {
+            LlamaModel.setLogger(LogFormat.TEXT, (level, text) -> {
+                if (!first.getAndSet(false)) {
+                    return;
+                }
+                try {
+                    LlamaModel.setLogger(LogFormat.TEXT, null);
+                } catch (Throwable t) {
+                    fromSetLogger.set(t);
+                }
+                try {
+                    new LlamaModel(new ModelParameters()
+                                    .setModel(file.toString())
+                                    .setDevices("none"))
+                            .close();
+                } catch (Throwable t) {
+                    fromLoad.set(t);
+                }
+            });
+            failingLoad(new ModelParameters());
+            LlamaModel.setLogger(LogFormat.TEXT, null);
+            // the swap that ended the process when the logger had stopped the worker from itself
+            LlamaModel.setLogger(LogFormat.TEXT, (level, text) -> {});
+            LlamaModel.setLogger(LogFormat.TEXT, null);
+        });
+        assertThat(fromSetLogger.get(), instanceOf(LlamaException.class));
+        assertThat(fromSetLogger.get().getMessage(), containsString("cannot be called from a log callback"));
+        assertThat(fromLoad.get(), instanceOf(LlamaException.class));
+        assertThat(fromLoad.get().getMessage(), containsString("cannot be called from a log callback"));
     }
 }

@@ -91,7 +91,11 @@ typedef bool (*jllama_load_progress_fn)(float progress, void *user_data);
 /**
  * A log line: `level` is a jllama_log_level, `text` the formatted message (no prefix, no
  * timestamp, no colours; the final newline included where the source wrote one). Called on the
- * logger's own worker thread, never on the thread that logged.
+ * logger's own worker thread, never on the thread that logged. That thread drains every line, so a
+ * callback must not stop it or log more than it can hold: jllama_set_log_callback, the model loads,
+ * the quantizer, imatrix, trainer and TTS loads, the embedded and RPC servers answer
+ * JLLAMA_STATUS_ERROR when called from a callback, and jllama_model_free frees the model on a thread
+ * of its own (it closes the model's log file, which stops the logger) and returns at once.
  */
 typedef void (*jllama_log_fn)(int level, const char *text, void *user_data);
 

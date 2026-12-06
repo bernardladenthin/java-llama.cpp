@@ -11,6 +11,7 @@ import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.startsWith;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static java.lang.foreign.ValueLayout.ADDRESS;
 import static java.lang.foreign.ValueLayout.JAVA_FLOAT;
 import static java.lang.foreign.ValueLayout.JAVA_INT;
@@ -22,9 +23,12 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import net.ladenthin.llama.exception.LlamaException;
 import net.ladenthin.llama.parameters.SpeechParameters;
 import net.ladenthin.llama.value.LlamaCppVersion;
@@ -174,6 +178,36 @@ class JllamaNativeTest {
         }
         assertThat(lines, not(org.hamcrest.Matchers.empty()));
         assertThat(lines.toString(), containsString(LogLevel.ERROR.name()));
+    }
+
+    /**
+     * The callback runs on the logger's own thread. setLogCallback from there is refused by the library
+     * (the swap would stop that thread from itself); but the swap is {@code synchronized}, and while
+     * another thread swapped -- holding the lock and waiting for the callbacks in flight to finish -- a
+     * callback that called it waited for that lock: both waited for ever. It is refused before the lock.
+     */
+    @Test
+    void aCallbackThatSetsTheCallbackIsRefusedWhileAnotherThreadSwapsIt() {
+        AtomicBoolean first = new AtomicBoolean(true);
+        AtomicReference<Throwable> fromCallback = new AtomicReference<>();
+        assertTimeoutPreemptively(Duration.ofSeconds(60), () -> {
+            Jllama.setLogCallback((level, text) -> {
+                if (!first.getAndSet(false)) {
+                    return;
+                }
+                try {
+                    Thread.sleep(300); // the main thread is in its swap by now
+                    Jllama.setLogCallback(null);
+                } catch (Throwable t) {
+                    fromCallback.set(t);
+                }
+            });
+            assertThrows(LlamaException.class, () -> FfmLlamaModel.load(
+                    new String[] {"jllama", "-m", "/nonexistent/model.gguf", "--no-warmup"}, null));
+            Jllama.setLogCallback(null);
+        });
+        assertThat(String.valueOf(fromCallback.get()), containsString("cannot be called from a log callback"));
+        assertTrue(fromCallback.get() instanceof LlamaException, String.valueOf(fromCallback.get()));
     }
 
     @Test

@@ -21115,6 +21115,77 @@ namespace jllama::engine {
 void set_worker_start_hook_for_testing(void (*hook)()); // jllama_engine.hpp, not exported
 } // namespace jllama::engine
 
+// A log callback runs on common_log's worker thread. Setting the log callback from there paused that
+// worker from itself: the join failed (EDEADLK), the worker stopped with its std::thread still joinable,
+// and the next swap of the callback assigned a new thread over it -- std::terminate. A load from there
+// logs into the queue the worker itself has to drain, and takes the lock a swap that drains through the
+// callback holds. Both are refused from a log callback now, and a free is handed to a thread of its
+// own, since it closes the model's log file the same way.
+namespace {
+std::atomic<int> g_reentry_calls{0};
+std::string g_reentry_set_error;
+std::string g_reentry_load_error;
+jllama_model *g_reentry_model = nullptr;
+std::atomic<bool> g_reentry_freed{false};
+
+void reentering_log_callback(int /*level*/, const char * /*text*/, void * /*user_data*/) {
+    if (g_reentry_calls.fetch_add(1) != 0) {
+        return;
+    }
+    if (jllama_set_log_callback(nullptr, nullptr) != JLLAMA_STATUS_OK) {
+        g_reentry_set_error = jllama_last_error();
+    }
+    jllama_model *model = nullptr;
+    if (jllama_model_load(1, std::vector<const char *>{""}.data(), nullptr, nullptr, &model) != JLLAMA_STATUS_OK) {
+        g_reentry_load_error = jllama_last_error();
+    }
+    jllama_model_free(g_reentry_model);
+    g_reentry_freed = true;
+}
+
+void quiet_log_callback(int, const char *, void *) {}
+} // namespace
+
+TEST(CApiLogCallback, ACallbackThatSetsTheCallbackOrLoadsIsRefusedAndTheLogGoesOn) {
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-log-reentry");
+    ASSERT_FALSE(path.empty());
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    const auto child = [&]() {
+        std::thread([]() {
+            std::this_thread::sleep_for(std::chrono::seconds(60));
+            std::fprintf(stderr, "hung for 60 s\n");
+            std::_Exit(5);
+        }).detach();
+        g_reentry_model = load_tiny(path, {});
+        if (g_reentry_model == nullptr) {
+            std::_Exit(2);
+        }
+        if (jllama_set_log_callback(reentering_log_callback, nullptr) != JLLAMA_STATUS_OK) {
+            std::_Exit(3);
+        }
+        // a line for the callback: a load of a file that is not there logs its reason
+        jllama_model *missing = nullptr;
+        const char *argv[] = {"", "-m", "/nonexistent/jllama-log-reentry.gguf"};
+        (void)jllama_model_load(3, argv, nullptr, nullptr, &missing);
+        for (int i = 0; i < 500 && !g_reentry_freed.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        // the swap that ended the process when the callback had stopped the worker from itself
+        if (jllama_set_log_callback(quiet_log_callback, nullptr) != JLLAMA_STATUS_OK ||
+            jllama_set_log_callback(nullptr, nullptr) != JLLAMA_STATUS_OK) {
+            std::_Exit(4);
+        }
+        std::fprintf(stderr, "set: %s\nload: %s\nfreed: %d\nsurvived\n", g_reentry_set_error.c_str(),
+                     g_reentry_load_error.c_str(), g_reentry_freed.load() ? 1 : 0);
+        std::_Exit(0);
+    };
+    EXPECT_EXIT(child(), ::testing::ExitedWithCode(0),
+                "set: jllama_set_log_callback cannot be called from a log callback.*\n"
+                "load: jllama_model_load cannot be called from a log callback.*\nfreed: 1\nsurvived");
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiLifecycle, AFreeRightAfterTheLoadStopsALoopThatHasNotStartedYet) {
     // The load returns once the worker reported ready, before the worker has entered the task loop, and
     // start_loop() sets its running flag without looking at it: a free() whose terminate() landed in that

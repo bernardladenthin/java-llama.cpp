@@ -468,8 +468,9 @@ public class LlamaModel implements AutoCloseable {
      * <p>Messages are delivered asynchronously from llama.cpp's log worker thread, never from the
      * thread that logged. Replacing or removing the logger first flushes every queued message to the
      * previous callback and blocks until that is done, so {@code setLogger(format, null)} is a
-     * synchronous drain. Two rules follow from that: do not call it from inside a log callback, and
-     * do not call it while holding a lock the <em>previous</em> callback may need (a
+     * synchronous drain. Two rules follow from that: it is refused from inside a log callback (a
+     * {@link LlamaException}, as is loading a model there; closing a model from a callback frees it on
+     * a thread of its own), and do not call it while holding a lock the <em>previous</em> callback may need (a
      * {@code synchronized} logger, a bounded queue the calling thread drains): the queued messages
      * are delivered on the log worker thread while the caller waits, so such a lock deadlocks.
      * Concurrent calls from different threads are serialized natively. A callback that does nothing

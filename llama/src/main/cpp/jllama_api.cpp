@@ -34,6 +34,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -123,11 +124,37 @@ void *g_log_user_data = nullptr;
 // caller's function the other's user data.
 std::mutex g_set_log_callback_mutex;
 
+// Whether this thread is running the log callback: common_log's worker, inside log_adapter. A call that
+// stops that worker -- every change of the log (the callback, a log file a load opens or a free closes) --
+// would join it from itself, which failed with EDEADLK and left its std::thread joinable, so that the
+// next start of the worker ended the process (std::terminate); and the worker drains the queue every
+// line is logged into (512 entries), so a call that logs more than that from the callback waits for
+// itself. Those calls are refused from a log callback (refused_in_log_callback), and a free is handed to
+// a thread of its own.
+thread_local bool t_in_log_callback = false;
+
 void log_adapter(enum ggml_log_level level, const char *text, void * /*user_data*/) {
     jllama_log_fn fn = g_log_fn;
     if (fn != nullptr && text != nullptr) {
+        struct callback_scope {
+            callback_scope() { t_in_log_callback = true; }
+            ~callback_scope() { t_in_log_callback = false; }
+        } scope;
         fn(static_cast<int>(level), text, g_log_user_data);
     }
+}
+
+// JLLAMA_STATUS_ERROR naming `function` when this thread runs the log callback (t_in_log_callback), else
+// JLLAMA_STATUS_OK.
+jllama_status refused_in_log_callback(const char *function) {
+    if (!t_in_log_callback) {
+        return JLLAMA_STATUS_OK;
+    }
+    return fail(JLLAMA_STATUS_ERROR,
+                (std::string(function) +
+                 " cannot be called from a log callback: the callback runs on the logger's own thread, which "
+                 "this call would have to stop or wait for")
+                    .c_str());
 }
 
 // jllama::rpc::set_serve_hook_for_testing().
@@ -219,6 +246,9 @@ void jllama_string_free(char *s) { std::free(s); }
 
 jllama_status jllama_model_load(int argc, const char *const *argv, jllama_load_progress_fn progress,
                                 void *progress_user_data, jllama_model **out) {
+    if (const jllama_status refused = refused_in_log_callback("jllama_model_load"); refused != JLLAMA_STATUS_OK) {
+        return refused;
+    }
     return jllama_model_load_video(argc, argv, progress, progress_user_data, nullptr, out);
 }
 
@@ -256,6 +286,9 @@ struct api_video_decoder {
 jllama_status jllama_model_load_video(int argc, const char *const *argv, jllama_load_progress_fn progress,
                                       void *progress_user_data, const jllama_video_decoder *decoder,
                                       jllama_model **out) {
+    if (const jllama_status refused = refused_in_log_callback("jllama_model_load_video"); refused != JLLAMA_STATUS_OK) {
+        return refused;
+    }
     jllama::load_backend_modules(); // backend_modules.hpp: a host without a JVM
     // The decoder's release callback is owed from here on, whatever fails below.
     jllama::engine::video_decoder engine_decoder;
@@ -307,6 +340,11 @@ jllama_status jllama_model_load_video(int argc, const char *const *argv, jllama_
 void jllama_model_free(jllama_model *model) {
     // Nothing may unwind into a C caller; free() fails only on a mutex or thread error of the platform.
     try {
+        if (t_in_log_callback && model != nullptr) {
+            // the free closes the model's log file, which stops the logger's thread this callback runs on
+            std::thread([model]() { jllama_model_free(model); }).detach();
+            return;
+        }
         jllama::engine::free(reinterpret_cast<jllama_context *>(model));
     } catch (const std::exception &e) {
         fail(JLLAMA_STATUS_ERROR, e.what());
@@ -651,6 +689,9 @@ jllama_status jllama_quantize(const char *input_path, const char *output_path, i
 
 jllama_status jllama_quantize_imatrix(const char *input_path, const char *output_path, int ftype, int nthread,
                                       bool allow_requantize, const char *imatrix_path) {
+    if (const jllama_status refused = refused_in_log_callback("jllama_quantize_imatrix"); refused != JLLAMA_STATUS_OK) {
+        return refused;
+    }
     jllama::load_backend_modules();         // backend_modules.hpp: a host without a JVM
     const jllama::c_numeric_locale numbers; // numeric_locale.hpp
     if (input_path == nullptr || output_path == nullptr) {
@@ -671,6 +712,9 @@ jllama_status jllama_quantize_imatrix(const char *input_path, const char *output
 jllama_status jllama_quantize_target(const char *input_path, const char *output_path, int nthread,
                                      bool allow_requantize, const char *imatrix_path, double target_bpw,
                                      int64_t target_size) {
+    if (const jllama_status refused = refused_in_log_callback("jllama_quantize_target"); refused != JLLAMA_STATUS_OK) {
+        return refused;
+    }
     jllama::load_backend_modules();         // backend_modules.hpp: a host without a JVM
     const jllama::c_numeric_locale numbers; // numeric_locale.hpp
     if (input_path == nullptr || output_path == nullptr) {
@@ -698,6 +742,9 @@ jllama_status jllama_quantize_target(const char *input_path, const char *output_
 jllama_status jllama_imatrix(const char *model_path, const char *text_path, const char *output_path, int chunk_size,
                              int max_chunks, int nthread, int n_gpu_layers, jllama_load_progress_fn progress,
                              void *progress_user_data, int *n_chunks) {
+    if (const jllama_status refused = refused_in_log_callback("jllama_imatrix"); refused != JLLAMA_STATUS_OK) {
+        return refused;
+    }
     jllama::load_backend_modules();         // backend_modules.hpp: a host without a JVM
     const jllama::c_numeric_locale numbers; // numeric_locale.hpp
     if (model_path == nullptr || text_path == nullptr || output_path == nullptr) {
@@ -728,6 +775,9 @@ jllama_status jllama_imatrix(const char *model_path, const char *text_path, cons
 
 jllama_status jllama_imatrix_merge(const char *const *input_paths, size_t n_inputs, const char *output_path,
                                    bool legacy_format, int *n_chunks) {
+    if (const jllama_status refused = refused_in_log_callback("jllama_imatrix_merge"); refused != JLLAMA_STATUS_OK) {
+        return refused;
+    }
     const jllama::c_numeric_locale numbers; // numeric_locale.hpp
     if (input_paths == nullptr || n_inputs == 0 || output_path == nullptr) {
         return fail(JLLAMA_STATUS_INVALID_ARGUMENT, "input_paths and output_path must not be null or empty");
@@ -760,6 +810,9 @@ jllama_status jllama_imatrix_merge(const char *const *input_paths, size_t n_inpu
 #ifdef JLLAMA_HAS_NATIVE_SERVER
 
 jllama_status jllama_server_start(int argc, const char *const *argv, jllama_server **out) {
+    if (const jllama_status refused = refused_in_log_callback("jllama_server_start"); refused != JLLAMA_STATUS_OK) {
+        return refused;
+    }
     jllama::load_backend_modules();         // backend_modules.hpp: a host without a JVM
     const jllama::c_numeric_locale numbers; // numeric_locale.hpp
     if (out == nullptr) {
@@ -782,6 +835,10 @@ jllama_status jllama_server_start(int argc, const char *const *argv, jllama_serv
 
 jllama_status jllama_server_start_attached(jllama_model *model, int argc, const char *const *argv,
                                            jllama_server **out) {
+    if (const jllama_status refused = refused_in_log_callback("jllama_server_start_attached");
+        refused != JLLAMA_STATUS_OK) {
+        return refused;
+    }
     const jllama::c_numeric_locale numbers; // numeric_locale.hpp
     if (out == nullptr) {
         return fail(JLLAMA_STATUS_INVALID_ARGUMENT, "out is null");
@@ -796,6 +853,9 @@ jllama_status jllama_server_start_attached(jllama_model *model, int argc, const 
 }
 
 jllama_status jllama_server_stop(jllama_server *server) {
+    if (const jllama_status refused = refused_in_log_callback("jllama_server_stop"); refused != JLLAMA_STATUS_OK) {
+        return refused;
+    }
     try {
         jllama::server_engine::stop(reinterpret_cast<jllama::server_engine::native_server *>(server));
         t_last_error.clear();
@@ -842,6 +902,9 @@ void jllama_strings_free(char **strings, size_t count) {
 
 jllama_status jllama_rpc_server_serve(const char *host, int port, int threads, const char *cache_dir,
                                       const char *devices) {
+    if (const jllama_status refused = refused_in_log_callback("jllama_rpc_server_serve"); refused != JLLAMA_STATUS_OK) {
+        return refused;
+    }
     jllama::load_backend_modules(); // backend_modules.hpp: a host without a JVM
     if (host == nullptr || devices == nullptr) {
         return fail(JLLAMA_STATUS_INVALID_ARGUMENT, "host and devices must not be null");
@@ -1001,6 +1064,9 @@ void jllama_bytes_free(unsigned char *bytes) { std::free(bytes); }
 
 jllama_status jllama_tts_load(const char *model_path, const char *mmproj_path, int n_gpu_layers, int n_threads,
                               jllama_tts_model **out) {
+    if (const jllama_status refused = refused_in_log_callback("jllama_tts_load"); refused != JLLAMA_STATUS_OK) {
+        return refused;
+    }
     jllama::load_backend_modules();         // backend_modules.hpp: a host without a JVM
     const jllama::c_numeric_locale numbers; // numeric_locale.hpp
     if (model_path == nullptr || mmproj_path == nullptr || out == nullptr) {
@@ -1199,6 +1265,9 @@ void jllama_tts_free(jllama_tts_model *tts) {
 // ------------------------------------------------------------------------------------------------
 
 jllama_status jllama_finetune(const char *config_json) {
+    if (const jllama_status refused = refused_in_log_callback("jllama_finetune"); refused != JLLAMA_STATUS_OK) {
+        return refused;
+    }
     jllama::load_backend_modules();         // backend_modules.hpp: a host without a JVM
     const jllama::c_numeric_locale numbers; // numeric_locale.hpp
     if (config_json == nullptr) {
@@ -1248,6 +1317,9 @@ jllama_status jllama_get_cpu_moe_batched(bool *batched) {
 }
 
 jllama_status jllama_set_log_callback(jllama_log_fn callback, void *user_data) {
+    if (const jllama_status refused = refused_in_log_callback("jllama_set_log_callback"); refused != JLLAMA_STATUS_OK) {
+        return refused;
+    }
     try {
         std::lock_guard<std::mutex> lk(g_set_log_callback_mutex);
         if (callback == nullptr) {
