@@ -3178,14 +3178,23 @@ TEST_F(CApi, AnOutputNameOfTheFileSystemsLengthIsWritten) {
     std::filesystem::remove_all(dir, ec);
     std::filesystem::create_directories(dir, ec);
     ASSERT_FALSE(ec) << ec.message();
-    const std::string ascii = std::string(250, 'n') + ".gguf";
+    // 255 bytes, the most a name may have; on Windows, where a path of 260 UTF-16 code units or more opens
+    // only with long paths enabled, the most that keeps the target below that -- the staged path then has
+    // to stay below it too.
+    size_t ascii_length = 255;
+#ifdef _WIN32
+    const size_t directory_units = dir.wstring().size() + 1;
+    ASSERT_LT(directory_units, 129u) << "the temporary directory leaves no room for the names";
+    ascii_length = std::min<size_t>(ascii_length, 259 - directory_units);
+#endif
+    const std::string ascii = std::string(ascii_length - 5, 'n') + ".gguf";
     std::string umlauts;
     for (int i = 0; i < 125; ++i) {
-        umlauts += "\xc3\xa4"; // ä, two bytes in UTF-8
+        umlauts += "\xc3\xa4"; // ä, two bytes in UTF-8 and one UTF-16 code unit
     }
     umlauts += ".gguf";
+    ASSERT_EQ(umlauts.size(), 255u);
     for (const std::string &name : {ascii, umlauts}) {
-        ASSERT_EQ(name.size(), 255u);
         const std::filesystem::path out = dir / std::filesystem::u8path(name);
         const auto u8 = out.u8string();
         ASSERT_EQ(jllama_quantize(path_.c_str(), std::string(u8.begin(), u8.end()).c_str(), /*Q8_0*/ 7, 1, false),
