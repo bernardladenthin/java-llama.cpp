@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**64 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**65 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -86,6 +86,7 @@ match a binary to this page.
 | 0074 | [`0074-llama-fine-tuning-leaves-the-models-context-length-as-it-was.patch`](#0074-llama-fine-tuning-leaves-the-models-context-length-as-it-waspatch) | llama : fine-tuning leaves the model's context length as it was | 2 | 3 |
 | 0075 | [`0075-server-an-embedded-server-reports-when-it-listens.patch`](#0075-server-an-embedded-server-reports-when-it-listenspatch) | server : an embedded server reports when it listens | 1 | 4 |
 | 0076 | [`0076-common-block-drafts-fit-the-draft-batch.patch`](#0076-common-block-drafts-fit-the-draft-batchpatch) | common : block drafts fit the draft batch | 1 | 8 |
+| 0077 | [`0077-ggml-rpc-a-cached-tensor-is-read-by-its-hash-and-its-utf8-path.patch`](#0077-ggml-rpc-a-cached-tensor-is-read-by-its-hash-and-its-utf8-pathpatch) | ggml-rpc : a cached tensor is read by its hash and its UTF-8 path | 1 | 3 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -2548,4 +2549,39 @@ without the patch, every decode refused).
 
 Drop-check on every bump: read the draft() methods of the DFlash family in common/speculative.cpp --
 once a block honours dp.n_max and the room of the draft batch, drop the patch.
+```
+
+## 0077-ggml-rpc-a-cached-tensor-is-read-by-its-hash-and-its-utf8-path.patch
+
+**Files (1):** `ggml/src/ggml-rpc/ggml-rpc.cpp`
+
+The patch's own header, verbatim:
+
+```text
+ggml-rpc : a cached tensor is read by its hash and its UTF-8 path
+
+An RPC server with a tensor cache (rpc-server -c, jllama_rpc_server_serve's cache_dir, RpcServer's
+cacheDir) saves every weight above 10 MB a client sends into a file named by the tensor's FNV hash, and a
+later SET_TENSOR_HASH of that hash sets the tensor from the file. Three things were wrong with it:
+
+- the file's contents were not checked against the hash: a file a full disk or a stop cut short set the
+  first part of the tensor, left the rest as the buffer held it, and told the client the tensor was set --
+  the model then answered with weights that were not its own;
+- the file was written in place without checking the write, which is how such a file came about;
+- the path was built from the narrow cache_dir, which Windows reads in the active code page, while the C API
+  and the rpc-server's argv give UTF-8: a directory outside ASCII cached nothing, and a name that does not
+  convert could throw out of the server (TODO W1).
+
+A file whose contents are not its hash is a miss now (the client sends the data) and is removed; a tensor is
+written to a .part file of its own and renamed once the write succeeded; and both paths are built with
+std::filesystem::u8path(), the identity outside Windows.
+
+The guard is CApiRpc.ACachedTensorWhoseFileWasCutIsSentAgain in src/test/cpp/test_c_api.cpp: a model with
+three feed-forward matrices above 10 MB is loaded over RPC into a cache under a directory outside ASCII, the
+cached load answers as the first, and after every cache file was cut in half the next load still answers
+the same (it answered other probabilities without the patch).
+
+Drop-check on every bump: read rpc_server::get_cached_file() and the cache branch of rpc_server::set_tensor()
+in ggml/src/ggml-rpc/ggml-rpc.cpp -- once the file is checked against its hash and written whole, and the
+path is built from UTF-8, drop the patch.
 ```

@@ -9477,6 +9477,80 @@ TEST(CApiRpc, ServeCreatesItsTensorCacheDirectoryAndRefusesOneItCannotCreate) {
     std::filesystem::remove_all(root, ignored);
 }
 
+// A cached tensor whose file was cut is sent again (TODO W1, llama/patches/0077). ggml-rpc caches every weight above 10
+// MB a client sends to a server with a cache directory, in a file named by the tensor's hash, and sets a later tensor
+// of that hash from the file without reading the hash of its contents: a file a full disk or a stop cut short set the
+// tensor's first part and left the rest as it was, and the client was told the tensor was set. The server checks the
+// hash of what it read now and asks for the data when it differs.
+TEST(CApiRpc, ACachedTensorWhoseFileWasCutIsSentAgain) {
+    jllama_test::tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-rpc-cache-cut";
+    spec.n_layer = 1;
+    spec.n_ff = 90000; // each feed-forward matrix 32 x 90000 F32, 11.5 MB: above ggml-rpc's 10 MB
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    // outside ASCII: ggml-rpc built the path from the narrow string, which Windows reads in the active code
+    // page (TODO W1), so a directory like this one cached nothing there
+    const std::filesystem::path cache = std::filesystem::temp_directory_path() /
+                                        std::filesystem::u8path("jllama-c-api-rpc-cache-cut-\xc3\xa4-\xe6\x97\xa5-" +
+                                                                std::to_string(std::random_device{}()));
+    int port = 0;
+    std::atomic<jllama_status> status{JLLAMA_STATUS_OK};
+    std::thread server;
+    for (int attempt = 0; attempt < 50 && port == 0; ++attempt) {
+        const int candidate = rpc_test_port(attempt);
+        std::atomic<bool> done{false};
+        std::thread worker([&, candidate]() {
+            status = jllama_rpc_server_serve("127.0.0.1", candidate, 2, cache.u8string().c_str(), "CPU");
+            done = true;
+        });
+        for (int i = 0; i < 500 && !jllama_rpc_server_listening() && !done; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (jllama_rpc_server_listening()) {
+            port = candidate;
+            server = std::move(worker);
+        } else {
+            worker.join();
+        }
+    }
+    ASSERT_NE(port, 0) << "no RPC server listened";
+    const std::string endpoint = "127.0.0.1:" + std::to_string(port);
+    const std::string request =
+        json{{"prompt", "Hello there"}, {"n_predict", 4}, {"temperature", 0}, {"n_probs", 3}, {"cache_prompt", false}}
+            .dump();
+    const auto answer = [&]() {
+        jllama_model *model = load_tiny(path, {"--rpc", endpoint, "-ngl", "99"});
+        EXPECT_NE(model, nullptr) << jllama_last_error();
+        if (model == nullptr) {
+            return std::string();
+        }
+        Owned response;
+        EXPECT_EQ(jllama_completions(model, request.c_str(), &response.s), JLLAMA_STATUS_OK) << jllama_last_error();
+        jllama_model_free(model);
+        return response.s != nullptr ? json::parse(response.str()).at("completion_probabilities").dump()
+                                     : std::string();
+    };
+    const std::string first = answer();
+    ASSERT_FALSE(first.empty());
+    std::vector<std::filesystem::path> cached;
+    for (const auto &entry : std::filesystem::directory_iterator(cache)) {
+        cached.push_back(entry.path());
+    }
+    ASSERT_GE(cached.size(), 3u) << "the three feed-forward matrices were not cached";
+    EXPECT_EQ(answer(), first) << "the cached tensors answer as the sent ones";
+    for (const auto &file : cached) {
+        std::filesystem::resize_file(file, std::filesystem::file_size(file) / 2);
+    }
+    EXPECT_EQ(answer(), first) << "a cut cache file set only part of its tensor";
+    EXPECT_EQ(jllama_rpc_server_stop(), JLLAMA_STATUS_OK);
+    server.join();
+    EXPECT_EQ(status.load(), JLLAMA_STATUS_OK);
+    std::error_code ec;
+    std::filesystem::remove_all(cache, ec);
+    std::filesystem::remove(path, ec);
+}
+
 namespace {
 
 // jllama_rpc_server_serve() on a thread of its own, with a way to wait for it to return.

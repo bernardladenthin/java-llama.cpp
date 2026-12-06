@@ -1512,6 +1512,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **An RPC server's tensor cache holds whole tensors** (TODO W1, `patches/0077`). A server with a cache
+  directory set a tensor from its cache file without checking the file: one a full disk or a stop cut
+  short set only the first part, and the model answered with weights that were not its own. A file that is
+  not its tensor's hash is a miss now and is removed, a tensor is cached through a file renamed after a
+  checked write, and the cache directory is read as UTF-8 on Windows, where one outside ASCII cached nothing
+  (`CApiRpc.ACachedTensorWhoseFileWasCutIsSentAgain`).
 - **A speaker reference that is no audio starts no decoder** (TODO S11). mtmd's helper reads a file that
   is no WAV, MP3 or FLAC as an image and then as a video, which starts ffmpeg on bytes the caller chose
   (an HTTP client through `/tts`'s `speaker_ref_b64` or `/v1/audio/speech`); the engine refused such a

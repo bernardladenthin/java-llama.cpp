@@ -336,7 +336,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 
 #### W -- Windows non-ASCII paths (agent 6)
 
-- [ ] **W1** bug: RPC tensor cache does nothing on Windows under a non-ASCII directory (ggml-rpc.cpp:1918-1921,1974-1979 fs::path(narrow) from our UTF-8; ofstream failure unchecked; DBCS code page may throw system_error ending server). u8path at both sites in 0015; CApiNonAsciiPaths case with a >10 MB weight. Read.
 - [ ] **W2** bug/limit: router workers (java.exe) receive args via GetCommandLineA -> characters outside ANSI become '?'/best-fit; worker -cp too. Native GetCommandLineW in worker main or document/refuse. Read. Partly done 2026-12-06: README (the Windows paths paragraph) names the limit for the mains and the worker JVMs; open: a worker main that reads GetCommandLineW.
 - [ ] **W4** test-gap: slot file's LoRA section under non-ASCII dir untested (=L6).
 - [x] **W6** bug: FFM serve / jllama_rpc_server_serve do not create the cache directory (RpcServer.java does); cache silently does nothing on every platform. Create it in jllama_rpc_server_serve. Done 2026-12-06: `jllama_rpc_server_serve` creates the directory (a UTF-8 name) and refuses one it cannot create, naming it (`CApiRpc.ServeCreatesItsTensorCacheDirectoryAndRefusesOneItCannotCreate`, red before).
