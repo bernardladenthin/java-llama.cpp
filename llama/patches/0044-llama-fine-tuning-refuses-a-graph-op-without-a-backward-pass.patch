@@ -19,7 +19,9 @@ llama.h, since llama_opt_epoch has no return value. An evaluation step is checke
 builds the backward graph of a training context for it as well, and an epoch that only evaluates
 (llama_opt_epoch with idata_split 0) ended the process before (TODO Tp3,
 CApiTrainer.AnEvaluationOnlyEpochOfAModelWithoutABackwardPassIsRefusedByTheOp). The shape assertions of
-the supported cases are not mirrored, except MUL_MAT's broadcast over the fourth dimension.
+the supported cases are not mirrored, except MUL_MAT's broadcast over the fourth dimension and
+GET_ROWS of a tensor with more than two dimensions (ggml_get_rows_back asserts matrices; TODO Tp4,
+CApiTrainer.AGetRowsOfATensorOfThreeDimensionsIsRefused).
 
 A MUL_MAT that carries a weight or activation scale (src[2] / src[3], b12818 #28898, where the scale of a
 "<matrix>.scale" tensor moved into the matmul) is refused too: ggml_compute_backward differentiates
@@ -107,7 +109,7 @@ diff --git a/src/llama-context.cpp b/src/llama-context.cpp
  
  //
  // llama_context
-@@ -4259,6 +4260,210 @@
+@@ -4259,6 +4260,212 @@
      }
  }
  
@@ -291,6 +293,8 @@ diff --git a/src/llama-context.cpp b/src/llama-context.cpp
 +            }
 +            const bool asserted = (node->op == GGML_OP_SOFT_MAX && j == 1) || (node->op == GGML_OP_ROPE && j == 2) ||
 +                                  (node->op == GGML_OP_CROSS_ENTROPY_LOSS && j == 1) ||
++                                  (node->op == GGML_OP_GET_ROWS && j == 0 &&
++                                   (!ggml_is_matrix(node) || !ggml_is_vector(node->src[1]) || !ggml_is_matrix(src))) ||
 +                                  (node->op == GGML_OP_GLU && j == 0 && node->src[1] == nullptr) ||
 +                                  (node->op == GGML_OP_MUL_MAT && j == 0 &&
 +                                   (src->ne[2] != node->src[1]->ne[2] || src->ne[3] != node->src[1]->ne[3]) &&

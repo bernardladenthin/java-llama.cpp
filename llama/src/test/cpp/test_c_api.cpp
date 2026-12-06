@@ -21961,6 +21961,63 @@ TEST(CApiTrainer, GgmlDifferentiatesAConcatAlongEitherAxis) {
     }
 }
 
+TEST(CApiTrainer, ABroadcastSecondSourceOfASubOrADivGetsItsGradientSummedBack) {
+    // ggml_compute_backward summed the gradient of a broadcast second source back to its shape for ADD and MUL
+    // (ggml_repeat_back) and not for SUB and DIV: it handed a gradient of the result's shape to a smaller source,
+    // and the backward graph ended the process at ggml_sub's assertion that the operands broadcast (TODO Tp4,
+    // patches/0080). A row and a column of b, broadcast over a; the DIV's divisor is moved away from 0 so that
+    // the central difference stays exact enough. Each graph trains and its gradients are what the loss has.
+    const auto row = [](ggml_context *ctx, ggml_tensor *b) { return ggml_view_2d(ctx, b, 4, 1, b->nb[1], 0); };
+    const std::vector<
+        std::pair<const char *, std::function<ggml_tensor *(ggml_context *, ggml_tensor *, ggml_tensor *)>>>
+        bodies = {
+            {"a SUB of a row", [&](ggml_context *ctx, ggml_tensor *a,
+                                   ggml_tensor *b) { return weighted(ctx, ggml_sub(ctx, a, row(ctx, b))); }},
+            {"a SUB of a column",
+             [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *b) {
+                 return weighted(ctx, ggml_sub(ctx, a, ggml_sum_rows(ctx, b)));
+             }},
+            {"a SUB of a row whose source has a second consumer",
+             [&](ggml_context *ctx, ggml_tensor *a, ggml_tensor *b) {
+                 ggml_tensor *r = ggml_cont(ctx, row(ctx, b));
+                 return ggml_add(ctx, ggml_sum(ctx, weighted(ctx, ggml_sub(ctx, a, r))),
+                                 ggml_sum(ctx, weighted(ctx, r)));
+             }},
+            {"a DIV by a row",
+             [&](ggml_context *ctx, ggml_tensor *a, ggml_tensor *b) {
+                 return weighted(ctx, ggml_div(ctx, a, ggml_scale_bias(ctx, row(ctx, b), 1.0f, 8.0f)));
+             }},
+            {"a DIV by a column",
+             [](ggml_context *ctx, ggml_tensor *a, ggml_tensor *b) {
+                 return weighted(ctx, ggml_div(ctx, a, ggml_scale_bias(ctx, ggml_sum_rows(ctx, b), 1.0f, 8.0f)));
+             }},
+    };
+    for (const auto &body : bodies) {
+        SCOPED_TRACE(body.first);
+        backward_graph g(body.second);
+        expect_trains_with_the_right_gradients(g);
+    }
+}
+
+TEST(CApiTrainer, AGetRowsOfATensorOfThreeDimensionsIsRefused) {
+    // ggml_get_rows_back asserts that the gradient and the source are matrices and the indices a vector, so a
+    // GET_ROWS of a tensor with a third dimension whose source needs a gradient ended the process while the
+    // backward graph was built; the walk of patches/0044 refuses it by its source (TODO Tp4). The GET_ROWS of a
+    // matrix -- every token embedding -- is the control.
+    backward_graph three_d([](ggml_context *ctx, ggml_tensor *a, ggml_tensor *) {
+        ggml_tensor *x = ggml_reshape_3d(ctx, ggml_scale(ctx, a, 2.0f), 2, 2, 3);
+        ggml_tensor *ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, 3);
+        return ggml_get_rows(ctx, x, ids);
+    });
+    EXPECT_NE(three_d.refusal().find("no backward pass for source 0 of GET_ROWS"), std::string::npos)
+        << three_d.refusal();
+    backward_graph matrix([](ggml_context *ctx, ggml_tensor *a, ggml_tensor *) {
+        ggml_tensor *ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2);
+        return ggml_get_rows(ctx, ggml_scale(ctx, a, 2.0f), ids);
+    });
+    EXPECT_EQ(matrix.refusal(), "");
+}
+
 TEST_F(CApiEnumSweep, ALongImatrixNameIsRecordedAsValidUtf8) {
     // quantize.imatrix.file is a 127-byte field of llama_model_kv_override; a longer name was cut at a
     // byte, and inside a character it wrote invalid UTF-8 into the GGUF (60 CJK characters are 180 bytes)

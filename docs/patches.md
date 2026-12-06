@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**67 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**68 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -89,6 +89,7 @@ match a binary to this page.
 | 0077 | [`0077-ggml-rpc-a-cached-tensor-is-read-by-its-hash-and-its-utf8-path.patch`](#0077-ggml-rpc-a-cached-tensor-is-read-by-its-hash-and-its-utf8-pathpatch) | ggml-rpc : a cached tensor is read by its hash and its UTF-8 path | 1 | 3 |
 | 0078 | [`0078-common-an-allof-merges-its-strings-and-arrays-and-refuses-a-contradiction.patch`](#0078-common-an-allof-merges-its-strings-and-arrays-and-refuses-a-contradictionpatch) | common : an allOf merges its strings and arrays and refuses a contradiction | 1 | 3 |
 | 0079 | [`0079-server-a-stop-during-the-models-download-ends-the-download.patch`](#0079-server-a-stop-during-the-models-download-ends-the-downloadpatch) | server : a stop during the model's download ends the download | 1 | 4 |
+| 0080 | [`0080-ggml-the-gradient-of-a-broadcast-second-source-of-sub-and-div-is-summed-back.patch`](#0080-ggml-the-gradient-of-a-broadcast-second-source-of-sub-and-div-is-summed-backpatch) | ggml : the gradient of a broadcast second source of SUB and DIV is summed back to its shape | 1 | 2 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -1530,7 +1531,9 @@ llama.h, since llama_opt_epoch has no return value. An evaluation step is checke
 builds the backward graph of a training context for it as well, and an epoch that only evaluates
 (llama_opt_epoch with idata_split 0) ended the process before (TODO Tp3,
 CApiTrainer.AnEvaluationOnlyEpochOfAModelWithoutABackwardPassIsRefusedByTheOp). The shape assertions of
-the supported cases are not mirrored, except MUL_MAT's broadcast over the fourth dimension.
+the supported cases are not mirrored, except MUL_MAT's broadcast over the fourth dimension and
+GET_ROWS of a tensor with more than two dimensions (ggml_get_rows_back asserts matrices; TODO Tp4,
+CApiTrainer.AGetRowsOfATensorOfThreeDimensionsIsRefused).
 
 A MUL_MAT that carries a weight or activation scale (src[2] / src[3], b12818 #28898, where the scale of a
 "<matrix>.scale" tensor moved into the matmul) is refused too: ggml_compute_backward differentiates
@@ -2653,4 +2656,29 @@ without the patch: the stop returned only after the test let the download finish
 Drop-check on every bump: read the download block of server_run_instance() in tools/server/server.cpp -- once
 a stop during the download ends it (should_stop set and a handler installed before the download), drop the
 patch.
+```
+
+## 0080-ggml-the-gradient-of-a-broadcast-second-source-of-sub-and-div-is-summed-back.patch
+
+**Files (1):** `ggml/src/ggml.c`
+
+The patch's own header, verbatim:
+
+```text
+ggml : the gradient of a broadcast second source of SUB and DIV is summed back to its shape
+
+ggml_compute_backward (ggml/src/ggml.c) hands the second source of ADD and MUL, when the source is
+broadcast over the first (a row or a column added to a matrix), the gradient summed back to the source's
+shape (ggml_repeat_back), and did not for SUB and DIV: their second source got a gradient of the result's
+shape, and the backward graph ended the process at the assertion that a gradient has its tensor's shape
+(GGML_ASSERT in ggml_build_backward_expand) -- a model that subtracts or divides by a learned row or column
+could not be trained (TODO Tp4). SUB and DIV sum it back as ADD and MUL do; nothing changes for operands of
+the same shape.
+
+Guard: CApiTrainer.ABroadcastSecondSourceOfASubOrADivGetsItsGradientSummedBack in src/test/cpp/test_c_api.cpp
+(a SUB and a DIV by a row and by a column of a parameter, one with a second consumer; every gradient held to
+a finite difference of the loss; the process ended without the patch).
+
+Drop-check on every bump: read the SUB and DIV cases of ggml_compute_backward in ggml/src/ggml.c -- once their
+second source's gradient goes through ggml_repeat_back when the shapes differ, drop the patch.
 ```

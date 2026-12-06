@@ -1516,6 +1516,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **Fine-tuning a graph that subtracts or divides by a broadcast learned row or column** (TODO Tp4,
+  `patches/0080`, `patches/0044`): ggml gave the smaller source a gradient of the result's shape and ended the
+  process; it sums it back now, as for ADD and MUL. A GET_ROWS of a tensor with more than two dimensions, which
+  ggml cannot differentiate, is refused by name instead of ending the process.
 - **An evaluation-only training epoch of a model ggml cannot differentiate fails, not the process** (TODO Tp3,
   `patches/0044`). `llama_opt_epoch` with `idata_split` 0 -- upstream's C API, which the library jars ship --
   builds the backward graph for its evaluation steps too, and a mixture of experts ended the process there;
