@@ -1496,6 +1496,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **`OpenAiCompatServer`'s `/tts` and `/v1/audio/speech` read their fields as llama.cpp's `/tts` does**:
+  `temperature`, `top_p` and `top_k` out of range are clamped instead of refused, `n_predict` below -1
+  is refused, a seed up to 4294967295 is taken, and an integer sent as a string is read.
 - **A second class loader that loads jllama is told why it fails**: the JVM gives a native library to
   one class loader, and its "already loaded in another classloader" now comes with the fix (load the
   jars through a class loader both share).

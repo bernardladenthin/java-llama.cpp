@@ -224,22 +224,23 @@ final class SpeechApiSupport {
                 throw new IllegalArgumentException("\"speaker_ref_b64\" is not valid base64", e);
             }
         }
+        // as upstream's make_tts_schema reads them: n_predict refused below -1 (set_hard_limits), top_k,
+        // temperature and top_p clamped into their range (set_limits)
         JsonNode frames = request.path(request.hasNonNull(FIELD_N_PREDICT) ? FIELD_N_PREDICT : "max_tokens");
-        JsonNode temperature = request.path("temperature");
-        if (temperature.isNumber() && temperature.asDouble() < 0.0) {
-            throw new IllegalArgumentException("Field 'temperature': must not be negative");
+        Integer maxFrames = integerOrNull(frames, FIELD_N_PREDICT);
+        if (maxFrames != null && maxFrames < -1) {
+            throw new IllegalArgumentException("Field 'n_predict': must be -1 or more");
         }
+        Integer topK = integerOrNull(request.path("top_k"), "top_k");
+        Float temperature = floatOrNull(request.path("temperature"), "temperature");
         Float topP = floatOrNull(request.path("top_p"), "top_p");
-        if (topP != null && (topP < 0.0f || topP > 1.0f)) {
-            throw new IllegalArgumentException("Field 'top_p': must be between 0 and 1");
-        }
         return new SpeechOptions(
                         reference,
-                        integerOrNull(frames, FIELD_N_PREDICT),
-                        integerOrNull(request.path("top_k"), "top_k"),
-                        integerOrNull(request.path("seed"), "seed"),
-                        temperature.isNumber() ? Float.valueOf((float) temperature.asDouble()) : null,
-                        topP,
+                        maxFrames,
+                        topK == null ? null : Math.max(0, topK),
+                        seedOrNull(request.path("seed")),
+                        temperature == null ? null : Math.max(0.0f, temperature),
+                        topP == null ? null : Math.min(1.0f, Math.max(0.0f, topP)),
                         repeatPenaltyOrNull(request),
                         floatOrNull(request.path("speed"), "speed"),
                         floatOrNull(request.path("loudness"), "loudness"))
@@ -284,28 +285,69 @@ final class SpeechApiSupport {
         if (node.isMissingNode() || node.isNull()) {
             return null;
         }
+        float value;
         if (node.isNumber()) {
-            return (float) node.asDouble();
-        }
-        if (node.isTextual()) {
+            value = (float) node.asDouble();
+        } else if (node.isTextual()) {
             try {
-                return Float.parseFloat(node.asText().trim());
+                value = Float.parseFloat(node.asText().trim());
             } catch (NumberFormatException e) {
                 throw new IllegalArgumentException("Field '" + name + "': must be a number", e);
             }
+        } else {
+            throw new IllegalArgumentException("Field '" + name + "': must be a number");
         }
-        throw new IllegalArgumentException("Field '" + name + "': must be a number");
+        if (Float.isNaN(value)) {
+            throw new IllegalArgumentException("Field '" + name + "': must be a number");
+        }
+        return value;
     }
 
-    /** An absent or null field is unset; anything but an integer is the request's fault. */
+    /**
+     * An absent or null field is unset; anything but an integer is the request's fault. An integer
+     * given as a string is read as one, as {@link #floatOrNull} reads a number.
+     */
     private static @Nullable Integer integerOrNull(JsonNode node, String name) {
+        Long value = longOrNull(node, name);
+        if (value == null) {
+            return null;
+        }
+        if (value < Integer.MIN_VALUE || value > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("Field '" + name + "': must be an integer");
+        }
+        return value.intValue();
+    }
+
+    /**
+     * The seed: upstream's is a {@code uint32_t}, so 4294967295 is the random seed as -1 is; the
+     * engine takes the same 32 bits as a Java {@code int}.
+     */
+    private static @Nullable Integer seedOrNull(JsonNode node) {
+        Long value = longOrNull(node, "seed");
+        if (value == null) {
+            return null;
+        }
+        if (value < -1 || value > 0xFFFFFFFFL) {
+            throw new IllegalArgumentException("Field 'seed': must be between -1 and 4294967295");
+        }
+        return (int) value.longValue();
+    }
+
+    private static @Nullable Long longOrNull(JsonNode node, String name) {
         if (node.isMissingNode() || node.isNull()) {
             return null;
         }
-        if (!node.isIntegralNumber() || !node.canConvertToInt()) {
-            throw new IllegalArgumentException("Field '" + name + "': must be an integer");
+        if (node.isIntegralNumber() && node.canConvertToLong()) {
+            return node.asLong();
         }
-        return node.asInt();
+        if (node.isTextual()) {
+            try {
+                return Long.parseLong(node.asText().trim());
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("Field '" + name + "': must be an integer", e);
+            }
+        }
+        throw new IllegalArgumentException("Field '" + name + "': must be an integer");
     }
 
     /**
