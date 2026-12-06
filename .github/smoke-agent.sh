@@ -97,7 +97,9 @@ run_agent() {
 
 # 3. A plain answer through the in-process server.
 run_agent agent-answer.log --prompt 'What is 2 + 2? Answer with one short sentence.'
-grep -q '4' agent-answer.log || { cat agent-answer.log; fail "the answer does not contain 4"; }
+# 4 as a number of its own (not a digit of a version or a time) or spelled out
+grep -Eqi '(^|[^0-9.])4([^0-9.]|\.([^0-9]|$)|$)|(^|[^a-z])four([^a-z]|$)' agent-answer.log \
+    || { cat agent-answer.log; fail "the answer does not contain 4"; }
 echo "OK: plain answer"
 
 # 4. A tool round: the marker exists only in the file, so it reaches the output only

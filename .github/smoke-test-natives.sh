@@ -140,6 +140,10 @@ chat_completion "https://127.0.0.1:$TLS_PORT"
 if curl -s -o /dev/null --max-time 10 "http://127.0.0.1:$TLS_PORT/health"; then
     fail "the TLS port answered a plain-HTTP request — the server did not use the certificate"
 fi
+# ... by a server that is still there: a dead one refuses every request too.
+kill -0 "$SERVER_PID" 2> /dev/null || fail "the TLS server died during the plain-HTTP probe"
+[ "$(curl -sk -o /dev/null -w '%{http_code}' --max-time 10 "https://127.0.0.1:$TLS_PORT/health" || true)" = "200" ] \
+    || fail "the TLS server no longer answers over HTTPS after the plain-HTTP probe"
 echo "plain HTTP on the TLS port refused: OK"
 # The model came over HTTPS into this run's cache, not from the runner's model directory.
 find "$LLAMA_CACHE" -type f -name '*.gguf' | grep -q . \

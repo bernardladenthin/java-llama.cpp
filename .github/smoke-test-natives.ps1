@@ -232,6 +232,9 @@ try {
         # expected: the TLS server rejects the plain request
     }
     if ($plainAnswered) { Write-Error "the TLS port answered a plain-HTTP request - the server did not use the certificate" }
+    # ... by a server that is still there: a dead one refuses every request too.
+    if ($proc.HasExited) { Write-Error "the TLS server died during the plain-HTTP probe" }
+    Wait-Healthy $proc "https://127.0.0.1:$TlsPort" @('server-tls-out.log', 'server-tls-err.log')
     Write-Host "plain HTTP on the TLS port refused: OK"
     # The model came over HTTPS into this run's cache, not from the runner's model directory.
     $downloaded = @(Get-ChildItem -Path $env:LLAMA_CACHE -Recurse -File -Filter '*.gguf')

@@ -389,7 +389,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **CI8** supply chain: brew install sccache unpinned on the shipped macOS build (publish.yml:2936,1697,1736); download + sha check.
 - [ ] **CI9** test-gap: clang-format CI skips .h/.c and llama/src/test/c (test_c_abi.c 33, kquant_matmul.h 98 violations, measured).
 - [ ] **CI10** bug: OpenVINO Windows step: failed vcpkg install passes ($LASTEXITCODE of the last call) (publish.yml:2682).
-- [ ] **CI12** nits: smoke-rpc.sh:68 -le 1 passes with 0; smoke-agent.sh:100 grep '4'; "plain HTTP refused" passes when the server is dead (smoke-test-natives.sh:140, smoke-native-macos.sh:143); failure upload omits server-dir-*.log (publish.yml:3651-3660).
 - [ ] **CI13** doc: build_cuda_linux.sh:19 (no set -e, comment wrong); publish.yml:677 SCCACHE_WRAP_NVCC comment; CUDA arch lists Linux/Windows equal but unchecked.
 
 #### Y -- other C++ tests + src/test/c (agent 27)

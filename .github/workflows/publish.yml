@@ -3680,6 +3680,8 @@ jobs:
             server-err.log
             server-tls-out.log
             server-tls-err.log
+            server-dir-out.log
+            server-dir-err.log
             rpc-server.log
             rpc-client-out.log
             rpc-client-err.log
