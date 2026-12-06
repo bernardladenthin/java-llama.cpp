@@ -545,6 +545,14 @@ jobs:
           -Dnet.ladenthin.llama.tool.model=models/${TOOL_MODEL_NAME}
           -Dnet.ladenthin.llama.test.ngl=0
           -Dnet.ladenthin.llama.lib.path=${{ github.workspace }}/llama/src/main/natives/net/ladenthin/llama/Linux/x86_64/cpu
+      - name: Require the tool-loop test to have run (-Dsurefire.failIfNoSpecifiedTests=false and a self-skip would both hide it)
+        run: |
+          report=llama-atmosphere-agent/target/surefire-reports/TEST-net.ladenthin.llama.atmosphere.AtmosphereToolLoopIntegrationTest.xml
+          test -f "$report" || { echo "::error::no report $report"; exit 1; }
+          if grep -q 'skipped="[1-9]' "$report" || grep -q 'tests="0"' "$report"; then
+            echo "::error::$report: a test skipped itself -- the model or the natives were not found"
+            exit 1
+          fi
       # Echo the crash logs into the job log (workspace/policies/ci-test-diagnostics.md 3.1).
       - name: Print crash logs (on failure)
         if: failure()
