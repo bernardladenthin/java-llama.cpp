@@ -54,13 +54,13 @@ const std::vector<std::string> &engine_voices(const tts_engine *engine);
 // prompt rendered from it with `text`, `lang` and `voice`, as upstream's /tts route and llama-tts do;
 // the others speak `text` itself. `lang` is the model's language (Qwen3-TTS: "english", "chinese", ...,
 // empty = llama.cpp's "english"; LFM3-Audio: "en", "de", ..., empty = the template's default, see
-// upstream tools/tts/README.md; Chatterbox Multilingual: "fr", ..., empty = no language tag) and `voice` a model-dependent preset (LFM3-Audio: "female", "male"), empty for
-// the model's default. `temperature` is the audio frame temperature of a pipeline that samples its
-// frames (Pocket TTS, llama.cpp b12233): negative = the model's default, 0 = greedy; the other
-// pipelines ignore it. `top_p` and `repeat_penalty` shape the backbone sampler (top-p also the code
-// predictor), `speed` and `loudness` the delivery of a model that supports it (Zonos3, b12431) --
-// another model refuses values other than 1 and 0. Returns false and sets `err` on failure; `request_fault` (may be
-// null) is then set when the request is what was refused -- a voice the model does not have, a voice next to a speaker
+// upstream tools/tts/README.md; Chatterbox Multilingual: "fr", ..., empty = no language tag) and `voice` a
+// model-dependent preset (LFM3-Audio: "female", "male"), empty for the model's default. `temperature` is the audio
+// frame temperature of a pipeline that samples its frames (Pocket TTS, llama.cpp b12233): negative = the model's
+// default, 0 = greedy; the other pipelines ignore it. `top_p` and `repeat_penalty` shape the backbone sampler (top-p
+// also the code predictor), `speed` and `loudness` the delivery of a model that supports it (Zonos3, b12431) -- another
+// model refuses values other than 1 and 0. Returns false and sets `err` on failure; `request_fault` (may be null) is
+// then set when the request is what was refused -- a voice the model does not have, a voice next to a speaker
 // reference, a reference the pair cannot use or that cannot be read -- and cleared for a failure of the synthesis
 // itself. Thread-compatible but not re-entrant on the same engine instance.
 bool engine_synthesize(tts_engine *engine, const std::string &text, const synthesis_options &options,
