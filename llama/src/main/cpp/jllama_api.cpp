@@ -945,15 +945,18 @@ jllama_status jllama_server_set_worker_argv(int argc, const char *const *argv) {
         return fail(JLLAMA_STATUS_INVALID_ARGUMENT,
                     "argc must not be negative, and argv must not be null for argc > 0");
     }
-    std::vector<std::string> tokens;
-    tokens.reserve(static_cast<size_t>(argc));
     for (int i = 0; i < argc; ++i) {
         if (argv[i] == nullptr || argv[i][0] == '\0') {
             return fail(JLLAMA_STATUS_INVALID_ARGUMENT, "a worker command token must not be null or empty");
         }
-        tokens.emplace_back(argv[i]);
     }
-    jllama::server_engine::set_worker_command(std::move(tokens));
+    try {
+        // the copies can throw std::bad_alloc, which may not unwind into a C caller (TODO C13)
+        std::vector<std::string> tokens(argv, argv + argc);
+        jllama::server_engine::set_worker_command(std::move(tokens));
+    } catch (const std::exception &e) {
+        return fail(JLLAMA_STATUS_ERROR, e.what());
+    }
     t_last_error.clear();
     return JLLAMA_STATUS_OK;
 }
@@ -962,12 +965,16 @@ jllama_status jllama_server_set_worker_command(const char *command) {
     if (command == nullptr) {
         return fail(JLLAMA_STATUS_INVALID_ARGUMENT, "command must not be null (\"\" clears it)");
     }
-    std::vector<std::string> tokens;
-    std::istringstream words{std::string(command)};
-    for (std::string token; words >> token;) {
-        tokens.push_back(token);
+    try {
+        std::vector<std::string> tokens;
+        std::istringstream words{std::string(command)};
+        for (std::string token; words >> token;) {
+            tokens.push_back(token);
+        }
+        jllama::server_engine::set_worker_command(std::move(tokens));
+    } catch (const std::exception &e) {
+        return fail(JLLAMA_STATUS_ERROR, e.what());
     }
-    jllama::server_engine::set_worker_command(std::move(tokens));
     t_last_error.clear();
     return JLLAMA_STATUS_OK;
 }
@@ -1002,6 +1009,11 @@ jllama_status jllama_rpc_server_serve(const char *host, int port, int threads, c
         // could name (TODO C3)
         return fail(JLLAMA_STATUS_INVALID_ARGUMENT,
                     ("port must be between 1 and 65535, got " + std::to_string(port)).c_str());
+    }
+    if (threads < 1) {
+        // ggml-rpc takes a size_t: 0 and -1 were 0 and SIZE_MAX threads of the served CPU device (TODO C13)
+        return fail(JLLAMA_STATUS_INVALID_ARGUMENT,
+                    ("threads must be at least 1, got " + std::to_string(threads)).c_str());
     }
     rpc_serving_scope serving;
     try {

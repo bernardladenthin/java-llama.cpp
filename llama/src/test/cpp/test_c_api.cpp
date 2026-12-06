@@ -16805,6 +16805,32 @@ struct sleep_lines {
 
 } // namespace
 
+TEST(CApiRpc, AThreadCountBelowOneIsRefused) {
+    // ggml-rpc takes the CPU device's threads as a size_t: 0 and -1 became 0 and SIZE_MAX threads and the
+    // server listened with them, where upstream's rpc-server and RpcServer refuse a count below 1 (TODO C13).
+    // A serve that starts anyway is stopped after a few seconds, so the test fails instead of hanging.
+    for (const int threads : {0, -1}) {
+        SCOPED_TRACE(threads);
+        std::atomic<jllama_status> status{JLLAMA_STATUS_OK};
+        std::atomic<bool> returned{false};
+        std::string error;
+        std::thread serving([&]() {
+            status = jllama_rpc_server_serve("127.0.0.1", rpc_test_port(0), threads, nullptr, "CPU");
+            error = jllama_last_error();
+            returned = true;
+        });
+        for (int i = 0; i < 300 && !returned; i++) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (!returned) {
+            jllama_rpc_server_stop();
+        }
+        serving.join();
+        EXPECT_EQ(status.load(), JLLAMA_STATUS_INVALID_ARGUMENT);
+        EXPECT_NE(error.find("threads"), std::string::npos) << error;
+    }
+}
+
 TEST(CApiRpc, APortOutOfRangeIsRefusedAndAServerThatNeverListenedIsAnError) {
     // ggml-rpc writes the port into a 16-bit field (112659 bound 47123, 0 an ephemeral port nobody could name),
     // and its serve function returns at once, saying nothing, when the socket cannot be bound: serve returned

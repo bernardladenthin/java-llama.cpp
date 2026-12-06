@@ -1503,6 +1503,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **`jllama_rpc_server_serve` refuses a thread count below 1** with `JLLAMA_STATUS_INVALID_ARGUMENT`
+  (TODO C13), as `RpcServer` and upstream's `rpc-server` do. ggml-rpc takes the count as a `size_t`, so
+  0 and -1 served the CPU device with 0 and `SIZE_MAX` threads (`CApiRpc.AThreadCountBelowOneIsRefused`,
+  red before). `FfmRpcServer.serve` goes through the same check.
 - **The Anthropic and Responses routes of `OpenAiCompatServer` keep deferred tools and tool
   references** (TODO O5). A tool with `defer_loading` lost the flag in both translators, so the model
   was offered it like any other tool, and a `tool_reference` block of an Anthropic `tool_result` (a

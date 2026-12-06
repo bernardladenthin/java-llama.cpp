@@ -102,7 +102,9 @@ typedef enum jllama_log_level {
  * Load progress, 0.0 to 1.0, called on the loading thread; return false to abort the load (the
  * load then fails with JLLAMA_STATUS_ERROR). It reports the model's weights only: a multimodal
  * projector and a draft model load after them without it, and a reload after the idle sleep does
- * not call it again.
+ * not call it again. The loading thread runs under the "C" numeric locale (the library reads and
+ * writes numbers with a decimal point), so a callback that formats a number with the C library gets a
+ * point whatever the host's locale is; the imatrix run calls it the same way.
  */
 typedef bool (*jllama_load_progress_fn)(float progress, void *user_data);
 
@@ -207,7 +209,10 @@ JLLAMA_API jllama_status jllama_model_load_video(int argc, const char *const *ar
 
 /**
  * Frees a model: cancels its streaming tasks, waits for the calls in flight on it, stops its
- * inference loop and releases the weights. Null is ignored.
+ * inference loop and releases the weights. Null is ignored. It returns nothing: a failure of the
+ * platform's threads or mutexes while it frees leaves its message in jllama_last_error(), which a
+ * caller that cares clears with a successful call before. Called from the log callback, it frees on a
+ * thread of its own and returns at once.
  */
 JLLAMA_API void jllama_model_free(jllama_model *model);
 
@@ -621,12 +626,13 @@ JLLAMA_API void jllama_strings_free(char **strings, size_t count);
  * else the CPU, never an RPC device) on host:port, blocking until jllama_rpc_server_stop() is
  * called from another thread -- or returning at once with JLLAMA_STATUS_ERROR when the server never
  * listened (the socket cannot be bound, a host that is no IPv4 address of this machine). `host` is an
- * IPv4 literal; `port` 1..65535 (else JLLAMA_STATUS_INVALID_ARGUMENT); `cache_dir` (may be null or "")
- * is the directory the server caches the large tensors a client uploads in, created when it does not
- * exist (JLLAMA_STATUS_ERROR when it cannot be).
- * JLLAMA_STATUS_ERROR for an unknown device name or no device to serve, and while another serve runs
- * that no stop is for (one server per process); a serve that starts while a stop ends the running one
- * (a restart) waits until that one has returned.
+ * IPv4 literal, `port` 1..65535, `threads` the CPU threads of a served CPU device, at least 1
+ * (upstream's rpc-server takes half the hardware threads); anything else is
+ * JLLAMA_STATUS_INVALID_ARGUMENT. `cache_dir` (may be null or "") is the directory the server caches
+ * the large tensors a client uploads in, created when it does not exist (JLLAMA_STATUS_ERROR when it
+ * cannot be). JLLAMA_STATUS_ERROR for an unknown device name or no device to serve, and while another
+ * serve runs that no stop is for (one server per process); a serve that starts while a stop ends the
+ * running one (a restart) waits until that one has returned.
  */
 JLLAMA_API jllama_status jllama_rpc_server_serve(const char *host, int port, int threads, const char *cache_dir,
                                                  const char *devices);
