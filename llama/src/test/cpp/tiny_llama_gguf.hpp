@@ -444,6 +444,17 @@ struct tiny_model_spec {
     }
 };
 
+// Writes a generated GGUF and, when the write fails part way (a full disk), removes what it left: a cut
+// file under a name a test loads would be read as a model.
+inline bool write_gguf_whole(const gguf_context *g, const std::string &path) {
+    if (gguf_write_to_file(g, path.c_str(), false)) {
+        return true;
+    }
+    std::error_code ec;
+    std::filesystem::remove(std::filesystem::u8path(path), ec);
+    return false;
+}
+
 inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::string *shard_path = nullptr) {
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
@@ -1093,21 +1104,25 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         const std::string first = utf8(dir / std::filesystem::u8path(spec.prefix + "-00001-of-00002.gguf"));
         const std::string second = utf8(dir / std::filesystem::u8path(spec.prefix + "-00002-of-00002.gguf"));
         // gguf_write_to_file opens through ggml_fopen, which reads the path as UTF-8 on Windows
-        const bool written =
-            !ec && gguf_write_to_file(g, first.c_str(), false) && gguf_write_to_file(shard, second.c_str(), false);
+        const bool written = !ec && write_gguf_whole(g, first) && write_gguf_whole(shard, second);
         gguf_free(shard);
         gguf_free(g);
         ggml_free(ctx);
-        return written ? first : std::string();
+        if (!written) {
+            std::filesystem::remove(std::filesystem::u8path(first), ec);
+            std::filesystem::remove(std::filesystem::u8path(second), ec);
+            return std::string();
+        }
+        return first;
     }
-    bool ok = gguf_write_to_file(g, path.c_str(), false);
+    bool ok = write_gguf_whole(g, path);
     if (shard != nullptr) {
         // another directory than the model's, which is what --shard is for
         const std::filesystem::path dir = std::filesystem::path(path).replace_extension(".shards");
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
         *shard_path = (dir / "last-layer.gguf").string();
-        ok = ok && !ec && gguf_write_to_file(shard, shard_path->c_str(), false);
+        ok = ok && !ec && write_gguf_whole(shard, *shard_path);
         gguf_free(shard);
     }
     gguf_free(g);
@@ -1116,6 +1131,9 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         // a write that failed part way (a full disk) leaves no partial file behind
         std::error_code ec;
         std::filesystem::remove(path, ec);
+        if (shard_path != nullptr && !shard_path->empty()) {
+            std::filesystem::remove_all(std::filesystem::path(*shard_path).parent_path(), ec);
+        }
         return std::string();
     }
     return path;
@@ -1243,7 +1261,7 @@ inline std::string write_tiny_inkling2_gguf(const std::string &prefix = "jllama-
         add_random_tensor(g, ctx, rng, p + "ffn_gate_up_exps.weight", {EMBD, 2 * FF_EXP, N_EXPERT_A}, 0.1f);
         add_random_tensor(g, ctx, rng, p + "ffn_down_exps.weight", {FF_EXP, EMBD, N_EXPERT_A}, 0.1f);
     }
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    const bool ok = write_gguf_whole(g, path);
     gguf_free(g);
     ggml_free(ctx);
     return ok ? path : std::string();
@@ -1387,7 +1405,7 @@ inline std::string write_tiny_inkling2_dspark_gguf(const std::string &prefix = "
             add_random_tensor(g, ctx, rng, p + "ffn_conv_proj.weight", {embd, projected}, 0.1f);
         }
     }
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    const bool ok = write_gguf_whole(g, path);
     gguf_free(g);
     ggml_free(ctx);
     return ok ? path : std::string();
@@ -1421,7 +1439,7 @@ inline std::string write_tiny_control_vector_gguf(const std::string &prefix = "j
         ggml_set_name(t, ("direction." + std::to_string(il)).c_str());
         gguf_add_tensor(g, t);
     }
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    const bool ok = write_gguf_whole(g, path);
     gguf_free(g);
     ggml_free(ctx);
     return ok ? path : std::string();
@@ -1534,7 +1552,7 @@ inline std::string write_tiny_eagle3_gguf(const tiny_model_spec &target, bool ow
     add_random_tensor(g, ctx, rng, p + "ffn_gate.weight", {n, target.n_ff}, 0.1f);
     add_random_tensor(g, ctx, rng, p + "ffn_up.weight", {n, target.n_ff}, 0.1f);
     add_random_tensor(g, ctx, rng, p + "ffn_down.weight", {target.n_ff, n}, 0.1f);
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    const bool ok = write_gguf_whole(g, path);
     gguf_free(g);
     ggml_free(ctx);
     return ok ? path : std::string();
@@ -1656,18 +1674,26 @@ inline std::string write_tiny_bert_gguf(bool classifier = false, int pooling_typ
     if (dense_out > 0) {
         add_random_tensor(to, ctx, rng, "dense_2.weight", {B_EMBD, dense_out}, 0.3f);
     }
-    bool ok = gguf_write_to_file(g, path.c_str(), false);
+    bool ok = write_gguf_whole(g, path);
     if (shard != nullptr) {
         const std::filesystem::path dir = std::filesystem::path(path).replace_extension(".shards");
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
         *shard_path = (dir / "last-layer.gguf").string();
-        ok = ok && !ec && gguf_write_to_file(shard, shard_path->c_str(), false);
+        ok = ok && !ec && write_gguf_whole(shard, *shard_path);
         gguf_free(shard);
+        if (!ok) {
+            std::filesystem::remove_all(dir, ec);
+        }
     }
     gguf_free(g);
     ggml_free(ctx);
-    return ok ? path : std::string();
+    if (!ok) {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        return std::string();
+    }
+    return path;
 }
 
 // An importance matrix for the model of spec, in the GGUF format llama-imatrix writes: for every
@@ -1711,7 +1737,7 @@ inline std::string write_tiny_imatrix_gguf(const tiny_model_spec &spec = tiny_mo
         add(p + "attn_output.weight", spec.n_head * spec.head_dim);
         add(p + "ffn_down.weight", spec.n_ff);
     }
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    const bool ok = write_gguf_whole(g, path);
     gguf_free(g);
     ggml_free(ctx);
     return ok ? path : std::string();
@@ -1784,7 +1810,7 @@ inline std::string write_tiny_mmproj_gguf(const std::string &prefix = "jllama-mm
     add("mm.0.bias", {PROJ}, -1);
     add("mm.2.weight", {PROJ, N_EMBD}, -1);
     add("mm.2.bias", {N_EMBD}, -1);
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    const bool ok = write_gguf_whole(g, path);
     gguf_free(g);
     ggml_free(ctx);
     return ok ? path : std::string();
@@ -1868,7 +1894,7 @@ inline std::string write_tiny_audio_mmproj_gguf(const std::string &prefix = "jll
     add("mm.a.mlp.1.weight", {A_EMBD * STACK, HIDDEN}, -1);
     add("mm.a.norm_mid.weight", {HIDDEN / 2}, 1.0f); // the gated activation halves the width
     add("mm.a.mlp.2.weight", {HIDDEN / 2, N_EMBD}, -1);
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    const bool ok = write_gguf_whole(g, path);
     gguf_free(g);
     ggml_free(ctx);
     return ok ? path : std::string();
@@ -2004,7 +2030,7 @@ inline std::string write_tiny_qwen3a_mmproj_gguf(const std::string &prefix = "jl
         add("mm.2.weight", {HIDDEN, N_EMBD}, -1);
         add("mm.2.bias", {N_EMBD}, -1);
     }
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    const bool ok = write_gguf_whole(g, path);
     gguf_free(g);
     ggml_free(ctx);
     return ok ? path : std::string();
@@ -2172,7 +2198,7 @@ inline std::string write_tiny_zonos3_gguf(const std::string &prefix = "jllama-zo
         add_random_tensor(g, ctx, rng, p + "ffn_up.weight", {EMBD, FF}, 0.1f);
         add_random_tensor(g, ctx, rng, p + "ffn_down.weight", {FF, EMBD}, 0.1f);
     }
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    const bool ok = write_gguf_whole(g, path);
     gguf_free(g);
     ggml_free(ctx);
     return ok ? path : std::string();
@@ -2253,7 +2279,7 @@ inline std::string write_tiny_zonos3_mmproj_gguf(const std::string &prefix = "jl
     add(w + ".head.out.bias", {SPEC_ROWS}, 0.0f);
     add(w + ".mixer.weight", {3, 2}, -0.1f);
     add(w + ".resample.weight", {736, 735}, -0.01f);
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    const bool ok = write_gguf_whole(g, path);
     gguf_free(g);
     ggml_free(ctx);
     return ok ? path : std::string();
@@ -2349,7 +2375,7 @@ inline std::string write_tiny_music3_gguf(const std::string &prefix = "jllama-mu
     add_random_tensor(g, ctx, rng, p + "ffn_gate.weight", {EMBD, FF}, 0.1f);
     add_random_tensor(g, ctx, rng, p + "ffn_up.weight", {EMBD, FF}, 0.1f);
     add_random_tensor(g, ctx, rng, p + "ffn_down.weight", {FF, EMBD}, 0.1f);
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    const bool ok = write_gguf_whole(g, path);
     gguf_free(g);
     ggml_free(ctx);
     return ok ? path : std::string();
@@ -2467,7 +2493,7 @@ inline std::string write_tiny_music3_mmproj_gguf(const std::string &prefix = "jl
     snake(v + ".post_snake");
     add(v + ".conv_out.weight", {7, VAE, 1}, -0.3f);
     add(v + ".conv_out.bias", {1}, 0.0f);
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    const bool ok = write_gguf_whole(g, path);
     gguf_free(g);
     ggml_free(ctx);
     return ok ? path : std::string();
@@ -2600,7 +2626,7 @@ inline std::string write_tiny_yue2_gguf(const std::string &prefix = "jllama-yue2
     add_random_tensor(g, ctx, rng, p + "ffn_gate.weight", {EMBD, FF}, 0.1f);
     add_random_tensor(g, ctx, rng, p + "ffn_up.weight", {EMBD, FF}, 0.1f);
     add_random_tensor(g, ctx, rng, p + "ffn_down.weight", {FF, EMBD}, 0.1f);
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    const bool ok = write_gguf_whole(g, path);
     gguf_free(g);
     ggml_free(ctx);
     return ok ? path : std::string();
@@ -2695,7 +2721,7 @@ inline std::string write_tiny_yue2_mmproj_gguf(const std::string &prefix = "jlla
     }
     snake(v + ".post_snake");
     add(v + ".conv_out.weight", {7, VAE, 2}, -0.1f);
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    const bool ok = write_gguf_whole(g, path);
     gguf_free(g);
     ggml_free(ctx);
     return ok ? path : std::string();
@@ -2789,7 +2815,7 @@ inline std::string write_tiny_pockettts_gguf(const std::string &prefix = "jllama
         add_random_tensor(g, ctx, rng, p + "ffn_up.weight", {EMBD, FF}, 0.1f);
         add_random_tensor(g, ctx, rng, p + "ffn_down.weight", {FF, EMBD}, 0.1f);
     }
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    const bool ok = write_gguf_whole(g, path);
     gguf_free(g);
     ggml_free(ctx);
     return ok ? path : std::string();
@@ -2906,7 +2932,7 @@ inline std::string write_tiny_pockettts_mmproj_gguf(const std::string &prefix = 
     for (const char *m : {"attn_q", "attn_k", "attn_v", "attn_out"}) {
         add(t + "." + m + ".weight", {WE, WE}, -0.1f);
     }
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    const bool ok = write_gguf_whole(g, path);
     gguf_free(g);
     ggml_free(ctx);
     return ok ? path : std::string();
@@ -3025,7 +3051,7 @@ inline std::string write_tiny_qwen3tts_gguf(const std::string &prefix = "jllama-
         add_random_tensor(g, ctx, rng, p + "ffn_up.weight", {EMBD, FF}, 0.1f);
         add_random_tensor(g, ctx, rng, p + "ffn_down.weight", {FF, EMBD}, 0.1f);
     }
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    const bool ok = write_gguf_whole(g, path);
     gguf_free(g);
     ggml_free(ctx);
     return ok ? path : std::string();
@@ -3203,7 +3229,7 @@ inline std::string write_tiny_qwen3tts_mmproj_gguf(const std::string &prefix = "
         add("mm.a.fc.weight", {1, 6 * SC, EMBD}, -0.1f);
         add("mm.a.fc.bias", {EMBD}, 0.0f);
     }
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    const bool ok = write_gguf_whole(g, path);
     gguf_free(g);
     ggml_free(ctx);
     return ok ? path : std::string();
@@ -3339,7 +3365,7 @@ inline std::string write_tiny_lfm3_gguf(const std::string &prefix = "jllama-lfm3
             add_random_tensor(g, ctx, rng, p + "attn_gate.weight", {EMBD, N_HEAD}, 0.1f);
         }
     }
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    const bool ok = write_gguf_whole(g, path);
     gguf_free(g);
     ggml_free(ctx);
     return ok ? path : std::string();
@@ -3525,7 +3551,7 @@ inline std::string write_tiny_lfm3_mmproj_gguf(const std::string &prefix = "jlla
         add("mm.a.mlp.3.weight", {EMBD, EMBD}, -0.3f);
         add("mm.a.mlp.3.bias", {EMBD}, 0.0f);
     }
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    const bool ok = write_gguf_whole(g, path);
     gguf_free(g);
     ggml_free(ctx);
     return ok ? path : std::string();
@@ -3705,7 +3731,7 @@ inline std::string write_tiny_voca_gguf(const std::string &prefix = "jllama-tiny
     ggml_context *ctx = ggml_init(ip);
     add_random_tensor(g, ctx, rng, "token_embd.weight", {EMBD, static_cast<int64_t>(tokens.size())}, 0.1f);
     tiny_voca_stack(g, ctx, rng, "", N_LAYER, EMBD, FF);
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    const bool ok = write_gguf_whole(g, path);
     gguf_free(g);
     ggml_free(ctx);
     return ok ? path : std::string();
@@ -3806,7 +3832,7 @@ inline std::string write_tiny_voca_mmproj_gguf(const std::string &prefix = "jlla
     add("a.gen.voc.harmonic.bias", {98}, 0.0f);
     add("a.gen.voc.noise.weight", {EMBD, 36}, -0.1f);
     add("a.gen.voc.noise.bias", {36}, 0.0f);
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    const bool ok = write_gguf_whole(g, path);
     gguf_free(g);
     ggml_free(ctx);
     return ok ? path : std::string();
@@ -3901,7 +3927,7 @@ inline std::string write_tiny_voxcpm2_gguf(const std::string &prefix = "jllama-v
         add_random_tensor(g, ctx, rng, p + "ffn_up.weight", {EMBD, FF}, 0.1f);
         add_random_tensor(g, ctx, rng, p + "ffn_down.weight", {FF, EMBD}, 0.1f);
     }
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    const bool ok = write_gguf_whole(g, path);
     gguf_free(g);
     ggml_free(ctx);
     return ok ? path : std::string();
@@ -4093,7 +4119,7 @@ inline std::string write_tiny_voxcpm2_mmproj_gguf(const std::string &prefix = "j
         add(e + ".fc_mu.weight", {3, ce, LATENT}, -0.3f);
         add(e + ".fc_mu.bias", {LATENT}, 0.0f);
     }
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
+    const bool ok = write_gguf_whole(g, path);
     gguf_free(g);
     ggml_free(ctx);
     return ok ? path : std::string();

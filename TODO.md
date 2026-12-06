@@ -386,7 +386,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **GN3** test-gap: Gemma 4 rope_freqs all ones (converter writes 1.0*n_rot + 1e30*n_unrot); freq_base == freq_base_swa. Audit detail: write the converter's pattern (e.g. 1 of 4 dimensions rotated), plus freq_base 1e6 and freq_base_swa 1e4.
 - [ ] **GN4** test-gap (=X1-2): FP8 KV scales powers of two, f8 asserts only !empty; compare scaled-vs-plain f8 probs, saturating scale.
 - [ ] **GN6** hygiene: tests leak into /tmp (measured 916 entries, 1.6 GB): CApiAudio death test (=X1-4), helper early return -1 (4183-4185), CApiNonAsciiPaths .shards dirs (14420-14462), killed runs.
-- [ ] **GN7** nit: failed writes cleaned up only in the default writer (split branch hpp:903-908, ~25 writers).
 
 #### CM -- CMake build (agent 22)
 
