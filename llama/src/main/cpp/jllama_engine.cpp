@@ -26,6 +26,7 @@
 #include "output_file.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <atomic>
 #include <chrono>
 #include <clocale>
@@ -46,6 +47,44 @@
 namespace jllama::engine {
 
 namespace {
+// The downloader's errors name the URL they fetched, as it was given: with the user part of a URL
+// (user:password@) and its query and fragment, which carry the credentials of a signed or tokenised
+// URL. The load's error is shown and logged by its host, so every URL in the text keeps its scheme,
+// host, port and path, and the rest is "***" (TODO SEC3).
+std::string mask_url_secrets(const std::string &text) {
+    std::string out;
+    out.reserve(text.size());
+    size_t pos = 0;
+    while (true) {
+        const size_t sep = text.find("://", pos);
+        if (sep == std::string::npos) {
+            out.append(text, pos, std::string::npos);
+            return out;
+        }
+        const size_t authority = sep + 3;
+        size_t end = authority;
+        while (end < text.size() && !std::isspace(static_cast<unsigned char>(text[end])) && text[end] != '\'' &&
+               text[end] != '"' && text[end] != '>' && text[end] != '<') {
+            ++end;
+        }
+        out.append(text, pos, authority - pos);
+        const size_t path = std::min(text.find_first_of("/?#", authority), end);
+        const size_t at = text.rfind('@', path);
+        size_t host = authority;
+        if (at != std::string::npos && at >= authority && at < path) {
+            out += "***@";
+            host = at + 1;
+        }
+        const size_t tail = std::min(text.find_first_of("?#", authority), end);
+        out.append(text, host, tail - host);
+        if (tail < end) {
+            out += text[tail];
+            out += "***";
+        }
+        pos = end;
+    }
+}
+
 // The reason a model failed to load. llama_model_load() catches the loader's exception and only logs it
 // ("llama_model_load: error loading model: <reason>"), so the engine's own error could only say that the
 // file did not load. While this thread loads a model, the llama/ggml log callback below keeps the last
@@ -956,7 +995,7 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
         common_models_handler models = common_models_handler_init(params, LLAMA_EXAMPLE_SERVER);
         common_models_handler_apply(models, params);
     } catch (const std::exception &e) {
-        throw std::runtime_error(std::string("failed to fetch the model files: ") + e.what());
+        throw std::runtime_error(std::string("failed to fetch the model files: ") + mask_url_secrets(e.what()));
     }
     // A repository of presets (a preset.ini at its root) is a set of models: the handler clears the
     // model path so that llama_server() starts in router mode, and the load then failed with "could not

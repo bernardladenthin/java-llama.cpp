@@ -22869,6 +22869,44 @@ TEST(CApiServer, ASecondEmbeddedServerIsRefusedWhileOneRuns) {
     std::filesystem::remove(model_path, ec);
 }
 
+TEST(CApiDownload, AFailedDownloadNamesItsUrlWithoutItsCredentialsOrQuery) {
+    // TODO SEC3: the downloader's error names the URL it fetched, and the load put it into its error as it
+    // was -- with the password of a URL's user part and the signature of a signed query, which a host
+    // logs or shows. The error keeps the scheme, host, port and path, and masks the rest.
+    httplib::Server http;
+    http.Get("/model.gguf", [](const httplib::Request &, httplib::Response &res) { res.status = 404; });
+    const int port = http.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port, 0);
+    std::thread serving([&http]() { http.listen_after_bind(); });
+    struct stop_http {
+        httplib::Server &http;
+        std::thread &serving;
+        ~stop_http() {
+            http.stop();
+            serving.join();
+        }
+    } stop{http, serving};
+    http.wait_until_ready();
+
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() /
+                                      ("jllama-c-api-download-secret-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir);
+    const std::string target = (dir / "model.gguf").string();
+    for (const std::string &url :
+         {"http://127.0.0.1:" + std::to_string(port) + "/model.gguf?X-Amz-Signature=deadbeef42&token=t0k3n",
+          "http://jllama-user:pa55word@127.0.0.1:" + std::to_string(port) + "/model.gguf#frag-s3cret"}) {
+        EXPECT_EQ(load_tiny(target, {"--model-url", url}), nullptr) << url;
+        const std::string error = jllama_last_error();
+        EXPECT_NE(error.find("failed to fetch the model files"), std::string::npos) << error;
+        EXPECT_NE(error.find("127.0.0.1:" + std::to_string(port) + "/model.gguf"), std::string::npos) << error;
+        for (const char *secret : {"deadbeef42", "t0k3n", "pa55word", "jllama-user", "frag-s3cret"}) {
+            EXPECT_EQ(error.find(secret), std::string::npos) << secret << " in: " << error;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 TEST(CApiDownload, ARerankerWithoutAHeadIsRefusedAfterItsDownload) {
     // The refusal of rank pooling without a classification head read the model file at the parse, before
     // the models handler downloaded it: --model-url (or -hf) of an encoder without a head was never

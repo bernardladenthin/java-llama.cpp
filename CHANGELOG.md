@@ -1537,6 +1537,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A failed model download names its URL without its credentials** (TODO SEC3): the load's error put
+  the downloader's message in as it came, and that message names the URL with the password of its user
+  part and the signature or token of its query. Every URL in the error keeps its scheme, host, port and
+  path now, the rest reads `***` (`CApiDownload.AFailedDownloadNamesItsUrlWithoutItsCredentialsOrQuery`,
+  red before).
 - **`OpenAiCompatServer`'s command line takes the API key from a file or the environment** (TODO SEC6):
   `--api-key` puts the key into the process list, which every user of the machine can read.
   `--api-key-file <path>` reads one key from a file (a final line break is not part of it; an empty
