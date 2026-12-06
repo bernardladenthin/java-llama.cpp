@@ -149,6 +149,24 @@ function Wait-Healthy($Proc, [string]$Base, [string[]]$Logs) {
 }
 
 # A chat completion with one valid choice, over $Base.
+# The embedded WebUI answers GET /: 200, text/html, the app shell (smoke_assert_webui in smoke-lib.sh, which
+# says why: a build without the webui-generated artifact compiles the empty-asset stub silently, and the stub
+# answers 404).
+function Test-WebUi([string]$Base) {
+    try {
+        $page = Invoke-WebRequest -Uri "$Base/" -UseBasicParsing -TimeoutSec 30
+    } catch {
+        Write-Error "GET $Base/ failed: $($_.Exception.Message) - the WebUI is not embedded (the stub answers 404)"
+        return
+    }
+    if ($page.StatusCode -ne 200) { Write-Error "GET $Base/ answered $($page.StatusCode)" }
+    if ("$($page.Headers['Content-Type'])" -notmatch '^text/html') {
+        Write-Error "GET $Base/ is not text/html: $($page.Headers['Content-Type'])"
+    }
+    if ("$($page.Content)" -notmatch '(?i)<script') { Write-Error "GET $Base/ is no app shell (no <script>)" }
+    Write-Host "WebUI at $Base/: OK"
+}
+
 function Test-ChatCompletion([string]$Base) {
     $body = '{"messages":[{"role":"user","content":"Say hello."}],"max_tokens":16,"temperature":0}'
     $response = Invoke-RestMethod -Uri "$Base/v1/chat/completions" -SkipCertificateCheck `
@@ -181,6 +199,7 @@ try {
     Wait-Healthy $proc "http://127.0.0.1:$Port" @('server-out.log', 'server-err.log')
     Write-Host "health OK"
     Test-ChatCompletion "http://127.0.0.1:$Port"
+    Test-WebUi "http://127.0.0.1:$Port"
 
     # The loader must have reported its backend decision (a chosen backend on a GPU
     # machine, the CPU fallback on a GPU-less runner) — this pins that the smoke really

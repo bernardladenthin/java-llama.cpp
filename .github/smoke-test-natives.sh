@@ -111,6 +111,7 @@ SERVER_PID=$!
 wait_healthy "http://127.0.0.1:$PORT" server-out.log server-err.log
 echo "health OK"
 chat_completion "http://127.0.0.1:$PORT"
+smoke_assert_webui "http://127.0.0.1:$PORT" || fail "the published natives jar serves no WebUI"
 
 # The loader must have put every GPU module of the set next to the library (ggml then fails to
 # open each one on this GPU-less runner, or finds no device, both benign) -- this pins that the

@@ -140,6 +140,7 @@ if [ "$CODE" != "200" ]; then
     fail "https://127.0.0.1:$TLS_PORT/health never returned 200 (last code: ${CODE:-none})"
 fi
 echo "HTTPS health OK"
+smoke_assert_webui "https://127.0.0.1:$TLS_PORT" || fail "the published natives jar serves no WebUI"
 if curl -s -o /dev/null --max-time 10 "http://127.0.0.1:$TLS_PORT/health"; then
     fail "the TLS port answered a plain-HTTP request — the server did not use the certificate"
 fi

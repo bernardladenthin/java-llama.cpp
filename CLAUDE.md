@@ -1199,7 +1199,8 @@ unlaunched.
    `windows-aarch64` on `windows-11-arm`; `needs: [package]`). Each row runs
    `java -cp '<set>/*' net.ladenthin.llama.server.ServerLauncher` (`smoke-test-natives.sh`, in
    PowerShell `smoke-test-natives.ps1`) on a GPU-less runner with the draft model: poll
-   `/health` to 200, assert a `/v1/chat/completions` choice, and require the loader line
+   `/health` to 200, assert a `/v1/chat/completions` choice and the WebUI at `/` (`smoke_assert_webui`: a build
+   without the `webui-generated` artifact compiles the empty-asset stub silently, which answers 404), and require the loader line
    `[jllama] native backend '<lib>' loaded ... with GPU module(s) ...` naming **every** module jar of
    the platform (read from `natives.csv`, `smoke-lib.sh` / `Get-SetModules`) -- so every GPU module
    put in place and skipped by ggml for lack of a runtime is exercised on the published jars; then
