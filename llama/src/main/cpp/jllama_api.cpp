@@ -972,6 +972,9 @@ jllama_status jllama_rpc_server_serve(const char *host, int port, int threads, c
 }
 
 jllama_status jllama_rpc_server_stop(void) {
+    // a C host's first RPC call may be this one: without the modules the RPC proc cannot be resolved,
+    // and a stop without a serve, which the header calls a no-op, failed in a modular build
+    jllama::load_backend_modules(); // backend_modules.hpp: a host without a JVM
     try {
         auto *stop_server =
             jllama::rpc::rpc_proc<decltype(&ggml_backend_rpc_stop_server)>("ggml_backend_rpc_stop_server");

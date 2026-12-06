@@ -7941,6 +7941,12 @@ TEST(CApiBatchSize, AServerWithABatchOfOneTokenStartsAndAnswers) {
 }
 #endif
 
+namespace jllama::engine {
+void set_worker_start_hook_for_testing(void (*hook)());   // jllama_engine.hpp, not exported
+void set_stream_keep_hook_for_testing(void (*hook)());    // jllama_engine.hpp, not exported
+void set_stream_receive_hook_for_testing(void (*hook)()); // jllama_engine.hpp, not exported
+} // namespace jllama::engine
+
 TEST(CApiInterrupt, InterruptEndsACallInFlightAndTheModelIsStillFreed) {
     // jllama_model_interrupt is jllama_model_free's first half on its own: a host that waits for the
     // calls in flight before it frees (llama-ffm's lifecycle lock) interrupts first, or the wait lasts
@@ -8062,6 +8068,139 @@ TEST(CApiInterrupt, AnInterruptEndsABatchWhoseResultsKeepComing) {
     EXPECT_LT(after, whole / 4) << "the batch went on for "
                                 << std::chrono::duration_cast<std::chrono::milliseconds>(after).count()
                                 << " ms after the interrupt (the whole batch: " << whole.count() << " ms)";
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiInterrupt, AnInterruptedModelIsNotWokenFromItsSleep) {
+    // An interrupted model is about to be freed. A call after the interrupt woke it from its idle sleep --
+    // the model's files loaded again -- before it found out (TODO E3); it is refused before the wake now.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-interrupt-asleep");
+    ASSERT_FALSE(path.empty());
+    struct Sleeps {
+        std::atomic<int> entered{0};
+        std::atomic<int> left{0};
+    } sleeps;
+    ASSERT_EQ(jllama_set_log_callback(
+                  [](int, const char *text, void *user) {
+                      const std::string line(text);
+                      auto *s = static_cast<Sleeps *>(user);
+                      if (line.find("server is entering sleeping state") != std::string::npos) {
+                          s->entered++;
+                      }
+                      if (line.find("server is exiting sleeping state") != std::string::npos) {
+                          s->left++;
+                      }
+                  },
+                  &sleeps),
+              JLLAMA_STATUS_OK);
+    struct LogCallbackReset {
+        ~LogCallbackReset() { jllama_set_log_callback(nullptr, nullptr); }
+    } log_callback_reset;
+    jllama_model *model = load_tiny(path, {"--sleep-idle-seconds", "1"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (sleeps.entered.load() < 1 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    ASSERT_GE(sleeps.entered.load(), 1);
+    jllama_model_interrupt(model);
+    Owned completion;
+    EXPECT_EQ(jllama_completions(model, R"({"prompt":"Hello","n_predict":2,"temperature":0})", &completion.s),
+              JLLAMA_STATUS_INTERRUPTED);
+    int task = -1;
+    EXPECT_EQ(jllama_completions_stream_request(model, R"({"prompt":"Hello","n_predict":2,"stream":true})", &task),
+              JLLAMA_STATUS_INTERRUPTED);
+    EXPECT_EQ(task, -1);
+    jllama_set_log_callback(nullptr, nullptr); // flushes
+    EXPECT_EQ(sleeps.left.load(), 0) << "the interrupted model was woken";
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+namespace {
+jllama_model *g_interrupted_while_streaming = nullptr;
+} // namespace
+
+TEST(CApiInterrupt, AStreamRequestThatAnInterruptMeetsLeavesNoStreamBehind) {
+    // A stream request checked the interrupt when it started and kept its reader at the end: an interrupt
+    // in between cleared the readers before this one was kept, so the request answered a task id whose
+    // stream nobody would receive, generating until the free (TODO E3). A test seam interrupts the model
+    // in that window; the request is refused now, and the task with it.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-interrupt-stream-keep");
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"--context-shift"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    g_interrupted_while_streaming = model;
+    jllama::engine::set_stream_keep_hook_for_testing([]() { jllama_model_interrupt(g_interrupted_while_streaming); });
+    int task = -1;
+    const jllama_status status = jllama_completions_stream_request(
+        model, R"({"prompt":"Hello there","n_predict":-1,"ignore_eos":true,"stream":true})", &task);
+    jllama::engine::set_stream_keep_hook_for_testing(nullptr);
+    EXPECT_EQ(status, JLLAMA_STATUS_INTERRUPTED) << "task " << task;
+    EXPECT_EQ(task, -1);
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+namespace {
+std::atomic<bool> g_receive_entered{false};
+std::atomic<bool> g_receive_released{false};
+} // namespace
+
+TEST(CApiReceive, ATaskIsReceivedOnOneThreadAtATime) {
+    // A stream's reader is not safe for two threads at once: two receives of one task called next() on it
+    // together (TODO E7). A second receive while one waits is refused now. A test seam holds the first
+    // receive after its claim; the second, on this thread, must be refused rather than take a chunk.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-receive-once");
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    int task = -1;
+    ASSERT_EQ(jllama_completions_stream_request(
+                  model, R"({"prompt":"Hello there","n_predict":4,"temperature":0,"stream":true})", &task),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    g_receive_entered = false;
+    g_receive_released = false;
+    jllama::engine::set_stream_receive_hook_for_testing([]() {
+        g_receive_entered = true;
+        while (!g_receive_released.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+    std::atomic<int> first{-1};
+    std::atomic<bool> first_stop{false};
+    std::thread receiver([model, task, &first, &first_stop]() {
+        Owned chunk;
+        bool stop = false;
+        first.store(jllama_completions_stream_receive(model, task, &chunk.s, &stop));
+        first_stop = stop;
+    });
+    while (!g_receive_entered.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    jllama::engine::set_stream_receive_hook_for_testing(nullptr);
+    Owned second;
+    bool second_stop = false;
+    const jllama_status status = jllama_completions_stream_receive(model, task, &second.s, &second_stop);
+    const std::string error = jllama_last_error();
+    g_receive_released = true;
+    receiver.join();
+    EXPECT_EQ(status, JLLAMA_STATUS_ERROR) << "the second receive took a chunk of the first";
+    EXPECT_NE(error.find("another thread"), std::string::npos) << error;
+    EXPECT_EQ(first.load(), JLLAMA_STATUS_OK) << jllama_last_error();
+    // the task goes on: received to its end on one thread
+    bool stop = first_stop.load();
+    for (int i = 0; i < 64 && !stop; ++i) {
+        Owned chunk;
+        ASSERT_EQ(jllama_completions_stream_receive(model, task, &chunk.s, &stop), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+    }
+    EXPECT_TRUE(stop);
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
@@ -21477,10 +21616,6 @@ TEST(CApiConcurrency, AQuantizationWhileAnotherThreadLoadsLeavesTheLlamaLoggerWo
     std::filesystem::remove(path, ignored);
     std::filesystem::remove(out, ignored);
 }
-
-namespace jllama::engine {
-void set_worker_start_hook_for_testing(void (*hook)()); // jllama_engine.hpp, not exported
-} // namespace jllama::engine
 
 // A log callback runs on common_log's worker thread. Setting the log callback from there paused that
 // worker from itself: the join failed (EDEADLK), the worker stopped with its std::thread still joinable,

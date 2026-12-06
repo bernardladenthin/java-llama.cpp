@@ -18,6 +18,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <map>
+#include <set>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -85,6 +86,9 @@ struct jllama_context {
     // that removes the map entry must not free a reader still in use — the receiver's copy
     // keeps it alive until next() returns.
     std::map<int, std::shared_ptr<server_response_reader>> readers;
+    // The tasks a receive is waiting in next() for, guarded by readers_mutex: a reader is not safe for
+    // two threads at once, so a second receive of the same task is refused while one runs (TODO E7).
+    std::set<int> receiving;
 
     // In-flight call reference count (JNI entry points and C API calls alike), for safe teardown. close() waits for
     // this to reach 0 before tearing down the worker/models and deleting the context, so a concurrent inference/receive

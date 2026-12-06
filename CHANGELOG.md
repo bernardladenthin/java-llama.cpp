@@ -1554,6 +1554,14 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   with `--sleep-idle-seconds`, a model file moved while the model slept ended the JVM at the next request
   to an attached or classic `NativeServer` (`patches/0071`); the server stays asleep, answers 500, and
   the next request tries again.
+- **An interrupted model is not woken from its idle sleep**, and a stream request that an interrupt
+  meets before it returns is refused (`JLLAMA_STATUS_INTERRUPTED`) instead of answering a task nobody
+  would receive.
+- **`jllama_rpc_server_stop()` without a serve is a no-op in a C host of a modular build** also as its
+  first call; it failed resolving the RPC module's entry point before the modules were loaded.
+- **A streamed task is received on one thread at a time**: a second receive of the same task while
+  another thread waits for its next result is `JLLAMA_STATUS_ERROR` (a `LlamaException` in Java); two
+  receives called the same reader concurrently before.
 - **An interrupt or close ends a batch of embeddings or rerank results that keep coming**: such a batch
   ran to its end after `jllama_model_interrupt` / `LlamaModel.close()` and answered OK; it is cut at the
   next result now.

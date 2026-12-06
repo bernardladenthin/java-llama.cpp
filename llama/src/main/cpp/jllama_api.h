@@ -231,7 +231,8 @@ JLLAMA_API jllama_status jllama_chat_completions_stream_request(jllama_model *mo
  * blocking until one is available: *envelope_json is
  * `{"data": <chunk object, or the array of final chunks>, "stop": <bool>}` (jllama_string_free),
  * *stop is the same flag. After stop the task is released. JLLAMA_STATUS_ERROR with "Task not
- * found" for an unknown or already released id.
+ * found" for an unknown or already released id. A task is received on one thread at a time: a receive
+ * of a task another thread is receiving is JLLAMA_STATUS_ERROR.
  */
 JLLAMA_API jllama_status jllama_chat_completions_stream_receive(jllama_model *model, int task_id, char **envelope_json,
                                                                 bool *stop);
@@ -342,7 +343,8 @@ JLLAMA_API jllama_status jllama_chat_completions_request(jllama_model *model, co
 /**
  * The next result of a raw streaming task, blocking until one is available: the result object
  * with a `"stop"` key added; *stop is the same flag, after which the task is released.
- * JLLAMA_STATUS_ERROR with "Task not found" for an unknown or already released id.
+ * JLLAMA_STATUS_ERROR with "Task not found" for an unknown or already released id, and for a task
+ * another thread is receiving (one thread at a time).
  */
 JLLAMA_API jllama_status jllama_completions_stream_receive(jllama_model *model, int task_id, char **response_json,
                                                            bool *stop);

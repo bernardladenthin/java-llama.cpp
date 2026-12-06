@@ -265,6 +265,19 @@ void set_cpu_moe_batched(bool batched);
 void set_worker_start_hook_for_testing(void (*hook)());
 
 /**
+ * Test seam: called by a stream request after its task is posted and before its reader is kept, the
+ * window in which an interrupt used to leave the reader of a stream nobody would receive. nullptr (the
+ * default) for none. Not exported; only the C++ tests set it.
+ */
+void set_stream_keep_hook_for_testing(void (*hook)());
+
+/**
+ * Test seam: called by a stream receive after it claimed its task and before it waits for the next
+ * result. nullptr (the default) for none. Not exported; only the C++ tests set it.
+ */
+void set_stream_receive_hook_for_testing(void (*hook)());
+
+/**
  * Parses an embedded server's argv into `params` before its worker starts -- the only parse: the
  * worker runs llama_server_parsed() / llama_server_attach_parsed() (patches/0006, 0007) on them, so a
  * file option is read once. A refused argv or batch (batch_refusal) throws std::runtime_error with

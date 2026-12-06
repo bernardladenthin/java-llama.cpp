@@ -76,6 +76,12 @@ static int implicit_load(const char * dir) {
     if (ggml_backend_dev_count() != 0) {
         return fail("implicit: a device is registered before the first C API call");
     }
+    /* a stop without a serve is a no-op, also as a C host's first call, when the RPC backend is a module not
+     * loaded yet (it failed resolving the RPC proc before the modules were loaded) */
+    if (jllama_rpc_server_stop() != JLLAMA_STATUS_OK) {
+        fprintf(stderr, "c_abi: implicit: %s\n", jllama_last_error());
+        return fail("implicit: jllama_rpc_server_stop without a serve is not a no-op");
+    }
     const char * load_argv[] = {"c_abi", "-m", model_path, "-c", "128", "-ngl", "0", "--no-warmup", "-t", "1"};
     jllama_model * served = NULL;
     if (jllama_model_load((int) (sizeof load_argv / sizeof load_argv[0]), load_argv, NULL, NULL, &served) !=

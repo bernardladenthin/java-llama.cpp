@@ -293,11 +293,11 @@ item leaves this section once the round is committed. Duplicates across agents p
 
 - [x] **E1** bug (the attached server's HTTP half is P3, still open): jllama_systemone on sleeping model whose file is gone -> GGML_ABORT (no wake_server); also configure() thread counts not reapplied; attached server's upstream routes abort too. wake_server at top; doc attach. Measured exit 134.
 - [x] **E2** bug: interrupt/free does not cut batched embeddings/rerank (reader next() checks should_stop only after 1 s without result); 150 inputs returned OK 7.85 s after interrupt. Engine loop checking closing per result. Measured. Done 2026-12-06: `wait_for_all_results` in `jllama_engine.cpp` checks the interrupt before every result, at all four blocking batch waits (`CApiInterrupt.AnInterruptEndsABatchWhoseResultsKeepComing`: OK 1.25 s after the interrupt before).
-- [ ] **E3** bug: calls after interrupt wake sleeping model before checking closing; streaming_request inserts reader after closing check (race); reader_of reads closing outside lock. Measured partly.
+- [x] **E3** bug: calls after interrupt wake sleeping model before checking closing; streaming_request inserts reader after closing check (race); reader_of reads closing outside lock. Measured partly. Done 2026-12-06: `hold_awake` refuses to wake a sleeping model once it is closing, `streaming_request` checks closing under `readers_mutex` before it keeps its reader (the lock `interrupt()` clears them under), and `reader_of` reads closing under it (`CApiInterrupt.AnInterruptedModelIsNotWokenFromItsSleep`, `CApiInterrupt.AStreamRequestThatAnInterruptMeetsLeavesNoStreamBehind`, both red before).
 - [x] **E4** bug (read): free() can hang forever right after load (start_loop writes running=true unlocked; terminate before it lost). Repeat terminate until loop returned flag. Done 2026-12-06: the worker reports when `start_loop()` returned (`worker_done`), and `free()` terminates every millisecond until it has; a test seam holds the worker between ready and the loop (`CApiLifecycle.AFreeRightAfterTheLoadStopsALoopThatHasNotStartedYet`, red before: the free hung until the 60 s watchdog).
 - [x] **E5** bug: wake failure on chat paths reported as INVALID_REQUEST (catch-all in parse_oai_chat_params). jllama_engine.cpp:1043-1055. Measured. Done 2026-12-05: the wake runs before the parse's try; `CApiSleep.ASleepingModelWhoseFileIsGoneIsNotWokenAndAnswersWhenItIsBack` holds the chat, chat-stream, chat-request, template and raw-`messages` paths to `JLLAMA_STATUS_ERROR` naming the file (each `INVALID_REQUEST` before).
 - [x] **E6** bug low: start_attached ignores closing. Done 2026-11-29: `start_attached` refuses an interrupted model with `JLLAMA_STATUS_INTERRUPTED`, checked before and after it takes its user reference (`CApiInterrupt.AnInterruptedModelAttachesNoServer`, red before: the server started).
-- [ ] **E7** doc/test-gap: two threads receiving one task id race on reader; document or serialize.
+- [x] **E7** doc/test-gap: two threads receiving one task id race on reader; document or serialize. Done 2026-12-06: serialized by refusal -- a receive claims its task (`jllama_context::receiving`) until it returns, and a second receive of the same task meanwhile is `JLLAMA_STATUS_ERROR` ("... is being received on another thread"); documented in `jllama_api.h` (`CApiReceive.ATaskIsReceivedOnOneThreadAtATime`, red before: the second receive took a chunk).
 - [ ] **E8** nit: embed()/rerank() wake before capability check; interrupt() catch comment misleading.
 #### F -- FFM (agent 20)
 
@@ -819,9 +819,10 @@ item leaves this section once the round is committed. Duplicates across agents p
       token cancelled** (nothing runs `complete()`'s finally); the next call with that token returns "".
       Done 2026-12-06: `CancellableAsync` skips the work and leaves the token alone when the cancel came
       first, and resets it when the work ends (`CancellableAsyncTest`, red before).
-    - [ ] **`jllama_rpc_server_stop()` is `JLLAMA_STATUS_ERROR` in a C host of a modular build** when it is
+    - [x] **`jllama_rpc_server_stop()` is `JLLAMA_STATUS_ERROR` in a C host of a modular build** when it is
       the first RPC call (it resolves the RPC proc before `load_backend_modules()`); the header calls it a
-      no-op without a serve. Red only in the modular `c_abi` run.
+      no-op without a serve. Red only in the modular `c_abi` run. Done 2026-12-06: it loads the modules
+      first; `c_abi_implicit` calls it as the first C API call (red, then green, in a local modular build).
     - [ ] **Under `tool_choice` `required` or a named function, the grammar of every automatic format admits
       text before the call** (`p.optional(p.content(p.until(tool_start)))` in
       `common/chat-auto-parser-generator.cpp`): to "Call a tool with success set to true." CI's Qwen2.5-1.5B

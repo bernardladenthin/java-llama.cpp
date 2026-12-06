@@ -343,19 +343,35 @@ json special_tokens_json(const llama_vocab *vocab) {
 }
 
 // The streaming reader of a task, copied out under the lock so it stays alive across next(),
-// which runs without the lock and may race a concurrent task_release()/free().
+// which runs without the lock and may race a concurrent task_release()/free(). The caller claims the
+// task (jllama_context::receiving) until its receive returns: a second receive while one waits would
+// call next() on the same reader from two threads.
 std::shared_ptr<server_response_reader> reader_of(jllama_context *jctx, int id_task) {
+    std::lock_guard<std::mutex> lk(jctx->readers_mutex);
     if (jctx->closing.load()) {
-        // jllama_model_interrupt cleared the readers: the task was cut, not unknown
+        // jllama_model_interrupt cleared the readers (under this lock): the task was cut, not unknown
         throw jllama_interrupted("inference interrupted by close()");
     }
-    std::lock_guard<std::mutex> lk(jctx->readers_mutex);
     auto it = jctx->readers.find(id_task);
     if (it == jctx->readers.end()) {
         throw std::runtime_error("Task not found");
     }
+    if (!jctx->receiving.insert(id_task).second) {
+        throw std::runtime_error("task " + std::to_string(id_task) +
+                                 " is being received on another thread: receive a task on one thread at a time");
+    }
     return it->second;
 }
+
+// Ends the claim reader_of() made.
+struct receiving_claim {
+    jllama_context *jctx;
+    int id_task;
+    ~receiving_claim() {
+        std::lock_guard<std::mutex> lk(jctx->readers_mutex);
+        jctx->receiving.erase(id_task);
+    }
+};
 
 } // namespace
 
@@ -702,6 +718,20 @@ std::atomic<void (*)()> g_worker_start_hook{nullptr};
 } // namespace
 
 void set_worker_start_hook_for_testing(void (*hook)()) { g_worker_start_hook.store(hook); }
+
+namespace {
+// set_stream_keep_hook_for_testing(): run by a stream request between its post and keeping its reader.
+std::atomic<void (*)()> g_stream_keep_hook{nullptr};
+} // namespace
+
+void set_stream_keep_hook_for_testing(void (*hook)()) { g_stream_keep_hook.store(hook); }
+
+namespace {
+// set_stream_receive_hook_for_testing(): run by a stream receive between its claim and next().
+std::atomic<void (*)()> g_stream_receive_hook{nullptr};
+} // namespace
+
+void set_stream_receive_hook_for_testing(void (*hook)()) { g_stream_receive_hook.store(hook); }
 
 std::string draft_length_refusal(const common_params &params, bool infers_a_draft_type) {
     // A decoder that drafts (a draft model, an MTP head, an EAGLE-3 or DFlash family draft) asked for
@@ -1170,6 +1200,10 @@ static std::string missing_file_for_wake(const common_params &params) {
 // has no way back -- but that is a window of one wake, not every request after the file went.
 static void hold_awake(jllama_context *jctx, server_queue &queue) {
     if (queue.is_sleeping()) {
+        if (jctx->closing.load()) {
+            // an interrupted model is about to be freed: loading it again would only delay that (TODO E3)
+            throw jllama_interrupted("inference interrupted by close(): the sleeping model is not woken");
+        }
         const std::string missing = missing_file_for_wake(jctx->params);
         if (!missing.empty()) {
             throw std::runtime_error("the model is asleep (--sleep-idle-seconds) and cannot be woken: '" + missing +
@@ -1436,13 +1470,26 @@ int streaming_request(jllama_context *jctx, const json &data, server_task_type t
     } catch (const std::exception &e) {
         throw jllama_invalid_request(e.what());
     }
+    if (auto hook = g_stream_keep_hook.load()) {
+        hook();
+    }
+    // closing is checked under the lock interrupt() clears the readers under: a reader kept after that
+    // clear would be one nobody receives, its task generating until free() (TODO E3). Refused, the
+    // reader's destructor cancels the task.
     std::lock_guard<std::mutex> lk(jctx->readers_mutex);
+    if (jctx->closing.load()) {
+        throw jllama_interrupted("inference interrupted by close()");
+    }
     jctx->readers[tid] = std::move(rd);
     return tid;
 }
 
 json stream_next(jllama_context *jctx, int id_task, bool &stop) {
     std::shared_ptr<server_response_reader> rd = reader_of(jctx, id_task);
+    const receiving_claim claim{jctx, id_task};
+    if (auto hook = g_stream_receive_hook.load()) {
+        hook();
+    }
     try {
         // Upstream b9437 added is_begin partial results whose to_json() returns a nullptr sentinel
         // meaning "HTTP-headers-only, no body". Loop past those so a consumer only ever sees real
