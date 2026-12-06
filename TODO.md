@@ -220,7 +220,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **G4** test-gap: no CI job runs 0022's batched MUL_MAT_ID on shipped kernels (AVX-512/VNNI/AMX, i8mm/SVE, VXE); guard has no expert with 16/20/32+ rows, K=256 single super-block. Add repack MUL_MAT_ID check to kquant_matmul.h (both switch positions) + 36+ rows, K>=512.
 - [ ] **G5** nit: 0023 depends on GGML_VXE=OFF; FATAL_ERROR for s390x+variants+GGML_VXE.
 - [ ] **G6** doc/nit: 0017's byte-wise prefetch now prefetches x[ib+1]/x[ib+2] (near, ~no effect); drop 0017 or choose a measured distance.
-- [ ] **G7** nit: check-aligned-free-pairing.cmake no lower bound / no headers; require checked>=4, include .h/.hpp/.cuh.
+- [x] **G7** nit: check-aligned-free-pairing.cmake no lower bound / no headers; require checked>=4, include .h/.hpp/.cuh. Done 2026-12-06: the glob takes .h/.hpp/.cuh too (6 files at b13019, ggml-impl.h added) and fewer than 4 fails the configure; checked with `cmake -P` against the tree (6, paired), an empty tree (refused) and a .cuh that only allocates (refused).
 - [x] **G8** nit: GGML_CPU_REPACK_MMID_BATCHED any value but "0" -> on; document or parse false/off. Done 2026-11-30: `0`, `false`, `off` and `no` in any case turn it off (`patches/0022`); `MoeRepackSwitch.TheEnvironmentTurnsItOffWithTheUsualSpellingsOfOff`, threadsafe death tests that read the variable afresh in a child process, red for the four spellings besides `0` before.
 - [ ] **G9** nit/doc: 0022 work reservation n_ids*ub rows regardless of switch (~50 MB gpt-oss ub 4096), outside memory fit.
 - [ ] **G10** nit: 0022 dynamic chunking even under NUMA.
