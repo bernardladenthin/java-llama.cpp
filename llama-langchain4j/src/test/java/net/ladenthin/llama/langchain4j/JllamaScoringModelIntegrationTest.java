@@ -23,8 +23,8 @@ import org.junit.jupiter.api.Test;
  * End-to-end smoke test for {@link JllamaScoringModel} (re-ranker) over a real reranking model.
  * Self-skips unless {@code -Dnet.ladenthin.llama.langchain4j.rerank.model=/abs/path/to/reranker.gguf}
  * points at a GGUF loadable in reranking mode (and the native library is present), mirroring the
- * core project's model-gated tests. CI reuses the already-cached jina reranker model, so no extra
- * download is introduced.
+ * core project's model-gated tests. CI fetches the jina reranker of {@code .github/models.csv}
+ * (feature {@code rerank}) for the integration job.
  */
 class JllamaScoringModelIntegrationTest {
 

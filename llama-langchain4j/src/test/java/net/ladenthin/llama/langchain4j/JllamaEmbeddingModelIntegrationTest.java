@@ -25,8 +25,8 @@ import org.junit.jupiter.api.Test;
  * End-to-end smoke test for {@link JllamaEmbeddingModel} over a real embedding model. Self-skips
  * unless {@code -Dnet.ladenthin.llama.langchain4j.embedding.model=/abs/path/to/embedding.gguf}
  * points at a GGUF loadable in embedding mode (and the native library is present), mirroring the
- * core project's model-gated tests. CI reuses the already-cached nomic embedding model, so no extra
- * download is introduced.
+ * core project's model-gated tests. CI fetches the nomic embedding model of
+ * {@code .github/models.csv} (feature {@code embedding}) for the integration job.
  */
 class JllamaEmbeddingModelIntegrationTest {
 

@@ -75,8 +75,9 @@ SPDX-License-Identifier: MIT
 		<!-- The JNI binding this module wraps. PROVIDED on purpose: the consumer picks
 		     the runtime flavor - net.ladenthin:llama on desktop JVMs, or the
 		     net.ladenthin:llama-android AAR on Android (which repackages the same
-		     classes; a transitive dependency on the fat desktop JAR would drag ~70 MB
-		     of desktop natives into every APK). -->
+		     classes; a transitive dependency on the desktop classes jar would put a
+		     second copy of them, and llama-platform's natives jars with it, into the
+		     app). -->
 		<dependency>
 			<groupId>net.ladenthin</groupId>
 			<artifactId>llama</artifactId>
