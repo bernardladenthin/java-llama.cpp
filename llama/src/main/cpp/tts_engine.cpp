@@ -86,24 +86,22 @@ struct tts_engine {
     std::mutex synthesize_mutex;
 };
 
-// Whether the backbone declares classifier-free guidance (<arch>.classifier_free_guidance), read from its
-// metadata before the load decides the context (build_tts_params). A file that cannot be read answers
-// false; the load then reports it.
-static bool backbone_runs_classifier_free_guidance(const std::string &model_path) {
+// The pipeline type of the mmproj (clip.gen.audio.projector_type), read before the backbone loads,
+// since it decides the backbone's context (projector_needs_training_context); "" when the file cannot
+// be read, which the projector's own load then reports.
+static std::string mmproj_gen_projector_type(const std::string &mmproj_path) {
     gguf_init_params gguf_params = {true, nullptr};
-    gguf_context *gguf = gguf_init_from_file(model_path.c_str(), gguf_params);
+    gguf_context *gguf = gguf_init_from_file(mmproj_path.c_str(), gguf_params);
     if (gguf == nullptr) {
-        return false;
+        return std::string();
     }
-    bool cfg = false;
-    const int64_t arch = gguf_find_key(gguf, "general.architecture");
-    if (arch >= 0 && gguf_get_kv_type(gguf, arch) == GGUF_TYPE_STRING) {
-        const std::string key = std::string(gguf_get_val_str(gguf, arch)) + ".classifier_free_guidance";
-        const int64_t found = gguf_find_key(gguf, key.c_str());
-        cfg = found >= 0 && gguf_get_kv_type(gguf, found) == GGUF_TYPE_BOOL && gguf_get_val_bool(gguf, found);
+    std::string type;
+    const int64_t key = gguf_find_key(gguf, "clip.gen.audio.projector_type");
+    if (key >= 0 && gguf_get_kv_type(gguf, key) == GGUF_TYPE_STRING) {
+        type = gguf_get_val_str(gguf, key);
     }
     gguf_free(gguf);
-    return cfg;
+    return type;
 }
 
 tts_engine *engine_init(const std::string &model_path, const std::string &mmproj_path, int n_gpu_layers, int n_threads,
@@ -120,8 +118,9 @@ tts_engine *engine_init(const std::string &model_path, const std::string &mmproj
 
     // Built by tts_params.hpp so the exact params the engine uses are unit-testable without a
     // model -- see the header for why the CPU-thread resolution there is load-bearing.
-    common_params params = build_tts_params(model_path, n_gpu_layers, engine->n_threads, engine->n_batch,
-                                            backbone_runs_classifier_free_guidance(model_path));
+    common_params params =
+        build_tts_params(model_path, n_gpu_layers, engine->n_threads, engine->n_batch,
+                         jllama_tts::projector_needs_training_context(mmproj_gen_projector_type(mmproj_path)));
     // Keep RPC servers another load registered in this JVM out of this one (see rpc_support.hpp).
     const auto mmproj_device = jllama::rpc::exclude_stale_devices(params.devices);
 

@@ -30,6 +30,18 @@ inline constexpr int TTS_N_CTX = 8192;
 inline constexpr int TTS_DEFAULT_THREADS = 4;
 
 // ---------------------------------------------------------------------------
+// Whether the pipeline of the projector whose clip.gen.audio.projector_type is `gen_projector_type`
+// needs the backbone's training context: llama.cpp's YuE2 driver refuses a sequence shorter than it
+// (check_context, "use the default context size"), and MiniMax Music 3 sings until its context is full.
+// Not every backbone with classifier-free guidance: Chatterbox's declares it too, with 131072 positions,
+// twice for the guidance -- a KV cache the size of the machine, which failed or silenced every synthesis
+// from 2026-12-06 until the decision moved to the projector the same day.
+// ---------------------------------------------------------------------------
+[[nodiscard]] inline bool projector_needs_training_context(const std::string &gen_projector_type) {
+    return gen_projector_type == "yue2_gen" || gen_projector_type == "minimax_music3_gen";
+}
+
+// ---------------------------------------------------------------------------
 // Builds the common_params for the TTS backbone.
 //
 // The jllama::resolve_cpu_params() call is the load-bearing part -- without it this hand-built
@@ -38,10 +50,9 @@ inline constexpr int TTS_DEFAULT_THREADS = 4;
 // which assembles its params by hand for the same reason.
 //
 // training_context: the backbone gets the context it was trained with (n_ctx 0) instead of TTS_N_CTX.
-// The engine asks for it for a backbone with classifier-free guidance (<arch>.classifier_free_guidance):
-// llama.cpp's YuE2 driver refuses a sequence shorter than the training context (check_context, "use the
-// default context size"), and MiniMax Music 3 sings until its context is full. The others keep 8192,
-// which a backbone trained on 32768 positions (Qwen3-TTS, LFM3-Audio) does not need for its KV cache.
+// The engine asks for it for the pipelines that need it (projector_needs_training_context below). The
+// others keep 8192, which a backbone trained on 32768 positions (Qwen3-TTS, LFM3-Audio) or 131072
+// (Chatterbox) does not need for its KV cache.
 // ---------------------------------------------------------------------------
 [[nodiscard]] inline common_params build_tts_params(const std::string &model_path, int n_gpu_layers, int n_threads,
                                                     int n_batch, bool training_context = false) {

@@ -68,6 +68,19 @@ TEST(TtsParams, ABackboneThatAsksForItsTrainingContextGetsIt) {
     EXPECT_EQ(jllama_tts::build_tts_params("some/model.gguf", 0, 2, 512, false).n_ctx, jllama_tts::TTS_N_CTX);
 }
 
+// Only the music pipelines take the training context: YuE2 refuses less, MiniMax Music 3 sings until it is
+// full. Chatterbox's backbone declares classifier-free guidance too, with 131072 positions, and the engine
+// gave it all of them for a few hours (from c47f1141): out of memory on a 16 GB machine, silence on the
+// Windows CI runner. The decision is the projector's, not the backbone's flag.
+TEST(TtsParams, OnlyTheMusicPipelinesTakeTheirTrainingContext) {
+    EXPECT_TRUE(jllama_tts::projector_needs_training_context("yue2_gen"));
+    EXPECT_TRUE(jllama_tts::projector_needs_training_context("minimax_music3_gen"));
+    for (const char *other :
+         {"chatterbox", "qwen3tts_gen", "pockettts_gen", "zonos3_gen", "voxcpm2_gen", "lfm3a_gen", "tiny_voca", ""}) {
+        EXPECT_FALSE(jllama_tts::projector_needs_training_context(other)) << other;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The speaker-reference rule engine_synthesize applies before it touches the model: a pair that does
 // not clone (pair_takes_speaker_reference false) refuses a reference by name; no reference,
