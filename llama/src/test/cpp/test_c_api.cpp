@@ -18383,6 +18383,106 @@ TEST(CApiServer, ASingleModelServerWhoseDownloadFailsSaysSoOverModelsSseAndEnds)
     std::filesystem::remove_all(dir, ec);
 }
 
+namespace {
+
+// A model server that sends its file a little at a time -- 256 bytes every 50 ms -- until it is released:
+// a download that goes on for longer than a test waits, and calls its progress callback all along.
+struct TricklingModelServer {
+    httplib::Server http;
+    std::thread serving;
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool released = false;
+    int port = 0;
+    explicit TricklingModelServer(const std::string &bytes) {
+        http.Get("/model.gguf", [this, &bytes](const httplib::Request &, httplib::Response &res) {
+            res.set_content_provider(
+                bytes.size(), "application/octet-stream",
+                [this, &bytes](size_t offset, size_t, httplib::DataSink &sink) {
+                    bool all = false;
+                    {
+                        std::unique_lock<std::mutex> lock(mutex);
+                        all = cv.wait_for(lock, std::chrono::milliseconds(50), [this] { return released; });
+                    }
+                    const size_t n = all ? bytes.size() - offset : std::min<size_t>(256, bytes.size() - offset);
+                    return sink.write(bytes.data() + offset, n);
+                });
+        });
+        port = http.bind_to_any_port("127.0.0.1");
+        serving = std::thread([this]() { http.listen_after_bind(); });
+        http.wait_until_ready();
+    }
+    void release() {
+        std::lock_guard<std::mutex> lock(mutex);
+        released = true;
+        cv.notify_all();
+    }
+    ~TricklingModelServer() {
+        release();
+        http.stop();
+        serving.join();
+    }
+};
+
+} // namespace
+
+TEST(CApiServer, AStopDuringTheModelsDownloadEndsTheDownload) {
+    // A single-model server downloads its model (--model-url, -hf) after it listens, and its shutdown
+    // handler was installed only after the load: a stop during the download waited for the whole file,
+    // however long it took (TODO N3). The download is cancelled now, through the progress callback of
+    // upstream's downloader, and the server ends without a model file.
+    const std::string source = write_tiny_llama_gguf("jllama-c-api-stop-download-source");
+    ASSERT_FALSE(source.empty());
+    std::string bytes;
+    {
+        std::ifstream in(source, std::ios::binary);
+        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    ASSERT_GT(bytes.size(), 256u * 40) << "the trickle would end before the stop";
+    TricklingModelServer model_server(bytes);
+    ASSERT_GT(model_server.port, 0);
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() /
+                                      ("jllama-c-api-stop-download-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir);
+    const std::string target = (dir / "downloaded.gguf").string();
+    const std::string url = "http://127.0.0.1:" + std::to_string(model_server.port) + "/model.gguf";
+    const int port = free_loopback_port();
+    const std::string port_text = std::to_string(port);
+    const char *argv[] = {"llama-server", "-m",     target.c_str(),   "--model-url", url.c_str(),
+                          "-c",           "64",     "-ngl",           "0",           "--host",
+                          "127.0.0.1",    "--port", port_text.c_str()};
+    jllama_server *server = nullptr;
+    ASSERT_EQ(jllama_server_start(13, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
+    bool stopped_in_time = false;
+    {
+        ModelsSseReader sse(port);
+        const json progress =
+            sse.await([](const json &e) { return e.value("event", std::string()) == "download_progress"; });
+        ASSERT_FALSE(progress.is_null()) << "no download progress";
+        auto stopped = std::make_shared<std::atomic<int>>(-1);
+        std::thread([server, stopped]() { stopped->store(jllama_server_stop(server)); }).detach();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (stopped->load() == -1 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        stopped_in_time = stopped->load() != -1;
+        model_server.release(); // a stop that waits for the download ends once it is complete
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (stopped->load() == -1 && std::chrono::steady_clock::now() < end) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        ASSERT_EQ(stopped->load(), JLLAMA_STATUS_OK);
+        EXPECT_TRUE(sse.await_end(10)) << "the SSE stream outlived the server";
+    }
+    EXPECT_TRUE(stopped_in_time) << "the stop waited for the download";
+    if (stopped_in_time) {
+        EXPECT_FALSE(std::filesystem::exists(target)) << "a cancelled download left the model file";
+    }
+    std::error_code ec;
+    std::filesystem::remove(source, ec);
+    std::filesystem::remove_all(dir, ec);
+}
+
 #ifndef _WIN32
 TEST(CApiServer, ARouterHandsItsWorkersItsArgvWithoutADeviceListOfItsOwn) {
     // With an RPC server registered in this process that the router's argv did not ask for, the argv got

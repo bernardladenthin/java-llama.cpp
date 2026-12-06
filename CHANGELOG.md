@@ -1512,6 +1512,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **Stopping a `NativeServer` while it downloads its model ends the download** (TODO N3, `patches/0079`). A server
+  started with `--model-url` or `-hf` downloads after it listens and installed its shutdown handler only after the
+  load, so `stop()` (and `jllama_server_stop`) waited for the whole file. The download is cancelled at its next
+  progress report now, `/models/sse` reports it failed, and no model file is written.
 - **A logger set while a model loads stays the logger** (TODO Lg9, `patches/0041`). The fit a load starts with
   demotes llama's lines through a logger of its own and put back the one it started from at its end, also
   when `LlamaModel.setLogger` (or `jllama_set_log_callback`) had set another one on a thread in between: in a

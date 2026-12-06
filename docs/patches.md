@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**66 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**67 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -88,6 +88,7 @@ match a binary to this page.
 | 0076 | [`0076-common-block-drafts-fit-the-draft-batch.patch`](#0076-common-block-drafts-fit-the-draft-batchpatch) | common : block drafts fit the draft batch | 1 | 8 |
 | 0077 | [`0077-ggml-rpc-a-cached-tensor-is-read-by-its-hash-and-its-utf8-path.patch`](#0077-ggml-rpc-a-cached-tensor-is-read-by-its-hash-and-its-utf8-pathpatch) | ggml-rpc : a cached tensor is read by its hash and its UTF-8 path | 1 | 3 |
 | 0078 | [`0078-common-an-allof-merges-its-strings-and-arrays-and-refuses-a-contradiction.patch`](#0078-common-an-allof-merges-its-strings-and-arrays-and-refuses-a-contradictionpatch) | common : an allOf merges its strings and arrays and refuses a contradiction | 1 | 3 |
+| 0079 | [`0079-server-a-stop-during-the-models-download-ends-the-download.patch`](#0079-server-a-stop-during-the-models-download-ends-the-downloadpatch) | server : a stop during the model's download ends the download | 1 | 4 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -2619,4 +2620,35 @@ every kept case was the empty-object grammar, every refused one was accepted).
 
 Drop-check on every bump: read _visit_all_of in common/json-schema-to-grammar.cpp -- once it merges
 strings and arrays and refuses parts of different types, drop the patch.
+```
+
+## 0079-server-a-stop-during-the-models-download-ends-the-download.patch
+
+**Files (1):** `tools/server/server.cpp`
+
+The patch's own header, verbatim:
+
+```text
+server : a stop during the model's download ends the download
+
+A single-model server listens before it downloads (--model-url, -hf) and loads its model (b12637,
+#32398), and installs its shutdown handler after the load. An embedding host's stop
+(llama_server_request_shutdown, which NativeServer.stop() and jllama_server_stop() repeat until the server
+ends) therefore waited for the whole download, however long it took -- a stop of a NativeServer fetching a
+model of several gigabytes waited for all of it (TODO N3). upstream's downloader asks its progress callback
+whether to go on (common_download_callback::is_cancelled), and server_download_progress has a should_stop
+for it, which the instance did not set. It sets it now, and installs a shutdown handler for the length of the
+download that sets it: the download ends at its next progress report, the server reports the download as
+failed over /models/sse and ends, and the model file is not written (the download goes to a temporary file).
+A stop that comes as the download finishes skips the load. A stop during the load still waits for it.
+
+Applies after 0006, 0046, 0053, 0057 and 0075 (same file).
+
+Guard: CApiServer.AStopDuringTheModelsDownloadEndsTheDownload in src/test/cpp/test_c_api.cpp (a loopback
+server sends the model 256 bytes every 50 ms; the stop returns within 10 s and no model file is left; red
+without the patch: the stop returned only after the test let the download finish).
+
+Drop-check on every bump: read the download block of server_run_instance() in tools/server/server.cpp -- once
+a stop during the download ends it (should_stop set and a handler installed before the download), drop the
+patch.
 ```
