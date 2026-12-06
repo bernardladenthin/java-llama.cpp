@@ -827,4 +827,77 @@ public class OpenAiRequestMapperTest {
         assertThat(out.path("messages").isArray(), is(true));
         assertThat(out.has("some_future_field"), is(false));
     }
+
+    /**
+     * The llama.cpp fields upstream's chat parser copies from an OpenAI chat body into the request
+     * (oaicompat_chat_params_parse: "This allows user to use llama.cpp-specific params like mirostat via
+     * OAI endpoint") reach it through this server too (TODO O4: the mapper dropped about 25 of them, so
+     * a request sampled differently here than on llama-server).
+     */
+    @Test
+    public void theLlamaCppFieldsOfAChatRequestAreForwarded() throws IOException {
+        JsonNode chat = mapAndSerialize("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+                + "\"mirostat\":2,\"mirostat_tau\":4.5,\"mirostat_eta\":0.2,"
+                + "\"dry_multiplier\":0.8,\"dry_base\":1.5,\"dry_allowed_length\":3,\"dry_penalty_last_n\":64,"
+                + "\"dry_sequence_breakers\":[\"\\n\",\":\"],"
+                + "\"samplers\":[\"top_k\",\"temperature\"],"
+                + "\"adaptive_target\":0.6,\"adaptive_decay\":0.5,"
+                + "\"backend_sampling\":true,\"post_sampling_probs\":true,\"return_tokens\":true,"
+                + "\"timings_per_token\":true,"
+                + "\"t_max_predict_ms\":1500,\"n_discard\":4,\"n_indent\":2,\"sse_ping_interval\":7,"
+                + "\"reasoning_format\":\"deepseek\",\"continue_final_message\":true,"
+                + "\"add_generation_prompt\":false,\"preserved_tokens\":[\"<tool>\"],"
+                + "\"lora\":[{\"id\":0,\"scale\":0.5}]}");
+        assertThat(chat.path("mirostat").asInt(), is(2));
+        assertThat(chat.path("mirostat_tau").asDouble(), closeTo(4.5, 1e-6));
+        assertThat(chat.path("mirostat_eta").asDouble(), closeTo(0.2, 1e-6));
+        assertThat(chat.path("dry_multiplier").asDouble(), closeTo(0.8, 1e-6));
+        assertThat(chat.path("dry_base").asDouble(), closeTo(1.5, 1e-6));
+        assertThat(chat.path("dry_allowed_length").asInt(), is(3));
+        assertThat(chat.path("dry_penalty_last_n").asInt(), is(64));
+        assertThat(chat.path("dry_sequence_breakers").toString(), is("[\"\\n\",\":\"]"));
+        assertThat(chat.path("samplers").toString(), is("[\"top_k\",\"temperature\"]"));
+        assertThat(chat.path("adaptive_target").asDouble(), closeTo(0.6, 1e-6));
+        assertThat(chat.path("adaptive_decay").asDouble(), closeTo(0.5, 1e-6));
+        assertThat(chat.path("backend_sampling").asBoolean(false), is(true));
+        assertThat(chat.path("post_sampling_probs").asBoolean(false), is(true));
+        assertThat(chat.path("return_tokens").asBoolean(false), is(true));
+        assertThat(chat.path("timings_per_token").asBoolean(false), is(true));
+        assertThat(chat.path("t_max_predict_ms").asInt(), is(1500));
+        assertThat(chat.path("n_discard").asInt(), is(4));
+        assertThat(chat.path("n_indent").asInt(), is(2));
+        assertThat(chat.path("sse_ping_interval").asInt(), is(7));
+        assertThat(chat.path("reasoning_format").asText(), is("deepseek"));
+        assertThat(chat.path("continue_final_message").asBoolean(false), is(true));
+        assertThat(chat.path("add_generation_prompt").asBoolean(true), is(false));
+        assertThat(chat.path("preserved_tokens").toString(), is("[\"<tool>\"]"));
+        assertThat(chat.path("lora").path(0).path("id").asInt(), is(0));
+        assertThat(chat.path("lora").path(0).path("scale").asDouble(), closeTo(0.5, 1e-6));
+    }
+
+    /**
+     * A value of those fields upstream refuses, or one this mapper cannot carry, is the client's fault
+     * here as well: mirostat outside 0..2, a reasoning format upstream does not know, an empty list of
+     * DRY breakers, a sampler name the server does not know or the sampler string form, a lora that is no
+     * array, and a continuation mode that is none.
+     */
+    @Test
+    public void aLlamaCppFieldUpstreamRefusesIsRefused() {
+        String[] refused = {
+            "\"mirostat\":3",
+            "\"reasoning_format\":\"bogus\"",
+            "\"dry_sequence_breakers\":[]",
+            "\"samplers\":[\"top_k\",\"warp\"]",
+            "\"samplers\":\"kt\"",
+            "\"lora\":{\"id\":0}",
+            "\"continue_final_message\":\"bogus\"",
+        };
+        for (String field : refused) {
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> mapper.toInferenceParameters(
+                            MAPPER.readTree("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]," + field + "}")),
+                    field);
+        }
+    }
 }

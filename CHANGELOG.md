@@ -1503,6 +1503,14 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **`OpenAiCompatServer` forwards the llama.cpp fields of a chat request** that upstream's chat
+  parser copies into the request (mirostat, the DRY fields, `samplers`, adaptive-p,
+  `t_max_predict_ms`, `reasoning_format`, `continue_final_message`, `add_generation_prompt`,
+  `preserved_tokens`, `lora`, `post_sampling_probs`, `return_tokens`, `timings_per_token`,
+  `n_discard`, `n_indent`, `sse_ping_interval`, `backend_sampling`); they were dropped, so a request
+  sampled differently than on llama-server. The Anthropic and Responses routes, whose `extra_params`
+  go through the same mapper, get them too. A value upstream refuses is a `400`, as are the samplers
+  string form and a sampler name without a constant.
 - **Kotlin: `completeSuspend` cancels the generation whatever thread the caller runs on.** The token
   was cancelled only when the cancelled `await()` resumed, which needs the caller's dispatcher: a
   single-threaded one whose thread was busy never ran it, and the generation went on. It is

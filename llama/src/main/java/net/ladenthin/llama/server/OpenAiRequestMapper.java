@@ -14,6 +14,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.function.BiFunction;
+import net.ladenthin.llama.args.CliArg;
+import net.ladenthin.llama.args.ContinuationMode;
+import net.ladenthin.llama.args.MiroStat;
+import net.ladenthin.llama.args.ReasoningFormat;
+import net.ladenthin.llama.args.Sampler;
 import net.ladenthin.llama.parameters.InferenceParameters;
 import org.jspecify.annotations.Nullable;
 
@@ -284,7 +289,148 @@ final class OpenAiRequestMapper {
             params = params.withGrammar(grammar.asText());
         }
         JsonNode jsonSchema = request.path("json_schema");
-        return jsonSchema.isObject() ? params.withJsonSchema(jsonSchema.toString()) : params;
+        if (jsonSchema.isObject()) {
+            params = params.withJsonSchema(jsonSchema.toString());
+        }
+        return applyLlamaCppRequestFields(params, request);
+    }
+
+    /**
+     * Apply the other llama.cpp fields upstream's chat parser copies from an OpenAI chat body into the
+     * request ({@code oaicompat_chat_params_parse}: "This allows user to use llama.cpp-specific params
+     * like mirostat via OAI endpoint"), each through its typed setter, so a request samples here as on
+     * llama-server. A value upstream refuses (mirostat outside 0..2, an unknown reasoning format, an
+     * empty breaker list, a lora that is no array) is refused here; so are a sampler name this library
+     * has no constant for and the samplers string form, which the typed setter cannot carry.
+     *
+     * @param params the parameters to extend
+     * @param request the parsed request object
+     * @return a new instance with the fields applied
+     * @throws IllegalArgumentException for a value that cannot be applied
+     */
+    private static InferenceParameters applyLlamaCppRequestFields(InferenceParameters params, JsonNode request) {
+        JsonNode mirostat = optionalNumber(request, "mirostat");
+        if (mirostat != null) {
+            // upstream's hard limits [0, 2]; the constants' wire values are "0", "1" and "2"
+            params = params.withMiroStat(enumOf(MiroStat.values(), Integer.toString(mirostat.asInt()), "mirostat"));
+        }
+        params = withFloat(params, request, "mirostat_tau", InferenceParameters::withMiroStatTau);
+        params = withFloat(params, request, "mirostat_eta", InferenceParameters::withMiroStatEta);
+        params = withFloat(params, request, "dry_multiplier", InferenceParameters::withDryMultiplier);
+        params = withFloat(params, request, "dry_base", InferenceParameters::withDryBase);
+        params = withInt(params, request, "dry_allowed_length", InferenceParameters::withDryAllowedLength);
+        params = withInt(params, request, "dry_penalty_last_n", InferenceParameters::withDryPenaltyLastN);
+        JsonNode breakers = request.path("dry_sequence_breakers");
+        if (!breakers.isMissingNode() && !breakers.isNull()) {
+            String[] values = stringArray(breakers, "dry_sequence_breakers");
+            if (values.length == 0) {
+                throw new IllegalArgumentException("dry_sequence_breakers must be a non-empty array of strings");
+            }
+            params = params.withDrySequenceBreakers(values);
+        }
+        JsonNode samplers = request.path("samplers");
+        if (!samplers.isMissingNode() && !samplers.isNull()) {
+            params = params.withSamplers(samplersOf(samplers));
+        }
+        params = withFloat(params, request, "adaptive_target", InferenceParameters::withAdaptiveTarget);
+        params = withFloat(params, request, "adaptive_decay", InferenceParameters::withAdaptiveDecay);
+        params = withBoolean(params, request, "backend_sampling", InferenceParameters::withBackendSampling);
+        params = withBoolean(params, request, "post_sampling_probs", InferenceParameters::withPostSamplingProbs);
+        params = withBoolean(params, request, "return_tokens", InferenceParameters::withReturnTokens);
+        params = withBoolean(params, request, "timings_per_token", InferenceParameters::withTimingsPerToken);
+        params = withBoolean(params, request, "add_generation_prompt", InferenceParameters::withAddGenerationPrompt);
+        params = withInt(params, request, "t_max_predict_ms", InferenceParameters::withTMaxPredictMs);
+        params = withInt(params, request, "n_discard", InferenceParameters::withNDiscard);
+        params = withInt(params, request, "n_indent", InferenceParameters::withNIndent);
+        params = withInt(params, request, "sse_ping_interval", InferenceParameters::withSsePingInterval);
+        JsonNode reasoningFormat = request.path("reasoning_format");
+        if (reasoningFormat.isTextual()) {
+            params = params.withReasoningFormat(
+                    enumOf(ReasoningFormat.values(), reasoningFormat.asText(), "reasoning_format"));
+        }
+        JsonNode continueFinal = request.path("continue_final_message");
+        if (continueFinal.isBoolean()) {
+            params = params.withContinueFinalMessage(continueFinal.asBoolean());
+        } else if (continueFinal.isTextual()) {
+            params = params.withContinueFinalMessage(continuationOf(continueFinal.asText()));
+        }
+        JsonNode preserved = request.path("preserved_tokens");
+        if (!preserved.isMissingNode() && !preserved.isNull()) {
+            params = params.withPreservedTokens(stringArray(preserved, "preserved_tokens"));
+        }
+        JsonNode lora = request.path("lora");
+        if (!lora.isMissingNode() && !lora.isNull()) {
+            params = params.withLoraAdapters(loraOf(lora));
+        }
+        return params;
+    }
+
+    /** The samplers of a request's array of names; the string form of sampler characters is refused. */
+    private static Sampler[] samplersOf(JsonNode samplers) {
+        if (!samplers.isArray()) {
+            throw new IllegalArgumentException("'samplers' must be an array of sampler names on this server");
+        }
+        String[] names = stringArray(samplers, "samplers");
+        Sampler[] result = new Sampler[names.length];
+        for (int i = 0; i < names.length; i++) {
+            result[i] = enumOf(Sampler.values(), names[i], "samplers");
+        }
+        return result;
+    }
+
+    /** The LoRA scales of a request's {@code [{"id": n, "scale": f}, ...]}. */
+    private static Map<Integer, Float> loraOf(JsonNode lora) {
+        if (!lora.isArray()) {
+            throw new IllegalArgumentException("'lora' must be an array of objects with 'id' and 'scale' fields");
+        }
+        Map<Integer, Float> scales = new LinkedHashMap<>();
+        for (JsonNode entry : lora) {
+            JsonNode id = entry.path("id");
+            JsonNode scale = entry.path("scale");
+            if (!id.isIntegralNumber() || !scale.isNumber()) {
+                throw new IllegalArgumentException("'lora' must be an array of objects with 'id' and 'scale' fields");
+            }
+            scales.put(id.asInt(), (float) scale.asDouble());
+        }
+        return scales;
+    }
+
+    /** The continuation mode a request names, or a refusal. */
+    private static ContinuationMode continuationOf(String text) {
+        for (ContinuationMode mode : ContinuationMode.values()) {
+            if (mode.getValue().equals(text)) {
+                return mode;
+            }
+        }
+        throw new IllegalArgumentException("'continue_final_message' has an unknown value: " + text);
+    }
+
+    /** The constant of {@code values} whose wire value is {@code text}, or a refusal naming the field. */
+    private static <E extends Enum<E> & CliArg> E enumOf(E[] values, String text, String field) {
+        for (E value : values) {
+            if (value.getArgValue().equals(text)) {
+                return value;
+            }
+        }
+        throw new IllegalArgumentException("'" + field + "' has an unknown value: " + text);
+    }
+
+    /**
+     * Apply {@code setter} with the request's boolean {@code field}.
+     *
+     * @param params the parameters to extend
+     * @param request the parsed request object
+     * @param field the request field
+     * @param setter the matching setter
+     * @return the extended parameters, or {@code params} when the field is no boolean
+     */
+    private static InferenceParameters withBoolean(
+            InferenceParameters params,
+            JsonNode request,
+            String field,
+            BiFunction<InferenceParameters, Boolean, InferenceParameters> setter) {
+        JsonNode value = request.path(field);
+        return value.isBoolean() ? setter.apply(params, value.asBoolean()) : params;
     }
 
     /**
