@@ -387,10 +387,8 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **GN2** test-gap: gated delta net K heads == V heads (GDN_HEADS both, hpp:393,436-437,1772,1798); repeat-interleave branch never runs; ssm_a uniform. Audit detail: ssm_dt.bias is all ones too; fix = time_step_rank 4 and group_count 2 (inner size 32), with distinct per-head A values.
 - [ ] **GN3** test-gap: Gemma 4 rope_freqs all ones (converter writes 1.0*n_rot + 1e30*n_unrot); freq_base == freq_base_swa. Audit detail: write the converter's pattern (e.g. 1 of 4 dimensions rotated), plus freq_base 1e6 and freq_base_swa 1e4.
 - [ ] **GN4** test-gap (=X1-2): FP8 KV scales powers of two, f8 asserts only !empty; compare scaled-vs-plain f8 probs, saturating scale.
-- [ ] **GN5** doc/test-gap: llava "two-layer" encoder runs one layer (loop il < n_layer-1); V_LAYER 3 or fix comment.
 - [ ] **GN6** hygiene: tests leak into /tmp (measured 916 entries, 1.6 GB): CApiAudio death test (=X1-4), helper early return -1 (4183-4185), CApiNonAsciiPaths .shards dirs (14420-14462), killed runs.
 - [ ] **GN7** nit: failed writes cleaned up only in the default writer (split branch hpp:903-908, ~25 writers).
-- [ ] **GN8** nit: Cohere2 swa() has no full-attention layer (2 layers, pattern 4 -> both sliding).
 
 #### CM -- CMake build (agent 22)
 

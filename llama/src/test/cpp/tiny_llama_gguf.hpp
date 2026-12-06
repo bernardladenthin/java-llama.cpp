@@ -294,6 +294,10 @@ struct tiny_model_spec {
         spec.prefix = prefix;
         spec.arch = "cohere2";
         spec.n_swa = window;
+        // a sliding-window layer and a full-attention one: Cohere2's own pattern of 4 makes both layers of a
+        // two-layer model sliding, and the full-attention path (its iSWA cache's non-SWA half, the layer
+        // without RoPE) ran in no test (TODO GN8)
+        spec.swa_pattern = {1, 0};
         return spec;
     }
 
@@ -546,6 +550,10 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     }
     if (cohere2) {
         gguf_set_val_u32(g, (a + ".attention.sliding_window").c_str(), static_cast<uint32_t>(spec.n_swa));
+        if (!spec.swa_pattern.empty()) {
+            gguf_set_arr_data(g, (a + ".attention.sliding_window_pattern").c_str(), GGUF_TYPE_UINT32,
+                              spec.swa_pattern.data(), spec.swa_pattern.size());
+        }
         gguf_set_val_f32(g, (a + ".attention.layer_norm_epsilon").c_str(), 1e-5f);
         gguf_set_val_f32(g, (a + ".logit_scale").c_str(), 1.0f);
     }
@@ -1709,7 +1717,8 @@ inline std::string write_tiny_imatrix_gguf(const tiny_model_spec &spec = tiny_mo
 }
 
 // A random llava-style (MLP) vision projector for the model above: 32x32 images in 16x16 patches,
-// a two-layer encoder of width 16 and a projection to the model's N_EMBD. Loaded with --mmproj it
+// an encoder of two layers and width 16 -- of which llava's graph runs the first, its features being the
+// second-to-last layer's (TODO GN5) -- and a projection to the model's N_EMBD. Loaded with --mmproj it
 // makes the server multimodal, so the image paths run end to end without a download; like the
 // model, its answers are noise. llava's preprocessing resizes every image to 32x32, so any image
 // stb_image decodes will do.
