@@ -1496,6 +1496,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A second class loader that loads jllama is told why it fails**: the JVM gives a native library to
+  one class loader, and its "already loaded in another classloader" now comes with the fix (load the
+  jars through a class loader both share).
 - **Two JVMs of one build starting at the same time on Windows**: the second one's move of a natives file
   onto the copy the first had just loaded (and locked) failed its start; the loader now takes the copy in
   place when it is the same bytes.

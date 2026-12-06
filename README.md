@@ -350,6 +350,12 @@ iGPU, the example being a Core Ultra 7 165U).
 > classpath).
 
 > [!NOTE]
+> A JVM gives a native library to **one class loader**. Two web applications of one servlet
+> container, or two plugins with class loaders of their own, cannot each load `net.ladenthin:llama`:
+> the second fails with "already loaded in another classloader". Put the jars into a class loader
+> both share (the container's own `lib` directory, a common parent loader) instead.
+
+> [!NOTE]
 > Android `armeabi-v7a` (32-bit ARM) is **not** published. Only 64-bit
 > Android binaries are shipped: `aarch64` (devices) and `x86_64`
 > (emulators, Chromebooks, x86-64 Android hardware) as the `cpu-android-*`

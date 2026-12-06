@@ -1170,6 +1170,9 @@ public class LlamaLoader {
             return true;
         } catch (UnsatisfiedLinkError e) {
             String hint = unencodablePathHint(absolutePath, System.getProperty("sun.jnu.encoding"));
+            if (hint == null) {
+                hint = otherClassLoaderHint(e.getMessage());
+            }
             String message = hint == null ? e.getMessage() : e.getMessage() + " -- " + hint;
             lastLoadFailure = message;
             System.err.println(message);
@@ -1177,6 +1180,24 @@ public class LlamaLoader {
                     + OSInfo.getNativeLibFolderPathForCurrentOS());
             return false;
         }
+    }
+
+    /**
+     * Explains the JVM's refusal to load a library another class loader of the same JVM has loaded:
+     * a JVM gives a native library to one class loader only, so a second web application of a servlet
+     * container, or a plugin with a class loader of its own, cannot load jllama next to the first.
+     *
+     * @param message the message of the {@link UnsatisfiedLinkError} {@code System.load} threw, or null
+     * @return the explanation, or {@code null} when the message is about something else
+     */
+    static @Nullable String otherClassLoaderHint(@Nullable String message) {
+        if (message == null || !message.contains("already loaded in another classloader")) {
+            return null;
+        }
+        return "a JVM gives a native library to one class loader only, and another class loader of this JVM"
+                + " has loaded jllama: load net.ladenthin:llama from a class loader they share (a parent of the"
+                + " application or plugin class loaders, e.g. a servlet container's own lib directory), not once"
+                + " per web application or plugin";
     }
 
     /**

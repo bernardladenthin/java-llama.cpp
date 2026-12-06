@@ -724,6 +724,16 @@ public class LlamaLoaderTest {
     }
 
     @Test
+    public void otherClassLoaderHintExplainsOnlyTheJvmsClassLoaderRefusal() {
+        String hint = LlamaLoader.otherClassLoaderHint(
+                "Native Library /tmp/x/libjllama.so already loaded in another classloader");
+        assertNotNull(hint);
+        assertTrue(hint.contains("one class loader only"), hint);
+        assertNull(LlamaLoader.otherClassLoaderHint("libjllama.so: cannot open shared object file"));
+        assertNull(LlamaLoader.otherClassLoaderHint(null));
+    }
+
+    @Test
     public void extractFileTakesTheCopyAnotherJvmMovedInWhenItsOwnMoveFails() throws IOException {
         // Two JVMs of one build starting on an empty extraction directory both extract and both move;
         // on Windows the second move fails once the first JVM has loaded the library (it is locked), and

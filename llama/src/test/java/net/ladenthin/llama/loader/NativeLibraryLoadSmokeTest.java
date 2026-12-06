@@ -76,6 +76,47 @@ class NativeLibraryLoadSmokeTest {
     }
 
     /**
+     * A JVM gives a native library to one class loader: a second class loader of the same JVM that
+     * loads this library (a second web application of a servlet container, a plugin) gets the JVM's
+     * "already loaded in another classloader", which says nothing about what to do. The loader's error
+     * names the cause and the fix (TODO Ld4).
+     */
+    @Test
+    void aSecondClassLoaderIsToldTheLibraryBelongsToTheFirst() throws Exception {
+        assumeTrue(NativeLibraryPresence.onClasspath(), "libjllama not on classpath — skipping");
+        Class.forName("net.ladenthin.llama.LlamaModel"); // the library belongs to this class loader now
+        List<URL> roots = new ArrayList<>();
+        roots.add(LlamaLoader.class.getProtectionDomain().getCodeSource().getLocation());
+        ClassLoader loader = NativeLibraryLoadSmokeTest.class.getClassLoader();
+        for (String backend : LlamaLoader.LIBRARY_BACKENDS) {
+            String resource = "net/ladenthin/llama/" + OSInfo.getNativeLibFolderPathForCurrentOS() + "/" + backend + "/"
+                    + System.mapLibraryName("jllama");
+            URL found = loader.getResource(resource);
+            if (found != null) {
+                String url = found.toString();
+                String root = url.substring(0, url.length() - resource.length());
+                if (root.startsWith("jar:") && root.endsWith("!/")) {
+                    root = root.substring("jar:".length(), root.length() - "!/".length());
+                }
+                roots.add(new URL(root));
+            }
+        }
+        try (java.net.URLClassLoader second =
+                new java.net.URLClassLoader(roots.toArray(new URL[0]), ClassLoader.getPlatformClassLoader())) {
+            Class<?> otherLoader = Class.forName(LlamaLoader.class.getName(), true, second);
+            assertTrue(otherLoader != LlamaLoader.class, "the class must come from the second class loader");
+            java.lang.reflect.InvocationTargetException thrown = assertThrows(
+                    java.lang.reflect.InvocationTargetException.class,
+                    () -> otherLoader.getMethod("initialize").invoke(null));
+            Throwable cause = thrown.getCause();
+            assertTrue(cause instanceof UnsatisfiedLinkError, String.valueOf(cause));
+            String message = String.valueOf(cause.getMessage());
+            assertTrue(message.contains("one class loader"), message);
+            assertTrue(message.contains("a class loader they share"), message);
+        }
+    }
+
+    /**
      * The native build-info getter must resolve (proving the {@code nativeLlamaCppBuildInfo} JNI
      * symbol has C linkage and is reachable) and its value must agree with the compile-time
      * {@link LlamaCppVersion#LLAMA_CPP_VERSION} pin — catching the exact drift the "Upgrading
