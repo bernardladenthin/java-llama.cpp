@@ -805,22 +805,38 @@ item leaves this section once the round is committed. Duplicates across agents p
     - [ ] **Staged outputs append ~30 bytes to the file name** (`output_file.hpp`, `.jllama-part-<ns>-<n>`):
       a legal output name of more than ~220 bytes fails quantize, imatrix and (after the whole run) the
       trainer with ENAMETOOLONG; on Windows the suffix can push a path past MAX_PATH. Bound the staged name.
-    - [ ] **Responses: an unknown content part type, or `input_text` without `text`, is dropped** instead
+    - [x] **Responses: an unknown content part type, or `input_text` without `text`, is dropped** instead
       of refused (upstream `convert_responses_to_chatcmpl` answers 400): `ResponsesApiSupport` keeps only
-      parts with a textual `text` or `input_image`.
-    - [ ] **`completeAsync(params, token)`: a future cancelled before its task started leaves the reusable
+      parts with a textual `text` or `input_image`. Done 2026-12-06: every part is checked per role as
+      upstream checks it (`checkContentParts`; an assistant `input_image` stays allowed);
+      `ResponsesApiSupportTest.aMessagePartOfAnotherTypeOrWithoutItsFieldIsRejectedLikeUpstream`.
+    - [x] **`completeAsync(params, token)`: a future cancelled before its task started leaves the reusable
       token cancelled** (nothing runs `complete()`'s finally); the next call with that token returns "".
+      Done 2026-12-06: `CancellableAsync` skips the work and leaves the token alone when the cancel came
+      first, and resets it when the work ends (`CancellableAsyncTest`, red before).
     - [ ] **`jllama_rpc_server_stop()` is `JLLAMA_STATUS_ERROR` in a C host of a modular build** when it is
       the first RPC call (it resolves the RPC proc before `load_backend_modules()`); the header calls it a
       no-op without a serve. Red only in the modular `c_abi` run.
+    - [ ] **Under `tool_choice` `required` or a named function, the grammar of every automatic format admits
+      text before the call** (`p.optional(p.content(p.until(tool_start)))` in
+      `common/chat-auto-parser-generator.cpp`): to "Call a tool with success set to true." CI's Qwen2.5-1.5B
+      answered with a question it repeated until its 512-token limit, so a "required" call never came
+      (2026-12-06). OpenAI's `required` means the model calls; forbidding the text would be a patch over
+      every automatic format, decided against for now (a model may preface its call by design). The Java
+      test asks for the call outright; `patches/0065` fixed the other half (two calls without
+      `parallel_tool_calls`).
     - **Where to resume (session stopped for budget, 2026-12-05):** PR bernardladenthin/java-llama.cpp#642's
-      CI was still running for the last push; check its result first (the macOS googletest archive, the
-      aarch64 shell-tool race and the Windows RPC port fix were not yet seen green in CI). Deferred from the
+      first full run (b52d2d4a, the first Java run of the branch since b12720) had the C++ jobs green (the
+      macOS googletest archive, the aarch64 shell-tool race, the Windows RPC port) and two Java failures,
+      both fixed on 2026-12-06: the named-tool test (prompt, `patches/0065`) and Chatterbox's one voice
+      past the per-voice budget on the macOS runners (budget 8 minutes; not slower than on 2026-11-23,
+      the TTS classes take about ten times as long there as on Linux). Deferred from the
       review round, in this order: E4 (free() can hang right after a load; a test seam in the worker plus a
       repeated terminate), B2 (`--spec-draft-n-max 0` with a draft aborts; refuse at load, death test), L8
       (Windows reserved slot names), the staged-output name length above, the Responses content-part
       refusal above, the doc items S5/S6/S7/C8/Jc9, then the remaining "todo-feasible" items of the review
-      (L1, C1, R2, B1, B4, O1, O2, S1, G2, F2, P3 are rated high). The review workflow's agents for
+      (L1, C1, R2, B1, B4, O1, O2, S1, G2, F2, P3 are rated high); the Responses part check and
+      `completeAsync`'s token are done (2026-12-06). The review workflow's agents for
       todo-3/todo-4 and docs-tests had not reported; rerun them on a later state rather than resuming.
     - [ ] **A one-sample soundtrack slice of a video** (`mtmd_helper_video_seq::soundtrack_slice` checks
       only `begin >= end`) reaches `mtmd_tokenize`'s assertion; `patches/0052` covers decoded files only.

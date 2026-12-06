@@ -215,6 +215,49 @@ public class ResponsesApiSupportTest {
         assertThat(e.getMessage(), containsString("file-1"));
     }
 
+    /**
+     * A content part of a message is one of the types upstream's {@code convert_responses_to_chatcmpl}
+     * reads, with the field that type carries; anything else is refused with its message. Kept only
+     * when it had a textual {@code text}, such a part was dropped, and the model answered the rest.
+     */
+    @Test
+    public void aMessagePartOfAnotherTypeOrWithoutItsFieldIsRejectedLikeUpstream() throws IOException {
+        String[][] refused = {
+            {
+                "user",
+                "{\"type\":\"text\",\"text\":\"x\"}",
+                "'type' must be one of 'input_text', 'input_image', or 'input_file'"
+            },
+            {"user", "{\"text\":\"x\"}", "'type' must be one of 'input_text', 'input_image', or 'input_file'"},
+            {"system", "{\"type\":\"output_text\",\"text\":\"x\"}", "'type' must be one of 'input_text'"},
+            {"user", "{\"type\":\"input_text\"}", "'Input text' requires 'text'"},
+            {"developer", "{\"type\":\"input_text\",\"text\":1}", "'Input text' requires 'text'"},
+            {"assistant", "{\"type\":\"summary_text\",\"text\":\"x\"}", "'type' must be one of 'output_text', 'refusal'"
+            },
+            {"assistant", "{\"type\":\"output_text\"}", "'Output text' requires 'text'"},
+            {"assistant", "{\"type\":\"refusal\",\"text\":\"no\"}", "'Refusal' requires 'refusal'"},
+        };
+        for (String[] c : refused) {
+            IllegalArgumentException e = assertThrows(
+                    IllegalArgumentException.class,
+                    () -> ResponsesApiSupport.toOpenAiChatRequest(read("{\"input\":[{\"type\":\"message\",\"role\":\""
+                            + c[0] + "\",\"content\":[" + c[1] + "]}]}")),
+                    c[0] + " " + c[1]);
+            assertThat(c[0] + " " + c[1], e.getMessage(), containsString(c[2]));
+        }
+        // the types each role takes still pass: input_text for a user, output_text, input_text and
+        // refusal for the assistant (and an image, which this translation keeps where upstream refuses)
+        JsonNode messages = ResponsesApiSupport.toOpenAiChatRequest(read("{\"input\":["
+                        + "{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"q\"}]},"
+                        + "{\"type\":\"message\",\"role\":\"assistant\",\"content\":["
+                        + "{\"type\":\"output_text\",\"text\":\"a\"},{\"type\":\"input_text\",\"text\":\"b\"},"
+                        + "{\"type\":\"refusal\",\"refusal\":\"c\"}]}]}"))
+                .path("messages");
+        assertThat(
+                messages,
+                is(read("[{\"role\":\"user\",\"content\":\"q\"},{\"role\":\"assistant\",\"content\":\"a\\nb\\nc\"}]")));
+    }
+
     @Test
     public void toolOutputPartOfAnotherTypeIsRejectedLikeUpstream() throws IOException {
         // A tool result part other than input_text / input_image was skipped, so the tool message

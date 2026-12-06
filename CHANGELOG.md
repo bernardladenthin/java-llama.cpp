@@ -1490,6 +1490,18 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **`parallel_tool_calls: false` holds for a JSON call between per-call tags** (Hermes, Qwen2.5 and every
+  template of that shape, which llama.cpp's automatic parser reads): its grammar admitted any number of
+  calls, and CI's Qwen2.5-1.5B answered `tool_choice` `required` over two tools with a call to each.
+  `patches/0065` admits one call unless parallel calls are on (the template's default when the request does
+  not say).
+- **`OpenAiCompatServer`'s `/v1/responses` refuses a content part it cannot read** with 400 and
+  upstream's message: a part of another type, `input_text` without `text`, an assistant `output_text`
+  without `text` or a `refusal` without `refusal` was dropped, and the model answered the rest.
+- **`LlamaModel.completeAsync(parameters, token)`: a future cancelled before its call started leaves
+  the token usable.** Nothing reset it, so the next call with that token returned "" at once; the call
+  is now skipped and the token left as it was, and a cancel that arrives after the call's own reset is
+  reset when the call ends.
 - **`InferenceParameters.withContinueFinalMessage` works**: llama.cpp refuses a continuation next to a
   generation prompt, which is on by default, so every chat request with it failed. The continuation setters
   now also write `add_generation_prompt: false`; `withAddGenerationPrompt(boolean)` sets it on its own.

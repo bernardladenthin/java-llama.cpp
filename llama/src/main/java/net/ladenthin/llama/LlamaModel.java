@@ -286,21 +286,9 @@ public class LlamaModel implements AutoCloseable {
      * @param token cancellation handle bound to the underlying inference loop
      * @return a future completed with whatever text was generated up to the point of stop or cancellation
      */
-    // The whenComplete return value is deliberately discarded: it is a
-    // fire-and-forget cancellation callback attached to `future`, and `future`
-    // (not the chained stage) is what the caller observes. The suppression sits
-    // on the method instead of on a local variable because the local-variable
-    // form triggered fb-contrib DLS_DEAD_LOCAL_STORE — see workspace/crossrepostatus.md
-    // "FireAndForget DLS reckoning" row for the cross-repo policy.
-    @SuppressWarnings("FutureReturnValueIgnored")
     public CompletableFuture<String> completeAsync(InferenceParameters parameters, CancellationToken token) {
-        CompletableFuture<String> future = CompletableFuture.supplyAsync(() -> complete(parameters, token));
-        future.whenComplete((result, ex) -> {
-            if (ex instanceof java.util.concurrent.CancellationException) {
-                token.cancel();
-            }
-        });
-        return future;
+        // a future cancelled before its call started skips the call and leaves the token as it was
+        return CancellableAsync.supply(() -> complete(parameters, token), token);
     }
 
     /**
