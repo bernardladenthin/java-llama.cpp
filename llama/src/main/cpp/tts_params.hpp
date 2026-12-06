@@ -151,17 +151,15 @@ enum class predefined_voice {
 }
 
 // ---------------------------------------------------------------------------
-// The language handed to the pipeline (mtmd_helper_gen_audio_inp::lang), "" for none. A model whose
-// "tts" chat template rendered the prompt (LFM3-Audio, b11941, #31257) takes the caller's value as
-// given -- its codes are "en", "de", ... and its template supplies the default -- so an empty one stays
-// empty, as upstream's /tts route and llama-tts leave it. A pipeline without such a template
-// (Qwen3-TTS) keeps this library's default "english", which it has always sent.
+// The language handed to the pipeline (mtmd_helper_gen_audio_inp::lang), "" for none: the caller's
+// value as given. A model whose "tts" chat template rendered the prompt (LFM3-Audio, b11941, #31257)
+// takes codes ("en", "de", ...) and its template supplies the default; llama.cpp takes "english" for
+// Qwen3-TTS itself, and Chatterbox Multilingual puts a language into its text only when one is given.
+// Until 2026-12-06 this library sent "english" for a pipeline without such a template, which became
+// Chatterbox Multilingual's prefix "[english]", no language code (TODO S2).
 // ---------------------------------------------------------------------------
-[[nodiscard]] inline std::string tts_pipeline_lang(bool prompt_from_template, const std::string &lang) {
-    if (!lang.empty() || prompt_from_template) {
-        return lang;
-    }
-    return "english";
+[[nodiscard]] inline std::string tts_pipeline_lang(bool /*prompt_from_template*/, const std::string &lang) {
+    return lang;
 }
 
 // ---------------------------------------------------------------------------

@@ -1496,6 +1496,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **Chatterbox Multilingual without a language speaks without a language tag**: the library passed
+  "english" to every pipeline without a `tts` template, which Chatterbox Multilingual put in front of
+  the text as "[english]", no language code it knows. An empty language now reaches the pipeline empty;
+  llama.cpp still takes "english" for Qwen3-TTS.
 - **A lookup cache whose counts reach the limit is saved again** (`--spec-type ngram-cache` with
   `-lcd`): a count at `INT32_MAX` wrapped when the run's counts were added at the model's free, and the
   save asserted on the negative count, ending the process. `patches/0073` saturates the counts.

@@ -53,8 +53,8 @@ const std::vector<std::string> &engine_voices(const tts_engine *engine);
 // (engine_supports_speaker_reference). A model with a "tts" chat template (LFM3-Audio) speaks the
 // prompt rendered from it with `text`, `lang` and `voice`, as upstream's /tts route and llama-tts do;
 // the others speak `text` itself. `lang` is the model's language (Qwen3-TTS: "english", "chinese", ...,
-// empty = "english"; LFM3-Audio: "en", "de", ..., empty = the template's default, see upstream
-// tools/tts/README.md) and `voice` a model-dependent preset (LFM3-Audio: "female", "male"), empty for
+// empty = llama.cpp's "english"; LFM3-Audio: "en", "de", ..., empty = the template's default, see
+// upstream tools/tts/README.md; Chatterbox Multilingual: "fr", ..., empty = no language tag) and `voice` a model-dependent preset (LFM3-Audio: "female", "male"), empty for
 // the model's default. `temperature` is the audio frame temperature of a pipeline that samples its
 // frames (Pocket TTS, llama.cpp b12233): negative = the model's default, 0 = greedy; the other
 // pipelines ignore it. `top_p` and `repeat_penalty` shape the backbone sampler (top-p also the code

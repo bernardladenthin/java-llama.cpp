@@ -298,8 +298,9 @@ public final class TextToSpeech implements AutoCloseable {
      *     {@code null}/empty for the model's default voice; refused by a model pair that cannot clone
      *     a voice ({@link #supportsSpeakerReference()} is {@code false}, e.g. LFM3-Audio)
      * @param language the model's language: Qwen3-TTS takes names ({@code "english"}, {@code
-     *     "chinese"}, ...; {@code null}/empty is {@code "english"}), LFM3-Audio codes ({@code "en"},
-     *     {@code "de"}, ...; {@code null}/empty is its template's default, {@code "en"})
+     *     "chinese"}, ...; for {@code null}/empty llama.cpp takes {@code "english"}), LFM3-Audio codes
+     *     ({@code "en"}, {@code "de"}, ...; {@code null}/empty is its template's default, {@code "en"}),
+     *     Chatterbox Multilingual codes ({@code "fr"}, ...; {@code null}/empty for no language tag)
      * @param voice a model-dependent voice preset, e.g. {@code "female"} (the default) or {@code
      *     "male"} for LFM3-Audio, or {@code null}/empty for the model's default
      * @param maxFrames cap on generated audio frames (longer = longer audio)

@@ -10407,7 +10407,7 @@ TEST_F(CApiQwen3Tts, TheLanguageIsATokenOfThePromptAndAnUnknownOneFails) {
     ASSERT_EQ(speak("hello world", &english, 10, 7, "english"), JLLAMA_STATUS_OK) << jllama_last_error();
     ASSERT_EQ(speak("hello world", &en, 10, 7, "en"), JLLAMA_STATUS_OK) << jllama_last_error();
     ASSERT_EQ(speak("hello world", &german, 10, 7, "de"), JLLAMA_STATUS_OK) << jllama_last_error();
-    EXPECT_EQ(own, english) << "without a language this library sends \"english\"";
+    EXPECT_EQ(own, english) << "without a language llama.cpp takes \"english\"";
     EXPECT_EQ(en, english) << "llama.cpp maps the code to the name";
     EXPECT_NE(german, english) << "another <|codec_language_*|> token in the prompt";
     // a language the vocabulary has no token for fails in set_input; llama.cpp's /tts answers a

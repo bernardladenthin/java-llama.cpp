@@ -145,8 +145,11 @@ TEST(TtsPipelineLang, AnExplicitLanguageIsPassedAsGiven) {
     EXPECT_EQ(jllama_tts::tts_pipeline_lang(true, "de"), "de");
 }
 
-TEST(TtsPipelineLang, WithoutATtsTemplateAnEmptyLanguageIsEnglish) {
-    EXPECT_EQ(jllama_tts::tts_pipeline_lang(false, ""), "english");
+// Without a template an empty language stays empty too: llama.cpp takes "english" for Qwen3-TTS itself
+// (mtmd-helper-gen.cpp), and Chatterbox Multilingual puts a language into its text only when one is
+// given -- this library's "english" became the prefix "[english]", which is no language code (TODO S2).
+TEST(TtsPipelineLang, WithoutATtsTemplateAnEmptyLanguageStaysEmptyForTheModelToChoose) {
+    EXPECT_EQ(jllama_tts::tts_pipeline_lang(false, ""), "");
 }
 
 TEST(TtsPipelineLang, WithATtsTemplateAnEmptyLanguageStaysEmpty) {
