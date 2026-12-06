@@ -1547,6 +1547,16 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   the connection open (the pool is unbounded), and 15 MB of empty objects became a Jackson tree of about
   500 MB. A body read that takes longer than `readTimeoutMillis` (one minute) ends the connection, and a
   body of more than two million JSON tokens is answered with 413.
+- **An RPC server that accepts the connection and never answers no longer hangs the process's loads**:
+  the load that names it fails after 10 seconds (`GGML_RPC_HELLO_TIMEOUT_MS`, `patches/0070`), and other
+  loads no longer wait for it (the registration connects outside the RPC registry's lock).
+- **An HTTP request that cannot wake a sleeping model ends with a server error instead of the process**:
+  with `--sleep-idle-seconds`, a model file moved while the model slept ended the JVM at the next request
+  to an attached or classic `NativeServer` (`patches/0071`); the server stays asleep, answers 500, and
+  the next request tries again.
+- **An interrupt or close ends a batch of embeddings or rerank results that keep coming**: such a batch
+  ran to its end after `jllama_model_interrupt` / `LlamaModel.close()` and answered OK; it is cut at the
+  next result now.
 - **A ubatch too small for a draft's recurrent-state rollback fails the load instead of the process**:
   Qwen3.5, Inkling 2 and the other models that roll their state back for a rejected MTP, EAGLE-3 or DFlash
   draft keep the draft length + 1 tokens of a sequence in one ubatch, and llama.cpp asserted that at the

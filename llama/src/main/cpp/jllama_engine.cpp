@@ -255,13 +255,45 @@ template <typename F> auto naming_vocabulary_gaps(F &&tokenization) -> decltype(
     }
 }
 
+// server_response_reader::wait_for_all, cut at the next result once free() or jllama_model_interrupt
+// set closing: upstream's asks its should_stop only after a poll without a result, so a batch whose
+// results kept coming (embeddings or rerank over many inputs) ran to its end after an interrupt and
+// answered OK (TODO E2). The reader's destructor cancels what is left.
+server_response_reader::batch_response wait_for_all_results(jllama_context *jctx, server_response_reader &rd) {
+    server_response_reader::batch_response br;
+    br.results.resize(rd.id_tasks.size());
+    const auto closing = [jctx] { return jctx->closing.load(); };
+    while (rd.has_next()) {
+        if (closing()) {
+            br.is_terminated = true;
+            return br;
+        }
+        server_task_result_ptr res = rd.next(closing);
+        if (res == nullptr) {
+            br.is_terminated = true;
+            return br;
+        }
+        if (res->is_error()) {
+            br.error = std::move(res);
+            return br;
+        }
+        const size_t idx = res->index;
+        if (idx >= br.results.size() || br.results[idx] != nullptr) {
+            throw std::runtime_error("the server answered a result twice or out of range (index " +
+                                     std::to_string(idx) + ")");
+        }
+        br.results[idx] = std::move(res);
+    }
+    return br;
+}
+
 // The batch completed without a task-level error, or this throws.
 void require_batch_ok(const server_response_reader::batch_response &br) {
     if (br.error) {
         throw_result_error(br.error);
     }
     if (br.is_terminated) {
-        // wait_for_all was cut short because free() set closing: the results vector is only
+        // wait_for_all_results was cut short because free() set closing: the results vector is only
         // partially filled (null entries), so don't dereference it -- unwind cleanly instead.
         throw jllama_interrupted("inference interrupted by close()");
     }
@@ -797,9 +829,8 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
         // worker inside it, and the server example's parse downloads nothing (common_params_parse_ex
         // leaves that to the load) and connects to no RPC server (see above), so it is short. It
         // registers LLAMA_ARG_RPC's servers again (answered from ggml-rpc's cache), so it holds the RPC
-        // registry's mutex too -- taken first, so that a parse waiting for another load's connect
-        // (rpc::register_requested_servers holds the mutex while it connects) does not hold the log lock
-        // meanwhile.
+        // registry's mutex too -- taken first, before the log lock. No load connects to a server while it
+        // holds that mutex (rpc::register_server, TODO R2).
         std::lock_guard<std::recursive_mutex> registry(jllama::rpc::registry_mutex());
         std::lock_guard<std::mutex> log_lock(g_common_log_mutex);
         {
@@ -1022,7 +1053,7 @@ void interrupt(jllama_context *jctx) noexcept {
         return;
     }
     // Signal teardown to any in-flight reader. The streaming / blocking should_stop lambdas observe
-    // this and make next()/wait_for_all() return within one poll (~1s), so the in-flight call
+    // this and make next() return within one poll (~1s; a batch at its next result), so the in-flight call
     // unwinds and releases its user reference -- otherwise the reader would poll forever (the
     // worker only stops the task queue, not the results queue) and free() would hang.
     jctx->closing.store(true, std::memory_order_release);
@@ -1368,14 +1399,14 @@ std::vector<server_task_result_ptr> blocking_completion(jllama_context *jctx, co
     apply_raw_chat_sampling(task, raw_chat);
     task.params.res_type = res_type;
     // A blocking call answers the whole result. With the body's "stream": true the server sends it
-    // in chunks, all with index 0, and wait_for_all ends the process at the second one
+    // in chunks, all with index 0, and upstream's wait_for_all ended the process at the second one
     // (GGML_ASSERT "duplicate result received") -- a raw JSON body reaches this path as it is.
     task.params.stream = false;
     name_completion_task(task, meta);
     std::vector<server_task> tasks;
     tasks.push_back(std::move(task));
     wake_and_post(jctx, rd, std::move(tasks), session);
-    auto br = rd.wait_for_all([jctx] { return jctx->closing.load(); });
+    auto br = wait_for_all_results(jctx, rd);
     require_batch_ok(br);
     return std::move(br.results);
 }
@@ -1904,7 +1935,7 @@ std::vector<float> embed(jllama_context *jctx, const std::string &prompt) {
     task.tokens = server_tokens(tokens, false);
     task.index = 0;
     wake_and_post(jctx, rd, std::move(task));
-    auto br = rd.wait_for_all([jctx] { return jctx->closing.load(); });
+    auto br = wait_for_all_results(jctx, rd);
     require_batch_ok(br);
     if (br.results.empty()) {
         throw std::runtime_error("embedding result is empty");
@@ -1970,7 +2001,7 @@ std::string embeddings(jllama_context *jctx, const std::string &body_text, bool 
                                            res_type));
     }
     wake_and_post(jctx, rd, std::move(tasks));
-    auto br = rd.wait_for_all([jctx] { return jctx->closing.load(); });
+    auto br = wait_for_all_results(jctx, rd);
     require_batch_ok(br);
     json responses = json::array();
     for (const auto &result : br.results) {
@@ -2003,7 +2034,7 @@ std::string rerank(jllama_context *jctx, const std::string &query, const std::ve
                                            static_cast<int>(i), TASK_RESPONSE_TYPE_NONE));
     }
     wake_and_post(jctx, rd, std::move(tasks));
-    auto br = rd.wait_for_all([jctx] { return jctx->closing.load(); });
+    auto br = wait_for_all_results(jctx, rd);
     require_batch_ok(br);
     // rerank_results_to_json throws std::invalid_argument on a malformed/out-of-range result index:
     // a broken result, not the caller's fault.

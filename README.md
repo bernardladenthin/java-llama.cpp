@@ -1566,7 +1566,9 @@ also interrupts peer setup when the other server is absent or has not completed 
 What to know:
 
 - **An unreachable server fails the load** with a `LlamaException` naming it, instead of reaching
-  llama.cpp. A server that disappears **after** the model loaded still terminates the process —
+  llama.cpp. So does a server that accepts the connection and never answers, after 10 seconds
+  (`GGML_RPC_HELLO_TIMEOUT_MS` in the environment, milliseconds, 0 for no bound); other loads of the
+  process do not wait for it. A server that disappears **after** the model loaded still terminates the process —
   llama.cpp has no error path for a device lost mid-inference.
 - **One `RpcServer` per process.** A second `start` while one runs throws `IllegalStateException`.
 - **Endpoints are IPv4 addresses or host names** (`host:port`); llama.cpp's RPC transport has no
@@ -1585,10 +1587,10 @@ What to know:
   loads the same model again sends the large tensors only once.
 - **Choose the served devices when the default is wrong.** `RpcServer.startLocal(port, threads,
   cacheDir, Arrays.asList("CPU"))` (or `--device CPU` on the command line; names as llama.cpp
-  prints them, e.g. `CUDA0`, `Vulkan1`, `MTL0`) replaces the default of every accelerator. It
-  matters because llama.cpp's RPC client treats every operation as supported by the remote device:
-  a served GPU that cannot run one terminates the server process on the first graph that needs it.
-  The paravirtual GPU of a macOS virtual machine is such a device — serve `CPU` there.
+  prints them, e.g. `CUDA0`, `Vulkan1`, `MTL0`) replaces the default of every accelerator. Since
+  llama.cpp b12931 the client asks the server which operations a served device runs and keeps the
+  others on its own devices; before it, a served GPU that could not run one terminated the server
+  process (the paravirtual GPU of a macOS virtual machine), and serving `CPU` was the way around.
 
 ### LangChain4j integration
 

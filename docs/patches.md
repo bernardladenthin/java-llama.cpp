@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**57 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**59 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -79,6 +79,8 @@ match a binary to this page.
 | 0067 | [`0067-llama-hyperparameters-out-of-range-fail-the-load.patch`](#0067-llama-hyperparameters-out-of-range-fail-the-loadpatch) | llama : hyperparameters out of range fail the load instead of the process | 1 | 2 |
 | 0068 | [`0068-server-a-slot-file-is-written-under-a-name-of-its-own-and-renamed.patch`](#0068-server-a-slot-file-is-written-under-a-name-of-its-own-and-renamedpatch) | server : a slot file is written under a name of its own and renamed over the target | 1 | 2 |
 | 0069 | [`0069-llama-a-ubatch-too-small-for-a-drafts-rollback-fails-the-context.patch`](#0069-llama-a-ubatch-too-small-for-a-drafts-rollback-fails-the-contextpatch) | llama : a ubatch too small for a draft's rollback fails the context, not the process | 1 | 1 |
+| 0070 | [`0070-ggml-rpc-the-clients-handshake-has-a-deadline.patch`](#0070-ggml-rpc-the-clients-handshake-has-a-deadlinepatch) | ggml-rpc : the client's handshake has a deadline | 3 | 5 |
+| 0071 | [`0071-server-a-model-that-cannot-be-loaded-again-after-sleeping-keeps-the-server-asleep.patch`](#0071-server-a-model-that-cannot-be-loaded-again-after-sleeping-keeps-the-server-asleeppatch) | server : a model that cannot be loaded again after sleeping keeps the server asleep, not the process down | 3 | 6 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -2306,4 +2308,62 @@ n_ubatch, then -ub 8 loads and drafts), an abort of the test process without the
 
 Drop-check on every bump: read the n_ubatch lines of llama_context's constructor and split_equal() -- once a
 ubatch that cannot hold the rollback is refused or split another way, drop the patch.
+```
+
+## 0070-ggml-rpc-the-clients-handshake-has-a-deadline.patch
+
+**Files (3):** `ggml/src/ggml-rpc/transport.h`, `ggml/src/ggml-rpc/transport.cpp`, `ggml/src/ggml-rpc/ggml-rpc.cpp`
+
+The patch's own header, verbatim:
+
+```text
+ggml-rpc : the client's handshake has a deadline
+
+rpc_dispatcher::start() connects to a server and waits for the answer to its HELLO with a blocking
+recv() and no deadline, and get_dispatcher() calls it under its static lock, as
+ggml_backend_rpc_add_server() calls get_dispatcher() under its own: a server that accepts the
+connection and never answers (a hung rpc-server, or another program listening on the port) held
+the registering thread for ever, and with it every later registration and every dispatcher lookup
+of the process -- every RPC command of every model. The client now bounds the handshake with a
+receive timeout on the socket (GGML_RPC_HELLO_TIMEOUT_MS, default 10000, 0 for no bound), lifted
+again before the first command, whose answer may take as long as the server computes; a handshake
+that times out fails the start as an unreachable server does. The connect itself is not bounded
+(an address that drops the SYN waits for the kernel's connect timeout).
+
+Guard in java-llama.cpp's src/test/cpp/: CApiRpc.AnRpcServerThatNeverAnswersFailsTheLoadInTimeAndHoldsNoOtherLoad
+(test_c_api.cpp, POSIX: a listener that accepts and stays silent; the load with --rpc to it fails
+after the deadline, naming the endpoint, while another load of the process completes; without the
+patch the load never returned), with GGML_RPC_HELLO_TIMEOUT_MS 6000.
+
+Drop-check on every bump: read rpc_dispatcher::start() -- once the HELLO exchange has a deadline of
+its own, drop the patch (and the deadline this project documents).
+```
+
+## 0071-server-a-model-that-cannot-be-loaded-again-after-sleeping-keeps-the-server-asleep.patch
+
+**Files (3):** `tools/server/server-queue.h`, `tools/server/server-queue.cpp`, `tools/server/server-context.cpp`
+
+The patch's own header, verbatim:
+
+```text
+server : a model that cannot be loaded again after sleeping keeps the server asleep, not the process down
+
+With --sleep-idle-seconds the server frees its model when idle and loads it again for the next request
+(handle_sleeping_state), and it ended the process when that load failed (GGML_ABORT "failed to reload
+model after sleeping"): for an embedding host -- a JVM serving a model through an attached or classic
+NativeServer -- a model file moved or deleted while the model slept took the host down with the next
+HTTP request. The callback now frees what the failed load left (destroy()) and tells the queue
+(server_queue::fail_wake()), which stays in the sleeping state and refuses the callers waiting in
+wait_until_no_sleep() with std::runtime_error ("the model could not be loaded again after sleeping");
+a route answers that as a server error (500), and the next request tries the wake again. A caller still
+waiting when the queue terminates is refused too ("the server is stopping"; it waited for ever before).
+
+Guard in java-llama.cpp's src/test/cpp/: CApiSleep.AnHttpRequestThatCannotWakeTheModelIsAServerErrorAndTheModelAnswersWhenItIsBack
+(test_c_api.cpp: an attached server over the random model with --sleep-idle-seconds 1, the file moved
+while it sleeps: two requests are 500, then the file is back and the answer is the one before the
+sleep), an abort of the test process without the patch.
+
+Drop-check on every bump: read handle_sleeping_state() in tools/server/server-context.cpp and the sleep
+branch of server_queue::start_loop() -- once a failed reload no longer aborts, drop the patch and keep the
+test.
 ```

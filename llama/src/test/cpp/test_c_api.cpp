@@ -8019,6 +8019,54 @@ TEST(CApiInterrupt, AnInterruptEndsAStreamInFlightAndRefusesANewOne) {
 }
 
 #ifndef __ANDROID__
+TEST(CApiInterrupt, AnInterruptEndsABatchWhoseResultsKeepComing) {
+    // A blocking call over several inputs (embeddings, rerank) waits for their results one after the
+    // other, and upstream's wait asks whether to stop only after a second without a result: a batch whose
+    // results kept coming ran to its end after the interrupt, and answered OK (TODO E2). The engine checks
+    // the interrupt before every result now. The batch is made long enough to be interrupted in.
+    const std::string path = write_tiny_bert_gguf(false, 2 /* LLAMA_POOLING_TYPE_CLS */);
+    ASSERT_FALSE(path.empty());
+    std::string body;
+    std::chrono::milliseconds whole{0};
+    {
+        jllama_model *model = load_tiny(path, {"--embedding"});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        for (int n = 64; n <= 65536 && whole < std::chrono::milliseconds(1500); n *= 2) {
+            json inputs = json::array();
+            for (int i = 0; i < n; ++i) {
+                inputs.push_back("hello there world " + std::to_string(i));
+            }
+            body = json{{"content", inputs}}.dump();
+            Owned out;
+            const auto started = std::chrono::steady_clock::now();
+            ASSERT_EQ(jllama_embeddings(model, body.c_str(), false, &out.s), JLLAMA_STATUS_OK) << jllama_last_error();
+            whole = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+        }
+        jllama_model_free(model);
+    }
+    ASSERT_GE(whole, std::chrono::milliseconds(1500)) << "no batch took long enough to be interrupted";
+    jllama_model *model = load_tiny(path, {"--embedding"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    std::atomic<int> status{-1};
+    std::thread caller([model, &body, &status]() {
+        Owned out;
+        status.store(jllama_embeddings(model, body.c_str(), false, &out.s));
+    });
+    std::this_thread::sleep_for(whole / 4);
+    EXPECT_EQ(status.load(), -1) << "the batch ended before the interrupt";
+    const auto interrupted = std::chrono::steady_clock::now();
+    jllama_model_interrupt(model);
+    caller.join();
+    const auto after = std::chrono::steady_clock::now() - interrupted;
+    EXPECT_EQ(status.load(), JLLAMA_STATUS_INTERRUPTED);
+    EXPECT_LT(after, whole / 4) << "the batch went on for "
+                                << std::chrono::duration_cast<std::chrono::milliseconds>(after).count()
+                                << " ms after the interrupt (the whole batch: " << whole.count() << " ms)";
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiInterrupt, AnInterruptedModelAttachesNoServer) {
     // An attached server holds a user reference of the model for its worker's lifetime, and the
     // model's free() waits for every user: an attach after jllama_model_interrupt started a server the
@@ -9501,6 +9549,99 @@ TEST(CApiRpc, ALoadWithASlowRpcServerDoesNotHoldTheLogLockWhileItConnects) {
     }
 #endif
     server.reset();
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiRpc, AnRpcServerThatNeverAnswersFailsTheLoadInTimeAndHoldsNoOtherLoad) {
+    // A server that accepts the connection and never answers HELLO (a hung rpc-server, or something else
+    // listening on the port) held the load that registered it for ever: ggml-rpc waited for the answer
+    // without a deadline, and rpc_support.hpp held its registry mutex meanwhile, which every load takes to
+    // pin its devices -- so every other load of the process waited too (TODO R2). patches/0070 bounds the
+    // handshake (GGML_RPC_HELLO_TIMEOUT_MS), and the registration connects outside the mutex. In a child
+    // process: a hang fails the test instead of the run.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-rpc-silent");
+    ASSERT_FALSE(path.empty());
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    EXPECT_EXIT(
+        {
+            std::thread([]() {
+                std::this_thread::sleep_for(std::chrono::seconds(60));
+                std::fprintf(stderr, "the scenario did not end\n");
+                std::fflush(stderr);
+                std::_Exit(5);
+            }).detach();
+            constexpr int hello_timeout_ms = 6000;
+            setenv("GGML_RPC_HELLO_TIMEOUT_MS", std::to_string(hello_timeout_ms).c_str(), 1);
+            // accepts every connection and keeps it open without a word
+            const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            socklen_t len = sizeof(addr);
+            if (listener < 0 || ::bind(listener, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 ||
+                ::listen(listener, 16) != 0 ||
+                ::getsockname(listener, reinterpret_cast<sockaddr *>(&addr), &len) != 0) {
+                std::_Exit(2);
+            }
+            std::atomic<int> accepted{0};
+            std::thread([listener, &accepted]() {
+                for (;;) {
+                    const int client = ::accept(listener, nullptr, nullptr);
+                    if (client >= 0) {
+                        accepted++;
+                    }
+                }
+            }).detach();
+            const std::string endpoint = "127.0.0.1:" + std::to_string(ntohs(addr.sin_port));
+            std::atomic<bool> silent_done{false};
+            std::atomic<int> silent_status{-1};
+            std::string silent_error;
+            const auto started = std::chrono::steady_clock::now();
+            std::thread silent([&]() {
+                jllama_model *model = load_tiny(path, {"--rpc", endpoint});
+                silent_status = model == nullptr ? JLLAMA_STATUS_ERROR : JLLAMA_STATUS_OK;
+                silent_error = jllama_last_error();
+                jllama_model_free(model);
+                silent_done = true;
+            });
+            while (accepted.load() == 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(200)); // the HELLO is sent and unanswered
+            // another load, without --rpc: it pins its devices under the registry mutex
+            jllama_model *other = load_tiny(path, {});
+            const bool other_loaded = other != nullptr;
+            const bool other_before_the_silent_one = !silent_done.load();
+            if (other_loaded) {
+                Owned completion;
+                if (jllama_completions(other, R"({"prompt":"Hello","n_predict":2,"temperature":0})", &completion.s) !=
+                    JLLAMA_STATUS_OK) {
+                    std::fprintf(stderr, "the other model did not answer: %s\n", jllama_last_error());
+                    std::_Exit(3);
+                }
+            }
+            jllama_model_free(other);
+            silent.join();
+            const auto took = std::chrono::steady_clock::now() - started;
+            if (!other_loaded || !other_before_the_silent_one) {
+                std::fprintf(stderr, "the other load %s\n",
+                             other_loaded ? "waited for the silent server's registration" : "failed");
+                std::_Exit(4);
+            }
+            if (silent_status.load() != JLLAMA_STATUS_ERROR || silent_error.find(endpoint) == std::string::npos) {
+                std::fprintf(stderr, "the silent server's load: %d, %s\n", silent_status.load(), silent_error.c_str());
+                std::_Exit(6);
+            }
+            if (took < std::chrono::milliseconds(hello_timeout_ms - 500) || took > std::chrono::seconds(40)) {
+                std::fprintf(
+                    stderr, "the silent server's load took %lld ms\n",
+                    static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(took).count()));
+                std::_Exit(7);
+            }
+            std::_Exit(0);
+        },
+        ::testing::ExitedWithCode(0), "");
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -20081,6 +20222,66 @@ TEST(CApiSleep, ASleepingModelWhoseFileIsGoneIsNotWokenAndAnswersWhenItIsBack) {
     jllama_model_free(model);
     std::remove(path.c_str());
 }
+
+#ifdef JLLAMA_HAS_NATIVE_SERVER
+TEST(CApiSleep, AnHttpRequestThatCannotWakeTheModelIsAServerErrorAndTheModelAnswersWhenItIsBack) {
+    // The routes of an attached (or classic) server wake a sleeping model through the server's own queue,
+    // past the engine's check of the model's files, and upstream ended the process when the model could
+    // not be loaded again (GGML_ABORT "failed to reload model after sleeping", TODO P3). patches/0071
+    // keeps the server asleep and refuses the request (HTTP 500); the next request tries again.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-sleep-moved-http");
+    ASSERT_FALSE(path.empty());
+    struct Sleeps {
+        std::atomic<int> n{0};
+    } sleeps;
+    ASSERT_EQ(jllama_set_log_callback(
+                  [](int, const char *text, void *user) {
+                      if (std::string(text).find("server is entering sleeping state") != std::string::npos) {
+                          static_cast<Sleeps *>(user)->n++;
+                      }
+                  },
+                  &sleeps),
+              JLLAMA_STATUS_OK);
+    struct LogCallbackReset {
+        ~LogCallbackReset() { jllama_set_log_callback(nullptr, nullptr); }
+    } log_callback_reset;
+    jllama_model *model = load_tiny(path, {"--sleep-idle-seconds", "1"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    {
+        AttachedServer attached(model);
+        ASSERT_NE(attached.server, nullptr);
+        httplib::Client client("127.0.0.1", attached.port);
+        client.set_read_timeout(60, 0);
+        const std::string body = R"({"prompt":"Hello there","temperature":0,"n_predict":8,"cache_prompt":false})";
+        const auto first = client.Post("/completion", body, "application/json");
+        ASSERT_TRUE(first);
+        ASSERT_EQ(first->status, 200) << first->body;
+        const std::string expected = json::parse(first->body).at("content").get<std::string>();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (sleeps.n.load() < 1 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        ASSERT_GE(sleeps.n.load(), 1);
+        const std::string moved = path + ".moved";
+        std::filesystem::rename(path, moved);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            SCOPED_TRACE(attempt == 0 ? "the first request" : "the next request tries again");
+            const auto refused = client.Post("/completion", body, "application/json");
+            ASSERT_TRUE(refused) << "the server did not answer";
+            EXPECT_EQ(refused->status, 500) << refused->body;
+            EXPECT_NE(refused->body.find("could not be loaded again"), std::string::npos) << refused->body;
+        }
+        EXPECT_EQ(sleeps.n.load(), 1) << "the server woke";
+        std::filesystem::rename(moved, path);
+        const auto back = client.Post("/completion", body, "application/json");
+        ASSERT_TRUE(back);
+        ASSERT_EQ(back->status, 200) << back->body;
+        EXPECT_EQ(json::parse(back->body).at("content").get<std::string>(), expected);
+    }
+    jllama_model_free(model);
+    std::remove(path.c_str());
+}
+#endif
 
 TEST_F(CApiZonos3, AnEmptyTextIsTheCallersMistake) {
     // upstream's /tts refuses an empty input (400); the pipelines answered one, and a text of spaces,
