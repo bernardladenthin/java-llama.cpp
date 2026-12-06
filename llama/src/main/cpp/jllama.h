@@ -74,7 +74,7 @@ JNIEXPORT void JNICALL Java_net_ladenthin_llama_LlamaModel_loadModel(JNIEnv *, j
 /*
  * Class:     net_ladenthin_llama_LlamaModel
  * Method:    loadModelWithProgress
- * Signature: ([Ljava/lang/String;Lnet/ladenthin/llama/LoadProgressCallback;)V
+ * Signature: ([Ljava/lang/String;Lnet/ladenthin/llama/callback/LoadProgressCallback;)V
  */
 JNIEXPORT void JNICALL Java_net_ladenthin_llama_LlamaModel_loadModelWithProgress(JNIEnv *, jobject, jobjectArray, jobject);
 
@@ -144,7 +144,7 @@ JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_handleSystemOne(JN
 /*
  * Class:     net_ladenthin_llama_LlamaModel
  * Method:    applyTemplate
- * Signature: (Ljava/lang/String;)Ljava/lang/String;;
+ * Signature: (Ljava/lang/String;)Ljava/lang/String;
  */
 JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_applyTemplate(JNIEnv *, jobject, jstring);
 
@@ -162,26 +162,81 @@ JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_handleChatCompleti
  */
 JNIEXPORT jint JNICALL Java_net_ladenthin_llama_LlamaModel_requestChatCompletion(JNIEnv *, jobject, jstring);
 
+/*
+ * Class:     net_ladenthin_llama_LlamaModel
+ * Method:    requestChatCompletionStream
+ * Signature: (Ljava/lang/String;)I
+ */
 JNIEXPORT jint JNICALL Java_net_ladenthin_llama_LlamaModel_requestChatCompletionStream(JNIEnv *, jobject, jstring);
 
+/*
+ * Class:     net_ladenthin_llama_LlamaModel
+ * Method:    requestCompletionOaiStream
+ * Signature: (Ljava/lang/String;)I
+ */
 JNIEXPORT jint JNICALL Java_net_ladenthin_llama_LlamaModel_requestCompletionOaiStream(JNIEnv *, jobject, jstring);
 
+/*
+ * Class:     net_ladenthin_llama_LlamaModel
+ * Method:    receiveChatCompletionChunk
+ * Signature: (I)Ljava/lang/String;
+ */
 JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_receiveChatCompletionChunk(JNIEnv *, jobject, jint);
 
+/*
+ * Class:     net_ladenthin_llama_LlamaModel
+ * Method:    handleCompletions
+ * Signature: (Ljava/lang/String;)Ljava/lang/String;
+ */
 JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_handleCompletions(JNIEnv *, jobject, jstring);
 
+/*
+ * Class:     net_ladenthin_llama_LlamaModel
+ * Method:    handleCompletionsOai
+ * Signature: (Ljava/lang/String;)Ljava/lang/String;
+ */
 JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_handleCompletionsOai(JNIEnv *, jobject, jstring);
 
+/*
+ * Class:     net_ladenthin_llama_LlamaModel
+ * Method:    handleInfill
+ * Signature: (Ljava/lang/String;)Ljava/lang/String;
+ */
 JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_handleInfill(JNIEnv *, jobject, jstring);
 
+/*
+ * Class:     net_ladenthin_llama_LlamaModel
+ * Method:    handleEmbeddings
+ * Signature: (Ljava/lang/String;Z)Ljava/lang/String;
+ */
 JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_handleEmbeddings(JNIEnv *, jobject, jstring, jboolean);
 
+/*
+ * Class:     net_ladenthin_llama_LlamaModel
+ * Method:    handleTokenize
+ * Signature: (Ljava/lang/String;ZZ)Ljava/lang/String;
+ */
 JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_handleTokenize(JNIEnv *, jobject, jstring, jboolean, jboolean);
 
+/*
+ * Class:     net_ladenthin_llama_LlamaModel
+ * Method:    handleDetokenize
+ * Signature: ([I)Ljava/lang/String;
+ */
 JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_handleDetokenize(JNIEnv *, jobject, jintArray);
 
+/*
+ * Class:     net_ladenthin_llama_LlamaModel
+ * Method:    handleSlotAction
+ * Signature: (IILjava/lang/String;)Ljava/lang/String;
+ */
 JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_handleSlotAction(JNIEnv *, jobject, jint, jint, jstring);
 
+/*
+ * Class:     net_ladenthin_llama_LlamaModel
+ * Method:    configureParallelInference
+ * Signature: (Ljava/lang/String;)Z
+ */
 JNIEXPORT jboolean JNICALL Java_net_ladenthin_llama_LlamaModel_configureParallelInference(JNIEnv *, jobject, jstring);
 
 /*

@@ -2798,7 +2798,9 @@ manually -- nothing regenerates it, `mvn compile` included, whatever older notes
 is what gives the `LlamaModel` entry points in `jllama.cpp` their C linkage (they are not inside an
 `extern "C"` block there). A method missing from it compiles and links, but under its C++-mangled
 name, so the JVM cannot find it and the first call throws `UnsatisfiedLinkError`. Caught this way
-for `handleSystemOne` at the b11361 bump, before the first build.
+for `handleSystemOne` at the b11361 bump, before the first build. `JniHeaderTest` (model-free) holds
+the header to the class: a declaration per native method of `LlamaModel`, none for a removed one, and
+each comment block's signature equal to the method's JNI descriptor.
 
 ### Parameter Flow
 Java parameters are serialized to JSON strings and passed to native code, which deserializes them using nlohmann/json. This avoids complex JNI field mapping for the many llama.cpp parameters.
