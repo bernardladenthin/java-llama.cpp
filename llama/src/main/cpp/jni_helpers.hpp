@@ -11,10 +11,10 @@
 //   Layer A — JNI handle management:
 //     get_jllama_context_impl, acquire_jllama_context_impl (the Java-handle side of the
 //     user-reference protocol whose JNI-free half is jllama_context.hpp),
-//     require_json_field_impl, jint_array_to_tokens_impl
+//     jint_array_to_tokens_impl
 //
 //   Layer B — JNI + server orchestration:
-//     utf8_to_jstring_impl, json_to_jstring_impl, results_to_jstring_impl,
+//     utf8_to_jstring_impl, json_to_jstring_impl,
 //     embedding_to_jfloat_array_impl, tokens_to_jint_array_impl
 //
 // Pure JSON transforms (no JNI, no llama state) live in json_helpers.hpp,
@@ -97,30 +97,6 @@ extern std::mutex g_ctx_mutex;
     auto *jctx = reinterpret_cast<jllama_context *>(handle); // NOLINT(*-no-int-to-ptr)
     jctx->users.fetch_add(1, std::memory_order_relaxed);
     return jctx;
-}
-
-// ---------------------------------------------------------------------------
-// require_json_field_impl
-//
-// Checks that `data` contains the given key.  Returns true if present.
-// On missing key: throws "<field> is required" via JNI and returns false.
-//
-// Templated on the JSON type so the upstream `json` alias binds directly.  Since llama.cpp
-// b10585 (upstream #27511) that alias is `common_json`, not `nlohmann::ordered_json`, and a
-// non-template `const nlohmann::json &` parameter would still COMPILE for it — silently, via
-// common_json::operator std::string() feeding nlohmann's string-constructible converting
-// constructor — turning the presence check into a `json::type_error 302` thrown out of the JNI
-// frame.  Keep this a template.
-// ---------------------------------------------------------------------------
-template <typename JsonT>
-[[nodiscard]] inline bool require_json_field_impl(JNIEnv *env, const JsonT &data, const char *field,
-                                                  jclass error_class) {
-    if (data.contains(field)) {
-        return true;
-    }
-    const std::string msg = std::string("\"") + field + "\" is required";
-    env->ThrowNew(error_class, msg.c_str());
-    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -267,19 +243,6 @@ template <typename Fn> auto jni_guard_impl(JNIEnv *env, jclass exception_class, 
 [[nodiscard]] inline jstring json_to_jstring_impl(JNIEnv *env, const json &j, jclass string_class,
                                                   jmethodID string_init_bytes_charset, jobject charset_name) {
     return utf8_to_jstring_impl(env, safe_json_to_str(j), string_class, string_init_bytes_charset, charset_name);
-}
-
-// ---------------------------------------------------------------------------
-// results_to_jstring_impl
-//
-// Serialises a vector of task results to a jstring by delegating JSON
-// construction to results_to_json (json_helpers.hpp) and serialisation to
-// json_to_jstring_impl.
-// ---------------------------------------------------------------------------
-[[nodiscard]] inline jstring results_to_jstring_impl(JNIEnv *env, const std::vector<server_task_result_ptr> &results,
-                                                     jclass string_class, jmethodID string_init_bytes_charset,
-                                                     jobject charset_name) {
-    return json_to_jstring_impl(env, results_to_json(results), string_class, string_init_bytes_charset, charset_name);
 }
 
 // ---------------------------------------------------------------------------

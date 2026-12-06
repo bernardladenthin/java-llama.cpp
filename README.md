@@ -459,7 +459,12 @@ fails to load is reported on stderr and the next place is tried; on Android,
   This is the "natives outside Maven" path, see the next section.
 - **java.library.path**: every entry of the JVM's library path is tried as a natives directory
   (`System.out.println(System.getProperty("java.library.path"))` prints them). Use this to install
-  the natives as system libraries.
+  the natives as system libraries. Mind what the default holds: on Windows the JVM puts every `PATH`
+  directory and the current directory (`.`) into it, on Linux `LD_LIBRARY_PATH`, so a `jllama.dll` /
+  `libjllama.so` in one of those wins over the natives jars -- one somebody else could write there is
+  loaded into your process. Where that matters, start the JVM with an explicit
+  `-Djava.library.path=` (empty, or directories only you can write) or name the natives directory with
+  `net.ladenthin.llama.lib.path`.
 - The **natives jars** on the classpath: the library directory of your platform plus every GPU
   module directory found, extracted into the temp directory and loaded from there, as described in
   [Choosing the natives jars](#choosing-the-natives-jars).

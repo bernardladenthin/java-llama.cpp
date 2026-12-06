@@ -53,13 +53,6 @@ JavaVM *g_vm = nullptr;
 // classes
 jclass c_standard_charsets = nullptr;
 jclass c_string = nullptr;
-jclass c_hash_map = nullptr;
-jclass c_map = nullptr;
-jclass c_set = nullptr;
-jclass c_entry = nullptr;
-jclass c_iterator = nullptr;
-jclass c_integer = nullptr;
-jclass c_float = nullptr;
 jclass c_biconsumer = nullptr;
 jclass c_llama_error = nullptr;
 jclass c_llama_invalid_request = nullptr;
@@ -68,9 +61,6 @@ jclass c_log_format = nullptr;
 jclass c_error_oom = nullptr;
 
 // constructors
-jmethodID cc_hash_map = nullptr;
-jmethodID cc_integer = nullptr;
-jmethodID cc_float = nullptr;
 // String(byte[], String charsetName) — the standard-UTF-8-safe way to build a
 // Java String from native bytes (NewStringUTF expects Modified UTF-8 and is
 // spec-invalid for supplementary-plane characters such as 4-byte emoji).
@@ -78,15 +68,6 @@ jmethodID cc_string_bytes_charset = nullptr;
 
 // methods
 jmethodID m_get_bytes = nullptr;
-jmethodID m_entry_set = nullptr;
-jmethodID m_set_iterator = nullptr;
-jmethodID m_iterator_has_next = nullptr;
-jmethodID m_iterator_next = nullptr;
-jmethodID m_entry_key = nullptr;
-jmethodID m_entry_value = nullptr;
-jmethodID m_map_put = nullptr;
-jmethodID m_int_value = nullptr;
-jmethodID m_float_value = nullptr;
 jmethodID m_biconsumer_accept = nullptr;
 
 // fields
@@ -122,20 +103,7 @@ jobject o_log_callback = nullptr;
 // within each table only matters for the human reader.
 // ---------------------------------------------------------------------------
 static jclass *const g_global_class_refs[] = {
-    &c_string,
-    &c_hash_map,
-    &c_map,
-    &c_set,
-    &c_entry,
-    &c_iterator,
-    &c_integer,
-    &c_float,
-    &c_biconsumer,
-    &c_llama_error,
-    &c_llama_invalid_request,
-    &c_log_level,
-    &c_log_format,
-    &c_error_oom,
+    &c_string, &c_biconsumer, &c_llama_error, &c_llama_invalid_request, &c_log_level, &c_log_format, &c_error_oom,
 };
 
 static jobject *const g_global_object_refs[] = {
@@ -578,13 +546,6 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) try {
     // find classes
     c_standard_charsets = env->FindClass("java/nio/charset/StandardCharsets");
     c_string = env->FindClass("java/lang/String");
-    c_hash_map = env->FindClass("java/util/HashMap");
-    c_map = env->FindClass("java/util/Map");
-    c_set = env->FindClass("java/util/Set");
-    c_entry = env->FindClass("java/util/Map$Entry");
-    c_iterator = env->FindClass("java/util/Iterator");
-    c_integer = env->FindClass("java/lang/Integer");
-    c_float = env->FindClass("java/lang/Float");
     c_biconsumer = env->FindClass("java/util/function/BiConsumer");
     c_llama_error = env->FindClass("net/ladenthin/llama/exception/LlamaException");
     c_llama_invalid_request = env->FindClass("net/ladenthin/llama/exception/InvalidRequestException");
@@ -592,9 +553,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) try {
     c_log_format = env->FindClass("net/ladenthin/llama/args/LogFormat");
     c_error_oom = env->FindClass("java/lang/OutOfMemoryError");
 
-    if (!(c_standard_charsets && c_string && c_hash_map && c_map && c_set && c_entry && c_iterator && c_integer &&
-          c_float && c_biconsumer && c_llama_error && c_llama_invalid_request && c_log_level && c_log_format &&
-          c_error_oom)) {
+    if (!(c_standard_charsets && c_string && c_biconsumer && c_llama_error && c_llama_invalid_request && c_log_level &&
+          c_log_format && c_error_oom)) {
         goto error;
     }
 
@@ -606,30 +566,17 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) try {
     }
 
     // find constructors
-    cc_hash_map = env->GetMethodID(c_hash_map, "<init>", "()V");
-    cc_integer = env->GetMethodID(c_integer, "<init>", "(I)V");
-    cc_float = env->GetMethodID(c_float, "<init>", "(F)V");
     cc_string_bytes_charset = env->GetMethodID(c_string, "<init>", "([BLjava/lang/String;)V");
 
-    if (!(cc_hash_map && cc_integer && cc_float && cc_string_bytes_charset)) {
+    if (!cc_string_bytes_charset) {
         goto error;
     }
 
     // find methods
     m_get_bytes = env->GetMethodID(c_string, "getBytes", "(Ljava/lang/String;)[B");
-    m_entry_set = env->GetMethodID(c_map, "entrySet", "()Ljava/util/Set;");
-    m_set_iterator = env->GetMethodID(c_set, "iterator", "()Ljava/util/Iterator;");
-    m_iterator_has_next = env->GetMethodID(c_iterator, "hasNext", "()Z");
-    m_iterator_next = env->GetMethodID(c_iterator, "next", "()Ljava/lang/Object;");
-    m_entry_key = env->GetMethodID(c_entry, "getKey", "()Ljava/lang/Object;");
-    m_entry_value = env->GetMethodID(c_entry, "getValue", "()Ljava/lang/Object;");
-    m_map_put = env->GetMethodID(c_map, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
-    m_int_value = env->GetMethodID(c_integer, "intValue", "()I");
-    m_float_value = env->GetMethodID(c_float, "floatValue", "()F");
     m_biconsumer_accept = env->GetMethodID(c_biconsumer, "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V");
 
-    if (!(m_get_bytes && m_entry_set && m_set_iterator && m_iterator_has_next && m_iterator_next && m_entry_key &&
-          m_entry_value && m_map_put && m_int_value && m_float_value && m_biconsumer_accept)) {
+    if (!(m_get_bytes && m_biconsumer_accept)) {
         goto error;
     }
 

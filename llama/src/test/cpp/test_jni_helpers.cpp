@@ -10,11 +10,11 @@
 // Pure JSON transform tests live in test_json_helpers.cpp.
 //
 // Layer A tests:
-//   get_jllama_context_impl, require_json_field_impl, jint_array_to_tokens_impl
+//   get_jllama_context_impl, jint_array_to_tokens_impl
 //
 // Layer B tests (need upstream server headers + mock JNIEnv):
 //   configure_multimodal_task_impl, configure_task_slot_impl,
-//   utf8_to_jstring_impl, json_to_jstring_impl, results_to_jstring_impl,
+//   utf8_to_jstring_impl, json_to_jstring_impl,
 //   embedding_to_jfloat_array_impl, tokens_to_jint_array_impl
 //
 // JNIEnv is mocked via a zero-filled JNINativeInterface_ table with only the
@@ -29,10 +29,6 @@
 #include "server-chat.h"
 #include "utils.hpp"
 #include "jni_helpers.hpp"
-// The require_json_field_impl tests below deliberately exercise the helper with a real
-// nlohmann::json as well as with the upstream `json` alias (common_json since b10585), so this
-// TU needs nlohmann explicitly — the project headers no longer pull it in.
-#include "nlohmann/json.hpp"
 #include <cstring>
 #include <memory>
 #include <string>
@@ -41,21 +37,7 @@
 // embedding_to_jfloat_array_impl and tokens_to_jint_array_impl are also tested
 // in this file (see bottom).
 
-// ============================================================
-// Shared fake result types
-// ============================================================
-
 namespace {
-
-struct fake_ok_result : server_task_result {
-    std::string msg;
-    explicit fake_ok_result(int id_, std::string m) : msg(std::move(m)) { id = id_; }
-    json to_json() override { return {{"content", msg}}; }
-};
-
-static server_task_result_ptr make_ok(int id_, const std::string &msg = "ok") {
-    return std::make_unique<fake_ok_result>(id_, msg);
-}
 
 // ============================================================
 // Mock JNI environment helpers
@@ -332,58 +314,6 @@ TEST_F(MockJniFixture, RequireEmbeddingSupport_Disabled_ReturnsFalseAndThrows) {
 }
 
 // ============================================================
-// require_json_field_impl
-// ============================================================
-
-TEST_F(MockJniFixture, RequireJsonField_PresentField_ReturnsTrueNoThrow) {
-    nlohmann::json data = {{"input_prefix", "hello"}};
-    EXPECT_TRUE(require_json_field_impl(env, data, "input_prefix", dummy_class));
-    EXPECT_FALSE(g_throw_called);
-}
-
-TEST_F(MockJniFixture, RequireJsonField_MissingField_ReturnsFalseAndThrows) {
-    nlohmann::json data = {{"other", 1}};
-    EXPECT_FALSE(require_json_field_impl(env, data, "input_prefix", dummy_class));
-    EXPECT_TRUE(g_throw_called);
-    EXPECT_EQ(g_throw_message, "\"input_prefix\" is required");
-}
-
-TEST_F(MockJniFixture, RequireJsonField_EmptyJson_ReturnsFalseAndThrows) {
-    EXPECT_FALSE(require_json_field_impl(env, nlohmann::json::object(), "input_suffix", dummy_class));
-    EXPECT_TRUE(g_throw_called);
-    EXPECT_EQ(g_throw_message, "\"input_suffix\" is required");
-}
-
-// Regression guard for llama.cpp b10585 (upstream #27511): the upstream `json` alias became
-// `common_json`.  require_json_field_impl must bind it directly — while the parameter was a plain
-// `const nlohmann::json &`, a common_json still compiled here but was converted through
-// common_json::operator std::string(), so the call threw json::type_error 302 ("type must be
-// string, but is object") instead of checking the key.  handleInfill calls this outside a
-// try/catch, so the throw escaped the JNI frame.
-TEST_F(MockJniFixture, RequireJsonField_CommonJsonPresentField_ReturnsTrueNoThrow) {
-    const json data = json::object({{"input_prefix", "hello"}});
-    EXPECT_TRUE(require_json_field_impl(env, data, "input_prefix", dummy_class));
-    EXPECT_FALSE(g_throw_called);
-}
-
-TEST_F(MockJniFixture, RequireJsonField_CommonJsonMissingField_ReturnsFalseAndThrows) {
-    const json data = json::object({{"other", 1}});
-    EXPECT_FALSE(require_json_field_impl(env, data, "input_prefix", dummy_class));
-    EXPECT_TRUE(g_throw_called);
-    EXPECT_EQ(g_throw_message, "\"input_prefix\" is required");
-}
-
-// nlohmann::json::contains() returns true for keys whose value is null.
-// require_json_field_impl uses contains(), so a null-valued field passes
-// the presence check and returns true without throwing.  Callers that
-// require a non-null value must perform their own type check afterwards.
-TEST_F(MockJniFixture, RequireJsonField_NullValue_ReturnsTrueNoThrow) {
-    nlohmann::json data = {{"input_prefix", nullptr}};
-    EXPECT_TRUE(require_json_field_impl(env, data, "input_prefix", dummy_class));
-    EXPECT_FALSE(g_throw_called);
-}
-
-// ============================================================
 // jint_array_to_tokens_impl
 // ============================================================
 
@@ -594,46 +524,6 @@ TEST_F(MockJniFixture, JsonToJstring_EmojiContent_KeptAsFourByteUtf8) {
     json j = {{"content", "\xF0\x9F\x98\x80"}};
     (void)json_to_jstring_impl(env, j, string_class, string_ctor, charset_name);
     EXPECT_NE(g_string_bytes.find("\xF0\x9F\x98\x80"), std::string::npos);
-}
-
-// ============================================================
-// results_to_jstring_impl
-// ============================================================
-
-TEST_F(MockJniFixture, ResultsToJstring_SingleResult_ReturnsBareObject) {
-    std::vector<server_task_result_ptr> results;
-    results.push_back(make_ok(1, "hello"));
-
-    jstring js = results_to_jstring_impl(env, results, string_class, string_ctor, charset_name);
-
-    EXPECT_NE(js, nullptr);
-    json parsed = json::parse(g_string_bytes);
-    EXPECT_TRUE(parsed.is_object());
-    EXPECT_EQ(parsed.value("content", ""), "hello");
-}
-
-TEST_F(MockJniFixture, ResultsToJstring_MultipleResults_ReturnsArray) {
-    std::vector<server_task_result_ptr> results;
-    results.push_back(make_ok(2, "first"));
-    results.push_back(make_ok(3, "second"));
-
-    jstring js = results_to_jstring_impl(env, results, string_class, string_ctor, charset_name);
-
-    EXPECT_NE(js, nullptr);
-    json parsed = json::parse(g_string_bytes);
-    EXPECT_TRUE(parsed.is_array());
-    ASSERT_EQ(parsed.size(), 2u);
-    EXPECT_EQ(parsed[0].value("content", ""), "first");
-    EXPECT_EQ(parsed[1].value("content", ""), "second");
-}
-
-TEST_F(MockJniFixture, ResultsToJstring_EmptyVector_ReturnsEmptyArray) {
-    std::vector<server_task_result_ptr> results;
-    jstring js = results_to_jstring_impl(env, results, string_class, string_ctor, charset_name);
-    EXPECT_NE(js, nullptr);
-    json parsed = json::parse(g_string_bytes);
-    EXPECT_TRUE(parsed.is_array());
-    EXPECT_TRUE(parsed.empty());
 }
 
 // ============================================================
