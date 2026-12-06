@@ -1503,6 +1503,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **The typed chat API keeps the assistant's reasoning.** A `ChatMessage` parsed from a response
+  carries its `reasoning_content` (`getReasoningContent()`, `withReasoningContent(String)`), and the
+  history sends it back, so a template that renders the thought of an earlier turn (Qwen3 after a
+  tool call) renders the prompt the model saw; before, the next round's prompt lost it.
 - **`OpenAiCompatServer`: `POST /infill` with `"stream": true` is refused with `400`** instead of
   being answered as one JSON object where the client reads a stream (llama.cpp's own server streams
   it; this server answers an infill whole). `"stream": false` is answered as before.

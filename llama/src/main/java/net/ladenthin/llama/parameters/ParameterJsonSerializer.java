@@ -175,9 +175,12 @@ public class ParameterJsonSerializer {
             // Tool-calling round trips: without these the model sees a tool turn it cannot pair with
             // the call it made (and InferenceParameters.withMessages dropped them, unlike ChatRequest).
             message.getToolCallId().ifPresent(id -> msg.put("tool_call_id", id));
-            if (!message.getToolCalls().isEmpty()) {
+            // upstream reads an assistant turn's thought from the history (common_chat_msgs_parse_oaicompat)
+            message.getReasoningContent().ifPresent(r -> msg.put("reasoning_content", r));
+            final List<ToolCall> calls = message.getToolCalls();
+            if (!calls.isEmpty()) {
                 ArrayNode toolCalls = msg.putArray("tool_calls");
-                for (ToolCall call : message.getToolCalls()) {
+                for (ToolCall call : calls) {
                     ObjectNode entry = toolCalls.addObject();
                     entry.put("id", call.getId());
                     entry.put("type", "function");

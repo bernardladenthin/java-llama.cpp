@@ -42,6 +42,7 @@ public final class ChatMessage {
     private final @Nullable String toolCallId;
     private final List<ToolCall> toolCalls;
     private final @Nullable List<ContentPart> parts;
+    private final @Nullable String reasoningContent;
 
     /**
      * Plain user/assistant/system message.
@@ -96,6 +97,16 @@ public final class ChatMessage {
             @Nullable String toolCallId,
             List<ToolCall> toolCalls,
             @Nullable List<ContentPart> parts) {
+        this(role, content, toolCallId, toolCalls, parts, null);
+    }
+
+    private ChatMessage(
+            String role,
+            String content,
+            @Nullable String toolCallId,
+            List<ToolCall> toolCalls,
+            @Nullable List<ContentPart> parts,
+            @Nullable String reasoningContent) {
         this.role = role;
         this.content = content;
         this.toolCallId = toolCallId;
@@ -103,6 +114,7 @@ public final class ChatMessage {
                 ? Collections.<ToolCall>emptyList()
                 : Collections.unmodifiableList(new java.util.ArrayList<ToolCall>(toolCalls));
         this.parts = parts;
+        this.reasoningContent = reasoningContent == null || reasoningContent.isEmpty() ? null : reasoningContent;
     }
 
     private static List<ContentPart> requireNonEmpty(List<ContentPart> parts) {
@@ -158,7 +170,8 @@ public final class ChatMessage {
     /**
      * Factory for an assistant turn that issues tool calls.
      *
-     * @param content   optional reasoning text accompanying the tool calls (may be empty)
+     * @param content   the text the assistant wrote next to the calls (may be empty); its reasoning is
+     *                  {@link #withReasoningContent(String)}
      * @param toolCalls the tool calls to issue
      * @return a {@link ChatMessage} with role {@code "assistant"}
      */
@@ -175,6 +188,28 @@ public final class ChatMessage {
      */
     public static ChatMessage userMultimodal(ContentPart... parts) {
         return new ChatMessage("user", Arrays.asList(parts));
+    }
+
+    /**
+     * A copy of this message carrying the assistant's reasoning ({@code reasoning_content}). The
+     * history sends it back with the turn, so a template that renders the thought of an earlier turn
+     * (Qwen3 after a tool call, among others) renders the prompt the model saw; a response's message
+     * carries it already ({@code ChatResponseParser}).
+     *
+     * @param reasoning the reasoning text; {@code null} or empty for none
+     * @return a message equal to this one but for its reasoning
+     */
+    public ChatMessage withReasoningContent(@Nullable String reasoning) {
+        return new ChatMessage(role, content, toolCallId, toolCalls, parts, reasoning);
+    }
+
+    /**
+     * The assistant's reasoning of this turn.
+     *
+     * @return the reasoning text, or {@link Optional#empty()} when the message carries none
+     */
+    public Optional<String> getReasoningContent() {
+        return Optional.ofNullable(reasoningContent);
     }
 
     /**

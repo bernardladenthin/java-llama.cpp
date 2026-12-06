@@ -148,4 +148,28 @@ public class ChatMessageTest {
     public void differingContentBreaksEquality() {
         assertThat(new ChatMessage("user", "hi"), is(not(new ChatMessage("user", "bye"))));
     }
+
+    /**
+     * The reasoning is a copy's value: the original keeps none, the copy keeps the other fields, an
+     * empty or null reasoning is none, and two messages differing only in it are not equal (TODO Jc4).
+     */
+    @Test
+    public void withReasoningContentCopiesTheMessageWithItsThought() {
+        ChatMessage call =
+                ChatMessage.assistantToolCalls("text", Collections.singletonList(new ToolCall("c1", "get", "{}")));
+        ChatMessage withThought = call.withReasoningContent("think");
+        assertThat(call.getReasoningContent().isPresent(), is(false));
+        assertThat(withThought.getReasoningContent().orElse(null), is("think"));
+        assertThat(withThought.getRole(), is("assistant"));
+        assertThat(withThought.getContent(), is("text"));
+        assertThat(withThought.getToolCalls(), is(call.getToolCalls()));
+        assertThat(withThought, is(not(call)));
+        assertThat(call.withReasoningContent("").getReasoningContent().isPresent(), is(false));
+        assertThat(call.withReasoningContent(null).getReasoningContent().isPresent(), is(false));
+        assertThat(call.withReasoningContent(""), is(call));
+        ChatMessage parts = ChatMessage.userMultimodal(ContentPart.text("a")).withReasoningContent("r");
+        assertThat(parts.hasParts(), is(true));
+        ChatMessage tool = ChatMessage.toolResult("c1", "42").withReasoningContent("r");
+        assertThat(tool.getToolCallId().orElse(null), is("c1"));
+    }
 }

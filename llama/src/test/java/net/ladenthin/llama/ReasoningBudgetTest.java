@@ -7,11 +7,15 @@ package net.ladenthin.llama;
 import static org.junit.jupiter.api.Assertions.*;
 
 import java.io.File;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import net.ladenthin.llama.args.ReasoningFormat;
 import net.ladenthin.llama.json.ChatResponseParser;
 import net.ladenthin.llama.parameters.InferenceParameters;
 import net.ladenthin.llama.parameters.ModelParameters;
+import net.ladenthin.llama.value.ChatMessage;
+import net.ladenthin.llama.value.ChatResponse;
 import net.ladenthin.llama.value.Pair;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assumptions;
@@ -185,5 +189,33 @@ public class ReasoningBudgetTest {
         assertTrue(
                 hasReasoning || hasContent,
                 "model must produce at least some output in reasoning_content or content, " + "but both were empty");
+    }
+
+    /**
+     * Qwen3's template renders the thought of an assistant turn after the last user message, so the
+     * prompt of the round after a tool call carries the reasoning the model wrote before the call. A
+     * message parsed from a response keeps it, and the history sends it back (TODO Jc4: both dropped it,
+     * and the next round's prompt was not the one the model had seen).
+     */
+    @Test
+    public void aToolCallTurnsReasoningIsRenderedIntoTheNextRoundsPrompt() {
+        String thought = "The user wants the time, so I call get_time.";
+        ChatResponse response = parser.parseResponse("{\"choices\":[{\"index\":0,\"message\":{"
+                + "\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"" + thought + "\","
+                + "\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\","
+                + "\"function\":{\"name\":\"get_time\",\"arguments\":\"{}\"}}]},"
+                + "\"finish_reason\":\"tool_calls\"}]}");
+        ChatMessage call = response.getChoices().get(0).getMessage();
+        List<ChatMessage> history =
+                Arrays.asList(new ChatMessage("user", "What time is it?"), call, ChatMessage.toolResult("c1", "12:00"));
+        String prompt = model.applyTemplate(new InferenceParameters("").withMessages(history));
+        assertTrue(prompt.contains(thought), "the thought must be in the next round's prompt: " + prompt);
+
+        List<ChatMessage> withoutThought = Arrays.asList(
+                new ChatMessage("user", "What time is it?"),
+                ChatMessage.assistantToolCalls("", call.getToolCalls()),
+                ChatMessage.toolResult("c1", "12:00"));
+        String plain = model.applyTemplate(new InferenceParameters("").withMessages(withoutThought));
+        assertFalse(plain.contains(thought), plain);
     }
 }
