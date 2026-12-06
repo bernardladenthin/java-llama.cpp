@@ -723,6 +723,37 @@ public class LlamaLoaderTest {
         assertArrayEquals(testResourceBytes(), Files.readAllBytes(target));
     }
 
+    @Test
+    public void extractFileTakesTheCopyAnotherJvmMovedInWhenItsOwnMoveFails() throws IOException {
+        // Two JVMs of one build starting on an empty extraction directory both extract and both move;
+        // on Windows the second move fails once the first JVM has loaded the library (it is locked), and
+        // the second start failed with it. The file in place is the same bytes, so it is the result
+        // (TODO Ld5). The seam stands in for the other JVM: it puts the resource in place and fails.
+        Path target = extractDir.resolve("test-image.jpg");
+        byte[] resourceBytes = testResourceBytes();
+        LlamaLoader.FileMover previous = LlamaLoader.fileMover;
+        LlamaLoader.fileMover = (source, destination) -> {
+            Files.write(destination, resourceBytes);
+            throw new java.nio.file.AccessDeniedException(destination.toString());
+        };
+        try {
+            assertEquals(target, LlamaLoader.extractFile("images", "test-image.jpg", extractDir.toString()));
+            assertArrayEquals(resourceBytes, Files.readAllBytes(target));
+            // a failed move that leaves other bytes in place is still a failure
+            Files.delete(target);
+            LlamaLoader.fileMover = (source, destination) -> {
+                Files.write(destination, "another build".getBytes(StandardCharsets.UTF_8));
+                throw new java.nio.file.AccessDeniedException(destination.toString());
+            };
+            assertNull(LlamaLoader.extractFile("images", "test-image.jpg", extractDir.toString()));
+        } finally {
+            LlamaLoader.fileMover = previous;
+        }
+        try (java.util.stream.Stream<Path> entries = Files.list(extractDir)) {
+            assertEquals(1L, entries.count(), "no temporary file is left behind");
+        }
+    }
+
     // The nested call is what JNI_OnLoad makes: GetFieldID on LlamaModel initializes it, and its
     // static block calls initialize() again on the loading thread. It must not run a second load
     // (with a multi-backend jar that deleted and re-extracted the library still being loaded).

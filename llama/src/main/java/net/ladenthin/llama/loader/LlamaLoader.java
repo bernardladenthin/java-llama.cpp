@@ -1257,7 +1257,18 @@ public class LlamaLoader {
                     System.err.println(String.format("Failed to write a native library file at %s", extractedFilePath));
                     return null;
                 }
-                moveIntoPlace(tempFile, extractedFilePath);
+                try {
+                    fileMover.move(tempFile, extractedFilePath);
+                } catch (IOException moveFailed) {
+                    // another JVM of this build moved the same bytes in first and, on Windows, loaded
+                    // them, which locks the file: that copy is the result (TODO Ld5)
+                    if (!Files.isRegularFile(extractedFilePath)
+                            || !resourceMatchesFile(nativeLibraryFilePath, extractedFilePath)) {
+                        throw moveFailed;
+                    }
+                    permissionSetter.apply(extractedFile);
+                    return extractedFilePath;
+                }
             } finally {
                 // Best-effort cleanup: a no-op once moveIntoPlace consumed it, otherwise it removes the
                 // temp file left behind if any step above bailed out. The delete must never throw out of
@@ -1280,6 +1291,22 @@ public class LlamaLoader {
             return null;
         }
     }
+
+    /** Moves a verified temporary file onto its target; a seam for a move another JVM wins. */
+    @FunctionalInterface
+    interface FileMover {
+        /**
+         * Moves {@code source} onto {@code target}.
+         *
+         * @param source the verified temporary file
+         * @param target the file it replaces
+         * @throws IOException when the move fails
+         */
+        void move(Path source, Path target) throws IOException;
+    }
+
+    /** The move {@link #extractFile} uses; package-private so a test can stand in for another JVM. */
+    static volatile FileMover fileMover = LlamaLoader::moveIntoPlace;
 
     /**
      * Atomically replace {@code target} with {@code source}, falling back to a plain move when the
