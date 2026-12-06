@@ -935,13 +935,20 @@ jobs:
           .github/build.sh "-DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DJLLAMA_BACKEND_DL=ON -DCMAKE_TOOLCHAIN_FILE=$GITHUB_WORKSPACE/.github/manylinux/s390x-toolchain.cmake -DOS_NAME=Linux -DOS_ARCH=s390x"
       # A module ggml could not build is a missing file, not a failure ggml reports: the configure
       # skips a variant whose flag the compiler rejects (as it does z17 with clang 18). z13 is the
-      # only one every IBM Z the jar supports can load, and comes from patches/0023.
+      # only one every IBM Z the jar supports can load, and comes from patches/0023. And no other
+      # module may ship: the z17 one (-march=arch15) scores what z16 scores, ggml_backend_load_best
+      # keeps the first of a tie in directory order, and a z16 would run arch15 code (TODO G3).
       - name: Check the IBM Z CPU modules
         run: |
           d=llama/src/main/natives/net/ladenthin/llama/Linux/s390x/cpu
           for v in z13 z15 z16; do
             test -f "$d/libggml-cpu-$v.so" || { echo "::error::$d has no libggml-cpu-$v.so"; ls -la "$d"; exit 1; }
           done
+          extra="$(find "$d" -maxdepth 1 -name 'libggml-cpu-*.so' ! -name 'libggml-cpu-z13.so' ! -name 'libggml-cpu-z15.so' ! -name 'libggml-cpu-z16.so')"
+          if [ -n "$extra" ]; then
+            echo "::error::$d ships a CPU module besides z13/z15/z16: $extra"
+            exit 1
+          fi
       # The same check `package` runs over the merged tree, here so a lost floor fails in this job:
       # GLIBC_2.28, GLIBCXX_3.4.25, CXXABI_1.3.11, the exact dependency list, and every typeinfo name
       # at an even address (s390x-typeinfo-names.ld + -fdata-sections; the link alone fails only when
