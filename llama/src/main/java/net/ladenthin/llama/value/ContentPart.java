@@ -167,6 +167,11 @@ public final class ContentPart {
      * throws {@link IllegalArgumentException}; use {@link #imageBytes(byte[], String)}
      * to force a MIME type explicitly.
      *
+     * <p>llama.cpp decodes PNG, JPEG and GIF itself; a WebP image goes to its video decoder as a picture
+     * of one frame, so it needs the {@code ffmpeg} and {@code ffprobe} programs on a desktop (or a
+     * {@link net.ladenthin.llama.callback.VideoDecoder} the model was loaded with that reads WebP) and is
+     * refused as unreadable without them.
+     *
      * @param imagePath path to the image file (must not be {@code null})
      * @return an IMAGE_URL part carrying the data URI
      * @throws IOException if the file cannot be read
