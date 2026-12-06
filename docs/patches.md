@@ -1432,11 +1432,15 @@ wake from the idle sleep, text to speech, the trainer.
 The scopes share one logger now, installed by the first and removed by the last under a mutex, and
 each thread demotes only its own lines, by the level of its innermost scope (a thread_local). A line
 of another thread passes unchanged, where it was demoted by whichever scope was installed. Found by the
-test-gap review of 2026-11-19.
+test-gap review of 2026-11-19. The last scope puts back the logger the first one started from only while
+its own is still installed: a logger set in between (a host's, on another thread) stays, where it was
+replaced by the one before it -- llama's own stderr logger, in a process that set its logger while a
+model loaded, until the next load (TODO Lg9; the rest of that fit's lines are not demoted).
 
 The guard is CApiConcurrency.TwoModelsLoadedAtOnceOnTwoThreadsAnswerAsEachAlone in
 src/test/cpp/test_c_api.cpp (two loads at once on two threads, each model answering what it answers
-alone; a crash of the test process without the patch).
+alone; a crash of the test process without the patch) and CApiLogCallback.ALoggerSetDuringAFitIsTheLoggerAfterIt
+(a logger set from a line of the fit is the logger after it).
 
 Drop-check on every bump: read common_fit_log_scope in common/fit.cpp -- once it no longer installs a
 logger whose user data is the scope, or serialises the scopes itself, drop the patch.

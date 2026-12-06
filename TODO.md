@@ -249,7 +249,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [x] **Lg4** doc: NativeServer.java:34-36 says classic server logs not to JNI callback; opposite since 0014. Measured. Done 2026-11-29 (NativeServer's class Javadoc: the classic server's lines go to the logger of `setLogger` when one is set).
 - [x] **Lg5** = J5 (JNI_OnUnload order). Audit detail: also null the pointers. Done with J5.
 - [ ] **Lg8** nit: JNI setLogger ignores jllama_set_log_callback status. jllama.cpp:1214,1271. Note 2026-11-30: the status is an error only when `set_log_sink` throws (a thread `common_log` cannot start, `bad_alloc`); no generated model reaches it, so a fix needs a fault-injection seam for its red test.
-- [ ] **Lg9** nit: set_log_sink's llama_log_set overrides another thread's fit scope (0041); may restore ggml default. Audit detail: if the fit began before any llama logger was installed, its end restores ggml's stderr default and llama/ggml lines bypass common_log and the Java logger until the next load. Fix: do not reset the llama logger after the first install, or install it through the fit scope's shared state.
 - [ ] **Lg10** nit: JSON timestamp is delivery time.
 #### Ld -- Loader (agent 19)
 

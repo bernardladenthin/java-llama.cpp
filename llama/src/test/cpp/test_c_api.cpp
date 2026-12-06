@@ -27,6 +27,7 @@
 #endif
 
 #include "build-info.h"
+#include "fit.h"
 #include "log.h"
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -23305,6 +23306,60 @@ TEST(CApiLogCallback, ACallbackThatSetsTheCallbackOrLoadsIsRefusedAndTheLogGoesO
     EXPECT_EXIT(child(), ::testing::ExitedWithCode(0),
                 "set: jllama_set_log_callback cannot be called from a log callback.*\n"
                 "load: jllama_model_load cannot be called from a log callback.*\nfreed: 1\nsurvived");
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+namespace {
+
+// The logger a fit started from in CApiLogCallback's case below: llama's own stderr logger in a process
+// that never loaded through the engine, stood in for by one that sets the Java-side logger -- what
+// another thread's setLogger does -- the first time a line of the fit reaches it.
+struct FitScopeProbe {
+    bool set = false;
+    ggml_log_callback installed = nullptr;
+} g_fit_scope_probe;
+
+void logger_that_sets_the_log_callback(ggml_log_level, const char *, void *) {
+    if (g_fit_scope_probe.set) {
+        return;
+    }
+    g_fit_scope_probe.set = true;
+    jllama_set_log_callback([](int, const char *, void *) {}, nullptr);
+    void *user_data = nullptr;
+    llama_log_get(&g_fit_scope_probe.installed, &user_data);
+}
+
+} // namespace
+
+TEST(CApiLogCallback, ALoggerSetDuringAFitIsTheLoggerAfterIt) {
+    // A load measures the model first (common_fit_params), and the fit demotes llama's lines through a
+    // logger of its own, which it removes at the end by putting back the logger it started from. A
+    // logger set in between -- jllama_set_log_callback, or LlamaModel.setLogger, on another thread --
+    // was overwritten by that: the end of the fit put back llama's own stderr logger, and llama's and
+    // ggml's lines went past the Java logger until the next load (TODO Lg9).
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-fit-scope-logger");
+    ASSERT_FALSE(path.empty());
+    llama_log_set(logger_that_sets_the_log_callback, nullptr);
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = 0;
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx = 64;
+    std::vector<ggml_backend_dev_t> devs;
+    uint32_t ngl = 0;
+    uint32_t ngl_skip = 0;
+    uint32_t n_ctx_train = 0;
+    uint32_t n_expert = 0;
+    common_get_device_memory_data({path}, &mparams, &cparams, devs, ngl, ngl_skip, n_ctx_train, n_expert,
+                                  GGML_LOG_LEVEL_ERROR);
+    ASSERT_TRUE(g_fit_scope_probe.set) << "no line of the fit reached the logger";
+    ASSERT_NE(g_fit_scope_probe.installed, nullptr);
+    ggml_log_callback after = nullptr;
+    void *user_data = nullptr;
+    llama_log_get(&after, &user_data);
+    EXPECT_EQ(after, g_fit_scope_probe.installed) << "the end of the fit put back the logger it started from";
+    EXPECT_NE(after, logger_that_sets_the_log_callback);
+    EXPECT_EQ(jllama_set_log_callback(nullptr, nullptr), JLLAMA_STATUS_OK);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }

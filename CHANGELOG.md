@@ -1512,6 +1512,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A logger set while a model loads stays the logger** (TODO Lg9, `patches/0041`). The fit a load starts with
+  demotes llama's lines through a logger of its own and put back the one it started from at its end, also
+  when `LlamaModel.setLogger` (or `jllama_set_log_callback`) had set another one on a thread in between: in a
+  process that had not loaded a model before, llama's and ggml's lines then went to stderr past the Java logger
+  until the next load.
 - **A JSON schema's `allOf` over strings, arrays, booleans, enums or consts is held to the schema** (TODO M2,
   `patches/0078`). The grammar converter merged an `allOf` only when every part was a number and fell back to
   the grammar of an empty object otherwise: `{"allOf":[{"type":"string","minLength":2},{"type":"string","maxLength":5}]}`
