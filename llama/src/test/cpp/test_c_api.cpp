@@ -9284,6 +9284,66 @@ int rpc_test_port(int attempt) {
                        (std::chrono::steady_clock::now().time_since_epoch().count() / 1000 + attempt * 97) % 12000);
 }
 
+} // namespace
+
+// ggml-rpc writes its tensor cache into `cache_dir` and creates nothing (upstream's rpc-server creates the
+// directory before it starts the server, the Java RpcServer did too): the C API and FFM serve with a directory
+// that did not exist cached nothing (TODO W6). The serve creates it now, and refuses one it cannot create.
+TEST(CApiRpc, ServeCreatesItsTensorCacheDirectoryAndRefusesOneItCannotCreate) {
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() / ("jllama-c-api-rpc-cache-" + std::to_string(std::random_device{}()));
+    ASSERT_TRUE(std::filesystem::create_directories(root));
+    {
+        std::ofstream file(root / "file");
+        file << "a file where the directory would be";
+    }
+    std::string error; // jllama_last_error() of the serving thread
+    const auto serve_once = [&error](const std::string &cache, bool &listened, bool &cache_there,
+                                     const std::filesystem::path &expected) {
+        for (int attempt = 0; attempt < 50; ++attempt) {
+            const int port = rpc_test_port(attempt);
+            auto done = std::make_shared<std::atomic<bool>>(false);
+            auto status = std::make_shared<jllama_status>(JLLAMA_STATUS_OK);
+            std::thread worker([port, cache, done, status, &error]() {
+                *status = jllama_rpc_server_serve("127.0.0.1", port, 2, cache.c_str(), "CPU");
+                error = jllama_last_error();
+                done->store(true);
+            });
+            for (int i = 0; i < 500 && !jllama_rpc_server_listening() && !done->load(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            listened = jllama_rpc_server_listening();
+            if (listened) {
+                cache_there = std::filesystem::is_directory(expected);
+                EXPECT_EQ(jllama_rpc_server_stop(), JLLAMA_STATUS_OK);
+                worker.join();
+                return *status;
+            }
+            worker.join();
+            if (error.find("did not listen") == std::string::npos) {
+                return *status; // refused before it tried to listen
+            }
+        }
+        return JLLAMA_STATUS_ERROR;
+    };
+    const std::filesystem::path cache = root / "a" / "cache";
+    bool listened = false;
+    bool cache_there = false;
+    EXPECT_EQ(serve_once(cache.u8string(), listened, cache_there, cache), JLLAMA_STATUS_OK) << error;
+    EXPECT_TRUE(listened);
+    EXPECT_TRUE(cache_there) << "the serve did not create " << cache.u8string();
+
+    const std::filesystem::path blocked = root / "file" / "cache";
+    listened = false;
+    EXPECT_EQ(serve_once(blocked.u8string(), listened, cache_there, blocked), JLLAMA_STATUS_ERROR);
+    EXPECT_FALSE(listened) << "a server ran without its cache";
+    EXPECT_NE(error.find(blocked.u8string()), std::string::npos) << error;
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+}
+
+namespace {
+
 // jllama_rpc_server_serve() on a thread of its own, with a way to wait for it to return.
 class rpc_serve_run {
   public:

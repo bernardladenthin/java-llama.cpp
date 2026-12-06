@@ -353,7 +353,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **W3** doc: command-line launchers (ServerLauncher, NativeServer, OpenAiCompatServer, RpcServer mains) have the same JVM limit; README:1101-1112 says "any path".
 - [ ] **W4** test-gap: slot file's LoRA section under non-ASCII dir untested (=L6).
 - [ ] **W5** doc: C API does not say every char* (paths, argv) is UTF-8; Windows hosts must convert.
-- [ ] **W6** bug: FFM serve / jllama_rpc_server_serve do not create the cache directory (RpcServer.java does); cache silently does nothing on every platform. Create it in jllama_rpc_server_serve.
+- [x] **W6** bug: FFM serve / jllama_rpc_server_serve do not create the cache directory (RpcServer.java does); cache silently does nothing on every platform. Create it in jllama_rpc_server_serve. Done 2026-12-06: `jllama_rpc_server_serve` creates the directory (a UTF-8 name) and refuses one it cannot create, naming it (`CApiRpc.ServeCreatesItsTensorCacheDirectoryAndRefusesOneItCannotCreate`, red before).
 - [ ] **W7** doc: README omits known narrow-path exceptions (--ssl-*-file, --mcp-servers-config, file tools, --log-prompts-dir, RPC cache).
 - [ ] **W8** nit/test-gap: _putenv_s return ignored (native_server_engine.cpp:184); no non-ASCII case for TTS model/mmproj/speaker reference, quantize_target, draft model, --control-vector.
 

@@ -610,7 +610,9 @@ JLLAMA_API void jllama_strings_free(char **strings, size_t count);
  * else the CPU, never an RPC device) on host:port, blocking until jllama_rpc_server_stop() is
  * called from another thread -- or returning at once with JLLAMA_STATUS_ERROR when the server never
  * listened (the socket cannot be bound, a host that is no IPv4 address of this machine). `host` is an
- * IPv4 literal; `port` 1..65535 (else JLLAMA_STATUS_INVALID_ARGUMENT); `cache_dir` may be null.
+ * IPv4 literal; `port` 1..65535 (else JLLAMA_STATUS_INVALID_ARGUMENT); `cache_dir` (may be null or "")
+ * is the directory the server caches the large tensors a client uploads in, created when it does not
+ * exist (JLLAMA_STATUS_ERROR when it cannot be).
  * JLLAMA_STATUS_ERROR for an unknown device name or no device to serve, and while another serve runs
  * that no stop is for (one server per process); a serve that starts while a stop ends the running one
  * (a restart) waits until that one has returned.

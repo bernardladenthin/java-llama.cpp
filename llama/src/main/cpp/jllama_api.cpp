@@ -981,6 +981,19 @@ jllama_status jllama_rpc_server_serve(const char *host, int port, int threads, c
     }
     rpc_serving_scope serving;
     try {
+        const bool has_cache = cache_dir != nullptr && cache_dir[0] != '\0';
+        if (has_cache) {
+            // ggml-rpc writes into the directory and creates nothing; upstream's rpc-server creates it before
+            // the server starts (TODO W6). The name is UTF-8, as every path of this API.
+            std::error_code ec;
+            const std::filesystem::path dir = std::filesystem::u8path(cache_dir);
+            std::filesystem::create_directories(dir, ec);
+            if (!std::filesystem::is_directory(dir)) {
+                return fail(JLLAMA_STATUS_ERROR, (std::string("the RPC tensor cache directory cannot be created: ") +
+                                                  cache_dir + (ec ? " (" + ec.message() + ")" : std::string()))
+                                                     .c_str());
+            }
+        }
         const std::string endpoint = std::string(host) + ":" + std::to_string(port);
         auto selected = jllama::rpc::server_devices(jllama::rpc::split_endpoints(devices));
         if (selected.empty()) {
@@ -1022,8 +1035,8 @@ jllama_status jllama_rpc_server_serve(const char *host, int port, int threads, c
         {
             watcher_join join{watcher, returned};
             jllama::rpc::rpc_proc<decltype(&ggml_backend_rpc_start_server)>("ggml_backend_rpc_start_server")(
-                endpoint.c_str(), cache_dir != nullptr && cache_dir[0] != '\0' ? cache_dir : nullptr,
-                static_cast<size_t>(threads), selected.size(), selected.data());
+                endpoint.c_str(), has_cache ? cache_dir : nullptr, static_cast<size_t>(threads), selected.size(),
+                selected.data());
         }
         if (!listened.load() && !serving.stop_requested()) {
             const std::string message = "the RPC server did not listen on " + endpoint +

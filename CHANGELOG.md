@@ -1503,6 +1503,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **An RPC server of the C API or `llama-ffm` caches tensors again in a directory that did not exist**:
+  ggml-rpc creates nothing and cached nothing there; `jllama_rpc_server_serve` creates the directory
+  and refuses one it cannot create (the Java `RpcServer` created it already).
 - **An importance matrix of a weight multiplied whole and by its experts counts every expert**: the
   run wrote past the end of the weight's one count when an expert product followed a whole one; an
   input that is not contiguous float rows fails the run by the weight's name instead of being read
