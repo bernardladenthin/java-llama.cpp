@@ -1464,6 +1464,12 @@ with such bounds keeps the rest of the schema usable. The first form of this pat
 part and with it schemas other values satisfy (TODO M1, found by the review of 2026-11-29). A number's
 bounds are not written into the grammar at all and stay as they are.
 
+An integer's bounds are read whole: the stricter of minimum and exclusiveMinimum holds (the exclusive
+one was ignored next to the other, and likewise for the maximum), a bound beyond int64_t is the nearest
+int64_t (the cast of floor(1e30) is undefined -- INT64_MIN on x86, so "minimum": 1e30 admitted every
+integer), and an exclusive bound at the end of int64_t admits no integer (its +1 overflowed). TODO M9,
+guarded by CApiStatic.AnIntegersBoundsAreReadWholeAndSaturated.
+
 The schema parser's errors are std::invalid_argument (were std::runtime_error): json_schema_to_grammar
 turned them into an invalid argument, but the specialized chat parsers (Qwen3-Coder, the Harmony formats,
 Gemma 4, ...) read a tool's parameters and a response_format with common_chat_schema_from_json

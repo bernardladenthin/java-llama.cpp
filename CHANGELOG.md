@@ -1496,6 +1496,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **An integer schema's bounds are read whole**: `exclusiveMinimum` next to `minimum` (and the maxima)
+  was ignored, a bound beyond 64 bits (`1e30`) was undefined behaviour that admitted every integer on
+  x86, and an exclusive bound at the end of the range overflowed (`patches/0042`).
 - **A speech backend that answers no WAV file is a server error**: the speech routes of
   `OpenAiCompatServer` answered it as the request's fault (400) when raw samples were asked for.
 - **`OpenAiCompatServer`'s `/tts` and `/v1/audio/speech` read their fields as llama.cpp's `/tts` does**:

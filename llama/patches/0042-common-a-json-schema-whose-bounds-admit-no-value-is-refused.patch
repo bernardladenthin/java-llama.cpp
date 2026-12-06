@@ -24,6 +24,12 @@ with such bounds keeps the rest of the schema usable. The first form of this pat
 part and with it schemas other values satisfy (TODO M1, found by the review of 2026-11-29). A number's
 bounds are not written into the grammar at all and stay as they are.
 
+An integer's bounds are read whole: the stricter of minimum and exclusiveMinimum holds (the exclusive
+one was ignored next to the other, and likewise for the maximum), a bound beyond int64_t is the nearest
+int64_t (the cast of floor(1e30) is undefined -- INT64_MIN on x86, so "minimum": 1e30 admitted every
+integer), and an exclusive bound at the end of int64_t admits no integer (its +1 overflowed). TODO M9,
+guarded by CApiStatic.AnIntegersBoundsAreReadWholeAndSaturated.
+
 The schema parser's errors are std::invalid_argument (were std::runtime_error): json_schema_to_grammar
 turned them into an invalid argument, but the specialized chat parsers (Qwen3-Coder, the Harmony formats,
 Gemma 4, ...) read a tool's parameters and a response_format with common_chat_schema_from_json
@@ -221,7 +227,26 @@ diff --git a/common/json-schema.cpp b/common/json-schema.cpp
      }
  
      static int get_count(const common_json & schema, const std::string & key, const std::string & path, int def) {
-@@ -203,6 +372,9 @@
+@@ -55,8 +224,16 @@
+         if (!value.is_number()) {
+             fail(path, key + " must be a number");
+         }
+-        double d = value.get<double>();
+-        return (int64_t) (round_up ? std::ceil(d) : std::floor(d));
++        double d = round_up ? std::ceil(value.get<double>()) : std::floor(value.get<double>());
++        // [jllama] a bound beyond int64_t is the nearest int64_t: the cast of one is undefined (INT64_MIN
++        // on x86, so "minimum": 1e30 admitted every integer)
++        if (d >= 9223372036854775807.0) {
++            return INT64_MAX;
++        }
++        if (d <= -9223372036854775808.0) {
++            return INT64_MIN;
++        }
++        return (int64_t) d;
+     }
+ 
+     static common_chat_schema::string_format get_format(const common_json & schema, const std::string & path) {
+@@ -203,6 +380,9 @@
          }
          node->min_items = get_count(schema, "minItems", path, 0);
          node->max_items = get_count(schema, "maxItems", path, -1);
@@ -231,7 +256,7 @@ diff --git a/common/json-schema.cpp b/common/json-schema.cpp
          return node;
      }
  
-@@ -218,6 +390,9 @@
+@@ -218,20 +398,41 @@
          node->format     = get_format(schema, path);
          node->min_length = get_count(schema, "minLength", path, 0);
          node->max_length = get_count(schema, "maxLength", path, -1);
@@ -241,17 +266,43 @@ diff --git a/common/json-schema.cpp b/common/json-schema.cpp
          return node;
      }
  
-@@ -233,6 +408,9 @@
-         } else if (schema.contains("exclusiveMaximum")) {
-             node->maximum = get_bound(schema, "exclusiveMaximum", path, /* round_up */ true) - 1;
-         }
-+        if (node->minimum > node->maximum) {
-+            mark_empty(node.get(), path, "no integer lies between the minimum and the maximum");
+     common_chat_schema_ptr build_integer(const common_json & schema, const std::string & path) {
+         auto node = std::make_unique<common_chat_schema_integer>();
++        // [jllama] the stricter of a bound and its exclusive form holds (the exclusive one was ignored next
++        // to the other), and an exclusive bound at the end of int64_t admits nothing (its +1 overflowed)
++        bool none = false;
+         if (schema.contains("minimum")) {
+             node->minimum = get_bound(schema, "minimum", path, /* round_up */ true);
+-        } else if (schema.contains("exclusiveMinimum")) {
+-            node->minimum = get_bound(schema, "exclusiveMinimum", path, /* round_up */ false) + 1;
 +        }
++        if (schema.contains("exclusiveMinimum")) {
++            const int64_t bound = get_bound(schema, "exclusiveMinimum", path, /* round_up */ false);
++            if (bound == INT64_MAX) {
++                none = true;
++            } else {
++                node->minimum = std::max(node->minimum, bound + 1);
++            }
+         }
+         if (schema.contains("maximum")) {
+             node->maximum = get_bound(schema, "maximum", path, /* round_up */ false);
+-        } else if (schema.contains("exclusiveMaximum")) {
+-            node->maximum = get_bound(schema, "exclusiveMaximum", path, /* round_up */ true) - 1;
++        }
++        if (schema.contains("exclusiveMaximum")) {
++            const int64_t bound = get_bound(schema, "exclusiveMaximum", path, /* round_up */ true);
++            if (bound == INT64_MIN) {
++                none = true;
++            } else {
++                node->maximum = std::min(node->maximum, bound - 1);
++            }
++        }
++        if (none || node->minimum > node->maximum) {
++            mark_empty(node.get(), path, "no integer lies between the minimum and the maximum");
+         }
          return node;
      }
- 
-@@ -358,6 +536,7 @@
+@@ -358,6 +559,7 @@
          for (auto * ref : pending_) {
              ref->target = doc_.refs.at(ref->ref).get();
          }

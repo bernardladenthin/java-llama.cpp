@@ -2967,6 +2967,32 @@ TEST(CApiStatic, ASchemaWhoseEmptyPartOtherValuesAvoidIsConverted) {
               without);
 }
 
+TEST(CApiStatic, AnIntegersBoundsAreReadWholeAndSaturated) {
+    // An integer schema's bounds (TODO M9): the stricter of minimum and exclusiveMinimum holds (the
+    // exclusive one was ignored next to the other); a bound beyond int64_t is the nearest int64_t (the
+    // cast of floor(1e30) was undefined, INT64_MIN on x86, so "minimum 1e30" admitted every integer);
+    // and an exclusive bound at the end of the range admits nothing (INT64_MAX + 1 overflowed).
+    const auto convert = [](const char *schema) {
+        Owned grammar;
+        EXPECT_EQ(jllama_json_schema_to_grammar(schema, &grammar.s), JLLAMA_STATUS_OK)
+            << schema << ": " << jllama_last_error();
+        return grammar.str();
+    };
+    EXPECT_EQ(convert(R"({"type":"integer","minimum":1,"exclusiveMinimum":5,"maximum":7})"),
+              convert(R"({"type":"integer","minimum":6,"maximum":7})"));
+    EXPECT_EQ(convert(R"({"type":"integer","minimum":1,"maximum":9,"exclusiveMaximum":4})"),
+              convert(R"({"type":"integer","minimum":1,"maximum":3})"));
+    EXPECT_EQ(convert(R"({"type":"integer","minimum":1e30})"),
+              convert(R"({"type":"integer","minimum":9223372036854775807})"));
+    EXPECT_EQ(convert(R"({"type":"integer","maximum":1e30})"), convert(R"({"type":"integer"})"));
+    for (const char *schema : {R"({"type":"integer","exclusiveMinimum":9223372036854775807})",
+                               R"({"type":"integer","exclusiveMaximum":-9223372036854775808})"}) {
+        Owned grammar;
+        EXPECT_EQ(jllama_json_schema_to_grammar(schema, &grammar.s), JLLAMA_STATUS_ERROR) << schema;
+        EXPECT_NE(std::string(jllama_last_error()).find("no integer"), std::string::npos) << jllama_last_error();
+    }
+}
+
 TEST(CApiStatic, ABooleanTrueSchemaIsAnyValueAndFalseIsRefused) {
     // b12729 (#32908): `true` is the JSON schema every value satisfies, as {} is -- clients such as
     // RAGFlow send it for a property of any type. It converts to the grammar of {}, at the top level
