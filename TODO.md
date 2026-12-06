@@ -427,7 +427,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 
 - [ ] **DC1** doc medium: 0006 drop-check "none of this is upstream's yet" false: upstream has llama_server(params, argc, argv) and llama_server_terminate() since b9927 (#24948); applied literally it says drop -> loses mutex/reset (the SIGSEGV), resolve_model=true, GC start, backend/NUMA init, skipped flush. Rewrite header + CLAUDE.md row with the real criterion.
 - [ ] **DC2** doc/test-gap medium: 0035 on Windows: read_raw throws past EOF since b12232 (#26014) -> patch branch dead on Windows; header/CLAUDE.md "POSIX and Windows alike / red on every platform" wrong. Audit detail: new drop criterion -- once POSIX reads past the end throw too.
-- [ ] **DC5** bug medium: EAGLE-3 / DFlash draft built for a larger target aborts at load (speculative.cpp:608 GGML_ABORT target layer id > n_layer; DFlash :1119 GGML_ASSERT lid <= n_layer). Read. Extend 0038 to throw.
 - [ ] **DC7** nit: 0008: inherited LLAMA_APP_CMD inserts "serve" at args[1] (server-models.cpp:344-349); JVM worker gets it. Audit detail: when LLAMA_SERVER_WORKER_CMD is set, also drop the injected app_cmd.
 - [ ] **DC8** test-gap low: --log-prompts-dir narrow paths on Windows (arg.cpp:4020, server-context.cpp:5320) not in 0039.
 

@@ -1537,6 +1537,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **An EAGLE-3 or DFlash draft built for a larger target no longer ends the process** (TODO DC5, patch
+  `0082`): such a draft names target layers the model does not have, and llama.cpp aborted when it set
+  up speculative decoding. The draft is refused with the layer in the log and the model runs without
+  speculative decoding, as with any draft that cannot run (`CApiEagle3` and `CApiInkling2`, an abort
+  before).
 - **A failed model download names its URL without its credentials** (TODO SEC3): the load's error put
   the downloader's message in as it came, and that message names the URL with the password of its user
   part and the signature or token of its query. Every URL in the error keeps its scheme, host, port and

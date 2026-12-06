@@ -6773,6 +6773,44 @@ void expect_dspark_drafts_and_answers_the_same(bool markov_context, const std::s
 }
 } // namespace
 
+TEST(CApiInkling2, ADFlashDraftForATargetOfMoreLayersIsRefusedAndTheModelAnswersWithoutIt) {
+    // TODO DC5: a DFlash draft names the target layers whose inputs it reads (dflash.target_layers); one
+    // built for a larger target names layers this target does not have, and llama.cpp ended the process
+    // when the server set up speculative decoding (GGML_ASSERT(lid <= n_layer) in
+    // llama_set_embeddings_layer_inp). It is refused like any draft that cannot run (patches/0038), and
+    // the model answers without it.
+    const std::string path = write_tiny_inkling2_gguf("jllama-c-api-inkling2-larger-target", 8, 160);
+    const std::string draft =
+        write_tiny_inkling2_dspark_gguf("jllama-c-api-inkling2-dspark-larger", 160, 8, true, false, false, false, 7);
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(draft.empty());
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    const auto child = [&]() {
+        jllama_model *alone = load_tiny(path, {});
+        if (alone == nullptr) {
+            std::_Exit(2);
+        }
+        const std::string expected = greedy_answer(alone);
+        jllama_model_free(alone);
+        DsparkLog log;
+        jllama_model *model = load_with_log(path, {"--spec-draft-model", draft, "--spec-draft-ngl", "0"}, log);
+        if (model == nullptr) {
+            std::fprintf(stderr, "load failed: %s\n", jllama_last_error());
+            std::_Exit(3);
+        }
+        const bool same = greedy_answer(model) == expected;
+        const int drafted = drafted_tokens(model);
+        jllama_model_free(model);
+        const bool named = log.text.find("target layer id 7 exceeds target n_layer 3") != std::string::npos;
+        std::fprintf(stderr, "same answer: %d\ndrafted: %d\nnamed: %d\n", same ? 1 : 0, drafted, named ? 1 : 0);
+        std::_Exit(0);
+    };
+    EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "same answer: 1\ndrafted: 0\nnamed: 1");
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    std::filesystem::remove(draft, ec);
+}
+
 TEST(CApiInkling2, ADFlash2DraftDraftsWithItsSelectorAndAnswersWhatTheTargetAnswersAlone) {
     // Inkling-2-Mini's DFlash2 draft (b12785, #33073; Java SpecType.DRAFT_DFLASH2): the same draft layers
     // with dynamic convolutions after the attention and the feed-forward, and a selector instead of the
@@ -19181,6 +19219,59 @@ TEST(CApiEagle3, ADraftOverTheLlamaDecoderDraftsAndAnswersTheSameWithout) {
     tiny_model_spec target;
     target.prefix = "jllama-eagle3-llama";
     expect_eagle3_drafts_and_answers_the_same(target, true);
+}
+
+TEST(CApiEagle3, ADraftForATargetOfMoreLayersIsRefusedAndTheModelAnswersWithoutIt) {
+    // TODO DC5: an EAGLE-3 draft names the target layers it reads (eagle3.target_layers), and one built
+    // for a larger target names layers this target does not have; llama.cpp ended the process when the
+    // server set up speculative decoding (GGML_ABORT "target layer id ... exceeds target n_layer"). It is
+    // refused like any draft that cannot run (patches/0038): logged, and the model answers without it.
+    tiny_model_spec target;
+    target.prefix = "jllama-eagle3-larger";
+    target.n_layer = 3;
+    const std::string path = write_tiny_llama_gguf(target);
+    tiny_model_spec larger = target;
+    larger.n_layer = 12; // target layers [2, 6, 9]
+    const std::string draft = write_tiny_eagle3_gguf(larger, false, "jllama-eagle3-for-12-layers");
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(draft.empty());
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    const auto child = [&]() {
+        jllama_model *alone = load_tiny(path, {});
+        if (alone == nullptr) {
+            std::_Exit(2);
+        }
+        const std::string expected = greedy_answer(alone);
+        jllama_model_free(alone);
+        struct Sink {
+            std::mutex m;
+            std::string text;
+        } sink;
+        jllama_set_log_callback(
+            [](int, const char *text, void *ud) {
+                auto *s = static_cast<Sink *>(ud);
+                std::lock_guard<std::mutex> lk(s->m);
+                s->text += text;
+            },
+            &sink);
+        jllama_model *model =
+            load_tiny(path, {"--spec-draft-model", draft, "--spec-draft-ngl", "0", "--spec-type", "draft-eagle3"});
+        jllama_set_log_callback(nullptr, nullptr);
+        if (model == nullptr) {
+            std::fprintf(stderr, "load failed: %s\n", jllama_last_error());
+            std::_Exit(3);
+        }
+        const bool same = greedy_answer(model) == expected;
+        const int drafted = drafted_tokens(model);
+        jllama_model_free(model);
+        const bool named = sink.text.find("target layer id 6 exceeds target n_layer 3") != std::string::npos;
+        std::fprintf(stderr, "same answer: %d\ndrafted: %d\nnamed: %d\n", same ? 1 : 0, drafted, named ? 1 : 0);
+        std::_Exit(0);
+    };
+    EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "same answer: 1\ndrafted: 0\nnamed: 1");
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    std::filesystem::remove(draft, ec);
 }
 
 TEST(CApiEagle3, ADraftOverAQwen3VlTargetGetsItsLayerInputs) {

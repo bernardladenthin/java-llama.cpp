@@ -1270,11 +1270,12 @@ inline std::string write_tiny_inkling2_gguf(const std::string &prefix = "jllama-
 // attn/ffn_conv_base and _proj), and a selector that scores the top-4 candidates of every block position
 // with the transitions from the candidates before (selector_predecessor / successor, rank 8, gated by
 // selector_hidden of the hidden state); softcap_post writes selector_softcap_after_correction, which
-// moves the final logit softcapping from the logits onto those scores.
+// moves the final logit softcapping from the logits onto those scores. last_target_layer replaces the 3 of
+// target_layers: a draft built for a target of more layers.
 inline std::string write_tiny_inkling2_dspark_gguf(const std::string &prefix = "jllama-inkling2-dspark", int embd = 160,
                                                    int n_swa = 8, bool markov_context = true,
                                                    bool stale_markov_norm = false, bool dflash2 = false,
-                                                   bool softcap_post = false) {
+                                                   bool softcap_post = false, int32_t last_target_layer = 3) {
     constexpr int N_HEAD_D = 4, N_HEAD_KV_D = 2, HEAD = 8, FF_D = 32, N_LAYER_D = 2, BLOCK = 4, RANK = 8;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
@@ -1285,7 +1286,7 @@ inline std::string write_tiny_inkling2_dspark_gguf(const std::string &prefix = "
     gguf_context *g = gguf_init_empty();
     const std::string a = "dflash";
     const bool swa[N_LAYER_D] = {true, false};
-    const int32_t target_layers[2] = {1, 3};
+    const int32_t target_layers[2] = {1, last_target_layer};
     gguf_set_val_str(g, "general.architecture", a.c_str());
     gguf_set_val_u32(g, (a + ".context_length").c_str(), 2048);
     gguf_set_val_u32(g, (a + ".embedding_length").c_str(), static_cast<uint32_t>(embd));
