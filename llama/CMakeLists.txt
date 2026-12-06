@@ -656,6 +656,14 @@ if(JLLAMA_BACKEND_DL)
     # docs/handover/local-agent-report-b11538-windows.md, finding B): ggml's own default is OFF, llama.cpp turns it ON for itself.
     set(GGML_LLAMAFILE_DEFAULT   ON)
     set(GGML_CUDA_GRAPHS_DEFAULT ON)
+    # The same holds for the compile options llama.cpp's root sets for every directory below it: under MSVC
+    # (cl.exe, clang-cl) /utf-8 and /bigobj. ggml sets them itself for ggml-base, ggml and the CPU modules
+    # only, so a GPU module compiled by cl.exe read its sources in the code page -- the em dash in
+    # ggml-opencl.cpp's log strings became 0x97 (TODO CM13; read, not measured: no Windows here).
+    if(MSVC)
+        add_compile_options("$<$<COMPILE_LANGUAGE:C>:/utf-8>" "$<$<COMPILE_LANGUAGE:CXX>:/utf-8>"
+                            "$<$<COMPILE_LANGUAGE:C>:/bigobj>" "$<$<COMPILE_LANGUAGE:CXX>:/bigobj>")
+    endif()
     add_subdirectory(${llama.cpp_SOURCE_DIR}/ggml ${llama.cpp_BINARY_DIR}/ggml)
     set(BUILD_SHARED_LIBS OFF)
     # Unversioned: LlamaLoader extracts plain files, not the libggml.so -> .so.0 -> .so.0.x.y

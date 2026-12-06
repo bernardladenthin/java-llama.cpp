@@ -1537,6 +1537,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A GPU module compiled by `cl.exe` reads its sources as UTF-8** (TODO CM13). llama.cpp's root sets
+  `/utf-8` and `/bigobj` for every directory below it, ggml only for its CPU targets; the modular and the
+  module-only builds add ggml before the root, so `ggml-cuda`, `ggml-vulkan`, `ggml-opencl` & co. under
+  MSVC were compiled in the code page (the em dash in `ggml-opencl.cpp`'s log strings as 0x97). The
+  configure sets both before ggml. Read, not measured: there is no Windows here.
 - **A Linux configure without `-DOS_NAME` builds without OpenMP, as the shipped libraries do** (TODO
   CM1). The configure computes `OS_NAME` from `OSInfo` after the point that turns OpenMP off on Linux, so
   the local recipe (`cmake -B build`) and a consumer's source build linked `libgomp` (measured: a fresh

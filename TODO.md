@@ -395,9 +395,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 #### CM -- CMake build (agent 22)
 
 - [ ] **CM2** bug (local): editing/adding a patch does not reconfigure (no CMAKE_CONFIGURE_DEPENDS on patches/*), build keeps the old tree; a later reconfigure fails "FRESH build directory". GLOB CONFIGURE_DEPENDS + reset a FetchContent-owned tree.
-- [ ] **CM9** doc: GGML_NATIVE forced OFF everywhere (CMakeLists.txt:302): the "host-native" macos-26 job is not native; CLAUDE.md macOS table wrong; -DGGML_NATIVE=OFF in publish.yml redundant.
 - [ ] **CM11** nit/bug: dead code after module-only return() (:1210, :1266); Metal block :1301 tests deprecated LLAMA_METAL and copies a non-existent ggml-metal.metal path (GGML_METAL_EMBED_LIBRARY=OFF ships no shader); CLAUDE.md -DLLAMA_CURL/-DLLAMA_METAL deprecated (=D4).
-- [ ] **CM13** nit: module-only cl.exe builds miss upstream's /utf-8 (em-dash in ggml-opencl.cpp log strings as cp1252 0x97).
 
 #### X2 -- test_c_api.cpp 8000-end test quality (agent 25)
 
