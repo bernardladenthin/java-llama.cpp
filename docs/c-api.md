@@ -102,8 +102,10 @@ And the `jllama_api.h` header ships in every natives directory, so a consumer of
   once).
 - **Logging.** `jllama_set_log_callback(cb, user_data)` is process-wide and routes *every* line
   (llama.cpp, ggml, the server's `srv`/`slot` lines) to `cb` instead of the console, on the logger's
-  worker thread. `jllama_set_log_callback(NULL, NULL)` drains the lines queued for the previous
-  callback before it returns, so its `user_data` may be released afterwards. The verbosity threshold
+  worker thread. `jllama_set_log_callback()` hands the lines queued before it to the previous
+  callback and returns once that callback is called no more, so its `user_data` may be released
+  afterwards (with `NULL` it is a synchronous drain); a line another thread logs meanwhile is kept and
+  reaches the new callback. The verbosity threshold
   is process-wide and reset by every load (`-lv` on the argv), as for Java.
 
 ## Example

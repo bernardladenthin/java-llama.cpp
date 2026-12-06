@@ -28,6 +28,8 @@ it checks the key before gguf_get_val_u32, drop that hunk), the two GGML_ABORTs 
 implementation's constructor, and common_ngram_cache_load() in common/ngram-cache.cpp (once neither
 aborts on the file's content, drop those hunks).
 
+0039 applies after it (the same functions of common/ngram-cache.cpp and common/speculative.cpp).
+
 diff --git a/common/speculative.cpp b/common/speculative.cpp
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp

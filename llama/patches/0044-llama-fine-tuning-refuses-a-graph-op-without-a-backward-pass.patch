@@ -54,6 +54,8 @@ llama_opt_epoch reports), drop the patch and read upstream's way of reporting it
 The scale half on its own: once the MUL_MAT case of ggml_compute_backward multiplies by src[2] / src[3],
 drop the scale check and let the test train the scaled model.
 
+0050 applies after it and sets the opt_error this patch adds.
+
 diff --git a/include/llama.h b/include/llama.h
 --- a/include/llama.h
 +++ b/include/llama.h

@@ -14,9 +14,12 @@
 
 #include <cstdio>
 #include <fstream>
+#include <algorithm>
+#include <atomic>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -189,4 +192,124 @@ TEST(CommonLogCallback, SinkTakesPrecedenceOverTheStdoSwitch) {
     EXPECT_EQ(got[0].second, "still delivered\n");
 
     common_log_free(log);
+}
+
+TEST(CommonLogCallback, ASwapWhileAnotherThreadLogsLosesNoLine) {
+    // TODO Lg2: set_callback() paused the worker, and add() discards an entry while the worker is
+    // paused, so every swap dropped the lines another thread logged meanwhile (1557 of 10166 delivered
+    // under a tight swap loop). A swap now waits for the worker to pass a mark in the queue instead.
+    recorder first;
+    recorder second;
+    common_log *log = common_log_init();
+    common_log_set_stdo(log, false);
+    common_log_set_callback(log, record, &first);
+
+    constexpr int LINES = 20000;
+    std::atomic<bool> logging{true};
+    std::thread logger([&] {
+        for (int i = 0; i < LINES; ++i) {
+            common_log_add(log, GGML_LOG_LEVEL_INFO, "line %d\n", i);
+        }
+        logging = false;
+    });
+    int swaps = 0;
+    while (logging) {
+        common_log_set_callback(log, record, (swaps++ % 2 == 0) ? &second : &first);
+    }
+    logger.join();
+    common_log_flush(log);
+
+    // every line reached exactly one sink, and each sink saw its lines in the order they were logged
+    std::vector<int> seen(LINES, 0);
+    for (recorder *rec : {&first, &second}) {
+        int previous = -1;
+        for (const auto &entry : snapshot(*rec)) {
+            const int n = std::stoi(entry.second.substr(5));
+            ASSERT_GT(n, previous);
+            previous = n;
+            ++seen[static_cast<size_t>(n)];
+        }
+    }
+    int lost = 0;
+    int twice = 0;
+    for (int count : seen) {
+        lost += count == 0 ? 1 : 0;
+        twice += count > 1 ? 1 : 0;
+    }
+    EXPECT_EQ(lost, 0) << "of " << LINES << " lines, " << swaps << " swaps";
+    EXPECT_EQ(twice, 0);
+    EXPECT_GT(swaps, 1);
+
+    common_log_free(log);
+}
+
+TEST(CommonLogCallback, ALineLoggedBeforeASwapReturnsReachesTheOldSinkAndNoneAfterIt) {
+    // The swap is synchronous: when common_log_set_callback() returns, every line queued before the
+    // call has reached the previous sink, and that sink is called no more -- so a host may free what
+    // the old user data points to once the call returned.
+    recorder first;
+    recorder second;
+    common_log *log = common_log_init();
+    common_log_set_callback(log, record, &first);
+    for (int round = 0; round < 200; ++round) {
+        recorder &from = round % 2 == 0 ? first : second;
+        recorder &to = round % 2 == 0 ? second : first;
+        const size_t before = snapshot(from).size();
+        common_log_add(log, GGML_LOG_LEVEL_INFO, "queued %d\n", round);
+        common_log_set_callback(log, record, &to);
+        const entries got = snapshot(from);
+        ASSERT_EQ(got.size(), before + 1) << "round " << round;
+        EXPECT_EQ(got.back().second, "queued " + std::to_string(round) + "\n");
+        common_log_add(log, GGML_LOG_LEVEL_INFO, "later %d\n", round);
+        common_log_flush(log);
+        EXPECT_EQ(snapshot(from).size(), before + 1) << "round " << round;
+    }
+    common_log_free(log);
+}
+
+TEST(CommonLogCallback, ALogFileOpenedOrClosedWhileAnotherThreadLogsLosesNoLine) {
+    // A load with --log-file opens the file and its free closes it, each through common_log_set_file(),
+    // which paused the worker as the sink swap did (TODO Lg2): a line another thread logged meanwhile was
+    // lost for the sink and the file alike. The file changes through the same mark in the queue now
+    // (patches/0081), in the worker, so every line before it goes to the old file and every later one to
+    // the new file.
+    const std::string path = temp_log_path("file-swap");
+    recorder rec;
+    common_log *log = common_log_init();
+    common_log_set_stdo(log, false);
+    common_log_set_callback(log, record, &rec);
+
+    constexpr int LINES = 20000;
+    std::atomic<bool> logging{true};
+    std::thread logger([&] {
+        for (int i = 0; i < LINES; ++i) {
+            common_log_add(log, GGML_LOG_LEVEL_INFO, "line %d\n", i);
+        }
+        logging = false;
+    });
+    int changes = 0;
+    while (logging) {
+        common_log_set_file(log, (changes++ % 2 == 0) ? path.c_str() : nullptr);
+    }
+    logger.join();
+    common_log_set_file(log, path.c_str());
+    common_log_add(log, GGML_LOG_LEVEL_INFO, "last\n");
+    common_log_free(log); // joins the worker and closes the file
+
+    std::vector<int> seen(LINES, 0);
+    int previous = -1;
+    for (const auto &entry : snapshot(rec)) {
+        if (entry.second == "last\n") {
+            continue;
+        }
+        const int n = std::stoi(entry.second.substr(5));
+        ASSERT_GT(n, previous);
+        previous = n;
+        ++seen[static_cast<size_t>(n)];
+    }
+    EXPECT_EQ(std::count(seen.begin(), seen.end(), 0), 0) << "of " << LINES << " lines, " << changes << " changes";
+    EXPECT_GT(changes, 1);
+    // the file opened last holds what was logged after it, and nothing else
+    EXPECT_EQ(read_file(path), "last\n");
+    std::remove(path.c_str());
 }

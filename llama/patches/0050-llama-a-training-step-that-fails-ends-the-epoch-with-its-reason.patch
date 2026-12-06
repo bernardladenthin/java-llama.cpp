@@ -55,6 +55,8 @@ setrlimit(RLIMIT_AS) and ignores it).
 Drop-check on every bump: read ggml_opt_build, ggml_opt_alloc and opt_epoch_iter -- once a failed allocation and
 each failed step are reported to the caller, drop the patch and read upstream's way in train_engine.cpp.
 
+Applies after 0044, whose opt_error (llama_opt_error()) it sets.
+
 diff --git a/ggml/include/ggml-opt.h b/ggml/include/ggml-opt.h
 --- a/ggml/include/ggml-opt.h
 +++ b/ggml/include/ggml-opt.h

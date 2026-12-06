@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**68 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**69 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -90,6 +90,7 @@ match a binary to this page.
 | 0078 | [`0078-common-an-allof-merges-its-strings-and-arrays-and-refuses-a-contradiction.patch`](#0078-common-an-allof-merges-its-strings-and-arrays-and-refuses-a-contradictionpatch) | common : an allOf merges its strings and arrays and refuses a contradiction | 1 | 3 |
 | 0079 | [`0079-server-a-stop-during-the-models-download-ends-the-download.patch`](#0079-server-a-stop-during-the-models-download-ends-the-downloadpatch) | server : a stop during the model's download ends the download | 1 | 4 |
 | 0080 | [`0080-ggml-the-gradient-of-a-broadcast-second-source-of-sub-and-div-is-summed-back.patch`](#0080-ggml-the-gradient-of-a-broadcast-second-source-of-sub-and-div-is-summed-backpatch) | ggml : the gradient of a broadcast second source of SUB and DIV is summed back to its shape | 1 | 2 |
+| 0081 | [`0081-common-a-log-sink-swap-loses-no-line.patch`](#0081-common-a-log-sink-swap-loses-no-linepatch) | common : a log sink swap loses no line | 2 | 13 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -299,6 +300,9 @@ Drop-check on every bump: `grep -n "common_log_set_.*callback\|set_callback" com
 new tag. On upstream without this patch the grep returns nothing (common/log.h names only
 common_log_default_callback, which a plain `grep callback` finds either way); a hit is upstream's
 own sink -- port setLogger to it and drop the patch.
+
+Later patches change the functions this one adds or touches: 0027 and 0081 set_file(), 0040 and 0081
+set_callback(); refresh them together.
 ```
 
 ## 0015-rpc-embeddable-client-and-stoppable-server.patch
@@ -565,10 +569,13 @@ any platform when a ggml source calls ggml_aligned_malloc() and never ggml_align
 run-time test cannot replace it -- without an AMX CPU there is nothing to observe, which is exactly
 how this shipped.
 
-Drop this patch when upstream frees the AMX buffer with ggml_aligned_free() or _aligned_free():
-grep "free(buffer->context)" ggml/src/ggml-cpu/amx/amx.cpp at the new tag. NOTE THE INVERSION --
-a hit means the bare free() is STILL THERE and this patch is still needed; it is droppable when the
-grep prints NOTHING. Measured at b11639 (a0e6dc738): one hit, line 46, so the defect stands.
+Drop this patch when upstream frees the AMX buffer with ggml_aligned_free() or _aligned_free(), and
+only on positive evidence: `grep -n "aligned_free(buffer->context" ggml/src/ggml-cpu/amx/amx.cpp` at
+the new tag must PRINT the upstream free -- an empty result of the reverse grep
+"free(buffer->context)" also comes from a file that moved or a free spelled another way, and proves
+nothing. A hit of the reverse grep means the bare free() is still there. Measured at b11639
+(a0e6dc738): the bare free() at line 46, so the defect stands; the configure check below fails the
+build either way while it does.
 ```
 
 ## 0020-ggml-alloc-validate-leafs-before-reusing-an-allocation.patch
@@ -1204,6 +1211,8 @@ four on a batch of two, load and answer what one slot answers (an abort of the t
 Drop-check on every bump: read the n_outputs_max lines of llama_context's constructor in
 src/llama-context.cpp -- once the cap is at least n_seq_max, or output_reserve() no longer keeps a
 row per sequence, drop the patch.
+
+0036 applies after it (the same lines of llama_context's constructor).
 ```
 
 ## 0035-llama-a-truncated-sequence-state-file-fails-the-load.patch
@@ -1274,6 +1283,9 @@ request; since b12982, #30523, decode() returns -1 instead of asserting, and the
 Drop-check on every bump: read the n_batch lines of llama_context's constructor in
 src/llama-context.cpp -- once a non-causal context's n_batch is no larger than its n_ubatch, or
 decode() splits a non-causal call itself, drop the patch.
+
+Applies after 0034, which changes the same lines of llama_context's constructor (measured: it does not
+apply without it).
 ```
 
 ## 0037-mtmd-a-model-the-projector-keeps-on-the-cpu-uses-no-other-device.patch
@@ -1344,6 +1356,8 @@ Drop-check on every bump: read common_speculative_types_from_gguf() in common/sp
 it checks the key before gguf_get_val_u32, drop that hunk), the two GGML_ABORTs of the ngram-cache
 implementation's constructor, and common_ngram_cache_load() in common/ngram-cache.cpp (once neither
 aborts on the file's content, drop those hunks).
+
+0039 applies after it (the same functions of common/ngram-cache.cpp and common/speculative.cpp).
 ```
 
 ## 0039-common-argument-files-and-lookup-caches-are-opened-by-their-utf8-names.patch
@@ -1565,6 +1579,8 @@ once neither aborts on an op or a source it cannot differentiate (a status, or a
 llama_opt_epoch reports), drop the patch and read upstream's way of reporting it in train_engine.cpp.
 The scale half on its own: once the MUL_MAT case of ggml_compute_backward multiplies by src[2] / src[3],
 drop the scale check and let the test train the scaled model.
+
+0050 applies after it and sets the opt_error this patch adds.
 ```
 
 ## 0045-common-a-scaled-files-path-is-split-from-its-scale-at-the-last-colon.patch
@@ -1785,6 +1801,8 @@ setrlimit(RLIMIT_AS) and ignores it).
 
 Drop-check on every bump: read ggml_opt_build, ggml_opt_alloc and opt_epoch_iter -- once a failed allocation and
 each failed step are reported to the caller, drop the patch and read upstream's way in train_engine.cpp.
+
+Applies after 0044, whose opt_error (llama_opt_error()) it sets.
 ```
 
 ## 0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twice.patch
@@ -2681,4 +2699,264 @@ a finite difference of the loss; the process ended without the patch).
 
 Drop-check on every bump: read the SUB and DIV cases of ggml_compute_backward in ggml/src/ggml.c -- once their
 second source's gradient goes through ggml_repeat_back when the shapes differ, drop the patch.
+```
+
+## 0081-common-a-log-sink-swap-loses-no-line.patch
+
+**Files (2):** `common/log.h`, `common/log.cpp`
+
+The patch's own header, verbatim:
+
+```text
+common : a log sink swap loses no line
+
+common_log_set_callback() (the sink patches/0014 adds) paused the worker, set the sink and resumed it,
+and add() discards an entry while the worker is paused: every line another thread logged during a swap
+was lost. LlamaModel.setLogger and jllama_set_log_callback swapped up to four times per call (a null
+sink first, so that lines queued before the call reach the old one), and between those swaps a line went
+to the console instead of either sink. Measured with a thread logging 20000 lines while another swaps
+the sink: 166 delivered (TODO Lg2).
+
+A running worker now takes the new sink from the queue: set_callback() queues a swap entry with the new
+callback and its user data and waits until the worker has passed it. Every entry queued before the call
+reaches the old sink, every later one the new sink, and add() keeps queuing meanwhile. set_file(), which a
+load with --log-file and its free call, paused the same way; it queues the path, and the worker closes the
+old file and opens the new one when it reaches it. Both calls are still synchronous -- when one returns
+the old sink is not called again, so a host may free what its user data points to -- and must not be
+called from the sink itself (it would wait for its own thread; the engine refuses that). A log paused
+with --log-disable has no worker: the sink or file is set directly, and one asked for resumes it, as
+patches/0040 has it. Applies after 0014, 0027 and 0040, which wrote set_callback() and set_file().
+
+The guard is src/test/cpp/test_common_log_callback.cpp:
+CommonLogCallback.ASwapWhileAnotherThreadLogsLosesNoLine (red before: 19834 of 20000 lines lost),
+ALogFileOpenedOrClosedWhileAnotherThreadLogsLosesNoLine (red before: every line lost) and
+ALineLoggedBeforeASwapReturnsReachesTheOldSinkAndNoneAfterIt; CApiLogCallback.ASwapOfTheCallbackLosesNoLine
+holds the C API's single swap, LlamaLoggerTest#aSwapOfTheLoggerLosesNoLineAnotherThreadLogs the JNI one.
+
+Drop-check: this patch goes with 0014; on upstream's own sink, read how its swap treats concurrent
+lines.
+
+--- a/common/log.h
++++ b/common/log.h
+@@ -106,10 +106,13 @@
+ // `text` is the formatted message only (no prefix, no timestamp, no colors) -- the callback
+ // decides how to present it. The signature matches ggml_log_callback, so one function can serve
+ // both llama_log_set() and this sink. Entries already queued when the callback changes are
+-// delivered to the previous sink first. Pass NULL to restore the default console output.
++// delivered to the previous sink first, and the call returns once they are: the previous sink is
++// not called again, and an entry another thread logs meanwhile is kept (it reaches the new sink).
++// Not from the callback itself, which would wait for its own thread. Pass NULL to restore the
++// default console output.
+ typedef void (*common_log_callback)(enum ggml_log_level level, const char * text, void * user_data);
+ 
+-void common_log_set_callback(struct common_log * log, common_log_callback callback, void * user_data); // not thread-safe
++void common_log_set_callback(struct common_log * log, common_log_callback callback, void * user_data);
+ 
+ // helper macros for logging
+ // use these to avoid computing log arguments if the verbosity of the log is higher than the threshold
+--- a/common/log.cpp
++++ b/common/log.cpp
+@@ -5,6 +5,7 @@
+ #include <chrono>
+ #include <condition_variable>
+ #include <cstdarg>
++#include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -82,6 +83,12 @@
+ 
+     int64_t timestamp { 0 };
+     bool is_end       { false }; // signals the worker thread to stop
++    // a change the worker makes when it reaches the entry, so that every entry before it goes to the old
++    // sink or file and every later one to the new: the sink below, or the file named in msg ("" = none)
++    enum swap_kind { SWAP_NONE, SWAP_SINK, SWAP_FILE } swap { SWAP_NONE };
++
++    common_log_callback swap_callback  { nullptr };
++    void *              swap_user_data { nullptr };
+     bool prefix       { false };
+     bool jsonl        { false };
+     bool is_json      { false }; // msg already holds a serialized JSON object
+@@ -176,6 +183,9 @@
+         head = 0;
+         tail = 0;
+ 
++        swaps_queued = 0;
++        swaps_done   = 0;
++
+         resume();
+     }
+ 
+@@ -194,9 +204,14 @@
+ 
+     FILE * file;
+ 
++    // written by the worker when it reaches a swap entry, or by set_callback() while no worker runs
+     common_log_callback callback;
+     void *              callback_user_data;
+ 
++    // the swap entries set_callback() queued and the ones the worker passed (under mtx)
++    uint64_t swaps_queued;
++    uint64_t swaps_done;
++
+     bool stdo;
+     bool colors;
+     bool prefix;
+@@ -225,11 +240,25 @@
+         return false;
+     }
+ 
+-    bool flush_queue(size_t start_head, size_t end_tail, size_t & out_head) const {
++    bool flush_queue(size_t start_head, size_t end_tail, size_t & out_head, uint64_t & out_swaps) {
+         bool stop = false;
+         size_t h = start_head;
++        out_swaps = 0;
+         while (h != end_tail && !stop) {
+-            stop = print_entry(queue[h]);
++            const common_log_entry & e = queue[h];
++            if (e.swap == common_log_entry::SWAP_SINK) {
++                callback           = e.swap_callback;
++                callback_user_data = e.swap_user_data;
++                ++out_swaps;
++            } else if (e.swap == common_log_entry::SWAP_FILE) {
++                if (file) {
++                    fclose(file);
++                }
++                file = e.msg[0] != '\0' ? ggml_fopen(e.msg.data(), "w") : nullptr;
++                ++out_swaps;
++            } else {
++                stop = print_entry(e);
++            }
+             h = (h + 1) % queue.size();
+         }
+         out_head = h;
+@@ -257,6 +286,7 @@
+         }
+ 
+         auto & entry = queue[tail];
++        entry.swap = common_log_entry::SWAP_NONE;
+ 
+         {
+             // cannot use args twice, so make a copy in case we need to expand the buffer
+@@ -331,6 +361,7 @@
+         memcpy(entry.msg.data(), text.c_str(), text.size() + 1);
+ 
+         entry.is_end    = false;
++        entry.swap      = common_log_entry::SWAP_NONE;
+         entry.level     = GGML_LOG_LEVEL_NONE;
+         entry.prefix    = false;
+         entry.jsonl     = true;
+@@ -361,10 +392,12 @@
+                 lock.unlock(); // drop the lock during flush
+ 
+                 size_t next_head;
+-                bool stop = flush_queue(cached_head, cached_tail, next_head);
++                uint64_t swaps;
++                bool stop = flush_queue(cached_head, cached_tail, next_head, swaps);
+ 
+                 lock.lock();
+                 head = next_head;
++                swaps_done += swaps;
+                 cv_full.notify_all();
+ 
+                 if (stop) {
+@@ -387,6 +420,7 @@
+             // push an entry to signal the worker thread to stop
+             auto & entry = queue[tail];
+             entry.is_end = true;
++            entry.swap   = common_log_entry::SWAP_NONE;
+             tail = (tail + 1) % queue.size();
+ 
+             // wakeup everyone
+@@ -404,8 +438,20 @@
+     }
+ 
+     void set_file(const char * path) {
+-        const bool was_running = is_running();
+-        pause();
++        std::unique_lock<std::mutex> lock(mtx);
++
++        // a running worker closes the old file and opens the new one when it reaches the entry, so every
++        // entry before it is written to the old file and every later one to the new (see queue_swap)
++        if (queue_swap(lock, [path](common_log_entry & entry) {
++                entry.swap = common_log_entry::SWAP_FILE;
++                const size_t n = path ? strlen(path) : 0;
++                if (entry.msg.size() < n + 1) {
++                    entry.msg.resize(n + 1);
++                }
++                memcpy(entry.msg.data(), path ? path : "", n + 1);
++            })) {
++            return;
++        }
+ 
+         if (file) {
+             fclose(file);
+@@ -416,9 +462,10 @@
+         } else {
+             file = nullptr;
+         }
++        lock.unlock();
+ 
+         // a file asked for turns a paused log on, as before; closing one leaves it as it was
+-        if (was_running || path) {
++        if (path) {
+             resume();
+         }
+     }
+@@ -431,17 +478,50 @@
+         resume();
+     }
+ 
++    // Queues a change for a running worker (fill writes it into the entry) and waits until the worker has
++    // made it, then answers true; answers false, changing nothing, when no worker runs. A pause would
++    // discard what other threads log meanwhile -- add() keeps queuing here. Synchronous: when this
++    // returns, the old sink or file is used no more. Not from the worker itself, which would wait for its
++    // own thread.
++    template <typename Fill>
++    bool queue_swap(std::unique_lock<std::mutex> & lock, Fill fill) {
++        cv_full.wait(lock, [this]() { return !running || !is_full(); });
++        if (!running) {
++            return false;
++        }
++        auto & entry = queue[tail];
++        entry.is_end = false;
++        fill(entry);
++        tail = (tail + 1) % queue.size();
++
++        const uint64_t ticket = ++swaps_queued;
++        cv_new.notify_one();
++
++        cv_full.wait(lock, [this, ticket]() { return swaps_done >= ticket; });
++        return true;
++    }
++
+     void set_callback(common_log_callback cb, void * user_data) {
+-        // pause() drains the queue through the current sink before the worker stops, so an entry
+-        // logged before the swap never reaches the new callback
+-        const bool was_running = is_running();
+-        pause();
++        std::unique_lock<std::mutex> lock(mtx);
++
++        // a running worker takes the new sink from the queue: every entry queued before this call
++        // reaches the old sink, every later one the new sink
++        if (queue_swap(lock, [cb, user_data](common_log_entry & entry) {
++                entry.swap           = common_log_entry::SWAP_SINK;
++                entry.swap_callback  = cb;
++                entry.swap_user_data = user_data;
++            })) {
++            return;
++        }
+ 
++        // no worker reads the sink: a log paused with --log-disable (the callers that pause and
++        // resume the log are serialised with this one by the host)
+         callback           = cb;
+         callback_user_data = user_data;
++        lock.unlock();
+ 
+         // a callback asked for turns a paused log on; clearing one leaves it as it was
+-        if (was_running || cb) {
++        if (cb) {
+             resume();
+         }
+     }
 ```

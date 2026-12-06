@@ -216,6 +216,62 @@ class LlamaLoggerTest {
     }
 
     /**
+     * A swap of the logger loses no line another thread logs meanwhile (TODO Lg2). setLogger detached the
+     * sink and attached the new one, each a pause of llama.cpp's log worker, which discards every line
+     * logged while it is paused, and between the two a line went to the console. One swap through a mark
+     * in the log queue now (patches/0081): every failed load's {@code srv … loading model '…'} line reaches
+     * one of the two loggers while a second thread swaps them as fast as it can.
+     */
+    @Test
+    void aSwapOfTheLoggerLosesNoLineAnotherThreadLogs() throws Exception {
+        assumeTrue(NativeLibraryPresence.onClasspath(), "libjllama not on classpath — skipping logger guard");
+        final int loads = 60;
+        Set<String> seen = Collections.synchronizedSet(new HashSet<>());
+        java.util.function.BiConsumer<LogLevel, String> collect = (level, text) -> {
+            int at = text.indexOf("jllama-swap-");
+            if (text.startsWith("srv ") && text.contains("loading model '") && at >= 0) {
+                seen.add(text.substring(at, text.indexOf(".gguf", at)));
+            }
+        };
+        java.util.function.BiConsumer<LogLevel, String> first = (level, text) -> collect.accept(level, text);
+        java.util.function.BiConsumer<LogLevel, String> second = (level, text) -> collect.accept(level, text);
+        AtomicBoolean loading = new AtomicBoolean(true);
+        AtomicInteger swaps = new AtomicInteger();
+        LlamaModel.setLogger(LogFormat.TEXT, first);
+        Thread swapper = new Thread(() -> {
+            while (loading.get()) {
+                LlamaModel.setLogger(LogFormat.TEXT, swaps.incrementAndGet() % 2 == 0 ? first : second);
+            }
+        });
+        swapper.start();
+        try {
+            for (int i = 0; i < loads; i++) {
+                Path file = tempDir.resolve("jllama-swap-" + i + ".gguf");
+                Files.write(file, "this is not a GGUF file".getBytes(StandardCharsets.UTF_8));
+                assertThrows(
+                        LlamaException.class,
+                        () -> new LlamaModel(new ModelParameters()
+                                        .setModel(file.toString())
+                                        .setDevices("none"))
+                                .close());
+            }
+        } finally {
+            loading.set(false);
+            swapper.join(Duration.ofMinutes(1).toMillis());
+            // removing the logger flushes every queued line to the previous one
+            LlamaModel.setLogger(LogFormat.TEXT, null);
+        }
+        List<String> lost = new ArrayList<>();
+        for (int i = 0; i < loads; i++) {
+            if (!seen.contains("jllama-swap-" + i)) {
+                lost.add("jllama-swap-" + i);
+            }
+        }
+        assertThat("lines lost over " + swaps.get() + " swaps: " + lost, lost.isEmpty(), is(true));
+        assertThat(swaps.get(), greaterThan(1));
+    }
+
+    /**
      * The verbosity threshold is process-wide and applies before the sink: {@code -lv 1} hides the
      * server's INFO line but keeps llama's ERROR line. It is set by <em>every</em> load, not only by
      * one that passes {@code -lv}: {@code common_params_parse} ends with

@@ -1537,6 +1537,31 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **`OpenAiCompatServer`'s command line takes the API key from a file or the environment** (TODO SEC6):
+  `--api-key` puts the key into the process list, which every user of the machine can read.
+  `--api-key-file <path>` reads one key from a file (a final line break is not part of it; an empty
+  file, a file of several lines and a file that cannot be read are refused by name), and without
+  either option `LLAMA_API_KEY` from the environment is the key, as llama-server reads it
+  (`OpenAiServerCliTest`, red before).
+- **`ContentPart.imageBytes` refuses a MIME type llama.cpp cannot read** (TODO MM8): llama.cpp's server
+  reads a data URI only of an image, video or audio type, and another type (`application/octet-stream`,
+  `text/plain`, a bare `image`) was built into the request and refused there, far from the call that
+  named it. The call throws `IllegalArgumentException` now (`ContentPartTest`, red before); the LLM
+  Service app refuses such an attachment when it is picked (requirements R12.3).
+- **The coding agent's web front end takes `127.<anything>` for a host name** (TODO SEC4). The Host check
+  against DNS rebinding counted every name starting with `127.` as loopback, so
+  `127.attacker.example` passed it. Only a dotted-quad address in 127.0.0.0/8 counts now
+  (`WebServerTest#aForeignHostNameIsTurnedAwayOnLoopback`, red before).
+- **A swap of the logger loses no line** (TODO Lg2, patch `0081`). `LlamaModel.setLogger`,
+  `jllama_set_log_callback` and the FFM `Jllama.setLogCallback` paused llama.cpp's log worker up to four
+  times per call, and the worker discards every line logged while it is paused: with a thread logging
+  20000 lines while another swapped, 166 arrived, and between the swaps lines went to the console. The
+  worker takes the new logger from its queue now, so a swap returns once every line queued before it
+  reached the previous logger and keeps every line logged meanwhile. Opening or closing a `--log-file`
+  (a load and its free) did the same and goes through the queue too. Red before: 19834 of 20000 lines
+  lost (`CommonLogCallback.ASwapWhileAnotherThreadLogsLosesNoLine`), every line lost around file changes,
+  12778 lines on the console through the C API, 25 of 60 load lines through `setLogger`
+  (`LlamaLoggerTest#aSwapOfTheLoggerLosesNoLineAnotherThreadLogs`).
 - **The OpenCL AAR declares the device's `libOpenCL.so`** (TODO A1). Android 12 and newer give an app
   targeting API 31 or above a vendor library only when its manifest names it (`<uses-native-library>`), so
   `libggml-opencl.so` could not open the ICD in such an app and the model ran on the CPU. The AAR's manifest

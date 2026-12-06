@@ -23923,6 +23923,82 @@ TEST(CApiLogCallback, ALoggerSetDuringAFitIsTheLoggerAfterIt) {
     std::filesystem::remove(path, ignored);
 }
 
+namespace {
+
+// One recorder per callback of the swap below: each callback checks that it got its own user data, so
+// a swap that hands one caller's function the other's data shows up as well as a lost line.
+struct SwapRecorder {
+    std::mutex mutex;
+    std::vector<int> lines;
+    std::atomic<int> foreign_user_data{0};
+};
+SwapRecorder g_swap_first;
+SwapRecorder g_swap_second;
+constexpr const char *SWAP_LINE_PREFIX = "jllama-swap-line ";
+
+void record_swap_line(SwapRecorder &own, const char *text, void *user_data) {
+    if (user_data != &own) {
+        ++own.foreign_user_data;
+    }
+    const size_t prefix = std::strlen(SWAP_LINE_PREFIX);
+    if (text != nullptr && std::strncmp(text, SWAP_LINE_PREFIX, prefix) == 0) {
+        std::lock_guard<std::mutex> lock(own.mutex);
+        own.lines.push_back(std::atoi(text + prefix));
+    }
+}
+
+void swap_first_callback(int, const char *text, void *user_data) { record_swap_line(g_swap_first, text, user_data); }
+void swap_second_callback(int, const char *text, void *user_data) { record_swap_line(g_swap_second, text, user_data); }
+
+} // namespace
+
+TEST(CApiLogCallback, ASwapOfTheCallbackLosesNoLine) {
+    // TODO Lg2: jllama_set_log_callback() detached the sink and attached the new one, each a pause of
+    // common_log's worker, during which add() discards what another thread logs, and between the two a
+    // line went to the console. One swap through a mark in the queue now (patches/0081): every line
+    // logged while the callback changes reaches one of the two callbacks, in order, with its own data.
+    for (SwapRecorder *recorder : {&g_swap_first, &g_swap_second}) {
+        std::lock_guard<std::mutex> lock(recorder->mutex);
+        recorder->lines.clear();
+        recorder->foreign_user_data = 0;
+    }
+    ASSERT_EQ(jllama_set_log_callback(swap_first_callback, &g_swap_first), JLLAMA_STATUS_OK);
+    constexpr int LINES = 20000;
+    std::atomic<bool> logging{true};
+    std::thread logger([&]() {
+        for (int i = 0; i < LINES; ++i) {
+            common_log_add(common_log_main(), GGML_LOG_LEVEL_INFO, "%s%d\n", SWAP_LINE_PREFIX, i);
+        }
+        logging = false;
+    });
+    int swaps = 0;
+    while (logging) {
+        const bool to_second = swaps++ % 2 == 0;
+        ASSERT_EQ(jllama_set_log_callback(to_second ? swap_second_callback : swap_first_callback,
+                                          to_second ? static_cast<void *>(&g_swap_second)
+                                                    : static_cast<void *>(&g_swap_first)),
+                  JLLAMA_STATUS_OK);
+    }
+    logger.join();
+    ASSERT_EQ(jllama_set_log_callback(nullptr, nullptr), JLLAMA_STATUS_OK); // drains
+
+    std::vector<int> seen(LINES, 0);
+    for (SwapRecorder *recorder : {&g_swap_first, &g_swap_second}) {
+        std::lock_guard<std::mutex> lock(recorder->mutex);
+        EXPECT_TRUE(std::is_sorted(recorder->lines.begin(), recorder->lines.end()));
+        for (int line : recorder->lines) {
+            ASSERT_GE(line, 0);
+            ASSERT_LT(line, LINES);
+            ++seen[static_cast<size_t>(line)];
+        }
+        EXPECT_EQ(recorder->foreign_user_data.load(), 0);
+    }
+    EXPECT_EQ(std::count(seen.begin(), seen.end(), 0), 0)
+        << "lines lost, of " << LINES << " over " << swaps << " swaps";
+    EXPECT_EQ(std::count_if(seen.begin(), seen.end(), [](int n) { return n > 1; }), 0);
+    EXPECT_GT(swaps, 1);
+}
+
 TEST(CApiLifecycle, AFreeRightAfterTheLoadStopsALoopThatHasNotStartedYet) {
     // The load returns once the worker reported ready, before the worker has entered the task loop, and
     // start_loop() sets its running flag without looking at it: a free() whose terminate() landed in that

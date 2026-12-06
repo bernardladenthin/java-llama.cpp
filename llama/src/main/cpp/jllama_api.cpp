@@ -32,6 +32,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -115,11 +116,15 @@ char *copy_out(const std::string &s) {
     return out;
 }
 
-// The one adapter between the C callback and common_log's sink: the user's function and data are
-// read when a line arrives, and set_log_sink's detach-first ordering (the engine) is what keeps a
-// line queued for the previous callback from reaching the new one.
-jllama_log_fn g_log_fn = nullptr;
-void *g_log_user_data = nullptr;
+// The one adapter between the C callback and common_log's sink: the user's function and data travel
+// together as the sink's user data, so common_log's swap (patches/0081) hands a line queued before
+// jllama_set_log_callback() to the previous pair and every later line to the new one. The pair of the
+// callback in force; the previous one is freed once the swap returned, when common_log calls it no more.
+struct log_target {
+    jllama_log_fn fn;
+    void *user_data;
+};
+log_target *g_log_target = nullptr;
 // Serialises jllama_set_log_callback callers: LlamaModel.setLogger (JNI, its own mutex) and the FFM
 // Jllama.setLogCallback (synchronized) both call it, and two swaps interleaved could hand one
 // caller's function the other's user data.
@@ -134,14 +139,14 @@ std::mutex g_set_log_callback_mutex;
 // a thread of its own.
 thread_local bool t_in_log_callback = false;
 
-void log_adapter(enum ggml_log_level level, const char *text, void * /*user_data*/) {
-    jllama_log_fn fn = g_log_fn;
-    if (fn != nullptr && text != nullptr) {
+void log_adapter(enum ggml_log_level level, const char *text, void *user_data) {
+    const auto *target = static_cast<const log_target *>(user_data);
+    if (target != nullptr && text != nullptr) {
         struct callback_scope {
             callback_scope() { t_in_log_callback = true; }
             ~callback_scope() { t_in_log_callback = false; }
         } scope;
-        fn(static_cast<int>(level), text, g_log_user_data);
+        target->fn(static_cast<int>(level), text, target->user_data);
     }
 }
 
@@ -1475,18 +1480,12 @@ jllama_status jllama_set_log_callback(jllama_log_fn callback, void *user_data) {
     }
     try {
         std::lock_guard<std::mutex> lk(g_set_log_callback_mutex);
-        if (callback == nullptr) {
-            // Detach (and drain to the old callback) BEFORE forgetting it.
-            jllama::engine::set_log_sink(nullptr, nullptr);
-            g_log_fn = nullptr;
-            g_log_user_data = nullptr;
-        } else {
-            // Drain the previous callback first, then point the adapter at the new one and attach.
-            jllama::engine::set_log_sink(nullptr, nullptr);
-            g_log_fn = callback;
-            g_log_user_data = user_data;
-            jllama::engine::set_log_sink(log_adapter, nullptr);
-        }
+        // one swap: the lines queued before it reach the previous callback, which is not called again
+        // once set_log_sink returned (a null callback drains to it synchronously)
+        std::unique_ptr<log_target> next(callback != nullptr ? new log_target{callback, user_data} : nullptr);
+        jllama::engine::set_log_sink(next != nullptr ? log_adapter : nullptr, next.get());
+        delete g_log_target;
+        g_log_target = next.release();
         t_last_error.clear();
         return JLLAMA_STATUS_OK;
     } catch (const std::exception &e) {

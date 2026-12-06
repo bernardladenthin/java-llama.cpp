@@ -24,6 +24,7 @@
 #include <condition_variable>
 #include <ctime>
 #include <functional>
+#include <memory>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -93,7 +94,6 @@ jobject o_log_level_warn = nullptr;
 jobject o_log_level_error = nullptr;
 jobject o_log_format_json = nullptr;
 jobject o_log_format_text = nullptr;
-jobject o_log_callback = nullptr;
 
 // ---------------------------------------------------------------------------
 // JNI global-ref lifecycle tables
@@ -391,79 +391,65 @@ JNIEnv *get_jni_env_attaching(const char *thread_name = "jllama-log-worker") noe
     return env;
 }
 
-bool log_json;
-std::function<void(ggml_log_level, const char *, void *)> log_callback;
-// Guards the logger globals so concurrent setLogger calls (and the trampoline
-// reading them from arbitrary worker threads) cannot race.
-static std::mutex g_log_mutex;
-// Number of trampolines currently invoking a copied callback OUTSIDE the lock.
-// setLogger drains this to 0 before DeleteGlobalRef-ing the old callback ref —
-// without the drain, a trampoline that copied the old std::function could still
-// call into a just-deleted global ref (a use-after-free on the JNI ref).
-static int g_log_active = 0;
-static std::condition_variable g_log_cv;
-// Serializes setLogger callers against each other. It is NOT g_log_mutex: the swap pauses and
-// resumes common_log's worker (a join + a fresh std::thread), and two unserialized swaps race on
-// that std::thread -- one caller joins it while the other assigns a new thread over the still
-// joinable object, which is std::terminate. The trampoline never takes this mutex, so holding it
-// across the join cannot deadlock.
+// The Java logger in force: the BiConsumer's global reference and the format, handed to the C API as
+// the log callback's user data. common_log's swap (patches/0081) gives a line queued before setLogger to
+// the previous state and every later line to the new one, and returns once the previous state is called
+// no more, so setLogger releases it right after the swap -- no lock, no count of callbacks in flight.
+struct java_logger {
+    jobject callback; // a global reference
+    bool json;
+};
+java_logger *g_java_logger = nullptr;
+// Serializes setLogger callers against each other: each releases the state the swap replaced.
 static std::mutex g_set_logger_mutex;
 
-/**
- * Invoke the log callback if there is any. When JSON mode is enabled,
- * the message is formatted as a JSON object before forwarding.
- */
-// Whether this thread is running the Java logger (log_callback_trampoline): setLogger from there would
-// wait for the callback it runs in (g_log_active) and stop the log worker from itself, so it is refused.
+// Whether this thread is running the Java logger (jni_log_sink): setLogger from there would wait for the
+// log worker it runs on, so it is refused.
 thread_local bool t_in_java_logger = false;
 
-void log_callback_trampoline(ggml_log_level level, const char *text, void *user_data) {
-    // Copy the (small) callback state under the lock so we don't hold it across the
-    // user-provided callback, which may itself do arbitrary work. While the copy is
-    // in use, g_log_active keeps setLogger from deleting the captured global ref.
-    std::function<void(ggml_log_level, const char *, void *)> cb;
-    bool json_mode;
-    {
-        std::lock_guard<std::mutex> lk(g_log_mutex);
-        cb = log_callback;
-        json_mode = log_json;
-        if (cb != nullptr) {
-            ++g_log_active;
-        }
+// The C API's log callback over the Java logger (jllama_set_log_callback takes an int level; the values
+// are ggml_log_level's). It runs on common_log's worker thread, where an exception ends the process
+// (std::terminate): nothing leaves this function.
+void jni_log_sink(int level_value, const char *text, void *user_data) {
+    const auto *logger = static_cast<const java_logger *>(user_data);
+    if (logger == nullptr || text == nullptr) {
+        return;
     }
-    if (cb != nullptr) {
-        // runs on common_log's worker thread, where an exception ends the process (std::terminate): nothing
-        // leaves this function, and the active count is given back whatever the callback did
-        struct active_release {
-            ~active_release() {
-                {
-                    std::lock_guard<std::mutex> lk(g_log_mutex);
-                    --g_log_active;
-                }
-                g_log_cv.notify_all();
-            }
-        } release;
-        struct logger_scope {
-            logger_scope() { t_in_java_logger = true; }
-            ~logger_scope() { t_in_java_logger = false; }
-        } scope;
-        try {
-            if (json_mode) {
-                std::string json_text = format_log_as_json(level, text, std::time(nullptr));
-                cb(level, json_text.c_str(), user_data);
-            } else {
-                cb(level, text, user_data);
-            }
-        } catch (...) {
-            // the line is lost, the process goes on
+    const auto level = static_cast<ggml_log_level>(level_value);
+    struct logger_scope {
+        logger_scope() { t_in_java_logger = true; }
+        ~logger_scope() { t_in_java_logger = false; }
+    } scope;
+    try {
+        // common_log delivers from its own worker thread, which is not attached to the JVM; it is
+        // attached once per worker thread and detached when that thread exits (see get_jni_env_attaching).
+        JNIEnv *env = get_jni_env_attaching();
+        if (env == nullptr) {
+            return;
         }
+        // The thread stays attached and has no Java frame, so local references would accumulate until it
+        // exits: scope every call's references to a local frame.
+        if (env->PushLocalFrame(4) != JNI_OK) {
+            env->ExceptionClear(); // out of memory; drop this log line
+            return;
+        }
+        // Log lines can embed payload text (prompts, model metadata), so the message must cross as
+        // standard UTF-8, not Modified UTF-8.
+        const std::string json_text = logger->json ? format_log_as_json(level, text, std::time(nullptr)) : "";
+        jstring message = utf8_to_jstring(env, logger->json ? json_text.c_str() : text);
+        if (message == nullptr) {
+            env->ExceptionClear(); // allocation failed; drop this log line
+        } else {
+            jobject log_level = log_level_to_jobject(level);
+            env->CallVoidMethod(logger->callback, m_biconsumer_accept, log_level, message);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear(); // a throwing logger must not poison the worker
+            }
+        }
+        env->PopLocalFrame(nullptr);
+    } catch (...) {
+        // the line is lost, the process goes on
     }
-}
-
-// The C API's log callback shape over the JNI trampoline above (jllama_set_log_callback takes an
-// int level; the values are ggml_log_level's).
-void jni_log_sink(int level, const char *text, void *user_data) {
-    log_callback_trampoline(static_cast<ggml_log_level>(level), text, user_data);
 }
 } // namespace
 
@@ -649,9 +635,10 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) try {
     // the cached classes and the logger's reference, which are released only after it (until 2026-12-06
     // the classes went first, TODO J5). Every reference is nulled, so nothing can use a freed one.
     jllama_set_log_callback(nullptr, nullptr);
-    if (o_log_callback != nullptr) {
-        env->DeleteGlobalRef(o_log_callback);
-        o_log_callback = nullptr;
+    if (g_java_logger != nullptr) {
+        env->DeleteGlobalRef(g_java_logger->callback);
+        delete g_java_logger;
+        g_java_logger = nullptr;
     }
     for (jclass *p : g_global_class_refs) {
         env->DeleteGlobalRef(*p);
@@ -1254,7 +1241,7 @@ JNIEXPORT void JNICALL Java_net_ladenthin_llama_LlamaModel_setLogger(JNIEnv *env
             throw std::runtime_error("setLogger cannot be called from a log callback: the callback runs on the "
                                      "logger's own thread, which this call would have to stop or wait for");
         }
-        // One swap at a time (see g_set_logger_mutex); the trampoline never takes this lock.
+        // One swap at a time: each releases the state its swap replaced.
         std::lock_guard<std::mutex> swap_lock(g_set_logger_mutex);
 
         // The Java logger is a sink on common_log (patches/0014), not a llama_log_set() callback.
@@ -1264,70 +1251,28 @@ JNIEXPORT void JNICALL Java_net_ladenthin_llama_LlamaModel_setLogger(JNIEnv *env
         // without touching the sink. So the logger survives the load whichever order the caller
         // chose, and it sees the slot/srv lines llama_log_set() never carried.
         //
-        // Step 1, outside the logger mutex: detach the current sink (jllama_set_log_callback(null)
-        // -> the engine's set_log_sink). This pauses common_log's worker, which first drains every
-        // queued entry through the OLD callback (so a caller that sets null gets a synchronous
-        // flush) and then joins. The worker needs g_log_mutex to read the callback, so holding it
-        // here would deadlock the join.
-        jllama_set_log_callback(nullptr, nullptr);
-
-        {
-            // Step 2: swap the Java-side state. No new trampoline can start now (the sink is off);
-            // still DRAIN any trampoline that copied the old std::function before that (g_log_active)
-            // so the old global ref is never used after it is deleted.
-            std::unique_lock<std::mutex> lk(g_log_mutex);
-            log_callback = nullptr;
-            g_log_cv.wait(lk, [] { return g_log_active == 0; });
-            if (o_log_callback != nullptr) {
-                env->DeleteGlobalRef(o_log_callback);
-                o_log_callback = nullptr;
-            }
-
-            log_json = env->IsSameObject(log_format, o_log_format_json);
-
-            if (jcallback != nullptr) {
-                o_log_callback = env->NewGlobalRef(jcallback);
-                // Capture copies of the global ref and method id so the callback never dereferences
-                // the logger globals at call time (those may be swapped by a concurrent setLogger).
-                jobject cb_ref = o_log_callback;
-                log_callback = [cb_ref](enum ggml_log_level level, const char *text, void *user_data) noexcept {
-                    // common_log delivers from its own worker thread, which is not attached to the
-                    // JVM; it is attached once per worker thread and detached when that thread exits
-                    // (see get_jni_env_attaching).
-                    JNIEnv *env = get_jni_env_attaching();
-                    if (env == nullptr || text == nullptr) {
-                        return;
-                    }
-                    // The thread stays attached and has no Java frame, so local references would
-                    // accumulate until it exits: scope every call's references to a local frame.
-                    if (env->PushLocalFrame(4) != JNI_OK) {
-                        env->ExceptionClear(); // out of memory; drop this log line
-                        return;
-                    }
-                    // Log lines can embed payload text (prompts, model metadata), so the
-                    // message must cross as standard UTF-8, not Modified UTF-8.
-                    jstring message = utf8_to_jstring(env, text);
-                    if (message == nullptr) {
-                        env->ExceptionClear(); // allocation failed; drop this log line
-                    } else {
-                        jobject log_level = log_level_to_jobject(level);
-                        env->CallVoidMethod(cb_ref, m_biconsumer_accept, log_level, message);
-                        if (env->ExceptionCheck()) {
-                            env->ExceptionClear(); // a throwing logger must not poison the worker
-                        }
-                    }
-                    env->PopLocalFrame(nullptr);
-                };
-            }
-        }
-
-        // Step 3: install the sink through the C API (the JNI trampoline handles JSON formatting
-        // internally; the engine routes llama/ggml lines into common_log even before the first model
-        // load runs common_init()). A null callback leaves the sink detached: common_log prints to
-        // the console again.
+        // One swap through the C API (patches/0081): every line queued before it reaches the previous
+        // logger before jllama_set_log_callback returns -- a synchronous flush for the caller that sets
+        // null --, every later one the new logger, and none logged meanwhile is lost. A null logger leaves
+        // the sink detached: common_log prints to the console again.
+        std::unique_ptr<java_logger> next;
         if (jcallback != nullptr) {
-            jllama_set_log_callback(jni_log_sink, nullptr);
+            next.reset(new java_logger{env->NewGlobalRef(jcallback),
+                                       env->IsSameObject(log_format, o_log_format_json) == JNI_TRUE});
         }
+        const jllama_status status = jllama_set_log_callback(next != nullptr ? jni_log_sink : nullptr, next.get());
+        if (status != JLLAMA_STATUS_OK) {
+            if (next != nullptr) {
+                env->DeleteGlobalRef(next->callback);
+            }
+            throw_api_status(env, status);
+            return;
+        }
+        if (g_java_logger != nullptr) {
+            env->DeleteGlobalRef(g_java_logger->callback);
+            delete g_java_logger;
+        }
+        g_java_logger = next.release();
     });
 }
 

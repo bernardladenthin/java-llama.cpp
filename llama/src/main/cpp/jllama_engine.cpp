@@ -1622,11 +1622,13 @@ std::string chat_completions_stream_receive(jllama_context *jctx, int id_task, b
 
 void set_log_sink(common_log_callback callback, void *user_data) {
     std::lock_guard<std::mutex> swap_lock(g_common_log_mutex);
-    // Detach the current sink first: this pauses common_log's worker, which drains every queued
-    // entry through the OLD callback (a synchronous flush for the caller that sets null) and joins.
-    common_log_set_callback(common_log_main(), nullptr, nullptr);
+    // One swap through a mark in common_log's queue (patches/0081): every entry queued before it reaches
+    // the OLD sink before this returns (a synchronous flush for the caller that sets null), every later
+    // one the new sink, and a line another thread logs meanwhile is kept. Until 2026-12-06 this detached
+    // first and attached then, two pauses of the worker, during which common_log discarded what other
+    // threads logged and between which a line went to the console (TODO Lg2).
+    common_log_set_callback(common_log_main(), callback, user_data);
     if (callback != nullptr) {
-        common_log_set_callback(common_log_main(), callback, user_data);
         // llama/ggml lines feed common_log even before the first model load (the callback forwards to
         // common_log_default_callback and keeps a load's reason, see init_common_for_load())
         install_llama_logger_to_common_log();
