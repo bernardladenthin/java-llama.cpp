@@ -1064,7 +1064,8 @@ mmproj carries the AudioVAE encoder (it clones without the transcript and ignore
 `speakerReferenceText`). No VoxCPM2 conversion is in CI's model set; the C++ suite drives the pipeline
 over a random pair. **Hibiki** (b12619, Kyutai's full-duplex speech translation over Moshi) speaks while
 it listens: llama.cpp's pipeline for it takes neither a text prompt nor a speaker reference and only
-streams PCM, so `TextToSpeech` cannot drive it (a synthesis is refused as an invalid request, read from
+streams PCM, so `TextToSpeech` cannot drive it and refuses the pair at load, naming it a speech to speech
+model (until 2026-12-06 it loaded and every synthesis was refused as an invalid request; read from
 upstream's code: no Hibiki conversion is in CI's set and the C++ suite has no generator for it);
 `NativeServer` serves it on `/v1/realtime`, where the first audio opens a response that runs until it is
 cancelled. `speakerReferenceText` (b12453) is the

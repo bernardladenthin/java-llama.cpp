@@ -111,6 +111,25 @@ inline constexpr int TTS_DEFAULT_THREADS = 4;
 }
 
 // ---------------------------------------------------------------------------
+// The refusal at load for a projector whose pipeline cannot speak a text, or "" when it can. The Moshi
+// pipeline (Moshi, Hibiki: speech to speech, b12880) answers an audio stream it listens to and refuses
+// a prompt in set_input; loaded as text to speech, every synthesis was refused as the caller's fault.
+// A type this list does not know loads: a new pipeline speaks a text unless it says otherwise.
+// ---------------------------------------------------------------------------
+[[nodiscard]] inline std::string pipeline_load_refusal(mtmd_gen_audio_type type, const std::string &mmproj_path) {
+    switch (type) {
+    case MTMD_GEN_AUDIO_TYPE_NONE:
+        return "mmproj does not support audio generation: " + mmproj_path;
+    case MTMD_GEN_AUDIO_TYPE_MOSHI:
+        return "the mmproj is a speech to speech model (it answers an audio stream and takes no text), which "
+               "text to speech cannot drive: " +
+               mmproj_path;
+    default:
+        return std::string();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The refusal for a speaker reference the loaded pair cannot use, or "" when the request may go on.
 // `supported` is pair_takes_speaker_reference() above: false for a pipeline that does not clone (Soprano,
 // whose set_input rejects any speaker reference -- before this check that surfaced as the generic "TTS

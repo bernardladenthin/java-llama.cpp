@@ -620,3 +620,24 @@ TEST(TtsSampling, TheBackboneTakesTheRequestsTemperature) {
     ASSERT_EQ(fallback.samplers.size(), 1u);
     EXPECT_EQ(fallback.samplers.front(), COMMON_SAMPLER_TYPE_TOP_K);
 }
+
+// A projector whose pipeline cannot speak a text is refused at load (TODO S4): the Moshi pipeline
+// (Moshi, Hibiki: speech to speech, b12880) answers an audio stream and refuses a prompt in set_input
+// with 2, so a pair of it loaded as text to speech and refused every synthesis as the caller's fault.
+// The other pipelines load, and so does a projector of a type this list does not know yet.
+TEST(TtsLoad, APipelineThatTakesNoTextIsRefusedAtLoad) {
+    const std::string none = jllama_tts::pipeline_load_refusal(MTMD_GEN_AUDIO_TYPE_NONE, "p.gguf");
+    EXPECT_NE(none.find("does not support audio generation"), std::string::npos) << none;
+    EXPECT_NE(none.find("p.gguf"), std::string::npos) << none;
+    const std::string moshi = jllama_tts::pipeline_load_refusal(MTMD_GEN_AUDIO_TYPE_MOSHI, "m.gguf");
+    EXPECT_NE(moshi.find("speech to speech"), std::string::npos) << moshi;
+    EXPECT_NE(moshi.find("m.gguf"), std::string::npos) << moshi;
+    for (const mtmd_gen_audio_type type :
+         {MTMD_GEN_AUDIO_TYPE_QWEN3TTS, MTMD_GEN_AUDIO_TYPE_POCKETTTS, MTMD_GEN_AUDIO_TYPE_SOPRANO,
+          MTMD_GEN_AUDIO_TYPE_LFM3A, MTMD_GEN_AUDIO_TYPE_CHATTERBOX, MTMD_GEN_AUDIO_TYPE_DRAMA3,
+          MTMD_GEN_AUDIO_TYPE_ZONOS3, MTMD_GEN_AUDIO_TYPE_YUE2, MTMD_GEN_AUDIO_TYPE_MINIMAX_MUSIC3,
+          MTMD_GEN_AUDIO_TYPE_FISH_S2, MTMD_GEN_AUDIO_TYPE_KOKORO, MTMD_GEN_AUDIO_TYPE_TINY_VOCA,
+          MTMD_GEN_AUDIO_TYPE_VOXCPM2}) {
+        EXPECT_EQ(jllama_tts::pipeline_load_refusal(type, "t.gguf"), "") << static_cast<int>(type);
+    }
+}

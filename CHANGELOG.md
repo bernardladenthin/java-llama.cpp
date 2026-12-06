@@ -1496,6 +1496,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A speech to speech projector (Moshi, Hibiki) is refused when `TextToSpeech` loads it**, naming it;
+  it loaded and every synthesis was refused as an invalid request (400). A pipeline that refuses its
+  input for no option the request set is a server error now, not the request's fault.
 - **A speech synthesis's temperature reaches the backbone's token sampler** too, as llama.cpp's `/tts`
   applies it; it reached only the pipelines that sample audio frames. Without a temperature nothing
   changes.

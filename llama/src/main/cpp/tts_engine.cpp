@@ -145,8 +145,8 @@ tts_engine *engine_init(const std::string &model_path, const std::string &mmproj
         return nullptr;
     }
     const mtmd_gen_audio_info info = mtmd_gen_audio_get_info(engine->mctx.get());
-    if (info.type == MTMD_GEN_AUDIO_TYPE_NONE) {
-        err = "mmproj does not support audio generation: " + mmproj_path;
+    if (const std::string refusal = jllama_tts::pipeline_load_refusal(info.type, mmproj_path); !refusal.empty()) {
+        err = refusal;
         return nullptr;
     }
     engine->channels = info.n_channels > 0 ? info.n_channels : 1;
@@ -343,13 +343,14 @@ bool synthesize(tts_engine *engine, const std::string &text, const synthesis_opt
     llama_memory_seq_rm(llama_get_memory(engine->ctx), inp.seq_id, -1, -1);
 
     const int32_t input_status = gen.set_input(&inp);
-    if (input_status == 2) {
+    const bool generation = synthesis_uses_generation_control(options);
+    const bool delivery = synthesis_uses_delivery(options);
+    if (input_status == 2 && (generation || delivery)) {
         // the engine's ranges are checked above, so what is left is a model without delivery or generation
         // control, or a value outside the model's own range (VoxCPM2 takes flow_steps 2 to 32 only), which
-        // llama.cpp names in its log only
+        // llama.cpp names in its log only. A 2 for a request that sets neither is no fault of the request
+        // (the Moshi pipeline, which refuses every prompt, is refused at load) and fails as an error below.
         // both asked for: llama.cpp checks the delivery first, and either can be the cause
-        const bool generation = synthesis_uses_generation_control(options);
-        const bool delivery = synthesis_uses_delivery(options);
         // what the request set: Kokoro and tiny-voca take a speed and no loudness, ZONOS3 both
         const std::string asked = options.speed != 1.0f && options.loudness != 0.0f ? "speed or loudness"
                                   : options.speed != 1.0f                           ? "speed"
@@ -359,8 +360,7 @@ bool synthesize(tts_engine *engine, const std::string &text, const synthesis_opt
                                 ", or cfg_scale or flow_steps, or not these values (llama.cpp's log names which)"
                       : generation ? std::string("the model does not support cfg_scale or flow_steps, or not these "
                                                  "values (its own range is in llama.cpp's log)")
-                      : delivery   ? "the model does not support " + asked
-                                   : std::string("the TTS input is invalid for the model"));
+                                   : "the model does not support " + asked);
     }
     if (input_status != 0) {
         err = "failed to set TTS input (prompt/speaker-reference/lang rejected)";
