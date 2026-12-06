@@ -440,6 +440,66 @@ class FfmLlamaModelIntegrationTest {
 
     @Test
     @org.junit.jupiter.api.Timeout(value = 2, unit = java.util.concurrent.TimeUnit.MINUTES)
+    void aCallAndAStreamCloseDuringACloseDoNotWaitForIt() throws Exception {
+        // While a close waits for a call in flight (an attached server holds one for its whole life), a new
+        // call queued for the read lock behind the waiting writer and blocked until the close ended -- for
+        // ever with an attached server -- instead of being refused; a stream's close blocked the same way
+        // (TODO F2). Both return at once now: the call is refused, the stream has nothing left to release.
+        FfmLlamaModel other = FfmLlamaModel.load(new ModelParameters()
+                .setModel(FfmTestSupport.modelPath().toString())
+                .setCtxSize(64)
+                .setGpuLayers(0)
+                .setThreads(1));
+        FfmTaskStream stream = other.completionsOaiStream("{\"prompt\": \"Hello\", \"n_predict\": 2}");
+        java.util.concurrent.CountDownLatch inCall = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        FfmLlamaModel.afterCheckForTesting = () -> {
+            if (Thread.currentThread().getName().equals("ffm-held-call")) {
+                inCall.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        try {
+            Thread caller = new Thread(() -> other.tokenize("Hello there", true), "ffm-held-call");
+            caller.start();
+            assertTrue(inCall.await(30, java.util.concurrent.TimeUnit.SECONDS), "the call did not start");
+            Thread closer = new Thread(other::close, "ffm-closer");
+            closer.start();
+            closer.join(500);
+            assertTrue(closer.isAlive(), "the close did not wait for the call in flight");
+            Throwable[] refused = new Throwable[1];
+            Thread late = new Thread(() -> {
+                try {
+                    other.tokenize("late", true);
+                } catch (Throwable e) {
+                    refused[0] = e;
+                }
+            }, "ffm-late-call");
+            late.start();
+            late.join(5_000);
+            assertFalse(late.isAlive(), "a call during the close waited for it");
+            assertTrue(refused[0] instanceof IllegalStateException, String.valueOf(refused[0]));
+            Thread streamCloser = new Thread(stream::close, "ffm-stream-closer");
+            streamCloser.start();
+            streamCloser.join(5_000);
+            assertFalse(streamCloser.isAlive(), "a stream's close during the model's close waited for it");
+            release.countDown();
+            caller.join(60_000);
+            closer.join(60_000);
+            assertFalse(closer.isAlive());
+        } finally {
+            FfmLlamaModel.afterCheckForTesting = null;
+            release.countDown();
+            other.close();
+        }
+    }
+
+    @Test
+    @org.junit.jupiter.api.Timeout(value = 2, unit = java.util.concurrent.TimeUnit.MINUTES)
     void aCloseInterruptsABlockingCompletionInsteadOfWaitingForItsEnd() throws Exception {
         // The lifecycle lock makes close() wait for the calls in flight; without an interrupt first it
         // waited for the whole generation, and for one that never ends (context shift, no token limit,

@@ -198,7 +198,9 @@ public final class FfmLlamaModel implements AutoCloseable {
     /**
      * Frees the model: cancels its streaming tasks, waits for the calls in flight, stops its inference
      * loop and releases the weights. A second call frees nothing and returns once the first has: after
-     * any {@code close()} returns, the weights are released.
+     * any {@code close()} returns, the weights are released. A call made while the close waits is
+     * refused with an {@link IllegalStateException} at once. The close waits for a server attached to
+     * the model ({@link FfmNativeServer#startAttached}) until that server stops: stop it first.
      */
     @Override
     public void close() {
@@ -211,16 +213,20 @@ public final class FfmLlamaModel implements AutoCloseable {
         // -- a blocking completion returns within about a second instead of finishing its generation --
         // and the write lock then waits only for them to unwind. Only this close frees the handle, so
         // the interrupt needs no lock of its own.
-        invoke(JllamaNative.MODEL_INTERRUPT, handle);
-        lifecycle.writeLock().lock();
+        // An interrupt that throws still frees the handle and releases a second close's wait.
         try {
-            invoke(JllamaNative.MODEL_FREE, handle);
-            if (video != null) {
-                video.close();
-            }
+            invoke(JllamaNative.MODEL_INTERRUPT, handle);
         } finally {
-            lifecycle.writeLock().unlock();
-            freed.countDown();
+            lifecycle.writeLock().lock();
+            try {
+                invoke(JllamaNative.MODEL_FREE, handle);
+                if (video != null) {
+                    video.close();
+                }
+            } finally {
+                lifecycle.writeLock().unlock();
+                freed.countDown();
+            }
         }
     }
 
@@ -251,9 +257,17 @@ public final class FfmLlamaModel implements AutoCloseable {
         }
     }
 
-    /** The read lock of one native call on the handle, released by try-with-resources. */
+    /**
+     * The read lock of one native call on the handle, released by try-with-resources. A closed model
+     * refuses the call before the lock: a close waiting for the calls in flight queues ahead of new
+     * readers, and a new call then waited for the close (for ever while an attached server holds a
+     * call) instead of being refused.
+     */
     private final class InUse implements AutoCloseable {
         InUse() {
+            if (closed.get()) {
+                throw new IllegalStateException("the model is closed");
+            }
             lifecycle.readLock().lock();
         }
 
@@ -596,7 +610,17 @@ public final class FfmLlamaModel implements AutoCloseable {
 
     /** Cancels or releases a streaming task; an unknown id is ignored. */
     void releaseTask(int taskId) {
-        try (InUse _ = new InUse()) {
+        // the close releases every task with the model; waiting for it would hang a stream closed in a finally
+        if (closed.get()) {
+            return;
+        }
+        InUse use;
+        try {
+            use = new InUse();
+        } catch (IllegalStateException e) {
+            return; // closed between the check and the lock
+        }
+        try (use) {
             if (!closed.get()) {
                 JllamaNative.call(JllamaNative.TASK_RELEASE, handle, taskId);
             }
