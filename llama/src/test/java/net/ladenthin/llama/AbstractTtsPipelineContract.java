@@ -46,7 +46,8 @@ import org.junit.jupiter.api.Timeout;
 public abstract class AbstractTtsPipelineContract {
 
     private static final int WAV_HEADER_BYTES = 44;
-    private static final int MAX_FRAMES = 40;
+    /** The frame budget of every synthesis but the speaker-reference case. */
+    protected static final int MAX_FRAMES = 40;
     /**
      * What one predefined voice's synthesis may take, a few times the slowest CI runner's: CI's
      * Chatterbox pair speaks its one voice in about 3 minutes on the 3-vCPU macOS runners (177 to 190 s
@@ -78,6 +79,17 @@ public abstract class AbstractTtsPipelineContract {
      */
     protected @Nullable Boolean clonesVoice() {
         return null;
+    }
+
+    /**
+     * The frame budget of the speaker-reference case. A cloned voice takes the reference's loudness and
+     * its leading silence over, so a pair whose clone starts late needs more frames than
+     * {@link #MAX_FRAMES} to say anything.
+     *
+     * @return the frames the cloning case may generate
+     */
+    protected int speakerReferenceFrames() {
+        return MAX_FRAMES;
     }
 
     @BeforeAll
@@ -155,8 +167,8 @@ public abstract class AbstractTtsPipelineContract {
     @DisplayName("a speaker reference is cloned or refused, as the pipeline says it can")
     public void aSpeakerReferenceIsTakenOrRefusedAsThePipelineReports() {
         if (tts.supportsSpeakerReference()) {
-            assertWellFormedAudibleWav(
-                    tts.synthesize("Hello.", TestConstants.DEFAULT_AUDIO_INPUT_PATH, null, MAX_FRAMES, 4, 1));
+            assertWellFormedAudibleWav(tts.synthesize(
+                    "Hello.", TestConstants.DEFAULT_AUDIO_INPUT_PATH, null, speakerReferenceFrames(), 4, 1));
         } else {
             assertThrows(
                     InvalidRequestException.class,
