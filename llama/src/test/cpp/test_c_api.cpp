@@ -128,6 +128,20 @@ class at_scope_exit {
     std::function<void()> cleanup_;
 };
 
+// The child of a "threadsafe" death test is this program started again (--gtest_internal_run_death_test): it
+// runs the test from its start, so the files the test wrote before EXPECT_EXIT are its own, and std::_Exit
+// skips their cleanup -- each such child left its copies in the temporary directory (TODO GN6). Removes the
+// given files or directories in that child, nothing in the parent, and exits with `code`.
+[[noreturn]] void exit_death_test_child(int code, std::initializer_list<std::string> paths) {
+    if (!::testing::FLAGS_gtest_internal_run_death_test.empty()) {
+        std::error_code ignored;
+        for (const std::string &path : paths) {
+            std::filesystem::remove_all(path, ignored);
+        }
+    }
+    std::_Exit(code);
+}
+
 // Every line the library logs while it lives (the log callback is process-wide), as one text.
 // stop() ends the capture and returns once the queued lines have reached it.
 class LogCapture {
@@ -5601,6 +5615,9 @@ int embeddings_of_a_chunk(int a_embd, int stack) {
     const std::string mmproj = write_tiny_audio_mmproj_gguf("jllama-mmproj-audio-stack", a_embd, stack);
     jllama_model *model = load_tiny(path, {"--mmproj", mmproj, "-c", "1024", "-b", "1024", "-ub", "1024"});
     if (model == nullptr) {
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+        std::filesystem::remove(mmproj, ignored);
         return -1;
     }
     Owned meta;
@@ -6864,7 +6881,7 @@ TEST(CApiInkling2, ADFlashDraftForATargetOfMoreLayersIsRefusedAndTheModelAnswers
     const auto child = [&]() {
         jllama_model *alone = load_tiny(path, {});
         if (alone == nullptr) {
-            std::_Exit(2);
+            exit_death_test_child(2, {path, draft});
         }
         const std::string expected = greedy_answer(alone);
         jllama_model_free(alone);
@@ -6872,14 +6889,14 @@ TEST(CApiInkling2, ADFlashDraftForATargetOfMoreLayersIsRefusedAndTheModelAnswers
         jllama_model *model = load_with_log(path, {"--spec-draft-model", draft, "--spec-draft-ngl", "0"}, log);
         if (model == nullptr) {
             std::fprintf(stderr, "load failed: %s\n", jllama_last_error());
-            std::_Exit(3);
+            exit_death_test_child(3, {path, draft});
         }
         const bool same = greedy_answer(model) == expected;
         const int drafted = drafted_tokens(model);
         jllama_model_free(model);
         const bool named = log.text.find("target layer id 7 exceeds target n_layer 3") != std::string::npos;
         std::fprintf(stderr, "same answer: %d\ndrafted: %d\nnamed: %d\n", same ? 1 : 0, drafted, named ? 1 : 0);
-        std::_Exit(0);
+        exit_death_test_child(0, {path, draft});
     };
     EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "same answer: 1\ndrafted: 0\nnamed: 1");
     std::error_code ec;
@@ -10636,7 +10653,7 @@ TEST(CApiRpc, AnRpcServerThatNeverAnswersFailsTheLoadInTimeAndHoldsNoOtherLoad) 
             if (listener < 0 || ::bind(listener, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 ||
                 ::listen(listener, 16) != 0 ||
                 ::getsockname(listener, reinterpret_cast<sockaddr *>(&addr), &len) != 0) {
-                std::_Exit(2);
+                exit_death_test_child(2, {path});
             }
             std::atomic<int> accepted{0};
             std::thread([listener, &accepted]() {
@@ -10672,7 +10689,7 @@ TEST(CApiRpc, AnRpcServerThatNeverAnswersFailsTheLoadInTimeAndHoldsNoOtherLoad) 
                 if (jllama_completions(other, R"({"prompt":"Hello","n_predict":2,"temperature":0})", &completion.s) !=
                     JLLAMA_STATUS_OK) {
                     std::fprintf(stderr, "the other model did not answer: %s\n", jllama_last_error());
-                    std::_Exit(3);
+                    exit_death_test_child(3, {path});
                 }
             }
             jllama_model_free(other);
@@ -10681,19 +10698,19 @@ TEST(CApiRpc, AnRpcServerThatNeverAnswersFailsTheLoadInTimeAndHoldsNoOtherLoad) 
             if (!other_loaded || !other_before_the_silent_one) {
                 std::fprintf(stderr, "the other load %s\n",
                              other_loaded ? "waited for the silent server's registration" : "failed");
-                std::_Exit(4);
+                exit_death_test_child(4, {path});
             }
             if (silent_status.load() != JLLAMA_STATUS_ERROR || silent_error.find(endpoint) == std::string::npos) {
                 std::fprintf(stderr, "the silent server's load: %d, %s\n", silent_status.load(), silent_error.c_str());
-                std::_Exit(6);
+                exit_death_test_child(6, {path});
             }
             if (took < std::chrono::milliseconds(hello_timeout_ms - 500) || took > std::chrono::seconds(40)) {
                 std::fprintf(
                     stderr, "the silent server's load took %lld ms\n",
                     static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(took).count()));
-                std::_Exit(7);
+                exit_death_test_child(7, {path});
             }
-            std::_Exit(0);
+            exit_death_test_child(0, {path});
         },
         ::testing::ExitedWithCode(0), "");
     std::error_code ignored;
@@ -14004,18 +14021,19 @@ TEST_F(CApi, ATrainedModelTheFileSystemCutsShortFailsTheRunAndKeepsTheOldFile) {
         rlimit l{};
         l.rlim_cur = l.rlim_max = limit;
         if (setrlimit(RLIMIT_FSIZE, &l) != 0) {
-            std::_Exit(2);
+            exit_death_test_child(2, {path_, out});
         }
         const jllama_status status = jllama_finetune(config_text.c_str());
         const std::string error = jllama_last_error();
         const bool kept = file_contents(out) == "an older file of that name";
         std::fprintf(stderr, "finetune: %d %s | old file kept: %d | leftovers: %zu\n", static_cast<int>(status),
                      error.c_str(), kept ? 1 : 0, leftovers_of(out).size());
-        std::_Exit(status == JLLAMA_STATUS_ERROR &&
-                           error.find("could not write the trained model") != std::string::npos && kept &&
-                           leftovers_of(out).empty()
-                       ? 0
-                       : 1);
+        exit_death_test_child(status == JLLAMA_STATUS_ERROR &&
+                                      error.find("could not write the trained model") != std::string::npos && kept &&
+                                      leftovers_of(out).empty()
+                                  ? 0
+                                  : 1,
+                              {path_, out});
     };
     EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "could not write the trained model");
     std::filesystem::remove(out, ec);
@@ -14044,19 +14062,20 @@ TEST_F(CApi, AQuantizationTheFileSystemCutsShortNamesTheOutputAndKeepsTheOldFile
         rlimit l{};
         l.rlim_cur = l.rlim_max = limit;
         if (setrlimit(RLIMIT_FSIZE, &l) != 0) {
-            std::_Exit(2);
+            exit_death_test_child(2, {path_, out});
         }
         const jllama_status status = jllama_quantize(path_.c_str(), out.c_str(), 7, 1, false);
         const std::string error = jllama_last_error();
         const bool kept = file_contents(out) == "an older file of that name";
         std::fprintf(stderr, "quantize: %d %s | old file kept: %d | leftovers: %zu\n", static_cast<int>(status),
                      error.c_str(), kept ? 1 : 0, leftovers_of(out).size());
-        std::_Exit(status == JLLAMA_STATUS_ERROR && error.find("could not write") != std::string::npos &&
-                           error.find(out) != std::string::npos &&
-                           error.find("a full disk or a file size limit") != std::string::npos && kept &&
-                           leftovers_of(out).empty()
-                       ? 0
-                       : 1);
+        exit_death_test_child(status == JLLAMA_STATUS_ERROR && error.find("could not write") != std::string::npos &&
+                                      error.find(out) != std::string::npos &&
+                                      error.find("a full disk or a file size limit") != std::string::npos && kept &&
+                                      leftovers_of(out).empty()
+                                  ? 0
+                                  : 1,
+                              {path_, out});
     };
     EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "could not write");
     std::filesystem::remove(out, ec);
@@ -14097,7 +14116,7 @@ TEST(CApiSlotFiles, ASlotSaveTheFileSystemCutsShortKeepsTheFileThatWasThere) {
             rlimit l{};
             l.rlim_cur = l.rlim_max = limit;
             if (setrlimit(RLIMIT_FSIZE, &l) != 0) {
-                std::_Exit(2);
+                exit_death_test_child(2, {path, dir.string()});
             }
             Owned again;
             const jllama_status status = jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "slot.bin", &again.s);
@@ -14108,7 +14127,7 @@ TEST(CApiSlotFiles, ASlotSaveTheFileSystemCutsShortKeepsTheFileThatWasThere) {
             }
             std::fprintf(stderr, "save: %d | old file kept: %d | files: %zu\n", static_cast<int>(status), kept ? 1 : 0,
                          files);
-            std::_Exit(status != JLLAMA_STATUS_OK && kept && files == 1 ? 0 : 1);
+            exit_death_test_child(status != JLLAMA_STATUS_OK && kept && files == 1 ? 0 : 1, {path, dir.string()});
         };
         EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "old file kept: 1 \\| files: 1");
     }
@@ -17330,7 +17349,7 @@ TEST(CApiImatrix, AComputedMatrixCarriesTheActivationSumsAMergeAddsAndTheTargetS
     ASSERT_EQ(quantized, JLLAMA_STATUS_OK) << jllama_last_error();
     EXPECT_NE(sink.text.find(" activations"), std::string::npos) << "the target search got no activation sums";
     std::error_code ignored;
-    for (const std::string &file : {a, b, merged, legacy, mixed, out}) {
+    for (const std::string &file : {a, b, merged, legacy, mixed, out, model, text_a, text_b}) {
         std::filesystem::remove(file, ignored);
     }
 }
@@ -17421,7 +17440,7 @@ TEST(CApiImatrix, AMergeNamesTheDatasetsByTheirFileNames) {
     }
 #endif
     std::error_code ignored;
-    for (const std::string &file : {a, b, merged}) {
+    for (const std::string &file : {a, b, merged, model, text}) {
         std::filesystem::remove(file, ignored);
     }
 }
@@ -18338,6 +18357,8 @@ TEST(CApiServer, AStopDoesNotWaitForAResumableStreamWhoseClientLeft) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         stop_after_a_resumable_stream_whose_client_left(port, [server]() { return jllama_server_stop(server); });
+        std::error_code ignored; // the child wrote the model, and std::_Exit skips its cleanup (TODO GN6)
+        std::filesystem::remove(path, ignored);
     };
     const auto attached_to_a_model = []() {
         const std::string path = write_tiny_llama_gguf("jllama-c-api-resumable-stop-attached");
@@ -18351,6 +18372,8 @@ TEST(CApiServer, AStopDoesNotWaitForAResumableStreamWhoseClientLeft) {
         attached->server = nullptr; // the scenario stops it
         stop_after_a_resumable_stream_whose_client_left(port, [server]() { return jllama_server_stop(server); });
         jllama_model_free(model);
+        std::error_code ignored; // the child wrote the model, and std::_Exit skips its cleanup (TODO GN6)
+        std::filesystem::remove(path, ignored);
     };
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
     EXPECT_EXIT(
@@ -18472,6 +18495,8 @@ TEST(CApiServer, AStopEndsARequestWhoseClientStillWaitsForItsGeneration) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         stop_while_a_client_waits_for_a_generation(port, stream, [server]() { return jllama_server_stop(server); });
+        std::error_code ignored; // the child wrote the model, and std::_Exit skips its cleanup (TODO GN6)
+        std::filesystem::remove(path, ignored);
     };
     const auto attached_to_a_model = [](bool stream) {
         const std::string path = write_tiny_llama_gguf("jllama-c-api-stop-waiting-client-attached");
@@ -18484,6 +18509,8 @@ TEST(CApiServer, AStopEndsARequestWhoseClientStillWaitsForItsGeneration) {
         jllama_server *server = attached->server;
         attached->server = nullptr; // the scenario stops it
         stop_while_a_client_waits_for_a_generation(port, stream, [server]() { return jllama_server_stop(server); });
+        std::error_code ignored; // the child wrote the model, and std::_Exit skips its cleanup (TODO GN6)
+        std::filesystem::remove(path, ignored);
         std::_Exit(0); // the model still generates for the request the server left behind
     };
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
@@ -18579,6 +18606,8 @@ TEST(CApiServer, AStopDoesNotWaitForAClientThatSentHalfAHeader) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         stop_while_a_client_sends_half_a_header(port, [server]() { return jllama_server_stop(server); });
+        std::error_code ignored; // the child wrote the model, and std::_Exit skips its cleanup (TODO GN6)
+        std::filesystem::remove(path, ignored);
     };
     const auto attached_to_a_model = []() {
         const std::string path = write_tiny_llama_gguf("jllama-c-api-half-header-stop-attached");
@@ -18592,6 +18621,8 @@ TEST(CApiServer, AStopDoesNotWaitForAClientThatSentHalfAHeader) {
         attached->server = nullptr; // the scenario stops it
         stop_while_a_client_sends_half_a_header(port, [server]() { return jllama_server_stop(server); });
         jllama_model_free(model);
+        std::error_code ignored; // the child wrote the model, and std::_Exit skips its cleanup (TODO GN6)
+        std::filesystem::remove(path, ignored);
     };
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
     EXPECT_EXIT(
@@ -18699,6 +18730,7 @@ TEST(CApiServer, AStopOfAServerBehindTlsDoesNotWaitForAClientThatSentHalfABody) 
         }
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
+        std::filesystem::remove(path, ec);
         std::_Exit(stopped->load() == JLLAMA_STATUS_OK ? 0 : 4);
     };
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
@@ -19389,7 +19421,7 @@ TEST(CApiEagle3, ADraftForATargetOfMoreLayersIsRefusedAndTheModelAnswersWithoutI
     const auto child = [&]() {
         jllama_model *alone = load_tiny(path, {});
         if (alone == nullptr) {
-            std::_Exit(2);
+            exit_death_test_child(2, {path, draft});
         }
         const std::string expected = greedy_answer(alone);
         jllama_model_free(alone);
@@ -19409,14 +19441,14 @@ TEST(CApiEagle3, ADraftForATargetOfMoreLayersIsRefusedAndTheModelAnswersWithoutI
         jllama_set_log_callback(nullptr, nullptr);
         if (model == nullptr) {
             std::fprintf(stderr, "load failed: %s\n", jllama_last_error());
-            std::_Exit(3);
+            exit_death_test_child(3, {path, draft});
         }
         const bool same = greedy_answer(model) == expected;
         const int drafted = drafted_tokens(model);
         jllama_model_free(model);
         const bool named = sink.text.find("target layer id 6 exceeds target n_layer 3") != std::string::npos;
         std::fprintf(stderr, "same answer: %d\ndrafted: %d\nnamed: %d\n", same ? 1 : 0, drafted, named ? 1 : 0);
-        std::_Exit(0);
+        exit_death_test_child(0, {path, draft});
     };
     EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "same answer: 1\ndrafted: 0\nnamed: 1");
     std::error_code ec;
@@ -20163,6 +20195,7 @@ TEST(CApiNonAsciiPaths, TheModelFilesAreReadUnderANonAsciiPath) {
     for (const auto &f : {model, split, shard, mmproj, lora}) {
         std::filesystem::remove(f, ignored);
     }
+    std::filesystem::remove_all(std::filesystem::path(shard).parent_path(), ignored); // the .shards directory
 }
 
 TEST(CApiNonAsciiPaths, TheMediaDirectoryIsCheckedAsUtf8) {
@@ -21306,7 +21339,7 @@ TEST(CApiNgramCache, ADynamicCacheWhoseCountsAreAtTheLimitIsSavedAgain) {
                 jllama_model *model = load_tiny(path, {"--spec-type", "ngram-cache", "-lcd", dynamic.string()});
                 if (model == nullptr) {
                     std::fprintf(stderr, "load: %s\n", jllama_last_error());
-                    std::_Exit(2);
+                    exit_death_test_child(2, {path, dir.string()});
                 }
                 greedy_answer(model, 16);
                 jllama_model_free(model); // merges this run's n-grams into the dynamic cache and saves it
@@ -21332,7 +21365,7 @@ TEST(CApiNgramCache, ADynamicCacheWhoseCountsAreAtTheLimitIsSavedAgain) {
             }
             if (counts == 0) {
                 std::fprintf(stderr, "the first run saved no n-gram\n");
-                std::_Exit(3);
+                exit_death_test_child(3, {path, dir.string()});
             }
             {
                 std::ofstream out(dynamic, std::ios::binary | std::ios::trunc);
@@ -21350,11 +21383,11 @@ TEST(CApiNgramCache, ADynamicCacheWhoseCountsAreAtTheLimitIsSavedAgain) {
                     std::memcpy(&count, saved.data() + at + 4, sizeof(count));
                     if (count <= 0) {
                         std::fprintf(stderr, "a count of %d was saved\n", count);
-                        std::_Exit(4);
+                        exit_death_test_child(4, {path, dir.string()});
                     }
                 }
             }
-            std::_Exit(0);
+            exit_death_test_child(0, {path, dir.string()});
         },
         ::testing::ExitedWithCode(0), "");
     std::error_code ec;
@@ -21596,7 +21629,7 @@ TEST(CApiTrainer, AnEvaluationOnlyEpochOfAModelWithoutABackwardPassIsRefusedByTh
         mparams.n_gpu_layers = 0;
         llama_model *model = llama_model_load_from_file(path.c_str(), mparams);
         if (model == nullptr) {
-            std::_Exit(2);
+            exit_death_test_child(2, {path});
         }
         llama_context_params cparams = llama_context_default_params();
         cparams.n_ctx = 64;
@@ -21605,7 +21638,7 @@ TEST(CApiTrainer, AnEvaluationOnlyEpochOfAModelWithoutABackwardPassIsRefusedByTh
         cparams.n_threads = 2;
         llama_context *ctx = llama_init_from_model(model, cparams);
         if (ctx == nullptr) {
-            std::_Exit(3);
+            exit_death_test_child(3, {path});
         }
         // three windows of the context's size (llama.cpp rounds the context up) and the token after them
         const int64_t n_ctx = llama_n_ctx(ctx);
@@ -21623,7 +21656,7 @@ TEST(CApiTrainer, AnEvaluationOnlyEpochOfAModelWithoutABackwardPassIsRefusedByTh
         llama_opt_epoch(ctx, dataset, train, eval, 0, nullptr, nullptr);
         const char *error = llama_opt_error(ctx);
         std::fprintf(stderr, "error: %s\n", error != nullptr ? error : "(none)");
-        std::_Exit(error != nullptr && std::strstr(error, "MUL_MAT_ID") != nullptr ? 0 : 4);
+        exit_death_test_child(error != nullptr && std::strstr(error, "MUL_MAT_ID") != nullptr ? 0 : 4, {path});
     };
     EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "no backward pass for MUL_MAT_ID");
     std::error_code ignored;
@@ -24028,7 +24061,7 @@ TEST(CApiConcurrency, AQuantizationWhileAnotherThreadLoadsLeavesTheLlamaLoggerWo
         quantized_to = &out;
         jllama_model *first = load_tiny(path, {}); // the engine's logger is llama's logger from here on
         if (first == nullptr) {
-            std::_Exit(2);
+            exit_death_test_child(2, {path, out});
         }
         jllama_model_free(first);
         const auto hook = [](ggml_log_level, const char *, void *) {
@@ -24051,14 +24084,14 @@ TEST(CApiConcurrency, AQuantizationWhileAnotherThreadLoadsLeavesTheLlamaLoggerWo
         llama_log_set(hook, nullptr);
         // outside any scope: the engine's logger becomes llama's again, forwarding to the hook
         if (jllama_quantize(path.c_str(), out.c_str(), /*Q8_0*/ 7, 1, false) != JLLAMA_STATUS_OK) {
-            std::_Exit(3);
+            exit_death_test_child(3, {path, out});
         }
         void *ignored_user_data = nullptr;
         llama_log_get(&engine_logger, &ignored_user_data);
         armed.store(true);
         jllama_model *model = load_tiny(path, {});
         if (model == nullptr) {
-            std::_Exit(4);
+            exit_death_test_child(4, {path, out});
         }
         const std::string answer = greedy_answer(model, 4);
         jllama_model_free(model);
@@ -24068,7 +24101,8 @@ TEST(CApiConcurrency, AQuantizationWhileAnotherThreadLoadsLeavesTheLlamaLoggerWo
         // the lines still reach the logger they went to before (the hook), not only common_log
         std::fprintf(stderr, "quantized during the fit: %d, answered: %d, loaded again: %d, lines kept: %d\n",
                      quantized.load(), answer.empty() ? 0 : 1, loaded_again ? 1 : 0, lines_after.load() > 0 ? 1 : 0);
-        std::_Exit(quantized.load() == 1 && !answer.empty() && loaded_again && lines_after.load() > 0 ? 0 : 1);
+        exit_death_test_child(
+            quantized.load() == 1 && !answer.empty() && loaded_again && lines_after.load() > 0 ? 0 : 1, {path, out});
     };
     EXPECT_EXIT(child(), ::testing::ExitedWithCode(0),
                 "quantized during the fit: 1, answered: 1, loaded again: 1, lines kept: 1");
@@ -24120,10 +24154,10 @@ TEST(CApiLogCallback, ACallbackThatSetsTheCallbackOrLoadsIsRefusedAndTheLogGoesO
         }).detach();
         g_reentry_model = load_tiny(path, {});
         if (g_reentry_model == nullptr) {
-            std::_Exit(2);
+            exit_death_test_child(2, {path});
         }
         if (jllama_set_log_callback(reentering_log_callback, nullptr) != JLLAMA_STATUS_OK) {
-            std::_Exit(3);
+            exit_death_test_child(3, {path});
         }
         // a line for the callback: a load of a file that is not there logs its reason
         jllama_model *missing = nullptr;
@@ -24135,11 +24169,11 @@ TEST(CApiLogCallback, ACallbackThatSetsTheCallbackOrLoadsIsRefusedAndTheLogGoesO
         // the swap that ended the process when the callback had stopped the worker from itself
         if (jllama_set_log_callback(quiet_log_callback, nullptr) != JLLAMA_STATUS_OK ||
             jllama_set_log_callback(nullptr, nullptr) != JLLAMA_STATUS_OK) {
-            std::_Exit(4);
+            exit_death_test_child(4, {path});
         }
         std::fprintf(stderr, "set: %s\nload: %s\nfreed: %d\nsurvived\n", g_reentry_set_error.c_str(),
                      g_reentry_load_error.c_str(), g_reentry_freed.load() ? 1 : 0);
-        std::_Exit(0);
+        exit_death_test_child(0, {path});
     };
     EXPECT_EXIT(child(), ::testing::ExitedWithCode(0),
                 "set: jllama_set_log_callback cannot be called from a log callback.*\n"
@@ -24296,12 +24330,12 @@ TEST(CApiLifecycle, AFreeRightAfterTheLoadStopsALoopThatHasNotStartedYet) {
             []() { std::this_thread::sleep_for(std::chrono::milliseconds(200)); });
         jllama_model *model = load_tiny(path, {});
         if (model == nullptr) {
-            std::_Exit(2);
+            exit_death_test_child(2, {path});
         }
         jllama_model_free(model);
         jllama::engine::set_worker_start_hook_for_testing(nullptr);
         std::fprintf(stderr, "freed\n");
-        std::_Exit(0);
+        exit_death_test_child(0, {path});
     };
     EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "freed");
     std::error_code ignored;

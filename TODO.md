@@ -359,6 +359,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [x] **X1-3** test-gap: Mamba restore (4544/4559) no timings assertion -> passes if restore loads nothing. Done 2026-11-30: the model is loaded with `--cache-ram 0` (the host-memory prompt cache handed the state back after an erase, so even a restore that kept nothing passed) and the request after the restore must split the prompt as the third did (`cache_n`, `prompt_n`); red with the restored state erased again.
 - [x] **X1-7** test-gap (F272 rule): 2478 ARawCompletionWithMessagesRendersTheTemplatesSpecialTagsAsText compares 2nd/3rd requests across a cache hit without reuse assertion. Done 2026-11-30: the raw blocking answer and the stream must both take all of the prompt but its last token from the slot (`cache_n` prompt - 1, `prompt_n` 1) before their texts are compared.
 - [x] **X1-8** test-gap: Domyn restore (5427-5432) compares text without equal prompt_n. Done 2026-11-30: measured, the third answer evaluates one prompt token and the one after the restore two (from a checkpoint); the text is compared between two restores of one split now, the first token's probabilities with the third within 1e-3, and the load has `--cache-ram 0`.
+- [ ] **X1-14** test flake class: a test that counts log lines while its callback is still set races common_log's worker, which hands a line to the callback after the call that logged it returned. Found when `LoraCacheFiles.ASlotFileWithCheckpointsADraftStateAndAConfigRoundTripsAndRefusesADamagedSection` failed under `ctest -j4` and passed alone (2026-12-06); its count now swaps to the same sink first, which returns once the queued lines are delivered (patches/0081). A swap to null (the usual reset) drains too, so a test that reads after its reset is safe. Audit the ~60 `jllama_set_log_callback` sites of test_c_api.cpp for reads before the reset.
 - [ ] **X1-13** nit: free-port probe race (a port found free can be taken before the server binds it). The /health half done 2026-12-06: `AttachedServer` asserts that its server answers.
 
 #### CI -- workflows, .github scripts, buildcheck (agent 23)
@@ -385,7 +386,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **GN2** test-gap: gated delta net K heads == V heads (GDN_HEADS both, hpp:393,436-437,1772,1798); repeat-interleave branch never runs; ssm_a uniform. Audit detail: ssm_dt.bias is all ones too; fix = time_step_rank 4 and group_count 2 (inner size 32), with distinct per-head A values.
 - [ ] **GN3** test-gap: Gemma 4 rope_freqs all ones (converter writes 1.0*n_rot + 1e30*n_unrot); freq_base == freq_base_swa. Audit detail: write the converter's pattern (e.g. 1 of 4 dimensions rotated), plus freq_base 1e6 and freq_base_swa 1e4.
 - [ ] **GN4** test-gap (=X1-2): FP8 KV scales powers of two, f8 asserts only !empty; compare scaled-vs-plain f8 probs, saturating scale.
-- [ ] **GN6** hygiene: tests leak into /tmp (measured 916 entries, 1.6 GB): CApiAudio death test (=X1-4), helper early return -1 (4183-4185), CApiNonAsciiPaths .shards dirs (14420-14462), killed runs.
 
 #### CM -- CMake build (agent 22)
 

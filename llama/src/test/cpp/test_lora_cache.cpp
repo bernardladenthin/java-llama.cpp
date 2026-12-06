@@ -816,7 +816,16 @@ TEST(LoraCacheFiles, ASlotFileWithCheckpointsADraftStateAndAConfigRoundTripsAndR
     struct Lines {
         std::mutex mutex;
         std::vector<std::string> text;
+        static void sink(int, const char *line, void *user) {
+            auto *lines = static_cast<Lines *>(user);
+            std::lock_guard<std::mutex> lock(lines->mutex);
+            lines->text.emplace_back(line);
+        }
         int count(const std::string &needle) {
+            // common_log's worker hands a line to the callback after the call that logged it returned; a
+            // swap to the same sink returns once every line queued before it is delivered (patches/0081).
+            // Without it the count raced the worker, and lost under ctest -j4 (2026-12-06).
+            EXPECT_EQ(jllama_set_log_callback(&Lines::sink, this), JLLAMA_STATUS_OK);
             std::lock_guard<std::mutex> lock(mutex);
             int n = 0;
             for (const std::string &line : text) {
@@ -825,14 +834,7 @@ TEST(LoraCacheFiles, ASlotFileWithCheckpointsADraftStateAndAConfigRoundTripsAndR
             return n;
         }
     } lines;
-    ASSERT_EQ(jllama_set_log_callback(
-                  [](int, const char *text, void *user) {
-                      auto *sink = static_cast<Lines *>(user);
-                      std::lock_guard<std::mutex> lock(sink->mutex);
-                      sink->text.emplace_back(text);
-                  },
-                  &lines),
-              JLLAMA_STATUS_OK);
+    ASSERT_EQ(jllama_set_log_callback(&Lines::sink, &lines), JLLAMA_STATUS_OK);
     struct LogCallbackReset {
         ~LogCallbackReset() { jllama_set_log_callback(nullptr, nullptr); }
     } log_callback_reset;
