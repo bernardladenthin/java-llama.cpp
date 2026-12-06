@@ -481,8 +481,9 @@ JLLAMA_API jllama_status jllama_quantize_target(const char *input_path, const ch
  * Computes the importance matrix jllama_quantize_imatrix() takes, as llama-imatrix does: the model at
  * `model_path` (best the unquantized one) reads the calibration text of the file `text_path` in
  * chunks of `chunk_size` tokens (0 = 512; at least 16), at most `max_chunks` of them (0 = all whole
- * chunks), and the result is written to `output_path` as GGUF. `nthread` 0 is the default,
- * `n_gpu_layers` the layers to offload. `progress` (may be null) is called on the calling thread
+ * chunks), and the result is written to `output_path` as GGUF, with the squared and the plain column
+ * sums of the activations (`.in_sum2`, `.in_sum`) as llama-imatrix writes them. `nthread` <= 0 takes
+ * the physical cores, as llama-imatrix does; `n_gpu_layers` the layers to offload. `progress` (may be null) is called on the calling thread
  * after every chunk with the fraction done; returning false cancels the run, which is then an error
  * with nothing written. `*n_chunks` (may be null) receives the number of chunks used. Needs no
  * loaded model; loads its own and frees it.
@@ -496,7 +497,8 @@ JLLAMA_API jllama_status jllama_imatrix(const char *model_path, const char *text
  * at `output_path`, as llama-imatrix does with several --in-file and no text. The inputs are GGUF or
  * the legacy binary format; they must come from the same model and the same chunk size (a legacy
  * file records none and takes that of the others, 512 without any). The result is GGUF, or with
- * `legacy_format` the legacy binary format -- so one input converts a file between the two.
+ * `legacy_format` the legacy binary format -- so one input converts a file between the two. The
+ * activation sums (`.in_sum`) add up as long as every input carries them; the legacy format has none.
  * `*n_chunks` (may be null) receives the number of chunks the result stands for. Since 6.1.0.
  */
 JLLAMA_API jllama_status jllama_imatrix_merge(const char *const *input_paths, size_t n_inputs, const char *output_path,
@@ -564,7 +566,9 @@ JLLAMA_API void jllama_strings_free(char **strings, size_t count);
  * called from another thread -- or returning at once with JLLAMA_STATUS_ERROR when the server never
  * listened (the socket cannot be bound, a host that is no IPv4 address of this machine). `host` is an
  * IPv4 literal; `port` 1..65535 (else JLLAMA_STATUS_INVALID_ARGUMENT); `cache_dir` may be null.
- * JLLAMA_STATUS_ERROR for an unknown device name or no device to serve.
+ * JLLAMA_STATUS_ERROR for an unknown device name or no device to serve, and while another serve runs
+ * that no stop is for (one server per process); a serve that starts while a stop ends the running one
+ * (a restart) waits until that one has returned.
  */
 JLLAMA_API jllama_status jllama_rpc_server_serve(const char *host, int port, int threads, const char *cache_dir,
                                                  const char *devices);

@@ -2288,9 +2288,8 @@ std::string json_schema_to_grammar_text(const std::string &schema_json) {
 namespace {
 
 // What an importance matrix gives the quantizer besides the importance itself: the mean activation
-// of every column (.in_sum, which upstream's llama-imatrix writes; the files of jllama_imatrix carry
-// none) and the per-tensor statistics with their schema (.stats, b12669). llama.cpp's target search
-// reads both when they are there.
+// of every column (.in_sum, which llama-imatrix and jllama_imatrix write) and the per-tensor statistics with their
+// schema (.stats, b12669). llama.cpp's target search reads both when they are there.
 struct imatrix_side_data {
     std::map<std::string, std::vector<float>> activations;
     std::map<std::string, std::vector<float>> statistics;

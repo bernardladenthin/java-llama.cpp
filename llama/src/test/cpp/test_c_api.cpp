@@ -8051,6 +8051,19 @@ TEST(CApiInterrupt, AnInterruptEndsABatchWhoseResultsKeepComing) {
         jllama_model_free(model);
     }
     ASSERT_GE(whole, std::chrono::milliseconds(1500)) << "no batch took long enough to be interrupted";
+    const int n_inputs = static_cast<int>(json::parse(body).at("content").size());
+    // Counted, not timed: every input is a task the server logs when it starts it. A batch timed under the
+    // load of other tests ran four times faster once alone and ended before a timed interrupt.
+    static std::atomic<int> started_tasks{0};
+    started_tasks.store(0);
+    ASSERT_EQ(jllama_set_log_callback(
+                  [](int, const char *text, void *) {
+                      if (std::strstr(text, "processing task") != nullptr) {
+                          started_tasks.fetch_add(1);
+                      }
+                  },
+                  nullptr),
+              JLLAMA_STATUS_OK);
     jllama_model *model = load_tiny(path, {"--embedding"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
     std::atomic<int> status{-1};
@@ -8058,17 +8071,20 @@ TEST(CApiInterrupt, AnInterruptEndsABatchWhoseResultsKeepComing) {
         Owned out;
         status.store(jllama_embeddings(model, body.c_str(), false, &out.s));
     });
-    std::this_thread::sleep_for(whole / 4);
+    for (int i = 0; i < 6000 && started_tasks.load() < n_inputs / 8 && status.load() == -1; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
     EXPECT_EQ(status.load(), -1) << "the batch ended before the interrupt";
-    const auto interrupted = std::chrono::steady_clock::now();
+    const int at_interrupt = started_tasks.load();
     jllama_model_interrupt(model);
     caller.join();
-    const auto after = std::chrono::steady_clock::now() - interrupted;
     EXPECT_EQ(status.load(), JLLAMA_STATUS_INTERRUPTED);
-    EXPECT_LT(after, whole / 4) << "the batch went on for "
-                                << std::chrono::duration_cast<std::chrono::milliseconds>(after).count()
-                                << " ms after the interrupt (the whole batch: " << whole.count() << " ms)";
     jllama_model_free(model);
+    ASSERT_EQ(jllama_set_log_callback(nullptr, nullptr), JLLAMA_STATUS_OK); // flushes
+    EXPECT_GE(at_interrupt, n_inputs / 8);
+    EXPECT_LT(started_tasks.load(), at_interrupt + n_inputs / 4)
+        << "the batch went on after the interrupt: " << started_tasks.load() << " of " << n_inputs
+        << " inputs started, " << at_interrupt << " when it was interrupted";
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -9348,6 +9364,125 @@ TEST(CApiRpc, AStopDoesNotReachTheServeStartedAfterIt) {
     EXPECT_TRUE(g_next_run->returned_within(std::chrono::seconds(10)));
     EXPECT_EQ(g_next_run->status(), JLLAMA_STATUS_OK) << jllama_last_error();
     g_next_run.reset();
+    EXPECT_FALSE(jllama_rpc_server_listening());
+}
+
+TEST(CApiRpc, ASecondServeWhileOneRunsIsRefusedAndTheFirstStopsAtOnce) {
+    // ggml keeps one RPC server per process in globals: a second serve while one ran was accepted, took over
+    // the client slot and cleared the stop flag when it bound, and the stop then waited 30 s and failed
+    // (TODO C4). A serve while another runs that no stop is for is refused now; the first keeps serving and
+    // stops at once. In a child process: a hang fails the test instead of the run.
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    EXPECT_EXIT(
+        {
+            std::thread([]() {
+                std::this_thread::sleep_for(std::chrono::seconds(90));
+                std::fprintf(stderr, "the scenario did not end\n");
+                std::fflush(stderr);
+                std::_Exit(5);
+            }).detach();
+            std::unique_ptr<rpc_serve_run> first;
+            int port = 0;
+            for (int attempt = 0; attempt < 50 && port == 0; ++attempt) {
+                const int candidate = rpc_test_port(attempt);
+                first.reset(new rpc_serve_run(candidate));
+                for (int i = 0;
+                     i < 500 && !jllama_rpc_server_listening() && !first->returned_within(std::chrono::milliseconds(0));
+                     ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                if (jllama_rpc_server_listening()) {
+                    port = candidate;
+                } else {
+                    first.release(); // returned: its thread is done, nothing to stop
+                }
+            }
+            if (port == 0) {
+                std::_Exit(2);
+            }
+            std::atomic<bool> second_done{false};
+            std::string second_error;
+            std::thread second([&second_done, &second_error, port]() {
+                if (jllama_rpc_server_serve("127.0.0.1", port + 1, 2, nullptr, "CPU") != JLLAMA_STATUS_OK) {
+                    second_error = jllama_last_error();
+                }
+                second_done = true;
+            });
+            for (int i = 0; i < 1000 && !second_done.load(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            if (!second_done.load() || second_error.find("already") == std::string::npos) {
+                std::fprintf(stderr, "the second serve was not refused: %s\n",
+                             second_done.load() ? second_error.c_str() : "it serves");
+                std::_Exit(3);
+            }
+            second.join();
+            if (!jllama_rpc_server_listening()) {
+                std::fprintf(stderr, "the first serve stopped listening\n");
+                std::_Exit(4);
+            }
+            const auto stopping = std::chrono::steady_clock::now();
+            if (jllama_rpc_server_stop() != JLLAMA_STATUS_OK) {
+                std::fprintf(stderr, "the stop failed: %s\n", jllama_last_error());
+                std::_Exit(6);
+            }
+            if (std::chrono::steady_clock::now() - stopping > std::chrono::seconds(5) ||
+                !first->returned_within(std::chrono::seconds(5))) {
+                std::fprintf(stderr, "the first serve did not stop at once\n");
+                std::_Exit(7);
+            }
+            std::_Exit(0);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+
+namespace {
+std::unique_ptr<rpc_serve_run> g_restart_run;
+int g_restart_port = 0;
+} // namespace
+
+// A restart: the next serve on the same port starts while the stop still waits for the running one.
+// It bound before the running one had let the port go and failed with "never listened" (TODO C4,
+// R3); it waits until that one has returned now, then serves on the port.
+TEST(CApiRpc, ARestartOnTheSamePortWhileTheStopWaitsServesOnceTheOldServeReturned) {
+    g_restart_run.reset();
+    std::unique_ptr<rpc_serve_run> first;
+    for (int attempt = 0; attempt < 50 && g_restart_port == 0; ++attempt) {
+        const int candidate = rpc_test_port(20 + attempt);
+        first.reset(new rpc_serve_run(candidate));
+        for (int i = 0;
+             i < 500 && !jllama_rpc_server_listening() && !first->returned_within(std::chrono::milliseconds(0)); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (jllama_rpc_server_listening()) {
+            g_restart_port = candidate;
+        } else {
+            first.reset(); // returned: the port was taken
+        }
+    }
+    ASSERT_NE(g_restart_port, 0) << "no free port";
+    stop_hook_scope stop_hook([]() {
+        jllama::rpc::set_stop_hook_for_testing(nullptr); // once
+        g_restart_run = std::make_unique<rpc_serve_run>(g_restart_port);
+        // Long enough for a restart that does not wait to bind and fail.
+        g_restart_run->returned_within(std::chrono::milliseconds(500));
+    });
+    EXPECT_EQ(jllama_rpc_server_stop(), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_TRUE(first->returned_within(std::chrono::seconds(10))) << "the first serve went on after the stop";
+    EXPECT_EQ(first->status(), JLLAMA_STATUS_OK) << jllama_last_error();
+    ASSERT_NE(g_restart_run, nullptr);
+    for (int i = 0;
+         i < 500 && !jllama_rpc_server_listening() && !g_restart_run->returned_within(std::chrono::milliseconds(10));
+         ++i) {
+    }
+    EXPECT_TRUE(jllama_rpc_server_listening()) << "the restart does not serve";
+    EXPECT_FALSE(g_restart_run->returned_within(std::chrono::milliseconds(0)))
+        << "the restart returned: " << static_cast<int>(g_restart_run->status());
+    EXPECT_EQ(jllama_rpc_server_stop(), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_TRUE(g_restart_run->returned_within(std::chrono::seconds(10)));
+    EXPECT_EQ(g_restart_run->status(), JLLAMA_STATUS_OK);
+    g_restart_run.reset();
+    g_restart_port = 0;
     EXPECT_FALSE(jllama_rpc_server_listening());
 }
 
@@ -15876,6 +16011,118 @@ TEST(CApiImatrix, MatricesOfOneModelAddUpAndTheLegacyFormatRoundTrips) {
     }
 }
 
+// llama-imatrix writes the column sums of the activations (.in_sum) next to their squares, and
+// llama.cpp's quantization to a target (b12669) reads them; a matrix of jllama_imatrix carried none
+// and a merge dropped them (TODO Q4). They are written, added up by a merge -- dropped, as upstream
+// does, when one input lacks them --, and reach the quantizer.
+TEST(CApiImatrix, AComputedMatrixCarriesTheActivationSumsAMergeAddsAndTheTargetSearchReads) {
+    tiny_model_spec spec = tiny_model_spec::wide(256, "jllama-imatrix-activations");
+    spec.n_layer = 1;
+    const std::string model = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(model.empty());
+    const std::string text_a = write_calibration_text("jllama-imatrix-activations-a", 200);
+    const std::string text_b = write_calibration_text("jllama-imatrix-activations-b", 300);
+    const std::string a = model + ".a.imatrix.gguf";
+    const std::string b = model + ".b.imatrix.gguf";
+    ASSERT_EQ(jllama_imatrix(model.c_str(), text_a.c_str(), a.c_str(), 32, 0, 2, 0, nullptr, nullptr, nullptr),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    ASSERT_EQ(jllama_imatrix(model.c_str(), text_b.c_str(), b.c_str(), 32, 0, 2, 0, nullptr, nullptr, nullptr),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+
+    // every entry: as many sums as squares, each within what its squares allow (Cauchy-Schwarz:
+    // (sum x)^2 <= n * sum x^2), and signed -- the sums of squares are not
+    const imatrix_file fa = read_imatrix(a);
+    size_t entries = 0;
+    bool negative = false;
+    for (const auto &[name, squares] : fa.tensors) {
+        const std::string suffix = ".in_sum2";
+        if (name.size() <= suffix.size() || name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) {
+            continue;
+        }
+        const std::string entry = name.substr(0, name.size() - suffix.size());
+        ++entries;
+        ASSERT_EQ(fa.tensors.count(entry + ".in_sum"), 1u) << entry << " has no activation sums";
+        const std::vector<float> &sums = fa.tensors.at(entry + ".in_sum");
+        const float count = fa.tensors.at(entry + ".counts").at(0);
+        ASSERT_EQ(sums.size(), squares.size()) << entry;
+        ASSERT_GT(count, 0.0f) << entry;
+        for (size_t i = 0; i < sums.size(); ++i) {
+            ASSERT_LE(double(sums[i]) * sums[i], double(count) * squares[i] * (1.0 + 1e-4) + 1e-6)
+                << entry << "[" << i << "]";
+            negative = negative || sums[i] < 0.0f;
+        }
+    }
+    EXPECT_GE(entries, 6u);
+    EXPECT_TRUE(negative) << "the activation sums are no sums of signed values";
+
+    // a merge adds them up like the squares
+    const std::string merged = model + ".merged.imatrix.gguf";
+    const char *both[] = {a.c_str(), b.c_str()};
+    ASSERT_EQ(jllama_imatrix_merge(both, 2, merged.c_str(), false, nullptr), JLLAMA_STATUS_OK) << jllama_last_error();
+    const imatrix_file fb = read_imatrix(b);
+    const imatrix_file fm = read_imatrix(merged);
+    size_t merged_sums = 0;
+    for (const auto &[name, values] : fa.tensors) {
+        const std::string suffix = ".in_sum";
+        if (name.size() <= suffix.size() || name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) {
+            continue;
+        }
+        ASSERT_EQ(fm.tensors.count(name), 1u) << name << " was dropped by the merge";
+        const std::vector<float> &vb = fb.tensors.at(name);
+        const std::vector<float> &vm = fm.tensors.at(name);
+        ASSERT_EQ(vm.size(), values.size()) << name;
+        for (size_t i = 0; i < vm.size(); ++i) {
+            ASSERT_FLOAT_EQ(vm[i], values[i] + vb[i]) << name << "[" << i << "]";
+        }
+        ++merged_sums;
+    }
+    EXPECT_EQ(merged_sums, entries);
+
+    // the legacy format has no activation sums: a merge with such a file drops them, as llama-imatrix does
+    const std::string legacy = model + ".b.imatrix.dat";
+    const char *only_b[] = {b.c_str()};
+    ASSERT_EQ(jllama_imatrix_merge(only_b, 1, legacy.c_str(), true, nullptr), JLLAMA_STATUS_OK) << jllama_last_error();
+    const std::string mixed = model + ".mixed.imatrix.gguf";
+    const char *with_legacy[] = {a.c_str(), legacy.c_str()};
+    ASSERT_EQ(jllama_imatrix_merge(with_legacy, 2, mixed.c_str(), false, nullptr), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    for (const auto &[name, values] : read_imatrix(mixed).tensors) {
+        const std::string suffix = ".in_sum";
+        EXPECT_FALSE(name.size() > suffix.size() &&
+                     name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0)
+            << name << " kept although the legacy input has none";
+    }
+
+    // and the quantizer's target search takes them: llama.cpp names them when it starts (an INFO line,
+    // which the log passes on from verbosity 4, which a load sets)
+    jllama_model *verbose = load_tiny(model, {"--vocab-only", "-lv", "4"});
+    ASSERT_NE(verbose, nullptr) << jllama_last_error();
+    jllama_model_free(verbose);
+    struct Sink {
+        std::mutex m;
+        std::string text;
+    } sink;
+    ASSERT_EQ(jllama_set_log_callback(
+                  [](int, const char *text, void *ud) {
+                      auto *s = static_cast<Sink *>(ud);
+                      std::lock_guard<std::mutex> lk(s->m);
+                      s->text += text;
+                  },
+                  &sink),
+              JLLAMA_STATUS_OK);
+    const std::string out = model + ".target.gguf";
+    const jllama_status quantized = jllama_quantize_target(model.c_str(), out.c_str(), 1, false, a.c_str(), 4.5, -1);
+    ASSERT_EQ(jllama_set_log_callback(nullptr, nullptr), JLLAMA_STATUS_OK); // flushes
+    ASSERT_EQ(quantized, JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_NE(sink.text.find(" activations"), std::string::npos) << "the target search got no activation sums";
+    std::error_code ignored;
+    for (const std::string &file : {a, b, merged, legacy, mixed, out}) {
+        std::filesystem::remove(file, ignored);
+    }
+}
+
 TEST(CApiImatrix, WhatCannotBeComputedIsRefusedByName) {
     const std::string model = write_tiny_llama_gguf("jllama-imatrix-refused");
     const std::string text = write_calibration_text("jllama-imatrix-refused", 40);
@@ -21344,8 +21591,15 @@ TEST(CApiImatrix, AMixtureOfExpertsMatrixMergesWithALegacyOneInEitherOrder) {
     const imatrix_file f1 = read_imatrix(gguf_first);
     const imatrix_file f2 = read_imatrix(legacy_first);
     ASSERT_FALSE(f1.tensors.empty());
-    ASSERT_EQ(f1.tensors.size(), fa.tensors.size());
-    ASSERT_EQ(f2.tensors.size(), fa.tensors.size());
+    // the GGUF file's activation sums (.in_sum) are not in the result: the legacy file has none, and
+    // llama-imatrix drops them then too
+    size_t without_activation_sums = 0;
+    for (const auto &[name, values] : fa.tensors) {
+        without_activation_sums += name.size() > 7 && name.compare(name.size() - 7, 7, ".in_sum") == 0 ? 0 : 1;
+    }
+    ASSERT_LT(without_activation_sums, fa.tensors.size());
+    ASSERT_EQ(f1.tensors.size(), without_activation_sums);
+    ASSERT_EQ(f2.tensors.size(), without_activation_sums);
     for (const auto &[name, values] : f1.tensors) {
         SCOPED_TRACE(name);
         ASSERT_EQ(f2.tensors.count(name), 1u);

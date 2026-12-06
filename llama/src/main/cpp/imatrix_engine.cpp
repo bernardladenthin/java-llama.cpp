@@ -4,8 +4,9 @@
 
 // The collection follows llama.cpp's tools/imatrix/imatrix.cpp (MIT, the llama.cpp authors): the
 // same tensors, the same sums and the same GGUF layout, so a file written here and one written by
-// llama-imatrix are interchangeable. Left out: the activation sums (.in_sum, statistics only),
-// merging existing files, the legacy format and the perplexity report.
+// llama-imatrix are interchangeable. Left out: the per-tensor statistics (.stats, which llama-imatrix
+// derives from the sums when it writes a file and llama.cpp's target search reads when they are there)
+// and the perplexity report.
 
 #include "imatrix_engine.h"
 
@@ -41,7 +42,9 @@ constexpr int MIN_BATCH_TOKENS = 16;
 constexpr int DEFAULT_CHUNK_SIZE = 512;
 
 struct stats {
-    std::vector<float> sums;     // one block of ne0 values per matrix (expert)
+    std::vector<float> sums;     // one block of ne0 values per matrix (expert): the squared activations
+    std::vector<float> acts;     // the same blocks of the activations themselves (.in_sum); empty when an
+                                 // input of a merge had none (the legacy format)
     std::vector<int64_t> counts; // one per matrix
 };
 
@@ -113,6 +116,7 @@ struct collector {
             }
             if (e.sums.empty()) {
                 e.sums.assign(static_cast<size_t>(ne0 * n_expert), 0.0f);
+                e.acts.assign(static_cast<size_t>(ne0 * n_expert), 0.0f);
                 e.counts.assign(static_cast<size_t>(n_expert), 0);
             } else if (e.sums.size() != static_cast<size_t>(ne0 * n_expert)) {
                 fail("inconsistent size of " + name);
@@ -131,8 +135,10 @@ struct collector {
                     const auto *x = reinterpret_cast<const float *>(data + (used % input->ne[1]) * input->nb[1] +
                                                                     token * input->nb[2]);
                     float *sum = e.sums.data() + expert * ne0;
+                    float *act = e.acts.data() + expert * ne0;
                     for (int64_t j = 0; j < ne0; ++j) {
                         sum[j] += x[j] * x[j];
+                        act[j] += x[j];
                     }
                     e.counts[static_cast<size_t>(expert)]++;
                 }
@@ -141,6 +147,7 @@ struct collector {
             const int64_t n_mat = weight->ne[2] * weight->ne[3];
             if (e.sums.empty()) {
                 e.sums.assign(static_cast<size_t>(ne0 * n_mat), 0.0f);
+                e.acts.assign(static_cast<size_t>(ne0 * n_mat), 0.0f);
                 e.counts.assign(1, 0);
             } else if (e.sums.size() != static_cast<size_t>(ne0 * n_mat)) {
                 fail("inconsistent size of " + name);
@@ -150,11 +157,13 @@ struct collector {
                 for (int64_t i2 = 0; i2 < input->ne[2]; ++i2) {
                     const int64_t mat = (i3 % weight->ne[3]) * weight->ne[2] + (i2 % weight->ne[2]);
                     float *sum = e.sums.data() + mat * ne0;
+                    float *act = e.acts.data() + mat * ne0;
                     for (int64_t row = 0; row < input->ne[1]; ++row) {
                         const auto *x = reinterpret_cast<const float *>(data + row * input->nb[1] + i2 * input->nb[2] +
                                                                         i3 * input->nb[3]);
                         for (int64_t j = 0; j < ne0; ++j) {
                             sum[j] += x[j] * x[j];
+                            act[j] += x[j];
                         }
                     }
                 }
@@ -163,10 +172,12 @@ struct collector {
                 count += ggml_nrows(input) / n_mat;
             }
         }
-        for (const float v : e.sums) {
-            if (!std::isfinite(v)) {
-                fail("non-finite activations in " + name);
-                return;
+        for (const std::vector<float> *values : {&e.sums, &e.acts}) {
+            for (const float v : *values) {
+                if (!std::isfinite(v)) {
+                    fail("non-finite activations in " + name);
+                    return;
+                }
             }
         }
     }
@@ -190,6 +201,7 @@ void save(const std::map<std::string, stats> &entries, const std::string &write_
             throw std::runtime_error("'" + name + "' has no whole number of sums per matrix");
         }
         data_size += GGML_PAD(ggml_tensor_overhead() + sizeof(float) * e.sums.size(), GGML_MEM_ALIGN);
+        data_size += GGML_PAD(ggml_tensor_overhead() + sizeof(float) * e.acts.size(), GGML_MEM_ALIGN);
         data_size += GGML_PAD(ggml_tensor_overhead() + sizeof(float) * e.counts.size(), GGML_MEM_ALIGN);
     }
     ggml_init_params ip = {data_size + 1024, nullptr, false};
@@ -218,6 +230,14 @@ void save(const std::map<std::string, stats> &entries, const std::string &write_
         }
         gguf_add_tensor(g, sums);
         gguf_add_tensor(g, counts);
+        if (!e.acts.empty() && e.acts.size() == e.sums.size()) {
+            // the column sums, as llama-imatrix writes them: what llama.cpp's target search reads
+            ggml_tensor *acts =
+                ggml_new_tensor_2d(ctx, GGML_TYPE_F32, static_cast<int64_t>(e.acts.size()) / n_mat, n_mat);
+            ggml_set_name(acts, (name + ".in_sum").c_str());
+            std::memcpy(acts->data, e.acts.data(), sizeof(float) * e.acts.size());
+            gguf_add_tensor(g, acts);
+        }
     }
     const bool ok = gguf_write_to_file(g, write_path.c_str(), false);
     gguf_free(g);
@@ -326,10 +346,9 @@ int compute(const std::string &model_path, const std::string &text_path, const s
     cparams.n_ctx = static_cast<uint32_t>(opts.chunk_size);
     cparams.n_batch = static_cast<uint32_t>(opts.chunk_size);
     cparams.n_ubatch = static_cast<uint32_t>(opts.chunk_size);
-    if (opts.n_threads > 0) {
-        cparams.n_threads = opts.n_threads;
-        cparams.n_threads_batch = opts.n_threads;
-    }
+    const int threads = thread_count(opts.n_threads, common_cpu_get_num_math());
+    cparams.n_threads = threads;
+    cparams.n_threads_batch = threads;
     cparams.cb_eval = collector::callback;
     cparams.cb_eval_user_data = &collected;
     const std::unique_ptr<llama_context, void (*)(llama_context *)> ctx(llama_init_from_model(model.get(), cparams),
@@ -485,6 +504,7 @@ int merge(const std::vector<std::string> &input_paths, const std::string &output
                                          " matrices, which is no whole number of columns per matrix");
             }
             stats &e = entries[name];
+            const bool first_contribution = e.sums.empty();
             if (e.sums.empty()) {
                 e.sums.assign(entry.sums.size(), 0.0f);
                 e.counts.assign(entry.counts.size(), 0);
@@ -499,6 +519,7 @@ int merge(const std::vector<std::string> &input_paths, const std::string &output
                 for (int64_t &count : e.counts) {
                     count += entry.counts[0] * chunk_size;
                 }
+                e.acts.clear(); // the legacy format holds no activation sums: the result has none, as upstream's
                 continue;
             }
             if (e.counts.size() == 1 && entry.counts.size() > 1) {
@@ -512,6 +533,17 @@ int merge(const std::vector<std::string> &input_paths, const std::string &output
             }
             for (size_t j = 0; j < entry.counts.size(); ++j) {
                 e.counts[j] += entry.counts[j];
+            }
+            // the activation sums add up while every input carries them, as llama-imatrix merges them
+            if (entry.activations.size() == entry.sums.size() && (first_contribution || !e.acts.empty())) {
+                if (e.acts.empty()) {
+                    e.acts.assign(entry.activations.size(), 0.0f);
+                }
+                for (size_t j = 0; j < entry.activations.size(); ++j) {
+                    e.acts[j] += entry.activations[j];
+                }
+            } else {
+                e.acts.clear();
             }
         }
         n_chunks += in.chunk_count;

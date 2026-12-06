@@ -12,6 +12,7 @@
 // (hs_err retrieval, cross-platform frame comparison, disassembly) to identify.
 
 #include "cpu_params.hpp"
+#include "imatrix_engine.h"
 #include "train_params.hpp"
 #include "tts_params.hpp"
 
@@ -585,4 +586,14 @@ TEST(TtsSynthesisOptions, GuidanceAndSolverStepsAreTheModelsUntilSet) {
     EXPECT_EQ(jllama_tts::synthesis_penalty_window(0), 512);
     EXPECT_EQ(jllama_tts::synthesis_penalty_window(-1), 512);
     EXPECT_EQ(jllama_tts::synthesis_penalty_window(40), 40);
+}
+
+// An importance matrix computed without a thread count ran on a context's default of 4 threads on any
+// machine (TODO Q8); llama.cpp's own imatrix tool takes the physical cores.
+TEST(ImatrixThreads, WithoutACountTheRunTakesThePhysicalCores) {
+    EXPECT_EQ(jllama::imatrix::thread_count(0, 32), 32);
+    EXPECT_EQ(jllama::imatrix::thread_count(-1, 32), 32);
+    EXPECT_EQ(jllama::imatrix::thread_count(0, 1), 1);
+    EXPECT_EQ(jllama::imatrix::thread_count(3, 32), 3);
+    EXPECT_EQ(jllama::imatrix::thread_count(64, 8), 64);
 }

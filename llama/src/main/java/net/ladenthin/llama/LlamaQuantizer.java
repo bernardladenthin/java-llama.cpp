@@ -286,7 +286,8 @@ public final class LlamaQuantizer {
      * @param outputPath path the importance matrix is written to (GGUF)
      * @param chunkSize tokens per chunk, at least 16; {@code 0} for 512
      * @param maxChunks the most chunks to evaluate; {@code 0} for every whole chunk of the text
-     * @param threads number of threads; {@code <= 0} lets llama.cpp pick
+     * @param threads number of threads; {@code <= 0} for the physical cores, as {@code llama-imatrix}
+     *     takes them
      * @param gpuLayers layers to offload to a GPU; {@code 0} for none
      * @return the number of chunks the matrix was computed over
      * @throws net.ladenthin.llama.exception.LlamaException if the model or the text cannot be read,
@@ -314,7 +315,8 @@ public final class LlamaQuantizer {
      * @param outputPath path the importance matrix is written to (GGUF)
      * @param chunkSize tokens per chunk, at least 16; {@code 0} for 512
      * @param maxChunks the most chunks to evaluate; {@code 0} for every whole chunk of the text
-     * @param threads number of threads; {@code <= 0} lets llama.cpp pick
+     * @param threads number of threads; {@code <= 0} for the physical cores, as {@code llama-imatrix}
+     *     takes them
      * @param gpuLayers layers to offload to a GPU; {@code 0} for none
      * @param progress called after every chunk, or {@code null}
      * @return the number of chunks the matrix was computed over

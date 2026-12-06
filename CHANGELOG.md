@@ -1496,6 +1496,18 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **An importance matrix carries the activation sums the quantizer's target search reads**
+  (`jllama_imatrix`, `LlamaQuantizer.computeImportanceMatrix`): the file has the column sums of the
+  activations (`.in_sum`) next to their squares, as `llama-imatrix` writes them, and a merge adds them up
+  instead of dropping them (a legacy input, which has none, drops them, as upstream does). A run without a
+  thread count takes the physical cores, as `llama-imatrix` does, instead of a context's default of 4.
+- **A second RPC server in one process is refused instead of taking over the first**
+  (`jllama_rpc_server_serve`, `RpcServer`, `FfmRpcServer`): ggml keeps one server per process in globals,
+  and a second serve while one ran took over its client slot and cleared the stop flag, after which the
+  stop waited 30 s and failed. A serve while another runs that no stop is for is now
+  `JLLAMA_STATUS_ERROR` ("an RPC server already runs in this process"); a serve that starts while a stop
+  ends the running one (a restart on the same port) waits until that one has returned and then serves,
+  where it bound too early and failed before.
 - **`parallel_tool_calls: false` holds for a JSON call between per-call tags** (Hermes, Qwen2.5 and every
   template of that shape, which llama.cpp's automatic parser reads): its grammar admitted any number of
   calls, and CI's Qwen2.5-1.5B answered `tool_choice` `required` over two tools with a call to each.

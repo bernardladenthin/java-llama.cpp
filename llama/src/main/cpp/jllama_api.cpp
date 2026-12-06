@@ -218,6 +218,30 @@ class rpc_serving_scope {
     rpc_serving_scope(const rpc_serving_scope &) = delete;
     rpc_serving_scope &operator=(const rpc_serving_scope &) = delete;
 
+    // ggml keeps one RPC server per process in globals, and a second one took over the first's client slot and
+    // cleared its stop flag when it bound (TODO C4). False when an older serve runs that no stop is for (this
+    // one is refused); otherwise waits until the older serves -- being stopped, a restart's predecessors --
+    // have returned.
+    bool wait_for_older_serves() const {
+        rpc_serve_state &state = rpc_serve();
+        std::unique_lock<std::mutex> lock(state.mutex);
+        for (;;) {
+            bool older = false;
+            for (const std::uint64_t id : state.active) {
+                if (id < id_) {
+                    if (id > state.stop_up_to) {
+                        return false;
+                    }
+                    older = true;
+                }
+            }
+            if (!older) {
+                return true;
+            }
+            state.ended.wait(lock);
+        }
+    }
+
     // Whether a stop was issued for this serve (not for one that started after the stop).
     bool stop_requested() const {
         rpc_serve_state &state = rpc_serve();
@@ -924,6 +948,10 @@ jllama_status jllama_rpc_server_serve(const char *host, int port, int threads, c
         }
         if (auto *hook = g_rpc_serve_hook.load()) {
             hook();
+        }
+        if (!serving.wait_for_older_serves()) {
+            return fail(JLLAMA_STATUS_ERROR,
+                        "an RPC server already runs in this process (one per process): stop it first");
         }
         if (serving.stop_requested()) {
             t_last_error.clear();
