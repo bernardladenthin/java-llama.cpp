@@ -12,6 +12,7 @@
 
 #include "chat.h"
 #include "common.h"
+#include "ggml.h"
 #include "gguf.h"
 #include "llama.h"
 #include "log.h"
@@ -19,6 +20,7 @@
 #include "mtmd.h"
 #include "sampling.h"
 
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -233,6 +235,17 @@ bool synthesize(tts_engine *engine, const std::string &text, const synthesis_opt
 
     mtmd::bitmap_ptr speaker_bitmap;
     if (!speaker_reference_path.empty()) {
+        // checked before the helper reads it: the helper takes what is no audio for an image and then for a
+        // video, which starts ffmpeg on bytes an HTTP client chose (TODO S11). A file that cannot be opened
+        // is left to the helper, which reports it as before.
+        if (FILE *file = ggml_fopen(speaker_reference_path.c_str(), "rb")) {
+            unsigned char head[12] = {};
+            const size_t read = std::fread(head, 1, sizeof(head), file);
+            std::fclose(file);
+            if (!jllama_tts::starts_like_audio(head, read)) {
+                return refuse("the speaker reference is no audio (WAV, MP3 or FLAC): " + speaker_reference_path);
+            }
+        }
         // b10649 added a fourth `mtmd_helper_init_opt` parameter carrying the video-decode settings
         // (fps target, ffmpeg binary dir, timestamp interval). None of it applies to a speaker
         // reference clip, which is audio, so pass upstream's own defaults rather than inventing values.

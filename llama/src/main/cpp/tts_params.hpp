@@ -17,6 +17,8 @@
 #include "mtmd.h"
 
 #include <cmath>
+#include <cstddef>
+#include <cstring>
 #include <cstdint>
 #include <string>
 
@@ -292,6 +294,20 @@ struct synthesis_options {
         sparams.samplers.push_back(COMMON_SAMPLER_TYPE_TEMPERATURE);
     }
     return sparams;
+}
+
+// Whether the first bytes of a file are the start of audio as mtmd's helper decides it (is_audio_file in
+// tools/mtmd/mtmd-helper.cpp): a WAV (RIFF...WAVE), an MP3 (an ID3 tag or an MPEG frame sync) or a FLAC
+// (fLaC). The helper reads anything else as an image and then hands it to ffmpeg, so a speaker reference is
+// checked here before the helper sees it (TODO S11).
+[[nodiscard]] inline bool starts_like_audio(const unsigned char *bytes, size_t length) {
+    if (bytes == nullptr || length < 12) {
+        return false;
+    }
+    const bool wav = std::memcmp(bytes, "RIFF", 4) == 0 && std::memcmp(bytes + 8, "WAVE", 4) == 0;
+    const bool mp3 = std::memcmp(bytes, "ID3", 3) == 0 || (bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0);
+    const bool flac = std::memcmp(bytes, "fLaC", 4) == 0;
+    return wav || mp3 || flac;
 }
 
 } // namespace jllama_tts

@@ -21929,6 +21929,49 @@ TEST(CApiQwen3TtsClone, AVideoAsTheSpeakerReferenceIsRefusedAndLeavesNoDecoderRu
 }
 #endif
 
+#ifndef _WIN32
+// A speaker reference that is no audio is refused before mtmd reads it (TODO S11). mtmd's helper decodes a
+// file whose first bytes are no WAV, MP3 or FLAC as an image and then hands it to ffmpeg, so every refused
+// reference -- from an HTTP client, /tts's speaker_ref_b64 -- started ffmpeg on bytes the caller chose. A
+// fake ffmpeg and ffprobe first on PATH leave a marker when they run.
+TEST(CApiQwen3TtsClone, AReferenceThatIsNoAudioIsRefusedWithoutStartingADecoder) {
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / ("jllama-fake-ffmpeg-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir);
+    const std::filesystem::path marker = dir / "ran";
+    for (const char *tool : {"ffmpeg", "ffprobe"}) {
+        const std::filesystem::path script = dir / tool;
+        write_bytes(script.string(), "#!/bin/sh\ntouch '" + marker.string() + "'\nexit 1\n");
+        std::filesystem::permissions(script, std::filesystem::perms::owner_all);
+    }
+    const char *old_path = std::getenv("PATH");
+    const std::string saved = old_path != nullptr ? old_path : "";
+    setenv("PATH", (dir.string() + ":" + saved).c_str(), 1);
+    const std::string reference = (dir / "reference.bin").string();
+    write_bytes(reference, "this is a text and no audio at all, and no picture either");
+    const std::string backbone = jllama_test::write_tiny_qwen3tts_gguf("jllama-qwen3tts-clone-text");
+    const std::string mmproj = jllama_test::write_tiny_qwen3tts_mmproj_gguf("jllama-qwen3tts-clone-text-mmproj", true);
+    jllama_tts_model *tts = nullptr;
+    ASSERT_EQ(jllama_tts_load(backbone.c_str(), mmproj.c_str(), 0, 2, &tts), JLLAMA_STATUS_OK) << jllama_last_error();
+    jllama_tts_options options;
+    jllama_tts_options_init(&options);
+    options.max_frames = 10;
+    options.speaker_reference_path = reference.c_str();
+    unsigned char *wav = nullptr;
+    size_t length = 0;
+    EXPECT_EQ(jllama_tts_synthesize_options(tts, "hello", &options, &wav, &length), JLLAMA_STATUS_INVALID_REQUEST);
+    EXPECT_NE(std::string(jllama_last_error()).find("is no audio"), std::string::npos) << jllama_last_error();
+    EXPECT_FALSE(std::filesystem::exists(marker)) << "ffmpeg or ffprobe ran on the reference";
+    jllama_tts_free(tts);
+    setenv("PATH", saved.c_str(), 1);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    for (const std::string &p : {backbone, mmproj}) {
+        std::remove(p.c_str());
+    }
+}
+#endif
+
 TEST(CApiTtsLoad, ABackboneWhoseChatTemplateDoesNotParseFailsTheLoadByNameAndLeaksNothing) {
     // common_chat_templates_init throws on a template it cannot parse (and rethrows it sliced, as
     // std::exception), after the backbone, its context and the projector were loaded: the engine, a raw

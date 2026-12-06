@@ -1512,6 +1512,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A speaker reference that is no audio starts no decoder** (TODO S11). mtmd's helper reads a file that
+  is no WAV, MP3 or FLAC as an image and then as a video, which starts ffmpeg on bytes the caller chose
+  (an HTTP client through `/tts`'s `speaker_ref_b64` or `/v1/audio/speech`); the engine refused such a
+  reference only afterwards. It checks the first bytes before the helper sees them now
+  (`CApiQwen3TtsClone.AReferenceThatIsNoAudioIsRefusedWithoutStartingADecoder`).
 - **A context llama.cpp refuses names its reason** (TODO B5). `llama_init_from_model()` refuses some
   settings before it builds a context and logs them under its own name -- a quantized V cache without
   flash attention, a ubatch of no tokens for an embedding context, cache types the model does not take --,

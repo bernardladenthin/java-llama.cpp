@@ -654,3 +654,25 @@ TEST(TtsLoad, APipelineThatTakesNoTextIsRefusedAtLoad) {
         EXPECT_EQ(jllama_tts::pipeline_load_refusal(type, "t.gguf"), "") << static_cast<int>(type);
     }
 }
+
+// The signatures mtmd's helper reads as audio (is_audio_file), checked before a speaker reference reaches it
+// (TODO S11): WAV, MP3 with an ID3 tag or a frame sync, FLAC; a picture, a text, a container mtmd hands to
+// ffmpeg, and fewer than twelve bytes are no audio.
+TEST(TtsParams, ASpeakerReferenceStartsLikeAudioOnlyWithTheSignaturesMtmdDecodes) {
+    const auto starts = [](const std::string &bytes) {
+        return jllama_tts::starts_like_audio(reinterpret_cast<const unsigned char *>(bytes.data()), bytes.size());
+    };
+    EXPECT_TRUE(starts(std::string("RIFF\x24\x08\x00\x00WAVEfmt ", 16)));
+    EXPECT_TRUE(starts(std::string("ID3\x04\x00\x00\x00\x00\x00\x0f\x00\x00", 12)));
+    EXPECT_TRUE(starts(std::string("\xff\xfb\x90\x64\x00\x00\x00\x00\x00\x00\x00\x00", 12)));
+    EXPECT_TRUE(starts(std::string("fLaC\x00\x00\x00\x22\x10\x00\x10\x00", 12)));
+    EXPECT_FALSE(starts(std::string("RIFF\x24\x08\x00\x00AVI LIST", 16))) << "an AVI is a RIFF too";
+    EXPECT_FALSE(starts(std::string("\x89PNG\r\n\x1a\n\x00\x00\x00\x0d", 12)));
+    EXPECT_FALSE(starts(std::string("\x00\x00\x00\x20"
+                                    "ftypisom\x00\x00",
+                                    14)))
+        << "an MP4";
+    EXPECT_FALSE(starts("this is a text and no audio"));
+    EXPECT_FALSE(starts("RIFF"));
+    EXPECT_FALSE(jllama_tts::starts_like_audio(nullptr, 12));
+}
