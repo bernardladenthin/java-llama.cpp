@@ -5,6 +5,7 @@ package net.ladenthin.llama.ffm;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
@@ -208,6 +209,31 @@ class JllamaNativeTest {
         });
         assertThat(String.valueOf(fromCallback.get()), containsString("cannot be called from a log callback"));
         assertTrue(fromCallback.get() instanceof LlamaException, String.valueOf(fromCallback.get()));
+    }
+
+    /**
+     * A swap from one callback straight to another (not through null): the first sees its load's lines
+     * and none after the swap returned -- its upcall stub is freed then, so a line that still reached it
+     * would end the JVM --, the second sees the next load's.
+     */
+    @Test
+    void aSwapFromOneCallbackToAnotherDrainsTheFirstAndFreesItsStub() {
+        List<String> first = new CopyOnWriteArrayList<>();
+        List<String> second = new CopyOnWriteArrayList<>();
+        String[] failing = {"jllama", "-m", "/nonexistent/model.gguf", "--no-warmup"};
+        try {
+            Jllama.setLogCallback((level, text) -> first.add(text));
+            assertThrows(LlamaException.class, () -> FfmLlamaModel.load(failing, null));
+            Jllama.setLogCallback((level, text) -> second.add(text)); // drains to the first before it returns
+            int linesOfTheFirst = first.size();
+            assertThat(linesOfTheFirst, greaterThan(0));
+            assertThrows(LlamaException.class, () -> FfmLlamaModel.load(failing, null));
+            Jllama.setLogCallback((level, text) -> second.add(text)); // a swap to a callback of the same shape
+            assertThat(second, not(org.hamcrest.Matchers.empty()));
+            assertEquals(linesOfTheFirst, first.size(), "the first callback saw a line after it was replaced");
+        } finally {
+            Jllama.setLogCallback(null);
+        }
     }
 
     @Test

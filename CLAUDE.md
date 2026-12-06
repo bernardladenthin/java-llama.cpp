@@ -3049,7 +3049,7 @@ and keeps a file that is already there with the right hash (so the same command 
 |---|---|
 | `test-java-linux-x86_64`, the five `java-tests.yml` callers | all |
 | `test-java-llama-langchain4j-integration` | `reasoning embedding rerank tools` |
-| `test-java-llama-ffm` | `draft tts vision` |
+| `test-java-llama-ffm` | `draft tts vision rerank decision` |
 | `test-java-llama-atmosphere-agent-integration`, `smoke-agent-linux` | `tools` |
 | `smoke-natives` (4 rows), `test-android-emulator`, `test-android-llmservice` | `draft` |
 | `post-release.yml` `consumer` | `train` |
@@ -3603,7 +3603,9 @@ the "Java 22+ over the C API" item of the delivery roadmap (TODO.md item 10), de
   not export `net.ladenthin.llama.loader` (javadoc in module mode refused the import, and a
   module-path consumer would hit the same wall), and the module surface of the core is not this
   module's to widen. There is no `System.load` and no jar handling in this module; a library of
-  another version fails with an `UnsatisfiedLinkError` naming the missing symbol.
+  another version fails with an `UnsatisfiedLinkError` before any binding is used: `ApiVersionCheck` holds
+  `jllama_api_version()` to the module's version, which the build writes into `llama-ffm.properties` (a library
+  with every symbol could still lay out a struct differently; until 2026-12-06 only a missing symbol failed).
 - **Hand-written bindings, no jextract** (not in the JDK, not in CI): one `MethodHandle` per
   declaration of `jllama_api.h` in `JllamaNative` -- except four that a wider function covers
   (`jllama_quantize` by `jllama_quantize_watched`, `jllama_tts_synthesize`, `_voice` and `_temperature`
@@ -3647,9 +3649,10 @@ the "Java 22+ over the C API" item of the delivery roadmap (TODO.md item 10), de
   CI needs one JDK installation. The `toolchain-jdk22` profile remains a local fallback for
   Maven running below JDK 22, selecting a registered JDK 22+ from `~/.m2/toolchains.xml`.
 - **CI**: `test-java-llama-ffm` (`needs: [crosscompile-linux-x86_64]`) downloads
-  the Linux x86-64 natives, fetches the `draft`, `tts` and `vision` models, builds the core, runs `mvn -f llama-ffm/pom.xml
+  the Linux x86-64 natives, fetches the `draft`, `tts`, `vision`, `rerank` and `decision` models, builds the core, runs `mvn -f llama-ffm/pom.xml
   verify` with `lib.path` and the draft model, and fails when `FfmLlamaModelIntegrationTest`,
-  `FfmTextToSpeechIntegrationTest`, `FfmVideoDecoderIntegrationTest` or `JllamaNativeTest` skipped itself (a self-skip would hide a broken
+  `FfmEmbeddingRerankDecisionIntegrationTest`, `FfmTextToSpeechIntegrationTest`, `FfmVideoDecoderIntegrationTest` or
+  `JllamaNativeTest` skipped itself (a self-skip would hide a broken
   binding). It gates both publish jobs; the release gate check
   demands it. The bytecode gate (`java/verify-bytecode`) keeps scanning `llama/target` only: the module's classes
   are major 66 and are not part of the smoke sets.
@@ -3669,7 +3672,10 @@ the "Java 22+ over the C API" item of the delivery roadmap (TODO.md item 10), de
   tokenize/detokenize round trip, template, metrics, LoRA and configure, slot erase, the save refused
   without `--slot-save-path` and a slot file named inside that directory (a path refused), the embedding refusal, invalid requests, the attached server answering `/health` and the model
   outliving it, an `Error` thrown by the progress callback aborting the load instead of the JVM, a
-  closed model refusing calls, the meta's `capabilities`) and `FfmTextToSpeechIntegrationTest` (CI's
+  closed model refusing calls, the meta's `capabilities`), `FfmEmbeddingRerankDecisionIntegrationTest` (the draft model
+  with `--embedding`: `embed` -- the float vector `takeFloats` reads and `jllama_floats_free` releases -- and both
+  embeddings shapes; CI's reranker scoring every document once; CI's decision model through `systemOne`) and
+  `FfmTextToSpeechIntegrationTest` (CI's
   Qwen3-TTS pair, or `-Dnet.ladenthin.llama.ffm.tts.model` / `.tts.mmproj`: the speaker-reference
   capability and a synthesis with a voice cloned from the core's `sample.wav`; the CI job fails when
   it skipped itself, like the other two), `FfmVideoDecoderTest` (no native library: the struct's layout

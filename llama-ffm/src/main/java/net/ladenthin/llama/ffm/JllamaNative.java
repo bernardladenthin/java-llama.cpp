@@ -73,6 +73,15 @@ final class JllamaNative {
 
     // -- the model-free calls ---------------------------------------------------------------------
     static final MethodHandle API_VERSION = downcall("jllama_api_version", FunctionDescriptor.of(ADDRESS));
+
+    static {
+        // before any other binding is used: a library of another version may lay a struct out differently
+        String mismatch = ApiVersionCheck.mismatch(
+                readString((MemorySegment) invoke(API_VERSION)), ApiVersionCheck.moduleVersion());
+        if (mismatch != null) {
+            throw new UnsatisfiedLinkError(mismatch);
+        }
+    }
     static final MethodHandle BUILD_INFO = downcall("jllama_build_info", FunctionDescriptor.of(ADDRESS));
     static final MethodHandle LAST_ERROR = downcall("jllama_last_error", FunctionDescriptor.of(ADDRESS));
     static final MethodHandle STRING_FREE = downcall("jllama_string_free", FunctionDescriptor.ofVoid(ADDRESS));
