@@ -44,13 +44,38 @@ class JllamaEmbeddingModelIntegrationTest {
                 new LlamaModel(new ModelParameters().setModel(model.toString()).enableEmbedding())) {
             JllamaEmbeddingModel embeddingModel = new JllamaEmbeddingModel(llama);
 
-            List<TextSegment> segments =
-                    Arrays.asList(TextSegment.from("hello world"), TextSegment.from("goodbye world"));
+            List<TextSegment> segments = Arrays.asList(
+                    TextSegment.from("The cat sleeps on the sofa."),
+                    TextSegment.from("Quarterly revenue grew by five percent."),
+                    TextSegment.from("A kitten is napping on the couch."));
             Response<List<Embedding>> response = embeddingModel.embedAll(segments);
 
             assertThat(response, is(notNullValue()));
-            assertThat(response.content().size(), is(2));
-            assertThat(response.content().get(0).vector().length, is(greaterThan(0)));
+            List<Embedding> vectors = response.content();
+            assertThat(vectors.size(), is(3));
+            assertThat(vectors.get(0).vector().length, is(greaterThan(0)));
+            // the order of the inputs, and what an embedding is for (TODO K8): the two sentences about a
+            // cat on a sofa are closer to each other than either is to the one about revenue
+            double cats = cosine(vectors.get(0), vectors.get(2));
+            assertThat(cats, is(greaterThan(cosine(vectors.get(0), vectors.get(1)))));
+            assertThat(cats, is(greaterThan(cosine(vectors.get(2), vectors.get(1)))));
+            // the same text alone is the same vector as in the batch
+            float[] alone = embeddingModel.embed(segments.get(1)).content().vector();
+            assertThat(cosine(Embedding.from(alone), vectors.get(1)), is(greaterThan(0.999)));
         }
+    }
+
+    private static double cosine(Embedding a, Embedding b) {
+        float[] x = a.vector();
+        float[] y = b.vector();
+        double dot = 0;
+        double nx = 0;
+        double ny = 0;
+        for (int i = 0; i < x.length; i++) {
+            dot += (double) x[i] * y[i];
+            nx += (double) x[i] * x[i];
+            ny += (double) y[i] * y[i];
+        }
+        return dot / Math.sqrt(nx * ny);
     }
 }
