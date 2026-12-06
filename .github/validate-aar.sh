@@ -74,6 +74,13 @@ printf '%s\n' "$class_listing" | grep "META-INF/third-party/$flavor/natives/llam
 if printf '%s\n' "$class_listing" | grep -E "module-info\.class|net/ladenthin/llama/(Linux|Mac|Windows)/" > /dev/null; then
   echo "::error::$AAR classes.jar carries module-info or desktop native resources"; exit 1
 fi
+# Classes, directories and META-INF only: the core jar holds nothing else, and a build's own leftovers --
+# Gradle's previous-compilation-data.bin, which from(compileAndroidClasses) took with the classes (TODO A2) --
+# would otherwise ship in every app.
+stray="$(unzip -Z -1 "$classes" | grep -vE '(/|\.class)$' | grep -v '^META-INF/' || true)"
+if [ -n "$stray" ]; then
+  echo "::error::$AAR classes.jar carries files that are no classes: $(printf '%s' "$stray" | tr '\n' ' ')"; exit 1
+fi
 # The libraries themselves (bionic-only DT_NEEDED + libOpenCL.so for the OpenCL flavour, every LOAD
 # segment 16 KB aligned for Google Play) are checked on the staged tree by verify-native-deps.py, with
 # the allowlists the package job applies to every natives jar; this holds the AAR to that tree.

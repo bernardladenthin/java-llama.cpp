@@ -1537,6 +1537,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **The CPU AAR's `classes.jar` carries no Gradle state** (TODO A2): the jar took every output of the
+  task that compiles the AAR's own classes, Gradle's `previous-compilation-data.bin` (24515 bytes) among
+  them. It takes the class directory now, and `validate-aar.sh` refuses a `classes.jar` entry that is no
+  class, directory or `META-INF/` file (red before on a synthetic AAR; the payload built with a stub
+  `android.jar` held the file before the fix and none after, from a clean build).
 - **A GPU module compiled by `cl.exe` reads its sources as UTF-8** (TODO CM13). llama.cpp's root sets
   `/utf-8` and `/bigobj` for every directory below it, ggml only for its CPU targets; the modular and the
   module-only builds add ggml before the root, so `ggml-cuda`, `ggml-vulkan`, `ggml-opencl` & co. under

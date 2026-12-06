@@ -130,6 +130,24 @@ class ValidateAarTest(unittest.TestCase):
         ])
         self.assertIn("desktop native resources", self.validate("llama-android", entries).stdout)
 
+    def test_a_file_that_is_no_class_and_no_meta_inf_fails(self):
+        # Gradle's incremental state of the AAR's own compile task, which from(compileAndroidClasses) took
+        # with the classes (TODO A2): 24515 bytes in every CPU AAR
+        entries = cpu_entries()
+        entries["classes.jar"] = classes_jar([
+            "net/ladenthin/llama/LlamaModel.class",
+            "net/ladenthin/llama/android/MediaRetrieverVideoDecoder.class",
+            "META-INF/third-party/llama-android/natives/llama.cpp/LICENSE",
+            "previous-compilation-data.bin",
+        ])
+        self.assertIn("previous-compilation-data.bin", self.validate("llama-android", entries).stdout)
+        entries = opencl_entries()
+        entries["classes.jar"] = classes_jar([
+            "META-INF/third-party/llama-android-opencl/natives/llama.cpp/LICENSE",
+            "previous-compilation-data.bin",
+        ])
+        self.assertIn("previous-compilation-data.bin", self.validate("llama-android-opencl", entries).stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -229,7 +229,9 @@ val coreClassesJar = tasks.register<Jar>("coreClassesJar") {
         exclude("module-info.class")
         exclude("META-INF/maven/**")
     }
-    from(compileAndroidClasses)
+    // the class directory, not the task: its outputs include Gradle's previous-compilation-data.bin
+    // (incremental state), which shipped in every CPU AAR's classes.jar until 2026-12-06 (TODO A2)
+    from(compileAndroidClasses.flatMap { it.destinationDirectory })
     // The license texts of the code compiled into the .so files under jni/ (llama/legal/natives/,
     // NOTICE.md there). A path of this artifact's own: AGP merges the java resources of every
     // classes.jar into the APK and fails on two equal paths, and the OpenCL AAR carries the same set.
