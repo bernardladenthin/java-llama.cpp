@@ -337,7 +337,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 
 - [ ] **W2** bug/limit: router workers (java.exe) receive args via GetCommandLineA -> characters outside ANSI become '?'/best-fit; worker -cp too. Native GetCommandLineW in worker main or document/refuse. Read. Partly done 2026-12-06: README (the Windows paths paragraph) names the limit for the mains and the worker JVMs; open: a worker main that reads GetCommandLineW.
 - [x] **W6** bug: FFM serve / jllama_rpc_server_serve do not create the cache directory (RpcServer.java does); cache silently does nothing on every platform. Create it in jllama_rpc_server_serve. Done 2026-12-06: `jllama_rpc_server_serve` creates the directory (a UTF-8 name) and refuses one it cannot create, naming it (`CApiRpc.ServeCreatesItsTensorCacheDirectoryAndRefusesOneItCannotCreate`, red before).
-- [ ] **W8** nit/test-gap: _putenv_s return ignored (native_server_engine.cpp:184); no non-ASCII case for TTS model/mmproj/speaker reference, quantize_target, draft model, --control-vector.
 
 #### Tp -- Training patches 0044/0049/0050 (agent 9)
 

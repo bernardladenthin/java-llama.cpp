@@ -20401,6 +20401,77 @@ TEST(CApiNonAsciiPaths, LookupCachesAreReadAndWrittenUnderNonAsciiNames) {
     std::filesystem::remove(model, ignored);
 }
 
+TEST(CApiNonAsciiPaths, TheDraftModelControlVectorAndSpeechFilesTakeNonAsciiPaths) {
+    // The paths the tests above leave out (TODO W8): a draft model and a control vector next to the
+    // model, and a speech pair with its speaker reference. Each goes through ggml_fopen, gguf or
+    // mtmd's own UTF-8 readers today; this holds them there, on a Windows job. A quantization to a
+    // target opens its files where jllama_quantize_imatrix does (TheImatrixQuantizerAndTrainer...,
+    // patches/0028), and its search builds the IQ tables, 25 s in a process of its own: left out.
+    tiny_model_spec spec = tiny_model_spec::wide(256, "jllama-c-api-utf8-more");
+    spec.n_layer = 1;
+    const std::string model = write_tiny_llama_gguf(spec);
+    const std::string cvec = write_tiny_control_vector_gguf("jllama-c-api-utf8-more-cvec", 1, 256);
+    const std::string backbone = jllama_test::write_tiny_qwen3tts_gguf("jllama-c-api-utf8-more-tts");
+    const std::string mmproj = jllama_test::write_tiny_qwen3tts_mmproj_gguf("jllama-c-api-utf8-more-tts-mmproj", true);
+    for (const std::string &file : {model, cvec, backbone, mmproj}) {
+        ASSERT_FALSE(file.empty());
+    }
+    std::vector<float> tone(24000);
+    for (size_t i = 0; i < tone.size(); ++i) {
+        tone[i] = 0.4f * std::sin(2.0f * 3.14159265f * 220.0f * static_cast<float>(i) / 24000.0f);
+    }
+    const std::vector<uint8_t> wav = jllama_tts::pcm_to_wav16_bytes(tone, 24000);
+
+    for (const auto &place : non_ascii_places("jllama-c-api-utf8-more")) {
+        SCOPED_TRACE(place.what);
+        const auto in = in_place(place, ".gguf");
+        const auto draft = in_place(place, ".draft.gguf");
+        const auto vector = in_place(place, ".cvec.gguf");
+        const auto tts_backbone = in_place(place, ".tts.gguf");
+        const auto tts_mmproj = in_place(place, ".tts-mmproj.gguf");
+        const auto reference = in_place(place, ".reference.wav");
+        std::filesystem::copy_file(model, in);
+        std::filesystem::copy_file(model, draft);
+        std::filesystem::copy_file(cvec, vector);
+        std::filesystem::copy_file(backbone, tts_backbone);
+        std::filesystem::copy_file(mmproj, tts_mmproj);
+        std::ofstream(reference, std::ios::binary).write(reinterpret_cast<const char *>(wav.data()), wav.size());
+
+        jllama_model *loaded = load_tiny(utf8(in), {"--spec-draft-model", utf8(draft), "--spec-draft-ngl", "0",
+                                                    "--spec-type", "draft-simple", "--control-vector", utf8(vector)});
+        ASSERT_NE(loaded, nullptr) << jllama_last_error();
+        EXPECT_FALSE(greedy_answer(loaded, 8).empty());
+        jllama_model_free(loaded);
+
+        jllama_tts_model *tts = nullptr;
+        ASSERT_EQ(jllama_tts_load(utf8(tts_backbone).c_str(), utf8(tts_mmproj).c_str(), 0, 2, &tts), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        jllama_tts_options options;
+        jllama_tts_options_init(&options);
+        options.max_frames = 4;
+        options.top_k = 1;
+        const std::string reference_u8 = utf8(reference);
+        options.speaker_reference_path = reference_u8.c_str();
+        unsigned char *speech = nullptr;
+        size_t length = 0;
+        EXPECT_EQ(jllama_tts_synthesize_options(tts, "hello", &options, &speech, &length), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        EXPECT_GT(length, 44u);
+        jllama_bytes_free(speech);
+        jllama_tts_free(tts);
+
+        std::error_code ec;
+        for (const auto &f : {in, draft, vector, tts_backbone, tts_mmproj, reference}) {
+            std::filesystem::remove(f, ec);
+        }
+        std::filesystem::remove_all(place.dir, ec);
+    }
+    std::error_code ignored;
+    for (const std::string &file : {model, cvec, backbone, mmproj}) {
+        std::filesystem::remove(file, ignored);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------
 // The fourth review round of 2026-11-19: what the reviewers found, each case red without its fix.
 
