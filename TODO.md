@@ -398,9 +398,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **CM2** bug (local): editing/adding a patch does not reconfigure (no CMAKE_CONFIGURE_DEPENDS on patches/*), build keeps the old tree; a later reconfigure fails "FRESH build directory". GLOB CONFIGURE_DEPENDS + reset a FetchContent-owned tree.
 - [ ] **CM3** latent bug: applier on a non-git tree nested in another work tree: rev-parse succeeds in the outer repo, git apply applies nothing, stamp with empty-diff hash. Measured. Require --show-toplevel == LLAMA_SRC; fail on empty fingerprint after applying.
 - [ ] **CM4** bug: tree fingerprint depends on git config/version (diff.noprefix etc.) -> false fail. Measured. git -c core.abbrev=40 diff --no-ext-diff --no-textconv --full-index --src-prefix=a/ --dst-prefix=b/.
-- [ ] **CM5** test-gap: check-prefetch-byte-offset passes on a missing file / 0 calls / "_mm_prefetch (" spelling; require 4 calls, glob arch/x86/*.
-- [ ] **CM6** test-gap: check-aligned-free-pairing no floor (0 sources pass), skips headers (ggml-impl.h); refuse free(buffer->context) in amx.cpp.
-- [ ] **CM7** test-gap: check-backward-ops holds case labels only, not the asserts inside supported cases mirrored by 0044's walk; hash the asserts of ggml_compute_backward.
 - [ ] **CM8** nit: CMAKE_C_COMPILER_ID empty at top scope (project(jllama CXX)) -> llama_compiler() " " in modular jars ("built with   for"). Measured. Use CXX vars / enable C.
 - [ ] **CM9** doc: GGML_NATIVE forced OFF everywhere (CMakeLists.txt:302): the "host-native" macos-26 job is not native; CLAUDE.md macOS table wrong; -DGGML_NATIVE=OFF in publish.yml redundant.
 - [ ] **CM10** doc: CLAUDE.md "a version bump in an existing build dir yields a clean tree" wrong (git update stashes and pops the patched tree).

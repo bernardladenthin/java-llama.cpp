@@ -1662,4 +1662,11 @@ if(BUILD_TESTING)
     # well under the default. Raise the budget so 32-bit discovery is not flaky;
     # this is a maximum, so fast platforms still return immediately.
     gtest_discover_tests(jllama_test DISCOVERY_TIMEOUT 120)
+
+    # The configure-time checks of cmake/ over trees the test writes, each with the outcome it must have: a
+    # check that passes a tree it should refuse guards nothing (src/test/cmake/test-configure-checks.cmake).
+    add_test(NAME configure_checks
+             COMMAND "${CMAKE_COMMAND}" "-DCHECKS=${CMAKE_CURRENT_SOURCE_DIR}/cmake"
+                     "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/configure-checks"
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/src/test/cmake/test-configure-checks.cmake")
 endif()

@@ -10,6 +10,15 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **The configure-time checks of `llama/cmake/` have tests of their own** (the ctest `configure_checks`,
+  `src/test/cmake/test-configure-checks.cmake`: each check over trees it writes, with the outcome it must
+  have), and three of them refuse more (TODO CM5, CM6, CM7): the prefetch check refuses a tree without
+  `quants.c`, one whose x86 kernels hold other than four `_mm_prefetch` calls and a call spelled
+  `_mm_prefetch (` or in another source of the kernels -- each passed before; the aligned-free check refuses
+  a plain `free(buffer->context)` in a file that allocates with `ggml_aligned_malloc`, also when it calls
+  `ggml_aligned_free` elsewhere; and the backward-ops check pins the SHA-256 of the assertions of
+  `ggml_compute_backward` and `ggml_build_backward_expand`, so an assertion upstream adds inside a case
+  `patches/0044`'s walk accepts fails the configure with the statements to review.
 - **A chat message carries a name** (`ChatMessage.withName(String)` / `getName()`, sent as the message's
   `name`): the tool a tool result answers for, the speaker of a user turn. llama.cpp hands it to the chat template.
   langchain4j's `ToolExecutionResultMessage.toolName()` and `UserMessage.name()` reach the request through it

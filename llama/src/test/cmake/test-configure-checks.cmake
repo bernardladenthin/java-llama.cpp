@@ -1,0 +1,205 @@
+# SPDX-FileCopyrightText: 2026 Bernard Ladenthin <bernard.ladenthin@gmail.com>
+#
+# SPDX-License-Identifier: MIT
+#
+# The configure-time checks of llama/cmake/ over trees written here, each with the outcome it must have:
+#   cmake -DCHECKS=<llama/cmake> -DWORK=<scratch dir> -P test-configure-checks.cmake
+# Registered as the ctest `configure_checks` (BUILD_TESTING). A check that passes a tree it should refuse
+# guards nothing: a missing file, a file without the calls it looks for and a spelling its pattern does not
+# know all passed the prefetch check before 2026-12-06 (TODO CM5), and the aligned-free check let the AMX
+# buffer's free(buffer->context) through as soon as the file called ggml_aligned_free anywhere (TODO CM6).
+
+cmake_minimum_required(VERSION 3.22)
+
+set(RUNNER "${CMAKE_CURRENT_LIST_DIR}/run-configure-check.cmake")
+set(failures 0)
+
+# a tree below WORK/<name>: pairs of a path relative to the tree and the name of the variable holding its
+# text (a C source holds semicolons, which a list argument would split)
+function(write_tree name)
+    set(root "${WORK}/${name}")
+    file(REMOVE_RECURSE "${root}")
+    file(MAKE_DIRECTORY "${root}")
+    set(args ${ARGN})
+    list(LENGTH args n)
+    set(i 0)
+    while(i LESS n)
+        list(GET args ${i} path)
+        math(EXPR j "${i} + 1")
+        list(GET args ${j} var)
+        file(WRITE "${root}/${path}" "${${var}}")
+        math(EXPR i "${i} + 2")
+    endwhile()
+endfunction()
+
+# expect(<name> <check file> <function> PASS|FAIL <text the output must hold> [-D<var>=<value>...]);
+# the output is left in EXPECT_OUTPUT
+function(expect name check func outcome needle)
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}" "-DCHECK=${CHECKS}/${check}" "-DFUNC=${func}" "-DROOT=${WORK}/${name}" ${ARGN}
+                -P "${RUNNER}"
+        RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+    set(all "${out}${err}")
+    set(EXPECT_OUTPUT "${all}" PARENT_SCOPE)
+    set(ok TRUE)
+    if(outcome STREQUAL "PASS" AND NOT rc EQUAL 0)
+        set(ok FALSE)
+    elseif(outcome STREQUAL "FAIL" AND rc EQUAL 0)
+        set(ok FALSE)
+    endif()
+    string(FIND "${all}" "${needle}" at)
+    if(at EQUAL -1)
+        set(ok FALSE)
+    endif()
+    if(ok)
+        message(STATUS "ok   ${name}: ${outcome}")
+    else()
+        message(STATUS "FAIL ${name}: expected ${outcome} with \"${needle}\", exit code ${rc}:\n${all}")
+        math(EXPR f "${failures} + 1")
+        set(failures ${f} PARENT_SCOPE)
+    endif()
+endfunction()
+
+# --- prefetch byte offset (patches/0017) -------------------------------------------------------------------
+set(QUANTS "ggml/src/ggml-cpu/arch/x86/quants.c")
+set(HELPER "ggml/src/ggml-cpu/arch/x86/prefetch.h")
+set(GOOD_CALLS
+    "        _mm_prefetch(ggml_prefetch_at(&x[ib], sizeof(block_q4_0)), _MM_HINT_T0);
+        _mm_prefetch(ggml_prefetch_at(&y[ib], sizeof(block_q8_0)), _MM_HINT_T0);
+        _mm_prefetch(ggml_prefetch_at(&x[ib], 2 * sizeof(block_q4_0)), _MM_HINT_T0);
+        _mm_prefetch(ggml_prefetch_at(&y[ib], 2 * sizeof(block_q8_0)), _MM_HINT_T0);
+")
+# the helper's header names the intrinsic in a comment, which is no call
+set(HELPER_TEXT "// MSVC declares the intrinsic as `void _mm_prefetch(char const *, int)`\n")
+
+write_tree(prefetch_good "${QUANTS}" GOOD_CALLS "${HELPER}" HELPER_TEXT)
+expect(prefetch_good check-prefetch-byte-offset.cmake jllama_check_prefetch_byte_offset PASS
+       "4 _mm_prefetch call(s)")
+
+write_tree(prefetch_missing "${HELPER}" HELPER_TEXT)
+expect(prefetch_missing check-prefetch-byte-offset.cmake jllama_check_prefetch_byte_offset FAIL "quants.c")
+
+set(NO_CALLS "// no prefetch here\n")
+write_tree(prefetch_none "${QUANTS}" NO_CALLS)
+expect(prefetch_none check-prefetch-byte-offset.cmake jllama_check_prefetch_byte_offset FAIL "expected 4")
+
+set(THREE_CALLS
+    "        _mm_prefetch(ggml_prefetch_at(&x[ib], sizeof(block_q4_0)), _MM_HINT_T0);
+        _mm_prefetch(ggml_prefetch_at(&y[ib], sizeof(block_q8_0)), _MM_HINT_T0);
+        _mm_prefetch(ggml_prefetch_at(&x[ib], 2 * sizeof(block_q4_0)), _MM_HINT_T0);
+")
+write_tree(prefetch_three "${QUANTS}" THREE_CALLS)
+expect(prefetch_three check-prefetch-byte-offset.cmake jllama_check_prefetch_byte_offset FAIL "expected 4")
+
+# a space before the parenthesis is the same call
+set(SPACED_CALLS
+    "        _mm_prefetch(ggml_prefetch_at(&x[ib], sizeof(block_q4_0)), _MM_HINT_T0);
+        _mm_prefetch(ggml_prefetch_at(&y[ib], sizeof(block_q8_0)), _MM_HINT_T0);
+        _mm_prefetch(ggml_prefetch_at(&x[ib], 2 * sizeof(block_q4_0)), _MM_HINT_T0);
+        _mm_prefetch ((const char *) (&y[ib] + 2 * sizeof(block_q8_0)), _MM_HINT_T0);
+")
+write_tree(prefetch_spaced "${QUANTS}" SPACED_CALLS)
+expect(prefetch_spaced check-prefetch-byte-offset.cmake jllama_check_prefetch_byte_offset FAIL
+       "without ggml_prefetch_at")
+
+# so is a helper call with spaces
+set(SPACED_HELPER_CALLS
+    "        _mm_prefetch(ggml_prefetch_at(&x[ib], sizeof(block_q4_0)), _MM_HINT_T0);
+        _mm_prefetch(ggml_prefetch_at(&y[ib], sizeof(block_q8_0)), _MM_HINT_T0);
+        _mm_prefetch(ggml_prefetch_at(&x[ib], 2 * sizeof(block_q4_0)), _MM_HINT_T0);
+        _mm_prefetch ( ggml_prefetch_at (&y[ib], 2 * sizeof(block_q8_0)), _MM_HINT_T0);
+")
+write_tree(prefetch_spaced_helper "${QUANTS}" SPACED_HELPER_CALLS)
+expect(prefetch_spaced_helper check-prefetch-byte-offset.cmake jllama_check_prefetch_byte_offset PASS
+       "4 _mm_prefetch call(s)")
+
+# a call in another source of the x86 kernels counts too
+set(BARE_CALL "    _mm_prefetch((const char *) (&b[i] + sizeof(block_q4_0)), _MM_HINT_T0);\n")
+write_tree(prefetch_elsewhere "${QUANTS}" GOOD_CALLS "${HELPER}" HELPER_TEXT
+    "ggml/src/ggml-cpu/arch/x86/repack.cpp" BARE_CALL)
+expect(prefetch_elsewhere check-prefetch-byte-offset.cmake jllama_check_prefetch_byte_offset FAIL "repack.cpp")
+
+# --- aligned-free pairing (patches/0018) -------------------------------------------------------------------
+set(PAIRED "void *p = ggml_aligned_malloc(64);\nggml_aligned_free(p, 64);\n")
+# another allocator's free of a buffer context is no concern of the check
+set(HBW "hbw_free(buffer->context);\n")
+set(FOUR
+    "ggml/src/ggml.c" PAIRED
+    "ggml/src/ggml-impl.h" PAIRED
+    "ggml/src/ggml-backend.cpp" PAIRED
+    "ggml/src/ggml-cpu/ggml-cpu.c" PAIRED
+    "ggml/src/ggml-cpu/hbm.cpp" HBW)
+
+write_tree(aligned_good ${FOUR})
+expect(aligned_good check-aligned-free-pairing.cmake jllama_check_aligned_free_pairing PASS "all paired")
+
+set(UNPAIRED "void *d = ggml_aligned_malloc(size);\nfree(buffer->context);\n")
+write_tree(aligned_unpaired ${FOUR} "ggml/src/ggml-cpu/amx/amx.cpp" UNPAIRED)
+expect(aligned_unpaired check-aligned-free-pairing.cmake jllama_check_aligned_free_pairing FAIL "amx.cpp")
+
+# the AMX shape with ggml_aligned_free elsewhere in the file
+set(AMX_SHAPE
+    "void *d = ggml_aligned_malloc(size);\nstatic void f(ggml_backend_buffer_t buffer) {\n    free(buffer->context);\n}\nggml_aligned_free(q, size);\n")
+write_tree(aligned_amx ${FOUR} "ggml/src/ggml-cpu/amx/amx.cpp" AMX_SHAPE)
+expect(aligned_amx check-aligned-free-pairing.cmake jllama_check_aligned_free_pairing FAIL "amx.cpp")
+
+write_tree(aligned_few "ggml/src/ggml.c" PAIRED "ggml/src/ggml-backend.cpp" PAIRED)
+expect(aligned_few check-aligned-free-pairing.cmake jllama_check_aligned_free_pairing FAIL "at least 4")
+
+# --- backward ops (patches/0044) ---------------------------------------------------------------------------
+# ggml_compute_backward with twenty ops and the asserts inside their cases, and the walk's lists of 0044
+set(OPS "")
+set(CASES "")
+foreach(i RANGE 0 19)
+    list(APPEND OPS "GGML_OP_X${i}")
+    string(APPEND CASES "        case GGML_OP_X${i}: {\n            GGML_ASSERT(ggml_are_same_shape(src0, src1)) /* ${i} */;\n        } break;\n")
+endforeach()
+set(EXPAND
+    "void ggml_build_backward_expand(struct ggml_context * ctx, struct ggml_cgraph * cgraph) {\n    GGML_ASSERT(cgraph->n_nodes > 0);\n}\n")
+set(GGML_C
+    "${EXPAND}static void ggml_compute_backward(struct ggml_context * ctx, struct ggml_cgraph * cgraph, int i) {\n    switch (tensor->op) {\n${CASES}        default: GGML_ABORT(\"unsupported\");\n    }\n}\n")
+set(CONTEXT_CPP "")
+foreach(op IN LISTS OPS)
+    string(APPEND CONTEXT_CPP "        case ${op}:\n")
+endforeach()
+set(CONTEXT_CPP
+    "// jllama-backward-ops-begin\n${CONTEXT_CPP}// jllama-backward-ops-end\n// jllama-backward-unary-ops-begin\n// jllama-backward-unary-ops-end\n// jllama-backward-glu-ops-begin\n// jllama-backward-glu-ops-end\n")
+
+# the asserts of a tree whose hash the check does not know: its walk mirrors asserts nobody compared it with
+write_tree(backward_changed "ggml/src/ggml.c" GGML_C "src/llama-context.cpp" CONTEXT_CPP)
+expect(backward_changed check-backward-ops.cmake jllama_check_backward_ops FAIL "asserts of the backward pass")
+# (CMake wraps a long message, so the hash may stand on the next line)
+string(REGEX MATCH "JLLAMA_BACKWARD_ASSERTS_SHA256[ \t\r\n]+([0-9a-f]+)" pinned "${EXPECT_OUTPUT}")
+set(PINNED_HASH "${CMAKE_MATCH_1}") # before the if(), whose MATCHES sets CMAKE_MATCH_1 again
+if(NOT PINNED_HASH MATCHES "^[0-9a-f]+$")
+    message(FATAL_ERROR "the backward ops check named no hash:\n${EXPECT_OUTPUT}")
+endif()
+# the same tree with the hash pinned, which the failure names
+expect(backward_changed check-backward-ops.cmake jllama_check_backward_ops PASS "backward ops: patches/0044 accepts"
+       "-DJLLAMA_BACKWARD_ASSERTS_SHA256=${PINNED_HASH}")
+# an assert upstream adds inside a case is a change too, and so is one that only moved its operands
+string(REPLACE "/* 7 */;" "/* 7 */;\n            GGML_ASSERT(ggml_is_contiguous(src0));" GGML_C_ADDED "${GGML_C}")
+write_tree(backward_added "ggml/src/ggml.c" GGML_C_ADDED "src/llama-context.cpp" CONTEXT_CPP)
+expect(backward_added check-backward-ops.cmake jllama_check_backward_ops FAIL "ggml_is_contiguous(src0)"
+       "-DJLLAMA_BACKWARD_ASSERTS_SHA256=${PINNED_HASH}")
+string(REPLACE "cgraph->n_nodes > 0" "cgraph->n_nodes > 1" GGML_C_EXPAND "${GGML_C}")
+write_tree(backward_expand "ggml/src/ggml.c" GGML_C_EXPAND "src/llama-context.cpp" CONTEXT_CPP)
+expect(backward_expand check-backward-ops.cmake jllama_check_backward_ops FAIL "cgraph->n_nodes > 1"
+       "-DJLLAMA_BACKWARD_ASSERTS_SHA256=${PINNED_HASH}")
+# whitespace alone is no change
+string(REPLACE "GGML_ASSERT(ggml_are_same_shape(src0, src1))" "GGML_ASSERT( ggml_are_same_shape(src0,\n                src1))"
+       GGML_C_REFLOWED "${GGML_C}")
+write_tree(backward_reflowed "ggml/src/ggml.c" GGML_C_REFLOWED "src/llama-context.cpp" CONTEXT_CPP)
+expect(backward_reflowed check-backward-ops.cmake jllama_check_backward_ops PASS "backward ops: patches/0044 accepts"
+       "-DJLLAMA_BACKWARD_ASSERTS_SHA256=${PINNED_HASH}")
+# and so are CRLF line ends (git's autocrlf on Windows; coverage: CMake's file(READ) gives the check the same
+# statements, measured on the real ggml.c converted to CRLF, too)
+string(REPLACE "\n" "\r\n" GGML_C_CRLF "${GGML_C}")
+write_tree(backward_crlf "ggml/src/ggml.c" GGML_C_CRLF "src/llama-context.cpp" CONTEXT_CPP)
+expect(backward_crlf check-backward-ops.cmake jllama_check_backward_ops PASS "backward ops: patches/0044 accepts"
+       "-DJLLAMA_BACKWARD_ASSERTS_SHA256=${PINNED_HASH}")
+
+if(failures GREATER 0)
+    message(FATAL_ERROR "${failures} configure check case(s) failed")
+endif()
+message(STATUS "every configure check case passed")

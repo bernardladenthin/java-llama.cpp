@@ -24,6 +24,44 @@
 
 set(JLLAMA_BACKWARD_OPS_HANDLED_ELSEWHERE GGML_OP_WIN_PART GGML_OP_WIN_UNPART GGML_OP_UNARY GGML_OP_GLU GGML_OP_COUNT)
 
+# The case labels are not all 0044's walk depends on: it repeats some of the assertions too -- those of
+# ggml_build_backward_expand's first loop (a source it does not differentiate, the types, the in-place
+# views) and, of the shape assertions of the supported cases, MUL_MAT's broadcast and GET_ROWS of a matrix.
+# An assertion upstream adds or changes inside an accepted case can end the process again while no label
+# moves (TODO CM7). So the GGML_ASSERT and GGML_ABORT statements of ggml_compute_backward and
+# ggml_build_backward_expand, whitespace collapsed, are pinned by their SHA-256: a change fails the configure
+# with the statements as they are, to be read against the walk in src/llama-context.cpp (patches/0044) --
+# whether the new assertion can fail on a graph the walk accepts -- before the new hash is written here. It is
+# the patched tree's hash: 0049, 0056 and 0080 change ggml_compute_backward too.
+if(NOT DEFINED JLLAMA_BACKWARD_ASSERTS_SHA256)
+    set(JLLAMA_BACKWARD_ASSERTS_SHA256 "e141e98f0cd05e7f6080a966ad59d4938c0616b01fcf0e8a754b12c33e339705")
+endif()
+
+# the GGML_ASSERT and GGML_ABORT statements of text, whitespace collapsed, one per line
+function(_jllama_assertions text out)
+    string(REGEX MATCHALL "GGML_(ASSERT|ABORT)[ \t]*\\([^;]*" found "${text}")
+    set(lines "")
+    foreach(statement IN LISTS found)
+        string(REGEX REPLACE "[ \t\r\n]+" " " statement "${statement}")
+        string(REPLACE "( " "(" statement "${statement}")
+        string(APPEND lines "${statement}\n")
+    endforeach()
+    set(${out} "${lines}" PARENT_SCOPE)
+endfunction()
+
+# the body of the function whose definition starts with head, up to its closing brace at column 0
+function(_jllama_function_body text head shown out)
+    string(FIND "${text}" "${head}" start)
+    if(start EQUAL -1)
+        message(FATAL_ERROR "backward ops: \"${head}\" is not in ${shown}; read how upstream builds the backward "
+                            "pass now. See llama/cmake/check-backward-ops.cmake.")
+    endif()
+    string(SUBSTRING "${text}" ${start} -1 rest)
+    string(FIND "${rest}" "\n}\n" end)
+    string(SUBSTRING "${rest}" 0 ${end} body)
+    set(${out} "${body}" PARENT_SCOPE)
+endfunction()
+
 # the labels "case <prefix>X:" in text, sorted, as a list of the X with the prefix
 function(_jllama_case_labels text prefix out)
     string(REGEX MATCHALL "case ${prefix}[A-Z0-9_]+:" found "${text}")
@@ -55,14 +93,21 @@ function(jllama_check_backward_ops root)
     set(ggml_c "${root}/ggml/src/ggml.c")
     set(context "${root}/src/llama-context.cpp")
     file(READ "${ggml_c}" ggml_text)
-    string(FIND "${ggml_text}" "static void ggml_compute_backward(" start)
-    if(start EQUAL -1)
-        message(FATAL_ERROR "backward ops: ggml_compute_backward is not in ${ggml_c}; read how upstream builds "
-                            "the backward pass now. See llama/cmake/check-backward-ops.cmake.")
+    _jllama_function_body("${ggml_text}" "static void ggml_compute_backward(" "${ggml_c}" backward)
+    _jllama_function_body("${ggml_text}" "void ggml_build_backward_expand(" "${ggml_c}" expand)
+    _jllama_assertions("${expand}" expand_assertions)
+    _jllama_assertions("${backward}" backward_assertions)
+    set(assertions "ggml_build_backward_expand:\n${expand_assertions}ggml_compute_backward:\n${backward_assertions}")
+    string(SHA256 assertions_hash "${assertions}")
+    if(NOT assertions_hash STREQUAL JLLAMA_BACKWARD_ASSERTS_SHA256)
+        message(FATAL_ERROR
+            "backward ops: the asserts of the backward pass in ${ggml_c} changed (TODO CM7):\n${assertions}"
+            "patches/0044's walk refuses a model before ggml_build_backward_expand could end the process on one of "
+            "them: read each new or changed assertion against the walk in src/llama-context.cpp, change the walk "
+            "where it can fail on a graph the walk accepts, then pin the new hash in "
+            "llama/cmake/check-backward-ops.cmake: "
+            "JLLAMA_BACKWARD_ASSERTS_SHA256 ${assertions_hash}")
     endif()
-    string(SUBSTRING "${ggml_text}" ${start} -1 rest)
-    string(FIND "${rest}" "\n}\n" end)
-    string(SUBSTRING "${rest}" 0 ${end} backward)
 
     _jllama_case_labels("${backward}" "GGML_OP_" ggml_ops)
     list(REMOVE_ITEM ggml_ops ${JLLAMA_BACKWARD_OPS_HANDLED_ELSEWHERE})
