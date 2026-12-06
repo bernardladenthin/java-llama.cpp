@@ -1503,6 +1503,14 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **The Anthropic and Responses routes of `OpenAiCompatServer` keep deferred tools and tool
+  references** (TODO O5). A tool with `defer_loading` lost the flag in both translators, so the model
+  was offered it like any other tool, and a `tool_reference` block of an Anthropic `tool_result` (a
+  tool search naming a deferred tool) was dropped with the rest of the parts. The flag goes next to
+  `type` (Anthropic) or into the function (Responses), and the block becomes a `tool_reference` part
+  naming the tool, as upstream's converters write them since b11940
+  (`AnthropicApiSupportTest.deferredToolsAndToolReferencesAreKept`,
+  `ResponsesApiSupportTest.aDeferredFunctionToolKeepsDeferLoading`, both red before).
 - **`OpenAiCompatServer` forwards the llama.cpp fields of a chat request** that upstream's chat
   parser copies into the request (mirostat, the DRY fields, `samplers`, adaptive-p,
   `t_max_predict_ms`, `reasoning_format`, `continue_final_message`, `add_generation_prompt`,

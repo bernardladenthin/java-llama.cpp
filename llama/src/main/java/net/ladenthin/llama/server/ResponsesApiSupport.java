@@ -166,6 +166,11 @@ final class ResponsesApiSupport {
                 if (tool.path("parameters").isObject()) {
                     function.set("parameters", tool.path("parameters").deepCopy());
                 }
+                // a tool the model learns of only through a tool search; upstream's convert_responses_tools
+                // copies every field of the tool into the function, where the chat parser reads it
+                if (tool.has("defer_loading")) {
+                    function.set("defer_loading", tool.get("defer_loading").deepCopy());
+                }
             }
             // The Responses API uses the same tool_choice + parallel_tool_calls fields as chat; forward
             // them so the shared chat core honors them. The string form (auto/none/required) goes as is,

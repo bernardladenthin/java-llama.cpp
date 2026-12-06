@@ -14,6 +14,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -929,5 +930,25 @@ public class ResponsesApiSupportTest {
         // assert
         assertThat(
                 messages, is(read("[{\"role\":\"assistant\",\"content\":\"42\",\"reasoning_content\":\"second\"}]")));
+    }
+
+    /**
+     * A function tool with {@code defer_loading} keeps it in its function, where upstream's
+     * convert_responses_tools puts every field of the tool and the chat parser reads it (TODO O5).
+     */
+    @Test
+    void aDeferredFunctionToolKeepsDeferLoading() throws IOException {
+        ObjectNode openAi = ResponsesApiSupport.toOpenAiChatRequest(MAPPER.readTree("{\"input\":\"hi\","
+                + "\"tools\":[{\"type\":\"function\",\"name\":\"search\",\"parameters\":{\"type\":\"object\"}},"
+                + "{\"type\":\"function\",\"name\":\"weather\",\"parameters\":{\"type\":\"object\"},"
+                + "\"defer_loading\":true}]}"));
+        assertThat(openAi.path("tools").path(0).path("function").has("defer_loading"), is(false));
+        assertThat(
+                openAi.path("tools")
+                        .path(1)
+                        .path("function")
+                        .path("defer_loading")
+                        .asBoolean(false),
+                is(true));
     }
 }
