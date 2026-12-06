@@ -259,9 +259,10 @@ JLLAMA_API jllama_status jllama_chat_completions_stream_request(jllama_model *mo
  * blocking until one is available: *envelope_json is `{"data": <array of chunks>, "stop": <bool>}`
  * (jllama_string_free), *stop is the same flag. A chat task's array may be empty (a token that adds
  * nothing to the message yet, such as the first byte of a character of several); its first array
- * opens the assistant message, its last carries finish_reason and usage. After stop the task is released. JLLAMA_STATUS_ERROR with "Task not
- * found" for an unknown or already released id. A task is received on one thread at a time: a receive
- * of a task another thread is receiving is JLLAMA_STATUS_ERROR.
+ * opens the assistant message, its last carries finish_reason and usage. After stop the task is
+ * released. JLLAMA_STATUS_ERROR with "Task not found" for an unknown or already released id. A task
+ * is received on one thread at a time: a receive of a task another thread is receiving is
+ * JLLAMA_STATUS_ERROR.
  */
 JLLAMA_API jllama_status jllama_chat_completions_stream_receive(jllama_model *model, int task_id, char **envelope_json,
                                                                 bool *stop);
