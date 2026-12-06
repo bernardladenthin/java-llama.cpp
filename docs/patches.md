@@ -53,7 +53,7 @@ match a binary to this page.
 | 0039 | [`0039-common-argument-files-and-lookup-caches-are-opened-by-their-utf8-names.patch`](#0039-common-argument-files-and-lookup-caches-are-opened-by-their-utf8-namespatch) | common : argument files and lookup caches are opened by their UTF-8 names | 3 | 6 |
 | 0040 | [`0040-common-closing-a-log-sink-does-not-turn-a-disabled-log-back-on.patch`](#0040-common-closing-a-log-sink-does-not-turn-a-disabled-log-back-onpatch) | common : closing a log sink does not turn a disabled log back on | 1 | 3 |
 | 0041 | [`0041-common-the-log-scope-of-the-fit-is-safe-for-loads-on-several-threads.patch`](#0041-common-the-log-scope-of-the-fit-is-safe-for-loads-on-several-threadspatch) | common : the log scope of the fit is safe for loads on several threads | 1 | 2 |
-| 0042 | [`0042-common-a-json-schema-whose-bounds-admit-no-value-is-refused.patch`](#0042-common-a-json-schema-whose-bounds-admit-no-value-is-refusedpatch) | common : a JSON schema whose bounds admit no value is refused | 1 | 4 |
+| 0042 | [`0042-common-a-json-schema-whose-bounds-admit-no-value-is-refused.patch`](#0042-common-a-json-schema-whose-bounds-admit-no-value-is-refusedpatch) | common : a JSON schema whose bounds admit no value is refused | 2 | 6 |
 | 0044 | [`0044-llama-fine-tuning-refuses-a-graph-op-without-a-backward-pass.patch`](#0044-llama-fine-tuning-refuses-a-graph-op-without-a-backward-passpatch) | llama : fine-tuning refuses a graph op without a backward pass | 3 | 10 |
 | 0045 | [`0045-common-a-scaled-files-path-is-split-from-its-scale-at-the-last-colon.patch`](#0045-common-a-scaled-files-path-is-split-from-its-scale-at-the-last-colonpatch) | common : a scaled file's path is split from its scale at the last colon | 1 | 3 |
 | 0046 | [`0046-server-a-failed-download-or-load-lets-models-sse-send-its-last-event.patch`](#0046-server-a-failed-download-or-load-lets-models-sse-send-its-last-eventpatch) | server : a failed download or load lets /models/sse send its last event | 3 | 7 |
@@ -1428,7 +1428,7 @@ logger whose user data is the scope, or serialises the scopes itself, drop the p
 
 ## 0042-common-a-json-schema-whose-bounds-admit-no-value-is-refused.patch
 
-**Files (1):** `common/json-schema.cpp`
+**Files (2):** `common/json-schema.cpp`, `common/json-schema.h`
 
 The patch's own header, verbatim:
 
@@ -1446,10 +1446,18 @@ value satisfies then went three ways, measured with a chat request on a random m
 - an integer with minimum 6 and maximum 5 became the character range [6-5], which nothing matches: the
   generation failed with "Unexpected empty grammar stack after accepting piece", a server error.
 
-Each is refused now while the schema is read, naming the schema path and the bound, as a schema error
-the server answers as an invalid request -- the way the converter already refuses an allOf whose
-integer ranges do not meet (#31834). A number's bounds are not written into the grammar at all and stay
-as they are.
+Such a part is recorded while the schema is read, and the schema is refused, naming the schema path and
+the bound, as a schema error the server answers as an invalid request -- the way the converter already
+refuses an allOf whose integer ranges do not meet (#31834) -- only when every value needs the part: the
+part is the root, an allOf member, a required property, an item of a tuple, the items of an array that
+must not be empty, or every alternative of an anyOf or a type list (the first alternative's reason). A
+part the values can avoid is cut out instead: an alternative of an anyOf or a type list, an optional
+property, the items of an array that may be empty (the array then holds none, its item rule is null's),
+additional properties.
+So {"type": ["integer", "null"], "minimum": 6, "maximum": 5} is null, and a nullable or optional field
+with such bounds keeps the rest of the schema usable. The first form of this patch refused every such
+part and with it schemas other values satisfy (TODO M1, found by the review of 2026-11-29). A number's
+bounds are not written into the grammar at all and stay as they are.
 
 The schema parser's errors are std::invalid_argument (were std::runtime_error): json_schema_to_grammar
 turned them into an invalid argument, but the specialized chat parsers (Qwen3-Coder, the Harmony formats,
@@ -1457,7 +1465,8 @@ Gemma 4, ...) read a tool's parameters and a response_format with common_chat_sc
 themselves, so the same refusal reached the server as a std::runtime_error -- a 500 for a request the
 caller has to correct (measured with a Qwen3-Coder-style template over the attached server).
 
-The guard is CApiStatic.ASchemaWhoseBoundsAdmitNoValueIsRefused and
+The guard is CApiStatic.ASchemaWhoseBoundsAdmitNoValueIsRefused,
+CApiStatic.ASchemaWhoseEmptyPartOtherValuesAvoidIsConverted (the cuts, red against the first form) and
 CApiStructured.ARequestWithASchemaNoValueSatisfiesIsRefusedAndTheModelGoesOn, and for the server's answer
 CApiChatTokens.AToolWhoseParameterBoundsAdmitNoValueIsTheCallersFaultOnEveryRoute, in
 src/test/cpp/test_c_api.cpp.

@@ -2879,7 +2879,19 @@ TEST(CApiStatic, ASchemaWhoseBoundsAdmitNoValueIsRefused) {
         {R"({"type":"integer","minimum":6,"maximum":5})", "no integer"},
         {R"({"type":"integer","minimum":1.5,"maximum":1.6})", "no integer"},
         {R"({"type":"integer","exclusiveMinimum":5,"exclusiveMaximum":6})", "no integer"},
-        {R"({"type":"object","properties":{"a":{"type":"string","minLength":2,"maxLength":1}}})", "/properties/a"},
+        {R"({"type":"object","properties":{"a":{"type":"string","minLength":2,"maxLength":1}},"required":["a"]})",
+         "/properties/a"},
+        // every alternative empty: the first one's reason
+        {R"({"anyOf":[{"type":"string","minLength":5,"maxLength":2},{"type":"integer","minimum":6,"maximum":5}]})",
+         "minLength"},
+        {R"({"type":["integer","string"],"minimum":6,"maximum":5,"minLength":5,"maxLength":2})", "no integer"},
+        {R"({"type":"array","items":{"type":"integer","minimum":6,"maximum":5},"minItems":1})", "no integer"},
+        {R"({"allOf":[{"type":"integer","minimum":6,"maximum":5},{"type":"integer"}]})", "no integer"},
+        {R"({"type":"array","prefixItems":[{"type":"integer"},{"type":"integer","minimum":6,"maximum":5}]})",
+         "no integer"},
+        {R"({"type":"object","properties":{"a":{"$ref":"#/$defs/e"}},"required":["a"],)"
+         R"("$defs":{"e":{"type":"integer","minimum":6,"maximum":5}}})",
+         "no integer"},
     };
     for (const auto &c : refused) {
         Owned grammar;
@@ -2904,6 +2916,55 @@ TEST(CApiStatic, ASchemaWhoseBoundsAdmitNoValueIsRefused) {
             << c.schema << ": " << jllama_last_error();
         EXPECT_NE(grammar.str().find(c.rule), std::string::npos) << c.schema << "\n" << grammar.str();
     }
+}
+
+TEST(CApiStatic, ASchemaWhoseEmptyPartOtherValuesAvoidIsConverted) {
+    // A part of a schema whose bounds admit no value refuses the schema only when every value needs it:
+    // the other alternative of a type list or an anyOf, an optional property left out, an array left
+    // empty, additional properties not written. patches/0042 refused each of these until 2026-12-06
+    // (TODO M1); the grammar holds the values that remain and nothing of the empty part.
+    const auto convert = [](const char *schema) {
+        Owned grammar;
+        EXPECT_EQ(jllama_json_schema_to_grammar(schema, &grammar.s), JLLAMA_STATUS_OK)
+            << schema << ": " << jllama_last_error();
+        return grammar.str();
+    };
+    const auto mentions_an_integer = [](const std::string &grammar) {
+        return grammar.find("integral-part") != std::string::npos || grammar.find("[6-5]") != std::string::npos ||
+               grammar.find("[0-9]") != std::string::npos;
+    };
+
+    // a nullable integer whose range is empty is null
+    const std::string nullable = convert(R"({"type":["integer","null"],"minimum":6,"maximum":5})");
+    EXPECT_EQ(nullable, convert(R"({"type":["null"]})"));
+    EXPECT_FALSE(mentions_an_integer(nullable)) << nullable;
+
+    // the other alternative of an anyOf
+    EXPECT_EQ(convert(R"({"anyOf":[{"type":"string","minLength":5,"maxLength":2},{"type":"boolean"}]})"),
+              convert(R"({"anyOf":[{"type":"boolean"}]})"));
+    // a type list whose string part is empty is an array
+    EXPECT_EQ(convert(R"({"type":["array","string"],"minLength":3,"maxLength":1})"),
+              convert(R"({"type":["array"],"minLength":3,"maxLength":1})"));
+
+    // an optional property that cannot hold a value is left out, also through a $ref
+    const std::string without = convert(R"({"type":"object","properties":{"b":{"type":"boolean"}}})");
+    EXPECT_EQ(convert(R"({"type":"object","properties":{"a":{"type":"integer","minimum":6,"maximum":5},)"
+                      R"("b":{"type":"boolean"}}})"),
+              without);
+    EXPECT_EQ(convert(R"({"type":"object","properties":{"a":{"$ref":"#/$defs/e"},"b":{"type":"boolean"}},)"
+                      R"("$defs":{"e":{"type":"integer","minimum":6,"maximum":5}}})"),
+              without);
+
+    // an array whose items cannot hold a value is empty, its unused item rule null's rather than the
+    // empty part's (the converter writes it for an array of no items too)
+    const std::string empty_array = convert(R"({"type":"array","items":{"type":"integer","minimum":6,"maximum":5}})");
+    EXPECT_EQ(empty_array, convert(R"({"type":"array","items":{"type":"null"},"maxItems":0})"));
+    EXPECT_FALSE(mentions_an_integer(empty_array)) << empty_array;
+
+    // additional properties that cannot hold a value are not written
+    EXPECT_EQ(convert(R"({"type":"object","properties":{"b":{"type":"boolean"}},)"
+                      R"("additionalProperties":{"type":"string","minLength":2,"maxLength":1}})"),
+              without);
 }
 
 TEST(CApiStatic, ABooleanTrueSchemaIsAnyValueAndFalseIsRefused) {

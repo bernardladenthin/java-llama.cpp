@@ -1496,6 +1496,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A JSON schema with a part no value satisfies is refused only when every value needs that part**:
+  a nullable integer whose range is empty, an optional property, an alternative of an `anyOf` or a type
+  list, and the items of an array that may be empty are cut out of the grammar instead of refusing the
+  schema (the first form of `patches/0042` refused all of them).
 - **Chatterbox Multilingual without a language speaks without a language tag**: the library passed
   "english" to every pipeline without a `tts` template, which Chatterbox Multilingual put in front of
   the text as "[english]", no language code it knows. An empty language now reaches the pipeline empty;

@@ -11,10 +11,18 @@ value satisfies then went three ways, measured with a chat request on a random m
 - an integer with minimum 6 and maximum 5 became the character range [6-5], which nothing matches: the
   generation failed with "Unexpected empty grammar stack after accepting piece", a server error.
 
-Each is refused now while the schema is read, naming the schema path and the bound, as a schema error
-the server answers as an invalid request -- the way the converter already refuses an allOf whose
-integer ranges do not meet (#31834). A number's bounds are not written into the grammar at all and stay
-as they are.
+Such a part is recorded while the schema is read, and the schema is refused, naming the schema path and
+the bound, as a schema error the server answers as an invalid request -- the way the converter already
+refuses an allOf whose integer ranges do not meet (#31834) -- only when every value needs the part: the
+part is the root, an allOf member, a required property, an item of a tuple, the items of an array that
+must not be empty, or every alternative of an anyOf or a type list (the first alternative's reason). A
+part the values can avoid is cut out instead: an alternative of an anyOf or a type list, an optional
+property, the items of an array that may be empty (the array then holds none, its item rule is null's),
+additional properties.
+So {"type": ["integer", "null"], "minimum": 6, "maximum": 5} is null, and a nullable or optional field
+with such bounds keeps the rest of the schema usable. The first form of this patch refused every such
+part and with it schemas other values satisfy (TODO M1, found by the review of 2026-11-29). A number's
+bounds are not written into the grammar at all and stay as they are.
 
 The schema parser's errors are std::invalid_argument (were std::runtime_error): json_schema_to_grammar
 turned them into an invalid argument, but the specialized chat parsers (Qwen3-Coder, the Harmony formats,
@@ -22,7 +30,8 @@ Gemma 4, ...) read a tool's parameters and a response_format with common_chat_sc
 themselves, so the same refusal reached the server as a std::runtime_error -- a 500 for a request the
 caller has to correct (measured with a Qwen3-Coder-style template over the attached server).
 
-The guard is CApiStatic.ASchemaWhoseBoundsAdmitNoValueIsRefused and
+The guard is CApiStatic.ASchemaWhoseBoundsAdmitNoValueIsRefused,
+CApiStatic.ASchemaWhoseEmptyPartOtherValuesAvoidIsConverted (the cuts, red against the first form) and
 CApiStructured.ARequestWithASchemaNoValueSatisfiesIsRefusedAndTheModelGoesOn, and for the server's answer
 CApiChatTokens.AToolWhoseParameterBoundsAdmitNoValueIsTheCallersFaultOnEveryRoute, in
 src/test/cpp/test_c_api.cpp.
@@ -31,13 +40,179 @@ Drop-check on every bump: read build_array, build_string and build_integer in co
 once they compare the two bounds themselves, drop the patch.
 
 diff --git a/common/json-schema.cpp b/common/json-schema.cpp
-index ac69f6691..c87128153 100644
 --- a/common/json-schema.cpp
 +++ b/common/json-schema.cpp
-@@ -31,8 +31,10 @@ class common_chat_schema_builder {
+@@ -31,8 +31,177 @@
      // ref nodes get their target once every $ref is built, a cycle would otherwise need it too early
      std::vector<common_chat_schema_ref *> pending_;
  
++    // A part whose bounds admit no value (minItems above maxItems, ...) refuses the schema only when every
++    // value needs it: the reason per such part, and per part it leaves without a value (an anyOf of such
++    // parts, an object that requires one, ...). build() refuses the root with its reason, or cuts the parts
++    // out that the values avoid: an alternative, an optional property, the items of an array that may be
++    // empty, additional properties.
++    std::map<const common_chat_schema *, std::string> empty_;
++
++    void mark_empty(const common_chat_schema * node, const std::string & path, const std::string & msg) {
++        empty_.emplace(node, "JSON schema error at " + path + ": " + msg);
++    }
++
++    const std::string * empty_reason(const common_chat_schema * node) const {
++        auto it = node ? empty_.find(node) : empty_.end();
++        return it == empty_.end() ? nullptr : &it->second;
++    }
++
++    // the reason a part has no value through its parts, or nullptr
++    const std::string * reason_through_parts(const common_chat_schema & node) const {
++        switch (node.kind()) {
++            case common_chat_schema::KIND_REF:
++                return empty_reason(static_cast<const common_chat_schema_ref &>(node).target);
++            case common_chat_schema::KIND_ANY_OF: {
++                const auto & children = static_cast<const common_chat_schema_any_of &>(node).children;
++                for (const auto & child : children) {
++                    if (!empty_reason(child.get())) {
++                        return nullptr;
++                    }
++                }
++                return children.empty() ? nullptr : empty_reason(children.front().get());
++            }
++            case common_chat_schema::KIND_ALL_OF:
++                for (const auto & child : static_cast<const common_chat_schema_all_of &>(node).children) {
++                    if (const std::string * reason = empty_reason(child.get())) {
++                        return reason;
++                    }
++                }
++                return nullptr;
++            case common_chat_schema::KIND_ARRAY: {
++                const auto & array = static_cast<const common_chat_schema_array &>(node);
++                return array.min_items > 0 ? empty_reason(array.items.get()) : nullptr;
++            }
++            case common_chat_schema::KIND_TUPLE:
++                for (const auto & item : static_cast<const common_chat_schema_tuple &>(node).items) {
++                    if (const std::string * reason = empty_reason(item.get())) {
++                        return reason;
++                    }
++                }
++                return nullptr;
++            case common_chat_schema::KIND_OBJECT:
++                for (const auto & prop : static_cast<const common_chat_schema_object &>(node).properties) {
++                    if (prop.required) {
++                        if (const std::string * reason = empty_reason(prop.schema.get())) {
++                            return reason;
++                        }
++                    }
++                }
++                return nullptr;
++            default:
++                return nullptr;
++        }
++    }
++
++    // every part below `node`, each once; a $ref's target is reached through doc_.refs, not the ref
++    static void collect(common_chat_schema * node, std::vector<common_chat_schema *> & out,
++                        std::unordered_set<const common_chat_schema *> & seen) {
++        if (!node || !seen.insert(node).second) {
++            return;
++        }
++        out.push_back(node);
++        switch (node->kind()) {
++            case common_chat_schema::KIND_ANY_OF:
++                for (auto & child : static_cast<common_chat_schema_any_of *>(node)->children) {
++                    collect(child.get(), out, seen);
++                }
++                break;
++            case common_chat_schema::KIND_ALL_OF:
++                for (auto & child : static_cast<common_chat_schema_all_of *>(node)->children) {
++                    collect(child.get(), out, seen);
++                }
++                break;
++            case common_chat_schema::KIND_ARRAY:
++                collect(static_cast<common_chat_schema_array *>(node)->items.get(), out, seen);
++                break;
++            case common_chat_schema::KIND_TUPLE:
++                for (auto & item : static_cast<common_chat_schema_tuple *>(node)->items) {
++                    collect(item.get(), out, seen);
++                }
++                break;
++            case common_chat_schema::KIND_OBJECT: {
++                auto * object = static_cast<common_chat_schema_object *>(node);
++                for (auto & prop : object->properties) {
++                    collect(prop.schema.get(), out, seen);
++                }
++                collect(object->additional_properties.get(), out, seen);
++                break;
++            }
++            default:
++                break;
++        }
++    }
++
++    void cut_empty_parts(common_chat_schema * root) {
++        if (empty_.empty()) {
++            return;
++        }
++        std::vector<common_chat_schema *>                nodes;
++        std::unordered_set<const common_chat_schema *> seen;
++        collect(root, nodes, seen);
++        for (auto & entry : doc_.refs) {
++            collect(entry.second.get(), nodes, seen);
++        }
++        // a part is empty once its parts say so; repeated until nothing changes ($ref cycles included)
++        for (bool changed = true; changed;) {
++            changed = false;
++            for (auto * node : nodes) {
++                if (empty_reason(node)) {
++                    continue;
++                }
++                if (const std::string * reason = reason_through_parts(*node)) {
++                    const std::string copy = *reason;
++                    empty_.emplace(node, copy);
++                    changed = true;
++                }
++            }
++        }
++        if (const std::string * reason = empty_reason(root)) {
++            throw std::invalid_argument(*reason);
++        }
++        for (auto * node : nodes) {
++            if (empty_reason(node)) {
++                continue; // no value reaches it: its parent cuts it out
++            }
++            switch (node->kind()) {
++                case common_chat_schema::KIND_ANY_OF: {
++                    auto & children = static_cast<common_chat_schema_any_of *>(node)->children;
++                    for (auto it = children.begin(); it != children.end();) {
++                        it = empty_reason(it->get()) ? children.erase(it) : it + 1;
++                    }
++                    break;
++                }
++                case common_chat_schema::KIND_ARRAY: {
++                    auto * array = static_cast<common_chat_schema_array *>(node);
++                    if (empty_reason(array->items.get())) {
++                        // the converter writes the item rule also for an array that holds none: a part
++                        // without a value would land in the grammar as a rule the parser may refuse
++                        array->max_items = 0;
++                        array->items     = std::make_unique<common_chat_schema_null>();
++                    }
++                    break;
++                }
++                case common_chat_schema::KIND_OBJECT: {
++                    auto * object = static_cast<common_chat_schema_object *>(node);
++                    auto & props  = object->properties;
++                    for (auto it = props.begin(); it != props.end();) {
++                        it = empty_reason(it->schema.get()) ? props.erase(it) : it + 1;
++                    }
++                    if (empty_reason(object->additional_properties.get())) {
++                        object->additional_properties.reset();
++                    }
++                    break;
++                }
++                default:
++                    break;
++            }
++        }
++    }
++
 +    // the caller's schema is wrong: std::invalid_argument, which the server answers 400 -- also where a
 +    // chat parser reads a tool's parameters itself rather than through json_schema_to_grammar
      [[noreturn]] static void fail(const std::string & path, const std::string & msg) {
@@ -46,33 +221,52 @@ index ac69f6691..c87128153 100644
      }
  
      static int get_count(const common_json & schema, const std::string & key, const std::string & path, int def) {
-@@ -203,6 +205,9 @@ class common_chat_schema_builder {
+@@ -203,6 +372,9 @@
          }
          node->min_items = get_count(schema, "minItems", path, 0);
          node->max_items = get_count(schema, "maxItems", path, -1);
 +        if (node->max_items >= 0 && node->min_items > node->max_items) {
-+            fail(path, "minItems must not be greater than maxItems");
++            mark_empty(node.get(), path, "minItems must not be greater than maxItems");
 +        }
          return node;
      }
  
-@@ -218,6 +223,9 @@ class common_chat_schema_builder {
+@@ -218,6 +390,9 @@
          node->format     = get_format(schema, path);
          node->min_length = get_count(schema, "minLength", path, 0);
          node->max_length = get_count(schema, "maxLength", path, -1);
 +        if (node->max_length >= 0 && node->min_length > node->max_length) {
-+            fail(path, "minLength must not be greater than maxLength");
++            mark_empty(node.get(), path, "minLength must not be greater than maxLength");
 +        }
          return node;
      }
  
-@@ -233,6 +241,9 @@ class common_chat_schema_builder {
+@@ -233,6 +408,9 @@
          } else if (schema.contains("exclusiveMaximum")) {
              node->maximum = get_bound(schema, "exclusiveMaximum", path, /* round_up */ true) - 1;
          }
 +        if (node->minimum > node->maximum) {
-+            fail(path, "no integer lies between the minimum and the maximum");
++            mark_empty(node.get(), path, "no integer lies between the minimum and the maximum");
 +        }
          return node;
      }
  
+@@ -358,6 +536,7 @@
+         for (auto * ref : pending_) {
+             ref->target = doc_.refs.at(ref->ref).get();
+         }
++        cut_empty_parts(node.get());
+         return node;
+     }
+ };
+diff --git a/common/json-schema.h b/common/json-schema.h
+--- a/common/json-schema.h
++++ b/common/json-schema.h
+@@ -228,5 +228,6 @@
+ // A document shared by the PEG parsers built from its nodes, which it keeps alive
+ using common_chat_schema_document_ptr = std::shared_ptr<const common_chat_schema_document>;
+ 
+-// Throws std::runtime_error when the schema falls outside the supported subset.
++// Throws std::invalid_argument when the schema falls outside the supported subset, or when no value satisfies
++// it (a part whose bounds admit no value, and nothing that avoids it).
+ common_chat_schema_document common_chat_schema_from_json(const common_json & schema);
