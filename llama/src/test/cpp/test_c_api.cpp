@@ -5828,13 +5828,96 @@ TEST(CApiFp8Cache, AModelWithCacheScalesRunsAnEightBitFloatCache) {
     EXPECT_EQ(json::parse(restored.str()).at("n_read").get<size_t>(),
               json::parse(saved.str()).at("n_written").get<size_t>())
         << restored.str();
-    EXPECT_EQ(greedy_answer(model, 16), third);
+    // the answer after the restore is the cached prompt's, and it takes the prompt from the restored slot:
+    // the same text alone is no proof, an empty slot answers it too (TODO X1-2)
+    Owned after_restore;
+    ASSERT_EQ(jllama_completions(model, R"({"prompt":"Hello there","temperature":0,"n_predict":16})", &after_restore.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const json reused = json::parse(after_restore.str());
+    EXPECT_EQ(reused.at("content").get<std::string>(), third);
+    EXPECT_GT(reused.at("timings").at("cache_n").get<int>(), 0) << reused.at("timings").dump();
+    EXPECT_LE(reused.at("timings").at("prompt_n").get<int>(), 1) << reused.at("timings").dump();
     jllama_model_free(model);
 
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
     std::filesystem::remove(with_scales, ignored);
     std::filesystem::remove(plain, ignored);
+}
+
+TEST(CApiFp8Cache, TheCacheScalesAreAppliedOnStoreAndRead) {
+    // The test above cannot see the scales: its 0.5 and 0.25 are powers of two, which move a value of the
+    // 8-bit float grid onto the grid again, so a cache that ignored them answered the same (TODO X1-2).
+    // Scales that are no powers of two put other values on the grid: under an f8_e4m3 cache the model with
+    // them answers with other probabilities than the same weights without (the scales are read), and both
+    // stay close to the F16 cache (the scale is multiplied back where the cache is read: one applied on
+    // the store alone would scale the attention scores or outputs by 1 / scale).
+    const auto write = [](const char *prefix, bool scales, float k, float v) {
+        tiny_model_spec spec;
+        spec.prefix = prefix;
+        spec.cache_scales = scales;
+        spec.k_cache_scale = k;
+        spec.v_cache_scale = v;
+        return write_tiny_llama_gguf(spec);
+    };
+    const std::string plain = write("jllama-c-api-fp8-grid-plain", false, 1.0f, 1.0f);
+    const std::string k_scaled = write("jllama-c-api-fp8-grid-k", true, 0.3f, 1.0f);
+    const std::string v_scaled = write("jllama-c-api-fp8-grid-v", true, 1.0f, 0.3f);
+    ASSERT_FALSE(plain.empty());
+    ASSERT_FALSE(k_scaled.empty());
+    ASSERT_FALSE(v_scaled.empty());
+    const auto logprobs_of = [](const std::string &path, const std::vector<std::string> &args) {
+        std::vector<double> out;
+        jllama_model *model = load_tiny(path, args);
+        EXPECT_NE(model, nullptr) << jllama_last_error();
+        if (model == nullptr) {
+            return out;
+        }
+        Owned completion;
+        EXPECT_EQ(jllama_completions(model,
+                                     R"({"prompt":"Hello there, how are you","temperature":0,"n_predict":4,)"
+                                     R"("n_probs":3,"ignore_eos":true,"cache_prompt":false})",
+                                     &completion.s),
+                  JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        if (completion.s != nullptr) {
+            const json response =
+                json::parse(completion.str()); // a local: a range-for over a temporary's member dangles
+            for (const auto &step : response.at("completion_probabilities")) {
+                for (const auto &top : step.at("top_logprobs")) {
+                    out.push_back(top.at("logprob").get<double>());
+                }
+            }
+        }
+        jllama_model_free(model);
+        return out;
+    };
+    const auto distance = [](const std::vector<double> &a, const std::vector<double> &b) {
+        EXPECT_EQ(a.size(), b.size());
+        double most = 0.0;
+        for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
+            most = std::max(most, std::fabs(a[i] - b[i]));
+        }
+        return most;
+    };
+    const std::vector<std::string> f16 = {"--cache-type-k", "f16", "--cache-type-v", "f16"};
+    const std::vector<std::string> f8 = {"--cache-type-k", "f8_e4m3", "--cache-type-v", "f8_e4m3"};
+    const auto reference = logprobs_of(plain, f16);
+    ASSERT_EQ(reference.size(), 12u);
+    const auto plain_f8 = logprobs_of(plain, f8);
+    for (const auto &[path, which] : {std::make_pair(k_scaled, "K"), std::make_pair(v_scaled, "V")}) {
+        SCOPED_TRACE(which);
+        const auto scaled_f8 = logprobs_of(path, f8);
+        // measured 2026-12-06: K 0.0078, V 0.054 apart from the plain model; 0.052 and 0.018 from F16
+        EXPECT_GT(distance(scaled_f8, plain_f8), 1e-3) << "the 8-bit cache ignored the " << which << " scale";
+        EXPECT_LT(distance(scaled_f8, reference), 0.2) << "the " << which << " scale was not multiplied back";
+        EXPECT_LT(distance(plain_f8, reference), 0.2);
+    }
+    std::error_code ignored;
+    for (const auto &path : {plain, k_scaled, v_scaled}) {
+        std::filesystem::remove(path, ignored);
+    }
 }
 
 TEST(CApiFp8Cache, ACacheScaleOfZeroIsRefusedOnlyByTheEightBitFloatCache) {
