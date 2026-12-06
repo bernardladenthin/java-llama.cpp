@@ -6102,6 +6102,46 @@ TEST(CApiZaya1, TheQuantizerKeepsTheRouterAndTheGroupedConvolutionInF32) {
     std::filesystem::remove(out, ignored);
 }
 
+namespace {
+
+// The decodes the model's server ran and the busy slots summed over them (n_decode_total and
+// n_busy_slots_total of the merged metrics): a decode in which two slots were busy counts two.
+std::pair<long long, long long> decode_counts(jllama_model *model) {
+    Owned metrics;
+    if (jllama_metrics(model, &metrics.s) != JLLAMA_STATUS_OK) {
+        return {0, 0};
+    }
+    const json m = json::parse(metrics.str());
+    return {m.at("n_decode_total").get<long long>(), m.at("n_busy_slots_total").get<long long>()};
+}
+
+// Runs the requests at once, one thread each, until a run had two of them in one decode -- more busy
+// slots than decodes -- or `attempts` runs did not. The "at once" tests compared the answers with those
+// alone, which holds just as well for requests the server took one after the other (TODO X1-5).
+bool run_at_once(jllama_model *model, const std::vector<std::string> &requests, std::vector<Owned> &responses,
+                 std::vector<jllama_status> &status, int attempts = 5) {
+    for (int attempt = 0; attempt < attempts; ++attempt) {
+        responses = std::vector<Owned>(requests.size());
+        status.assign(requests.size(), JLLAMA_STATUS_ERROR);
+        const auto before = decode_counts(model);
+        std::vector<std::thread> threads;
+        for (size_t i = 0; i < requests.size(); ++i) {
+            threads.emplace_back(
+                [&, i]() { status[i] = jllama_completions(model, requests[i].c_str(), &responses[i].s); });
+        }
+        for (auto &thread : threads) {
+            thread.join();
+        }
+        const auto after = decode_counts(model);
+        if (after.second - before.second > after.first - before.first) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
 TEST(CApiZaya1, TwoSlotsAtOnceAnswerAsEachAlone) {
     // Two requests on two slots are decoded in one batch, each sequence with its own recurrent
     // state (the convolution's last positions, the delayed value) next to its own KV rows. A state
@@ -6150,16 +6190,13 @@ TEST(CApiZaya1, TwoSlotsAtOnceAnswerAsEachAlone) {
 
     jllama_model *model = load_tiny(path, {"-c", "128", "-np", "2"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
-    std::vector<Owned> together(prompts.size());
-    std::vector<jllama_status> status(prompts.size(), JLLAMA_STATUS_ERROR);
-    std::vector<std::thread> threads;
+    std::vector<std::string> requests;
     for (size_t i = 0; i < prompts.size(); ++i) {
-        threads.emplace_back(
-            [&, i]() { status[i] = jllama_completions(model, request(prompts[i]).c_str(), &together[i].s); });
+        requests.push_back(request(prompts[i]));
     }
-    for (auto &thread : threads) {
-        thread.join();
-    }
+    std::vector<Owned> together;
+    std::vector<jllama_status> status;
+    EXPECT_TRUE(run_at_once(model, requests, together, status)) << "the requests never shared a decode";
     for (size_t p = 0; p < prompts.size(); ++p) {
         ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p;
         const std::vector<double> got = logprobs(together[p]);
@@ -6351,16 +6388,13 @@ TEST(CApiMiniCpm5Moe, TwoSlotsAtOnceAnswerAsEachAlone) {
 
     jllama_model *model = load_tiny(path, {"-c", "128", "-np", "2"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
-    std::vector<Owned> together(prompts.size());
-    std::vector<jllama_status> status(prompts.size(), JLLAMA_STATUS_ERROR);
-    std::vector<std::thread> threads;
+    std::vector<std::string> requests;
     for (size_t i = 0; i < prompts.size(); ++i) {
-        threads.emplace_back(
-            [&, i]() { status[i] = jllama_completions(model, request(prompts[i]).c_str(), &together[i].s); });
+        requests.push_back(request(prompts[i]));
     }
-    for (auto &thread : threads) {
-        thread.join();
-    }
+    std::vector<Owned> together;
+    std::vector<jllama_status> status;
+    EXPECT_TRUE(run_at_once(model, requests, together, status)) << "the requests never shared a decode";
     for (size_t p = 0; p < prompts.size(); ++p) {
         ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p;
         const std::vector<double> got = logprobs(together[p]);
@@ -6562,17 +6596,13 @@ TEST(CApiInkling2, TwoSlotsAtOnceAnswerAsEachAlone) {
 
     jllama_model *model = load_tiny(path, {"-c", "256", "-np", "2"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
-    std::vector<Owned> together(prompts.size());
-    std::vector<jllama_status> status(prompts.size(), JLLAMA_STATUS_ERROR);
-    std::vector<std::thread> threads;
+    std::vector<std::string> requests;
     for (size_t i = 0; i < prompts.size(); ++i) {
-        threads.emplace_back([&, i]() {
-            status[i] = jllama_completions(model, inkling2_request(prompts[i], 4).c_str(), &together[i].s);
-        });
+        requests.push_back(inkling2_request(prompts[i], 4));
     }
-    for (auto &thread : threads) {
-        thread.join();
-    }
+    std::vector<Owned> together;
+    std::vector<jllama_status> status;
+    EXPECT_TRUE(run_at_once(model, requests, together, status)) << "the requests never shared a decode";
     for (size_t p = 0; p < prompts.size(); ++p) {
         ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p;
         const std::vector<double> got = top_logprobs_of(json::parse(together[p].str()));
@@ -6819,16 +6849,13 @@ TEST(CApiInkling2, TwoSlotsDraftingWithDSparkAtOnceAnswerAsEachAlone) {
     jllama_model *model = load_tiny(path, {"-c", "256", "-np", "2", "--spec-draft-model", draft, "--spec-draft-ngl",
                                            "0", "--spec-type", "draft-dspark"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
-    std::vector<Owned> together(prompts.size());
-    std::vector<jllama_status> status(prompts.size(), JLLAMA_STATUS_ERROR);
-    std::vector<std::thread> threads;
+    std::vector<std::string> requests;
     for (size_t i = 0; i < prompts.size(); ++i) {
-        threads.emplace_back(
-            [&, i]() { status[i] = jllama_completions(model, request(prompts[i]).c_str(), &together[i].s); });
+        requests.push_back(request(prompts[i]));
     }
-    for (auto &thread : threads) {
-        thread.join();
-    }
+    std::vector<Owned> together;
+    std::vector<jllama_status> status;
+    EXPECT_TRUE(run_at_once(model, requests, together, status)) << "the requests never shared a decode";
     for (size_t p = 0; p < prompts.size(); ++p) {
         ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p;
         const json result = json::parse(together[p].str());
@@ -6882,16 +6909,13 @@ TEST(CApiInkling2, TwoSlotsDraftingBlocksIntoASmallBatchAnswerAsEachAlone) {
             load_tiny(path, {"-c", "256", "-np", "2", "-b", "5", "-ub", "5", "--spec-draft-model", draft,
                              "--spec-draft-ngl", "0", "--spec-type", dflash2 ? "draft-dflash2" : "draft-dspark"});
         ASSERT_NE(model, nullptr) << jllama_last_error();
-        std::vector<Owned> together(prompts.size());
-        std::vector<jllama_status> status(prompts.size(), JLLAMA_STATUS_ERROR);
-        std::vector<std::thread> threads;
+        std::vector<std::string> requests;
         for (size_t i = 0; i < prompts.size(); ++i) {
-            threads.emplace_back(
-                [&, i]() { status[i] = jllama_completions(model, request(prompts[i]).c_str(), &together[i].s); });
+            requests.push_back(request(prompts[i]));
         }
-        for (auto &thread : threads) {
-            thread.join();
-        }
+        std::vector<Owned> together;
+        std::vector<jllama_status> status;
+        EXPECT_TRUE(run_at_once(model, requests, together, status)) << "the requests never shared a decode";
         for (size_t p = 0; p < prompts.size(); ++p) {
             ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p << ": " << jllama_last_error();
             EXPECT_EQ(json::parse(together[p].str()).at("content").get<std::string>(), alone[p]) << "prompt " << p;
@@ -7044,16 +7068,13 @@ TEST(CApiGemma4, ThreeSlotsAtOnceAnswerAsEachAlone) {
         SCOPED_TRACE(kv);
         jllama_model *model = load_tiny(path, {"-c", "384", "-np", "3", "-b", "8", "-ub", "8", kv});
         ASSERT_NE(model, nullptr) << jllama_last_error();
-        std::vector<Owned> together(prompts.size());
-        std::vector<jllama_status> status(prompts.size(), JLLAMA_STATUS_ERROR);
-        std::vector<std::thread> threads;
+        std::vector<std::string> requests;
         for (size_t i = 0; i < prompts.size(); ++i) {
-            threads.emplace_back(
-                [&, i]() { status[i] = jllama_completions(model, request(prompts[i]).c_str(), &together[i].s); });
+            requests.push_back(request(prompts[i]));
         }
-        for (auto &thread : threads) {
-            thread.join();
-        }
+        std::vector<Owned> together;
+        std::vector<jllama_status> status;
+        EXPECT_TRUE(run_at_once(model, requests, together, status)) << "the requests never shared a decode";
         for (size_t p = 0; p < prompts.size(); ++p) {
             ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p;
             const std::vector<double> got = read(together[p]);
@@ -7441,16 +7462,13 @@ TEST(CApiErgo, TwoSlotsAtOnceAnswerAsEachAlone) {
 
     jllama_model *model = load_tiny(path, {"-c", "128", "-np", "2"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
-    std::vector<Owned> together(prompts.size());
-    std::vector<jllama_status> status(prompts.size(), JLLAMA_STATUS_ERROR);
-    std::vector<std::thread> threads;
+    std::vector<std::string> requests;
     for (size_t i = 0; i < prompts.size(); ++i) {
-        threads.emplace_back(
-            [&, i]() { status[i] = jllama_completions(model, request(prompts[i]).c_str(), &together[i].s); });
+        requests.push_back(request(prompts[i]));
     }
-    for (auto &thread : threads) {
-        thread.join();
-    }
+    std::vector<Owned> together;
+    std::vector<jllama_status> status;
+    EXPECT_TRUE(run_at_once(model, requests, together, status)) << "the requests never shared a decode";
     for (size_t p = 0; p < prompts.size(); ++p) {
         ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p;
         EXPECT_LT(max_difference(logprobs(together[p]), alone[p]), 1e-3) << "prompt " << p;
@@ -8276,6 +8294,35 @@ void set_stream_keep_hook_for_testing(void (*hook)());    // jllama_engine.hpp, 
 void set_stream_receive_hook_for_testing(void (*hook)()); // jllama_engine.hpp, not exported
 } // namespace jllama::engine
 
+namespace {
+
+// The decodes the model's server has run, read from the merged metrics (n_decode_total), while a slot
+// processes a task; -1 while none does. The metrics task is answered between two decode steps, so it can
+// be asked while a blocking call generates (a slot's next_token.n_decoded is counted only at its end).
+long long decodes_in_flight(jllama_model *model) {
+    Owned metrics;
+    if (jllama_metrics(model, &metrics.s) != JLLAMA_STATUS_OK) {
+        return -1;
+    }
+    const json m = json::parse(metrics.str());
+    return m.at("processing").get<int>() > 0 ? m.at("n_decode_total").get<long long>() : -1;
+}
+
+// Waits until a slot processes a task and the server has decoded `decodes` times: the call to interrupt is
+// then generating, not merely started (TODO X1-6: the test slept 500 ms and hoped).
+bool generating(jllama_model *model, long long decodes) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (decodes_in_flight(model) >= decodes) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return false;
+}
+
+} // namespace
+
 TEST(CApiInterrupt, InterruptEndsACallInFlightAndTheModelIsStillFreed) {
     // jllama_model_interrupt is jllama_model_free's first half on its own: a host that waits for the
     // calls in flight before it frees (llama-ffm's lifecycle lock) interrupts first, or the wait lasts
@@ -8291,7 +8338,7 @@ TEST(CApiInterrupt, InterruptEndsACallInFlightAndTheModelIsStillFreed) {
         status.store(jllama_completions(
             model, R"({"prompt":"Hello there","n_predict":-1,"ignore_eos":true,"temperature":0})", &completion.s));
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    EXPECT_TRUE(generating(model, 8)) << "no slot generated the completion";
     EXPECT_EQ(status.load(), -1) << "the endless completion ended by itself";
     const auto interrupted = std::chrono::steady_clock::now();
     jllama_model_interrupt(model);
