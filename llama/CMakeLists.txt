@@ -587,6 +587,13 @@ if(JLLAMA_BACKEND_DL)
         set(_jllama_dl_ok ON)
         set(_jllama_all_variants ON)
     elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "s390x")
+        # GGML_VXE adds VXE2 to every variant, the scalar z13 one of patches/0023 included, which then
+        # scores 0 without VXE2 and leaves a z13/z14 without a CPU backend (TODO G5)
+        if(GGML_VXE)
+            message(FATAL_ERROR "GGML_VXE adds VXE2 to every IBM Z CPU variant, the z13 baseline included, so a "
+                                "z13 or z14 would load no CPU backend: build the s390x variants without it (the "
+                                "z15 and z16 modules carry VXE2 through their own -march)")
+        endif()
         set(_jllama_dl_ok ON)
         set(_jllama_all_variants ON)
     elseif(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
