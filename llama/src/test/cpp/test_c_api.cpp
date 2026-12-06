@@ -21023,6 +21023,63 @@ TEST(CApiTrainer, AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAnd
     std::filesystem::remove_all(dir, ec);
 }
 
+TEST(CApiTrainer, AnEvaluationOnlyEpochOfAModelWithoutABackwardPassIsRefusedByTheOp) {
+    // llama_opt_epoch with idata_split 0 evaluates every window and trains none. ggml_opt_alloc builds the
+    // backward graph of a training context for an evaluation step too, and patches/0044 walked the graph
+    // only before a training step: an evaluation-only epoch of a mixture of experts ended the process in
+    // ggml_build_backward_expand (MUL_MAT_ID). The trainer of this library refuses such a split, but
+    // libllama's own llama_opt_epoch is upstream's C API, which the library jars ship (TODO Tp3).
+    tiny_model_spec moe;
+    moe.prefix = "jllama-c-api-eval-epoch-moe";
+    moe.n_expert = 4;
+    moe.n_expert_used = 2;
+    const std::string path = write_tiny_llama_gguf(moe);
+    ASSERT_FALSE(path.empty());
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    const auto child = [&]() {
+        std::thread([]() {
+            std::this_thread::sleep_for(std::chrono::seconds(60));
+            std::_Exit(5);
+        }).detach();
+        llama_backend_init();
+        llama_model_params mparams = llama_model_default_params();
+        mparams.n_gpu_layers = 0;
+        llama_model *model = llama_model_load_from_file(path.c_str(), mparams);
+        if (model == nullptr) {
+            std::_Exit(2);
+        }
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx = 64;
+        cparams.n_batch = 64;
+        cparams.n_ubatch = 64;
+        cparams.n_threads = 2;
+        llama_context *ctx = llama_init_from_model(model, cparams);
+        if (ctx == nullptr) {
+            std::_Exit(3);
+        }
+        // three windows of the context's size (llama.cpp rounds the context up) and the token after them
+        const int64_t n_ctx = llama_n_ctx(ctx);
+        std::vector<llama_token> tokens(static_cast<size_t>(3 * n_ctx + 1));
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            tokens[i] = static_cast<llama_token>(65 + i % 26);
+        }
+        ggml_opt_dataset_t dataset = common_opt_dataset_init(ctx, tokens, n_ctx);
+        const llama_opt_params lopt = {0,       llama_opt_param_filter_all,
+                                       nullptr, ggml_opt_get_default_optimizer_params,
+                                       nullptr, GGML_OPT_OPTIMIZER_TYPE_ADAMW};
+        llama_opt_init(ctx, model, lopt);
+        ggml_opt_result_t train = ggml_opt_result_init();
+        ggml_opt_result_t eval = ggml_opt_result_init();
+        llama_opt_epoch(ctx, dataset, train, eval, 0, nullptr, nullptr);
+        const char *error = llama_opt_error(ctx);
+        std::fprintf(stderr, "error: %s\n", error != nullptr ? error : "(none)");
+        std::_Exit(error != nullptr && std::strstr(error, "MUL_MAT_ID") != nullptr ? 0 : 4);
+    };
+    EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "no backward pass for MUL_MAT_ID");
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiTrainer, AModelWithWeightScalesIsRefusedBecauseTheBackwardPassIgnoresThem) {
     // Since b12818 (#28898) a weight's "<matrix>.scale" is a source of the matmul itself (src[2] of
     // MUL_MAT), where before it was a MUL of its own after it; ggml_compute_backward's MUL_MAT case

@@ -1526,9 +1526,11 @@ ignored sources, its type and in-place assertions), which of them get one from t
 as parameters, and whether ggml_compute_backward has a case for each of those, in its order. The first
 node it would fail on stops the epoch before its first batch, with "cannot train this model: ggml has
 no backward pass for <op> (tensor '<name>')" in the log and in llama_opt_error(), a new function of
-llama.h, since llama_opt_epoch has no return value. The evaluation part of an epoch builds no backward
-graph and is not checked; the shape assertions of the supported cases are not mirrored, except
-MUL_MAT's broadcast over the fourth dimension.
+llama.h, since llama_opt_epoch has no return value. An evaluation step is checked too: ggml_opt_alloc
+builds the backward graph of a training context for it as well, and an epoch that only evaluates
+(llama_opt_epoch with idata_split 0) ended the process before (TODO Tp3,
+CApiTrainer.AnEvaluationOnlyEpochOfAModelWithoutABackwardPassIsRefusedByTheOp). The shape assertions of
+the supported cases are not mirrored, except MUL_MAT's broadcast over the fourth dimension.
 
 A MUL_MAT that carries a weight or activation scale (src[2] / src[3], b12818 #28898, where the scale of a
 "<matrix>.scale" tensor moved into the matmul) is refused too: ggml_compute_backward differentiates

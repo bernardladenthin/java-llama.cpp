@@ -1516,6 +1516,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **An evaluation-only training epoch of a model ggml cannot differentiate fails, not the process** (TODO Tp3,
+  `patches/0044`). `llama_opt_epoch` with `idata_split` 0 -- upstream's C API, which the library jars ship --
+  builds the backward graph for its evaluation steps too, and a mixture of experts ended the process there;
+  `llama_opt_error()` names the op now, as for a training step.
 - **Stopping a `NativeServer` while it downloads its model ends the download** (TODO N3, `patches/0079`). A server
   started with `--model-url` or `-hf` downloads after it listens and installed its shutdown handler only after the
   load, so `stop()` (and `jllama_server_stop`) waited for the whole file. The download is cancelled at its next
