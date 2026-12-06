@@ -500,10 +500,10 @@ JLLAMA_API jllama_status jllama_quantize_target(const char *input_path, const ch
  * chunks of `chunk_size` tokens (0 = 512; at least 16), at most `max_chunks` of them (0 = all whole
  * chunks), and the result is written to `output_path` as GGUF, with the squared and the plain column
  * sums of the activations (`.in_sum2`, `.in_sum`) as llama-imatrix writes them. `nthread` <= 0 takes
- * the physical cores, as llama-imatrix does; `n_gpu_layers` the layers to offload. `progress` (may be null) is called on the calling thread
- * after every chunk with the fraction done; returning false cancels the run, which is then an error
- * with nothing written. `*n_chunks` (may be null) receives the number of chunks used. Needs no
- * loaded model; loads its own and frees it.
+ * the physical cores, as llama-imatrix does; `n_gpu_layers` the layers to offload. `progress` (may be null) is called
+ * on the calling thread after every chunk with the fraction done; returning false cancels the run, which is then an
+ * error with nothing written. `*n_chunks` (may be null) receives the number of chunks used. Needs no loaded model;
+ * loads its own and frees it.
  */
 JLLAMA_API jllama_status jllama_imatrix(const char *model_path, const char *text_path, const char *output_path,
                                         int chunk_size, int max_chunks, int nthread, int n_gpu_layers,
