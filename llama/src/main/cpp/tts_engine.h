@@ -56,8 +56,8 @@ const std::vector<std::string> &engine_voices(const tts_engine *engine);
 // empty = llama.cpp's "english"; LFM3-Audio: "en", "de", ..., empty = the template's default, see
 // upstream tools/tts/README.md; Chatterbox Multilingual: "fr", ..., empty = no language tag) and `voice` a
 // model-dependent preset (LFM3-Audio: "female", "male"), empty for the model's default. `temperature` is the audio
-// frame temperature of a pipeline that samples its frames (Pocket TTS, llama.cpp b12233): negative = the model's
-// default, 0 = greedy; the other pipelines ignore it. `top_p` and `repeat_penalty` shape the backbone sampler (top-p
+// frame temperature of a pipeline that samples its frames (Pocket TTS, llama.cpp b12233) and the last step of the
+// backbone sampler, as upstream's /tts: negative = the model's default (no such step), 0 = greedy. `top_p` and `repeat_penalty` shape the backbone sampler (top-p
 // also the code predictor), `speed` and `loudness` the delivery of a model that supports it (Zonos3, b12431) -- another
 // model refuses values other than 1 and 0. Returns false and sets `err` on failure; `request_fault` (may be null) is
 // then set when the request is what was refused -- a voice the model does not have, a voice next to a speaker

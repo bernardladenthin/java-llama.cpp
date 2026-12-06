@@ -665,10 +665,10 @@ JLLAMA_API jllama_status jllama_tts_synthesize_voice(jllama_tts_model *tts, cons
                                                      unsigned char **wav, size_t *length);
 
 /**
- * jllama_tts_synthesize_voice with the audio frame temperature (llama.cpp b12233): a pipeline that
- * samples its audio frames (Pocket TTS, LFM3-Audio, ZONOS3, YuE2, MiniMax Music 3, VoxCPM2) does so
- * at `temperature`, 0 is greedy and a negative value the model's default; the other pipelines
- * ignore it. jllama_tts_synthesize_voice is this function
+ * jllama_tts_synthesize_voice with a temperature (llama.cpp b12233): a pipeline that samples its
+ * audio frames (Pocket TTS, LFM3-Audio, ZONOS3, YuE2, MiniMax Music 3, VoxCPM2) does so at
+ * `temperature`, and the backbone's token sampler takes it as its last step, as upstream's /tts does;
+ * 0 is greedy and a negative value the model's default (no temperature step in the backbone sampler). jllama_tts_synthesize_voice is this function
  * with -1. Since 6.1.0.
  */
 JLLAMA_API jllama_status jllama_tts_synthesize_temperature(jllama_tts_model *tts, const char *text,

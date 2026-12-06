@@ -224,23 +224,7 @@ bool synthesize(tts_engine *engine, const std::string &text, const synthesis_opt
     }
 
     const float top_p = synthesis_top_p(options);
-
-    // The backbone sampler: top-k always, the repetition penalty over the whole generation and top-p
-    // when the request asks for them (upstream's /tts sets penalty_last_n to the frame cap the same way).
-    common_params_sampling sparams;
-    sparams.top_k = top_k > 0 ? top_k : 4;
-    sparams.seed = options.seed;
-    sparams.samplers = {};
-    if (options.repeat_penalty != 1.0f) {
-        sparams.penalty_repeat = options.repeat_penalty;
-        sparams.penalty_last_n = synthesis_penalty_window(options.max_frames);
-        sparams.samplers.push_back(COMMON_SAMPLER_TYPE_PENALTIES);
-    }
-    sparams.samplers.push_back(COMMON_SAMPLER_TYPE_TOP_K);
-    if (top_p < 1.0f) {
-        sparams.top_p = top_p;
-        sparams.samplers.push_back(COMMON_SAMPLER_TYPE_TOP_P);
-    }
+    common_params_sampling sparams = build_tts_sampling(options, top_k);
     // Owned: a template or a pipeline call below can throw, and a raw pointer leaked the sampler then.
     common_sampler_ptr smpl(common_sampler_init(engine->model, sparams));
     if (smpl == nullptr) {

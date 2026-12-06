@@ -600,3 +600,23 @@ TEST(ImatrixThreads, WithoutACountTheRunTakesThePhysicalCores) {
     EXPECT_EQ(jllama::imatrix::thread_count(3, 32), 3);
     EXPECT_EQ(jllama::imatrix::thread_count(64, 8), 64);
 }
+
+// The backbone sampler takes the request's temperature, as upstream's /tts does since b12218
+// (`task.params.sampling.temp` when the request gives one): until 2026-12-06 the sampler had no
+// temperature step at all, and the temperature reached only the pipelines that sample audio frames
+// (TODO S3). Without a temperature the sampler is as before: top-k, and the penalty and top-p when asked.
+TEST(TtsSampling, TheBackboneTakesTheRequestsTemperature) {
+    jllama_tts::synthesis_options options;
+    options.temperature = 0.25f;
+    const common_params_sampling given = jllama_tts::build_tts_sampling(options, 7);
+    EXPECT_EQ(given.top_k, 7);
+    EXPECT_FLOAT_EQ(given.temp, 0.25f);
+    ASSERT_FALSE(given.samplers.empty());
+    EXPECT_EQ(given.samplers.back(), COMMON_SAMPLER_TYPE_TEMPERATURE);
+
+    options.temperature = -1.0f; // the model's default: no step of its own
+    const common_params_sampling fallback = jllama_tts::build_tts_sampling(options, 0);
+    EXPECT_EQ(fallback.top_k, 4);
+    ASSERT_EQ(fallback.samplers.size(), 1u);
+    EXPECT_EQ(fallback.samplers.front(), COMMON_SAMPLER_TYPE_TOP_K);
+}

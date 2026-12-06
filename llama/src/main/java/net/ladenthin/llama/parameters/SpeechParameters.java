@@ -78,7 +78,7 @@ public final class SpeechParameters {
     // Sampler and codec seed.
     private final int seed;
 
-    // Audio frame temperature: 0 is greedy, a negative value the model's default.
+    // Temperature of the audio frames and the backbone's tokens: 0 is greedy, a negative value the model's default.
     @Builder.Default
     private final float temperature = MODEL_DEFAULT_TEMPERATURE;
 

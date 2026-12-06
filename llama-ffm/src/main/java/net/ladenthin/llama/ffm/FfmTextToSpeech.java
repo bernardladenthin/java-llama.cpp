@@ -253,8 +253,8 @@ public final class FfmTextToSpeech implements AutoCloseable {
      * @param maxFrames the bound on the generated frames
      * @param topK the sampling top-k
      * @param seed the sampling seed
-     * @param temperature the audio frame temperature: {@code 0} is greedy, a negative value the
-     *     model's default
+     * @param temperature the temperature of the audio frames (for a model that samples them) and of the
+     *     backbone's tokens: {@code 0} is greedy, a negative value the model's default
      * @return the WAV bytes
      * @throws LlamaException when the synthesis fails
      */

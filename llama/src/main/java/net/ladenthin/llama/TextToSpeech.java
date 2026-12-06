@@ -336,8 +336,9 @@ public final class TextToSpeech implements AutoCloseable {
      * @param maxFrames cap on generated audio frames (longer = longer audio)
      * @param topK top-k sampling cutoff for the semantic (backbone) token stream
      * @param seed sampler seed
-     * @param temperature the audio frame temperature: {@code 0} is greedy, a negative value
-     *     ({@link #MODEL_DEFAULT_TEMPERATURE}) the model's default
+     * @param temperature the temperature of the audio frames (for a model that samples them) and of the
+     *     backbone's tokens: {@code 0} is greedy, a negative value ({@link #MODEL_DEFAULT_TEMPERATURE}) the
+     *     model's default
      * @return a 16-bit WAV byte stream at the pipeline's sample rate and channel count
      */
     public byte[] synthesize(

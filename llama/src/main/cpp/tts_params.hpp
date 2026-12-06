@@ -237,6 +237,33 @@ struct synthesis_options {
     return options.top_p > 0.0f && options.top_p < 1.0f ? options.top_p : 1.0f;
 }
 
+// The backbone sampler: top-k always (4 when the caller gives none), the repetition penalty over the
+// whole generation and top-p when the request asks for them (upstream's /tts sets penalty_last_n to the
+// frame cap the same way), and the request's temperature as the last step when it gives one (upstream's
+// /tts sets the server sampler's temp from it; a pipeline that samples audio frames reads it too).
+[[nodiscard]] inline common_params_sampling build_tts_sampling(const synthesis_options &options, int top_k) {
+    common_params_sampling sparams;
+    sparams.top_k = top_k > 0 ? top_k : 4;
+    sparams.seed = options.seed;
+    sparams.samplers = {};
+    if (options.repeat_penalty != 1.0f) {
+        sparams.penalty_repeat = options.repeat_penalty;
+        sparams.penalty_last_n = synthesis_penalty_window(options.max_frames);
+        sparams.samplers.push_back(COMMON_SAMPLER_TYPE_PENALTIES);
+    }
+    sparams.samplers.push_back(COMMON_SAMPLER_TYPE_TOP_K);
+    const float top_p = synthesis_top_p(options);
+    if (top_p < 1.0f) {
+        sparams.top_p = top_p;
+        sparams.samplers.push_back(COMMON_SAMPLER_TYPE_TOP_P);
+    }
+    if (options.temperature >= 0.0f) {
+        sparams.temp = options.temperature;
+        sparams.samplers.push_back(COMMON_SAMPLER_TYPE_TEMPERATURE);
+    }
+    return sparams;
+}
+
 } // namespace jllama_tts
 
 #endif // JLLAMA_TTS_PARAMS_HPP

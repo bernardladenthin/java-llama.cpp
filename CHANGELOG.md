@@ -1496,6 +1496,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A speech synthesis's temperature reaches the backbone's token sampler** too, as llama.cpp's `/tts`
+  applies it; it reached only the pipelines that sample audio frames. Without a temperature nothing
+  changes.
 - **An integer schema's bounds are read whole**: `exclusiveMinimum` next to `minimum` (and the maxima)
   was ignored, a bound beyond 64 bits (`1e30`) was undefined behaviour that admitted every integer on
   x86, and an exclusive bound at the end of the range overflowed (`patches/0042`).
