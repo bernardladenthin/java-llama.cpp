@@ -2497,3 +2497,103 @@ TEST(CmplPartialAnthropicStream, WithToolCallDiff_EmitsToolUseBlockStart) {
     }
     EXPECT_TRUE(found_tool_start);
 }
+
+// ---------------------------------------------------------------------------
+// patches/0072: a batch of tasks is answered and cancelled in time in proportion to its size.
+// Measured as the ratio of two sizes, a quarter apart, each the shortest of five runs: a linear
+// operation grows about 4 times, a quadratic one about 16 times, whatever the machine's speed.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+template <class Run> long long shortest_microseconds(Run &&run) {
+    long long shortest = -1;
+    for (int i = 0; i < 5; ++i) {
+        const long long us = run();
+        shortest = shortest < 0 || us < shortest ? us : shortest;
+    }
+    return shortest < 1 ? 1 : shortest;
+}
+
+long long microseconds_since(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+}
+
+} // namespace
+
+// A reader that stops before its batch is done (an interrupt, a client that left) posts one cancel task
+// per task, and each searched the whole task queue and moved what followed the task it removed
+// (server_queue::cleanup_pending_task): 4096 cancels against 4096 pending tasks took 2.4 s and 8192 took
+// 9.9 s, holding the queue's mutex, which the server loop waits for.
+TEST(ServerQueue, CancellingABatchTakesTimeInProportionToItsSize) {
+    const auto cancel = [](int n) {
+        return shortest_microseconds([n]() {
+            server_queue queue;
+            std::vector<server_task> tasks;
+            for (int i = 0; i < n; ++i) {
+                server_task task(SERVER_TASK_TYPE_EMBEDDING);
+                task.id = i;
+                tasks.push_back(std::move(task));
+            }
+            queue.post(std::move(tasks));
+            std::vector<server_task> cancels;
+            for (int i = 0; i < n; ++i) {
+                server_task task(SERVER_TASK_TYPE_CANCEL);
+                task.id_target = i;
+                cancels.push_back(std::move(task));
+            }
+            const auto start = std::chrono::steady_clock::now();
+            queue.post(std::move(cancels), true);
+            return microseconds_since(start);
+        });
+    };
+    const long long small = cancel(1024);
+    const long long large = cancel(4096);
+    EXPECT_LT(large, 8 * small) << "1024 cancels took " << small << " us, 4096 took " << large << " us";
+}
+
+// Every result looked for its task by walking the whole set of waiting tasks (server_response::send),
+// so the results of a batch of n inputs cost n * n steps.
+TEST(ServerResponse, SendingTheResultsOfABatchTakesTimeInProportionToItsSize) {
+    const auto send = [](int n) {
+        return shortest_microseconds([n]() {
+            server_response response;
+            std::unordered_set<int> ids;
+            std::vector<server_task_result_ptr> results;
+            for (int i = 0; i < n; ++i) {
+                ids.insert(i);
+                auto result = std::make_unique<server_task_result_embd>();
+                result->id = i;
+                results.push_back(std::move(result));
+            }
+            response.add_waiting_task_ids(ids);
+            const auto start = std::chrono::steady_clock::now();
+            for (auto &result : results) {
+                response.send(std::move(result));
+            }
+            return microseconds_since(start);
+        });
+    };
+    const long long small = send(4096);
+    const long long large = send(16384);
+    EXPECT_LT(large, 8 * small) << "4096 results took " << small << " us, 16384 took " << large << " us";
+}
+
+// stop() leaves the waiting list in one call now, and that call drops the results that already arrived
+// for those tasks, as the call for one task does: a task id that is waited for again later must not
+// find a stale result.
+TEST(ServerResponse, LeavingTheWaitingListDropsTheResultsThatAlreadyArrived) {
+    server_response response;
+    response.add_waiting_task_ids({1, 2});
+    for (int id : {1, 2}) {
+        auto result = std::make_unique<server_task_result_embd>();
+        result->id = id;
+        response.send(std::move(result));
+    }
+    response.remove_waiting_task_ids({1});
+    response.add_waiting_task_id(1);
+    EXPECT_EQ(response.recv_with_timeout({1}, 0), nullptr) << "a result of the task that left was kept";
+    server_task_result_ptr kept = response.recv_with_timeout({2}, 0);
+    ASSERT_NE(kept, nullptr) << "the result of a task that stays was dropped";
+    EXPECT_EQ(kept->id, 2);
+}

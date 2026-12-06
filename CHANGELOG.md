@@ -1496,6 +1496,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A batch of many inputs is answered and interrupted in time in proportion to its size**
+  (embeddings, rerank, and every request the embedded server cancels): llama.cpp's result queue looked
+  for each result's task by walking every waiting task, and cancelling a batch removed each task with a
+  pass over the whole task queue -- 8192 pending inputs took 9.9 s to cancel, holding the lock the
+  server loop waits for; an interrupted batch of 4096 inputs returned 2-4 s after the interrupt on
+  Windows. `patches/0072` makes both linear.
 - **An importance matrix carries the activation sums the quantizer's target search reads**
   (`jllama_imatrix`, `LlamaQuantizer.computeImportanceMatrix`): the file has the column sums of the
   activations (`.in_sum`) next to their squares, as `llama-imatrix` writes them, and a merge adds them up

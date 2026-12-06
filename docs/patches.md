@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**59 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**60 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -81,6 +81,7 @@ match a binary to this page.
 | 0069 | [`0069-llama-a-ubatch-too-small-for-a-drafts-rollback-fails-the-context.patch`](#0069-llama-a-ubatch-too-small-for-a-drafts-rollback-fails-the-contextpatch) | llama : a ubatch too small for a draft's rollback fails the context, not the process | 1 | 1 |
 | 0070 | [`0070-ggml-rpc-the-clients-handshake-has-a-deadline.patch`](#0070-ggml-rpc-the-clients-handshake-has-a-deadlinepatch) | ggml-rpc : the client's handshake has a deadline | 3 | 5 |
 | 0071 | [`0071-server-a-model-that-cannot-be-loaded-again-after-sleeping-keeps-the-server-asleep.patch`](#0071-server-a-model-that-cannot-be-loaded-again-after-sleeping-keeps-the-server-asleeppatch) | server : a model that cannot be loaded again after sleeping keeps the server asleep, not the process down | 3 | 6 |
+| 0072 | [`0072-server-a-batch-of-tasks-is-answered-and-cancelled-in-linear-time.patch`](#0072-server-a-batch-of-tasks-is-answered-and-cancelled-in-linear-timepatch) | server : a batch of tasks is answered and cancelled in time in proportion to its size | 2 | 6 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -2366,4 +2367,39 @@ sleep), an abort of the test process without the patch.
 Drop-check on every bump: read handle_sleeping_state() in tools/server/server-context.cpp and the sleep
 branch of server_queue::start_loop() -- once a failed reload no longer aborts, drop the patch and keep the
 test.
+```
+
+## 0072-server-a-batch-of-tasks-is-answered-and-cancelled-in-linear-time.patch
+
+**Files (2):** `tools/server/server-queue.h`, `tools/server/server-queue.cpp`
+
+The patch's own header, verbatim:
+
+```text
+server : a batch of tasks is answered and cancelled in time in proportion to its size
+
+A request over many inputs (embeddings, rerank) is a batch of tasks. Two places of the task and result
+queues spent time in proportion to the square of its size:
+
+- server_response::send() looked for a result's task by walking the whole set of waiting tasks, so the
+  results of a batch of n inputs cost n * n steps;
+- server_response_reader::stop() -- an interrupt, a client that left -- posts one cancel task per task,
+  and server_queue::post() removed each one's target with a pass over the task queue that moved every
+  task after it: 4096 cancels against 4096 pending tasks took 2.4 s and 8192 took 9.9 s, holding the
+  queue's mutex, which the server loop waits for. stop() also scanned the pending results once per task.
+
+send() looks the task up; post() collects the targets of its cancel tasks and removes them in one pass
+(cleanup_pending_tasks); remove_waiting_task_ids() drops the pending results of the tasks it removes in
+one pass, as remove_waiting_task_id() does for one task, and stop() no longer repeats that per task. A
+cancel task in a batch removes the tasks queued before the batch (stop() posts only cancel tasks).
+
+Guards in java-llama.cpp's src/test/cpp/test_server.cpp: ServerQueue.CancellingABatchTakesTimeInProportionToItsSize
+and ServerResponse.SendingTheResultsOfABatchTakesTimeInProportionToItsSize (the ratio of two sizes a
+quarter apart: about 16 without the patch, about 4 with it; measured 15.8 and 16.9 before), and
+ServerResponse.LeavingTheWaitingListDropsTheResultsThatAlreadyArrived (a stale result was kept by the
+batched removal, which stop() relied on).
+
+Drop-check on every bump: read server_response::send(), server_queue::post(std::vector<server_task> &&)
+and server_response_reader::stop() in tools/server/server-queue.cpp -- once send() looks the task up and a
+batch of cancels is removed in one pass, drop the patch and keep the tests.
 ```
