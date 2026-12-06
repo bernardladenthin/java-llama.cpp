@@ -11732,6 +11732,36 @@ class CApiYuE2 : public ::testing::Test {
     static constexpr const char *LYRICS = "[Tags]\npop\n[Lyrics]\nla la la";
 };
 
+TEST(CApiYuE2Context, AModelThatNeedsItsTrainingContextSingsWithIt) {
+    // llama.cpp's YuE2 driver asks for a context of the backbone's training length per sequence
+    // (check_context, "use the default context size"), and MiniMax Music 3 sings until its context is full;
+    // both run classifier-free guidance. The engine gave every backbone 8192 positions, so a real YuE2
+    // (24576) failed every synthesis with a generic message, and a song of Music 3 was cut. A backbone with
+    // classifier-free guidance gets its training context; the others keep 8192.
+    const std::string model = jllama_test::write_tiny_yue2_gguf("jllama-yue2-context", 12288);
+    const std::string mmproj = jllama_test::write_tiny_yue2_mmproj_gguf();
+    ASSERT_FALSE(model.empty());
+    ASSERT_FALSE(mmproj.empty());
+    jllama_tts_model *tts = nullptr;
+    ASSERT_EQ(jllama_tts_load(model.c_str(), mmproj.c_str(), 0, 2, &tts), JLLAMA_STATUS_OK) << jllama_last_error();
+    jllama_tts_options options;
+    jllama_tts_options_init(&options);
+    options.voice = "off";
+    options.max_frames = 12;
+    options.seed = 11;
+    options.flow_steps = 2;
+    unsigned char *bytes = nullptr;
+    size_t length = 0;
+    EXPECT_EQ(jllama_tts_synthesize_options(tts, "[Tags]\npop\n[Lyrics]\nla la la", &options, &bytes, &length),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_GT(length, 44u);
+    jllama_bytes_free(bytes);
+    jllama_tts_free(tts);
+    std::remove(model.c_str());
+    std::remove(mmproj.c_str());
+}
+
 TEST_F(CApiYuE2, TheProjectorLoadsWithoutTheRerankingHead) {
     // The NAR layers are a qwen3 model that mtmd builds from the mmproj's metadata, and llama.cpp's
     // qwen3 asks for cls.output.weight, a reranking head no converted YuE2 carries. b12553 (#32606) lets

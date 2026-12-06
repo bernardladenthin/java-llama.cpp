@@ -2479,7 +2479,9 @@ inline std::string write_tiny_music3_mmproj_gguf(const std::string &prefix = "jl
 // 50: the final norm keeps that element positive, so </abc> outscores every other token by far as soon
 // as the pipeline lets the score end -- after its minimum of 32 tokens (protocol.py) -- and a score is
 // exactly 32 tokens long, which makes the frames of a song countable.
-inline std::string write_tiny_yue2_gguf(const std::string &prefix = "jllama-yue2") {
+// context_length is the backbone's training context, which llama.cpp's YuE2 driver asks of the context's
+// sequence (check_context).
+inline std::string write_tiny_yue2_gguf(const std::string &prefix = "jllama-yue2", uint32_t context_length = 8192) {
     constexpr int EMBD = 32, N_HEAD = 2, HEAD = 16, FF = 64;
     constexpr int EOD = 151643, ABC_START = 151847, ABC_END = 151848, MUSIC_START = 151851, MUSIC_END = 151852,
                   CODEC0 = 151853, N_CODEC = 32768, LATENT0 = CODEC0 + N_CODEC, N_VOCAB = LATENT0 + 3;
@@ -2492,7 +2494,7 @@ inline std::string write_tiny_yue2_gguf(const std::string &prefix = "jllama-yue2
     gguf_context *g = gguf_init_empty();
     const std::string a = "qwen3";
     gguf_set_val_str(g, "general.architecture", a.c_str());
-    gguf_set_val_u32(g, (a + ".context_length").c_str(), 8192);
+    gguf_set_val_u32(g, (a + ".context_length").c_str(), context_length);
     gguf_set_val_u32(g, (a + ".embedding_length").c_str(), EMBD);
     gguf_set_val_u32(g, (a + ".block_count").c_str(), 1);
     gguf_set_val_u32(g, (a + ".feed_forward_length").c_str(), FF);

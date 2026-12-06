@@ -60,6 +60,13 @@ TEST(TtsParams, CarriesTheEngineSettings) {
     EXPECT_TRUE(params.embedding);
 }
 
+// A backbone with classifier-free guidance (YuE2, MiniMax Music 3) gets the context it was trained with:
+// YuE2's driver refuses a shorter sequence, Music 3 sings until the context is full.
+TEST(TtsParams, ABackboneThatAsksForItsTrainingContextGetsIt) {
+    EXPECT_EQ(jllama_tts::build_tts_params("some/model.gguf", 0, 2, 512, true).n_ctx, 0);
+    EXPECT_EQ(jllama_tts::build_tts_params("some/model.gguf", 0, 2, 512, false).n_ctx, jllama_tts::TTS_N_CTX);
+}
+
 // ---------------------------------------------------------------------------
 // The speaker-reference rule engine_synthesize applies before it touches the model: a pair that does
 // not clone (pair_takes_speaker_reference false) refuses a reference by name; no reference,

@@ -22,7 +22,8 @@
 
 namespace jllama_tts {
 
-/// Context size the TTS backbone is initialised with.
+/// Context size the TTS backbone is initialised with, unless it runs classifier-free guidance (see
+/// build_tts_params).
 inline constexpr int TTS_N_CTX = 8192;
 
 /// Fallback thread count when the caller passes a non-positive value.
@@ -35,11 +36,17 @@ inline constexpr int TTS_DEFAULT_THREADS = 4;
 // common_params reaches ggml_threadpool_new with n_threads == -1 and the process dies on a
 // memset of NULL. See cpu_params.hpp for the full mechanism; it is shared with train_engine.cpp,
 // which assembles its params by hand for the same reason.
+//
+// training_context: the backbone gets the context it was trained with (n_ctx 0) instead of TTS_N_CTX.
+// The engine asks for it for a backbone with classifier-free guidance (<arch>.classifier_free_guidance):
+// llama.cpp's YuE2 driver refuses a sequence shorter than the training context (check_context, "use the
+// default context size"), and MiniMax Music 3 sings until its context is full. The others keep 8192,
+// which a backbone trained on 32768 positions (Qwen3-TTS, LFM3-Audio) does not need for its KV cache.
 // ---------------------------------------------------------------------------
 [[nodiscard]] inline common_params build_tts_params(const std::string &model_path, int n_gpu_layers, int n_threads,
-                                                    int n_batch) {
+                                                    int n_batch, bool training_context = false) {
     common_params params;
-    params.n_ctx = TTS_N_CTX;
+    params.n_ctx = training_context ? 0 : TTS_N_CTX;
     params.n_batch = n_batch;
     params.n_gpu_layers = n_gpu_layers;
     params.cpuparams.n_threads = n_threads > 0 ? n_threads : TTS_DEFAULT_THREADS;

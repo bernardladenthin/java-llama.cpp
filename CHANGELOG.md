@@ -1512,6 +1512,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   to the target under its name plus about 30 bytes, which a file system refused for a name of more than
   ~220 bytes (the trainer after its whole run). The temporary name keeps as much of the target's name as
   fits, and on Windows stays shorter than MAX_PATH wherever the target is.
+- **YuE2 and MiniMax Music 3 get their training context**: the TTS engine gave every backbone 8192
+  positions, so a real YuE2 (trained on 24576) failed every synthesis ("yue2 needs a context of 24576
+  positions per sequence") and a song of Music 3 was cut at 8192. A backbone with classifier-free guidance
+  now gets the context it was trained with; the others keep 8192.
 - **A refused speech delivery names what the request asked for**: Kokoro and tiny-voca take a speed and
   no loudness, which only ZONOS3 takes; the refusal said "does not support speed or loudness" whatever
   was set. The TTS documentation names the pipelines that read the speed, the loudness and the audio
