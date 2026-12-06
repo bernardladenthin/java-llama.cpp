@@ -682,6 +682,13 @@ public class ModelParametersTest {
     }
 
     @Test
+    public void testMediaPathRendersTheUpstreamName() {
+        // TODO AB3: ContentPart's file:// URLs need the directory, which Java could not set
+        ModelParameters p = new ModelParameters().setMediaPath("/srv/media");
+        assertThat(p.parameters.get("--media-path"), is("/srv/media"));
+    }
+
+    @Test
     public void testVideoFpsNonPositiveSelectsUpstreamNativeFpsSentinel() {
         // mtmd-helper.h documents fps_target as "<= 0 means use the video's native fps", and the
         // decoder resolves it as `fps_target = arg > 0 ? arg : orig_fps`. Rejecting it here would

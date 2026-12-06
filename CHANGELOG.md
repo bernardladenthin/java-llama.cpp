@@ -10,6 +10,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **`ModelParameters.setMediaPath(String)`** (upstream `--media-path`): a `file://` URL in an image,
+  audio or video part names a file below that directory. `ContentPart.videoUrl` promised such URLs,
+  and Java could not set the directory (TODO AB3). `MediaPathIntegrationTest` holds it with CI's vision
+  pair: `file://picture.jpg` gives the prompt tokens of the same picture sent as a file, a name with
+  `..` and a missing file are invalid requests.
 - **The configure-time checks of `llama/cmake/` have tests of their own** (the ctest `configure_checks`,
   `src/test/cmake/test-configure-checks.cmake`: each check over trees it writes, with the outcome it must
   have), and three of them refuse more (TODO CM5, CM6, CM7): the prefetch check refuses a tree without

@@ -117,9 +117,10 @@ public final class ContentPart {
     }
 
     /**
-     * Build an image part from a pre-formed URL or data URI. Pass either an
-     * HTTP(S) URL (if the server is configured to fetch it) or a complete
-     * {@code data:image/...;base64,...} string.
+     * Build an image part from a pre-formed URL or data URI. Pass an
+     * HTTP(S) URL (if the server is configured to fetch it), a {@code file://} URL naming a file
+     * below {@link net.ladenthin.llama.parameters.ModelParameters#setMediaPath(String)}, or a
+     * complete {@code data:image/...;base64,...} string.
      *
      * @param url image URL or data URI (must not be {@code null})
      * @return an IMAGE_URL part wrapping {@code url}
@@ -225,7 +226,8 @@ public final class ContentPart {
      * Build a video part from a pre-formed URL or data URI: an HTTP(S) URL the server fetches (a
      * public address, unless
      * {@link net.ladenthin.llama.parameters.ModelParameters#allowPrivateMediaUrls()} was set), a
-     * {@code file://} URL below the model's {@code --media-path}, or a complete
+     * {@code file://} URL naming a file below the model's
+     * {@link net.ladenthin.llama.parameters.ModelParameters#setMediaPath(String)}, or a complete
      * {@code data:video/...;base64,...} string. Sent as
      * {@code {"type":"video_url","video_url":{"url":...}}}, the OpenAI-style part llama.cpp reads
      * like its own {@code input_video}.

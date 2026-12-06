@@ -173,6 +173,9 @@ public enum ModelOption {
     /** CLI option {@code --main-gpu}. */
     MAIN_GPU("--main-gpu"),
 
+    /** CLI option {@code --media-path}. */
+    MEDIA_PATH("--media-path"),
+
     /** CLI option {@code --min-p}. */
     MIN_P("--min-p"),
 

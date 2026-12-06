@@ -788,7 +788,8 @@ try (LlamaModel model = new LlamaModel(modelParams)) {
   decoder uses it instead of ffmpeg on every platform.
 - **Every container and codec that `ffmpeg` reads** works; the MIME type of `videoBytes` is not what
   decides it. `videoUrl` takes a `data:video/...;base64,` URI, an `http(s)` URL of a public address
-  (`allowPrivateMediaUrls()` for others) or a `file://` URL below `--media-path`.
+  (`allowPrivateMediaUrls()` for others) or a `file://` URL naming a file below the directory
+  `setMediaPath(String)` (`--media-path`) names, as `imageUrl` does.
 - **The frame rate decides the cost.** `setVideoFps(float)` (default 4 per second) is how many frames
   per second reach the model, each as many prompt tokens as an image of its size;
   `setVideoTimestampInterval(long)` is how often a `[1m05.00s]` timestamp is put between them. A minute

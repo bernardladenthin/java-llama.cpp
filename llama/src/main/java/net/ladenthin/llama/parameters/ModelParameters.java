@@ -1927,6 +1927,22 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
+     * Directory a request may name media in by a {@code file://} URL (upstream {@code --media-path}):
+     * {@code file://picture.png} in an image, audio or video part reads {@code picture.png} from it.
+     * The name may have subdirectories; a name with {@code ..}, an absolute path or a file that is not
+     * there is refused as an invalid request. Without it, a {@code file://} URL is refused. The
+     * directory is the model's: a {@link net.ladenthin.llama.server.NativeServer} attached to the model
+     * reads it too. Every client that can send requests can read the files below it.
+     *
+     * @param directory the directory, which must exist
+     * @return this builder
+     */
+    public ModelParameters setMediaPath(String directory) {
+        putString(ModelOption.MEDIA_PATH, directory);
+        return this;
+    }
+
+    /**
      * Directory holding the {@code ffmpeg} and {@code ffprobe} binaries used to decode video
      * (upstream {@code --video-ffmpeg-dir}, llama.cpp b10647).
      *
