@@ -66,6 +66,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <iostream>
 #include <ostream>
 #include <random>
 #include <regex>
@@ -112,6 +113,19 @@ struct Owned {
     char *s = nullptr;
     ~Owned() { jllama_string_free(s); }
     std::string str() const { return s != nullptr ? std::string(s) : std::string(); }
+};
+
+// Runs its cleanup when the test leaves the scope, also through an ASSERT's early return: a model is
+// freed and its files removed rather than left for the rest of the run.
+class at_scope_exit {
+  public:
+    explicit at_scope_exit(std::function<void()> cleanup) : cleanup_(std::move(cleanup)) {}
+    at_scope_exit(const at_scope_exit &) = delete;
+    at_scope_exit &operator=(const at_scope_exit &) = delete;
+    ~at_scope_exit() { cleanup_(); }
+
+  private:
+    std::function<void()> cleanup_;
 };
 
 // Every line the library logs while it lives (the log callback is process-wide), as one text.
@@ -691,17 +705,26 @@ TEST(CApiLoadModes, EveryLoadModeReadsTheSameWeights) {
     const json request = {{"prompt", "Hello"}, {"n_predict", 6},     {"temperature", 0},
                           {"n_probs", 3},      {"ignore_eos", true}, {"cache_prompt", false}};
     std::vector<json> answers;
+    std::string dio_log;
     for (const char *mode : {"none", "mmap", "dio"}) {
-        const std::vector<std::string> args = {"jllama", "-m",          path, "-c", "128",         "-ngl",
-                                               "0",      "--no-warmup", "-t", "2",  "--load-mode", mode};
+        // -lv 4: llama's INFO lines, among them the one that says the file was opened for direct I/O
+        const std::vector<std::string> args = {"jllama",      "-m", path, "-c",          "128", "-ngl", "0",
+                                               "--no-warmup", "-t", "2",  "--load-mode", mode,  "-lv",  "4"};
         std::vector<const char *> argv;
         for (const auto &a : args) {
             argv.push_back(a.c_str());
         }
         jllama_model *model = nullptr;
-        ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model),
-                  JLLAMA_STATUS_OK)
-            << mode << ": " << jllama_last_error();
+        {
+            LogCapture log;
+            ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model),
+                      JLLAMA_STATUS_OK)
+                << mode << ": " << jllama_last_error();
+            log.stop();
+            if (std::string(mode) == "dio") {
+                dio_log = log.text();
+            }
+        }
         Owned response;
         ASSERT_EQ(jllama_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
             << jllama_last_error();
@@ -711,6 +734,22 @@ TEST(CApiLoadModes, EveryLoadModeReadsTheSameWeights) {
     }
     EXPECT_EQ(answers[1], answers[0]) << "mmap";
     EXPECT_EQ(answers[2], answers[0]) << "dio";
+#if defined(__linux__) || defined(_WIN32)
+    // The dio arm compares something only when the file went through the direct reader (Linux O_DIRECT,
+    // Windows FILE_FLAG_NO_BUFFERING). A file system that refuses it (tmpfs) is logged as a fall back to
+    // buffered reads, and the comparison is then of two buffered loads: said so, not failed.
+    const bool direct = dio_log.find("opened with direct I/O") != std::string::npos ||
+                        dio_log.find("opened with unbuffered I/O") != std::string::npos;
+    const bool fell_back = dio_log.find("buffered I/O") != std::string::npos;
+    EXPECT_TRUE(direct || fell_back) << "the dio load reached neither the direct reader nor its fall back:\n"
+                                     << dio_log;
+    if (!direct) {
+        std::cout << "[ NOTE     ] the file system refused direct I/O; the dio arm read buffered" << std::endl;
+    }
+#else
+    // macOS and the other platforms have no direct reader: dio loads as none does (llama-mmap.cpp)
+    (void)dio_log;
+#endif
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -1275,16 +1314,26 @@ TEST(CApiSlotFiles, ASlotFileIsNamedInsideTheSlotSaveDirectory) {
     // landed relative to the working directory and the slot directory had no effect.
     const std::string path = write_tiny_llama_gguf("jllama-c-api-slot-files");
     ASSERT_FALSE(path.empty());
-    const std::filesystem::path dir =
-        std::filesystem::temp_directory_path() / ("jllama-c-api-slots-" + std::to_string(std::random_device{}()));
+    const std::string stamp = std::to_string(std::random_device{}());
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("jllama-c-api-slots-" + stamp);
     ASSERT_TRUE(std::filesystem::create_directories(dir));
+    // a name of this run's own: the test looks for it in the working directory too, where another
+    // test's or a user's slot0.bin must neither fail it nor be removed by it
+    const std::string name = "jllama-c-api-slot-" + stamp + ".bin";
+    jllama_model *model = nullptr;
+    const at_scope_exit cleanup([&]() {
+        jllama_model_free(model);
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+        std::filesystem::remove_all(dir, ignored);
+        std::filesystem::remove(name, ignored); // only written by the defect this test pins
+    });
     const std::vector<std::string> args = {
         "jllama", "-m", path, "-c", "64", "-ngl", "0", "--no-warmup", "-t", "2", "--slot-save-path", dir.string()};
     std::vector<const char *> argv;
     for (const auto &a : args) {
         argv.push_back(a.c_str());
     }
-    jllama_model *model = nullptr;
     ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
         << jllama_last_error();
     Owned completion;
@@ -1293,13 +1342,13 @@ TEST(CApiSlotFiles, ASlotFileIsNamedInsideTheSlotSaveDirectory) {
         << jllama_last_error();
 
     Owned saved;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "slot0.bin", &saved.s), JLLAMA_STATUS_OK)
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, name.c_str(), &saved.s), JLLAMA_STATUS_OK)
         << jllama_last_error();
-    EXPECT_TRUE(std::filesystem::exists(dir / "slot0.bin")) << saved.str();
-    EXPECT_FALSE(std::filesystem::exists("slot0.bin"));
-    EXPECT_EQ(json::parse(saved.str()).at("filename").get<std::string>(), "slot0.bin") << saved.str();
+    EXPECT_TRUE(std::filesystem::exists(dir / name)) << saved.str();
+    EXPECT_FALSE(std::filesystem::exists(name));
+    EXPECT_EQ(json::parse(saved.str()).at("filename").get<std::string>(), name) << saved.str();
     Owned restored;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "slot0.bin", &restored.s), JLLAMA_STATUS_OK)
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, name.c_str(), &restored.s), JLLAMA_STATUS_OK)
         << jllama_last_error();
     EXPECT_EQ(json::parse(restored.str()).at("id_slot").get<int>(), 0) << restored.str();
 
@@ -1324,11 +1373,6 @@ TEST(CApiSlotFiles, ASlotFileIsNamedInsideTheSlotSaveDirectory) {
     }
     EXPECT_FALSE(std::filesystem::exists(dir.parent_path() / "escaped.bin"));
     EXPECT_FALSE(std::filesystem::exists(absolute));
-    jllama_model_free(model);
-    std::error_code ignored;
-    std::filesystem::remove(path, ignored);
-    std::filesystem::remove_all(dir, ignored);
-    std::filesystem::remove("slot0.bin", ignored); // only written by the defect this test pins
 }
 
 TEST(CApiSlotFiles, ASlotFileCutInsideItsStateIsRefusedAndTheModelGoesOn) {
@@ -1411,11 +1455,12 @@ TEST_F(CApi, SlotActionsAndLoraAdapters) {
     // The model was loaded without --slot-save-path: saving and restoring are refused as upstream's
     // slots route refuses them (501), before the file name is looked at; erasing needs no file.
     Owned refused;
-    EXPECT_EQ(jllama_slot_action(model_, JLLAMA_SLOT_SAVE, 0, "slot0.bin", &refused.s), JLLAMA_STATUS_ERROR);
+    const std::string name = "jllama-c-api-unsaved-" + std::to_string(std::random_device{}()) + ".bin";
+    EXPECT_EQ(jllama_slot_action(model_, JLLAMA_SLOT_SAVE, 0, name.c_str(), &refused.s), JLLAMA_STATUS_ERROR);
     EXPECT_STREQ(jllama_last_error(), SLOT_SAVE_PATH_MISSING);
     EXPECT_EQ(jllama_slot_action(model_, JLLAMA_SLOT_RESTORE, 0, "", &refused.s), JLLAMA_STATUS_ERROR);
     EXPECT_STREQ(jllama_last_error(), SLOT_SAVE_PATH_MISSING);
-    EXPECT_FALSE(std::filesystem::exists("slot0.bin"));
+    EXPECT_FALSE(std::filesystem::exists(name));
     EXPECT_EQ(jllama_slot_action(model_, static_cast<jllama_slot_op>(7), 0, nullptr, &refused.s),
               JLLAMA_STATUS_INVALID_ARGUMENT);
     EXPECT_STREQ(jllama_last_error(), "Invalid slot action");
