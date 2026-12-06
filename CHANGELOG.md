@@ -1503,6 +1503,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **`OpenAiCompatServer`: `POST /infill` with `"stream": true` is refused with `400`** instead of
+  being answered as one JSON object where the client reads a stream (llama.cpp's own server streams
+  it; this server answers an infill whole). `"stream": false` is answered as before.
 - **langchain4j: a tool result with an image or several parts no longer fails the request**
   (`ToolExecutionResultMessage.text()` throws for those; the contents are mapped as parts), both
   adapters report `RESPONSE_FORMAT_JSON_SCHEMA`, so `AiServices` sends a structured output's schema

@@ -380,6 +380,34 @@ public class OpenAiCompatServerHttpTest extends OpenAiServerTestSupport {
         }
     }
 
+    /**
+     * llama.cpp's own {@code /infill} streams with {@code stream: true}; this server answers an infill
+     * whole, so such a request is refused rather than answered as one object the client does not expect
+     * (TODO O6). {@code stream: false} is still answered.
+     */
+    @Test
+    public void aStreamedInfillIsRefusedAndNotAnsweredWhole() throws IOException {
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        FakeBackend backend = new FakeBackend() {
+            @Override
+            public String infill(JsonNode request) {
+                calls.incrementAndGet();
+                return super.infill(request);
+            }
+        };
+        try (OpenAiCompatServer server = new OpenAiCompatServer(backend, config()).start()) {
+            Response streamed = post(
+                    server.getPort(), "/infill", "{\"input_prefix\":\"a\",\"input_suffix\":\"\",\"stream\":true}", "");
+            assertThat(streamed.code, is(400));
+            assertThat(streamed.body, containsString("stream"));
+            assertThat(calls.get(), is(0));
+            Response whole = post(
+                    server.getPort(), "/infill", "{\"input_prefix\":\"a\",\"input_suffix\":\"\",\"stream\":false}", "");
+            assertThat(whole.code, is(200));
+            assertThat(calls.get(), is(1));
+        }
+    }
+
     @Test
     public void getOnInfillReturns405() throws IOException {
         try (OpenAiCompatServer server = new OpenAiCompatServer(new FakeBackend(), config()).start()) {

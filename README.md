@@ -1256,7 +1256,8 @@ last); embeddings, rerank and infill are non-streaming.
 Every route is also reachable **without the `/v1` prefix**, the server answers **CORS preflight**
 (`OPTIONS`) and stamps `Access-Control-Allow-Origin` (so browser/webview clients work), and
 `POST /infill` is the llama.cpp-native FIM endpoint for local ghost-text autocomplete plugins
-(llama.vscode, Twinny, Tabby, Continue's `llama.cpp` provider). Note: GitHub Copilot's **inline**
+(llama.vscode, Twinny, Tabby, Continue's `llama.cpp` provider); it answers whole, so a request with
+`"stream": true` is refused with `400` (llama.cpp's own server streams it). Note: GitHub Copilot's **inline**
 completions cannot be served by any local endpoint — only its chat/agent surfaces — so use one of
 those autocomplete plugins for ghost text.
 Continue's **Ollama** provider decides FIM support from a `{{ .Suffix }}` in the model's `template`

@@ -537,7 +537,15 @@ public final class OpenAiCompatServer implements AutoCloseable {
     private void handleInfill(HttpExchange exchange) throws IOException {
         try {
             JsonNode request = requirePostJson(exchange);
-            if (request != null) {
+            if (request != null && request.path("stream").asBoolean(false)) {
+                // llama.cpp's /infill streams; this server answers an infill whole, and one object where the
+                // client reads a stream of events is no answer it can read
+                sendError(
+                        exchange,
+                        HTTP_BAD_REQUEST,
+                        ERROR_TYPE_REQUEST,
+                        "streaming is not supported for /infill; send \"stream\": false");
+            } else if (request != null) {
                 completeNonStreaming(exchange, request, backend::infill);
             }
         } finally {
