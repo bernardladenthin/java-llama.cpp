@@ -1437,6 +1437,11 @@ TEST_F(CApi, ConfigureTunesTheThreadsAndRefusesNonsense) {
     EXPECT_EQ(jllama_configure(model_, R"({"slot_prompt_similarity":2.0})"), JLLAMA_STATUS_ERROR);
     EXPECT_EQ(jllama_configure(model_, "{not json"), JLLAMA_STATUS_INVALID_REQUEST);
     EXPECT_EQ(jllama_configure(model_, nullptr), JLLAMA_STATUS_INVALID_ARGUMENT);
+    // the fixture's model is shared by the suite: back to its load's values (-t 2, the default
+    // similarity), so a later test does not run on what this one set
+    EXPECT_EQ(jllama_configure(model_, R"({"n_threads":2,"n_threads_batch":2,"slot_prompt_similarity":0.1})"),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
 }
 
 TEST_F(CApi, OperationsTheModelWasNotLoadedForAreServerErrors) {
