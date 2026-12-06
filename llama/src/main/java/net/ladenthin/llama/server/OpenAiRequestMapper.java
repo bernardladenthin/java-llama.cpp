@@ -324,7 +324,8 @@ final class OpenAiRequestMapper {
         if (!breakers.isMissingNode() && !breakers.isNull()) {
             String[] values = stringArray(breakers, "dry_sequence_breakers");
             if (values.length == 0) {
-                throw new IllegalArgumentException("dry_sequence_breakers must be a non-empty array of strings");
+                throw new IllegalArgumentException(
+                        "dry_sequence_breakers must be a non-empty array of strings but was " + breakers);
             }
             params = params.withDrySequenceBreakers(values);
         }
@@ -368,7 +369,8 @@ final class OpenAiRequestMapper {
     /** The samplers of a request's array of names; the string form of sampler characters is refused. */
     private static Sampler[] samplersOf(JsonNode samplers) {
         if (!samplers.isArray()) {
-            throw new IllegalArgumentException("'samplers' must be an array of sampler names on this server");
+            throw new IllegalArgumentException(
+                    "'samplers' must be an array of sampler names on this server but was " + samplers);
         }
         String[] names = stringArray(samplers, "samplers");
         Sampler[] result = new Sampler[names.length];
@@ -381,14 +383,16 @@ final class OpenAiRequestMapper {
     /** The LoRA scales of a request's {@code [{"id": n, "scale": f}, ...]}. */
     private static Map<Integer, Float> loraOf(JsonNode lora) {
         if (!lora.isArray()) {
-            throw new IllegalArgumentException("'lora' must be an array of objects with 'id' and 'scale' fields");
+            throw new IllegalArgumentException(
+                    "'lora' must be an array of objects with 'id' and 'scale' fields but was " + lora);
         }
         Map<Integer, Float> scales = new LinkedHashMap<>();
         for (JsonNode entry : lora) {
             JsonNode id = entry.path("id");
             JsonNode scale = entry.path("scale");
             if (!id.isIntegralNumber() || !scale.isNumber()) {
-                throw new IllegalArgumentException("'lora' must be an array of objects with 'id' and 'scale' fields");
+                throw new IllegalArgumentException(
+                        "'lora' must be an array of objects with 'id' and 'scale' fields but has " + entry);
             }
             scales.put(id.asInt(), (float) scale.asDouble());
         }
