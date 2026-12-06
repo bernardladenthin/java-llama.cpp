@@ -50,8 +50,10 @@ constexpr int LORA_RANK = 4;
 // A LoRA adapter for write_tiny_llama_gguf()'s model. lora_a is {in, rank}, lora_b {rank, out} in
 // ggml order (llama-adapter.cpp validates exactly that); alpha = rank keeps the scale at 1. Another
 // name and seed give a second adapter of other weights; the defaults write the one every test used
-// before there were two.
-std::string write_tiny_lora_gguf(const std::string &name = "adapter", unsigned seed = 7) {
+// before there were two. The architecture has to be the model's (llama-adapter.cpp refuses another);
+// the generator's sliding-window model (cohere2) has the same tensors of the same shapes.
+std::string write_tiny_lora_gguf(const std::string &name = "adapter", unsigned seed = 7,
+                                 const std::string &arch = "llama") {
     static const unsigned run_id = std::random_device{}();
     const std::string path = (std::filesystem::temp_directory_path() /
                               ("jllama-lora-cache-" + name + "-" + std::to_string(run_id) + ".gguf"))
@@ -59,7 +61,7 @@ std::string write_tiny_lora_gguf(const std::string &name = "adapter", unsigned s
     std::mt19937 rng(seed);
     gguf_context *g = gguf_init_empty();
     gguf_set_val_str(g, "general.type", "adapter");
-    gguf_set_val_str(g, "general.architecture", "llama");
+    gguf_set_val_str(g, "general.architecture", arch.c_str());
     gguf_set_val_str(g, "adapter.type", "lora");
     gguf_set_val_f32(g, "adapter.lora.alpha", static_cast<float>(LORA_RANK));
 
@@ -704,6 +706,261 @@ TEST(LoraCacheFiles, ASectionLostBehindADamagedDraftStateRefusesTheRestore) {
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(model_path, ignored);
+    std::filesystem::remove(adapter_path, ignored);
+    std::filesystem::remove_all(dir, ignored);
+}
+
+namespace {
+
+// Where the three sections behind the llama state begin in a slot file that carries all of them: the
+// checkpoints ("SCKP"), the draft state ("SDFT") and the LoRA config ("SLRA"), each a magic in the host's
+// byte order. The LoRA section has a known size (the end of the file minus lora_size); the checkpoint
+// section is the first "SCKP" from which a walk over its fields lands exactly on a draft section that ends
+// where the LoRA section begins, so four bytes of the state that happen to read "SCKP" are passed over.
+struct SlotSections {
+    size_t ckpt = std::string::npos;
+    size_t draft = std::string::npos;
+    size_t lora = std::string::npos;
+};
+
+std::string native_magic(uint32_t magic) {
+    char bytes[sizeof(magic)];
+    std::memcpy(bytes, &magic, sizeof(magic));
+    return std::string(bytes, sizeof(bytes));
+}
+
+template <typename T> bool read_at(const std::string &bytes, size_t &at, T &value) {
+    if (at > bytes.size() || bytes.size() - at < sizeof(T)) {
+        return false;
+    }
+    std::memcpy(&value, bytes.data() + at, sizeof(T));
+    at += sizeof(T);
+    return true;
+}
+
+bool skip_buffer(const std::string &bytes, size_t &at) {
+    uint64_t n = 0;
+    if (!read_at(bytes, at, n) || n > bytes.size() - at) {
+        return false;
+    }
+    at += static_cast<size_t>(n);
+    return true;
+}
+
+SlotSections find_slot_sections(const std::string &bytes, size_t lora_size) {
+    SlotSections found;
+    if (bytes.size() < lora_size) {
+        return found;
+    }
+    const size_t lora = bytes.size() - lora_size;
+    if (bytes.compare(lora, 4, native_magic(0x41524c53)) != 0) {
+        return found;
+    }
+    const std::string sckp = native_magic(0x504b4353);
+    const std::string sdft = native_magic(0x54464453);
+    for (size_t candidate = bytes.find(sckp); candidate < lora; candidate = bytes.find(sckp, candidate + 1)) {
+        size_t at = candidate + 8; // magic, version
+        uint32_t count = 0;
+        bool ok = read_at(bytes, at, count);
+        for (uint32_t i = 0; ok && i < count; ++i) {
+            int64_t n_tokens = 0;
+            int32_t pos = 0;
+            ok = read_at(bytes, at, n_tokens) && read_at(bytes, at, pos) && read_at(bytes, at, pos) &&
+                 skip_buffer(bytes, at) && skip_buffer(bytes, at) && skip_buffer(bytes, at);
+        }
+        if (!ok || at >= lora || bytes.compare(at, 4, sdft) != 0) {
+            continue;
+        }
+        const size_t draft = at;
+        at += 8; // magic, version
+        if (skip_buffer(bytes, at) && skip_buffer(bytes, at) && at == lora) {
+            found.ckpt = candidate;
+            found.draft = draft;
+            found.lora = lora;
+            return found;
+        }
+    }
+    return found;
+}
+
+std::string read_bytes(const std::filesystem::path &file) {
+    std::ifstream in(file, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+void write_bytes(const std::filesystem::path &file, const std::string &bytes) {
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
+} // namespace
+
+TEST(LoraCacheFiles, ASlotFileWithCheckpointsADraftStateAndAConfigRoundTripsAndRefusesADamagedSection) {
+    // All three sections behind the llama state in one file -- the context checkpoints of a model with a
+    // sliding attention window, the draft model's state and the LoRA config -- under a directory and a file
+    // name outside ASCII (the four appenders open the file by its UTF-8 name, patches/0025 and 0021). The
+    // file restores whole, and a damaged byte of any section is refused rather than read as "computed
+    // under no adapters": the LoRA section is found only by walking past the two before it.
+    const std::string model_path = write_tiny_llama_gguf(tiny_model_spec::swa(16, "jllama-lora-cache-swa"));
+    const std::string draft_path = write_tiny_llama_gguf("jllama-lora-cache-swa-draft");
+    const std::string adapter_path = write_tiny_lora_gguf("adapter-swa", 7, "cohere2");
+    ASSERT_FALSE(model_path.empty());
+    ASSERT_FALSE(draft_path.empty());
+    ASSERT_FALSE(adapter_path.empty());
+    const std::string leaf = "jllama-lora-cache-\xC3\xA4-\xE6\x97\xA5-" + std::to_string(std::random_device{}());
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / std::filesystem::u8path(leaf);
+    ASSERT_TRUE(std::filesystem::create_directories(dir));
+    const auto dir_u8 = dir.u8string();
+    const std::string dir_arg(dir_u8.begin(), dir_u8.end());
+
+    struct Lines {
+        std::mutex mutex;
+        std::vector<std::string> text;
+        int count(const std::string &needle) {
+            std::lock_guard<std::mutex> lock(mutex);
+            int n = 0;
+            for (const std::string &line : text) {
+                n += line.find(needle) != std::string::npos ? 1 : 0;
+            }
+            return n;
+        }
+    } lines;
+    ASSERT_EQ(jllama_set_log_callback(
+                  [](int, const char *text, void *user) {
+                      auto *sink = static_cast<Lines *>(user);
+                      std::lock_guard<std::mutex> lock(sink->mutex);
+                      sink->text.emplace_back(text);
+                  },
+                  &lines),
+              JLLAMA_STATUS_OK);
+    struct LogCallbackReset {
+        ~LogCallbackReset() { jllama_set_log_callback(nullptr, nullptr); }
+    } log_callback_reset;
+
+    const std::vector<std::string> args = {"jllama",
+                                           "-m",
+                                           model_path,
+                                           "-c",
+                                           "256",
+                                           "-np",
+                                           "1",
+                                           "-ngl",
+                                           "0",
+                                           "-t",
+                                           "2",
+                                           "--cache-ram",
+                                           "0",
+                                           "--no-warmup",
+                                           "--slot-save-path",
+                                           dir_arg,
+                                           "--lora",
+                                           adapter_path,
+                                           "--spec-draft-model",
+                                           draft_path,
+                                           "--spec-draft-ngl",
+                                           "0",
+                                           "--spec-type",
+                                           "draft-simple"};
+    std::vector<const char *> argv;
+    for (const auto &a : args) {
+        argv.push_back(a.c_str());
+    }
+    jllama_model *model = nullptr;
+    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+
+    // the prompt is longer than the window, so the server keeps checkpoints; the second request takes
+    // its prompt from the cache, and is what the restored file has to answer
+    complete_slot_zero(model);
+    const json cached = complete_slot_zero(model);
+    ASSERT_GT(cached.at("timings").at("cache_n").get<int>(), 0) << cached.dump();
+
+    const std::string name = "all-\xC3\xA4-\xE6\x97\xA5.bin";
+    const std::filesystem::path file = dir / std::filesystem::u8path(name);
+    Owned saved;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, name.c_str(), &saved.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const json saved_json = json::parse(saved.str());
+    size_t entries = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+        (void)entry;
+        ++entries;
+    }
+    ASSERT_EQ(entries, 1u) << "the state and its three sections must be one file";
+    const std::string whole = read_bytes(file);
+    ASSERT_EQ(whole.size(), saved_json.at("n_written").get<size_t>()) << saved.str();
+    const size_t lora_size = 3 * sizeof(uint32_t) + sizeof(uint64_t) + adapter_path.size() + sizeof(float);
+    const SlotSections sections = find_slot_sections(whole, lora_size);
+    ASSERT_NE(sections.ckpt, std::string::npos) << "the file does not carry the three sections in order";
+    EXPECT_EQ(lines.count("context checkpoint(s) ("), 1) << "the save appended no checkpoints";
+    EXPECT_EQ(lines.count("appended the draft state"), 1) << "the save appended no draft state";
+
+    const auto restore = [&](const std::string &file_name, Owned &response) {
+        return jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, file_name.c_str(), &response.s);
+    };
+    {
+        Owned restored;
+        ASSERT_EQ(restore(name, restored), JLLAMA_STATUS_OK) << jllama_last_error();
+        EXPECT_EQ(json::parse(restored.str()).at("n_read").get<size_t>(), whole.size()) << restored.str();
+        EXPECT_EQ(lines.count("context checkpoint(s) from"), 1) << "the restore read no checkpoints";
+        EXPECT_EQ(lines.count("restored the draft state"), 1) << "the restore read no draft state";
+        // The live slot continued from the newest checkpoint; the restored one continues from the newest
+        // the file kept, one token further back -- either way the prompt comes from the file, and the
+        // answer is the cached one.
+        const json again = complete_slot_zero(model);
+        EXPECT_GT(again.at("timings").at("cache_n").get<int>(), 0) << again.dump();
+        EXPECT_LE(again.at("timings").at("prompt_n").get<int>(), 2) << again.dump();
+        EXPECT_EQ(again.at("content"), cached.at("content"));
+    }
+
+    // Each section damaged, each in a copy of its own: one byte of a magic, a version or a path changed,
+    // or a length made larger than the file (every byte 0x7f, so in either byte order). A section whose
+    // magic or length no longer reads hides every section behind it, so the LoRA config is not found; a
+    // path that names no adapter of this server is a config no task here computes under.
+    struct Damage {
+        const char *what;
+        size_t at;
+        size_t size; // 1: the byte flipped; more: every byte 0x7f
+        const char *error;
+    };
+    const size_t path_at = sections.lora + 3 * sizeof(uint32_t) + sizeof(uint64_t);
+    const size_t first_state_length = sections.ckpt + 3 * sizeof(uint32_t) + sizeof(int64_t) + 2 * sizeof(int32_t);
+    const std::vector<Damage> damages = {
+        {"the checkpoints' magic", sections.ckpt, 1, "LoRA config is unknown"},
+        {"the checkpoints' version", sections.ckpt + 4, 1, "LoRA config is unknown"},
+        {"the length of a checkpoint's state", first_state_length, sizeof(uint64_t), "LoRA config is unknown"},
+        {"the draft state's magic", sections.draft, 1, "LoRA config is unknown"},
+        {"the length of the draft state", sections.draft + 8, sizeof(uint64_t), "LoRA config is unknown"},
+        {"the LoRA config's magic", sections.lora, 1, "LoRA config is unknown"},
+        {"the LoRA config's version", sections.lora + 4, 1, "invalid LoRA config"},
+        {"the adapter's path", path_at + adapter_path.size() - 6, 1, "which this server has not loaded"},
+    };
+    for (size_t i = 0; i < damages.size(); ++i) {
+        SCOPED_TRACE(damages[i].what);
+        std::string bytes = whole;
+        if (damages[i].size == 1) {
+            bytes[damages[i].at] = static_cast<char>(bytes[damages[i].at] ^ 0x40);
+        } else {
+            bytes.replace(damages[i].at, damages[i].size, damages[i].size, '\x7f');
+        }
+        const std::string copy = "damaged-" + std::to_string(i) + "-\xC3\xA4.bin";
+        write_bytes(dir / std::filesystem::u8path(copy), bytes);
+        Owned refused;
+        EXPECT_EQ(restore(copy, refused), JLLAMA_STATUS_INVALID_REQUEST) << refused.str();
+        EXPECT_NE(std::string(jllama_last_error()).find(damages[i].error), std::string::npos) << jllama_last_error();
+        const json after = complete_slot_zero(model);
+        EXPECT_EQ(after.at("timings").at("cache_n").get<int>(), 0) << "the refused state stayed: " << after.dump();
+    }
+    {
+        // and the whole file still restores
+        Owned restored;
+        EXPECT_EQ(restore(name, restored), JLLAMA_STATUS_OK) << jllama_last_error();
+    }
+    jllama_model_free(model);
+    ASSERT_EQ(jllama_set_log_callback(nullptr, nullptr), JLLAMA_STATUS_OK);
+    std::error_code ignored;
+    std::filesystem::remove(model_path, ignored);
+    std::filesystem::remove(draft_path, ignored);
     std::filesystem::remove(adapter_path, ignored);
     std::filesystem::remove_all(dir, ignored);
 }
