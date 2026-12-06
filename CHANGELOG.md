@@ -1537,6 +1537,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **`NativeServer.start()` on Android says why it cannot run** (TODO A11): the Android library is built
+  without llama.cpp's server, and a start failed with a raw `UnsatisfiedLinkError`. It throws a
+  `LlamaException` naming Android before the library is touched (`NativeServerLifecycleTest`, red
+  before), and its documentation no longer points Android at `OpenAiCompatServer`, which needs
+  `com.sun.net.httpserver`.
 - **The AAR checks require `libllama.so` and `libmtmd.so`** (TODO A13): `libjllama` links the shared
   llama and mtmd libraries on Android as on every modular platform, and neither `validate-aar.sh` nor the
   consumer APK check named them, so an AAR without them would have passed and failed at

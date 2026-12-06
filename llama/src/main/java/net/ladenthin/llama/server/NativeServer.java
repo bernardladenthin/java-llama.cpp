@@ -15,7 +15,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.ToString;
 import net.ladenthin.llama.LlamaModel;
 import net.ladenthin.llama.args.SecretArguments;
+import net.ladenthin.llama.exception.LlamaException;
 import net.ladenthin.llama.loader.LlamaLoader;
+import net.ladenthin.llama.loader.OSInfo;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -76,8 +78,10 @@ import org.jspecify.annotations.Nullable;
  * }</pre>
  *
  * <p><strong>Platform note.</strong> The native methods are compiled into {@code libjllama} on all
- * platforms except Android (the upstream server pulls in {@code posix_spawn_*}, unavailable there);
- * on Android use {@link OpenAiCompatServer}. HTTPS is served with {@code --ssl-key-file} and
+ * platforms except Android (the upstream server pulls in {@code posix_spawn_*}, unavailable there), where
+ * {@link #start()} throws a {@link net.ladenthin.llama.exception.LlamaException} saying so. Neither is
+ * {@link OpenAiCompatServer} an option there: it needs {@code com.sun.net.httpserver}, which Android's
+ * runtime does not have. HTTPS is served with {@code --ssl-key-file} and
  * {@code --ssl-cert-file} (BoringSSL is linked statically on every desktop platform); without them
  * the server is plain HTTP.</p>
  */
@@ -151,10 +155,23 @@ public final class NativeServer implements AutoCloseable {
         }
     }
 
+    /**
+     * Refuses a start on Android by name: the native server is not compiled into the Android library
+     * (the upstream server spawns processes), and the native call failed with an {@link UnsatisfiedLinkError}
+     * that did not say why.
+     */
+    private static void refuseOnAndroid() {
+        if (OSInfo.isAndroid()) {
+            throw new LlamaException("NativeServer is not available on Android: the Android library is built"
+                    + " without llama.cpp's server, which starts processes. Use LlamaModel's calls in the app.");
+        }
+    }
+
     /** The real backend: loads libjllama lazily, then calls the JNI methods of this class. */
     private static final Backend NATIVE_BACKEND = new Backend() {
         @Override
         public long start(String[] args) {
+            refuseOnAndroid();
             // Load libjllama lazily here (not in a static initializer) so construction, argument
             // parsing and close() stay usable — and unit-testable — without the native library.
             LlamaLoader.initialize();
@@ -163,6 +180,7 @@ public final class NativeServer implements AutoCloseable {
 
         @Override
         public long startAttached(LlamaModel model, String[] args) {
+            refuseOnAndroid();
             LlamaLoader.initialize();
             return startAttachedNativeServer(model, args);
         }
