@@ -20123,6 +20123,19 @@ std::pair<size_t, size_t> lines_and_stamped(const std::filesystem::path &file) {
     }
     return {lines, stamped};
 }
+
+// How many lines of a drained log file carry common_log's level prefix ("I ", "W ", ...), after a timestamp
+// or at the start.
+size_t prefixed_lines(const std::filesystem::path &file) {
+    drained_size(file);
+    static const std::regex prefixed(R"(^(\d+\.\d{2}\.\d{3}\.\d{3} )?[IWEDT] )");
+    std::ifstream in(file);
+    size_t prefixed_count = 0;
+    for (std::string line; std::getline(in, line);) {
+        prefixed_count += std::regex_search(line, prefixed) ? 1 : 0;
+    }
+    return prefixed_count;
+}
 } // namespace
 
 TEST(CApiLogFile, TheLogPrefixAndTimestampOptionsOfTheArgvTakeEffect) {
@@ -20144,6 +20157,15 @@ TEST(CApiLogFile, TheLogPrefixAndTimestampOptionsOfTheArgvTakeEffect) {
     const auto [plain_lines, plain_stamped] = lines_and_stamped(plain);
     EXPECT_GT(plain_lines, 0u);
     EXPECT_EQ(plain_stamped, 0u) << "--no-log-timestamps did not take effect";
+    EXPECT_EQ(prefixed_lines(plain), 0u) << "--no-log-prefix did not take effect";
+    // the prefix is on without the option, so the count above can see it (TODO X2-7)
+    const auto prefixed = log_file_path("jllama-c-api-log-format-prefixed");
+    std::filesystem::remove(prefixed, ec);
+    jllama_model *with_prefix = load_tiny(model, {"--log-file", prefixed.string(), "--no-log-timestamps"});
+    ASSERT_NE(with_prefix, nullptr) << jllama_last_error();
+    jllama_model_free(with_prefix);
+    EXPECT_GT(prefixed_lines(prefixed), 0u) << "no line of the default format carries a level prefix";
+    std::filesystem::remove(prefixed, ec);
     // without the options the load has upstream's default, timestamps on
     jllama_model *with = load_tiny(model, {"--log-file", stamped.string()});
     ASSERT_NE(with, nullptr) << jllama_last_error();
