@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**65 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**66 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -87,6 +87,7 @@ match a binary to this page.
 | 0075 | [`0075-server-an-embedded-server-reports-when-it-listens.patch`](#0075-server-an-embedded-server-reports-when-it-listenspatch) | server : an embedded server reports when it listens | 1 | 4 |
 | 0076 | [`0076-common-block-drafts-fit-the-draft-batch.patch`](#0076-common-block-drafts-fit-the-draft-batchpatch) | common : block drafts fit the draft batch | 1 | 8 |
 | 0077 | [`0077-ggml-rpc-a-cached-tensor-is-read-by-its-hash-and-its-utf8-path.patch`](#0077-ggml-rpc-a-cached-tensor-is-read-by-its-hash-and-its-utf8-pathpatch) | ggml-rpc : a cached tensor is read by its hash and its UTF-8 path | 1 | 3 |
+| 0078 | [`0078-common-an-allof-merges-its-strings-and-arrays-and-refuses-a-contradiction.patch`](#0078-common-an-allof-merges-its-strings-and-arrays-and-refuses-a-contradictionpatch) | common : an allOf merges its strings and arrays and refuses a contradiction | 1 | 3 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -2584,4 +2585,34 @@ the same (it answered other probabilities without the patch).
 Drop-check on every bump: read rpc_server::get_cached_file() and the cache branch of rpc_server::set_tensor()
 in ggml/src/ggml-rpc/ggml-rpc.cpp -- once the file is checked against its hash and written whole, and the
 path is built from UTF-8, drop the patch.
+```
+
+## 0078-common-an-allof-merges-its-strings-and-arrays-and-refuses-a-contradiction.patch
+
+**Files (1):** `common/json-schema-to-grammar.cpp`
+
+The patch's own header, verbatim:
+
+```text
+common : an allOf merges its strings and arrays and refuses a contradiction
+
+The JSON schema converter (common/json-schema-to-grammar.cpp) merged the parts of an allOf only when
+every part was a number, and fell back to the grammar of an empty object otherwise: a string between two
+and five characters (`{"allOf":[{"type":"string","minLength":2},{"type":"string","maxLength":5}]}`)
+became `"{" space "}"`, and so did an allOf of two arrays, two booleans, a string and an integer, two
+enums without a common value and two different consts -- the model was held to an answer the schema
+refuses. The parts of one type are merged now: the lengths of strings (at most one pattern or format),
+the item counts of arrays (at most one items schema; a tuple is not merged with another array), booleans
+and nulls as one. A const is an enum of one value, the values every enum part names are kept when every
+other part admits them (by type, and an integer by its range), and an anyOf that admits something
+besides its values restricts nothing. An allOf whose parts have no value in common -- two types, an
+object and another type, enums without a common admitted value, lengths or counts that do not meet -- is
+refused by name (std::invalid_argument, an invalid request on the request paths); two patterns, two
+formats or two items schemas are refused as unsupported rather than over-approximated.
+
+Guard: CApiStatic.AnAllOfMergesItsStringAndArrayPartsAndRefusesAContradiction (red without the patch:
+every kept case was the empty-object grammar, every refused one was accepted).
+
+Drop-check on every bump: read _visit_all_of in common/json-schema-to-grammar.cpp -- once it merges
+strings and arrays and refuses parts of different types, drop the patch.
 ```

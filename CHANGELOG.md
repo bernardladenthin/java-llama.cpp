@@ -1512,6 +1512,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A JSON schema's `allOf` over strings, arrays, booleans, enums or consts is held to the schema** (TODO M2,
+  `patches/0078`). The grammar converter merged an `allOf` only when every part was a number and fell back to
+  the grammar of an empty object otherwise: `{"allOf":[{"type":"string","minLength":2},{"type":"string","maxLength":5}]}`
+  held the model to `{}`, and so did a string that is also an integer or two enums without a common value. The
+  parts of one type are merged now (lengths, item counts, the values every enum admits), and an `allOf` no value
+  satisfies is refused by name -- an invalid request (`400`, `InvalidRequestException`) on the request paths;
+  two patterns, two formats or two items schemas are refused as unsupported.
 - **An RPC server's tensor cache holds whole tensors** (TODO W1, `patches/0077`). A server with a cache
   directory set a tensor from its cache file without checking the file: one a full disk or a stop cut
   short set only the first part, and the model answered with weights that were not its own. A file that is

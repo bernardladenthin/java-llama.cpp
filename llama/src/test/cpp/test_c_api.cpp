@@ -2924,6 +2924,65 @@ TEST(CApiStatic, ASchemaWhoseBoundsAdmitNoValueIsRefused) {
     }
 }
 
+TEST(CApiStatic, AnAllOfMergesItsStringAndArrayPartsAndRefusesAContradiction) {
+    // TODO M2: the converter merged the parts of an allOf only when every part was a number, and fell
+    // back to the grammar of an empty object otherwise -- a string between two and five characters
+    // became "{}", and so did a string that is also an integer, two enums without a common value or two
+    // different consts. The parts of one type are merged now, an enum keeps the values every part
+    // admits, and an allOf no value satisfies is refused by name (patches/0078).
+    const struct {
+        const char *schema;
+        std::vector<const char *> rule;
+    } kept[] = {
+        {R"({"allOf":[{"type":"string","minLength":2},{"type":"string","maxLength":5}]})", {"char{2,5}"}},
+        {R"({"allOf":[{"type":"string","pattern":"^a+$"},{"type":"string","minLength":1}]})", {"\"a\""}},
+        {R"({"allOf":[{"type":"array","items":{"type":"integer"}},{"type":"array","maxItems":2}]})",
+         {"integer", "\"[\""}},
+        {R"({"allOf":[{"type":"array","minItems":1},{"type":"array","items":{"type":"boolean"},"maxItems":3}]})",
+         {"boolean", "\"[\""}},
+        {R"({"allOf":[{"type":"boolean"},{"type":"boolean"}]})", {R"("true" | "false")"}},
+        {R"({"allOf":[{"enum":["a","b"]},{"enum":["b","c"]}]})", {R"(("\"b\""))"}},
+        {R"({"allOf":[{"enum":["a",1]},{"type":"string"}]})", {R"(("\"a\""))"}},
+        {R"({"allOf":[{"enum":[1,7,"x"]},{"type":"integer","minimum":5}]})", {R"(("7"))"}},
+        {R"({"allOf":[{"const":"a"},{"type":"string"}]})", {R"(("\"a\""))"}},
+    };
+    for (const auto &c : kept) {
+        Owned grammar;
+        ASSERT_EQ(jllama_json_schema_to_grammar(c.schema, &grammar.s), JLLAMA_STATUS_OK)
+            << c.schema << ": " << jllama_last_error();
+        EXPECT_EQ(grammar.str().find(R"("{" space "}")"), std::string::npos) << c.schema << "\n" << grammar.str();
+        for (const char *part : c.rule) {
+            EXPECT_NE(grammar.str().find(part), std::string::npos) << c.schema << " lacks " << part << "\n"
+                                                                   << grammar.str();
+        }
+    }
+    const struct {
+        const char *schema;
+        const char *reason;
+    } refused[] = {
+        {R"({"allOf":[{"type":"string","minLength":6},{"type":"string","maxLength":5}]})", "length"},
+        {R"({"allOf":[{"type":"array","minItems":3},{"type":"array","maxItems":2}]})", "minItems"},
+        {R"({"allOf":[{"type":"string"},{"type":"integer"}]})", "no value is"},
+        {R"({"allOf":[{"type":"boolean"},{"type":"null"}]})", "no value is"},
+        {R"({"allOf":[{"type":"object","properties":{"a":{"type":"integer"}}},{"type":"string"}]})", "no value is"},
+        {R"({"allOf":[{"enum":["a","b"]},{"enum":["c"]}]})", "no value"},
+        {R"({"allOf":[{"const":"a"},{"const":"b"}]})", "no value"},
+        {R"({"allOf":[{"enum":["a"]},{"type":"integer"}]})", "no value"},
+        {R"({"allOf":[{"type":"string","pattern":"^a$"},{"type":"string","pattern":"^b$"}]})", "pattern"},
+        {R"({"allOf":[{"type":"array","items":{"type":"string"}},{"type":"array","items":{"type":"integer"}}]})",
+         "items"},
+    };
+    for (const auto &c : refused) {
+        Owned grammar;
+        EXPECT_EQ(jllama_json_schema_to_grammar(c.schema, &grammar.s), JLLAMA_STATUS_ERROR) << c.schema << "\n"
+                                                                                            << grammar.str();
+        EXPECT_EQ(grammar.s, nullptr) << c.schema;
+        EXPECT_NE(std::string(jllama_last_error()).find(c.reason), std::string::npos)
+            << c.schema << ": " << jllama_last_error();
+        EXPECT_NE(std::string(jllama_last_error()).find("allOf"), std::string::npos) << jllama_last_error();
+    }
+}
+
 TEST(CApiStatic, ASchemaWhoseEmptyPartOtherValuesAvoidIsConverted) {
     // A part of a schema whose bounds admit no value refuses the schema only when every value needs it:
     // the other alternative of a type list or an anyOf, an optional property left out, an array left
