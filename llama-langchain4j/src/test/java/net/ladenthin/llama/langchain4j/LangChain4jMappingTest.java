@@ -70,6 +70,25 @@ class LangChain4jMappingTest {
     }
 
     @Test
+    void aToolResultNamesItsToolAndAUserTurnItsSpeaker() {
+        // ToolExecutionResultMessage.toolName() and UserMessage.name() reach the request as the
+        // message's name, which upstream hands to the template (TODO K12)
+        ChatRequest request = ChatRequest.builder()
+                .messages(
+                        UserMessage.from("alice", "hi"),
+                        UserMessage.from("plain"),
+                        ToolExecutionResultMessage.from("call_1", "search", "42"))
+                .build();
+
+        List<ChatMessage> messages = LangChain4jMapping.toJllamaRequest(request).getMessages();
+
+        assertThat(messages.get(0).getName().orElse(null), is("alice"));
+        assertThat(messages.get(1).getName().isPresent(), is(false));
+        assertThat(messages.get(2).getName().orElse(null), is("search"));
+        assertThat(messages.get(2).getToolCallId().orElse(null), is("call_1"));
+    }
+
+    @Test
     void flattensMultiTextUserMessageToText() {
         ChatRequest request =
                 ChatRequest.builder()

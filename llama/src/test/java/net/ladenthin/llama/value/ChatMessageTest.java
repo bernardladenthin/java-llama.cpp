@@ -172,4 +172,34 @@ public class ChatMessageTest {
         ChatMessage tool = ChatMessage.toolResult("c1", "42").withReasoningContent("r");
         assertThat(tool.getToolCallId().orElse(null), is("c1"));
     }
+
+    /**
+     * A message's name ({@code name}): the tool of a tool result, the speaker of a user turn. A copy
+     * carries it and keeps everything else; an empty or null name is none, and two messages differing
+     * only in it are not equal (TODO K12).
+     */
+    @Test
+    public void withNameCopiesTheMessageWithItsName() {
+        ChatMessage tool = ChatMessage.toolResult("c1", "42");
+        ChatMessage named = tool.withName("add");
+        assertThat(tool.getName().isPresent(), is(false));
+        assertThat(named.getName().orElse(null), is("add"));
+        assertThat(named.getRole(), is("tool"));
+        assertThat(named.getContent(), is("42"));
+        assertThat(named.getToolCallId().orElse(null), is("c1"));
+        assertThat(named, is(not(tool)));
+        assertThat(tool.withName("").getName().isPresent(), is(false));
+        assertThat(tool.withName(null).getName().isPresent(), is(false));
+        assertThat(tool.withName(""), is(tool));
+        ChatMessage thought = ChatMessage.assistantToolCalls(
+                        "t", Collections.singletonList(new ToolCall("c1", "get", "{}")))
+                .withReasoningContent("r")
+                .withName("bot");
+        assertThat(thought.getReasoningContent().orElse(null), is("r"));
+        assertThat(thought.getName().orElse(null), is("bot"));
+        assertThat(thought.withReasoningContent("s").getName().orElse(null), is("bot"));
+        ChatMessage parts = ChatMessage.userMultimodal(ContentPart.text("a")).withName("alice");
+        assertThat(parts.hasParts(), is(true));
+        assertThat(parts.getName().orElse(null), is("alice"));
+    }
 }

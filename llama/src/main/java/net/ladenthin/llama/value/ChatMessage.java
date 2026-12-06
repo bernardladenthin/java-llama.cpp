@@ -43,6 +43,7 @@ public final class ChatMessage {
     private final List<ToolCall> toolCalls;
     private final @Nullable List<ContentPart> parts;
     private final @Nullable String reasoningContent;
+    private final @Nullable String name;
 
     /**
      * Plain user/assistant/system message.
@@ -97,7 +98,7 @@ public final class ChatMessage {
             @Nullable String toolCallId,
             List<ToolCall> toolCalls,
             @Nullable List<ContentPart> parts) {
-        this(role, content, toolCallId, toolCalls, parts, null);
+        this(role, content, toolCallId, toolCalls, parts, null, null);
     }
 
     private ChatMessage(
@@ -106,7 +107,8 @@ public final class ChatMessage {
             @Nullable String toolCallId,
             List<ToolCall> toolCalls,
             @Nullable List<ContentPart> parts,
-            @Nullable String reasoningContent) {
+            @Nullable String reasoningContent,
+            @Nullable String name) {
         this.role = role;
         this.content = content;
         this.toolCallId = toolCallId;
@@ -115,6 +117,7 @@ public final class ChatMessage {
                 : Collections.unmodifiableList(new java.util.ArrayList<ToolCall>(toolCalls));
         this.parts = parts;
         this.reasoningContent = reasoningContent == null || reasoningContent.isEmpty() ? null : reasoningContent;
+        this.name = name == null || name.isEmpty() ? null : name;
     }
 
     private static List<ContentPart> requireNonEmpty(List<ContentPart> parts) {
@@ -200,7 +203,27 @@ public final class ChatMessage {
      * @return a message equal to this one but for its reasoning
      */
     public ChatMessage withReasoningContent(@Nullable String reasoning) {
-        return new ChatMessage(role, content, toolCallId, toolCalls, parts, reasoning);
+        return new ChatMessage(role, content, toolCallId, toolCalls, parts, reasoning, name);
+    }
+
+    /**
+     * A copy of this message carrying a name ({@code name}): the tool a tool result answers for, or the
+     * speaker of a user turn. llama.cpp hands it to the chat template, which may render it.
+     *
+     * @param name the name; {@code null} or empty for none
+     * @return a message equal to this one but for its name
+     */
+    public ChatMessage withName(@Nullable String name) {
+        return new ChatMessage(role, content, toolCallId, toolCalls, parts, reasoningContent, name);
+    }
+
+    /**
+     * The name of this message: the tool of a tool result, the speaker of a user turn.
+     *
+     * @return the name, or {@link Optional#empty()} when the message carries none
+     */
+    public Optional<String> getName() {
+        return Optional.ofNullable(name);
     }
 
     /**

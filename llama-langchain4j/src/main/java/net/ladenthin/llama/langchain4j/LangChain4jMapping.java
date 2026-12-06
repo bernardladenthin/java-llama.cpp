@@ -312,16 +312,23 @@ final class LangChain4jMapping {
      */
     private static net.ladenthin.llama.value.ChatMessage toJllamaToolResult(ToolExecutionResultMessage tool) {
         if (tool.hasSingleText()) {
-            return net.ladenthin.llama.value.ChatMessage.toolResult(tool.id(), tool.text());
+            return net.ladenthin.llama.value.ChatMessage.toolResult(tool.id(), tool.text())
+                    .withName(tool.toolName());
         }
         List<ContentPart> parts = new ArrayList<>(tool.contents().size());
         for (Content content : tool.contents()) {
             parts.add(toContentPart(content));
         }
-        return net.ladenthin.llama.value.ChatMessage.toolResult(tool.id(), parts.toArray(new ContentPart[0]));
+        return net.ladenthin.llama.value.ChatMessage.toolResult(tool.id(), parts.toArray(new ContentPart[0]))
+                .withName(tool.toolName());
     }
 
+    /** A user turn, with its speaker's name ({@code UserMessage.name()}) when it has one. */
     private static net.ladenthin.llama.value.ChatMessage toJllamaUserMessage(UserMessage message) {
+        return toJllamaUserContent(message).withName(message.name());
+    }
+
+    private static net.ladenthin.llama.value.ChatMessage toJllamaUserContent(UserMessage message) {
         if (message.hasSingleText()) {
             return new net.ladenthin.llama.value.ChatMessage("user", message.singleText());
         }

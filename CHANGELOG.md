@@ -10,6 +10,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **A chat message carries a name** (`ChatMessage.withName(String)` / `getName()`, sent as the message's
+  `name`): the tool a tool result answers for, the speaker of a user turn. llama.cpp hands it to the chat template.
+  langchain4j's `ToolExecutionResultMessage.toolName()` and `UserMessage.name()` reach the request through it
+  (TODO K12; they were dropped).
 - **`ModelParameters.setEmbeddingNormalisation(int)`** (`--embd-normalize`): how a pooled embedding is
   normalised (-1 none, 0 int16, 1 taxicab, 2 Euclidean -- the default --, p-norm above); a request's
   `embd_normalize` overrides it (`EmbeddingNormalisationIntegrationTest`).
