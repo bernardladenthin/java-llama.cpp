@@ -1841,10 +1841,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   one that is the model it trains or its training file -- both overwrote the file they read, and a
   trained model written over its base model reported success. A save the file system cut short (a
   full disk, a file size limit) reported success: llama.cpp's model saver drops `gguf_write_to_file`'s
-  result and llama-quant does not check its stream, the partial file passed the trainer's check for an
-  empty one, and the old file had been removed before the save; the written file is now checked to hold
-  every tensor its header names before it is renamed over the output (`gguf_file_check.hpp`,
-  `output_file.hpp`). A failed quantization names llama-quant's reason ("requantizing from type q8_0 is
+  result, the partial file passed the trainer's check for an empty one, and the old file had been
+  removed before the save; the written file is now checked to hold every tensor its header names before
+  it is renamed over the output (`gguf_file_check.hpp`, `output_file.hpp`). The quantizer's stream
+  throws on such a write, and the run said only "basic_ios::clear: iostream error"; it names the output
+  and the likely cause now ("could not write '<out>' (a full disk or a file size limit?)"). A failed quantization names llama-quant's reason ("requantizing from type q8_0 is
   disabled") instead of "failed with code 1", and `quantize.imatrix.chunks_count` is written only when
   the matrix says how many chunks it has, as upstream does. Guards:
   `CApi.TheQuantizerRefusesToWriteOverItsInput` and `QuantizingOverTheFileOfALoadedModelLeavesThatModelAnswering`

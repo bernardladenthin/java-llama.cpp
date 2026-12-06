@@ -24,7 +24,6 @@
 #include "rpc_support.hpp"
 #include "numeric_locale.hpp"
 #include "output_file.hpp"
-#include "gguf_file_check.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -2652,11 +2651,8 @@ void quantize_impl(const std::string &input_path, const std::string &output_path
         rc = quantize_watched(input_path, staged.path(), qparams, progress, reason);
     }
     if (rc == 0) {
-        // llama-quant does not check its ofstream: a write the file system cut short reported success
-        if (!staged.in_place() && !jllama::gguf_file_is_complete(staged.path())) {
-            throw std::runtime_error("Quantization of '" + input_path + "' could not write the whole of '" +
-                                     output_path + "' (a full disk or a file size limit?)");
-        }
+        // a write the file system refused is no success: llama-quant's stream throws on it (exceptions on
+        // failbit since llama.cpp #10902), which is the branch below
         if (progress.fn != nullptr && !progress.fn(1.0f, progress.user_data)) {
             throw jllama_interrupted(QUANTIZE_CANCELLED);
         }
@@ -2679,6 +2675,13 @@ void quantize_impl(const std::string &input_path, const std::string &output_path
             break;
         default:
             break;
+        }
+        // llama-quant writes with exceptions on, and the stream's own message says nothing of the file
+        // ("basic_ios::clear: iostream error" with libstdc++, "iostream stream error" with MSVC's, libc++'s
+        // "iostream_category error"): a full disk or a file size limit (TODO DL4)
+        if (reason.find("iostream") != std::string::npos) {
+            throw std::runtime_error("Quantization of '" + input_path + "' could not write '" + output_path +
+                                     "' (a full disk or a file size limit?)" + reason);
         }
         throw std::runtime_error(
             "Quantization of '" + input_path + "' failed" +

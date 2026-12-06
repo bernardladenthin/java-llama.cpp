@@ -5,10 +5,10 @@
 #pragma once
 
 // Whether a GGUF file a writer of llama.cpp reported nothing about is whole. llama_model_save_to_file()
-// returns nothing (its saver drops gguf_write_to_file's bool) and llama-quant does not check its ofstream,
-// so a write the file system cut short -- a full disk, a file size limit -- looked like a success: the
-// header was there, the tensor data was not. The reader with no_alloc reads the header and the tensor
-// infos only and does not compare them with the file's size, so this does.
+// returns nothing (its saver drops gguf_write_to_file's bool), so a write the file system cut short -- a
+// full disk, a file size limit -- looked like a success: the header was there, the tensor data was not.
+// The reader with no_alloc reads the header and the tensor infos only and does not compare them with the
+// file's size, so this does. (llama-quant's stream throws on a failed write: the quantizer needs no check.)
 
 #include "gguf.h"
 

@@ -13354,6 +13354,47 @@ TEST_F(CApi, ATrainedModelTheFileSystemCutsShortFailsTheRunAndKeepsTheOldFile) {
     std::filesystem::remove(out, ec);
 }
 
+// The same for the quantizer (TODO DL4): llama-quant writes with exceptions on (fout.exceptions(failbit)), so a
+// write the file system refuses fails the run inside llama.cpp with the stream's own message,
+// "basic_ios::clear: iostream error". The run names the output and the likely cause instead, and the old file
+// stays.
+TEST_F(CApi, AQuantizationTheFileSystemCutsShortNamesTheOutputAndKeepsTheOldFile) {
+    std::error_code ec;
+    const std::string sized = path_ + ".fsize-sized.gguf";
+    ASSERT_EQ(jllama_quantize(path_.c_str(), sized.c_str(), 7, 1, false), JLLAMA_STATUS_OK) << jllama_last_error();
+    const auto output_size = static_cast<rlim_t>(std::filesystem::file_size(sized, ec));
+    ASSERT_FALSE(ec) << ec.message();
+    std::filesystem::remove(sized, ec);
+    const rlim_t limit = output_size / 2;
+    if (!file_size_limit_takes(path_ + ".fsize-probe", limit)) {
+        GTEST_SKIP() << "a file size limit does not take here";
+    }
+    const std::string out = path_ + ".fsize-quantized.gguf";
+    write_bytes(out, "an older file of that name");
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    const auto child = [&]() {
+        signal(SIGXFSZ, SIG_IGN);
+        rlimit l{};
+        l.rlim_cur = l.rlim_max = limit;
+        if (setrlimit(RLIMIT_FSIZE, &l) != 0) {
+            std::_Exit(2);
+        }
+        const jllama_status status = jllama_quantize(path_.c_str(), out.c_str(), 7, 1, false);
+        const std::string error = jllama_last_error();
+        const bool kept = file_contents(out) == "an older file of that name";
+        std::fprintf(stderr, "quantize: %d %s | old file kept: %d | leftovers: %zu\n", static_cast<int>(status),
+                     error.c_str(), kept ? 1 : 0, leftovers_of(out).size());
+        std::_Exit(status == JLLAMA_STATUS_ERROR && error.find("could not write") != std::string::npos &&
+                           error.find(out) != std::string::npos &&
+                           error.find("a full disk or a file size limit") != std::string::npos && kept &&
+                           leftovers_of(out).empty()
+                       ? 0
+                       : 1);
+    };
+    EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "could not write");
+    std::filesystem::remove(out, ec);
+}
+
 TEST(CApiSlotFiles, ASlotSaveTheFileSystemCutsShortKeepsTheFileThatWasThere) {
     // The server wrote a slot file in place: "wb" emptied a good file of that name first, and a save that
     // failed part way -- a full disk, a file size limit -- left a cut file behind. A save cut after the
