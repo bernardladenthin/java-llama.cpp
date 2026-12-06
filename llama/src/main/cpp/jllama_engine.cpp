@@ -71,6 +71,11 @@ constexpr const char *LOAD_ERROR_MARKER = "error loading model: ";
 // A load whose model loaded and whose context did not: llama_init_from_model() catches the constructor's
 // exception and logs it the same way (a ubatch too small for a draft's rollback, llama/patches/0069).
 constexpr const char *CONTEXT_ERROR_MARKER = "failed to initialize the context: ";
+// The refusals llama_init_from_model() makes before it builds a context, each an ERROR line of its own
+// that starts with the function's name: a quantized V cache without flash attention, a ubatch of no tokens
+// for an embedding context, cache types the model does not support, ... (TODO B5). The load reported
+// "could not load model from given file path" alone for them.
+constexpr const char *CONTEXT_REFUSAL_PREFIX = "llama_init_from_model: ";
 constexpr const char *QUANTIZE_ERROR_MARKER = "failed to quantize: ";
 
 // Where the callback forwards every line: common_log (common_log_default_callback), which a load and a
@@ -100,6 +105,11 @@ void llama_log_keeping_the_load_error(enum ggml_log_level level, const char *tex
         if (reason == nullptr && marker == LOAD_ERROR_MARKER) {
             marker = CONTEXT_ERROR_MARKER;
             reason = std::strstr(text, marker);
+            if (reason == nullptr &&
+                std::strncmp(text, CONTEXT_REFUSAL_PREFIX, std::strlen(CONTEXT_REFUSAL_PREFIX)) == 0) {
+                marker = CONTEXT_REFUSAL_PREFIX;
+                reason = text;
+            }
         }
         if (reason != nullptr) {
             std::string kept(reason + std::strlen(marker));

@@ -7434,6 +7434,35 @@ TEST(CApiLoadErrors, AFailedLoadNamesTheLoadersReason) {
     std::filesystem::remove(path, ec);
 }
 
+// A context llama.cpp refuses names llama.cpp's reason (TODO B5): too many sequences, a quantized V cache
+// without flash attention, an embedding context with a ubatch of no tokens (its batch is its ubatch). The
+// last two failed with "could not load model from given file path" alone: llama_init_from_model() logs them
+// under its own name, not as "failed to initialize the context".
+TEST(CApiLoadErrors, AContextLlamaCppRefusesNamesItsReason) {
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-context-refused");
+    ASSERT_FALSE(path.empty());
+    const std::vector<std::pair<std::vector<std::string>, std::string>> cases = {
+        {{"-np", "300"}, "n_seq_max"},
+        {{"-ctv", "q4_0", "-fa", "off"}, "quantized V cache requires flash_attn"},
+        {{"--embedding", "-ub", "0"}, "n_batch and n_ubatch cannot both be zero"},
+        {{"-c", "-1"}, "n_ctx_seq == 0"},
+    };
+    for (const auto &[extra, reason] : cases) {
+        SCOPED_TRACE(extra.front() + " " + extra.at(1));
+        jllama_model *model = load_tiny(path, extra);
+        EXPECT_EQ(model, nullptr);
+        jllama_model_free(model);
+        const std::string error = jllama_last_error();
+        EXPECT_NE(error.find(reason), std::string::npos) << error;
+    }
+    jllama_model *next = load_tiny(path, {});
+    ASSERT_NE(next, nullptr) << jllama_last_error();
+    EXPECT_FALSE(greedy_answer(next).empty());
+    jllama_model_free(next);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
 TEST(CApiLoadErrors, AFailedLoadNamesItsReasonWhileAnotherThreadLoads) {
     // The reason is kept by the process's llama logger. Every load used to run common_init(), which points
     // that logger at common_log_default_callback, and the engine set its own again only at the start of its

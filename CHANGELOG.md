@@ -1512,6 +1512,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A context llama.cpp refuses names its reason** (TODO B5). `llama_init_from_model()` refuses some
+  settings before it builds a context and logs them under its own name -- a quantized V cache without
+  flash attention, a ubatch of no tokens for an embedding context, cache types the model does not take --,
+  which the load reported as "could not load model from given file path" alone. The load appends the
+  reason now, as it did for a context whose constructor threw
+  (`CApiLoadErrors.AContextLlamaCppRefusesNamesItsReason`).
 - **Block drafts fit the draft batch** (TODO B3, `patches/0076`). DFlash, DFlash2, DSpark and LiliCorr
   drafts put one block of the drafter's length per drafting slot into one decode of the draft context,
   ignoring the slot's share of the batch: two slots on `-b 5` ended the process ("failed to add token"),
