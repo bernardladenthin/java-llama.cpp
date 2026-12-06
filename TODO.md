@@ -380,7 +380,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 #### JT -- core Java test suite (agent 28)
 
 - [x] **JT1** bug (CI guard): --min-executed 1800 (publish.yml:3007, java-tests.yml:121) below a run without models (~2330 of 2790); raise to ~2600 or cap skipped. Measured. CLAUDE.md numbers stale.
-- [ ] **JT2** doc/test-gap (comment corrected 2026-11-29; the all-skipped check per class still open, it needs the list of the classes CI skips whole per platform): verify-test-counts.sh check 1 premise wrong (surefire 3 reports @BeforeAll-aborted classes as all skipped, not tests=0); fail classes all-skipped by TestAbortedException except a list.
 - [x] **JT3** test-gap: LlamaParameterProperties never runs (name matches no surefire pattern); asserts toString not toJson. Measured.
 - [x] **JT4** test-gap: testDrySamplingAltersRepetitiveGeneration compares across a cache hit (LlamaModelTest.java:159-188).
 - [x] **JT8** nit: LlamaModelTest.testReRanking dead (@Disabled, no @Test).

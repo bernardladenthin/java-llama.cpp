@@ -3022,9 +3022,10 @@ jobs:
       # Green tests are not the same as tests that ran: every model-gated class stayed silently muted on
       # every test-java-* job for months once. The floor is the sensitive half: measured on run
       # 45555863304 (b12723) the Windows job runs 2770 tests and skips 34 (2736 executed), a run
-      # without the models executes about 2330 -- 2600 lies between them (verify-test-counts.sh).
+      # without the models executes about 2330 -- 2600 lies between them (verify-test-counts.sh). And no
+      # class may skip every test unless .github/skipped-test-classes.txt names it for this OS.
       - name: Verify tests actually ran
-        run: .github/verify-test-counts.sh llama/target/surefire-reports --min-executed 2600
+        run: .github/verify-test-counts.sh llama/target/surefire-reports --min-executed 2600 --skipped-classes .github/skipped-test-classes.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         timeout-minutes: ${{ fromJSON(env.ARTIFACT_TIMEOUT_MINUTES) }}
         if: success()
