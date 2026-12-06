@@ -1537,6 +1537,16 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **The patch applier patches a source tree that is no git checkout of its own below another work
+  tree, and a git setting no longer makes a patched tree look modified** (TODO CM3, CM4). A tree handed in
+  with `FETCHCONTENT_SOURCE_DIR_LLAMA.CPP` below an ignored directory of another repository was answered for
+  by that repository: `git apply` skipped every path and the stamp said applied, so the build compiled the
+  tree unpatched. Git looks no higher than the source tree now. And the stamp's tree fingerprint depended on
+  the git configuration (`diff.noprefix`, `core.abbrev`, `diff.algorithm`, `diff.context`,
+  `status.showUntrackedFiles`), so a setting changed between two configures failed the second as "local
+  modifications that do not match"; the commands pin those settings and leave the abbreviated blob hashes
+  out. The fingerprint changes once with this: an existing build directory whose llama.cpp tree is
+  patched again (a version bump) is configured fresh, as it had to be before.
 - **On Android the loader names the `llama-android` AAR instead of extracting a natives jar** (TODO Ld9). When
   `System.loadLibrary` found no library, it tried the natives jars, whose `libjllama` carries no run path (bionic
   resolves its siblings and the CPU modules by soname in the app's native-library directory), and its error told

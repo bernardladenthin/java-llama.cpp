@@ -1571,10 +1571,18 @@ The fetched llama.cpp source is patched before it compiles, via a generic mechan
   configure — a stale patch can't be silently dropped from a release build). Idempotency comes from
   a **stamp file** (`<llama.cpp-src>/.jllama-patches-applied`, recording the checked-out llama.cpp
   commit plus each patch's SHA-256) combined with git's clean/dirty state, not from per-patch
-  probing: a **clean** source tree means nothing is applied yet (fresh fetch, or a re-checkout after
-  a version bump) so everything is applied forward and the stamp written; a **dirty** tree is
-  already patched, and the reconfigure is a no-op when the stamp matches this exact commit + patch
-  set, or aborts with a "configure into a fresh build directory" message when it does not.
+  probing: a **clean** source tree means nothing is applied yet (a fresh fetch) so everything is
+  applied forward and the stamp written; a **dirty** tree is already patched, and the reconfigure is
+  a no-op when the stamp matches this exact commit + patch set, or aborts with a "configure into a
+  fresh build directory" message when it does not. A version bump in an existing build directory is
+  the second case, not the first: FetchContent's git update stashes the patched files, checks out
+  the new commit and pops them again, so the tree is dirty with the old commit's stamp (TODO CM10).
+  The stamp's tree fingerprint is computed with every git setting pinned that changes what `git diff`
+  / `git status` print (prefixes, abbreviation, algorithm, context, untracked files; TODO CM4), and git
+  looks for a repository no higher than the source tree (`GIT_CEILING_DIRECTORIES`): a tree without a
+  `.git` of its own below another work tree was answered for by the outer repository, and `git apply`
+  applied nothing there while the stamp said applied (TODO CM3). The ctest `configure_checks` holds
+  both (`src/test/cmake/test-configure-checks.cmake`).
   A per-patch `git apply --reverse --check` cannot do this — `--check` never mutates the tree, so an
   earlier patch whose region a later one rewrote (`0006` vs `0007` in
   `tools/server/server.cpp`; until b12014 also `0001`) always reverse-checks as "not applied", and the forward re-apply then

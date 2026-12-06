@@ -48,6 +48,14 @@ if(NOT GIT_EXECUTABLE)
     message(FATAL_ERROR "apply-llama-patches: 'git' not found on PATH (required to apply patches)")
 endif()
 
+# git looks for a repository in LLAMA_SRC and then in every directory above it. A tree that is no checkout of
+# its own -- an unpacked tree handed in with FETCHCONTENT_SOURCE_DIR_LLAMA.CPP below a project's ignored build
+# directory -- was answered for by the outer repository: `rev-parse HEAD` succeeded, the tree counted as clean,
+# `git apply` skipped every path outside the directory it ran in, and the stamp said applied (TODO CM3). Git
+# looks no higher than LLAMA_SRC now; its own .git (a directory or a worktree's file) is still found.
+get_filename_component(_jllama_src_parent "${LLAMA_SRC}/.." ABSOLUTE)
+set(ENV{GIT_CEILING_DIRECTORIES} "${_jllama_src_parent}")
+
 file(GLOB patch_files "${PATCH_DIR}/*.patch" "${PATCH_DIR}/*.diff")
 list(SORT patch_files)
 
@@ -165,9 +173,14 @@ endif()
 # patch added is not detected. Closing that would mean hashing every untracked file's contents;
 # the CI-side .github/verify-patches-applied.sh covers the case that actually matters.
 # ---------------------------------------------------------------------------
+# The commands pin every setting of git's configuration that changes what they print (TODO CM4: the
+# reconfigure of a tree failed as "not matching" once diff.noprefix, core.abbrev, diff.algorithm,
+# diff.context or status.showUntrackedFiles was set in it or globally); the blob hashes of the "index" lines,
+# abbreviated by core.abbrev, are left out -- the diff body carries the content.
 function(compute_tree_fingerprint out_var)
     execute_process(
-        COMMAND "${GIT_EXECUTABLE}" -C "${LLAMA_SRC}" status --porcelain
+        COMMAND "${GIT_EXECUTABLE}" -c core.quotePath=true -C "${LLAMA_SRC}" status --porcelain
+                --untracked-files=normal
         OUTPUT_VARIABLE fp_status
         OUTPUT_STRIP_TRAILING_WHITESPACE
         ERROR_QUIET)
@@ -183,9 +196,12 @@ function(compute_tree_fingerprint out_var)
         endforeach()
     endif()
     execute_process(
-        COMMAND "${GIT_EXECUTABLE}" -C "${LLAMA_SRC}" diff --no-color
+        COMMAND "${GIT_EXECUTABLE}" -c core.quotePath=true -C "${LLAMA_SRC}" diff --no-color --no-ext-diff
+                --no-textconv --no-relative --no-renames --src-prefix=a/ --dst-prefix=b/ --diff-algorithm=myers
+                --indent-heuristic -U3 --inter-hunk-context=0
         OUTPUT_VARIABLE fp_diff
         ERROR_QUIET)
+    string(REGEX REPLACE "(^|\n)index [^\n]*" "\\1" fp_diff "${fp_diff}")
     string(SHA256 fp_hash "${fp_status_filtered}${fp_diff}")
     set(${out_var} "${fp_hash}" PARENT_SCOPE)
 endfunction()
