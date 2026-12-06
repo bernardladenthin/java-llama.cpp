@@ -282,13 +282,15 @@ public final class NativeServer implements AutoCloseable {
     }
 
     /**
-     * Starts the native HTTP server (and its embedded WebUI) on a background thread and returns
-     * immediately. The server binds and begins serving {@code GET /health} before the model finishes
-     * loading; poll {@code /health} for readiness.
+     * Starts the native HTTP server (and its embedded WebUI) on a background thread and returns once it
+     * listens. The server binds and begins serving {@code GET /health} before the model finishes loading;
+     * poll {@code /health} for readiness.
      *
      * @return this server instance (for fluent / try-with-resources use)
      * @throws IllegalStateException if this instance was already started, or another
      *                               {@code NativeServer} is already running in this process
+     * @throws net.ladenthin.llama.exception.LlamaException if the server could not listen (a port another
+     *     program holds; the message names the address), or its arguments are refused
      */
     public NativeServer start() {
         synchronized (lifecycleLock) {
@@ -312,8 +314,8 @@ public final class NativeServer implements AutoCloseable {
     /**
      * Reports whether the native server worker is currently running.
      *
-     * <p>Note: this becomes {@code true} as soon as the worker thread starts, which is before the
-     * socket is necessarily accepting connections — use {@code GET /health} to detect readiness.</p>
+     * <p>Note: this is {@code true} from the moment {@link #start()} returns, when the server listens, which
+     * is before its model has loaded -- use {@code GET /health} to detect readiness.</p>
      *
      * @return {@code true} if the server has been started and its worker has not yet exited
      */

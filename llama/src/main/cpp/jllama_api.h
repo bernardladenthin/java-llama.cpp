@@ -567,8 +567,9 @@ typedef struct jllama_server jllama_server;
 /**
  * Starts the server from llama-server's command line (argv[0] is a program name, any; the rest
  * every llama-server flag, including router mode with `--models-dir`). It loads its own model and
- * returns as soon as the worker thread runs; a model that fails to load ends the worker, which
- * jllama_server_is_running reports.
+ * returns once the server listens -- the HTTP server binds before the model downloads and loads -- or
+ * fails with JLLAMA_STATUS_ERROR naming the address it could not listen on (a port another program
+ * holds); a model that fails to load later ends the worker, which jllama_server_is_running reports.
  */
 JLLAMA_API jllama_status jllama_server_start(int argc, const char *const *argv, jllama_server **out);
 

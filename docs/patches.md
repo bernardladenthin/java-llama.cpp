@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**62 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**63 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -84,6 +84,7 @@ match a binary to this page.
 | 0072 | [`0072-server-a-batch-of-tasks-is-answered-and-cancelled-in-linear-time.patch`](#0072-server-a-batch-of-tasks-is-answered-and-cancelled-in-linear-timepatch) | server : a batch of tasks is answered and cancelled in time in proportion to its size | 2 | 6 |
 | 0073 | [`0073-common-the-counts-of-a-lookup-cache-saturate.patch`](#0073-common-the-counts-of-a-lookup-cache-saturatepatch) | common : the counts of a lookup cache saturate instead of wrapping | 1 | 2 |
 | 0074 | [`0074-llama-fine-tuning-leaves-the-models-context-length-as-it-was.patch`](#0074-llama-fine-tuning-leaves-the-models-context-length-as-it-waspatch) | llama : fine-tuning leaves the model's context length as it was | 2 | 3 |
+| 0075 | [`0075-server-an-embedded-server-reports-when-it-listens.patch`](#0075-server-an-embedded-server-reports-when-it-listenspatch) | server : an embedded server reports when it listens | 1 | 4 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -2484,4 +2485,31 @@ over the 128-position model with a context of 64 and of 0 writes a file whose ll
 
 Drop-check on every bump: read llama_context::opt_init in src/llama-context.cpp -- once it no longer
 writes the model's n_ctx_train, drop the patch.
+```
+
+## 0075-server-an-embedded-server-reports-when-it-listens.patch
+
+**Files (1):** `tools/server/server.cpp`
+
+The patch's own header, verbatim:
+
+```text
+server : an embedded server reports when it listens
+
+llama_server() and llama_server_attach() bind their HTTP port inside the role function and return 1 when
+that fails; an embedding host that starts them on a thread of its own cannot tell a server that listens
+from one that never will until the function returns. jllama_server_start therefore returned OK for a
+server whose port another program held, the server had ended a moment later, and NativeServer's next
+start was refused as "another NativeServer is already running" (TODO N4). The patch adds
+llama_server_set_listening_callback(): after ctx_http.start() succeeds -- in the router, the single-model
+instance (which listens before it downloads and loads its model) and the attach of patches/0007 -- the
+callback gets the listening addresses. native_server_engine.cpp sets it before it starts the worker and
+waits until the server listens or its function returned.
+
+The guard is CApiServer.AServerThatCannotListenFailsItsStartAndTheNextOneStarts in
+src/test/cpp/test_c_api.cpp: a router started on a port another socket listens on fails its start with
+the address, and a start on a free port afterwards succeeds (red without the patch: the start returned OK).
+
+Drop-check on every bump: read the ctx_http.start() calls of tools/server/server.cpp -- once upstream
+reports the listening addresses to an embedding caller, drop the patch and use upstream's way.
 ```

@@ -1503,6 +1503,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A `NativeServer` whose port is taken fails its `start()`** (TODO N4, `patches/0075`). The start returned
+  before the server had bound its port; a port another program held gave a server that ended a moment
+  later, and the next start in the process was refused as "another NativeServer is already running". The
+  start (`jllama_server_start`, `jllama_server_start_attached`, `NativeServer.start()`,
+  `FfmNativeServer`) waits until the server listens now -- before its model loads -- and fails with a
+  `LlamaException` / `JLLAMA_STATUS_ERROR` naming the address otherwise
+  (`CApiServer.AServerThatCannotListenFailsItsStartAndTheNextOneStarts`, `NativeServerTakenPortTest`).
 - **What `configure()` set holds after a wake that an HTTP request made** (TODO P5). A model with an
   idle timeout builds its context again from the load-time parameters when it wakes; the engine applied
   the configured threads and slot similarity again only at its next own call, and from the caller's

@@ -17,9 +17,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 
 namespace jllama::server_engine {
@@ -71,6 +73,59 @@ class live_server_claim {
     bool handed_ = false;
 };
 
+// Whether a starting server listens (patches/0075) or its role function returned first -- a port it
+// could not bind. The start waits for one of the two: it returned OK before the worker had bound anything,
+// and a server whose port another program held had ended a moment later (TODO N4).
+struct listen_wait {
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool listening = false;
+    bool ended = false;
+
+    void listened() {
+        std::lock_guard<std::mutex> lock(mutex);
+        listening = true;
+        changed.notify_all();
+    }
+    void end() {
+        std::lock_guard<std::mutex> lock(mutex);
+        ended = true;
+        changed.notify_all();
+    }
+    // true when the server listens
+    bool wait() {
+        std::unique_lock<std::mutex> lock(mutex);
+        changed.wait(lock, [this]() { return listening || ended; });
+        return listening;
+    }
+};
+
+std::shared_ptr<listen_wait> expect_listening() {
+    auto wait = std::make_shared<listen_wait>();
+    llama_server_set_listening_callback([wait](const std::vector<std::string> &) { wait->listened(); });
+    return wait;
+}
+
+// After the worker started: returns once the server listens; otherwise joins the worker (its role function
+// returned already) and throws with the address it could not listen on.
+void await_listening(native_server *srv, listen_wait &wait) {
+    const bool listening = wait.wait();
+    llama_server_set_listening_callback(nullptr);
+    if (listening) {
+        return;
+    }
+    if (srv->worker.joinable()) {
+        srv->worker.join();
+    }
+    std::string hosts;
+    for (const std::string &host : srv->params->hostnames) {
+        hosts += (hosts.empty() ? "" : ", ") + host + ":" + std::to_string(srv->params->port);
+    }
+    throw std::runtime_error("the server could not listen on " + hosts + " (exit code " +
+                             std::to_string(srv->exit_code.load()) +
+                             "): another program may hold the port, or the host is no address of this machine");
+}
+
 } // namespace
 
 native_server *start(const std::vector<std::string> &argv) {
@@ -93,18 +148,22 @@ native_server *start(const std::vector<std::string> &argv) {
     // 0053); the worker runs on the parameters parsed above, so the argv is parsed once.
     llama_server_set_embedded(true);
     native_server *srv = owned.get();
+    const std::shared_ptr<listen_wait> wait = expect_listening();
     try {
-        srv->worker = std::thread([srv, log_file]() {
+        srv->worker = std::thread([srv, log_file, wait]() {
             srv->exit_code = llama_server_parsed(*srv->params, static_cast<int>(srv->argv.size()), srv->argv.data());
+            wait->end();
             jllama::engine::release_log_file_of_server(log_file);
             srv->finished.store(true);
             live_server_claim::release(srv);
         });
     } catch (...) {
+        llama_server_set_listening_callback(nullptr);
         jllama::engine::release_log_file_of_server(log_file);
         throw;
     }
     claim.hand_to_worker();
+    await_listening(srv, *wait); // a server that did not listen has returned: `owned` deletes it
     return owned.release();
 }
 
@@ -152,20 +211,24 @@ native_server *start_attached(jllama_context *jctx, const std::vector<std::strin
         jllama::engine::release_log_file_of_server(log_file);
         throw jllama_interrupted("the model was interrupted (jllama_model_interrupt): no server attaches to it");
     }
+    const std::shared_ptr<listen_wait> wait = expect_listening();
     try {
-        srv->worker = std::thread([srv, ctx_server, routes, held, log_file]() {
+        srv->worker = std::thread([srv, ctx_server, routes, held, log_file, wait]() {
             srv->exit_code = llama_server_attach_parsed(*srv->params, *ctx_server, *routes);
+            wait->end();
             jllama::engine::release_log_file_of_server(log_file);
             srv->finished.store(true);
             live_server_claim::release(srv);
             release_jllama_context_impl(held);
         });
     } catch (...) {
+        llama_server_set_listening_callback(nullptr);
         release_jllama_context_impl(held);
         jllama::engine::release_log_file_of_server(log_file);
         throw;
     }
     claim.hand_to_worker();
+    await_listening(srv, *wait);
     return owned.release();
 }
 

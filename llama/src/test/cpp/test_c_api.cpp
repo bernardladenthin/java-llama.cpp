@@ -17456,6 +17456,55 @@ TEST(CApiServer, ASingleModelServerWhoseModelFailsToLoadSaysSoOverModelsSseAndEn
     std::filesystem::remove_all(dir, ec);
 }
 
+TEST(CApiServer, AServerThatCannotListenFailsItsStartAndTheNextOneStarts) {
+    // jllama_server_start returned OK before the worker had bound its port: a port another program held
+    // gave a "running" server that had ended already, and NativeServer's next start was refused as
+    // "another NativeServer is already running" (TODO N4). The start waits until the server listens or
+    // ends now, and fails with the address when it ends.
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / ("jllama-c-api-taken-port-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir / "models");
+    const std::string models_dir = (dir / "models").string();
+    httplib::Server taken;
+#ifdef _WIN32
+    // without SO_EXCLUSIVEADDRUSE Windows lets a socket with SO_REUSEADDR bind a port an active listener holds
+    taken.set_socket_options([](socket_t sock) {
+        BOOL exclusive = TRUE;
+        setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char *>(&exclusive),
+                   sizeof(exclusive));
+    });
+#endif
+    const int port = taken.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port, 0);
+    std::thread listening([&taken]() { taken.listen_after_bind(); });
+    taken.wait_until_ready();
+    const std::string port_text = std::to_string(port);
+    const char *argv[] = {"llama-server",    "--host",       "127.0.0.1",       "--port",
+                          port_text.c_str(), "--models-dir", models_dir.c_str()};
+    jllama_server *server = nullptr;
+    const jllama_status status = jllama_server_start(7, argv, &server);
+    EXPECT_EQ(status, JLLAMA_STATUS_ERROR) << "a server that could not bind its port was reported as started";
+    EXPECT_EQ(server, nullptr);
+    EXPECT_NE(std::string(jllama_last_error()).find("127.0.0.1:" + port_text), std::string::npos)
+        << jllama_last_error();
+    if (server != nullptr) {
+        jllama_server_stop(server);
+    }
+    taken.stop();
+    listening.join();
+
+    // the next start is not refused as a second server
+    const std::string free_port = std::to_string(free_loopback_port());
+    const char *next_argv[] = {"llama-server",    "--host",       "127.0.0.1",       "--port",
+                               free_port.c_str(), "--models-dir", models_dir.c_str()};
+    jllama_server *next = nullptr;
+    ASSERT_EQ(jllama_server_start(7, next_argv, &next), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_TRUE(jllama_server_is_running(next));
+    EXPECT_EQ(jllama_server_stop(next), JLLAMA_STATUS_OK) << jllama_last_error();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 TEST(CApiServer, TheExitCodeIsMinusOneWhileTheServerRunsAndForNull) {
     EXPECT_EQ(jllama_server_exit_code(nullptr), -1);
     const std::filesystem::path dir =
