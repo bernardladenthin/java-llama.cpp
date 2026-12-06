@@ -384,6 +384,57 @@ TEST_F(CApi, StreamingDeliversChunksUntilStopAndReleasesTheTask) {
     EXPECT_EQ(jllama_task_release(model_, task), JLLAMA_STATUS_OK); // unknown ids are ignored
 }
 
+TEST_F(CApi, AStreamRequestStreamsWhateverTheBodySaysAboutStream) {
+    // TODO CT6: the stream requests took the body's "stream" as it was, and the server streams only when
+    // it is true: a body without it (or with false) gave one envelope with the whole answer -- a
+    // chat.completion object where every other envelope holds chunks. Each stream request streams now,
+    // as jllama_completions_oai_stream_request always did; a chat envelope's data is an array of chunks
+    // (empty when a token adds nothing to the message, e.g. an incomplete UTF-8 character).
+    for (const char *stream : {"", R"(,"stream":false)", R"(,"stream":true)"}) {
+        const std::string chat =
+            std::string(R"({"messages":[{"role":"user","content":"Hi"}],"max_tokens":3,"temperature":0)") + stream +
+            "}";
+        int task = -1;
+        ASSERT_EQ(jllama_chat_completions_stream_request(model_, chat.c_str(), &task), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        int envelopes = 0;
+        bool stop = false;
+        for (int i = 0; i < 20 && !stop; ++i) {
+            Owned envelope;
+            ASSERT_EQ(jllama_chat_completions_stream_receive(model_, task, &envelope.s, &stop), JLLAMA_STATUS_OK)
+                << jllama_last_error();
+            const json data = json::parse(envelope.str()).at("data");
+            EXPECT_TRUE(data.is_array()) << stream << ": " << data.dump();
+            for (const json &chunk : data) {
+                EXPECT_EQ(chunk.value("object", ""), "chat.completion.chunk") << stream;
+            }
+            ++envelopes;
+        }
+        EXPECT_TRUE(stop) << stream;
+        EXPECT_GE(envelopes, 2) << stream << ": the answer arrived as one envelope";
+
+        for (const bool templated : {true, false}) {
+            const std::string body =
+                templated ? chat : std::string(R"({"prompt":"Hi","n_predict":3,"temperature":0)") + stream + "}";
+            ASSERT_EQ(templated ? jllama_chat_completions_request(model_, body.c_str(), &task)
+                                : jllama_completions_stream_request(model_, body.c_str(), &task),
+                      JLLAMA_STATUS_OK)
+                << jllama_last_error();
+            int results = 0;
+            stop = false;
+            for (int i = 0; i < 20 && !stop; ++i) {
+                Owned payload;
+                ASSERT_EQ(jllama_completions_stream_receive(model_, task, &payload.s, &stop), JLLAMA_STATUS_OK)
+                    << jllama_last_error();
+                ++results;
+            }
+            EXPECT_TRUE(stop);
+            EXPECT_GE(results, 2) << stream << (templated ? " (chat, raw results)" : " (raw completion)")
+                                  << ": the answer arrived as one result";
+        }
+    }
+}
+
 TEST_F(CApi, AReleasedStreamingTaskIsGone) {
     const char *request =
         R"({"messages":[{"role":"user","content":"Hi"}],"max_tokens":3,"temperature":0,"stream":true})";

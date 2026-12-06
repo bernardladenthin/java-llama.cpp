@@ -244,8 +244,8 @@ JLLAMA_API void jllama_model_interrupt(jllama_model *model);
 JLLAMA_API jllama_status jllama_chat_completions(jllama_model *model, const char *request_json, char **response_json);
 
 /**
- * Starts a streaming OpenAI chat completion (`"stream": true` in the body makes the server emit
- * chat.completion.chunk deltas) and returns its task id in *task_id (-1 when the call fails, as for
+ * Starts a streaming OpenAI chat completion (chat.completion.chunk deltas, whatever the body's
+ * `"stream"` says) and returns its task id in *task_id (-1 when the call fails, as for
  * every function below that returns a task id; ids start at 0). Receive with
  * jllama_chat_completions_stream_receive until it reports stop; a task not received to its end is
  * released with jllama_task_release. "n" > 1 is JLLAMA_STATUS_INVALID_REQUEST, as for
@@ -256,9 +256,10 @@ JLLAMA_API jllama_status jllama_chat_completions_stream_request(jllama_model *mo
 
 /**
  * The next event of a streaming task (a chat one, or one from jllama_completions_oai_stream_request),
- * blocking until one is available: *envelope_json is
- * `{"data": <chunk object, or the array of final chunks>, "stop": <bool>}` (jllama_string_free),
- * *stop is the same flag. After stop the task is released. JLLAMA_STATUS_ERROR with "Task not
+ * blocking until one is available: *envelope_json is `{"data": <array of chunks>, "stop": <bool>}`
+ * (jllama_string_free), *stop is the same flag. A chat task's array may be empty (a token that adds
+ * nothing to the message yet, such as the first byte of a character of several); its first array
+ * opens the assistant message, its last carries finish_reason and usage. After stop the task is released. JLLAMA_STATUS_ERROR with "Task not
  * found" for an unknown or already released id. A task is received on one thread at a time: a receive
  * of a task another thread is receiving is JLLAMA_STATUS_ERROR.
  */
@@ -354,9 +355,9 @@ JLLAMA_API jllama_status jllama_completions_oai_stream_request(jllama_model *mod
 JLLAMA_API jllama_status jllama_infill(jllama_model *model, const char *request_json, char **response_json);
 
 /**
- * Starts a raw streaming completion (`"stream": true`; an infill one when the body carries
- * `input_prefix`/`input_suffix`, a templated one when it carries `messages`, both prepared as for
- * jllama_completions) and returns its task id; receive with
+ * Starts a raw streaming completion (it streams whatever the body's `"stream"` says; an infill
+ * one when the body carries `input_prefix`/`input_suffix`, a templated one when it carries
+ * `messages`, both prepared as for jllama_completions) and returns its task id; receive with
  * jllama_completions_stream_receive. One prompt and one completion, as for jllama_completions.
  */
 JLLAMA_API jllama_status jllama_completions_stream_request(jllama_model *model, const char *request_json, int *task_id);

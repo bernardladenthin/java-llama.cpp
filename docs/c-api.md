@@ -39,7 +39,7 @@ Every operation of `LlamaModel` and `LlamaQuantizer` is in it (the roadmap's "B.
 | `jllama_model_load_video()` | `jllama_model_load()` with a `jllama_video_decoder` of the application: the videos of the model's requests are then decoded by its functions (`open`, `read_frame`, `close`; optional `start`, `read_audio`, `release`) and not by the `ffmpeg` program -- for hosts that cannot run one. Its first field, `struct_size`, is `sizeof(jllama_video_decoder)` of the caller's header (the library reads no further, so later fields can be appended). Called on a thread of the library, not the caller's |
 | `jllama_model_meta()` | the model's metadata object (vocab, context, modalities, the `capabilities` `chat` / `audio_gen` / `audio_stream` llama.cpp derives from the loaded projector, the `media_marker` a raw multimodal prompt places, chat template, the GGUF key/value map) |
 | `jllama_chat_completions()` | one OpenAI chat completion, blocking |
-| `jllama_chat_completions_stream_request()` / `_receive()` / `jllama_task_release()` | a streamed one: a task id, then one `{"data": <chunk>, "stop": <bool>}` envelope per call until `stop` |
+| `jllama_chat_completions_stream_request()` / `_receive()` / `jllama_task_release()` | a streamed one (whatever the body's `"stream"` says): a task id, then one `{"data": [<chunk>, ...], "stop": <bool>}` envelope per call until `stop`; an envelope's array may be empty (a token that adds nothing to the message yet) |
 | `jllama_chat_completions_request()` | a streamed chat completion whose results are llama.cpp's raw result objects (received with `jllama_completions_stream_receive`) |
 | `jllama_completions()`, `jllama_completions_oai()`, `jllama_infill()` | a raw `/completion` (an infill one when the body has the infill fields, the chat template rendered into the prompt when it has `messages`, with the template's own stop strings and, for a template with thinking tags, `reasoning_budget_tokens` kept to those tags as on the chat paths, the tokens the template preserves rendered as text beside the request's own `preserved_tokens`; without `messages` the request names the budget's tags itself, and a missing `reasoning_budget_message` is the server's default as on the chat paths, so the first end tag is forced; a chat field it cannot apply beside them -- `response_format`, `tools`, `tool_choice`, `parallel_tool_calls`, `top_logprobs`, `thinking_budget_tokens` -- is `JLLAMA_STATUS_INVALID_REQUEST`), an OpenAI `/v1/completions`, a fill-in-the-middle request, blocking |
 | `jllama_completions_oai_stream_request()` | a streamed OpenAI `/v1/completions` (the body as for `jllama_completions_oai()`), received with `jllama_chat_completions_stream_receive()`: `text_completion` chunks, the last with `usage` |
@@ -170,7 +170,7 @@ const char *request = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]
 if (jllama_chat_completions_stream_request(model, request, &task) == JLLAMA_STATUS_OK) {
     bool stop = false;
     while (!stop) {
-        char *envelope = NULL; /* {"data": <chunk or [chunks]>, "stop": <bool>} */
+        char *envelope = NULL; /* {"data": [<chunk>, ...], "stop": <bool>} */
         if (jllama_chat_completions_stream_receive(model, task, &envelope, &stop) != JLLAMA_STATUS_OK) {
             fprintf(stderr, "%s\n", jllama_last_error());
             jllama_task_release(model, task); /* a task not received to its end is released by hand */

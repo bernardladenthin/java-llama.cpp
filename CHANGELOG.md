@@ -1542,6 +1542,14 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A C API stream request streams whatever the body says about `"stream"`.**
+  `jllama_chat_completions_stream_request`, `jllama_chat_completions_request` and
+  `jllama_completions_stream_request` took the body's flag as it was, and the server streams only when it
+  is true: a body without it gave one envelope holding the whole answer -- a `chat.completion` object where
+  every other envelope holds an array of chunks (TODO CT6). They stream now, as
+  `jllama_completions_oai_stream_request` always did; the header and `docs/c-api.md` say that a chat
+  envelope's `data` is an array of chunks, which may be empty. `CApi.AStreamRequestStreamsWhateverTheBodySaysAboutStream`
+  (no `stream`, `false`, `true` on the three requests; red before).
 - **A raw multimodal prompt in an array of one is that prompt** (TODO MM5): `"prompt": [{"prompt_string":
   ..., "multimodal_data": [...]}]` was tokenized without the projector and refused as if the model had
   none. It is the object's prompt now, and an array of several prompts is refused naming the count, as

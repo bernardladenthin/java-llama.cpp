@@ -1667,6 +1667,9 @@ int chat_completions_stream_request(jllama_context *jctx, const std::string &bod
     std::vector<raw_buffer> files;
     common_chat_session session;
     json data = parse_oai_chat_params(jctx, body, files, session);
+    // A stream request streams whatever the body says about "stream" (TODO CT6): the server sends partial
+    // results only for a task whose params say so, and without it the one envelope held the whole answer.
+    data["stream"] = true;
     return streaming_request(jctx, data, SERVER_TASK_TYPE_COMPLETION,
                              oai_chunks ? TASK_RESPONSE_TYPE_OAI_CHAT : TASK_RESPONSE_TYPE_NONE, std::move(files),
                              session);
@@ -2036,6 +2039,7 @@ int completions_stream_request(jllama_context *jctx, const std::string &body_tex
     std::vector<raw_buffer> files;
     raw_chat_sampling raw_chat;
     const server_task_type type = prepare_raw_completion(jctx, data, files, raw_chat);
+    data["stream"] = true; // as for a chat stream (TODO CT6)
     return streaming_request(jctx, data, type, TASK_RESPONSE_TYPE_NONE, std::move(files), {}, raw_chat);
 }
 
