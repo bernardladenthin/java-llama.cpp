@@ -220,13 +220,17 @@ TEST(RpcBuild, RpcBackendIsCompiledIn) { EXPECT_TRUE(llama_supports_rpc()); }
 namespace {
 
 // Whether something accepts connections on 127.0.0.1:port. A second bind is no test of that on Windows,
-// where ggml-rpc's SO_REUSEADDR lets a socket bind a port another socket listens on.
+// where ggml-rpc's SO_REUSEADDR lets a socket bind a port another socket listens on. A connect that times
+// out is no server either: Windows retries a refused loopback connect for about two seconds, longer than
+// the probe waits, and counting the timeout as a server took every port of the range there (the RPC
+// loopback tests of the Windows C++ job, Publish run 47704224925).
 bool accepts_connections(int port) {
     httplib::Client probe("127.0.0.1", port);
     probe.set_connection_timeout(1, 0);
     probe.set_read_timeout(1, 0);
     const auto result = probe.Get("/");
-    return result || result.error() != httplib::Error::Connection;
+    return result ||
+           (result.error() != httplib::Error::Connection && result.error() != httplib::Error::ConnectionTimeout);
 }
 
 // Runs ggml's blocking RPC server on a thread of its own, on the first free port of a small range
