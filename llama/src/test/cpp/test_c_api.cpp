@@ -19582,6 +19582,82 @@ TEST(CApiNgramCache, ALookupCacheThatCannotBeReadDoesNotEndTheProcess) {
     std::filesystem::remove(path, ec);
 }
 
+// A dynamic lookup cache whose counts are at INT32_MAX: the counts of the next run were added to them when
+// the model was freed, the sum wrapped to a negative count, and the save asserted on it
+// (GGML_ASSERT(count > 0) in common_ngram_cache_save), ending the process (TODO M7). The counts saturate.
+TEST(CApiNgramCache, ADynamicCacheWhoseCountsAreAtTheLimitIsSavedAgain) {
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-ngram-limit");
+    ASSERT_FALSE(path.empty());
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-ngram-limit");
+    const auto dynamic = dir / "dynamic.bin";
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    EXPECT_EXIT(
+        {
+            std::thread([]() {
+                std::this_thread::sleep_for(std::chrono::seconds(120));
+                std::fprintf(stderr, "the scenario did not end\n");
+                std::_Exit(5);
+            }).detach();
+            const auto run = [&]() {
+                jllama_model *model = load_tiny(path, {"--spec-type", "ngram-cache", "-lcd", dynamic.string()});
+                if (model == nullptr) {
+                    std::fprintf(stderr, "load: %s\n", jllama_last_error());
+                    std::_Exit(2);
+                }
+                greedy_answer(model, 16);
+                jllama_model_free(model); // merges this run's n-grams into the dynamic cache and saves it
+            };
+            run();
+            // every count of the saved cache set to the limit: per n-gram 16 bytes, a count of tokens, and
+            // per token its id and its count
+            std::string bytes;
+            {
+                std::ifstream in(dynamic, std::ios::binary);
+                bytes.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            }
+            size_t counts = 0;
+            for (size_t at = 0; at + 20 <= bytes.size();) {
+                int32_t ntokens = 0;
+                std::memcpy(&ntokens, bytes.data() + at + 16, sizeof(ntokens));
+                at += 20;
+                for (int32_t i = 0; i < ntokens; ++i, at += 8) {
+                    const int32_t limit = INT32_MAX;
+                    std::memcpy(&bytes[at + 4], &limit, sizeof(limit));
+                    ++counts;
+                }
+            }
+            if (counts == 0) {
+                std::fprintf(stderr, "the first run saved no n-gram\n");
+                std::_Exit(3);
+            }
+            {
+                std::ofstream out(dynamic, std::ios::binary | std::ios::trunc);
+                out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+            }
+            run(); // the same answer: the same n-grams, whose counts are added to the limit
+            std::ifstream in(dynamic, std::ios::binary);
+            const std::string saved((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            for (size_t at = 0; at + 20 <= saved.size();) {
+                int32_t ntokens = 0;
+                std::memcpy(&ntokens, saved.data() + at + 16, sizeof(ntokens));
+                at += 20;
+                for (int32_t i = 0; i < ntokens; ++i, at += 8) {
+                    int32_t count = 0;
+                    std::memcpy(&count, saved.data() + at + 4, sizeof(count));
+                    if (count <= 0) {
+                        std::fprintf(stderr, "a count of %d was saved\n", count);
+                        std::_Exit(4);
+                    }
+                }
+            }
+            std::_Exit(0);
+        },
+        ::testing::ExitedWithCode(0), "");
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::remove(path, ec);
+}
+
 TEST(CApiControlVector, ADirectionOnTheMtpBlockIsRefused) {
     // llama.cpp loads a control vector for llama_model_n_layer() layers, the blocks without the
     // multi-token-prediction ones after them; the engine's refusal counted <arch>.block_count, so a

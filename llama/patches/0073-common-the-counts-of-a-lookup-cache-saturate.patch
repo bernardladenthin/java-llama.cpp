@@ -1,0 +1,42 @@
+common : the counts of a lookup cache saturate instead of wrapping
+
+The n-gram lookup cache of --spec-type ngram-cache counts how often a token followed an n-gram in an
+int32_t. When a model is freed, the counts of its run are added to those of the dynamic cache (-lcd)
+and the cache is saved; a cache whose counts were at INT32_MAX -- one used for long enough, or a file
+written that way -- wrapped to a negative sum, and common_ngram_cache_save() asserts that every count is
+positive (GGML_ASSERT(count > 0)): the process ended when the model was freed. The sum in
+common_ngram_cache_merge() and the increment in common_ngram_cache_update() saturate at INT32_MAX.
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiNgramCache.ADynamicCacheWhoseCountsAreAtTheLimitIsSavedAgain
+(a death-test child: a run saves its cache, every count is set to INT32_MAX, the same run again frees
+the model and saves; an abort without the patch, every count positive with it).
+
+Drop-check on every bump: read common_ngram_cache_merge() and common_ngram_cache_update() in
+common/ngram-cache.cpp -- once neither can wrap a count, drop the patch and keep the test.
+
+diff --git a/common/ngram-cache.cpp b/common/ngram-cache.cpp
+--- a/common/ngram-cache.cpp
++++ b/common/ngram-cache.cpp
+@@ -34,7 +34,8 @@
+                 common_ngram_cache_part::iterator token_count_it = part_it->second.find(token);
+                 if (token_count_it == part_it->second.end()) {
+                     part_it->second.emplace(token, 1);
+-                } else {
++                } else if (token_count_it->second < INT32_MAX) {
++                    // saturates: a wrapped count is negative, and the save asserts on it
+                     token_count_it->second++;
+                 }
+             }
+@@ -304,7 +305,11 @@
+                 continue;
+             }
+ 
+-            token_count_merged_it->second += count;
++            // saturates: counts loaded from a cache may be at the limit already, and a wrapped sum is
++            // negative, which the save asserts on (the process ended when the model was freed)
++            token_count_merged_it->second = token_count_merged_it->second > INT32_MAX - count
++                                                ? INT32_MAX
++                                                : token_count_merged_it->second + count;
+         }
+     }
+ }

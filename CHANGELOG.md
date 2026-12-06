@@ -1496,6 +1496,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A lookup cache whose counts reach the limit is saved again** (`--spec-type ngram-cache` with
+  `-lcd`): a count at `INT32_MAX` wrapped when the run's counts were added at the model's free, and the
+  save asserted on the negative count, ending the process. `patches/0073` saturates the counts.
 - **A second model naming the same `--log-file` goes on in it instead of emptying it**, and a log file
   that cannot be opened for writing fails the load naming it (it was ignored, and the model ran without
   the log asked for).

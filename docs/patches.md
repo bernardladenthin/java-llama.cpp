@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**60 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**61 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -82,6 +82,7 @@ match a binary to this page.
 | 0070 | [`0070-ggml-rpc-the-clients-handshake-has-a-deadline.patch`](#0070-ggml-rpc-the-clients-handshake-has-a-deadlinepatch) | ggml-rpc : the client's handshake has a deadline | 3 | 5 |
 | 0071 | [`0071-server-a-model-that-cannot-be-loaded-again-after-sleeping-keeps-the-server-asleep.patch`](#0071-server-a-model-that-cannot-be-loaded-again-after-sleeping-keeps-the-server-asleeppatch) | server : a model that cannot be loaded again after sleeping keeps the server asleep, not the process down | 3 | 6 |
 | 0072 | [`0072-server-a-batch-of-tasks-is-answered-and-cancelled-in-linear-time.patch`](#0072-server-a-batch-of-tasks-is-answered-and-cancelled-in-linear-timepatch) | server : a batch of tasks is answered and cancelled in time in proportion to its size | 2 | 6 |
+| 0073 | [`0073-common-the-counts-of-a-lookup-cache-saturate.patch`](#0073-common-the-counts-of-a-lookup-cache-saturatepatch) | common : the counts of a lookup cache saturate instead of wrapping | 1 | 2 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -2404,4 +2405,28 @@ batched removal, which stop() relied on).
 Drop-check on every bump: read server_response::send(), server_queue::post(std::vector<server_task> &&)
 and server_response_reader::stop() in tools/server/server-queue.cpp -- once send() looks the task up and a
 batch of cancels is removed in one pass, drop the patch and keep the tests.
+```
+
+## 0073-common-the-counts-of-a-lookup-cache-saturate.patch
+
+**Files (1):** `common/ngram-cache.cpp`
+
+The patch's own header, verbatim:
+
+```text
+common : the counts of a lookup cache saturate instead of wrapping
+
+The n-gram lookup cache of --spec-type ngram-cache counts how often a token followed an n-gram in an
+int32_t. When a model is freed, the counts of its run are added to those of the dynamic cache (-lcd)
+and the cache is saved; a cache whose counts were at INT32_MAX -- one used for long enough, or a file
+written that way -- wrapped to a negative sum, and common_ngram_cache_save() asserts that every count is
+positive (GGML_ASSERT(count > 0)): the process ended when the model was freed. The sum in
+common_ngram_cache_merge() and the increment in common_ngram_cache_update() saturate at INT32_MAX.
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiNgramCache.ADynamicCacheWhoseCountsAreAtTheLimitIsSavedAgain
+(a death-test child: a run saves its cache, every count is set to INT32_MAX, the same run again frees
+the model and saves; an abort without the patch, every count positive with it).
+
+Drop-check on every bump: read common_ngram_cache_merge() and common_ngram_cache_update() in
+common/ngram-cache.cpp -- once neither can wrap a count, drop the patch and keep the test.
 ```
