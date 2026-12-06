@@ -8974,13 +8974,15 @@ struct AttachedServer {
                   JLLAMA_STATUS_OK)
             << jllama_last_error();
         httplib::Client client("127.0.0.1", port);
-        for (int i = 0; i < 100; i++) {
+        bool healthy = false;
+        for (int i = 0; i < 100 && !healthy; i++) {
             const auto health = client.Get("/health");
-            if (health && health->status == 200) {
-                break;
+            healthy = health && health->status == 200;
+            if (!healthy) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
+        EXPECT_TRUE(healthy) << "the attached server did not answer /health on port " << port;
     }
     ~AttachedServer() {
         if (server != nullptr) {
@@ -9169,12 +9171,34 @@ TEST(CApiServer, TheAttachedServerReportsTheUiAgentModeOfTheModel) {
 }
 
 TEST_F(CApi, TheAttachedServerServesTheModelAndLeavesItUsable) {
-    const char *argv[] = {"llama-server", "--host", "127.0.0.1", "--port", "0"};
+    httplib::Server probe;
+    const int port = probe.bind_to_any_port("127.0.0.1");
+    std::thread probe_listener([&probe]() { probe.listen_after_bind(); });
+    probe.wait_until_ready();
+    probe.stop();
+    probe_listener.join();
+    const std::string port_text = std::to_string(port);
+    const char *argv[] = {"llama-server", "--host", "127.0.0.1", "--port", port_text.c_str()};
     jllama_server *server = nullptr;
     ASSERT_EQ(jllama_server_start_attached(model_, 5, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
     ASSERT_NE(server, nullptr);
     EXPECT_TRUE(jllama_server_is_running(server));
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    // the HTTP frontend serves the model (until 2026-12-06 this test bound port 0 and sent nothing)
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(std::chrono::seconds(60));
+    bool healthy = false;
+    for (int i = 0; i < 100 && !healthy; i++) {
+        const auto health = client.Get("/health");
+        healthy = health && health->status == 200;
+        if (!healthy) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
+    ASSERT_TRUE(healthy) << "the attached server did not answer /health";
+    const auto answer = client.Post("/v1/chat/completions", CHAT_REQUEST, "application/json");
+    ASSERT_TRUE(answer) << httplib::to_string(answer.error());
+    EXPECT_EQ(answer->status, 200) << answer->body;
+    EXPECT_EQ(json::parse(answer->body).at("object").get<std::string>(), "chat.completion") << answer->body;
     // The model answers while the frontend is attached to it.
     Owned during;
     EXPECT_EQ(jllama_chat_completions(model_, CHAT_REQUEST, &during.s), JLLAMA_STATUS_OK) << jllama_last_error();

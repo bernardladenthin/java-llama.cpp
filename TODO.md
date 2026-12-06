@@ -396,8 +396,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [x] **X1-7** test-gap (F272 rule): 2478 ARawCompletionWithMessagesRendersTheTemplatesSpecialTagsAsText compares 2nd/3rd requests across a cache hit without reuse assertion. Done 2026-11-30: the raw blocking answer and the stream must both take all of the prompt but its last token from the slot (`cache_n` prompt - 1, `prompt_n` 1) before their texts are compared.
 - [x] **X1-8** test-gap: Domyn restore (5427-5432) compares text without equal prompt_n. Done 2026-11-30: measured, the third answer evaluates one prompt token and the one after the restore two (from a checkpoint); the text is compared between two restores of one split now, the first token's probabilities with the third within 1e-3, and the load has `--cache-ram 0`.
 - [ ] **X1-9** nit: slot0.bin in the cwd asserted/removed (1281, 1311, 1398); ASSERTs before free/remove leak.
-- [ ] **X1-12** test-gap: TheAttachedServerServesTheModelAndLeavesItUsable (6953) never sends HTTP (--port 0).
-- [ ] **X1-13** nit: free-port probe race; AttachedServer ctor does not assert /health (6802-6826, 6178, 6719).
+- [ ] **X1-13** nit: free-port probe race (a port found free can be taken before the server binds it). The /health half done 2026-12-06: `AttachedServer` asserts that its server answers.
 - [ ] **X1-14** nit: CApiLoadModes dio arm tests nothing on macOS (666-698); assert the direct-I/O log line where supported.
 
 #### CI -- workflows, .github scripts, buildcheck (agent 23)
