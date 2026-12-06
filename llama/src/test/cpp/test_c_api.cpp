@@ -14128,11 +14128,15 @@ namespace {
 struct quantize_report {
     std::vector<float> fractions;
     int stop_at_call = -1; // the call (0-based) that returns false; -1: none
+    // returns false at the report of 1 instead: how many reports come before it depends on the time the
+    // run takes (one every 100 ms), which differs between two runs under qemu
+    bool stop_at_one = false;
     std::chrono::steady_clock::time_point stopped_at{};
     static bool callback(float fraction, void *user) {
         auto *self = static_cast<quantize_report *>(user);
         self->fractions.push_back(fraction);
-        if (static_cast<int>(self->fractions.size()) - 1 == self->stop_at_call) {
+        if (static_cast<int>(self->fractions.size()) - 1 == self->stop_at_call ||
+            (self->stop_at_one && fraction == 1.0f)) {
             self->stopped_at = std::chrono::steady_clock::now();
             return false;
         }
@@ -14176,7 +14180,7 @@ TEST_F(CApiEnumSweep, AWatchedQuantizationReportsUpToOneAndAFalseStopsIt) {
     jllama_model_free(model);
 
     const std::string old_text = "the file that was there";
-    for (const int stop_at : {0, -2}) { // the first call, the last one (1: the file is complete)
+    for (const int stop_at : {0, 1}) { // the first report (0), the last one (1: the file is complete)
         SCOPED_TRACE("stop at " + std::to_string(stop_at));
         {
             std::ofstream old(out, std::ios::binary | std::ios::trunc);
@@ -14186,14 +14190,20 @@ TEST_F(CApiEnumSweep, AWatchedQuantizationReportsUpToOneAndAFalseStopsIt) {
         if (stop_at == 0) {
             stopping.stop_at_call = 0;
         } else {
-            stopping.stop_at_call = static_cast<int>(report.fractions.size()) - 1;
+            stopping.stop_at_one = true;
         }
         EXPECT_EQ(jllama_quantize_watched(path_.c_str(), out.c_str(), 7, 1, false, nullptr, quantize_report::callback,
                                           &stopping),
                   JLLAMA_STATUS_INTERRUPTED);
         EXPECT_NE(std::string(jllama_last_error()).find("cancelled"), std::string::npos) << jllama_last_error();
-        EXPECT_EQ(static_cast<int>(stopping.fractions.size()), stopping.stop_at_call + 1)
-            << "no report after the false";
+        ASSERT_FALSE(stopping.fractions.empty());
+        if (stop_at == 0) {
+            EXPECT_EQ(stopping.fractions.size(), 1u) << "no report after the false";
+        } else {
+            // the false was the last report: the first 1 is the last value
+            const auto first_one = std::find(stopping.fractions.begin(), stopping.fractions.end(), 1.0f);
+            EXPECT_EQ(first_one + 1, stopping.fractions.end()) << "no report after the false";
+        }
         EXPECT_TRUE(only_the_old_file(out, old_text));
     }
     // a null callback is jllama_quantize_imatrix()
