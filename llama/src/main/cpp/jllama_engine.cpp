@@ -1387,6 +1387,25 @@ void populate_completion_task(server_task &task, jllama_context *jctx,
     // CLI fields carry it to the worker, which tokenizes it with the projector as the chat paths do.
     // Tokenized here without one, it was refused as if the model had no projector.
     const json *prompt_field = data.contains("prompt") ? &data.at("prompt") : nullptr;
+    // "prompt" may be an array of prompts (upstream's tokenize_input_prompts): an array of one multimodal
+    // object is that object's prompt, and several are refused below as every request of several prompts
+    // is; tokenized without the projector, an array of one was refused as if the model had none (TODO MM5)
+    if (prompt_field != nullptr && prompt_field->is_array()) {
+        size_t multimodal_prompts = 0;
+        for (const auto &entry : *prompt_field) {
+            if (entry.is_object() && entry.contains("prompt_string") && entry.contains("multimodal_data")) {
+                ++multimodal_prompts;
+            }
+        }
+        if (multimodal_prompts > 0 && prompt_field->size() > 1) {
+            throw jllama_invalid_request("a request takes one prompt, this one has " +
+                                         std::to_string(prompt_field->size()) +
+                                         " prompts; send them as separate requests");
+        }
+        if (multimodal_prompts == 1) {
+            prompt_field = &prompt_field->at(static_cast<size_t>(0));
+        }
+    }
     if (files.empty() && prompt_field != nullptr && prompt_field->is_object() &&
         prompt_field->contains("prompt_string") && prompt_field->contains("multimodal_data")) {
         const json &prompt = *prompt_field;

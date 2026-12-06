@@ -1537,6 +1537,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A raw multimodal prompt in an array of one is that prompt** (TODO MM5): `"prompt": [{"prompt_string":
+  ..., "multimodal_data": [...]}]` was tokenized without the projector and refused as if the model had
+  none. It is the object's prompt now, and an array of several prompts is refused naming the count, as
+  every request of several prompts is (`CApiVision.AMultimodalPromptInAnArrayOfOneIsTheSamePrompt`, red
+  before).
 - **`NativeServer.start()` on Android says why it cannot run** (TODO A11): the Android library is built
   without llama.cpp's server, and a start failed with a raw `UnsatisfiedLinkError`. It throws a
   `LlamaException` naming Android before the library is touched (`NativeServerLifecycleTest`, red

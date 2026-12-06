@@ -1711,6 +1711,31 @@ TEST_F(CApiVision, ARawCompletionTakesUpstreamsMultimodalPromptObject) {
     EXPECT_EQ(json::parse(oai.str()).at("usage").at("prompt_tokens").get<int>(), text_tokens + 4) << oai.str();
 }
 
+TEST_F(CApiVision, AMultimodalPromptInAnArrayOfOneIsTheSamePrompt) {
+    // TODO MM5: upstream's "prompt" may be an array of prompts, each a string, tokens or the multimodal
+    // object; an array of one object was tokenized without the projector and refused as "model does not
+    // support multimodal requests". It is the object's prompt, and an array of several prompts is
+    // refused as every request of several prompts is.
+    const std::string marker = media_marker();
+    ASSERT_FALSE(marker.empty());
+    json request = json::parse(multimodal_prompt_request("look " + marker + " now", 1, "n_predict"));
+    Owned object_form;
+    ASSERT_EQ(jllama_completions(model_, request.dump().c_str(), &object_form.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const json prompt = request.at("prompt");
+    request["prompt"] = json::array({prompt});
+    Owned array_form;
+    ASSERT_EQ(jllama_completions(model_, request.dump().c_str(), &array_form.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(json::parse(array_form.str()).at("tokens_evaluated").get<int>(),
+              json::parse(object_form.str()).at("tokens_evaluated").get<int>());
+
+    request["prompt"] = json::array({prompt, prompt});
+    Owned several;
+    EXPECT_EQ(jllama_completions(model_, request.dump().c_str(), &several.s), JLLAMA_STATUS_INVALID_REQUEST);
+    EXPECT_NE(std::string(jllama_last_error()).find("one prompt"), std::string::npos) << jllama_last_error();
+}
+
 TEST_F(CApiVision, AMultimodalPromptWhoseMarkersDoNotMatchItsImagesIsRefused) {
     const std::string marker = media_marker();
     ASSERT_FALSE(marker.empty());
