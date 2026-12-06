@@ -425,9 +425,11 @@ typedef enum jllama_slot_op {
  * part (`/` or `\`), with `..`, or an empty one is JLLAMA_STATUS_INVALID_REQUEST, and saving or
  * restoring on a model loaded without `--slot-save-path` is JLLAMA_STATUS_ERROR. `slot_id` is taken
  * modulo the slot count, as upstream's slots route takes it (an id at or above the count names a slot
- * below it), and a negative one is JLLAMA_STATUS_INVALID_REQUEST. A file the restore refuses (not a slot
- * file of this model, cut, saved under a LoRA adapter this model has not loaded) is
- * JLLAMA_STATUS_INVALID_REQUEST and leaves the slot empty.
+ * below it), and a negative one is JLLAMA_STATUS_INVALID_REQUEST. A file the restore refuses (no slot
+ * file, one of a model of another shape, vocabulary or longer context, cut, saved under a LoRA adapter
+ * this model has not loaded) is JLLAMA_STATUS_INVALID_REQUEST and leaves the slot empty. A slot file
+ * names no model: one of another model of the same shape is restored, and its state is then wrong for
+ * this one, so a slot directory belongs to one model.
  */
 JLLAMA_API jllama_status jllama_slot_action(jllama_model *model, jllama_slot_op action, int slot_id,
                                             const char *filename, char **response_json);

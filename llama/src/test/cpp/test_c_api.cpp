@@ -4827,11 +4827,13 @@ TEST(CApiSlotFiles, ASlotIdOutOfRangeWrapsAroundAsUpstreamsServerDoesAndANegativ
     std::filesystem::remove_all(dir, ignored);
 }
 
-TEST(CApiSlotFiles, ASlotFileOfAnotherModelIsRefusedAndTheModelGoesOn) {
-    // A slot file holds the KV rows of the model that wrote it and the prompt's token ids. One of a
-    // model with other rows (wider), of another vocabulary (merge tokens this one does not have) or of
-    // a longer context than this one's slot is refused as an invalid slot file, the slot is left
-    // empty, and the model answers the next request.
+TEST(CApiSlotFiles, ASlotFileThatDoesNotFitTheModelIsRefusedAndTheModelGoesOn) {
+    // A slot file holds the KV rows of the model that wrote it and the prompt's token ids, and names no
+    // model. One of a model with other rows (wider), of another vocabulary (merge tokens this one does
+    // not have) or of a longer context than this one's slot is refused as an invalid slot file, the slot
+    // is left empty, and the model answers the next request. One of a model of the same shape with other
+    // weights fits, and is restored (TODO L4): nothing in the file tells the two apart, so the caller
+    // keeps a slot directory per model.
     const std::filesystem::path dir = std::filesystem::temp_directory_path() /
                                       ("jllama-c-api-slot-foreign-" + std::to_string(std::random_device{}()));
     ASSERT_TRUE(std::filesystem::create_directories(dir));
@@ -4868,6 +4870,24 @@ TEST(CApiSlotFiles, ASlotFileOfAnotherModelIsRefusedAndTheModelGoesOn) {
     save(wide_path, {}, "hello world", "wide.bin");
     save(bpe_path, {}, "hello world hello world", "bpe.bin");
     save(long_path, {"-c", "512"}, std::string(300, 'a'), "long.bin");
+    // the target's shape with every matrix twice as large: another model the file does not tell apart
+    tiny_model_spec other_spec;
+    other_spec.prefix = "jllama-c-api-slot-foreign-other";
+    other_spec.weight_scale = 2.0f;
+    other_spec.weight_scale_folded = true;
+    const std::string other_path = write_tiny_llama_gguf(other_spec);
+    ASSERT_FALSE(other_path.empty());
+    save(other_path, {}, "hello world", "other.bin");
+    {
+        jllama_model *target = load_tiny(target_path, {"--slot-save-path", dir.string()});
+        ASSERT_NE(target, nullptr) << jllama_last_error();
+        Owned restored;
+        EXPECT_EQ(jllama_slot_action(target, JLLAMA_SLOT_RESTORE, 0, "other.bin", &restored.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        jllama_model_free(target);
+    }
+    std::error_code removed;
+    std::filesystem::remove(other_path, removed);
 
     struct row {
         const char *name;

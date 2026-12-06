@@ -1207,6 +1207,10 @@ public class LlamaModel implements AutoCloseable {
      * loads — see {@link #saveSlot(int, String)} for what that means in practice and how a mismatch
      * surfaces.</p>
      *
+     * <p>A slot file names no model. One of a model of another shape, vocabulary or a longer context is
+     * refused, but one of another model of the same shape is restored, and its state is then wrong for
+     * this model: keep a slot directory per model.</p>
+     *
      * @param slotId the slot ID to restore
      * @param filename the name of the file inside the slot directory
      * @return JSON with restore result
