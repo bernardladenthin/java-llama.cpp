@@ -375,6 +375,21 @@ bool synthesize(tts_engine *engine, const std::string &text, const synthesis_opt
                                    : "the model does not support " + asked);
     }
     if (input_status != 0) {
+        // A speaker reference the request sent that the pipeline cannot use -- a clip of two or three
+        // samples, shorter than its speaker encoder's window -- is the request's fault (TODO MM12), which
+        // upstream's /tts answers as a server error too. Told apart by asking again without it: an input
+        // that is taken then was refused for the reference.
+        if (!speaker_reference_path.empty() && inp.speaker_ref != nullptr) {
+            mtmd_helper::gen_audio probe;
+            probe.init(engine->ctx, engine->mctx.get());
+            mtmd_helper_gen_audio_inp without = inp;
+            without.speaker_ref = nullptr;
+            without.speaker_ref_text = nullptr;
+            if (probe.valid() && probe.set_input(&without) == 0) {
+                return refuse("the speaker reference cannot be used by this model (too short a clip?): " +
+                              speaker_reference_path);
+            }
+        }
         err = "failed to set TTS input (prompt/speaker-reference/lang rejected)";
         return false;
     }

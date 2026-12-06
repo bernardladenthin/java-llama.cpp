@@ -22891,6 +22891,41 @@ TEST(CApiQwen3TtsClone, AReferenceClipOfOneSampleIsTheCallersMistakeAndTheModelG
     }
 }
 
+TEST(CApiQwen3TtsClone, AReferenceClipTooShortForTheSpeakerEncoderIsTheCallersMistake) {
+    // TODO MM12: a WAV of two or three samples passes mtmd's helper (patches/0052 refuses one) and fails the
+    // pipeline's set_input, which the engine answered as JLLAMA_STATUS_ERROR -- a server error for a clip the
+    // request sent. A failed set_input that succeeds without the request's reference is now the request's
+    // fault; the model synthesizes afterwards.
+    const std::string backbone = jllama_test::write_tiny_qwen3tts_gguf("jllama-qwen3tts-clone-short");
+    const std::string mmproj = jllama_test::write_tiny_qwen3tts_mmproj_gguf("jllama-qwen3tts-clone-short-mmproj", true);
+    jllama_tts_model *tts = nullptr;
+    ASSERT_EQ(jllama_tts_load(backbone.c_str(), mmproj.c_str(), 0, 2, &tts), JLLAMA_STATUS_OK) << jllama_last_error();
+    const std::string clip = (std::filesystem::temp_directory_path() / "jllama-qwen3tts-short.wav").string();
+    jllama_tts_options options;
+    jllama_tts_options_init(&options);
+    options.max_frames = 10;
+    unsigned char *wav = nullptr;
+    size_t length = 0;
+    for (const size_t samples : {2, 3}) {
+        SCOPED_TRACE(std::to_string(samples) + " samples");
+        const std::vector<uint8_t> bytes = jllama_tts::pcm_to_wav16_bytes(std::vector<float>(samples, 0.25f), 16000);
+        write_bytes(clip, std::string(bytes.begin(), bytes.end()));
+        options.speaker_reference_path = clip.c_str();
+        EXPECT_EQ(jllama_tts_synthesize_options(tts, "hello", &options, &wav, &length), JLLAMA_STATUS_INVALID_REQUEST)
+            << jllama_last_error();
+        EXPECT_NE(std::string(jllama_last_error()).find("speaker reference"), std::string::npos) << jllama_last_error();
+        EXPECT_EQ(wav, nullptr);
+    }
+    options.speaker_reference_path = nullptr;
+    ASSERT_EQ(jllama_tts_synthesize_options(tts, "hello", &options, &wav, &length), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    jllama_bytes_free(wav);
+    jllama_tts_free(tts);
+    for (const std::string &p : {backbone, mmproj, clip}) {
+        std::remove(p.c_str());
+    }
+}
+
 #if defined(__linux__)
 namespace {
 

@@ -434,7 +434,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [x] **MM9** bug high (second half of MM2): NativeServer's routes reach upstream's process_mtmd_prompt without the engine's check, so an HTTP client whose chat prompt the template renders ending with its media marker still kills the JVM (GGML_ASSERT(batch.size() > 0), server-context.cpp:4644). Patch upstream's prompt path (or refuse in oaicompat_chat_params_parse) + a NativeServer test.
 - [ ] **MM10** bug low (MM report, finding 2): a prefilled final assistant message ending in an image does not abort, but the continuation drops the marker and the request is refused with an unhelpful 400 'Failed to tokenize prompt' (CT report: a marker-count error). Name the cause.
 - [ ] **MM11** bug (second half of MM4/ME1): upstream's /tts handler (server-context.cpp:7266) leaks the video decoder of a video given as the speaker reference in NativeServer (a running ffmpeg child, pipes, a feeder thread per request), as the engine did before tts_engine.cpp took mtmd_helper::video_ptr. Patch upstream's handler + a NativeServer test.
-- [ ] **MM12** bug (rest of MM1): a speaker reference of 2 or 3 samples gives JLLAMA_STATUS_ERROR 'failed to set TTS input ...' (tts_engine.cpp:312-314), a 500 for a request fault; it should be INVALID_REQUEST (400).
 
 #### CT -- Chat/completion semantics through the engine (agent 37)
 

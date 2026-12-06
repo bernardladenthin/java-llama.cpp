@@ -1542,6 +1542,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A speaker reference too short for the speaker encoder is the request's fault.** A WAV of two or three
+  samples passes mtmd's reader and fails the pipeline's input (`Unable to preprocess audio`), which the
+  engine answered as `JLLAMA_STATUS_ERROR`, a `500` on the speech routes, as upstream's `/tts` does. A
+  failed input that is taken without the request's reference is now `JLLAMA_STATUS_INVALID_REQUEST`
+  naming the reference (TODO MM12). `CApiQwen3TtsClone.AReferenceClipTooShortForTheSpeakerEncoderIsTheCallersMistake`
+  (red before).
 - **A C API stream request streams whatever the body says about `"stream"`.**
   `jllama_chat_completions_stream_request`, `jllama_chat_completions_request` and
   `jllama_completions_stream_request` took the body's flag as it was, and the server streams only when it
