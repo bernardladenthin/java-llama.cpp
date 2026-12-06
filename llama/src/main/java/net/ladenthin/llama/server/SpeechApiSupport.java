@@ -328,7 +328,7 @@ final class SpeechApiSupport {
             return null;
         }
         if (value < -1 || value > 0xFFFFFFFFL) {
-            throw new IllegalArgumentException("Field 'seed': must be between -1 and 4294967295");
+            throw new IllegalArgumentException("Field 'seed': must be between -1 and 4294967295, got " + value);
         }
         return (int) value.longValue();
     }
@@ -342,7 +342,7 @@ final class SpeechApiSupport {
         }
         if (node.isTextual()) {
             try {
-                return Long.parseLong(node.asText().trim());
+                return Long.valueOf(node.asText().trim());
             } catch (NumberFormatException e) {
                 throw new IllegalArgumentException("Field '" + name + "': must be an integer", e);
             }
