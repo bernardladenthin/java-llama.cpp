@@ -134,17 +134,30 @@ public final class ContentPart {
      * are base64-encoded and wrapped in a {@code data:} URI.
      *
      * @param bytes raw image bytes (must not be {@code null})
-     * @param mimeType MIME type, e.g. {@code "image/png"} (must not be {@code null} or empty)
+     * @param mimeType MIME type, e.g. {@code "image/png"}: an image, video or audio type, the data URIs
+     *     llama.cpp's server reads (must not be {@code null})
      * @return an IMAGE_URL part carrying the data URI
+     * @throws IllegalArgumentException if {@code mimeType} is no {@code image/}, {@code video/} or
+     *     {@code audio/} type
      */
     public static ContentPart imageBytes(byte[] bytes, String mimeType) {
         Objects.requireNonNull(bytes, "bytes");
         Objects.requireNonNull(mimeType, "mimeType");
-        if (mimeType.isEmpty()) {
-            throw new IllegalArgumentException("mimeType must not be empty (bytes.length=" + bytes.length + ")");
+        if (!isMediaType(mimeType)) {
+            throw new IllegalArgumentException("mimeType must be an image, video or audio type such as 'image/png'"
+                    + " (llama.cpp reads no other data URI), was: '" + mimeType + "'");
         }
         String encoded = Base64.getEncoder().encodeToString(bytes);
         return new ContentPart(Type.IMAGE_URL, null, "data:" + mimeType + ";base64," + encoded, null, null);
+    }
+
+    /** Whether a MIME type is one llama.cpp reads from a data URI: image, video or audio, with a subtype. */
+    private static boolean isMediaType(String mimeType) {
+        return hasSubtype(mimeType, "image/") || hasSubtype(mimeType, "video/") || hasSubtype(mimeType, "audio/");
+    }
+
+    private static boolean hasSubtype(String mimeType, String prefix) {
+        return mimeType.startsWith(prefix) && mimeType.length() > prefix.length();
     }
 
     /**

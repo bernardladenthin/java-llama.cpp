@@ -264,6 +264,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 val resolver = getApplication<Application>().contentResolver
                 val (mimeType, bytes) = withContext(Dispatchers.IO) {
                     val type = resolver.getType(uri) ?: "image/jpeg"
+                    // llama.cpp reads an image or a video of this part, and ContentPart refuses another type;
+                    // say so here rather than when the message is sent
+                    if (!type.startsWith("image/") && !type.startsWith("video/")) {
+                        throw java.io.IOException("$displayName is no image or video ($type)")
+                    }
                     val data = resolver.openInputStream(uri)?.use { it.readBytes() }
                         ?: throw java.io.IOException("content resolver returned no stream for $uri")
                     type to data
