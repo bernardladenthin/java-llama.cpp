@@ -3595,7 +3595,9 @@ the "Java 22+ over the C API" item of the delivery roadmap (TODO.md item 10), de
   module's to widen. There is no `System.load` and no jar handling in this module; a library of
   another version fails with an `UnsatisfiedLinkError` naming the missing symbol.
 - **Hand-written bindings, no jextract** (not in the JDK, not in CI): one `MethodHandle` per
-  declaration of `jllama_api.h` in `JllamaNative`, plus the marshalling helpers (`cString`,
+  declaration of `jllama_api.h` in `JllamaNative` -- except four that a wider function covers
+  (`jllama_quantize` by `jllama_quantize_watched`, `jllama_tts_synthesize`, `_voice` and `_temperature`
+  by `jllama_tts_synthesize_options`) --, plus the marshalling helpers (`cString`,
   `cStrings` for an argv, `takeString` / `takeFloats` / `takeTokens` / `takeBytes` / `takeStrings` for
   the out-parameters, each releasing with the typed `jllama_*_free`). `size_t` is `JAVA_LONG`: every
   platform this project ships natives for is 64-bit. The callbacks are upcall stubs: the load-progress

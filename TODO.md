@@ -306,7 +306,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **F8** hardening: FFM frame buffer usable after frame freed; per-call confined arena.
 - [ ] **F9** hardening: no check jllama_api_version vs llama-ffm Implementation-Version.
 - [x] **F10** nit: cStrings null element -> "" silently (NativeServer rejects). Done 2026-11-29: `cStrings` throws `NullPointerException` naming the element (`JllamaNativeTest.cStringsRefusesANullElementInsteadOfPassingAnEmptyString`, red before).
-- [ ] **F11** doc: "one handle per declaration" inaccurate (4 unbound); README Jllama table misses moe_batched functions.
 - [x] **F12** = S7 doc (24 kHz mono) in FfmTextToSpeech, package-info. Done 2026-12-06 with S7.
 #### R -- RPC (agent 3)
 
