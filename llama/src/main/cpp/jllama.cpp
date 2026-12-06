@@ -379,9 +379,9 @@ JNIEnv *get_jni_env_or_null() noexcept {
  * macOS, MSVC -- also for a dlopen'd library, whose registered TLS destructors keep it mapped until
  * those threads are gone, and JNI_OnUnload joins the worker through common_log_set_callback(nullptr)
  * before anything else). Attached as a daemon, so DestroyJavaVM never waits for the singleton
- * logger's worker; should the worker outlive the VM (the static common_log is destroyed at process
- * exit, after DestroyJavaVM), HotSpot's DetachCurrentThread returns as soon as it sees the VM has
- * exited. A thread the JVM already owns (GetEnv == JNI_OK) is used as it is and never detached.
+ * logger's worker; should the worker outlive the VM (llama.cpp leaks the common_log singleton on
+ * purpose, common_log_main(), so its worker runs until the process ends, after DestroyJavaVM),
+ * HotSpot's DetachCurrentThread returns as soon as it sees the VM has exited. A thread the JVM already owns (GetEnv == JNI_OK) is used as it is and never detached.
  * Returns nullptr (nothing to log through) when the JVM is gone or refuses the attach.
  */
 namespace {
@@ -1520,7 +1520,7 @@ JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_setLoraAdaptersJso
     });
 }
 
-// LlamaQuantizer is not part of the javac-generated jllama.h (that header only covers LlamaModel),
+// LlamaQuantizer is not part of the hand-maintained jllama.h (that header only covers LlamaModel),
 // so nothing else gives this definition C linkage and it would be exported under its C++-mangled
 // name -- which the JVM cannot resolve, failing every call with UnsatisfiedLinkError on every
 // platform. Same reason train_engine.cpp marks LlamaTrainer_finetuneNative and native_server.cpp

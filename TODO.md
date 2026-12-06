@@ -247,7 +247,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [x] **J4** hygiene: progress trampoline no ExceptionCheck after CallBooleanMethod (112 -Xcheck:jni warnings). jllama.cpp:668. Done 2026-11-29: the trampoline calls `ExceptionCheck` after every report (`LoadProgressCheckJniIntegrationTest`, a child JVM with `-Xcheck:jni`: 224 warnings for two loads before, none after).
 - [ ] **J5** latent: JNI_OnUnload deletes global refs before draining log sink. jllama.cpp:637-646; doc claim.
 - [ ] **J6** nit: OOM paths call JNI with exception pending (vec_to_jarray_impl, synthesizeNative, voicesNative, parse_string_array, parse_jstring null elements UB, bad_alloc into C frames).
-- [ ] **J7** doc/nit: jllama.h "DO NOT EDIT machine generated" + stale signature comments; jllama.cpp:1430 "javac-generated"; :347 static common_log destroyed claim; dead helpers and cached classes; CLAUDE.md "_impl helpers called directly".
+- [ ] **J7** doc/nit: jllama.h "DO NOT EDIT machine generated" + stale signature comments; jllama.cpp:1430 "javac-generated"; :347 static common_log destroyed claim; dead helpers and cached classes; CLAUDE.md "_impl helpers called directly". Partly done 2026-12-06: jllama.h says it is maintained by hand, jllama.cpp no longer calls it javac-generated, and the comment on the log worker says llama.cpp leaks the common_log singleton (it is never destroyed). Open: the signature comments in jllama.h, dead helpers and cached classes, the CLAUDE.md wording.
 #### Lg -- Logging (agent 2)
 
 - [x] **Lg1** = J1 (JSON log invalid UTF-8 -> terminate), also reachable at default verbosity via a GGUF key name with a cut multi-byte char (gguf.cpp:591), and -lv 4 with CJK general.name (substr(0,37)); g_log_active not RAII. Measured.
