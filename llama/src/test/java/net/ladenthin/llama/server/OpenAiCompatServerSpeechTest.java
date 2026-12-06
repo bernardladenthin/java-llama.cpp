@@ -68,6 +68,9 @@ public class OpenAiCompatServerSpeechTest {
             if ("broken".equals(text)) {
                 throw new IllegalStateException("the engine failed");
             }
+            if ("no wav".equals(text)) {
+                return "not a RIFF file at all, but long enough to be read as one".getBytes(StandardCharsets.US_ASCII);
+            }
             return wav(24000, samples);
         }
 
@@ -313,6 +316,23 @@ public class OpenAiCompatServerSpeechTest {
         }
         try (OpenAiCompatServer server = server(null)) {
             assertThat(send(server.getPort(), "POST", "/tts", "{\"input\":\"Hi\"}").code, is(501));
+        }
+    }
+
+    @Test
+    public void aBackendThatAnswersNoWavFileIsAServerErrorNotTheRequestsFault() throws IOException {
+        // a custom SpeechBackend whose bytes are no WAV file failed the conversion to raw samples with
+        // an IllegalArgumentException, which the route answered as the request's fault (TODO S12)
+        FakeSpeech speech = new FakeSpeech();
+        try (OpenAiCompatServer server = server(speech)) {
+            for (String[] route : new String[][] {
+                {"/tts", "{\"input\":\"no wav\",\"response_format\":\"pcm16\"}"},
+                {"/tts", "{\"input\":\"no wav\",\"response_format\":\"pcm\"}"},
+                {"/v1/audio/speech", "{\"input\":\"no wav\",\"response_format\":\"pcm\"}"}
+            }) {
+                Answer answer = send(server.getPort(), "POST", route[0], route[1]);
+                assertThat(route[0] + " " + route[1] + " -> " + answer.text(), answer.code, is(500));
+            }
         }
     }
 

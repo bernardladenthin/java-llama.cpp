@@ -593,20 +593,29 @@ public final class OpenAiCompatServer implements AutoCloseable {
             }
             final byte[] audio;
             final String contentType;
+            final SpeechApiSupport.Request parsed;
+            final byte[] wav;
             try {
-                SpeechApiSupport.Request parsed = parser.apply(request);
-                byte[] wav = engine.synthesize(
+                parsed = parser.apply(request);
+                wav = engine.synthesize(
                         parsed.input(),
                         parsed.voiceOr(config.getSpeechVoice()),
                         parsed.languageOr(config.getSpeechLanguage()),
                         parsed.options());
-                contentType = SpeechApiSupport.contentType(wav, parsed.format());
-                audio = SpeechApiSupport.body(wav, parsed.format());
             } catch (IllegalArgumentException | InvalidRequestException e) {
                 sendError(exchange, HTTP_BAD_REQUEST, ERROR_TYPE_REQUEST, message(e));
                 return;
             } catch (IOException | RuntimeException e) {
                 LOG.warn("speech request failed", e);
+                sendError(exchange, HTTP_SERVER_ERROR, ERROR_TYPE_SERVER, message(e));
+                return;
+            }
+            try {
+                // bytes the engine answered that are no WAV file are the engine's fault, not the request's
+                contentType = SpeechApiSupport.contentType(wav, parsed.format());
+                audio = SpeechApiSupport.body(wav, parsed.format());
+            } catch (RuntimeException e) {
+                LOG.warn("speech engine answered no WAV file", e);
                 sendError(exchange, HTTP_SERVER_ERROR, ERROR_TYPE_SERVER, message(e));
                 return;
             }
