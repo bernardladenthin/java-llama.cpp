@@ -438,6 +438,33 @@ public class BackendLoadTest {
     }
 
     /**
+     * A JVM that died while it copied a file left {@code <name>.<digits>.tmp} in its build's directory, which
+     * the next start reuses and no sweep reaches: the copies piled up (TODO Ld10). One older than the stale
+     * age goes when the directory is prepared; a younger one may be the copy another JVM is writing, and stays.
+     */
+    @Test
+    @Order(1)
+    public void aStaleInterruptedCopyInTheExtractionDirectoryGoesAndAYoungOneStays() throws IOException {
+        assumeLinuxFixtureTree();
+        assumeX86_64();
+        System.setProperty(ARCH_PROP, "backendtest-ok");
+        System.setProperty(BACKEND_PROP, "cpu");
+        Path dir = Files.createDirectory(tempDir.resolve(cpuOnlyExtractionName()));
+        Files.setPosixFilePermissions(dir, PosixFilePermissions.fromString("rwx------"));
+        Path stale = Files.write(dir.resolve("libjllama.so.1234567890.tmp"), new byte[] {1});
+        Files.setLastModifiedTime(
+                stale,
+                java.nio.file.attribute.FileTime.from(java.time.Instant.now()
+                        .minus(LlamaLoader.STALE_EXTRACTION_AGE)
+                        .minus(java.time.Duration.ofMinutes(1))));
+        Path young = Files.write(dir.resolve("libggml.so.987654321.tmp"), new byte[] {2});
+        LlamaLoader.initialize();
+        assertFalse(Files.exists(stale), "an interrupted copy older than the stale age stayed");
+        assertTrue(Files.exists(young), "a copy that may be in progress was removed");
+        assertEquals(dir, theDirectoryThatHoldsTheLibrary());
+    }
+
+    /**
      * An extraction directory another user owns is theirs: it locked everybody else out (its time could
      * not be set) and, to a root JVM, handed whatever that user had put in it to ggml (TODO Ld2).
      */

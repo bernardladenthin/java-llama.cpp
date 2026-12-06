@@ -289,6 +289,41 @@ public class LlamaLoaderTest {
                         "cpu", java.util.Collections.<String, String>emptyMap(), "vulkan", b1));
     }
 
+    /**
+     * The tag alone let a module of another java-llama.cpp version or another patch set join the
+     * library: the patches change ggml's code (ggml-opt, ggml-cpu), and both builds name the same
+     * llama.cpp tag (TODO Ld8). A library that records the version and the patch hash refuses a
+     * module that records others or none; a library of the time before those keys compares the tag.
+     */
+    @Test
+    public void requireSameBuildComparesTheVersionAndThePatchesWhereTheLibraryRecordsThem() {
+        java.util.Map<String, String> library = new java.util.HashMap<>();
+        library.put(LlamaLoader.BUILD_KEY_LLAMA_CPP, "b13019");
+        library.put(LlamaLoader.BUILD_KEY_JLLAMA_VERSION, "6.1.0");
+        library.put(LlamaLoader.BUILD_KEY_PATCHES_SHA256, "aaaa");
+        LlamaLoader.requireSameBuild("cpu", library, "cuda13", new java.util.HashMap<>(library));
+
+        java.util.Map<String, String> otherPatches = new java.util.HashMap<>(library);
+        otherPatches.put(LlamaLoader.BUILD_KEY_PATCHES_SHA256, "bbbb");
+        UnsatisfiedLinkError patches = assertThrows(
+                UnsatisfiedLinkError.class, () -> LlamaLoader.requireSameBuild("cpu", library, "cuda13", otherPatches));
+        assertTrue(patches.getMessage().contains(LlamaLoader.BUILD_KEY_PATCHES_SHA256), patches.getMessage());
+        assertTrue(patches.getMessage().contains("bbbb"), patches.getMessage());
+
+        java.util.Map<String, String> otherVersion = new java.util.HashMap<>(library);
+        otherVersion.put(LlamaLoader.BUILD_KEY_JLLAMA_VERSION, "6.0.0");
+        UnsatisfiedLinkError version = assertThrows(
+                UnsatisfiedLinkError.class, () -> LlamaLoader.requireSameBuild("cpu", library, "vulkan", otherVersion));
+        assertTrue(version.getMessage().contains("6.0.0"), version.getMessage());
+        assertTrue(version.getMessage().contains("6.1.0"), version.getMessage());
+
+        java.util.Map<String, String> tagOnly =
+                java.util.Collections.singletonMap(LlamaLoader.BUILD_KEY_LLAMA_CPP, "b13019");
+        assertThrows(UnsatisfiedLinkError.class, () -> LlamaLoader.requireSameBuild("cpu", library, "rocm", tagOnly));
+        // a library that records the tag only cannot vouch for more: the tag decides
+        LlamaLoader.requireSameBuild("cpu", tagOnly, "rocm", library);
+    }
+
     @Test
     public void getBuildInfoIsNeverNullAndCannotBeEdited() {
         java.util.Map<String, String> build = LlamaLoader.getBuildInfo();
@@ -335,6 +370,41 @@ public class LlamaLoaderTest {
         // the jar is not left open: it can be deleted (this fails on Windows while it is cached)
         Files.delete(jar);
         Files.delete(copy);
+    }
+
+    /**
+     * The key named the library's bytes only, and a build that changed only ggml (a patch to
+     * ggml-base, a module) left {@code libjllama} as it was: two such builds shared one extraction
+     * directory, and the second wrote its files over those a running JVM of the first had loaded
+     * (TODO Ld7). The directory's {@code jllama-build.txt} records the build (commit, patch hash),
+     * so its CRC is part of the key.
+     */
+    @Test
+    public void testExtractionKeyOfAJarEntryFollowsTheBuildFileNextToIt(@TempDir Path dir) throws IOException {
+        String library = "net/ladenthin/llama/Linux/x86_64/cpu/libjllama.so";
+        String buildFile = "net/ladenthin/llama/Linux/x86_64/cpu/" + LlamaLoader.BACKEND_BUILD_FILE;
+        byte[] content = "the same library".getBytes(StandardCharsets.UTF_8);
+        Path[] jars = new Path[3];
+        String[] builds = {"jllama.commit=aaaa\n", "jllama.commit=bbbb\n", "jllama.commit=aaaa\n"};
+        for (int i = 0; i < jars.length; ++i) {
+            jars[i] = dir.resolve("natives-" + i + ".jar");
+            try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(jars[i]))) {
+                out.putNextEntry(new ZipEntry(library));
+                out.write(content);
+                out.closeEntry();
+                out.putNextEntry(new ZipEntry(buildFile));
+                out.write(builds[i].getBytes(StandardCharsets.UTF_8));
+                out.closeEntry();
+            }
+        }
+        String first = LlamaLoader.extractionKey(new URL("jar:" + jars[0].toUri() + "!/" + library));
+        String other = LlamaLoader.extractionKey(new URL("jar:" + jars[1].toUri() + "!/" + library));
+        String same = LlamaLoader.extractionKey(new URL("jar:" + jars[2].toUri() + "!/" + library));
+        assertNotEquals(first, other, "two builds with the same library share a directory");
+        assertEquals(first, same, "the same build in another jar must reuse its directory");
+        for (Path jar : jars) {
+            Files.delete(jar); // not left open
+        }
     }
 
     @Test

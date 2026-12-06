@@ -41,6 +41,18 @@ constexpr int MIN_BATCH_TOKENS = 16;
 // the chunk size assumed for files of the legacy format, which does not record one
 constexpr int DEFAULT_CHUNK_SIZE = 512;
 
+// The name a file of this machine is recorded under: its file name, by this system's separators (a
+// backslash is part of a POSIX file name). A matrix names its datasets so, and a quantized model records
+// them; a path would name the directories of the machine the file was made on.
+std::string local_file_name(const std::string &path) { return std::filesystem::u8path(path).filename().u8string(); }
+
+// The same for a name read from a matrix another tool may have written on any system: cut at either
+// separator.
+std::string foreign_file_name(const std::string &name) {
+    const size_t slash = name.find_last_of("/\\");
+    return slash == std::string::npos ? name : name.substr(slash + 1);
+}
+
 struct stats {
     std::vector<float> sums;     // one block of ne0 values per matrix (expert): the squared activations
     std::vector<float> acts;     // the same blocks of the activations themselves (.in_sum); empty when an
@@ -397,11 +409,9 @@ int compute(const std::string &model_path, const std::string &text_path, const s
     if (collected.entries.empty()) {
         throw std::runtime_error("no weight matrix of '" + model_path + "' was reached by the calibration text");
     }
-    const size_t slash = text_path.find_last_of("/\\");
     // written next to the output and renamed over it (output_file.hpp): a failed write leaves the old file
     jllama::staged_output staged(output_path);
-    save(collected.entries, staged.path(), output_path,
-         {slash == std::string::npos ? text_path : text_path.substr(slash + 1)}, n_chunks, opts.chunk_size);
+    save(collected.entries, staged.path(), output_path, {local_file_name(text_path)}, n_chunks, opts.chunk_size);
     staged.commit();
     return n_chunks;
 }
@@ -548,10 +558,11 @@ int merge(const std::vector<std::string> &input_paths, const std::string &output
         }
         n_chunks += in.chunk_count;
         if (in.datasets.empty()) {
-            const size_t slash = input_paths[i].find_last_of("/\\");
-            datasets.push_back(slash == std::string::npos ? input_paths[i] : input_paths[i].substr(slash + 1));
+            datasets.push_back(local_file_name(input_paths[i]));
         } else {
-            datasets.insert(datasets.end(), in.datasets.begin(), in.datasets.end());
+            for (const std::string &dataset : in.datasets) {
+                datasets.push_back(foreign_file_name(dataset));
+            }
         }
     }
     // every input is read: the output may be one of them, and is written next to it and renamed over it

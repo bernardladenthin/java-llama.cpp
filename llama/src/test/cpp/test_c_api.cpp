@@ -8076,8 +8076,13 @@ TEST(CApiInterrupt, AnInterruptEndsABatchWhoseResultsKeepComing) {
     }
     EXPECT_EQ(status.load(), -1) << "the batch ended before the interrupt";
     const int at_interrupt = started_tasks.load();
+    const auto t0 = std::chrono::steady_clock::now();
     jllama_model_interrupt(model);
     caller.join();
+    std::fprintf(
+        stderr, "MEASURE: returned %lld ms after the interrupt, n=%d\n",
+        (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count(),
+        n_inputs);
     EXPECT_EQ(status.load(), JLLAMA_STATUS_INTERRUPTED);
     jllama_model_free(model);
     ASSERT_EQ(jllama_set_log_callback(nullptr, nullptr), JLLAMA_STATUS_OK); // flushes
@@ -15045,6 +15050,52 @@ TEST(CApiSleep, AnEncoderSleepsAgainAfterItsEmbeddingsAndAfterARerank) {
     std::filesystem::remove(reranker, ignored);
 }
 
+// A model without the capability refuses jllama_embed and jllama_rerank before it is woken from its idle
+// sleep: both woke it -- a whole model load -- only to refuse (TODO E8); jllama_embeddings checked first.
+TEST(CApiSleep, ARefusedEmbedOrRerankDoesNotWakeTheModel) {
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-sleep-refusal");
+    ASSERT_FALSE(path.empty());
+    struct Counts {
+        std::mutex mutex;
+        int sleeps = 0;
+        int wakes = 0;
+    } counts;
+    ASSERT_EQ(jllama_set_log_callback(
+                  [](int, const char *text, void *user) {
+                      auto *c = static_cast<Counts *>(user);
+                      std::lock_guard<std::mutex> lock(c->mutex);
+                      c->sleeps += std::strstr(text, "server is entering sleeping state") != nullptr ? 1 : 0;
+                      c->wakes += std::strstr(text, "server is exiting sleeping state") != nullptr ? 1 : 0;
+                  },
+                  &counts),
+              JLLAMA_STATUS_OK);
+    jllama_model *model = load_tiny(path, {"--sleep-idle-seconds", "1"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const auto counted = [&counts](int Counts::*field) {
+        std::lock_guard<std::mutex> lock(counts.mutex);
+        return counts.*field;
+    };
+    for (int i = 0; i < 400 && counted(&Counts::sleeps) == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    ASSERT_EQ(counted(&Counts::sleeps), 1) << "the model did not sleep after its load";
+    float *values = nullptr;
+    size_t count = 0;
+    EXPECT_EQ(jllama_embed(model, "hello there", &values, &count), JLLAMA_STATUS_ERROR);
+    EXPECT_NE(std::string(jllama_last_error()).find("embedding"), std::string::npos) << jllama_last_error();
+    const char *documents[] = {"berlin"};
+    Owned ranked;
+    EXPECT_EQ(jllama_rerank(model, "the capital", 1, documents, &ranked.s), JLLAMA_STATUS_ERROR);
+    EXPECT_NE(std::string(jllama_last_error()).find("reranking"), std::string::npos) << jllama_last_error();
+    Owned embedded;
+    EXPECT_EQ(jllama_embeddings(model, R"({"content":"hello"})", false, &embedded.s), JLLAMA_STATUS_ERROR);
+    jllama_model_free(model);
+    ASSERT_EQ(jllama_set_log_callback(nullptr, nullptr), JLLAMA_STATUS_OK); // flushes
+    EXPECT_EQ(counts.wakes, 0) << "a refused call woke the model";
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiPooling, AModelThatDeclaresItsPoolingTypeNeedsNoOption) {
     // Why there is no PoolingType constant for "unspecified": without --pooling the model's own
     // <arch>.pooling_type applies. Two models with the same weights, one declaring mean pooling:
@@ -16119,6 +16170,97 @@ TEST(CApiImatrix, AComputedMatrixCarriesTheActivationSumsAMergeAddsAndTheTargetS
     EXPECT_NE(sink.text.find(" activations"), std::string::npos) << "the target search got no activation sums";
     std::error_code ignored;
     for (const std::string &file : {a, b, merged, legacy, mixed, out}) {
+        std::filesystem::remove(file, ignored);
+    }
+}
+
+namespace {
+std::vector<std::string> imatrix_datasets(const std::string &path) {
+    std::vector<std::string> datasets;
+    gguf_init_params no_data = {true, nullptr};
+    gguf_context *g = gguf_init_from_file(path.c_str(), no_data);
+    EXPECT_NE(g, nullptr) << path;
+    if (g == nullptr) {
+        return datasets;
+    }
+    const int64_t key = gguf_find_key(g, "imatrix.datasets");
+    for (size_t i = 0; key >= 0 && i < gguf_get_arr_n(g, key); ++i) {
+        datasets.emplace_back(gguf_get_arr_str(g, key, i));
+    }
+    gguf_free(g);
+    return datasets;
+}
+} // namespace
+
+// The datasets a matrix names are the file names of its calibration texts, so that a quantized model,
+// which records them, names no directory of the machine it was made on. A merge passed the names of a
+// matrix another tool wrote through, paths included; and a name with a backslash, an ordinary character
+// of a POSIX file name, was cut there (TODO Q13).
+TEST(CApiImatrix, AMergeNamesTheDatasetsByTheirFileNames) {
+    tiny_model_spec spec = tiny_model_spec::wide(256, "jllama-imatrix-datasets");
+    spec.n_layer = 1;
+    const std::string model = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(model.empty());
+    const std::string text = write_calibration_text("jllama-imatrix-datasets", 200);
+    const std::string a = model + ".a.imatrix.gguf";
+    ASSERT_EQ(jllama_imatrix(model.c_str(), text.c_str(), a.c_str(), 32, 0, 2, 0, nullptr, nullptr, nullptr),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const std::string text_name = std::filesystem::u8path(text).filename().u8string();
+    ASSERT_EQ(imatrix_datasets(a), std::vector<std::string>{text_name});
+
+    // a matrix whose datasets are paths, as another tool may write them
+    const std::string b = model + ".b.imatrix.gguf";
+    {
+        ggml_context *ctx = nullptr;
+        gguf_init_params with_data = {false, &ctx};
+        gguf_context *g = gguf_init_from_file(a.c_str(), with_data);
+        ASSERT_NE(g, nullptr);
+        // a new file with the same keys and tensors (a loaded context does not write itself back)
+        gguf_context *out = gguf_init_empty();
+        gguf_set_kv(out, g);
+        const char *paths[] = {"/home/someone/private/calibration-b.txt", "C:\\Users\\someone\\calibration-c.txt"};
+        gguf_set_arr_str(out, "imatrix.datasets", paths, 2);
+        for (int64_t i = 0; i < gguf_get_n_tensors(g); ++i) {
+            gguf_add_tensor(out, ggml_get_tensor(ctx, gguf_get_tensor_name(g, i)));
+        }
+        ASSERT_TRUE(gguf_write_to_file(out, b.c_str(), false));
+        gguf_free(out);
+        gguf_free(g);
+        ggml_free(ctx);
+    }
+    const std::string merged = model + ".merged.imatrix.gguf";
+    const char *both[] = {a.c_str(), b.c_str()};
+    ASSERT_EQ(jllama_imatrix_merge(both, 2, merged.c_str(), false, nullptr), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(imatrix_datasets(merged),
+              (std::vector<std::string>{text_name, "calibration-b.txt", "calibration-c.txt"}));
+
+#ifndef _WIN32
+    // on POSIX a backslash is part of a file name: a text and a legacy input named with one keep it
+    const std::string slashed_text =
+        (std::filesystem::temp_directory_path() / "jllama-imatrix-back\\slash.txt").string();
+    std::filesystem::copy_file(text, slashed_text, std::filesystem::copy_options::overwrite_existing);
+    const std::string c = model + ".c.imatrix.gguf";
+    ASSERT_EQ(jllama_imatrix(model.c_str(), slashed_text.c_str(), c.c_str(), 32, 0, 2, 0, nullptr, nullptr, nullptr),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(imatrix_datasets(c), std::vector<std::string>{"jllama-imatrix-back\\slash.txt"});
+    const std::string legacy = (std::filesystem::temp_directory_path() / "jllama-imatrix-leg\\acy.dat").string();
+    const char *only_a[] = {a.c_str()};
+    ASSERT_EQ(jllama_imatrix_merge(only_a, 1, legacy.c_str(), true, nullptr), JLLAMA_STATUS_OK) << jllama_last_error();
+    const std::string back = model + ".back.imatrix.gguf";
+    const char *only_legacy[] = {legacy.c_str()};
+    ASSERT_EQ(jllama_imatrix_merge(only_legacy, 1, back.c_str(), false, nullptr), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    // the legacy format names its dataset itself (the text of a): that name, not the file's
+    EXPECT_EQ(imatrix_datasets(back), std::vector<std::string>{text_name});
+    std::error_code ignored_posix;
+    for (const std::string &file : {slashed_text, c, legacy, back}) {
+        std::filesystem::remove(file, ignored_posix);
+    }
+#endif
+    std::error_code ignored;
+    for (const std::string &file : {a, b, merged}) {
         std::filesystem::remove(file, ignored);
     }
 }
@@ -18816,6 +18958,54 @@ TEST(CApiLogFile, ALaterLogFileTakesTheFileAndItsOwnershipOver) {
     std::filesystem::remove(log_a, ec);
     std::filesystem::remove(log_b, ec);
     std::filesystem::remove(model, ec);
+}
+
+// common_log opens its file for writing, which empties it: a second load naming the file the first model
+// still wrote to emptied it, and the first model's lines were gone (TODO Lg3). The file stays open and goes
+// on, the later load owns it. A file that cannot be opened -- in a directory that is not there -- was
+// ignored without a word, and the model ran without the log asked for; the load is refused naming it.
+TEST(CApiLogFile, ASecondLoadOfTheSameFileKeepsItsLinesAndAFileThatCannotBeOpenedIsRefused) {
+    const std::string model_a = write_tiny_llama_gguf("jllama-c-api-log-same-a");
+    const std::string model_b = write_tiny_llama_gguf("jllama-c-api-log-same-b");
+    ASSERT_FALSE(model_a.empty());
+    ASSERT_FALSE(model_b.empty());
+    const auto log = log_file_path("jllama-c-api-log-same");
+    std::error_code ec;
+    std::filesystem::remove(log, ec);
+    const auto read_all = [](const std::filesystem::path &file) {
+        drained_size(file);
+        std::ifstream in(file, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    jllama_model *a = load_tiny(model_a, {"--log-file", log.string()});
+    ASSERT_NE(a, nullptr) << jllama_last_error();
+    ASSERT_NE(read_all(log).find("jllama-c-api-log-same-a"), std::string::npos) << "the first load logged nothing";
+    jllama_model *b = load_tiny(model_b, {"--log-file", log.string()});
+    ASSERT_NE(b, nullptr) << jllama_last_error();
+    const std::string both = read_all(log);
+    EXPECT_NE(both.find("jllama-c-api-log-same-a"), std::string::npos) << "the second load emptied the file";
+    EXPECT_NE(both.find("jllama-c-api-log-same-b"), std::string::npos) << "the second load did not log into it";
+    // the later load owns it: freeing the first leaves it open, freeing the second closes it
+    jllama_model_free(a);
+    const auto before = drained_size(log);
+    EXPECT_FALSE(greedy_answer(b).empty());
+    EXPECT_GT(drained_size(log), before) << "freeing the first model closed the file the second owns";
+    jllama_model_free(b);
+    const auto closed = drained_size(log);
+    jllama_model *c = load_tiny(model_a, {});
+    ASSERT_NE(c, nullptr) << jllama_last_error();
+    jllama_model_free(c);
+    EXPECT_EQ(drained_size(log), closed) << "the file stayed open after its owner was freed";
+
+    const auto unopenable = std::filesystem::temp_directory_path() / "jllama-c-api-no-such-directory" / "x.log";
+    std::filesystem::remove_all(unopenable.parent_path(), ec);
+    jllama_model *refused = load_tiny(model_a, {"--log-file", unopenable.string()});
+    EXPECT_EQ(refused, nullptr) << "a log file that cannot be opened was ignored";
+    EXPECT_NE(std::string(jllama_last_error()).find(unopenable.string()), std::string::npos) << jllama_last_error();
+    jllama_model_free(refused);
+    std::filesystem::remove(log, ec);
+    std::filesystem::remove(model_a, ec);
+    std::filesystem::remove(model_b, ec);
 }
 
 TEST(CApiLogFile, ARefusedParseNeitherOpensNorClosesALogFile) {

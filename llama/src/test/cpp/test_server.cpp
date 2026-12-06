@@ -2500,8 +2500,8 @@ TEST(CmplPartialAnthropicStream, WithToolCallDiff_EmitsToolUseBlockStart) {
 
 // ---------------------------------------------------------------------------
 // patches/0072: a batch of tasks is answered and cancelled in time in proportion to its size.
-// Measured as the ratio of two sizes, a quarter apart, each the shortest of five runs: a linear
-// operation grows about 4 times, a quadratic one about 16 times, whatever the machine's speed.
+// Measured as the ratio of the times of two sizes, each the shortest of five runs, against a bound
+// between what a linear and a quadratic operation take, whatever the machine's speed.
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -2547,9 +2547,11 @@ TEST(ServerQueue, CancellingABatchTakesTimeInProportionToItsSize) {
             return microseconds_since(start);
         });
     };
+    // eight times the size: 15 to 24 times the time when linear (a large queue leaves the caches; measured),
+    // about 67 when quadratic
     const long long small = cancel(1024);
-    const long long large = cancel(4096);
-    EXPECT_LT(large, 8 * small) << "1024 cancels took " << small << " us, 4096 took " << large << " us";
+    const long long large = cancel(8192);
+    EXPECT_LT(large, 40 * small) << "1024 cancels took " << small << " us, 8192 took " << large << " us";
 }
 
 // Every result looked for its task by walking the whole set of waiting tasks (server_response::send),
@@ -2574,9 +2576,10 @@ TEST(ServerResponse, SendingTheResultsOfABatchTakesTimeInProportionToItsSize) {
             return microseconds_since(start);
         });
     };
+    // eight times the size: about 8 times the time when linear (measured), 64 when quadratic
     const long long small = send(4096);
-    const long long large = send(16384);
-    EXPECT_LT(large, 8 * small) << "4096 results took " << small << " us, 16384 took " << large << " us";
+    const long long large = send(32768);
+    EXPECT_LT(large, 32 * small) << "4096 results took " << small << " us, 32768 took " << large << " us";
 }
 
 // stop() leaves the waiting list in one call now, and that call drops the results that already arrived

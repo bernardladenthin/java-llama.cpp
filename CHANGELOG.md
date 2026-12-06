@@ -1496,6 +1496,19 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A second model naming the same `--log-file` goes on in it instead of emptying it**, and a log file
+  that cannot be opened for writing fails the load naming it (it was ignored, and the model ran without
+  the log asked for).
+- **`embed()` and `rerank()` on a model without that capability refuse before waking it** from its idle
+  sleep (`--sleep-idle-seconds`): they loaded the whole model again only to refuse.
+- **The natives loader tells builds apart by more than the llama.cpp tag**: a GPU module jar must record
+  the same `jllama.version` and `patches.sha256` as the library jar it joins (the patches change ggml),
+  and the extraction directory is keyed by the build file next to the library too, so two builds that
+  differ only in ggml no longer share one directory. A start also removes the interrupted copies
+  (`*.<digits>.tmp`) a killed JVM left in its kept directory once they are ten minutes old.
+- **An importance matrix and a quantized model name the calibration texts by their file names only**:
+  a merge passed the datasets of a matrix another tool wrote through, paths included, and a file name
+  with a backslash was cut there on Linux and macOS.
 - **A batch of many inputs is answered and interrupted in time in proportion to its size**
   (embeddings, rerank, and every request the embedded server cancels): llama.cpp's result queue looked
   for each result's task by walking every waiting task, and cancelling a batch removed each task with a

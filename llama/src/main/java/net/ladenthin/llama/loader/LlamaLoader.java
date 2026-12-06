@@ -262,6 +262,13 @@ public class LlamaLoader {
     static final String BUILD_KEY_SIGNED = "signed";
 
     /**
+     * The keys besides the tag a module must share with its library where the library records them
+     * (see {@link #requireSameBuild}): the same tag from another version or patch set is another ggml.
+     */
+    private static final List<String> SAME_BUILD_KEYS =
+            Collections.unmodifiableList(Arrays.asList(BUILD_KEY_JLLAMA_VERSION, BUILD_KEY_PATCHES_SHA256));
+
+    /**
      * The parsed {@link #BACKEND_BUILD_FILE} of the library that was loaded, empty before a load and
      * for a library loaded from a directory that carries none. Set by the branch that loaded it --
      * only after its {@code System.load} succeeded, so a refused or failed start leaves it as it was --
@@ -838,6 +845,7 @@ public class LlamaLoader {
                 return "another user owns it";
             }
             if (!withoutWriteRightsOfOthers(dir)) {
+                removeStaleTempCopies(dir);
                 return null;
             }
             List<Path> left = new ArrayList<>();
@@ -855,6 +863,38 @@ public class LlamaLoader {
                     : "others could write to it, and what they left there cannot be removed: " + left;
         } catch (IOException | RuntimeException e) {
             return "it cannot be created: " + e;
+        }
+    }
+
+    /**
+     * Removes the {@code <name>.<digits>.tmp} copies a JVM that died while it extracted left in a kept
+     * extraction directory, once they are {@link #STALE_EXTRACTION_AGE} old (a younger one may be the copy
+     * another JVM of this build is writing). The directory is reused by every start of its build and no
+     * sweep reaches it, so they piled up (TODO Ld10). Best-effort.
+     *
+     * @param dir the extraction directory
+     */
+    private static void removeStaleTempCopies(Path dir) {
+        Instant now = Instant.now();
+        try (Stream<Path> entries = Files.list(dir)) {
+            entries.filter(entry -> {
+                        Path name = entry.getFileName();
+                        return name != null
+                                && FLAT_LAYOUT_TEMP_COPY
+                                        .matcher(name.toString())
+                                        .find()
+                                && Files.isRegularFile(entry, LinkOption.NOFOLLOW_LINKS)
+                                && isOlderThanTheStaleAge(entry, now);
+                    })
+                    .forEach(entry -> {
+                        try {
+                            Files.deleteIfExists(entry);
+                        } catch (IOException e) {
+                            // best-effort: a copy that cannot be removed is left for the next start
+                        }
+                    });
+        } catch (IOException | RuntimeException e) {
+            // best-effort, like the cleanup of the temp directory
         }
     }
 
@@ -1500,29 +1540,42 @@ public class LlamaLoader {
 
     /**
      * Refuses to put a module next to a library of another build. The ggml ABI between {@code
-     * libggml-base} and a backend module is that of one llama.cpp commit, so the two must record the
-     * same {@link #BUILD_KEY_LLAMA_CPP} tag in their {@link #BACKEND_BUILD_FILE}; a module without the
-     * file is refused too. Maven makes this hold by itself when every natives jar is taken at one
-     * version of {@code net.ladenthin:llama}; this is the backstop for a classpath assembled by hand.
+     * libggml-base} and a backend module is that of one llama.cpp commit with one set of {@code
+     * llama/patches}, so the two must record the same {@link #BUILD_KEY_LLAMA_CPP} tag in their
+     * {@link #BACKEND_BUILD_FILE}, and -- where the library records them -- the same {@link
+     * #BUILD_KEY_JLLAMA_VERSION} and {@link #BUILD_KEY_PATCHES_SHA256}; a module without the file is
+     * refused too. Maven makes this hold by itself when every natives jar is taken at one version of
+     * {@code net.ladenthin:llama}; this is the backstop for a classpath assembled by hand.
      *
      * @param library      the library backend
      * @param libraryBuild its build file, parsed
      * @param module       the module backend
      * @param moduleBuild  its build file, parsed
-     * @throws UnsatisfiedLinkError when the tags differ or one is missing
+     * @throws UnsatisfiedLinkError when the builds differ or the tag is missing
      */
     static void requireSameBuild(
             String library, Map<String, String> libraryBuild, String module, Map<String, String> moduleBuild) {
         String want = libraryBuild.get(BUILD_KEY_LLAMA_CPP);
         String have = moduleBuild.get(BUILD_KEY_LLAMA_CPP);
-        if (want != null && want.equals(have)) {
-            return;
+        if (want == null || !want.equals(have)) {
+            throw new UnsatisfiedLinkError(String.format(
+                    "The natives jar of the GPU backend '%s' was built from llama.cpp %s, the library of backend"
+                            + " '%s' from llama.cpp %s: a backend module runs only next to the library of the same"
+                            + " build -- use one version of net.ladenthin:llama for every natives jar on the classpath",
+                    module, describeBuild(have), library, describeBuild(want)));
         }
-        throw new UnsatisfiedLinkError(String.format(
-                "The natives jar of the GPU backend '%s' was built from llama.cpp %s, the library of backend '%s'"
-                        + " from llama.cpp %s: a backend module runs only next to the library of the same build --"
-                        + " use one version of net.ladenthin:llama for every natives jar on the classpath",
-                module, describeBuild(have), library, describeBuild(want)));
+        // the same tag from another java-llama.cpp version or patch set is another ggml (patches change it)
+        for (String key : SAME_BUILD_KEYS) {
+            String libraryValue = libraryBuild.get(key);
+            String moduleValue = moduleBuild.get(key);
+            if (libraryValue != null && !libraryValue.equals(moduleValue)) {
+                throw new UnsatisfiedLinkError(String.format(
+                        "The natives jar of the GPU backend '%s' records %s=%s, the library of backend '%s' %s=%s:"
+                                + " a backend module runs only next to the library of the same build -- use one"
+                                + " version of net.ladenthin:llama for every natives jar on the classpath",
+                        module, key, moduleValue == null ? "nothing" : moduleValue, library, key, libraryValue));
+            }
+        }
     }
 
     private static String describeBuild(@Nullable String tag) {
@@ -1620,7 +1673,9 @@ public class LlamaLoader {
     /**
      * A short key that changes whenever the build of a library resource changes, without reading
      * the library: for a resource inside a jar on disk its CRC-32 and size from the jar's central
-     * directory, for a plain file its modification time and size, otherwise a hash of the URL.
+     * directory, followed by the CRC-32 of the {@link #BACKEND_BUILD_FILE} next to it when the jar has
+     * one (a build that changed only ggml leaves the library's bytes as they were), for a plain file its
+     * modification time and size, otherwise a hash of the URL.
      *
      * <p>Not a security measure -- {@link #extractFile} still compares every extracted file with
      * the resource byte for byte -- only what keeps two builds in two directories.
@@ -1645,7 +1700,15 @@ public class LlamaLoader {
                         try (JarFile jar = new JarFile(new File(jarUrl.toURI()))) {
                             ZipEntry entry = jar.getEntry(entryName);
                             if (entry != null && entry.getCrc() >= 0 && entry.getSize() >= 0) {
-                                return Long.toHexString(entry.getCrc()) + "-" + Long.toHexString(entry.getSize());
+                                // the directory's build file too: a build that changed only ggml (a patch,
+                                // a module) leaves the library's bytes as they were
+                                int slash = entryName.lastIndexOf('/');
+                                ZipEntry build = jar.getEntry(
+                                        (slash < 0 ? "" : entryName.substring(0, slash + 1)) + BACKEND_BUILD_FILE);
+                                return Long.toHexString(entry.getCrc()) + "-" + Long.toHexString(entry.getSize())
+                                        + (build != null && build.getCrc() >= 0
+                                                ? "-b" + Long.toHexString(build.getCrc())
+                                                : "");
                             }
                         }
                     }

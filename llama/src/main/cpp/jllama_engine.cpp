@@ -506,6 +506,10 @@ struct video_decoder_host {
 // g_common_log_mutex.
 std::uint64_t g_log_file_owner = 0; // 0: no file of this layer's open
 std::uint64_t g_next_log_file_owner = 1;
+// The path of the file g_log_file_owner owns (empty with none): a later load naming the same file keeps it
+// open, since common_log opens a file for writing, which empties it -- the lines of the model still
+// writing to it were gone (TODO Lg3).
+std::string g_log_file_path;
 
 // What the parse does to a long option: "--log_file" is "--log-file".
 std::string long_option_name(const std::string &arg) {
@@ -558,15 +562,38 @@ bool has_long_option(const std::vector<std::string> &argv, const char *name) {
 // option after it) leaves it.
 std::uint64_t open_log_file_locked(const std::string &path, bool env_opened, bool disabled) {
     if (!path.empty()) {
-        common_log_set_file(common_log_main(), path.c_str());
+        // the file the log writes already: kept open, not emptied (the --log-disable below still applies)
+        // (unless the parse just opened LLAMA_ARG_LOG_FILE's, which is the log's file now)
+        if (env_opened || g_log_file_owner == 0 || !jllama::same_file(path, g_log_file_path)) {
+            common_log_set_file(common_log_main(), path.c_str());
+        }
         if (disabled) {
             common_log_pause(common_log_main());
         }
+        g_log_file_path = path;
     } else if (!env_opened) {
         return 0;
+    } else {
+        const char *env_path = std::getenv("LLAMA_ARG_LOG_FILE");
+        g_log_file_path = env_path != nullptr ? env_path : "";
     }
     g_log_file_owner = g_next_log_file_owner++;
     return g_log_file_owner;
+}
+
+// Why the log file `path` asks for cannot be used, empty when it can (or none is asked for). common_log
+// opens it without a word when that fails, and the model ran without the log asked for (TODO Lg3). The
+// file the log writes already needs no second open. Caller holds g_common_log_mutex.
+std::string log_file_refusal(const std::string &path) {
+    if (path.empty() || (g_log_file_owner != 0 && jllama::same_file(path, g_log_file_path))) {
+        return std::string();
+    }
+    FILE *probe = ggml_fopen(path.c_str(), "a"); // appends nothing: the open below empties it anyway
+    if (probe == nullptr) {
+        return "cannot open the log file '" + path + "' for writing";
+    }
+    fclose(probe);
+    return std::string();
 }
 
 // Closes the log file if `owner` still owns it. Called from destructors and from free(): a failure
@@ -579,6 +606,7 @@ void release_log_file(std::uint64_t owner) noexcept {
         std::lock_guard<std::mutex> lk(g_common_log_mutex);
         if (g_log_file_owner == owner) {
             g_log_file_owner = 0;
+            g_log_file_path.clear();
             common_log_set_file(common_log_main(), nullptr);
         }
     } catch (...) {
@@ -797,6 +825,9 @@ std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params 
         if (refusal.empty()) {
             refusal = draft_length_refusal(params, false);
         }
+        if (refusal.empty()) {
+            refusal = log_file_refusal(path);
+        }
         // a file the variable opened is this start's whatever happens; a refused start closes it
         log_file.owner = open_log_file_locked(refusal.empty() ? path : std::string(), env_is_set("LLAMA_ARG_LOG_FILE"),
                                               has_long_option(argv, "--log-disable"));
@@ -882,6 +913,9 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
             if (refusal.empty()) {
                 refusal = draft_length_refusal(params, true);
             }
+        }
+        if (refusal.empty()) {
+            refusal = log_file_refusal(log_file_path);
         }
         // A parse in a process with LLAMA_ARG_LOG_FILE set opened that file before it read the argv;
         // a refused one too (unless an earlier environment variable was refused first, which this
@@ -1093,7 +1127,8 @@ void interrupt(jllama_context *jctx) noexcept {
             std::lock_guard<std::mutex> lk(jctx->readers_mutex);
             jctx->readers.clear();
         } catch (...) {
-            // a reader's destructor that throws: the flag above already ends every wait
+            // the lock, or a reader's stop() (it posts its cancel tasks), that throws: the flag above
+            // already ends every wait, and the readers left go with the context
         }
     }
 }
@@ -1956,12 +1991,13 @@ std::string apply_template(jllama_context *jctx, const std::string &body_text) {
 }
 
 std::vector<float> embed(jllama_context *jctx, const std::string &prompt) {
-    // Idle sleep frees the model and invalidates the cached vocab; wake and re-sync first.
-    wake_server(jctx);
+    // refused before the wake: a model without the capability was woken (a whole load) only to refuse
     if (!jctx->params.embedding) {
         throw std::runtime_error(
             "Model was not loaded with embedding support (--embedding, ModelParameters#enableEmbedding())");
     }
+    // Idle sleep frees the model and invalidates the cached vocab; wake and re-sync first.
+    wake_server(jctx);
     // no text of the input in the log: the default verbosity passes INFO lines to every log sink
     SRV_DBG("Calling embedding (%zu bytes)\n", prompt.size());
     llama_tokens tokens;
@@ -2061,9 +2097,15 @@ std::string embeddings(jllama_context *jctx, const std::string &body_text, bool 
 }
 
 std::string rerank(jllama_context *jctx, const std::string &query, const std::vector<std::string> &documents) {
+    // a model loaded without --reranking or --embedding is refused before the wake (a whole load); the
+    // pooling type of the model needs the model
+    if (!jctx->params.embedding) {
+        throw std::runtime_error(
+            "This server does not support reranking. Start it with `--reranking` and without `--embedding`");
+    }
     {
         auto meta = wake_and_get_meta(jctx);
-        if (!jctx->params.embedding || meta.pooling_type != LLAMA_POOLING_TYPE_RANK) {
+        if (meta.pooling_type != LLAMA_POOLING_TYPE_RANK) {
             throw std::runtime_error(
                 "This server does not support reranking. Start it with `--reranking` and without `--embedding`");
         }
@@ -2465,14 +2507,16 @@ void quantize_impl(const std::string &input_path, const std::string &output_path
         // The metadata upstream's llama-quantize records in the output, under the same keys -- the
         // file names, not the paths (upstream since #32000): the output is a file people publish,
         // and a path names the directories of the machine it was made on. A matrix another tool
-        // wrote may carry its dataset as a path, hence the second call.
-        const auto file_name = [](const std::string &path) {
-            const size_t slash = path.find_last_of("/\\");
-            return slash == std::string::npos ? path : path.substr(slash + 1);
+        // wrote may carry its dataset as a path, written on any system: cut at either separator. The
+        // matrix's own path is one of this machine (a backslash is part of a POSIX file name).
+        const auto foreign_file_name = [](const std::string &name) {
+            const size_t slash = name.find_last_of("/\\");
+            return slash == std::string::npos ? name : name.substr(slash + 1);
         };
-        overrides.push_back(string_override("quantize.imatrix.file", file_name(imatrix_path)));
+        overrides.push_back(
+            string_override("quantize.imatrix.file", std::filesystem::u8path(imatrix_path).filename().u8string()));
         if (!dataset.empty()) {
-            overrides.push_back(string_override("quantize.imatrix.dataset", file_name(dataset)));
+            overrides.push_back(string_override("quantize.imatrix.dataset", foreign_file_name(dataset)));
         }
         overrides.push_back(int_override("quantize.imatrix.entries_count", static_cast<int64_t>(importance.size())));
         if (chunk_count > 0) { // as upstream's llama-quantize: a matrix that does not say how many it has

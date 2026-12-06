@@ -2394,8 +2394,10 @@ one pass, as remove_waiting_task_id() does for one task, and stop() no longer re
 cancel task in a batch removes the tasks queued before the batch (stop() posts only cancel tasks).
 
 Guards in java-llama.cpp's src/test/cpp/test_server.cpp: ServerQueue.CancellingABatchTakesTimeInProportionToItsSize
-and ServerResponse.SendingTheResultsOfABatchTakesTimeInProportionToItsSize (the ratio of two sizes a
-quarter apart: about 16 without the patch, about 4 with it; measured 15.8 and 16.9 before), and
+and ServerResponse.SendingTheResultsOfABatchTakesTimeInProportionToItsSize (the ratio of the times of
+two sizes eight apart against a bound between linear and quadratic: 1024 and 8192 cancels took 67 times
+as long without the patch and 15 to 24 times with it, bound 40; 4096 and 32768 results about 64 and 8
+times, bound 32), and
 ServerResponse.LeavingTheWaitingListDropsTheResultsThatAlreadyArrived (a stale result was kept by the
 batched removal, which stop() relied on).
 
