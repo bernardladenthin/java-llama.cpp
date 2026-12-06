@@ -462,7 +462,9 @@ public class LlamaModel implements AutoCloseable {
      *
      * <p>{@link LogFormat#TEXT} passes the message as is (no prefix, no timestamp);
      * {@link LogFormat#JSON} wraps it into one JSON object per call ({@code level}, {@code message},
-     * {@code timestamp}). The format only matters together with a callback: passing {@code null}
+     * {@code timestamp}: the seconds since the epoch when the log worker hands the line over, not when it
+     * was logged -- the worker delivers asynchronously, so under load the two can differ). The format only
+     * matters together with a callback: passing {@code null}
      * as the callback restores the console output, which is always llama.cpp's own text format.
      *
      * <p>Messages are delivered asynchronously from llama.cpp's log worker thread, never from the

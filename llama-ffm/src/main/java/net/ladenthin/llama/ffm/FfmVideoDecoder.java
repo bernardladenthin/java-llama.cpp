@@ -51,8 +51,9 @@ final class FfmVideoDecoder implements AutoCloseable {
             JAVA_INT.withName("n_frames"),
             JAVA_FLOAT.withName("duration"));
 
-    /** {@code jllama_video_decoder}: six function pointers and the user data. */
+    /** {@code jllama_video_decoder}: its own size, six function pointers and the user data. */
     static final StructLayout DECODER = MemoryLayout.structLayout(
+            JAVA_LONG.withName("struct_size"),
             ADDRESS.withName("open"),
             ADDRESS.withName("start"),
             ADDRESS.withName("read_frame"),
@@ -89,6 +90,7 @@ final class FfmVideoDecoder implements AutoCloseable {
         if (struct.equals(MemorySegment.NULL)) {
             Linker linker = Linker.nativeLinker();
             MemorySegment segment = arena.allocate(DECODER);
+            segment.set(JAVA_LONG, DECODER.byteOffset(path("struct_size")), DECODER.byteSize());
             // user_data and path are dropped: the struct's user_data is null, and path is null today (the
             // bytes come in data), see jllama_api.h
             segment.set(ADDRESS, DECODER.byteOffset(path("open")), linker.upcallStub(target("onOpen",

@@ -318,6 +318,25 @@ jllama_status jllama_model_load_video(int argc, const char *const *argv, jllama_
         return refused;
     }
     jllama::load_backend_modules(); // backend_modules.hpp: a host without a JVM
+    // A field appended to the struct later is read only from a caller whose struct_size covers it; one
+    // that does not cover this version's fields says nothing the library could rely on, release
+    // included (TODO C13).
+    jllama_video_decoder copied = {};
+    if (decoder != nullptr) {
+        if (decoder->struct_size < sizeof(jllama_video_decoder)) {
+            if (out != nullptr) {
+                *out = nullptr;
+            }
+            return fail(JLLAMA_STATUS_INVALID_ARGUMENT,
+                        ("jllama_video_decoder.struct_size is " + std::to_string(decoder->struct_size) +
+                         ", less than the " + std::to_string(sizeof(jllama_video_decoder)) +
+                         " bytes of its fields: set it to sizeof(jllama_video_decoder)")
+                            .c_str());
+        }
+        std::memcpy(&copied, decoder, sizeof(jllama_video_decoder));
+        copied.struct_size = sizeof(jllama_video_decoder);
+        decoder = &copied;
+    }
     // The decoder's release callback is owed from here on, whatever fails below.
     jllama::engine::video_decoder engine_decoder;
     if (decoder != nullptr) {

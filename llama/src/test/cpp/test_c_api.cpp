@@ -13775,7 +13775,7 @@ TEST_F(CApiTtsDict, TheDictionaryArraysAreKeptAndNoOtherArray) {
 }
 
 TEST_F(CApi, FinetuneTrainsTheRandomModelAndRefusesABadConfig) {
-    EXPECT_EQ(jllama_finetune("{not json"), JLLAMA_STATUS_ERROR);
+    EXPECT_EQ(jllama_finetune("{not json"), JLLAMA_STATUS_INVALID_ARGUMENT);
     EXPECT_NE(std::string(jllama_last_error()).find("invalid training config"), std::string::npos);
     EXPECT_EQ(jllama_finetune(nullptr), JLLAMA_STATUS_INVALID_ARGUMENT);
     EXPECT_EQ(jllama_finetune(R"({"model_path":"/nonexistent.gguf","training_text":"abc","output_path":"/dev/null"})"),
@@ -14367,7 +14367,7 @@ TEST_F(CApi, FinetuneRefusesACorpusShorterThanOneTrainingWindowAndASplitWithoutT
     EXPECT_FALSE(std::filesystem::exists(out));
     for (const double val_split : {-0.5, 1.0, 1.5}) {
         SCOPED_TRACE(val_split);
-        EXPECT_EQ(finetune(training_corpus(24), val_split), JLLAMA_STATUS_ERROR);
+        EXPECT_EQ(finetune(training_corpus(24), val_split), JLLAMA_STATUS_INVALID_ARGUMENT);
         EXPECT_NE(std::string(jllama_last_error()).find("val_split"), std::string::npos) << jllama_last_error();
         EXPECT_FALSE(std::filesystem::exists(out));
     }
@@ -14432,7 +14432,7 @@ TEST_F(CApi, FinetuneReadsEveryConfigValueAsItsTypeAndNamesTheKeyOfOneThatIsNot)
     for (const auto &[changes, reason] : refusals) {
         SCOPED_TRACE(changes.dump());
         const auto [status, error] = finetune(changes);
-        EXPECT_EQ(status, JLLAMA_STATUS_ERROR);
+        EXPECT_EQ(status, JLLAMA_STATUS_INVALID_ARGUMENT);
         EXPECT_NE(error.find(reason), std::string::npos) << error;
         EXPECT_FALSE(std::filesystem::exists(out));
         std::filesystem::remove(out, ec);
@@ -15305,6 +15305,7 @@ struct FakeVideoDecoder {
 
     jllama_video_decoder c_decoder() {
         jllama_video_decoder d = {};
+        d.struct_size = sizeof(d);
         d.user_data = this;
         d.open = [](void *user_data, const char *, const unsigned char *data, size_t size,
                     jllama_video_info *info) -> void * {
@@ -15526,6 +15527,43 @@ TEST_F(CApiVideoDecoder, TheDecoderIsReleasedOnceAlsoWhenTheLoadFails) {
     EXPECT_NE(std::string(jllama_last_error()).find("open, read_frame and close"), std::string::npos)
         << jllama_last_error();
     EXPECT_EQ(decoder.released.load(), 4);
+}
+
+TEST_F(CApiVideoDecoder, TheStructSizeDecidesHowMuchOfTheDecoderIsRead) {
+    // A field appended to jllama_video_decoder later must not be read from a caller compiled against
+    // this header, and a caller whose struct_size does not cover this version's fields cannot be
+    // trusted with any of them, release included (TODO C13: the struct had no size).
+    FakeVideoDecoder decoder;
+    const std::vector<std::string> args = {"jllama", "-m", path_, "--mmproj", mmproj_, "-ngl", "0", "-c", "512"};
+    std::vector<const char *> argv;
+    for (const auto &a : args) {
+        argv.push_back(a.c_str());
+    }
+    for (const size_t size : {size_t{0}, sizeof(jllama_video_decoder) - 1}) {
+        SCOPED_TRACE(size);
+        jllama_video_decoder c_decoder = decoder.c_decoder();
+        c_decoder.struct_size = size;
+        jllama_model *model = reinterpret_cast<jllama_model *>(&decoder); // not null: the load must clear it
+        EXPECT_EQ(
+            jllama_model_load_video(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &c_decoder, &model),
+            JLLAMA_STATUS_INVALID_ARGUMENT);
+        EXPECT_NE(std::string(jllama_last_error()).find("struct_size"), std::string::npos) << jllama_last_error();
+        EXPECT_EQ(model, nullptr);
+        EXPECT_EQ(decoder.released.load(), 0) << "released through a struct of an unknown layout";
+    }
+    // a caller of a later header: its struct is larger, and the library reads this version's part
+    struct later_decoder {
+        jllama_video_decoder known;
+        void *appended;
+    } larger = {decoder.c_decoder(), reinterpret_cast<void *>(0x1)};
+    larger.known.struct_size = sizeof(later_decoder);
+    jllama_model *model = nullptr;
+    ASSERT_EQ(
+        jllama_model_load_video(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &larger.known, &model),
+        JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    jllama_model_free(model);
+    EXPECT_EQ(decoder.released.load(), 1);
 }
 
 TEST_F(CApiVideoDecoder, ADecoderDoesNotGiveAModelWithoutAProjectorVideo) {
@@ -21179,25 +21217,26 @@ TEST(CApiTrainer, AnOutputThatCannotBeWrittenAndAConfigItWouldChangeAreRefused) 
                     {"learning_rate", 1e-4}, {"n_ctx", 64},
                     {"n_gpu_layers", 0},     {"val_split", 0.0}};
     };
-    const auto refused = [](const json &cfg, const char *message) {
-        EXPECT_EQ(jllama_finetune(cfg.dump().c_str()), JLLAMA_STATUS_ERROR) << cfg.dump();
+    // what the configuration refuses is the caller's argument, what the file system refuses an error (TODO T7)
+    const auto refused = [](const json &cfg, jllama_status status, const char *message) {
+        EXPECT_EQ(jllama_finetune(cfg.dump().c_str()), status) << cfg.dump();
         EXPECT_NE(std::string(jllama_last_error()).find(message), std::string::npos) << jllama_last_error();
     };
     const auto nowhere = dir / "no-such-dir" / "out.gguf";
-    refused(config(nowhere.string()), "cannot write the output file");
+    refused(config(nowhere.string()), JLLAMA_STATUS_ERROR, "cannot write the output file");
     EXPECT_FALSE(std::filesystem::exists(nowhere));
-    refused(config(""), "output_path is required");
-    refused(config(dir.string()), "cannot write the output file"); // a directory
+    refused(config(""), JLLAMA_STATUS_INVALID_ARGUMENT, "output_path is required");
+    refused(config(dir.string()), JLLAMA_STATUS_ERROR, "cannot write the output file"); // a directory
     json zero = config((dir / "zero.gguf").string());
     zero["epochs"] = 0;
-    refused(zero, "epochs must be at least 1");
+    refused(zero, JLLAMA_STATUS_INVALID_ARGUMENT, "epochs must be at least 1");
     json unknown = config((dir / "unknown.gguf").string());
     unknown["optimizer"] = 7;
-    refused(unknown, "optimizer must be 0 (AdamW) or 1 (SGD)");
+    refused(unknown, JLLAMA_STATUS_INVALID_ARGUMENT, "optimizer must be 0 (AdamW) or 1 (SGD)");
     json missing = config((dir / "missing.gguf").string());
     missing.erase("training_text");
     missing["training_file"] = (dir / "no-corpus.txt").string();
-    refused(missing, "cannot open training file");
+    refused(missing, JLLAMA_STATUS_ERROR, "cannot open training file");
     for (const char *name : {"zero.gguf", "unknown.gguf", "missing.gguf"}) {
         EXPECT_FALSE(std::filesystem::exists(dir / name)) << name;
     }

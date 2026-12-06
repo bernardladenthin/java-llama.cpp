@@ -8,6 +8,7 @@ import static java.lang.foreign.ValueLayout.JAVA_BOOLEAN;
 import static java.lang.foreign.ValueLayout.JAVA_BYTE;
 import static java.lang.foreign.ValueLayout.JAVA_FLOAT;
 import static java.lang.foreign.ValueLayout.JAVA_INT;
+import static java.lang.foreign.ValueLayout.JAVA_LONG;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -113,14 +114,14 @@ class FfmVideoDecoderTest {
     @Test
     void theStructHasTheLayoutOfTheCDeclarationAndOffersNoSoundtrack() {
         assertEquals(20, FfmVideoDecoder.VIDEO_INFO.byteSize(), "jllama_video_info: 5 four-byte fields");
-        assertEquals(7 * ADDRESS.byteSize(), FfmVideoDecoder.DECODER.byteSize(), "six functions and user_data");
+        assertEquals(8 * ADDRESS.byteSize(), FfmVideoDecoder.DECODER.byteSize(), "its size, six functions, user_data");
         // the order of the C declarations in jllama_api.h, field by field: a layout built in another
         // order has the same size and would hand llama.cpp the wrong function
         String[] info = {"width", "height", "fps", "n_frames", "duration"};
         for (int i = 0; i < info.length; i++) {
             assertEquals(4L * i, offset(info[i]), info[i]);
         }
-        String[] decoder = {"open", "start", "read_frame", "read_audio", "close", "release", "user_data"};
+        String[] decoder = {"struct_size", "open", "start", "read_frame", "read_audio", "close", "release", "user_data"};
         for (int i = 0; i < decoder.length; i++) {
             assertEquals(
                     i * ADDRESS.byteSize(),
@@ -130,6 +131,7 @@ class FfmVideoDecoderTest {
         try (FfmVideoDecoder video = new FfmVideoDecoder(data -> null)) {
             MemorySegment struct = video.struct();
             assertEquals(struct, video.struct(), "built once");
+            assertEquals(FfmVideoDecoder.DECODER.byteSize(), struct.get(JAVA_LONG, 0), "struct_size");
             for (String function : new String[] {"open", "start", "read_frame", "close", "release"}) {
                 long at = FfmVideoDecoder.DECODER.byteOffset(MemoryLayout.PathElement.groupElement(function));
                 assertNotEquals(MemorySegment.NULL, struct.get(ADDRESS, at), function);

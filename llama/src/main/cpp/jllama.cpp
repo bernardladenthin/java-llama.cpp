@@ -885,6 +885,7 @@ bool make_jni_video_decoder(JNIEnv *env, jobject decoder, jllama_video_decoder *
         return false;
     }
     *out = {};
+    out->struct_size = sizeof(jllama_video_decoder);
     out->open = jni_video_open;
     out->start = jni_video_start;
     out->read_frame = jni_video_read_frame;

@@ -212,10 +212,6 @@ bool finetune(const finetune_config &cfg, std::string &err) {
     // gguf_write_to_file's bool): a run into a directory that does not exist reported success and left
     // no file. The output is tried after the inputs and before the training, which takes long, and
     // checked after the save.
-    if (cfg.output_path.empty()) {
-        err = "output_path is required";
-        return false;
-    }
     // the trained model written over the model it was trained from, or over the corpus, would destroy what
     // the run reads (the model is mapped: its truncation was a SIGBUS)
     if (jllama::same_file(cfg.output_path, cfg.model_path)) {

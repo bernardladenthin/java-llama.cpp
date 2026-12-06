@@ -161,6 +161,13 @@ typedef struct jllama_video_info {
  */
 typedef struct jllama_video_decoder {
     /**
+     * sizeof(jllama_video_decoder) of the header the caller was compiled with. The library reads no
+     * byte beyond it, so a field appended later reaches only a caller that knows it; a size that does
+     * not cover the fields of this first version is JLLAMA_STATUS_INVALID_ARGUMENT, and then not even
+     * `release` is called (the library cannot know where it lies).
+     */
+    size_t struct_size;
+    /**
      * Opens a video: `data` holds `size` bytes of the file as the request carried it (valid during
      * the call only); `path` is null today. Fills *info and returns the state the other functions
      * get, or null when these bytes are no video this decoder reads -- the request is then refused.
@@ -199,9 +206,9 @@ typedef struct jllama_video_decoder {
  * jllama_model_load with a video decoder of the application: a model loaded with a vision projector
  * (`--mmproj`) then takes video (`modalities.video` of jllama_model_meta) through `decoder` instead
  * of ffmpeg -- an `input_video` / `video_url` part of a chat message, or a video among the
- * `multimodal_data` of a raw prompt. The struct is copied; its functions and `user_data` are used
- * until `release` is called. `open`, `read_frame` and `close` are required
- * (JLLAMA_STATUS_INVALID_REQUEST without them). A null `decoder` is jllama_model_load.
+ * `multimodal_data` of a raw prompt. The struct is copied, as far as its `struct_size` reaches; its
+ * functions and `user_data` are used until `release` is called. `open`, `read_frame` and `close` are
+ * required (JLLAMA_STATUS_INVALID_REQUEST without them). A null `decoder` is jllama_model_load.
  */
 JLLAMA_API jllama_status jllama_model_load_video(int argc, const char *const *argv, jllama_load_progress_fn progress,
                                                  void *progress_user_data, const jllama_video_decoder *decoder,

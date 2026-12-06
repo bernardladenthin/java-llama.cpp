@@ -257,8 +257,16 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ### Changed
 - **`jllama_finetune` reports a refused configuration as `JLLAMA_STATUS_INVALID_ARGUMENT`** (TODO T7), as
   the quantizer's target does: a configuration that does not parse or names a value out of its range (every
-  refusal of `TrainingParameters`). Everything else stays `JLLAMA_STATUS_ERROR`. FFM's `Jllama.finetune`
-  throws `IllegalArgumentException` for it, as `TrainingParameters` does before a JNI run.
+  refusal of `TrainingParameters`, and a missing `model_path` or `output_path`). What the file system refuses
+  (a model or corpus that cannot be read, an output that cannot be written) stays `JLLAMA_STATUS_ERROR`.
+  FFM's `Jllama.finetune` throws `IllegalArgumentException` for it, as `TrainingParameters` does before a
+  JNI run.
+- **`jllama_video_decoder` starts with `size_t struct_size`** (TODO C13), which a caller sets to
+  `sizeof(jllama_video_decoder)`: a field appended to the struct later is read only from a caller whose
+  struct covers it, so the struct can grow without a new load function. `jllama_model_load_video` refuses a
+  size below this version's fields with `JLLAMA_STATUS_INVALID_ARGUMENT` and calls none of the decoder's
+  callbacks, `release` included. **A C caller of 6.0 has to set the field**; the JNI and FFM paths do it
+  themselves.
 - **`JllamaEmbeddingModel` (llama-langchain4j) embeds a request in one call** (TODO K11). It made one
   native call per segment; it implements langchain4j's `doEmbed(EmbeddingRequest)` now and hands all
   inputs to `LlamaModel.embed(Collection)`, which the server spreads over its slots. Listeners added with

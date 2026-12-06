@@ -199,6 +199,9 @@ inline constexpr int64_t MAX_TRAINING_CONTEXT = (static_cast<int64_t>(std::numer
     if (cfg.model_path.empty()) {
         return "model_path is required";
     }
+    if (cfg.output_path.empty()) {
+        return "output_path is required";
+    }
     return {};
 }
 
