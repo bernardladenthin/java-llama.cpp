@@ -2,20 +2,20 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Tests for jni_helpers.hpp.
-//
-// This file covers all functions in jni_helpers.hpp — both Layer A (JNI handle
-// management) and Layer B (JNI + server orchestration).
+// Tests for jni_helpers.hpp, jni_utf8.hpp and the parts of jllama_context.hpp the JNI side uses.
 //
 // Pure JSON transform tests live in test_json_helpers.cpp.
 //
-// Layer A tests:
-//   get_jllama_context_impl, jint_array_to_tokens_impl
-//
-// Layer B tests (need upstream server headers + mock JNIEnv):
-//   configure_multimodal_task_impl, configure_task_slot_impl,
-//   utf8_to_jstring_impl, json_to_jstring_impl,
-//   embedding_to_jfloat_array_impl, tokens_to_jint_array_impl
+// jllama_context.hpp: the context's defaults and readers, erase_reader, the user reference
+//   (release_jllama_context, jllama_context_guard).
+// jni_helpers.hpp, Layer A: get_jllama_context_impl, jint_array_to_tokens_impl, the JNI exception
+//   boundary (jni_guard_impl). acquire_jllama_context_impl is the Java-field half of the user
+//   reference; its lifecycle is held by the Java tests of LlamaModel.close().
+// jni_helpers.hpp, Layer B (upstream server headers + mock JNIEnv): utf8_to_jstring_impl,
+//   json_to_jstring_impl, embedding_to_jfloat_array_impl, tokens_to_jint_array_impl.
+// jllama_engine.hpp: configure_multimodal_task_impl, configure_task_slot_impl (shared with the
+//   C API, tested here because they predate the engine).
+// jni_utf8.hpp: throw_utf8_impl, new_string_utf8_impl.
 //
 // JNIEnv is mocked via a zero-filled JNINativeInterface_ table with only the
 // slots exercised by each test patched.

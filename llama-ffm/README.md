@@ -36,8 +36,10 @@ Not for Android, which has no FFM API.
 
 Requests and responses are JSON text, the bodies llama.cpp's own HTTP server reads and writes;
 `ModelParameters` renders the argv and `InferenceParameters.toJson()` a request body, as for the core.
-A request llama.cpp rejects throws the core's `InvalidRequestException`, any other failure its
-`LlamaException`.
+A request llama.cpp rejects throws the core's `InvalidRequestException`, an argument the call cannot
+take whatever the model (a null handle, an RPC port outside 1..65535, a quantization target out of
+range, ...) `IllegalArgumentException`, any other failure -- a model stopped under the call included
+-- its `LlamaException`.
 
 ```java
 import net.ladenthin.llama.ffm.*;

@@ -85,10 +85,15 @@ And the `jllama_api.h` header ships in every natives directory, so a consumer of
   form, except the few paths the README names as read in the ANSI code page.
 - **Status.** Every call that can fail returns a `jllama_status` (the free functions, the version and
   the getters of plain values do not): `OK`, `ERROR` (server side), `INVALID_REQUEST`
-  (the request's fault -- what the HTTP server answers with 400), `INVALID_ARGUMENT` (a null handle
-  or out-parameter), `INTERRUPTED` (the model was freed under the call). On anything but `OK`,
-  `jllama_last_error()` has the message. The Java side maps `INVALID_REQUEST` to
-  `InvalidRequestException` and the rest to `LlamaException`, the same rule as before.
+  (the request's fault -- what the HTTP server answers with 400), `INVALID_ARGUMENT` (an argument
+  the call cannot take whatever the model: a null handle or out-parameter, an argv without a program
+  name, an unknown slot action, an RPC port outside 1..65535, a `struct_size` of no version of the
+  header, a quantization target out of range), `INTERRUPTED` (the model is being stopped by
+  `jllama_model_interrupt` or `jllama_model_free`: a wait in flight was cut short, or a call on the
+  handle after the interrupt was refused before it began). On anything but `OK`,
+  `jllama_last_error()` has the message. The JNI side maps `INVALID_REQUEST` to
+  `InvalidRequestException` and the rest to `LlamaException`; `llama-ffm` maps `INVALID_ARGUMENT`
+  to `IllegalArgumentException` as well.
 - **One request, one answer.** A completion or chat request takes one prompt and asks for one
   choice: several prompts in one request (an array of strings or of token arrays) and `"n"` greater
   than 1 are `INVALID_REQUEST` on the blocking, raw and streamed paths. llama.cpp's HTTP server

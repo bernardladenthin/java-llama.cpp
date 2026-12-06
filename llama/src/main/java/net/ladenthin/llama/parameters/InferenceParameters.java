@@ -227,7 +227,8 @@ public final class InferenceParameters extends JsonParameters {
     }
 
     /**
-     * Returns a new request with top-p sampling replaced (default: 0.9, 1.0 = disabled).
+     * Returns a new request with top-p sampling replaced (default: the model's, 0.95 unless set
+     * at load; 1.0 = disabled).
      *
      * @param topP the top-p value (1.0 = disabled)
      * @return a new instance; this instance is unchanged
@@ -237,7 +238,8 @@ public final class InferenceParameters extends JsonParameters {
     }
 
     /**
-     * Returns a new request with min-p sampling replaced (default: 0.1, 0.0 = disabled).
+     * Returns a new request with min-p sampling replaced (default: the model's, 0.05 unless set
+     * at load; 0.0 = disabled).
      *
      * @param minP the min-p value (0.0 = disabled)
      * @return a new instance; this instance is unchanged

@@ -993,7 +993,7 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `COL2IM_1D` (#32673). b12590 gives Drama-3 voice cloning through Fish Audio S2's codec encoder
   (#32586): `TextToSpeech.supportsSpeakerReference()` is true for a Drama-3 pair whose projector
   carries the encoder, as for the other six pipelines that encode a clip
-  (`TtsParams.TheSevenPipelinesThatEncodeAClipCloneAVoice`). b12591 marks ggml's version for the next
+  (`TtsSpeakerReference.TheSevenPipelinesThatEncodeAClipCloneAVoice`). b12591 marks ggml's version for the next
   major bump and deprecates `ggml_ftype` (#32647; nothing here uses it). b12592 refuses spoken
   decision instructions on every model but lfm3-d1-omni with audio input (#32578): on another decision
   model they are an invalid request with that reason, where they failed as a server error ("Failed to

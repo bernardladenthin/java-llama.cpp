@@ -42,21 +42,10 @@
 // Layer A — JNI handle management
 // ===========================================================================
 
-// Guard: throw and return false if the model was loaded without embedding
-// support enabled. Used by every JNI entry point that produces embeddings.
-[[nodiscard]] inline bool require_embedding_support(JNIEnv *env, bool embedding_enabled, jclass error_class) {
-    if (embedding_enabled) {
-        return true;
-    }
-    env->ThrowNew(error_class,
-                  "Model was not loaded with embedding support (--embedding, ModelParameters#enableEmbedding())");
-    return false;
-}
-
 // ---------------------------------------------------------------------------
 // get_jllama_context_impl
 //
-// Like get_server_context_impl but returns the jllama_context wrapper itself.
+// The jllama_context wrapper a Java field holds, read without a user reference.
 // Used ONLY by the delete path and methods that need jctx directly.
 //
 // Intentionally does NOT throw on null: a zero handle means the model was

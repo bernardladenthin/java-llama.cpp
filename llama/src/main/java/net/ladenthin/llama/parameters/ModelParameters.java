@@ -614,7 +614,7 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Use Mirostat sampling (default: PLACEHOLDER, 0 = disabled, 1 = Mirostat, 2 = Mirostat 2.0).
+     * Use Mirostat sampling (default: disabled; 1 = Mirostat, 2 = Mirostat 2.0).
      *
      * @param mirostat the Mirostat sampling mode
      * @return this builder
@@ -759,7 +759,7 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set YaRN: original context size of model (default: model training context size).
+     * Set YaRN: original context size of model (default: 0, the model's training context size).
      *
      * @param yarnOrigCtx the original context size of the model
      * @return this builder
@@ -769,7 +769,8 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set YaRN: extrapolation mix factor (default: 0.0 = full interpolation).
+     * Set YaRN: extrapolation mix factor (default: -1, which takes the model's value, or 1.0 with
+     * YaRN rope scaling and 0.0 otherwise when the model has none; 0.0 = full interpolation).
      *
      * @param yarnExtFactor the YaRN extrapolation mix factor (0.0 = full interpolation)
      * @return this builder
@@ -779,7 +780,7 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set YaRN: scale sqrt(t) or attention magnitude (default: 1.0).
+     * Set YaRN: scale sqrt(t) or attention magnitude (default: -1, the model's value, else 1.0).
      *
      * @param yarnAttnFactor the YaRN attention scale factor
      * @return this builder
@@ -789,7 +790,7 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set YaRN: high correction dim or alpha (default: 1.0).
+     * Set YaRN: high correction dim or alpha (default: -1, the model's value, else 1.0).
      *
      * @param yarnBetaSlow the YaRN high correction dimension (alpha)
      * @return this builder
@@ -799,7 +800,7 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set YaRN: low correction dim or beta (default: 32.0).
+     * Set YaRN: low correction dim or beta (default: -1, the model's value, else 32.0).
      *
      * @param yarnBetaFast the YaRN low correction dimension (beta)
      * @return this builder

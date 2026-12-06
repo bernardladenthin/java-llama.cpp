@@ -1381,9 +1381,9 @@ endif()
 # The plain-C consumer of both layers: a modular build (JLLAMA_BACKEND_DL, not module-only) builds
 # src/test/c/test_c_abi.c against the shared llama and ggml-base libraries it just put next to
 # libjllama (layer A) and against libjllama itself (layer B: jllama_api.h must compile as C and the
-# jllama_* symbols must be exported) and registers it as the ctest `c_abi` -- the first and only test of the modular build
-# jobs, which refuse BUILD_TESTING (jllama_test needs the CPU backend statically). build.sh and
-# build.bat run `ctest -R c_abi` right after the build. Off when cross-compiling, with one exception:
+# jllama_* symbols must be exported) and registers it as the ctests `c_abi` and `c_abi_implicit` --
+# the only tests of the modular build jobs, which refuse BUILD_TESTING (jllama_test needs the CPU
+# backend statically). build.sh and build.bat run them right after the build. Off when cross-compiling, with one exception:
 # s390x runs it through the emulator of its own toolchain (s390x-toolchain.cmake, qemu with the
 # sysroot as loader prefix), which also makes ggml score the IBM Z variants against qemu's CPU
 # model. "Has an emulator" is not the test: the dockcross Android images set

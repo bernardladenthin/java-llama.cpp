@@ -393,29 +393,13 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **CI12** nits: smoke-rpc.sh:68 -le 1 passes with 0; smoke-agent.sh:100 grep '4'; "plain HTTP refused" passes when the server is dead (smoke-test-natives.sh:140, smoke-native-macos.sh:143); failure upload omits server-dir-*.log (publish.yml:3651-3660).
 - [ ] **CI13** doc: build_cuda_linux.sh:19 (no set -e, comment wrong); publish.yml:677 SCCACHE_WRAP_NVCC comment; CUDA arch lists Linux/Windows equal but unchecked.
 
-#### D -- Docs vs code (agent 31)
-
-- [ ] **D1** doc: ModelParameters defaults wrong: setUbatchSize "0" (512, =B5), setKeep "-1" (0), enableSpecial "true" (false), setMirostat "PLACEHOLDER" (0), enableContBatching "disabled" (true), YaRN 0.0/1.0/1.0/32.0 (all -1).
-- [ ] **D2** doc: InferenceParameters top-p 0.9 / min-p 0.1 (0.95 / 0.05).
-- [ ] **D3** doc: patch 0049 header + docs/patches.md "ten graphs, seven abort, three controls" (12/8/4).
-- [ ] **D4** doc: CLAUDE.md "mvn compile first to generate JNI headers"; "-DLLAMA_CURL=ON optional" (deprecated, ignored).
-- [ ] **D5** doc: CLAUDE.md server.hpp references (Key Constraints, "three project C++ files").
-- [ ] **D6** doc: test_c_abi.c links jllama llama ggml-base (CLAUDE.md:316 "llama and ggml-base only"); CMakeLists.txt:1311 "first and only test".
-- [ ] **D7** doc: CLAUDE.md test_rpc.cpp (28 -> 34), test_common_log_callback.cpp (6 -> 7), 0015 row "protocol-v9" (v10).
-- [ ] **D8** doc: CLAUDE.md example LlamaModelTest#testGenerate does not exist.
-- [ ] **D9** doc/bug: NativeServer.getPort -p (=N7).
-- [ ] **D10** doc: INVALID_ARGUMENT/INTERRUPTED descriptions narrow (jllama_api.h:68,70, c-api.md:84-85, llama-ffm README:39).
-- [ ] **D11** nit: CHANGELOG:735 TtsParams.TheSevenPipelines... -> TtsSpeakerReference.
-
 #### Y -- other C++ tests + src/test/c (agent 27)
 
 - [x] **Y1** bug (=J1/Lg1): JSON log invalid UTF-8 -> std::terminate; test_log_helpers has no non-UTF-8 case. Measured.
-- [ ] **Y2** bug: vec_to_jarray_impl ThrowNew over a pending OOM (jni_helpers.hpp:265-268), pinned by the mock (test_jni_helpers.cpp:654-661,718-725).
 - [x] **Y3** bug: jint_array_to_tokens_impl no null array / null elements check (jni_helpers.hpp:131-137); decode((int[])null) crashes the JVM. Read.
 - [ ] **Y4** test-gap: test_moe_repack slot -1 zero check only on the generic path; fresh zeroed 64 MB contexts make a dropped memset invisible; same in test_scaled_matmul:415. Pre-fill mem_buffer with NaN.
 - [ ] **Y5** test-gap: test_rpc "port free again" proves nothing on Windows (SO_REUSEADDR); require connect refused. Audit detail: the 'bind failed, try the next port' probing does not work on Windows either; under ctest -j4 two processes can share a port (test_rpc.cpp:199-222). test_rpc_comm.cpp is better because it also requires connect to be refused.
 - [ ] **Y6** nits: kolibri discriminator only seed 1/renorm off; test_rpc.cpp:536 pins "OFF" (upstream refuses it); K2 tests pin the whole thinking_end_tags vector; test_native_server_cors destructor UAF on failure path, port race.
-- [ ] **Y7** doc: test_wire_contracts.cpp:176-179 trainer IT "gated on property no CI sets"; test_json_helpers.cpp:678 enum->bool stale; test_jni_helpers.cpp:15-16 function locations.
 
 #### JT -- core Java test suite (agent 28)
 
