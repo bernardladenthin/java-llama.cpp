@@ -92,12 +92,9 @@ public final class LlamaIterator implements Iterator<LlamaOutput>, AutoCloseable
     }
 
     /**
-     * Cancel the ongoing generation process. Releases the native JNI reader for this task
-     * so subsequent calls to {@link #next()} no longer return values.
-     * <p>
-     * Note: the underlying llama.cpp slot may continue running until its natural stop
-     * condition, but the iterator stops yielding tokens immediately and the reader is
-     * cleaned up. Safe to call multiple times.
+     * Cancel the ongoing generation process. Releases the native reader of this task, which
+     * cancels the task in llama.cpp: its slot stops generating and is free for the next request.
+     * Subsequent calls to {@link #next()} no longer return values. Safe to call multiple times.
      */
     public void cancel() {
         model.cancelCompletion(taskId);

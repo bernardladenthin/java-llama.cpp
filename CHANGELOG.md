@@ -1547,6 +1547,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   the connection open (the pool is unbounded), and 15 MB of empty objects became a Jackson tree of about
   500 MB. A body read that takes longer than `readTimeoutMillis` (one minute) ends the connection, and a
   body of more than two million JSON tokens is answered with 413.
+- **A ubatch too small for a draft's recurrent-state rollback fails the load instead of the process**:
+  Qwen3.5, Inkling 2 and the other models that roll their state back for a rejected MTP, EAGLE-3 or DFlash
+  draft keep the draft length + 1 tokens of a sequence in one ubatch, and llama.cpp asserted that at the
+  first decode (`-ub 4` with the default draft of three tokens, `-b 4`, a long draft in a small context).
+  `patches/0069` refuses such a context; the load fails naming `n_ubatch`.
 - **ggml's graph allocator re-plans a graph whose leafs of the same size swapped places**:
   `patches/0020` compared each leaf slot by size only, so two such leafs each took the slot planned for the
   other, and a leaf could share its memory with a node computed before the leaf was read. The slot now

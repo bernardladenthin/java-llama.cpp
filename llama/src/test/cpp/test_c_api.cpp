@@ -4342,6 +4342,39 @@ TEST(CApiQwen35, ARejectedDraftLeavesTheDeltaNetStateAsTheModelAloneHasIt) {
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiQwen35, AUbatchTooSmallForTheDraftsRollbackFailsTheLoadAndTheProcessGoesOn) {
+    // A model that rolls its recurrent state back for a rejected draft (MTP, EAGLE-3 and the DFlash family
+    // on Qwen3.5, Inkling 2, ...) keeps the last n_rs_seq + 1 tokens of a sequence -- n_rs_seq is the draft
+    // length -- in one ubatch, and llama.cpp asserted n_ubatch > n_rs_seq + 1 where it splits a batch
+    // (split_equal): -ub 4 with the default draft of three tokens, -b 4, --spec-draft-n-max 8 with -ub 8, or
+    // a long draft in a small context ended the process at the first decode (TODO B1).
+    // llama/patches/0069 refuses such a context, which fails the load naming the sizes.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::qwen35("jllama-qwen35-ubatch", 1));
+    ASSERT_FALSE(path.empty());
+    const std::vector<std::vector<std::string>> refused = {
+        {"--spec-type", "draft-mtp", "-ub", "4"},
+        {"--spec-type", "draft-mtp", "-b", "4"},
+        {"--spec-type", "draft-mtp", "-ub", "8", "--spec-draft-n-max", "8"},
+        {"--spec-type", "draft-mtp", "-c", "64", "--spec-draft-n-max", "300"},
+    };
+    for (const auto &args : refused) {
+        SCOPED_TRACE(json(args).dump());
+        jllama_model *model = load_tiny(path, args);
+        EXPECT_EQ(model, nullptr);
+        jllama_model_free(model);
+        const std::string error = jllama_last_error();
+        EXPECT_NE(error.find("n_ubatch"), std::string::npos) << error;
+    }
+    // a ubatch that holds the rollback drafts, and the process went on
+    jllama_model *model = load_tiny(path, {"--spec-type", "draft-mtp", "-ub", "8"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    EXPECT_FALSE(greedy_answer(model, 16).empty());
+    EXPECT_GT(drafted_tokens(model), 0);
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiQwen35, AnMtpSidecarWithATrimmedDraftVocabularyDrafts) {
     // b13009 (#29143): a Qwen3.5 MTP sidecar -- the MTP block alone, the draft model (-md) of
     // --spec-type draft-mtp -- may carry a draft vocabulary: an output head of fewer rows and the I64
@@ -6616,6 +6649,34 @@ TEST(CApiInkling2, ADSparkDraftWithAContextNormButNoMarkovContextIsRefused) {
     jllama_model *next = load_tiny(path, {});
     ASSERT_NE(next, nullptr) << jllama_last_error();
     EXPECT_FALSE(greedy_answer(next).empty());
+    jllama_model_free(next);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    std::filesystem::remove(draft, ec);
+}
+
+TEST(CApiInkling2, ADFlashDraftWithAUbatchTooSmallForTheRollbackFailsTheLoad) {
+    // The DFlash family asks the target for a recurrent-state rollback of the draft length, like MTP on
+    // Qwen3.5 (CApiQwen35.AUbatchTooSmallForTheDraftsRollbackFailsTheLoadAndTheProcessGoesOn): with -ub 4
+    // Inkling 2 ended the process at the first decode (TODO B1). llama/patches/0069 fails the load naming
+    // the sizes, and the default ubatch drafts.
+    const std::string path = write_tiny_inkling2_gguf("jllama-c-api-inkling2-dflash-ubatch-target", 8, 160);
+    const std::string draft = write_tiny_inkling2_dspark_gguf("jllama-c-api-inkling2-dflash-ubatch", 160, 8, true);
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(draft.empty());
+    const std::vector<std::string> with_draft = {"--spec-draft-model", draft,         "--spec-draft-ngl", "0",
+                                                 "--spec-type",        "draft-dflash"};
+    std::vector<std::string> refused = with_draft;
+    refused.insert(refused.end(), {"-ub", "4"});
+    jllama_model *model = load_tiny(path, refused);
+    EXPECT_EQ(model, nullptr);
+    jllama_model_free(model);
+    const std::string error = jllama_last_error();
+    EXPECT_NE(error.find("n_ubatch"), std::string::npos) << error;
+    jllama_model *next = load_tiny(path, with_draft);
+    ASSERT_NE(next, nullptr) << jllama_last_error();
+    EXPECT_FALSE(greedy_answer(next, 16).empty());
+    EXPECT_GT(drafted_tokens(next), 0);
     jllama_model_free(next);
     std::error_code ec;
     std::filesystem::remove(path, ec);

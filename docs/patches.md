@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**56 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**57 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -78,6 +78,7 @@ match a binary to this page.
 | 0066 | [`0066-common-a-windows-device-name-is-no-valid-file-name.patch`](#0066-common-a-windows-device-name-is-no-valid-file-namepatch) | common : a Windows device name is no valid file name | 1 | 2 |
 | 0067 | [`0067-llama-hyperparameters-out-of-range-fail-the-load.patch`](#0067-llama-hyperparameters-out-of-range-fail-the-loadpatch) | llama : hyperparameters out of range fail the load instead of the process | 1 | 2 |
 | 0068 | [`0068-server-a-slot-file-is-written-under-a-name-of-its-own-and-renamed.patch`](#0068-server-a-slot-file-is-written-under-a-name-of-its-own-and-renamedpatch) | server : a slot file is written under a name of its own and renamed over the target | 1 | 2 |
+| 0069 | [`0069-llama-a-ubatch-too-small-for-a-drafts-rollback-fails-the-context.patch`](#0069-llama-a-ubatch-too-small-for-a-drafts-rollback-fails-the-contextpatch) | llama : a ubatch too small for a draft's rollback fails the context, not the process | 1 | 1 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -2278,4 +2279,31 @@ other file left), red without the patch.
 
 Drop-check on every bump: read SLOT_SAVE -- once it writes to a temporary file and renames it, drop the
 patch.
+```
+
+## 0069-llama-a-ubatch-too-small-for-a-drafts-rollback-fails-the-context.patch
+
+**Files (1):** `src/llama-context.cpp`
+
+The patch's own header, verbatim:
+
+```text
+llama : a ubatch too small for a draft's rollback fails the context, not the process
+
+A model that rolls its recurrent state back for a rejected draft (llm_arch_supports_rs_rollback: Qwen3.5 and
+its MoE, Inkling 2, Kimi, ...; speculative decoding with MTP, EAGLE-3 or the DFlash family, which ask for
+n_rs_seq = the draft length) keeps the last n_rs_seq + 1 tokens of a sequence in one ubatch, and the
+memory's split_equal() asserts n_ubatch > n_rs_seq + 1 (src/llama-batch.cpp). A ubatch of 4 with the
+default draft of three tokens, a batch of 4, a draft of 8 with a ubatch of 8, or a long draft in a small
+context (the batch is capped at the context) therefore ended the process at the first decode. The
+llama_context constructor refuses such a context now, after it has the ubatch: llama_init_from_model()
+logs "failed to initialize the context: n_ubatch (4) must be larger than the draft length + 1 (4) ..." and
+the load fails.
+
+Guard in java-llama.cpp's src/test/cpp/: CApiQwen35.AUbatchTooSmallForTheDraftsRollbackFailsTheLoadAndTheProcessGoesOn
+(test_c_api.cpp: the generator's Qwen3.5 with its MTP block loaded with four such sizes, each refused naming
+n_ubatch, then -ub 8 loads and drafts), an abort of the test process without the patch.
+
+Drop-check on every bump: read the n_ubatch lines of llama_context's constructor and split_equal() -- once a
+ubatch that cannot hold the rollback is refused or split another way, drop the patch.
 ```

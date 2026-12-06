@@ -84,7 +84,9 @@ typedef enum jllama_log_level {
 
 /**
  * Load progress, 0.0 to 1.0, called on the loading thread; return false to abort the load (the
- * load then fails with JLLAMA_STATUS_ERROR).
+ * load then fails with JLLAMA_STATUS_ERROR). It reports the model's weights only: a multimodal
+ * projector and a draft model load after them without it, and a reload after the idle sleep does
+ * not call it again.
  */
 typedef bool (*jllama_load_progress_fn)(float progress, void *user_data);
 

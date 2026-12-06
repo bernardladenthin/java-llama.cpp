@@ -68,6 +68,9 @@ struct kept_log_error {
 thread_local kept_log_error *t_kept_error = nullptr;
 
 constexpr const char *LOAD_ERROR_MARKER = "error loading model: ";
+// A load whose model loaded and whose context did not: llama_init_from_model() catches the constructor's
+// exception and logs it the same way (a ubatch too small for a draft's rollback, llama/patches/0069).
+constexpr const char *CONTEXT_ERROR_MARKER = "failed to initialize the context: ";
 constexpr const char *QUANTIZE_ERROR_MARKER = "failed to quantize: ";
 
 // Where the callback forwards every line: common_log (common_log_default_callback), which a load and a
@@ -92,9 +95,14 @@ thread_local int t_llama_log_depth = 0; // how often this thread is inside the c
 
 void llama_log_keeping_the_load_error(enum ggml_log_level level, const char *text, void *) {
     if (t_llama_log_depth == 0 && t_kept_error != nullptr && level == GGML_LOG_LEVEL_ERROR && text != nullptr) {
-        const char *reason = std::strstr(text, t_kept_error->marker);
+        const char *marker = t_kept_error->marker;
+        const char *reason = std::strstr(text, marker);
+        if (reason == nullptr && marker == LOAD_ERROR_MARKER) {
+            marker = CONTEXT_ERROR_MARKER;
+            reason = std::strstr(text, marker);
+        }
         if (reason != nullptr) {
-            std::string kept(reason + std::strlen(t_kept_error->marker));
+            std::string kept(reason + std::strlen(marker));
             while (!kept.empty() && (kept.back() == '\n' || kept.back() == '\r')) {
                 kept.pop_back();
             }
