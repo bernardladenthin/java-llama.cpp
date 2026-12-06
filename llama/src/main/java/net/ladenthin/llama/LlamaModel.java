@@ -1151,6 +1151,11 @@ public class LlamaModel implements AutoCloseable {
     /**
      * Erase the KV cache for a specific slot.
      *
+     * <p>A slot id is taken modulo the model's slot count ({@code --parallel}), as llama.cpp's slots
+     * route takes it: an id at or above the count names a slot below it. A negative id throws an
+     * {@link net.ladenthin.llama.exception.InvalidRequestException}. The same holds for
+     * {@link #saveSlot(int, String)} and {@link #restoreSlot(int, String)}.</p>
+     *
      * @param slotId the slot ID to erase
      * @return JSON with erase result
      */
@@ -1177,8 +1182,9 @@ public class LlamaModel implements AutoCloseable {
      * that constant 2&nbsp;&rarr;&nbsp;3 and b11411 3&nbsp;&rarr;&nbsp;4, each time invalidating every file
      * written by an earlier release. Treat
      * these files as a cache to regenerate on upgrade, never as durable storage. A rejected file
-     * surfaces as a {@link net.ladenthin.llama.exception.LlamaException} whose message is upstream's
-     * wrapped form, {@code "Unable to restore slot: No available space in KV cache or invalid slot
+     * surfaces as an {@link net.ladenthin.llama.exception.InvalidRequestException} (a
+     * {@link net.ladenthin.llama.exception.LlamaException}) and leaves the slot empty; its message is
+     * upstream's wrapped form, {@code "Unable to restore slot: No available space in KV cache or invalid slot
      * save file"} — it does not name the version mismatch as the cause.</p>
      *
      * @param slotId the slot ID to save
@@ -1204,8 +1210,9 @@ public class LlamaModel implements AutoCloseable {
      * @param slotId the slot ID to restore
      * @param filename the name of the file inside the slot directory
      * @return JSON with restore result
-     * @throws net.ladenthin.llama.exception.InvalidRequestException if {@code filename} is not a plain
-     *     file name or contains a NUL character, if the file is not a slot file of this model (cut,
+     * @throws net.ladenthin.llama.exception.InvalidRequestException if {@code slotId} is negative, if
+     *     {@code filename} is not a plain file name or contains a NUL character, if the file is not a slot
+     *     file of this model (another llama.cpp state version, cut,
      *     or its LoRA section cannot be read), or if its state was computed under a LoRA adapter at a
      *     scale other than 0 that this model has not loaded ({@code patches/0021}; the message names
      *     the adapter's path)

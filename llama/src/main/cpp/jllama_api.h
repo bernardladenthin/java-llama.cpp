@@ -22,8 +22,13 @@
  *     writes (an OpenAI chat-completion request in, an OpenAI chat-completion object out).
  *   - Every string the library returns through an out-parameter is owned by the caller and is
  *     released with jllama_string_free. Strings the caller passes are read during the call only.
- *   - Every function returns a jllama_status; on anything but JLLAMA_STATUS_OK, jllama_last_error()
- *     holds the message of the failure (thread-local; valid until the next call on this thread).
+ *   - Every function that can fail returns a jllama_status (the free functions, the version and the
+ *     getters of plain values do not); on anything but JLLAMA_STATUS_OK, jllama_last_error() holds
+ *     the message of the failure (thread-local; valid until the next call on this thread).
+ *   - An out-parameter is set to "nothing" (null, a length of 0, a task id of -1) once the call has
+ *     checked that it is not null, so after a failure there is nothing to free. The jllama_tts_*
+ *     functions are the exception: they leave their out-parameters as they were when they fail
+ *     (their results are written only on success).
  *   - A model handle may be used from several threads; jllama_model_free waits for the calls in
  *     flight on it and must not race a new call (the caller owns the handle's lifetime).
  *   - The surface grows per release and is versioned with the library: jllama_api_version() is
@@ -65,9 +70,17 @@ typedef enum jllama_status {
     JLLAMA_STATUS_ERROR = 1,
     /** The request is the caller's fault: what llama.cpp's HTTP server answers with 400. */
     JLLAMA_STATUS_INVALID_REQUEST = 2,
-    /** A null handle or out-parameter where one is required. */
+    /**
+     * An argument the call cannot take, whatever the model: a null handle or out-parameter where one
+     * is required, an argv without a program name, an unknown slot action, an RPC port outside
+     * 1..65535, a struct_size of no version of this header, a quantization target out of range.
+     */
     JLLAMA_STATUS_INVALID_ARGUMENT = 3,
-    /** A wait was cut short because the model is being freed. */
+    /**
+     * The model is being stopped (jllama_model_interrupt, jllama_model_free): a wait in flight was cut
+     * short, or the call was refused before it began -- every call on the handle after the interrupt,
+     * including one that would have woken a sleeping model.
+     */
     JLLAMA_STATUS_INTERRUPTED = 4
 } jllama_status;
 
@@ -410,7 +423,11 @@ typedef enum jllama_slot_op {
  * A slot save/restore/erase; *response_json is the server's result object. As upstream's
  * `POST /slots/:id?action=save|restore`, `filename` is a file name, not a path: one with a directory
  * part (`/` or `\`), with `..`, or an empty one is JLLAMA_STATUS_INVALID_REQUEST, and saving or
- * restoring on a model loaded without `--slot-save-path` is JLLAMA_STATUS_ERROR.
+ * restoring on a model loaded without `--slot-save-path` is JLLAMA_STATUS_ERROR. `slot_id` is taken
+ * modulo the slot count, as upstream's slots route takes it (an id at or above the count names a slot
+ * below it), and a negative one is JLLAMA_STATUS_INVALID_REQUEST. A file the restore refuses (not a slot
+ * file of this model, cut, saved under a LoRA adapter this model has not loaded) is
+ * JLLAMA_STATUS_INVALID_REQUEST and leaves the slot empty.
  */
 JLLAMA_API jllama_status jllama_slot_action(jllama_model *model, jllama_slot_op action, int slot_id,
                                             const char *filename, char **response_json);
@@ -532,7 +549,11 @@ JLLAMA_API jllama_status jllama_server_start(int argc, const char *const *argv, 
 JLLAMA_API jllama_status jllama_server_start_attached(jllama_model *model, int argc, const char *const *argv,
                                                       jllama_server **out);
 
-/** Stops the server (blocks until its worker returned) and releases the handle; null is ignored. */
+/**
+ * Stops the server (blocks until its worker returned) and releases the handle; null is ignored. Call
+ * it once per handle, from one thread: the handle is gone when it returns, so a second or concurrent
+ * call is a use after free.
+ */
 JLLAMA_API jllama_status jllama_server_stop(jllama_server *server);
 
 /** True while the server's worker runs; false for null and after it returned on its own. */
@@ -739,7 +760,11 @@ JLLAMA_API jllama_status jllama_tts_supports_speaker_reference(const jllama_tts_
  */
 JLLAMA_API jllama_status jllama_tts_voices(const jllama_tts_model *tts, char ***names, size_t *count);
 
-/** Frees the model pair; null is ignored. */
+/**
+ * Frees the model pair at once; null is ignored. Unlike jllama_model_free it does not wait for a call
+ * in flight: the caller must not free a handle while a call on it runs, start one after it, or free it
+ * twice (the caller owns the handle's lifetime). TextToSpeech and FfmTextToSpeech hold a lock for that.
+ */
 JLLAMA_API void jllama_tts_free(jllama_tts_model *tts);
 
 /* ------------------------------------------------------------------------------------------------
