@@ -390,7 +390,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 
 - [x] **Y1** bug (=J1/Lg1): JSON log invalid UTF-8 -> std::terminate; test_log_helpers has no non-UTF-8 case. Measured.
 - [x] **Y3** bug: jint_array_to_tokens_impl no null array / null elements check (jni_helpers.hpp:131-137); decode((int[])null) crashes the JVM. Read.
-- [ ] **Y6** nits: kolibri discriminator only seed 1/renorm off; test_rpc.cpp:536 pins "OFF" (upstream refuses it); K2 tests pin the whole thinking_end_tags vector; test_native_server_cors destructor UAF on failure path, port race.
 
 #### JT -- core Java test suite (agent 28)
 

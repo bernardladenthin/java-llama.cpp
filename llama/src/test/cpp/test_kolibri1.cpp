@@ -45,6 +45,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -613,15 +614,19 @@ TEST(Kolibri1, RenormalizedRoutingMatchesTheReference) { expect_matches_referenc
 
 // Keeps the comparisons above honest: with these biases DeepSeek-V3's router (top-k on
 // sigmoid(logits) + bias) gives a different model, so a graph that used it would fail them.
+// Both configurations the comparisons use: seed 1 without renormalization, seed 3 with it.
 TEST(Kolibri1, TheDeepSeekRouterWouldGiveDifferentLogits) {
-    const Weights w = make_weights(1, false);
-    const std::vector<Vec> kolibri = reference(w, TOKENS, false, Router::KOLIBRI);
-    const std::vector<Vec> deepseek = reference(w, TOKENS, false, Router::DEEPSEEK);
-    double d = 0.0;
-    for (size_t t = 0; t < kolibri.size(); ++t) {
-        for (int i = 0; i < N_VOCAB; ++i) {
-            d = std::max(d, std::fabs(kolibri[t][i] - deepseek[t][i]));
+    for (const auto &config : {std::make_pair(1u, false), std::make_pair(3u, true)}) {
+        const Weights w = make_weights(config.first, false);
+        const std::vector<Vec> kolibri = reference(w, TOKENS, config.second, Router::KOLIBRI);
+        const std::vector<Vec> deepseek = reference(w, TOKENS, config.second, Router::DEEPSEEK);
+        double d = 0.0;
+        for (size_t t = 0; t < kolibri.size(); ++t) {
+            for (int i = 0; i < N_VOCAB; ++i) {
+                d = std::max(d, std::fabs(kolibri[t][i] - deepseek[t][i]));
+            }
         }
+        EXPECT_GT(d, 1e-1 * std::max(1.0, max_abs(kolibri)))
+            << "seed " << config.first << (config.second ? ", renormalized" : "");
     }
-    EXPECT_GT(d, 1e-1 * std::max(1.0, max_abs(kolibri)));
 }
