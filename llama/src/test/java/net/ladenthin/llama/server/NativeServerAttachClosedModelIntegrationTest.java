@@ -79,13 +79,18 @@ public class NativeServerAttachClosedModelIntegrationTest extends OpenAiServerTe
         NativeServer refused = new NativeServer(closed, "--host", "127.0.0.1", "--port", Integer.toString(port));
 
         // act
-        LlamaException error = assertThrows(LlamaException.class, refused::start);
+        LlamaException error;
+        try {
+            error = assertThrows(LlamaException.class, refused::start);
+        } finally {
+            // a start that wrongly succeeded would hold the single-instance slot for the rest of the fork
+            refused.close();
+        }
 
         // assert
         assertThat(error.getMessage(), containsString("model is not loaded (or already closed)"));
         assertThat(refused.isRunning(), is(false));
         assertThrows(IOException.class, () -> get(port, "/health", ""), "the refused start bound the port");
-        refused.close(); // nothing to stop: a no-op
         try (LlamaModel open = loadDraftModel();
                 NativeServer server =
                         new NativeServer(open, "--host", "127.0.0.1", "--port", Integer.toString(port)).start()) {

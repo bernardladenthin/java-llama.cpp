@@ -20,6 +20,7 @@ import java.net.Socket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.concurrent.Callable;
 import net.ladenthin.llama.exception.LlamaException;
 import net.ladenthin.llama.loader.NativeLibraryPresence;
 import net.ladenthin.llama.parameters.ModelParameters;
@@ -101,12 +102,17 @@ public class RpcServerTest {
         }
     }
 
+    /** A start that must be refused; one that wrongly succeeds is closed, so it leaks no server into the fork. */
+    private static void assertRefused(Callable<RpcServer> start) {
+        assertThrows(IllegalArgumentException.class, () -> start.call().close());
+    }
+
     @Test
     public void invalidArgumentsAreRejectedBeforeAnythingStarts() throws IOException {
         int port = freePort();
-        assertThrows(IllegalArgumentException.class, () -> RpcServer.startLocal(port, 0, null));
-        assertThrows(IllegalArgumentException.class, () -> RpcServer.startOnNetwork("localhost", port, 1, null));
-        assertThrows(IllegalArgumentException.class, () -> RpcServer.startLocal(0));
+        assertRefused(() -> RpcServer.startLocal(port, 0, null));
+        assertRefused(() -> RpcServer.startOnNetwork("localhost", port, 1, null));
+        assertRefused(() -> RpcServer.startLocal(0));
         // none of those may have taken the single-instance slot
         try (RpcServer server = RpcServer.startLocal(port)) {
             assertThat(server.isRunning(), is(true));
