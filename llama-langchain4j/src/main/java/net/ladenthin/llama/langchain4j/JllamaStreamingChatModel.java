@@ -89,8 +89,17 @@ public final class JllamaStreamingChatModel implements StreamingChatModel {
             stream.stream(LangChain4jMapping.toStreamingParameters(chatRequest), assembler::accept);
             // assembling the final response can fail on a broken stream too, which goes to onError
             response = assembler.complete();
+        } catch (StreamingChunkAssembler.Cancelled e) {
+            // the handler cancelled the stream through its StreamingHandle: no event after that
+            return;
         } catch (Exception e) {
-            StreamingChunkAssembler.reportError(handler, e);
+            if (!assembler.isCancelled()) {
+                StreamingChunkAssembler.reportError(handler, e);
+            }
+            return;
+        }
+        if (assembler.isCancelled()) {
+            // cancelled in the onCompleteToolCall the final assembly sent
             return;
         }
         // as langchain4j's own providers: an exception of the handler goes to its onError, not to the caller

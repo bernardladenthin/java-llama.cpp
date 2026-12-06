@@ -1503,6 +1503,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **langchain4j streaming: the context overloads and `streamingHandle().cancel()`.** The partial
+  events went to the old overloads only, so a handler overriding `onPartialResponse(PartialResponse,
+  PartialResponseContext)` (and the thinking and tool-call counterparts) got nothing, and
+  `cancel()` threw `UnsupportedFeatureException`; it stops the native generation now. A streamed
+  answer without text and tool calls has the text `""`, as the blocking adapter gives it (was
+  `null`), and an `AiMessage`'s `thinking()` goes back into the history.
 - **A router's worker command takes tokens with spaces** (`NativeServer.setWorkerCommand`, the new
   `jllama_server_set_worker_argv` and `FfmNativeServer.setWorkerCommand(List)`): a JDK under
   `C:\Program Files` or a classpath entry with spaces was refused (Java) or cut in two (the C API's

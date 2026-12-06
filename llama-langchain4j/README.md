@@ -140,7 +140,13 @@ Linux x86-64 natives artifact.
   land on the final response as
   `AiMessage.toolExecutionRequests()` (finish reason `TOOL_EXECUTION`); reasoning deltas surface
   as `onPartialThinking` and as `AiMessage.thinking()`; both the blocking and the streamed
-  final response carry the model's real finish reason and token usage.
+  final response carry the model's real finish reason and token usage. The partial events go to the
+  overloads with a context, whose `streamingHandle().cancel()` stops the generation (the native task
+  is cancelled, and the handler gets no further event, not even `onCompleteResponse`); an answer
+  without text and without tool calls has the text `""` on both paths.
+- **Thinking in the history.** An `AiMessage` with `thinking()` sends it back as
+  `reasoning_content`, so a template that renders the thought of an earlier turn (Qwen3 after a
+  tool call) renders the prompt the model saw.
 
 ## Not mapped yet
 

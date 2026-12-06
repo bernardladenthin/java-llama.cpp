@@ -501,4 +501,34 @@ class LangChain4jMappingTest {
                 () -> LangChain4jMapping.toContentPart(
                         VideoContent.from(Video.builder().mimeType("video/mp4").build())));
     }
+
+    /**
+     * An assistant turn's thinking goes back with the turn ({@code reasoning_content}), with and without
+     * tool calls, so a template that renders an earlier thought renders the prompt the model saw (TODO
+     * K12, through the core's ChatMessage reasoning of TODO Jc4).
+     */
+    @Test
+    void anAssistantTurnsThinkingGoesBackWithTheTurn() {
+        ChatRequest request = ChatRequest.builder()
+                .messages(
+                        UserMessage.from("Hi"),
+                        AiMessage.builder().text("Hello").thinking("greet back").build(),
+                        AiMessage.builder()
+                                .thinking("look it up")
+                                .toolExecutionRequests(List.of(ToolExecutionRequest.builder()
+                                        .id("c1")
+                                        .name("get")
+                                        .arguments("{}")
+                                        .build()))
+                                .build(),
+                        AiMessage.from("plain"))
+                .build();
+
+        List<ChatMessage> messages = LangChain4jMapping.toJllamaRequest(request).getMessages();
+
+        assertThat(messages.get(1).getReasoningContent().orElse(null), is("greet back"));
+        assertThat(messages.get(2).getReasoningContent().orElse(null), is("look it up"));
+        assertThat(messages.get(2).getToolCalls().size(), is(1));
+        assertThat(messages.get(3).getReasoningContent().isPresent(), is(false));
+    }
 }

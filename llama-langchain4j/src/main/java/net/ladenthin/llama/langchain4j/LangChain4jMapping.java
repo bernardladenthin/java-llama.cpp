@@ -291,7 +291,9 @@ final class LangChain4jMapping {
     private static net.ladenthin.llama.value.ChatMessage toJllamaAssistantMessage(AiMessage message) {
         String text = message.text();
         if (!message.hasToolExecutionRequests()) {
-            return new net.ladenthin.llama.value.ChatMessage("assistant", text == null ? "" : text);
+            // the thought goes back with the turn (reasoning_content), which a template may render
+            return new net.ladenthin.llama.value.ChatMessage("assistant", text == null ? "" : text)
+                    .withReasoningContent(message.thinking());
         }
         List<ToolCall> calls = new ArrayList<>(message.toolExecutionRequests().size());
         for (ToolExecutionRequest request : message.toolExecutionRequests()) {
@@ -300,7 +302,8 @@ final class LangChain4jMapping {
                     request.name(),
                     request.arguments() == null ? "{}" : request.arguments()));
         }
-        return net.ladenthin.llama.value.ChatMessage.assistantToolCalls(text == null ? "" : text, calls);
+        return net.ladenthin.llama.value.ChatMessage.assistantToolCalls(text == null ? "" : text, calls)
+                .withReasoningContent(message.thinking());
     }
 
     /**
