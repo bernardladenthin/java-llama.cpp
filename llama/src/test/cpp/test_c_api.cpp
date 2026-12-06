@@ -20505,7 +20505,11 @@ TEST(CApiTrainer, ACpuWorkBufferThatCannotBeAllocatedIsNotFreedTwice) {
             ggml_cgraph *gf = ggml_new_graph(ctx);
             ggml_build_forward_expand(gf, ggml_mul_mat(ctx, a, b));
             ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
-            ggml_backend_buffer_clear(buf, 0);
+            if (!under_a_limit) {
+                // the large product never computes (its work buffer is refused first): its 1 GB of
+                // activations need no values, and clearing them only touched every page
+                ggml_backend_buffer_clear(buf, 0);
+            }
             bool threw = false;
             ggml_status status = GGML_STATUS_FAILED;
             if (under_a_limit && !limit_address_space(static_cast<rlim_t>(address_space_in_use() + (128u << 20)))) {
