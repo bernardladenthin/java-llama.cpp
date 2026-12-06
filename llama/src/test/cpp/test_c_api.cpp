@@ -22994,6 +22994,43 @@ TEST(CApiChatTokens, TheServerRoutesHonourANamedToolChoice) {
         };
         EXPECT_EQ(messages({{"type", "tool"}, {"name", "get"}}), "get");
         EXPECT_EQ(messages({{"type", "tool"}, {"name", "set"}}), "set");
+
+        // Anthropic's {"type":"none"} is OpenAI's "none" (patches/0048; upstream dropped it, so the
+        // model could call a tool): the answer continues the opened call as text, no tool_use block
+        const json none_body = {{"model", "tiny"},
+                                {"max_tokens", 40},
+                                {"temperature", 0},
+                                {"messages", json::array({json{{"role", "user"}, {"content", "Hi"}},
+                                                          json{{"role", "assistant"}, {"content", "<tool_call>\n"}}})},
+                                {"tools", json::array({anthropic_tool("set"), anthropic_tool("get")})},
+                                {"tool_choice", {{"type", "none"}}}};
+        const auto none = client.Post("/v1/messages", none_body.dump(), "application/json");
+        ASSERT_TRUE(none) << httplib::to_string(none.error());
+        EXPECT_EQ(none->status, 200) << none->body;
+        for (const auto &block : json::parse(none->body).value("content", json::array())) {
+            EXPECT_NE(block.value("type", std::string()), "tool_use") << none->body;
+        }
+
+        // Responses' allowed_tools in mode "auto": the model may answer without a call, and a call it
+        // makes is to an allowed tool (the converted chat shape; a 400 before patches/0048). No assistant
+        // message that opens a call: under "auto" the grammar waits for the model's own <tool_call>, so a
+        // call opened by the prompt is continued as free text, which the parser refuses
+        const json auto_body = {{"input", json::array({json{{"role", "user"}, {"content", "Hi"}}})},
+                                {"tools", json::array({responses_tool("set"), responses_tool("get")})},
+                                {"tool_choice",
+                                 {{"type", "allowed_tools"},
+                                  {"mode", "auto"},
+                                  {"tools", json::array({{{"type", "function"}, {"name", "get"}}})}}},
+                                {"temperature", 0},
+                                {"max_output_tokens", 200}};
+        const auto allowed_auto = client.Post("/v1/responses", auto_body.dump(), "application/json");
+        ASSERT_TRUE(allowed_auto) << httplib::to_string(allowed_auto.error());
+        EXPECT_EQ(allowed_auto->status, 200) << allowed_auto->body;
+        for (const auto &item : json::parse(allowed_auto->body).value("output", json::array())) {
+            if (item.value("type", std::string()) == "function_call") {
+                EXPECT_EQ(item.value("name", std::string()), "get") << allowed_auto->body;
+            }
+        }
     }
     jllama_model_free(model);
     std::error_code ignored;
