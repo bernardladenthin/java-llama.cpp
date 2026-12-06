@@ -1537,6 +1537,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A router worker started through the host's command gets no `serve` argument** (TODO DC7, patch
+  `0008`): llama.cpp's unified binary sets `LLAMA_APP_CMD`, and the router put it after the binary path
+  of every worker's command line, so with `NativeServer.setWorkerCommand` the host's program got it as
+  its first argument. It goes with the binary path now
+  (`CApiServer.AWorkerCommandOfTheHostGetsNoSubcommandOfLlamasUnifiedBinary`, red before).
 - **An EAGLE-3 or DFlash draft built for a larger target no longer ends the process** (TODO DC5, patch
   `0082`): such a draft names target layers the model does not have, and llama.cpp aborted when it set
   up speculative decoding. The draft is refused with the layer in the log and the model runs without

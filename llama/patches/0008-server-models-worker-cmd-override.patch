@@ -11,6 +11,9 @@ spaces included (a JDK under "Program Files"), and the list is kept under a lock
 was the whitespace-split environment variable LLAMA_SERVER_WORKER_CMD, which cut such a token in two
 and which a setenv() raced with the getenv() of an argv parse on another thread. Without a host
 command, LLAMA_SERVER_WORKER_CMD (whitespace-split) still serves a wrapped standalone deployment.
+The subcommand llama.cpp's unified binary inserts after its own path (LLAMA_APP_CMD, "serve") goes
+with that path: a host's program got it as its first argument (TODO DC7,
+CApiServer.AWorkerCommandOfTheHostGetsNoSubcommandOfLlamasUnifiedBinary, red before).
 
 Drop-check on every bump: read server_model_meta::update_args in tools/server/server-models.cpp --
 once the worker command can be replaced without re-executing the router's own binary (an option or
@@ -41,7 +44,7 @@ index a8077bd71..27a67657d 100644
  void server_model_meta::update_args(common_preset_context & ctx_preset, std::string bin_path) {
      // update params
      unset_reserved_args(preset, false);
-@@ -347,6 +361,30 @@ void server_model_meta::update_args(common_preset_context & ctx_preset, std::str
+@@ -347,6 +361,34 @@ void server_model_meta::update_args(common_preset_context & ctx_preset, std::str
      if (app_cmd != nullptr && app_cmd[0] != '\0' && !bin_path.empty()) {
          args.insert(args.begin() + 1, app_cmd);
      }
@@ -54,8 +57,9 @@ index a8077bd71..27a67657d 100644
 +    // it is kept here under a lock rather than in the environment, which a setenv() from one thread
 +    // while another parses an argv (getenv) would race on. Without one, LLAMA_SERVER_WORKER_CMD
 +    // (whitespace-split; its tokens cannot contain spaces) serves a wrapped standalone deployment. Only
-+    // the leading binary-path token of the rendered args is replaced; everything the router computed
-+    // (host, port, alias, model args) is preserved.
++    // the leading binary-path token of the rendered args is replaced, with the subcommand of llama's
++    // unified binary inserted after it (LLAMA_APP_CMD, above), which is no argument of the host's
++    // program; everything else the router computed (host, port, alias, model args) is preserved.
 +    std::vector<std::string> cmd_tokens = llama_server_worker_command();
 +    const char * worker_cmd = std::getenv("LLAMA_SERVER_WORKER_CMD");
 +    if (cmd_tokens.empty() && worker_cmd != nullptr && worker_cmd[0] != '\0') {
@@ -67,6 +71,9 @@ index a8077bd71..27a67657d 100644
 +    }
 +    if (!cmd_tokens.empty() && !args.empty()) {
 +        args.erase(args.begin());
++        if (app_cmd != nullptr && app_cmd[0] != '\0' && !bin_path.empty() && !args.empty() && args.front() == app_cmd) {
++            args.erase(args.begin());
++        }
 +        args.insert(args.begin(), cmd_tokens.begin(), cmd_tokens.end());
 +    }
  }

@@ -18894,6 +18894,80 @@ TEST(CApiServer, ARouterHandsItsWorkersItsArgvWithoutADeviceListOfItsOwn) {
 }
 
 #ifndef _WIN32
+namespace {
+// The arguments a router hands the worker of its one model when the host's worker command is a script
+// that writes them and exits (patches/0008); empty when no worker started.
+std::vector<std::string> arguments_of_a_router_worker(const std::string &tag) {
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / ("jllama-c-api-" + tag + "-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path models = dir / "models";
+    std::filesystem::create_directories(models);
+    const std::string generated = write_tiny_llama_gguf("jllama-c-api-" + tag);
+    std::filesystem::copy_file(generated, models / "tiny.gguf");
+    std::filesystem::remove(generated);
+    const std::filesystem::path args = dir / "args";
+    const std::filesystem::path worker = dir / "worker.sh";
+    {
+        std::ofstream script(worker, std::ios::binary);
+        script << "#!/bin/sh\nfor a in \"$@\"; do echo \"$a\"; done > '" << args.string() << ".part'\nmv '"
+               << args.string() << ".part' '" << args.string() << "'\nexit 1\n";
+    }
+    std::filesystem::permissions(worker, std::filesystem::perms::owner_all);
+    std::vector<std::string> worker_args;
+    if (jllama_server_set_worker_command(worker.string().c_str()) != JLLAMA_STATUS_OK) {
+        return worker_args;
+    }
+    const int port = free_loopback_port();
+    const std::string port_text = std::to_string(port);
+    const std::string models_dir = models.string();
+    const char *argv[] = {"llama-server",    "--host",       "127.0.0.1",       "--port",
+                          port_text.c_str(), "--models-dir", models_dir.c_str()};
+    jllama_server *server = nullptr;
+    if (jllama_server_start(7, argv, &server) == JLLAMA_STATUS_OK) {
+        httplib::Client client("127.0.0.1", port);
+        client.set_read_timeout(std::chrono::seconds(30));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        int status = -1;
+        while (status != 200 && std::chrono::steady_clock::now() < deadline) {
+            const auto res = client.Post("/models/load", R"({"model":"tiny"})", "application/json");
+            status = res ? res->status : -1;
+            if (status != 200) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        }
+        while (status == 200 && !std::filesystem::exists(args) && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        std::ifstream in(args);
+        for (std::string line; std::getline(in, line);) {
+            worker_args.push_back(line);
+        }
+        jllama_server_stop(server);
+    }
+    jllama_server_set_worker_command("");
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    return worker_args;
+}
+} // namespace
+
+TEST(CApiServer, AWorkerCommandOfTheHostGetsNoSubcommandOfLlamasUnifiedBinary) {
+    // TODO DC7: llama.cpp's unified binary sets LLAMA_APP_CMD ("serve"), and the router puts it right
+    // after the binary path of a worker's argv; with the host's worker command (patches/0008) in that
+    // place, the host's program got it as its first argument -- a JVM running NativeServer took it for
+    // an option. The subcommand belongs to llama's binary, and a worker started through the host's
+    // command does not get it.
+    setenv("LLAMA_APP_CMD", "serve", 1);
+    const std::vector<std::string> worker_args = arguments_of_a_router_worker("router-app-cmd");
+    unsetenv("LLAMA_APP_CMD");
+    ASSERT_FALSE(worker_args.empty()) << "the router started no worker";
+    EXPECT_EQ(std::find(worker_args.begin(), worker_args.end(), "serve"), worker_args.end())
+        << "first argument: " << worker_args.front();
+    EXPECT_NE(std::find(worker_args.begin(), worker_args.end(), "--port"), worker_args.end());
+}
+#endif
+
+#ifndef _WIN32
 TEST(CApiServer, AWorkerCommandIsAListOfArgumentsAndLeavesTheEnvironmentAlone) {
     // The router spawns its workers through the host's command (patches/0008). It was a whitespace-split
     // environment variable: a token with a space -- a JDK under "Program Files", a classpath entry -- was

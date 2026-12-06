@@ -266,6 +266,9 @@ spaces included (a JDK under "Program Files"), and the list is kept under a lock
 was the whitespace-split environment variable LLAMA_SERVER_WORKER_CMD, which cut such a token in two
 and which a setenv() raced with the getenv() of an argv parse on another thread. Without a host
 command, LLAMA_SERVER_WORKER_CMD (whitespace-split) still serves a wrapped standalone deployment.
+The subcommand llama.cpp's unified binary inserts after its own path (LLAMA_APP_CMD, "serve") goes
+with that path: a host's program got it as its first argument (TODO DC7,
+CApiServer.AWorkerCommandOfTheHostGetsNoSubcommandOfLlamasUnifiedBinary, red before).
 
 Drop-check on every bump: read server_model_meta::update_args in tools/server/server-models.cpp --
 once the worker command can be replaced without re-executing the router's own binary (an option or
