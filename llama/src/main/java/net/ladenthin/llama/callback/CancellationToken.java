@@ -66,7 +66,7 @@ public final class CancellationToken {
         cancelled = true;
     }
 
-    /** Clear the cancelled flag so the token can be reused. Package-private. */
+    /** Clear the cancelled flag so the token can be reused for another call. */
     public void reset() {
         cancelled = false;
     }

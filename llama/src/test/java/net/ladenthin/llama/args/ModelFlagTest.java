@@ -37,6 +37,8 @@ public class ModelFlagTest {
             {ModelFlag.VERBOSE, "--verbose"},
             {ModelFlag.LOG_PREFIX, "--log-prefix"},
             {ModelFlag.LOG_TIMESTAMPS, "--log-timestamps"},
+            {ModelFlag.NO_LOG_PREFIX, "--no-log-prefix"},
+            {ModelFlag.NO_LOG_TIMESTAMPS, "--no-log-timestamps"},
             {ModelFlag.JINJA, "--jinja"},
             {ModelFlag.VOCAB_ONLY, "--vocab-only"},
             {ModelFlag.KV_UNIFIED, "--kv-unified"},
@@ -79,9 +81,10 @@ public class ModelFlagTest {
         //   MLOCK, NO_MMAP -- deprecated at b10092, deleted at b10878.
         //                     Use ModelParameters#setLoadMode.
         //   DUMP_KV_CACHE  -- removed upstream with no replacement.
-        // The last two added: SPEC_DRAFT_BACKEND_SAMPLING / NO_SPEC_DRAFT_BACKEND_SAMPLING (b9261).
+        // The last two added: NO_LOG_PREFIX / NO_LOG_TIMESTAMPS (2026-12-06, the opposites of LOG_PREFIX /
+        // LOG_TIMESTAMPS).
         // src/test/cpp/test_model_flags.cpp enforces this against the real option table.
-        assertEquals(41, ModelFlag.values().length);
+        assertEquals(43, ModelFlag.values().length);
     }
 
     @ParameterizedTest(name = "{0} -> {1}")

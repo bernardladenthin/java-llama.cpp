@@ -31,7 +31,7 @@ match a binary to this page.
 | 0015 | [`0015-rpc-embeddable-client-and-stoppable-server.patch`](#0015-rpc-embeddable-client-and-stoppable-serverpatch) | ggml-rpc: let an embedding host register servers and stop its own server safely | 5 | 25 |
 | 0017 | [`0017-ggml-cpu-x86-prefetch-byte-offset-and-msvc-type.patch`](#0017-ggml-cpu-x86-prefetch-byte-offset-and-msvc-typepatch) | ggml-cpu(x86): byte-wise prefetch address, and a type clang accepts on MSVC targets | 2 | 4 |
 | 0018 | [`0018-ggml-amx-free-the-aligned-buffer.patch`](#0018-ggml-amx-free-the-aligned-bufferpatch) | ggml-cpu(amx): free the AMX weight buffer with ggml_aligned_free(), not free() | 1 | 1 |
-| 0020 | [`0020-ggml-alloc-validate-leafs-before-reusing-an-allocation.patch`](#0020-ggml-alloc-validate-leafs-before-reusing-an-allocationpatch) | ggml-alloc : validate the leafs before reusing a graph's allocation | 1 | 1 |
+| 0020 | [`0020-ggml-alloc-validate-leafs-before-reusing-an-allocation.patch`](#0020-ggml-alloc-validate-leafs-before-reusing-an-allocationpatch) | ggml-alloc : validate the leafs before reusing a graph's allocation | 1 | 3 |
 | 0021 | [`0021-server-a-slot-file-carries-the-lora-config-its-state-was-computed-with.patch`](#0021-server-a-slot-file-carries-the-lora-config-its-state-was-computed-withpatch) | server : a slot file carries the LoRA config its state was computed with | 1 | 5 |
 | 0022 | [`0022-ggml-cpu-repack-batch-the-tokens-of-an-expert.patch`](#0022-ggml-cpu-repack-batch-the-tokens-of-an-expertpatch) | ggml-cpu : batch the tokens of an expert in the repack MUL_MAT_ID, and hand its work out dynamically | 3 | 8 |
 | 0023 | [`0023-ggml-cpu-s390x-variants-build-with-clang-and-a-z13-baseline.patch`](#0023-ggml-cpu-s390x-variants-build-with-clang-and-a-z13-baselinepatch) | ggml-cpu(s390x): CPU variants that build with clang, and a scalar z13 baseline | 3 | 3 |
@@ -595,8 +595,17 @@ leaf makes the allocator reserve again (one buffer) or report false, on which
 ggml_backend_sched reserves the graph itself. With it, greedy infill on the --embedding model
 returns the same tokens as on the model without, run after run.
 
+The leafs are checked by identity as well as by size (since 2026-12-06): two leafs of the same size that
+swap places passed the size check, and each took the slot planned for the other -- with the other's
+lifetime, so a leaf could share its memory with a node computed in a dead leaf's place before the leaf was
+read. The slot records the name of the leaf it was planned for (ggml names an unnamed leaf leaf_<n> when it
+first builds a graph with it), or the tensor itself without a name; a leaf the allocator places that is not
+the one its slot was planned for reserves the graph again.
+
 The guard is src/test/cpp/test_gallocr_leafs.cpp: two graphs with the same nodes in the same order
-and only the leafs moved (it dies with SIGSEGV without this patch), reserve with one, allocate the other.
+and only the leafs moved (it dies with SIGSEGV without this patch), reserve with one, allocate the other;
+and two inputs of the same size that swap places, where n1 = neg(a) is computed in a's place and b is read
+after it (6 instead of -24 with the size check alone).
 
 Drop-check on every bump: read ggml_gallocr_needs_realloc() in ggml/src/ggml-alloc.c at the new
 tag -- once it walks graph->leafs itself, drop this patch rather than refreshing it.

@@ -111,3 +111,46 @@ TEST(GallocrLeafOrder, AGraphWithItsLeafsInAnotherOrderIsAllocatedAgain) {
     ggml_backend_buffer_free(wbuf);
     ggml_backend_free(backend);
 }
+
+// patches/0020 compared each leaf slot's size only: two leafs of the same size that swap their places
+// between the reserved graph and the computed one passed it, and each took the other's planned slot --
+// whose lifetime was the other leaf's.
+TEST(GallocrLeafOrder, TwoLeafsOfTheSameSizeThatSwapPlacesAreAllocatedAgain) {
+    ggml_backend_t backend = ggml_backend_cpu_init();
+    ASSERT_NE(backend, nullptr);
+    ctx_ptr gctx = new_no_alloc_context(16, 2);
+    ggml_tensor *a = ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, N);
+    ggml_set_name(a, "a");
+    ggml_tensor *b = ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, N);
+    ggml_set_name(b, "b");
+    // a is read by n1 only, which the allocator computes in a's place; b is read after n1
+    ggml_tensor *n1 = ggml_neg(gctx.get(), a);
+    ggml_tensor *n2 = ggml_mul(gctx.get(), b, n1);
+    ggml_tensor *n3 = ggml_add(gctx.get(), n2, n1);
+    ggml_set_output(n3);
+
+    ggml_cgraph *reserved = ggml_new_graph(gctx.get());
+    ggml_build_forward_expand(reserved, n1); // leafs: a, b
+    ggml_build_forward_expand(reserved, n3);
+    ggml_cgraph *computed = ggml_new_graph(gctx.get());
+    ggml_build_forward_expand(computed, n3); // leafs: b, a
+    ASSERT_EQ(ggml_graph_n_nodes(reserved), ggml_graph_n_nodes(computed));
+    for (int i = 0; i < ggml_graph_n_nodes(reserved); i++) {
+        ASSERT_EQ(ggml_graph_node(reserved, i), ggml_graph_node(computed, i));
+    }
+
+    ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    ASSERT_NE(galloc, nullptr);
+    ASSERT_TRUE(ggml_gallocr_reserve(galloc, reserved));
+    ASSERT_TRUE(ggml_gallocr_alloc_graph(galloc, computed));
+    std::vector<float> av(N, 3.0f), bv(N, 7.0f), ov(N);
+    ggml_backend_tensor_set(a, av.data(), 0, ggml_nbytes(a));
+    ggml_backend_tensor_set(b, bv.data(), 0, ggml_nbytes(b));
+    ASSERT_EQ(ggml_backend_graph_compute(backend, computed), GGML_STATUS_SUCCESS);
+    ggml_backend_tensor_get(n3, ov.data(), 0, ggml_nbytes(n3));
+    for (int64_t i = 0; i < N; i++) {
+        EXPECT_FLOAT_EQ(ov[i], 7.0f * -3.0f - 3.0f) << "at " << i; // b * -a - a
+    }
+    ggml_gallocr_free(galloc);
+    ggml_backend_free(backend);
+}

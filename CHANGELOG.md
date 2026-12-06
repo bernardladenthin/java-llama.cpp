@@ -10,6 +10,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **`ModelParameters.disableLogPrefix()` / `disableLogTimestamps()`** (`--no-log-prefix` /
+  `--no-log-timestamps`): both are on by default, and the builder could only turn them on. Each replaces
+  its opposite, like the other enable/disable pairs. The Javadoc of `ModelParameters` and
+  `InferenceParameters` names the defaults llama.cpp b13019 has (ubatch 512, keep 0, special tokens off,
+  continuous batching on, the sampling defaults of the model file first, only -1 a random seed, `-ngl`
+  -1 auto and -2 all).
 - **The image token budget of a vision projector**: `ModelParameters.setImageMinTokens(int)`,
   `setImageMaxTokens(int)` (`--image-min-tokens`, `--image-max-tokens`) and `setMtmdBatchMaxTokens(int)`
   (`--mtmd-batch-max-tokens`), each refusing a value below 1. Since llama.cpp b13013 a projector with a
@@ -1541,6 +1547,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   the connection open (the pool is unbounded), and 15 MB of empty objects became a Jackson tree of about
   500 MB. A body read that takes longer than `readTimeoutMillis` (one minute) ends the connection, and a
   body of more than two million JSON tokens is answered with 413.
+- **ggml's graph allocator re-plans a graph whose leafs of the same size swapped places**:
+  `patches/0020` compared each leaf slot by size only, so two such leafs each took the slot planned for the
+  other, and a leaf could share its memory with a node computed before the leaf was read. The slot now
+  records which leaf it was planned for.
 - **A refused speech delivery names what the request asked for**: Kokoro and tiny-voca take a speed and
   no loudness, which only ZONOS3 takes; the refusal said "does not support speed or loudness" whatever
   was set. The TTS documentation names the pipelines that read the speed, the loudness and the audio

@@ -381,7 +381,9 @@ public final class InferenceParameters extends JsonParameters {
     }
 
     /**
-     * Returns a new request with the RNG seed replaced (default: -1, use random seed for &lt; 0).
+     * Returns a new request with the RNG seed replaced (default: the model's seed, -1 unless {@code
+     * --seed} set one). Only -1 means a random seed; any other value, a negative one included, is a
+     * fixed seed read as a 32-bit unsigned number (-2 is 4294967294).
      *
      * @param seed the RNG seed
      * @return a new instance; this instance is unchanged

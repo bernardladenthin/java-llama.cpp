@@ -233,7 +233,7 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set the physical maximum batch size (default: 0).
+     * Set the physical maximum batch size (default: 512).
      *
      * @param ubatchSize the physical maximum batch size
      * @return this builder
@@ -243,7 +243,8 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set the number of tokens to keep from the initial prompt (default: -1 = all).
+     * Set the number of tokens to keep from the initial prompt when the context shifts (default:
+     * 0; -1 = all).
      *
      * @param keep the number of tokens to keep from the initial prompt (-1 = all)
      * @return this builder
@@ -337,7 +338,7 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Enable special tokens output (default: true).
+     * Enable special tokens output (default: false).
      *
      * @return this builder
      */
@@ -387,6 +388,9 @@ public final class ModelParameters extends CliParameters {
     /**
      * Set RNG seed (default: -1, use random seed).
      *
+     * <p>Only -1 means a random seed. Any other value, a negative one included, is a fixed seed:
+     * llama.cpp reads it as a 32-bit unsigned number, so -2 is the seed 4294967294.</p>
+     *
      * @param seed the RNG seed (-1 = random)
      * @return this builder
      */
@@ -404,7 +408,8 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set temperature for sampling (default: 0.8).
+     * Set temperature for sampling (default: the model file's {@code general.sampling.temp}, else
+     * 0.8).
      *
      * @param temp the sampling temperature
      * @return this builder
@@ -414,7 +419,8 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set top-k sampling (default: 40, 0 = disabled).
+     * Set top-k sampling (default: the model file's {@code general.sampling.top_k}, else 40; 0 =
+     * disabled).
      *
      * @param topK the top-k value (0 = disabled)
      * @return this builder
@@ -424,7 +430,8 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set top-p sampling (default: 0.95, 1.0 = disabled).
+     * Set top-p sampling (default: the model file's {@code general.sampling.top_p}, else 0.95; 1.0
+     * = disabled).
      *
      * @param topP the top-p value (1.0 = disabled)
      * @return this builder
@@ -434,7 +441,8 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set min-p sampling (default: 0.05, 0.0 = disabled).
+     * Set min-p sampling (default: the model file's {@code general.sampling.min_p}, else 0.05; 0.0
+     * = disabled).
      *
      * @param minP the min-p value (0.0 = disabled)
      * @return this builder
@@ -795,7 +803,8 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set KV cache data type for K (allowed values: F16).
+     * Set KV cache data type for K (default: {@link CacheType#F16}; every {@link CacheType} is
+     * allowed).
      *
      * @param type the KV cache data type for K
      * @return this builder
@@ -805,7 +814,9 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set KV cache data type for V (allowed values: F16).
+     * Set KV cache data type for V (default: {@link CacheType#F16}; every {@link CacheType} is
+     * allowed). A quantized V cache needs flash attention: the default {@link FlashAttn#AUTO} turns
+     * it on, {@link FlashAttn#OFF} fails the load.
      *
      * @param type the KV cache data type for V
      * @return this builder
@@ -825,7 +836,7 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Enable continuous batching (a.k.a dynamic batching) (default: disabled).
+     * Enable continuous batching (a.k.a dynamic batching) (default: enabled).
      *
      * <p>Replaces an earlier {@link #disableContBatching()}.</p>
      *
@@ -1014,9 +1025,13 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set the number of layers to store in VRAM.
+     * Set the number of layers to store in VRAM (default: -1).
      *
-     * @param gpuLayers the number of model layers to store in VRAM
+     * <p>-1 is "auto": llama.cpp's fit ({@link #setFit}, on by default) offloads as many layers as
+     * the free device memory holds, and without it every layer goes to the GPU. -2 (or less) is
+     * "all", which the fit leaves as it is; 0 keeps every layer on the CPU.</p>
+     *
+     * @param gpuLayers the number of model layers to store in VRAM (-1 = auto, -2 = all)
      * @return this builder
      */
     public ModelParameters setGpuLayers(int gpuLayers) {
@@ -1497,25 +1512,50 @@ public final class ModelParameters extends CliParameters {
     /**
      * Enable prefix in log messages.
      *
-     * <p>Effectively a no-op: llama.cpp's {@code common_init()} enables the prefix and the
-     * timestamps unconditionally on every model load, after this flag was parsed. Kept because it
-     * is a valid server flag.
+     * <p>The prefix is on by default (llama.cpp's {@code common_init()} turns it on before the
+     * parse), so this only undoes an earlier {@link #disableLogPrefix()}, which it replaces. The
+     * setting is process-wide, like the rest of the log configuration.
      *
      * @return this builder
      */
     public ModelParameters enableLogPrefix() {
-        return setFlag(ModelFlag.LOG_PREFIX);
+        setFlag(ModelFlag.LOG_PREFIX);
+        return clearFlag(ModelFlag.NO_LOG_PREFIX);
+    }
+
+    /**
+     * Write log lines without the level prefix ({@code --no-log-prefix}). Replaces an earlier
+     * {@link #enableLogPrefix()}. Process-wide, like the rest of the log configuration.
+     *
+     * @return this builder
+     */
+    public ModelParameters disableLogPrefix() {
+        setFlag(ModelFlag.NO_LOG_PREFIX);
+        return clearFlag(ModelFlag.LOG_PREFIX);
     }
 
     /**
      * Enable timestamps in log messages.
      *
-     * <p>Effectively a no-op, for the same reason as {@link #enableLogPrefix()}.
+     * <p>On by default, for the same reason as the prefix ({@link #enableLogPrefix()}); this only
+     * undoes an earlier {@link #disableLogTimestamps()}, which it replaces.
      *
      * @return this builder
      */
     public ModelParameters enableLogTimestamps() {
-        return setFlag(ModelFlag.LOG_TIMESTAMPS);
+        setFlag(ModelFlag.LOG_TIMESTAMPS);
+        return clearFlag(ModelFlag.NO_LOG_TIMESTAMPS);
+    }
+
+    /**
+     * Write log lines without a timestamp ({@code --no-log-timestamps}). Replaces an earlier
+     * {@link #enableLogTimestamps()}. Process-wide, like the rest of the log configuration.
+     *
+     * @return this builder
+     */
+    public ModelParameters disableLogTimestamps() {
+        setFlag(ModelFlag.NO_LOG_TIMESTAMPS);
+        return clearFlag(ModelFlag.LOG_TIMESTAMPS);
     }
 
     /**
@@ -1722,8 +1762,9 @@ public final class ModelParameters extends CliParameters {
     public ModelParameters setMmprojDevice(String device) {
         putString(ModelOption.MMPROJ_DEVICE, device);
         // --mmproj-device and --{no-,}mmproj-offload both write common_params::mmproj_use_gpu, so a
-        // clash is resolved by argv order -- and ours is rendered from a HashMap, where that order is
-        // unspecified. Clear only the genuinely conflicting combinations:
+        // clash is resolved by argv order -- and ours is rendered from a LinkedHashMap in the order each
+        // option was first set, which a later call does not move. Clear only the genuinely conflicting
+        // combinations:
         //
         //   named device + --no-mmproj-offload -> (true,dev) vs (false,dev): ORDER MATTERS, clear.
         //   named device + --mmproj-offload    -> (true,dev) either way:       safe, keep both.

@@ -689,6 +689,28 @@ public class ModelParametersExtendedTest {
                 new ModelParameters().enableEscape().disableEscape().enableEscape(), "--escape", "--no-escape");
         assertLaterCallWins(
                 new ModelParameters().disableEscape().enableEscape().disableEscape(), "--no-escape", "--escape");
+        assertLaterCallWins(
+                new ModelParameters().enableLogPrefix().disableLogPrefix().enableLogPrefix(),
+                "--log-prefix",
+                "--no-log-prefix");
+        assertLaterCallWins(
+                new ModelParameters().disableLogPrefix().enableLogPrefix().disableLogPrefix(),
+                "--no-log-prefix",
+                "--log-prefix");
+        assertLaterCallWins(
+                new ModelParameters()
+                        .enableLogTimestamps()
+                        .disableLogTimestamps()
+                        .enableLogTimestamps(),
+                "--log-timestamps",
+                "--no-log-timestamps");
+        assertLaterCallWins(
+                new ModelParameters()
+                        .disableLogTimestamps()
+                        .enableLogTimestamps()
+                        .disableLogTimestamps(),
+                "--no-log-timestamps",
+                "--log-timestamps");
     }
 
     private static void assertLaterCallWins(ModelParameters p, String kept, String replaced) {

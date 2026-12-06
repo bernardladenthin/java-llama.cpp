@@ -108,6 +108,12 @@ public enum ModelFlag {
     /** Start every log line with a timestamp. */
     LOG_TIMESTAMPS("--log-timestamps"),
 
+    /** Write log lines without the level prefix. */
+    NO_LOG_PREFIX("--no-log-prefix"),
+
+    /** Write log lines without a timestamp. */
+    NO_LOG_TIMESTAMPS("--no-log-timestamps"),
+
     /** Enable Jinja templating for chat templates. */
     JINJA("--jinja"),
 
