@@ -355,7 +355,7 @@ measurements behind the Windows step are in `docs/handover/local-agent-report-b1
   fixture `c_abi_model`, or the file `JLLAMA_C_ABI_MODEL` names at configure time; ctest runs a
   fixture's setup with `-R '^c_abi$'` as well; `c_abi_implicit` is the same program without its own
   module load (see "The C API", `backend_modules.cpp`). `build.sh`/`build.bat` run `ctest -R '^c_abi(_implicit)?$'` after
-  every build that registered it, so the first thing proven about a library jar is that upstream's
+  every build that registered it (a library-jar build that did not register it fails there, `--no-tests=error`), so the first thing proven about a library jar is that upstream's
   C API in it works without a JVM (layer A). `test-cpp-linux-x86_64`, `test-cpp-linux-aarch64`,
   `test-cpp-windows-x86_64` and `test-cpp-windows-arm64` build the default static library with the
   tests, each with the compiler of the shipped build. The Java suite (`test-java-linux-x86_64`,

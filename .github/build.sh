@@ -255,9 +255,20 @@ fi
 # directory. Registered only by a modular, non-cross build; `--no-tests=ignore` keeps every other
 # build (static, module-only, Android) a no-op here. Fails the job when it fails: a modular build
 # whose shared upstream libraries cannot be linked and loaded by a plain C program is broken for
-# every consumer of layer A, Java included.
-if [ -f build/CTestTestfile.cmake ]; then
-  ctest --test-dir build --no-tests=ignore -R '^c_abi(_implicit)?$' --output-on-failure -V || exit 1
+# every consumer of layer A, Java included. A library jar built for a machine that can run it (every
+# modular build but a module-only one and the Android cross builds) must have registered the test:
+# there a lost registration fails the job instead of passing as "no tests".
+C_ABI_NO_TESTS=ignore
+case " $* " in
+*" -DJLLAMA_BACKEND_DL=ON "*)
+  case " $* " in
+  *" -DJLLAMA_MODULE_ONLY=ON "* | *" -DJLLAMA_C_ABI_TEST=OFF "* | *" -DOS_NAME=Linux-Android "*) ;;
+  *) C_ABI_NO_TESTS=error ;;
+  esac
+  ;;
+esac
+if [ "$C_ABI_NO_TESTS" = error ] || [ -f build/CTestTestfile.cmake ]; then
+  ctest --test-dir build --no-tests="$C_ABI_NO_TESTS" -R '^c_abi(_implicit)?$' --output-on-failure -V || exit 1
 fi
 
 # macOS: put the minimum OS each built dylib was linked for into the log. It is set by
