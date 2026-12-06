@@ -1503,6 +1503,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **`OpenAiCompatServer`'s error bodies are llama.cpp's**: the HTTP status as the integer `code`
+  (was `null`), `authentication_error` for a missing or wrong API key (was `invalid_request_error`),
+  and a prompt larger than the context is `exceed_context_size_error` with `n_prompt_tokens` and
+  `n_ctx`, so a client can shorten its history by them.
 - **The typed chat API keeps the assistant's reasoning.** A `ChatMessage` parsed from a response
   carries its `reasoning_content` (`getReasoningContent()`, `withReasoningContent(String)`), and the
   history sends it back, so a template that renders the thought of an earlier turn (Qwen3 after a

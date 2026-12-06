@@ -204,6 +204,8 @@ public final class OpenAiCompatServer implements AutoCloseable {
     private static final String ERROR_TYPE_REQUEST = "invalid_request_error";
     private static final String ERROR_TYPE_SERVER = "server_error";
     private static final String ERROR_TYPE_PERMISSION = "permission_error";
+    /** Upstream's type of a request without a valid API key ({@code ERROR_TYPE_AUTHENTICATION}). */
+    private static final String ERROR_TYPE_AUTHENTICATION = "authentication_error";
     /** upstream's error type for a capability the server lacks (HTTP 501). */
     private static final String ERROR_TYPE_NOT_SUPPORTED = "not_supported_error";
     /** Anthropic's error type for a request that is the client's fault (HTTP 400). */
@@ -432,7 +434,7 @@ public final class OpenAiCompatServer implements AutoCloseable {
                     final byte[] body = OpenAiSseFormatter.errorJson(
                                     "Cross-origin request not allowed (see corsAllowOrigin / --cors-origins)",
                                     ERROR_TYPE_PERMISSION,
-                                    null)
+                                    HTTP_FORBIDDEN)
                             .getBytes(StandardCharsets.UTF_8);
                     exchange.getResponseHeaders().set(HEADER_CONTENT_TYPE, CONTENT_TYPE_JSON);
                     exchange.sendResponseHeaders(HTTP_FORBIDDEN, body.length);
@@ -502,18 +504,19 @@ public final class OpenAiCompatServer implements AutoCloseable {
                 out.writeStrict(OpenAiSseFormatter.sseDone());
             } catch (IllegalArgumentException | InvalidRequestException e) {
                 if (!out.answerIfNotStarted(
-                        HTTP_BAD_REQUEST, OpenAiSseFormatter.errorJson(message(e), ERROR_TYPE_REQUEST, null))) {
+                        HTTP_BAD_REQUEST,
+                        OpenAiSseFormatter.errorJson(message(e), ERROR_TYPE_REQUEST, HTTP_BAD_REQUEST))) {
                     out.writeQuietly(OpenAiSseFormatter.sseData(
-                            OpenAiSseFormatter.errorJson(message(e), ERROR_TYPE_REQUEST, null)));
+                            OpenAiSseFormatter.errorJson(message(e), ERROR_TYPE_REQUEST, HTTP_BAD_REQUEST)));
                 }
             } catch (UnsupportedOperationException e) {
                 // the backend's default: a capability it lacks, upstream's 501
-                String error = OpenAiSseFormatter.errorJson(message(e), ERROR_TYPE_NOT_SUPPORTED, null);
+                String error = OpenAiSseFormatter.errorJson(message(e), ERROR_TYPE_NOT_SUPPORTED, HTTP_NOT_IMPLEMENTED);
                 if (!out.answerIfNotStarted(HTTP_NOT_IMPLEMENTED, error)) {
                     out.writeQuietly(OpenAiSseFormatter.sseData(error));
                 }
             } catch (IOException | RuntimeException e) {
-                String error = OpenAiSseFormatter.errorJson(message(e), ERROR_TYPE_SERVER, null);
+                String error = OpenAiSseFormatter.errorJson(message(e), ERROR_TYPE_SERVER, HTTP_SERVER_ERROR);
                 failStream(out, e, "streaming completion", error, () -> OpenAiSseFormatter.sseData(error));
             } finally {
                 if (heartbeat != null) {
@@ -677,12 +680,13 @@ public final class OpenAiCompatServer implements AutoCloseable {
                 out.writeStrict(OpenAiSseFormatter.sseDone());
             } catch (IllegalArgumentException | InvalidRequestException e) {
                 if (!out.answerIfNotStarted(
-                        HTTP_BAD_REQUEST, OpenAiSseFormatter.errorJson(message(e), ERROR_TYPE_REQUEST, null))) {
+                        HTTP_BAD_REQUEST,
+                        OpenAiSseFormatter.errorJson(message(e), ERROR_TYPE_REQUEST, HTTP_BAD_REQUEST))) {
                     out.writeQuietly(OpenAiSseFormatter.sseData(
-                            OpenAiSseFormatter.errorJson(message(e), ERROR_TYPE_REQUEST, null)));
+                            OpenAiSseFormatter.errorJson(message(e), ERROR_TYPE_REQUEST, HTTP_BAD_REQUEST)));
                 }
             } catch (IOException | RuntimeException e) {
-                String error = OpenAiSseFormatter.errorJson(message(e), ERROR_TYPE_SERVER, null);
+                String error = OpenAiSseFormatter.errorJson(message(e), ERROR_TYPE_SERVER, HTTP_SERVER_ERROR);
                 failStream(out, e, "streaming chat completion", error, () -> OpenAiSseFormatter.sseData(error));
             } finally {
                 // try-with-resources closes the stream (under its lock) after the heartbeat is cancelled,
@@ -1130,13 +1134,13 @@ public final class OpenAiCompatServer implements AutoCloseable {
                 });
                 out.writeStrict(translator.end());
             } catch (IllegalArgumentException | InvalidRequestException e) {
-                String error = OpenAiSseFormatter.errorJson(message(e), ERROR_TYPE_REQUEST, null);
+                String error = OpenAiSseFormatter.errorJson(message(e), ERROR_TYPE_REQUEST, HTTP_BAD_REQUEST);
                 if (!out.answerIfNotStarted(HTTP_BAD_REQUEST, error)) {
                     out.writeQuietly(translator.failed(message(e), ERROR_TYPE_REQUEST) + "event: error\ndata: " + error
                             + "\n\n");
                 }
             } catch (IOException | RuntimeException e) {
-                String error = OpenAiSseFormatter.errorJson(message(e), ERROR_TYPE_SERVER, null);
+                String error = OpenAiSseFormatter.errorJson(message(e), ERROR_TYPE_SERVER, HTTP_SERVER_ERROR);
                 failStream(
                         out,
                         e,
@@ -1159,7 +1163,7 @@ public final class OpenAiCompatServer implements AutoCloseable {
                 return;
             }
             if (!authorized(exchange)) {
-                sendError(exchange, HTTP_UNAUTHORIZED, ERROR_TYPE_REQUEST, "Missing or invalid API key");
+                sendError(exchange, HTTP_UNAUTHORIZED, ERROR_TYPE_AUTHENTICATION, "Missing or invalid API key");
                 return;
             }
             sendJson(exchange, HTTP_OK, OpenAiSseFormatter.modelsJson(config.getModelId(), config.getModelFtype()));
@@ -1196,7 +1200,7 @@ public final class OpenAiCompatServer implements AutoCloseable {
                 return;
             }
             if (!authorized(exchange)) {
-                sendError(exchange, HTTP_UNAUTHORIZED, ERROR_TYPE_REQUEST, "Missing or invalid API key");
+                sendError(exchange, HTTP_UNAUTHORIZED, ERROR_TYPE_AUTHENTICATION, "Missing or invalid API key");
                 return;
             }
             String metrics = backend.metrics();
@@ -1262,7 +1266,7 @@ public final class OpenAiCompatServer implements AutoCloseable {
             return null;
         }
         if (!authorized(exchange)) {
-            sendError(exchange, HTTP_UNAUTHORIZED, ERROR_TYPE_REQUEST, "Missing or invalid API key");
+            sendError(exchange, HTTP_UNAUTHORIZED, ERROR_TYPE_AUTHENTICATION, "Missing or invalid API key");
             return null;
         }
         String contentLength = exchange.getRequestHeaders().getFirst("Content-Length");
@@ -1444,7 +1448,7 @@ public final class OpenAiCompatServer implements AutoCloseable {
     }
 
     private void sendError(HttpExchange exchange, int status, String type, String message) throws IOException {
-        sendJson(exchange, status, OpenAiSseFormatter.errorJson(message, type, null));
+        sendJson(exchange, status, OpenAiSseFormatter.errorJson(message, type, status));
     }
 
     /**

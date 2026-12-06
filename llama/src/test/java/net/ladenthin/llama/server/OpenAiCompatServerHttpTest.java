@@ -1687,6 +1687,36 @@ public class OpenAiCompatServerHttpTest extends OpenAiServerTestSupport {
             assertThat(post(port, "/v1/chat/completions", CHAT_BODY, "").code, is(401));
             assertThat(post(port, "/v1/chat/completions", CHAT_BODY, "Bearer wrong").code, is(401));
             assertThat(post(port, "/v1/chat/completions", CHAT_BODY, "Bearer secret").code, is(200));
+            // upstream's error object: authentication_error with the status as its code (TODO O7)
+            JsonNode error = READER.readTree(post(port, "/v1/chat/completions", CHAT_BODY, "").body)
+                    .path("error");
+            assertThat(error.path("type").asText(), is("authentication_error"));
+            assertThat(error.path("code").asInt(), is(401));
+        }
+    }
+
+    /**
+     * A prompt the native layer finds larger than the context is answered with upstream's
+     * {@code exceed_context_size_error} and its two numbers, so a client can shorten the history by
+     * them (TODO O7).
+     */
+    @Test
+    public void aPromptLargerThanTheContextIsAnsweredWithTheNumbers() throws IOException {
+        FakeBackend backend = new FakeBackend() {
+            @Override
+            public String complete(JsonNode request) {
+                throw new InvalidRequestException(
+                        "request (200 tokens) exceeds the available context size (64 tokens), try increasing it");
+            }
+        };
+        try (OpenAiCompatServer server = new OpenAiCompatServer(backend, config()).start()) {
+            Response response = post(server.getPort(), "/v1/chat/completions", CHAT_BODY, "");
+            assertThat(response.code, is(400));
+            JsonNode error = READER.readTree(response.body).path("error");
+            assertThat(error.path("type").asText(), is("exceed_context_size_error"));
+            assertThat(error.path("code").asInt(), is(400));
+            assertThat(error.path("n_prompt_tokens").asInt(), is(200));
+            assertThat(error.path("n_ctx").asInt(), is(64));
         }
     }
 
