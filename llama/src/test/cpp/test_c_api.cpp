@@ -9559,12 +9559,13 @@ TEST(CApiRpc, ACachedTensorWhoseFileWasCutIsSentAgain) {
     std::thread server;
     for (int attempt = 0; attempt < 50 && port == 0; ++attempt) {
         const int candidate = rpc_test_port(attempt);
-        std::atomic<bool> done{false};
-        std::thread worker([&, candidate]() {
+        // shared: the thread that listened outlives this iteration and sets it when its serve returns
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        std::thread worker([&status, &cache, candidate, done]() {
             status = jllama_rpc_server_serve("127.0.0.1", candidate, 2, cache.u8string().c_str(), "CPU");
-            done = true;
+            done->store(true);
         });
-        for (int i = 0; i < 500 && !jllama_rpc_server_listening() && !done; ++i) {
+        for (int i = 0; i < 500 && !jllama_rpc_server_listening() && !done->load(); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         if (jllama_rpc_server_listening()) {
