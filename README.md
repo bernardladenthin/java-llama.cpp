@@ -1355,7 +1355,7 @@ java -cp 'target/llama-<version>.jar:target/llama-<version>-cpu-linux-x86-64.jar
 Run with `--help` for the full option list (`-m/--model`, `--host`, `-p/--port`, `-c/--ctx-size`,
 `-b/--batch-size`, `-ub/--ubatch-size`, `-ngl/--n-gpu-layers`, `-t/--threads`, `-tb/--threads-batch`,
 `-ctk/--cache-type-k`, `-ctv/--cache-type-v`, `--jinja`, `--chat-template-kwargs`, `--parallel`,
-`--model-id`, `--api-key`, `--cors-origins`, `--mmproj`, `-mmdev/--mmproj-device`, `--rpc`, `--embedding`, `--reranking`,
+`--model-id`, `--api-key` / `--api-key-file` (or `LLAMA_API_KEY` in the environment), `--cors-origins`, `--mmproj`, `-mmdev/--mmproj-device`, `--rpc`, `--embedding`, `--reranking`,
 `--tts-model` + `--tts-mmproj` for a speech model, with `--tts-lang` / `--tts-voice` as its defaults). The tuning flags mirror
 llama.cpp's server, so an invocation like
 `--jinja --chat-template-kwargs '{"reasoning_effort":"low"}' -ctk q8_0 -ctv q8_0 -b 4096 -ub 2048`
@@ -1403,7 +1403,7 @@ stream of a client that stopped reading once a write has waited a minute
 (`OpenAiServerConfig.Builder.writeTimeoutMillis`); a request body that has not arrived within a minute
 closes its connection (`readTimeoutMillis`), and one of more than two million JSON tokens is refused with
 413. Agent-mode
-tool calling depends on the model's own tool-calling quality. Pass `--api-key` (or `OpenAiServerConfig.builder().apiKey(...)`) to require the key, sent as
+tool calling depends on the model's own tool-calling quality. Pass `--api-key` (or `--api-key-file`, which keeps the key out of the process list, or `OpenAiServerConfig.builder().apiKey(...)`) to require the key, sent as
 `Authorization: Bearer <key>` (or as `x-api-key`, the header Anthropic clients send); the server binds to
 `127.0.0.1` by default. Browser pages of every origin may call it (`corsAllowOrigin` `*`); name the
 origins with `--cors-origins` / `corsAllowOrigin(...)` (`localhost` for the server's own origin only --

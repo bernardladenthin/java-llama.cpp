@@ -9,12 +9,18 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.is;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import net.ladenthin.llama.args.CacheType;
 import net.ladenthin.llama.parameters.ModelParameters;
 import net.ladenthin.llama.value.RpcEndpoint;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -73,6 +79,62 @@ public class OpenAiServerCliTest {
         assertThat(options.getModelId(), is("my-model"));
         assertThat(options.getApiKey(), is("secret"));
         assertThat(options.isEmbedding(), is(true));
+    }
+
+    @Test
+    public void anApiKeyFileKeepsTheKeyOffTheCommandLine(@TempDir Path dir) throws IOException {
+        // TODO SEC6: a key on the command line is visible to every user of the machine (ps, /proc)
+        Path file = dir.resolve("key.txt");
+        Files.write(file, "s3cret\n".getBytes(StandardCharsets.UTF_8));
+        assertThat(
+                OpenAiServerCli.parse("-m", "m.gguf", "--api-key-file", file.toString())
+                        .getApiKey(),
+                is("s3cret"));
+    }
+
+    @Test
+    public void anApiKeyFileThatIsMissingEmptyOrHoldsTwoKeysIsRefused(@TempDir Path dir) throws IOException {
+        Path empty = dir.resolve("empty.txt");
+        Files.write(empty, "\n".getBytes(StandardCharsets.UTF_8));
+        Path two = dir.resolve("two.txt");
+        Files.write(two, "a\nb\n".getBytes(StandardCharsets.UTF_8));
+        for (Path file : new Path[] {dir.resolve("missing.txt"), empty, two}) {
+            IllegalArgumentException e = assertThrows(
+                    IllegalArgumentException.class,
+                    () -> OpenAiServerCli.parse("-m", "m.gguf", "--api-key-file", file.toString()));
+            assertThat(e.getMessage(), containsString(file.toString()));
+        }
+    }
+
+    @Test
+    public void anApiKeyAndAnApiKeyFileTogetherAreRefused(@TempDir Path dir) throws IOException {
+        Path file = dir.resolve("key.txt");
+        Files.write(file, "s3cret".getBytes(StandardCharsets.UTF_8));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> OpenAiServerCli.parse("-m", "m.gguf", "--api-key", "x", "--api-key-file", file.toString()));
+    }
+
+    @Test
+    public void llamaApiKeyFromTheEnvironmentIsTheKeyNoOptionNames() {
+        // llama-server reads LLAMA_API_KEY for --api-key; an option on the command line wins
+        assertThat(
+                OpenAiServerCli.parse(Collections.singletonMap("LLAMA_API_KEY", "from-env"), "-m", "m.gguf")
+                        .getApiKey(),
+                is("from-env"));
+        assertThat(
+                OpenAiServerCli.parse(
+                                Collections.singletonMap("LLAMA_API_KEY", "from-env"),
+                                "-m",
+                                "m.gguf",
+                                "--api-key",
+                                "from-argv")
+                        .getApiKey(),
+                is("from-argv"));
+        assertThat(
+                OpenAiServerCli.parse(Collections.singletonMap("LLAMA_API_KEY", ""), "-m", "m.gguf")
+                        .getApiKey(),
+                is((String) null));
     }
 
     @Test
