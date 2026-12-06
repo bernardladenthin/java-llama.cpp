@@ -13520,6 +13520,38 @@ TEST_F(CApi, FinetuneTrainsTheKeyAndValueProjections) {
     EXPECT_EQ(projections(smaller).size(), 4u) << "unchanged:" << joined_names(smaller);
 }
 
+TEST_F(CApi, FinetuneKeepsTheModelsContextLength) {
+    // llama_context::opt_init set the model's n_ctx_train to the training window (the context, rounded
+    // up to 256), and the saver writes it as the output's context_length: a model trained on 128
+    // positions came out claiming 256, and one trained on 32768 would come out claiming the window
+    // (TODO T3). The window is the context's own now; the output keeps the input's context_length.
+    const auto context_length = [](const std::string &file) {
+        gguf_init_params params = {/*no_alloc =*/true, /*ctx =*/nullptr};
+        gguf_context *ctx = gguf_init_from_file(file.c_str(), params);
+        if (ctx == nullptr) {
+            return int64_t(-1);
+        }
+        const int64_t key = gguf_find_key(ctx, "llama.context_length");
+        const int64_t value = key < 0 ? -1 : int64_t(gguf_get_val_u32(ctx, key));
+        gguf_free(ctx);
+        return value;
+    };
+    const int64_t input = context_length(path_);
+    ASSERT_EQ(input, 128);
+    for (const int n_ctx : {64, 0}) {
+        SCOPED_TRACE(n_ctx);
+        const std::string out = path_ + ".context-length.gguf";
+        const json config = {{"model_path", path_},   {"training_text", training_corpus(24)},
+                             {"output_path", out},    {"epochs", 1},
+                             {"learning_rate", 1e-4}, {"n_ctx", n_ctx},
+                             {"n_gpu_layers", 0},     {"val_split", 0.0}};
+        ASSERT_EQ(jllama_finetune(config.dump().c_str()), JLLAMA_STATUS_OK) << jllama_last_error();
+        EXPECT_EQ(context_length(out), input);
+        std::error_code ec;
+        std::filesystem::remove(out, ec);
+    }
+}
+
 TEST_F(CApi, FinetuneRefusesABatchThatDoesNotDivideTheContextAndTheProcessGoesOn) {
     // llama_context::opt_init asserts that the batch divides the context and the ubatch the batch, which
     // ended the process (a batch of 100 in a context of 256 or 512, measured as an abort before the check).

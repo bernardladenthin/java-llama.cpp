@@ -1496,6 +1496,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A fine-tuned model keeps its context length**: llama.cpp wrote the training window into the model,
+  and the trainer's output claimed it as its `context_length` (256 for a model of 128 positions, the
+  window for a long-context model). `patches/0074` keeps the window in the training context.
 - **`/v1/messages` honours `tool_choice.disable_parallel_tool_use`** of the embedded server: it becomes
   `parallel_tool_calls` false (`patches/0048`), as `OpenAiCompatServer` already did.
 - **A slot file without a LoRA section is kept by a server whose adapters are all at scale 0**: it was

@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**61 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**62 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -83,6 +83,7 @@ match a binary to this page.
 | 0071 | [`0071-server-a-model-that-cannot-be-loaded-again-after-sleeping-keeps-the-server-asleep.patch`](#0071-server-a-model-that-cannot-be-loaded-again-after-sleeping-keeps-the-server-asleeppatch) | server : a model that cannot be loaded again after sleeping keeps the server asleep, not the process down | 3 | 6 |
 | 0072 | [`0072-server-a-batch-of-tasks-is-answered-and-cancelled-in-linear-time.patch`](#0072-server-a-batch-of-tasks-is-answered-and-cancelled-in-linear-timepatch) | server : a batch of tasks is answered and cancelled in time in proportion to its size | 2 | 6 |
 | 0073 | [`0073-common-the-counts-of-a-lookup-cache-saturate.patch`](#0073-common-the-counts-of-a-lookup-cache-saturatepatch) | common : the counts of a lookup cache saturate instead of wrapping | 1 | 2 |
+| 0074 | [`0074-llama-fine-tuning-leaves-the-models-context-length-as-it-was.patch`](#0074-llama-fine-tuning-leaves-the-models-context-length-as-it-waspatch) | llama : fine-tuning leaves the model's context length as it was | 2 | 3 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -2444,4 +2445,32 @@ the model and saves; an abort without the patch, every count positive with it).
 
 Drop-check on every bump: read common_ngram_cache_merge() and common_ngram_cache_update() in
 common/ngram-cache.cpp -- once neither can wrap a count, drop the patch and keep the test.
+```
+
+## 0074-llama-fine-tuning-leaves-the-models-context-length-as-it-was.patch
+
+**Files (2):** `src/llama-context.h`, `src/llama-context.cpp`
+
+The patch's own header, verbatim:
+
+```text
+llama : fine-tuning leaves the model's context length as it was
+
+llama_context::opt_init (src/llama-context.cpp) wrote the training window -- llama_opt_params::n_ctx_train,
+or the context's size when it is 0 -- into the model's hparams.n_ctx_train, and opt_epoch_iter read the
+window back from there. llama_model_save_to_file writes hparams.n_ctx_train as <arch>.context_length, so a
+fine-tuned model claimed the training window as its context: the generator's model trained on 128
+positions came out at 256 (the trainer rounds the context up to a multiple of 256), and a model trained on
+32768 positions fine-tuned in a window of 512 would have come out claiming 512 -- every later load with
+-c 0 took that, and the server warned about "training context overflow" past it. upstream's own field
+comment calls n_ctx_train the "assumed context size post training", which is what the saved file then
+said; the trainer passes 0. The window is kept in the context now (opt_n_ctx), and the model's hparams
+stay as loaded.
+
+The guard is CApi.FinetuneKeepsTheModelsContextLength in src/test/cpp/test_c_api.cpp: a fine-tuning run
+over the 128-position model with a context of 64 and of 0 writes a file whose llama.context_length is 128
+(256 without the patch). Found by the review of 2026-11-29 (TODO T3).
+
+Drop-check on every bump: read llama_context::opt_init in src/llama-context.cpp -- once it no longer
+writes the model's n_ctx_train, drop the patch.
 ```

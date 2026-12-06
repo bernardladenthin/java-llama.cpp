@@ -1,0 +1,59 @@
+llama : fine-tuning leaves the model's context length as it was
+
+llama_context::opt_init (src/llama-context.cpp) wrote the training window -- llama_opt_params::n_ctx_train,
+or the context's size when it is 0 -- into the model's hparams.n_ctx_train, and opt_epoch_iter read the
+window back from there. llama_model_save_to_file writes hparams.n_ctx_train as <arch>.context_length, so a
+fine-tuned model claimed the training window as its context: the generator's model trained on 128
+positions came out at 256 (the trainer rounds the context up to a multiple of 256), and a model trained on
+32768 positions fine-tuned in a window of 512 would have come out claiming 512 -- every later load with
+-c 0 took that, and the server warned about "training context overflow" past it. upstream's own field
+comment calls n_ctx_train the "assumed context size post training", which is what the saved file then
+said; the trainer passes 0. The window is kept in the context now (opt_n_ctx), and the model's hparams
+stay as loaded.
+
+The guard is CApi.FinetuneKeepsTheModelsContextLength in src/test/cpp/test_c_api.cpp: a fine-tuning run
+over the 128-position model with a context of 64 and of 0 writes a file whose llama.context_length is 128
+(256 without the patch). Found by the review of 2026-11-29 (TODO T3).
+
+Drop-check on every bump: read llama_context::opt_init in src/llama-context.cpp -- once it no longer
+writes the model's n_ctx_train, drop the patch.
+
+diff --git a/src/llama-context.h b/src/llama-context.h
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -447,6 +447,7 @@
+     // training
+     ggml_opt_context_t opt_ctx = nullptr;
+     std::string        opt_error; // jllama: why the epoch stopped: a backward pass that cannot be built, a failed step
++    uint32_t           opt_n_ctx = 0; // jllama: the training window opt_init chose; the model's n_ctx_train stays as loaded
+ 
+     ggml_threadpool_t threadpool       = nullptr;
+     ggml_threadpool_t threadpool_batch = nullptr;
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -4262,10 +4262,12 @@
+ 
+ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params lopt_params) {
+     GGML_ASSERT(!opt_ctx);
+-    model->hparams.n_ctx_train = lopt_params.n_ctx_train > 0 ? lopt_params.n_ctx_train : n_ctx();
+-    const uint32_t n_batch     = std::min(this->n_batch(),  model->hparams.n_ctx_train);
++    // [jllama] the window is the context's: written into the model's hparams, it became the context_length
++    // the saver writes, so a trained model claimed the training window as its context
++    opt_n_ctx                  = lopt_params.n_ctx_train > 0 ? lopt_params.n_ctx_train : n_ctx();
++    const uint32_t n_batch     = std::min(this->n_batch(),  opt_n_ctx);
+     const uint32_t n_ubatch    = std::min(this->n_ubatch(), n_batch);
+-    GGML_ASSERT(model->hparams.n_ctx_train % n_batch  == 0);
++    GGML_ASSERT(opt_n_ctx % n_batch  == 0);
+     GGML_ASSERT(n_batch                    % n_ubatch == 0);
+ 
+     if (cparams.flash_attn) {
+@@ -4533,7 +4535,7 @@
+         int64_t                          ndata_in_loop,
+         int64_t                          t_loop_start) {
+     GGML_ASSERT(opt_ctx);
+-    const uint32_t n_ctx    = llama_model_n_ctx_train(&model);
++    const uint32_t n_ctx    = opt_n_ctx;
+     const uint32_t n_batch  = std::min(this->n_batch(),  n_ctx);
+     const uint32_t n_ubatch = std::min(this->n_ubatch(), n_batch);
+ 
