@@ -71,7 +71,8 @@ public final class SpeechParameters {
     @Builder.Default
     private final int maxFrames = DEFAULT_MAX_FRAMES;
 
-    // Top-k cutoff of the semantic (backbone) token stream.
+    // Top-k cutoff of the backbone's token sampling and of the pipeline's own code sampling (the Qwen3-TTS code
+    // predictor).
     @Builder.Default
     private final int topK = DEFAULT_TOP_K;
 

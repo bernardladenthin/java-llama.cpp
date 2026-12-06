@@ -200,7 +200,8 @@ public final class TextToSpeech implements AutoCloseable {
      *
      * @param text the text to speak
      * @param maxFrames cap on generated audio frames (longer = longer audio)
-     * @param topK top-k sampling cutoff for the semantic (backbone) token stream
+     * @param topK top-k cutoff of the backbone's token sampling and of the pipeline's own code sampling (the Qwen3-TTS
+     *     code predictor)
      * @param seed sampler seed
      * @return a 16-bit WAV byte stream at the pipeline's sample rate and channel count
      */
@@ -265,7 +266,8 @@ public final class TextToSpeech implements AutoCloseable {
      *     {@code "chinese"} — see the model's own documentation for the supported set), or
      *     {@code null}/empty for the model's default
      * @param maxFrames cap on generated audio frames (longer = longer audio)
-     * @param topK top-k sampling cutoff for the semantic (backbone) token stream
+     * @param topK top-k cutoff of the backbone's token sampling and of the pipeline's own code sampling (the Qwen3-TTS
+     *     code predictor)
      * @param seed sampler seed
      * @return a 16-bit WAV byte stream at the pipeline's sample rate and channel count
      */
@@ -304,7 +306,8 @@ public final class TextToSpeech implements AutoCloseable {
      * @param voice a model-dependent voice preset, e.g. {@code "female"} (the default) or {@code
      *     "male"} for LFM3-Audio, or {@code null}/empty for the model's default
      * @param maxFrames cap on generated audio frames (longer = longer audio)
-     * @param topK top-k sampling cutoff for the semantic (backbone) token stream; LFM3-Audio samples
+     * @param topK top-k cutoff of the backbone's token sampling and of the pipeline's own code sampling (the Qwen3-TTS
+     *     code predictor); LFM3-Audio samples
      *     its frames with the settings of its model card instead
      * @param seed sampler seed
      * @return a 16-bit WAV byte stream at the pipeline's sample rate and channel count
@@ -334,7 +337,8 @@ public final class TextToSpeech implements AutoCloseable {
      * @param language the model's language, or {@code null}/empty for its default
      * @param voice a model-dependent voice preset, or {@code null}/empty for the model's default
      * @param maxFrames cap on generated audio frames (longer = longer audio)
-     * @param topK top-k sampling cutoff for the semantic (backbone) token stream
+     * @param topK top-k cutoff of the backbone's token sampling and of the pipeline's own code sampling (the Qwen3-TTS
+     *     code predictor)
      * @param seed sampler seed
      * @param temperature the temperature of the audio frames (for a model that samples them) and of the
      *     backbone's tokens: {@code 0} is greedy, a negative value ({@link #MODEL_DEFAULT_TEMPERATURE}) the
