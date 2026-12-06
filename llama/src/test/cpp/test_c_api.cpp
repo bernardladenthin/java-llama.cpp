@@ -21615,9 +21615,19 @@ struct backward_graph {
         std::string reason;
         return llama_opt_find_unsupported_backward(gf, loss, reason) != nullptr ? reason : std::string();
     }
-    // ggml's backward pass over the graph, computed: the gradients of a and b, element by element
-    std::vector<std::vector<float>> gradients() {
-        ggml_build_backward_expand(ctx, gf, nullptr);
+    // ggml's backward pass over the graph, computed: the gradients of a and b, element by element. With
+    // accumulate, a and b get gradient accumulators, as ggml-opt gives the parameters of a training graph: the
+    // first gradient is added to the accumulator in place rather than stored (TODO Tp5)
+    std::vector<std::vector<float>> gradients(bool accumulate = false) {
+        std::vector<ggml_tensor *> accumulators;
+        if (accumulate) {
+            for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+                ggml_tensor *node = ggml_graph_node(gf, i);
+                accumulators.push_back(
+                    node == a || node == b ? ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, node->ne) : nullptr);
+            }
+        }
+        ggml_build_backward_expand(ctx, gf, accumulate ? accumulators.data() : nullptr);
         ggml_graph_reset(gf); // the loss's gradient 1, every other 0
         EXPECT_EQ(ggml_graph_compute_with_ctx(ctx, gf, 1), GGML_STATUS_SUCCESS);
         std::vector<std::vector<float>> out;
@@ -21670,10 +21680,10 @@ ggml_tensor *weighted(ggml_context *ctx, ggml_tensor *x) {
 }
 
 // the walk lets the graph through, and ggml's backward pass computes the gradients the loss has
-void expect_trains_with_the_right_gradients(backward_graph &g) {
+void expect_trains_with_the_right_gradients(backward_graph &g, bool accumulate = false) {
     EXPECT_EQ(g.refusal(), "");
     const auto numeric = g.finite_differences();
-    const auto computed = g.gradients();
+    const auto computed = g.gradients(accumulate);
     for (int k = 0; k < 2; ++k) {
         for (size_t i = 0; i < numeric[k].size(); ++i) {
             EXPECT_NEAR(computed[k][i], numeric[k][i], 1e-3f) << (k == 0 ? "a" : "b") << "[" << i << "]";
@@ -21769,8 +21779,11 @@ TEST(CApiTrainer, AGradientThatArrivesTransposedOrPermutedIsComputedRight) {
     };
     for (const auto &body : bodies) {
         SCOPED_TRACE(body.first);
-        backward_graph g(body.second);
-        expect_trains_with_the_right_gradients(g);
+        for (const bool accumulate : {false, true}) {
+            SCOPED_TRACE(accumulate ? "with accumulators" : "without accumulators");
+            backward_graph g(body.second);
+            expect_trains_with_the_right_gradients(g, accumulate);
+        }
     }
 }
 
@@ -21825,8 +21838,11 @@ TEST(CApiTrainer, AViewOfATensorThatIsNotContiguousGetsTheGradientOfItsOwnElemen
     };
     for (const auto &body : bodies) {
         SCOPED_TRACE(body.first);
-        backward_graph g(body.second);
-        expect_trains_with_the_right_gradients(g);
+        for (const bool accumulate : {false, true}) {
+            SCOPED_TRACE(accumulate ? "with accumulators" : "without accumulators");
+            backward_graph g(body.second);
+            expect_trains_with_the_right_gradients(g, accumulate);
+        }
     }
 }
 
@@ -21994,8 +22010,11 @@ TEST(CApiTrainer, ABroadcastSecondSourceOfASubOrADivGetsItsGradientSummedBack) {
     };
     for (const auto &body : bodies) {
         SCOPED_TRACE(body.first);
-        backward_graph g(body.second);
-        expect_trains_with_the_right_gradients(g);
+        for (const bool accumulate : {false, true}) {
+            SCOPED_TRACE(accumulate ? "with accumulators" : "without accumulators");
+            backward_graph g(body.second);
+            expect_trains_with_the_right_gradients(g, accumulate);
+        }
     }
 }
 
