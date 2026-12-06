@@ -254,7 +254,11 @@ set(LLAMA_BUILD_COMMON ON)
 # distro's libgomp -- right for a zip onto a developer's distro, wrong for a Maven dependency landing
 # in someone else's container. s390x already passed -DGGML_OPENMP=OFF from its job for a different
 # reason (cross-libgomp), and the Windows jobs pass it because it measured 1.9x/2.7x FASTER there.
-if(OS_NAME MATCHES "^Linux" AND NOT OS_NAME MATCHES "Android" AND NOT ANDROID_ABI)
+# OS_NAME is the CI's -DOS_NAME here; a configure without it (the local recipe, a consumer's source build)
+# computes it from OSInfo further down, after this point, and kept OpenMP ON on Linux (TODO CM1): the
+# system the compiler targets says the same.
+if((OS_NAME MATCHES "^Linux" OR (NOT DEFINED OS_NAME AND CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+   AND NOT OS_NAME MATCHES "Android" AND NOT ANDROID_ABI AND NOT ANDROID)
     set(GGML_OPENMP OFF CACHE BOOL
         "Linux: no libgomp.so.1 dependency -- slim and distroless images do not have it, and it costs nothing measurable"
         FORCE)

@@ -830,7 +830,7 @@ imports `libomp140.x86_64.dll`, which no redistributable carries -- the same `0x
 arm64 job hit.
 
 **Linux passes `GGML_OPENMP=OFF` now, and that is a deployment decision rather than a throughput
-one** (`llama/CMakeLists.txt`, forced for `OS_NAME MATCHES "^Linux"` and not Android).
+one** (`llama/CMakeLists.txt`, forced for `OS_NAME MATCHES "^Linux"` and not Android, and since 2026-12-06 for a configure without `-DOS_NAME` whose `CMAKE_SYSTEM_NAME` is Linux: the local recipe computes `OS_NAME` after this point and built with OpenMP, TODO CM1; every CI job passes `-DOS_NAME`).
 `libggml-base.so` -- the first file `LlamaLoader` loads -- declares `libgomp.so.1` whenever ggml
 builds with OpenMP, and GCC's `-fopenmp` links it *dynamically*, so it is a runtime requirement of
 the shipped jar that a plain Ubuntu server image and a distroless Java image do not satisfy; the

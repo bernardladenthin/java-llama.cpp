@@ -1537,6 +1537,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A Linux configure without `-DOS_NAME` builds without OpenMP, as the shipped libraries do** (TODO
+  CM1). The configure computes `OS_NAME` from `OSInfo` after the point that turns OpenMP off on Linux, so
+  the local recipe (`cmake -B build`) and a consumer's source build linked `libgomp` (measured: a fresh
+  configure found OpenMP and cached `GGML_OPENMP=ON`, and `OFF` with the fix). Every CI job passes
+  `-DOS_NAME` and was not affected.
 - **The patch applier patches a source tree that is no git checkout of its own below another work
   tree, and a git setting no longer makes a patched tree look modified** (TODO CM3, CM4). A tree handed in
   with `FETCHCONTENT_SOURCE_DIR_LLAMA.CPP` below an ignored directory of another repository was answered for
