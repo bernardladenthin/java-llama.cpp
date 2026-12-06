@@ -41,7 +41,8 @@ def cpu_entries():
         ]),
     }
     for abi in ("arm64-v8a", "x86_64"):
-        for lib in ("libjllama.so", "libggml.so", "libggml-base.so", "libggml-rpc.so", "libggml-cpu-haswell.so"):
+        for lib in ("libjllama.so", "libllama.so", "libmtmd.so", "libggml.so", "libggml-base.so", "libggml-rpc.so",
+                    "libggml-cpu-haswell.so"):
             entries["jni/%s/%s" % (abi, lib)] = LIBRARY if lib == "libjllama.so" else b"lib"
     return entries
 
@@ -89,6 +90,16 @@ class ValidateAarTest(unittest.TestCase):
         result = self.validate("llama-android", entries)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("no CPU backend module under jni/x86_64/", result.stdout)
+
+    def test_an_abi_without_llama_or_mtmd_fails(self):
+        # libjllama links the shared llama and mtmd of layer A on every modular platform, Android included
+        # (TODO A13): an AAR without them installs and fails at System.loadLibrary
+        for lib in ("libllama.so", "libmtmd.so"):
+            entries = cpu_entries()
+            del entries["jni/arm64-v8a/" + lib]
+            result = self.validate("llama-android", entries)
+            self.assertNotEqual(result.returncode, 0, lib)
+            self.assertIn(lib, result.stdout)
 
     def test_a_library_that_is_not_the_staged_one_fails(self):
         entries = cpu_entries()

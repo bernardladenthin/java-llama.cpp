@@ -29,7 +29,7 @@ listing="$(unzip -l "$AAR")"
 # CPU AAR, which its POM depends on.
 ABIS="arm64-v8a"
 LIBS="libggml-opencl.so"
-if [ "$flavor" = "llama-android" ]; then ABIS="arm64-v8a x86_64"; LIBS="libjllama.so libggml.so libggml-base.so libggml-rpc.so"; fi
+if [ "$flavor" = "llama-android" ]; then ABIS="arm64-v8a x86_64"; LIBS="libjllama.so libllama.so libmtmd.so libggml.so libggml-base.so libggml-rpc.so"; fi
 ENTRIES="AndroidManifest.xml classes.jar proguard.txt R.txt"
 for abi in $ABIS; do for lib in $LIBS; do ENTRIES="$ENTRIES jni/$abi/$lib"; done; done
 for entry in $ENTRIES; do

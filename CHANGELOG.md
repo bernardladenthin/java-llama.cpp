@@ -1537,6 +1537,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **The AAR checks require `libllama.so` and `libmtmd.so`** (TODO A13): `libjllama` links the shared
+  llama and mtmd libraries on Android as on every modular platform, and neither `validate-aar.sh` nor the
+  consumer APK check named them, so an AAR without them would have passed and failed at
+  `System.loadLibrary` (`test_validateaar.py`, red before).
 - **A router worker started through the host's command gets no `serve` argument** (TODO DC7, patch
   `0008`): llama.cpp's unified binary sets `LLAMA_APP_CMD`, and the router put it after the binary path
   of every worker's command line, so with `NativeServer.setWorkerCommand` the host's program got it as

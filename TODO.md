@@ -413,7 +413,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **A10** test-gap: API 28 floor never executed (emulators API 30); compile against platform 28 or an API 28 row.
 - [ ] **A11** doc: NativeServer.java:72-75 "on Android use OpenAiCompatServer" (ART lacks com.sun.net.httpserver), "No SSL"; raw UnsatisfiedLinkError on Android -> refuse clearly. (=N6/P8)
 - [ ] **A12** doc/nit: AAR carries no jllama-build.txt / sbom -> getJllamaBuildInfo() empty on Android.
-- [ ] **A13** nit: publish.yml:1229,1291 library lists omit libllama.so/libmtmd.so; ConsumerSmoke.java:14 "never installed on a device" stale.
 - [ ] **A14** doc/possible bug (low confidence): MediaRetrieverVideoDecoder returns no video when METADATA_KEY_VIDEO_FRAME_COUNT missing (Matroska/WebM?); rotation branch untested. Audit detail: fall back to getFrameAtTime with start() returning true.
 
 #### SEC -- Security (agent 30)
