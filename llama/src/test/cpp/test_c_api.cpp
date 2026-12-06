@@ -20428,10 +20428,11 @@ TEST(CApiLogFile, LogDisableAfterTheLogFileStillDisablesTheLog) {
     jllama_model *loaded = load_tiny(model, {"--log-file", log.string(), "--log-disable"});
     ASSERT_NE(loaded, nullptr) << jllama_last_error();
     EXPECT_FALSE(greedy_answer(loaded).empty());
-    std::this_thread::sleep_for(std::chrono::milliseconds(300)); // a running worker would have written by now
+    // the free closes the file, and closing drains what a running worker queued into it first -- no wait for
+    // the worker (it slept 300 ms before, TODO X2-6)
+    jllama_model_free(loaded);
     const auto written = std::filesystem::file_size(log, ec);
     EXPECT_EQ(written, 0u) << "the disabled log was written into " << log.string();
-    jllama_model_free(loaded);
     jllama_set_log_callback(nullptr, nullptr); // a swap resumes the worker for whatever runs next
     std::filesystem::remove(log, ec);
     std::filesystem::remove(model, ec);
@@ -23036,32 +23037,44 @@ TEST(CApiLogFile, ClosingALogSinkLeavesADisabledLogDisabled) {
     jllama_model_free(quiet);                  // closes its file
     jllama_set_log_callback(nullptr, nullptr); // clears the logger
     const std::filesystem::path captured = std::filesystem::temp_directory_path() / "jllama-c-api-log-captured.txt";
-    std::fflush(stdout);
-    std::fflush(stderr);
-    const int fd = open(captured.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
-    ASSERT_GE(fd, 0);
-    const int saved_out = dup(1);
-    const int saved_err = dup(2);
-    dup2(fd, 1);
-    dup2(fd, 2);
-    jllama_model *loud = load_tiny(path, {});
-    const bool loaded = loud != nullptr;
-    const std::string answer = loaded ? greedy_answer(loud) : std::string();
-    jllama_model_free(loud);
-    common_log_pause(common_log_main()); // whatever a running worker queued is printed first
-    std::fflush(stdout);
-    std::fflush(stderr);
-    dup2(saved_out, 1);
-    dup2(saved_err, 2);
-    close(saved_out);
-    close(saved_err);
-    close(fd);
-    common_log_resume(common_log_main()); // the rest of this process logs again
-    ASSERT_TRUE(loaded) << jllama_last_error();
-    EXPECT_FALSE(answer.empty());
-    std::ifstream in(captured);
-    const std::string printed((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    // what a load prints to stdout and stderr, and its answer
+    const auto load_captured = [&](std::string &printed, bool running) {
+        std::fflush(stdout);
+        std::fflush(stderr);
+        const int fd = open(captured.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        if (fd < 0) {
+            return std::string();
+        }
+        const int saved_out = dup(1);
+        const int saved_err = dup(2);
+        dup2(fd, 1);
+        dup2(fd, 2);
+        jllama_model *loud = load_tiny(path, {});
+        const std::string answer = loud != nullptr ? greedy_answer(loud) : std::string();
+        jllama_model_free(loud);
+        common_log_pause(common_log_main()); // whatever a running worker queued is printed first
+        std::fflush(stdout);
+        std::fflush(stderr);
+        dup2(saved_out, 1);
+        dup2(saved_err, 2);
+        close(saved_out);
+        close(saved_err);
+        close(fd);
+        if (running) {
+            common_log_resume(common_log_main());
+        }
+        std::ifstream in(captured);
+        printed.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        return answer;
+    };
+    std::string printed;
+    EXPECT_FALSE(load_captured(printed, false).empty()) << jllama_last_error();
     EXPECT_EQ(printed.find("loading model"), std::string::npos) << printed.substr(0, 400);
+    // the capture sees the log once it runs again: without this the check above could pass on a capture that
+    // sees nothing (TODO X2-6)
+    common_log_resume(common_log_main()); // the rest of this process logs again
+    EXPECT_FALSE(load_captured(printed, true).empty()) << jllama_last_error();
+    EXPECT_NE(printed.find("loading model"), std::string::npos) << "the capture saw no log line of a running log";
     std::error_code ec;
     std::filesystem::remove(captured, ec);
     std::filesystem::remove(log, ec);
