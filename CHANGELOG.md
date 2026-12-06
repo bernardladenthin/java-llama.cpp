@@ -1503,6 +1503,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **The loader takes a process for a musl one only when it maps musl's C library** (TODO Ld13).
+  `OSInfo.isMusl` looked for "musl" anywhere in the paths of the mapped files, so an application under
+  a directory such as `~/muslim-notes/` made the loader look for natives under `Linux-Musl/`, which no
+  natives jar has, and the load failed. Only a file named `ld-musl-*` or `libc.musl-*` counts now
+  (`OSInfoTest.onlyMuslsOwnLibraryMarksAMuslProcess`, red before).
 - **`JllamaStreamingChatModel` publishes its events as a `Flow.Publisher`** (TODO K4).
   `chat(ChatRequest)` returned langchain4j's default publisher, which fails with
   `AsyncNotSupportedException`, and `StreamingChatModelHelper.chatAsync`, which subscribes to it, failed

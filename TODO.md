@@ -270,7 +270,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [x] **Ld10** bug low: interrupted .tmp copies never removed in kept directory. **Done 2026-12-06:** a start that prepares its kept directory removes the interrupted copies there once they are `STALE_EXTRACTION_AGE` old, a younger one may be another JVM's copy in progress; `BackendLoadTest.aStaleInterruptedCopyInTheExtractionDirectoryGoesAndAYoungOneStays` (red before).
 - [x] **Ld11** bug low: lib.path without library falls back silently; warn/fail. Done 2026-11-29: a `lib.path` directory without the library is named on stderr before the loader looks further (`BackendLoadTest.aLibPathWithoutTheLibraryIsNamedOnStderrBeforeTheJarsAreTried`, red before). Not a failure: a consumer may set the property for one platform of several.
 - [ ] **Ld12** security/doc low: Windows jllama.dll in cwd/PATH wins over jars.
-- [ ] **Ld13** nit: OSInfo.isMusl false positive on "musl" in mapped paths. Audit detail: the per-call `uname -o` spawns come from the vendored sqlite-jdbc code (a performance nit).
+- [ ] **Ld13** nit: the per-call `uname -o` spawns come from the vendored sqlite-jdbc code (a performance nit). The musl false positive done 2026-12-06: only a mapped `ld-musl-*` / `libc.musl-*` file marks a musl process (`OSInfoTest.onlyMuslsOwnLibraryMarksAMuslProcess`, red before: any path containing "musl").
 - [x] **Ld14** nit: opt-in notice printed twice per load (selectModules twice). Done 2026-11-29: `selectModules` prints nothing; the load names the left-out opt-in modules once (`optInModulesLeftOut`; `LlamaLoaderTest.selectingTheModulesPrintsNothingAndTheOptInModulesLeftOutAreNamedOnce`, red before).
 #### Jc -- Java core API (agent 17)
 

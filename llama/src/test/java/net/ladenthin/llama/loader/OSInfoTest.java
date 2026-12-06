@@ -6,6 +6,7 @@ package net.ladenthin.llama.loader;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.util.stream.Stream;
 import net.ladenthin.llama.ClaudeGenerated;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -217,5 +218,22 @@ public class OSInfoTest {
         System.clearProperty(ARCH_OVERRIDE_PROP);
         System.setProperty(OS_ARCH_PROP, "s390x");
         assertEquals("s390x", OSInfo.getArchName());
+    }
+
+    /**
+     * Only musl's own library counts, by its file name: a mapped file whose path merely contains "musl"
+     * (an application under {@code ~/muslim-notes/}) made the loader look for natives under
+     * {@code Linux-Musl/}, which no natives jar has, and the load failed (TODO Ld13).
+     */
+    @Test
+    void onlyMuslsOwnLibraryMarksAMuslProcess() {
+        assertTrue(OSInfo.mapsMuslLibrary(Stream.of("/lib/ld-musl-x86_64.so.1")));
+        assertTrue(OSInfo.mapsMuslLibrary(Stream.of("/usr/lib/libc.musl-aarch64.so.1")));
+        assertTrue(OSInfo.mapsMuslLibrary(Stream.of("/lib/LD-MUSL-S390X.SO.1")));
+        assertFalse(OSInfo.mapsMuslLibrary(Stream.of(
+                "/home/u/muslim-notes/app.jar",
+                "/opt/musl-tools/bin/helper",
+                "/usr/lib/x86_64-linux-gnu/libc.so.6",
+                "")));
     }
 }

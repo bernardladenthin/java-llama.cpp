@@ -267,14 +267,32 @@ public class OSInfo {
     public static boolean isMusl() {
         Path mapFilesDir = Paths.get("/proc/self/map_files");
         try (Stream<Path> dirStream = Files.list(mapFilesDir)) {
-            return dirStream
-                    .map(OSInfo::toRealPathOrEmpty)
-                    .anyMatch(s -> s.toLowerCase(Locale.ROOT).contains("musl"));
+            return mapsMuslLibrary(dirStream.map(OSInfo::toRealPathOrEmpty));
         } catch (Exception ignored) {
             // fall back to checking for alpine linux in the event we're using an older kernel which
             // may not fail the above check
             return isAlpineLinux();
         }
+    }
+
+    /**
+     * Whether one of the process's mapped files is musl's C library.
+     *
+     * @param mappedFiles the real paths of the files the process maps
+     * @return {@code true} if musl's library is among them
+     */
+    static boolean mapsMuslLibrary(Stream<String> mappedFiles) {
+        // musl's C library is its dynamic loader, ld-musl-<arch>.so.1 (Alpine also links libc.musl-<arch>.so.1
+        // to it); a directory with "musl" in its name says nothing about the C library
+        return mappedFiles.map(OSInfo::fileName).anyMatch(name -> {
+            String lower = name.toLowerCase(Locale.ROOT);
+            return lower.startsWith("ld-musl-") || lower.startsWith("libc.musl-");
+        });
+    }
+
+    private static String fileName(String path) {
+        int slash = path.lastIndexOf('/');
+        return slash < 0 ? path : path.substring(slash + 1);
     }
 
     // Should not reach this code path on Android.
