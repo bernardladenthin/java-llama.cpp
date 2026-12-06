@@ -411,7 +411,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 
 #### A -- Android AAR + app (agent 32)
 
-- [ ] **A1** bug: OpenCL AAR inert for targetSdk >= 31: libggml-opencl.so needs vendor libOpenCL.so, not declared via <uses-native-library android:name="libOpenCL.so" android:required="false"/> (manifest llama-android/src/main/AndroidManifest.xml:17 shared). Measured in the AAR; the Android 12 rule from memory. Own manifest for the OpenCL AAR.
 - [ ] **A3** bug/doc: backend diagnostics invisible on Android: score_module_by_soname drops dlerror(), registry line via common_log fprintf (discarded), before setLogger (backend_modules.cpp:69-80,107-112). __android_log_print + dlerror.
 - [ ] **A4** app bug: Load session enabled while a reply streams (MainActivity.kt:215, ChatViewModel.kt:512-527) -> restored history overwritten / model closed under the stream.
 - [ ] **A5** app bug: openModel builds the new model before closing the old; failure leaves the old resident; reload doubles peak memory (ChatViewModel.kt:295-343).

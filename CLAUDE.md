@@ -779,7 +779,10 @@ The dockcross image does not ship OpenCL headers or a stub `libOpenCL.so`, so
 cross-builds `OpenCL-ICD-Loader` into `/tmp/opencl-stage/` before invoking the
 main project cmake with `-DOpenCL_INCLUDE_DIR=...` and `-DOpenCL_LIBRARY=...`.
 At runtime the device must provide its own OpenCL ICD (`libOpenCL.so`);
-Qualcomm Adreno drivers do. On a device without one the module fails to load
+Qualcomm Adreno drivers do. Android 12 and newer give an app a vendor library only when its manifest names
+it, so the OpenCL AAR's manifest declares `<uses-native-library android:name="libOpenCL.so"
+android:required="false"/>` (since 2026-12-06, TODO A1; without it the module could not open the ICD in an
+app targeting API 31+), which `validate-aar.sh` requires. On a device without one the module fails to load
 (logged) and the model runs on the CPU modules of the `llama-android` AAR.
 
 ## Windows natives (clang modular CPU + CUDA/Vulkan/OpenCL/ROCm/SYCL/OpenVINO modules + the MSVC build-and-test job)

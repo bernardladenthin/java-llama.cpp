@@ -55,6 +55,13 @@ MANIFEST_PACKAGE="net.ladenthin.llama.android"
 if [ "$flavor" = "llama-android-opencl" ]; then MANIFEST_PACKAGE="$MANIFEST_PACKAGE.opencl"; fi
 printf '%s\n' "$manifest" | grep -F "package=\"$MANIFEST_PACKAGE\"" > /dev/null \
   || { echo "::error::$AAR manifest has the wrong namespace (expected $MANIFEST_PACKAGE)"; exit 1; }
+# An app targeting Android 12 or newer is given a vendor library only when its manifest names it: the OpenCL
+# module needs the device's libOpenCL.so (TODO A1). Not required, so a device without OpenCL installs the app.
+if [ "$flavor" = "llama-android-opencl" ]; then
+  printf '%s\n' "$manifest" | tr -d '\n' \
+    | grep -E '<uses-native-library[^>]*android:name="libOpenCL\.so"[^>]*android:required="false"' > /dev/null \
+    || { echo "::error::$AAR manifest does not declare libOpenCL.so (uses-native-library, required=false)"; exit 1; }
+fi
 classes="$(mktemp)"
 trap 'rm -f "$classes"' EXIT
 unzip -p "$AAR" classes.jar > "$classes"

@@ -48,7 +48,9 @@ def cpu_entries():
 
 def opencl_entries():
     return {
-        "AndroidManifest.xml": '<manifest package="net.ladenthin.llama.android.opencl"><uses-sdk android:minSdkVersion="28"/></manifest>',
+        "AndroidManifest.xml": '<manifest package="net.ladenthin.llama.android.opencl"><uses-sdk android:minSdkVersion="28"/>'
+                               '<application><uses-native-library android:name="libOpenCL.so" android:required="false"/>'
+                               '</application></manifest>',
         "proguard.txt": "",
         "R.txt": "",
         "classes.jar": classes_jar(["META-INF/third-party/llama-android-opencl/natives/llama.cpp/LICENSE"]),
@@ -129,6 +131,18 @@ class ValidateAarTest(unittest.TestCase):
             "net/ladenthin/llama/Linux/x86_64/cpu/libjllama.so",
         ])
         self.assertIn("desktop native resources", self.validate("llama-android", entries).stdout)
+
+    def test_the_opencl_aar_declares_the_vendor_opencl_library(self):
+        # An app targeting Android 12 or newer is given a vendor library only when its manifest names it
+        # (uses-native-library); without the declaration libggml-opencl.so cannot open libOpenCL.so and the
+        # model runs on the CPU (TODO A1). Not required: a device without OpenCL still installs the app.
+        entries = opencl_entries()
+        entries["AndroidManifest.xml"] = ('<manifest package="net.ladenthin.llama.android.opencl">'
+                                          '<uses-sdk android:minSdkVersion="28"/></manifest>')
+        self.assertIn("libOpenCL.so", self.validate("llama-android-opencl", entries).stdout)
+        entries = opencl_entries()
+        entries["AndroidManifest.xml"] = entries["AndroidManifest.xml"].replace('"false"', '"true"')
+        self.assertIn("libOpenCL.so", self.validate("llama-android-opencl", entries).stdout)
 
     def test_a_file_that_is_no_class_and_no_meta_inf_fails(self):
         # Gradle's incremental state of the AAR's own compile task, which from(compileAndroidClasses) took

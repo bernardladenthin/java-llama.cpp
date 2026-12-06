@@ -295,7 +295,10 @@ fun registerAarTask(
     nativesSubdir: String,
     requiredAbis: List<String>,
     requiredLibrary: String,
-    classesJar: TaskProvider<Jar>
+    classesJar: TaskProvider<Jar>,
+    // the device libraries the AAR's modules open (uses-native-library): an app targeting Android 12 or
+    // newer is given a vendor library only when its manifest names it (TODO A1)
+    vendorLibraries: List<String> = emptyList()
 ) =
     tasks.register<Zip>(taskName) {
         description = "Assembles $artifactBase-$reactorVersion.aar with natives/$nativesSubdir."
@@ -326,7 +329,12 @@ fun registerAarTask(
         // CPU and additive OpenCL are consumed together, so AGP requires distinct
         // packages even though OpenCL has no Java classes or Android resources.
         from("src/main/AndroidManifest.xml") {
-            expand(mapOf("aarPackage" to manifestPackage))
+            val application = if (vendorLibraries.isEmpty()) "" else vendorLibraries.joinToString(
+                separator = "\n",
+                prefix = "<application>\n",
+                postfix = "\n    </application>"
+            ) { "        <uses-native-library android:name=\"$it\" android:required=\"false\" />" }
+            expand(mapOf("aarPackage" to manifestPackage, "application" to application))
         }
         from(classesJar) { rename { "classes.jar" } }
         from("consumer-proguard.txt") { rename { "proguard.txt" } }
@@ -345,7 +353,7 @@ fun registerAarTask(
 // OpenCL backend module alone -- libjllama.so and the CPU modules come from the CPU AAR
 // it depends on, so an app's jni/arm64-v8a/ ends up with both sets side by side.
 val aarCpu = registerAarTask("aarCpu", "llama-android", "net.ladenthin.llama.android", "cpu", listOf("arm64-v8a", "x86_64"), "libjllama.so", coreClassesJar)
-val aarOpencl = registerAarTask("aarOpencl", "llama-android-opencl", "net.ladenthin.llama.android.opencl", "opencl", listOf("arm64-v8a"), "libggml-opencl.so", moduleClassesJar)
+val aarOpencl = registerAarTask("aarOpencl", "llama-android-opencl", "net.ladenthin.llama.android.opencl", "opencl", listOf("arm64-v8a"), "libggml-opencl.so", moduleClassesJar, listOf("libOpenCL.so"))
 
 // ---------------------------------------------------------------------------
 // Publishing: POM <packaging>aar</packaging> + mirrored core dependencies.

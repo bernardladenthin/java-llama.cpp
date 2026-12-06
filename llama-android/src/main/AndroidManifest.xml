@@ -10,9 +10,13 @@ CLAUDE.md "Android minimum API level"); AGP enforces it against every
 consuming app at merge time, so an app with a lower minSdk fails its build
 instead of crashing at runtime.
 
-The plain-Gradle AAR tasks expand aarPackage to a distinct namespace per artifact.
+The plain-Gradle AAR tasks expand aarPackage to a distinct namespace per artifact, and application to
+the vendor libraries the artifact's modules open: the OpenCL AAR names libOpenCL.so, which Android 12 and
+newer give an app only when its manifest asks for it (not required, so a device without OpenCL installs the
+app and runs on the CPU).
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="${aarPackage}">
     <uses-sdk android:minSdkVersion="28" />
+    ${application}
 </manifest>

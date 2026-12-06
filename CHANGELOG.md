@@ -1537,6 +1537,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **The OpenCL AAR declares the device's `libOpenCL.so`** (TODO A1). Android 12 and newer give an app
+  targeting API 31 or above a vendor library only when its manifest names it (`<uses-native-library>`), so
+  `libggml-opencl.so` could not open the ICD in such an app and the model ran on the CPU. The AAR's manifest
+  names it, not required (a device without OpenCL still installs the app); `validate-aar.sh` requires the
+  declaration (red before on a synthetic AAR, and a locally built OpenCL AAR passes with it).
 - **The CPU AAR's `classes.jar` carries no Gradle state** (TODO A2): the jar took every output of the
   task that compiles the AAR's own classes, Gradle's `previous-compilation-data.bin` (24515 bytes) among
   them. It takes the class directory now, and `validate-aar.sh` refuses a `classes.jar` entry that is no
