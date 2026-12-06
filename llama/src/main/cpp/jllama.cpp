@@ -381,8 +381,9 @@ JNIEnv *get_jni_env_or_null() noexcept {
  * before anything else). Attached as a daemon, so DestroyJavaVM never waits for the singleton
  * logger's worker; should the worker outlive the VM (llama.cpp leaks the common_log singleton on
  * purpose, common_log_main(), so its worker runs until the process ends, after DestroyJavaVM),
- * HotSpot's DetachCurrentThread returns as soon as it sees the VM has exited. A thread the JVM already owns (GetEnv == JNI_OK) is used as it is and never detached.
- * Returns nullptr (nothing to log through) when the JVM is gone or refuses the attach.
+ * HotSpot's DetachCurrentThread returns as soon as it sees the VM has exited. A thread the JVM already owns (GetEnv ==
+ * JNI_OK) is used as it is and never detached. Returns nullptr (nothing to log through) when the JVM is gone or refuses
+ * the attach.
  */
 namespace {
 struct jni_thread_attachment {
