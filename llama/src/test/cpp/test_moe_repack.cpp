@@ -44,6 +44,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -176,7 +177,10 @@ class MoeRepack : public testing::TestWithParam<Case> {
 std::vector<float> run(ggml_tensor *w, const std::vector<float> &x_data, const Routing &routing, int64_t ne11,
                        int n_threads) {
     const int64_t n_tokens = (int64_t)routing.ids.size();
-    ggml_init_params ip = {64u * 1024 * 1024, nullptr, false};
+    // a context over memory filled with NaN: an output row no kernel writes shows as NaN, where the zeroed
+    // pages of a fresh context would pass for the zero a slot of -1 must have
+    std::vector<float> arena(64u * 1024 * 1024 / sizeof(float), std::numeric_limits<float>::quiet_NaN());
+    ggml_init_params ip = {arena.size() * sizeof(float), arena.data(), false};
     ggml_context *ctx = ggml_init(ip);
     ggml_tensor *x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, w->ne[0], ne11, n_tokens);
     std::memcpy(x->data, x_data.data(), ggml_nbytes(x));
