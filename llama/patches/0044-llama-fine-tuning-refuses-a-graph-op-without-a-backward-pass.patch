@@ -57,9 +57,9 @@ diff --git a/include/llama.h b/include/llama.h
              ggml_opt_epoch_callback   callback_train,
              ggml_opt_epoch_callback   callback_eval);
  
-+    // jllama: why the last llama_opt_epoch trained nothing, or NULL. Set when the model's graph needs a
-+    // gradient ggml cannot compute (an op without a backward pass, such as MUL_MAT_ID or SSM_SCAN); the
-+    // epoch then stops before its first batch instead of ending the process in ggml_build_backward_expand.
++    // jllama: why the last llama_opt_epoch stopped, or NULL: a gradient ggml cannot compute (an op without a backward pass,
++    // such as MUL_MAT_ID or SSM_SCAN; before its first batch), and with patches/0050 a training step or optimizer state that
++    // does not fit in memory and a model without a KV cache -- each instead of ending the process.
 +    LLAMA_API const char * llama_opt_error(const struct llama_context * lctx);
 +
  #ifdef __cplusplus

@@ -352,7 +352,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **Tp3** bug medium: evaluation-only epoch (idata_split 0) builds backward graph without the walk -> MUL_MAT_ID abort; not reachable from the Java trainer (split refused) but through llama_opt_epoch. 0044 header "evaluation builds no backward graph" false. Run walk when !train && !static_allocated.
 - [ ] **Tp4** bug low: SUB/DIV with broadcast second source needing a gradient passes the walk then same_shape assert aborts; mirror; get_rows_back asserts.
 - [ ] **Tp5** test-gap: graph harness never uses accumulators (ggml_build_backward_expand with nullptr) -> 0049's acc/sub-or-set with in-place accumulators untested in shipped mode. Run bodies with accumulators too.
-- [ ] **Tp6** doc: llama.h:1771 llama_opt_error description narrow; 0050 header claim about ggml_opt_epoch's abort point for loss types with labels.
 
 #### K -- langchain4j + Kotlin modules (agent 21)
 

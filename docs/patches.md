@@ -1731,8 +1731,9 @@ graph patches/0044 refuses, and none of them reported anything:
     first step (memory->clear), a segmentation fault.
 
 ggml_opt_build returns whether its buffers were allocated, ggml_opt_alloc returns whether the graph was (bool,
-was void; ggml's own ggml_opt_epoch ignores it and still ends the process, now at GGML_ASSERT(opt_ctx->eval_ready)
-in ggml_opt_eval instead of in a kernel), and the new ggml_opt_static_allocated() tells which of the two failed;
+was void; ggml's own ggml_opt_epoch ignores it and still ends the process, at the first assertion that meets the
+missing buffers -- the batch's tensor_set or GGML_ASSERT(opt_ctx->eval_ready) in ggml_opt_eval -- instead of in a
+kernel), and the new ggml_opt_static_allocated() tells which of the two failed;
 for static graphs ggml_opt_alloc checks it before it resets the accumulators of a period of several steps. The
 static buffers are allocated all or none (ggml_opt_alloc_ctx_tensors_all_or_none): an allocation in chunks -- a
 backend whose buffers have a maximum size -- that failed part way left the tensors of the chunks it had made
