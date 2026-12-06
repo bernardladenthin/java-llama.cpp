@@ -495,6 +495,28 @@ JLLAMA_API jllama_status jllama_quantize_target(const char *input_path, const ch
                                                 int64_t target_size);
 
 /**
+ * jllama_quantize_imatrix() with a report and a way to stop it: `progress` (may be null) is called on
+ * the calling thread, first with 0, then at least every 100 ms with the fraction of the input's tensors
+ * the quantizer has started, and with 1 once the file is complete, before it replaces the output. It
+ * returning false stops the run -- llama.cpp checks before every tensor -- which then answers
+ * JLLAMA_STATUS_INTERRUPTED, leaves no file and keeps the output that was there before. The
+ * quantization itself runs on a thread of its own meanwhile.
+ */
+JLLAMA_API jllama_status jllama_quantize_watched(const char *input_path, const char *output_path, int ftype,
+                                                 int nthread, bool allow_requantize, const char *imatrix_path,
+                                                 jllama_load_progress_fn progress, void *progress_user_data);
+
+/**
+ * jllama_quantize_target() with the report of jllama_quantize_watched(). While llama.cpp searches the
+ * types of the tensors, which takes most of the run, the fraction stays at 0 and the callback is still
+ * called every 100 ms; returning false stops the search too.
+ */
+JLLAMA_API jllama_status jllama_quantize_target_watched(const char *input_path, const char *output_path, int nthread,
+                                                        bool allow_requantize, const char *imatrix_path,
+                                                        double target_bpw, int64_t target_size,
+                                                        jllama_load_progress_fn progress, void *progress_user_data);
+
+/**
  * Computes the importance matrix jllama_quantize_imatrix() takes, as llama-imatrix does: the model at
  * `model_path` (best the unquantized one) reads the calibration text of the file `text_path` in
  * chunks of `chunk_size` tokens (0 = 512; at least 16), at most `max_chunks` of them (0 = all whole
@@ -668,8 +690,8 @@ JLLAMA_API jllama_status jllama_tts_synthesize_voice(jllama_tts_model *tts, cons
  * jllama_tts_synthesize_voice with a temperature (llama.cpp b12233): a pipeline that samples its
  * audio frames (Pocket TTS, LFM3-Audio, ZONOS3, YuE2, MiniMax Music 3, VoxCPM2) does so at
  * `temperature`, and the backbone's token sampler takes it as its last step, as upstream's /tts does;
- * 0 is greedy and a negative value the model's default (no temperature step in the backbone sampler). jllama_tts_synthesize_voice is this function
- * with -1. Since 6.1.0.
+ * 0 is greedy and a negative value the model's default (no temperature step in the backbone sampler).
+ * jllama_tts_synthesize_voice is this function with -1. Since 6.1.0.
  */
 JLLAMA_API jllama_status jllama_tts_synthesize_temperature(jllama_tts_model *tts, const char *text,
                                                            const char *speaker_reference_path, const char *lang,

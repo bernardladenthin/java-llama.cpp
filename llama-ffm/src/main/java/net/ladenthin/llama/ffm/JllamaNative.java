@@ -101,6 +101,23 @@ final class JllamaNative {
             "jllama_quantize_target",
             FunctionDescriptor.of(
                     JAVA_INT, ADDRESS, ADDRESS, JAVA_INT, JAVA_BOOLEAN, ADDRESS, JAVA_DOUBLE, JAVA_LONG));
+    static final MethodHandle QUANTIZE_WATCHED = downcall(
+            "jllama_quantize_watched",
+            FunctionDescriptor.of(
+                    JAVA_INT, ADDRESS, ADDRESS, JAVA_INT, JAVA_INT, JAVA_BOOLEAN, ADDRESS, ADDRESS, ADDRESS));
+    static final MethodHandle QUANTIZE_TARGET_WATCHED = downcall(
+            "jllama_quantize_target_watched",
+            FunctionDescriptor.of(
+                    JAVA_INT,
+                    ADDRESS,
+                    ADDRESS,
+                    JAVA_INT,
+                    JAVA_BOOLEAN,
+                    ADDRESS,
+                    JAVA_DOUBLE,
+                    JAVA_LONG,
+                    ADDRESS,
+                    ADDRESS));
     static final MethodHandle FINETUNE = downcall("jllama_finetune", FunctionDescriptor.of(JAVA_INT, ADDRESS));
     static final MethodHandle SET_CPU_MOE_BATCHED =
             downcall("jllama_set_cpu_moe_batched", FunctionDescriptor.of(JAVA_INT, JAVA_BOOLEAN));

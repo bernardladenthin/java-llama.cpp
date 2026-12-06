@@ -30,6 +30,7 @@
 #include <atomic>
 #include <chrono>
 #include <clocale>
+#include <condition_variable>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -2441,8 +2442,118 @@ llama_model_kv_override int_override(const char *key, int64_t value) {
 
 namespace {
 
+// The number of tensors llama-quant walks for the input: every tensor of the model, of all its files for a
+// split one (split.tensors.count, which gguf-split writes into each file). 0 when the file cannot be read,
+// which the quantization then reports itself.
+int64_t quantize_tensor_count(const std::string &input_path) {
+    gguf_init_params params = {true, nullptr};
+    gguf_context *g = gguf_init_from_file(input_path.c_str(), params);
+    if (g == nullptr) {
+        return 0;
+    }
+    int64_t count = gguf_get_n_tensors(g);
+    const int64_t key = gguf_find_key(g, "split.tensors.count");
+    if (key >= 0) {
+        switch (gguf_get_kv_type(g, key)) {
+        case GGUF_TYPE_UINT16:
+            count = gguf_get_val_u16(g, key);
+            break;
+        case GGUF_TYPE_INT32:
+            count = gguf_get_val_i32(g, key);
+            break;
+        case GGUF_TYPE_UINT32:
+            count = gguf_get_val_u32(g, key);
+            break;
+        default:
+            break;
+        }
+    }
+    gguf_free(g);
+    return count;
+}
+
+// What the quantizing thread and the reporting one share (quantize_progress).
+struct quantize_watch {
+    std::mutex mutex;
+    std::condition_variable done_cv;
+    bool done = false;
+    std::atomic<bool> cancel{false};
+    std::atomic<int64_t> started{0};
+    std::thread::id writer; // set by the quantizing thread before llama-quant starts any other
+};
+
+// llama-quant's abort callback: asked before every tensor of its writing loop, on the thread that called it,
+// and throughout a target's search, on the search's own threads (one at a time) -- only the first count.
+bool quantize_watch_abort(void *user_data) {
+    auto *watch = static_cast<quantize_watch *>(user_data);
+    if (std::this_thread::get_id() == watch->writer) {
+        watch->started.fetch_add(1, std::memory_order_relaxed);
+    }
+    return watch->cancel.load();
+}
+
+constexpr const char *QUANTIZE_CANCELLED = "the quantization was cancelled";
+
+// llama_model_quantize on a thread of its own while this one reports every 100 ms (quantize_progress).
+// Returns llama.cpp's code and the reason it logged; throws jllama_interrupted when the report said stop.
+uint32_t quantize_watched(const std::string &input_path, const std::string &write_path,
+                          llama_model_quantize_params qparams, const quantize_progress &progress, std::string &reason) {
+    const int64_t total = quantize_tensor_count(input_path);
+    if (!progress.fn(0.0f, progress.user_data)) {
+        throw jllama_interrupted(QUANTIZE_CANCELLED);
+    }
+    quantize_watch watch;
+    qparams.abort_callback = quantize_watch_abort;
+    qparams.abort_callback_data = &watch;
+    uint32_t rc = 1;
+    std::exception_ptr error;
+    std::thread worker([&] {
+        watch.writer = std::this_thread::get_id();
+        try {
+            const jllama::c_numeric_locale numbers; // as the calling thread has it (numeric_locale.hpp)
+            load_error_scope scope(QUANTIZE_ERROR_MARKER);
+            rc = llama_model_quantize(input_path.c_str(), write_path.c_str(), &qparams);
+            reason = scope.suffix();
+        } catch (...) {
+            error = std::current_exception();
+        }
+        {
+            std::lock_guard<std::mutex> lock(watch.mutex);
+            watch.done = true;
+        }
+        watch.done_cv.notify_all();
+    });
+    {
+        std::unique_lock<std::mutex> lock(watch.mutex);
+        while (!watch.done) {
+            watch.done_cv.wait_for(lock, std::chrono::milliseconds(100));
+            if (watch.done || watch.cancel.load()) {
+                continue; // no report after a false: only wait for the quantizer to stop
+            }
+            // started counts the tensor in work too: the report is of those before it
+            const int64_t before = std::max<int64_t>(watch.started.load(std::memory_order_relaxed) - 1, 0);
+            const float fraction = total > 0 ? std::min(0.99f, static_cast<float>(before) / total) : 0.0f;
+            lock.unlock();
+            const bool go_on = progress.fn(fraction, progress.user_data);
+            lock.lock();
+            if (!go_on) {
+                watch.cancel.store(true);
+            }
+        }
+    }
+    worker.join();
+    if (watch.cancel.load()) {
+        throw jllama_interrupted(QUANTIZE_CANCELLED);
+    }
+    if (error) {
+        std::rethrow_exception(error);
+    }
+    return rc;
+}
+
 void quantize_impl(const std::string &input_path, const std::string &output_path, int ftype, int nthread,
-                   bool allow_requantize, const std::string &imatrix_path, const quantize_target *target) {
+                   bool allow_requantize, const std::string &imatrix_path, const quantize_target *target,
+                   const quantize_progress &progress) {
     // llama-quant opens its output with an ofstream before it reads the input: the same file truncated the
     // model it was reading (SIGBUS, the input lost). Refused as upstream's llama-quantize refuses it; an
     // importance matrix as the output would be lost the same way, after it was read.
@@ -2531,13 +2642,23 @@ void quantize_impl(const std::string &input_path, const std::string &output_path
     // this process has mapped
     jllama::staged_output staged(output_path);
     keep_llama_log_errors();
-    load_error_scope reason(QUANTIZE_ERROR_MARKER);
-    const uint32_t rc = llama_model_quantize(input_path.c_str(), staged.path().c_str(), &qparams);
+    uint32_t rc = 0;
+    std::string reason;
+    if (progress.fn == nullptr) {
+        load_error_scope scope(QUANTIZE_ERROR_MARKER);
+        rc = llama_model_quantize(input_path.c_str(), staged.path().c_str(), &qparams);
+        reason = scope.suffix();
+    } else {
+        rc = quantize_watched(input_path, staged.path(), qparams, progress, reason);
+    }
     if (rc == 0) {
         // llama-quant does not check its ofstream: a write the file system cut short reported success
         if (!staged.in_place() && !jllama::gguf_file_is_complete(staged.path())) {
             throw std::runtime_error("Quantization of '" + input_path + "' could not write the whole of '" +
                                      output_path + "' (a full disk or a file size limit?)");
+        }
+        if (progress.fn != nullptr && !progress.fn(1.0f, progress.user_data)) {
+            throw jllama_interrupted(QUANTIZE_CANCELLED);
         }
         staged.commit();
     } else {
@@ -2561,7 +2682,7 @@ void quantize_impl(const std::string &input_path, const std::string &output_path
         }
         throw std::runtime_error(
             "Quantization of '" + input_path + "' failed" +
-            (reason.suffix().empty() ? " with code " + std::to_string(rc) : reason.suffix()) +
+            (reason.empty() ? " with code " + std::to_string(rc) : reason) +
             (target != nullptr ? " (for a target, the size the tensors with a fixed type take may leave too little "
                                  "for the others; see the log)"
              : imatrix_path.empty() && needs_imatrix
@@ -2573,8 +2694,8 @@ void quantize_impl(const std::string &input_path, const std::string &output_path
 } // namespace
 
 void quantize(const std::string &input_path, const std::string &output_path, int ftype, int nthread,
-              bool allow_requantize, const std::string &imatrix_path) {
-    quantize_impl(input_path, output_path, ftype, nthread, allow_requantize, imatrix_path, nullptr);
+              bool allow_requantize, const std::string &imatrix_path, const quantize_progress &progress) {
+    quantize_impl(input_path, output_path, ftype, nthread, allow_requantize, imatrix_path, nullptr, progress);
 }
 
 std::string quantize_target_refusal(const quantize_target &target, const std::string &imatrix_path) {
@@ -2618,13 +2739,14 @@ int quantize_target_ftype(const quantize_target &target) {
 }
 
 void quantize_to_target(const std::string &input_path, const std::string &output_path, int nthread,
-                        bool allow_requantize, const std::string &imatrix_path, const quantize_target &target) {
+                        bool allow_requantize, const std::string &imatrix_path, const quantize_target &target,
+                        const quantize_progress &progress) {
     const std::string refusal = quantize_target_refusal(target, imatrix_path);
     if (!refusal.empty()) {
         throw std::invalid_argument(refusal);
     }
     quantize_impl(input_path, output_path, quantize_target_ftype(target), nthread, allow_requantize, imatrix_path,
-                  &target);
+                  &target, progress);
 }
 
 } // namespace jllama::engine

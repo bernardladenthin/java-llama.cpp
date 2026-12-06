@@ -330,8 +330,21 @@ void configure(jllama_context *jctx, const std::string &config_json);
  * non-empty `imatrix_path` names an importance matrix (llama-imatrix's output), which the IQ1, IQ2,
  * IQ3_XS, IQ3_XXS and Q2_K_S file types need and every other type below Q8 gains from.
  */
+/**
+ * The report of a quantization (jllama_quantize_watched()): called on the calling thread, first with
+ * 0, then at least every 100 ms with the fraction of the input's tensors the quantizer has started,
+ * and with 1 once the file is complete and before it replaces the output. False stops the run, which
+ * then throws jllama_interrupted and leaves the output as it was. Null `fn`: no report, and the
+ * quantization runs on the calling thread.
+ */
+struct quantize_progress {
+    bool (*fn)(float fraction, void *user_data) = nullptr;
+    void *user_data = nullptr;
+};
+
 void quantize(const std::string &input_path, const std::string &output_path, int ftype, int nthread,
-              bool allow_requantize, const std::string &imatrix_path = std::string());
+              bool allow_requantize, const std::string &imatrix_path = std::string(),
+              const quantize_progress &progress = {});
 
 /**
  * What quantize_to_target() aims at (b12669, llama_model_quantize_params::target_bpw / target_size):
@@ -365,7 +378,8 @@ struct quantize_target {
  * quantize_target_refusal() refuses, std::runtime_error when the quantization fails.
  */
 void quantize_to_target(const std::string &input_path, const std::string &output_path, int nthread,
-                        bool allow_requantize, const std::string &imatrix_path, const quantize_target &target);
+                        bool allow_requantize, const std::string &imatrix_path, const quantize_target &target,
+                        const quantize_progress &progress = {});
 
 } // namespace jllama::engine
 

@@ -529,6 +529,29 @@ class FfmLlamaModelIntegrationTest {
         assertThrows(IllegalStateException.class, other::meta);
     }
 
+    @Test
+    void aQuantizationReportsUpToOneAndACallbackThatSaysNoKeepsTheOutput(@TempDir Path dir) throws IOException {
+        // jllama_quantize_watched: the report starts at 0 and ends at 1; a false cancels the run and
+        // keeps the output that was there
+        Path out = dir.resolve("q8_0.gguf");
+        java.util.List<Float> fractions = new java.util.ArrayList<>();
+        Jllama.quantize(FfmTestSupport.modelPath().toString(), out.toString(), 7, 0, true, null, fraction -> {
+            fractions.add(fraction);
+            return true;
+        });
+        assertEquals(0.0f, fractions.get(0), "the first report");
+        assertEquals(1.0f, fractions.get(fractions.size() - 1), "the last report");
+        assertThat(Files.size(out), greaterThan(0L));
+        byte[] old = "the file that was there".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        Files.write(out, old);
+        LlamaException stopped = assertThrows(
+                LlamaException.class,
+                () -> Jllama.quantize(
+                        FfmTestSupport.modelPath().toString(), out.toString(), 7, 0, true, null, fraction -> false));
+        assertTrue(stopped.getMessage().contains("cancelled"), stopped.getMessage());
+        assertArrayEquals(old, Files.readAllBytes(out));
+    }
+
     private static int awaitHealth(int port) throws Exception {
         URI health = URI.create("http://127.0.0.1:" + port + "/health");
         int last = -1;

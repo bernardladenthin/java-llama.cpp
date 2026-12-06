@@ -291,17 +291,47 @@ public final class Jllama {
             int nthread,
             boolean allowRequantize,
             String importanceMatrixPath) {
+        quantize(inputPath, outputPath, ftype, nthread, allowRequantize, importanceMatrixPath, null);
+    }
+
+    /**
+     * Quantises a GGUF file with a report (the C API's {@code jllama_quantize_watched}), as
+     * {@code LlamaQuantizer.quantize} with a callback does: called on this thread first with
+     * {@code 0}, then at least every 100 ms with the fraction of the input's tensors started, and
+     * with {@code 1} once the file is complete, before it replaces the output.
+     *
+     * @param inputPath the model to read
+     * @param outputPath the model to write
+     * @param ftype the target {@code llama_ftype} value (e.g. 7 for Q8_0)
+     * @param nthread the threads to use, {@code 0} for the default
+     * @param allowRequantize whether an already quantised tensor may be quantised again
+     * @param importanceMatrixPath the importance matrix, or {@code null} for none
+     * @param progress the report; returning {@code false} (or throwing) cancels the run, which then
+     *     leaves the output as it was. May be {@code null}
+     * @throws LlamaException when the quantisation fails or was cancelled
+     */
+    public static void quantize(
+            String inputPath,
+            String outputPath,
+            int ftype,
+            int nthread,
+            boolean allowRequantize,
+            String importanceMatrixPath,
+            LoadProgressCallback progress) {
         Objects.requireNonNull(inputPath, "inputPath");
         Objects.requireNonNull(outputPath, "outputPath");
         try (Arena arena = Arena.ofConfined()) {
+            // the report runs on this thread, so the confined arena of the call holds its stub
             call(
-                    JllamaNative.QUANTIZE_IMATRIX,
+                    JllamaNative.QUANTIZE_WATCHED,
                     cString(arena, inputPath),
                     cString(arena, outputPath),
                     ftype,
                     nthread,
                     allowRequantize,
-                    importanceMatrixPath != null ? cString(arena, importanceMatrixPath) : MemorySegment.NULL);
+                    importanceMatrixPath != null ? cString(arena, importanceMatrixPath) : MemorySegment.NULL,
+                    FfmLlamaModel.progressStub(arena, progress),
+                    MemorySegment.NULL);
         }
     }
 
@@ -326,7 +356,35 @@ public final class Jllama {
             String importanceMatrixPath,
             int nthread,
             boolean allowRequantize) {
-        quantizeTarget(inputPath, outputPath, importanceMatrixPath, nthread, allowRequantize, bitsPerWeight, -1L);
+        quantizeToBitsPerWeight(
+                inputPath, outputPath, bitsPerWeight, importanceMatrixPath, nthread, allowRequantize, null);
+    }
+
+    /**
+     * {@link #quantizeToBitsPerWeight(String, String, double, String, int, boolean)} with the report
+     * of {@link #quantize(String, String, int, int, boolean, String, LoadProgressCallback)}; during the
+     * search for the types of the tensors the fraction stays at {@code 0}.
+     *
+     * @param inputPath the model to read
+     * @param outputPath the model to write
+     * @param bitsPerWeight the average bits per weight, above 0 and at most 16
+     * @param importanceMatrixPath the importance matrix of this model
+     * @param nthread the threads to use, {@code 0} for the default
+     * @param allowRequantize whether an already quantised tensor may be quantised again
+     * @param progress the report, or {@code null}
+     * @throws IllegalArgumentException when the target is out of range
+     * @throws LlamaException when the quantisation fails or was cancelled
+     */
+    public static void quantizeToBitsPerWeight(
+            String inputPath,
+            String outputPath,
+            double bitsPerWeight,
+            String importanceMatrixPath,
+            int nthread,
+            boolean allowRequantize,
+            LoadProgressCallback progress) {
+        quantizeTarget(
+                inputPath, outputPath, importanceMatrixPath, nthread, allowRequantize, bitsPerWeight, -1L, progress);
     }
 
     /**
@@ -349,7 +407,32 @@ public final class Jllama {
             String importanceMatrixPath,
             int nthread,
             boolean allowRequantize) {
-        quantizeTarget(inputPath, outputPath, importanceMatrixPath, nthread, allowRequantize, -1.0, sizeBytes);
+        quantizeToSize(inputPath, outputPath, sizeBytes, importanceMatrixPath, nthread, allowRequantize, null);
+    }
+
+    /**
+     * {@link #quantizeToSize(String, String, long, String, int, boolean)} with the report of
+     * {@link #quantize(String, String, int, int, boolean, String, LoadProgressCallback)}.
+     *
+     * @param inputPath the model to read
+     * @param outputPath the model to write
+     * @param sizeBytes the file size, above 0
+     * @param importanceMatrixPath the importance matrix of this model
+     * @param nthread the threads to use, {@code 0} for the default
+     * @param allowRequantize whether an already quantised tensor may be quantised again
+     * @param progress the report, or {@code null}
+     * @throws IllegalArgumentException when the target is not above 0
+     * @throws LlamaException when the quantisation fails or was cancelled
+     */
+    public static void quantizeToSize(
+            String inputPath,
+            String outputPath,
+            long sizeBytes,
+            String importanceMatrixPath,
+            int nthread,
+            boolean allowRequantize,
+            LoadProgressCallback progress) {
+        quantizeTarget(inputPath, outputPath, importanceMatrixPath, nthread, allowRequantize, -1.0, sizeBytes, progress);
     }
 
     private static void quantizeTarget(
@@ -359,20 +442,23 @@ public final class Jllama {
             int nthread,
             boolean allowRequantize,
             double bitsPerWeight,
-            long sizeBytes) {
+            long sizeBytes,
+            LoadProgressCallback progress) {
         Objects.requireNonNull(inputPath, "inputPath");
         Objects.requireNonNull(outputPath, "outputPath");
         Objects.requireNonNull(importanceMatrixPath, "importanceMatrixPath");
         try (Arena arena = Arena.ofConfined()) {
             call(
-                    JllamaNative.QUANTIZE_TARGET,
+                    JllamaNative.QUANTIZE_TARGET_WATCHED,
                     cString(arena, inputPath),
                     cString(arena, outputPath),
                     nthread,
                     allowRequantize,
                     cString(arena, importanceMatrixPath),
                     bitsPerWeight,
-                    sizeBytes);
+                    sizeBytes,
+                    FfmLlamaModel.progressStub(arena, progress),
+                    MemorySegment.NULL);
         }
     }
 

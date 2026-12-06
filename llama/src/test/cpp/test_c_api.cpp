@@ -13975,6 +13975,118 @@ TEST_F(CApiEnumSweep, AnImportanceMatrixChangesTheWeightsAndIsRecorded) {
     std::filesystem::remove(weighted, ec);
 }
 
+// jllama_quantize_watched / jllama_quantize_target_watched (TODO Q9): the report starts at 0, never goes
+// back and ends at 1 before the output is replaced; a false stops the run with JLLAMA_STATUS_INTERRUPTED,
+// leaves no file and keeps the output that was there -- at the start, at the end, and in the middle of a
+// target's search, where llama.cpp's own check stops it ("failed to quantize: interrupted").
+namespace {
+struct quantize_report {
+    std::vector<float> fractions;
+    int stop_at_call = -1; // the call (0-based) that returns false; -1: none
+    std::chrono::steady_clock::time_point stopped_at{};
+    static bool callback(float fraction, void *user) {
+        auto *self = static_cast<quantize_report *>(user);
+        self->fractions.push_back(fraction);
+        if (static_cast<int>(self->fractions.size()) - 1 == self->stop_at_call) {
+            self->stopped_at = std::chrono::steady_clock::now();
+            return false;
+        }
+        return true;
+    }
+};
+
+bool only_the_old_file(const std::string &out, const std::string &old_text) {
+    std::ifstream in(out, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (text != old_text) {
+        return false;
+    }
+    const std::filesystem::path dir = std::filesystem::path(out).parent_path();
+    const std::string stem = std::filesystem::path(out).filename().string();
+    for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+        const std::string name = entry.path().filename().string();
+        if (name != stem && name.find(stem) != std::string::npos) {
+            return false; // a staged file of the run is left
+        }
+    }
+    return true;
+}
+} // namespace
+
+TEST_F(CApiEnumSweep, AWatchedQuantizationReportsUpToOneAndAFalseStopsIt) {
+    const std::string out = path_ + ".watched.gguf";
+    quantize_report report;
+    ASSERT_EQ(
+        jllama_quantize_watched(path_.c_str(), out.c_str(), 7, 1, false, nullptr, quantize_report::callback, &report),
+        JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    ASSERT_GE(report.fractions.size(), 2u);
+    EXPECT_EQ(report.fractions.front(), 0.0f);
+    EXPECT_EQ(report.fractions.back(), 1.0f);
+    for (size_t i = 1; i < report.fractions.size(); ++i) {
+        EXPECT_GE(report.fractions[i], report.fractions[i - 1]) << "call " << i;
+    }
+    jllama_model *model = load_tiny(out, {});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    jllama_model_free(model);
+
+    const std::string old_text = "the file that was there";
+    for (const int stop_at : {0, -2}) { // the first call, the last one (1: the file is complete)
+        SCOPED_TRACE("stop at " + std::to_string(stop_at));
+        {
+            std::ofstream old(out, std::ios::binary | std::ios::trunc);
+            old << old_text;
+        }
+        quantize_report stopping;
+        if (stop_at == 0) {
+            stopping.stop_at_call = 0;
+        } else {
+            stopping.stop_at_call = static_cast<int>(report.fractions.size()) - 1;
+        }
+        EXPECT_EQ(jllama_quantize_watched(path_.c_str(), out.c_str(), 7, 1, false, nullptr, quantize_report::callback,
+                                          &stopping),
+                  JLLAMA_STATUS_INTERRUPTED);
+        EXPECT_NE(std::string(jllama_last_error()).find("cancelled"), std::string::npos) << jllama_last_error();
+        EXPECT_EQ(static_cast<int>(stopping.fractions.size()), stopping.stop_at_call + 1)
+            << "no report after the false";
+        EXPECT_TRUE(only_the_old_file(out, old_text));
+    }
+    // a null callback is jllama_quantize_imatrix()
+    EXPECT_EQ(jllama_quantize_watched(path_.c_str(), out.c_str(), 7, 1, false, nullptr, nullptr, nullptr),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    std::error_code ec;
+    std::filesystem::remove(out, ec);
+}
+
+TEST_F(CApiEnumSweep, AFalseStopsATargetsSearchInTheMiddle) {
+    // the search for 4.5 bits per weight takes seconds on one thread (measured: about 10 s); the report
+    // after the first 100 ms stops it, and llama.cpp's own check ends the search within a tensor
+    const std::string out = path_ + ".watched-target.gguf";
+    const std::string old_text = "the file that was there";
+    {
+        std::ofstream old(out, std::ios::binary | std::ios::trunc);
+        old << old_text;
+    }
+    LogCapture log;
+    quantize_report report;
+    report.stop_at_call = 1;
+    EXPECT_EQ(jllama_quantize_target_watched(path_.c_str(), out.c_str(), 1, false, imatrix_.c_str(), 4.5, -1,
+                                             quantize_report::callback, &report),
+              JLLAMA_STATUS_INTERRUPTED)
+        << jllama_last_error();
+    const auto after_stop = std::chrono::steady_clock::now() - report.stopped_at;
+    log.stop();
+    EXPECT_EQ(report.fractions.size(), 2u);
+    EXPECT_EQ(report.fractions.back(), 0.0f) << "the fraction stays at 0 during the search";
+    EXPECT_NE(log.text().find("failed to quantize: interrupted"), std::string::npos)
+        << "llama.cpp stopped the search itself";
+    EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(after_stop).count(), 5000);
+    EXPECT_TRUE(only_the_old_file(out, old_text));
+    std::error_code ec;
+    std::filesystem::remove(out, ec);
+}
+
 TEST_F(CApiEnumSweep, AnImportanceMatrixThatCannotBeUsedIsRefusedByName) {
     const std::string out = path_ + ".bad-imatrix.gguf";
     // a missing file, and a GGUF that is no importance matrix (the model itself)

@@ -10,6 +10,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **A quantization reports its progress and can be cancelled**: `jllama_quantize_watched()` and
+  `jllama_quantize_target_watched()`, `LlamaQuantizer.quantize` / `quantizeToBitsPerWeight` /
+  `quantizeToSize` with a `LoadProgressCallback`, and the same in `llama-ffm`'s `Jllama`. The callback
+  is called on the calling thread with 0, at least every 100 ms with the fraction of the tensors
+  started (0 during a target's search) and with 1 before the file replaces the output; `false`
+  cancels the run -- llama.cpp checks before every tensor and throughout the search -- which then
+  writes nothing and keeps the old output.
 - **`ModelParameters.disableLogPrefix()` / `disableLogTimestamps()`** (`--no-log-prefix` /
   `--no-log-timestamps`): both are on by default, and the builder could only turn them on. Each replaces
   its opposite, like the other enable/disable pairs. The Javadoc of `ModelParameters` and

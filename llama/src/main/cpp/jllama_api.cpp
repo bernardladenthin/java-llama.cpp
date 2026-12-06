@@ -711,9 +711,13 @@ jllama_status jllama_quantize(const char *input_path, const char *output_path, i
     return jllama_quantize_imatrix(input_path, output_path, ftype, nthread, allow_requantize, nullptr);
 }
 
-jllama_status jllama_quantize_imatrix(const char *input_path, const char *output_path, int ftype, int nthread,
-                                      bool allow_requantize, const char *imatrix_path) {
-    if (const jllama_status refused = refused_in_log_callback("jllama_quantize_imatrix"); refused != JLLAMA_STATUS_OK) {
+namespace {
+
+// jllama_quantize_imatrix() and jllama_quantize_watched(), under the name of the function the caller called
+jllama_status quantize_api(const char *function, const char *input_path, const char *output_path, int ftype,
+                           int nthread, bool allow_requantize, const char *imatrix_path,
+                           jllama_load_progress_fn progress, void *progress_user_data) {
+    if (const jllama_status refused = refused_in_log_callback(function); refused != JLLAMA_STATUS_OK) {
         return refused;
     }
     jllama::load_backend_modules();         // backend_modules.hpp: a host without a JVM
@@ -723,9 +727,11 @@ jllama_status jllama_quantize_imatrix(const char *input_path, const char *output
     }
     try {
         jllama::engine::quantize(input_path, output_path, ftype, nthread, allow_requantize,
-                                 imatrix_path != nullptr ? imatrix_path : "");
+                                 imatrix_path != nullptr ? imatrix_path : "", {progress, progress_user_data});
         t_last_error.clear();
         return JLLAMA_STATUS_OK;
+    } catch (const jllama_interrupted &e) {
+        return fail(JLLAMA_STATUS_INTERRUPTED, e.what());
     } catch (const std::exception &e) {
         return fail(JLLAMA_STATUS_ERROR, e.what());
     } catch (...) {
@@ -733,10 +739,11 @@ jllama_status jllama_quantize_imatrix(const char *input_path, const char *output
     }
 }
 
-jllama_status jllama_quantize_target(const char *input_path, const char *output_path, int nthread,
-                                     bool allow_requantize, const char *imatrix_path, double target_bpw,
-                                     int64_t target_size) {
-    if (const jllama_status refused = refused_in_log_callback("jllama_quantize_target"); refused != JLLAMA_STATUS_OK) {
+// jllama_quantize_target() and jllama_quantize_target_watched()
+jllama_status quantize_target_api(const char *function, const char *input_path, const char *output_path, int nthread,
+                                  bool allow_requantize, const char *imatrix_path, double target_bpw,
+                                  int64_t target_size, jllama_load_progress_fn progress, void *progress_user_data) {
+    if (const jllama_status refused = refused_in_log_callback(function); refused != JLLAMA_STATUS_OK) {
         return refused;
     }
     jllama::load_backend_modules();         // backend_modules.hpp: a host without a JVM
@@ -753,14 +760,47 @@ jllama_status jllama_quantize_target(const char *input_path, const char *output_
         return fail(JLLAMA_STATUS_INVALID_ARGUMENT, refusal.c_str());
     }
     try {
-        jllama::engine::quantize_to_target(input_path, output_path, nthread, allow_requantize, imatrix, target);
+        jllama::engine::quantize_to_target(input_path, output_path, nthread, allow_requantize, imatrix, target,
+                                           {progress, progress_user_data});
         t_last_error.clear();
         return JLLAMA_STATUS_OK;
+    } catch (const jllama_interrupted &e) {
+        return fail(JLLAMA_STATUS_INTERRUPTED, e.what());
     } catch (const std::exception &e) {
         return fail(JLLAMA_STATUS_ERROR, e.what());
     } catch (...) {
         return fail(JLLAMA_STATUS_ERROR, "Unknown C++ exception during quantization");
     }
+}
+
+} // namespace
+
+jllama_status jllama_quantize_imatrix(const char *input_path, const char *output_path, int ftype, int nthread,
+                                      bool allow_requantize, const char *imatrix_path) {
+    return quantize_api("jllama_quantize_imatrix", input_path, output_path, ftype, nthread, allow_requantize,
+                        imatrix_path, nullptr, nullptr);
+}
+
+jllama_status jllama_quantize_watched(const char *input_path, const char *output_path, int ftype, int nthread,
+                                      bool allow_requantize, const char *imatrix_path, jllama_load_progress_fn progress,
+                                      void *progress_user_data) {
+    return quantize_api("jllama_quantize_watched", input_path, output_path, ftype, nthread, allow_requantize,
+                        imatrix_path, progress, progress_user_data);
+}
+
+jllama_status jllama_quantize_target(const char *input_path, const char *output_path, int nthread,
+                                     bool allow_requantize, const char *imatrix_path, double target_bpw,
+                                     int64_t target_size) {
+    return quantize_target_api("jllama_quantize_target", input_path, output_path, nthread, allow_requantize,
+                               imatrix_path, target_bpw, target_size, nullptr, nullptr);
+}
+
+jllama_status jllama_quantize_target_watched(const char *input_path, const char *output_path, int nthread,
+                                             bool allow_requantize, const char *imatrix_path, double target_bpw,
+                                             int64_t target_size, jllama_load_progress_fn progress,
+                                             void *progress_user_data) {
+    return quantize_target_api("jllama_quantize_target_watched", input_path, output_path, nthread, allow_requantize,
+                               imatrix_path, target_bpw, target_size, progress, progress_user_data);
 }
 
 jllama_status jllama_imatrix(const char *model_path, const char *text_path, const char *output_path, int chunk_size,

@@ -1108,12 +1108,20 @@ LlamaQuantizer.mergeImportanceMatrices(
 // type of every tensor from the importance matrix, which these need, so that the file reaches it.
 LlamaQuantizer.quantizeToBitsPerWeight("model-f16.gguf", "model-3.5bpw.gguf", 3.5, "model.imatrix.gguf");
 LlamaQuantizer.quantizeToSize("model-f16.gguf", "model-4gb.gguf", 4L << 30, "model.imatrix.gguf");
+// With a report: the fraction of the tensors started, at least every 100 ms; returning false cancels
+// the run, which then throws and keeps the output that was there.
+LlamaQuantizer.quantize("model-f16.gguf", "model-q4_k_m.gguf", QuantizationType.Q4_K_M, 0, false, null,
+        fraction -> {
+            System.out.printf("%.0f %%%n", fraction * 100);
+            return true;
+        });
 ```
 
 The target search runs on the CPU, evaluates several types for every tensor and takes longer than a
 quantization to one type; the file names the type `llama-quantize` starts from (for bits per weight
 the first type whose own are not below the target, for a size F16), its tensors the types the search
-chose.
+chose. During the search the report stays at 0 and still comes every 100 ms, so the search can be
+cancelled too (`quantizeToBitsPerWeight` / `quantizeToSize` with a callback).
 
 ### Raw JSON Endpoints
 

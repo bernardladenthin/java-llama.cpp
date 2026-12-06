@@ -10,10 +10,13 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import net.ladenthin.llama.args.QuantizationType;
 import net.ladenthin.llama.exception.LlamaException;
 import net.ladenthin.llama.parameters.InferenceParameters;
@@ -102,6 +105,60 @@ public class QuantizerIntegrationTest {
                     new InferenceParameters("def main():").withNPredict(4).withTemperature(0.0f));
             assertNotNull(completion, "quantized model must be able to complete");
         }
+    }
+
+    /**
+     * A quantization with a report: it starts at 0, never goes back and ends at 1; a callback that
+     * says no cancels the run and keeps the output that was there, and an exception the callback
+     * throws is rethrown unchanged.
+     */
+    @Test
+    public void quantize_reportsProgressAndACallbackThatSaysNoCancels() throws Exception {
+        assumeDraftModel();
+        Path output = tempDir.resolve("draft-q8_0-watched.gguf");
+        List<Float> fractions = new ArrayList<>();
+        LlamaQuantizer.quantize(
+                TestConstants.DRAFT_MODEL_PATH, output.toString(), QuantizationType.Q8_0, 0, true, null, fraction -> {
+                    fractions.add(fraction);
+                    return true;
+                });
+        assertTrue(fractions.size() >= 2, "a report at the start and at the end, got " + fractions);
+        assertEquals(0.0f, fractions.get(0), "the first report");
+        assertEquals(1.0f, fractions.get(fractions.size() - 1), "the last report");
+        for (int i = 1; i < fractions.size(); i++) {
+            assertTrue(fractions.get(i) >= fractions.get(i - 1), "the report went back: " + fractions);
+        }
+        assertTrue(Files.size(output) > 0, "the quantized model is empty");
+
+        byte[] old = "the file that was there".getBytes(StandardCharsets.UTF_8);
+        Files.write(output, old);
+        LlamaException stopped = assertThrows(
+                LlamaException.class,
+                () -> LlamaQuantizer.quantize(
+                        TestConstants.DRAFT_MODEL_PATH,
+                        output.toString(),
+                        QuantizationType.Q8_0,
+                        0,
+                        true,
+                        null,
+                        fraction -> false));
+        assertTrue(stopped.getMessage().contains("cancelled"), stopped.getMessage());
+        assertTrue(Arrays.equals(old, Files.readAllBytes(output)), "a cancelled run replaced the output");
+
+        IllegalStateException thrown = assertThrows(
+                IllegalStateException.class,
+                () -> LlamaQuantizer.quantize(
+                        TestConstants.DRAFT_MODEL_PATH,
+                        output.toString(),
+                        QuantizationType.Q8_0,
+                        0,
+                        true,
+                        null,
+                        fraction -> {
+                            throw new IllegalStateException("stop here");
+                        }));
+        assertEquals("stop here", thrown.getMessage());
+        assertTrue(Arrays.equals(old, Files.readAllBytes(output)), "a cancelled run replaced the output");
     }
 
     /** Re-quantizing an already-quantized GGUF without the explicit opt-in must fail loudly. */
@@ -324,6 +381,31 @@ public class QuantizerIntegrationTest {
                 assertNotNull(model.complete(new InferenceParameters("def main():").withNPredict(4)));
             }
         }
+    }
+
+    /** A target's search reports 0 and is cancelled by the report after the first 100 ms. */
+    @Test
+    public void quantizeToATarget_isCancelledDuringTheSearch() throws Exception {
+        assumeDraftModel();
+        Path imatrix = draftImportanceMatrix("cancelled-target");
+        Path output = tempDir.resolve("draft-cancelled-target.gguf");
+        List<Float> fractions = new ArrayList<>();
+        LlamaException stopped = assertThrows(
+                LlamaException.class,
+                () -> LlamaQuantizer.quantizeToBitsPerWeight(
+                        TestConstants.DRAFT_MODEL_PATH,
+                        output.toString(),
+                        3.5,
+                        imatrix.toString(),
+                        0,
+                        true,
+                        fraction -> {
+                            fractions.add(fraction);
+                            return fractions.size() < 2;
+                        }));
+        assertTrue(stopped.getMessage().contains("cancelled"), stopped.getMessage());
+        assertEquals(2, fractions.size(), "no report after the false: " + fractions);
+        assertTrue(!Files.exists(output), "a cancelled run left a file behind");
     }
 
     @Test
