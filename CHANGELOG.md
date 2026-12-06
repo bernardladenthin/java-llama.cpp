@@ -1503,6 +1503,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **Kotlin: `completeSuspend` cancels the generation whatever thread the caller runs on.** The token
+  was cancelled only when the cancelled `await()` resumed, which needs the caller's dispatcher: a
+  single-threaded one whose thread was busy never ran it, and the generation went on. It is
+  cancelled from the thread that cancels the caller now, and a `Job` in the given context no longer
+  takes the generation out of the call (the call returned while it still ran).
 - **langchain4j streaming: the context overloads and `streamingHandle().cancel()`.** The partial
   events went to the old overloads only, so a handler overriding `onPartialResponse(PartialResponse,
   PartialResponseContext)` (and the thinking and tool-call counterparts) got nothing, and
