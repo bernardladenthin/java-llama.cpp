@@ -47,8 +47,12 @@ public abstract class AbstractTtsPipelineContract {
 
     private static final int WAV_HEADER_BYTES = 44;
     private static final int MAX_FRAMES = 40;
-    /** What one predefined voice's synthesis may take, a few times the slowest CI runner's. */
-    private static final Duration PER_VOICE = Duration.ofMinutes(2);
+    /**
+     * What one predefined voice's synthesis may take, a few times the slowest CI runner's: CI's
+     * Chatterbox pair speaks its one voice in about 3 minutes on the 3-vCPU macOS runners (177 to 190 s
+     * on 2026-12-05, against 2 minutes allowed until then), ZONOS3 Mini each of its 27 in about 34 s.
+     */
+    private static final Duration PER_VOICE = Duration.ofMinutes(8);
 
     private TextToSpeech tts;
 

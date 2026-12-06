@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**52 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**53 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -74,6 +74,7 @@ match a binary to this page.
 | 0062 | [`0062-server-a-task-the-embedding-host-renders-from-a-chat-takes-its-media-from-the-chat-session.patch`](#0062-server-a-task-the-embedding-host-renders-from-a-chat-takes-its-media-from-the-chat-sessionpatch) | server : a task the embedding host renders from a chat takes its media from the chat session | 2 | 2 |
 | 0063 | [`0063-mtmd-the-stacked-audio-frames-are-padded-by-division.patch`](#0063-mtmd-the-stacked-audio-frames-are-padded-by-divisionpatch) | mtmd : the stacked audio frames are padded by division, not by bit mask | 1 | 1 |
 | 0064 | [`0064-common-every-parse-replaces-the-default-dry-sequence-breakers.patch`](#0064-common-every-parse-replaces-the-default-dry-sequence-breakerspatch) | common : every parse replaces the default DRY sequence breakers | 2 | 2 |
+| 0065 | [`0065-common-a-json-call-format-makes-one-call-without-parallel-tool-calls.patch`](#0065-common-a-json-call-format-makes-one-call-without-parallel-tool-callspatch) | common : a JSON call format makes one call without parallel_tool_calls | 1 | 1 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -2165,4 +2166,28 @@ second round and every later one kept the defaults without the patch).
 
 Drop-check on every bump: read the --dry-sequence-breaker handler in common/arg.cpp -- once it no longer keeps
 its state in a static, drop the patch.
+```
+
+## 0065-common-a-json-call-format-makes-one-call-without-parallel-tool-calls.patch
+
+**Files (1):** `common/chat-auto-parser-generator.cpp`
+
+The patch's own header, verbatim:
+
+```text
+common : a JSON call format makes one call without parallel_tool_calls
+
+The automatic parser builds the grammar of a JSON tool call between per-call tags (no section around the
+calls: Hermes 2 Pro, Qwen2.5 and every template of that shape) as one_or_more of the tagged call, whatever
+parallel_tool_calls says, while llama.cpp's own documentation (docs/function-calling.md) has parallel calls
+off unless a request turns them on. Measured with Qwen2.5-1.5B-Instruct, tool_choice "required" over two
+tools and parallel_tool_calls false: the answer called both tools. Without parallel calls the grammar now
+admits one tagged call; the sections of the other branch (standard_json_tools) already honour the flag.
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiChatTokens.AJsonCallFormatMakesOneCallWithoutParallelToolCalls
+(a Hermes-style template, a logit bias on "<" that makes the random model open another call wherever the
+grammar lets it: one call without parallel calls -- two without the patch --, more than one with them).
+
+Drop-check on every bump: read build_tool_parser_json_native() in common/chat-auto-parser-generator.cpp --
+once the per-call branch repeats the call only with parallel_tool_calls, drop the patch.
 ```

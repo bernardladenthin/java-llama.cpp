@@ -104,12 +104,15 @@ public class ToolCallingIntegrationTest {
     @Test
     public void aNamedFunctionIsTheToolTheModelCalls() {
         // b12731 (#31564) with patches/0048: a choice naming one of two tools of the same shape decides
-        // which one the model calls, for every chat format (the specialized parsers included)
+        // which one the model calls, for every chat format (the specialized parsers included). The request
+        // asks for the call outright without naming the tool: llama.cpp's grammar of a required call admits
+        // text before it, and to "Call a tool ..." the 1.5B model answered with a question it repeated
+        // until the token limit (the first CI run with this model, 2026-12-05).
         ToolDefinition other = new ToolDefinition("other", "", TEST_TOOL.getParametersSchemaJson());
         for (String name : new String[] {"test", "other"}) {
             ChatRequest request = ChatRequest.empty()
                     .appendMessage("system", "You are a coding assistant.")
-                    .appendMessage("user", "Call a tool with success set to true.")
+                    .appendMessage("user", "Call the tool with success set to true.")
                     .appendTool(TEST_TOOL)
                     .appendTool(other)
                     .withToolChoiceFunction(name)

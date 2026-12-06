@@ -21335,6 +21335,53 @@ TEST(CApiChatTokens, ANamedToolChoiceCallsTheToolItNames) {
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiChatTokens, AJsonCallFormatMakesOneCallWithoutParallelToolCalls) {
+    // llama.cpp's automatic parser builds the grammar of a JSON call between per-call tags (Hermes,
+    // Qwen2.5) as one or more calls, also with parallel_tool_calls false, which its documentation says
+    // turns parallel calls off: CI's Qwen2.5-1.5B answered tool_choice "required" over two tools with a
+    // call to each (2026-12-06). The answer is continued from an assistant message that opens the call,
+    // and a logit bias on "<" makes the random model open another <tool_call> wherever the grammar
+    // lets it: without parallel calls it may not, and the answer ends after the first call -- with the
+    // end of generation, a control token here, so that its byte is no text after the call.
+    tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-one-call";
+    spec.eos = 4;
+    spec.eos_is_control = true;
+    spec.n_ctx_train = 2048;
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"-c", "2048", "--chat-template", hermes_tool_template()});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const auto calls = [&](bool parallel) {
+        const json request{{"messages", json::array({json{{"role", "user"}, {"content", "Hi"}},
+                                                     json{{"role", "assistant"}, {"content", "<tool_call>\n"}}})},
+                           {"tools", json::array({flag_tool("set"), flag_tool("get")})},
+                           {"tool_choice", "required"},
+                           {"parallel_tool_calls", parallel},
+                           {"logit_bias", json::array({json::array({"<", 20})})},
+                           {"temperature", 0},
+                           {"n_predict", 160}};
+        Owned response;
+        EXPECT_EQ(jllama_chat_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        if (response.s == nullptr) {
+            return json();
+        }
+        return json::parse(response.str()).at("choices").at(0);
+    };
+    const json one = calls(false);
+    ASSERT_TRUE(one.at("message").contains("tool_calls")) << one.dump();
+    EXPECT_EQ(one.at("message").at("tool_calls").size(), 1u) << one.dump();
+    EXPECT_EQ(one.value("finish_reason", std::string()), "tool_calls") << one.dump();
+    // the bias does what the case relies on: with parallel calls the model calls again
+    const json several = calls(true);
+    ASSERT_TRUE(several.at("message").contains("tool_calls")) << several.dump();
+    EXPECT_GT(several.at("message").at("tool_calls").size(), 1u) << several.dump();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiChatTokens, ANamedToolChoiceHoldsForASpecializedParser) {
     // The specialized parsers (MiniCPM5, the Harmony formats, Gemma 4, ...) build their grammar over every
     // tool they are given and ignore which ones tool_choice names; patches/0048 offers them the named tools
