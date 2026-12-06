@@ -1503,6 +1503,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **langchain4j: a tool result with an image or several parts no longer fails the request**
+  (`ToolExecutionResultMessage.text()` throws for those; the contents are mapped as parts), both
+  adapters report `RESPONSE_FORMAT_JSON_SCHEMA`, so `AiServices` sends a structured output's schema
+  instead of describing it in the prompt only, and `llama-langchain4j` no longer brings the core's
+  `slf4j-simple` binding to the application's classpath.
 - **An RPC server of the C API or `llama-ffm` caches tensors again in a directory that did not exist**:
   ggml-rpc creates nothing and cached nothing there; `jllama_rpc_server_serve` creates the directory
   and refuses one it cannot create (the Java `RpcServer` created it already).

@@ -103,10 +103,10 @@ mvn test -Dnet.ladenthin.llama.langchain4j.rerank.model=/abs/path/to/reranker.gg
 mvn test -Dnet.ladenthin.llama.langchain4j.tool.model=/abs/path/to/instruct.gguf
 ```
 
-In CI these reuse the project's existing shared GGUF cache (the chat, nomic-embedding and
-jina-reranker models the core test jobs already download) — the
-`test-java-llama-langchain4j-integration` job restores that cache and the
-`Linux-x86_64` native library artifact, so no extra model is downloaded.
+In CI the `test-java-llama-langchain4j-integration` job fetches the four models of the project's
+model list it needs (the reasoning chat model, nomic-embedding, jina-reranker and the tool model;
+`fetch-models` with the features `reasoning embedding rerank tools`) and points the tests at the
+Linux x86-64 natives artifact.
 
 ## Mapped features
 
@@ -119,7 +119,11 @@ jina-reranker models the core test jobs already download) — the
   by this module.
 - **`response_format` (JSON mode).** `ResponseFormat.JSON` maps to the native
   `response_format={"type":"json_object"}`; a `ResponseFormat` carrying a `JsonSchema` maps to the
-  native `json_schema` grammar constraint (structured output). Works on both adapters.
+  native `json_schema` grammar constraint (structured output). Works on both adapters, and both report
+  `Capability.RESPONSE_FORMAT_JSON_SCHEMA`, so `AiServices` sends the schema of a structured output
+  instead of describing it in the prompt only.
+- **Tool results with media.** A `ToolExecutionResultMessage` whose contents are an image or several
+  parts maps to a tool message with content parts (a single text stays the plain tool message).
 - **Multimodal user input.** `ImageContent` (base64 or URL), `VideoContent` (base64 with its MIME type, or
   a URL; decoded by the machine's `ffmpeg`, see the core README) and `AudioContent` (inline wav/mp3) map to
   the OAI array-form `content` parts routed through the compiled-in mtmd pipeline — the model must be
@@ -142,4 +146,11 @@ jina-reranker models the core test jobs already download) — the
 
 - **`modelName()`** is ignored since one model is bound per adapter.
 
-Requires Java 17+ (langchain4j 1.x baseline). Targets `langchain4j-core` 1.18.0.
+Requires Java 17+ (langchain4j 1.x baseline). Built against `langchain4j-core` 1.24 (the
+`langchain4j.version` of this module's pom).
+
+## Logging
+
+The core logs through SLF4J and ships `slf4j-simple` as its runtime binding; this module excludes
+it, since a langchain4j application brings its own SLF4J binding (two on one classpath and SLF4J
+picks one). Add a binding of your choice, or `slf4j-simple`, to see the library's log lines.

@@ -4,11 +4,13 @@
 
 package net.ladenthin.llama.langchain4j;
 
+import dev.langchain4j.model.chat.Capability;
 import dev.langchain4j.model.chat.StreamingChatModel;
 import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.model.chat.response.StreamingChatResponseHandler;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Consumer;
 import net.ladenthin.llama.LlamaModel;
 import net.ladenthin.llama.parameters.InferenceParameters;
@@ -64,6 +66,19 @@ public final class JllamaStreamingChatModel implements StreamingChatModel {
      */
     JllamaStreamingChatModel(ChunkStream stream) {
         this.stream = Objects.requireNonNull(stream, "stream");
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>A JSON schema as the response format, which llama.cpp holds the answer to through a grammar:
+     * without it langchain4j's AiServices put the schema of a structured output into the prompt only.
+     *
+     * @return {@link Capability#RESPONSE_FORMAT_JSON_SCHEMA}
+     */
+    @Override
+    public Set<Capability> supportedCapabilities() {
+        return LangChain4jMapping.SUPPORTED_CAPABILITIES;
     }
 
     @Override

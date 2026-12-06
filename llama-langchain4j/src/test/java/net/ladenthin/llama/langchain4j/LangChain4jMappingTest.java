@@ -302,6 +302,39 @@ class LangChain4jMappingTest {
     }
 
     @Test
+    void aToolResultWithAnImageOrSeveralTextPartsKeepsEveryPart() {
+        // ToolExecutionResultMessage.text() throws for anything but a single text (TODO K2): a tool that
+        // returns a screenshot, or its text in several parts, failed the whole request
+        ToolExecutionResultMessage withImage = ToolExecutionResultMessage.builder()
+                .id("call_8")
+                .toolName("screenshot")
+                .contents(TextContent.from("the screen:"), ImageContent.from("iVBORw0KGgo=", "image/png"))
+                .build();
+        ToolExecutionResultMessage twoTexts = ToolExecutionResultMessage.builder()
+                .id("call_9")
+                .toolName("lines")
+                .contents(TextContent.from("first"), TextContent.from("second"))
+                .build();
+        ChatRequest request = ChatRequest.builder()
+                .messages(UserMessage.from("look"), withImage, twoTexts)
+                .build();
+
+        List<ChatMessage> messages = LangChain4jMapping.toJllamaRequest(request).getMessages();
+
+        ChatMessage image = messages.get(1);
+        assertThat(image.getRole(), is("tool"));
+        assertThat(image.getToolCallId().orElse(""), is("call_8"));
+        List<ContentPart> parts = image.getParts().orElseThrow(AssertionError::new);
+        assertThat(parts.size(), is(2));
+        assertThat(parts.get(0).getText(), is("the screen:"));
+        assertThat(parts.get(1).getImageUrl(), is("data:image/png;base64,iVBORw0KGgo="));
+        ChatMessage text = messages.get(2);
+        assertThat(text.getToolCallId().orElse(""), is("call_9"));
+        assertThat(text.getContent(), containsString("first"));
+        assertThat(text.getContent(), containsString("second"));
+    }
+
+    @Test
     void blockingResponseCarriesTheThinkingLikeTheStreamedOne() {
         // The streamed final response sets AiMessage.thinking() from reasoning_content; the blocking
         // one must carry the same reasoning, which the native answer holds in the raw JSON.
