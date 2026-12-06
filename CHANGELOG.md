@@ -1496,6 +1496,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **`/v1/messages` honours `tool_choice.disable_parallel_tool_use`** of the embedded server: it becomes
+  `parallel_tool_calls` false (`patches/0048`), as `OpenAiCompatServer` already did.
+- **A slot file without a LoRA section is kept by a server whose adapters are all at scale 0**: it was
+  labelled with no adapters, which the next task (one adapter at scale 0) did not take as equal and
+  cleared (`patches/0021`).
 - **A JSON schema with a part no value satisfies is refused only when every value needs that part**:
   a nullable integer whose range is empty, an optional property, an alternative of an `anyOf` or a type
   list, and the items of an array that may be empty are cut out of the grammar instead of refusing the

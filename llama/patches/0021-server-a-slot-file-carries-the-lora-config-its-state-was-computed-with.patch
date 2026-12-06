@@ -14,7 +14,10 @@ section of its own ("SLRA", version 1: per adapter its path and its scale), and 
 state with it on the adapters loaded at that time, matched by path; an adapter the section does not
 name has scale 0. A state computed under no adapters writes no section, and a file without one --
 upstream's format, or one saved by a server without adapters -- counts as computed under none, which
-is what upstream assumes for a never-used slot: the first task with adapters clears it. A section
+is what upstream assumes for a never-used slot: the first task with adapters clears it. It is labelled
+with the loaded adapters at scale 0, as a section of none would be: a server whose adapters are all at
+scale 0 computes under none too and keeps the state (labelled with no adapters at all, the next task
+compared one adapter with none and cleared it -- TODO L2). A section
 that cannot be read, data after the state that no section reads (a checkpoint or draft section that
 could not be read -- cut, or of another version -- behind which the config may lie), or a section
 that names an adapter at a scale other than 0 which this server has not loaded, refuses the restore
@@ -41,7 +44,8 @@ saved state into the never-used slot 1, which must reuse it; restores a state sa
 scales, which may not be reused, and a copy of a file under another name, which may; and refuses a
 truncated section. LoraCacheFiles restores a file into a model loaded again, which must reuse it,
 refuses it in a model without the adapter, restores a file saved without adapters, which the first
-task clears, and refuses a file whose draft section was cut (the section behind it lost);
+task clears, keeps such a file on a server whose adapter is at scale 0, and refuses a file whose
+draft section was cut (the section behind it lost);
 LoraCacheSleep restores a state after the model slept, which must be reused. The other cases hold
 upstream's half.
 
@@ -53,7 +57,7 @@ written by this patch is still read by upstream (it ignores the trailing section
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -2963,6 +2963,103 @@ private:
+@@ -2963,6 +2963,106 @@ private:
          return n_read;
      }
  
@@ -101,7 +105,14 @@ diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
 +    // the other sections, or names an adapter at a scale other than 0 that this server has not loaded:
 +    // no task here computes under that config.
 +    size_t load_slot_lora(const std::string & filepath, size_t offset, server_slot & slot) const {
-+        slot.prompt.lora.clear();
++        // the server's adapters at scale 0 is what its tasks carry when they compute under none: a
++        // file without a section gets that label, since a list of no adapters would not equal theirs
++        // and the next task would clear the state
++        std::vector<common_adapter_lora_info> lora = params_base.lora_adapters;
++        for (auto & adapter : lora) {
++            adapter.scale = 0.0f;
++        }
++        slot.prompt.lora = lora;
 +        std::ifstream ifs(std::filesystem::u8path(filepath), std::ios::binary | std::ios::ate);
 +        const size_t file_size = ifs ? (size_t) ifs.tellg() : 0;
 +        if (!ifs || file_size < offset || !ifs.seekg(offset)) {
@@ -124,10 +135,6 @@ diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
 +        if (!ckpt_read(ifs, &version, sizeof(version), n_read) || version != SLOT_LORA_VERSION ||
 +            !ckpt_read(ifs, &count,   sizeof(count),   n_read)) {
 +            throw std::runtime_error("invalid LoRA config in the slot save file");
-+        }
-+        std::vector<common_adapter_lora_info> lora = params_base.lora_adapters;
-+        for (auto & adapter : lora) {
-+            adapter.scale = 0.0f;
 +        }
 +        std::vector<bool> named(lora.size(), false);
 +        for (uint32_t i = 0; i < count; ++i) {

@@ -22941,6 +22941,62 @@ TEST(CApiChatTokens, TheServerRoutesHonourANamedToolChoice) {
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
+
+TEST(CApiChatTokens, TheMessagesRouteMakesOneCallWhenParallelToolUseIsOff) {
+    // Anthropic asks for one tool call with tool_choice.disable_parallel_tool_use, which upstream's
+    // /v1/messages dropped; patches/0048 turns it into parallel_tool_calls false, which the JSON call
+    // format between per-call tags honours since patches/0065. The model of
+    // AJsonCallFormatMakesOneCallWithoutParallelToolCalls, its logit bias on "<" passed in extra_params:
+    // one call with the flag, more without it.
+    tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-messages-one-call";
+    spec.eos = 4;
+    spec.eos_is_control = true;
+    spec.n_ctx_train = 2048;
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"-c", "2048", "--chat-template", hermes_tool_template()});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    {
+        AttachedServer attached(model);
+        ASSERT_NE(attached.server, nullptr);
+        httplib::Client client = attached.client();
+        client.set_read_timeout(60, 0);
+        const auto anthropic_tool = [](const char *name) {
+            const json function = flag_tool(name).at("function");
+            return json{{"name", name},
+                        {"description", function.at("description")},
+                        {"input_schema", function.at("parameters")}};
+        };
+        const auto tool_uses = [&](bool disable_parallel) {
+            const json body = {{"model", "tiny"},
+                               {"max_tokens", 160},
+                               {"temperature", 0},
+                               {"messages", json::array({json{{"role", "user"}, {"content", "Hi"}},
+                                                         json{{"role", "assistant"}, {"content", "<tool_call>\n"}}})},
+                               {"tools", json::array({anthropic_tool("set"), anthropic_tool("get")})},
+                               {"tool_choice", {{"type", "any"}, {"disable_parallel_tool_use", disable_parallel}}},
+                               {"extra_params", {{"logit_bias", json::array({json::array({"<", 20})})}}}};
+            const auto result = client.Post("/v1/messages", body.dump(), "application/json");
+            if (!result || result->status != 200) {
+                ADD_FAILURE() << (result ? std::to_string(result->status) + " " + result->body
+                                         : std::string("no response: ") + httplib::to_string(result.error()));
+                return size_t(0);
+            }
+            size_t count = 0;
+            for (const auto &block : json::parse(result->body).value("content", json::array())) {
+                count += block.value("type", std::string()) == "tool_use" ? 1 : 0;
+            }
+            return count;
+        };
+        EXPECT_EQ(tool_uses(true), 1u);
+        // the bias does what the case relies on: without the flag the model calls again
+        EXPECT_GT(tool_uses(false), 1u);
+    }
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
 #endif
 
 #ifdef JLLAMA_HAS_NATIVE_SERVER

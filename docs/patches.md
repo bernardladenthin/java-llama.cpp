@@ -639,7 +639,10 @@ section of its own ("SLRA", version 1: per adapter its path and its scale), and 
 state with it on the adapters loaded at that time, matched by path; an adapter the section does not
 name has scale 0. A state computed under no adapters writes no section, and a file without one --
 upstream's format, or one saved by a server without adapters -- counts as computed under none, which
-is what upstream assumes for a never-used slot: the first task with adapters clears it. A section
+is what upstream assumes for a never-used slot: the first task with adapters clears it. It is labelled
+with the loaded adapters at scale 0, as a section of none would be: a server whose adapters are all at
+scale 0 computes under none too and keeps the state (labelled with no adapters at all, the next task
+compared one adapter with none and cleared it -- TODO L2). A section
 that cannot be read, data after the state that no section reads (a checkpoint or draft section that
 could not be read -- cut, or of another version -- behind which the config may lie), or a section
 that names an adapter at a scale other than 0 which this server has not loaded, refuses the restore
@@ -666,7 +669,8 @@ saved state into the never-used slot 1, which must reuse it; restores a state sa
 scales, which may not be reused, and a copy of a file under another name, which may; and refuses a
 truncated section. LoraCacheFiles restores a file into a model loaded again, which must reuse it,
 refuses it in a model without the adapter, restores a file saved without adapters, which the first
-task clears, and refuses a file whose draft section was cut (the section behind it lost);
+task clears, keeps such a file on a server whose adapter is at scale 0, and refuses a file whose
+draft section was cut (the section behind it lost);
 LoraCacheSleep restores a state after the model slept, which must be reused. The other cases hold
 upstream's half.
 
@@ -1624,7 +1628,8 @@ Two routes named the tool in another shape and lost it:
   the chat shape now.
 - /v1/messages turned Anthropic's {"type":"tool","name":...} into "required", so the model could call
   any tool, and dropped {"type":"none"}, so it could call one. They become the named function and
-  "none".
+  "none". And it dropped tool_choice.disable_parallel_tool_use, Anthropic's way of asking for one call:
+  it becomes parallel_tool_calls false (found by the review of 2026-11-29, TODO M5).
 
 Since b12999 (#33701) Qwen3-Coder's parser restricts its grammar itself; the others still do not
 (`grep -ln foreach_function common/parsers/*.cpp` names them).
@@ -1632,8 +1637,9 @@ Since b12999 (#33701) Qwen3-Coder's parser restricts its grammar itself; the oth
 The guards are in src/test/cpp/test_c_api.cpp: CApiChatTokens.ANamedToolChoiceHoldsForASpecializedParser
 (MiniCPM5's template, naming either of two tools; the Qwen3-Coder-style template until b12998), and the
 attached server's /v1/responses
-and /v1/messages with a named tool (CApiChatTokens.TheServerRoutesHonourANamedToolChoice); each red
-without the patch.
+and /v1/messages with a named tool (CApiChatTokens.TheServerRoutesHonourANamedToolChoice), and
+/v1/messages with disable_parallel_tool_use (CApiChatTokens.TheMessagesRouteMakesOneCallWhenParallelToolUseIsOff);
+each red without the patch.
 
 Drop-check on every bump: read oaicompat_chat_params_parse() in tools/server/server-common.cpp and the
 tool_choice handling of server_chat_convert_responses_to_chatcmpl() and server_chat_convert_anthropic_to_oai()

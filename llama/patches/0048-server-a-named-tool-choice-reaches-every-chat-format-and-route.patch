@@ -16,7 +16,8 @@ Two routes named the tool in another shape and lost it:
   the chat shape now.
 - /v1/messages turned Anthropic's {"type":"tool","name":...} into "required", so the model could call
   any tool, and dropped {"type":"none"}, so it could call one. They become the named function and
-  "none".
+  "none". And it dropped tool_choice.disable_parallel_tool_use, Anthropic's way of asking for one call:
+  it becomes parallel_tool_calls false (found by the review of 2026-11-29, TODO M5).
 
 Since b12999 (#33701) Qwen3-Coder's parser restricts its grammar itself; the others still do not
 (`grep -ln foreach_function common/parsers/*.cpp` names them).
@@ -24,8 +25,9 @@ Since b12999 (#33701) Qwen3-Coder's parser restricts its grammar itself; the oth
 The guards are in src/test/cpp/test_c_api.cpp: CApiChatTokens.ANamedToolChoiceHoldsForASpecializedParser
 (MiniCPM5's template, naming either of two tools; the Qwen3-Coder-style template until b12998), and the
 attached server's /v1/responses
-and /v1/messages with a named tool (CApiChatTokens.TheServerRoutesHonourANamedToolChoice); each red
-without the patch.
+and /v1/messages with a named tool (CApiChatTokens.TheServerRoutesHonourANamedToolChoice), and
+/v1/messages with disable_parallel_tool_use (CApiChatTokens.TheMessagesRouteMakesOneCallWhenParallelToolUseIsOff);
+each red without the patch.
 
 Drop-check on every bump: read oaicompat_chat_params_parse() in tools/server/server-common.cpp and the
 tool_choice handling of server_chat_convert_responses_to_chatcmpl() and server_chat_convert_anthropic_to_oai()
@@ -91,7 +93,7 @@ diff --git a/tools/server/server-chat.cpp b/tools/server/server-chat.cpp
      if (response_body.contains("max_output_tokens")) {
          chatcmpl_body.erase("max_output_tokens");
          chatcmpl_body["max_tokens"] = response_body["max_output_tokens"];
-@@ -624,8 +652,16 @@
+@@ -624,8 +652,20 @@
              std::string type = json_value(tc, "type", std::string());
              if (type == "auto") {
                  oai_body["tool_choice"] = "auto";
@@ -106,6 +108,10 @@ diff --git a/tools/server/server-chat.cpp b/tools/server/server-chat.cpp
 +                };
 +            } else if (type == "none") {
 +                oai_body["tool_choice"] = "none";
++            }
++            // [jllama] Anthropic's "no parallel tool use" is OpenAI's parallel_tool_calls false
++            if (json_value(tc, "disable_parallel_tool_use", false)) {
++                oai_body["parallel_tool_calls"] = false;
              }
          }
      }

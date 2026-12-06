@@ -557,6 +557,68 @@ TEST(LoraCacheFiles, AFileCarriesItsConfigIntoTheNextProcess) {
     std::filesystem::remove_all(dir, ignored);
 }
 
+TEST(LoraCacheFiles, AFileWithoutASectionIsKeptByAServerWhoseAdaptersAreAtScaleZero) {
+    // A file without a section -- upstream's format, or saved without adapters -- was computed under
+    // none. A server that loaded its adapters at scale 0 computes under none as well, and its tasks
+    // carry the adapters at scale 0: the restore labels the state that way, so the next task keeps it.
+    // Labelled with no adapters at all, the next task compared a config of one adapter with one of none
+    // and cleared the state (TODO L2).
+    const std::string model_path = write_tiny_llama_gguf("jllama-lora-cache-zero-model");
+    const std::string adapter_path = write_tiny_lora_gguf();
+    const std::string dir =
+        (std::filesystem::temp_directory_path() / ("jllama-lora-cache-zero-" + std::to_string(std::random_device{}())))
+            .string();
+    ASSERT_FALSE(model_path.empty());
+    ASSERT_FALSE(adapter_path.empty());
+    ASSERT_TRUE(std::filesystem::create_directories(dir));
+    {
+        jllama_model *plain = load_with_slots(model_path, "", dir);
+        ASSERT_NE(plain, nullptr);
+        complete_slot_zero(plain);
+        EXPECT_EQ(slot_file(plain, JLLAMA_SLOT_SAVE, "plain.bin"), JLLAMA_STATUS_OK) << jllama_last_error();
+        jllama_model_free(plain);
+    }
+    EXPECT_FALSE(holds_section(std::filesystem::path(dir) / "plain.bin"));
+    {
+        const std::string scaled = adapter_path + ":0";
+        const std::vector<std::string> args = {"jllama",
+                                               "-m",
+                                               model_path,
+                                               "-c",
+                                               "256",
+                                               "-np",
+                                               "1",
+                                               "-ngl",
+                                               "0",
+                                               "-t",
+                                               "2",
+                                               "--cache-ram",
+                                               "0",
+                                               "--no-warmup",
+                                               "--slot-save-path",
+                                               dir,
+                                               "--lora-scaled",
+                                               scaled};
+        std::vector<const char *> argv;
+        for (const auto &a : args) {
+            argv.push_back(a.c_str());
+        }
+        jllama_model *zero = nullptr;
+        ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &zero),
+                  JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        EXPECT_EQ(slot_file(zero, JLLAMA_SLOT_RESTORE, "plain.bin"), JLLAMA_STATUS_OK) << jllama_last_error();
+        const json kept = complete_slot_zero(zero);
+        EXPECT_GT(kept.at("timings").at("cache_n").get<int>(), 0) << kept.dump();
+        EXPECT_LE(kept.at("timings").at("prompt_n").get<int>(), 2) << kept.dump();
+        jllama_model_free(zero);
+    }
+    std::error_code ignored;
+    std::filesystem::remove(model_path, ignored);
+    std::filesystem::remove(adapter_path, ignored);
+    std::filesystem::remove_all(dir, ignored);
+}
+
 TEST(LoraCacheFiles, ASectionLostBehindADamagedDraftStateRefusesTheRestore) {
     // The LoRA section follows the checkpoints and the draft state. When one of those cannot be read
     // -- here the draft state of a model with a draft model, cut -- the restore cannot find the
