@@ -255,6 +255,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   Tests now feed every enum value to llama.cpp's parser and run it against a model.
 
 ### Changed
+- **`jllama_finetune` reports a refused configuration as `JLLAMA_STATUS_INVALID_ARGUMENT`** (TODO T7), as
+  the quantizer's target does: a configuration that does not parse or names a value out of its range (every
+  refusal of `TrainingParameters`). Everything else stays `JLLAMA_STATUS_ERROR`. FFM's `Jllama.finetune`
+  throws `IllegalArgumentException` for it, as `TrainingParameters` does before a JNI run.
 - **`JllamaEmbeddingModel` (llama-langchain4j) embeds a request in one call** (TODO K11). It made one
   native call per segment; it implements langchain4j's `doEmbed(EmbeddingRequest)` now and hands all
   inputs to `LlamaModel.embed(Collection)`, which the server spreads over its slots. Listeners added with
@@ -1516,6 +1520,16 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **An RPC server restarted with fewer devices ends no process** (TODO R7). ggml-rpc numbers an endpoint's
+  devices once, when it first registers it, and ggml cannot unregister one: a server restarted on the same
+  port with fewer devices kept them all registered, and the first command for an index it no longer has ended
+  the process (`RPC_STATUS_ASSERT`). The registration of a load with `--rpc` refuses it by name now (the
+  devices it serves and the number registered); a server with more devices than before is accepted.
+- **The C API's and FFM's RPC serve refuse a host that is no IPv4 literal** (TODO R9). ggml-rpc binds with
+  `inet_addr`, so `localhost` returned at once as a server that never listened (`JLLAMA_STATUS_ERROR`, a
+  `LlamaException`); it is `JLLAMA_STATUS_INVALID_ARGUMENT` naming the host, an `IllegalArgumentException`
+  in FFM, as `RpcServer` refuses it. `FfmRpcServer.serve` takes `threads` 0 as the default again (half the
+  hardware threads), which it promised and the C API refused since it requires at least one thread.
 - **Fine-tuning a graph that subtracts or divides by a broadcast learned row or column** (TODO Tp4,
   `patches/0080`, `patches/0044`): ggml gave the smaller source a gradient of the result's shape and ended the
   process; it sums it back now, as for ADD and MUL. A GET_ROWS of a tensor with more than two dimensions, which

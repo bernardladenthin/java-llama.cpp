@@ -467,6 +467,8 @@ public final class Jllama {
      * writes, see the core's {@code TrainingParameters#toJson()}).
      *
      * @param configJson the configuration object
+     * @throws IllegalArgumentException when the configuration is refused before anything is read: it
+     *     does not parse, or a value is out of its range ({@code jllama_finetune} names it)
      * @throws LlamaException when the run fails
      */
     public static void finetune(String configJson) {

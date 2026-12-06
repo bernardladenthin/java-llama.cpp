@@ -369,7 +369,7 @@ bool finetune(const finetune_config &cfg, std::string &err) {
     return true;
 }
 
-bool finetune_json(const std::string &config_json, std::string &err) {
+finetune_outcome finetune_json(const std::string &config_json, std::string &err) {
     finetune_config cfg;
     try {
         const json j = json::parse(config_json);
@@ -393,16 +393,20 @@ bool finetune_json(const std::string &config_json, std::string &err) {
         cfg.n_ubatch = config_int(j, keys::N_UBATCH, 0);
     } catch (const std::exception &e) {
         err = std::string("invalid training config: ") + e.what();
-        return false;
+        return finetune_outcome::refused;
+    }
+    if (std::string refusal = training_config_refusal(cfg); !refusal.empty()) {
+        err = std::move(refusal);
+        return finetune_outcome::refused;
     }
     try {
-        return finetune(cfg, err);
+        return finetune(cfg, err) ? finetune_outcome::done : finetune_outcome::failed;
     } catch (const std::exception &e) {
         err = e.what();
     } catch (...) {
         err = "unknown C++ exception during fine-tuning";
     }
-    return false;
+    return finetune_outcome::failed;
 }
 
 } // namespace jllama_train

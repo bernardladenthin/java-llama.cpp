@@ -162,6 +162,8 @@ jllama_status refused_in_log_callback(const char *function) {
 std::atomic<void (*)()> g_rpc_serve_hook{nullptr};
 // jllama::rpc::set_stop_hook_for_testing().
 std::atomic<void (*)()> g_rpc_stop_hook{nullptr};
+// jllama::rpc::set_start_hook_for_testing().
+std::atomic<void (*)()> g_rpc_start_hook{nullptr};
 
 // The serves in progress, for jllama_rpc_server_stop(). ggml clears its stop flag when it binds the
 // socket (patches/0015), so a stop of ggml's alone is lost when it lands before the bind (device
@@ -258,6 +260,7 @@ class rpc_serving_scope {
 
 void jllama::rpc::set_serve_hook_for_testing(void (*hook)()) { g_rpc_serve_hook.store(hook); }
 void jllama::rpc::set_stop_hook_for_testing(void (*hook)()) { g_rpc_stop_hook.store(hook); }
+void jllama::rpc::set_start_hook_for_testing(void (*hook)()) { g_rpc_start_hook.store(hook); }
 
 extern "C" {
 
@@ -1004,6 +1007,11 @@ jllama_status jllama_rpc_server_serve(const char *host, int port, int threads, c
     if (host == nullptr || devices == nullptr) {
         return fail(JLLAMA_STATUS_INVALID_ARGUMENT, "host and devices must not be null");
     }
+    if (!jllama::rpc::is_ipv4_literal(host)) {
+        // ggml-rpc binds with inet_addr: a host name returned at once, as a server that never listened (TODO R9)
+        return fail(JLLAMA_STATUS_INVALID_ARGUMENT,
+                    (std::string("host '") + host + "' is not an IPv4 literal such as 127.0.0.1 or 0.0.0.0").c_str());
+    }
     if (port < 1 || port > 65535) {
         // ggml-rpc writes the port into a 16-bit field: 112659 bound 47123, and 0 an ephemeral port nobody
         // could name (TODO C3)
@@ -1045,6 +1053,9 @@ jllama_status jllama_rpc_server_serve(const char *host, int port, int threads, c
         if (serving.stop_requested()) {
             t_last_error.clear();
             return JLLAMA_STATUS_OK; // stopped before the server started
+        }
+        if (auto *hook = g_rpc_start_hook.load()) {
+            hook();
         }
         // Blocks until jllama_rpc_server_stop(), or returns at once when the socket cannot be bound -- which
         // ggml's void function does not say, and a caller on one thread could not tell from a stop: a server
@@ -1395,8 +1406,11 @@ jllama_status jllama_finetune(const char *config_json) {
     }
     try {
         std::string err;
-        if (!jllama_train::finetune_json(config_json, err)) {
-            return fail(JLLAMA_STATUS_ERROR, err.c_str());
+        const auto outcome = jllama_train::finetune_json(config_json, err);
+        if (outcome != jllama_train::finetune_outcome::done) {
+            return fail(outcome == jllama_train::finetune_outcome::refused ? JLLAMA_STATUS_INVALID_ARGUMENT
+                                                                           : JLLAMA_STATUS_ERROR,
+                        err.c_str());
         }
         t_last_error.clear();
         return JLLAMA_STATUS_OK;

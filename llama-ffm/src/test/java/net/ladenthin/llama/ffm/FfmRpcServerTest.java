@@ -4,8 +4,10 @@
 package net.ladenthin.llama.ffm;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.nullValue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeAll;
@@ -21,7 +23,11 @@ class FfmRpcServerTest {
     /** Upper bound for the waits below; reaching it is a failure, not a slow machine. */
     private static final long AWAIT_MILLIS = 10_000;
 
-    /** Ports are tried from a range, so parallel jobs on one runner do not collide. */
+    /**
+     * Ports are tried from a range, so parallel jobs on one runner do not collide; below every default
+     * ephemeral range (Linux from 32768, Windows and macOS from 49152), where an outgoing connection of
+     * another process could hold one.
+     */
     private static final int ATTEMPTS = 50;
 
     @BeforeAll
@@ -35,12 +41,13 @@ class FfmRpcServerTest {
 
         boolean served = false;
         for (int attempt = 0; attempt < ATTEMPTS && !served; attempt++) {
-            int port = 42_000 + (int) ((System.nanoTime() / 1000 + attempt * 97L) % 20_000);
+            int port = 20_000 + (int) ((System.nanoTime() / 1000 + attempt * 97L) % 12_000);
             AtomicReference<Throwable> failure = new AtomicReference<>();
             Thread serve = new Thread(
                     () -> {
                         try {
-                            FfmRpcServer.serve("127.0.0.1", port, 2, null, "CPU");
+                            // 0 threads: the default, half the hardware threads (the C API refuses 0)
+                            FfmRpcServer.serve("127.0.0.1", port, 0, null, "CPU");
                         } catch (Throwable t) {
                             failure.set(t);
                         }
@@ -63,6 +70,19 @@ class FfmRpcServerTest {
             }
         }
         assertThat("listened on a free port of the range", served, is(true));
+        assertThat(FfmRpcServer.isListening(), is(false));
+    }
+
+    @Test
+    void aHostThatIsNoIpv4LiteralAndANegativeThreadCountAreRefused() {
+        // ggml-rpc binds with inet_addr: a host name returned at once as a server that never listened
+        // (LlamaException), where RpcServer refuses it as the caller's mistake (TODO R9)
+        IllegalArgumentException host = assertThrows(
+                IllegalArgumentException.class, () -> FfmRpcServer.serve("localhost", 20_000, 1, null, "CPU"));
+        assertThat(host.getMessage(), containsString("IPv4 literal"));
+        IllegalArgumentException threads = assertThrows(
+                IllegalArgumentException.class, () -> FfmRpcServer.serve("127.0.0.1", 20_000, -1, null, "CPU"));
+        assertThat(threads.getMessage(), containsString("threads"));
         assertThat(FfmRpcServer.isListening(), is(false));
     }
 }

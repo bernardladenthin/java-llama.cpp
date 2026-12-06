@@ -626,12 +626,13 @@ JLLAMA_API void jllama_strings_free(char **strings, size_t count);
  * Serves `devices` (comma-separated device names such as "CPU" or "CUDA0"; "" = every accelerator,
  * else the CPU, never an RPC device) on host:port, blocking until jllama_rpc_server_stop() is
  * called from another thread -- or returning at once with JLLAMA_STATUS_ERROR when the server never
- * listened (the socket cannot be bound, a host that is no IPv4 address of this machine). `host` is an
- * IPv4 literal, `port` 1..65535, `threads` the CPU threads of a served CPU device, at least 1
- * (upstream's rpc-server takes half the hardware threads); anything else is
- * JLLAMA_STATUS_INVALID_ARGUMENT. `cache_dir` (may be null or "") is the directory the server caches
- * the large tensors a client uploads in, created when it does not exist (JLLAMA_STATUS_ERROR when it
- * cannot be). JLLAMA_STATUS_ERROR for an unknown device name or no device to serve, and while another
+ * listened (the socket cannot be bound, an address that is no address of this machine). `host` is a
+ * dotted IPv4 literal of four decimal parts (a host name is refused), `port` 1..65535, `threads`
+ * the CPU threads of a served CPU device, at least 1 (upstream's rpc-server takes half the hardware
+ * threads); anything else is JLLAMA_STATUS_INVALID_ARGUMENT. `cache_dir` (may be null or "") is the
+ * directory the server caches the large tensors a client uploads in, created when it does not exist
+ * (JLLAMA_STATUS_ERROR when it cannot be). JLLAMA_STATUS_ERROR for an unknown device name or no
+ * device to serve, and while another
  * serve runs that no stop is for (one server per process); a serve that starts while a stop ends the
  * running one (a restart) waits until that one has returned.
  */
@@ -820,8 +821,9 @@ JLLAMA_API void jllama_tts_free(jllama_tts_model *tts);
  * `training_file`, `output_path`, `epochs`, `learning_rate`, `lr_min`, `decay_epochs`,
  * `weight_decay`, `optimizer`, `n_ctx`, `n_gpu_layers`, `val_split`, `n_batch`, `n_ubatch`; the
  * keys of LlamaTrainer's TrainingParameters) and writes the fine-tuned GGUF. Blocks for the whole
- * run; needs no model handle. Every failure is JLLAMA_STATUS_ERROR (JLLAMA_STATUS_INVALID_ARGUMENT
- * for a null configuration) with the reason in jllama_last_error():
+ * run; needs no model handle. A null configuration, one that does not parse and one the first two
+ * points below refuse are JLLAMA_STATUS_INVALID_ARGUMENT (as the quantizer's target), every other
+ * failure is JLLAMA_STATUS_ERROR, each with the reason in jllama_last_error():
  * - a configuration that does not parse is "invalid training config";
  * - before anything is read or loaded, a configuration the trainer cannot run is refused by name:
  *   a value of another JSON type than its key's or out of its range, named by its key (an integer

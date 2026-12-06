@@ -382,13 +382,20 @@ class JllamaNativeTest {
     }
 
     @Test
-    void finetuneReportsAMissingTrainingFileAndABrokenConfiguration() {
+    void finetuneReportsAMissingTrainingFileAndRefusesABrokenConfiguration() {
         LlamaException missing = assertThrows(LlamaException.class, () -> Jllama.finetune(
                 "{\"model_path\": \"/nonexistent/m.gguf\", \"training_file\": \"/nonexistent/t.txt\","
                         + " \"output_path\": \"/nonexistent/out.gguf\"}"));
         assertThat(missing.getMessage(), containsString("/nonexistent/t.txt"));
-        LlamaException broken = assertThrows(LlamaException.class, () -> Jllama.finetune("{not json"));
+        // what the configuration itself refuses is an IllegalArgumentException, as TrainingParameters
+        // throws it before a JNI run (JLLAMA_STATUS_INVALID_ARGUMENT, TODO T7)
+        IllegalArgumentException broken =
+                assertThrows(IllegalArgumentException.class, () -> Jllama.finetune("{not json"));
         assertThat(broken.getMessage(), containsString("invalid training config"));
+        IllegalArgumentException rate = assertThrows(IllegalArgumentException.class, () -> Jllama.finetune(
+                "{\"model_path\": \"/nonexistent/m.gguf\", \"training_text\": \"a b c\","
+                        + " \"output_path\": \"/nonexistent/out.gguf\", \"learning_rate\": 0}"));
+        assertThat(rate.getMessage(), containsString("learning_rate must be a finite number above 0"));
     }
 
     @Test

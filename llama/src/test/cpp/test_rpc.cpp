@@ -26,6 +26,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -73,6 +74,16 @@ device_info cpu() {
 } // namespace
 
 // ---- pure rules ------------------------------------------------------------------------------
+
+TEST(RpcSupport, OnlyADottedIpv4LiteralIsAHostTheServerCanBind) {
+    for (const char *host : {"127.0.0.1", "0.0.0.0", "255.255.255.255", "10.0.0.255"}) {
+        EXPECT_TRUE(jllama::rpc::is_ipv4_literal(host)) << host;
+    }
+    for (const char *host : {"localhost", "", "1.2.3", "1.2.3.4.5", "256.1.1.1", "999.1.1.1", "1..2.3", "1.2.3.",
+                             ".1.2.3", "1.2.3.4 ", "0127.0.0.1", "1.2.3.-4", "::1", "127.1"}) {
+        EXPECT_FALSE(jllama::rpc::is_ipv4_literal(host)) << host;
+    }
+}
 
 TEST(RpcSupport, SplitEndpointsDropsEmptyEntries) {
     EXPECT_EQ(jllama::rpc::split_endpoints("a:1,,b:2,"), (std::vector<std::string>{"a:1", "b:2"}));
@@ -785,4 +796,187 @@ TEST(RpcClient, AGoneServersDeviceReportsNoMemoryInsteadOfAborting) {
         }
     }
     EXPECT_TRUE(found) << "the stopped server's device should still be in the registry";
+}
+
+namespace {
+
+#ifdef _WIN32
+using fake_fd = SOCKET;
+const fake_fd no_fd = INVALID_SOCKET;
+void close_fake_fd(fake_fd fd) { closesocket(fd); }
+#else
+using fake_fd = int;
+const fake_fd no_fd = -1;
+void close_fake_fd(fake_fd fd) { close(fd); }
+#endif
+
+bool recv_all(fake_fd fd, void *data, size_t size) {
+    auto *bytes = static_cast<char *>(data);
+    while (size != 0) {
+        const auto n = recv(fd, bytes, static_cast<int>(size), 0);
+        if (n <= 0) {
+            return false;
+        }
+        bytes += n;
+        size -= static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool send_all(fake_fd fd, const void *data, size_t size) {
+    const auto *bytes = static_cast<const char *>(data);
+    while (size != 0) {
+        const auto n = send(fd, bytes, static_cast<int>(size), 0);
+        if (n <= 0) {
+            return false;
+        }
+        bytes += n;
+        size -= static_cast<size_t>(n);
+    }
+    return true;
+}
+
+// A stand-in RPC server that answers the handshake and the device count, nothing else: what a
+// registration asks. A real server serves one device per backend it is given, and a CPU-only host has
+// one, so a server that serves fewer devices after a restart cannot be built from ggml's own here.
+// Protocol 11 (test_rpc_comm.cpp holds the layout): a command is its byte, a uint64 size and the
+// payload; an answer is a uint64 size and the payload, in native byte order.
+class device_count_server {
+  public:
+    // port 0: any free port
+    device_count_server(uint32_t devices, int port) : devices_(devices) {
+#ifdef _WIN32
+        WSADATA data;
+        WSAStartup(MAKEWORD(2, 2), &data);
+#endif
+        listener_ = socket(AF_INET, SOCK_STREAM, 0);
+#ifndef _WIN32
+        const int yes = 1;
+        setsockopt(listener_, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+#endif
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(static_cast<uint16_t>(port));
+        if (listener_ == no_fd || bind(listener_, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 ||
+            listen(listener_, 4) != 0) {
+            return;
+        }
+        socklen_t len = sizeof(addr);
+        getsockname(listener_, reinterpret_cast<sockaddr *>(&addr), &len);
+        port_ = ntohs(addr.sin_port);
+        thread_ = std::thread([this]() { serve(); });
+    }
+
+    ~device_count_server() {
+        stop_.store(true);
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+        if (listener_ != no_fd) {
+            close_fake_fd(listener_);
+        }
+    }
+
+    device_count_server(const device_count_server &) = delete;
+    device_count_server &operator=(const device_count_server &) = delete;
+
+    bool listening() const { return port_ != 0; }
+    int port() const { return port_; }
+    std::string endpoint() const { return "127.0.0.1:" + std::to_string(port_); }
+
+  private:
+    void serve() {
+        while (!stop_.load()) {
+            fd_set readable;
+            FD_ZERO(&readable);
+            FD_SET(listener_, &readable);
+            timeval wait{0, 50000};
+            if (select(static_cast<int>(listener_ + 1), &readable, nullptr, nullptr, &wait) <= 0) {
+                continue;
+            }
+            const fake_fd client = accept(listener_, nullptr, nullptr);
+            if (client != no_fd) {
+                answer(client);
+                close_fake_fd(client);
+            }
+        }
+    }
+
+    void answer(fake_fd client) const {
+        const uint8_t hello = 14;
+        const uint8_t device_count = 15;
+        uint8_t cmd = 0;
+        uint64_t size = 0;
+        std::vector<uint8_t> payload;
+        if (!recv_all(client, &cmd, 1) || cmd != hello || !recv_all(client, &size, sizeof(size)) || size != 24) {
+            return;
+        }
+        payload.resize(24);
+        std::array<uint8_t, 28> response{};
+        response[0] = RPC_PROTO_MAJOR_VERSION;
+        uint64_t response_size = response.size();
+        if (!recv_all(client, payload.data(), payload.size()) ||
+            !send_all(client, &response_size, sizeof(response_size)) ||
+            !send_all(client, response.data(), response.size())) {
+            return;
+        }
+        while (recv_all(client, &cmd, 1) && recv_all(client, &size, sizeof(size)) && size <= 1024) {
+            payload.resize(static_cast<size_t>(size));
+            if (!recv_all(client, payload.data(), payload.size()) || cmd != device_count) {
+                return;
+            }
+            response_size = sizeof(devices_);
+            if (!send_all(client, &response_size, sizeof(response_size)) ||
+                !send_all(client, &devices_, sizeof(devices_))) {
+                return;
+            }
+        }
+    }
+
+    uint32_t devices_;
+    fake_fd listener_ = no_fd;
+    int port_ = 0;
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
+};
+
+} // namespace
+
+TEST(RpcClient, AServerRestartedWithFewerDevicesIsRefusedOnTheNextRegistration) {
+    // ggml-rpc numbers an endpoint's devices once, when it first registers it, and ggml has no
+    // unregister: a server restarted on the same port with fewer devices kept them all registered,
+    // and the first command for a device index it no longer has aborted the process
+    // (RPC_STATUS_ASSERT). Fewer devices than were registered are refused now; more are fine, the
+    // registered ones are still there (TODO R7).
+    int port = 0;
+    std::string endpoint;
+    {
+        device_count_server server(2, 0);
+        ASSERT_TRUE(server.listening());
+        port = server.port();
+        endpoint = server.endpoint();
+        jllama::rpc::register_server(endpoint);
+        ggml_backend_reg_t reg = ggml_backend_rpc_add_server(endpoint.c_str()); // from ggml-rpc's cache
+        ASSERT_NE(reg, nullptr);
+        EXPECT_EQ(ggml_backend_reg_dev_count(reg), 2u);
+    }
+    {
+        device_count_server server(1, port);
+        ASSERT_TRUE(server.listening()) << "port " << port << " could not be bound again";
+        try {
+            jllama::rpc::register_server(endpoint);
+            FAIL() << "a server serving fewer devices than were registered was registered";
+        } catch (const std::invalid_argument &e) {
+            const std::string message = e.what();
+            EXPECT_NE(message.find(endpoint), std::string::npos) << message;
+            EXPECT_NE(message.find("1 device"), std::string::npos) << message;
+            EXPECT_NE(message.find("2 "), std::string::npos) << message;
+        }
+    }
+    {
+        device_count_server server(3, port);
+        ASSERT_TRUE(server.listening()) << "port " << port << " could not be bound again";
+        EXPECT_NO_THROW(jllama::rpc::register_server(endpoint));
+    }
 }

@@ -9855,6 +9855,54 @@ TEST(CApiRpc, AStopDoesNotReachTheServeStartedAfterIt) {
     EXPECT_FALSE(jllama_rpc_server_listening());
 }
 
+namespace {
+
+held_serve g_held_start;
+std::atomic<bool> g_stop_recorded{false};
+
+struct start_hook_scope {
+    explicit start_hook_scope(void (*hook)()) { jllama::rpc::set_start_hook_for_testing(hook); }
+    ~start_hook_scope() { jllama::rpc::set_start_hook_for_testing(nullptr); }
+    start_hook_scope(const start_hook_scope &) = delete;
+    start_hook_scope &operator=(const start_hook_scope &) = delete;
+};
+
+} // namespace
+
+// The one window where only the repetition of ggml's stop ends a serve: the serve found no stop for it and
+// is about to start ggml's server, which clears ggml's stop flag when it binds. A stop recorded then issues
+// ggml's stop before the bind, where it is lost; the server binds and listens, and only the next ggml stop of
+// the waiting stop call ends it (TODO R9: nothing reached that repetition before).
+TEST(CApiRpc, AStopBetweenTheCheckAndTheBindIsRepeatedUntilTheServeEnds) {
+    g_held_start.entered = g_held_start.released = false;
+    g_stop_recorded.store(false);
+    start_hook_scope start_hook([]() { hold_in(g_held_start); });
+    stop_hook_scope stop_hook([]() { g_stop_recorded.store(true); });
+    rpc_serve_run run(rpc_test_port(30));
+    ASSERT_TRUE(wait_entered(g_held_start)) << "the serve did not reach its start";
+
+    std::atomic<bool> stop_returned{false};
+    jllama_status stop_status = JLLAMA_STATUS_ERROR;
+    std::thread stopper([&stop_returned, &stop_status]() {
+        stop_status = jllama_rpc_server_stop();
+        stop_returned.store(true);
+    });
+    for (int i = 0; i < 500 && !g_stop_recorded.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_TRUE(g_stop_recorded.load()) << "the stop was not recorded";
+    // ggml's stop is issued before the bind, every 50 ms while the serve is held
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_FALSE(stop_returned.load()) << "the stop returned while the serve still ran";
+    release(g_held_start);
+
+    EXPECT_TRUE(run.returned_within(std::chrono::seconds(10))) << "the serve went on listening after the stop";
+    stopper.join();
+    EXPECT_EQ(stop_status, JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(run.status(), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_FALSE(jllama_rpc_server_listening());
+}
+
 TEST(CApiRpc, ASecondServeWhileOneRunsIsRefusedAndTheFirstStopsAtOnce) {
     // ggml keeps one RPC server per process in globals: a second serve while one ran was accepted, took over
     // the client slot and cleared the stop flag when it bound, and the stop then waited 30 s and failed
@@ -14089,14 +14137,28 @@ TEST_F(CApi, FinetuneRefusesAConfigurationItCannotRunAndTheProcessGoesOn) {
         {{{"lr_min", 1e-6}, {"decay_epochs", 1e-39}}, "give a learning rate schedule that is not finite"},
         // numbers are written with %g: std::to_string printed -1e-07 as -0.000000
         {{{"learning_rate", -1e-7}}, "was -1e-07"},
-        // an empty model path was named only by the load, as a model of no name; a directory as the model
-        // or as the corpus failed later with a message without the field (basic_filebuf::underflow)
+        // an empty model path was named only by the load, as a model of no name
         {{{"model_path", ""}}, "model_path is required"},
+        // a field of the wrong type is the configuration's fault too
+        {{{"epochs", "two"}}, "invalid training config"},
+    };
+    // a directory as the model or as the corpus failed later with a message without the field
+    // (basic_filebuf::underflow); the configuration is fine, the file system is not: JLLAMA_STATUS_ERROR
+    const std::vector<std::pair<json, std::string>> file_refusals = {
         {{{"model_path", std::filesystem::temp_directory_path().string()}}, "is no file"},
         {{{"training_text", nullptr}, {"training_file", std::filesystem::temp_directory_path().string()}},
          "training file"},
     };
+    // what the configuration itself refuses is JLLAMA_STATUS_INVALID_ARGUMENT, as for the quantizer's
+    // target, so that FFM throws IllegalArgumentException like TrainingParameters does over JNI (TODO T7)
     for (const auto &[changes, reason] : refusals) {
+        SCOPED_TRACE(changes.dump());
+        const auto [status, error] = finetune(changes);
+        EXPECT_EQ(status, JLLAMA_STATUS_INVALID_ARGUMENT);
+        EXPECT_NE(error.find(reason), std::string::npos) << error;
+        EXPECT_FALSE(std::filesystem::exists(out));
+    }
+    for (const auto &[changes, reason] : file_refusals) {
         SCOPED_TRACE(changes.dump());
         const auto [status, error] = finetune(changes);
         EXPECT_EQ(status, JLLAMA_STATUS_ERROR);
@@ -17249,7 +17311,16 @@ TEST(CApiRpc, APortOutOfRangeIsRefusedAndAServerThatNeverListenedIsAnError) {
         EXPECT_NE(std::string(jllama_last_error()).find(std::to_string(port)), std::string::npos)
             << jllama_last_error();
     }
-    EXPECT_EQ(jllama_rpc_server_serve("999.1.1.1", rpc_test_port(0), 1, nullptr, "CPU"), JLLAMA_STATUS_ERROR);
+    // ggml-rpc binds with inet_addr: a host name or a malformed address returned at once, as a server that never
+    // listened, where RpcServer refuses it as the caller's mistake (TODO R9)
+    for (const char *host : {"localhost", "999.1.1.1", "127.1", ""}) {
+        SCOPED_TRACE(host);
+        EXPECT_EQ(jllama_rpc_server_serve(host, rpc_test_port(0), 1, nullptr, "CPU"), JLLAMA_STATUS_INVALID_ARGUMENT);
+        EXPECT_NE(std::string(jllama_last_error()).find("not an IPv4 literal"), std::string::npos)
+            << jllama_last_error();
+    }
+    // a literal inet_addr cannot tell from its error value
+    EXPECT_EQ(jllama_rpc_server_serve("255.255.255.255", rpc_test_port(0), 1, nullptr, "CPU"), JLLAMA_STATUS_ERROR);
     EXPECT_NE(std::string(jllama_last_error()).find("did not listen"), std::string::npos) << jllama_last_error();
     // a port another socket listens on
     httplib::Server taken;

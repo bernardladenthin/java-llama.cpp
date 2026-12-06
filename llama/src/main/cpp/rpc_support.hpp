@@ -62,6 +62,35 @@ struct device_info {
     std::string backend;   // ggml_backend_reg_name() of its backend, for the integrated-GPU rule
 };
 
+// Whether `host` is a dotted IPv4 literal of four decimal parts of 0-255 (RpcServer.requireIpv4Literal):
+// ggml-rpc binds with inet_addr, so a host name returned from its serve function at once, as a server
+// that never listened (TODO R9).
+[[nodiscard]] inline bool is_ipv4_literal(const std::string &host) {
+    int parts = 0;
+    size_t i = 0;
+    while (i <= host.size()) {
+        size_t digits = 0;
+        int value = 0;
+        while (i < host.size() && host[i] >= '0' && host[i] <= '9' && digits < 4) {
+            value = value * 10 + (host[i] - '0');
+            ++digits;
+            ++i;
+        }
+        if (digits == 0 || digits > 3 || value > 255) {
+            return false;
+        }
+        ++parts;
+        if (i == host.size()) {
+            return parts == 4;
+        }
+        if (host[i] != '.' || parts == 4) {
+            return false;
+        }
+        ++i;
+    }
+    return false;
+}
+
 // Splits a comma-separated list and keeps empty entries out, so "a:1,,b:2" is two entries
 // (RpcServer's device-name list, the `--device` value built below).
 [[nodiscard]] inline std::vector<std::string> split_endpoints(const std::string &value) {
@@ -369,7 +398,8 @@ template <typename Fn> [[nodiscard]] Fn rpc_proc(const char *name) {
 // that with a nullptr since b12283). ggml-rpc answers an endpoint it registered before from its
 // cache, without contacting the server, so such an endpoint is asked for its device count
 // (patches/0015 puts that function into the proc-address table): a server that has gone away fails
-// the load now, instead of the first tensor upload aborting the process. The connect and the handshake
+// the load now, instead of the first tensor upload aborting the process, and so does one restarted
+// with fewer devices than were registered for it (TODO R7). The connect and the handshake
 // run outside registry_mutex, which every load takes to pin its devices: a server that accepts and
 // never answers held all of them until ggml-rpc gave up, which it did not before patches/0070 (TODO
 // R2). ggml-rpc serialises its own registrations; ggml_backend_register() ignores a reg it has.
@@ -380,10 +410,23 @@ inline void register_server(const std::string &endpoint) {
     const bool known = is_registered(endpoint);
     ggml_backend_reg_t reg =
         rpc_proc<decltype(&ggml_backend_rpc_add_server)>("ggml_backend_rpc_add_server")(endpoint.c_str());
-    if (reg == nullptr ||
-        (known && rpc_proc<uint32_t (*)(const char *)>("ggml_backend_rpc_get_device_count")(endpoint.c_str()) == 0)) {
+    const uint32_t served =
+        reg == nullptr || !known
+            ? 0
+            : rpc_proc<uint32_t (*)(const char *)>("ggml_backend_rpc_get_device_count")(endpoint.c_str());
+    if (reg == nullptr || (known && served == 0)) {
         throw std::invalid_argument("cannot reach RPC server " + endpoint +
                                     " (is an rpc-server / RpcServer listening there, and does it answer?)");
+    }
+    // ggml-rpc numbered the endpoint's devices when it first registered it, and ggml cannot unregister
+    // a device: a server restarted with fewer devices would be sent commands for an index it no longer
+    // has, which ends the process (RPC_STATUS_ASSERT, TODO R7). More devices leave the registered ones.
+    const size_t registered = known ? ggml_backend_reg_dev_count(reg) : 0;
+    if (known && served < registered) {
+        throw std::invalid_argument("RPC server " + endpoint + " serves " + std::to_string(served) +
+                                    " device(s), and " + std::to_string(registered) +
+                                    " were registered for it earlier in this process; ggml cannot unregister a "
+                                    "device, so start the server with its devices again or restart this process");
     }
     std::lock_guard<std::recursive_mutex> lock(registry_mutex());
     ggml_backend_register(reg);
@@ -558,5 +601,10 @@ void set_serve_hook_for_testing(void (*hook)());
 // for the serves in progress and before it waits for them, so a test can start the next serve
 // right there. nullptr clears it. Not exported; the C++ tests reach it, nothing else does.
 void set_stop_hook_for_testing(void (*hook)());
+
+// Test seam of jllama_rpc_server_serve(): called on the serving thread after it found no stop for it and
+// right before ggml's server starts (and clears ggml's stop flag when it binds), so a test can land a stop
+// in the one window where only its repetition ends the serve (TODO R9). nullptr clears it. Not exported.
+void set_start_hook_for_testing(void (*hook)());
 
 } // namespace jllama::rpc

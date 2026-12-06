@@ -24,11 +24,12 @@ if [ -z "$JOBS" ]; then
 fi
 
 # Fetch sccache when caching is requested but the runner/container doesn't ship it — the
-# dockcross cross-compile containers (manylinux/Android) and Linux hosts have no sccache,
-# while macOS installs it via brew in the workflow. Best-effort and inert-safe: any failure
-# leaves sccache absent, so the build just proceeds uncached. A static musl release exists for
-# both Linux arches we build on: x86_64 (the dockcross cross-compile hosts) and aarch64 (the
-# native ubuntu-24.04-arm runner); any other arch leaves SCCACHE_DL_ARCH empty and is skipped.
+# dockcross cross-compile containers (manylinux/Android), the Linux hosts and the macOS runners
+# have none. Best-effort and inert-safe: any failure leaves sccache absent, so the build just
+# proceeds uncached. A static musl release exists for both Linux arches we build on: x86_64 (the
+# dockcross cross-compile hosts) and aarch64 (the native ubuntu-24.04-arm runner), and an
+# aarch64-apple-darwin one for the macOS arm64 runners, which took an unpinned `brew install
+# sccache` until 2026-12-06 (TODO CI8); any other arch leaves SCCACHE_DL_ARCH empty and is skipped.
 #
 # SCCACHE_DL_VERSION is overridable per-job, so a container that crashes one sccache build can
 # try another without editing this script (the in-container panic that stalled phase 2 was on
@@ -40,27 +41,34 @@ case "$(uname -m)" in
   aarch64|arm64) SCCACHE_DL_ARCH="aarch64" ;;
   *)             SCCACHE_DL_ARCH="" ;;
 esac
+case "$(uname -s)" in
+  Linux)  SCCACHE_DL_TARGET="unknown-linux-musl" ;;
+  Darwin) SCCACHE_DL_TARGET="apple-darwin" ;;
+  *)      SCCACHE_DL_TARGET="" ;;
+esac
 if [ "${USE_CACHE:-true}" = "true" ] && [ -n "${SCCACHE_WEBDAV_TOKEN:-}${SCCACHE_GHA_ENABLED:-}" ] \
    && ! command -v sccache >/dev/null 2>&1 \
-   && [ "$(uname -s)" = "Linux" ] && [ -n "$SCCACHE_DL_ARCH" ]; then
-  SCCACHE_REL="sccache-v${SCCACHE_DL_VERSION}-${SCCACHE_DL_ARCH}-unknown-linux-musl"
+   && [ -n "$SCCACHE_DL_TARGET" ] && [ -n "$SCCACHE_DL_ARCH" ]; then
+  SCCACHE_REL="sccache-v${SCCACHE_DL_VERSION}-${SCCACHE_DL_ARCH}-${SCCACHE_DL_TARGET}"
   echo "build.sh: fetching ${SCCACHE_REL} (no sccache on PATH)..."
   # The archive's SHA-256, pinned here for the default version (the values mozilla/sccache
   # publishes next to the release assets); another SCCACHE_DL_VERSION brings its own through
   # SCCACHE_DL_SHA256, and without a known hash the fetch is refused rather than trusted.
-  case "${SCCACHE_DL_VERSION}-${SCCACHE_DL_ARCH}" in
-    0.20.0-x86_64)  SCCACHE_DL_SHA256="${SCCACHE_DL_SHA256:-c3c5db9cd7e3be12b7bab350d8fe8ae7dcfb7269d5432b269e0dffa1a87c6ed2}" ;;
-    0.20.0-aarch64) SCCACHE_DL_SHA256="${SCCACHE_DL_SHA256:-1bd78037804baeb9655f6baf8791f99c43388fae6d6b16944d3d93542fa5711a}" ;;
-    0.19.0-x86_64)  SCCACHE_DL_SHA256="${SCCACHE_DL_SHA256:-aa73c7270c997894038c0d8f0d297865f57569e1687883322bc431713d4bb9dd}" ;;
-    0.19.0-aarch64) SCCACHE_DL_SHA256="${SCCACHE_DL_SHA256:-3e47fc4a71b1ddd1b4294a0de9d34498922fdf41e3cd0bda5df3954e3d6deb9d}" ;;
-    *)              SCCACHE_DL_SHA256="${SCCACHE_DL_SHA256:-}" ;;
+  case "${SCCACHE_DL_VERSION}-${SCCACHE_DL_ARCH}-${SCCACHE_DL_TARGET}" in
+    0.20.0-x86_64-unknown-linux-musl)  SCCACHE_DL_SHA256="${SCCACHE_DL_SHA256:-c3c5db9cd7e3be12b7bab350d8fe8ae7dcfb7269d5432b269e0dffa1a87c6ed2}" ;;
+    0.20.0-aarch64-unknown-linux-musl) SCCACHE_DL_SHA256="${SCCACHE_DL_SHA256:-1bd78037804baeb9655f6baf8791f99c43388fae6d6b16944d3d93542fa5711a}" ;;
+    0.20.0-aarch64-apple-darwin)       SCCACHE_DL_SHA256="${SCCACHE_DL_SHA256:-da98c2072d7b62598ef575dde53f6c16ca2aa4c3fce486943ff965350c179b7b}" ;;
+    0.19.0-x86_64-unknown-linux-musl)  SCCACHE_DL_SHA256="${SCCACHE_DL_SHA256:-aa73c7270c997894038c0d8f0d297865f57569e1687883322bc431713d4bb9dd}" ;;
+    0.19.0-aarch64-unknown-linux-musl) SCCACHE_DL_SHA256="${SCCACHE_DL_SHA256:-3e47fc4a71b1ddd1b4294a0de9d34498922fdf41e3cd0bda5df3954e3d6deb9d}" ;;
+    *)                                 SCCACHE_DL_SHA256="${SCCACHE_DL_SHA256:-}" ;;
   esac
   if [ -z "$SCCACHE_DL_SHA256" ]; then
-    echo "build.sh: no SHA-256 known for sccache ${SCCACHE_DL_VERSION} on ${SCCACHE_DL_ARCH} (set SCCACHE_DL_SHA256); continuing without cache"
+    echo "build.sh: no SHA-256 known for sccache ${SCCACHE_DL_VERSION} on ${SCCACHE_DL_ARCH}-${SCCACHE_DL_TARGET} (set SCCACHE_DL_SHA256); continuing without cache"
   elif curl -fsSL --proto =https --proto-redir =https \
         "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_DL_VERSION}/${SCCACHE_REL}.tar.gz" \
         -o /tmp/sccache.tgz \
-     && echo "${SCCACHE_DL_SHA256}  /tmp/sccache.tgz" | sha256sum -c - \
+     && { if command -v sha256sum >/dev/null 2>&1; then sha256sum /tmp/sccache.tgz; else shasum -a 256 /tmp/sccache.tgz; fi; } \
+          | awk '{print $1}' | grep -qx "$SCCACHE_DL_SHA256" \
      && tar -xzf /tmp/sccache.tgz -C /tmp; then
     export PATH="/tmp/${SCCACHE_REL}:$PATH"
     echo "build.sh: sccache -> $(command -v sccache || echo 'still missing')"

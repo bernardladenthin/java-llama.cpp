@@ -32,8 +32,9 @@ env:
   # repositories, so it names its version itself).
   GRADLE_VERSION: '9.9.2'
   # The sccache/Depot compiler cache (CLAUDE.md, "CI build cache"). Inert without the token, which
-  # stays per build job (SCCACHE_WEBDAV_TOKEN): at workflow level it would reach every job,
-  # including those running third-party actions. A release build (a v* tag, which is what
+  # only the build step of a build job sees (SCCACHE_WEBDAV_TOKEN in the step's env; the job carries
+  # the non-secret SCCACHE_TOKEN_SET that gates its install step): at workflow or job level it would
+  # reach every step, the third-party actions of the job included (TODO CI7). A release build (a v* tag, which is what
   # publish-release ships) never uses it, whatever the dispatch input says: every object of a
   # release is compiled in the job that ships it, so the cache provider is not in the trust chain
   # of a release (TODO.md, delivery roadmap item 8). Snapshots and PR builds keep the cache.
@@ -707,7 +708,7 @@ jobs:
     # (build.sh); it is not set, and the wrapper forwards it into the container only because DOCKCROSS_ARGS
     # names it. The arch list equals the Windows CUDA job's (check-natives.py holds them together).
     env:
-      SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+      SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
       DOCKCROSS_ARGS: "-e SCCACHE_WEBDAV_ENDPOINT -e SCCACHE_WEBDAV_TOKEN -e USE_CACHE -e SCCACHE_WRAP_NVCC"
     steps:
       - name: Free up disk space
@@ -725,6 +726,8 @@ jobs:
       - name: Display CPU Info
         uses: bernardladenthin/actions/common/print-host-info@e7554f8d2e3f2e59dac55c5f6a7cb5be7b6d8606 # v1.2.3
       - name: Build libraries
+        env:
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         shell: bash
         run: |
           .github/dockcross/dockcross-manylinux_2_28-x64 .github/build_cuda_linux.sh "-DJLLAMA_MODULE_ONLY=ON -DOS_NAME=Linux -DOS_ARCH=x86_64"
@@ -751,7 +754,7 @@ jobs:
     # DEPOT_TOKEN (fork PRs) or with use_cache=false, and a crashing sccache still falls back to a
     # green uncached build via the build.sh probe.
     env:
-      SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+      SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
       DOCKCROSS_ARGS: "-e SCCACHE_WEBDAV_ENDPOINT -e SCCACHE_WEBDAV_TOKEN -e USE_CACHE"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -764,6 +767,8 @@ jobs:
       - name: Display CPU Info
         uses: bernardladenthin/actions/common/print-host-info@e7554f8d2e3f2e59dac55c5f6a7cb5be7b6d8606 # v1.2.3
       - name: Build libraries
+        env:
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         shell: bash
         run: |
           .github/dockcross/dockcross-manylinux_2_28-x64 .github/build.sh "-DOS_NAME=Linux -DOS_ARCH=x86_64 -DJLLAMA_BACKEND_DL=ON"
@@ -878,7 +883,7 @@ jobs:
     # required check that pinned "Build and Test Linux aarch64".
     runs-on: ubuntu-24.04-arm
     env:
-      SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+      SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
       MANYLINUX_ARGS: "-e SCCACHE_WEBDAV_ENDPOINT -e SCCACHE_WEBDAV_TOKEN -e USE_CACHE"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -891,6 +896,8 @@ jobs:
       - name: Display CPU Info
         uses: bernardladenthin/actions/common/print-host-info@e7554f8d2e3f2e59dac55c5f6a7cb5be7b6d8606 # v1.2.3
       - name: Build libraries
+        env:
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         shell: bash
         run: |
           .github/manylinux/manylinux_2_28-aarch64 .github/build.sh "-DOS_NAME=Linux -DOS_ARCH=aarch64 -DJLLAMA_BACKEND_DL=ON"
@@ -924,7 +931,7 @@ jobs:
     # Pinned to ubuntu-24.04: the toolchain names its clang-18.
     runs-on: ubuntu-24.04
     env:
-      SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+      SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Display CPU Info
@@ -957,6 +964,7 @@ jobs:
       - name: Build libraries (cross-compile s390x)
         shell: bash
         env:
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
           # c_abi's matmul check (llama/src/test/c/kquant_matmul.h) fails unless the CPU module ggml
           # loads under qemu reports VXE: without it ggml would take the scalar z13 module, and the
           # check of the vector kernels would pass on scalar code
@@ -1005,7 +1013,7 @@ jobs:
     # self-fetches sccache; the probe guards it (a miss just builds uncached).
     runs-on: ubuntu-24.04
     env:
-      SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+      SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Download shared WebUI assets
@@ -1023,6 +1031,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libvulkan-dev glslc glslang-tools spirv-headers
       - name: Build libraries
+        env:
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         shell: bash
         run: |
           .github/build.sh "-DJLLAMA_MODULE_ONLY=ON -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DOS_NAME=Linux -DOS_ARCH=x86_64"
@@ -1042,7 +1052,7 @@ jobs:
     # to match the aarch64 CPU job. Ships as the vulkan-linux-aarch64 natives jar.
     runs-on: ubuntu-24.04-arm
     env:
-      SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+      SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Download shared WebUI assets
@@ -1062,6 +1072,8 @@ jobs:
           echo "CC=gcc-14" >> "$GITHUB_ENV"
           echo "CXX=g++-14" >> "$GITHUB_ENV"
       - name: Build libraries
+        env:
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         shell: bash
         run: |
           .github/build.sh "-DJLLAMA_MODULE_ONLY=ON -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DOS_NAME=Linux -DOS_ARCH=aarch64"
@@ -1085,7 +1097,7 @@ jobs:
     # (job 1); the build.sh probe makes it safe to enable without a separate verification run.
     # Inert without DEPOT_TOKEN (fork PRs) or use_cache=false.
     env:
-      SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+      SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
       DOCKCROSS_ARGS: "-e SCCACHE_WEBDAV_ENDPOINT -e SCCACHE_WEBDAV_TOKEN -e USE_CACHE"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1098,6 +1110,8 @@ jobs:
       - name: Display CPU Info
         uses: bernardladenthin/actions/common/print-host-info@e7554f8d2e3f2e59dac55c5f6a7cb5be7b6d8606 # v1.2.3
       - name: Build libraries
+        env:
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         shell: bash
         run: |
           .github/dockcross/dockcross-android-arm64 .github/build.sh "-DJLLAMA_BACKEND_DL=ON -DOS_NAME=Linux-Android -DOS_ARCH=aarch64"
@@ -1117,7 +1131,7 @@ jobs:
     # and shipped as the cpu-android-x86-64 natives jar. Same dockcross + sccache steady-state env as the arm64 job; the wrapper
     # pins the same image tag. Fail-loud and in the package/publish needs graphs.
     env:
-      SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+      SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
       DOCKCROSS_ARGS: "-e SCCACHE_WEBDAV_ENDPOINT -e SCCACHE_WEBDAV_TOKEN -e USE_CACHE"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1128,6 +1142,8 @@ jobs:
           name: webui-generated
           path: ${{ github.workspace }}/llama/webui-generated/
       - name: Build libraries
+        env:
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         shell: bash
         run: |
           .github/dockcross/dockcross-android-x86_64 .github/build.sh "-DJLLAMA_BACKEND_DL=ON -DOS_NAME=Linux-Android -DOS_ARCH=x86_64"
@@ -1150,7 +1166,7 @@ jobs:
     # build.sh (which owns the sccache probe + launcher). Same steady-state env as the other
     # dockcross jobs. Inert without DEPOT_TOKEN (fork PRs) or use_cache=false.
     env:
-      SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+      SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
       DOCKCROSS_ARGS: "-e SCCACHE_WEBDAV_ENDPOINT -e SCCACHE_WEBDAV_TOKEN -e USE_CACHE"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1161,6 +1177,8 @@ jobs:
           name: webui-generated
           path: ${{ github.workspace }}/llama/webui-generated/
       - name: Build libraries
+        env:
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         shell: bash
         run: |
           .github/dockcross/dockcross-android-arm64 .github/build_opencl_android.sh "-DJLLAMA_MODULE_ONLY=ON -DOS_NAME=Linux-Android -DOS_ARCH=aarch64 -DGGML_OPENCL=ON -DGGML_OPENCL_EMBED_KERNELS=ON -DGGML_OPENCL_USE_ADRENO_KERNELS=ON"
@@ -1249,66 +1267,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Consume full unzip output: grep -q can SIGPIPE unzip under pipefail.
           VERSION=$(mvn -q -DforceStdout help:evaluate -Dexpression=project.version | tail -n1)
           for flavor in llama-android llama-android-opencl; do
-            AAR="llama-android/build/aar/${flavor}-${VERSION}.aar"
-            echo "== validating $AAR"
-            test -f "$AAR"
-            # The CPU AAR is multi-ABI (arm64 devices + x86_64 emulators/devices) and modular: the
-            # library, ggml's two shared libraries, the CPU modules and ggml-rpc per ABI. The OpenCL
-            # flavor stays arm64-only (Adreno is Qualcomm ARM hardware) and holds ONLY its module --
-            # it is additive to the CPU AAR, which its POM depends on.
-            ABIS="arm64-v8a"
-            LIBS="libggml-opencl.so"
-            if [ "$flavor" = "llama-android" ]; then ABIS="arm64-v8a x86_64"; LIBS="libjllama.so libggml.so libggml-base.so libggml-rpc.so"; fi
-            ENTRIES="AndroidManifest.xml classes.jar proguard.txt R.txt"
-            for abi in $ABIS; do for lib in $LIBS; do ENTRIES="$ENTRIES jni/$abi/$lib"; done; done
-            for entry in $ENTRIES; do
-              unzip -l "$AAR" | grep "${entry}$" > /dev/null || { echo "::error::$AAR is missing $entry"; exit 1; }
-            done
-            if [ "$flavor" = "llama-android" ]; then
-              for abi in $ABIS; do
-                n="$(unzip -l "$AAR" | grep -c "jni/$abi/libggml-cpu-.*\.so$" || true)"
-                [ "$n" -ge 1 ] || { echo "::error::$AAR has no CPU backend module under jni/$abi/"; exit 1; }
-                echo "$AAR: $n CPU module(s) for $abi"
-              done
-            else
-              if unzip -l "$AAR" | grep "jni/.*/libjllama.so$" > /dev/null; then
-                echo "::error::$AAR carries a second libjllama.so -- the OpenCL AAR must hold its module only"; exit 1
-              fi
-            fi
-            unzip -p "$AAR" AndroidManifest.xml | grep 'android:minSdkVersion="28"' > /dev/null \
-              || { echo "::error::$AAR manifest lost minSdkVersion 28"; exit 1; }
-            # Both AARs merge into the OpenCL consumer. AGP requires unique library
-            # namespaces, including for native-only add-ons with an empty classes.jar.
-            MANIFEST_PACKAGE="net.ladenthin.llama.android"
-            if [ "$flavor" = "llama-android-opencl" ]; then MANIFEST_PACKAGE="$MANIFEST_PACKAGE.opencl"; fi
-            unzip -p "$AAR" AndroidManifest.xml | grep -F "package=\"$MANIFEST_PACKAGE\"" > /dev/null \
-              || { echo "::error::$AAR manifest has the wrong namespace (expected $MANIFEST_PACKAGE)"; exit 1; }
-            unzip -p "$AAR" classes.jar > /tmp/aar-classes.jar
-            if [ "$flavor" = "llama-android" ]; then
-              unzip -l /tmp/aar-classes.jar | grep "net/ladenthin/llama/LlamaModel.class" > /dev/null \
-                || { echo "::error::$AAR classes.jar lost LlamaModel"; exit 1; }
-              # the AAR's own class: video input through the platform's MediaMetadataRetriever
-              unzip -l /tmp/aar-classes.jar | grep "net/ladenthin/llama/android/MediaRetrieverVideoDecoder.class" > /dev/null \
-                || { echo "::error::$AAR classes.jar lacks MediaRetrieverVideoDecoder"; exit 1; }
-            elif unzip -Z -1 /tmp/aar-classes.jar | grep '\.class$' > /dev/null; then
-              echo "::error::$AAR duplicates Java classes from its CPU AAR dependency"; exit 1
-            fi
-            # The license texts of the code in its .so files (llama/legal/natives/), at a path of its own.
-            unzip -l /tmp/aar-classes.jar | grep "META-INF/third-party/$flavor/natives/llama.cpp/LICENSE" > /dev/null \
-              || { echo "::error::$AAR classes.jar lacks the natives license texts (llama/legal/natives)"; exit 1; }
-            if unzip -l /tmp/aar-classes.jar | grep -E "module-info\.class|net/ladenthin/llama/(Linux|Mac|Windows)/" > /dev/null; then
-              echo "::error::$AAR classes.jar carries module-info or desktop native resources"; exit 1
-            fi
-            # The libraries themselves (bionic-only DT_NEEDED + libOpenCL.so for the OpenCL
-            # flavour, every LOAD segment 16 KB aligned for Google Play) are checked on the staged
-            # tree below, by the same allowlists the package job applies to every natives jar.
-            LIB="$([ "$flavor" = llama-android ] && echo libjllama.so || echo libggml-opencl.so)"
-            cmp -s <(unzip -p "$AAR" "jni/arm64-v8a/$LIB") \
-              "llama-android/natives/$([ "$flavor" = llama-android ] && echo cpu || echo opencl)/arm64-v8a/$LIB" \
-              || { echo "::error::$AAR jni/arm64-v8a/$LIB is not the staged library"; exit 1; }
+            .github/validate-aar.sh "llama-android/build/aar/${flavor}-${VERSION}.aar" "$flavor" llama-android/natives
           done
       - name: Android libraries -- dependency allowlist + 16 KB page alignment (buildcheck/nativedeps.py)
         run: python3 .github/verify-native-deps.py stage
@@ -1711,7 +1672,7 @@ jobs:
     runs-on: macos-15
     env:
       BUILD_JOBS: 2
-      SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+      SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Download shared WebUI assets
@@ -1726,11 +1687,9 @@ jobs:
           java-version-file: .java-version
       - name: Display CPU Info
         uses: bernardladenthin/actions/common/print-host-info@e7554f8d2e3f2e59dac55c5f6a7cb5be7b6d8606 # v1.2.3
-      - name: Install sccache (shared compiler cache)
-        if: env.USE_CACHE == 'true' && env.SCCACHE_WEBDAV_TOKEN != ''
-        continue-on-error: true
-        run: brew install sccache
       - name: Build libraries
+        env:
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         shell: bash
         run: |
           mvn --no-transfer-progress -f llama/pom.xml compile
@@ -1750,7 +1709,7 @@ jobs:
     runs-on: macos-26
     env:
       BUILD_JOBS: 2
-      SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+      SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Download shared WebUI assets
@@ -1765,11 +1724,9 @@ jobs:
           java-version-file: .java-version
       - name: Display CPU Info
         uses: bernardladenthin/actions/common/print-host-info@e7554f8d2e3f2e59dac55c5f6a7cb5be7b6d8606 # v1.2.3
-      - name: Install sccache (shared compiler cache)
-        if: env.USE_CACHE == 'true' && env.SCCACHE_WEBDAV_TOKEN != ''
-        continue-on-error: true
-        run: brew install sccache
       - name: Build libraries
+        env:
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         shell: bash
         run: |
           mvn --no-transfer-progress -f llama/pom.xml compile
@@ -1849,7 +1806,7 @@ jobs:
     # -Xclang runtime flags sccache refuses on these plain-clang TUs (CLAUDE.md, "sccache on every
     # Windows Ninja job").
     env:
-      SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+      SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Download shared WebUI assets
@@ -1865,7 +1822,7 @@ jobs:
       - name: Display CPU Info
         uses: bernardladenthin/actions/common/print-host-info@e7554f8d2e3f2e59dac55c5f6a7cb5be7b6d8606 # v1.2.3
       - name: Install sccache (shared compiler cache)
-        if: env.USE_CACHE == 'true' && env.SCCACHE_WEBDAV_TOKEN != ''
+        if: env.USE_CACHE == 'true' && env.SCCACHE_TOKEN_SET == 'true'
         continue-on-error: true
         uses: ./.github/actions/install-sccache-windows
       # LLVM 22.1.8 from Chocolatey, the toolchain upstream's windows-cpu release job builds the same
@@ -1883,6 +1840,8 @@ jobs:
       # `clang --version` first, and it must be the release above: clang 22+ makes patches/0017's
       # compiler half an error.
       - name: Build libraries
+        env:
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         shell: cmd
         timeout-minutes: 90
         run: |
@@ -1925,7 +1884,7 @@ jobs:
     # self-contained with no libomp dependency to ship. The x86_64/x86 jobs keep OpenMP (MSVC vcomp).
     runs-on: windows-11-arm
     env:
-      SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+      SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Display CPU Info
@@ -1941,10 +1900,12 @@ jobs:
         with:
           arch: arm64
       - name: Install sccache (shared compiler cache)
-        if: env.USE_CACHE == 'true' && env.SCCACHE_WEBDAV_TOKEN != ''
+        if: env.USE_CACHE == 'true' && env.SCCACHE_TOKEN_SET == 'true'
         continue-on-error: true
         uses: ./.github/actions/install-sccache-windows
       - name: Build libraries
+        env:
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         shell: cmd
         # No mvn compile needed: the JNI header (jllama.h) is committed and the native build
         # uses the bundled JNI headers in .github/include, and OS_NAME/OS_ARCH are passed
@@ -1982,7 +1943,7 @@ jobs:
       # takes the newest 13.5.x manifest the redist index lists (the run prints which). 13.5.0 is
       # what the first run with 13.5 took (42783058488, 2026-11-10).
       CUDA_REDIST_MANIFEST: "13.5.0"
-      SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+      SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Download shared WebUI assets
@@ -2062,10 +2023,12 @@ jobs:
           "CUDA_PATH=$cuda" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "CUDA_PATH_V13_5=$cuda" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Install sccache (shared compiler cache)
-        if: env.USE_CACHE == 'true' && env.SCCACHE_WEBDAV_TOKEN != ''
+        if: env.USE_CACHE == 'true' && env.SCCACHE_TOKEN_SET == 'true'
         continue-on-error: true
         uses: ./.github/actions/install-sccache-windows
       - name: Build libraries
+        env:
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         shell: cmd
         # GPU jobs build the artifact only — no -DBUILD_TESTING / ctest. The C++ unit
         # suite is CPU-only and fully covered by the `C++ Tests` job + the CPU Windows
@@ -2093,7 +2056,7 @@ jobs:
     needs: [startgate, build-webui]
     runs-on: windows-2025-vs2026
     env:
-      SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+      SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Download shared WebUI assets
@@ -2112,10 +2075,12 @@ jobs:
           vulkan_version: 1.4.357.0
           cache: true
       - name: Install sccache (shared compiler cache)
-        if: env.USE_CACHE == 'true' && env.SCCACHE_WEBDAV_TOKEN != ''
+        if: env.USE_CACHE == 'true' && env.SCCACHE_TOKEN_SET == 'true'
         continue-on-error: true
         uses: ./.github/actions/install-sccache-windows
       - name: Build libraries
+        env:
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         shell: cmd
         # Build the artifact only (see the CUDA job's note: GPU-less runner can't run a
         # GPU-linked jllama_test; the C++ unit suite is covered by the CPU jobs).
@@ -2134,7 +2099,7 @@ jobs:
     needs: [startgate, build-webui]
     runs-on: windows-2025-vs2026
     env:
-      SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+      SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Download shared WebUI assets
@@ -2148,10 +2113,12 @@ jobs:
         with:
           arch: x64
       - name: Install sccache (shared compiler cache)
-        if: env.USE_CACHE == 'true' && env.SCCACHE_WEBDAV_TOKEN != ''
+        if: env.USE_CACHE == 'true' && env.SCCACHE_TOKEN_SET == 'true'
         continue-on-error: true
         uses: ./.github/actions/install-sccache-windows
       - name: Build libraries
+        env:
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         shell: cmd
         # Build the artifact only (see the CUDA job's note: GPU-less runner can't run a
         # GPU-linked jllama_test; the C++ unit suite is covered by the CPU jobs).
@@ -2181,7 +2148,7 @@ jobs:
     needs: [startgate, build-webui]
     runs-on: ubuntu-24.04
     env:
-      SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+      SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
     steps:
       - name: Free up disk space
         # The TheRock wheels unpack to several GB; upstream's ubuntu-rocm job frees the runner
@@ -2222,6 +2189,8 @@ jobs:
           echo "$(rocm-sdk path --bin)" >> "$GITHUB_PATH"
           echo "$RUNNER_TEMP/rocm-venv/bin" >> "$GITHUB_PATH"
       - name: Build libraries
+        env:
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         shell: bash
         # Native CMake HIP language (upstream's form): the HIP compiler is ROCm's clang, the C/C++
         # TUs stay on the runner's gcc. The target list is every Linux target TheRock builds
@@ -2254,7 +2223,7 @@ jobs:
     # reason (it drives ROCm's own clang and relies on the older MSVC STL).
     runs-on: windows-2022
     env:
-      SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+      SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Download shared WebUI assets
@@ -2295,10 +2264,12 @@ jobs:
           (rocm-sdk path --bin).Trim() | Out-File -FilePath $env:GITHUB_PATH -Append
           "C:\TheRock\build\.venv\Scripts" | Out-File -FilePath $env:GITHUB_PATH -Append
       - name: Install sccache (shared compiler cache)
-        if: env.USE_CACHE == 'true' && env.SCCACHE_WEBDAV_TOKEN != ''
+        if: env.USE_CACHE == 'true' && env.SCCACHE_TOKEN_SET == 'true'
         continue-on-error: true
         uses: ./.github/actions/install-sccache-windows
       - name: Build libraries
+        env:
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         shell: cmd
         # Upstream's compiler wiring for TheRock (clang under lib\llvm\bin, not bin\);
         # -Wno-error=incompatible-pointer-types is upstream's too. Targets: every Windows target
@@ -2325,7 +2296,7 @@ jobs:
     # Pinned to 24.04 like upstream's ubuntu-24-sycl: the Level Zero debs below are the u24.04 ones.
     runs-on: ubuntu-24.04
     env:
-      SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+      SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
       # KEEP IN SYNC WITH UPSTREAM (release.yml, ubuntu-24-sycl): installer URLs and the Level Zero
       # release; see the install steps below.
       ONEAPI_DLE_URL: https://registrationcenter-download.intel.com/akdlm/IRC_NAS/aef232d2-aac5-4cd6-bceb-911019bbb6a8/intel-deep-learning-essentials-2026.2.0.640_offline.sh
@@ -2396,6 +2367,8 @@ jobs:
           wget -nv "https://github.com/oneapi-src/level-zero/releases/download/v${LEVEL_ZERO_VERSION}/libze-dev_${LEVEL_ZERO_VERSION}%2B${LEVEL_ZERO_UBUNTU_VERSION}_amd64.deb" -O libze-dev.deb
           sudo apt-get install -y ./libze1.deb ./libze-dev.deb
       - name: Build libraries
+        env:
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         shell: bash
         run: |
           source /opt/intel/oneapi/setvars.sh
@@ -2450,7 +2423,7 @@ jobs:
     needs: [startgate, build-webui]
     runs-on: windows-2025-vs2026
     env:
-      SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+      SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
       # KEEP IN SYNC WITH UPSTREAM (release.yml, windows-sycl): see the install step below.
       ONEAPI_DLE_URL: https://registrationcenter-download.intel.com/akdlm/IRC_NAS/b177a006-5cd9-4cb2-807f-8199cc73d53c/intel-deep-learning-essentials-2026.2.0.638_offline.exe
       ONEAPI_ONEDNN_URL: https://registrationcenter-download.intel.com/akdlm/IRC_NAS/8f905666-c85c-43fb-9bd0-2618c7ecd33b/intel-onednn-2026.1.0.622_offline.exe
@@ -2509,10 +2482,12 @@ jobs:
           Expand-Archive -Path "$env:RUNNER_TEMP\level-zero-win-sdk.zip" -DestinationPath "C:/level-zero-sdk" -Force
           "LEVEL_ZERO_V1_SDK_PATH=C:/level-zero-sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
       - name: Install sccache (shared compiler cache)
-        if: env.USE_CACHE == 'true' && env.SCCACHE_WEBDAV_TOKEN != ''
+        if: env.USE_CACHE == 'true' && env.SCCACHE_TOKEN_SET == 'true'
         continue-on-error: true
         uses: ./.github/actions/install-sccache-windows
       - name: Build libraries
+        env:
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         shell: cmd
         run: |
           call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
@@ -2534,7 +2509,7 @@ jobs:
     # OpenCL headers + ICD loader before delegating to build.bat.
     runs-on: windows-11-arm
     env:
-      SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+      SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Download shared WebUI assets
@@ -2548,10 +2523,12 @@ jobs:
         with:
           arch: arm64
       - name: Install sccache (shared compiler cache)
-        if: env.USE_CACHE == 'true' && env.SCCACHE_WEBDAV_TOKEN != ''
+        if: env.USE_CACHE == 'true' && env.SCCACHE_TOKEN_SET == 'true'
         continue-on-error: true
         uses: ./.github/actions/install-sccache-windows
       - name: Build libraries
+        env:
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         shell: cmd
         run: |
           .github\build_opencl_windows.bat -G "Ninja Multi-Config" -DJLLAMA_MODULE_ONLY=ON -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DGGML_OPENMP=OFF -DGGML_OPENCL=ON -DGGML_OPENCL_EMBED_KERNELS=ON -DGGML_OPENCL_USE_ADRENO_KERNELS=ON -DOS_NAME=Windows -DOS_ARCH=aarch64
@@ -2575,7 +2552,7 @@ jobs:
     # emulation. Build-only like every GPU job (no GPU on the runner).
     runs-on: windows-11-arm
     env:
-      SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+      SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
       VULKAN_VERSION: 1.4.357.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -2614,10 +2591,12 @@ jobs:
           Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\$env:VULKAN_VERSION"
           Add-Content $env:GITHUB_PATH "C:\VulkanSDK\$env:VULKAN_VERSION\bin"
       - name: Install sccache (shared compiler cache)
-        if: env.USE_CACHE == 'true' && env.SCCACHE_WEBDAV_TOKEN != ''
+        if: env.USE_CACHE == 'true' && env.SCCACHE_TOKEN_SET == 'true'
         continue-on-error: true
         uses: ./.github/actions/install-sccache-windows
       - name: Build libraries
+        env:
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         shell: cmd
         # Build the artifact only (see the CUDA job's note: GPU-less runner can't run a
         # GPU-linked jllama_test; the C++ unit suite is covered by the CPU jobs).
@@ -2636,7 +2615,7 @@ jobs:
     needs: [startgate, build-webui]
     runs-on: ubuntu-24.04
     env:
-      SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+      SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Download shared WebUI assets
@@ -2676,6 +2655,8 @@ jobs:
           sudo tar -xzf "$RUNNER_TEMP/openvino.tgz" --strip-components=1 -C /opt/intel/openvino
           echo "OpenVINO_DIR=/opt/intel/openvino/runtime/cmake" >> "$GITHUB_ENV"
       - name: Build libraries
+        env:
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         shell: bash
         run: |
           source /opt/intel/openvino/setupvars.sh || true
@@ -2693,7 +2674,7 @@ jobs:
     needs: [startgate, build-webui]
     runs-on: windows-2025-vs2026
     env:
-      SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+      SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Download shared WebUI assets
@@ -2736,10 +2717,12 @@ jobs:
           $root = (Get-ChildItem "C:\openvino" -Directory | Select-Object -First 1).FullName
           "OpenVINO_DIR=$root\runtime\cmake" | Out-File -FilePath $env:GITHUB_ENV -Append
       - name: Install sccache (shared compiler cache)
-        if: env.USE_CACHE == 'true' && env.SCCACHE_WEBDAV_TOKEN != ''
+        if: env.USE_CACHE == 'true' && env.SCCACHE_TOKEN_SET == 'true'
         continue-on-error: true
         uses: ./.github/actions/install-sccache-windows
       - name: Build libraries
+        env:
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         shell: cmd
         # vcpkg toolchain file wires in the OpenCL (incl. cl2.hpp) that ggml-openvino needs.
         # VCPKG_APPLOCAL_DEPS=OFF: vcpkg otherwise copies its OpenCL.dll next to the linked
@@ -2810,7 +2793,7 @@ jobs:
     # moved to the CPU-variant build, whose CPU backend is a module jllama_test cannot link.
     runs-on: ubuntu-24.04-arm
     env:
-      SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+      SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -2829,6 +2812,8 @@ jobs:
       # test_moe_repack cases (llama/patches/0022) skipped here; dotprod selects the q4_0_4x4 and
       # q4_K_8x4 kernels, the ones an N1-class server runs (the shipped jar's armv8.2 modules)
       - name: Build libraries
+        env:
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         run: |
           .github/build.sh "-DOS_NAME=Linux -DOS_ARCH=aarch64 -DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16 -DBUILD_TESTING=ON"
       - name: Verify llama.cpp patches are applied
@@ -2851,7 +2836,7 @@ jobs:
     # Until 6.1.0 the suite rode along in build-linux-s390x, whose library was static then.
     runs-on: ubuntu-24.04
     env:
-      SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+      SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Display CPU Info
@@ -2869,6 +2854,8 @@ jobs:
           .github/manylinux/manylinux_2_28-s390x-sysroot "$RUNNER_TEMP/s390x-sysroot"
           echo "JLLAMA_S390X_SYSROOT=$RUNNER_TEMP/s390x-sysroot" >> "$GITHUB_ENV"
       - name: Build libraries (cross-compile s390x)
+        env:
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         shell: bash
         run: |
           .github/build.sh "-DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DBUILD_TESTING=ON -DCMAKE_TOOLCHAIN_FILE=$GITHUB_WORKSPACE/.github/manylinux/s390x-toolchain.cmake -DOS_NAME=Linux -DOS_ARCH=s390x"
@@ -2949,7 +2936,7 @@ jobs:
     runs-on: macos-15
     env:
       BUILD_JOBS: 2
-      SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+      SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Download shared WebUI assets
@@ -2964,11 +2951,9 @@ jobs:
           java-version-file: .java-version
       - name: Display CPU Info
         uses: bernardladenthin/actions/common/print-host-info@e7554f8d2e3f2e59dac55c5f6a7cb5be7b6d8606 # v1.2.3
-      - name: Install sccache (shared compiler cache)
-        if: env.USE_CACHE == 'true' && env.SCCACHE_WEBDAV_TOKEN != ''
-        continue-on-error: true
-        run: brew install sccache
       - name: Build libraries
+        env:
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         shell: bash
         run: |
           mvn --no-transfer-progress -f llama/pom.xml compile
@@ -3987,6 +3972,23 @@ jobs:
           MAVEN_GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
           MAVEN_GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
+      # Gradle builds the AARs again here; package-android-aar validated its own build, not these files
+      # (TODO CI6): the AARs and poms that go to Central are held to the same checks.
+      - name: Validate the staged Android AARs and their poms
+        shell: bash
+        run: |
+          set -euo pipefail
+          for flavor in llama-android llama-android-opencl; do
+            dir="llama-android/build/staging-repo/net/ladenthin/${flavor}"
+            mapfile -t aars < <(find "$dir" -name "${flavor}-*.aar" | sort)
+            mapfile -t poms < <(find "$dir" -name "${flavor}-*.pom" | sort)
+            [ "${#aars[@]}" -eq 1 ] || { echo "::error::expected one staged ${flavor} AAR, found ${#aars[@]}: ${aars[*]-}"; exit 1; }
+            [ "${#poms[@]}" -eq 1 ] || { echo "::error::expected one staged ${flavor} pom, found ${#poms[@]}: ${poms[*]-}"; exit 1; }
+            .github/validate-aar.sh "${aars[0]}" "$flavor" llama-android/natives
+            python3 .github/verify-aar-poms.py . "${poms[0]}"
+          done
+          # the libraries themselves: verify-native-deps.py ran over llama/src/main/natives above, the
+          # tree the staged natives were copied from, and validate-aar.sh holds each AAR to that copy
       - name: Finalize and secure the signed publication
         id: finalize
         uses: bernardladenthin/actions/java/finalize-publication@e7554f8d2e3f2e59dac55c5f6a7cb5be7b6d8606 # v1.2.3
@@ -4112,6 +4114,23 @@ jobs:
           MAVEN_GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
           MAVEN_GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
+      # Gradle builds the AARs again here; package-android-aar validated its own build, not these files
+      # (TODO CI6): the AARs and poms that go to Central are held to the same checks.
+      - name: Validate the staged Android AARs and their poms
+        shell: bash
+        run: |
+          set -euo pipefail
+          for flavor in llama-android llama-android-opencl; do
+            dir="llama-android/build/staging-repo/net/ladenthin/${flavor}"
+            mapfile -t aars < <(find "$dir" -name "${flavor}-*.aar" | sort)
+            mapfile -t poms < <(find "$dir" -name "${flavor}-*.pom" | sort)
+            [ "${#aars[@]}" -eq 1 ] || { echo "::error::expected one staged ${flavor} AAR, found ${#aars[@]}: ${aars[*]-}"; exit 1; }
+            [ "${#poms[@]}" -eq 1 ] || { echo "::error::expected one staged ${flavor} pom, found ${#poms[@]}: ${poms[*]-}"; exit 1; }
+            .github/validate-aar.sh "${aars[0]}" "$flavor" llama-android/natives
+            python3 .github/verify-aar-poms.py . "${poms[0]}"
+          done
+          # the libraries themselves: verify-native-deps.py ran over llama/src/main/natives above, the
+          # tree the staged natives were copied from, and validate-aar.sh holds each AAR to that copy
       - name: Finalize and secure the signed publication
         id: finalize
         uses: bernardladenthin/actions/java/finalize-publication@e7554f8d2e3f2e59dac55c5f6a7cb5be7b6d8606 # v1.2.3
