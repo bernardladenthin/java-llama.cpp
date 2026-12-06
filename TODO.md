@@ -422,8 +422,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 
 #### DC -- Patch drop-checks vs upstream (agent 35)
 
-- [ ] **DC1** doc medium: 0006 drop-check "none of this is upstream's yet" false: upstream has llama_server(params, argc, argv) and llama_server_terminate() since b9927 (#24948); applied literally it says drop -> loses mutex/reset (the SIGSEGV), resolve_model=true, GC start, backend/NUMA init, skipped flush. Rewrite header + CLAUDE.md row with the real criterion.
-- [ ] **DC2** doc/test-gap medium: 0035 on Windows: read_raw throws past EOF since b12232 (#26014) -> patch branch dead on Windows; header/CLAUDE.md "POSIX and Windows alike / red on every platform" wrong. Audit detail: new drop criterion -- once POSIX reads past the end throw too.
 - [ ] **DC8** test-gap low: --log-prompts-dir narrow paths on Windows (arg.cpp:4020, server-context.cpp:5320) not in 0039.
 
 #### MM -- Multimodal + video decoder (agent 36)
@@ -462,7 +460,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **CC2** bug low-medium: rpc_proc (jllama_api.cpp:853,868,916) and cpu_proc (jllama_engine.cpp:1321-1338) read ggml's backend registry without registry_mutex; RpcServer.awaitListening polls every 10 ms while a --rpc load pushes. Cache the proc addresses / lock.
 - [ ] **CC3** bug low: first TTS/trainer fit scope saves ggml's default logger; a concurrent first LlamaModel load installs the keeping logger; the scope end restores default -> reasons lost for good, llama lines bypass common_log. Install in load_backend_modules / before every fit, or 0041 setter (also Lg9).
 - [ ] **CC4** test-gap: the CApiLoadErrors flake cause not found (traced, 37 pinned iterations); join with a deadline, print counts, TIMEOUT property in gtest_discover_tests.
-- [ ] **CC5** doc: rpc_support.hpp:337-340 "Takes no lock" while holding registry_mutex across connects.
 - [ ] **CC6** nit: wake_server writes jctx->vocab from every thread (formal data race, TSan).
 
 #### WN -- Windows code paths (agent 33)
@@ -470,7 +467,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **WN1** perf bug: Windows arm64 CPU jar built for plain ARMv8.0 (GGML_NATIVE off, no GGML_CPU_ARM_ARCH; clang-cl defines NEON only): no DOTPROD/FP16/I8MM (publish.yml:1919, :2905). Measured in run 45555863304's log; Graviton armv8.0_1 116.6/43.3 vs armv8.2_2 271.4/61.6. Pass -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16 to both jobs (test_moe_repack stops skipping).
 - [ ] **WN2** process: no Windows toolchain compiled the last 63 commits (last Windows build at 83946437); dispatch Publish before release.
 - [ ] **WN3** bug Windows: every load's common_init() sets the console to UTF-8 (SetConsoleOutputCP/SetConsoleCP), outliving the JVM; Java keeps the start code page. Skip common_init (check-common-init pins it) or save/restore, or document.
-- [ ] **WN4** doc: c-api.md:132-134 jllama.lib / LoadLibrary advice fails (imports ggml-base/ggml/llama/mtmd resolved from exe dir/PATH). Document PATH / LoadLibraryExW flags / preload order.
 - [ ] **WN5** test-gap: the OOM guards of 0050/0051 run only on Linux; Windows Job Object memory limit in the death-test child.
 - [ ] **WN6** test-gap: generator and tests pass .string() (ANSI) paths to UTF-8 APIs (~20 sites); %TEMP% under a non-ASCII user name breaks them. u8string helper.
 - [ ] **WN7** risk (read): the log worker detaches from the JVM in a TLS destructor (loader lock on MSVC) -> possible deadlock on every setLogger swap. Audit detail: detach outside DllMain on Windows, by attaching per line as before 5.2.x or by detaching explicitly before the worker exits.
@@ -496,14 +492,12 @@ item leaves this section once the round is committed. Duplicates across agents p
 #### UP -- After the b12844 bump: the upstream delta b12723..b12844 (agent "upstream delta")
 
 - [ ] **UP1** bug: a boolean JSON schema (#32908) works in the converter only. Chat path: `"json_schema": true` -> INVALID_REQUEST "Failed to initialize samplers: std::exception" (any-value grammar rejects the generation prompt; sampling.cpp:309-318 slices the message); `response_format.json_schema.schema: true` and `false` are accepted unconstrained (parsers count a format only when `is_object()`, chat-auto-parser-generator.cpp:84,130). OpenAiRequestMapper.java:282 drops a boolean. Patch next to 0042 (true -> {}, false refused), mapper accepts booleans, CApiStructured cases. Measured.
-- [ ] **UP2** doc: README:1527-1529 "any upstream rpc-server works" is wrong: protocol majors refuse each other (6.0.0 = v8, this branch v10), and since #28898 an older 10.0.x server silently computes FP8/NVFP4/`<matrix>.scale` matmuls without the scale. "Same llama.cpp build on both ends"; add the scale case to the protocol-skew TODO entry.
 - [ ] **UP3** bug low: attached server `/props` says `cors_proxy_enabled: true` (model's `--ui-mcp-proxy`) while 0007's `/cors-proxy` stub answers 403; `--no-ui` in the attach argv still `ui: true`; `--ui-agent`/`--ui-config` in the attach argv silently dropped. Report false when attached / take `ui` from the HTTP params, or log route-level flags. Measured.
 - [ ] **UP4** test-gap: RAON-1-mini pre-tokenizer (#32176, `tokenizer.ggml.pre = raon`, NFC in the BPE session) untested; measured working (1234567 -> 1|234|567; e + U+0301 -> é). CApiTokenizers case.
 - [ ] **UP5** test-gap: DFlash2's softcap-after-correction and `tok_norm` (#33073) invisible to CApiInkling2's guard (target checks every draft). Pin accepted count / drafted ids, or probabilistic with a fixed seed, softcap_post on/off.
 - [ ] **UP6** test-gap: TANH backward (#32136) admitted by 0044 without a finite-difference case; add a `ggml_tanh` graph to the gradient harness.
 - [ ] **UP7** test-gap: RWKV6/7 state reads rewritten (#30139) and a new graph-reuse condition; the generator writes no rwkv6/rwkv7 model.
 - [ ] **UP8** test-gap: `ui_agent` in router mode (server-models.cpp:2119) untested.
-- [ ] **UP9** doc: TODO.md "the generator writes no such model" for `draft-dflash2` is stale (write_tiny_inkling2_dspark_gguf(..., dflash2=true) since b12785).
 - [ ] **UP10** nit: NativeServer.main does not handle CTRL_BREAK on Windows (#32080: llama-server shuts down on it; the JVM prints a thread dump). Document or handle Signal("BREAK").
 
 #### DL -- After the b12844 bump: java-llama.cpp's delta since ff107aaa (agent "branch delta")
@@ -516,7 +510,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [x] **DL6** bug low: `ChatRequest.withToolChoiceFunction` dropped silently without tools (LlamaModel.java:769 forwards tool_choice only with tools); upstream refuses, the Java server twins answer 400, the Javadoc promises the refusal. Forward or throw IAE + test. **Done 2026-11-29:** `chat()` forwards the name with or without tools, llama.cpp's refusal arrives as `InvalidRequestException`; `NullArrayArgumentIntegrationTest.aNamedFunctionWithoutToolsIsRefusedNotIgnored`, red before (answered).
 - [x] **DL7** doc: the b12844 CHANGELOG entry and test_gemma4.cpp:236-237 claim the size label reaches the C API meta and /props; only llama_model_desc and the load log line change, the binding exposes neither.
 - [ ] **DL8** doc: release notes miss the trainer default (one micro-batch of the whole rounded context: nCtx 0 on a 32k model is one 32k-token step, memory ~ context squared; 6.0 used 512), the staged outputs and the same-file refusals. Consider a warning when nCtx 0 resolves above a few thousand tokens.
-- [ ] **DL9** doc: ToolCallingIntegrationTest.aNamedFunctionIsTheToolTheModelCalls comment claims every chat format incl. the specialized parsers; CI's Hermes model goes through the automatic parser. The C++ CApiChatTokens case is the guard; fix the comment.
 - [ ] **DL10** race low (read): keep_llama_log_errors() reads llama_log_get and stores the forward target under its own mutex only; racing the first load's call_once it can store the stderr default, so llama/ggml lines bypass common_log until the next set_log_sink. One mutex for both install paths.
 
 ## Open — jllama-specific
@@ -1053,8 +1046,9 @@ the log lock)
   MageVL-Cowork (b12192), Qwen3-VL's video prompt format (b12098), Gemma 4's audio stream (b12237) and
   Inkling 2 (#32217) are reached through the existing multimodal paths and exercised by no test here.
 - **`draft-dflash2` / `draft-lilicorr`** load on the random test model like `draft-simple`
-  (`CApiEnumSweep`); what they draft with a real draft model of their architecture is unmeasured,
-  and the generator writes no such model.
+  (`CApiEnumSweep`); what they draft with a real draft model of their architecture is unmeasured.
+  The generator writes a DFlash2 draft (`write_tiny_inkling2_dspark_gguf(..., dflash2=true)`, since
+  b12785; `CApiInkling2` drafts with it), no LiliCorr draft.
 - **The `lfm3-d1` decision packing** (b12525, #32553): up to 16 questions of a `/v1/systemone` request
   in one pass, kept apart in the full-attention mask. No model in `models.csv` has the type, and the
   generator writes only `openjev` decision models. The test that would mean something: a generated
@@ -1163,7 +1157,11 @@ aarch64 (CI builds and runs it).
   earlier 6.x jar) next to a Metal `RpcServer` of b12543 on sizes a `CONV_2D` tensor with
   `ggml_nbytes`, and the server's scratch overruns its neighbour -- silently. Projector and codec graphs
   only (an LLM graph has no `CONV_2D`). The docs say "both ends need the same llama.cpp" for a major
-  protocol step; it holds for every step (the patch review of 2026-11-19, from reading).
+  protocol step; it holds for every step (the patch review of 2026-11-19, from reading). The same
+  shape again at b12818 (#28898): a `MUL_MAT` carries its weight scale as `src[2]` / `src[3]`, and a
+  10.0.x server older than that computes it without the scale (an FP8, NVFP4 or `<matrix>.scale` model
+  answers wrong, without an error; from reading, the review of 2026-11-27). The README says so since
+  2026-12-06.
 
 - **Old Windows and COMM_INIT's retries** (`patches/0015`): the stoppable non-blocking connect waits
   through `WSAPoll`, which does not report a refused connect before Windows 10 2004 / Server 2022 (its

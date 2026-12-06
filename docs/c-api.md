@@ -144,6 +144,13 @@ cc -I<natives dir> example.c -L<natives dir> -ljllama -Wl,-rpath,<natives dir> -
 On Windows the import library `jllama.lib` ships next to `jllama.dll` in the same directory (named
 in `jllama-files.txt`, extracted and never loaded), so `cl example.c /I<natives dir> <natives
 dir>\jllama.lib` links the entry points directly; `LoadLibrary` + `GetProcAddress` works as well.
+Windows has no `-rpath`: `jllama.dll` imports `ggml-base.dll`, `ggml.dll`, `llama.dll` and `mtmd.dll`
+from the natives directory, and Windows looks for a DLL's imports in the program's directory, the
+system directories and `PATH` -- not in the directory of the DLL that imports them. So either put the
+natives directory on `PATH` (or the program into it), or load the library with
+`LoadLibraryExW(L"<natives dir>\\jllama.dll", NULL, LOAD_WITH_ALTERED_SEARCH_PATH)`, which searches the
+imports next to it, or load the four by their full paths first, in that order -- what `LlamaLoader` does
+through `jllama-extras.txt`. Otherwise a foreign llama.cpp on `PATH` can answer an import.
 
 The library jars of Linux, Android and Windows are modular: the CPU variants, `ggml-rpc` and every GPU
 module lie as files next to `libjllama`. The first C API call that needs a backend (`jllama_model_load`,

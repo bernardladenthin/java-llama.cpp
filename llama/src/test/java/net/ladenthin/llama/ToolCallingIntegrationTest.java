@@ -103,8 +103,9 @@ public class ToolCallingIntegrationTest {
 
     @Test
     public void aNamedFunctionIsTheToolTheModelCalls() {
-        // b12731 (#31564) with patches/0048: a choice naming one of two tools of the same shape decides
-        // which one the model calls, for every chat format (the specialized parsers included). The request
+        // b12731 (#31564): a choice naming one of two tools of the same shape decides which one the model
+        // calls. CI's Hermes-style model goes through llama.cpp's automatic parser, which honours the name
+        // itself; the specialized parsers need patches/0048, which CApiChatTokens holds in C++. The request
         // asks for the call outright without naming the tool: llama.cpp's grammar of a required call admits
         // text before it, and to "Call a tool ..." the 1.5B model answered with a question it repeated
         // until the token limit (the first CI run with this model, 2026-12-05).

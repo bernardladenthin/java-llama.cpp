@@ -1581,8 +1581,12 @@ ModelParameters params = new ModelParameters()
 ```
 
 The same works for both HTTP servers: `--rpc 10.0.0.2:50052,10.0.0.3:50052` is forwarded to the
-native server as-is, and `OpenAiCompatServer` accepts it too. Any upstream `rpc-server` works as a
-server, and this library's `RpcServer` works for any llama.cpp client.
+native server as-is, and `OpenAiCompatServer` accepts it too. An upstream `rpc-server` works as a
+server, and this library's `RpcServer` for an upstream client, **when both ends are the same llama.cpp
+build** (`LlamaCppVersion` names this library's): ggml-rpc refuses a peer of another protocol major
+version at the handshake (6.0.0 speaks 8, this release 11), and within one major an older end can
+compute differently without an error -- in major 10 a server older than b12818 computed a matmul with
+a weight scale (FP8, NVFP4, `<matrix>.scale`) without the scale.
 
 > [!WARNING]
 > The RPC protocol has **no authentication and no encryption**: whoever reaches the port can use the
