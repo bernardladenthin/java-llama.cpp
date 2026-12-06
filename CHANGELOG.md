@@ -1545,8 +1545,14 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   the git configuration (`diff.noprefix`, `core.abbrev`, `diff.algorithm`, `diff.context`,
   `status.showUntrackedFiles`), so a setting changed between two configures failed the second as "local
   modifications that do not match"; the commands pin those settings and leave the abbreviated blob hashes
-  out. The fingerprint changes once with this: an existing build directory whose llama.cpp tree is
-  patched again (a version bump) is configured fresh, as it had to be before.
+  out. A build directory an earlier applier stamped is reconfigured as before: a stamp whose fingerprint
+  is in the earlier form is rewritten in the new one.
+- **The build info of a modular library names its compiler** (TODO CM8): `common_init()` logs
+  `build ... with <compiler> for <target>`, and every modular jar said `with   for` -- the configure took
+  the C compiler's id in a directory where C is not enabled. It takes the C++ compiler's now, and the
+  configure fails when the generated `build-info.cpp` names none (red before the fix: `LLAMA_COMPILER = " "`).
+- **An edit of `jllama_api.h` reaches the natives directory with the next build** (TODO CM12); it was
+  copied once at the first configure.
 - **On Android the loader names the `llama-android` AAR instead of extracting a natives jar** (TODO Ld9). When
   `System.loadLibrary` found no library, it tried the natives jars, whose `libjllama` carries no run path (bionic
   resolves its siblings and the CPU modules by soname in the app's native-library directory), and its error told

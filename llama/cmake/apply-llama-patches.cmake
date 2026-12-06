@@ -206,6 +206,34 @@ function(compute_tree_fingerprint out_var)
     set(${out_var} "${fp_hash}" PARENT_SCOPE)
 endfunction()
 
+# The fingerprint as appliers before 2026-12-06 computed it, from the commands as the git configuration
+# printed them. A build directory such an applier stamped is reconfigured without a change of its tree, so
+# a stamp that matches it is rewritten in the current form instead of failing the configure.
+function(compute_legacy_tree_fingerprint out_var)
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" -C "${LLAMA_SRC}" status --porcelain
+        OUTPUT_VARIABLE fp_status
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET)
+    set(fp_status_filtered "")
+    if(NOT fp_status STREQUAL "")
+        string(REPLACE "\n" ";" fp_lines "${fp_status}")
+        foreach(fp_line IN LISTS fp_lines)
+            string(STRIP "${fp_line}" fp_line)
+            if(fp_line STREQUAL "" OR fp_line MATCHES "${STAMP_NAME}$")
+                continue()
+            endif()
+            string(APPEND fp_status_filtered "${fp_line}\n")
+        endforeach()
+    endif()
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" -C "${LLAMA_SRC}" diff --no-color
+        OUTPUT_VARIABLE fp_diff
+        ERROR_QUIET)
+    string(SHA256 fp_hash "${fp_status_filtered}${fp_diff}")
+    set(${out_var} "${fp_hash}" PARENT_SCOPE)
+endfunction()
+
 # ---------------------------------------------------------------------------
 # Build the manifest: the checked-out commit plus every patch's content hash.
 # Any llama.cpp version bump changes HEAD; any patch edit changes a hash.
@@ -267,6 +295,14 @@ if(EXISTS "${stamp_file}")
     file(READ "${stamp_file}" stamp_content)
     if(stamp_content STREQUAL expected_stamp)
         set(stamp_matches TRUE)
+    else()
+        compute_legacy_tree_fingerprint(legacy_fingerprint)
+        if(stamp_content STREQUAL "${manifest}tree ${legacy_fingerprint}\n")
+            file(WRITE "${stamp_file}" "${expected_stamp}")
+            message(STATUS "apply-llama-patches: the stamp's tree fingerprint was in the form before 2026-12-06; "
+                           "rewritten")
+            set(stamp_matches TRUE)
+        endif()
     endif()
 endif()
 

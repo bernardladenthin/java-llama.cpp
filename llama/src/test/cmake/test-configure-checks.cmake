@@ -263,6 +263,31 @@ else()
     expect_file(applier_git "${REPO}/a.txt" "one\nnew\nthree\n")
     run_applier("${REPO}" "${PATCHES}")
     expect_applier(applier_git_again PASS "already applied")
+    # a stamp an applier before 2026-12-06 wrote: its tree line hashed `git status --porcelain` (the stamp's
+    # own line dropped) and `git diff --no-color` as the configuration printed them. A reconfigure of such a
+    # build directory is no change of the tree and rewrites the stamp in the current form.
+    file(READ "${REPO}/.jllama-patches-applied" current_stamp)
+    execute_process(COMMAND "${GIT}" -C "${REPO}" status --porcelain OUTPUT_VARIABLE legacy_status
+                    OUTPUT_STRIP_TRAILING_WHITESPACE)
+    set(legacy_filtered "")
+    string(REPLACE "\n" ";" legacy_lines "${legacy_status}")
+    foreach(line IN LISTS legacy_lines)
+        string(STRIP "${line}" line)
+        if(NOT line STREQUAL "" AND NOT line MATCHES "\\.jllama-patches-applied$")
+            string(APPEND legacy_filtered "${line}\n")
+        endif()
+    endforeach()
+    execute_process(COMMAND "${GIT}" -C "${REPO}" diff --no-color OUTPUT_VARIABLE legacy_diff)
+    string(SHA256 legacy_hash "${legacy_filtered}${legacy_diff}")
+    string(REGEX REPLACE "tree [0-9a-f]+" "tree ${legacy_hash}" legacy_stamp "${current_stamp}")
+    file(WRITE "${REPO}/.jllama-patches-applied" "${legacy_stamp}")
+    run_applier("${REPO}" "${PATCHES}")
+    expect_applier(applier_git_legacy_stamp PASS "already applied")
+    file(READ "${REPO}/.jllama-patches-applied" rewritten_stamp)
+    if(NOT rewritten_stamp STREQUAL current_stamp)
+        message(STATUS "FAIL applier_git_legacy_stamp: the stamp was not rewritten in the current form:\n${rewritten_stamp}")
+        math(EXPR failures "${failures} + 1")
+    endif()
     # git configuration that changes what `git diff` and `git status` print is no change of the tree: the
     # reconfigure failed with "local modifications that do not match" before 2026-12-06 (TODO CM4)
     foreach(setting "diff.noprefix true" "diff.mnemonicPrefix true" "core.abbrev 12" "diff.algorithm histogram"

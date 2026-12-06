@@ -710,7 +710,9 @@ if(JLLAMA_BACKEND_DL)
             set(LLAMA_BUILD_COMMIT "unknown")
             message(WARNING "llama-common build info: git could not answer in ${llama.cpp_SOURCE_DIR}; using ${JLLAMA_GIT_TAG}-unknown")
         endif()
-        set(BUILD_COMPILER "${CMAKE_C_COMPILER_ID} ${CMAKE_C_COMPILER_VERSION}")
+        # upstream names the C compiler; C is enabled in ggml's directory, not in this one, where its id is
+        # empty -- the C++ compiler is the same toolchain here
+        set(BUILD_COMPILER "${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
         if(CMAKE_VS_PLATFORM_NAME)
             set(BUILD_TARGET ${CMAKE_VS_PLATFORM_NAME})
         else()
@@ -726,6 +728,13 @@ if(JLLAMA_BACKEND_DL)
         # added here, before common/, which links it.
         add_subdirectory(${llama.cpp_SOURCE_DIR}/vendor/cpp-httplib ${llama.cpp_BINARY_DIR}/vendor/cpp-httplib)
         add_subdirectory(${llama.cpp_SOURCE_DIR}/common ${llama.cpp_BINARY_DIR}/common)
+        # common/ wrote the values above into build-info.cpp, which common_init() logs ("build ... with
+        # <compiler> for <target>"): an empty compiler there read "with   for" in every modular jar (TODO CM8)
+        file(READ "${llama.cpp_BINARY_DIR}/common/build-info.cpp" _jllama_build_info_cpp)
+        if(NOT _jllama_build_info_cpp MATCHES "LLAMA_COMPILER = \"[^ \"][^\"]*\"")
+            string(REGEX MATCH "LLAMA_COMPILER = [^;]*" _jllama_compiler_line "${_jllama_build_info_cpp}")
+            message(FATAL_ERROR "llama-common build info: ${_jllama_compiler_line} names no compiler")
+        endif()
         foreach(t llama-common cpp-httplib)
             get_target_property(_jllama_t_type ${t} TYPE)
             if(NOT _jllama_t_type STREQUAL "STATIC_LIBRARY")
@@ -1200,7 +1209,9 @@ target_link_libraries(jllama PRIVATE llama-common mtmd llama cpp-httplib)
 # static platforms get a jllama-files.txt for that one entry; without the list the merge step would
 # derive the header into jllama-extras.txt and LlamaLoader would System.load a header).
 target_compile_definitions(jllama PRIVATE JLLAMA_BUILD JLLAMA_VERSION_STRING="${JLLAMA_VERSION_RESOLVED}")
-file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/jllama_api.h DESTINATION ${JLLAMA_DIR})
+# configure_file, not file(COPY): it makes the header a configure dependency, so an edit reaches the natives
+# directory with the next build (file(COPY) copied it once and left the stale copy, TODO CM12)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/jllama_api.h ${JLLAMA_DIR}/jllama_api.h COPYONLY)
 target_compile_features(jllama PRIVATE cxx_std_11)
 
 target_compile_definitions(jllama PRIVATE
