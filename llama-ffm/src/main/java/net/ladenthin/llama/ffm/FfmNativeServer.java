@@ -11,6 +11,7 @@ import static net.ladenthin.llama.ffm.JllamaNative.pointerSlot;
 
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.util.List;
 import java.util.Objects;
 import net.ladenthin.llama.exception.LlamaException;
 
@@ -143,14 +144,37 @@ public final class FfmNativeServer implements AutoCloseable {
     }
 
     /**
-     * Sets (or clears, with {@code null}) the command router mode spawns its model workers with
-     * ({@code LLAMA_SERVER_WORKER_CMD}), e.g. a {@code java -cp ... NativeServer} line.
+     * Sets (or clears, with {@code null}) the command router mode spawns its model workers with, e.g.
+     * a {@code java -cp ... NativeServer} line, split at whitespace into its tokens; a token cannot
+     * contain a space here -- {@link #setWorkerCommand(List)} takes them as they are.
      *
      * @param command the command, or {@code null} to clear it
      */
     public static void setWorkerCommand(String command) {
         try (Arena arena = Arena.ofConfined()) {
             JllamaNative.call(JllamaNative.SERVER_SET_WORKER_COMMAND, cString(arena, command == null ? "" : command));
+        }
+    }
+
+    /**
+     * Sets (or clears, with an empty list) the command router mode spawns its model workers with, each
+     * token as it is -- a JDK under {@code C:\Program Files} or a classpath entry with spaces included.
+     * The library keeps it, not the process environment; a running router uses it for the workers it
+     * spawns afterwards.
+     *
+     * @param tokens the command's tokens, e.g. {@code [java, -cp, app.jar,
+     *     net.ladenthin.llama.server.NativeServer]}
+     * @throws IllegalArgumentException if a token is null or empty
+     */
+    public static void setWorkerCommand(List<String> tokens) {
+        String[] argv = tokens.toArray(new String[0]);
+        for (String token : argv) {
+            if (token == null || token.isEmpty()) {
+                throw new IllegalArgumentException("worker command tokens must be non-empty, got: " + token);
+            }
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            JllamaNative.call(JllamaNative.SERVER_SET_WORKER_ARGV, argv.length, cStrings(arena, argv));
         }
     }
 

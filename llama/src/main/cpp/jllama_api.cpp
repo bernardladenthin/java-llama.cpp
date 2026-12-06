@@ -33,6 +33,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -939,11 +940,34 @@ int jllama_server_exit_code(const jllama_server *server) {
     return jllama::server_engine::returned_code(reinterpret_cast<const jllama::server_engine::native_server *>(server));
 }
 
+jllama_status jllama_server_set_worker_argv(int argc, const char *const *argv) {
+    if (argc < 0 || (argc > 0 && argv == nullptr)) {
+        return fail(JLLAMA_STATUS_INVALID_ARGUMENT,
+                    "argc must not be negative, and argv must not be null for argc > 0");
+    }
+    std::vector<std::string> tokens;
+    tokens.reserve(static_cast<size_t>(argc));
+    for (int i = 0; i < argc; ++i) {
+        if (argv[i] == nullptr || argv[i][0] == '\0') {
+            return fail(JLLAMA_STATUS_INVALID_ARGUMENT, "a worker command token must not be null or empty");
+        }
+        tokens.emplace_back(argv[i]);
+    }
+    jllama::server_engine::set_worker_command(std::move(tokens));
+    t_last_error.clear();
+    return JLLAMA_STATUS_OK;
+}
+
 jllama_status jllama_server_set_worker_command(const char *command) {
     if (command == nullptr) {
         return fail(JLLAMA_STATUS_INVALID_ARGUMENT, "command must not be null (\"\" clears it)");
     }
-    jllama::server_engine::set_worker_command(command);
+    std::vector<std::string> tokens;
+    std::istringstream words{std::string(command)};
+    for (std::string token; words >> token;) {
+        tokens.push_back(token);
+    }
+    jllama::server_engine::set_worker_command(std::move(tokens));
     t_last_error.clear();
     return JLLAMA_STATUS_OK;
 }

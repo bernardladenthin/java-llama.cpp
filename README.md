@@ -1493,7 +1493,8 @@ try (NativeServer router = new NativeServer(
 }
 ```
 
-Worker-command tokens may not contain whitespace (the value is whitespace-split natively).
+Each worker-command token is passed as it is, spaces included (a JDK under `C:\Program Files`, a
+classpath entry with spaces); the library keeps the command, not the process environment.
 
 **Typed model management (`RouterClient`).** Instead of hand-rolling HTTP+JSON against the
 management endpoints, use `server.RouterClient` — a plain-HTTP typed client (works against the

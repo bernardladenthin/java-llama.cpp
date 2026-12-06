@@ -146,13 +146,12 @@ JNIEXPORT jlong JNICALL Java_net_ladenthin_llama_server_NativeServer_startAttach
 }
 
 JNIEXPORT void JNICALL Java_net_ladenthin_llama_server_NativeServer_setWorkerCommandNative(JNIEnv *env, jclass,
-                                                                                           jstring jcommand) {
+                                                                                           jobjectArray jcommand) {
     return jni_guard_impl(env, llama_exception_class(env), [&]() -> void {
-        std::string value;
-        if (jcommand != nullptr) {
-            value = parse_jstring(env, jcommand);
-        }
-        if (jllama_server_set_worker_command(value.c_str()) != JLLAMA_STATUS_OK) {
+        // the tokens as they are (a JDK under "Program Files" included); forwarded_argv puts a
+        // program name in front, which the worker command does not have
+        const forwarded_argv command(env, jcommand);
+        if (jllama_server_set_worker_argv(command.argc() - 1, command.argv.data() + 1) != JLLAMA_STATUS_OK) {
             throw_llama_exception(env, jllama_last_error());
         }
     });

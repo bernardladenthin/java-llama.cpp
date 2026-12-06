@@ -197,16 +197,6 @@ int returned_code(const native_server *srv) {
     return srv != nullptr && srv->finished.load() ? srv->exit_code.load() : -1;
 }
 
-void set_worker_command(const std::string &value) {
-#if defined(_WIN32)
-    _putenv_s("LLAMA_SERVER_WORKER_CMD", value.c_str()); // empty value removes the variable
-#else
-    if (value.empty()) {
-        unsetenv("LLAMA_SERVER_WORKER_CMD");
-    } else {
-        setenv("LLAMA_SERVER_WORKER_CMD", value.c_str(), 1);
-    }
-#endif
-}
+void set_worker_command(std::vector<std::string> tokens) { llama_server_set_worker_command(std::move(tokens)); }
 
 } // namespace jllama::server_engine

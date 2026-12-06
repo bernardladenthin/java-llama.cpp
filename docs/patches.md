@@ -26,7 +26,7 @@ match a binary to this page.
 | 0003 | [`0003-pr22393-server-add-slot-prompt-similarity-getter-setter.patch`](#0003-pr22393-server-add-slot-prompt-similarity-getter-setterpatch) | Upstream PR: ggml-org/llama.cpp#22393 — "server : add slot_prompt_similarity getter/setter" | 2 | 2 |
 | 0006 | [`0006-server-embed-native-server-jni.patch`](#0006-server-embed-native-server-jnipatch) | server: make llama_server() embeddable in a host process (no signal handlers, stoppable) | 1 | 7 |
 | 0007 | [`0007-server-attach-http-frontend.patch`](#0007-server-attach-http-frontendpatch) | server: let an embedding host attach the HTTP frontend to an already-loaded server_context | 1 | 2 |
-| 0008 | [`0008-server-models-worker-cmd-override.patch`](#0008-server-models-worker-cmd-overridepatch) | server: let the router spawn its model workers through a host-supplied command (LLAMA_SERVER_WORKER_CMD) | 1 | 1 |
+| 0008 | [`0008-server-models-worker-cmd-override.patch`](#0008-server-models-worker-cmd-overridepatch) | server: let the router spawn its model workers through a host-supplied command | 1 | 2 |
 | 0014 | [`0014-common-log-callback-sink.patch`](#0014-common-log-callback-sinkpatch) | common: add a callback sink to common_log (common_log_set_callback) | 2 | 6 |
 | 0015 | [`0015-rpc-embeddable-client-and-stoppable-server.patch`](#0015-rpc-embeddable-client-and-stoppable-serverpatch) | ggml-rpc: let an embedding host register servers and stop its own server safely | 5 | 25 |
 | 0017 | [`0017-ggml-cpu-x86-prefetch-byte-offset-and-msvc-type.patch`](#0017-ggml-cpu-x86-prefetch-byte-offset-and-msvc-typepatch) | ggml-cpu(x86): byte-wise prefetch address, and a type clang accepts on MSVC targets | 2 | 4 |
@@ -245,19 +245,23 @@ and drop the patch.
 The patch's own header, verbatim:
 
 ```text
-server: let the router spawn its model workers through a host-supplied command (LLAMA_SERVER_WORKER_CMD)
+server: let the router spawn its model workers through a host-supplied command
 
 The router (server-models.cpp) starts each model worker by re-executing its own binary
 (get_server_exec_path(): /proc/self/exe and friends). Inside a JVM that binary is java, not a
-llama-server, so embedded router workers could never start. The environment variable
-LLAMA_SERVER_WORKER_CMD (whitespace-split, read in server_model_meta::update_args) replaces the
-leading binary-path token of the rendered worker command, so a host relaunches workers through its
-own bootstrap -- here `java -cp app.jar net.ladenthin.llama.server.NativeServer`, set from Java by
-NativeServer.setWorkerCommand(). Also useful for containerised or wrapped deployments.
+llama-server, so embedded router workers could never start. A host sets its own bootstrap with
+llama_server_set_worker_command(tokens) -- here `java -cp app.jar
+net.ladenthin.llama.server.NativeServer`, from NativeServer.setWorkerCommand() and the C API's
+jllama_server_set_worker_argv() -- and server_model_meta::update_args replaces the leading
+binary-path token of the rendered worker command with those tokens. Each token is passed as it is,
+spaces included (a JDK under "Program Files"), and the list is kept under a lock: until 2026-12-06 it
+was the whitespace-split environment variable LLAMA_SERVER_WORKER_CMD, which cut such a token in two
+and which a setenv() raced with the getenv() of an argv parse on another thread. Without a host
+command, LLAMA_SERVER_WORKER_CMD (whitespace-split) still serves a wrapped standalone deployment.
 
 Drop-check on every bump: read server_model_meta::update_args in tools/server/server-models.cpp --
 once the worker command can be replaced without re-executing the router's own binary (an option or
-an environment variable of upstream's), use that and drop the patch.
+an API of upstream's), use that and drop the patch.
 ```
 
 ## 0014-common-log-callback-sink.patch

@@ -1503,6 +1503,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A router's worker command takes tokens with spaces** (`NativeServer.setWorkerCommand`, the new
+  `jllama_server_set_worker_argv` and `FfmNativeServer.setWorkerCommand(List)`): a JDK under
+  `C:\Program Files` or a classpath entry with spaces was refused (Java) or cut in two (the C API's
+  whitespace-split command). The library keeps the command itself instead of setting
+  `LLAMA_SERVER_WORKER_CMD`, whose `setenv` raced with the environment reads of a load on another
+  thread.
 - **`OpenAiCompatServer`'s error bodies are llama.cpp's**: the HTTP status as the integer `code`
   (was `null`), `authentication_error` for a missing or wrong API key (was `invalid_request_error`),
   and a prompt larger than the context is `exceed_context_size_error` with `n_prompt_tokens` and

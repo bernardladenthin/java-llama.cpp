@@ -8851,12 +8851,7 @@ TEST(CApiServer, TheEmbeddedServerStartsInRouterModeAndStops) {
 
     EXPECT_EQ(jllama_server_set_worker_command("java -cp app.jar net.ladenthin.llama.server.NativeServer"),
               JLLAMA_STATUS_OK);
-    const char *set = std::getenv("LLAMA_SERVER_WORKER_CMD");
-    ASSERT_NE(set, nullptr);
-    EXPECT_STREQ(set, "java -cp app.jar net.ladenthin.llama.server.NativeServer");
     EXPECT_EQ(jllama_server_set_worker_command(""), JLLAMA_STATUS_OK);
-    const char *cleared = std::getenv("LLAMA_SERVER_WORKER_CMD");
-    EXPECT_TRUE(cleared == nullptr || cleared[0] == '\0');
     EXPECT_EQ(jllama_server_set_worker_command(nullptr), JLLAMA_STATUS_INVALID_ARGUMENT);
 }
 
@@ -18037,6 +18032,99 @@ TEST(CApiServer, ARouterHandsItsWorkersItsArgvWithoutADeviceListOfItsOwn) {
         EXPECT_EQ(arg.rfind("RPC", 0), std::string::npos) << arg;
     }
 }
+
+#ifndef _WIN32
+TEST(CApiServer, AWorkerCommandIsAListOfArgumentsAndLeavesTheEnvironmentAlone) {
+    // The router spawns its workers through the host's command (patches/0008). It was a whitespace-split
+    // environment variable: a token with a space -- a JDK under "Program Files", a classpath entry -- was
+    // cut in two (TODO N8), and setenv() from one thread while another parsed an argv (getenv) is a data
+    // race (N9). jllama_server_set_worker_argv takes the tokens as they are and keeps them in the library,
+    // under a lock, not in the environment. The worker is a script under a directory with spaces in its
+    // name; it writes its arguments and exits.
+    unsetenv("LLAMA_SERVER_WORKER_CMD");
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / ("jllama c api worker argv " + std::to_string(std::random_device{}()));
+    const std::filesystem::path models = dir / "models";
+    std::filesystem::create_directories(models);
+    const std::string generated = write_tiny_llama_gguf("jllama-c-api-worker-argv");
+    std::filesystem::copy_file(generated, models / "tiny.gguf");
+    std::filesystem::remove(generated);
+    const std::filesystem::path args = dir / "args";
+    const std::filesystem::path worker = dir / "the worker.sh";
+    {
+        std::ofstream script(worker, std::ios::binary);
+        script << "#!/bin/sh\nfor a in \"$@\"; do echo \"$a\"; done > '" << args.string() << ".part'\nmv '"
+               << args.string() << ".part' '" << args.string() << "'\nexit 1\n";
+    }
+    std::filesystem::permissions(worker, std::filesystem::perms::owner_all);
+    const std::string worker_path = worker.string();
+    const char *command[] = {worker_path.c_str(), "--note", "two words"};
+    ASSERT_EQ(jllama_server_set_worker_argv(3, command), JLLAMA_STATUS_OK) << jllama_last_error();
+    struct ResetWorkerCommand {
+        const std::filesystem::path &dir;
+        ~ResetWorkerCommand() {
+            jllama_server_set_worker_argv(0, nullptr);
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } reset_worker_command{dir};
+    EXPECT_EQ(std::getenv("LLAMA_SERVER_WORKER_CMD"), nullptr) << "the command went into the environment";
+
+    const int port = free_loopback_port();
+    const std::string port_text = std::to_string(port);
+    const std::string models_dir = models.string();
+    const char *argv[] = {"llama-server",    "--host",       "127.0.0.1",       "--port",
+                          port_text.c_str(), "--models-dir", models_dir.c_str()};
+    jllama_server *server = nullptr;
+    ASSERT_EQ(jllama_server_start(7, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
+    std::vector<std::string> worker_args;
+    {
+        struct StopOnExit {
+            jllama_server *&server;
+            ~StopOnExit() {
+                if (server != nullptr) {
+                    jllama_server_stop(server);
+                }
+            }
+        } stop_on_exit{server};
+        httplib::Client client("127.0.0.1", port);
+        client.set_read_timeout(std::chrono::seconds(30));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        int status = -1;
+        while (status != 200 && std::chrono::steady_clock::now() < deadline) {
+            const auto res = client.Post("/models/load", R"({"model":"tiny"})", "application/json");
+            status = res ? res->status : -1;
+            if (status != 200) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        }
+        ASSERT_EQ(status, 200) << "the router never took the load";
+        const auto worker_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!std::filesystem::exists(args) && std::chrono::steady_clock::now() < worker_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        std::ifstream in(args);
+        for (std::string line; std::getline(in, line);) {
+            worker_args.push_back(line);
+        }
+    }
+    server = nullptr;
+    ASSERT_GE(worker_args.size(), 2u) << "the router did not start the worker under its path with spaces";
+    EXPECT_EQ(worker_args[0], "--note");
+    EXPECT_EQ(worker_args[1], "two words");
+
+    // refusals: a negative count, no array for tokens, a null or an empty token
+    EXPECT_EQ(jllama_server_set_worker_argv(-1, command), JLLAMA_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(jllama_server_set_worker_argv(2, nullptr), JLLAMA_STATUS_INVALID_ARGUMENT);
+    const char *with_null[] = {"java", nullptr};
+    EXPECT_EQ(jllama_server_set_worker_argv(2, with_null), JLLAMA_STATUS_INVALID_ARGUMENT);
+    const char *with_empty[] = {"java", ""};
+    EXPECT_EQ(jllama_server_set_worker_argv(2, with_empty), JLLAMA_STATUS_INVALID_ARGUMENT);
+    // the whitespace-split form still splits, and neither touches the environment
+    EXPECT_EQ(jllama_server_set_worker_command("java -cp app.jar Main"), JLLAMA_STATUS_OK);
+    EXPECT_EQ(std::getenv("LLAMA_SERVER_WORKER_CMD"), nullptr);
+}
+#endif
 
 TEST(CApiServer, ARouterCancelsTheLoadOfAModelWhoseWorkerHasNotComeUpAndCanLoadItAgain) {
     // b12652 (#32225) gives the WebUI a button that cancels a model's load: it posts /models/unload

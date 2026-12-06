@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include <string>
+#include <vector>
+
 // Declarations for the upstream server entry point (llama.cpp tools/server/server.cpp) that
 // jllama's NativeServer JNI bridge (native_server.cpp) calls to run the full llama.cpp HTTP
 // server — WebUI included — inside libjllama, with no separate llama-server executable.
@@ -39,3 +42,7 @@ int llama_server_attach(int argc, char **argv, server_context &ctx_server, serve
 int llama_server_attach_parsed(common_params &params, server_context &ctx_server, server_routes &routes);
 void llama_server_set_embedded(bool embedded);
 void llama_server_request_shutdown();
+// The command router mode spawns its model workers with, each token as it is; empty clears it
+// (patches/0008). Kept under a lock, not in the environment.
+void llama_server_set_worker_command(std::vector<std::string> tokens);
+std::vector<std::string> llama_server_worker_command();

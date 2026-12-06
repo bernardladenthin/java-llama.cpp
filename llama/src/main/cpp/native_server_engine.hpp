@@ -64,9 +64,10 @@ void stop(native_server *srv);
 [[nodiscard]] bool running(const native_server *srv);
 
 /**
- * Sets (or, with an empty value, clears) LLAMA_SERVER_WORKER_CMD in the process environment, the
- * command router mode spawns its workers with (patches/0008).
+ * Sets (or, with no tokens, clears) the command router mode spawns its workers with (patches/0008):
+ * each token as it is, kept under the patch's lock -- not in the environment, where a setenv() raced
+ * with the getenv() of an argv parse on another thread.
  */
-void set_worker_command(const std::string &value);
+void set_worker_command(std::vector<std::string> tokens);
 
 } // namespace jllama::server_engine

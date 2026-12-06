@@ -433,4 +433,20 @@ class JllamaNativeTest {
                 IllegalArgumentException.class,
                 () -> Jllama.mergeImportanceMatrices(List.of(), "/nonexistent/out.gguf", true));
     }
+
+    /**
+     * The worker command is a list of tokens, each as it is (TODO N8); an empty token is refused before
+     * the native call. (That the library keeps it out of the environment is the C++ suite's to check:
+     * System.getenv is the JVM's snapshot of its start.)
+     */
+    @Test
+    public void theWorkerCommandTakesTokensWithSpaces() {
+        try {
+            FfmNativeServer.setWorkerCommand(List.of("C:\\Program Files\\Java\\bin\\java.exe", "-cp", "a b.jar"));
+            assertThrows(IllegalArgumentException.class, () -> FfmNativeServer.setWorkerCommand(List.of("java", "")));
+            FfmNativeServer.setWorkerCommand("java -cp app.jar Main");
+        } finally {
+            FfmNativeServer.setWorkerCommand(List.of());
+        }
+    }
 }

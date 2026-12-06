@@ -546,34 +546,30 @@ public final class NativeServer implements AutoCloseable {
      *         "net.ladenthin.llama.server.NativeServer");
      * }</pre>
      *
-     * <p>The tokens are stored in the process environment ({@code LLAMA_SERVER_WORKER_CMD},
-     * whitespace-joined) and read by the native router when it spawns a worker; the router's
-     * computed worker arguments ({@code --host}, {@code --port}, alias, model flags) are appended
-     * after them. Because the variable is whitespace-split natively, <strong>no token may contain
-     * whitespace</strong> (e.g. a classpath with spaces is unsupported).</p>
+     * <p>The tokens are kept by the native library, each as it is -- a JDK under
+     * {@code C:\Program Files} or a classpath entry with spaces included -- and read by the native
+     * router when it spawns a worker; the router's computed worker arguments ({@code --host},
+     * {@code --port}, alias, model flags) are appended after them. They are not put into the process
+     * environment (before 6.1.0 they were, whitespace-joined, which cut such a token in two and raced
+     * with the environment reads of a concurrent load). A router that is already running uses the
+     * new command for the workers it spawns afterwards.</p>
      *
      * <p>Calling with no tokens clears the override (workers re-exec the process binary again,
      * the upstream default).</p>
      *
      * @param command the worker command tokens, e.g. {@code "java", "-cp", "app.jar",
      *                "net.ladenthin.llama.server.NativeServer"}; empty clears the override
-     * @throws IllegalArgumentException if a token is null, empty, or contains whitespace
+     * @throws IllegalArgumentException if a token is null or empty
      */
     public static void setWorkerCommand(String... command) {
         Objects.requireNonNull(command, "command");
-        StringBuilder joined = new StringBuilder();
         for (final String token : command) {
-            if (token == null || token.isEmpty() || token.matches(".*\\s.*")) {
-                throw new IllegalArgumentException(
-                        "worker command tokens must be non-empty and must not contain whitespace, got: " + token);
+            if (token == null || token.isEmpty()) {
+                throw new IllegalArgumentException("worker command tokens must be non-empty, got: " + token);
             }
-            if (joined.length() > 0) {
-                joined.append(' ');
-            }
-            joined.append(token);
         }
         LlamaLoader.initialize();
-        setWorkerCommandNative(joined.length() == 0 ? null : joined.toString());
+        setWorkerCommandNative(command.clone());
     }
 
     /**
@@ -589,8 +585,8 @@ public final class NativeServer implements AutoCloseable {
      */
     private static native long startAttachedNativeServer(LlamaModel model, String[] args);
 
-    /** Sets/clears the {@code LLAMA_SERVER_WORKER_CMD} process environment variable. */
-    private static native void setWorkerCommandNative(@Nullable String command);
+    /** Sets the router's worker command, each token as it is; no tokens clears it (patches/0008). */
+    private static native void setWorkerCommandNative(String[] command);
 
     /** Signals shutdown, joins the worker thread, and frees the handle. */
     private static native void stopNativeServer(long handle);

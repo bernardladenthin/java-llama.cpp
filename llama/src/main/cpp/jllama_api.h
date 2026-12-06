@@ -590,9 +590,17 @@ JLLAMA_API bool jllama_server_is_running(const jllama_server *server);
 JLLAMA_API int jllama_server_exit_code(const jllama_server *server);
 
 /**
- * The command router mode spawns its model workers with (LLAMA_SERVER_WORKER_CMD, whitespace
- * split, replaces the binary-path token; patches/0008), e.g. `java -cp app.jar
- * net.ladenthin.llama.server.NativeServer`; "" clears it. Process-wide.
+ * The command router mode spawns its model workers with (patches/0008): its tokens replace the
+ * router's own binary path, the router's worker arguments follow. Each token is passed as it is,
+ * spaces included (a JDK under "Program Files"); argc 0 clears it. Kept in the library under a lock,
+ * not in the environment, and process-wide; a router reads it when it spawns a worker. A negative
+ * argc, no array for a positive argc, or a null or empty token is JLLAMA_STATUS_INVALID_ARGUMENT.
+ */
+JLLAMA_API jllama_status jllama_server_set_worker_argv(int argc, const char *const *argv);
+
+/**
+ * jllama_server_set_worker_argv with the tokens of `command` split at whitespace, e.g. `java -cp
+ * app.jar net.ladenthin.llama.server.NativeServer`; "" clears it. A token cannot contain a space here.
  */
 JLLAMA_API jllama_status jllama_server_set_worker_command(const char *command);
 
