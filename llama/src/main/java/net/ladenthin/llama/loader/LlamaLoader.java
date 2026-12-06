@@ -976,6 +976,18 @@ public class LlamaLoader {
             }
         }
 
+        if (OSInfo.isAndroid()) {
+            // The cpu-android-* natives jars cannot be loaded from the classpath: their libjllama carries no
+            // run path (bionic resolves its siblings and JNI_OnLoad the CPU modules by soname, through the
+            // app's native-library directory), so an extracted copy finds neither (TODO Ld9).
+            throw new UnsatisfiedLinkError(String.format(
+                    "No native library found on Android for os.arch=%s, paths=[%s] -- add the llama-android AAR"
+                            + " (net.ladenthin:llama-android), whose jni/<abi>/ the app installs into its"
+                            + " native-library directory; the cpu-android-* natives jars are its input and cannot"
+                            + " be loaded from the classpath",
+                    OSInfo.getArchName(), String.join(File.pathSeparator, triedPaths)));
+        }
+
         // The natives jars: one directory per backend below <os>/<arch>/. The library comes from
         // the one library backend present; every selected module backend is extracted next to it.
         // The temp-directory cleanup runs here, before the first extraction, and nowhere earlier:

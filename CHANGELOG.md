@@ -1520,6 +1520,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **On Android the loader names the `llama-android` AAR instead of extracting a natives jar** (TODO Ld9). When
+  `System.loadLibrary` found no library, it tried the natives jars, whose `libjllama` carries no run path (bionic
+  resolves its siblings and the CPU modules by soname in the app's native-library directory), and its error told
+  the app to add the natives jar of the platform. It refuses that branch now and names the AAR; the README no
+  longer offers the `cpu-android-*` jars for "other Android JVM setups".
 - **An RPC server restarted with fewer devices ends no process** (TODO R7). ggml-rpc numbers an endpoint's
   devices once, when it first registers it, and ggml cannot unregister one: a server restarted on the same
   port with fewer devices kept them all registered, and the first command for an index it no longer has ended
