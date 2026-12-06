@@ -2705,7 +2705,9 @@ jobs:
         # Keep the version in sync with the Linux OpenVINO job above (and with upstream's
         # OPENVINO_VERSION_MAJOR / OPENVINO_VERSION_FULL) — see the note there.
         run: |
+          # pwsh goes on after a native command that fails; only the exit code of the last one decided
           C:\vcpkg\vcpkg install opencl:x64-windows
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg install opencl:x64-windows failed with exit code $LASTEXITCODE" }
           $url = "https://storage.openvinotoolkit.org/repositories/openvino/packages/2026.5/windows/openvino_toolkit_windows_2026.5.0.23836.73088206582_x86_64.zip"
           Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\openvino.zip"
           # Verified against the .sha256 the toolkit server publishes next to the archive (pinned
