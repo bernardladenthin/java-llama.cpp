@@ -3057,7 +3057,7 @@ and keeps a file that is already there with the right hash (so the same command 
 |---|---|
 | `test-java-linux-x86_64`, the five `java-tests.yml` callers | all |
 | `test-java-llama-langchain4j-integration` | `reasoning embedding rerank tools` |
-| `test-java-llama-ffm` | `draft tts vision rerank decision` |
+| `test-java-llama-ffm` | `draft tts vision rerank decision mtp` |
 | `test-java-llama-atmosphere-agent-integration`, `smoke-agent-linux` | `tools` |
 | `smoke-natives` (4 rows), `test-android-emulator`, `test-android-llmservice` | `draft` |
 | `post-release.yml` `consumer` | `train` |
@@ -3657,9 +3657,9 @@ the "Java 22+ over the C API" item of the delivery roadmap (TODO.md item 10), de
   CI needs one JDK installation. The `toolchain-jdk22` profile remains a local fallback for
   Maven running below JDK 22, selecting a registered JDK 22+ from `~/.m2/toolchains.xml`.
 - **CI**: `test-java-llama-ffm` (`needs: [crosscompile-linux-x86_64]`) downloads
-  the Linux x86-64 natives, fetches the `draft`, `tts`, `vision`, `rerank` and `decision` models, builds the core, runs `mvn -f llama-ffm/pom.xml
+  the Linux x86-64 natives, fetches the `draft`, `tts`, `vision`, `rerank`, `decision` and `mtp` models, builds the core, runs `mvn -f llama-ffm/pom.xml
   verify` with `lib.path` and the draft model, and fails when `FfmLlamaModelIntegrationTest`,
-  `FfmEmbeddingRerankDecisionIntegrationTest`, `FfmTextToSpeechIntegrationTest`, `FfmVideoDecoderIntegrationTest` or
+  `FfmEmbeddingRerankDecisionIntegrationTest`, `FfmInfillIntegrationTest`, `FfmTextToSpeechIntegrationTest`, `FfmVideoDecoderIntegrationTest` or
   `JllamaNativeTest` skipped itself (a self-skip would hide a broken
   binding). It gates both publish jobs; the release gate check
   demands it. The bytecode gate (`java/verify-bytecode`) keeps scanning `llama/target` only: the module's classes
@@ -3682,7 +3682,10 @@ the "Java 22+ over the C API" item of the delivery roadmap (TODO.md item 10), de
   outliving it, an `Error` thrown by the progress callback aborting the load instead of the JVM, a
   closed model refusing calls, the meta's `capabilities`), `FfmEmbeddingRerankDecisionIntegrationTest` (the draft model
   with `--embedding`: `embed` -- the float vector `takeFloats` reads and `jllama_floats_free` releases -- and both
-  embeddings shapes; CI's reranker scoring every document once; CI's decision model through `systemOne`) and
+  embeddings shapes; CI's reranker scoring every document once; CI's decision model through `systemOne`),
+  `FfmInfillIntegrationTest` (CI's MTP model, `small-test-f16.gguf`, the one small model of the set with FIM tokens:
+  an infill evaluates the prefix, the suffix and the FIM tokens, and a raw completion with the same fields the
+  same prompt and the same greedy answer) and
   `FfmTextToSpeechIntegrationTest` (CI's
   Qwen3-TTS pair, or `-Dnet.ladenthin.llama.ffm.tts.model` / `.tts.mmproj`: the speaker-reference
   capability and a synthesis with a voice cloned from the core's `sample.wav`; the CI job fails when
