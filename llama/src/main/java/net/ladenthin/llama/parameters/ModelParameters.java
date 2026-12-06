@@ -691,6 +691,21 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
+     * Set how a pooled embedding is normalised (llama.cpp's {@code --embd-normalize}): {@code -1} not at all,
+     * {@code 0} to the largest absolute value of an int16, {@code 1} taxicab, {@code 2} Euclidean (the
+     * default without a call of this method), larger values the p-norm of that p. It applies to
+     * {@link net.ladenthin.llama.LlamaModel#embed(String)}, {@code embed(Collection)} and the embedding routes;
+     * a request's own {@code embd_normalize} overrides it. A model with pooling {@code none} answers its token
+     * rows unnormalised either way.
+     *
+     * @param normalisation the normalisation, as above
+     * @return this builder
+     */
+    public ModelParameters setEmbeddingNormalisation(int normalisation) {
+        return putScalar(ModelOption.EMBD_NORMALIZE, normalisation);
+    }
+
+    /**
      * Set the pooling type for embeddings. Without a call of this method the model uses the pooling
      * type it declares itself.
      *

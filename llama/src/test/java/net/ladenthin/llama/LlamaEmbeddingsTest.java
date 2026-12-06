@@ -177,6 +177,23 @@ public class LlamaEmbeddingsTest {
             }
         }
         assertTrue(differ, "Different prompts must not produce identical embeddings");
+        // The batch is normalised as the single call is (llama-langchain4j's embedding adapter sends every
+        // request as one batch since 2026-12-06): the same direction, up to the rounding of a batched matmul.
+        assertTrue(
+                cosine(model.embed(TEXT), batch.get(0)) > 0.999,
+                "embed(String) and embed(Collection) must give the same vector");
+    }
+
+    private static double cosine(float[] a, float[] b) {
+        double dot = 0;
+        double na = 0;
+        double nb = 0;
+        for (int i = 0; i < a.length; i++) {
+            dot += (double) a[i] * b[i];
+            na += (double) a[i] * a[i];
+            nb += (double) b[i] * b[i];
+        }
+        return dot / Math.sqrt(na * nb);
     }
 
     /** An empty prompt collection short-circuits to an empty result without a native call. */

@@ -10,6 +10,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **`ModelParameters.setEmbeddingNormalisation(int)`** (`--embd-normalize`): how a pooled embedding is
+  normalised (-1 none, 0 int16, 1 taxicab, 2 Euclidean -- the default --, p-norm above); a request's
+  `embd_normalize` overrides it (`EmbeddingNormalisationIntegrationTest`).
 - **A quantization reports its progress and can be cancelled**: `jllama_quantize_watched()` and
   `jllama_quantize_target_watched()`, `LlamaQuantizer.quantize` / `quantizeToBitsPerWeight` /
   `quantizeToSize` with a `LoadProgressCallback`, and the same in `llama-ffm`'s `Jllama`. The callback
@@ -248,6 +251,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   Tests now feed every enum value to llama.cpp's parser and run it against a model.
 
 ### Changed
+- **`JllamaEmbeddingModel` (llama-langchain4j) embeds a request in one call** (TODO K11). It made one
+  native call per segment; it implements langchain4j's `doEmbed(EmbeddingRequest)` now and hands all
+  inputs to `LlamaModel.embed(Collection)`, which the server spreads over its slots. Listeners added with
+  `addListener` see every path as before. A model loaded with pooling `none` is refused by name (it has one
+  vector per token, not per text), where the adapter returned each text's first token row
+  (`JllamaEmbeddingModelTest`).
 - **`chatWithTools` forces a call in its first round only.** A tool choice that forces a call --
   `required`, or a named function -- holds for the first round; the rounds after it run with `auto`.
   Forced in every round, the model could never answer the tool results, and the loop ran to its cap with
@@ -1503,6 +1512,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **`--embd-normalize` and a request's `embd_normalize` take effect** (found with TODO K11). Both engine
+  paths -- `LlamaModel.embed(String)` / `jllama_embed` and `handleEmbeddings` / `jllama_embeddings`, which
+  `embed(Collection)` and the servers' embedding routes use -- built their tasks with the default
+  normalisation (2, Euclidean), whatever the load or the request named; upstream's handler reads both. They
+  take the load's normalisation now, the request's overriding it, and an `embd_normalize` that is no
+  integer is an invalid request (`CApiBert.TheNormalisationOfTheLoadReachesEverySingleEmbedding`, which
+  also holds a text of a batch to the vector of the single call; `LlamaEmbeddingsTest`).
 - **A `NativeServer` whose port is taken fails its `start()`** (TODO N4, `patches/0075`). The start returned
   before the server had bound its port; a port another program held gave a server that ended a moment
   later, and the next start in the process was refused as "another NativeServer is already running". The

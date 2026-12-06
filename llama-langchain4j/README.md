@@ -19,7 +19,7 @@ pull langchain4j (or its Java 17 floor) transitively.
 |-------|-----------------------|---------------------|
 | `JllamaChatModel` | `ChatModel` | `LlamaModel.chat(...)` |
 | `JllamaStreamingChatModel` | `StreamingChatModel` | `LlamaModel.streamChatCompletion(...)` (OAI chunk streaming: text, thinking, tool calls) |
-| `JllamaEmbeddingModel` | `EmbeddingModel` | `LlamaModel.embed(...)` |
+| `JllamaEmbeddingModel` | `EmbeddingModel` | `LlamaModel.embed(Collection)`: one call per request, spread over the server's slots |
 | `JllamaScoringModel` | `ScoringModel` (re-ranking) | `LlamaModel.handleRerank(...)` |
 
 ## Lifecycle: the model is *borrowed*
@@ -48,8 +48,8 @@ chat.chat("Tell me a story.", new StreamingChatResponseHandler() {
 });
 ```
 
-Embeddings (model loaded with `enableEmbedding()`) and re-ranking
-(`enableReranking()`) plug straight into langchain4j RAG:
+Embeddings (model loaded with `enableEmbedding()` and a pooling type other than `none`, which has a
+vector per token) and re-ranking (`enableReranking()`) plug straight into langchain4j RAG:
 
 ```java
 EmbeddingModel embeddings = new JllamaEmbeddingModel(embeddingLlama);

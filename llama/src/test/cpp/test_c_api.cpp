@@ -15578,6 +15578,84 @@ TEST(CApiBert, AnEncoderEmbedsWithEveryPoolingTypeAndItsOwnByDefault) {
     std::filesystem::remove(path, ec);
 }
 
+// --embd-normalize (a server option) reaches jllama_embed and jllama_embeddings, a request's embd_normalize
+// overrides it, and the batch of the OpenAI form answers each text with the vector jllama_embed gives it.
+// Both engine paths built their tasks with the default of task_params (2, Euclidean), whatever the load or
+// the request said (found while batching the LangChain4j embedding adapter, TODO K11).
+TEST(CApiBert, TheNormalisationOfTheLoadReachesEverySingleEmbedding) {
+    const std::string path = write_tiny_bert_gguf(false, 1 /* LLAMA_POOLING_TYPE_MEAN */);
+    ASSERT_FALSE(path.empty());
+    const std::string text = "hello there world";
+    std::map<std::string, std::vector<float>> by_norm;
+    for (const char *norm : {"-1", "1", "2"}) {
+        SCOPED_TRACE(std::string("--embd-normalize ") + norm);
+        jllama_model *model = load_tiny(path, {"--embedding", "--embd-normalize", norm});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        const std::vector<std::string> rows = embedding_rows(model, text, 32);
+        ASSERT_EQ(rows.size(), 1u);
+        const json row = json::parse(rows.front());
+        float *values = nullptr;
+        size_t count = 0;
+        ASSERT_EQ(jllama_embed(model, text.c_str(), &values, &count), JLLAMA_STATUS_OK) << jllama_last_error();
+        ASSERT_EQ(count, row.size());
+        for (size_t j = 0; j < count; ++j) {
+            EXPECT_FLOAT_EQ(values[j], row.at(j).get<float>()) << "column " << j;
+        }
+        by_norm[norm].assign(values, values + count);
+        jllama_floats_free(values);
+        // the batch of LlamaModel.embed(Collection): the OpenAI form, the same text among others
+        Owned batch;
+        const std::string request = json{{"input", json::array({text, "another text", text})}}.dump();
+        ASSERT_EQ(jllama_embeddings(model, request.c_str(), true, &batch.s), JLLAMA_STATUS_OK) << jllama_last_error();
+        const json data = json::parse(batch.str()).at("data");
+        ASSERT_EQ(data.size(), 3u);
+        for (size_t i : {0u, 2u}) {
+            const json batched = data.at(i).at("embedding");
+            ASSERT_EQ(batched.size(), count);
+            for (size_t j = 0; j < count; ++j) {
+                EXPECT_NEAR(batched.at(j).get<float>(), by_norm[norm][j], 1e-5) << "input " << i << " column " << j;
+            }
+        }
+        jllama_model_free(model);
+    }
+    double l1 = 0;
+    double l2 = 0;
+    for (float v : by_norm["1"]) {
+        l1 += std::fabs(v);
+    }
+    for (float v : by_norm["2"]) {
+        l2 += static_cast<double>(v) * v;
+    }
+    EXPECT_NEAR(l1, 1.0, 1e-4) << "taxicab";
+    EXPECT_NEAR(l2, 1.0, 1e-4) << "Euclidean";
+    double raw = 0;
+    for (float v : by_norm["-1"]) {
+        raw += static_cast<double>(v) * v;
+    }
+    EXPECT_GT(std::fabs(raw - 1.0), 1e-2) << "without normalisation the mean of the rows is not a unit vector";
+    // a request's embd_normalize overrides the load's, as upstream's handler reads it
+    jllama_model *model = load_tiny(path, {"--embedding"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    {
+        Owned response;
+        const std::string request = json{{"content", text}, {"embd_normalize", 1}}.dump();
+        ASSERT_EQ(jllama_embeddings(model, request.c_str(), false, &response.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        const json row = json::parse(response.str()).at(0).at("embedding").at(0);
+        ASSERT_EQ(row.size(), by_norm["1"].size());
+        for (size_t j = 0; j < row.size(); ++j) {
+            EXPECT_NEAR(row.at(j).get<float>(), by_norm["1"][j], 1e-6) << "column " << j;
+        }
+        Owned refused;
+        EXPECT_EQ(jllama_embeddings(model, R"({"content":"hello","embd_normalize":"one"})", false, &refused.s),
+                  JLLAMA_STATUS_INVALID_REQUEST);
+        EXPECT_NE(std::string(jllama_last_error()).find("embd_normalize"), std::string::npos) << jllama_last_error();
+    }
+    jllama_model_free(model);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
 TEST(CApiBert, ADenseProjectionMapsTheEmbeddingToItsOutputWidth) {
     // b12863 (#33280): a BERT whose Sentence Transformers model ends in a dense projection (2_Dense,
     // no bias, identity activation) carries it as dense_2.weight with bert.embedding_length_out, and

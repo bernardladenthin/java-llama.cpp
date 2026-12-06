@@ -2017,6 +2017,22 @@ std::string apply_template(jllama_context *jctx, const std::string &body_text) {
     return prompt;
 }
 
+// The normalisation of a pooled embedding as upstream's handle_embeddings_impl sets it: the load's
+// --embd-normalize, else the request's embd_normalize. Both engine paths left the task's own default (2,
+// Euclidean), so a model loaded with another normalisation, or a request naming one, got the Euclidean one
+// (found with TODO K11).
+int embedding_normalisation(const jllama_context *jctx, const json &body) {
+    int norm = jctx->params.embd_normalize;
+    if (body.count("embd_normalize") != 0) {
+        try {
+            norm = body.at("embd_normalize").get<int>();
+        } catch (const std::exception &e) {
+            throw jllama_invalid_request(std::string("embd_normalize must be an integer: ") + e.what());
+        }
+    }
+    return norm;
+}
+
 std::vector<float> embed(jllama_context *jctx, const std::string &prompt) {
     // refused before the wake: a model without the capability was woken (a whole load) only to refuse
     if (!jctx->params.embedding) {
@@ -2044,6 +2060,7 @@ std::vector<float> embed(jllama_context *jctx, const std::string &prompt) {
     task.id = rd.get_new_id();
     task.tokens = server_tokens(tokens, false);
     task.index = 0;
+    task.params.embd_normalize = jctx->params.embd_normalize;
     wake_and_post(jctx, rd, std::move(task));
     auto br = wait_for_all_results(jctx, rd);
     require_batch_ok(br);
@@ -2088,6 +2105,7 @@ std::string embeddings(jllama_context *jctx, const std::string &body_text, bool 
     if (force_no_oaicompat) {
         res_type = TASK_RESPONSE_TYPE_NONE;
     }
+    const int embd_normalize = embedding_normalisation(jctx, body);
     std::vector<server_tokens> tokenized_prompts;
     try {
         tokenized_prompts = naming_vocabulary_gaps([&]() {
@@ -2109,6 +2127,7 @@ std::string embeddings(jllama_context *jctx, const std::string &body_text, bool 
         tasks.push_back(indexed_token_task(rd, SERVER_TASK_TYPE_EMBEDDING,
                                            server_tokens(tokenized_prompts[i].get_tokens(), false), static_cast<int>(i),
                                            res_type));
+        tasks.back().params.embd_normalize = embd_normalize;
     }
     wake_and_post(jctx, rd, std::move(tasks));
     auto br = wait_for_all_results(jctx, rd);

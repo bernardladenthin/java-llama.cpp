@@ -104,6 +104,9 @@ public enum ModelOption {
     /** CLI option {@code --dynatemp-range}. */
     DYNATEMP_RANGE("--dynatemp-range"),
 
+    /** CLI option {@code --embd-normalize}. */
+    EMBD_NORMALIZE("--embd-normalize"),
+
     /** CLI option {@code --fit}. */
     FIT("--fit"),
 
