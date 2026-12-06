@@ -940,7 +940,8 @@ public class LlamaLoader {
             }
         }
 
-        if (OSInfo.isAndroid()) {
+        final boolean android = OSInfo.isAndroid();
+        if (android) {
             try {
                 // loadLibrary can load directly from packed apk file automatically
                 // if java-llama.cpp is added as code source
@@ -976,7 +977,7 @@ public class LlamaLoader {
             }
         }
 
-        if (OSInfo.isAndroid()) {
+        if (android) {
             // The cpu-android-* natives jars cannot be loaded from the classpath: their libjllama carries no
             // run path (bionic resolves its siblings and JNI_OnLoad the CPU modules by soname, through the
             // app's native-library directory), so an extracted copy finds neither (TODO Ld9).
