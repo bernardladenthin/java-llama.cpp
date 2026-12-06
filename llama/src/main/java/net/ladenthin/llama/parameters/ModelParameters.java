@@ -1455,7 +1455,11 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Disable logging.
+     * Disable logging ({@code --log-disable}). Process-wide: it pauses llama.cpp's one logger for every
+     * model of the process, and the log stays off after this model is closed -- a later load does not
+     * turn it on again, a log file or a logger set later does. Unlike llama-server, where the order of
+     * the two options decides, it wins over a {@link #setLogFile(String)} named before or after it: the
+     * file is opened and stays silent.
      *
      * @return this builder
      */

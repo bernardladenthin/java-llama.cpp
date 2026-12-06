@@ -473,8 +473,11 @@ public class LlamaModel implements AutoCloseable {
      * a thread of its own), and do not call it while holding a lock the <em>previous</em> callback may need (a
      * {@code synchronized} logger, a bounded queue the calling thread drains): the queued messages
      * are delivered on the log worker thread while the caller waits, so such a lock deadlocks.
-     * Concurrent calls from different threads are serialized natively. A callback that does nothing
-     * silences the log entirely.
+     * The same holds for every call that stops the log worker for a moment: loading a model with log
+     * options ({@code --log-file}, {@code --log-disable}, ...), closing a model that opened a log file,
+     * and starting or stopping a {@code NativeServer} -- each waits for the queued lines, and each is
+     * refused from a log callback. Concurrent calls from different threads are serialized natively. A
+     * callback that does nothing silences the log entirely.
      *
      * @param format how a message reaches the callback: as plain text or as a JSON object
      * @param callback receives level and message of every log line, or {@code null} for the console
