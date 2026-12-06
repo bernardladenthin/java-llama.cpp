@@ -170,6 +170,31 @@ final class WebAccessGuard extends Handler.Wrapper {
      * @return {@code true} for loopback
      */
     static boolean isLoopback(String host) {
-        return LOOPBACK_NAMES.contains(host.toLowerCase(Locale.ROOT)) || host.startsWith("127.");
+        String name = host.toLowerCase(Locale.ROOT);
+        return LOOPBACK_NAMES.contains(name) || isLoopbackIpv4(name);
+    }
+
+    /**
+     * Whether a name is an IPv4 address of the loopback network, 127.0.0.0/8, written as four decimal
+     * octets. A name that only starts with {@code 127.} ({@code 127.attacker.example}) is a host name
+     * whose owner can point it anywhere, which is what the Host check is there to turn away.
+     *
+     * @param name the lower-case name
+     * @return {@code true} for a dotted-quad address in 127.0.0.0/8
+     */
+    private static boolean isLoopbackIpv4(String name) {
+        String[] octets = name.split("\\.", -1);
+        if (octets.length != 4 || !"127".equals(octets[0])) {
+            return false;
+        }
+        for (String octet : octets) {
+            if (octet.isEmpty() || octet.length() > 3 || !octet.chars().allMatch(c -> c >= '0' && c <= '9')) {
+                return false;
+            }
+            if (Integer.parseInt(octet) > 255) {
+                return false;
+            }
+        }
+        return true;
     }
 }
