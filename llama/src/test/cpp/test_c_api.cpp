@@ -19672,6 +19672,51 @@ TEST(CApiLogFile, TheFileOfLlamaArgLogFileIsOwnedLikeTheOption) {
     std::filesystem::remove(model, ec);
 }
 
+TEST(CApiLogFile, AnEmptyLogFileNameClosesTheFileAndTakesItsOwnershipOver) {
+    // llama.cpp's parse applies a LLAMA_ARG_LOG_FILE that is set but empty, and --log-file "", by closing
+    // the log's file (common_log_set_file with ""). The engine took the variable for unset and dropped the
+    // option, so the model that opened the file still owned it: a later load naming the same file found it
+    // "open already", kept it as it was -- closed -- and nothing it logged reached the file (TODO B6).
+    const std::string model = write_tiny_llama_gguf("jllama-c-api-log-empty");
+    ASSERT_FALSE(model.empty());
+    const auto log = log_file_path("jllama-c-api-log-empty");
+    std::error_code ec;
+    struct EnvReset {
+        ~EnvReset() { set_env_utf8("LLAMA_ARG_LOG_FILE", nullptr); }
+    } env_reset;
+#ifdef _WIN32
+    // the C runtime of Windows removes a variable set to an empty value: there is no empty one to read
+    const std::vector<bool> sources = {false};
+#else
+    const std::vector<bool> sources = {true, false};
+#endif
+    for (const bool from_env : sources) {
+        SCOPED_TRACE(from_env ? "LLAMA_ARG_LOG_FILE=\"\"" : "--log-file \"\"");
+        std::filesystem::remove(log, ec);
+        jllama_model *first = load_tiny(model, {"--log-file", log.string()});
+        ASSERT_NE(first, nullptr) << jllama_last_error();
+        if (from_env) {
+            set_env_utf8("LLAMA_ARG_LOG_FILE", "");
+        }
+        jllama_model *emptied = from_env ? load_tiny(model, {}) : load_tiny(model, {"--log-file", std::string()});
+        set_env_utf8("LLAMA_ARG_LOG_FILE", nullptr);
+        ASSERT_NE(emptied, nullptr) << jllama_last_error();
+        const auto closed = drained_size(log);
+        EXPECT_FALSE(greedy_answer(first).empty());
+        EXPECT_EQ(drained_size(log), closed) << "the empty name left the file open";
+
+        jllama_model *again = load_tiny(model, {"--log-file", log.string()});
+        ASSERT_NE(again, nullptr) << jllama_last_error();
+        EXPECT_FALSE(greedy_answer(again).empty());
+        EXPECT_GT(drained_size(log), closed) << "a load naming the file again logged nothing into it";
+        jllama_model_free(again);
+        jllama_model_free(emptied);
+        jllama_model_free(first);
+    }
+    std::filesystem::remove(log, ec);
+    std::filesystem::remove(model, ec);
+}
+
 TEST(CApiLogFile, TheUnderscoreSpellingIsOwnedAndClosedLikeTheOther) {
     // The parse reads "--log_file" as "--log-file" (it maps '_' to '-' in a long option); a scan of
     // the argv that knew one spelling left the file open for the rest of the process.

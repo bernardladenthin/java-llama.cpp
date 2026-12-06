@@ -1503,6 +1503,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **An empty log file name closes the log file and owns that** (TODO B6). llama.cpp's parse applies
+  `LLAMA_ARG_LOG_FILE` set to an empty value, and `--log-file ""`, by closing the log's file; the engine
+  took the variable for unset and dropped the option, so the model that had opened the file still owned
+  it, and a later load naming the same file found it open, kept it closed and logged nothing into it.
+  Both are a load without a log file now, owning that, and `--log-file ""` closes the file as llama.cpp
+  does (`CApiLogFile.AnEmptyLogFileNameClosesTheFileAndTakesItsOwnershipOver`, red before; the variable's
+  half on POSIX only, since Windows' C runtime removes a variable set to an empty value).
 - **The loader takes a process for a musl one only when it maps musl's C library** (TODO Ld13).
   `OSInfo.isMusl` looked for "musl" anywhere in the paths of the mapped files, so an application under
   a directory such as `~/muslim-notes/` made the loader look for natives under `Linux-Musl/`, which no

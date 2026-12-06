@@ -520,17 +520,17 @@ std::string long_option_name(const std::string &arg) {
     return name;
 }
 
-bool env_is_set(const char *name) {
-    const char *value = std::getenv(name);
-    return value != nullptr && *value != '\0';
-}
+// Set, also when empty: llama.cpp's parse applies a variable that is set and empty (an empty
+// LLAMA_ARG_LOG_FILE closes the log's file, TODO B6).
+bool env_is_set(const char *name) { return std::getenv(name) != nullptr; }
 
 // Removes every "--log-file <path>" (index 0 is the program name) and returns the last path, as the
-// parse would keep it; empty when there is none. An option without a value stays, for the parse to
+// parse would keep it; none when there is none, and an empty path for --log-file "" (no log file:
+// llama.cpp's parse closes the file then). An option without a value stays, for the parse to
 // refuse ("expected value for argument"). A value of another option that is literally "--log-file"
 // would be taken for the option -- the parse reads values by position, which this scan does not.
-std::string take_log_file_option(std::vector<std::string> &argv) {
-    std::string path;
+std::optional<std::string> take_log_file_option(std::vector<std::string> &argv) {
+    std::optional<std::string> path;
     std::vector<std::string> kept;
     kept.reserve(argv.size());
     for (size_t i = 0; i < argv.size(); i++) {
@@ -560,8 +560,14 @@ bool has_long_option(const std::vector<std::string> &argv, const char *name) {
 // `disabled`: the argv has --log-disable, which the parse applied by pausing the log worker -- and
 // opening a file resumes it, so it is paused again, as upstream's order (the file first, the
 // option after it) leaves it.
-std::uint64_t open_log_file_locked(const std::string &path, bool env_opened, bool disabled) {
-    if (!path.empty()) {
+std::uint64_t open_log_file_locked(const std::optional<std::string> &option, bool env_opened, bool disabled) {
+    if (option.has_value() && option->empty()) {
+        // --log-file "": no log file, as llama.cpp's parse makes of it -- the file closed, its ownership
+        // this load's (a later load naming the file opens it again, TODO B6)
+        common_log_set_file(common_log_main(), nullptr);
+        g_log_file_path.clear();
+    } else if (option.has_value()) {
+        const std::string &path = *option;
         // the file the log writes already: kept open, not emptied (the --log-disable below still applies)
         // (unless the parse just opened LLAMA_ARG_LOG_FILE's, which is the log's file now)
         if (env_opened || g_log_file_owner == 0 || !jllama::same_file(path, g_log_file_path)) {
@@ -584,7 +590,8 @@ std::uint64_t open_log_file_locked(const std::string &path, bool env_opened, boo
 // Why the log file `path` asks for cannot be used, empty when it can (or none is asked for). common_log
 // opens it without a word when that fails, and the model ran without the log asked for (TODO Lg3). The
 // file the log writes already needs no second open. Caller holds g_common_log_mutex.
-std::string log_file_refusal(const std::string &path) {
+std::string log_file_refusal(const std::optional<std::string> &option) {
+    const std::string path = option.value_or(std::string());
     if (path.empty() || (g_log_file_owner != 0 && jllama::same_file(path, g_log_file_path))) {
         return std::string();
     }
@@ -787,7 +794,7 @@ std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params 
     // params, so a file option is read once -- a second parse read one from a pipe empty (an
     // --api-key-file /dev/stdin, a server without its key). LLAMA_ARG_LOG_FILE is applied by the
     // parse before the argv; the argv's --log-file is opened after it, as upstream orders them.
-    const std::string path = take_log_file_option(argv);
+    const std::optional<std::string> path = take_log_file_option(argv);
     // the `--rpc` servers are registered (rpc::register_requested_servers, before this): the parse under
     // the log lock connects to none of them
     const std::vector<std::string> requested_rpc = jllama::rpc::requested_endpoints(argv, std::getenv("LLAMA_ARG_RPC"));
@@ -829,7 +836,7 @@ std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params 
             refusal = log_file_refusal(path);
         }
         // a file the variable opened is this start's whatever happens; a refused start closes it
-        log_file.owner = open_log_file_locked(refusal.empty() ? path : std::string(), env_is_set("LLAMA_ARG_LOG_FILE"),
+        log_file.owner = open_log_file_locked(refusal.empty() ? path : std::nullopt, env_is_set("LLAMA_ARG_LOG_FILE"),
                                               has_long_option(argv, "--log-disable"));
     }
     if (!refusal.empty()) {
@@ -870,7 +877,7 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
     // of this load after the parse (pin_devices) -- see rpc_support.hpp.
     std::vector<std::string> rpc_argv(filtered_argv.begin(), filtered_argv.end());
     const std::vector<std::string> requested_rpc = jllama::rpc::register_requested_servers(rpc_argv);
-    const std::string log_file_path = take_log_file_option(rpc_argv);
+    const std::optional<std::string> log_file_path = take_log_file_option(rpc_argv);
     // the parse below holds the log lock, and its `--rpc` handler would register -- connect to -- the
     // servers register_requested_servers has registered already
     std::vector<std::string> parse_args = jllama::rpc::without_rpc_options(rpc_argv);
@@ -921,7 +928,7 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
         // a refused one too (unless an earlier environment variable was refused first, which this
         // cannot tell apart), and the claim closes it then.
         log_file.owner =
-            open_log_file_locked(refusal.empty() ? log_file_path : std::string(), env_is_set("LLAMA_ARG_LOG_FILE"),
+            open_log_file_locked(refusal.empty() ? log_file_path : std::nullopt, env_is_set("LLAMA_ARG_LOG_FILE"),
                                  has_long_option(rpc_argv, "--log-disable"));
     }
     if (!refusal.empty()) {
