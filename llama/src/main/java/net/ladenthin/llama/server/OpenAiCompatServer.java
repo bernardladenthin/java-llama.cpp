@@ -4,7 +4,10 @@
 
 package net.ladenthin.llama.server;
 
+import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.StreamReadConstraints;
+import com.fasterxml.jackson.core.exc.StreamConstraintsException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -89,9 +92,21 @@ public final class OpenAiCompatServer implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(OpenAiCompatServer.class);
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
-    /** Reads a request body, refusing data after its JSON value. */
-    private static final ObjectReader BODY_READER =
-            OBJECT_MAPPER.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+    /**
+     * The most JSON tokens a request body may hold (an empty object is two). The size limit counts bytes:
+     * 15 MB of empty objects was a Jackson tree of about 500 MB. A base64 image is one token, a chat with
+     * long tool histories some thousands, a prompt given as token ids one per id.
+     */
+    static final long MAX_REQUEST_JSON_TOKENS = 2_000_000L;
+
+    /** Reads a request body, refusing data after its JSON value and more than MAX_REQUEST_JSON_TOKENS tokens. */
+    private static final ObjectReader BODY_READER = new ObjectMapper(JsonFactory.builder()
+                    .streamReadConstraints(StreamReadConstraints.builder()
+                            .maxTokenCount(MAX_REQUEST_JSON_TOKENS)
+                            .build())
+                    .build())
+            .reader()
+            .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
     /** The chat-completions route. */
     public static final String PATH_CHAT_COMPLETIONS = "/v1/chat/completions";
@@ -475,11 +490,11 @@ public final class OpenAiCompatServer implements AutoCloseable {
     }
 
     private void streamCompletions(HttpExchange exchange, JsonNode request) throws IOException {
-        try (ResponseStream out = new ResponseStream(exchange, CONTENT_TYPE_SSE)) {
+        try (ResponseStream out = newStream(exchange, CONTENT_TYPE_SSE)) {
             ScheduledFuture<?> heartbeat = null;
             try {
                 heartbeat = heartbeatExecutor.scheduleAtFixedRate(
-                        () -> out.writeQuietly(OpenAiSseFormatter.heartbeat()),
+                        () -> out.heartbeat(OpenAiSseFormatter.heartbeat()),
                         config.getHeartbeatMillis(),
                         config.getHeartbeatMillis(),
                         TimeUnit.MILLISECONDS);
@@ -630,11 +645,11 @@ public final class OpenAiCompatServer implements AutoCloseable {
     }
 
     private void streamChat(HttpExchange exchange, JsonNode request) throws IOException {
-        try (ResponseStream out = new ResponseStream(exchange, CONTENT_TYPE_SSE)) {
+        try (ResponseStream out = newStream(exchange, CONTENT_TYPE_SSE)) {
             ScheduledFuture<?> heartbeat = null;
             try {
                 heartbeat = heartbeatExecutor.scheduleAtFixedRate(
-                        () -> out.writeQuietly(OpenAiSseFormatter.heartbeat()),
+                        () -> out.heartbeat(OpenAiSseFormatter.heartbeat()),
                         config.getHeartbeatMillis(),
                         config.getHeartbeatMillis(),
                         TimeUnit.MILLISECONDS);
@@ -758,7 +773,7 @@ public final class OpenAiCompatServer implements AutoCloseable {
         final AtomicReference<JsonNode> usage = new AtomicReference<>();
         // and the done_reason, which the chunk ending the answer carries
         final AtomicReference<String> finishReason = new AtomicReference<>();
-        try (ResponseStream out = new ResponseStream(exchange, CONTENT_TYPE_NDJSON)) {
+        try (ResponseStream out = newStream(exchange, CONTENT_TYPE_NDJSON)) {
             try {
                 backend.stream(withUsageChunk(openAiRequest), chunkJson -> {
                     accumulator.accept(chunkJson);
@@ -913,14 +928,14 @@ public final class OpenAiCompatServer implements AutoCloseable {
     private void streamAnthropic(HttpExchange exchange, JsonNode openAiRequest, String model) throws IOException {
         final AnthropicStreamTranslator translator =
                 new AnthropicStreamTranslator("msg_" + Long.toHexString(System.nanoTime()), model);
-        try (ResponseStream out = new ResponseStream(exchange, CONTENT_TYPE_SSE)) {
+        try (ResponseStream out = newStream(exchange, CONTENT_TYPE_SSE)) {
             ScheduledFuture<?> heartbeat = null;
             try {
                 // the opening first: a heartbeat starts the stream, and the opening event must precede
                 // every other event
                 out.startWith(translator.begin());
                 heartbeat = heartbeatExecutor.scheduleAtFixedRate(
-                        () -> out.writeQuietly(OpenAiSseFormatter.heartbeat()),
+                        () -> out.heartbeat(OpenAiSseFormatter.heartbeat()),
                         config.getHeartbeatMillis(),
                         config.getHeartbeatMillis(),
                         TimeUnit.MILLISECONDS);
@@ -1079,14 +1094,14 @@ public final class OpenAiCompatServer implements AutoCloseable {
     private void streamResponses(HttpExchange exchange, JsonNode openAiRequest, String model, String responseId)
             throws IOException {
         final ResponsesStreamTranslator translator = new ResponsesStreamTranslator(model, responseId);
-        try (ResponseStream out = new ResponseStream(exchange, CONTENT_TYPE_SSE)) {
+        try (ResponseStream out = newStream(exchange, CONTENT_TYPE_SSE)) {
             ScheduledFuture<?> heartbeat = null;
             try {
                 // the opening first: a heartbeat starts the stream, and the opening event must precede
                 // every other event
                 out.startWith(translator.begin());
                 heartbeat = heartbeatExecutor.scheduleAtFixedRate(
-                        () -> out.writeQuietly(OpenAiSseFormatter.heartbeat()),
+                        () -> out.heartbeat(OpenAiSseFormatter.heartbeat()),
                         config.getHeartbeatMillis(),
                         config.getHeartbeatMillis(),
                         TimeUnit.MILLISECONDS);
@@ -1250,6 +1265,13 @@ public final class OpenAiCompatServer implements AutoCloseable {
         } catch (RequestBodyTooLargeException e) {
             sendError(exchange, HTTP_PAYLOAD_TOO_LARGE, ERROR_TYPE_REQUEST, "Request body too large");
             return null;
+        } catch (StreamConstraintsException e) {
+            sendError(
+                    exchange,
+                    HTTP_PAYLOAD_TOO_LARGE,
+                    ERROR_TYPE_REQUEST,
+                    "Request body has more than " + MAX_REQUEST_JSON_TOKENS + " JSON tokens");
+            return null;
         }
         if (request == null || !request.isObject()) {
             sendError(exchange, HTTP_BAD_REQUEST, ERROR_TYPE_REQUEST, "Request body must be a JSON object");
@@ -1285,12 +1307,64 @@ public final class OpenAiCompatServer implements AutoCloseable {
     }
 
     private @Nullable JsonNode readBody(HttpExchange exchange) throws IOException {
+        // a client that stops sending its body is disconnected once the read timeout passed
+        ReadDeadline deadline = ReadDeadline.start(heartbeatExecutor, config.getReadTimeoutMillis());
         try (InputStream is = new BoundedInputStream(exchange.getRequestBody(), config.getMaxRequestBodyBytes())) {
             // a body with data after its value is no JSON document; readTree alone reads the first value
             return BODY_READER.readTree(is);
+        } catch (StreamConstraintsException e) {
+            throw e;
         } catch (JsonProcessingException e) {
             LOG.debug("malformed request body", e);
             return null;
+        } finally {
+            deadline.close();
+        }
+    }
+
+    /**
+     * Ends a read of the calling thread that has not finished when the time is up: the thread is
+     * interrupted, which closes the connection's channel, and the read throws. The interrupt is cleared
+     * when the deadline is closed, so it is never left for what the thread does next.
+     */
+    private static final class ReadDeadline implements AutoCloseable {
+        private final Thread reader = Thread.currentThread();
+        /** Guards {@link #done} and {@link #fired}; the interrupt happens under it. */
+        private final Object guard = new Object();
+
+        private boolean done;
+        private boolean fired;
+        private @Nullable ScheduledFuture<?> timer;
+
+        private ReadDeadline() {}
+
+        static ReadDeadline start(ScheduledExecutorService executor, long millis) {
+            ReadDeadline deadline = new ReadDeadline();
+            deadline.timer = executor.schedule(deadline::fire, millis, TimeUnit.MILLISECONDS);
+            return deadline;
+        }
+
+        private void fire() {
+            synchronized (guard) {
+                if (!done) {
+                    fired = true;
+                    reader.interrupt();
+                }
+            }
+        }
+
+        @Override
+        public void close() {
+            ScheduledFuture<?> t = timer;
+            if (t != null) {
+                t.cancel(false);
+            }
+            synchronized (guard) {
+                done = true;
+                if (fired) {
+                    Thread.interrupted();
+                }
+            }
         }
     }
 
@@ -1344,6 +1418,14 @@ public final class OpenAiCompatServer implements AutoCloseable {
         }
     }
 
+    /**
+     * A response stream whose writes are watched: one that waits longer than the configured write timeout
+     * -- a client that stopped reading -- ends the stream.
+     */
+    private ResponseStream newStream(HttpExchange exchange, String contentType) {
+        return new ResponseStream(exchange, contentType).watchWrites(heartbeatExecutor, config.getWriteTimeoutMillis());
+    }
+
     private void sendError(HttpExchange exchange, int status, String type, String message) throws IOException {
         sendJson(exchange, status, OpenAiSseFormatter.errorJson(message, type, null));
     }
@@ -1383,9 +1465,102 @@ public final class OpenAiCompatServer implements AutoCloseable {
         /** The last exception a strict write threw: the stream's own failure, i.e. a client that went away. */
         private @Nullable IOException writeFailure;
 
+        /**
+         * Guards the write in progress ({@link #writer}, {@link #writeStart}) and {@link #writeAborted}; held
+         * only for a moment, never across a write, so {@link #abortStalledWrite(long)} never waits for one.
+         */
+        private final Object writeGuard = new Object();
+
+        private @Nullable Thread writer;
+        private long writeStart;
+        /** Set once a write was ended for waiting too long: the connection is gone, every later write fails. */
+        private boolean writeAborted;
+
+        private @Nullable ScheduledFuture<?> watchdog;
+
         ResponseStream(HttpExchange exchange, String contentType) {
             this.exchange = exchange;
             this.contentType = contentType;
+        }
+
+        /**
+         * Watches the writes of this stream on {@code executor}: a write that waits longer than
+         * {@code timeoutMillis} -- a client that stopped reading fills the socket's buffers -- is ended by
+         * interrupting its thread, which closes the connection's channel; the write throws, and every later
+         * write of the stream fails at once. Until then the writing thread held the stream's lock for ever,
+         * and each heartbeat of the stream waited for it on a thread of the shared heartbeat pool.
+         *
+         * @param executor where the check runs, every quarter of the timeout
+         * @param timeoutMillis how long one write may take
+         * @return this stream
+         */
+        ResponseStream watchWrites(ScheduledExecutorService executor, long timeoutMillis) {
+            long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+            long period = Math.max(1L, timeoutMillis / 4);
+            watchdog = executor.scheduleAtFixedRate(
+                    () -> abortStalledWrite(timeoutNanos), period, period, TimeUnit.MILLISECONDS);
+            return this;
+        }
+
+        /** Ends the write in progress when it has waited longer than {@code timeoutNanos}. */
+        void abortStalledWrite(long timeoutNanos) {
+            synchronized (writeGuard) {
+                Thread w = writer;
+                if (w != null && !writeAborted && System.nanoTime() - writeStart > timeoutNanos) {
+                    writeAborted = true;
+                    // under the guard: the writer clears its interrupt in endWrite, which takes the guard after this
+                    w.interrupt();
+                }
+            }
+        }
+
+        /** Whether a write of this stream is in progress. */
+        boolean isWriting() {
+            synchronized (writeGuard) {
+                return writer != null;
+            }
+        }
+
+        /**
+         * Writes a heartbeat unless a write is in progress: that write carries the stream, and one that
+         * stalled is ended by the watch, so a heartbeat thread never waits for it.
+         */
+        void heartbeat(String text) {
+            if (!isWriting()) {
+                writeQuietly(text);
+            }
+        }
+
+        private void beginWrite() throws IOException {
+            synchronized (writeGuard) {
+                if (writeAborted) {
+                    throw new IOException("the " + contentType + " stream ended: a write waited longer than the write"
+                            + " timeout (the client stopped reading)");
+                }
+                writer = Thread.currentThread();
+                writeStart = System.nanoTime();
+            }
+        }
+
+        private void endWrite() {
+            synchronized (writeGuard) {
+                writer = null;
+                if (writeAborted) {
+                    // the interrupt that ended the write is not for whatever the thread does next
+                    Thread.interrupted();
+                }
+            }
+        }
+
+        /** Writes and flushes {@code bytes} as the stream's watched write. */
+        private void send(OutputStream out, byte[] bytes) throws IOException {
+            beginWrite();
+            try {
+                out.write(bytes);
+                out.flush();
+            } finally {
+                endWrite();
+            }
         }
 
         /**
@@ -1398,8 +1573,7 @@ public final class OpenAiCompatServer implements AutoCloseable {
                 OutputStream out = os;
                 if (out != null && !answered && !text.isEmpty()) {
                     try {
-                        out.write(text.getBytes(StandardCharsets.UTF_8));
-                        out.flush();
+                        send(out, text.getBytes(StandardCharsets.UTF_8));
                     } catch (IOException e) {
                         LOG.trace("stream write failed (client likely disconnected)", e);
                     }
@@ -1424,7 +1598,7 @@ public final class OpenAiCompatServer implements AutoCloseable {
                 out = exchange.getResponseBody();
                 os = out;
                 if (!prelude.isEmpty()) {
-                    out.write(prelude.getBytes(StandardCharsets.UTF_8));
+                    send(out, prelude.getBytes(StandardCharsets.UTF_8));
                 }
             }
             return out;
@@ -1439,8 +1613,7 @@ public final class OpenAiCompatServer implements AutoCloseable {
                         throw new IOException("the request was already answered without a stream; " + text.length()
                                 + " characters dropped");
                     }
-                    out.write(text.getBytes(StandardCharsets.UTF_8));
-                    out.flush();
+                    send(out, text.getBytes(StandardCharsets.UTF_8));
                 } catch (IOException e) {
                     writeFailure = e;
                     throw e;
@@ -1478,8 +1651,7 @@ public final class OpenAiCompatServer implements AutoCloseable {
                 try {
                     OutputStream out = body();
                     if (out != null) {
-                        out.write(text.getBytes(StandardCharsets.UTF_8));
-                        out.flush();
+                        send(out, text.getBytes(StandardCharsets.UTF_8));
                     }
                 } catch (IOException e) {
                     LOG.trace("stream write failed (client likely disconnected)", e);
@@ -1506,7 +1678,7 @@ public final class OpenAiCompatServer implements AutoCloseable {
                     exchange.getResponseHeaders().set(HEADER_CONTENT_TYPE, CONTENT_TYPE_JSON);
                     exchange.sendResponseHeaders(status, bytes.length);
                     try (OutputStream out = exchange.getResponseBody()) {
-                        out.write(bytes);
+                        send(out, bytes);
                     }
                 } catch (IOException e) {
                     LOG.trace("error response failed (client likely disconnected)", e);
@@ -1517,15 +1689,28 @@ public final class OpenAiCompatServer implements AutoCloseable {
 
         @Override
         public void close() {
-            synchronized (lock) {
-                OutputStream out = os;
-                if (out == null) {
-                    return;
+            try {
+                synchronized (lock) {
+                    OutputStream out = os;
+                    if (out == null) {
+                        return;
+                    }
+                    try {
+                        // the end of a chunked stream is a write too, which a client that stopped reading stalls
+                        beginWrite();
+                        try {
+                            out.close();
+                        } finally {
+                            endWrite();
+                        }
+                    } catch (IOException e) {
+                        LOG.trace("stream close failed", e);
+                    }
                 }
-                try {
-                    out.close();
-                } catch (IOException e) {
-                    LOG.trace("stream close failed", e);
+            } finally {
+                ScheduledFuture<?> w = watchdog;
+                if (w != null) {
+                    w.cancel(false);
                 }
             }
         }

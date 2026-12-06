@@ -10,6 +10,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.startsWith;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import java.io.BufferedReader;
@@ -18,9 +19,11 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import net.ladenthin.llama.exception.InvalidRequestException;
@@ -139,6 +142,103 @@ public class OpenAiCompatServerHttpTest extends OpenAiServerTestSupport {
             assertThat(response.body, containsString("data: [DONE]"));
             // the heartbeats are comments, which a client skips
             assertThat(ChatStreamAssembler.parseStream(response.body).getFirstContent(), is("done"));
+        }
+    }
+
+    /**
+     * A client that stops reading fills the socket's buffers, and the next write of its stream blocked for
+     * ever: the request thread stayed in it, holding the stream's lock, and every heartbeat of that stream
+     * waited for the lock on a thread of the shared heartbeat pool (enough such clients stopped the
+     * heartbeats of every stream). A write that does not finish within the write timeout ends the stream,
+     * and the generation stops as for a client that went away.
+     */
+    @Test
+    public void aClientThatStopsReadingEndsItsStreamAfterTheWriteTimeout() throws Exception {
+        OpenAiServerConfig cfg = OpenAiServerConfig.builder()
+                .host("127.0.0.1")
+                .port(0)
+                .heartbeatMillis(50L)
+                .writeTimeoutMillis(500L)
+                .build();
+        char[] text = new char[64 * 1024];
+        Arrays.fill(text, 'x');
+        String chunk = "{\"object\":\"text_completion\",\"choices\":[{\"text\":\"" + new String(text)
+                + "\",\"finish_reason\":null}]}";
+        CountDownLatch ended = new CountDownLatch(1);
+        FakeBackend backend = new FakeBackend() {
+            @Override
+            public void streamCompletions(JsonNode request, ChunkSink sink) throws IOException {
+                try {
+                    while (true) {
+                        sink.accept(chunk);
+                    }
+                } finally {
+                    ended.countDown();
+                }
+            }
+        };
+        try (OpenAiCompatServer server = new OpenAiCompatServer(backend, cfg).start();
+                Socket client = new Socket()) {
+            client.setReceiveBufferSize(4096);
+            client.connect(new InetSocketAddress("127.0.0.1", server.getPort()));
+            byte[] body = "{\"stream\":true,\"prompt\":\"hi\"}".getBytes(StandardCharsets.UTF_8);
+            String head = "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                    + "Content-Length: " + body.length + "\r\n\r\n";
+            OutputStream out = client.getOutputStream();
+            out.write(head.getBytes(StandardCharsets.US_ASCII));
+            out.write(body);
+            out.flush();
+            // nothing is read: the socket stays open, its buffers full
+            assertTrue(ended.await(30, TimeUnit.SECONDS), "the stream of a client that stopped reading never ended");
+        }
+    }
+
+    /**
+     * The body of a request was read without a time limit: a client that sent its headers and part of its
+     * body and then nothing held a request thread for ever (the pool is unbounded, so 300 such clients
+     * were 300 threads). A body read that does not finish within the read timeout ends the connection.
+     */
+    @Test
+    public void aClientThatStopsSendingItsBodyIsDisconnectedAfterTheReadTimeout() throws Exception {
+        OpenAiServerConfig cfg = OpenAiServerConfig.builder()
+                .host("127.0.0.1")
+                .port(0)
+                .readTimeoutMillis(500L)
+                .build();
+        try (OpenAiCompatServer server = new OpenAiCompatServer(new FakeBackend(), cfg).start();
+                Socket client = new Socket("127.0.0.1", server.getPort())) {
+            client.setSoTimeout((int) TimeUnit.SECONDS.toMillis(20));
+            String head = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                    + "Content-Length: 100\r\n\r\n{\"messages\":";
+            OutputStream out = client.getOutputStream();
+            out.write(head.getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            // the rest of the body never comes: the server closes the connection, with or without an answer
+            InputStream in = client.getInputStream();
+            byte[] buffer = new byte[4096];
+            long start = System.nanoTime();
+            while (in.read(buffer) != -1) {
+                // an answer, if any, is read to its end
+            }
+            assertTrue(System.nanoTime() - start < TimeUnit.SECONDS.toNanos(15), "the connection stayed open");
+        }
+    }
+
+    /**
+     * A body of 15 MB of empty objects is a Jackson tree of about 500 MB: the size limit counts bytes, not
+     * values. A body of more JSON tokens than the server reads is refused with 413 before its tree is built.
+     */
+    @Test
+    public void aBodyOfTooManyJsonValuesIsRefusedBeforeItsTreeIsBuilt() throws IOException {
+        StringBuilder body = new StringBuilder("{\"messages\":[");
+        for (int i = 0; i < 1_100_000; i++) {
+            body.append("{},");
+        }
+        body.append("{}]}");
+        try (OpenAiCompatServer server = new OpenAiCompatServer(new FakeBackend(), config()).start()) {
+            Response response = post(server.getPort(), "/v1/chat/completions", body.toString(), "");
+            assertThat(response.code, is(413));
+            assertThat(response.body, containsString("JSON tokens"));
         }
     }
 

@@ -7090,6 +7090,39 @@ TEST(CApiErgo, TwoSlotsAtOnceAnswerAsEachAlone) {
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiLoadErrors, HyperparametersOutOfRangeFailTheLoadAndTheProcessGoesOn) {
+    // The generic loader checked the block count, the MTP layers, the classifier activation and the
+    // expert counts with GGML_ASSERT: a GGUF with 0 or 1000 blocks, or one --override-kv away from it
+    // (llama.block_count=int:0, llama.expert_count=int:4 for a dense model), ended the process.
+    // llama/patches/0067 turns them into exceptions, which the load reports. (An expert_used_count the file
+    // lacks cannot be overridden: llama.cpp reads it as a key or an array, and that path skips overrides.)
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-hparams");
+    ASSERT_FALSE(path.empty());
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        {"llama.block_count=int:0", "block_count"},
+        {"llama.block_count=int:1000", "block_count"},
+        {"llama.nextn_predict_layers=int:9", "nextn_predict_layers"},
+        {"llama.expert_count=int:4", "expert_used_count"},
+        {"llama.expert_count=int:100000", "expert_count"},
+        {"llama.classifier.activation=str:none-such", "none-such"},
+    };
+    for (const auto &[override_kv, named] : cases) {
+        SCOPED_TRACE(override_kv);
+        jllama_model *model = load_tiny(path, {"--override-kv", override_kv});
+        EXPECT_EQ(model, nullptr);
+        jllama_model_free(model);
+        const std::string error = jllama_last_error();
+        EXPECT_NE(error.find("hyperparameters"), std::string::npos) << error;
+        EXPECT_NE(error.find(named), std::string::npos) << error;
+    }
+    // the process goes on, and the model without an override loads
+    jllama_model *model = load_tiny(path, {});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiLoadErrors, AFailedLoadNamesTheLoadersReason) {
     // llama_model_load() catches the loader's exception and only logs its message, so a failed load was
     // "could not load model from given file path" whatever the file was; the engine keeps the reason the
@@ -12721,6 +12754,69 @@ TEST_F(CApi, ATrainedModelTheFileSystemCutsShortFailsTheRunAndKeepsTheOldFile) {
     };
     EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "could not write the trained model");
     std::filesystem::remove(out, ec);
+}
+
+TEST(CApiSlotFiles, ASlotSaveTheFileSystemCutsShortKeepsTheFileThatWasThere) {
+    // The server wrote a slot file in place: "wb" emptied a good file of that name first, and a save that
+    // failed part way -- a full disk, a file size limit -- left a cut file behind. A save cut after the
+    // state left a file without its appendix, which a restore reads as a complete slot file of upstream's
+    // format: no checkpoints, and no LoRA section, which means "computed under no adapters" (patches/0021),
+    // so a server without the adapter reused a state computed at scale 1 (TODO L1). The save writes a file
+    // of its own next to the target and renames it over the target once every section is written. The
+    // generator's sliding-window model writes context checkpoints after its state, so a limit just below the
+    // file's size cuts the appendix, and one at half its size the state.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::swa(16, "jllama-c-api-slot-fsize"));
+    ASSERT_FALSE(path.empty());
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / ("jllama-slots-fsize-" + std::to_string(std::random_device{}()));
+    ASSERT_TRUE(std::filesystem::create_directories(dir));
+    jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string()});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    EXPECT_FALSE(greedy_answer(model, 48).empty());
+    Owned saved;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "slot.bin", &saved.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const std::string good = file_contents((dir / "slot.bin").string());
+    const auto size = static_cast<rlim_t>(good.size());
+    ASSERT_GT(size, 1024u);
+    if (!file_size_limit_takes((dir / "probe").string(), size / 2)) {
+        jllama_model_free(model);
+        GTEST_SKIP() << "a file size limit does not take here";
+    }
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    for (const rlim_t limit : {size - 1, size / 2}) {
+        SCOPED_TRACE("limit " + std::to_string(limit) + " of " + std::to_string(size));
+        const auto child = [&]() {
+            signal(SIGXFSZ, SIG_IGN);
+            rlimit l{};
+            l.rlim_cur = l.rlim_max = limit;
+            if (setrlimit(RLIMIT_FSIZE, &l) != 0) {
+                std::_Exit(2);
+            }
+            Owned again;
+            const jllama_status status = jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "slot.bin", &again.s);
+            const bool kept = file_contents((dir / "slot.bin").string()) == good;
+            size_t files = 0;
+            for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+                files += entry.path().filename() != "probe" ? 1 : 0;
+            }
+            std::fprintf(stderr, "save: %d | old file kept: %d | files: %zu\n", static_cast<int>(status), kept ? 1 : 0,
+                         files);
+            std::_Exit(status != JLLAMA_STATUS_OK && kept && files == 1 ? 0 : 1);
+        };
+        EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "old file kept: 1 \\| files: 1");
+    }
+    // the save goes on writing whole files
+    Owned again;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "slot.bin", &again.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    Owned restored;
+    EXPECT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "slot.bin", &restored.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+    std::filesystem::remove(path, ignored);
 }
 #endif
 

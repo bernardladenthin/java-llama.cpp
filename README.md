@@ -1368,7 +1368,11 @@ endpoint (the host/port go here, not in the form):
 
 Notes: BYOK powers the chat/agent experience only (inline completions and embeddings still require a
 GitHub account). On CPU, prefer a smaller model and a modest context window — the server emits SSE
-heartbeats so a long prompt prefill does not trip the client's stream-inactivity timeout. Agent-mode
+heartbeats so a long prompt prefill does not trip the client's stream-inactivity timeout, and ends the
+stream of a client that stopped reading once a write has waited a minute
+(`OpenAiServerConfig.Builder.writeTimeoutMillis`); a request body that has not arrived within a minute
+closes its connection (`readTimeoutMillis`), and one of more than two million JSON tokens is refused with
+413. Agent-mode
 tool calling depends on the model's own tool-calling quality. Pass `--api-key` (or `OpenAiServerConfig.builder().apiKey(...)`) to require the key, sent as
 `Authorization: Bearer <key>` (or as `x-api-key`, the header Anthropic clients send); the server binds to
 `127.0.0.1` by default. Browser pages of every origin may call it (`corsAllowOrigin` `*`); name the

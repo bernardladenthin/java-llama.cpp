@@ -1522,6 +1522,25 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   server and file-writing functions throw `LlamaException` (`JLLAMA_STATUS_ERROR`) from a callback; a
   model closed from a callback is freed on a thread of its own. Before, the JVM hung, or ended at the next
   swap of the logger (`std::terminate`).
+- **A model whose hyperparameters are out of range fails its load instead of ending the process**: a
+  block count of 0 or above 512, more MTP layers than blocks, experts without a used count, too many
+  experts or an unknown classifier activation -- in the file or through `--override-kv` -- reached a
+  `GGML_ASSERT` of llama.cpp's loader. `patches/0067` turns those checks into a load error naming the key.
+- **A slot save that fails part way keeps the file that was there**: the save emptied a slot file of that
+  name first and left a cut one on a full disk -- cut after its state, it read as a whole file without its
+  checkpoints and its LoRA section. `patches/0068` writes the slot file under a name of its own and renames
+  it over the target once it is whole.
+- **`OpenAiCompatServer` ends the stream of a client that stopped reading**: its next write waited for
+  room in the socket's buffers for ever, holding the stream's lock, and the stream's heartbeats waited for
+  that lock on the shared heartbeat pool, so enough stalled clients stopped the heartbeats of every
+  stream. A write that waits longer than `OpenAiServerConfig.Builder.writeTimeoutMillis` (one minute) ends
+  the stream, and the generation stops as for a client that went away; a heartbeat no longer waits for a
+  write in progress.
+- **`OpenAiCompatServer` closes a request whose body does not arrive and refuses a body of too many JSON
+  values**: a client that sent its headers and then stopped held a request thread for as long as it kept
+  the connection open (the pool is unbounded), and 15 MB of empty objects became a Jackson tree of about
+  500 MB. A body read that takes longer than `readTimeoutMillis` (one minute) ends the connection, and a
+  body of more than two million JSON tokens is answered with 413.
 - **A refused speech delivery names what the request asked for**: Kokoro and tiny-voca take a speed and
   no loudness, which only ZONOS3 takes; the refusal said "does not support speed or loudness" whatever
   was set. The TTS documentation names the pipelines that read the speed, the loudness and the audio

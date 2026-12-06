@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**54 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**56 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -76,6 +76,8 @@ match a binary to this page.
 | 0064 | [`0064-common-every-parse-replaces-the-default-dry-sequence-breakers.patch`](#0064-common-every-parse-replaces-the-default-dry-sequence-breakerspatch) | common : every parse replaces the default DRY sequence breakers | 2 | 2 |
 | 0065 | [`0065-common-a-json-call-format-makes-one-call-without-parallel-tool-calls.patch`](#0065-common-a-json-call-format-makes-one-call-without-parallel-tool-callspatch) | common : a JSON call format makes one call without parallel_tool_calls | 1 | 1 |
 | 0066 | [`0066-common-a-windows-device-name-is-no-valid-file-name.patch`](#0066-common-a-windows-device-name-is-no-valid-file-namepatch) | common : a Windows device name is no valid file name | 1 | 2 |
+| 0067 | [`0067-llama-hyperparameters-out-of-range-fail-the-load.patch`](#0067-llama-hyperparameters-out-of-range-fail-the-loadpatch) | llama : hyperparameters out of range fail the load instead of the process | 1 | 2 |
+| 0068 | [`0068-server-a-slot-file-is-written-under-a-name-of-its-own-and-renamed.patch`](#0068-server-a-slot-file-is-written-under-a-name-of-its-own-and-renamedpatch) | server : a slot file is written under a name of its own and renamed over the target | 1 | 2 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -2215,4 +2217,56 @@ Guard in java-llama.cpp's src/test/cpp/: FsValidateFilename.AWindowsDeviceNameIs
 (test_c_api.cpp), both red without the patch on every platform.
 
 Drop-check on every bump: read fs_validate_filename() -- once it refuses a device name, drop the patch.
+```
+
+## 0067-llama-hyperparameters-out-of-range-fail-the-load.patch
+
+**Files (1):** `src/llama-model.cpp`
+
+The patch's own header, verbatim:
+
+```text
+llama : hyperparameters out of range fail the load instead of the process
+
+load_hparams() (src/llama-model.cpp) checked the block count (1 to LLAMA_MAX_LAYERS), the MTP layers
+(no more than the blocks), the classifier activation (a known one), the WavTokenizer layer counts and the
+expert counts (no more than LLAMA_MAX_EXPERTS, used experts between 1 and the experts, the groups) with
+GGML_ASSERT. A GGUF the caller names -- or one --override-kv away from it, llama.block_count=int:0 or
+llama.expert_count=int:4 for a dense model -- ended the process (the JVM, for LlamaModel). Each check
+throws std::runtime_error naming the key now, which llama_model_load() reports as "error loading model
+hyperparameters: ...".
+
+Guard in java-llama.cpp's src/test/cpp/: CApiLoadErrors.HyperparametersOutOfRangeFailTheLoadAndTheProcessGoesOn
+(test_c_api.cpp: six overrides of the generator's llama model, each refused by its key, then the model
+loads), an abort of the test process without the patch.
+
+Drop-check on every bump: read the block after LLM_KV_BLOCK_COUNT in load_hparams() -- once it throws
+instead of asserting, drop the patch.
+```
+
+## 0068-server-a-slot-file-is-written-under-a-name-of-its-own-and-renamed.patch
+
+**Files (1):** `tools/server/server-context.cpp`
+
+The patch's own header, verbatim:
+
+```text
+server : a slot file is written under a name of its own and renamed over the target
+
+SLOT_SAVE (tools/server/server-context.cpp) wrote the state with llama_state_seq_save_file ("wb") and then
+appended the context checkpoints, the draft state and (llama/patches/0021) the LoRA section to the file of
+the requested name. "wb" emptied a good file of that name first, and a save that failed part way -- a full
+disk, a file size limit -- left a cut file behind. One cut after its state reads as a whole slot file of
+upstream's format: no checkpoints, and no LoRA section, which 0021 reads as "computed under no adapters",
+so a server without the adapter reused a state computed at scale 1. The sections are written to
+".slot-save-<stamp>-<n>.part" in the same directory, which is removed when a section fails and renamed
+over the target once every section is there; the target is as it was until then.
+
+Guard in java-llama.cpp's src/test/cpp/: CApiSlotFiles.ASlotSaveTheFileSystemCutsShortKeepsTheFileThatWasThere
+(test_c_api.cpp, POSIX: the generator's sliding-window model, whose slot file carries checkpoints after its
+state, saved under RLIMIT_FSIZE just below the file's size and at half of it; the old file kept and no
+other file left), red without the patch.
+
+Drop-check on every bump: read SLOT_SAVE -- once it writes to a temporary file and renames it, drop the
+patch.
 ```
