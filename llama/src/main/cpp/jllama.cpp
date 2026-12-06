@@ -686,17 +686,21 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) try {
         return;
     }
 
-    for (jclass *p : g_global_class_refs) {
-        env->DeleteGlobalRef(*p);
-    }
-    for (jobject *p : g_global_object_refs) {
-        env->DeleteGlobalRef(*p);
-    }
-
-    // Detach the sink first (this drains the queue through it), then drop the ref it calls into.
+    // Detach the sink first: this drains the queue through it, and the trampoline calls into Java with
+    // the cached classes and the logger's reference, which are released only after it (until 2026-12-06
+    // the classes went first, TODO J5). Every reference is nulled, so nothing can use a freed one.
     jllama_set_log_callback(nullptr, nullptr);
     if (o_log_callback != nullptr) {
         env->DeleteGlobalRef(o_log_callback);
+        o_log_callback = nullptr;
+    }
+    for (jclass *p : g_global_class_refs) {
+        env->DeleteGlobalRef(*p);
+        *p = nullptr;
+    }
+    for (jobject *p : g_global_object_refs) {
+        env->DeleteGlobalRef(*p);
+        *p = nullptr;
     }
 
     llama_backend_free();
