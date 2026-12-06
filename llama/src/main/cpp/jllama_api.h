@@ -22,6 +22,9 @@
  *     writes (an OpenAI chat-completion request in, an OpenAI chat-completion object out).
  *   - Every string the library returns through an out-parameter is owned by the caller and is
  *     released with jllama_string_free. Strings the caller passes are read during the call only.
+ *   - Every string is UTF-8, in both directions: text, JSON, argv and file paths alike. A Windows
+ *     host converts its UTF-16 names (WideCharToMultiByte with CP_UTF8); the library opens files
+ *     by their UTF-16 form, except the few paths README.md names as read in the ANSI code page.
  *   - Every function that can fail returns a jllama_status (the free functions, the version and the
  *     getters of plain values do not); on anything but JLLAMA_STATUS_OK, jllama_last_error() holds
  *     the message of the failure (thread-local; valid until the next call on this thread).

@@ -1145,11 +1145,17 @@ unmeasured, `--models-dir` in router mode. The model, mmproj, LoRA and shard fil
 the importance matrix, the trainer's files, `--log-file`, the output of
 `LlamaQuantizer.quantize` and a `file://` media URL below `--media-path` are read and written under
 any path, and so is a value llama.cpp takes from an environment variable
-(`LLAMA_ARG_SLOT_SAVE_PATH`, ...). One limit is the JVM's: the directory the natives are extracted
-to (`java.io.tmpdir`, `net.ladenthin.llama.tmpdir`) must be representable in the system's ANSI code
-page -- `System.load` passes the path in it, so `tmp-日` on a code-page-1252 system fails with "Can't
-find dependent libraries", while `Prüfung` works; the loader's error then says so and names the two
-properties.
+(`LLAMA_ARG_SLOT_SAVE_PATH`, ...). Still read in the ANSI code page on Windows, so ASCII is the
+safe choice there: the TLS key and certificate of the embedded server (`--ssl-key-file`,
+`--ssl-cert-file`), `--mcp-servers-config`, the built-in file tools of `--tools` (the paths a model
+names), `--log-prompts-dir`, and the tensor cache of `RpcServer` (its `cacheDir`). Two limits are the
+JVM's. The directory the natives are extracted to (`java.io.tmpdir`, `net.ladenthin.llama.tmpdir`)
+must be representable in the system's ANSI code page -- `System.load` passes the path in it, so
+`tmp-日` on a code-page-1252 system fails with "Can't find dependent libraries", while `Prüfung`
+works; the loader's error then says so and names the two properties. And `java.exe` reads its
+command line in that code page, so the `main` methods (`ServerLauncher`, `NativeServer`,
+`OpenAiCompatServer`, `RpcServer`) and the worker JVMs a router starts (`NativeServer.setWorkerCommand`)
+get a character outside it as `?`; a path handed to the Java API is not affected.
 
 ### Conversation checkpoints: rewind + fork (`Session`)
 
