@@ -2484,10 +2484,13 @@ will fail the check.
 
 ```bash
 pip install "clang-format==23.1.5"
-clang-format -i src/main/cpp/*.cpp src/main/cpp/*.hpp src/test/cpp/*.cpp   # Format C++ code
+clang-format -i src/main/cpp/*.cpp src/main/cpp/*.hpp src/main/cpp/*.h src/test/cpp/*.cpp src/test/cpp/*.hpp \
+    src/test/c/*.c src/test/c/*.h   # then put back src/main/cpp/jllama.h: git checkout -- src/main/cpp/jllama.h
 ```
 
-The JNI header `src/main/cpp/jllama.h` (originally `javac -h` output, now maintained by hand) is intentionally excluded.
+The check covers C and C++, headers included. Two files are excluded: the JNI header
+`src/main/cpp/jllama.h` (originally `javac -h` output, now maintained by hand in that layout) and
+`src/main/cpp/webui_stub/ui.h` (upstream's empty-asset interface as it is).
 To bump the enforced version, update the pin in **both** the workflow (`CLANG_FORMAT_VERSION`) and
 this line, then reformat the whole tree with the new version in the same commit.
 

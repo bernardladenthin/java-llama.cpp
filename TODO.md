@@ -387,7 +387,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **CI6** test-gap: the publish jobs rebuild the AARs and nothing validates them before upload (publish.yml:3941,4064).
 - [ ] **CI7** security: SCCACHE_WEBDAV_TOKEN at job level in ~14 build jobs that run third-party actions (ilammy/msvc-dev-cmd, jakoch, free-disk-space); move to the build step's env. Audit detail: the fix has two parts -- move the token into the build step's env AND gate the install step on a non-secret job flag: every Install sccache step is gated on env.SCCACHE_WEBDAV_TOKEN != '', so moving the token alone silently stops sccache from installing.
 - [ ] **CI8** supply chain: brew install sccache unpinned on the shipped macOS build (publish.yml:2936,1697,1736); download + sha check.
-- [ ] **CI9** test-gap: clang-format CI skips .h/.c and llama/src/test/c (test_c_abi.c 33, kquant_matmul.h 98 violations, measured).
 
 #### Y -- other C++ tests + src/test/c (agent 27)
 

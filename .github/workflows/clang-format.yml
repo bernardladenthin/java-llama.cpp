@@ -31,9 +31,13 @@ jobs:
       - name: Check C++ formatting
         run: |
           clang-format --version
-          # All hand-written C++ sources; the generated JNI header (llama/src/main/cpp/jllama.h,
-          # produced by `javac -h`) is intentionally excluded. Sources live in the `llama/`
-          # reactor module; clang-format finds llama/.clang-format by walking up from each file.
-          files=$(find llama/src/main/cpp llama/src/test/cpp -type f \( -name '*.cpp' -o -name '*.hpp' \) | sort)
+          # All hand-written C and C++ sources, headers included. Excluded: the JNI header
+          # (llama/src/main/cpp/jllama.h, javac -h output maintained by hand in its layout) and the
+          # empty-asset stub of upstream's ui.h (webui_stub/ui.h, upstream's interface as it is).
+          # Sources live in the `llama/` reactor module; clang-format finds llama/.clang-format by
+          # walking up from each file.
+          files=$(find llama/src/main/cpp llama/src/test/cpp llama/src/test/c -type f \
+                    \( -name '*.cpp' -o -name '*.hpp' -o -name '*.c' -o -name '*.h' \) \
+                    ! -path 'llama/src/main/cpp/jllama.h' ! -path 'llama/src/main/cpp/webui_stub/ui.h' | sort)
           echo "Checking:"; echo "$files"
           clang-format --dry-run --Werror $files

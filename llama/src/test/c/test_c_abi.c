@@ -33,20 +33,20 @@
 #include "jllama_api.h"
 #include "kquant_matmul.h"
 
-static int fail(const char * what) {
+static int fail(const char *what) {
     fprintf(stderr, "c_abi: FAILED: %s\n", what);
     return 1;
 }
 
 /* The `llama.cpp=b<nnnn>` line of the directory's jllama-build.txt, the pin the loader checks a
  * module jar against; "" when the file or the line is missing. */
-static const char * pinned_tag(const char * dir) {
+static const char *pinned_tag(const char *dir) {
     static char tag[64];
     char path[4096];
     char line[512];
     tag[0] = '\0';
     snprintf(path, sizeof(path), "%s/jllama-build.txt", dir);
-    FILE * f = fopen(path, "r");
+    FILE *f = fopen(path, "r");
     if (f == NULL) {
         return tag;
     }
@@ -68,8 +68,8 @@ static const char * pinned_tag(const char * dir) {
 /* The C API alone, with no module load of the program's own: no device before the first call (the
  * modules are not loaded yet, so the test cannot pass vacuously), a model loaded and answering after it,
  * and a CPU device among those ggml then reports. */
-static int implicit_load(const char * dir) {
-    const char * model_path = getenv("JLLAMA_C_ABI_MODEL");
+static int implicit_load(const char *dir) {
+    const char *model_path = getenv("JLLAMA_C_ABI_MODEL");
     if (model_path == NULL || model_path[0] == '\0') {
         return fail("implicit: JLLAMA_C_ABI_MODEL is not set");
     }
@@ -82,10 +82,11 @@ static int implicit_load(const char * dir) {
         fprintf(stderr, "c_abi: implicit: %s\n", jllama_last_error());
         return fail("implicit: jllama_rpc_server_stop without a serve is not a no-op");
     }
-    const char * load_argv[] = {"c_abi", "-m", model_path, "-c", "128", "-ngl", "0", "--no-warmup", "-t", "1"};
-    jllama_model * served = NULL;
-    if (jllama_model_load((int) (sizeof load_argv / sizeof load_argv[0]), load_argv, NULL, NULL, &served) !=
-            JLLAMA_STATUS_OK || served == NULL) {
+    const char *load_argv[] = {"c_abi", "-m", model_path, "-c", "128", "-ngl", "0", "--no-warmup", "-t", "1"};
+    jllama_model *served = NULL;
+    if (jllama_model_load((int)(sizeof load_argv / sizeof load_argv[0]), load_argv, NULL, NULL, &served) !=
+            JLLAMA_STATUS_OK ||
+        served == NULL) {
         fprintf(stderr, "c_abi: implicit: %s\n", jllama_last_error());
         return fail("implicit: jllama_model_load did not load the modules next to the library");
     }
@@ -95,7 +96,7 @@ static int implicit_load(const char * dir) {
             cpu = 1;
         }
     }
-    char * response = NULL;
+    char *response = NULL;
     const jllama_status status =
         jllama_completions(served, "{\"prompt\":\"Hello\",\"n_predict\":4,\"temperature\":0}", &response);
     const int answered = status == JLLAMA_STATUS_OK && response != NULL && strstr(response, "\"content\"") != NULL;
@@ -112,25 +113,26 @@ static int implicit_load(const char * dir) {
     if (jllama_check_kquant_matmul() != 0) {
         return fail("implicit: MUL_MAT over quantized weights on the CPU backend differs from the reference");
     }
-    printf("c_abi: implicit: the C API loaded the modules of %s itself; %zu device(s)\n", dir, ggml_backend_dev_count());
+    printf("c_abi: implicit: the C API loaded the modules of %s itself; %zu device(s)\n", dir,
+           ggml_backend_dev_count());
     printf("c_abi: OK\n");
     return 0;
 }
 
-int main(int argc, char ** argv) {
+int main(int argc, char **argv) {
     if (argc < 2 || argv[1][0] == '\0') {
         return fail("usage: jllama_c_abi <natives directory>");
     }
     /* Layer B: the C API of libjllama, reached through the shipped library's exports. */
-    const char * api_version = jllama_api_version();
-    const char * build_info = jllama_build_info();
+    const char *api_version = jllama_api_version();
+    const char *build_info = jllama_build_info();
     if (api_version == NULL || api_version[0] == '\0' || build_info == NULL || build_info[0] != 'b') {
         return fail("jllama_api_version() / jllama_build_info() returned nothing usable");
     }
-    const char * dir = argv[1];
+    const char *dir = argv[1];
     /* build_info is llama.cpp's own `b<nnnn>-<commit>`; its number must be the tag the directory's
      * jllama-build.txt pins (what LlamaLoader holds every module jar to). */
-    const char * tag = pinned_tag(dir);
+    const char *tag = pinned_tag(dir);
     const size_t tag_len = strlen(tag);
     if (tag_len == 0 || strncmp(build_info, tag, tag_len) != 0 || build_info[tag_len] != '-') {
         fprintf(stderr, "c_abi: jllama_build_info() = '%s', jllama-build.txt pins '%s'\n", build_info, tag);
@@ -170,23 +172,23 @@ int main(int argc, char ** argv) {
         return fail("MUL_MAT over quantized weights on the CPU backend differs from the reference");
     }
 
-    const char * model_path = getenv("JLLAMA_C_ABI_MODEL");
+    const char *model_path = getenv("JLLAMA_C_ABI_MODEL");
     if (model_path != NULL && model_path[0] != '\0') {
         struct llama_model_params params = llama_model_default_params();
         params.n_gpu_layers = 0;
-        struct llama_model * model = llama_model_load_from_file(model_path, params);
+        struct llama_model *model = llama_model_load_from_file(model_path, params);
         if (model == NULL) {
             return fail("llama_model_load_from_file returned NULL");
         }
         char description[256];
         llama_model_desc(model, description, sizeof description);
         printf("c_abi: loaded %s: %s, %lld parameters\n", model_path, description,
-               (long long) llama_model_n_params(model));
+               (long long)llama_model_n_params(model));
         /* Layer A: upstream's tokenizer through the C API. */
-        const struct llama_vocab * vocab = llama_model_get_vocab(model);
-        const char * text = "Hello world";
+        const struct llama_vocab *vocab = llama_model_get_vocab(model);
+        const char *text = "Hello world";
         llama_token tokens[64];
-        const int32_t n_tokens = llama_tokenize(vocab, text, (int32_t) strlen(text), tokens, 64, false, false);
+        const int32_t n_tokens = llama_tokenize(vocab, text, (int32_t)strlen(text), tokens, 64, false, false);
         if (n_tokens <= 0) {
             llama_model_free(model);
             return fail("llama_tokenize returned no tokens");
@@ -197,24 +199,25 @@ int main(int argc, char ** argv) {
                 return fail("llama_tokenize returned a token outside the vocabulary");
             }
         }
-        printf("c_abi: '%s' is %d token(s) of a vocabulary of %d\n", text, (int) n_tokens,
-               (int) llama_vocab_n_tokens(vocab));
+        printf("c_abi: '%s' is %d token(s) of a vocabulary of %d\n", text, (int)n_tokens,
+               (int)llama_vocab_n_tokens(vocab));
         llama_model_free(model);
 
         /* Layer B: the same file through jllama_model_load and a completion, as a C consumer runs it. */
-        const char * load_argv[] = {"c_abi", "-m", model_path, "-c", "128", "-ngl", "0", "--no-warmup", "-t", "1"};
-        jllama_model * served = NULL;
-        if (jllama_model_load((int) (sizeof load_argv / sizeof load_argv[0]), load_argv, NULL, NULL, &served) !=
-                JLLAMA_STATUS_OK || served == NULL) {
+        const char *load_argv[] = {"c_abi", "-m", model_path, "-c", "128", "-ngl", "0", "--no-warmup", "-t", "1"};
+        jllama_model *served = NULL;
+        if (jllama_model_load((int)(sizeof load_argv / sizeof load_argv[0]), load_argv, NULL, NULL, &served) !=
+                JLLAMA_STATUS_OK ||
+            served == NULL) {
             fprintf(stderr, "c_abi: %s\n", jllama_last_error());
             return fail("jllama_model_load");
         }
-        char * response = NULL;
-        const jllama_status status = jllama_completions(
-            served, "{\"prompt\":\"Hello\",\"n_predict\":4,\"temperature\":0}", &response);
+        char *response = NULL;
+        const jllama_status status =
+            jllama_completions(served, "{\"prompt\":\"Hello\",\"n_predict\":4,\"temperature\":0}", &response);
         if (status != JLLAMA_STATUS_OK || response == NULL || strstr(response, "\"content\"") == NULL ||
             strstr(response, "\"tokens_predicted\"") == NULL) {
-            fprintf(stderr, "c_abi: status %d, %s, %s\n", (int) status, response != NULL ? response : "(null)",
+            fprintf(stderr, "c_abi: status %d, %s, %s\n", (int)status, response != NULL ? response : "(null)",
                     jllama_last_error());
             jllama_string_free(response);
             jllama_model_free(served);

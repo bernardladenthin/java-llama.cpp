@@ -65,7 +65,7 @@
 
 enum jllama_kq_mode { JLLAMA_KQ_RANDOM, JLLAMA_KQ_GRID, JLLAMA_KQ_OFFSET, JLLAMA_KQ_EXTREME };
 
-static const char * jllama_kq_mode_name(enum jllama_kq_mode mode) {
+static const char *jllama_kq_mode_name(enum jllama_kq_mode mode) {
     return mode == JLLAMA_KQ_RANDOM   ? "random"
            : mode == JLLAMA_KQ_GRID   ? "grid"
            : mode == JLLAMA_KQ_OFFSET ? "offset"
@@ -73,40 +73,38 @@ static const char * jllama_kq_mode_name(enum jllama_kq_mode mode) {
 }
 
 /* A deterministic value in [-1, 1). */
-static float jllama_kq_random(uint32_t * state) {
+static float jllama_kq_random(uint32_t *state) {
     *state = *state * 1664525u + 1013904223u;
-    return (float) ((*state >> 8) & 0xffffff) / 8388608.0f - 1.0f;
+    return (float)((*state >> 8) & 0xffffff) / 8388608.0f - 1.0f;
 }
 
 /* The block of the activations a type's dot product reads: Q8_K for the K-quants and IQ4_XS, else Q8_0
  * or Q8_1, both of 32 values. */
 static int64_t jllama_kq_activation_block(enum ggml_type type) {
     switch (type) {
-        case GGML_TYPE_Q2_K:
-        case GGML_TYPE_Q3_K:
-        case GGML_TYPE_Q4_K:
-        case GGML_TYPE_Q5_K:
-        case GGML_TYPE_Q6_K:
-        case GGML_TYPE_IQ4_XS:
-            return JLLAMA_KQ_BLOCK;
-        default:
-            return 32;
+    case GGML_TYPE_Q2_K:
+    case GGML_TYPE_Q3_K:
+    case GGML_TYPE_Q4_K:
+    case GGML_TYPE_Q5_K:
+    case GGML_TYPE_Q6_K:
+    case GGML_TYPE_IQ4_XS:
+        return JLLAMA_KQ_BLOCK;
+    default:
+        return 32;
     }
 }
 
 /* The sign of value j in the extreme pattern, the same for weights and activations. */
-static float jllama_kq_extreme_sign(int64_t j) {
-    return (j & 1) ? 1.0f : -1.0f;
-}
+static float jllama_kq_extreme_sign(int64_t j) { return (j & 1) ? 1.0f : -1.0f; }
 
 /* Activations on the grid of the header comment (offset from it, or the extreme pattern), blocks of
  * `block` values; `ref` gets what the dot product has to see of them (the integer an offset value rounds
  * to). */
-static void jllama_kq_grid_activations(float * x, float * ref, int64_t k, int64_t block, enum jllama_kq_mode mode,
-                                       uint32_t * state) {
+static void jllama_kq_grid_activations(float *x, float *ref, int64_t k, int64_t block, enum jllama_kq_mode mode,
+                                       uint32_t *state) {
     static const float offsets[4] = {0.25f, -0.25f, 0.375f, -0.375f};
     for (int64_t b = 0; b < k / block; b++) {
-        const float s = ldexpf(1.0f, -(5 + (int) (b % 3)));
+        const float s = ldexpf(1.0f, -(5 + (int)(b % 3)));
         const int64_t peak = (b * 7) % block;
         for (int64_t j = 0; j < block; j++) {
             float q;
@@ -116,7 +114,7 @@ static void jllama_kq_grid_activations(float * x, float * ref, int64_t k, int64_
             } else if (j == peak) {
                 q = jllama_kq_random(state) >= 0.0f ? 127.0f : -127.0f;
             } else {
-                q = (float) lrintf(31.0f * jllama_kq_random(state));
+                q = (float)lrintf(31.0f * jllama_kq_random(state));
                 if (mode == JLLAMA_KQ_OFFSET) {
                     f = offsets[(*state >> 13) & 3];
                 }
@@ -129,9 +127,9 @@ static void jllama_kq_grid_activations(float * x, float * ref, int64_t k, int64_
 
 /* Random activations in [-1, 1) for Q8_K, each value of a block at least 1e-3 of a step away from a
  * rounding boundary of quantize_row_q8_K_ref (the block's maximum is exactly a quant). */
-static void jllama_kq_random_activations(float * x, int64_t k, uint32_t * state) {
+static void jllama_kq_random_activations(float *x, int64_t k, uint32_t *state) {
     for (int64_t b = 0; b < k / JLLAMA_KQ_BLOCK; b++) {
-        float * xb = x + b * JLLAMA_KQ_BLOCK;
+        float *xb = x + b * JLLAMA_KQ_BLOCK;
         int argmax = 0;
         for (int j = 0; j < JLLAMA_KQ_BLOCK; j++) {
             xb[j] = jllama_kq_random(state);
@@ -155,10 +153,10 @@ static void jllama_kq_random_activations(float * x, int64_t k, uint32_t * state)
 
 /* quantize_row_q8_K_ref followed by the dequantization d * q: what a K-quant dot product sees of an
  * activation row of k values. */
-static void jllama_kq_through_q8_k(const float * x, float * out, int64_t k) {
+static void jllama_kq_through_q8_k(const float *x, float *out, int64_t k) {
     for (int64_t b = 0; b < k / JLLAMA_KQ_BLOCK; b++) {
-        const float * xb = x + b * JLLAMA_KQ_BLOCK;
-        float * ob = out + b * JLLAMA_KQ_BLOCK;
+        const float *xb = x + b * JLLAMA_KQ_BLOCK;
+        float *ob = out + b * JLLAMA_KQ_BLOCK;
         float max = 0.0f;
         float amax = 0.0f;
         for (int j = 0; j < JLLAMA_KQ_BLOCK; j++) {
@@ -179,7 +177,7 @@ static void jllama_kq_through_q8_k(const float * x, float * out, int64_t k) {
             if (q > 127) {
                 q = 127;
             }
-            ob[j] = d * (float) q;
+            ob[j] = d * (float)q;
         }
     }
 }
@@ -189,10 +187,10 @@ static void jllama_kq_through_q8_k(const float * x, float * out, int64_t k) {
  * tolerance of the reference, or when `wbuft` does not repack the type on this CPU (said so, and *ran
  * is left as it was; otherwise it is incremented), else 1 (after printing it). */
 static int jllama_kq_check_type(ggml_backend_t backend, ggml_backend_buffer_type_t wbuft, enum ggml_type type,
-                                enum jllama_kq_mode mode, int64_t m, int64_t n, int64_t k, uint32_t seed, int * ran) {
+                                enum jllama_kq_mode mode, int64_t m, int64_t n, int64_t k, uint32_t seed, int *ran) {
     const struct ggml_init_params ip = {ggml_tensor_overhead() * 8 + ggml_graph_overhead(), NULL, true};
-    struct ggml_context * wctx = ggml_init(ip);
-    struct ggml_context * ctx = ggml_init(ip);
+    struct ggml_context *wctx = ggml_init(ip);
+    struct ggml_context *ctx = ggml_init(ip);
     if (wctx == NULL || ctx == NULL) {
         fprintf(stderr, "c_abi: matmul: ggml_init failed\n");
         if (wctx != NULL) {
@@ -203,10 +201,10 @@ static int jllama_kq_check_type(ggml_backend_t backend, ggml_backend_buffer_type
         }
         return 1;
     }
-    struct ggml_tensor * w = ggml_new_tensor_2d(wctx, type, k, m);
-    struct ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
-    struct ggml_tensor * y = ggml_mul_mat(ctx, w, x);
-    struct ggml_cgraph * gf = ggml_new_graph(ctx);
+    struct ggml_tensor *w = ggml_new_tensor_2d(wctx, type, k, m);
+    struct ggml_tensor *x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+    struct ggml_tensor *y = ggml_mul_mat(ctx, w, x);
+    struct ggml_cgraph *gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, y);
     ggml_backend_buffer_t wbuf = wbuft != NULL ? ggml_backend_alloc_ctx_tensors_from_buft(wctx, wbuft)
                                                : ggml_backend_alloc_ctx_tensors(wctx, backend);
@@ -223,7 +221,7 @@ static int jllama_kq_check_type(ggml_backend_t backend, ggml_backend_buffer_type
         ggml_free(wctx);
         return 1;
     }
-    const char * where = wbuft != NULL ? ggml_backend_buft_name(wbuft) : "plain";
+    const char *where = wbuft != NULL ? ggml_backend_buft_name(wbuft) : "plain";
     if (wbuft != NULL && w->extra == NULL) {
         /* The buffer keeps no repacked layout for this type and shape on this CPU: nothing to check. */
         printf("c_abi: matmul: %s is not repacked on this CPU\n", ggml_type_name(type));
@@ -236,12 +234,12 @@ static int jllama_kq_check_type(ggml_backend_t backend, ggml_backend_buffer_type
     (*ran)++;
 
     uint32_t state = seed;
-    float * wf = (float *) malloc(sizeof(float) * (size_t) (m * k));
-    float * xf = (float *) malloc(sizeof(float) * (size_t) (n * k));
-    float * xq = (float *) malloc(sizeof(float) * (size_t) (n * k));
-    float * yf = (float *) malloc(sizeof(float) * (size_t) (m * n));
-    const size_t wbytes = ggml_row_size(type, k) * (size_t) m;
-    void * wq = malloc(wbytes);
+    float *wf = (float *)malloc(sizeof(float) * (size_t)(m * k));
+    float *xf = (float *)malloc(sizeof(float) * (size_t)(n * k));
+    float *xq = (float *)malloc(sizeof(float) * (size_t)(n * k));
+    float *yf = (float *)malloc(sizeof(float) * (size_t)(m * n));
+    const size_t wbytes = ggml_row_size(type, k) * (size_t)m;
+    void *wq = malloc(wbytes);
     int failed = 0;
     if (wf == NULL || xf == NULL || xq == NULL || yf == NULL || wq == NULL) {
         fprintf(stderr, "c_abi: matmul: out of memory\n");
@@ -249,28 +247,27 @@ static int jllama_kq_check_type(ggml_backend_t backend, ggml_backend_buffer_type
     } else {
         /* Every row gets its own magnitude, so the per-block scales differ between the rows. */
         for (int64_t i = 0; i < m; i++) {
-            const float row_scale = 0.25f + 0.5f * (float) (i % 5);
+            const float row_scale = 0.25f + 0.5f * (float)(i % 5);
             for (int64_t j = 0; j < k; j++) {
-                wf[i * k + j] = row_scale * (mode == JLLAMA_KQ_EXTREME ? jllama_kq_extreme_sign(j)
-                                                                       : jllama_kq_random(&state));
+                wf[i * k + j] =
+                    row_scale * (mode == JLLAMA_KQ_EXTREME ? jllama_kq_extreme_sign(j) : jllama_kq_random(&state));
             }
         }
         for (int64_t c = 0; c < n; c++) {
             if (mode == JLLAMA_KQ_RANDOM) {
                 jllama_kq_random_activations(xf + c * k, k, &state);
             } else {
-                jllama_kq_grid_activations(xf + c * k, xq + c * k, k, jllama_kq_activation_block(type), mode,
-                                           &state);
+                jllama_kq_grid_activations(xf + c * k, xq + c * k, k, jllama_kq_activation_block(type), mode, &state);
             }
         }
         ggml_quantize_chunk(type, wf, wq, 0, m, k, NULL);
         ggml_backend_tensor_set(w, wq, 0, wbytes);
-        ggml_backend_tensor_set(x, xf, 0, sizeof(float) * (size_t) (n * k));
+        ggml_backend_tensor_set(x, xf, 0, sizeof(float) * (size_t)(n * k));
         if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
             fprintf(stderr, "c_abi: matmul: the graph did not compute for %s\n", ggml_type_name(type));
             failed = 1;
         } else {
-            ggml_backend_tensor_get(y, yf, 0, sizeof(float) * (size_t) (m * n));
+            ggml_backend_tensor_get(y, yf, 0, sizeof(float) * (size_t)(m * n));
             /* The reference: the weights as ggml-base dequantizes them, the activations as the dot
              * product sees them -- through Q8_K for random ones, the integers of the grid for the others
              * (written with them). */
@@ -286,11 +283,11 @@ static int jllama_kq_check_type(ggml_backend_t backend, ggml_backend_buffer_type
                     double sum = 0.0;
                     double size = 0.0;
                     for (int64_t j = 0; j < k; j++) {
-                        const double t = (double) wf[r * k + j] * (double) xq[c * k + j];
+                        const double t = (double)wf[r * k + j] * (double)xq[c * k + j];
                         sum += t;
                         size += fabs(t);
                     }
-                    const double got = (double) yf[c * m + r];
+                    const double got = (double)yf[c * m + r];
                     const double err = fabs(got - sum) / (size > 0.0 ? size : 1.0);
                     if (err > worst) {
                         worst = err;
@@ -299,8 +296,8 @@ static int jllama_kq_check_type(ggml_backend_t backend, ggml_backend_buffer_type
                         fprintf(stderr,
                                 "c_abi: matmul: %s (%s, %s) row %lld column %lld: %.6f, the reference %.6f "
                                 "(relative %.3g)\n",
-                                ggml_type_name(type), where, jllama_kq_mode_name(mode), (long long) r,
-                                (long long) c, got, sum, err);
+                                ggml_type_name(type), where, jllama_kq_mode_name(mode), (long long)r, (long long)c, got,
+                                sum, err);
                         failed = 1;
                         break;
                     }
@@ -308,8 +305,8 @@ static int jllama_kq_check_type(ggml_backend_t backend, ggml_backend_buffer_type
             }
             if (!failed) {
                 printf("c_abi: matmul: %s (%s, %s) %lldx%lld times %lld columns within %.2g of the reference\n",
-                       ggml_type_name(type), where, jllama_kq_mode_name(mode), (long long) m, (long long) k,
-                       (long long) n, worst);
+                       ggml_type_name(type), where, jllama_kq_mode_name(mode), (long long)m, (long long)k, (long long)n,
+                       worst);
             }
         }
     }
@@ -329,13 +326,13 @@ static int jllama_kq_check_type(ggml_backend_t backend, ggml_backend_buffer_type
 static ggml_backend_buffer_type_t jllama_kq_repack_buffer_type(ggml_backend_t backend) {
     ggml_backend_dev_t dev = ggml_backend_get_device(backend);
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
-    void * proc = ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts");
+    void *proc = ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts");
     ggml_backend_dev_get_extra_bufts_t get_extra = NULL;
     if (proc == NULL) {
         return NULL;
     }
     memcpy(&get_extra, &proc, sizeof(get_extra));
-    for (ggml_backend_buffer_type_t * buft = get_extra(dev); buft != NULL && *buft != NULL; ++buft) {
+    for (ggml_backend_buffer_type_t *buft = get_extra(dev); buft != NULL && *buft != NULL; ++buft) {
         if (strcmp(ggml_backend_buft_name(*buft), "CPU_REPACK") == 0) {
             return *buft;
         }
@@ -344,14 +341,14 @@ static ggml_backend_buffer_type_t jllama_kq_repack_buffer_type(ggml_backend_t ba
 }
 
 /* Whether the CPU backend ggml chose reports `name` among its features (ggml_backend_get_features). */
-static int jllama_kq_cpu_has_feature(ggml_backend_reg_t reg, const char * name) {
-    void * proc = ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_features");
+static int jllama_kq_cpu_has_feature(ggml_backend_reg_t reg, const char *name) {
+    void *proc = ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_features");
     ggml_backend_get_features_t get_features = NULL;
     if (proc == NULL) {
         return 0;
     }
     memcpy(&get_features, &proc, sizeof(get_features));
-    for (struct ggml_backend_feature * f = get_features(reg); f != NULL && f->name != NULL; f++) {
+    for (struct ggml_backend_feature *f = get_features(reg); f != NULL && f->name != NULL; f++) {
         if (strcmp(f->name, name) == 0) {
             return 1;
         }
@@ -375,19 +372,20 @@ static int jllama_check_kquant_matmul(void) {
     }
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
     int failed = 0;
-    const char * required = getenv("JLLAMA_C_ABI_REQUIRE_CPU_FEATURE");
+    const char *required = getenv("JLLAMA_C_ABI_REQUIRE_CPU_FEATURE");
     if (required != NULL && required[0] != '\0') {
         if (jllama_kq_cpu_has_feature(reg, required)) {
             printf("c_abi: matmul: the CPU backend reports %s\n", required);
         } else {
-            fprintf(stderr, "c_abi: matmul: the CPU backend does not report %s, which JLLAMA_C_ABI_REQUIRE_CPU_FEATURE "
-                            "asks for: ggml loaded another CPU module than the one this run is for\n",
+            fprintf(stderr,
+                    "c_abi: matmul: the CPU backend does not report %s, which JLLAMA_C_ABI_REQUIRE_CPU_FEATURE "
+                    "asks for: ggml loaded another CPU module than the one this run is for\n",
                     required);
             failed = 1;
         }
     }
     /* ISO C has no cast from an object pointer to a function pointer; memcpy is the conversion it allows. */
-    void * proc = ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
+    void *proc = ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
     ggml_backend_set_n_threads_t set_threads = NULL;
     if (proc != NULL) {
         memcpy(&set_threads, &proc, sizeof(set_threads));
@@ -395,15 +393,13 @@ static int jllama_check_kquant_matmul(void) {
     if (set_threads != NULL) {
         set_threads(backend, 3);
     }
-    const enum ggml_type k_types[] = {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
-                                      GGML_TYPE_Q6_K};
-    const enum ggml_type types[] = {GGML_TYPE_Q2_K,  GGML_TYPE_Q3_K,  GGML_TYPE_Q4_K,   GGML_TYPE_Q5_K,
-                                    GGML_TYPE_Q6_K,  GGML_TYPE_Q1_0,  GGML_TYPE_Q4_0,   GGML_TYPE_Q4_1,
-                                    GGML_TYPE_Q5_0,  GGML_TYPE_Q5_1,  GGML_TYPE_Q8_0,   GGML_TYPE_MXFP4,
-                                    GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS};
-    const enum ggml_type repack_types[] = {GGML_TYPE_Q4_0, GGML_TYPE_Q4_K,  GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_0,
-                                           GGML_TYPE_MXFP4, GGML_TYPE_Q2_K, GGML_TYPE_Q5_K,   GGML_TYPE_Q6_K,
-                                           GGML_TYPE_Q1_0};
+    const enum ggml_type k_types[] = {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K};
+    const enum ggml_type types[] = {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,  GGML_TYPE_Q4_K,   GGML_TYPE_Q5_K,  GGML_TYPE_Q6_K,
+                                    GGML_TYPE_Q1_0, GGML_TYPE_Q4_0,  GGML_TYPE_Q4_1,   GGML_TYPE_Q5_0,  GGML_TYPE_Q5_1,
+                                    GGML_TYPE_Q8_0, GGML_TYPE_MXFP4, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS};
+    const enum ggml_type repack_types[] = {GGML_TYPE_Q4_0, GGML_TYPE_Q4_K,  GGML_TYPE_IQ4_NL,
+                                           GGML_TYPE_Q8_0, GGML_TYPE_MXFP4, GGML_TYPE_Q2_K,
+                                           GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,  GGML_TYPE_Q1_0};
     const enum jllama_kq_mode modes[] = {JLLAMA_KQ_GRID, JLLAMA_KQ_OFFSET, JLLAMA_KQ_EXTREME};
     const int64_t columns[] = {1, 2, 7, 8};
     /* {threads, columns}: on three threads the CPU_REPACK buffer hands each gemm and gemv call 8 rows, one group of
@@ -413,14 +409,14 @@ static int jllama_check_kquant_matmul(void) {
     for (size_t t = 0; t < sizeof(k_types) / sizeof(k_types[0]); t++) {
         for (size_t c = 0; c < sizeof(columns) / sizeof(columns[0]); c++) {
             failed |= jllama_kq_check_type(backend, NULL, k_types[t], JLLAMA_KQ_RANDOM, 6, columns[c],
-                                           2 * JLLAMA_KQ_BLOCK, (uint32_t) (17 + 31 * t + c), &ran);
+                                           2 * JLLAMA_KQ_BLOCK, (uint32_t)(17 + 31 * t + c), &ran);
         }
     }
     for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
         for (size_t c = 0; c < sizeof(columns) / sizeof(columns[0]); c++) {
             for (size_t md = 0; md < sizeof(modes) / sizeof(modes[0]); md++) {
                 failed |= jllama_kq_check_type(backend, NULL, types[t], modes[md], 6, columns[c], 2 * JLLAMA_KQ_BLOCK,
-                                               (uint32_t) (101 + 31 * t + 7 * c + 1000 * md), &ran);
+                                               (uint32_t)(101 + 31 * t + 7 * c + 1000 * md), &ran);
             }
         }
     }
@@ -438,9 +434,9 @@ static int jllama_check_kquant_matmul(void) {
             }
             for (size_t t = 0; t < sizeof(repack_types) / sizeof(repack_types[0]); t++) {
                 for (size_t md = 0; md < sizeof(modes) / sizeof(modes[0]); md++) {
-                    failed |= jllama_kq_check_type(backend, repack, repack_types[t], modes[md], 64,
-                                                   repack_runs[r][1], 2 * JLLAMA_KQ_BLOCK,
-                                                   (uint32_t) (307 + 31 * t + 7 * r + 1000 * md), &repacked);
+                    failed |= jllama_kq_check_type(backend, repack, repack_types[t], modes[md], 64, repack_runs[r][1],
+                                                   2 * JLLAMA_KQ_BLOCK, (uint32_t)(307 + 31 * t + 7 * r + 1000 * md),
+                                                   &repacked);
                 }
             }
         }
