@@ -344,13 +344,17 @@ bool synthesize(tts_engine *engine, const std::string &text, const synthesis_opt
         // both asked for: llama.cpp checks the delivery first, and either can be the cause
         const bool generation = synthesis_uses_generation_control(options);
         const bool delivery = synthesis_uses_delivery(options);
+        // what the request set: Kokoro and tiny-voca take a speed and no loudness, ZONOS3 both
+        const std::string asked = options.speed != 1.0f && options.loudness != 0.0f ? "speed or loudness"
+                                  : options.speed != 1.0f                           ? "speed"
+                                                                                    : "loudness";
         return refuse(generation && delivery
-                          ? "the model does not support speed or loudness, or cfg_scale or flow_steps, or not these "
-                            "values (llama.cpp's log names which)"
-                      : generation ? "the model does not support cfg_scale or flow_steps, or not these values (its own "
-                                     "range is in llama.cpp's log)"
-                      : delivery   ? "the model does not support speed or loudness"
-                                   : "the TTS input is invalid for the model");
+                          ? "the model does not support " + asked +
+                                ", or cfg_scale or flow_steps, or not these values (llama.cpp's log names which)"
+                      : generation ? std::string("the model does not support cfg_scale or flow_steps, or not these "
+                                                 "values (its own range is in llama.cpp's log)")
+                      : delivery   ? "the model does not support " + asked
+                                   : std::string("the TTS input is invalid for the model"));
     }
     if (input_status != 0) {
         err = "failed to set TTS input (prompt/speaker-reference/lang rejected)";

@@ -10883,12 +10883,14 @@ struct TinyVocaPair {
         std::remove(mmproj.c_str());
     }
     jllama_status speak(const char *text, std::vector<unsigned char> *wav, float speed = 1.0f,
-                        const char *voice = nullptr, unsigned seed = 7, int raw_prompt = 0) const {
+                        const char *voice = nullptr, unsigned seed = 7, int raw_prompt = 0,
+                        float loudness = 0.0f) const {
         jllama_tts_options options;
         jllama_tts_options_init(&options);
         options.seed = seed;
         options.voice = voice;
         options.speed = speed;
+        options.loudness = loudness;
         options.raw_prompt = raw_prompt;
         unsigned char *bytes = nullptr;
         size_t length = 0;
@@ -10956,6 +10958,25 @@ TEST(CApiTinyVoca, TheSpeedDividesTheFramesOfEveryToken) {
     // llama.cpp takes 0.25 to 4; above it the synthesis fails, the next one speaks
     EXPECT_NE(pair.speak(TINY_VOCA_HELLO, &wav, 5.0f), JLLAMA_STATUS_OK);
     EXPECT_EQ(pair.speak(TINY_VOCA_HELLO, &wav), JLLAMA_STATUS_OK) << jllama_last_error();
+}
+
+TEST(CApiTinyVoca, ARefusedDeliveryNamesWhatWasAskedFor) {
+    // tiny-voca, like Kokoro, takes a speed (its durations are divided by it) and no loudness, which only
+    // ZONOS3 reads. The refusal named both ("does not support speed or loudness") whatever was asked:
+    // it names what the request set, and the caller's fault stays the caller's fault.
+    TinyVocaPair pair("", 3, 1.0f, 0);
+    ASSERT_NE(pair.tts, nullptr);
+    std::vector<unsigned char> wav;
+    ASSERT_EQ(pair.speak(TINY_VOCA_HELLO, &wav, 1.0f, nullptr, 7, 0, -20.0f), JLLAMA_STATUS_INVALID_REQUEST);
+    std::string error = jllama_last_error();
+    EXPECT_EQ(error.rfind("the model does not support loudness", 0), 0u) << error;
+    EXPECT_EQ(error.find("speed or"), std::string::npos) << error;
+    // both asked for: llama.cpp checks the speed first, so either may be the cause
+    ASSERT_EQ(pair.speak(TINY_VOCA_HELLO, &wav, 2.0f, nullptr, 7, 0, -20.0f), JLLAMA_STATUS_INVALID_REQUEST);
+    error = jllama_last_error();
+    EXPECT_EQ(error.rfind("the model does not support speed or loudness", 0), 0u) << error;
+    // the speed alone speaks
+    EXPECT_EQ(pair.speak(TINY_VOCA_HELLO, &wav, 2.0f), JLLAMA_STATUS_OK) << jllama_last_error();
 }
 
 TEST(CApiTinyVoca, APauseTokenLastsOnlyWhenTheDurationHeadKeepsIt) {
@@ -11338,7 +11359,8 @@ TEST_F(CApiZonos3, GuidanceAndSolverStepsAreRefusedByAModelWithoutThem) {
 TEST_F(CApiZonos3, ADeliveryNextToGuidanceIsRefusedNamingBothCauses) {
     // ZONOS3 speaks a speed and has no solver steps: with both asked for, llama.cpp's set_input refuses
     // the request (it checks the delivery first, the guidance after it) and says which in its log only.
-    // The message names both, instead of blaming the guidance alone as it did until 2026-11-19.
+    // The message names both, instead of blaming the guidance alone as it did until 2026-11-19 -- of the
+    // delivery the speed, which is what the request set (since 2026-12-06).
     jllama_tts_options options;
     jllama_tts_options_init(&options);
     options.max_frames = 40;
@@ -11350,8 +11372,8 @@ TEST_F(CApiZonos3, ADeliveryNextToGuidanceIsRefusedNamingBothCauses) {
     EXPECT_EQ(jllama_tts_synthesize_options(tts(), "Hello.", &options, &bytes, &length), JLLAMA_STATUS_INVALID_REQUEST);
     jllama_bytes_free(bytes);
     const std::string error = jllama_last_error();
-    EXPECT_NE(error.find("speed or loudness"), std::string::npos) << error;
-    EXPECT_NE(error.find("cfg_scale or flow_steps"), std::string::npos) << error;
+    EXPECT_NE(error.find("does not support speed, or cfg_scale or flow_steps"), std::string::npos) << error;
+    EXPECT_EQ(error.find("loudness"), std::string::npos) << error;
     // and the speed alone is spoken
     options.flow_steps = 0;
     bytes = nullptr;
@@ -12078,7 +12100,8 @@ TEST_F(CApiVoxCpm2, TheOptionsItDoesNotReadLeaveTheAudioAsIs) {
     }
     EXPECT_EQ(speak(eos_tts(), "Hi", nullptr, [](jllama_tts_options &o) { o.speed = 2.0f; }),
               JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("speed or loudness"), std::string::npos) << jllama_last_error();
+    EXPECT_NE(std::string(jllama_last_error()).find("does not support speed"), std::string::npos)
+        << jllama_last_error();
     EXPECT_EQ(speak(eos_tts(), "Hi", nullptr, [](jllama_tts_options &o) { o.loudness = -20.0f; }),
               JLLAMA_STATUS_INVALID_REQUEST);
     EXPECT_EQ(speak(eos_tts(), "Hi", nullptr), JLLAMA_STATUS_OK) << jllama_last_error();

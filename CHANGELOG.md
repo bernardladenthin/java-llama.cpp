@@ -1495,6 +1495,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   calls, and CI's Qwen2.5-1.5B answered `tool_choice` `required` over two tools with a call to each.
   `patches/0065` admits one call unless parallel calls are on (the template's default when the request does
   not say).
+- **A refused speech delivery names what the request asked for**: Kokoro and tiny-voca take a speed and
+  no loudness, which only ZONOS3 takes; the refusal said "does not support speed or loudness" whatever
+  was set. The TTS documentation names the pipelines that read the speed, the loudness and the audio
+  frame temperature, and the sample rate and channels a pipeline writes (not always 24 kHz mono).
 - **`OpenAiCompatServer`'s `/v1/responses` refuses a content part it cannot read** with 400 and
   upstream's message: a part of another type, `input_text` without `text`, an assistant `output_text`
   without `text` or a `refusal` without `refusal` was dropped, and the model answered the rest.

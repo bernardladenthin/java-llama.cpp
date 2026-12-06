@@ -179,9 +179,9 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **S2** bug: Chatterbox Multilingual gets "[english]" prefix when no language given (tts_pipeline_lang default). Pass null.
 - [ ] **S3** bug: temperature never reaches backbone sampler (no temp step); defaults differ from upstream /tts (repeat 1.05 vs off, seed random vs 0, top-k 40 vs 4); Java topK=4 also caps Qwen3-TTS code predictor (model default 50). tts_engine.cpp:153-165. Audit detail: the topK javadoc says 'semantic (backbone) token stream' only, although topK also caps the Qwen3-TTS code predictor.
 - [ ] **S4** bug: Moshi/Hibiki pair loads; every synthesis -> set_input 2 -> InvalidRequest 400. Refuse at load; map generic 2 to ERROR.
-- [ ] **S5** doc+bug: Kokoro/tiny-voca support speed; docs say Zonos3 only; refusal message for Kokoro+loudness says "speed or loudness".
-- [ ] **S6** doc: "only Pocket TTS reads temperature" stale (LFM3, ZONOS3, YuE2, Music3, VoxCPM2 do).
-- [ ] **S7** doc: "24 kHz mono" stale (44.1/48 kHz, stereo); thread-safety docs contradict the engine mutex.
+- [x] **S5** doc+bug: Kokoro/tiny-voca support speed; docs say Zonos3 only; refusal message for Kokoro+loudness says "speed or loudness". Done 2026-12-06: the docs name ZONOS3, Kokoro and tiny-voca for the speed, ZONOS3 for the loudness; the refusal names what the request set (`CApiTinyVoca.ARefusedDeliveryNamesWhatWasAskedFor`, red before).
+- [x] **S6** doc: "only Pocket TTS reads temperature" stale (LFM3, ZONOS3, YuE2, Music3, VoxCPM2 do). Done 2026-12-06 (header, Java, FFM, README).
+- [x] **S7** doc: "24 kHz mono" stale (44.1/48 kHz, stereo); thread-safety docs contradict the engine mutex. Done 2026-12-06: rate and channels per pipeline; syntheses on one handle run one after another.
 - [x] **S8** doc: TextToSpeech.java:276 javadoc says Pocket ignores unknown voice; engine refuses. Done 2026-11-29 (TextToSpeech: only the pipelines without a template and without predefined voices ignore `voice`).
 - [ ] **S9** bug/nit: SpeechApiSupport /tts: ints as strings refused (upstream converts), seed 4294967295 refused, n_predict < -1 accepted, negative temp refused (upstream clamps), misplaced javadoc.
 - [x] **S10** nit: tts_wav NaN sample UB, truncation vs lround, no size guard; +inf temperature accepted. Done 2026-11-29: `pcm_to_wav16_bytes` clamps to [-1, 1] and rounds with `std::lround` as llama.cpp's own writers do, writes NaN as 0 and refuses more samples than the RIFF header can describe (`wav16_fits`); a temperature that is not finite is refused (`TtsWav.NaNIsSilenceAndSamplesAreRoundedAsLlamaCppRoundsThem`, `TtsWav.ASampleCountTheHeaderCannotDescribeIsRefused`, the two infinite cases of `TtsSynthesisOptions.ValuesNoModelCanTakeAreRefusedByName`, each red before; the stereo test's and the clamp test's values follow the rounding).
@@ -206,7 +206,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [x] **C5** bug: jllama_model_load_video maps every std::invalid_argument (unreachable --rpc) to INVALID_REQUEST; server_start gives ERROR. jllama_api.cpp:291-292. Measured. Done 2026-11-29: an incomplete decoder is checked before the load (`JLLAMA_STATUS_INVALID_REQUEST`, as documented), every failure of the load itself is `JLLAMA_STATUS_ERROR` (`CApiRpc.ALoadWithAnUnreachableRpcServerFailsAsAServerStartDoes`, red before with 2; `RpcServerTest` now holds the plain `LlamaException`).
 - [ ] **C6** doc: TTS header/c-api.md "Qwen3-TTS 24 kHz mono" (dup of S7).
 - [ ] **C7** doc: INVALID_ARGUMENT / INTERRUPTED docs narrower than code.
-- [ ] **C8** doc: jllama_set_cpu_moe_batched "ERROR before first load" stale (loads modules itself). header:247-249. Measured.
+- [x] **C8** doc: jllama_set_cpu_moe_batched "ERROR before first load" stale (loads modules itself). header:247-249. Measured. Done 2026-12-06.
 - [x] **C9** bug low: failed stream request writes *task_id = 0, a valid id; write -1. jllama_api.cpp:329,405,415,425. **Done 2026-11-29:** every request function that returns a task id writes -1 on failure; `CApi.AStreamRequestThatFailsReturnsNoTaskId` (0 before).
 - [x] **C10** doc: c-api.md:181 "protocol-v8, six scenarios" stale (v10, 10 tests). Done 2026-11-29 (docs/c-api.md: protocol v10, the ten scenarios).
 - [ ] **C11** nit: TTS functions leave out-params untouched on failure, others null them; document one rule.
@@ -286,7 +286,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **Jc6** doc: never-closed LlamaIterable keeps slot generating (generate() starts at once); cancel() note "slot may continue" wrong. Measured.
 - [x] **Jc7** bug: enable/disable pairs (ContBatching, SlotsEndpoint, Escape) don't clear opposite flag -> enable().disable().enable() = disabled. Measured. Done 2026-11-29: each of the six methods clears the opposite flag (`ModelParametersExtendedTest.testTheLaterCallOfEveryEnableDisablePairReplacesTheEarlierOne`, red before).
 - [x] **Jc8** bug: embed() logs whole input at INFO (jllama_engine.cpp:1696 SRV_INF "Calling embedding '%s'"); error names setEmbedding(boolean) (is enableEmbedding()). Measured. Done 2026-11-29: the embedding is logged at DEBUG with its size only, and the refusal names `--embedding` and `ModelParameters#enableEmbedding()` (`CApiBert.AnEmbeddingDoesNotLogItsInput`, the two message assertions of `CApi.OperationsTheModelWasNotLoadedForAreServerErrors`, red before).
-- [ ] **Jc9** doc: setLoraAdapters Javadoc describes old 0021 map; restoreSlot @throws misses adapter refusal.
+- [x] **Jc9** doc: setLoraAdapters Javadoc describes old 0021 map; restoreSlot @throws misses adapter refusal. Done 2026-12-06.
 - [x] **Jc10** bug minor: setPriority(-1) refused, upstream accepts (GGML_SCHED_PRIO_LOW). ModelParameters.java:118. Done 2026-11-29: `setPriority` takes -1 (low), as upstream's `--prio`; `--prio-batch` still takes 0..3, as upstream (`ModelParametersTest.testSetPriorityLowIsUpstreamsMinusOne`, red before).
 - [ ] **Jc11** doc: wrong defaults in Javadoc (ubatch 512, keep 0, cont-batching enabled, special false, cache types, top_p 0.95, min_p 0.05, seed -1 only random), setGpuLayers -1/-2, enableLogPrefix reason, CancellationToken.reset "package-private", setMmprojDevice HashMap comment. Audit detail: also an API gap -- ModelParameters has enableLogPrefix() (--log-prefix) but no setter for --no-log-prefix, and the engine sets the prefix before parsing now.
 #### E -- Engine lifecycle (agent 10)
@@ -312,7 +312,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **F9** hardening: no check jllama_api_version vs llama-ffm Implementation-Version.
 - [x] **F10** nit: cStrings null element -> "" silently (NativeServer rejects). Done 2026-11-29: `cStrings` throws `NullPointerException` naming the element (`JllamaNativeTest.cStringsRefusesANullElementInsteadOfPassingAnEmptyString`, red before).
 - [ ] **F11** doc: "one handle per declaration" inaccurate (4 unbound); README Jllama table misses moe_batched functions.
-- [ ] **F12** = S7 doc (24 kHz mono) in FfmTextToSpeech, package-info.
+- [x] **F12** = S7 doc (24 kHz mono) in FfmTextToSpeech, package-info. Done 2026-12-06 with S7.
 #### R -- RPC (agent 3)
 
 - [x] **R1** bug high: model woken from idle sleep reloads onto RPC devices registered after its load (params.devices empty -> default selection puts RPC first); server gone -> GGML_ABORT "failed to reload after sleeping". Pin explicit device list at every load; refuse wake on unreachable endpoint. Measured. Audit detail: the multimodal projector is affected the same way (clip takes the first GPU, the RPC device on a CPU-only host). Pin an explicit device list at every load (default selection minus unrequested RPC devices) plus the projector's device. **Done 2026-11-29:** the engine pins `params.devices` and the projector's device after every parse (`rpc::pin_devices`: llama.cpp's default minus the RPC devices of other loads, clip's rule for the projector), and `hold_awake` refuses a wake whose pinned RPC server does not answer. `CApiRpc.ASleepingModelWakesOnItsOwnDevicesAndNotOnAnRpcServerRegisteredWhileItSlept` and `AModelWhoseRpcServerWentAwayWhileItSleptIsNotWokenAndTheProcessGoesOn`, both `GGML_ABORT "failed to reload model after sleeping"` before. Not covered: a NativeServer's own wake (upstream's, P3), and `--split-mode tensor` on a host without any non-CPU device keeps llama.cpp's refusal.
@@ -834,7 +834,7 @@ item leaves this section once the round is committed. Duplicates across agents p
       review round, in this order: E4 (free() can hang right after a load; a test seam in the worker plus a
       repeated terminate), B2 (`--spec-draft-n-max 0` with a draft aborts; refuse at load, death test), L8
       (Windows reserved slot names), the staged-output name length above, the Responses content-part
-      refusal above, the doc items S5/S6/S7/C8/Jc9, then the remaining "todo-feasible" items of the review
+      refusal above, the doc items S5/S6/S7/C8/Jc9 (done 2026-12-06), then the remaining "todo-feasible" items of the review
       (L1, C1, R2, B1, B4, O1, O2, S1, G2, F2, P3 are rated high); the Responses part check and
       `completeAsync`'s token are done (2026-12-06). The review workflow's agents for
       todo-3/todo-4 and docs-tests had not reported; rerun them on a later state rather than resuming.

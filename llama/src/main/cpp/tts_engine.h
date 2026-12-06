@@ -46,7 +46,9 @@ bool engine_supports_speaker_reference(const tts_engine *engine);
 // Empty for a model without them, and on nullptr.
 const std::vector<std::string> &engine_voices(const tts_engine *engine);
 
-// Synthesize `text` to a 24 kHz mono 16-bit WAV byte stream in `out_wav`. `speaker_reference_path`
+// Synthesize `text` to a 16-bit WAV byte stream in `out_wav`, at the pipeline's sample rate and channel
+// count (24 kHz mono for most; ZONOS3 and MiniMax Music 3 44.1 kHz, YuE2 and VoxCPM2 48 kHz, YuE2 and
+// MiniMax Music 3 stereo). `speaker_reference_path`
 // may be empty (uses the model's default voice) and is refused for a pair that does not support one
 // (engine_supports_speaker_reference). A model with a "tts" chat template (LFM3-Audio) speaks the
 // prompt rendered from it with `text`, `lang` and `voice`, as upstream's /tts route and llama-tts do;

@@ -1204,7 +1204,10 @@ public class LlamaModel implements AutoCloseable {
      * @param filename the name of the file inside the slot directory
      * @return JSON with restore result
      * @throws net.ladenthin.llama.exception.InvalidRequestException if {@code filename} is not a plain
-     *     file name or contains a NUL character
+     *     file name or contains a NUL character, if the file is not a slot file of this model (cut,
+     *     or its LoRA section cannot be read), or if its state was computed under a LoRA adapter at a
+     *     scale other than 0 that this model has not loaded ({@code patches/0021}; the message names
+     *     the adapter's path)
      * @throws net.ladenthin.llama.exception.LlamaException if the model has no slot directory or the
      *     restore fails
      */
@@ -1259,10 +1262,11 @@ public class LlamaModel implements AutoCloseable {
      * answer mixes the old and the new adapters (the rule upstream applies to adapters named per
      * request, and to the server's since llama.cpp b12416). The host-memory prompt cache
      * ({@code --cache-ram}, on by default) records the adapters of every state and loads only the
-     * states of the adapters a request runs with (llama.cpp b12498). A slot file does not record
-     * them; the server remembers the scales of every file it saves, and a restored slot counts as
-     * computed under those -- a file it did not save (one of an earlier process) under none, which
-     * the first request with adapters clears ({@code patches/0021}).
+     * states of the adapters a request runs with (llama.cpp b12498). A slot file records the
+     * adapters and scales its state was computed under ({@code patches/0021}, matched by path), so a
+     * restored slot keeps them -- also in another process or after the model was loaded again; a
+     * file without them (written without adapters, or by llama.cpp's own server) counts as computed
+     * under none, which the first request with adapters clears.
      *
      * @param scales adapter id (see {@link net.ladenthin.llama.value.LoraAdapter#getId()}) to
      *        new scale; an empty map disables every adapter

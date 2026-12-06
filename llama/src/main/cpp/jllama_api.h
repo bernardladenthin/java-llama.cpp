@@ -246,9 +246,10 @@ JLLAMA_API jllama_status jllama_set_log_callback(jllama_log_fn callback, void *u
  * the default) -- or as upstream llama.cpp does, one gemv per token over a static split of the rows
  * (false); llama/patches/0022. Process-wide, from the next graph computed on; the environment
  * variable GGML_CPU_REPACK_MMID_BATCHED set to 0, false, off or no (in any case) makes false the
- * initial value, any other value leaves it true. It needs the CPU backend
- * loaded, which a GGML_BACKEND_DL build does at its first model load (or, under Java, when the
- * library is loaded); JLLAMA_STATUS_ERROR before that.
+ * initial value, any other value leaves it true. It needs the CPU backend, whose module a
+ * GGML_BACKEND_DL build loads here when no call has loaded it yet (as every function of this header
+ * that needs a backend does); JLLAMA_STATUS_ERROR when no CPU backend can be found next to the
+ * library.
  */
 JLLAMA_API jllama_status jllama_set_cpu_moe_batched(bool batched);
 
@@ -601,11 +602,13 @@ JLLAMA_API jllama_status jllama_tts_load(const char *model_path, const char *mmp
                                          int n_threads, jllama_tts_model **out);
 
 /**
- * Synthesises `text` to a 24 kHz mono 16-bit WAV in *wav (*length bytes, jllama_bytes_free).
+ * Synthesises `text` to a 16-bit WAV at the pipeline's sample rate and channel count in *wav (*length
+ * bytes, jllama_bytes_free): 24 kHz mono for most pipelines; ZONOS3 and MiniMax Music 3 at 44.1 kHz,
+ * YuE2 and VoxCPM2 at 48 kHz, YuE2 and MiniMax Music 3 stereo.
  * `speaker_reference_path` (a WAV to clone the voice from, see
  * jllama_tts_supports_speaker_reference) and `lang` ("english", "chinese", ...) may be null;
- * `max_frames` bounds the generation, `top_k` and `seed` the sampling. One synthesis at a time per
- * handle.
+ * `max_frames` bounds the generation, `top_k` and `seed` the sampling. Syntheses on one handle run
+ * one after another: the engine serialises them.
  */
 JLLAMA_API jllama_status jllama_tts_synthesize(jllama_tts_model *tts, const char *text,
                                                const char *speaker_reference_path, const char *lang, int max_frames,
@@ -630,8 +633,9 @@ JLLAMA_API jllama_status jllama_tts_synthesize_voice(jllama_tts_model *tts, cons
 
 /**
  * jllama_tts_synthesize_voice with the audio frame temperature (llama.cpp b12233): a pipeline that
- * samples its audio frames (Pocket TTS) does so at `temperature`, 0 is greedy and a negative value
- * the model's default; the other pipelines ignore it. jllama_tts_synthesize_voice is this function
+ * samples its audio frames (Pocket TTS, LFM3-Audio, ZONOS3, YuE2, MiniMax Music 3, VoxCPM2) does so
+ * at `temperature`, 0 is greedy and a negative value the model's default; the other pipelines
+ * ignore it. jllama_tts_synthesize_voice is this function
  * with -1. Since 6.1.0.
  */
 JLLAMA_API jllama_status jllama_tts_synthesize_temperature(jllama_tts_model *tts, const char *text,
@@ -659,8 +663,8 @@ typedef struct jllama_tts_options {
     float temperature;                  /**< audio frame temperature, < 0 = the model's default, 0 = greedy */
     float top_p;                        /**< top-p of the backbone and the code predictor, 0 or 1 = off */
     float repeat_penalty;               /**< repetition penalty of the backbone over the generation, 1 = off */
-    float speed;    /**< speaking speed relative to the model's pace, > 0 (1 = its own; Zonos3 only) */
-    float loudness; /**< target loudness in LUFS, < 0 (0 = the model's own; Zonos3 only) */
+    float speed;    /**< speaking speed relative to the model's pace, > 0 (1 = its own; ZONOS3, Kokoro, tiny-voca) */
+    float loudness; /**< target loudness in LUFS, < 0 (0 = the model's own; ZONOS3 only) */
     /** the transcript of the speaker reference, or null: Fish Audio S2 (b12453) and Qwen3-TTS (b12491,
      *  with an mmproj that carries the reference encoder) speak with the reference's voice more
      *  closely; the others ignore it */
@@ -695,12 +699,13 @@ static inline void jllama_tts_options_init(jllama_tts_options *options) {
 
 /**
  * jllama_tts_synthesize_temperature with every option of llama.cpp's /tts route (b12431): top-p and
- * the repetition penalty of the backbone sampler, and the delivery -- `speed` and `loudness` -- of a
- * model that supports it (Zonos3). A model without delivery control refuses a speed other than 1 or
- * a loudness other than 0, and values out of range (top_p outside [0, 1], a repetition penalty, speed
- * or temperature that is not a number, a speed <= 0, a loudness > 0) are refused before the model is
- * touched; both are JLLAMA_STATUS_INVALID_REQUEST. A null `options` is the defaults. The other
- * jllama_tts_synthesize* functions are this one with their arguments and the defaults. Since 6.1.0.
+ * the repetition penalty of the backbone sampler, and the delivery: `speed` (ZONOS3, and Kokoro and
+ * tiny-voca, whose durations it divides) and `loudness` (ZONOS3 only). A model that does not take one
+ * refuses a speed other than 1 or a loudness other than 0, naming the one asked for, and values
+ * out of range (top_p outside [0, 1], a repetition penalty, speed or temperature that is not a
+ * number, a speed <= 0, a loudness > 0) are refused before the model is touched; both are
+ * JLLAMA_STATUS_INVALID_REQUEST. A null `options` is the defaults. The other jllama_tts_synthesize*
+ * functions are this one with their arguments and the defaults. Since 6.1.0.
  */
 JLLAMA_API jllama_status jllama_tts_synthesize_options(jllama_tts_model *tts, const char *text,
                                                        const jllama_tts_options *options, unsigned char **wav,

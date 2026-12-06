@@ -985,8 +985,10 @@ cannot be read up to the LoRA config.
 `TextToSpeech` synthesizes audio from text over llama.cpp's upstream Qwen3-TTS pipeline
 (`mtmd_helper::gen_audio`). It is a separate `AutoCloseable` native type (not a `LlamaModel`)
 because TTS loads its own **model pair**: a backbone (text) GGUF and an mmproj GGUF bundling the
-speaker encoder, code predictor, and code2wav decoder. `synthesize(String)` returns a
-24&nbsp;kHz mono 16-bit WAV byte stream.
+speaker encoder, code predictor, and code2wav decoder. `synthesize(String)` returns a 16-bit WAV
+byte stream at the pipeline's sample rate and channel count: 24&nbsp;kHz mono for Qwen3-TTS and most
+others, 44.1&nbsp;kHz for ZONOS3 and MiniMax Music 3, 48&nbsp;kHz for YuE2 and VoxCPM2, stereo for
+YuE2 and MiniMax Music 3.
 
 ```java
 try (TextToSpeech tts = new TextToSpeech(
@@ -1023,14 +1025,15 @@ try (TextToSpeech tts = new TextToSpeech(
 ```
 
 One more overload ends in a `float temperature`: the temperature a pipeline samples its audio
-frames at (Pocket TTS; `0` is greedy, `TextToSpeech.MODEL_DEFAULT_TEMPERATURE` the model's own).
+frames at (Pocket TTS, LFM3-Audio, ZONOS3, YuE2, MiniMax Music 3, VoxCPM2; `0` is greedy,
+`TextToSpeech.MODEL_DEFAULT_TEMPERATURE` the model's own).
 
 Every option of llama.cpp's own `/tts` route goes in a `SpeechParameters` (llama.cpp b12431): the
 voice, the sampling (`topK`, `topP`, `repeatPenalty`, `seed`, `temperature`) and the delivery,
-`speed` (relative to the model's own pace) and `loudness` (LUFS, below 0). Only a model with
-delivery control speaks those two, **ZONOS3 Mini** (`ggml-org/ZONOS3-Mini-GGUF`) at this pin;
-another one refuses a speed other than 1 or a loudness other than 0 with an
-`InvalidRequestException`, as it refuses values out of range:
+`speed` (relative to the model's own pace) and `loudness` (LUFS, below 0). **ZONOS3 Mini**
+(`ggml-org/ZONOS3-Mini-GGUF`) speaks both at this pin, Kokoro and tiny-voca take a speed (their
+durations are divided by it); another model refuses a speed other than 1 or a loudness other than 0
+with an `InvalidRequestException` naming the one asked for, as it refuses values out of range:
 
 ```java
 try (TextToSpeech tts = new TextToSpeech(

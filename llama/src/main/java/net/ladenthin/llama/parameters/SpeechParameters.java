@@ -16,9 +16,10 @@ import org.jspecify.annotations.Nullable;
  * <p>Build with {@code builder()}; every value defaults to the one the shorter {@code synthesize}
  * overloads pass, which leaves the choice to the engine or the model. {@code topP},
  * {@code repeatPenalty}, {@code speed} and {@code loudness} came with llama.cpp b12431: the first two
- * shape the backbone sampler (top-p also the acoustic code predictor), the last two the delivery of a
- * model that supports it (Zonos3). Another model refuses a speed other than {@code 1} or a loudness
- * other than {@code 0}, with an {@link net.ladenthin.llama.exception.InvalidRequestException}, as it
+ * shape the backbone sampler (top-p also the acoustic code predictor), the last two the delivery:
+ * {@code speed} for ZONOS3, Kokoro and tiny-voca (whose durations it divides), {@code loudness} for
+ * ZONOS3 only. Another model refuses a speed other than {@code 1} or a loudness other than {@code 0},
+ * with an {@link net.ladenthin.llama.exception.InvalidRequestException}, as it
  * refuses values out of range. {@code speakerReferenceText} (b12453) is the transcript of the speaker
  * reference, which Fish Audio S2 puts into its prompt and Qwen3-TTS (b12491) clones the voice from
  * more closely (its "ICL" mode: a clip of 30 s or less and an mmproj with the reference encoder, else
