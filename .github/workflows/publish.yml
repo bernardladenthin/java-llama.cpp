@@ -290,7 +290,7 @@ jobs:
         run: mvn -B --no-transfer-progress -f llama-kotlin/pom.xml verify
 
   # ---------------------------------------------------------------------------
-  # Model-backed integration for the langchain4j adapters. Reuses the SAME Linux-x86_64 native
+  # Model-backed integration for the langchain4j adapters and the Kotlin facade. Reuses the SAME Linux-x86_64 native
   # artifact the core Java jobs already use and fetches only the four models it needs
   # (fetch-models, which fails on a missing or changed file). It exercises the chat / embedding /
   # scoring / tool adapters against the chat (Qwen3-0.6B), nomic-embedding, jina-reranker and
@@ -329,13 +329,33 @@ jobs:
           -Dnet.ladenthin.llama.langchain4j.rerank.model=models/${RERANKING_MODEL_NAME}
           -Dnet.ladenthin.llama.langchain4j.tool.model=models/${TOOL_MODEL_NAME}
           -Dnet.ladenthin.llama.lib.path=${{ github.workspace }}/llama/src/main/natives/net/ladenthin/llama/Linux/x86_64/cpu
+      - name: Run the llama-kotlin model-backed integration test (the coroutine facade against the chat and embedding models)
+        run: >
+          mvn -B --no-transfer-progress -f llama-kotlin/pom.xml test -Dtest=LlamaKotlinIntegrationTest
+          -Dnet.ladenthin.llama.kotlin.model=${{ github.workspace }}/models/${REASONING_MODEL_NAME}
+          -Dnet.ladenthin.llama.kotlin.embedding.model=${{ github.workspace }}/models/${NOMIC_EMBED_MODEL_NAME}
+          -Dnet.ladenthin.llama.lib.path=${{ github.workspace }}/llama/src/main/natives/net/ladenthin/llama/Linux/x86_64/cpu
+      - name: Require the model-backed tests to have run (a self-skip would hide a missing model or library)
+        run: |
+          for report in \
+              llama-langchain4j/target/surefire-reports/TEST-net.ladenthin.llama.langchain4j.JllamaChatModelIntegrationTest.xml \
+              llama-langchain4j/target/surefire-reports/TEST-net.ladenthin.llama.langchain4j.JllamaEmbeddingModelIntegrationTest.xml \
+              llama-langchain4j/target/surefire-reports/TEST-net.ladenthin.llama.langchain4j.JllamaScoringModelIntegrationTest.xml \
+              llama-langchain4j/target/surefire-reports/TEST-net.ladenthin.llama.langchain4j.JllamaToolCallingIntegrationTest.xml \
+              llama-kotlin/target/surefire-reports/TEST-net.ladenthin.llama.kotlin.LlamaKotlinIntegrationTest.xml; do
+            test -f "$report" || { echo "::error::no report $report"; exit 1; }
+            if grep -q 'skipped="[1-9]' "$report" || grep -q 'tests="0"' "$report"; then
+              echo "::error::$report: a test skipped itself -- the model or the natives were not found"
+              exit 1
+            fi
+          done
 
       # Echo the crash logs into the job log (workspace/policies/ci-test-diagnostics.md 3.1).
       - name: Print crash logs (on failure)
         if: failure()
         uses: bernardladenthin/actions/java/print-crash-logs@e7554f8d2e3f2e59dac55c5f6a7cb5be7b6d8606 # v1.2.3
         with:
-          modules: llama-langchain4j
+          modules: llama-langchain4j,llama-kotlin
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         timeout-minutes: ${{ fromJSON(env.ARTIFACT_TIMEOUT_MINUTES) }}
