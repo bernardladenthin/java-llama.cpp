@@ -694,8 +694,9 @@ jobs:
     # knob, but CI no longer sets it. The first-run sccache debug diagnostics (SCCACHE_LOG /
     # SCCACHE_ERROR_LOG / RUST_BACKTRACE) were dropped now that caching is confirmed; build.sh still
     # prints the `sccache --show-stats` hit table at the end of every run. Inert without DEPOT_TOKEN
-    # (fork PRs) or use_cache=false. SCCACHE_WRAP_NVCC=false in this env keeps nvcc uncached (build.sh);
-    # the wrapper forwards it into the container only because DOCKCROSS_ARGS names it.
+    # (fork PRs) or use_cache=false. Setting SCCACHE_WRAP_NVCC=false in this env would keep nvcc uncached
+    # (build.sh); it is not set, and the wrapper forwards it into the container only because DOCKCROSS_ARGS
+    # names it. The arch list equals the Windows CUDA job's (check-natives.py holds them together).
     env:
       SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
       DOCKCROSS_ARGS: "-e SCCACHE_WEBDAV_ENDPOINT -e SCCACHE_WEBDAV_TOKEN -e USE_CACHE -e SCCACHE_WRAP_NVCC"

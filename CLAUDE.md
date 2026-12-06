@@ -616,7 +616,7 @@ To change the CUDA version, update the following places:
 2. **`.github/workflows/publish.yml`** — the `build-windows-x86_64-cuda` job's
    "Install CUDA Toolkit … (NVIDIA redist archives)" step: the `v13.x` directory, `CUDA_PATH_V13_x`,
    and the per-component archive list. **The explicit `CMAKE_CUDA_ARCHITECTURES`** sits in this job
-   and in `build_cuda_linux.sh`, and the two lists must stay equal: ggml's default leaves `75` (T4),
+   and in `build_cuda_linux.sh`, and the two lists must stay equal (`check-natives.py` fails when they differ): ggml's default leaves `75` (T4),
    `80` (A100) and `90` (H100) as PTX, and a driver too old to JIT the toolkit's PTX makes ggml
    `abort()` the JVM after offloading every layer instead of falling back -- `-ngl 0` aborts too, so
    having the jar on the classpath is enough (measured on a Tesla T4, see
