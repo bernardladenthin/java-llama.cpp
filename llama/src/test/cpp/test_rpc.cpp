@@ -11,6 +11,8 @@
 // server is an ordinary failure (nullptr / std::invalid_argument) rather than an abort of the
 // process, and a running server can be stopped from another thread.
 
+#include <cpp-httplib/httplib.h> // before the ggml headers, which may pull in <windows.h>
+
 #include "rpc_support.hpp"
 
 #include "ggml-alloc.h"
@@ -206,6 +208,16 @@ TEST(RpcBuild, RpcBackendIsCompiledIn) { EXPECT_TRUE(llama_supports_rpc()); }
 
 namespace {
 
+// Whether something accepts connections on 127.0.0.1:port. A second bind is no test of that on Windows,
+// where ggml-rpc's SO_REUSEADDR lets a socket bind a port another socket listens on.
+bool accepts_connections(int port) {
+    httplib::Client probe("127.0.0.1", port);
+    probe.set_connection_timeout(1, 0);
+    probe.set_read_timeout(1, 0);
+    const auto result = probe.Get("/");
+    return result || result.error() != httplib::Error::Connection;
+}
+
 // Runs ggml's blocking RPC server on a thread of its own, on the first free port of a small range
 // (a fixed port would collide with parallel jobs on one runner). stop() + the destructor end it.
 class loopback_server {
@@ -222,6 +234,9 @@ class loopback_server {
             port_ = 20000 +
                     static_cast<int>(
                         (std::chrono::steady_clock::now().time_since_epoch().count() / 1000 + attempt * 97) % 12000);
+            if (accepts_connections(port_)) {
+                continue; // another test process serves there; a bind would succeed on Windows all the same
+            }
             const std::string endpoint = "127.0.0.1:" + std::to_string(port_);
             auto done = std::make_shared<std::atomic<bool>>(false);
             thread_ = std::thread([this, endpoint, done]() {
@@ -250,6 +265,7 @@ class loopback_server {
     }
 
     bool listening() const { return listening_; }
+    int port() const { return port_; }
     std::string endpoint() const { return "127.0.0.1:" + std::to_string(port_); }
 
   private:
@@ -489,9 +505,12 @@ TEST(RpcLoopback, TheAllocSizeOfAnOpIsAskedAgainForALargerSource) {
 TEST(RpcLoopback, StopEndsTheServerAndFreesThePort) {
     loopback_server server;
     ASSERT_TRUE(server.listening());
+    ASSERT_TRUE(accepts_connections(server.port())) << "the probe does not see a server that listens";
     server.stop();
     EXPECT_FALSE(ggml_backend_rpc_server_listening());
-    // the port is free again: a new server can bind the very same endpoint
+    // nothing listens on the port any more (a new server binding it proves nothing on Windows)
+    EXPECT_FALSE(accepts_connections(server.port())) << "a connection to the stopped server's port was accepted";
+    // and the port is free again: a new server can bind the very same endpoint
     const std::string endpoint = server.endpoint();
     auto devices = jllama::rpc::server_devices({"CPU"});
     std::thread again(

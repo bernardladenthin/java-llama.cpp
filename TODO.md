@@ -391,7 +391,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [x] **Y1** bug (=J1/Lg1): JSON log invalid UTF-8 -> std::terminate; test_log_helpers has no non-UTF-8 case. Measured.
 - [x] **Y3** bug: jint_array_to_tokens_impl no null array / null elements check (jni_helpers.hpp:131-137); decode((int[])null) crashes the JVM. Read.
 - [ ] **Y4** test-gap: test_moe_repack slot -1 zero check only on the generic path; fresh zeroed 64 MB contexts make a dropped memset invisible; same in test_scaled_matmul:415. Pre-fill mem_buffer with NaN.
-- [ ] **Y5** test-gap: test_rpc "port free again" proves nothing on Windows (SO_REUSEADDR); require connect refused. Audit detail: the 'bind failed, try the next port' probing does not work on Windows either; under ctest -j4 two processes can share a port (test_rpc.cpp:199-222). test_rpc_comm.cpp is better because it also requires connect to be refused.
 - [ ] **Y6** nits: kolibri discriminator only seed 1/renorm off; test_rpc.cpp:536 pins "OFF" (upstream refuses it); K2 tests pin the whole thinking_end_tags vector; test_native_server_cors destructor UAF on failure path, port race.
 
 #### JT -- core Java test suite (agent 28)
