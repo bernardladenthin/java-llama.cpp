@@ -21534,14 +21534,16 @@ size_t address_space_in_use() {
 }
 
 // The address space the threads of a run may map besides: a stack of RLIMIT_STACK each (8 MiB when it is
-// unlimited), one thread per hardware thread, which the trainer and ggml start after the limit is set.
+// unlimited), for each thread the trainer and ggml start after the limit is set.
 size_t thread_stacks() {
     rlimit stack{};
     size_t each = 8u << 20;
     if (getrlimit(RLIMIT_STACK, &stack) == 0 && stack.rlim_cur != RLIM_INFINITY) {
         each = std::max<size_t>(each, static_cast<size_t>(stack.rlim_cur));
     }
-    return (std::max(1u, std::thread::hardware_concurrency()) + 4) * each;
+    // the trainer's threads: common's default count, common_cpu_get_num_math() (resolve_cpu_params), not every
+    // hardware thread -- on a host with SMT the larger count left the optimizer state room to fit (TODO X2-4)
+    return (static_cast<size_t>(std::max(1, common_cpu_get_num_math())) + 4) * each;
 }
 
 // A soft address-space limit (the hard one stays, so the child can lift it again); false when it is refused.
@@ -21684,6 +21686,9 @@ TEST(CApiTrainer, AnOptimizerStateThatDoesNotFitInMemoryFailsTheRun) {
     const size_t stacks = thread_stacks();
     if (!address_space_limit_takes(static_cast<rlim_t>(address_space_in_use() + 3 * model_size + stacks),
                                    4 * model_size + stacks)) {
+        // the probe needs the model's size, so the model is written first: a skip removes it and the variable
+        // naming it, or later death tests of this process inherited the wide model (TODO X2-3)
+        remove_death_test_model(model);
         GTEST_SKIP() << "an address-space limit does not take here (qemu-user ignores RLIMIT_AS)";
     }
     const json cfg = {{"model_path", model},
