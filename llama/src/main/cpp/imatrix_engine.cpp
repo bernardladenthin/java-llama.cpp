@@ -106,6 +106,13 @@ struct collector {
         const ggml_tensor *weight = t->src[0];
         const ggml_tensor *input = t->src[1];
         const std::string name = weight_name(weight->name);
+        // the sums read the input as rows of floats (llama-imatrix asserts the stride and reads any type
+        // as floats): an F16 input of MUL_MAT_ID, which is asked for whatever its type, or a view whose
+        // elements are not next to each other would be summed as other numbers
+        if (input->type != GGML_TYPE_F32 || input->nb[0] != sizeof(float)) {
+            fail("the input of " + name + " is not contiguous float rows");
+            return;
+        }
 
         const char *data = static_cast<const char *>(input->data);
         if (!ggml_backend_buffer_is_host(input->buffer)) {
@@ -126,12 +133,20 @@ struct collector {
                 fail("unexpected shape of the expert input of " + name);
                 return;
             }
+            if (e.counts.size() == 1 && n_expert > 1) {
+                // the weight was multiplied as a whole before (MUL_MAT keeps one count for every matrix):
+                // every expert starts with it, as llama-imatrix broadcasts the count of an old file
+                e.counts.resize(static_cast<size_t>(n_expert), e.counts[0]);
+            }
             if (e.sums.empty()) {
                 e.sums.assign(static_cast<size_t>(ne0 * n_expert), 0.0f);
                 e.acts.assign(static_cast<size_t>(ne0 * n_expert), 0.0f);
                 e.counts.assign(static_cast<size_t>(n_expert), 0);
             } else if (e.sums.size() != static_cast<size_t>(ne0 * n_expert)) {
                 fail("inconsistent size of " + name);
+                return;
+            } else if (e.counts.size() != static_cast<size_t>(n_expert)) {
+                fail("inconsistent expert count of " + name);
                 return;
             }
             ids_copy.resize(ggml_nbytes(ids));
@@ -203,6 +218,26 @@ struct collector {
         return true;
     }
 };
+
+} // namespace
+
+namespace testing {
+std::string collect_nodes(const std::vector<ggml_tensor *> &nodes,
+                          std::map<std::string, std::vector<int64_t>> &counts) {
+    collector c;
+    for (ggml_tensor *t : nodes) {
+        if (collector::callback(t, true, &c)) {
+            collector::callback(t, false, &c);
+        }
+    }
+    for (const auto &[name, e] : c.entries) {
+        counts[name] = e.counts;
+    }
+    return c.error;
+}
+} // namespace testing
+
+namespace {
 
 // write_path is where the file is written (a staged name, output_file.hpp), output_path the name errors give
 void save(const std::map<std::string, stats> &entries, const std::string &write_path, const std::string &output_path,

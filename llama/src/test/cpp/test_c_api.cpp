@@ -33,6 +33,7 @@
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h" // a buffer type of the test's own (chunked_buffer_type)
 #include "ggml-cpu.h"
+#include "imatrix_engine.h" // jllama::imatrix::testing::collect_nodes
 #include "ggml-opt.h"
 #include "gguf.h"
 #include "llama.h"
@@ -15835,6 +15836,67 @@ std::string write_crafted_imatrix(const std::string &prefix, int64_t n_sums, int
 // address the file chose; SIGFPE in the legacy writer); column means of another type than F32 were read as F32
 // past their end; a metadata number of another type ended the process in gguf_get_val_u32. Each is refused by
 // name on the merge and on the quantizer, and the process goes on.
+// The collector of an importance matrix over nodes built by hand (TODO Q6): a weight that one node
+// multiplies as a whole (MUL_MAT, one count for every matrix) and another by its experts (MUL_MAT_ID) has
+// its one count broadcast to every expert, as llama-imatrix does; until 2026-12-06 the MUL_MAT_ID node
+// counted past the end of the one-count vector. An input that is not contiguous float rows (an F16 input
+// of MUL_MAT_ID, which the collector asks for whatever its type, or a transposed view) is refused by name
+// instead of read as floats.
+TEST(CApiImatrix, AWeightUsedWholeAndByExpertsCountsEveryExpertAndOddInputsAreRefused) {
+    ggml_init_params ip{};
+    ip.mem_size = 64 * ggml_tensor_overhead() + ggml_graph_overhead();
+    ip.no_alloc = true;
+    ggml_context *ctx = ggml_init(ip);
+    ASSERT_NE(ctx, nullptr);
+    const char *weight_name = "blk.0.ffn_up_exps.weight";
+    ggml_tensor *w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 32, 8, 4);
+    ggml_set_name(w, weight_name);
+    ggml_tensor *whole_in = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 32, 16, 4);
+    ggml_tensor *whole = ggml_mul_mat(ctx, w, whole_in);
+    ggml_tensor *expert_in = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 32, 2, 3);
+    ggml_tensor *ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 3);
+    ggml_tensor *by_expert = ggml_mul_mat_id(ctx, w, expert_in, ids);
+    ggml_tensor *half_in = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 32, 2, 3);
+    ggml_tensor *by_expert_half = ggml_mul_mat_id(ctx, w, half_in, ids);
+    ggml_tensor *w2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, 8);
+    ggml_set_name(w2, "blk.0.attn_q.weight");
+    ggml_tensor *rows = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 16, 32);
+    ggml_tensor *transposed = ggml_mul_mat(ctx, w2, ggml_transpose(ctx, rows));
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    ASSERT_NE(cpu, nullptr);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, cpu);
+    ASSERT_NE(buffer, nullptr);
+    std::vector<float> ones(32 * 16 * 4, 1.0f);
+    ggml_backend_tensor_set(whole_in, ones.data(), 0, ggml_nbytes(whole_in));
+    ggml_backend_tensor_set(expert_in, ones.data(), 0, ggml_nbytes(expert_in));
+    ggml_backend_tensor_set(rows, ones.data(), 0, ggml_nbytes(rows));
+    const std::vector<int32_t> routed = {0, 1, 1, 2, 3, 0}; // two experts for each of three tokens
+    ggml_backend_tensor_set(ids, routed.data(), 0, ggml_nbytes(ids));
+
+    std::map<std::string, std::vector<int64_t>> counts;
+    EXPECT_EQ(jllama::imatrix::testing::collect_nodes({whole, by_expert}, counts), "");
+    // 16 tokens through every matrix of the whole product, then the routed tokens per expert
+    EXPECT_EQ(counts[weight_name], (std::vector<int64_t>{18, 18, 17, 17}));
+
+    counts.clear();
+    EXPECT_EQ(jllama::imatrix::testing::collect_nodes({by_expert, whole}, counts), "");
+    EXPECT_EQ(counts[weight_name], (std::vector<int64_t>{18, 18, 17, 17}));
+
+    counts.clear();
+    const std::string half = jllama::imatrix::testing::collect_nodes({by_expert_half}, counts);
+    EXPECT_NE(half.find(weight_name), std::string::npos) << half;
+    EXPECT_NE(half.find("contiguous float"), std::string::npos) << half;
+
+    counts.clear();
+    const std::string view = jllama::imatrix::testing::collect_nodes({transposed}, counts);
+    EXPECT_NE(view.find("blk.0.attn_q.weight"), std::string::npos) << view;
+    EXPECT_NE(view.find("contiguous float"), std::string::npos) << view;
+
+    ggml_backend_buffer_free(buffer);
+    ggml_backend_free(cpu);
+    ggml_free(ctx);
+}
+
 TEST(CApiImatrix, ACraftedMatrixIsRefusedByNameOnTheMergeAndTheQuantizer) {
     struct crafted {
         const char *what;

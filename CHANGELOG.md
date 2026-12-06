@@ -1496,6 +1496,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **An importance matrix of a weight multiplied whole and by its experts counts every expert**: the
+  run wrote past the end of the weight's one count when an expert product followed a whole one; an
+  input that is not contiguous float rows fails the run by the weight's name instead of being read
+  as floats.
 - **A speech to speech projector (Moshi, Hibiki) is refused when `TextToSpeech` loads it**, naming it;
   it loaded and every synthesis was refused as an invalid request (400). A pipeline that refuses its
   input for no option the request set is a server error now, not the request's fault.
