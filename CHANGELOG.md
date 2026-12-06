@@ -1512,6 +1512,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **Block drafts fit the draft batch** (TODO B3, `patches/0076`). DFlash, DFlash2, DSpark and LiliCorr
+  drafts put one block of the drafter's length per drafting slot into one decode of the draft context,
+  ignoring the slot's share of the batch: two slots on `-b 5` ended the process ("failed to add token"),
+  and a draft ubatch smaller than a block drafted nothing. Each block is cut to its slot's limit and to
+  the room of one decode, and a block that does not fit waits its turn
+  (`CApiInkling2.TwoSlotsDraftingBlocksIntoASmallBatchAnswerAsEachAlone`,
+  `ADraftWhoseUbatchIsSmallerThanABlockDraftsWhatFits`).
 - **`--embd-normalize` and a request's `embd_normalize` take effect** (found with TODO K11). Both engine
   paths -- `LlamaModel.embed(String)` / `jllama_embed` and `handleEmbeddings` / `jllama_embeddings`, which
   `embed(Collection)` and the servers' embedding routes use -- built their tasks with the default

@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**63 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**64 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -85,6 +85,7 @@ match a binary to this page.
 | 0073 | [`0073-common-the-counts-of-a-lookup-cache-saturate.patch`](#0073-common-the-counts-of-a-lookup-cache-saturatepatch) | common : the counts of a lookup cache saturate instead of wrapping | 1 | 2 |
 | 0074 | [`0074-llama-fine-tuning-leaves-the-models-context-length-as-it-was.patch`](#0074-llama-fine-tuning-leaves-the-models-context-length-as-it-waspatch) | llama : fine-tuning leaves the model's context length as it was | 2 | 3 |
 | 0075 | [`0075-server-an-embedded-server-reports-when-it-listens.patch`](#0075-server-an-embedded-server-reports-when-it-listenspatch) | server : an embedded server reports when it listens | 1 | 4 |
+| 0076 | [`0076-common-block-drafts-fit-the-draft-batch.patch`](#0076-common-block-drafts-fit-the-draft-batchpatch) | common : block drafts fit the draft batch | 1 | 8 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -1160,6 +1161,9 @@ the default batch of 2048 tokens nothing changes (2047 per slot alone, 511 with 
 batch of one token per slot the slot does not draft and generates without the draft model. A draft
 is the model's own proposal either way, so a shorter one changes how many tokens a step accepts,
 not the answer.
+
+The limit reaches the drafter as common_speculative_draft_params::n_max. The block drafters (DFlash,
+DFlash2, DSpark) built their blocks at their own length until patches/0076 cut each block to it.
 
 The guard is CApiBatchSize in src/test/cpp/test_c_api.cpp: a model with a draft model and -b 3
 drafts and answers what the model answers without one, and with -b 1 it does not draft (an abort of
@@ -2512,4 +2516,36 @@ the address, and a start on a free port afterwards succeeds (red without the pat
 
 Drop-check on every bump: read the ctx_http.start() calls of tools/server/server.cpp -- once upstream
 reports the listening addresses to an embedding caller, drop the patch and use upstream's way.
+```
+
+## 0076-common-block-drafts-fit-the-draft-batch.patch
+
+**Files (1):** `common/speculative.cpp`
+
+The patch's own header, verbatim:
+
+```text
+common : block drafts fit the draft batch
+
+DFlash, DFlash2, DSpark and LiliCorr put one block per drafting sequence into one decode of the draft
+context: the drafter's length + 1 tokens each (LiliCorr: its trained block), whatever the sequence's own
+limit (common_speculative_draft_params::n_max, which the server lowers to each slot's share of its batch,
+patches/0033) or the room of the draft batch, llama_n_batch(ctx_dft). The limit is applied to the result
+afterwards, and the blocks overflowed the batch first: -np 2 -b 5 -ub 5 with two requests ended the
+process ("failed to add token", common_batch::get_sub_batch). Without causal attention a decode takes one
+ubatch, and more was refused by llama_decode (since b12982), which dropped every sequence's draft.
+
+Each block is cut to its sequence's limit and to the room of one decode -- the draft batch, and without
+causal attention its ubatch --, a block that does not fit next to the ones before it waits for the next
+round, and the sequence that goes first rotates, so that each drafts in turn. LiliCorr's scorer reads a
+whole block, which is never cut, only deferred.
+
+The guards are in src/test/cpp/test_c_api.cpp: CApiInkling2.TwoSlotsDraftingBlocksIntoASmallBatchAnswerAsEachAlone
+(two slots drafting with the generated Inkling 2 DSpark and DFlash2 drafts on -np 2 -b 5 -ub 5 answer what
+the target answers alone, and the drafts run; an abort without the patch) and
+CApiInkling2.ADraftWhoseUbatchIsSmallerThanABlockDraftsWhatFits (--spec-draft-n-ubatch 2 drafts; nothing
+without the patch, every decode refused).
+
+Drop-check on every bump: read the draft() methods of the DFlash family in common/speculative.cpp --
+once a block honours dp.n_max and the room of the draft batch, drop the patch.
 ```

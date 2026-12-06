@@ -6742,6 +6742,88 @@ TEST(CApiInkling2, TwoSlotsDraftingWithDSparkAtOnceAnswerAsEachAlone) {
     std::filesystem::remove(draft, ec);
 }
 
+// Block drafts fit the draft batch (TODO B3, llama/patches/0076). DFlash, DFlash2 and DSpark put one block
+// of the drafter's length + 1 per drafting slot into one decode of the draft context, which holds n_batch
+// tokens, while the server lowers each slot's draft to its share of the batch (patches/0033) only after the
+// draft. With -np 2 -b 5 two blocks of four tokens did not fit, and common_batch ended the process ("failed
+// to add token"). Each block is cut to its slot's length and to the room of one decode now; both slots
+// answer what the target answers alone, and the drafts run.
+TEST(CApiInkling2, TwoSlotsDraftingBlocksIntoASmallBatchAnswerAsEachAlone) {
+    const std::string path = write_tiny_inkling2_gguf("jllama-c-api-inkling2-small-batch-target", 8, 160);
+    ASSERT_FALSE(path.empty());
+    const std::vector<std::string> prompts = {"Hello there, how are you", "Yellow paint, how are you"};
+    const auto request = [](const std::string &prompt) {
+        return json{{"prompt", prompt}, {"n_predict", 24}, {"temperature", 0}, {"cache_prompt", false}}.dump();
+    };
+    std::vector<std::string> alone;
+    {
+        jllama_model *model = load_tiny(path, {"-c", "256"});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        for (const std::string &prompt : prompts) {
+            Owned response;
+            ASSERT_EQ(jllama_completions(model, request(prompt).c_str(), &response.s), JLLAMA_STATUS_OK)
+                << jllama_last_error();
+            alone.push_back(json::parse(response.str()).at("content").get<std::string>());
+        }
+        jllama_model_free(model);
+    }
+    for (const bool dflash2 : {false, true}) {
+        SCOPED_TRACE(dflash2 ? "DFlash2" : "DSpark");
+        const std::string draft = write_tiny_inkling2_dspark_gguf(dflash2 ? "jllama-c-api-inkling2-small-batch-dflash2"
+                                                                          : "jllama-c-api-inkling2-small-batch-dspark",
+                                                                  160, 8, !dflash2, false, dflash2);
+        ASSERT_FALSE(draft.empty());
+        jllama_model *model =
+            load_tiny(path, {"-c", "256", "-np", "2", "-b", "5", "-ub", "5", "--spec-draft-model", draft,
+                             "--spec-draft-ngl", "0", "--spec-type", dflash2 ? "draft-dflash2" : "draft-dspark"});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        std::vector<Owned> together(prompts.size());
+        std::vector<jllama_status> status(prompts.size(), JLLAMA_STATUS_ERROR);
+        std::vector<std::thread> threads;
+        for (size_t i = 0; i < prompts.size(); ++i) {
+            threads.emplace_back(
+                [&, i]() { status[i] = jllama_completions(model, request(prompts[i]).c_str(), &together[i].s); });
+        }
+        for (auto &thread : threads) {
+            thread.join();
+        }
+        for (size_t p = 0; p < prompts.size(); ++p) {
+            ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p << ": " << jllama_last_error();
+            EXPECT_EQ(json::parse(together[p].str()).at("content").get<std::string>(), alone[p]) << "prompt " << p;
+        }
+        EXPECT_GT(drafted_tokens(model), 0) << "the draft drafted nothing";
+        jllama_model_free(model);
+        std::error_code ec;
+        std::filesystem::remove(draft, ec);
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+// A draft context whose ubatch is smaller than a block: without causal attention a decode takes one ubatch,
+// and llama_decode refused the whole block, so the draft drafted nothing (TODO B3). The block is cut to the
+// ubatch now (llama/patches/0076): it drafts one token at --spec-draft-n-ubatch 2, and the answer is the
+// target's alone.
+TEST(CApiInkling2, ADraftWhoseUbatchIsSmallerThanABlockDraftsWhatFits) {
+    const std::string path = write_tiny_inkling2_gguf("jllama-c-api-inkling2-small-ubatch-target", 8, 160);
+    const std::string draft = write_tiny_inkling2_dspark_gguf("jllama-c-api-inkling2-small-ubatch", 160);
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(draft.empty());
+    jllama_model *alone = load_tiny(path, {});
+    ASSERT_NE(alone, nullptr) << jllama_last_error();
+    const std::string expected = greedy_answer(alone, 24);
+    jllama_model_free(alone);
+    jllama_model *model = load_tiny(path, {"--spec-draft-model", draft, "--spec-draft-ngl", "0", "--spec-type",
+                                           "draft-dspark", "--spec-draft-n-ubatch", "2"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    EXPECT_EQ(greedy_answer(model, 24), expected);
+    EXPECT_GT(drafted_tokens(model), 0) << "a block was refused as a whole";
+    jllama_model_free(model);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    std::filesystem::remove(draft, ec);
+}
+
 TEST(CApiInkling2, ADSparkDraftWithAContextNormButNoMarkovContextIsRefused) {
     // markov_ctx_norm without has_markov_context true: the loader refuses the draft by name, and the
     // process loads the next model.
