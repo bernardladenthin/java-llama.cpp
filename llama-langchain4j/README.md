@@ -144,6 +144,12 @@ Linux x86-64 natives artifact.
   overloads with a context, whose `streamingHandle().cancel()` stops the generation (the native task
   is cancelled, and the handler gets no further event, not even `onCompleteResponse`); an answer
   without text and without tool calls has the text `""` on both paths.
+- **The `Flow.Publisher` form.** `JllamaStreamingChatModel.chat(ChatRequest)` returns a cold publisher:
+  every subscriber starts a generation of its own on a daemon thread, gets the events
+  (`PartialThinking`, `PartialResponse`, `PartialToolCall`, `CompleteToolCall`, `CompleteResponse`) as
+  far as it requested them, and stops the generation with a cancel. langchain4j's
+  `StreamingChatModelHelper.chatAsync(streamingModel, request)` subscribes to it and gives a
+  `CompletableFuture<ChatResponse>`.
 - **Thinking in the history.** An `AiMessage` with `thinking()` sends it back as
   `reasoning_content`, so a template that renders the thought of an earlier turn (Qwen3 after a
   tool call) renders the prompt the model saw.
@@ -151,6 +157,9 @@ Linux x86-64 natives artifact.
 ## Not mapped yet
 
 - **`modelName()`** is ignored since one model is bound per adapter.
+- **`ChatModel.chatAsync` / `doChatAsync`** of the blocking `JllamaChatModel` keep langchain4j's
+  default, which fails with `AsyncNotSupportedException`; for a future, use the streaming adapter with
+  `StreamingChatModelHelper.chatAsync` (above).
 
 Requires Java 17+ (langchain4j 1.x baseline). Built against `langchain4j-core` 1.24 (the
 `langchain4j.version` of this module's pom).

@@ -7,10 +7,12 @@ package net.ladenthin.llama.langchain4j;
 import dev.langchain4j.model.chat.Capability;
 import dev.langchain4j.model.chat.StreamingChatModel;
 import dev.langchain4j.model.chat.request.ChatRequest;
+import dev.langchain4j.model.chat.response.ChatModelStreamingEvent;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.model.chat.response.StreamingChatResponseHandler;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.Flow;
 import java.util.function.Consumer;
 import net.ladenthin.llama.LlamaModel;
 import net.ladenthin.llama.parameters.InferenceParameters;
@@ -79,6 +81,23 @@ public final class JllamaStreamingChatModel implements StreamingChatModel {
     @Override
     public Set<Capability> supportedCapabilities() {
         return LangChain4jMapping.SUPPORTED_CAPABILITIES;
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>The {@code Flow.Publisher} form, which {@code chat(ChatRequest)} and langchain4j's
+     * {@code StreamingChatModelHelper.chatAsync} subscribe to: every subscriber starts a generation of its
+     * own on a daemon thread, gets the events as far as it requested them and stops the generation with a
+     * cancel.
+     *
+     * @param chatRequest the request
+     * @return a cold publisher of the request's events
+     */
+    @Override
+    public Flow.Publisher<ChatModelStreamingEvent> doChat(ChatRequest chatRequest) {
+        Objects.requireNonNull(chatRequest, "chatRequest");
+        return new ChatEventPublisher(handler -> doChat(chatRequest, handler));
     }
 
     @Override

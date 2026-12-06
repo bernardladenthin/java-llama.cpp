@@ -1503,6 +1503,14 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **`JllamaStreamingChatModel` publishes its events as a `Flow.Publisher`** (TODO K4).
+  `chat(ChatRequest)` returned langchain4j's default publisher, which fails with
+  `AsyncNotSupportedException`, and `StreamingChatModelHelper.chatAsync`, which subscribes to it, failed
+  with it. The publisher is cold (a generation per subscriber, on a daemon thread), hands out events as
+  far as they are requested, ends with `CompleteResponse` and `onComplete` or `onError`, stops the
+  generation on a cancel and treats a subscriber whose `onNext` throws as cancelled
+  (`JllamaStreamingChatModelPublisherTest`, every case red before). The blocking adapter's
+  `chatAsync` keeps langchain4j's default (README).
 - **`jllama_rpc_server_serve` refuses a thread count below 1** with `JLLAMA_STATUS_INVALID_ARGUMENT`
   (TODO C13), as `RpcServer` and upstream's `rpc-server` do. ggml-rpc takes the count as a `size_t`, so
   0 and -1 served the CPU device with 0 and `SIZE_MAX` threads (`CApiRpc.AThreadCountBelowOneIsRefused`,
