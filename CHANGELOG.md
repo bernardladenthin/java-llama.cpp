@@ -1503,6 +1503,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **What `configure()` set holds after a wake that an HTTP request made** (TODO P5). A model with an
+  idle timeout builds its context again from the load-time parameters when it wakes; the engine applied
+  the configured threads and slot similarity again only at its next own call, and from the caller's
+  thread while the inference thread could be decoding, so an attached `NativeServer` that a request woke
+  ran on the load's values. A sleep callback registered before the server's routes applies them on the
+  inference thread, after the reload, at every wake (`EngineTuning.WhatConfigureSetHoldsAfterTheIdleSleep`,
+  its queue-woken half red before).
 - **An empty log file name closes the log file and owns that** (TODO B6). llama.cpp's parse applies
   `LLAMA_ARG_LOG_FILE` set to an empty value, and `--log-file ""`, by closing the log's file; the engine
   took the variable for unset and dropped the option, so the model that had opened the file still owned

@@ -65,6 +65,25 @@ Tuning tuning_after_a_wake(jllama_model *model) {
     return t;
 }
 
+// The same, for a wake that does not go through the engine: an HTTP route of an attached server
+// wakes the queue itself (server_routes waits in wait_until_no_sleep()), and the engine applied
+// configure()'s values only in wake_server(), i.e. at the next engine call (TODO P5).
+Tuning tuning_after_a_wake_of_the_queue(jllama_model *model) {
+    auto *jctx = reinterpret_cast<jllama_context *>(model);
+    jllama_context_guard guard{acquire_jllama_context(jctx)};
+    server_response_reader rd = jctx->server.get_response_reader();
+    rd.queue_tasks.wait_until_no_sleep();
+    Tuning t;
+    llama_context *lctx = jctx->server.get_llama_context();
+    if (lctx != nullptr) {
+        t.threads = llama_n_threads(lctx);
+        t.threads_batch = llama_n_threads_batch(lctx);
+    }
+    t.similarity = jctx->server.get_slot_prompt_similarity();
+    rd.queue_tasks.release_inflight();
+    return t;
+}
+
 } // namespace
 
 TEST(EngineTuning, WhatConfigureSetHoldsAfterTheIdleSleep) {
@@ -124,7 +143,8 @@ TEST(EngineTuning, WhatConfigureSetHoldsAfterTheIdleSleep) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         ASSERT_GE(lines.count(), sleep) << "the model did not sleep";
-        const Tuning woken = tuning_after_a_wake(model);
+        // the first wake is the server's own (an HTTP request's), the second the engine's
+        const Tuning woken = sleep == 1 ? tuning_after_a_wake_of_the_queue(model) : tuning_after_a_wake(model);
         EXPECT_EQ(woken.threads, 1) << "the wake built the context with the load's threads";
         EXPECT_EQ(woken.threads_batch, 1);
         EXPECT_FLOAT_EQ(woken.similarity, 0.25f) << "the wake took the load's similarity";

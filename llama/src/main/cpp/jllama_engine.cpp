@@ -848,6 +848,8 @@ std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params 
 
 void release_log_file_of_server(std::uint64_t owner) { release_log_file(owner); }
 
+void apply_configured_tuning(jllama_context *jctx); // defined with wake_server
+
 jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_callback progress,
                      void *progress_user_data, const video_decoder *decoder) {
     // The load parses the chat templates (and the argv, under its own guard as well).
@@ -1040,6 +1042,18 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
         params.load_progress_callback_user_data = progress_relay.get();
         jctx->load_progress = progress_relay;
     }
+
+    // What configure() set, applied again at every wake from the idle sleep: the reload built the
+    // context from the load-time params, and the slot scheduler took its similarity from them too.
+    // Registered before server_routes and load_model(), whose callbacks run in the reverse order at a
+    // wake, so this one runs last, after the reload, on the inference thread -- also for a wake no
+    // engine call made (an HTTP request to an attached server; TODO P5: wake_server applied the values
+    // only at the next engine call, from the caller's thread while the worker could be decoding).
+    jctx->server.get_response_reader().queue_tasks.on_sleeping_state([ctx = jctx.get()](bool sleeping) {
+        if (!sleeping) {
+            apply_configured_tuning(ctx);
+        }
+    });
 
     // Before load_model(), as upstream's llama_server() does -- see jllama_context::routes. It keeps
     // a reference to jctx->params, which lives as long as it does.
@@ -1265,6 +1279,24 @@ static void hold_awake(jllama_context *jctx, server_queue &queue) {
     jllama_hold_server_awake(queue);
 }
 
+// configure()'s values on the context a wake built from the load-time params, where they differ.
+// Runs on the inference thread at every wake (the sleep callback load() registers).
+void apply_configured_tuning(jllama_context *jctx) {
+    llama_context *lctx = jctx->server.get_llama_context();
+    if (!jctx->configured.load() || lctx == nullptr) {
+        return; // nothing configured, or a wake that failed (patches/0071)
+    }
+    std::lock_guard<std::mutex> tuning(jctx->tuning_mutex);
+    const int n = jctx->params.cpuparams.n_threads;
+    const int nb = jctx->params.cpuparams_batch.n_threads;
+    if (llama_n_threads(lctx) != n || llama_n_threads_batch(lctx) != nb) {
+        llama_set_n_threads(lctx, n, nb);
+    }
+    if (jctx->server.get_slot_prompt_similarity() != jctx->params.slot_prompt_similarity) {
+        jctx->server.set_slot_prompt_similarity(jctx->params.slot_prompt_similarity);
+    }
+}
+
 void wake_server(jllama_context *jctx) {
     if (jctx->vocab_only) {
         return; // no server_context in vocab-only mode; the model is owned directly and never sleeps
@@ -1272,21 +1304,9 @@ void wake_server(jllama_context *jctx) {
     server_response_reader rd = jctx->server.get_response_reader();
     hold_awake(jctx, rd.queue_tasks);
     llama_context *lctx = jctx->server.get_llama_context();
-    // Re-read the vocab: a sleep/resume cycle replaced the model this pointer came from.
+    // Re-read the vocab: a sleep/resume cycle replaced the model this pointer came from. What
+    // configure() set the wake applied again itself (apply_configured_tuning, on the worker).
     jctx->vocab = llama_model_get_vocab(llama_get_model(lctx));
-    // The resume built that context from the load-time params, and the slot scheduler took its
-    // similarity from them too: what configure() set is applied again where it differs.
-    if (jctx->configured.load() && lctx != nullptr) {
-        std::lock_guard<std::mutex> tuning(jctx->tuning_mutex);
-        const int n = jctx->params.cpuparams.n_threads;
-        const int nb = jctx->params.cpuparams_batch.n_threads;
-        if (llama_n_threads(lctx) != n || llama_n_threads_batch(lctx) != nb) {
-            llama_set_n_threads(lctx, n, nb);
-        }
-        if (jctx->server.get_slot_prompt_similarity() != jctx->params.slot_prompt_similarity) {
-            jctx->server.set_slot_prompt_similarity(jctx->params.slot_prompt_similarity);
-        }
-    }
 }
 
 server_context_meta wake_and_get_meta(jllama_context *jctx) {
