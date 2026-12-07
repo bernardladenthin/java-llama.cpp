@@ -117,7 +117,12 @@ public final class RouterModelEvents implements Closeable {
                     length = parseLength(value);
                 }
             }
-            InputStream body = chunked ? new ChunkedBody(in) : length >= 0 ? new LengthBody(in, length) : in;
+            InputStream body = in;
+            if (chunked) {
+                body = new ChunkedBody(in);
+            } else if (length >= 0) {
+                body = new LengthBody(in, length);
+            }
             if (code < 200 || code >= 300) {
                 throw new IOException(
                         "Router GET " + PATH + " answered HTTP " + code + ": " + readLimited(body, ERROR_BODY_LIMIT));

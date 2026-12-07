@@ -207,6 +207,10 @@ public final class OpenAiCompatServer implements AutoCloseable {
             "Content-Type, Authorization, x-api-key, anthropic-version";
 
     private static final String ERROR_TYPE_REQUEST = "invalid_request_error";
+
+    /** The message of a {@code 405} answer to a route that takes {@code POST} only. */
+    private static final String ONLY_POST = "Only POST is supported";
+
     private static final String ERROR_TYPE_SERVER = "server_error";
     private static final String ERROR_TYPE_PERMISSION = "permission_error";
     /** Upstream's type of a request without a valid API key ({@code ERROR_TYPE_AUTHENTICATION}). */
@@ -657,7 +661,7 @@ public final class OpenAiCompatServer implements AutoCloseable {
     private void handleTranscriptions(HttpExchange exchange) throws IOException {
         try {
             if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
-                sendError(exchange, HTTP_METHOD_NOT_ALLOWED, ERROR_TYPE_REQUEST, "Only POST is supported");
+                sendError(exchange, HTTP_METHOD_NOT_ALLOWED, ERROR_TYPE_REQUEST, ONLY_POST);
                 return;
             }
             if (!authorized(exchange)) {
@@ -800,7 +804,7 @@ public final class OpenAiCompatServer implements AutoCloseable {
     private void handleOllamaShow(HttpExchange exchange) throws IOException {
         try {
             if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
-                sendError(exchange, HTTP_METHOD_NOT_ALLOWED, ERROR_TYPE_REQUEST, "Only POST is supported");
+                sendError(exchange, HTTP_METHOD_NOT_ALLOWED, ERROR_TYPE_REQUEST, ONLY_POST);
                 return;
             }
             // The request body (optionally {"model":...}) is ignored: this server serves one model.
@@ -1335,7 +1339,7 @@ public final class OpenAiCompatServer implements AutoCloseable {
      */
     private @Nullable JsonNode requirePostJson(HttpExchange exchange) throws IOException {
         if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
-            sendError(exchange, HTTP_METHOD_NOT_ALLOWED, ERROR_TYPE_REQUEST, "Only POST is supported");
+            sendError(exchange, HTTP_METHOD_NOT_ALLOWED, ERROR_TYPE_REQUEST, ONLY_POST);
             return null;
         }
         if (!authorized(exchange)) {
