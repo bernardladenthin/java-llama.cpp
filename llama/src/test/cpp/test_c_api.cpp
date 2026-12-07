@@ -4438,7 +4438,7 @@ std::string with_pre_norm_weights(const std::string &src, const std::string &pre
                                                name.find(".ffn_norm.weight") != std::string::npos));
     };
     std::mt19937 rng(17);
-    std::normal_distribution<float> dist(1.0f, 0.5f);
+    jllama_test::portable_normal dist(1.0f, 0.5f);
     std::map<std::string, std::vector<float>> weights;
     for (int64_t i = 0; i < gguf_get_n_tensors(in); ++i) {
         const std::string name = gguf_get_tensor_name(in, i);
@@ -4513,7 +4513,7 @@ std::string with_qk_norm_weights(const std::string &src, const std::string &pref
         return std::string();
     }
     std::mt19937 rng(23);
-    std::uniform_real_distribution<float> dist(0.5f, 2.0f);
+    jllama_test::portable_uniform dist(0.5f, 2.0f);
     std::map<std::string, std::vector<float>> per_layer; // "blk.N." -> w
     gguf_context *out = gguf_init_empty();
     gguf_set_kv(out, in);
@@ -4747,8 +4747,8 @@ TEST(CApiNormWeights, APostNormWeightActsOnTheOutputOfItsOwnSublayer) {
             if (!name_ends_with(name, suffix)) {
                 return;
             }
-            std::mt19937 rng(seed + static_cast<unsigned>(std::hash<std::string>()(name) % 1000));
-            std::normal_distribution<float> dist(1.0f, 0.5f);
+            std::mt19937 rng(seed + jllama_test::portable_hash(name) % 1000);
+            jllama_test::portable_normal dist(1.0f, 0.5f);
             auto *values = static_cast<float *>(t->data);
             for (int64_t j = 0; j < ggml_nelements(t); ++j) {
                 values[j] = dist(rng);
@@ -4869,8 +4869,8 @@ namespace {
 // noise (3), every value NaN (4) -- a NaN goes through every product, also one by zero, so a tensor that is read at
 // all changes the answer then --, and a ramp of 1000 per element upwards (5) and downwards (6): a bias read only by an
 // argsort, as a router's selection bias, may sort its NaNs onto the reference's choice, while one of the two ramps
-// makes the first or the last class win for every token. The noise is std::normal_distribution's, whose numbers
-// differ between standard libraries; the ramps do not (on Windows ZAYA1's selection bias needed them).
+// makes the first or the last class win for every token. The noise is jllama_test::portable_normal's, seeded by the
+// tensor's name: the same perturbation on every platform.
 void perturb_tensor(ggml_tensor *t, int strength) {
     auto *values = static_cast<float *>(t->data);
     const int64_t n = ggml_nelements(t);
@@ -4893,9 +4893,8 @@ void perturb_tensor(ggml_tensor *t, int strength) {
     }
     const float rms = std::max(0.1f, static_cast<float>(std::sqrt(square / static_cast<double>(n))));
     const float scale = strength == 1 ? 10.0f : strength == 3 ? 100.0f : 1.0f;
-    std::mt19937 rng(static_cast<unsigned>(std::hash<std::string>()(ggml_get_name(t))) +
-                     static_cast<unsigned>(strength));
-    std::normal_distribution<float> noise(0.0f, scale * rms);
+    std::mt19937 rng(jllama_test::portable_hash(ggml_get_name(t)) + static_cast<unsigned>(strength));
+    jllama_test::portable_normal noise(0.0f, scale * rms);
     for (int64_t j = 0; j < n; ++j) {
         values[j] += noise(rng);
     }
@@ -7377,8 +7376,8 @@ TEST(CApiFp8Cache, TheCacheScalesAreAppliedOnStoreAndRead) {
         return write_tiny_llama_gguf(spec);
     };
     const std::string plain = write("jllama-c-api-fp8-grid-plain", false, 1.0f, 1.0f);
-    const std::string k_scaled = write("jllama-c-api-fp8-grid-k", true, 0.3f, 1.0f);
-    const std::string v_scaled = write("jllama-c-api-fp8-grid-v", true, 1.0f, 0.3f);
+    const std::string k_scaled = write("jllama-c-api-fp8-grid-k", true, 0.05f, 1.0f);
+    const std::string v_scaled = write("jllama-c-api-fp8-grid-v", true, 1.0f, 0.05f);
     ASSERT_FALSE(plain.empty());
     ASSERT_FALSE(k_scaled.empty());
     ASSERT_FALSE(v_scaled.empty());
@@ -7421,13 +7420,18 @@ TEST(CApiFp8Cache, TheCacheScalesAreAppliedOnStoreAndRead) {
     const auto reference = logprobs_of(plain, f16);
     ASSERT_EQ(reference.size(), 12u);
     const auto plain_f8 = logprobs_of(plain, f8);
+    // The 8-bit cache's own error depends on the weights; a scaled cache that multiplies back stays as far from
+    // F16 as the plain model, one that does not is off by 1 / scale. Measured 2026-12-07 with scales of 0.05:
+    // plain 0.229 from F16; K and V scaled 0.230 and 0.016 (0.008 and 0.230 from the plain model); with the
+    // scales not multiplied back 0.398 and 0.374. A scale of 0.3 left V at 0.318 when broken, inside the bound.
+    const double plain_error = distance(plain_f8, reference);
+    EXPECT_LT(plain_error, 0.5);
     for (const auto &[path, which] : {std::make_pair(k_scaled, "K"), std::make_pair(v_scaled, "V")}) {
         SCOPED_TRACE(which);
         const auto scaled_f8 = logprobs_of(path, f8);
-        // measured 2026-12-06: K 0.0078, V 0.054 apart from the plain model; 0.052 and 0.018 from F16
         EXPECT_GT(distance(scaled_f8, plain_f8), 1e-3) << "the 8-bit cache ignored the " << which << " scale";
-        EXPECT_LT(distance(scaled_f8, reference), 0.2) << "the " << which << " scale was not multiplied back";
-        EXPECT_LT(distance(plain_f8, reference), 0.2);
+        EXPECT_LT(distance(scaled_f8, reference), plain_error + 0.1)
+            << "the " << which << " scale was not multiplied back (the plain model is " << plain_error << " away)";
     }
     // a scale so small that K and V leave the 8-bit range (448 for E4M3): they are stored saturated, and the
     // answer is finite (TODO GN4)
@@ -19717,9 +19721,8 @@ std::string write_calibration_text(const std::string &prefix, size_t n_tokens) {
     const std::string path = (std::filesystem::temp_directory_path() / (prefix + "-calibration.txt")).string();
     std::ofstream out(path, std::ios::binary);
     std::mt19937 rng(99);
-    std::uniform_int_distribution<int> letter('a', 'z');
     for (size_t i = 0; i < n_tokens; ++i) {
-        out << (i % 6 == 5 ? ' ' : static_cast<char>(letter(rng)));
+        out << (i % 6 == 5 ? ' ' : static_cast<char>(jllama_test::portable_int(rng, 'a', 'z')));
     }
     return path;
 }
@@ -23191,11 +23194,10 @@ TEST(CApiTokenizers, AnRwkvVocabularyMatchesTheLongestTokenGreedily) {
 namespace {
 
 // The content of a chat completion over the fixture model; empty when the call failed.
-std::string chat_content(jllama_model *model, const std::string &extra_fields) {
+std::string chat_content(jllama_model *model, const std::string &extra_fields, int max_tokens = 24) {
     Owned response;
-    const std::string request =
-        R"({"messages":[{"role":"user","content":"Answer."}],"temperature":0,"max_tokens":24,"cache_prompt":false)" +
-        extra_fields + "}";
+    const std::string request = R"({"messages":[{"role":"user","content":"Answer."}],"temperature":0,"max_tokens":)" +
+                                std::to_string(max_tokens) + R"(,"cache_prompt":false)" + extra_fields + "}";
     EXPECT_EQ(jllama_chat_completions(model, request.c_str(), &response.s), JLLAMA_STATUS_OK) << jllama_last_error();
     if (response.s == nullptr) {
         return std::string();
@@ -23496,11 +23498,15 @@ TEST_F(CApiStructured, ARequestWithASchemaNoValueSatisfiesIsRefusedAndTheModelGo
             << schema << ": " << (raw.s != nullptr ? raw.str() : std::string());
         EXPECT_NE(std::string(jllama_last_error()).find("JSON schema error"), std::string::npos) << jllama_last_error();
     }
-    // the bounds that meet still constrain the answer, and the model answers after the refusals
-    const std::string two =
-        chat_content(model_, R"(,"response_format":{"type":"json_schema","schema":)"
-                             R"({"type":"array","items":{"enum":[1,2]},"minItems":2,"maxItems":2}})");
-    EXPECT_TRUE(std::regex_match(two, std::regex(R"(\[\s*[12],\s*[12]\s*\])"))) << two;
+    // the bounds that meet still constrain the answer, and the model answers after the refusals: two items of the
+    // enum. The grammar lets the answer open with a code fence and spend whitespace in five places (a random model
+    // took the fence and the whitespace, 2026-12-07), so it gets the tokens for all of it and the array is searched.
+    const std::string two = chat_content(model_,
+                                         R"(,"response_format":{"type":"json_schema","schema":)"
+                                         R"({"type":"array","items":{"enum":[1,2]},"minItems":2,"maxItems":2}})",
+                                         192);
+    EXPECT_TRUE(std::regex_search(two, std::regex(R"(\[\s*[12]\s*,\s*[12]\s*\])"))) << two;
+    EXPECT_FALSE(std::regex_search(two, std::regex(R"(\[\s*[12]\s*,\s*[12]\s*,)"))) << two;
 }
 
 namespace {
@@ -29170,11 +29176,15 @@ json flag_tool(const char *name) {
                     {"required", json::array({"flag"})}}}}}};
 }
 
-// The tiny model with the Hermes-style template, for the named tool choice.
+// The tiny model with the Hermes-style template, for the named tool choice. Its end of generation is a
+// control token: as an ordinary byte its piece "\x04" stayed in the answer after the call, which the chat
+// parser refuses ("does not match the expected peg-native format") -- what the random model of one
+// platform did and another's did not, until the generator was the same on every platform.
 std::string write_named_tool_model(const std::string &prefix) {
     tiny_model_spec spec;
     spec.prefix = prefix;
     spec.eos = 4;
+    spec.eos_is_control = true;
     spec.n_ctx_train = 2048;
     return write_tiny_llama_gguf(spec);
 }
@@ -30295,7 +30305,12 @@ TEST_P(CApiEverySpeechTensor, ChangesTheAudioWhenItChanges) {
     ASSERT_FALSE(mmproj.empty());
     const auto audio = [&](const std::string &projector) {
         jllama_tts_model *tts = nullptr;
-        if (jllama_tts_load(backbone.c_str(), projector.c_str(), 0, 2, &tts) != JLLAMA_STATUS_OK) {
+        // one thread: a sweep synthesizes once per tensor, and with two threads the Windows x86-64 runners took 20
+        // to 100 times as long as the Windows arm64 ones (Pocket TTS 40 s against 1.8 s, tiny-voca 528 s against
+        // 4.6 s, MiniMax Music 3 and YuE2 past ctest's 1800 s against 69 s and 74 s; an AVX2 build, run
+        // 47910034581) -- presumably the barriers of the thread pool on a busy runner, as a graph this small is
+        // nothing but barriers; one thread has none
+        if (jllama_tts_load(backbone.c_str(), projector.c_str(), 0, 1, &tts) != JLLAMA_STATUS_OK) {
             return std::string("refused at load: ") + jllama_last_error();
         }
         jllama_tts_options options;

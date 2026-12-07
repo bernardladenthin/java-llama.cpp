@@ -25,6 +25,52 @@
 
 namespace jllama_test {
 
+// std::normal_distribution, std::uniform_real_distribution and std::hash are not specified to the bit: libstdc++,
+// libc++ and the MSVC STL draw other numbers from one seed, so every platform tested another random model, and a
+// result of one could not be reproduced on another (ZAYA1's last router saturated on the Windows model only, which
+// no Linux run could show). These draw from std::mt19937's raw output, which the standard fixes, with exact
+// arithmetic, and round once to float: the same numbers on every platform.
+inline double portable_unit(std::mt19937 &rng) { return static_cast<double>(rng()) / 4294967296.0; } // [0, 1)
+
+// A normal-shaped sample: the sum of twelve uniforms in [0, 1) less 6 has mean 0 and variance 1 (Irwin-Hall),
+// within 6 of the mean. Every term is a multiple of 2^-32 below 1, so the sum is exact in a double.
+struct portable_normal {
+    float mean;
+    float stddev;
+    portable_normal(float m, float s) : mean(m), stddev(s) {}
+    float operator()(std::mt19937 &rng) const {
+        double sum = 0.0;
+        for (int i = 0; i < 12; ++i) {
+            sum += portable_unit(rng);
+        }
+        return static_cast<float>(static_cast<double>(mean) + static_cast<double>(stddev) * (sum - 6.0));
+    }
+};
+
+// Uniform in [a, b).
+struct portable_uniform {
+    float a;
+    float b;
+    portable_uniform(float lo, float hi) : a(lo), b(hi) {}
+    float operator()(std::mt19937 &rng) const {
+        return static_cast<float>(static_cast<double>(a) + (static_cast<double>(b) - a) * portable_unit(rng));
+    }
+};
+
+// An integer in [lo, hi].
+inline int portable_int(std::mt19937 &rng, int lo, int hi) {
+    return lo + static_cast<int>(portable_unit(rng) * static_cast<double>(hi - lo + 1));
+}
+
+// FNV-1a over the bytes of a string: a seed derived from a name, the same on every platform.
+inline uint32_t portable_hash(const std::string &text) {
+    uint32_t h = 2166136261u;
+    for (const unsigned char c : text) {
+        h = (h ^ c) * 16777619u;
+    }
+    return h;
+}
+
 constexpr int N_VOCAB = 256; // one GPT-2 byte token per byte
 constexpr int N_EMBD = 32;
 constexpr int N_HEAD = 4;
@@ -70,7 +116,7 @@ inline ggml_tensor *add_random_tensor(gguf_context *g, ggml_context *ctx, std::m
                                       std::initializer_list<int64_t> ne, float scale) {
     const std::vector<int64_t> d(ne);
     ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(d.size()), d.data());
-    std::normal_distribution<float> dist(0.0f, scale);
+    portable_normal dist(0.0f, scale);
     auto *data = (float *)t->data;
     for (int64_t i = 0; i < ggml_nelements(t); ++i) {
         data[i] = d.size() == 1 ? 1.0f : dist(rng); // norms are ones, weights small noise
@@ -1585,7 +1631,7 @@ inline std::string write_tiny_control_vector_gguf(const std::string &prefix = "j
     gguf_set_val_str(g, "general.architecture", "controlvector");
     ggml_init_params ip = {static_cast<size_t>(n_layer) * n_embd * sizeof(float) + 1024 * 1024, nullptr, false};
     ggml_context *ctx = ggml_init(ip);
-    std::normal_distribution<float> dist(0.0f, 8.0f);
+    portable_normal dist(0.0f, 8.0f);
     for (int il = 1; il <= n_layer; ++il) {
         // add_random_tensor writes a 1-D tensor as ones (a norm); a direction is noise
         ggml_tensor *t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
@@ -1792,7 +1838,7 @@ inline std::string write_tiny_bert_gguf(bool classifier = false, int pooling_typ
     gguf_context *to = g; // where the next tensors go
     const auto bias = [&](const std::string &name, int n) {
         ggml_tensor *t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
-        std::normal_distribution<float> dist(0.0f, 0.02f);
+        portable_normal dist(0.0f, 0.02f);
         for (int i = 0; i < n; ++i) {
             ((float *)t->data)[i] = dist(rng);
         }
@@ -1867,7 +1913,7 @@ inline std::string write_tiny_imatrix_gguf(const tiny_model_spec &spec = tiny_mo
                               (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
     std::mt19937 rng(7);
-    std::uniform_real_distribution<float> dist(0.5f, 2.0f);
+    portable_uniform dist(0.5f, 2.0f);
     gguf_context *g = gguf_init_empty();
     const char *datasets[] = {"random.txt"};
     gguf_set_val_str(g, "general.type", "imatrix");
@@ -1948,7 +1994,7 @@ inline std::string write_tiny_mmproj_gguf(const std::string &prefix = "jllama-mm
     // value < 0: small noise (weights, biases); otherwise every element is value (norms).
     auto add = [&](const std::string &name, std::vector<int64_t> ne, float value) {
         ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(ne.size()), ne.data());
-        std::normal_distribution<float> dist(0.0f, 0.1f);
+        portable_normal dist(0.0f, 0.1f);
         auto *data = (float *)t->data;
         for (int64_t i = 0; i < ggml_nelements(t); ++i) {
             data[i] = value < 0 ? dist(rng) : value;
@@ -2031,7 +2077,7 @@ inline std::string write_tiny_audio_mmproj_gguf(const std::string &prefix = "jll
     // value < 0: small noise (weights, biases); otherwise every element is value (norms).
     auto add = [&](const std::string &name, std::vector<int64_t> ne, float value) {
         ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(ne.size()), ne.data());
-        std::normal_distribution<float> dist(0.0f, 0.1f);
+        portable_normal dist(0.0f, 0.1f);
         auto *data = (float *)t->data;
         for (int64_t i = 0; i < ggml_nelements(t); ++i) {
             data[i] = value < 0 ? dist(rng) : value;
@@ -2116,7 +2162,7 @@ inline std::string write_tiny_qwen3a_mmproj_gguf(const std::string &prefix = "jl
     // value < 0: small noise (weights, biases); otherwise every element is value (norms).
     auto add = [&](const std::string &name, std::vector<int64_t> ne, float value) {
         ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(ne.size()), ne.data());
-        std::normal_distribution<float> dist(0.0f, 0.1f);
+        portable_normal dist(0.0f, 0.1f);
         auto *data = (float *)t->data;
         for (int64_t i = 0; i < ggml_nelements(t); ++i) {
             data[i] = value < 0 ? dist(rng) : value;
@@ -2410,7 +2456,7 @@ inline std::string write_tiny_zonos3_mmproj_gguf(const std::string &prefix = "jl
     // value < 0: noise of that magnitude (weights); otherwise every element is value (norms, biases)
     auto add = [&](const std::string &name, std::vector<int64_t> ne, float value) {
         ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(ne.size()), ne.data());
-        std::normal_distribution<float> dist(0.0f, value < 0 ? -value : 0.0f);
+        portable_normal dist(0.0f, value < 0 ? -value : 0.0f);
         for (int64_t i = 0; i < ggml_nelements(t); ++i) {
             ((float *)t->data)[i] = value < 0 ? dist(rng) : value;
         }
@@ -2586,7 +2632,7 @@ inline std::string write_tiny_music3_mmproj_gguf(const std::string &prefix = "jl
     // value < 0: noise of that magnitude (weights); otherwise every element is value (norms, biases)
     auto add = [&](const std::string &name, std::vector<int64_t> ne, float value) {
         ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(ne.size()), ne.data());
-        std::normal_distribution<float> dist(0.0f, value < 0 ? -value : 0.0f);
+        portable_normal dist(0.0f, value < 0 ? -value : 0.0f);
         for (int64_t i = 0; i < ggml_nelements(t); ++i) {
             ((float *)t->data)[i] = value < 0 ? dist(rng) : value;
         }
@@ -2839,7 +2885,7 @@ inline std::string write_tiny_yue2_mmproj_gguf(const std::string &prefix = "jlla
     // value < 0: noise of that magnitude (weights); otherwise every element is value (norms, biases)
     auto add = [&](const std::string &name, std::vector<int64_t> ne, float value) {
         ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(ne.size()), ne.data());
-        std::normal_distribution<float> dist(0.0f, value < 0 ? -value : 0.0f);
+        portable_normal dist(0.0f, value < 0 ? -value : 0.0f);
         for (int64_t i = 0; i < ggml_nelements(t); ++i) {
             ((float *)t->data)[i] = value < 0 ? dist(rng) : value;
         }
@@ -3028,7 +3074,7 @@ inline std::string write_tiny_pockettts_mmproj_gguf(const std::string &prefix = 
     // value < 0: noise of that magnitude (weights); otherwise every element is value (norms, biases)
     auto add = [&](const std::string &name, std::vector<int64_t> ne, float value) {
         ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(ne.size()), ne.data());
-        std::normal_distribution<float> dist(0.0f, value < 0 ? -value : 0.0f);
+        portable_normal dist(0.0f, value < 0 ? -value : 0.0f);
         for (int64_t i = 0; i < ggml_nelements(t); ++i) {
             ((float *)t->data)[i] = value < 0 ? dist(rng) : value;
         }
@@ -3072,7 +3118,14 @@ inline std::string write_tiny_pockettts_mmproj_gguf(const std::string &prefix = 
     }
     add("a.gen.input_linear.weight", {LAT, EMBD}, -0.1f);
     add("a.gen.out_eos.weight", {EMBD, 1}, -0.01f);
-    add("a.gen.out_eos.bias", {1}, eos_bias);
+    // the bias as given: through add() a negative bias was noise of that size (value < 0 means noise), so the stop
+    // score of "-100" was one draw of N(0, 100), negative with the standard libraries' numbers by chance
+    // (2026-12-07, found when the generator's numbers changed)
+    add("a.gen.out_eos.bias", {1}, 0.0f);
+    {
+        ggml_tensor *bias = ggml_get_tensor(ctx, "a.gen.out_eos.bias");
+        ((float *)bias->data)[0] = eos_bias;
+    }
 
     const std::string w = "a.gen.wav";
     add(w + ".quant_out.weight", {LAT, WE}, -0.1f);
@@ -3267,7 +3320,7 @@ inline std::string write_tiny_qwen3tts_mmproj_gguf(const std::string &prefix = "
     // value < 0: noise of that magnitude (weights); otherwise every element is value (norms, biases)
     auto add = [&](const std::string &name, std::vector<int64_t> ne, float value) {
         ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(ne.size()), ne.data());
-        std::normal_distribution<float> dist(0.0f, value < 0 ? -value : 0.0f);
+        portable_normal dist(0.0f, value < 0 ? -value : 0.0f);
         for (int64_t i = 0; i < ggml_nelements(t); ++i) {
             ((float *)t->data)[i] = value < 0 ? dist(rng) : value;
         }
@@ -3603,7 +3656,7 @@ inline std::string write_tiny_lfm3_mmproj_gguf(const std::string &prefix = "jlla
     // value < 0: noise of that magnitude (weights); otherwise every element is value (norms, biases)
     auto add = [&](const std::string &name, std::vector<int64_t> ne, float value) {
         ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(ne.size()), ne.data());
-        std::normal_distribution<float> dist(0.0f, value < 0 ? -value : 0.0f);
+        portable_normal dist(0.0f, value < 0 ? -value : 0.0f);
         for (int64_t i = 0; i < ggml_nelements(t); ++i) {
             ((float *)t->data)[i] = value < 0 ? dist(rng) : value;
         }
@@ -3949,7 +4002,7 @@ inline std::string write_tiny_voca_mmproj_gguf(const std::string &prefix = "jlla
     // value < 0: noise of that magnitude; otherwise every element is value
     auto add = [&](const std::string &name, std::vector<int64_t> ne, float value) {
         ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(ne.size()), ne.data());
-        std::normal_distribution<float> dist(0.0f, value < 0 ? -value : 0.0f);
+        portable_normal dist(0.0f, value < 0 ? -value : 0.0f);
         for (int64_t i = 0; i < ggml_nelements(t); ++i) {
             ((float *)t->data)[i] = value < 0 ? dist(rng) : value;
         }
@@ -4154,7 +4207,7 @@ inline std::string write_tiny_voxcpm2_mmproj_gguf(const std::string &prefix = "j
     // value < 0: noise of that magnitude (weights); otherwise every element is value (norms, biases)
     auto add = [&](const std::string &name, std::vector<int64_t> ne, float value) {
         ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(ne.size()), ne.data());
-        std::normal_distribution<float> dist(0.0f, value < 0 ? -value : 0.0f);
+        portable_normal dist(0.0f, value < 0 ? -value : 0.0f);
         for (int64_t i = 0; i < ggml_nelements(t); ++i) {
             ((float *)t->data)[i] = value < 0 ? dist(rng) : value;
         }

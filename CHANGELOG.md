@@ -1650,6 +1650,15 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   thread a video decoder attaches (`jllama-video`, a request's own thread since `patches/0094`) is detached when
   the stream it was attached for is closed, instead of when the thread ends; a thread that was a Java thread
   already stays attached. `VideoDecoderIntegrationTest` checks that no `jllama-video` thread is left.
+- **The generated test models are the same on every platform**: the C++ suite's model generator drew its
+  weights through `std::normal_distribution` and `std::uniform_*_distribution` and named things through
+  `std::hash`, which the standard leaves to the implementation, so libstdc++, libc++ and the MSVC STL built three
+  different random models, and a result on Windows could not be reproduced on Linux (ZAYA1's last router
+  saturated on the Windows model only). It draws them with exact arithmetic over `std::mt19937`'s raw output now.
+  The new model found two defects of the generator itself -- a negative constant given to its tensor writer was
+  read as the size of random noise (Pocket TTS's end-of-speech bias), and the named tool choice's model ended
+  with its end-of-generation byte in the answer, which the chat parser refuses -- and two test bounds that held by
+  luck (the 8-bit KV cache scales, a chat answer held to a schema).
 - **Three kinds of undefined behaviour UndefinedBehaviorSanitizer found** (TODO ME4): the IQ3_S dot product of the
   x86 CPU backend shifted a 16-bit sign word with its top bit set by 16 as an `int` (`patches/0098`), and a
   grammar trigger of an unknown type was cast into the trigger enum before it was refused (`patches/0099`; the
