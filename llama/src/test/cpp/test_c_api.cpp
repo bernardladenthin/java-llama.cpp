@@ -23208,8 +23208,11 @@ TEST(CApiNgramCache, ALookupCacheThatCannotBeReadDoesNotEndTheProcess) {
     ASSERT_FALSE(path.empty());
     jllama_model *reference = load_tiny(path, {});
     ASSERT_NE(reference, nullptr) << jllama_last_error();
-    const std::string expected = greedy_answer(reference);
+    // 16 tokens with their probabilities: a cache that is read drafts, and a draft verified in batches answers
+    // what the model answers alone up to rounding (F272, TODO X1-1)
+    const json expected = greedy_completion(reference, 16);
     jllama_model_free(reference);
+    ASSERT_FALSE(expected.at("content").get<std::string>().empty());
     const std::filesystem::path dir = fresh_dir("jllama-c-api-ngram-cache");
     const auto missing = dir / "missing.bin";
     const auto cut = dir / "cut.bin";         // an n-gram of 16 bytes and two bytes of its count
@@ -23223,7 +23226,7 @@ TEST(CApiNgramCache, ALookupCacheThatCannotBeReadDoesNotEndTheProcess) {
             SCOPED_TRACE(std::string(option) + " " + file.filename().string());
             jllama_model *model = load_tiny(path, {"--spec-type", "ngram-cache", option, file.string()});
             ASSERT_NE(model, nullptr) << jllama_last_error();
-            EXPECT_EQ(greedy_answer(model), expected);
+            expect_same_greedy_answer(expected, greedy_completion(model, 16));
             jllama_model_free(model);
         }
     }
@@ -23233,7 +23236,7 @@ TEST(CApiNgramCache, ALookupCacheThatCannotBeReadDoesNotEndTheProcess) {
     for (int run = 0; run < 2; ++run) {
         jllama_model *model = load_tiny(path, {"--spec-type", "ngram-cache", "-lcd", dynamic.string()});
         ASSERT_NE(model, nullptr) << jllama_last_error();
-        EXPECT_EQ(greedy_answer(model, 16).substr(0, expected.size()), expected);
+        expect_same_greedy_answer(expected, greedy_completion(model, 16));
         jllama_model_free(model);
         EXPECT_TRUE(std::filesystem::exists(dynamic)) << run;
         EXPECT_FALSE(std::filesystem::exists(dynamic.string() + ".tmp")) << run;
