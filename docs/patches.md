@@ -433,6 +433,11 @@ Refreshed at b12683 (#32896, "rpc : reuse one context for request tensors on the
 server's constructor creates that context after the vectors it sizes, the trailing context of
 the hunk that adds the bind address to the constructor. Only context moved; the + and - lines
 are unchanged, and so is the wire format.
+
+Since 2026-12-07 ggml_backend_rpc_server_port() tells the port the server listens on, also the one
+the system picked for an endpoint with port 0 (socket_t::local_port(), getsockname), so a host can
+start a server without probing for a free port first, which another program can take before the
+server binds it (TODO X1-13).
 ```
 
 ## 0017-ggml-cpu-x86-prefetch-byte-offset-and-msvc-type.patch

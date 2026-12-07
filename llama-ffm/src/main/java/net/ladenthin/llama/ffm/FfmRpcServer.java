@@ -32,7 +32,8 @@ public final class FfmRpcServer {
      * returned, since a stop before the serving thread has entered it is lost.
      *
      * @param host the IPv4 literal to bind
-     * @param port the port, 1 to 65535
+     * @param port the port, 0 to 65535; 0 for a free one the system picks, which {@link #port()} names once
+     *        the server listens
      * @param threads the compute threads, {@code 0} for the default (half the hardware threads, at
      *        least one, upstream's {@code rpc-server} default)
      * @param cacheDir the tensor cache directory, or {@code null}
@@ -73,6 +74,17 @@ public final class FfmRpcServer {
      */
     public static boolean isListening() {
         return (boolean) invoke(JllamaNative.RPC_SERVER_LISTENING);
+    }
+
+    /**
+     * The port the server listens on -- for a serve on port 0 the one the system picked --, 0 while it does
+     * not listen. A caller that serves on port 0 waits for {@link #isListening()} and reads the port here,
+     * instead of probing for a free port, which another program can take before the server binds it.
+     *
+     * @return the port, or {@code 0}
+     */
+    public static int port() {
+        return (int) invoke(JllamaNative.RPC_SERVER_PORT);
     }
 
     /**

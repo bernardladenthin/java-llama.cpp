@@ -676,7 +676,8 @@ JLLAMA_API void jllama_strings_free(char **strings, size_t count);
  * else the CPU, never an RPC device) on host:port, blocking until jllama_rpc_server_stop() is
  * called from another thread -- or returning at once with JLLAMA_STATUS_ERROR when the server never
  * listened (the socket cannot be bound, an address that is no address of this machine). `host` is a
- * dotted IPv4 literal of four decimal parts (a host name is refused), `port` 1..65535, `threads`
+ * dotted IPv4 literal of four decimal parts (a host name is refused), `port` 0..65535 (0: a port the
+ * system picks, which jllama_rpc_server_port() names once the server listens), `threads`
  * the CPU threads of a served CPU device, at least 1 (upstream's rpc-server takes half the hardware
  * threads); anything else is JLLAMA_STATUS_INVALID_ARGUMENT. `cache_dir` (may be null or "") is the
  * directory the server caches the large tensors a client uploads in, created when it does not exist
@@ -705,6 +706,13 @@ JLLAMA_API jllama_status jllama_rpc_server_stop(void);
 
 /** True while the RPC server listens. */
 JLLAMA_API bool jllama_rpc_server_listening(void);
+
+/**
+ * The port the RPC server listens on -- for a serve with port 0 the one the system picked --, 0 while it does
+ * not listen. A caller that serves on port 0 waits for jllama_rpc_server_listening() and reads the port here,
+ * instead of probing for a free port, which another program can take before the server binds it.
+ */
+JLLAMA_API int jllama_rpc_server_port(void);
 
 /**
  * The names of the devices `devices` selects (the same rule as jllama_rpc_server_serve), as

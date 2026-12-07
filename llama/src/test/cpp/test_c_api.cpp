@@ -11304,49 +11304,26 @@ TEST(CApiRpc, TheRpcServerServesTheCpuOverLoopbackAndStops) {
     EXPECT_EQ(jllama_rpc_server_devices(nullptr, &names, &count), JLLAMA_STATUS_INVALID_ARGUMENT);
     EXPECT_FALSE(jllama_rpc_server_listening());
 
-    // The first free port of a small range (a fixed port would collide with parallel jobs); the
-    // server returns at once when it cannot bind, which `listening` tells apart.
-    bool served = false;
-    for (int attempt = 0; attempt < 50 && !served; ++attempt) {
-        // Below every default ephemeral range (Linux from 32768, Windows and macOS from 49152).
-        const int port =
-            20000 + static_cast<int>(
-                        (std::chrono::steady_clock::now().time_since_epoch().count() / 1000 + attempt * 97) % 12000);
-        auto done = std::make_shared<std::atomic<bool>>(false);
-        auto status = std::make_shared<jllama_status>(JLLAMA_STATUS_OK);
-        std::thread worker([port, done, status]() {
-            *status = jllama_rpc_server_serve("127.0.0.1", port, 2, nullptr, "CPU");
-            done->store(true);
-        });
-        for (int i = 0; i < 500 && !jllama_rpc_server_listening() && !done->load(); ++i) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
-        if (jllama_rpc_server_listening()) {
-            served = true;
-            EXPECT_EQ(jllama_rpc_server_stop(), JLLAMA_STATUS_OK);
-            worker.join();
-            EXPECT_EQ(*status, JLLAMA_STATUS_OK) << jllama_last_error();
-        } else {
-            worker.join();
-        }
+    // Port 0: the system picks a free one (TODO X1-13; a fixed port would collide with parallel jobs).
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    auto status = std::make_shared<jllama_status>(JLLAMA_STATUS_OK);
+    std::thread worker([done, status]() {
+        *status = jllama_rpc_server_serve("127.0.0.1", 0, 2, nullptr, "CPU");
+        done->store(true);
+    });
+    for (int i = 0; i < 500 && !jllama_rpc_server_listening() && !done->load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
+    const bool served = jllama_rpc_server_listening();
+    if (served) {
+        EXPECT_EQ(jllama_rpc_server_stop(), JLLAMA_STATUS_OK);
+    }
+    worker.join();
+    EXPECT_EQ(*status, JLLAMA_STATUS_OK) << jllama_last_error();
     EXPECT_TRUE(served);
     EXPECT_FALSE(jllama_rpc_server_listening());
     EXPECT_EQ(jllama_rpc_server_serve("127.0.0.1", 1, 2, nullptr, "no-such-device"), JLLAMA_STATUS_ERROR);
 }
-
-namespace {
-
-// A port of the range the serve test above uses (a fixed port would collide with parallel jobs).
-// Below every default ephemeral range (Linux from 32768, Windows and macOS from 49152): a port out
-// of 42000-62000 was once taken by an outgoing connection on the aarch64 runner, and the serve failed
-// to bind ("Failed to create server socket", run 40195444689).
-int rpc_test_port(int attempt) {
-    return 20000 + static_cast<int>(
-                       (std::chrono::steady_clock::now().time_since_epoch().count() / 1000 + attempt * 97) % 12000);
-}
-
-} // namespace
 
 // ggml-rpc writes its tensor cache into `cache_dir` and creates nothing (upstream's rpc-server creates the
 // directory before it starts the server, the Java RpcServer did too): the C API and FFM serve with a directory
@@ -11362,31 +11339,24 @@ TEST(CApiRpc, ServeCreatesItsTensorCacheDirectoryAndRefusesOneItCannotCreate) {
     std::string error; // jllama_last_error() of the serving thread
     const auto serve_once = [&error](const std::string &cache, bool &listened, bool &cache_there,
                                      const std::filesystem::path &expected) {
-        for (int attempt = 0; attempt < 50; ++attempt) {
-            const int port = rpc_test_port(attempt);
-            auto done = std::make_shared<std::atomic<bool>>(false);
-            auto status = std::make_shared<jllama_status>(JLLAMA_STATUS_OK);
-            std::thread worker([port, cache, done, status, &error]() {
-                *status = jllama_rpc_server_serve("127.0.0.1", port, 2, cache.c_str(), "CPU");
-                error = jllama_last_error();
-                done->store(true);
-            });
-            for (int i = 0; i < 500 && !jllama_rpc_server_listening() && !done->load(); ++i) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            }
-            listened = jllama_rpc_server_listening();
-            if (listened) {
-                cache_there = std::filesystem::is_directory(expected);
-                EXPECT_EQ(jllama_rpc_server_stop(), JLLAMA_STATUS_OK);
-                worker.join();
-                return *status;
-            }
-            worker.join();
-            if (error.find("did not listen") == std::string::npos) {
-                return *status; // refused before it tried to listen
-            }
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        auto status = std::make_shared<jllama_status>(JLLAMA_STATUS_OK);
+        std::thread worker([cache, done, status, &error]() {
+            // port 0: the system picks a free one (TODO X1-13)
+            *status = jllama_rpc_server_serve("127.0.0.1", 0, 2, cache.c_str(), "CPU");
+            error = jllama_last_error();
+            done->store(true);
+        });
+        for (int i = 0; i < 500 && !jllama_rpc_server_listening() && !done->load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        return JLLAMA_STATUS_ERROR;
+        listened = jllama_rpc_server_listening();
+        if (listened) {
+            cache_there = std::filesystem::is_directory(expected);
+            EXPECT_EQ(jllama_rpc_server_stop(), JLLAMA_STATUS_OK);
+        }
+        worker.join();
+        return *status;
     };
     const std::filesystem::path cache = root / "a" / "cache";
     bool listened = false;
@@ -11421,26 +11391,19 @@ TEST(CApiRpc, ACachedTensorWhoseFileWasCutIsSentAgain) {
     const std::filesystem::path cache = std::filesystem::temp_directory_path() /
                                         std::filesystem::u8path("jllama-c-api-rpc-cache-cut-\xc3\xa4-\xe6\x97\xa5-" +
                                                                 std::to_string(std::random_device{}()));
-    int port = 0;
     std::atomic<jllama_status> status{JLLAMA_STATUS_OK};
-    std::thread server;
-    for (int attempt = 0; attempt < 50 && port == 0; ++attempt) {
-        const int candidate = rpc_test_port(attempt);
-        // shared: the thread that listened outlives this iteration and sets it when its serve returns
-        auto done = std::make_shared<std::atomic<bool>>(false);
-        std::thread worker([&status, &cache, candidate, done]() {
-            status = jllama_rpc_server_serve("127.0.0.1", candidate, 2, cache.u8string().c_str(), "CPU");
-            done->store(true);
-        });
-        for (int i = 0; i < 500 && !jllama_rpc_server_listening() && !done->load(); ++i) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
-        if (jllama_rpc_server_listening()) {
-            port = candidate;
-            server = std::move(worker);
-        } else {
-            worker.join();
-        }
+    std::atomic<bool> done{false};
+    std::thread server([&status, &cache, &done]() {
+        // port 0: the system picks a free one (TODO X1-13)
+        status = jllama_rpc_server_serve("127.0.0.1", 0, 2, cache.u8string().c_str(), "CPU");
+        done.store(true);
+    });
+    for (int i = 0; i < 500 && !jllama_rpc_server_listening() && !done.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const int port = jllama_rpc_server_listening() ? jllama_rpc_server_port() : 0;
+    if (port == 0) {
+        server.join();
     }
     ASSERT_NE(port, 0) << "no RPC server listened";
     const std::string endpoint = "127.0.0.1:" + std::to_string(port);
@@ -11519,6 +11482,22 @@ class rpc_serve_run {
     std::thread thread_; // last: it reads the members above
 };
 
+// Starts a serve on a port the system picks (port 0, TODO X1-13) and returns that port once it listens;
+// 0, with `server` reset, when it did not listen. A port probed for and found free can be taken by
+// another program before the server binds it.
+int serve_on_a_free_port(std::unique_ptr<rpc_serve_run> &server) {
+    server.reset(new rpc_serve_run(0));
+    for (int i = 0; i < 500 && !jllama_rpc_server_listening() && !server->returned_within(std::chrono::milliseconds(0));
+         ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (!jllama_rpc_server_listening()) {
+        server.reset();
+        return 0;
+    }
+    return jllama_rpc_server_port();
+}
+
 std::atomic<jllama_status> g_hook_stop_status{JLLAMA_STATUS_ERROR};
 
 // Holds the serving thread in the seam until released, so a stop from another thread lands while
@@ -11546,7 +11525,7 @@ struct serve_hook_scope {
 // (the seam stands for anything that runs there before the bind) must end the serve.
 TEST(CApiRpc, AStopBeforeTheBindFromTheServingThreadEndsTheServe) {
     serve_hook_scope hook([]() { g_hook_stop_status.store(jllama_rpc_server_stop()); });
-    rpc_serve_run run(rpc_test_port(0));
+    rpc_serve_run run(0);
 
     EXPECT_TRUE(run.returned_within(std::chrono::seconds(10))) << "serve went on after a stop issued before the bind";
     EXPECT_EQ(g_hook_stop_status.load(), JLLAMA_STATUS_OK) << jllama_last_error();
@@ -11565,7 +11544,7 @@ TEST(CApiRpc, AStopBeforeTheBindFromAnotherThreadReturnsOnlyOnceTheServeHasEnded
         g_held.changed.notify_all();
         g_held.changed.wait(lock, []() { return g_held.released; });
     });
-    rpc_serve_run run(rpc_test_port(1));
+    rpc_serve_run run(0);
     {
         std::unique_lock<std::mutex> lock(g_held.mutex);
         ASSERT_TRUE(g_held.changed.wait_for(lock, std::chrono::seconds(10), []() { return g_held.entered; }));
@@ -11650,11 +11629,11 @@ TEST(CApiRpc, AStopDoesNotReachTheServeStartedAfterIt) {
         // Once: the stop of the second serve below must not start a third.
         jllama::rpc::set_stop_hook_for_testing(nullptr);
         // The stop is recorded: start the next serve, let it enter its seam, then end the first.
-        g_next_run = std::make_unique<rpc_serve_run>(rpc_test_port(11));
+        g_next_run = std::make_unique<rpc_serve_run>(0);
         EXPECT_TRUE(wait_entered(g_held_next)) << "the second serve did not start";
         release(g_held);
     });
-    rpc_serve_run first(rpc_test_port(10));
+    rpc_serve_run first(0);
     ASSERT_TRUE(wait_entered(g_held)) << "the first serve did not start";
 
     const jllama_status stop_status = jllama_rpc_server_stop();
@@ -11700,7 +11679,7 @@ TEST(CApiRpc, AStopBetweenTheCheckAndTheBindIsRepeatedUntilTheServeEnds) {
     g_stop_recorded.store(false);
     start_hook_scope start_hook([]() { hold_in(g_held_start); });
     stop_hook_scope stop_hook([]() { g_stop_recorded.store(true); });
-    rpc_serve_run run(rpc_test_port(30));
+    rpc_serve_run run(0);
     ASSERT_TRUE(wait_entered(g_held_start)) << "the serve did not reach its start";
 
     std::atomic<bool> stop_returned{false};
@@ -11740,28 +11719,14 @@ TEST(CApiRpc, ASecondServeWhileOneRunsIsRefusedAndTheFirstStopsAtOnce) {
                 std::_Exit(5);
             }).detach();
             std::unique_ptr<rpc_serve_run> first;
-            int port = 0;
-            for (int attempt = 0; attempt < 50 && port == 0; ++attempt) {
-                const int candidate = rpc_test_port(attempt);
-                first.reset(new rpc_serve_run(candidate));
-                for (int i = 0;
-                     i < 500 && !jllama_rpc_server_listening() && !first->returned_within(std::chrono::milliseconds(0));
-                     ++i) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                }
-                if (jllama_rpc_server_listening()) {
-                    port = candidate;
-                } else {
-                    first.release(); // returned: its thread is done, nothing to stop
-                }
-            }
+            const int port = serve_on_a_free_port(first);
             if (port == 0) {
                 std::_Exit(2);
             }
             std::atomic<bool> second_done{false};
             std::string second_error;
-            std::thread second([&second_done, &second_error, port]() {
-                if (jllama_rpc_server_serve("127.0.0.1", port + 1, 2, nullptr, "CPU") != JLLAMA_STATUS_OK) {
+            std::thread second([&second_done, &second_error]() {
+                if (jllama_rpc_server_serve("127.0.0.1", 0, 2, nullptr, "CPU") != JLLAMA_STATUS_OK) {
                     second_error = jllama_last_error();
                 }
                 second_done = true;
@@ -11805,20 +11770,8 @@ int g_restart_port = 0;
 TEST(CApiRpc, ARestartOnTheSamePortWhileTheStopWaitsServesOnceTheOldServeReturned) {
     g_restart_run.reset();
     std::unique_ptr<rpc_serve_run> first;
-    for (int attempt = 0; attempt < 50 && g_restart_port == 0; ++attempt) {
-        const int candidate = rpc_test_port(20 + attempt);
-        first.reset(new rpc_serve_run(candidate));
-        for (int i = 0;
-             i < 500 && !jllama_rpc_server_listening() && !first->returned_within(std::chrono::milliseconds(0)); ++i) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
-        if (jllama_rpc_server_listening()) {
-            g_restart_port = candidate;
-        } else {
-            first.reset(); // returned: the port was taken
-        }
-    }
-    ASSERT_NE(g_restart_port, 0) << "no free port";
+    g_restart_port = serve_on_a_free_port(first);
+    ASSERT_NE(g_restart_port, 0) << "the first serve did not listen";
     stop_hook_scope stop_hook([]() {
         jllama::rpc::set_stop_hook_for_testing(nullptr); // once
         g_restart_run = std::make_unique<rpc_serve_run>(g_restart_port);
@@ -11866,20 +11819,14 @@ TEST(CApiRpc, ALoadWithAnUnreachableRpcServerFailsAsAServerStartDoes) {
 
 TEST(CApiRpc, AStopWhileNoServeRunsDoesNotStopTheNextOne) {
     ASSERT_EQ(jllama_rpc_server_stop(), JLLAMA_STATUS_OK);
-    bool served = false;
-    for (int attempt = 0; attempt < 50 && !served; ++attempt) {
-        rpc_serve_run run(rpc_test_port(attempt + 2));
-        for (int i = 0;
-             i < 500 && !jllama_rpc_server_listening() && !run.returned_within(std::chrono::milliseconds(10)); ++i) {
-        }
-        if (jllama_rpc_server_listening()) {
-            served = true;
-            EXPECT_EQ(jllama_rpc_server_stop(), JLLAMA_STATUS_OK);
-            EXPECT_TRUE(run.returned_within(std::chrono::seconds(10)));
-            EXPECT_EQ(run.status(), JLLAMA_STATUS_OK) << jllama_last_error();
-        }
+    rpc_serve_run run(0);
+    for (int i = 0; i < 500 && !jllama_rpc_server_listening() && !run.returned_within(std::chrono::milliseconds(10));
+         ++i) {
     }
-    EXPECT_TRUE(served);
+    EXPECT_TRUE(jllama_rpc_server_listening()) << "the stop issued before the serve stopped it";
+    EXPECT_EQ(jllama_rpc_server_stop(), JLLAMA_STATUS_OK);
+    EXPECT_TRUE(run.returned_within(std::chrono::seconds(10)));
+    EXPECT_EQ(run.status(), JLLAMA_STATUS_OK) << jllama_last_error();
     EXPECT_FALSE(jllama_rpc_server_listening());
 }
 
@@ -12061,21 +12008,8 @@ TEST(CApiRpc, ALoadWithASlowRpcServerDoesNotHoldTheLogLockWhileItConnects) {
     // none.
     const std::string path = write_tiny_llama_gguf("jllama-c-api-rpc-slow");
     ASSERT_FALSE(path.empty());
-    int port = 0;
     std::unique_ptr<rpc_serve_run> server;
-    for (int attempt = 0; attempt < 50 && port == 0; ++attempt) {
-        const int candidate = rpc_test_port(attempt);
-        server.reset(new rpc_serve_run(candidate));
-        for (int i = 0;
-             i < 500 && !jllama_rpc_server_listening() && !server->returned_within(std::chrono::milliseconds(0)); ++i) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
-        if (jllama_rpc_server_listening()) {
-            port = candidate;
-        } else {
-            server.reset();
-        }
-    }
+    const int port = serve_on_a_free_port(server);
     ASSERT_NE(port, 0) << "no RPC server could bind";
     // The first two connections through a proxy wait this long: the registration, and the re-check of
     // a cached registration that the parse made before (or the parse's own registration of
@@ -14175,20 +14109,7 @@ TEST(CApiTinyVoca, APipelineWithAModelOfItsOwnSpeaksAfterAnRpcServerWentAway) {
     int port = 0;
     {
         std::unique_ptr<rpc_serve_run> server;
-        for (int attempt = 0; attempt < 50 && port == 0; ++attempt) {
-            const int candidate = rpc_test_port(attempt);
-            server.reset(new rpc_serve_run(candidate));
-            for (int i = 0;
-                 i < 500 && !jllama_rpc_server_listening() && !server->returned_within(std::chrono::milliseconds(0));
-                 ++i) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            }
-            if (jllama_rpc_server_listening()) {
-                port = candidate;
-            } else {
-                server.reset();
-            }
-        }
+        port = serve_on_a_free_port(server);
         ASSERT_NE(port, 0) << "no RPC server could bind";
         jllama_model *model = load_tiny(path, {"--rpc", "127.0.0.1:" + std::to_string(port)});
         ASSERT_NE(model, nullptr) << jllama_last_error();
@@ -19339,20 +19260,7 @@ TEST(CApiRpc, TheImportanceMatrixAndTheTrainerRunAfterAnRpcServerWentAway) {
     int port = 0;
     {
         std::unique_ptr<rpc_serve_run> server;
-        for (int attempt = 0; attempt < 50 && port == 0; ++attempt) {
-            const int candidate = rpc_test_port(attempt);
-            server.reset(new rpc_serve_run(candidate));
-            for (int i = 0;
-                 i < 500 && !jllama_rpc_server_listening() && !server->returned_within(std::chrono::milliseconds(0));
-                 ++i) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            }
-            if (jllama_rpc_server_listening()) {
-                port = candidate;
-            } else {
-                server.reset();
-            }
-        }
+        port = serve_on_a_free_port(server);
         ASSERT_NE(port, 0) << "no RPC server could bind";
         jllama_model *model = load_tiny(path, {"--rpc", "127.0.0.1:" + std::to_string(port)});
         ASSERT_NE(model, nullptr) << jllama_last_error();
@@ -19391,22 +19299,7 @@ struct loopback_rpc_server {
     std::unique_ptr<rpc_serve_run> server;
     int port = 0;
 
-    loopback_rpc_server() {
-        for (int attempt = 0; attempt < 50 && port == 0; ++attempt) {
-            const int candidate = rpc_test_port(attempt);
-            server.reset(new rpc_serve_run(candidate));
-            for (int i = 0;
-                 i < 500 && !jllama_rpc_server_listening() && !server->returned_within(std::chrono::milliseconds(0));
-                 ++i) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            }
-            if (jllama_rpc_server_listening()) {
-                port = candidate;
-            } else {
-                server.reset();
-            }
-        }
-    }
+    loopback_rpc_server() { port = serve_on_a_free_port(server); }
 
     std::string endpoint() const { return "127.0.0.1:" + std::to_string(port); }
 };
@@ -19447,7 +19340,7 @@ TEST(CApiRpc, AThreadCountBelowOneIsRefused) {
         std::atomic<bool> returned{false};
         std::string error;
         std::thread serving([&]() {
-            status = jllama_rpc_server_serve("127.0.0.1", rpc_test_port(0), threads, nullptr, "CPU");
+            status = jllama_rpc_server_serve("127.0.0.1", 0, threads, nullptr, "CPU");
             error = jllama_last_error();
             returned = true;
         });
@@ -19463,11 +19356,41 @@ TEST(CApiRpc, AThreadCountBelowOneIsRefused) {
     }
 }
 
+TEST(CApiRpc, AServerOnPortZeroListensOnAPortTheSystemPickedAndNamesIt) {
+    // TODO X1-13: the tests (and a host) probed for a free port before they started an RPC server, and another
+    // program could take it before the server bound it; the serve refused port 0, since nothing could name the
+    // port it bound. jllama_rpc_server_port() names it (patches/0015, ggml_backend_rpc_server_port).
+    EXPECT_EQ(jllama_rpc_server_port(), 0) << "a port while no server listens";
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    auto status = std::make_shared<jllama_status>(JLLAMA_STATUS_OK);
+    std::thread worker([done, status]() {
+        *status = jllama_rpc_server_serve("127.0.0.1", 0, 1, nullptr, "CPU");
+        done->store(true);
+    });
+    for (int i = 0; i < 1000 && !jllama_rpc_server_listening() && !done->load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const bool listened = jllama_rpc_server_listening();
+    const int port = jllama_rpc_server_port();
+    if (listened) {
+        EXPECT_GT(port, 0);
+        // a client finds the server on that port: its devices register under the endpoint
+        const std::string endpoint = "127.0.0.1:" + std::to_string(port);
+        EXPECT_NO_THROW(jllama::rpc::register_server(endpoint)) << endpoint;
+        EXPECT_EQ(jllama_rpc_server_stop(), JLLAMA_STATUS_OK) << jllama_last_error();
+    }
+    worker.join();
+    EXPECT_TRUE(listened) << "the serve on port 0 returned: " << jllama_last_error();
+    EXPECT_EQ(*status, JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(jllama_rpc_server_port(), 0) << "a port after the server stopped";
+}
+
 TEST(CApiRpc, APortOutOfRangeIsRefusedAndAServerThatNeverListenedIsAnError) {
-    // ggml-rpc writes the port into a 16-bit field (112659 bound 47123, 0 an ephemeral port nobody could name),
-    // and its serve function returns at once, saying nothing, when the socket cannot be bound: serve returned
-    // OK for a server that never ran, which a caller on one thread could not tell from a stop (TODO C2, C3).
-    for (const int port : {0, -1, 65536, 112659}) {
+    // ggml-rpc writes the port into a 16-bit field (112659 bound 47123; 0 is the system's pick, which
+    // jllama_rpc_server_port() names), and its serve function returns at once, saying nothing, when the socket
+    // cannot be bound: serve returned OK for a server that never ran, which a caller on one thread could not
+    // tell from a stop (TODO C2, C3).
+    for (const int port : {-1, 65536, 112659}) {
         SCOPED_TRACE(port);
         EXPECT_EQ(jllama_rpc_server_serve("127.0.0.1", port, 1, nullptr, "CPU"), JLLAMA_STATUS_INVALID_ARGUMENT);
         EXPECT_NE(std::string(jllama_last_error()).find(std::to_string(port)), std::string::npos)
@@ -19477,12 +19400,12 @@ TEST(CApiRpc, APortOutOfRangeIsRefusedAndAServerThatNeverListenedIsAnError) {
     // listened, where RpcServer refuses it as the caller's mistake (TODO R9)
     for (const char *host : {"localhost", "999.1.1.1", "127.1", ""}) {
         SCOPED_TRACE(host);
-        EXPECT_EQ(jllama_rpc_server_serve(host, rpc_test_port(0), 1, nullptr, "CPU"), JLLAMA_STATUS_INVALID_ARGUMENT);
+        EXPECT_EQ(jllama_rpc_server_serve(host, 0, 1, nullptr, "CPU"), JLLAMA_STATUS_INVALID_ARGUMENT);
         EXPECT_NE(std::string(jllama_last_error()).find("not an IPv4 literal"), std::string::npos)
             << jllama_last_error();
     }
     // a literal inet_addr cannot tell from its error value
-    EXPECT_EQ(jllama_rpc_server_serve("255.255.255.255", rpc_test_port(0), 1, nullptr, "CPU"), JLLAMA_STATUS_ERROR);
+    EXPECT_EQ(jllama_rpc_server_serve("255.255.255.255", 0, 1, nullptr, "CPU"), JLLAMA_STATUS_ERROR);
     EXPECT_NE(std::string(jllama_last_error()).find("did not listen"), std::string::npos) << jllama_last_error();
     // a port another socket listens on
     httplib::Server taken;

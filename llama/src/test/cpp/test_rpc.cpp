@@ -233,8 +233,8 @@ bool accepts_connections(int port) {
            (result.error() != httplib::Error::Connection && result.error() != httplib::Error::ConnectionTimeout);
 }
 
-// Runs ggml's blocking RPC server on a thread of its own, on the first free port of a small range
-// (a fixed port would collide with parallel jobs on one runner). stop() + the destructor end it.
+// Runs ggml's blocking RPC server on a thread of its own, on a port the system picks (port 0, TODO X1-13: a
+// port probed for and found free can be taken before the server binds it). stop() + the destructor end it.
 class loopback_server {
   public:
     // Serves the CPU: until b12931 ggml-rpc's client reported every operation as supported, so a served
@@ -244,29 +244,20 @@ class loopback_server {
     loopback_server() : loopback_server(jllama::rpc::server_devices({"CPU"})) {}
 
     explicit loopback_server(std::vector<ggml_backend_dev_t> devices) : devices_(std::move(devices)) {
-        for (int attempt = 0; attempt < 50 && !listening_; ++attempt) {
-            // Below every default ephemeral range (Linux from 32768, Windows and macOS from 49152).
-            port_ = 20000 +
-                    static_cast<int>(
-                        (std::chrono::steady_clock::now().time_since_epoch().count() / 1000 + attempt * 97) % 12000);
-            if (accepts_connections(port_)) {
-                continue; // another test process serves there; a bind would succeed on Windows all the same
-            }
-            const std::string endpoint = "127.0.0.1:" + std::to_string(port_);
-            auto done = std::make_shared<std::atomic<bool>>(false);
-            thread_ = std::thread([this, endpoint, done]() {
-                ggml_backend_rpc_start_server(endpoint.c_str(), nullptr, 2, devices_.size(), devices_.data());
-                done->store(true);
-            });
-            // Listening, or returned because the port could not be bound.
-            for (int i = 0; i < 500 && !ggml_backend_rpc_server_listening() && !done->load(); ++i) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            }
-            if (ggml_backend_rpc_server_listening()) {
-                listening_ = true;
-            } else {
-                thread_.join();
-            }
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        thread_ = std::thread([this, done]() {
+            ggml_backend_rpc_start_server("127.0.0.1:0", nullptr, 2, devices_.size(), devices_.data());
+            done->store(true);
+        });
+        // Listening, or returned because no socket could be bound.
+        for (int i = 0; i < 500 && !ggml_backend_rpc_server_listening() && !done->load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (ggml_backend_rpc_server_listening()) {
+            port_ = ggml_backend_rpc_server_port();
+            listening_ = port_ > 0;
+        } else {
+            thread_.join();
         }
     }
 
@@ -290,7 +281,7 @@ class loopback_server {
     int port_ = 0;
 };
 
-// A port the loop above never picks, with nothing listening on it.
+// A privileged port nothing listens on, and the system never picks for port 0.
 std::string closed_endpoint() { return "127.0.0.1:1"; }
 
 // y = W x with small integers, computed on the given backend.

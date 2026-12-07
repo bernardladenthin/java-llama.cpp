@@ -51,9 +51,11 @@ public class RpcServerTest {
 
     @Test
     public void startsStopsAndStartsAgainOnTheSamePort() throws IOException {
-        int port = freePort();
-        try (RpcServer server = RpcServer.startLocal(port)) {
+        int port;
+        // port 0: the system picks a free one, which the endpoint names (TODO X1-13)
+        try (RpcServer server = RpcServer.startLocal(0)) {
             assertThat(server.isRunning(), is(true));
+            port = server.getEndpoint().getPort();
             assertThat(server.getEndpoint(), is(RpcEndpoint.of("127.0.0.1", port)));
             assertThat(accepts(port), is(true));
             server.close();
@@ -62,12 +64,13 @@ public class RpcServerTest {
         // the port was released: the same one can be bound again
         try (RpcServer again = RpcServer.startLocal(port)) {
             assertThat(again.isRunning(), is(true));
+            assertThat(again.getEndpoint().getPort(), is(port));
         }
     }
 
     @Test
     public void closeIsIdempotent() throws IOException {
-        RpcServer server = RpcServer.startLocal(freePort());
+        RpcServer server = RpcServer.startLocal(0);
         server.close();
         server.close();
         assertThat(server.isRunning(), is(false));
@@ -75,8 +78,8 @@ public class RpcServerTest {
 
     @Test
     public void onlyOneServerPerProcess() throws IOException {
-        try (RpcServer server = RpcServer.startLocal(freePort())) {
-            IllegalStateException e = assertThrows(IllegalStateException.class, () -> RpcServer.startLocal(freePort()));
+        try (RpcServer server = RpcServer.startLocal(0)) {
+            IllegalStateException e = assertThrows(IllegalStateException.class, () -> RpcServer.startLocal(0));
             assertThat(e.getMessage(), containsString("already running"));
             assertThat(server.isRunning(), is(true));
         }
@@ -89,7 +92,7 @@ public class RpcServerTest {
             assertThat(e.getMessage(), containsString("could not listen on 127.0.0.1:" + taken.getLocalPort()));
         }
         // the failed attempt must not have left the single-instance slot occupied
-        try (RpcServer server = RpcServer.startLocal(freePort())) {
+        try (RpcServer server = RpcServer.startLocal(0)) {
             assertThat(server.isRunning(), is(true));
         }
     }
@@ -97,7 +100,7 @@ public class RpcServerTest {
     @Test
     public void aTensorCacheDirectoryIsCreated() throws IOException {
         Path cache = tempDir.resolve("rpc").resolve("cache");
-        try (RpcServer server = RpcServer.startLocal(freePort(), 1, cache)) {
+        try (RpcServer server = RpcServer.startLocal(0, 1, cache)) {
             assertThat(Files.isDirectory(cache), is(true));
         }
     }
@@ -109,12 +112,12 @@ public class RpcServerTest {
 
     @Test
     public void invalidArgumentsAreRejectedBeforeAnythingStarts() throws IOException {
-        int port = freePort();
-        assertRefused(() -> RpcServer.startLocal(port, 0, null));
-        assertRefused(() -> RpcServer.startOnNetwork("localhost", port, 1, null));
-        assertRefused(() -> RpcServer.startLocal(0));
+        assertRefused(() -> RpcServer.startLocal(0, 0, null));
+        assertRefused(() -> RpcServer.startOnNetwork("localhost", 0, 1, null));
+        assertRefused(() -> RpcServer.startLocal(-1));
+        assertRefused(() -> RpcServer.startLocal(65536));
         // none of those may have taken the single-instance slot
-        try (RpcServer server = RpcServer.startLocal(port)) {
+        try (RpcServer server = RpcServer.startLocal(0)) {
             assertThat(server.isRunning(), is(true));
         }
     }
@@ -129,19 +132,19 @@ public class RpcServerTest {
 
     @Test
     public void theCpuCanBeServedByNameAndAnUnknownNameIsRejected() throws IOException {
-        try (RpcServer server = RpcServer.startLocal(freePort(), 1, null, Arrays.asList("cpu", "CPU"))) {
+        try (RpcServer server = RpcServer.startLocal(0, 1, null, Arrays.asList("cpu", "CPU"))) {
             assertThat(
                     "matched without regard to case, duplicates dropped",
                     server.getDevices(),
                     is(Arrays.asList("CPU")));
         }
         LlamaException e = assertThrows(
-                LlamaException.class, () -> RpcServer.startLocal(freePort(), 1, null, Arrays.asList("NO-SUCH-DEVICE")));
+                LlamaException.class, () -> RpcServer.startLocal(0, 1, null, Arrays.asList("NO-SUCH-DEVICE")));
         assertThat(e.getMessage(), containsString("unknown device 'NO-SUCH-DEVICE'"));
         assertThat(e.getMessage(), containsString("available: "));
         assertThat(e.getMessage(), containsString("CPU"));
         // the failed attempt left the single-instance slot free
-        try (RpcServer server = RpcServer.startLocal(freePort())) {
+        try (RpcServer server = RpcServer.startLocal(0)) {
             assertThat(server.isRunning(), is(true));
             assertThat(server.getDevices(), is(RpcServer.servedDevices()));
         }

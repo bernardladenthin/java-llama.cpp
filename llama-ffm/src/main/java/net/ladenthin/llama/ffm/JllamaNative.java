@@ -198,6 +198,7 @@ final class JllamaNative {
     static final MethodHandle RPC_SERVER_STOP = downcall("jllama_rpc_server_stop", FunctionDescriptor.of(JAVA_INT));
     static final MethodHandle RPC_SERVER_LISTENING =
             downcall("jllama_rpc_server_listening", FunctionDescriptor.of(JAVA_BOOLEAN));
+    static final MethodHandle RPC_SERVER_PORT = downcall("jllama_rpc_server_port", FunctionDescriptor.of(JAVA_INT));
     static final MethodHandle RPC_SERVER_DEVICES = downcall("jllama_rpc_server_devices", json(ADDRESS, ADDRESS, ADDRESS));
 
     // -- text to speech -------------------------------------------------------------------------------

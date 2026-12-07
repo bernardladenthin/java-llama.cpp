@@ -54,9 +54,13 @@ public class RpcServerLifecycleTest {
         volatile int threads;
         volatile @Nullable String served;
         volatile @Nullable String asked;
+        volatile int askedPort = -1;
+        /** The port a serve on port 0 binds, as the system would pick it; 0 names none. */
+        volatile int pickedPort;
 
         @Override
         public void serve(String host, int port, int threads, @Nullable String cacheDir, String devices) {
+            this.askedPort = port;
             this.threads = threads;
             this.cacheDir = cacheDir;
             this.served = devices;
@@ -78,6 +82,11 @@ public class RpcServerLifecycleTest {
         @Override
         public boolean listening() {
             return listening;
+        }
+
+        @Override
+        public int port() {
+            return listening ? (askedPort == 0 ? pickedPort : askedPort) : 0;
         }
 
         @Override
@@ -413,6 +422,46 @@ public class RpcServerLifecycleTest {
         }
         assertThat(RpcServer.joinDevices(NO_DEVICES), is(""));
         assertThat(RpcServer.joinDevices(Arrays.asList("A")), is("A"));
+        assertSlotIsFree();
+    }
+
+    /**
+     * Port 0 serves on a port the system picks, and the endpoint names it (TODO X1-13: a port probed for and
+     * found free can be taken by another program before the server binds it).
+     */
+    @Test
+    public void portZeroServesOnThePortTheSystemPickedAndTheEndpointNamesIt() {
+        WorkingBackend backend = new WorkingBackend();
+        backend.pickedPort = 41234;
+        try (RpcServer server = RpcServer.start("127.0.0.1", 0, 1, null, NO_DEVICES, backend, 5_000)) {
+            assertThat(backend.askedPort, is(0));
+            assertThat(server.getEndpoint(), is(RpcEndpoint.of("127.0.0.1", 41234)));
+            assertThat(server.toString(), is("RpcServer[127.0.0.1:41234, running]"));
+        }
+        assertSlotIsFree();
+    }
+
+    @Test
+    public void aServerOnPortZeroThatNamesNoPortIsStoppedAndALlamaException() {
+        WorkingBackend backend = new WorkingBackend(); // listens, names no port
+        LlamaException e = assertThrows(
+                LlamaException.class, () -> RpcServer.start("127.0.0.1", 0, 1, null, NO_DEVICES, backend, 5_000));
+        assertThat(e.getMessage(), containsString("127.0.0.1:0"));
+        assertThat(e.getMessage(), containsString("does not name"));
+        assertThat("the server that listened was stopped", backend.stops.get(), is(1));
+        assertSlotIsFree();
+    }
+
+    @Test
+    public void aPortOutsideZeroTo65535IsRefusedBeforeAnythingStarts() {
+        for (int port : new int[] {-1, 65536}) {
+            WorkingBackend backend = new WorkingBackend();
+            IllegalArgumentException e = assertThrows(
+                    IllegalArgumentException.class,
+                    () -> RpcServer.start("127.0.0.1", port, 1, null, NO_DEVICES, backend, 5_000));
+            assertThat(e.getMessage(), containsString("between 0 and 65535, was " + port));
+            assertThat("never served", backend.askedPort, is(-1));
+        }
         assertSlotIsFree();
     }
 

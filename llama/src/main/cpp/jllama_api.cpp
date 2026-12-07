@@ -1103,11 +1103,11 @@ jllama_status jllama_rpc_server_serve(const char *host, int port, int threads, c
         return fail(JLLAMA_STATUS_INVALID_ARGUMENT,
                     (std::string("host '") + host + "' is not an IPv4 literal such as 127.0.0.1 or 0.0.0.0").c_str());
     }
-    if (port < 1 || port > 65535) {
-        // ggml-rpc writes the port into a 16-bit field: 112659 bound 47123, and 0 an ephemeral port nobody
-        // could name (TODO C3)
+    if (port < 0 || port > 65535) {
+        // ggml-rpc writes the port into a 16-bit field: 112659 bound 47123 (TODO C3). 0 is the system's pick,
+        // which jllama_rpc_server_port() names (TODO X1-13)
         return fail(JLLAMA_STATUS_INVALID_ARGUMENT,
-                    ("port must be between 1 and 65535, got " + std::to_string(port)).c_str());
+                    ("port must be between 0 and 65535, got " + std::to_string(port)).c_str());
     }
     if (threads < 1) {
         // ggml-rpc takes a size_t: 0 and -1 were 0 and SIZE_MAX threads of the served CPU device (TODO C13)
@@ -1249,6 +1249,14 @@ bool jllama_rpc_server_listening(void) {
             "ggml_backend_rpc_server_listening")();
     } catch (...) {
         return false;
+    }
+}
+
+int jllama_rpc_server_port(void) {
+    try {
+        return jllama::rpc::rpc_proc<decltype(&ggml_backend_rpc_server_port)>("ggml_backend_rpc_server_port")();
+    } catch (...) {
+        return 0;
     }
 }
 
