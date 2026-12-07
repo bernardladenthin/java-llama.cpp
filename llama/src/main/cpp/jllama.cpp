@@ -1119,6 +1119,36 @@ JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_handleChatCompleti
     });
 }
 
+JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_transcriptionsNative(JNIEnv *env, jobject obj,
+                                                                                   jbyteArray jaudio,
+                                                                                   jstring jrequest) {
+    return jni_guard_impl(env, c_llama_error, [&]() -> jstring {
+        REQUIRE_SERVER_CONTEXT(nullptr);
+        // the Java side refuses a null clip before it calls in
+        const jsize length = env->GetArrayLength(jaudio);
+        std::vector<unsigned char> audio(static_cast<size_t>(length));
+        if (length > 0) {
+            env->GetByteArrayRegion(jaudio, 0, length, reinterpret_cast<jbyte *>(audio.data()));
+            if (env->ExceptionCheck()) {
+                return nullptr;
+            }
+        }
+        const std::string request = jrequest == nullptr ? std::string("{}") : parse_jstring(env, jrequest);
+        static const unsigned char no_audio = 0;
+        char *response = nullptr;
+        const jllama_status status =
+            jllama_transcriptions(reinterpret_cast<jllama_model *>(jctx), audio.empty() ? &no_audio : audio.data(),
+                                  audio.size(), request.c_str(), &response);
+        if (status != JLLAMA_STATUS_OK) {
+            throw_api_status(env, status);
+            return nullptr;
+        }
+        jstring result = utf8_to_jstring(env, response);
+        jllama_string_free(response);
+        return result;
+    });
+}
+
 JNIEXPORT jint JNICALL Java_net_ladenthin_llama_LlamaModel_requestChatCompletion(JNIEnv *env, jobject obj,
                                                                                  jstring jparams) {
     return jni_guard_impl(env, c_llama_error, [&]() -> jint {

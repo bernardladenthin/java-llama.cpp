@@ -5,6 +5,7 @@ package net.ladenthin.llama.ffm;
 
 import static java.lang.foreign.ValueLayout.ADDRESS;
 import static java.lang.foreign.ValueLayout.JAVA_BOOLEAN;
+import static java.lang.foreign.ValueLayout.JAVA_BYTE;
 import static java.lang.foreign.ValueLayout.JAVA_INT;
 import static net.ladenthin.llama.ffm.JllamaNative.cString;
 import static net.ladenthin.llama.ffm.JllamaNative.cStrings;
@@ -296,6 +297,28 @@ public final class FfmLlamaModel implements AutoCloseable {
      */
     public String chatCompletions(String requestJson) {
         return stringOut(JllamaNative.CHAT_COMPLETIONS, requireNonNull(requestJson, "requestJson"));
+    }
+
+    /**
+     * A transcription of an audio clip, as {@code LlamaModel.handleTranscriptions}: upstream's
+     * {@code /v1/audio/transcriptions} without HTTP, over the template's ASR preset.
+     *
+     * @param audio the clip's bytes (WAV, MP3 or FLAC)
+     * @param requestJson the route's form fields as a JSON object, or {@code null}
+     * @return upstream's transcript object, {@code {"type": "transcript.text.done", "text": ..., "usage": ...}}
+     * @throws InvalidRequestException if the route refuses the request, or the audio is empty
+     * @throws LlamaException if the model has no audio input
+     */
+    public String transcriptions(byte[] audio, String requestJson) {
+        requireNonNull(audio, "audio");
+        try (InUse _ = new InUse();
+                Arena arena = Arena.ofConfined()) {
+            MemorySegment out = pointerSlot(arena);
+            MemorySegment clip = audio.length == 0 ? arena.allocate(JAVA_BYTE) : arena.allocateFrom(JAVA_BYTE, audio);
+            JllamaNative.call(JllamaNative.TRANSCRIPTIONS, handle(), clip, (long) audio.length,
+                    requestJson == null ? MemorySegment.NULL : cString(arena, requestJson), out);
+            return takeString(out);
+        }
     }
 
     /**

@@ -1063,6 +1063,55 @@ TEST_F(CApi, ApplyTemplateRendersThePrompt) {
     EXPECT_EQ(jllama_apply_template(model_, R"({"messages":"no"})", &prompt.s), JLLAMA_STATUS_INVALID_REQUEST);
 }
 
+TEST_F(CApi, AFinalAssistantMessageIsContinuedAndTheContinuationFieldsAreChecked) {
+    // TODO CT8 (coverage: upstream's rules, green when written): a final assistant message is continued (prefilled):
+    // the prompt ends with its text, no end of turn and no new generation prompt, and continue_final_message true
+    // or "content" (with add_generation_prompt false) asks for the same prompt; what cannot be continued is the
+    // caller's fault.
+    const json messages = json::array(
+        {json{{"role", "user"}, {"content", "Tell a story"}}, json{{"role", "assistant"}, {"content", "Once upon"}}});
+    Owned prompt;
+    ASSERT_EQ(jllama_apply_template(model_, json{{"messages", messages}}.dump().c_str(), &prompt.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const std::string rendered = prompt.str();
+    ASSERT_GE(rendered.size(), 9u) << rendered;
+    EXPECT_EQ(rendered.substr(rendered.size() - 9), "Once upon") << rendered;
+    const auto prompt_tokens = [&](const json &extra) {
+        json body = {{"messages", messages}, {"max_tokens", 2}, {"temperature", 0}, {"cache_prompt", false}};
+        body.update(extra);
+        Owned answer;
+        EXPECT_EQ(jllama_chat_completions(model_, body.dump().c_str(), &answer.s), JLLAMA_STATUS_OK)
+            << jllama_last_error() << " for " << body.dump();
+        return answer.s == nullptr ? -1 : json::parse(answer.str()).at("usage").at("prompt_tokens").get<int>();
+    };
+    const int prefilled = prompt_tokens(json::object());
+    EXPECT_GT(prefilled, 0);
+    // the explicit field needs add_generation_prompt off, which is on by default (InferenceParameters sets both)
+    EXPECT_EQ(prompt_tokens(json{{"continue_final_message", true}, {"add_generation_prompt", false}}), prefilled);
+    EXPECT_EQ(prompt_tokens(json{{"continue_final_message", "content"}, {"add_generation_prompt", false}}), prefilled);
+    // the prefilled prompt is the prompt of the user message (with the opening of the assistant's turn) and the text
+    Owned opening;
+    ASSERT_EQ(jllama_apply_template(model_, json{{"messages", json::array({messages[0]})}}.dump().c_str(), &opening.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(rendered, opening.str() + "Once upon");
+    const auto refused = [&](const json &body, const char *reason) {
+        Owned out;
+        EXPECT_EQ(jllama_chat_completions(model_, body.dump().c_str(), &out.s), JLLAMA_STATUS_INVALID_REQUEST)
+            << body.dump();
+        EXPECT_NE(std::string(jllama_last_error()).find(reason), std::string::npos) << jllama_last_error();
+    };
+    refused(json{{"messages", messages}, {"continue_final_message", true}, {"add_generation_prompt", true}},
+            "Cannot set both");
+    refused(json{{"messages", json::array({messages[0], messages[1], messages[1]})}}, "2 or more assistant");
+    refused(json{{"messages", messages}, {"continue_final_message", "bogus"}}, "Invalid continue_final_message");
+    const json call = {{"id", "c1"}, {"type", "function"}, {"function", {{"name", "f"}, {"arguments", "{}"}}}};
+    refused(json{{"messages",
+                  json::array({messages[0],
+                               json{{"role", "assistant"}, {"content", ""}, {"tool_calls", json::array({call})}}})}},
+            "tool calls");
+}
+
 TEST_F(CApi, TokenizeAndDetokenizeRoundTrip) {
     int *tokens = nullptr;
     size_t count = 0;
@@ -1251,6 +1300,12 @@ const vocab_only_call VOCAB_ONLY_REFUSED[] = {
      [](jllama_model *m) {
          char *s = nullptr;
          return call_returning_string(jllama_chat_completions(m, CHAT_REQUEST, &s), s);
+     }},
+    {"transcriptions",
+     [](jllama_model *m) {
+         char *s = nullptr;
+         const unsigned char riff[] = {'R', 'I', 'F', 'F'};
+         return call_returning_string(jllama_transcriptions(m, riff, sizeof(riff), nullptr, &s), s);
      }},
     {"chat_completions_stream_request",
      [](jllama_model *m) {
@@ -4324,6 +4379,55 @@ std::string with_pre_norm_weights(const std::string &src, const std::string &pre
     return ok ? path : std::string();
 }
 
+// A copy of the GGUF at `src` whose query-norm weights are `w` (when `query`) and whose key-norm weights are 1 / `w`
+// (when `key`): `w` is drawn per layer from [0.5, 2], one value for each pair of head dimensions normal RoPE rotates
+// together (2i, 2i + 1), so the rotation leaves q_i * w_i * k_i / w_i where it is, and every attention logit is the
+// one of weights all one.
+std::string with_qk_norm_weights(const std::string &src, const std::string &prefix, bool query, bool key) {
+    ggml_context *data = nullptr;
+    gguf_init_params params = {false, &data};
+    gguf_context *in = gguf_init_from_file(src.c_str(), params);
+    if (in == nullptr) {
+        return std::string();
+    }
+    std::mt19937 rng(23);
+    std::uniform_real_distribution<float> dist(0.5f, 2.0f);
+    std::map<std::string, std::vector<float>> per_layer; // "blk.N." -> w
+    gguf_context *out = gguf_init_empty();
+    gguf_set_kv(out, in);
+    for (int64_t i = 0; i < gguf_get_n_tensors(in); ++i) {
+        const std::string name = gguf_get_tensor_name(in, i);
+        ggml_tensor *t = ggml_get_tensor(data, name.c_str());
+        const bool q = name.find(".attn_q_norm.weight") != std::string::npos;
+        const bool k = name.find(".attn_k_norm.weight") != std::string::npos;
+        if ((q && query) || (k && key)) {
+            const std::string layer = name.substr(0, name.find(".attn_") + 1);
+            std::vector<float> &w = per_layer[layer];
+            if (w.empty()) {
+                w.resize(static_cast<size_t>(t->ne[0]));
+                for (size_t j = 0; j + 1 < w.size(); j += 2) {
+                    w[j] = w[j + 1] = dist(rng);
+                }
+            }
+            auto *values = static_cast<float *>(t->data);
+            for (int64_t j = 0; j < t->ne[0]; ++j) {
+                values[j] = q ? w[static_cast<size_t>(j)] : 1.0f / w[static_cast<size_t>(j)];
+            }
+        }
+        gguf_add_tensor(out, t);
+    }
+    static std::atomic<int> counter{0};
+    const std::string path =
+        (std::filesystem::temp_directory_path() /
+         (prefix + "-" + std::to_string(std::random_device{}()) + "-" + std::to_string(counter++) + ".gguf"))
+            .string();
+    const bool ok = gguf_write_to_file(out, path.c_str(), false);
+    gguf_free(out);
+    gguf_free(in);
+    ggml_free(data);
+    return ok ? path : std::string();
+}
+
 // The largest difference of the two best logprobs over the steps of two greedy answers, up to the first step
 // whose tokens differ.
 double largest_logprob_difference(const json &a, const json &b) {
@@ -4375,6 +4479,41 @@ TEST(CApiNormWeights, APreNormWeightScalesTheInputOfTheMatricesAfterIt) {
         << "folded into the other sublayer's matrices, the weights compute the same";
     std::error_code ec;
     for (const std::string &file : {path, noisy, folded, swapped}) {
+        std::filesystem::remove(file, ec);
+    }
+}
+
+TEST(CApiNormWeights, TheQueryAndKeyNormWeightsMeetInTheDotProductOfTheirHeadDimensions) {
+    // TODO GN1: every query- and key-norm weight the generator writes is one, so a graph that dropped either weight,
+    // or read it for other head dimensions, computed what the right one computes. Ergo (normal RoPE, a query and a
+    // key norm in every layer, sliding-window layers with positions and a full one without): a query-norm weight w
+    // and a key-norm weight 1 / w, w one value per rotated pair, leave every attention logit as it is, so they answer
+    // what weights all one answer, while either weight alone does not.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::ergo(8, "jllama-c-api-qk-norm"));
+    ASSERT_FALSE(path.empty());
+    const std::string query_only = with_qk_norm_weights(path, "jllama-c-api-qk-norm-q", true, false);
+    const std::string key_only = with_qk_norm_weights(path, "jllama-c-api-qk-norm-k", false, true);
+    const std::string both = with_qk_norm_weights(path, "jllama-c-api-qk-norm-qk", true, true);
+    ASSERT_FALSE(query_only.empty());
+    ASSERT_FALSE(key_only.empty());
+    ASSERT_FALSE(both.empty());
+    std::map<std::string, json> answers;
+    for (const std::string &file : {path, query_only, key_only, both}) {
+        jllama_model *model = load_tiny(file, {});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        answers[file] = greedy_completion(model, 16);
+        jllama_model_free(model);
+    }
+    EXPECT_GT(largest_logprob_difference(answers[path], answers[query_only]), 1e-3)
+        << "the query-norm weights change nothing";
+    EXPECT_GT(largest_logprob_difference(answers[path], answers[key_only]), 1e-3)
+        << "the key-norm weights change nothing";
+    {
+        SCOPED_TRACE("a query-norm weight w and a key-norm weight 1 / w");
+        expect_same_greedy_answer(answers[path], answers[both]);
+    }
+    std::error_code ec;
+    for (const std::string &file : {path, query_only, key_only, both}) {
         std::filesystem::remove(file, ec);
     }
 }
@@ -13325,6 +13464,89 @@ TEST_F(CApiLfm3Audio, TheEncoderInTheSameFileLeavesTheSpeechAsItWas) {
     EXPECT_FALSE(both.empty());
     EXPECT_EQ(both, alone);
     std::remove(speak_only.c_str());
+}
+
+TEST_F(CApiLfm3Audio, ATranscriptionIsTheChatAnswerToTheAsrPresetOfTheTemplate) {
+    // TODO AB8: jllama_transcriptions is upstream's /v1/audio/transcriptions without HTTP. It builds the chat
+    // request of the template's ASR preset (the system turn "Perform ASR in German." and the clip as the user
+    // turn, common_chat_get_asr_prompt) and answers upstream's transcript object; numbers may be JSON numbers or
+    // the strings a form sends. Before, a transcription was reachable through the embedded server alone.
+    std::vector<float> tone(16000);
+    for (size_t i = 0; i < tone.size(); ++i) {
+        tone[i] = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 16000.0f);
+    }
+    const std::vector<uint8_t> wav = jllama_tts::pcm_to_wav16_bytes(tone, 16000);
+    const json chat = {
+        {"messages",
+         json::array({{{"role", "system"}, {"content", "Perform ASR in German."}},
+                      {{"role", "user"},
+                       {"content", json::array({{{"type", "input_audio"},
+                                                 {"input_audio", {{"data", base64_of(wav)}, {"format", "wav"}}}}})}}})},
+        {"temperature", 0},
+        {"max_tokens", 6},
+        {"cache_prompt", false}};
+    Owned answer;
+    ASSERT_EQ(jllama_chat_completions(model(), chat.dump().c_str(), &answer.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const json chat_answer = json::parse(answer.str());
+    const std::string expected = chat_answer.at("choices").at(0).at("message").at("content").get<std::string>();
+    for (const json &body :
+         {json{{"language", "de"}, {"temperature", 0}, {"max_tokens", 6}, {"cache_prompt", false}},
+          json{{"language", "de"}, {"temperature", "0"}, {"max_tokens", "6"}, {"cache_prompt", false}}}) {
+        Owned transcript;
+        ASSERT_EQ(jllama_transcriptions(model(), wav.data(), wav.size(), body.dump().c_str(), &transcript.s),
+                  JLLAMA_STATUS_OK)
+            << jllama_last_error() << " for " << body.dump();
+        const json j = json::parse(transcript.str());
+        EXPECT_EQ(j.at("type").get<std::string>(), "transcript.text.done") << transcript.str();
+        EXPECT_EQ(j.at("text").get<std::string>(), expected) << transcript.str();
+        EXPECT_EQ(j.at("usage").at("input_tokens").get<int>(), chat_answer.at("usage").at("prompt_tokens").get<int>())
+            << transcript.str();
+        EXPECT_EQ(j.at("usage").at("output_tokens").get<int>(),
+                  chat_answer.at("usage").at("completion_tokens").get<int>())
+            << transcript.str();
+    }
+    // another language is another system turn, and so another prompt
+    Owned english;
+    const json english_body = {{"language", "en"}, {"temperature", 0}, {"max_tokens", 6}, {"cache_prompt", false}};
+    ASSERT_EQ(jllama_transcriptions(model(), wav.data(), wav.size(), english_body.dump().c_str(), &english.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    // a request without a body is upstream's defaults
+    Owned plain;
+    ASSERT_EQ(jllama_transcriptions(model(), wav.data(), wav.size(), nullptr, &plain.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(json::parse(plain.str()).at("type").get<std::string>(), "transcript.text.done") << plain.str();
+    // what upstream's route refuses is the caller's fault
+    const auto refused = [&](const unsigned char *audio, size_t length, const char *body, const char *reason) {
+        Owned out;
+        EXPECT_EQ(jllama_transcriptions(model(), audio, length, body, &out.s), JLLAMA_STATUS_INVALID_REQUEST)
+            << (body == nullptr ? "(no body)" : body);
+        EXPECT_NE(std::string(jllama_last_error()).find(reason), std::string::npos) << jllama_last_error();
+        EXPECT_EQ(out.s, nullptr);
+    };
+    refused(wav.data(), wav.size(), R"({"response_format":"srt"})", "json");
+    refused(wav.data(), wav.size(), "{not json", "parse error");
+    refused(wav.data(), wav.size(), R"({"max_tokens":"many"})", "max_tokens");
+    refused(wav.data(), 0, nullptr, "audio");
+    // the arguments a caller must give
+    Owned out;
+    EXPECT_EQ(jllama_transcriptions(model(), nullptr, wav.size(), nullptr, &out.s), JLLAMA_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(jllama_transcriptions(model(), wav.data(), wav.size(), nullptr, nullptr), JLLAMA_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(jllama_transcriptions(nullptr, wav.data(), wav.size(), nullptr, &out.s), JLLAMA_STATUS_INVALID_ARGUMENT);
+    // the model still answers
+    Owned again;
+    EXPECT_EQ(jllama_chat_completions(model(), chat.dump().c_str(), &again.s), JLLAMA_STATUS_OK) << jllama_last_error();
+}
+
+TEST_F(CApi, ATranscriptionNeedsAModelThatHears) {
+    // TODO AB8: a model without an audio projector cannot transcribe, as upstream's route answers (501 there)
+    const std::vector<uint8_t> wav = jllama_tts::pcm_to_wav16_bytes(std::vector<float>(1600, 0.25f), 16000);
+    Owned out;
+    EXPECT_EQ(jllama_transcriptions(model_, wav.data(), wav.size(), nullptr, &out.s), JLLAMA_STATUS_ERROR);
+    EXPECT_NE(std::string(jllama_last_error()).find("does not support audio input"), std::string::npos)
+        << jllama_last_error();
+    EXPECT_EQ(out.s, nullptr);
 }
 
 #ifdef JLLAMA_HAS_NATIVE_SERVER

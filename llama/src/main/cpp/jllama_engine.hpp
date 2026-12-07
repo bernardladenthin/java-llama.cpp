@@ -175,6 +175,15 @@ void task_release(jllama_context *jctx, int id_task);
 [[nodiscard]] std::string chat_completions_stream_receive(jllama_context *jctx, int id_task, bool &stop);
 
 /**
+ * A transcription of `audio` (upstream's /v1/audio/transcriptions without HTTP, TODO AB8): the chat request of the
+ * template's ASR preset, answered as upstream's transcript object ({"type": "transcript.text.done", "text", "usage"}).
+ * `body` is the route's form fields as a JSON object (prompt, language, response_format, temperature, max_tokens, and
+ * any chat field); numbers and booleans may be JSON values or the strings a form sends.
+ */
+[[nodiscard]] std::string transcriptions(jllama_context *jctx, const unsigned char *audio, size_t audio_len,
+                                         const std::string &body);
+
+/**
  * Installs (or, with null, removes) the log sink of common_log (patches/0014), the sink
  * LlamaModel.setLogger and jllama_set_log_callback share. Swaps are serialised with every other
  * change of common_log this layer makes (the --log-file a load opens or a free closes, a parse with

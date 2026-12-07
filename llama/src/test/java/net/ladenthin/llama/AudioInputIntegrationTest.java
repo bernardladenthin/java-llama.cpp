@@ -224,6 +224,33 @@ public class AudioInputIntegrationTest {
         assertFalse(text.trim().isEmpty(), "a text request after an audio one must still answer");
     }
 
+    /**
+     * TODO AB8: a transcription without HTTP, upstream's /v1/audio/transcriptions over the model's ASR preset. The
+     * answer is upstream's transcript object; a request the route refuses is the caller's fault.
+     */
+    @Test
+    @DisplayName("handleTranscriptions transcribes the clip into upstream's transcript object")
+    @Timeout(value = 240_000, unit = TimeUnit.MILLISECONDS)
+    public void handleTranscriptionsTranscribesTheClip() throws IOException {
+        byte[] clip = Files.readAllBytes(Paths.get(audioPath));
+        JsonNode answer = MAPPER.readTree(model.handleTranscriptions(
+                clip, "{\"language\":\"en\",\"max_tokens\":32,\"temperature\":0,\"cache_prompt\":false}"));
+        assertEquals("transcript.text.done", answer.path("type").asText(), answer.toString());
+        assertFalse(answer.path("text").asText().trim().isEmpty(), "the transcript must be non-empty: " + answer);
+        assertTrue(answer.path("usage").path("input_tokens").asInt() > 0, answer.toString());
+        // without a request body: upstream's defaults
+        assertEquals(
+                "transcript.text.done",
+                MAPPER.readTree(model.handleTranscriptions(clip, null))
+                        .path("type")
+                        .asText());
+        InvalidRequestException refused = assertThrows(
+                InvalidRequestException.class, () -> model.handleTranscriptions(clip, "{\"response_format\":\"srt\"}"));
+        assertTrue(refused.getMessage().contains("json"), refused.getMessage());
+        assertThrows(InvalidRequestException.class, () -> model.handleTranscriptions(new byte[0], null));
+        assertThrows(NullPointerException.class, () -> model.handleTranscriptions(null, null));
+    }
+
     /** Two greedy answers to one clip, each computed whole, are the same: the audio path is deterministic. */
     @Test
     @DisplayName("the same clip gives the same greedy answer twice")

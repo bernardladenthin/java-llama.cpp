@@ -694,6 +694,15 @@ SPDX-License-Identifier: MIT
     </Match>
 
     <!--
+        MultipartFormData is the parse result of one request body, read once by the transcription route
+        and dropped with the request: no caller compares two forms, so equals/hashCode would be dead code.
+    -->
+    <Match>
+        <Class name="net.ladenthin.llama.server.MultipartFormData"/>
+        <Bug pattern="IMC_IMMATURE_CLASS_NO_EQUALS"/>
+    </Match>
+
+    <!--
         ToolCallDeltaAccumulator is a transient, mutable state machine: it merges the incremental
         delta.tool_calls fragments of ONE streaming chat completion by index, and is discarded when that
         stream ends. It is managed by identity (one instance per in-flight stream) and is never compared

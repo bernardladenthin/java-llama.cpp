@@ -164,6 +164,14 @@ JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_handleChatCompleti
 
 /*
  * Class:     net_ladenthin_llama_LlamaModel
+ * Method:    transcriptionsNative
+ * Signature: ([BLjava/lang/String;)Ljava/lang/String;
+ */
+JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_transcriptionsNative(JNIEnv *, jobject, jbyteArray,
+                                                                                    jstring);
+
+/*
+ * Class:     net_ladenthin_llama_LlamaModel
  * Method:    requestChatCompletion
  * Signature: (Ljava/lang/String;)I
  */

@@ -13,6 +13,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 - **`RouterClient.downloadModel` and `deleteModel`** (TODO AB7): a router downloads a Hugging Face
   repository (`POST /models`, with an optional `:tag`) in a worker of its own, and removes a model with its
   files (`DELETE /models?model=...`); both were reachable over raw HTTP only.
+- **Transcription without HTTP** (TODO AB8): `LlamaModel.handleTranscriptions(audio, requestJson)`, the C API's
+  `jllama_transcriptions` and `FfmLlamaModel.transcriptions` run llama.cpp's `/v1/audio/transcriptions`: the
+  template's ASR preset builds the chat request (`convert_transcriptions_to_chatcmpl`), the answer is upstream's
+  transcript object. Form fields may be JSON numbers or strings; a model without audio input is a `LlamaException`
+  (`JLLAMA_STATUS_ERROR`), what the route refuses an `InvalidRequestException`. It was reachable through the
+  embedded server only. `OpenAiCompatServer` serves it as `POST /v1/audio/transcriptions` (a `multipart/form-data`
+  body with the clip as `file`, read by the new `MultipartFormData`; `stream` is refused).
 - **`RouterClient.openModelEvents()`** (TODO AB7): the server's `GET /models/sse` stream as
   `RouterModelEvent`s (model, event, status, exit code, data), read one at a time from a
   `RouterModelEvents` whose `close()` ends a waiting `next()` from another thread. A router reports its

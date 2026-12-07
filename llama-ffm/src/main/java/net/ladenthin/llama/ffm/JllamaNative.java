@@ -144,6 +144,8 @@ final class JllamaNative {
             downcall("jllama_model_interrupt", FunctionDescriptor.ofVoid(ADDRESS));
     static final MethodHandle MODEL_META = downcall("jllama_model_meta", json(ADDRESS, ADDRESS));
     static final MethodHandle CHAT_COMPLETIONS = downcall("jllama_chat_completions", json(ADDRESS, ADDRESS, ADDRESS));
+    static final MethodHandle TRANSCRIPTIONS =
+            downcall("jllama_transcriptions", json(ADDRESS, ADDRESS, JAVA_LONG, ADDRESS, ADDRESS));
     static final MethodHandle CHAT_COMPLETIONS_STREAM_REQUEST =
             downcall("jllama_chat_completions_stream_request", json(ADDRESS, ADDRESS, ADDRESS));
     static final MethodHandle CHAT_COMPLETIONS_STREAM_RECEIVE =

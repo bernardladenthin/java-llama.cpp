@@ -8,6 +8,7 @@ import java.lang.annotation.Native;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BiConsumer;
@@ -1462,6 +1463,31 @@ public class LlamaModel implements AutoCloseable {
      * @throws net.ladenthin.llama.exception.LlamaException if the model was loaded in embedding mode or inference fails
      */
     public native String handleChatCompletions(String params);
+
+    /**
+     * Transcribes an audio clip (mirrors the {@code /v1/audio/transcriptions} endpoint of llama.cpp's server,
+     * without HTTP): the model's chat template decides the prompt (its ASR preset, e.g. LFM3's "Perform ASR in
+     * German." or Qwen3-ASR's context turn), and the answer is upstream's transcript object, {@code {"type":
+     * "transcript.text.done", "text": ..., "usage": {...}}}. Needs a model loaded with an audio projector
+     * ({@link #supportsAudio()}).
+     *
+     * @param audio the clip's bytes (WAV, MP3 or FLAC)
+     * @param requestJson the route's form fields as a JSON object, {@code null} for none: {@code language},
+     *     {@code prompt} (context such as names or hotwords), {@code response_format} (only {@code "json"}),
+     *     {@code temperature}, {@code max_tokens}, and any chat-completion field; numbers may be JSON numbers or
+     *     strings
+     * @return the transcript object as JSON
+     * @throws NullPointerException if {@code audio} is null
+     * @throws net.ladenthin.llama.exception.InvalidRequestException if the request is refused: empty audio, a
+     *     body that is no JSON object, another {@code response_format} than {@code "json"}, a field that is no
+     *     number
+     * @throws net.ladenthin.llama.exception.LlamaException if the model has no audio input or inference fails
+     */
+    public String handleTranscriptions(byte[] audio, @Nullable String requestJson) {
+        return transcriptionsNative(Objects.requireNonNull(audio, "audio"), requestJson);
+    }
+
+    private native String transcriptionsNative(byte[] audio, @Nullable String requestJson);
 
     native int requestChatCompletion(String params);
 

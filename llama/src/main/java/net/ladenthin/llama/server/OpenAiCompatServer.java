@@ -17,6 +17,7 @@ import com.sun.net.httpserver.Filter;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
+import java.io.ByteArrayOutputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -138,6 +139,9 @@ public final class OpenAiCompatServer implements AutoCloseable {
 
     /** llama.cpp's own speech route, with its sampling fields and a speaker reference. */
     public static final String PATH_TTS = "/tts";
+
+    /** OpenAI's (and llama.cpp's) transcription route: a multipart form with the clip as {@code file}. */
+    public static final String PATH_AUDIO_TRANSCRIPTIONS = "/v1/audio/transcriptions";
 
     /** Anthropic's token count of a {@code /v1/messages} request, without generating. */
     public static final String PATH_MESSAGES_COUNT_TOKENS = "/v1/messages/count_tokens";
@@ -311,6 +315,8 @@ public final class OpenAiCompatServer implements AutoCloseable {
         register(PATH_AUDIO_SPEECH, exchange -> handleSpeech(exchange, SpeechApiSupport::parse));
         register("/audio/speech", exchange -> handleSpeech(exchange, SpeechApiSupport::parse));
         register(PATH_TTS, exchange -> handleSpeech(exchange, SpeechApiSupport::parseTts));
+        register(PATH_AUDIO_TRANSCRIPTIONS, this::handleTranscriptions);
+        register("/audio/transcriptions", this::handleTranscriptions);
         register(PATH_MESSAGES, this::handleAnthropicMessages);
         register("/messages", this::handleAnthropicMessages);
         register(PATH_RESPONSES, this::handleResponses);
@@ -637,6 +643,71 @@ public final class OpenAiCompatServer implements AutoCloseable {
             try (OutputStream os = exchange.getResponseBody()) {
                 os.write(audio);
             }
+        } finally {
+            exchange.close();
+        }
+    }
+
+    /**
+     * OpenAI's (and llama.cpp's) {@code POST /v1/audio/transcriptions}: a {@code multipart/form-data} body with the
+     * clip as the part {@code file} and the other options as text fields, which reach the backend as a JSON object
+     * of strings, as upstream's server builds it. The answer is the backend's transcript object; this server
+     * answers a transcription whole, so a {@code stream} request is refused.
+     */
+    private void handleTranscriptions(HttpExchange exchange) throws IOException {
+        try {
+            if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+                sendError(exchange, HTTP_METHOD_NOT_ALLOWED, ERROR_TYPE_REQUEST, "Only POST is supported");
+                return;
+            }
+            if (!authorized(exchange)) {
+                sendError(exchange, HTTP_UNAUTHORIZED, ERROR_TYPE_AUTHENTICATION, "Missing or invalid API key");
+                return;
+            }
+            final byte[] body;
+            try {
+                body = readRawBody(exchange);
+            } catch (RequestBodyTooLargeException e) {
+                sendError(exchange, HTTP_PAYLOAD_TOO_LARGE, ERROR_TYPE_REQUEST, "Request body too large");
+                return;
+            }
+            final MultipartFormData form;
+            try {
+                form = MultipartFormData.parse(
+                        body, exchange.getRequestHeaders().getFirst(HEADER_CONTENT_TYPE));
+            } catch (IllegalArgumentException e) {
+                sendError(exchange, HTTP_BAD_REQUEST, ERROR_TYPE_REQUEST, message(e));
+                return;
+            }
+            MultipartFormData.FilePart file = form.file("file");
+            if (file == null) {
+                sendError(exchange, HTTP_BAD_REQUEST, ERROR_TYPE_REQUEST, "No input file found for transcription");
+                return;
+            }
+            JsonNode fields = form.fields();
+            if ("true".equals(fields.path("stream").asText())) {
+                sendError(
+                        exchange,
+                        HTTP_BAD_REQUEST,
+                        ERROR_TYPE_REQUEST,
+                        "streaming is not supported for /v1/audio/transcriptions; send \"stream\": false");
+                return;
+            }
+            final String answer;
+            try {
+                answer = backend.transcriptions(file.data(), fields);
+            } catch (IllegalArgumentException | InvalidRequestException e) {
+                sendError(exchange, HTTP_BAD_REQUEST, ERROR_TYPE_REQUEST, message(e));
+                return;
+            } catch (UnsupportedOperationException e) {
+                sendError(exchange, HTTP_NOT_IMPLEMENTED, ERROR_TYPE_NOT_SUPPORTED, message(e));
+                return;
+            } catch (IOException | RuntimeException e) {
+                LOG.warn("transcription failed", e);
+                sendError(exchange, HTTP_SERVER_ERROR, ERROR_TYPE_SERVER, message(e));
+                return;
+            }
+            sendJson(exchange, HTTP_OK, answer);
         } finally {
             exchange.close();
         }
@@ -1327,6 +1398,22 @@ public final class OpenAiCompatServer implements AutoCloseable {
         // of the bearer token matched.
         byte[] presentedBytes = header.substring(BEARER_PREFIX.length()).getBytes(StandardCharsets.UTF_8);
         return MessageDigest.isEqual(expectedBytes, presentedBytes);
+    }
+
+    /** The request body as bytes, at most {@link OpenAiServerConfig#getMaxRequestBodyBytes()} of them. */
+    private byte[] readRawBody(HttpExchange exchange) throws IOException {
+        ReadDeadline deadline = ReadDeadline.start(heartbeatExecutor, config.getReadTimeoutMillis());
+        try (InputStream is = new BoundedInputStream(exchange.getRequestBody(), config.getMaxRequestBodyBytes())) {
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            int n;
+            while ((n = is.read(buffer)) > 0) {
+                bytes.write(buffer, 0, n);
+            }
+            return bytes.toByteArray();
+        } finally {
+            deadline.close();
+        }
     }
 
     private @Nullable JsonNode readBody(HttpExchange exchange) throws IOException {

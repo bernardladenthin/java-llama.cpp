@@ -1782,6 +1782,50 @@ std::string chat_completions(jllama_context *jctx, const std::string &body_text)
     return safe_json_to_str(results_to_json(results));
 }
 
+std::string transcriptions(jllama_context *jctx, const unsigned char *audio, size_t audio_len,
+                           const std::string &body_text) {
+    json body = parse_json_body(body_text);
+    if (!body.is_object()) {
+        throw jllama_invalid_request("a transcription request is a JSON object of the route's form fields");
+    }
+    if (audio_len == 0) {
+        throw jllama_invalid_request("the audio to transcribe is empty");
+    }
+    // upstream reads these fields as the strings of a form (convert_transcriptions_to_chatcmpl); a JSON number or
+    // boolean is taken as its text
+    for (const char *field : {"stream", "max_tokens", "temperature"}) {
+        if (body.contains(field) && !body.at(field).is_string()) {
+            const json value = body.at(field);
+            body[field] = value.is_boolean() ? (value.get<bool>() ? "true" : "false") : value.dump();
+        }
+    }
+    // outside the try: a model that cannot be woken is no fault of the request
+    auto meta = wake_and_get_meta(jctx);
+    if (!meta.has_mtmd || !meta.chat_params.allow_audio) {
+        throw std::runtime_error("The current model does not support audio input.");
+    }
+    std::map<std::string, uploaded_file> in_files;
+    in_files["file"] = uploaded_file{raw_buffer(audio, audio + audio_len), "audio", ""};
+    std::vector<raw_buffer> files;
+    common_chat_session session;
+    json data;
+    try {
+        json chat = convert_transcriptions_to_chatcmpl(body, meta.chat_params.tmpls.get(), in_files, files);
+        data = oaicompat_chat_params_parse(jctx->vocab, chat, meta.chat_params, files, session,
+                                           /* allow_media_marker_parts */ true);
+    } catch (const jllama_invalid_request &) {
+        throw;
+    } catch (const std::exception &e) {
+        // the route's conversion and parse: what they refuse is the request's fault (a field that is no number
+        // is std::invalid_argument from std::stoul / std::stof)
+        throw jllama_invalid_request(std::string(e.what()) + " (a field of the transcription request: "
+                                                             "max_tokens and temperature are numbers)");
+    }
+    auto results = blocking_completion(jctx, data, SERVER_TASK_TYPE_COMPLETION, TASK_RESPONSE_TYPE_OAI_ASR,
+                                       std::move(files), session);
+    return safe_json_to_str(results_to_json(results));
+}
+
 int chat_completions_stream_request(jllama_context *jctx, const std::string &body_text, bool oai_chunks) {
     json body = parse_json_body(body_text);
     std::vector<raw_buffer> files;

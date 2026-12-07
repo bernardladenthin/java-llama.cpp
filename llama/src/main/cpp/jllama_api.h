@@ -250,6 +250,18 @@ JLLAMA_API void jllama_model_interrupt(jllama_model *model);
 JLLAMA_API jllama_status jllama_chat_completions(jllama_model *model, const char *request_json, char **response_json);
 
 /**
+ * A transcription of an audio clip (WAV, MP3 or FLAC bytes), blocking: upstream's /v1/audio/transcriptions
+ * without HTTP. `request_json` (null for none) is the route's form fields as a JSON object -- `language`,
+ * `prompt` (context such as names), `response_format` (only "json"), `temperature`, `max_tokens` and any chat
+ * field; numbers may be JSON numbers or strings. The model's template decides the prompt (its ASR preset).
+ * *response_json is {"type": "transcript.text.done", "text": ..., "usage": {...}} (jllama_string_free).
+ * JLLAMA_STATUS_ERROR for a model without audio input; JLLAMA_STATUS_INVALID_REQUEST for a request the route
+ * refuses, and for empty audio.
+ */
+JLLAMA_API jllama_status jllama_transcriptions(jllama_model *model, const unsigned char *audio, size_t audio_len,
+                                               const char *request_json, char **response_json);
+
+/**
  * Starts a streaming OpenAI chat completion (chat.completion.chunk deltas, whatever the body's
  * `"stream"` says) and returns its task id in *task_id (-1 when the call fails, as for
  * every function below that returns a task id; ids start at 0). Receive with

@@ -72,6 +72,17 @@ class FfmLlamaModelIntegrationTest {
         assertThat(PROGRESS_CALLS.get(), greaterThan(0));
     }
 
+    /** TODO AB8: the transcription binding reaches the engine, which refuses a model that hears nothing. */
+    @Test
+    void aTranscriptionOnAModelWithoutAudioInputIsRefusedAndAnEmptyClipIsTheCallersFault() {
+        byte[] wav = {'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E'};
+        LlamaException noAudio = assertThrows(LlamaException.class, () -> model.transcriptions(wav, null));
+        assertFalse(noAudio instanceof InvalidRequestException, noAudio.toString());
+        assertTrue(noAudio.getMessage().contains("does not support audio input"), noAudio.getMessage());
+        assertThrows(InvalidRequestException.class, () -> model.transcriptions(new byte[0], "{}"));
+        assertThrows(NullPointerException.class, () -> model.transcriptions(null, null));
+    }
+
     @Test
     void metaDescribesTheModel() throws IOException {
         JsonNode meta = JSON.readTree(model.meta());

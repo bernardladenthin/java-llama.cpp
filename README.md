@@ -825,6 +825,18 @@ try (LlamaModel model = new LlamaModel(modelParams)) {
 }
 ```
 
+**Transcription** is llama.cpp's `/v1/audio/transcriptions` without HTTP: `handleTranscriptions(audio, requestJson)`
+lets the model's chat template choose the prompt (its ASR preset: LFM3's "Perform ASR in German.", Qwen3-ASR's
+context turn, a generic instruction otherwise) and answers upstream's transcript object. The request is the
+route's form fields as JSON (`language`, `prompt`, `response_format` `json`, `temperature`, `max_tokens`, any
+chat field), or `null`; the C API's `jllama_transcriptions` and `FfmLlamaModel.transcriptions` are the same call.
+
+```java
+byte[] clip = Files.readAllBytes(Paths.get("speech.wav"));
+String transcript = model.handleTranscriptions(clip, "{\"language\": \"de\", \"max_tokens\": 128}");
+// {"type": "transcript.text.done", "text": "...", "usage": {"input_tokens": ..., "output_tokens": ...}}
+```
+
 `LlamaModel.supportsVision()` / `supportsAudio()` / `supportsVideo()` report which modalities the loaded projector enables.
 `getModelMeta()` adds what llama.cpp derives from it: `supportsChat()` (false only for a
 text-to-speech-only model), `supportsAudioGeneration()` (speech output, the embedded server's
@@ -1255,6 +1267,7 @@ built-in WebUI" below). It serves:
 | `POST /v1/rerank` (requires `--reranking`) | `LlamaModel.handleRerank` (reshaped to `results`/`data` with `usage`; a request with TEI's `texts` is answered as TEI's bare `[{index, score[, text]}]` array, `text` on `return_text`, as upstream; the query and each document are a string or `{"text": string or [strings]}`, as upstream reads them since llama.cpp b11820, and one with an `image` -- which upstream ranks through the projector -- is a `400` rather than its text alone; `NativeServer` serves upstream's route with images) |
 | `POST /infill` | `LlamaModel.handleInfill` (fill-in-the-middle autocomplete) |
 | `POST /v1/audio/speech` | a `SpeechBackend` handed to the server (`new OpenAiCompatServer(model, config, textToSpeech)`; on the command line `--tts-model <gguf> --tts-mmproj <gguf>`): `input`, `voice`, `lang`, `response_format` `wav` / `pcm`, and every field of `/tts` (`speed` and `loudness` included, b12431); `501` without one |
+| `POST /v1/audio/transcriptions` | a model that hears (an audio `--mmproj`): a `multipart/form-data` body with the clip as `file` and the text fields `language`, `prompt`, `response_format` (`json`), `temperature`, `max_tokens`; the answer is llama.cpp's transcript object (`LlamaModel.handleTranscriptions`). `stream` is refused, `501` for a model without audio input |
 | `POST /tts` | the same `SpeechBackend`, with llama.cpp's own fields: `input` / `prompt`, `voice`, `lang`, `speaker_ref_b64`, `n_predict`, `top_k`, `seed`, `temperature`, `response_format` `wav` / `pcm` (float) / `pcm16`; `stream` is refused |
 | `GET /v1/models` | the configured model id |
 | `GET /metrics` | native server and per-slot token/cache counters (JSON) |

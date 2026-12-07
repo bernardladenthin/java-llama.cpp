@@ -455,6 +455,18 @@ jllama_status jllama_chat_completions(jllama_model *model, const char *request_j
     });
 }
 
+jllama_status jllama_transcriptions(jllama_model *model, const unsigned char *audio, size_t audio_len,
+                                    const char *request_json, char **response_json) {
+    if (audio == nullptr || response_json == nullptr) {
+        return fail(JLLAMA_STATUS_INVALID_ARGUMENT, "audio and response_json must not be null");
+    }
+    *response_json = nullptr;
+    return guarded(model, __func__, [&](jllama_context *jctx) {
+        *response_json = copy_out(
+            jllama::engine::transcriptions(jctx, audio, audio_len, request_json == nullptr ? "{}" : request_json));
+    });
+}
+
 jllama_status jllama_chat_completions_stream_request(jllama_model *model, const char *request_json, int *task_id) {
     if (request_json == nullptr || task_id == nullptr) {
         return fail(JLLAMA_STATUS_INVALID_ARGUMENT, "request_json and task_id must not be null");
