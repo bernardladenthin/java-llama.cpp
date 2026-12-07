@@ -27409,6 +27409,52 @@ TEST(CApiChatTokens, ANamedToolChoiceHoldsForASpecializedParser) {
     EXPECT_EQ(called(named("get")), "get");
     EXPECT_EQ(called(allowed("set")), "set");
     EXPECT_EQ(called(allowed("get")), "get");
+    // the same through the stream (TODO CT8, coverage): the names of the delta.tool_calls are the named tool's
+    const auto streamed = [&](const json &tool_choice) {
+        const json request = {{"messages", json::array({json{{"role", "user"}, {"content", "Hi"}}})},
+                              {"tools", json::array({flag_tool("set"), flag_tool("get")})},
+                              {"tool_choice", tool_choice},
+                              {"reasoning_format", "none"},
+                              {"temperature", 0},
+                              {"n_predict", 200},
+                              {"logit_bias", json::array({json::array({tool_call, 100}), json::array({tool_close, 50}),
+                                                          json::array({eos, 100})})}};
+        int task = -1;
+        EXPECT_EQ(jllama_chat_completions_stream_request(model, request.dump().c_str(), &task), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        std::set<std::string> names;
+        std::string current;
+        for (bool stop = false; !stop && task >= 0;) {
+            Owned envelope;
+            if (jllama_chat_completions_stream_receive(model, task, &envelope.s, &stop) != JLLAMA_STATUS_OK) {
+                return std::string("receive failed: ") + jllama_last_error();
+            }
+            const json parsed = json::parse(envelope.str());
+            for (const json &chunk : parsed.at("data")) {
+                const json &c = chunk.at("choices").at(0);
+                if (!c.contains("delta") || !c.at("delta").contains("tool_calls")) {
+                    continue;
+                }
+                for (const json &delta : c.at("delta").at("tool_calls")) {
+                    if (delta.contains("id") && !current.empty()) {
+                        names.insert(current);
+                        current.clear();
+                    }
+                    if (delta.contains("function") && delta.at("function").contains("name") &&
+                        delta.at("function").at("name").is_string()) {
+                        current += delta.at("function").at("name").get<std::string>();
+                    }
+                }
+            }
+        }
+        if (!current.empty()) {
+            names.insert(current);
+        }
+        return names.size() == 1 ? *names.begin() : std::to_string(names.size()) + " names";
+    };
+    EXPECT_EQ(streamed(named("set")), "set");
+    EXPECT_EQ(streamed(named("get")), "get");
+    EXPECT_EQ(streamed(allowed("get")), "get");
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
