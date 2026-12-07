@@ -2475,7 +2475,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   GGUF, which also means that llama.cpp's memory fit no longer lowers an automatic context) and makes it
   the batch and the micro-batch a caller leaves unset -- what upstream's own example runs (`-c 512 -b 512
   -ub 512`). That needs memory in proportion to the context squared; a smaller `nUbatch` needs less and
-  leaves the two projections as they were. The token embedding is still not trained: llama.cpp leaves
+  leaves the two projections as they were. **An `nCtx` of 0 on a model trained for a long context is one
+  step of the whole context** -- 32768 tokens for a model of 32768 positions, where 6.0.0 trained in windows
+  of 512 --; the trainer names such a run in a warning before it loads the model, above 4096 tokens (TODO
+  DL8, `CApiTrainer.AnAutomaticContextOfManyTokensIsNamedInAWarning`, red before). Name an `nCtx` to train
+  in windows of that size. The token embedding is still not trained: llama.cpp leaves
   it out on purpose (TODO.md; the disabled `CApi.DISABLED_FinetuneTrainsEveryWeightIncludingTheTokenEmbedding`
   checks it on demand).
 - **A fine-tuning batch that does not divide the context is refused instead of ending the process.**

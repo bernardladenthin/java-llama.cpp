@@ -8,6 +8,7 @@
 #include "ggml-opt.h"
 #include "gguf.h"
 #include "llama.h"
+#include "log.h"
 #include "gguf_file_check.hpp"
 #include "output_file.hpp"
 #include "rpc_support.hpp"
@@ -181,6 +182,14 @@ bool finetune(const finetune_config &cfg, std::string &err) {
         return false;
     }
     common_params params = build_train_params(cfg, cfg.n_ctx > 0 ? 0 : gguf_context_length(cfg.model_path));
+    // n_ctx 0 is the model's trained context, and the whole context is one micro-batch (K and V are trained
+    // only then): a model trained on 32768 positions is one step of 32768 tokens, with memory in proportion
+    // to its square, where 6.0.0 trained in windows of 512. Said before anything is loaded (TODO DL8).
+    if (cfg.n_ctx <= 0 && params.n_ctx > AUTOMATIC_CONTEXT_WARNING_TOKENS) {
+        LOG_WRN("fine-tuning with n_ctx 0 trains in one step of %d tokens, the model's trained context: memory grows "
+                "with its square; a smaller n_ctx trains in windows of that many tokens\n",
+                params.n_ctx);
+    }
 
     // The corpus is either read from a file or supplied inline.
     if (!cfg.training_file.empty()) { // training_config_refusal: one of the two, not both

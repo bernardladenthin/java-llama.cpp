@@ -22666,6 +22666,41 @@ TEST(CApiTrainer, AModelWithAFusedQkvWeightTrainsItsProjections) {
     std::filesystem::remove(model, ec);
 }
 
+// An automatic context (n_ctx 0) is the model's trained context, and the trainer makes it one micro-batch so
+// that K and V are trained: memory in proportion to its square. A model trained on 32768 positions is one
+// step of 32768 tokens, where 6.0.0 trained in windows of 512 (TODO DL8). Such a run is named in a warning
+// before anything is loaded; a context the caller names, or a short automatic one, is not.
+TEST(CApiTrainer, AnAutomaticContextOfManyTokensIsNamedInAWarning) {
+    tiny_model_spec spec;
+    spec.n_ctx_train = 8192;
+    const std::string long_model = write_tiny_llama_gguf(spec);
+    const std::string short_model = write_tiny_llama_gguf(tiny_model_spec());
+    ASSERT_FALSE(long_model.empty());
+    ASSERT_FALSE(short_model.empty());
+    // an output in a directory that does not exist: the run is refused before the model is loaded
+    const std::string output = (std::filesystem::temp_directory_path() /
+                                ("jllama-no-such-dir-" + std::to_string(std::random_device{}())) / "out.gguf")
+                                   .string();
+    const auto run = [&](const std::string &model, int n_ctx) {
+        LogCapture capture;
+        json config = {{"model_path", model}, {"training_text", "some text to train on"}, {"output_path", output}};
+        if (n_ctx > 0) {
+            config["n_ctx"] = n_ctx;
+        }
+        EXPECT_NE(jllama_finetune(config.dump().c_str()), JLLAMA_STATUS_OK);
+        EXPECT_NE(std::string(jllama_last_error()).find("cannot write the output file"), std::string::npos)
+            << jllama_last_error();
+        capture.drain();
+        return capture.count("trains in one step of");
+    };
+    EXPECT_EQ(run(long_model, 0), 1) << "an automatic context of 8192 tokens";
+    EXPECT_EQ(run(long_model, 512), 0) << "a context the caller named";
+    EXPECT_EQ(run(short_model, 0), 0) << "an automatic context of 256 tokens";
+    std::error_code ec;
+    std::filesystem::remove(long_model, ec);
+    std::filesystem::remove(short_model, ec);
+}
+
 TEST(CApiTrainer, AnEncoderIsRefusedAndTheProcessGoesOn) {
     // patches/0050: an encoder keeps no memory (create_memory returns none for BERT), which opt_epoch_iter
     // dereferenced at its first step -- a segmentation fault
