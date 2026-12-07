@@ -236,4 +236,42 @@ public class OSInfoTest {
                 "/usr/lib/x86_64-linux-gnu/libc.so.6",
                 "")));
     }
+
+    /**
+     * Whether this is Termux cannot change while the JVM runs, and every {@link OSInfo#isAndroid()} call
+     * started {@code uname -o} again -- the loader, every {@code NativeServer} and the folder lookup each
+     * spawned a process (TODO Ld13). The answer is kept per process runner.
+     */
+    @Test
+    void theTermuxProbeRunsUnameOnceForAProcessRunner() {
+        ProcessRunner original = OSInfo.processRunner;
+        java.util.concurrent.atomic.AtomicInteger unameO = new java.util.concurrent.atomic.AtomicInteger();
+        try {
+            OSInfo.processRunner = new ProcessRunner() {
+                @Override
+                String runAndWaitFor(String command) {
+                    if ("uname -o".equals(command)) {
+                        unameO.incrementAndGet();
+                        return "Android\n";
+                    }
+                    return "x86_64\n";
+                }
+            };
+            assertTrue(OSInfo.isAndroidTermux());
+            assertTrue(OSInfo.isAndroidTermux());
+            assertTrue(OSInfo.isAndroidTermux());
+            assertEquals(1, unameO.get());
+            OSInfo.processRunner = new ProcessRunner() {
+                @Override
+                String runAndWaitFor(String command) {
+                    unameO.incrementAndGet();
+                    return "GNU/Linux\n";
+                }
+            };
+            assertFalse(OSInfo.isAndroidTermux(), "another process runner asks again");
+            assertEquals(2, unameO.get());
+        } finally {
+            OSInfo.processRunner = original;
+        }
+    }
 }

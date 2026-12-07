@@ -341,6 +341,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   Tests now feed every enum value to llama.cpp's parser and run it against a model.
 
 ### Changed
+- **`OSInfo.isAndroid()` starts `uname -o` once** (TODO Ld13): whether this is Termux cannot change while the
+  JVM runs, and every call -- the loader, every `NativeServer`, the natives folder lookup -- spawned the
+  process again; the answer is kept per process runner.
 - **The C++ suite runs under AddressSanitizer and LeakSanitizer in CI** (TODO ME4): the new job
   `test-cpp-linux-x86_64-asan` builds the static test build, llama.cpp included, with `-fsanitize=address`
   and runs `ctest` with leak detection; a memory error or a leak fails it. ggml-rpc's two process-lifetime
