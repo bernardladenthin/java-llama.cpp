@@ -951,6 +951,57 @@ public class LlamaLoaderTest {
         assertFalse(Files.exists(stale), "the stale directory stayed");
     }
 
+    /**
+     * A stale directory of another build that a JVM holds in use is not swept (TODO Ld6). The sweep decides
+     * by the directory's age, and a JVM of that build that starts right after the age was read touches the
+     * directory and extracts into it -- the sweep deleted its files under it. A JVM holds a shared lock on
+     * the directory's {@link LlamaLoader#IN_USE_LOCK} from before its first file, and the sweep deletes only
+     * what it can lock exclusively. Held here by this JVM, which the sweep's lock attempt sees as well.
+     */
+    @Test
+    public void aStaleDirectoryAJvmHoldsInUseIsNotSwept(@TempDir Path dir) throws IOException {
+        Path stale = Files.createDirectory(dir.resolve(LlamaLoader.BACKEND_TEMP_DIR_PREFIX + "cpu-ffff-0004"));
+        Files.write(stale.resolve("libjllama.so"), new byte[] {1});
+        Instant now = Instant.now();
+        try (java.nio.channels.FileChannel held = java.nio.channels.FileChannel.open(
+                        stale.resolve(LlamaLoader.IN_USE_LOCK),
+                        java.nio.file.StandardOpenOption.CREATE,
+                        java.nio.file.StandardOpenOption.READ,
+                        java.nio.file.StandardOpenOption.WRITE);
+                java.nio.channels.FileLock lock = held.lock(0, Long.MAX_VALUE, true)) {
+            Files.setLastModifiedTime(
+                    stale,
+                    FileTime.from(now.minus(LlamaLoader.STALE_EXTRACTION_AGE).minusSeconds(1)));
+            assertTrue(lock.isValid());
+            LlamaLoader.sweep(dir, Collections.<String>emptySet(), now);
+            assertTrue(Files.exists(stale.resolve("libjllama.so")), "the sweep deleted a directory in use");
+        }
+        // released: nothing holds it, so it goes, its lock file with it
+        LlamaLoader.sweep(dir, Collections.<String>emptySet(), now);
+        assertFalse(Files.exists(stale), "the stale directory stayed after it was released");
+    }
+
+    @Test
+    public void holdingADirectoryInUseLocksItForThisJvm(@TempDir Path dir) throws IOException {
+        Path own = Files.createDirectory(dir.resolve(LlamaLoader.BACKEND_TEMP_DIR_PREFIX + "cpu-ffff-0005"));
+        try {
+            LlamaLoader.holdInUse(own);
+            assertTrue(LlamaLoader.isHeldInUse(own), "the lock was not taken");
+            LlamaLoader.holdInUse(own); // a second hold of the same directory is the first one
+            assertTrue(LlamaLoader.isHeldInUse(own));
+            Files.setLastModifiedTime(
+                    own,
+                    FileTime.from(Instant.now()
+                            .minus(LlamaLoader.STALE_EXTRACTION_AGE)
+                            .minusSeconds(1)));
+            LlamaLoader.sweep(dir, Collections.<String>emptySet(), Instant.now());
+            assertTrue(Files.isDirectory(own), "the sweep deleted the directory this JVM holds");
+            assertTrue(Files.exists(own.resolve(LlamaLoader.IN_USE_LOCK)));
+        } finally {
+            LlamaLoader.releaseInUseForTesting(own);
+        }
+    }
+
     @Test
     public void extractionDirectoriesOfThisClasspathNameTheLibraryWithItsModules() {
         String archProp = LlamaSystemProperties.PREFIX + ".osinfo.architecture";

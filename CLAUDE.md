@@ -292,9 +292,14 @@ measurements behind the Windows step are in `docs/handover/local-agent-report-b1
   differs, atomically -- does the rest, so a second start copies nothing (18 files, ~1 s with an
   on-access scanner on Windows, on every JVM start before; the same for every surefire fork). What
   `cleanup()` removes: the flat files of the pre-6.0.0 layout, and the directory of a build that is
-  **not** on this classpath once it is older than `STALE_EXTRACTION_AGE` (10 min) -- a start touches
-  its directory's mtime before extracting, so a JVM that is still starting from a directory is never
-  swept; every delete is best-effort, and a DLL a running JVM holds is locked on Windows and stays
+  **not** on this classpath once it is older than `STALE_EXTRACTION_AGE` (10 min) and no JVM holds it
+  in use -- a start takes a shared lock on the directory's `jllama-in-use.lock` before its first file
+  and keeps it for its life (`holdInUse`), and the sweep deletes only a directory whose lock file it can
+  lock exclusively, its entries first and the lock file last (since 2026-12-07, TODO Ld6: the sweep read
+  the age, and a JVM of that build that started right after touched the directory and extracted into it
+  while the sweep deleted its files; a directory without the file, from a JVM before it, is decided by
+  its age as before); a start also touches its directory's mtime before extracting; every delete is
+  best-effort, and a DLL a running JVM holds is locked on Windows and stays
   (the modules ggml scored and unloaded are not, and may go -- that JVM no longer needs them, and
   the next start of its build re-extracts exactly the missing ones). The `<name>.<digits>.tmp` a JVM that died
   mid-copy left in a kept directory goes when a start prepares the directory, once it is

@@ -1596,6 +1596,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **The natives extraction directory of a starting JVM is not swept from under it** (TODO Ld6): a start
+  removes the extraction directories of other builds once they are ten minutes old, and a JVM of such a
+  build that started right after the age was read touched the directory and extracted into it while the
+  sweep deleted its files. A JVM holds a shared lock on `jllama-in-use.lock` in its directory for its life
+  now, and the sweep deletes only a directory it can lock exclusively.
 - **A video longer than the context is not decoded to its end** (TODO MM7): mtmd keeps every frame a
   video decoder of the application hands over until the prompt is tokenized, and only then is the prompt
   compared with the context, so an hour of video was decoded and held before it was refused. The stream

@@ -142,9 +142,12 @@ public class BackendLoadTest {
                 "loadable dummy backend libraries are built for x86-64 only");
     }
 
+    /** What the loader extracted into {@code dir}: its entries without the lock file of the JVM using it. */
     private static Set<String> names(Path dir) throws IOException {
         try (Stream<Path> entries = Files.list(dir)) {
-            return entries.map(p -> p.getFileName().toString()).collect(Collectors.toSet());
+            return entries.map(p -> p.getFileName().toString())
+                    .filter(name -> !LlamaLoader.IN_USE_LOCK.equals(name))
+                    .collect(Collectors.toSet());
         }
     }
 
