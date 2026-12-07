@@ -20075,6 +20075,50 @@ TEST_F(CApiStructured, AResponseFormatNextToToolsIsRefused) {
     EXPECT_TRUE(is_yes_or_no(content)) << content;
 }
 
+// A boolean JSON schema (JSON Schema 2020-12: true admits every value, false none), which the grammar
+// converter reads since b12729 (#32908), on the chat path: true is the empty schema there, i.e. any
+// object (upstream's reading of an absent or empty schema on that path), and false is the caller's
+// fault. Before patches/0083 a json_schema true failed every chat request ("Failed to initialize
+// samplers: std::exception": the converter's grammar of any value did not start with the generation
+// prompt the sampler feeds it), and a response_format whose schema was a boolean was dropped, the
+// answer unconstrained -- false included.
+TEST_F(CApiStructured, ABooleanSchemaIsAnyObjectOrTheCallersFaultOnTheChatPath) {
+    const auto starts_an_object = [](const std::string &content) {
+        const size_t first = content.find_first_not_of(" \t\n");
+        return first != std::string::npos && content[first] == '{';
+    };
+    // unconstrained, the random model does not happen to start an object
+    EXPECT_FALSE(starts_an_object(chat_content(model_, "")));
+    for (const char *format : {R"(,"json_schema":true)", R"(,"response_format":{"type":"json_schema","schema":true})",
+                               R"(,"response_format":{"type":"json_schema","json_schema":{"name":"a","schema":true}})",
+                               R"(,"response_format":{"type":"json_object","schema":true})"}) {
+        const std::string content = chat_content(model_, format);
+        EXPECT_TRUE(starts_an_object(content)) << format << ": " << content;
+    }
+    for (const char *format :
+         {R"(,"json_schema":false)", R"(,"response_format":{"type":"json_schema","schema":false})",
+          R"(,"response_format":{"type":"json_schema","json_schema":{"name":"a","schema":false}})"}) {
+        Owned response;
+        const std::string request =
+            std::string(R"({"messages":[{"role":"user","content":"Answer."}],"max_tokens":8)") + format + "}";
+        EXPECT_EQ(jllama_chat_completions(model_, request.c_str(), &response.s), JLLAMA_STATUS_INVALID_REQUEST)
+            << format << ": " << (response.s != nullptr ? response.str() : std::string());
+        EXPECT_NE(std::string(jllama_last_error()).find("false schema is not supported"), std::string::npos)
+            << format << ": " << jllama_last_error();
+    }
+    // the raw path read both through the converter already: true is any value, false is refused
+    Owned raw;
+    ASSERT_EQ(
+        jllama_completions(model_, R"({"prompt":"Answer.","temperature":0,"n_predict":8,"json_schema":true})", &raw.s),
+        JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    Owned refused;
+    EXPECT_EQ(jllama_completions(model_, R"({"prompt":"Answer.","n_predict":8,"json_schema":false})", &refused.s),
+              JLLAMA_STATUS_INVALID_REQUEST);
+    // and the model answers after the refusals
+    EXPECT_TRUE(is_yes_or_no(chat_content(model_, YES_NO_NESTED)));
+}
+
 TEST(CApiStructuredSentencePiece, ASchemaHoldsTheChatAnswerOfAVocabularyThatJoinsTheSpacePrefixWithACharacter) {
     // patches/0059: the grammar of a response_format starts with the template's generation prompt, which
     // common_sampler_init feeds it as tokens. A SentencePiece vocabulary tokenizes that prompt with its

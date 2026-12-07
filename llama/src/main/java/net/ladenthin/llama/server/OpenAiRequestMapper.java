@@ -289,7 +289,8 @@ final class OpenAiRequestMapper {
             params = params.withGrammar(grammar.asText());
         }
         JsonNode jsonSchema = request.path("json_schema");
-        if (jsonSchema.isObject()) {
+        // a boolean schema (JSON Schema 2020-12) too: true is any object on the chat path, false refused
+        if (jsonSchema.isObject() || jsonSchema.isBoolean()) {
             params = params.withJsonSchema(jsonSchema.toString());
         }
         return applyLlamaCppRequestFields(params, request);

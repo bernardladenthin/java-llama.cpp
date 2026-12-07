@@ -1550,6 +1550,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A boolean JSON schema on the chat path** (`patches/0083`): `"json_schema": true` and a
+  `response_format` whose schema is `true` hold the chat answer to an object, as `{}` does there, and
+  `false` is an invalid request (the converter's "false schema is not supported"). Both were passed on
+  to chat parsers that read only an object schema, so the answer was unconstrained -- `false`
+  included. `OpenAiCompatServer` forwards a boolean `json_schema` instead of dropping it (TODO UP1).
+  `CApiStructured.ABooleanSchemaIsAnyObjectOrTheCallersFaultOnTheChatPath`,
+  `OpenAiRequestMapperTest#aBooleanJsonSchemaReachesTheMappedRequest`.
 - **Windows: `--log-prompts-dir` outside ASCII.** The option created its directory and the embedded
   server's HTTP routes wrote each prompt into it through narrow strings, which MSVC reads in the active
   code page inside `java.exe`, and the message of a failed write turned the path back into the code page

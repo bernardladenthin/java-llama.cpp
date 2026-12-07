@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**70 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**71 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -92,6 +92,7 @@ match a binary to this page.
 | 0080 | [`0080-ggml-the-gradient-of-a-broadcast-second-source-of-sub-and-div-is-summed-back.patch`](#0080-ggml-the-gradient-of-a-broadcast-second-source-of-sub-and-div-is-summed-backpatch) | ggml : the gradient of a broadcast second source of SUB and DIV is summed back to its shape | 1 | 2 |
 | 0081 | [`0081-common-a-log-sink-swap-loses-no-line.patch`](#0081-common-a-log-sink-swap-loses-no-linepatch) | common : a log sink swap loses no line | 2 | 13 |
 | 0082 | [`0082-common-a-draft-for-another-target-is-refused-and-not-aborted-on.patch`](#0082-common-a-draft-for-another-target-is-refused-and-not-aborted-onpatch) | common : a draft for another target is refused and not aborted on | 1 | 2 |
+| 0083 | [`0083-server-a-boolean-json-schema-is-read-on-the-chat-path.patch`](#0083-server-a-boolean-json-schema-is-read-on-the-chat-pathpatch) | server : a boolean JSON schema is read on the chat path | 1 | 1 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -3040,4 +3041,31 @@ id beyond the target is an error before set-up, drop the patch.
  
          n_embd_tgt    = llama_model_n_embd(model_tgt);
          n_embd_dec    = llama_model_n_embd(model_dft);
+```
+
+## 0083-server-a-boolean-json-schema-is-read-on-the-chat-path.patch
+
+**Files (1):** `tools/server/server-common.cpp`
+
+The patch's own header, verbatim:
+
+```text
+server : a boolean JSON schema is read on the chat path
+
+A JSON schema may be a boolean (JSON Schema 2020-12): true admits every value, false none. The grammar
+converter reads both since b12729 (#32908), so the raw path (json_schema of /completion) takes true as
+any value and refuses false. The chat path did not: oaicompat_chat_params_parse() passed a boolean on
+as the request's schema, which the chat parsers read only when it is an object, so json_schema true or
+false, and a response_format whose schema is a boolean, left the answer unconstrained -- false
+included, which no answer satisfies.
+
+true is now the empty schema, which the next lines turn into any object (upstream's reading of an
+absent or empty schema on this path), and false is refused with the converter's own message, which the
+request paths answer as an invalid request.
+
+Guard: CApiStructured.ABooleanSchemaIsAnyObjectOrTheCallersFaultOnTheChatPath (true, in json_schema and
+in three shapes of response_format, starts an object; false in three is refused; red without the patch).
+
+Drop-check: read the json_schema block of oaicompat_chat_params_parse() in
+tools/server/server-common.cpp -- once a boolean schema is read there, drop the patch.
 ```

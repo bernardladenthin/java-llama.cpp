@@ -708,6 +708,18 @@ public class OpenAiRequestMapperTest {
     }
 
     @Test
+    public void aBooleanJsonSchemaReachesTheMappedRequest() throws IOException {
+        // A JSON schema may be a boolean (JSON Schema 2020-12): true is any object on the chat path, false
+        // is refused there (patches/0083). The mapper dropped both, so false answered unconstrained.
+        for (boolean value : new boolean[] {true, false}) {
+            JsonNode out = mapAndSerialize(
+                    "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"json_schema\":" + value + "}");
+            assertThat(out.path("json_schema").isBoolean(), is(true));
+            assertThat(out.path("json_schema").asBoolean(), is(value));
+        }
+    }
+
+    @Test
     public void jsonSchemaAndGrammarAreBothForwardedSoUpstreamCanRefuseThePair() throws IOException {
         // upstream's chat parser answers a body carrying both with 400 "Cannot use both json_schema and
         // grammar" (server-common.cpp, b11639); dropping the schema here answered 200 without it.
