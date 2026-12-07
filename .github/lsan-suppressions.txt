@@ -9,6 +9,8 @@
 #
 # ggml-rpc: the registrations of ggml_backend_rpc_add_server (reg_map) and the buffer types of
 # ggml_backend_rpc_buffer_type (buft_map); ggml's backend registry has no unregister, so an RPC
-# server's registration lives as long as the process (see "RPC backend" in CLAUDE.md).
-leak:ggml_backend_rpc_add_server
-leak:ggml_backend_rpc_buffer_type
+# server's registration lives as long as the process (see "RPC backend" in CLAUDE.md). Anchored: a pattern
+# matches a substring of any frame's function, and ggml_backend_rpc_buffer_type alone also matched
+# ggml_backend_rpc_buffer_type_alloc_buffer -- an RPC buffer a test or the library failed to free.
+leak:^ggml_backend_rpc_add_server$
+leak:^ggml_backend_rpc_buffer_type$
