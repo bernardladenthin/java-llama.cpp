@@ -6906,6 +6906,128 @@ TEST(CApiZaya1, TwoSlotsAtOnceAnswerAsEachAlone) {
     std::filesystem::remove(path, ignored);
 }
 
+// RWKV7 (tiny_model_spec::rwkv7): no attention, a WKV state and two token-shift rows per layer and sequence. Since
+// b12872 (#30139) the recurrent cache's rows are read through views instead of copies, and a graph is reused
+// while its sequences keep their cells. The generator wrote no RWKV model until 2026-12-07 (TODO UP7).
+TEST(CApiRwkv7, AnRwkv7ModelAnswersTheSameOverItsCachedPromptAndFromARestoredSlot) {
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::rwkv7("jllama-c-api-rwkv7"));
+    ASSERT_FALSE(path.empty());
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / ("jllama-slots-rwkv7-" + std::to_string(std::random_device{}()));
+    ASSERT_TRUE(std::filesystem::create_directories(dir));
+    // --cache-ram 0: the slot file is the only other source of the state
+    jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string(), "--cache-ram", "0", "-np", "1"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    Owned meta;
+    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(json::parse(meta.str()).at("architecture").get<std::string>(), "rwkv7") << meta.str();
+    const auto answer = [model]() {
+        Owned completion;
+        const std::string request = R"({"prompt":"Hello there","temperature":0,"n_predict":16,"n_probs":2})";
+        EXPECT_EQ(jllama_completions(model, request.c_str(), &completion.s), JLLAMA_STATUS_OK) << jllama_last_error();
+        return completion.s != nullptr ? json::parse(completion.str()) : json::object();
+    };
+    const auto timing = [](const json &response, const char *key) { return response.at("timings").at(key).get<int>(); };
+    const json first = answer();
+    EXPECT_FALSE(first.at("content").get<std::string>().empty());
+    const json second = answer();
+    const json third = answer();
+    EXPECT_GT(timing(second, "cache_n"), 0) << second.dump();
+    EXPECT_EQ(timing(third, "cache_n"), timing(second, "cache_n")) << third.dump();
+    EXPECT_EQ(second.at("content"), third.at("content")); // both over the cached prompt
+
+    Owned saved;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "rwkv7.bin", &saved.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    Owned erased;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 0, nullptr, &erased.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    Owned restored;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "rwkv7.bin", &restored.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(json::parse(restored.str()).at("n_read").get<size_t>(),
+              json::parse(saved.str()).at("n_written").get<size_t>());
+    const json after_restore = answer();
+    EXPECT_EQ(timing(after_restore, "cache_n"), timing(third, "cache_n")) << after_restore.dump();
+    EXPECT_EQ(timing(after_restore, "prompt_n"), timing(third, "prompt_n")) << after_restore.dump();
+    expect_same_greedy_answer(third, after_restore);
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove_all(dir, ignored);
+}
+
+TEST(CApiRwkv7, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
+    // Whole, the token shift reads the previous position from the batch; one token at a time (-ub 1) from the
+    // state the step before left, and the WKV state carries over between the steps. The same computation.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::rwkv7("jllama-c-api-rwkv7-ubatch"));
+    ASSERT_FALSE(path.empty());
+    const json request = {{"prompt", "Yellow paint, how are you"},
+                          {"n_predict", 6},
+                          {"temperature", 0},
+                          {"n_probs", 3},
+                          {"ignore_eos", true},
+                          {"cache_prompt", false}};
+    std::vector<json> answers;
+    for (const std::vector<std::string> extra : {std::vector<std::string>{}, std::vector<std::string>{"-ub", "1"}}) {
+        jllama_model *model = load_tiny(path, extra);
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        Owned response;
+        ASSERT_EQ(jllama_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        answers.push_back(json::parse(response.str()));
+        jllama_model_free(model);
+    }
+    expect_same_greedy_answer(answers[0], answers[1]);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiRwkv7, TwoSlotsAtOnceAnswerAsEachAlone) {
+    // Two sequences in one batch, each with its own WKV state and token-shift rows; a state read from or written to
+    // the other sequence's cell changes the probabilities of an answer.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::rwkv7("jllama-c-api-rwkv7-slots"));
+    ASSERT_FALSE(path.empty());
+    // the state forgets fast in a random RWKV7, so the prompts end differently
+    const std::vector<std::string> prompts = {"Hello there, how are you", "Yellow paint is drying"};
+    const auto request = [](const std::string &prompt) {
+        return json{{"prompt", prompt}, {"n_predict", 4},     {"temperature", 0},
+                    {"n_probs", 3},     {"ignore_eos", true}, {"cache_prompt", false}}
+            .dump();
+    };
+    std::vector<json> alone;
+    {
+        jllama_model *model = load_tiny(path, {"-c", "128"});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        for (const std::string &prompt : prompts) {
+            Owned response;
+            ASSERT_EQ(jllama_completions(model, request(prompt).c_str(), &response.s), JLLAMA_STATUS_OK)
+                << jllama_last_error();
+            alone.push_back(json::parse(response.str()));
+        }
+        jllama_model_free(model);
+    }
+    EXPECT_GT(largest_logprob_difference(alone[0], alone[1]), 1e-3)
+        << "the two prompts are answered with the same probabilities";
+    jllama_model *model = load_tiny(path, {"-c", "128", "-np", "2"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    std::vector<std::string> requests;
+    for (const std::string &prompt : prompts) {
+        requests.push_back(request(prompt));
+    }
+    std::vector<Owned> together;
+    std::vector<jllama_status> status;
+    EXPECT_TRUE(run_at_once(model, requests, together, status)) << "the requests never shared a decode";
+    for (size_t p = 0; p < prompts.size(); ++p) {
+        ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p;
+        SCOPED_TRACE("prompt " + std::to_string(p));
+        expect_same_greedy_answer(alone[p], json::parse(together[p].str()));
+    }
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 // MiniCPM5 MoE (b12847, #32644): llama attention whose output is gated by sigmoid(attn_gate x) before the output
 // projection, a leading dense block and experts behind a sigmoid router with a selection bias and a shared expert.
 // Apertus (write_tiny_llama_gguf with tiny_model_spec::apertus): the llama decoder with q/k norms and an
