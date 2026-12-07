@@ -1571,6 +1571,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **Out-of-memory paths of the C API release what they hold** (TODO ME5): `jllama_tts_voices` and
+  `jllama_rpc_server_devices` freed nothing when a name could not be copied part way; a load with a video
+  decoder owed the host's `release` and lost it when its wrapper could not be allocated; a stream the
+  host's `open` returned stayed open when its wrapper could not be; and `jllama_rpc_server_serve` let a
+  `std::bad_alloc` of its bookkeeping out of the C function. No test: the paths need a failing allocator.
 - **A quantization racing the first load no longer sends llama's lines past common_log** (TODO DL10): the
   logger install of a quantization (and since DL2 of text to speech, the trainer and imatrix) read the
   logger that was set and stored it as its target under a lock of its own; a first load on another thread

@@ -42,6 +42,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <thread>
 
@@ -494,7 +495,13 @@ struct video_decoder_host {
             info->fps = fps;
             info->n_frames = n_frames;
             info->duration = duration;
-            return new opened{host, state};
+            // nothrow: the stream is the host's to close, and a std::bad_alloc would unwind through mtmd
+            // with it open (TODO ME5)
+            auto *wrapped = new (std::nothrow) opened{host, state};
+            if (wrapped == nullptr) {
+                host->fns.close(state);
+            }
+            return wrapped;
         };
         if (fns.start != nullptr) {
             mtmd.start = [](void *state, uint32_t width, uint32_t height, float fps, bool *fps_picked) -> bool {

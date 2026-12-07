@@ -438,7 +438,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [x] **ME2** bug medium: failed TTS load leaks the whole engine when the backbone's chat template does not parse (raw new at tts_engine.cpp:50; common_chat_templates_init throws), error "std::exception" (sliced rethrow). Measured ~12 MB per attempt. unique_ptr + wrap the template error.
 - [x] **ME3** (=SEC1) imatrix merge sums % counts crash.
 - [ ] **ME4** test-gap: no sanitizer/leak job; test-side leaks reusing one Owned (CApiStatic.JsonSchemaToGrammarNeedsNoModel, AnAllOfOverNumbers...).
-- [ ] **ME5** nit: OOM ownership gaps: jllama_tts_voices / jllama_rpc_server_devices copy_out partial; api_video_decoder before the host (release not exactly once on bad_alloc); new opened{} in the open callback; rpc_serving_scope outside the try (jllama_api.cpp:838) -> terminate.
 
 #### CC -- Cross-cutting concurrency (agent 29)
 

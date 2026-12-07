@@ -38,6 +38,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <new>
 #include <vector>
 
 #ifndef JLLAMA_VERSION_STRING
@@ -105,6 +106,10 @@ std::vector<std::string> to_strings(int argc, const char *const *argv) {
     return args;
 }
 
+// A caller-owned array of caller-owned copies (jllama_strings_free releases it), or a std::bad_alloc that
+// leaves nothing allocated: a copy that failed part way left the copies before it (TODO ME5).
+char **copy_out_all(const std::vector<std::string> &values);
+
 // A caller-owned copy of a string (jllama_string_free releases it).
 char *copy_out(const std::string &s) {
     auto *out = static_cast<char *>(std::malloc(s.size() + 1));
@@ -113,6 +118,27 @@ char *copy_out(const std::string &s) {
     }
     std::memcpy(out, s.data(), s.size());
     out[s.size()] = '\0';
+    return out;
+}
+
+char **copy_out_all(const std::vector<std::string> &values) {
+    auto **out = static_cast<char **>(std::calloc(std::max<size_t>(values.size(), 1), sizeof(char *)));
+    if (out == nullptr) {
+        throw std::bad_alloc();
+    }
+    for (size_t i = 0; i < values.size(); ++i) {
+        auto *copy = static_cast<char *>(std::malloc(values[i].size() + 1));
+        if (copy == nullptr) {
+            for (size_t j = 0; j < i; ++j) {
+                std::free(out[j]);
+            }
+            std::free(out);
+            throw std::bad_alloc();
+        }
+        std::memcpy(copy, values[i].data(), values[i].size());
+        copy[values[i].size()] = '\0';
+        out[i] = copy;
+    }
     return out;
 }
 
@@ -345,7 +371,17 @@ jllama_status jllama_model_load_video(int argc, const char *const *argv, jllama_
     // The decoder's release callback is owed from here on, whatever fails below.
     jllama::engine::video_decoder engine_decoder;
     if (decoder != nullptr) {
-        engine_decoder.user_data = new api_video_decoder{*decoder};
+        // nothrow: the host's release is owed from here on, and a std::bad_alloc left it uncalled (TODO ME5)
+        engine_decoder.user_data = new (std::nothrow) api_video_decoder{*decoder};
+        if (engine_decoder.user_data == nullptr) {
+            if (decoder->release != nullptr) {
+                decoder->release(decoder->user_data);
+            }
+            if (out != nullptr) {
+                *out = nullptr;
+            }
+            return fail(JLLAMA_STATUS_ERROR, "out of memory");
+        }
         engine_decoder.open = decoder->open != nullptr ? &api_video_decoder::open : nullptr;
         engine_decoder.start = decoder->start;
         engine_decoder.read_frame = decoder->read_frame;
@@ -1078,8 +1114,9 @@ jllama_status jllama_rpc_server_serve(const char *host, int port, int threads, c
         return fail(JLLAMA_STATUS_INVALID_ARGUMENT,
                     ("threads must be at least 1, got " + std::to_string(threads)).c_str());
     }
-    rpc_serving_scope serving;
     try {
+        // inside the try: its bookkeeping allocates, and a std::bad_alloc must not leave this C function
+        rpc_serving_scope serving;
         const bool has_cache = cache_dir != nullptr && cache_dir[0] != '\0';
         if (has_cache) {
             // ggml-rpc writes into the directory and creates nothing; upstream's rpc-server creates it before
@@ -1224,14 +1261,12 @@ jllama_status jllama_rpc_server_devices(const char *devices, char ***names, size
     *count = 0;
     try {
         const auto selected = jllama::rpc::server_devices(jllama::rpc::split_endpoints(devices));
-        auto **out = static_cast<char **>(std::calloc(std::max<size_t>(selected.size(), 1), sizeof(char *)));
-        if (out == nullptr) {
-            throw std::bad_alloc();
+        std::vector<std::string> selected_names;
+        selected_names.reserve(selected.size());
+        for (ggml_backend_dev_t dev : selected) {
+            selected_names.emplace_back(ggml_backend_dev_name(dev));
         }
-        for (size_t i = 0; i < selected.size(); ++i) {
-            out[i] = copy_out(ggml_backend_dev_name(selected[i]));
-        }
-        *names = out;
+        *names = copy_out_all(selected_names);
         *count = selected.size();
         t_last_error.clear();
         return JLLAMA_STATUS_OK;
@@ -1424,14 +1459,7 @@ jllama_status jllama_tts_voices(const jllama_tts_model *tts, char ***names, size
     *count = 0;
     try {
         const auto &voices = jllama_tts::engine_voices(reinterpret_cast<const jllama_tts::tts_engine *>(tts));
-        auto **out = static_cast<char **>(std::calloc(std::max<size_t>(voices.size(), 1), sizeof(char *)));
-        if (out == nullptr) {
-            throw std::bad_alloc();
-        }
-        for (size_t i = 0; i < voices.size(); ++i) {
-            out[i] = copy_out(voices[i]);
-        }
-        *names = out;
+        *names = copy_out_all(voices);
         *count = voices.size();
         t_last_error.clear();
         return JLLAMA_STATUS_OK;
