@@ -1407,6 +1407,8 @@ if(JLLAMA_BACKEND_DL)
              NEWLINE_STYLE LF)
         target_include_directories(jllama PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
         target_compile_definitions(jllama PRIVATE JLLAMA_MODULES_BY_SONAME)
+        # backend_modules.cpp writes what the module loading decided to logcat (liblog, a system library).
+        target_link_libraries(jllama PRIVATE log)
     endif()
 endif()
 

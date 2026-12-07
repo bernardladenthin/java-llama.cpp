@@ -277,7 +277,9 @@ measurements behind the Windows step are in `docs/handover/local-agent-report-b1
   `JLLAMA_OTHER_MODULE_SONAMES`) and defines `JLLAMA_MODULES_BY_SONAME`; `JNI_OnLoad` then
   `ggml_backend_score`s every CPU module by name, loads the best, loads the others, and tries the GPU
   candidates `libggml-opencl.so` and `libggml-vulkan.so` by name -- present when the app packages the
-  OpenCL AAR (or a future Vulkan one), absent otherwise, logged either way. The CPU AAR therefore
+  OpenCL AAR (or a future Vulkan one), absent otherwise, logged either way -- to logcat too (tag
+  `jllama`, with dlopen's reason; since 2026-12-07, TODO A3), since an app's stdout and stderr go
+  nowhere and no Java logger exists before `JNI_OnLoad`. The CPU AAR therefore
   carries every `.so` of the directory under `jni/<abi>/`, and the OpenCL AAR holds the one module
   and depends on the CPU AAR (see "Android AAR + Kotlin façade").
 - **The extraction directory is keyed by the build and the module set**

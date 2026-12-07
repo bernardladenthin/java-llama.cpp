@@ -387,7 +387,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 
 #### A -- Android AAR + app (agent 32)
 
-- [ ] **A3** bug/doc: backend diagnostics invisible on Android: score_module_by_soname drops dlerror(), registry line via common_log fprintf (discarded), before setLogger (backend_modules.cpp:69-80,107-112). __android_log_print + dlerror.
+- [x] **A3** bug/doc: backend diagnostics invisible on Android: score_module_by_soname drops dlerror(), registry line via common_log fprintf (discarded), before setLogger (backend_modules.cpp:69-80,107-112). __android_log_print + dlerror. Done 2026-12-07: the registry line and every module not taken (dlopen's reason, a score of 0, a refused load) go to logcat (tag `jllama`) and to the common log; `jllama` links `liblog`. `OnDeviceInferenceTest#theModuleLoadingIsInLogcat` reads the app's own logcat on the emulator (red before: no line). Not built or run locally (no Android SDK here): the Android branch was syntax-checked against stub headers, the test compiled against JUnit 4; CI's emulator job is the proof.
 - [ ] **A4** app bug: Load session enabled while a reply streams (MainActivity.kt:215, ChatViewModel.kt:512-527) -> restored history overwritten / model closed under the stream.
 - [ ] **A5** app bug: openModel builds the new model before closing the old; failure leaves the old resident; reload doubles peak memory (ChatViewModel.kt:295-343).
 - [ ] **A6** app bug vs spec R8.2: every picked model is current-model.gguf, so "re-open if different" never fires; modelName never compared.

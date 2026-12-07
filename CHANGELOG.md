@@ -1634,6 +1634,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 
 ### Fixed
 
+- **Android tells why a backend module was not taken** (TODO A3): an app's stdout and stderr go nowhere and no
+  Java logger can be set before `JNI_OnLoad` loads the modules by soname, so the registry line ("N backend(s)
+  registered ... device(s): ...") reached no one, and dlopen's reason for a module it could not open was dropped
+  altogether. Both go to logcat now (tag `jllama`; a module of this build that cannot be opened as a warning, a GPU
+  module of another AAR that is not there as information) and to the common log as before; the library links
+  `liblog`, a system library the allowlist already named. Held on the emulator by
+  `OnDeviceInferenceTest#theModuleLoadingIsInLogcat`.
 - **A router's download and measure workers start over the C API** (TODO AB7): `jllama_server_start` and
   `NativeServer.start()` returned once the server listened and refused a server that returned without
   listening -- which a worker a router spawns to download a model or to measure the memory one needs always

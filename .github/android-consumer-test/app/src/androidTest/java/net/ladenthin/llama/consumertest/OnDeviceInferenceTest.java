@@ -10,8 +10,10 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
 
 import androidx.test.ext.junit.runners.AndroidJUnit4;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Paths;
 import java.util.Map;
 import net.ladenthin.llama.GgufInspector;
@@ -77,5 +79,42 @@ public class OnDeviceInferenceTest {
         assertEquals("the build info names this jar's classifier: " + info,
                 "cpu-android-x86-64", info.get("classifier"));
         assertFalse("the build info names the patches: " + info, info.getOrDefault("patches", "").isEmpty());
+    }
+
+    @Test
+    public void theModuleLoadingIsInLogcat() throws IOException, InterruptedException {
+        // An app's stdout and stderr go nowhere, and JNI_OnLoad loads the backend modules before any Java
+        // logger can be set, so the registry line and why a module was not taken go to logcat (TODO A3).
+        LlamaModel.getJllamaBuildInfo(); // loads libjllama, whose JNI_OnLoad loads the modules by soname
+        String log = "";
+        for (int attempt = 0; attempt < 50 && !log.contains("backend(s) registered"); attempt++) {
+            if (attempt > 0) {
+                Thread.sleep(100);
+            }
+            log = readOwnLogcat();
+        }
+
+        assertTrue("the backend registry reaches logcat:\n" + log,
+                log.contains("backend(s) registered from the APK (by soname)"));
+        assertTrue("the registry names the CPU backend:\n" + log, log.contains("(CPU)"));
+        // The x86_64 CPU AAR carries no OpenCL module: dlopen's reason is told, not dropped.
+        assertTrue("dlopen's reason for the missing GPU module reaches logcat:\n" + log,
+                log.contains("libggml-opencl.so not loaded: "));
+    }
+
+    /** What this app logged under the tag {@code jllama}; an app may read its own log without a permission. */
+    private static String readOwnLogcat() throws IOException, InterruptedException {
+        Process logcat = new ProcessBuilder("logcat", "-d", "-v", "raw", "-s", "jllama:V")
+                .redirectErrorStream(true)
+                .start();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (InputStream in = logcat.getInputStream()) {
+            byte[] buffer = new byte[8192];
+            for (int n; (n = in.read(buffer)) > 0; ) {
+                out.write(buffer, 0, n);
+            }
+        }
+        logcat.waitFor();
+        return out.toString("UTF-8");
     }
 }
