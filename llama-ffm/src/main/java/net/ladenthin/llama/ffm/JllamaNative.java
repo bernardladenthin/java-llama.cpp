@@ -83,6 +83,7 @@ final class JllamaNative {
         }
     }
     static final MethodHandle BUILD_INFO = downcall("jllama_build_info", FunctionDescriptor.of(ADDRESS));
+    static final MethodHandle BUILD_RECORD = downcall("jllama_build_record", FunctionDescriptor.of(ADDRESS));
     static final MethodHandle LAST_ERROR = downcall("jllama_last_error", FunctionDescriptor.of(ADDRESS));
     static final MethodHandle STRING_FREE = downcall("jllama_string_free", FunctionDescriptor.ofVoid(ADDRESS));
     static final MethodHandle FLOATS_FREE = downcall("jllama_floats_free", FunctionDescriptor.ofVoid(ADDRESS));

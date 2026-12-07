@@ -1391,6 +1391,11 @@ JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_nativeJllamaApiVer
     return jni_guard_impl(env, c_llama_error, [&]() -> jstring { return env->NewStringUTF(jllama_api_version()); });
 }
 
+JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_nativeJllamaBuildRecord(JNIEnv *env, jclass clazz) {
+    // the compiler and toolkit lines are the build machine's text: standard UTF-8, not Modified UTF-8
+    return jni_guard_impl(env, c_llama_error, [&]() -> jstring { return utf8_to_jstring(env, jllama_build_record()); });
+}
+
 JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_handleCompletions(JNIEnv *env, jobject obj,
                                                                                 jstring jparams) {
     return jni_guard_impl(env, c_llama_error, [&]() -> jstring {

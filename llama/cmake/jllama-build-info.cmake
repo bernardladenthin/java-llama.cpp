@@ -260,6 +260,21 @@ function(jllama_write_build_info)
     endif()
     jllama_classifier_of(classifier "${OS_NAME}" "${OS_ARCH}" "${JLLAMA_BACKEND}")
 
+    # The same facts compiled into the library (jllama_build_record(), TODO A12), for a library loaded without
+    # its directory: Android by soname, a natives directory a host put together. Without `signed`, which the
+    # signing after the build decides.
+    set(JLLAMA_BUILD_RECORD "llama.cpp=${llama_tag}
+llama.cpp.commit=${llama_commit}
+backend=${JLLAMA_BACKEND}
+kind=${kind}
+classifier=${classifier}
+jllama.version=${jllama_version}
+jllama.commit=${jllama_commit}
+patches=${patch_ids_csv}
+patches.sha256=${patches_sha256}
+compiler=${compiler}
+toolkit=${toolkit}
+" PARENT_SCOPE)
     file(GENERATE OUTPUT ${JLLAMA_DIR}/jllama-build.txt CONTENT
          "# Written by llama/cmake/jllama-build-info.cmake: the build this directory came from (read by LlamaLoader)
 llama.cpp=${llama_tag}

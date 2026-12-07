@@ -32,6 +32,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import net.ladenthin.llama.exception.LlamaException;
 import net.ladenthin.llama.parameters.SpeechParameters;
+import net.ladenthin.llama.LlamaModel;
 import net.ladenthin.llama.value.LlamaCppVersion;
 import net.ladenthin.llama.value.LogLevel;
 import org.junit.jupiter.api.BeforeAll;
@@ -152,6 +153,15 @@ class JllamaNativeTest {
     @Test
     void buildInfoNamesThePinnedLlamaCppTag() {
         assertThat(Jllama.buildInfo(), startsWith(LlamaCppVersion.LLAMA_CPP_VERSION + "-"));
+    }
+
+    @Test
+    void buildRecordIsWhatTheCoreReadsAsTheBuildInfo() {
+        // jllama_build_record(): the jllama-build.txt the library's directory carries, compiled in, without `signed`
+        java.util.Map<String, String> expected = new java.util.LinkedHashMap<>(LlamaModel.getJllamaBuildInfo());
+        expected.remove("signed");
+        assertEquals(expected, Jllama.buildRecord());
+        assertEquals(LlamaCppVersion.LLAMA_CPP_VERSION, Jllama.buildRecord().get("llama.cpp"));
     }
 
     @Test

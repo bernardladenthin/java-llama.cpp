@@ -517,7 +517,8 @@ which the loader checks when the jars are on the classpath and you check by taki
 version here). What the directory tells you: `jllama-build.txt` names the llama.cpp tag and commit,
 this project's version and commit, the [carried patches](docs/patches.md), the compiler and the
 toolkit; `jllama-sbom.json` is the same as a CycloneDX bill of materials; `LlamaModel.getJllamaBuildInfo()`
-returns the keys at run time, and a tag that differs from the classes jar's pin is reported on
+returns the keys at run time (from the same record compiled into the library, without `signed`, where the
+directory has no `jllama-build.txt` -- on Android, for one), and a tag that differs from the classes jar's pin is reported on
 stderr at start. `net.ladenthin.llama.backend` has no effect on a directory (ggml loads every module
 that lies in it); the loader says so when it is set. Nothing is extracted and nothing is written:
 the directory may be read-only.

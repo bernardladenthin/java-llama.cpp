@@ -1835,6 +1835,27 @@ public class LlamaLoader {
     }
 
     /**
+     * Parses the record the library compiled in ({@code jllama_build_record()}): the lines of a
+     * {@link #BACKEND_BUILD_FILE}, read as {@link #parseBuild(BufferedReader)} reads the file.
+     *
+     * @param record the record's text
+     * @return the keys and values, in record order, unmodifiable
+     */
+    public static Map<String, String> parseBuildRecord(String record) {
+        Map<String, String> build = new LinkedHashMap<>();
+        for (String line : record.split("\r?\n", -1)) {
+            String trimmed = line.trim();
+            int separator = trimmed.indexOf('=');
+            if (separator > 0 && !trimmed.startsWith("#")) {
+                build.put(
+                        trimmed.substring(0, separator).trim(),
+                        trimmed.substring(separator + 1).trim());
+            }
+        }
+        return Collections.unmodifiableMap(build);
+    }
+
+    /**
      * Reads the {@link #BACKEND_BUILD_FILE} of a natives directory, if it has one.
      *
      * @param backendResourcePath the backend's classpath directory

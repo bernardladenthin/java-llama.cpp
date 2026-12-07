@@ -10,6 +10,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **The build record is compiled into the library** (TODO A12): `jllama_build_record()` returns the lines of the
+  `jllama-build.txt` every natives directory carries (without `signed`, which the signing after the build
+  decides), and `LlamaModel.getJllamaBuildInfo()` answers from it for a library loaded without that file -- on
+  Android, which loads the library by soname, it was empty; `Jllama.buildRecord()` in `llama-ffm`.
 - **`RouterClient.downloadModel` and `deleteModel`** (TODO AB7): a router downloads a Hugging Face
   repository (`POST /models`, with an optional `:tag`) in a worker of its own, and removes a model with its
   files (`DELETE /models?model=...`); both were reachable over raw HTTP only.

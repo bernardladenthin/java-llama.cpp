@@ -577,14 +577,25 @@ public class LlamaModel implements AutoCloseable {
      * <p>{@link #getLlamaCppBuildInfo()} answers "which llama.cpp" from the binary itself; this answers
      * "which llama.cpp <em>plus what</em>": a binary of this project is never upstream-identical, and a
      * bug report or a consumer's audit needs the patch list to know what it is looking at. It is read
-     * from the directory the library was loaded from, so it needs {@code libjllama} to be loaded, and it
-     * is empty for a library loaded through {@code net.ladenthin.llama.lib.path} from a directory that
-     * carries no {@code jllama-build.txt}.</p>
+     * from the directory the library was loaded from, so it needs {@code libjllama} to be loaded. A library
+     * loaded without that file -- on Android, which loads it by soname from the APK, or from a natives
+     * directory a host put together without it -- answers from the same record compiled into it
+     * ({@code jllama_build_record}), which carries every key but {@code signed}, decided by the signing
+     * after the build.</p>
      *
-     * @return the build facts as {@code key -> value}, unmodifiable, in file order; empty when unknown
+     * @return the build facts as {@code key -> value}, unmodifiable, in file order; empty when unknown (a
+     *     library of a build before the compiled record, without its file)
      */
     public static Map<String, String> getJllamaBuildInfo() {
-        return LlamaLoader.getBuildInfo();
+        final Map<String, String> fromDirectory = LlamaLoader.getBuildInfo();
+        if (!fromDirectory.isEmpty()) {
+            return fromDirectory;
+        }
+        try {
+            return LlamaLoader.parseBuildRecord(nativeJllamaBuildRecord());
+        } catch (UnsatisfiedLinkError e) {
+            return fromDirectory; // a library of a build before the compiled record
+        }
     }
 
     /**
@@ -651,6 +662,9 @@ public class LlamaModel implements AutoCloseable {
     private static native String nativeLlamaCppBuildInfo();
 
     private static native String nativeJllamaApiVersion();
+
+    /** The record of {@code jllama-build.txt} compiled into the library ({@code jllama_build_record}). */
+    private static native String nativeJllamaBuildRecord();
 
     /**
      * Translates a JSON schema into the GBNF grammar that constrains generation to it, as

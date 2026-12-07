@@ -17,7 +17,10 @@ import java.lang.foreign.MemorySegment;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.function.BiConsumer;
 import net.ladenthin.llama.callback.LoadProgressCallback;
@@ -54,6 +57,25 @@ public final class Jllama {
      */
     public static String buildInfo() {
         return readString((MemorySegment) invoke(JllamaNative.BUILD_INFO));
+    }
+
+    /**
+     * What this project's build wrote next to the library as {@code jllama-build.txt}, compiled into it:
+     * the llama.cpp tag and commit, the {@code net.ladenthin:llama} version and commit, the carried patches
+     * and their hash, the compiler and the toolkit (every key of the file but {@code signed}).
+     *
+     * @return the keys and values of {@code jllama_build_record()}, in record order, unmodifiable
+     */
+    public static Map<String, String> buildRecord() {
+        // the lines of jllama-build.txt, read as the core's loader reads the file (its package is not exported)
+        final Map<String, String> record = new LinkedHashMap<>();
+        for (String line : readString((MemorySegment) invoke(JllamaNative.BUILD_RECORD)).split("\n", -1)) {
+            final int separator = line.indexOf('=');
+            if (!line.startsWith("#") && separator > 0) {
+                record.put(line.substring(0, separator).trim(), line.substring(separator + 1).trim());
+            }
+        }
+        return Collections.unmodifiableMap(record);
     }
 
     /**

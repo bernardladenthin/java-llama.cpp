@@ -189,6 +189,27 @@ class NativeLibraryLoadSmokeTest {
     }
 
     /**
+     * The record does not depend on the directory (TODO A12): a library loaded without one -- Android loads it
+     * by soname from the APK, a natives directory a host put together may lack {@code jllama-build.txt} --
+     * answers from the record compiled into it, which carries every key of the file but {@code signed}.
+     */
+    @Test
+    void jllamaBuildInfoComesFromTheLibraryWhenItsDirectoryHasNoBuildFile() throws ClassNotFoundException {
+        assumeTrue(NativeLibraryPresence.onClasspath(), "libjllama not on classpath — skipping build-record check");
+        Class.forName("net.ladenthin.llama.LlamaModel");
+        Map<String, String> fromDirectory = LlamaLoader.getBuildInfo();
+        assumeTrue(!fromDirectory.isEmpty(), "the library's directory carries no jllama-build.txt to compare with");
+        Map<String, String> expected = new java.util.LinkedHashMap<>(fromDirectory);
+        expected.remove("signed");
+        LlamaLoader.restoreBuildInfo(java.util.Collections.<String, String>emptyMap());
+        try {
+            assertEquals(expected, LlamaModel.getJllamaBuildInfo());
+        } finally {
+            LlamaLoader.restoreBuildInfo(fromDirectory);
+        }
+    }
+
+    /**
      * The natives directory contract, for real and on every platform the Java tests run on: a fresh
      * JVM with the classes on its classpath but <em>no</em> natives (the {@code src/main/natives}
      * tree is left out) loads the library from the very directory this build wrote, named with

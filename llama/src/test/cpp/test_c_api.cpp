@@ -262,6 +262,27 @@ TEST(CApiStatic, VersionAndBuildInfoAreTheBuildsOwn) {
     EXPECT_STREQ(jllama_last_error(), "");
 }
 
+TEST(CApiStatic, TheBuildRecordIsTheBuildFileOfThisLibrary) {
+    // TODO A12: getJllamaBuildInfo() read jllama-build.txt next to the loaded library and was empty where the
+    // library is loaded without its directory -- Android loads it by soname from the APK. The record is
+    // compiled into the library: the lines of the build file, comment and `signed` (which the signing after
+    // the build decides) left out.
+    std::ifstream in(std::filesystem::u8path(JLLAMA_BUILD_FILE), std::ios::binary);
+    ASSERT_TRUE(in) << JLLAMA_BUILD_FILE;
+    std::string expected;
+    for (std::string line; std::getline(in, line);) {
+        if (line.empty() || line[0] == '#' || line.rfind("signed=", 0) == 0) {
+            continue;
+        }
+        expected += line + "\n";
+    }
+    const std::string record = jllama_build_record();
+    EXPECT_EQ(record, expected);
+    EXPECT_NE(record.find("jllama.version=" + std::string(jllama_api_version()) + "\n"), std::string::npos) << record;
+    const std::string build = jllama_build_info(); // b<number>-<commit>
+    EXPECT_NE(record.find("llama.cpp=" + build.substr(0, build.find('-')) + "\n"), std::string::npos) << record;
+}
+
 TEST(CApiStatic, NullArgumentsAreRefusedWithAMessage) {
     EXPECT_EQ(jllama_model_load(0, nullptr, nullptr, nullptr, nullptr), JLLAMA_STATUS_INVALID_ARGUMENT);
     EXPECT_NE(std::strlen(jllama_last_error()), 0u);
@@ -26693,10 +26714,10 @@ TEST(CApiServer, AWorkerInARoleThatNeverListensStartsAndReportsToItsRouter) {
     {
         const scoped_env router_port("LLAMA_SERVER_ROUTER_PORT", "1");
         const scoped_env role("LLAMA_SERVER_CHILD_ROLE", "measure");
-        const char *argv[] = {"llama-server", "-m",     path.c_str(), "--offline", "-c",
-                              "64",           "--host", "127.0.0.1",  "--port",    "0"};
+        const char *argv[] = {"llama-server", "-m", path.c_str(), "--offline", "-c",     "64",
+                              "-ngl",         "0",  "--host",     "127.0.0.1", "--port", "0"};
         jllama_server *server = nullptr;
-        status = jllama_server_start(10, argv, &server);
+        status = jllama_server_start(12, argv, &server);
         error = jllama_last_error();
         if (server != nullptr) {
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);

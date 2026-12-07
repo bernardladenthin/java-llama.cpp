@@ -129,6 +129,15 @@ JLLAMA_API const char *jllama_api_version(void);
 /** The llama.cpp build inside, "b<number>-<commit>" (static string), as LlamaModel.getLlamaCppBuildInfo(). */
 JLLAMA_API const char *jllama_build_info(void);
 
+/**
+ * What this project's build wrote next to the library as jllama-build.txt, compiled into it: key=value lines
+ * with LF endings (llama.cpp, llama.cpp.commit, backend, kind, classifier, jllama.version, jllama.commit,
+ * patches, patches.sha256, compiler, toolkit), as LlamaModel.getJllamaBuildInfo() reads them -- without
+ * `signed`, which the signing after the build decides. For a library loaded without its directory: Android
+ * loads it by soname, and a natives directory a host put together may lack the file (static string).
+ */
+JLLAMA_API const char *jllama_build_record(void);
+
 /** The message of the last failed call on this thread, or "" (thread-local; do not free). */
 JLLAMA_API const char *jllama_last_error(void);
 
