@@ -32,6 +32,9 @@ final class MultipartFormData {
     private static final byte[] HEAD_END = {'\r', '\n', '\r', '\n'};
     private static final String MEDIA_TYPE = "multipart/form-data";
 
+    /** The longest boundary RFC 2046 (section 5.1.1) allows. */
+    static final int MAX_BOUNDARY_LENGTH = 70;
+
     /** One uploaded file: its bytes, and the name and type the client gave it. */
     static final class FilePart {
         private final byte[] data;
@@ -104,6 +107,14 @@ final class MultipartFormData {
         String boundary = parameter(contentType, "boundary");
         if (boundary == null || boundary.isEmpty()) {
             throw new IllegalArgumentException("the " + MEDIA_TYPE + " content type names no boundary: " + contentType);
+        }
+        // RFC 2046 allows 70 characters, and the delimiter search costs the boundary's length at every byte of
+        // the body: a boundary of 300,000 characters over 16 MiB kept a thread busy for minutes (cpp-httplib
+        // refuses a longer one for the same reason)
+        int boundaryLength = boundary.length();
+        if (boundaryLength > MAX_BOUNDARY_LENGTH) {
+            throw new IllegalArgumentException("the boundary of a " + MEDIA_TYPE + " body has at most "
+                    + MAX_BOUNDARY_LENGTH + " characters, not " + boundaryLength);
         }
         byte[] delimiter = ("--" + boundary).getBytes(StandardCharsets.ISO_8859_1);
         int start = indexOf(body, delimiter, 0);

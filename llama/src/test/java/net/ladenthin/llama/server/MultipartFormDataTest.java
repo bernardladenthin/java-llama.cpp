@@ -10,9 +10,12 @@ import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.nullValue;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.Arrays;
 import net.ladenthin.llama.ClaudeGenerated;
 import org.junit.jupiter.api.Test;
 
@@ -109,6 +112,34 @@ public class MultipartFormDataTest {
         IllegalArgumentException noBoundary = assertThrows(
                 IllegalArgumentException.class, () -> MultipartFormData.parse(new byte[0], "multipart/form-data"));
         assertThat(noBoundary.getMessage(), containsString("boundary"));
+    }
+
+    @Test
+    public void aBoundaryLongerThanRfc2046AllowsIsRefusedBeforeTheBodyIsSearched() {
+        // RFC 2046 allows a boundary of 70 characters, and cpp-httplib refuses a longer one for this reason: the
+        // delimiter search takes the boundary's length at every byte of the body, so a boundary of 300,000
+        // characters (what the JDK's server passes in a header) and 16 MiB of dashes kept a thread busy for
+        // about 20 minutes before the request was answered 400.
+        String seventy = "b".repeat(70);
+        String partOf70 = "--" + seventy + "\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n";
+        MultipartFormData form = MultipartFormData.parse(
+                form(partOf70, "--" + seventy + "--\r\n"), "multipart/form-data; boundary=" + seventy);
+        assertThat(form.fields().get("a").asText(), is("1"));
+
+        String longer = "-".repeat(100_000) + "X";
+        byte[] dashes = new byte[1 << 20];
+        Arrays.fill(dashes, (byte) '-');
+        IllegalArgumentException e = assertTimeoutPreemptively(
+                Duration.ofSeconds(5),
+                () -> assertThrows(
+                        IllegalArgumentException.class,
+                        () -> MultipartFormData.parse(dashes, "multipart/form-data; boundary=" + longer)));
+        assertThat(e.getMessage(), containsString("70"));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> MultipartFormData.parse(
+                        form(partOf70.replace(seventy, seventy + "b")),
+                        "multipart/form-data; boundary=" + seventy + "b"));
     }
 
     @Test
