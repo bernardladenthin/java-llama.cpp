@@ -337,9 +337,15 @@ inline std::recursive_mutex &registry_mutex() {
 // as upstream's own common/arg.cpp does: with GGML_BACKEND_DL the RPC backend is a module loaded at
 // run time, and a direct call would not even link. Every name used here is exported there, the
 // two of patches/0015 included. Usage: rpc_proc<decltype(&ggml_backend_rpc_stop_server)>("...").
+// The lookup reads ggml's list of backend regs, which register_server() extends under registry_mutex
+// (ggml's registry has no lock of its own): it takes the mutex too, only for the lookup (TODO CC2).
 template <typename Fn> [[nodiscard]] Fn rpc_proc(const char *name) {
-    ggml_backend_reg_t reg = ggml_backend_reg_by_name("RPC");
-    void *fn = reg != nullptr ? ggml_backend_reg_get_proc_address(reg, name) : nullptr;
+    void *fn = nullptr;
+    {
+        std::lock_guard<std::recursive_mutex> lock(registry_mutex());
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name("RPC");
+        fn = reg != nullptr ? ggml_backend_reg_get_proc_address(reg, name) : nullptr;
+    }
     if (fn == nullptr) {
         throw std::runtime_error(std::string("the RPC backend does not provide ") + name);
     }

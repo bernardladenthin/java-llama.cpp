@@ -1571,6 +1571,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **The proc-address lookups of the RPC and CPU backends hold the registry lock** (TODO CC2):
+  `rpc_proc<>` (the RPC server's serve, stop and listening check, every `--rpc` registration) and the MoE
+  switch's `cpu_proc<>` read ggml's list of backend regs, which an RPC registration on another thread
+  extends under `registry_mutex`, without it. No deterministic test: a data race a thread sanitizer would
+  report.
 - **llama-ffm: a video frame buffer is valid for its call only** (TODO F8): `FfmVideoDecoder` handed a
   `VideoStream` llama.cpp's frame memory as a direct buffer that stayed usable after `readFrame` returned,
   so a stream that kept it wrote into memory llama.cpp had reused or freed. The buffer is bound to an arena
