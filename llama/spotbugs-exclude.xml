@@ -61,18 +61,6 @@ SPDX-License-Identifier: MIT
         <Method name="load"/>
     </Match>
 
-    <!--
-        LlamaLoader.holdInUse retries the lock of an extraction directory every 20 ms while a sweep of
-        another JVM holds or removes the lock file (TODO Ld6): the other JVM is another process, so there
-        is no event this JVM could wait on, and FileChannel.lock already blocks for the lock itself. The
-        sleep only spaces the attempts of a bounded loop; it schedules nothing.
-    -->
-    <Match>
-        <Class name="net.ladenthin.llama.loader.LlamaLoader"/>
-        <Bug pattern="MDM_THREAD_YIELD"/>
-        <Method name="holdInUse"/>
-    </Match>
-
     <Match>
         <Class name="net.ladenthin.llama.LlamaModel"/>
         <Bug pattern="EXS_EXCEPTION_SOFTENING_NO_CONSTRAINTS"/>

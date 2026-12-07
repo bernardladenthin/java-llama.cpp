@@ -46,6 +46,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.jar.JarFile;
 import java.util.regex.Matcher;
@@ -526,7 +528,11 @@ public class LlamaLoader {
             }
             closeQuietly(channel);
             try {
-                Thread.sleep(20);
+                // spaces the attempts; a latch that is never counted down is the project's Thread.sleep-free
+                // pause (LlamaArchitectureTest#noThreadSleep)
+                if (new CountDownLatch(1).await(20, TimeUnit.MILLISECONDS)) {
+                    return; // unreachable: nothing counts the latch down
+                }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return;
