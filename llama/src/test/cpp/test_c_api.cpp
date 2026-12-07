@@ -4995,6 +4995,161 @@ INSTANTIATE_TEST_SUITE_P(Architectures, CApiEveryTensor,
                                            "minicpm5_moe", "ergo", "inkling2"),
                          [](const ::testing::TestParamInfo<std::string> &info) { return info.param; });
 
+std::string base64_of(const std::vector<uint8_t> &bytes); // defined with the audio tests below
+
+namespace {
+// A projector of the generator for the sweep below: its text model, the projector, the load options and the media
+// a request sends (base64).
+struct generated_projector {
+    std::string name;
+    std::function<std::string()> write_model;
+    std::function<std::string()> write_mmproj;
+    std::vector<std::string> options;
+    std::function<std::string()> media;
+};
+
+std::string half_a_second_of_a_tone() {
+    std::vector<float> tone(8000);
+    for (size_t i = 0; i < tone.size(); ++i) {
+        tone[i] = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 16000.0f);
+    }
+    return base64_of(jllama_tts::pcm_to_wav16_bytes(tone, 16000));
+}
+
+std::vector<generated_projector> generated_projectors() {
+    const auto model = [](const std::string &prefix, int n_ctx_train) {
+        return [prefix, n_ctx_train]() {
+            tiny_model_spec spec;
+            spec.prefix = prefix;
+            spec.n_ctx_train = n_ctx_train;
+            return write_tiny_llama_gguf(spec);
+        };
+    };
+    const auto image = []() { return std::string(TINY_PNG_BASE64); };
+    return {
+        {"llava",
+         model("jllama-c-api-every-projector-tensor-llava", 512),
+         []() { return write_tiny_mmproj_gguf("jllama-c-api-every-projector-tensor-llava-mmproj"); },
+         {"-c", "512"},
+         image},
+        {"gemma3",
+         model("jllama-c-api-every-projector-tensor-gemma3", 512),
+         []() { return write_tiny_mmproj_gguf("jllama-c-api-every-projector-tensor-gemma3-mmproj", true); },
+         {"-c", "512"},
+         image},
+        {"ultravox",
+         model("jllama-c-api-every-projector-tensor-ultravox", 512),
+         []() { return write_tiny_audio_mmproj_gguf("jllama-c-api-every-projector-tensor-ultravox-mmproj"); },
+         {"-c", "512"},
+         half_a_second_of_a_tone},
+        {"qwen3a",
+         model("jllama-c-api-every-projector-tensor-qwen3a", 1024),
+         []() { return write_tiny_qwen3a_mmproj_gguf("jllama-c-api-every-projector-tensor-qwen3a-mmproj"); },
+         {"-c", "1024", "-b", "1024", "-ub", "1024"},
+         half_a_second_of_a_tone},
+    };
+}
+} // namespace
+
+class CApiEveryProjectorTensor : public ::testing::TestWithParam<std::string> {};
+
+TEST_P(CApiEveryProjectorTensor, ChangesTheAnswerToItsMediaWhenItChanges) {
+    // The projector half of CApiEveryTensor: every tensor of a generated projector (mtmd's clip graphs, which may
+    // load a tensor and never read it as llama.cpp's text graphs may) is perturbed on its own, as perturb_tensor
+    // does, and the greedy answer to a prompt with the projector's medium must change. Not read by design, named by
+    // the prefix of their layer with the reason: the same rules as CApiEveryTensor.
+    const std::map<std::string, std::vector<std::pair<std::string, std::string>>> by_design = {
+        {"llava",
+         {{"v.blk.1.",
+           "LLaVA takes its features from the second to last layer of the encoder "
+           "(tools/mtmd/models/llava.cpp), so the last of the generator's two layers is loaded and not read"}}},
+    };
+    const std::vector<std::pair<std::string, std::string>> none;
+    const auto &exceptions = by_design.count(GetParam()) != 0 ? by_design.at(GetParam()) : none;
+    std::vector<generated_projector> all = generated_projectors();
+    const auto found =
+        std::find_if(all.begin(), all.end(), [](const generated_projector &p) { return p.name == GetParam(); });
+    ASSERT_NE(found, all.end());
+    const std::string path = found->write_model();
+    const std::string mmproj = found->write_mmproj();
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(mmproj.empty());
+    const std::string media = found->media();
+    const auto answer = [&](const std::string &projector) {
+        std::vector<std::string> options = {"--mmproj", projector};
+        options.insert(options.end(), found->options.begin(), found->options.end());
+        jllama_model *model = load_tiny(path, options);
+        EXPECT_NE(model, nullptr) << jllama_last_error();
+        if (model == nullptr) {
+            return json();
+        }
+        Owned meta;
+        EXPECT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+        const std::string marker = json::parse(meta.str()).value("media_marker", std::string());
+        const json request = {
+            {"prompt", {{"prompt_string", "look " + marker + " now"}, {"multimodal_data", json::array({media})}}},
+            {"n_predict", 4},
+            {"n_probs", 2},
+            {"temperature", 0}};
+        Owned completion;
+        json result;
+        if (jllama_completions(model, request.dump().c_str(), &completion.s) == JLLAMA_STATUS_OK) {
+            result = json::parse(completion.str()).at("completion_probabilities");
+        } else {
+            result = std::string("refused: ") + jllama_last_error(); // a change too
+        }
+        jllama_model_free(model);
+        return result;
+    };
+    const json reference = answer(mmproj);
+    ASSERT_TRUE(reference.is_array()) << reference.dump();
+    std::vector<std::string> unread;
+    for (const auto &named : tensor_names(mmproj)) {
+        const std::string &tensor = named.first;
+        if (!named.second) {
+            ADD_FAILURE() << tensor << " is not F32: the sweep cannot perturb it";
+            continue;
+        }
+        bool changes = false;
+        for (int strength = 0; strength < 5 && !changes; ++strength) {
+            const std::string perturbed =
+                with_tensors_rewritten(mmproj, "jllama-c-api-every-projector-tensor-" + GetParam(),
+                                       [&tensor, strength](const std::string &name, ggml_tensor *t) {
+                                           if (name == tensor) {
+                                               perturb_tensor(t, strength);
+                                           }
+                                       });
+            ASSERT_FALSE(perturbed.empty());
+            changes = answer(perturbed) != reference;
+            std::error_code ec;
+            std::filesystem::remove(perturbed, ec);
+        }
+        const auto reason =
+            std::find_if(exceptions.begin(), exceptions.end(), [&tensor](const std::pair<std::string, std::string> &e) {
+                return tensor.rfind(e.first, 0) == 0;
+            });
+        if (!changes && reason == exceptions.end()) {
+            unread.push_back(tensor);
+        }
+        if (changes && reason != exceptions.end()) {
+            ADD_FAILURE() << tensor << " is named as not read by design (" << reason->second
+                          << "), and it changed the answer";
+        }
+    }
+    std::string list;
+    for (const std::string &t : unread) {
+        list += "\n  " + t;
+    }
+    EXPECT_TRUE(unread.empty()) << "projector tensors whose change changes nothing:" << list;
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    std::filesystem::remove(mmproj, ec);
+}
+
+INSTANTIATE_TEST_SUITE_P(Projectors, CApiEveryProjectorTensor,
+                         ::testing::Values("llava", "gemma3", "ultravox", "qwen3a"),
+                         [](const ::testing::TestParamInfo<std::string> &info) { return info.param; });
+
 TEST(CApiWeightScales, AScaleTensorIsTheSameModelAsTheScaledWeights) {
     // The per-tensor weight scales of NVFP4 and FP8 checkpoints: llama.cpp loads a <matrix>.scale for
     // every architecture in one generic pass and multiplies the product of its matrix by it -- but
