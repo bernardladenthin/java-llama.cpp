@@ -11,6 +11,7 @@
 #include "gguf_file_check.hpp"
 #include "output_file.hpp"
 #include "rpc_support.hpp"
+#include "load_error_scope.hpp"
 #include "train_params.hpp"
 #include "jllama_api.h"
 #include "jni_utf8.hpp"
@@ -243,11 +244,19 @@ bool finetune(const finetune_config &cfg, std::string &err) {
     // training loads no multimodal projector, so the mmproj half of the answer does not apply.
     (void)jllama::rpc::exclude_stale_devices(params.devices);
 
-    common_init_result_ptr llama_init = common_init_from_params(params);
+    // the loader's reason follows the message (load_error_scope.hpp)
+    jllama::engine::keep_llama_log_errors();
+    common_init_result_ptr llama_init;
+    std::string load_reason;
+    {
+        jllama::engine::load_error_scope load_error;
+        llama_init = common_init_from_params(params);
+        load_reason = load_error.suffix();
+    }
     llama_model *model = llama_init->model();
     llama_context *ctx = llama_init->context();
     if (model == nullptr) {
-        err = "failed to load model for training: " + cfg.model_path;
+        err = "failed to load model for training: " + cfg.model_path + load_reason;
         return false;
     }
     if (ctx == nullptr) {

@@ -24,6 +24,7 @@
 #include "rpc_support.hpp"
 #include "numeric_locale.hpp"
 #include "output_file.hpp"
+#include "load_error_scope.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -100,10 +101,6 @@ std::string mask_url_secrets(const std::string &text) {
 //
 // The same callback keeps the reason of a failed quantization ("llama_model_quantize: failed to quantize:
 // <reason>"), which llama_model_quantize() catches and logs the same way: the scope names the marker.
-struct kept_log_error {
-    const char *marker;
-    std::string text;
-};
 thread_local kept_log_error *t_kept_error = nullptr;
 
 constexpr const char *LOAD_ERROR_MARKER = "error loading model: ";
@@ -178,43 +175,6 @@ void install_llama_logger_to_common_log() {
     llama_log_set(llama_log_keeping_the_load_error, nullptr);
 }
 
-// The callback above as llama's logger, forwarding to the logger that was set (llama's own stderr logger
-// in a process that never loaded a model, or a host's): what a quantization does, so that its reason is
-// kept and its lines still go where they went.
-void keep_llama_log_errors() {
-    static std::mutex install_mutex;
-    std::lock_guard<std::mutex> lock(install_mutex);
-    ggml_log_callback callback = nullptr;
-    void *user_data = nullptr;
-    llama_log_get(&callback, &user_data);
-    if (callback == llama_log_keeping_the_load_error) {
-        return;
-    }
-    g_llama_log_target.store(
-        new llama_log_target{callback, user_data, g_llama_log_target.load(std::memory_order_acquire)},
-        std::memory_order_release);
-    llama_log_set(llama_log_keeping_the_load_error, nullptr);
-}
-
-// Keeps the reason of a failed load (or, with QUANTIZE_ERROR_MARKER, a failed quantization) on this thread
-// for the scope of the call (see above). A scope opened inside another on the same thread (a load from a
-// load-progress callback) keeps its own reason and gives the outer scope back its own when it ends.
-class load_error_scope {
-  public:
-    explicit load_error_scope(const char *marker = LOAD_ERROR_MARKER) : previous_(t_kept_error), kept_{marker, {}} {
-        t_kept_error = &kept_;
-    }
-    ~load_error_scope() { t_kept_error = previous_; }
-    load_error_scope(const load_error_scope &) = delete;
-    load_error_scope &operator=(const load_error_scope &) = delete;
-    // ": <reason>" to append to the engine's own message, or nothing when the loader logged none
-    std::string suffix() const { return kept_.text.empty() ? std::string() : ": " + kept_.text; }
-
-  private:
-    kept_log_error *previous_;
-    kept_log_error kept_;
-};
-
 // What common_init() does at the start of every load and server start, except that the llama logger stays
 // the one that keeps the load's reason (see above). common_init() itself runs once per process, for the
 // rest of what it does (on Windows the console's UTF-8 code page); every other call sets only what it sets
@@ -231,6 +191,31 @@ void init_common_for_load() {
     common_log_set_timestamps(common_log_main(), true);
 }
 } // namespace
+
+// The callback above as llama's logger, forwarding to the logger that was set (llama's own stderr logger
+// in a process that never loaded a model, or a host's): what a quantization, text to speech, the trainer
+// and the importance matrix do, so that their reason is kept and their lines still go where they went.
+void keep_llama_log_errors() {
+    static std::mutex install_mutex;
+    std::lock_guard<std::mutex> lock(install_mutex);
+    ggml_log_callback callback = nullptr;
+    void *user_data = nullptr;
+    llama_log_get(&callback, &user_data);
+    if (callback == llama_log_keeping_the_load_error) {
+        return;
+    }
+    g_llama_log_target.store(
+        new llama_log_target{callback, user_data, g_llama_log_target.load(std::memory_order_acquire)},
+        std::memory_order_release);
+    llama_log_set(llama_log_keeping_the_load_error, nullptr);
+}
+
+load_error_scope::load_error_scope(const char *marker)
+    : previous_(t_kept_error), kept_{marker != nullptr ? marker : LOAD_ERROR_MARKER, {}} {
+    t_kept_error = &kept_;
+}
+
+load_error_scope::~load_error_scope() { t_kept_error = previous_; }
 
 namespace {
 

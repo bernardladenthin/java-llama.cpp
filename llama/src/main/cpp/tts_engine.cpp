@@ -9,6 +9,7 @@
 #include "tts_params.hpp"  // build_tts_params
 #include "tts_wav.hpp"     // pcm_to_wav16_bytes
 #include "rpc_support.hpp" // exclude_stale_devices
+#include "load_error_scope.hpp"
 
 #include "chat.h"
 #include "common.h"
@@ -126,11 +127,18 @@ tts_engine *engine_init(const std::string &model_path, const std::string &mmproj
     // Keep RPC servers another load registered in this JVM out of this one (see rpc_support.hpp).
     const auto mmproj_device = jllama::rpc::exclude_stale_devices(params.devices);
 
-    engine->init = common_init_from_params(params);
+    // the loader's reason follows the message (load_error_scope.hpp)
+    jllama::engine::keep_llama_log_errors();
+    std::string load_reason;
+    {
+        jllama::engine::load_error_scope load_error;
+        engine->init = common_init_from_params(params);
+        load_reason = load_error.suffix();
+    }
     engine->model = engine->init ? engine->init->model() : nullptr;
     engine->ctx = engine->init ? engine->init->context() : nullptr;
     if (engine->model == nullptr || engine->ctx == nullptr) {
-        err = "failed to load TTS backbone model: " + model_path;
+        err = "failed to load TTS backbone model: " + model_path + load_reason;
         return nullptr;
     }
 

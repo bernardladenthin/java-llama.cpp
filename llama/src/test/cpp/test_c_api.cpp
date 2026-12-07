@@ -7870,6 +7870,46 @@ TEST(CApiLoadErrors, AFailedLoadNamesTheLoadersReason) {
     std::filesystem::remove(path, ec);
 }
 
+// The loader's reason reaches every engine that loads a model, not only jllama_model_load (TODO DL2): text to
+// speech, the trainer and the importance matrix named the file and nothing else.
+TEST(CApiLoadErrors, EveryEngineNamesTheLoadersReason) {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() /
+                                      ("jllama-c-api-engine-load-errors-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir);
+    const std::string not_gguf = (dir / "not-a-model.gguf").string();
+    {
+        std::ofstream out(not_gguf, std::ios::binary);
+        out << "this is no GGUF file, only text that is long enough to have a header";
+    }
+    // the reason jllama_model_load gives for the file: what follows the engine's own message
+    EXPECT_EQ(load_tiny(not_gguf, {}), nullptr);
+    const std::string model_error = jllama_last_error();
+    const std::string head = "could not load model from given file path: ";
+    ASSERT_EQ(model_error.rfind(head, 0), 0u) << model_error;
+    const std::string reason = model_error.substr(head.size());
+    ASSERT_FALSE(reason.empty());
+
+    const std::string mmproj = jllama_test::write_tiny_qwen3tts_mmproj_gguf("jllama-c-api-engine-load-errors-mmproj");
+    jllama_tts_model *tts = nullptr;
+    EXPECT_EQ(jllama_tts_load(not_gguf.c_str(), mmproj.c_str(), 0, 2, &tts), JLLAMA_STATUS_ERROR);
+    EXPECT_NE(std::string(jllama_last_error()).find(reason), std::string::npos) << jllama_last_error();
+
+    const std::string text = (dir / "text.txt").string();
+    write_bytes(text, std::string(4096, 'a'));
+    const std::string output = (dir / "out.gguf").string();
+    const json config = {{"model_path", not_gguf}, {"training_text", "some text to train on"}, {"output_path", output}};
+    EXPECT_NE(jllama_finetune(config.dump().c_str()), JLLAMA_STATUS_OK);
+    EXPECT_NE(std::string(jllama_last_error()).find(reason), std::string::npos) << jllama_last_error();
+
+    int chunks = 0;
+    EXPECT_NE(jllama_imatrix(not_gguf.c_str(), text.c_str(), output.c_str(), 32, 1, 2, 0, nullptr, nullptr, &chunks),
+              JLLAMA_STATUS_OK);
+    EXPECT_NE(std::string(jllama_last_error()).find(reason), std::string::npos) << jllama_last_error();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::remove(mmproj, ec);
+}
+
 // A context llama.cpp refuses names llama.cpp's reason (TODO B5): too many sequences, a quantized V cache
 // without flash attention, an embedding context with a ubatch of no tokens (its batch is its ubatch). The
 // last two failed with "could not load model from given file path" alone: llama_init_from_model() logs them

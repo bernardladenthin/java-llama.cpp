@@ -5,7 +5,7 @@
 package net.ladenthin.llama;
 
 import static org.hamcrest.MatcherAssert.assertThat;
-import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.startsWith;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -49,7 +49,8 @@ class LlamaTrainerTest {
                         .outputPath(tmp.resolve("out.gguf"))
                         .build()));
 
-        assertThat(e.getMessage(), is("failed to load model for training: " + missing));
+        // the loader's reason follows the path (TODO DL2)
+        assertThat(e.getMessage(), startsWith("failed to load model for training: " + missing + ": "));
     }
 
     /**
@@ -76,6 +77,7 @@ class LlamaTrainerTest {
                         .outputPath(tmp.resolve("out.gguf"))
                         .build()));
 
-        assertThat(e.getMessage(), is("failed to load model for training: " + model));
+        // the loader's reason follows the path (TODO DL2)
+        assertThat(e.getMessage(), startsWith("failed to load model for training: " + model + ": "));
     }
 }

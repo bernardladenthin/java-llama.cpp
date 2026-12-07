@@ -18,6 +18,7 @@
 #include "llama.h"
 #include "output_file.hpp" // staged_output, same_file
 #include "rpc_support.hpp" // exclude_stale_devices
+#include "load_error_scope.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -382,10 +383,18 @@ int compute(const std::string &model_path, const std::string &text_path, const s
     if (!devices.empty()) {
         mparams.devices = devices.data();
     }
-    const std::unique_ptr<llama_model, void (*)(llama_model *)> model(
-        llama_model_load_from_file(model_path.c_str(), mparams), llama_model_free);
+    // the loader's reason follows the message (load_error_scope.hpp)
+    jllama::engine::keep_llama_log_errors();
+    std::string load_reason;
+    llama_model *loaded = nullptr;
+    {
+        jllama::engine::load_error_scope load_error;
+        loaded = llama_model_load_from_file(model_path.c_str(), mparams);
+        load_reason = load_error.suffix();
+    }
+    const std::unique_ptr<llama_model, void (*)(llama_model *)> model(loaded, llama_model_free);
     if (!model) {
-        throw std::runtime_error("could not load the model '" + model_path + "'");
+        throw std::runtime_error("could not load the model '" + model_path + "'" + load_reason);
     }
 
     collector collected;
