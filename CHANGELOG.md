@@ -10,6 +10,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **Chat options of llama-server as `ModelParameters` setters** (TODO AB4): `setReasoning(Reasoning)`
+  (`--reasoning on|off|auto`: `enable_thinking` for every chat), `setReasoningPreserve(boolean)`
+  (`--[no-]reasoning-preserve`), `enableSkipChatParsing()` (`--skip-chat-parsing`), `disablePrefillAssistant()`
+  (`--no-prefill-assistant`), `setChatTemplateFile(String)` (`--chat-template-file`, replacing an earlier
+  `setChatTemplate` and the other way round) and `setLogPromptsDir(String)` (`--log-prompts-dir`). The model
+  reads them at load, so an attached `NativeServer` serves them too; `test_model_flags.cpp` holds every name
+  and the `Reasoning` values to llama.cpp's server parser.
 - **Embeddings of typed and multimodal content** (TODO AB2): `jllama_embeddings()`, `LlamaModel.handleEmbeddings`
   and `FfmLlamaModel.embeddings` take the inputs llama-server's `/embeddings` takes since #29556 -- typed
   content (`{"content": [{"type": "text" | "image_url" | "input_audio" | "input_video", ...}]}`) and the raw
@@ -1586,8 +1593,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   task, so a cancel no longer waits for the first token (`CApiReceive.AReleaseFromAnotherThreadEndsAReceiveThatWaitsForTheTask`,
   `LlamaModelTest#aCancelEndsACallThatWaitsForASlot` and `#aCancelEndsAStreamThatWaitsForASlot` with one
   slot held by an endless completion, `OpenAiCompatServerHttpTest#aClientThatLeavesBeforeTheFirstChunkCancelsTheGeneration`
-  on four routes; each red before). Not covered: a blocking request (the JDK's HTTP server reports no
-  closed connection) and the Ollama NDJSON stream (no heartbeat a client would accept).
+  on four routes; each red before). A `LlamaIterator.next()` that waits when `cancel()` comes from another
+  thread ends with `NoSuchElementException` (the receive it waited in ends now;
+  `LlamaIteratorCancelTest.cancel_whileNextWaits_endsThatNextWithNoSuchElement`). Not covered: a blocking
+  request (the JDK's HTTP server reports no closed connection) and the Ollama NDJSON stream (no heartbeat a
+  client would accept).
 - **A model that does not chat refuses completions** as llama-server does (501 there): a backbone loaded
   with a projector that generates speech and nothing else (mtmd's capability `chat` false, e.g. a ZONOS3
   pair through `--mmproj`) generated through every completion, chat and infill path of the C API, JNI and
