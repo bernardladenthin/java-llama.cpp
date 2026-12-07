@@ -1622,6 +1622,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 
 ### Fixed
 
+- **A router's download and measure workers start over the C API** (TODO AB7): `jllama_server_start` and
+  `NativeServer.start()` returned once the server listened and refused a server that returned without
+  listening -- which a worker a router spawns to download a model or to measure the memory one needs always
+  does (`LLAMA_SERVER_CHILD_ROLE`): the role did its work, and the start then failed with "the server could
+  not listen on ...", so `NativeServer.main` ended every such worker with an exception and a C host could not
+  tell a done role from a failed one. Such a worker's start returns once it runs, and its exit code is the
+  role's result.
 - **The Windows arm64 CPU module uses the dot-product and FP16 kernels** (TODO WN1): it was built without an
   ARM architecture, so clang-cl enabled NEON only and the module ran ARMv8.0 kernels (on Graviton the ARMv8.0
   module is less than half as fast in prompt processing as the ARMv8.2 one). It targets

@@ -138,6 +138,18 @@ void await_listening(native_server *srv, listen_wait &wait) {
                              "): another program may hold the port, or the host is no address of this machine");
 }
 
+// A router's download and measure workers never listen: server_run_download and server_run_measure report to
+// the router on stdout and return. The role is what llama_server() reads (server_role_detect): a process a router
+// spawned (LLAMA_SERVER_ROUTER_PORT) in the role LLAMA_SERVER_CHILD_ROLE names.
+bool role_listens() {
+    if (std::getenv(SERVER_ENV_ROUTER_PORT) == nullptr) {
+        return true;
+    }
+    const char *role = std::getenv(SERVER_ENV_CHILD_ROLE);
+    const server_role_type type = server_role_type_from_str(role != nullptr ? role : "");
+    return type != SERVER_ROLE_DOWNLOAD && type != SERVER_ROLE_MEASURE;
+}
+
 } // namespace
 
 native_server *start(const std::vector<std::string> &argv) {
@@ -160,22 +172,29 @@ native_server *start(const std::vector<std::string> &argv) {
     // 0053); the worker runs on the parameters parsed above, so the argv is parsed once.
     llama_server_set_embedded(true);
     native_server *srv = owned.get();
-    const std::shared_ptr<listen_wait> wait = expect_listening();
+    // a worker in a role that never listens is started and left to its role: jllama_server_exit_code is its result
+    const std::shared_ptr<listen_wait> wait = role_listens() ? expect_listening() : nullptr;
     try {
         srv->worker = std::thread([srv, log_file, wait]() {
             srv->exit_code = llama_server_parsed(*srv->params, static_cast<int>(srv->argv.size()), srv->argv.data());
-            wait->end();
+            if (wait) {
+                wait->end();
+            }
             jllama::engine::release_log_file_of_server(log_file);
             srv->finished.store(true);
             live_server_claim::release(srv);
         });
     } catch (...) {
-        llama_server_set_listening_callback(nullptr);
+        if (wait) {
+            llama_server_set_listening_callback(nullptr);
+        }
         jllama::engine::release_log_file_of_server(log_file);
         throw;
     }
     claim.hand_to_worker();
-    await_listening(srv, *wait); // a server that did not listen has returned: `owned` deletes it
+    if (wait) {
+        await_listening(srv, *wait); // a server that did not listen has returned: `owned` deletes it
+    }
     return owned.release();
 }
 

@@ -17153,8 +17153,12 @@ TEST_F(CApiEnumSweep, EveryCliEnumValueLoadsTheModelAndIsUsable) {
             extra.push_back("--embedding");
         }
         if (option.rfind("--spec-draft-type-", 0) == 0) {
-            // the draft's cache types need a draft: the model drafts for itself
-            extra.insert(extra.end(), {"--spec-draft-model", path_, "--spec-type", "draft-simple"});
+            // the draft's cache types need a draft: the model drafts for itself, on the CPU as the model
+            // (load_tiny's -ngl 0) -- a draft on Metal with a cache type Metal cannot run ends the process
+            // ("pre-allocated tensor (cache_k_l0) in a buffer (MTL0) that cannot run the operation", macOS
+            // Metal job of Publish run 47854094019; TODO.md)
+            extra.insert(extra.end(),
+                         {"--spec-draft-model", path_, "--spec-type", "draft-simple", "--spec-draft-ngl", "0"});
         }
         jllama_model *model = load_tiny(path_, extra);
         if (expected_load_failure.count(option + " " + value) != 0) {
@@ -26662,6 +26666,208 @@ TEST(CApiDownload, HfWithoutATagTakesAQ4KFileBeforeQ8_0) {
     std::filesystem::remove_all(cache, ec);
     std::filesystem::remove(tiny, ec);
 }
+
+#ifndef _WIN32
+TEST(CApiServer, AWorkerInARoleThatNeverListensStartsAndReportsToItsRouter) {
+    // A router measures a model's memory and downloads a model with workers of its own
+    // (LLAMA_SERVER_CHILD_ROLE measure / download): such a worker writes its result to stdout for the router
+    // and returns, it never listens. jllama_server_start waited for the server to listen and refused the
+    // worker once its role had returned ("could not listen on ..."), so a host that runs the C API as the
+    // router's worker -- NativeServer.main does -- reported every measure and every download as a failed
+    // start. The start returns once the worker runs, and jllama_server_exit_code is the role's result. The
+    // measure role runs here, in this process: the download role waits for the router's exit command on
+    // stdin and ends the process when stdin ends.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-measure-role");
+    ASSERT_FALSE(path.empty());
+    const std::filesystem::path captured = std::filesystem::temp_directory_path() / "jllama-c-api-measure-role.txt";
+    std::fflush(stdout);
+    const int fd = open(captured.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+    ASSERT_GE(fd, 0);
+    const int saved_out = dup(1);
+    dup2(fd, 1); // the role keeps fd 1 for its report to the router and points fd 1 at stderr
+    close(fd);
+    jllama_status status = JLLAMA_STATUS_ERROR;
+    std::string error;
+    int exit_code = -2;
+    {
+        const scoped_env router_port("LLAMA_SERVER_ROUTER_PORT", "1");
+        const scoped_env role("LLAMA_SERVER_CHILD_ROLE", "measure");
+        const char *argv[] = {"llama-server", "-m",     path.c_str(), "--offline", "-c",
+                              "64",           "--host", "127.0.0.1",  "--port",    "0"};
+        jllama_server *server = nullptr;
+        status = jllama_server_start(10, argv, &server);
+        error = jllama_last_error();
+        if (server != nullptr) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+            while (jllama_server_is_running(server) && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            exit_code = jllama_server_exit_code(server);
+            jllama_server_stop(server);
+        }
+    }
+    std::fflush(stdout);
+    dup2(saved_out, 1);
+    close(saved_out);
+    std::string report;
+    {
+        std::ifstream in(captured, std::ios::binary);
+        report.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    EXPECT_EQ(status, JLLAMA_STATUS_OK) << error;
+    EXPECT_EQ(exit_code, 0);
+    EXPECT_NE(report.find("\"result\":\"measured\""), std::string::npos) << report;
+    std::error_code ec;
+    std::filesystem::remove(captured, ec);
+    std::filesystem::remove(path, ec);
+}
+#endif
+
+#ifdef JLLAMA_SERVER_MAIN
+TEST(CApiServer, ARouterDownloadsAModelWithAWorkerOverTheCApiAndServesIt) {
+    // A router downloads a model (POST /models) in a worker of its own, in the download role, and serves it
+    // in another, in the instance role. The worker here is jllama_server_main, a llama-server over the C API
+    // (src/test/c), set as the host's worker command: the two roles run as a router runs them, in processes
+    // of their own -- no test ran the download role before (TODO AB7). A loopback server answers the Hugging
+    // Face API for one repository of the tiny model; the router finds the model in its cache afterwards,
+    // loads it and answers a chat request through it, and DELETE /models removes the file again.
+    const std::string tiny = write_tiny_llama_gguf("jllama-c-api-router-download");
+    ASSERT_FALSE(tiny.empty());
+    std::string bytes;
+    {
+        std::ifstream in(tiny, std::ios::binary);
+        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    const std::string commit = "fedcba9876543210fedcba9876543210fedcba98";
+    httplib::Server hub;
+    std::atomic<int> fetched{0};
+    hub.Get("/api/models/jllama/tiny/refs", [&commit](const httplib::Request &, httplib::Response &res) {
+        res.set_content(json{{"branches", json::array({{{"name", "main"}, {"targetCommit", commit}}})}}.dump(),
+                        "application/json");
+    });
+    hub.Get("/api/models/jllama/tiny/tree/" + commit, [&](const httplib::Request &, httplib::Response &res) {
+        res.set_content(json::array({{{"type", "file"}, {"path", "tiny-Q8_0.gguf"}, {"size", bytes.size()}}}).dump(),
+                        "application/json");
+    });
+    hub.Get(R"(/jllama/tiny/resolve/[0-9a-f]+/tiny-Q8_0\.gguf)",
+            [&](const httplib::Request &req, httplib::Response &res) {
+                if (req.method == "GET") {
+                    fetched++;
+                }
+                res.set_content(bytes, "application/octet-stream");
+            });
+    const int hub_port = hub.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(hub_port, 0);
+    std::thread serving([&hub]() { hub.listen_after_bind(); });
+    struct stop_http {
+        httplib::Server &http;
+        std::thread &serving;
+        ~stop_http() {
+            http.stop();
+            serving.join();
+        }
+    } stop_hub{hub, serving};
+    hub.wait_until_ready();
+
+    const std::filesystem::path cache = fresh_dir("jllama-c-api-router-download-cache");
+    const std::string endpoint = "http://127.0.0.1:" + std::to_string(hub_port) + "/";
+    const scoped_env model_endpoint("MODEL_ENDPOINT", endpoint.c_str());
+    const scoped_env hf_home("HF_HOME", cache.string().c_str());
+    const scoped_env llama_cache("LLAMA_CACHE", cache.string().c_str());
+    const char *worker[] = {JLLAMA_SERVER_MAIN};
+    ASSERT_EQ(jllama_server_set_worker_argv(1, worker), JLLAMA_STATUS_OK) << jllama_last_error();
+    struct ResetWorker {
+        const std::filesystem::path &cache;
+        const std::string &tiny;
+        ~ResetWorker() {
+            jllama_server_set_worker_argv(0, nullptr);
+            std::error_code ec;
+            std::filesystem::remove_all(cache, ec);
+            std::filesystem::remove(tiny, ec);
+        }
+    } reset_worker{cache, tiny};
+
+    const char *argv[] = {"llama-server", "--host", "127.0.0.1", "--port", "0", "-c", "64", "-ngl", "0", "--no-warmup"};
+    jllama_server *server = nullptr;
+    ASSERT_EQ(jllama_server_start(10, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
+    struct StopOnExit {
+        jllama_server *&server;
+        ~StopOnExit() { jllama_server_stop(server); }
+    } stop_on_exit{server};
+    const int port = bound_port(server);
+    ASSERT_GT(port, 0);
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(std::chrono::seconds(60));
+    std::string last_listing;
+    std::string listed_id; // the id the router lists the repository's model under (it adds the file's tag)
+    // the status of the repository's entry in GET /models, "" while it is not listed
+    const auto status_of = [&]() {
+        const auto res = client.Get("/models");
+        if (!res || res->status != 200) {
+            return std::string();
+        }
+        last_listing = res->body;
+        const json listed = json::parse(res->body);
+        for (const auto &m : listed.at("data")) {
+            const std::string id = m.value("id", std::string());
+            if (id.rfind("jllama/tiny", 0) == 0) {
+                listed_id = id;
+                const json &status = m.at("status");
+                return status.is_object() ? status.value("value", std::string()) : status.get<std::string>();
+            }
+        }
+        return std::string();
+    };
+    const auto wait_for = [&](const std::vector<std::string> &wanted) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+        std::string status;
+        while (std::chrono::steady_clock::now() < deadline) {
+            status = status_of();
+            if (std::find(wanted.begin(), wanted.end(), status) != wanted.end()) {
+                return status;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        return status;
+    };
+
+    const auto downloaded = client.Post("/models", R"({"model":"jllama/tiny"})", "application/json");
+    ASSERT_TRUE(downloaded);
+    ASSERT_EQ(downloaded->status, 200) << downloaded->body;
+    const std::string after_download = wait_for({"unloaded", "downloaded"});
+    ASSERT_TRUE(after_download == "unloaded" || after_download == "downloaded") << last_listing;
+    EXPECT_EQ(fetched.load(), 1);
+    EXPECT_EQ(listed_id, "jllama/tiny:Q8_0") << last_listing;
+
+    const auto loaded = client.Post("/models/load", json{{"model", listed_id}}.dump(), "application/json");
+    ASSERT_TRUE(loaded);
+    ASSERT_EQ(loaded->status, 200) << loaded->body;
+    ASSERT_EQ(wait_for({"loaded"}), "loaded") << last_listing;
+    const json chat = {{"model", listed_id},
+                       {"messages", json::array({{{"role", "user"}, {"content", "Hi"}}})},
+                       {"max_tokens", 4},
+                       {"temperature", 0}};
+    const auto answer = client.Post("/v1/chat/completions", chat.dump(), "application/json");
+    ASSERT_TRUE(answer);
+    ASSERT_EQ(answer->status, 200) << answer->body;
+    EXPECT_EQ(json::parse(answer->body).at("choices").size(), 1u) << answer->body;
+
+    // the model goes with its file: unloaded first, then removed from the cache
+    const auto unloaded = client.Post("/models/unload", json{{"model", listed_id}}.dump(), "application/json");
+    ASSERT_TRUE(unloaded);
+    ASSERT_EQ(unloaded->status, 200) << unloaded->body;
+    ASSERT_EQ(wait_for({"unloaded"}), "unloaded") << last_listing;
+    const auto deleted = client.Delete("/models?model=" + listed_id);
+    ASSERT_TRUE(deleted);
+    EXPECT_EQ(deleted->status, 200) << deleted->body;
+    EXPECT_EQ(wait_for({""}), "") << last_listing;
+    bool gguf_left = false;
+    for (const auto &entry : std::filesystem::recursive_directory_iterator(cache)) {
+        gguf_left = gguf_left || entry.path().extension() == ".gguf";
+    }
+    EXPECT_FALSE(gguf_left) << "DELETE /models left the model's file in the cache";
+}
+#endif
 #endif // JLLAMA_HAS_NATIVE_SERVER
 
 #ifndef _WIN32

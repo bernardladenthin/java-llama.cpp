@@ -1653,6 +1653,17 @@ if(BUILD_TESTING)
         )
         target_include_directories(jllama_test PRIVATE ${CMAKE_SOURCE_DIR}/src/main/cpp/webui_stub)
         target_compile_definitions(jllama_test PRIVATE JLLAMA_HAS_NATIVE_SERVER)
+        # A llama-server over the C API (src/test/c/jllama_server_main.c), linked against the shipped jllama:
+        # the worker program of the router tests whose roles run in a process of their own. Not on Windows,
+        # where the program would not find jllama.dll next to it.
+        if(NOT WIN32)
+            enable_language(C)
+            add_executable(jllama_server_main src/test/c/jllama_server_main.c)
+            target_link_libraries(jllama_server_main PRIVATE jllama)
+            target_include_directories(jllama_server_main PRIVATE src/main/cpp)
+            add_dependencies(jllama_test jllama_server_main)
+            target_compile_definitions(jllama_test PRIVATE JLLAMA_SERVER_MAIN="$<TARGET_FILE:jllama_server_main>")
+        endif()
         if(MSVC)
             target_compile_options(jllama_test PRIVATE /utf-8)
         endif()

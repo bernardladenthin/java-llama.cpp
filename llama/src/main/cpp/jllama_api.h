@@ -632,7 +632,9 @@ typedef struct jllama_server jllama_server;
  * every llama-server flag, including router mode with `--models-dir`). It loads its own model and
  * returns once the server listens -- the HTTP server binds before the model downloads and loads -- or
  * fails with JLLAMA_STATUS_ERROR naming the address it could not listen on (a port another program
- * holds); a model that fails to load later ends the worker, which jllama_server_is_running reports.
+ * holds); a model that fails to load later ends the worker, which jllama_server_is_running reports. A
+ * worker a router started in a role that never listens (LLAMA_SERVER_CHILD_ROLE download or measure: it
+ * reports to the router on stdout) returns once it runs, and jllama_server_exit_code is the role's result.
  */
 JLLAMA_API jllama_status jllama_server_start(int argc, const char *const *argv, jllama_server **out);
 

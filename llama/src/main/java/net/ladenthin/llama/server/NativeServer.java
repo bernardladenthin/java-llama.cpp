@@ -321,7 +321,9 @@ public final class NativeServer implements AutoCloseable {
     /**
      * Starts the native HTTP server (and its embedded WebUI) on a background thread and returns once it
      * listens. The server binds and begins serving {@code GET /health} before the model finishes loading;
-     * poll {@code /health} for readiness.
+     * poll {@code /health} for readiness. A worker a router started in a role that never listens (it
+     * downloads a model, or measures the memory one needs) returns once it runs; {@link #isRunning()} is
+     * {@code true} until the role is done.
      *
      * @return this server instance (for fluent / try-with-resources use)
      * @throws IllegalStateException if this instance was already started, or another
