@@ -9,8 +9,10 @@ import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.matchesPattern;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
 
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -76,5 +78,35 @@ class ForeignBuildCheckTest {
         String version = ForeignBuildCheck.classesVersion();
         assertThat(version, notNullValue());
         assertThat(version, matchesPattern("\\d+\\.\\d+\\.\\d+(-SNAPSHOT)?"));
+    }
+
+    @Test
+    public void theLibraryIsAskedOnlyWhenItsBuildFactsDoNotNameTheVersion() {
+        int[] asked = {0};
+        Map<String, String> build = new LinkedHashMap<>();
+        build.put(LlamaLoader.BUILD_KEY_JLLAMA_VERSION, "6.1.0");
+        assertThat(
+                ForeignBuildCheck.nativeApiVersion(build, () -> {
+                    asked[0]++;
+                    return "6.0.0";
+                }),
+                is(nullValue()));
+        assertThat(asked[0], is(0));
+        assertThat(
+                ForeignBuildCheck.nativeApiVersion(Collections.<String, String>emptyMap(), () -> {
+                    asked[0]++;
+                    return "6.0.0";
+                }),
+                is("6.0.0"));
+        assertThat(asked[0], is(1));
+    }
+
+    @Test
+    public void aLibraryWithoutTheEntryPointIsUnknownAndNoError() {
+        assertThat(
+                ForeignBuildCheck.nativeApiVersion(Collections.<String, String>emptyMap(), () -> {
+                    throw new UnsatisfiedLinkError("nativeJllamaApiVersion");
+                }),
+                is(nullValue()));
     }
 }

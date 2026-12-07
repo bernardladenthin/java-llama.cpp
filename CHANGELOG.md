@@ -45,6 +45,8 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   only the llama.cpp tag with the classes, so natives of another version on the same tag mixed silently; it
   warns on stderr now when the library's version (`jllama.version` of the build file, else its own) differs
   from the version of the classes, which the build writes into a resource next to `loader.ForeignBuildCheck`.
+  The library is asked only when its build file does not name the version, and a library older than
+  `jllama_api_version` counts as unknown: it made `LlamaModel` fail to initialize (`UnsatisfiedLinkError`).
 - **Chat options of llama-server as `ModelParameters` setters** (TODO AB4): `setReasoning(Reasoning)`
   (`--reasoning on|off|auto`: `enable_thinking` for every chat), `setReasoningPreserve(boolean)`
   (`--[no-]reasoning-preserve`), `enableSkipChatParsing()` (`--skip-chat-parsing`), `disablePrefillAssistant()`

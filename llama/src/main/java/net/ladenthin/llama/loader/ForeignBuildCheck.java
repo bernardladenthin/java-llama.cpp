@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.function.Supplier;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -55,6 +56,26 @@ public final class ForeignBuildCheck {
                     + classesVersion + " -- use the natives of the same version");
         }
         return warnings;
+    }
+
+    /**
+     * The version the loaded library reports itself, asked only when its build facts do not name it: a library
+     * older than {@code jllama_api_version} has no such entry point, and the question must not make the classes
+     * that asked it unusable.
+     *
+     * @param build the build facts next to the loaded library
+     * @param query asks the library ({@code LlamaModel}'s native method)
+     * @return the version, {@code null} when the build facts name it or the library cannot answer
+     */
+    public static @Nullable String nativeApiVersion(Map<String, String> build, Supplier<String> query) {
+        if (build.containsKey(LlamaLoader.BUILD_KEY_JLLAMA_VERSION)) {
+            return null;
+        }
+        try {
+            return query.get();
+        } catch (UnsatisfiedLinkError e) {
+            return null;
+        }
     }
 
     /**

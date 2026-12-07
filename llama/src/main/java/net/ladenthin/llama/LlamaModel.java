@@ -92,11 +92,12 @@ public class LlamaModel implements AutoCloseable {
      * exact match where it must hold.
      */
     private static void warnOnForeignBuild() {
+        Map<String, String> build = LlamaLoader.getBuildInfo();
         for (String warning : ForeignBuildCheck.warnings(
                 LlamaCppVersion.LLAMA_CPP_VERSION,
                 ForeignBuildCheck.classesVersion(),
-                LlamaLoader.getBuildInfo(),
-                nativeJllamaApiVersion())) {
+                build,
+                ForeignBuildCheck.nativeApiVersion(build, LlamaModel::nativeJllamaApiVersion))) {
             System.err.println("[jllama] " + warning);
         }
     }
