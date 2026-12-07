@@ -4,6 +4,7 @@
 
 package net.ladenthin.llama.consumertest;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
@@ -12,11 +13,13 @@ import androidx.test.ext.junit.runners.AndroidJUnit4;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Paths;
+import java.util.Map;
 import net.ladenthin.llama.GgufInspector;
 import net.ladenthin.llama.LlamaModel;
 import net.ladenthin.llama.parameters.InferenceParameters;
 import net.ladenthin.llama.parameters.ModelParameters;
 import net.ladenthin.llama.value.GgufMetadata;
+import net.ladenthin.llama.value.LlamaCppVersion;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
@@ -61,5 +64,18 @@ public class OnDeviceInferenceTest {
 
             assertFalse("expected generated tokens, got empty output", generated.isEmpty());
         }
+    }
+
+    @Test
+    public void theBuildInfoComesFromTheLibraryOnDevice() {
+        // Android loads libjllama by soname from the APK's native-library directory, where no
+        // jllama-build.txt lies; the record compiled into the library answers instead (TODO A12).
+        Map<String, String> info = LlamaModel.getJllamaBuildInfo();
+
+        assertEquals("the build info names the pinned llama.cpp: " + info,
+                LlamaCppVersion.LLAMA_CPP_VERSION, info.get("llama.cpp"));
+        assertEquals("the build info names this jar's classifier: " + info,
+                "cpu-android-x86-64", info.get("classifier"));
+        assertFalse("the build info names the patches: " + info, info.getOrDefault("patches", "").isEmpty());
     }
 }
