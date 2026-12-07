@@ -61,6 +61,16 @@ public class ModelFlagTest {
             {ModelFlag.PROPS, "--props"},
             {ModelFlag.SLOTS, "--slots"},
             {ModelFlag.NO_SLOTS, "--no-slots"},
+            {ModelFlag.SPEC_DRAFT_BACKEND_SAMPLING, "--spec-draft-backend-sampling"},
+            {ModelFlag.NO_SPEC_DRAFT_BACKEND_SAMPLING, "--no-spec-draft-backend-sampling"},
+            {ModelFlag.CPU_MOE, "--cpu-moe"},
+            {ModelFlag.SPEC_DRAFT_CPU_MOE, "--spec-draft-cpu-moe"},
+            {ModelFlag.NO_HOST, "--no-host"},
+            {ModelFlag.REPACK, "--repack"},
+            {ModelFlag.NO_REPACK, "--no-repack"},
+            {ModelFlag.OP_OFFLOAD, "--op-offload"},
+            {ModelFlag.NO_OP_OFFLOAD, "--no-op-offload"},
+            {ModelFlag.BACKEND_SAMPLING, "--backend-sampling"},
         });
     }
 
@@ -87,9 +97,10 @@ public class ModelFlagTest {
         //   DUMP_KV_CACHE  -- removed upstream with no replacement.
         // NO_LOG_PREFIX / NO_LOG_TIMESTAMPS (2026-12-06, the opposites of LOG_PREFIX / LOG_TIMESTAMPS); the
         // last four added: REASONING_PRESERVE / NO_REASONING_PRESERVE, SKIP_CHAT_PARSING and NO_PREFILL_ASSISTANT
-        // (2026-12-07, TODO AB4).
+        // (2026-12-07, TODO AB4); then CPU_MOE, SPEC_DRAFT_CPU_MOE, NO_HOST, REPACK / NO_REPACK, OP_OFFLOAD /
+        // NO_OP_OFFLOAD and BACKEND_SAMPLING (2026-12-07, TODO AB5).
         // src/test/cpp/test_model_flags.cpp enforces this against the real option table.
-        assertEquals(47, ModelFlag.values().length);
+        assertEquals(55, ModelFlag.values().length);
     }
 
     @ParameterizedTest(name = "{0} -> {1}")
