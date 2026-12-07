@@ -110,10 +110,25 @@ using nlohmann::json;
 
 using namespace jllama_test;
 
+// A string the C API hands out. Taking the address of `s` (every call writes its answer through `&x.s`) frees what
+// the previous call put there, so one Owned can be reused for several calls without leaking (TODO ME4).
 struct Owned {
-    char *s = nullptr;
-    ~Owned() { jllama_string_free(s); }
-    std::string str() const { return s != nullptr ? std::string(s) : std::string(); }
+    struct slot {
+        char *p = nullptr;
+        char **operator&() {
+            jllama_string_free(p);
+            p = nullptr;
+            return &p;
+        }
+        operator char *() const { return p; }
+    };
+    slot s;
+    Owned() = default;
+    Owned(const Owned &) = delete;
+    Owned &operator=(const Owned &) = delete;
+    Owned(Owned &&other) noexcept { std::swap(s.p, other.s.p); }
+    ~Owned() { jllama_string_free(s.p); }
+    std::string str() const { return s.p != nullptr ? std::string(s.p) : std::string(); }
 };
 
 // Runs its cleanup when the test leaves the scope, also through an ASSERT's early return: a model is
@@ -23088,6 +23103,40 @@ TEST(CApiServerRoutes, TheAttachedServerAnswersItsEmbeddingAndRerankRoutes) {
     std::error_code ec;
     std::filesystem::remove(encoder, ec);
     std::filesystem::remove(reranker, ec);
+}
+
+TEST(CApiServerRoutes, TheOaiCompletionRefusesTheFieldsTheServerRouteIgnores) {
+    // TODO CT3, kept on purpose: jllama_completions_oai parses with llama.cpp's oaicompat_completion_params_parse,
+    // which refuses OpenAI's suffix, best_of other than 1 and echo true; llama-server's /v1/completions stopped
+    // calling it at b7090 (#17216), so the attached server answers such a request and ignores the field.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-routes-oai-fields");
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"-np", "1"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const std::vector<json> refused = {
+        {{"prompt", "Hello"}, {"max_tokens", 2}, {"suffix", "end"}},
+        {{"prompt", "Hello"}, {"max_tokens", 2}, {"best_of", 3}},
+        {{"prompt", "Hello"}, {"max_tokens", 2}, {"echo", true}},
+    };
+    for (const json &request : refused) {
+        SCOPED_TRACE(request.dump());
+        Owned response;
+        EXPECT_EQ(jllama_completions_oai(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_INVALID_REQUEST);
+        EXPECT_NE(std::strlen(jllama_last_error()), 0u);
+    }
+    {
+        AttachedServer attached(model);
+        httplib::Client client = attached.client();
+        for (const json &request : refused) {
+            SCOPED_TRACE(request.dump());
+            const auto answer = client.Post("/v1/completions", request.dump(), "application/json");
+            ASSERT_TRUE(answer);
+            EXPECT_EQ(answer->status, 200) << answer->body;
+        }
+    }
+    jllama_model_free(model);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
 }
 
 TEST(CApiServerRoutes, TheAttachedServerKeepsAStreamForItsConversationAndHandsItOutAgain) {

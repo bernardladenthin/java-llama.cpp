@@ -82,10 +82,25 @@ std::string write_tiny_lora_gguf(const std::string &name = "adapter", unsigned s
     return ok ? path : std::string();
 }
 
+// A string the C API hands out. Taking the address of `s` (every call writes its answer through `&x.s`) frees what
+// the previous call put there, so one Owned can be reused for several calls without leaking (TODO ME4).
 struct Owned {
-    char *s = nullptr;
-    ~Owned() { jllama_string_free(s); }
-    std::string str() const { return s != nullptr ? std::string(s) : std::string(); }
+    struct slot {
+        char *p = nullptr;
+        char **operator&() {
+            jllama_string_free(p);
+            p = nullptr;
+            return &p;
+        }
+        operator char *() const { return p; }
+    };
+    slot s;
+    Owned() = default;
+    Owned(const Owned &) = delete;
+    Owned &operator=(const Owned &) = delete;
+    Owned(Owned &&other) noexcept { std::swap(s.p, other.s.p); }
+    ~Owned() { jllama_string_free(s.p); }
+    std::string str() const { return s.p != nullptr ? std::string(s.p) : std::string(); }
 };
 
 // One slot, so every request lands on the same cache; long enough a prompt that most of it is

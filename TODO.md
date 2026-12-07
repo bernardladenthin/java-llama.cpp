@@ -420,7 +420,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 #### CT -- Chat/completion semantics through the engine (agent 37)
 
 - [ ] **CT2** bug/perf medium (=MM3): multimodal chats: task is CLI, tokens empty when apply_chat_session computes message_spans -> no user-start checkpoints; media decoded on the worker. Tokenize eagerly on the caller. Audit detail: minimum fix = carry the session's delimiters and recompute the spans in tokenize_cli_input; doc: the raw path with messages posts no session, so it has no spans either.
-- [ ] **CT3** divergence: /v1/completions refuses suffix, best_of, echo:true via oaicompat_completion_params_parse (dead upstream since b7090 #17216); attached NativeServer ignores them. Keep + document. Audit detail: also queue an upstream issue (by policy recorded under "Upstream submissions") saying that #17216 lost this validation.
 - [ ] **CT8** test-gap: (done 2026-12-07, coverage: streamed tool calls, `CApiChatTokens.AStreamedToolCallIsTheCallOfTheBlockingAnswer`; json_object, json_schema next to a grammar refused and a streamed schema answer, `CApiStructured.AJsonObjectAnswerIsAnObjectASchemaNextToAGrammarIsRefusedAndAStreamHoldsTheSchema`) continuation fields on the chat path; raw messages+json_schema on a thinking template; chat:false pair; multimodal SWA checkpoints. Audit detail: on that template the raw path forces JSON inside the open <think>, while the chat path's session grammar allows reasoning first; patch 0048's named choice with a specialised parser is tested blocking only (CApiChatTokens:17885).
 
 #### ME -- Native memory and ownership (agent 34)
@@ -428,7 +427,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [x] **ME1** bug high (=MM4): a video as TTS speaker reference leaks ffmpeg child, pipes, feeder thread, file copy per call (tts_engine.cpp:183-193). Measured fds 3->9, 3 children after free. Upstream /tts same.
 - [x] **ME2** bug medium: failed TTS load leaks the whole engine when the backbone's chat template does not parse (raw new at tts_engine.cpp:50; common_chat_templates_init throws), error "std::exception" (sliced rethrow). Measured ~12 MB per attempt. unique_ptr + wrap the template error.
 - [x] **ME3** (=SEC1) imatrix merge sums % counts crash.
-- [ ] **ME4** test-gap: no sanitizer/leak job; test-side leaks reusing one Owned (CApiStatic.JsonSchemaToGrammarNeedsNoModel, AnAllOfOverNumbers...).
+- [ ] **ME4** test-gap: no sanitizer/leak job. (The test-side leaks of reusing one Owned are gone 2026-12-07: taking the address of an `Owned`'s string frees what the call before put there, in `test_c_api.cpp` and `test_lora_cache.cpp`.)
 
 #### CC -- Cross-cutting concurrency (agent 29)
 
@@ -1220,11 +1219,11 @@ release, and which get a documented component decision in FOSSA, is the owner's 
 **Nothing is filed upstream before the release is out**, neither issues nor PRs; the drafts are not
 written before that either. Everything below is the inventory for that day, so it is not rediscovered.
 
-#### The four issues to file, prepared
+#### The five issues to file, prepared
 
 These are the ones with **no patch to offer** -- a measurement and a question. The work left on each is
-writing it; the evidence exists and is linked. File them as **four separate issues**, since they touch
-three different subsystems and a combined report gets triaged as one.
+writing it; the evidence exists and is linked. File them as **separate issues**, since they touch
+different subsystems and a combined report gets triaged as one.
 
 | # | title to use | the evidence to paste | the question for the maintainers |
 |---|---|---|---|
@@ -1232,6 +1231,7 @@ three different subsystems and a combined report gets triaged as one.
 | 2 | `ggml-rpc: a server lost mid-inference aborts the process` | `patches/0015`'s header plus the RPC section of `CLAUDE.md`: registration was made non-aborting downstream, every path *after* registration still ends in `GGML_ABORT` | the ggml backend interface has no error return for a device that went away. Is adding one in scope, or is aborting the intended contract for a lost device? This is the blocker for using RPC from a long-lived host process |
 | 3 | `ggml-rpc: the client answers every supports_op with true` | the RPC section of `CLAUDE.md`: a served device that lacks an op **aborts the server**. Reproduced on the macOS CI runners' paravirtual Metal GPU, which has no `MUL_MAT` and took the first run down; it is why every test here serves `CPU` by name | upstream's own TODO comment admits it. Should the client forward the query to the server, or should `rpc-server -d` refuse a device whose op set it cannot report? |
 | 4 | `windows-rocm: 83,362 compiler warnings, against 9 on linux-rocm` | the table below in this section (714,345 log lines against 2,455; the per-class counts; all of them in `ggml/src/ggml-cuda/*.cu`) | the cause is the language, not the arch count: HIP sources are compiled as plain C++ on Windows (`CXX_IS_HIPCC` on `WIN32`) and as HIP on Linux. Fix the warnings, or the C++-on-Windows choice? Their own `windows-rocm` job pays the identical cost |
+| 5 | `server: /v1/completions no longer refuses suffix, best_of and echo since #17216` | `oaicompat_completion_params_parse` (`tools/server/server-common.cpp`) refuses OpenAI's `suffix`, `best_of` other than 1 and `echo` true; the route stopped calling it at b7090 (#17216) and ignores them, while embedders that call the parser (this project's C API, `CApiServerRoutes.TheOaiCompletionRefusesTheFieldsTheServerRouteIgnores`) refuse them | was dropping the validation intended, and if so, should the parser drop it too? (TODO CT3) |
 
 #### Submission rules and remaining patches
 
@@ -1240,8 +1240,8 @@ because each is a design decision in code this project does not own. And say pla
 downstream instead (the opt-in, the non-aborting registration, the `-w` on `ggml-hip`), so a
 maintainer can see what a merged change would let this project delete.
 
-There are **21** patches today (`0002`, `0003`, `0006`–`0008`, `0014`, `0015`, `0017`, `0018`,
-`0020`–`0031`; `docs/patches.md` lists them). Each accepted upstream change deletes a patch from the
+`docs/patches.md` lists the patches carried today (80 on 2026-12-07); the list below names the ones
+reviewed for submission. Each accepted upstream change deletes a patch from the
 bump checklist once the pin is bumped past it.
 
 - **Submittable as they are** (self-contained, no jllama specifics): `0002` (preserve the caller's load-progress callback), `0006` (embeddable

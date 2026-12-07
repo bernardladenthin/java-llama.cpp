@@ -1032,7 +1032,10 @@ public class LlamaModel implements AutoCloseable {
      * @throws net.ladenthin.llama.exception.InvalidRequestException if the request is rejected: not valid JSON, no
      *     {@code "prompt"}, a parameter outside its limits, a prompt over the context size, several prompts in
      *     one request (an array of strings or of token arrays) or {@code "n"} greater than 1 -- one prompt and
-     *     one completion per request, unlike upstream's server; send separate requests
+     *     one completion per request, unlike upstream's server; send separate requests -- or OpenAI's
+     *     {@code "suffix"}, {@code "best_of"} other than 1 or {@code "echo": true}, which llama.cpp's parser of
+     *     this shape refuses (its own {@code /v1/completions} route, and a {@code NativeServer}'s, ignores them
+     *     since b7090)
      * @throws net.ladenthin.llama.exception.LlamaException if inference fails
      */
     public native String handleCompletionsOai(String paramsJson);

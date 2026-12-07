@@ -344,7 +344,10 @@ JLLAMA_API jllama_status jllama_completions(jllama_model *model, const char *req
 
 /**
  * An OpenAI /v1/completions request, blocking; *response_json the text_completion object. One prompt
- * and one choice, as for jllama_completions.
+ * and one choice, as for jllama_completions. `suffix`, `best_of` other than 1 and `echo` true are
+ * JLLAMA_STATUS_INVALID_REQUEST, as llama.cpp's own parser of this shape refuses them
+ * (oaicompat_completion_params_parse); llama-server's /v1/completions route -- and a NativeServer's --
+ * no longer calls that parser since b7090 (#17216) and ignores them.
  */
 JLLAMA_API jllama_status jllama_completions_oai(jllama_model *model, const char *request_json, char **response_json);
 
