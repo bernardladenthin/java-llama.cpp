@@ -156,36 +156,57 @@ inline void release_jllama_context_impl(jllama_context *jctx) {
 // again after its first request, silently.
 //
 // An operation here wakes the server more than once (wake_server() before it reads the metadata
-// and tokenizes, wake_and_post() before it posts), so the count is held once per thread and call:
-// the first wake keeps it, a later wake of the same queue gives its extra count back at once, and
-// the user-reference guard below releases it when the call returns. That also closes the window
-// upstream fixed -- the server cannot go to sleep between the wake and the use of its state.
-inline thread_local server_queue *jllama_awake_queue = nullptr;
+// and tokenizes, wake_and_post() before it posts), so the count is held once per call: the first wake
+// keeps it, a later wake of the same queue gives its extra count back at once, and the call's
+// user-reference guard below releases it when the call returns. That also closes the window upstream
+// fixed -- the server cannot go to sleep between the wake and the use of its state.
+//
+// The hold belongs to the call, not to the thread: calls nest on one thread, since a request decodes its
+// media on its own thread (patches/0094) and a host's video decoder may call the library from there (the
+// JNI shell's guard around the C API's is another nesting). A hold kept per thread was given back by the
+// nested call when it returned -- the request's own, while it still decoded -- and the idle timer then put
+// the model to sleep and freed the projector under the running tokenization (a crash). Every guard is a
+// frame now; a wake holds its count in the innermost frame, which gives back only what it took.
+struct jllama_awake_frame {
+    server_queue *queue = nullptr;
+    jllama_awake_frame *outer = nullptr;
+};
+
+inline thread_local jllama_awake_frame *jllama_awake_current = nullptr;
 
 inline void jllama_hold_server_awake(server_queue &queue) {
     queue.wait_until_no_sleep();
-    if (jllama_awake_queue == &queue) {
+    jllama_awake_frame *frame = jllama_awake_current;
+    if (frame == nullptr) {
+        // outside every call: nothing would give the count back, and the model would never sleep again
+        queue.release_inflight();
+        return;
+    }
+    if (frame->queue == &queue) {
         queue.release_inflight(); // this call already holds its count
         return;
     }
-    if (jllama_awake_queue != nullptr) {
-        jllama_awake_queue->release_inflight();
+    if (frame->queue != nullptr) {
+        frame->queue->release_inflight(); // a call holds the one queue it woke last
     }
-    jllama_awake_queue = &queue;
-}
-
-inline void jllama_release_server_awake() {
-    if (jllama_awake_queue != nullptr) {
-        jllama_awake_queue->release_inflight();
-        jllama_awake_queue = nullptr;
-    }
+    frame->queue = &queue;
 }
 
 struct jllama_context_guard {
     jllama_context *ptr;
+    jllama_awake_frame frame;
+
+    explicit jllama_context_guard(jllama_context *context) : ptr(context), frame{nullptr, jllama_awake_current} {
+        jllama_awake_current = &frame;
+    }
     ~jllama_context_guard() {
         // before the user reference goes: the queue belongs to the context it keeps alive
-        jllama_release_server_awake();
+        if (frame.queue != nullptr) {
+            frame.queue->release_inflight();
+        }
+        jllama_awake_current = frame.outer;
         release_jllama_context_impl(ptr);
     }
+    jllama_context_guard(const jllama_context_guard &) = delete;
+    jllama_context_guard &operator=(const jllama_context_guard &) = delete;
 };

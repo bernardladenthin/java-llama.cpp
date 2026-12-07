@@ -17457,6 +17457,9 @@ struct FakeVideoDecoder {
     // The threads the decoder was called on (open, start, read_frame, close).
     std::mutex threads_mutex;
     std::set<std::thread::id> threads;
+    // Called before the first frame of every stream, on the thread that reads it (a decoder that calls
+    // the library itself).
+    std::function<void()> before_first_frame;
 
     void record_thread() {
         std::lock_guard<std::mutex> lock(threads_mutex);
@@ -17518,6 +17521,9 @@ struct FakeVideoDecoder {
             }
             FakeVideoDecoder *owner = stream->owner;
             owner->record_thread();
+            if (stream->next == 0 && owner->before_first_frame) {
+                owner->before_first_frame();
+            }
             if (stream->next == 0 && owner->hold_first_frame.load()) {
                 owner->holding++;
                 std::unique_lock<std::mutex> lock(owner->gate_mutex);
@@ -17876,6 +17882,69 @@ TEST_F(CApiVideoDecoder, AModelThatSleptDecodesWithTheSameDecoder) {
     EXPECT_TRUE(json::parse(meta.str()).at("modalities").at("video").get<bool>());
     jllama_model_free(model);
     EXPECT_EQ(decoder.released.load(), 1);
+}
+
+TEST_F(CApiVideoDecoder, ACallOfTheDecoderIntoTheLibraryKeepsTheModelAwakeForTheRequest) {
+    // patches/0094 decodes a request's media on the thread of the request, inside its call, and a decoder may
+    // call the library from there. The wake of a call was held once per thread, so the decoder's call gave
+    // back the request's hold when it returned: the idle timer put the model to sleep while the request was
+    // still decoding, and the sleep freed the projector the request tokenizes with. A hold belongs to the
+    // call that took it now. The decoder calls the model's meta, and for a model of its own a tokenization,
+    // then takes three seconds for its first frame; the model sleeps after one idle second.
+    FakeVideoDecoder decoder;
+    const jllama_video_decoder c_decoder = decoder.c_decoder();
+    struct Lines {
+        std::mutex mutex;
+        int sleeps = 0;
+    } lines;
+    ASSERT_EQ(jllama_set_log_callback(
+                  [](int, const char *text, void *user) {
+                      auto *sink = static_cast<Lines *>(user);
+                      std::lock_guard<std::mutex> lock(sink->mutex);
+                      sink->sleeps += std::string(text).find("server is entering sleeping state") != std::string::npos;
+                  },
+                  &lines),
+              JLLAMA_STATUS_OK);
+    struct LogCallbackReset {
+        ~LogCallbackReset() { jllama_set_log_callback(nullptr, nullptr); }
+    } log_callback_reset;
+    const auto sleeps = [&lines]() {
+        std::lock_guard<std::mutex> lock(lines.mutex);
+        return lines.sleeps;
+    };
+    jllama_model *model = load_tiny_vision(path_, mmproj_, &c_decoder, {"--sleep-idle-seconds", "1"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    jllama_model *other = load_tiny(path_, {}); // a model with a server: its tokenization wakes it
+    ASSERT_NE(other, nullptr) << jllama_last_error();
+    std::atomic<int> nested_status{-1};
+    std::atomic<int> other_status{-1};
+    decoder.before_first_frame = [&]() {
+        Owned meta;
+        nested_status = jllama_model_meta(model, &meta.s);
+        Owned tokens;
+        other_status = jllama_tokenize_json(other, "x", false, false, &tokens.s);
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+    };
+    const std::string request = media_prompt_request(model, fake_video(4, 32, 32, 4));
+    const int before = sleeps();
+    Owned response;
+    const int status = jllama_completions(model, request.c_str(), &response.s);
+    const int during = sleeps() - before;
+    decoder.before_first_frame = nullptr;
+
+    EXPECT_EQ(nested_status.load(), JLLAMA_STATUS_OK);
+    EXPECT_EQ(other_status.load(), JLLAMA_STATUS_OK);
+    EXPECT_EQ(during, 0) << "the model went to sleep while the request decoded its video";
+    EXPECT_EQ(status, JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(decoder.frames_read.load(), 4);
+    // and the hold is given back when the request ends: the model sleeps again
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (sleeps() == before + during && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    EXPECT_GT(sleeps(), before + during) << "the request kept the model awake after it returned";
+    jllama_model_free(other);
+    jllama_model_free(model);
 }
 
 TEST_F(CApiVideoDecoder, AVideoLongerThanTheContextIsNotReadToItsEnd) {

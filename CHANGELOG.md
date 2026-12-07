@@ -1622,6 +1622,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `armv8.2-a+dotprod+fp16` now, which every Snapdragon Windows 11 supports has; an ARMv8.0 Windows on ARM
   device (Snapdragon 835) no longer runs it.
 
+- **A video decoder that calls the library keeps the request's model awake** (review of 2026-12-07): since a
+  request decodes its media on its own thread (`patches/0094`), a host's decoder runs inside that request's call,
+  and a call it makes into the library -- the model's meta, another model's tokenization -- gave back the request's
+  hold on the model when it returned. With `--sleep-idle-seconds` the model could then fall asleep and free its
+  projector while the request still decoded and tokenized (a crash of the JVM). The hold belongs to each call now.
 - **A model load on Windows leaves the console's code pages as they were** (TODO WN3): the first load called
   llama.cpp's `common_init()`, which sets the console's output and input code pages to UTF-8
   (`SetConsoleOutputCP`, `SetConsoleCP`) -- a property of the console, which outlived the JVM in the terminal it
