@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**83 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**85 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -105,6 +105,8 @@ match a binary to this page.
 | 0095 | [`0095-common-a-refused-grammar-leaks-no-sampler-chain.patch`](#0095-common-a-refused-grammar-leaks-no-sampler-chainpatch) | common : a refused grammar leaks no sampler chain | 1 | 3 |
 | 0096 | [`0096-server-an-image-larger-than-the-ubatch-of-a-non-causal-projector-is-refused-by-its-cause.patch`](#0096-server-an-image-larger-than-the-ubatch-of-a-non-causal-projector-is-refused-by-its-causepatch) | server : an image larger than the ubatch of a non-causal projector is refused by its cause | 1 | 1 |
 | 0097 | [`0097-mtmd-a-video-ends-after-the-frames-the-context-can-hold.patch`](#0097-mtmd-a-video-ends-after-the-frames-the-context-can-holdpatch) | mtmd : a video ends after the frames the context can hold | 3 | 7 |
+| 0098 | [`0098-ggml-cpu-the-iq3-s-dot-product-shifts-its-sign-masks-unsigned.patch`](#0098-ggml-cpu-the-iq3-s-dot-product-shifts-its-sign-masks-unsignedpatch) | ggml-cpu : the IQ3_S dot product shifts its sign masks unsigned | 1 | 3 |
+| 0099 | [`0099-server-a-grammar-trigger-of-an-unknown-type-is-refused-before-it-is-an-enum-value.patch`](#0099-server-a-grammar-trigger-of-an-unknown-type-is-refused-before-it-is-an-enum-valuepatch) | server : a grammar trigger of an unknown type is refused before it is an enum value | 1 | 1 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -3459,4 +3461,58 @@ An application's decoder had this bound in libjllama's video_decoder_host alread
 Drop-check: read read_next_frame() in tools/mtmd/mtmd-helper.cpp and the video parameters of load_model()
 in tools/server/server-context.cpp -- once a video is not decoded beyond what the context can hold, drop
 the patch.
+```
+
+## 0098-ggml-cpu-the-iq3-s-dot-product-shifts-its-sign-masks-unsigned.patch
+
+**Files (1):** `ggml/src/ggml-cpu/arch/x86/quants.c`
+
+The patch's own header, verbatim:
+
+```text
+ggml-cpu : the IQ3_S dot product shifts its sign masks unsigned
+
+ggml_vec_dot_iq3_s_q8_K (ggml/src/ggml-cpu/arch/x86/quants.c) builds a 32-bit mask from two 16-bit sign
+words as `signs[0] | (signs[1] << 16)`: the uint16_t is promoted to int, and a word with its top bit set
+shifted by 16 does not fit an int -- undefined behaviour, which UndefinedBehaviorSanitizer reports
+("left shift of 61693 by 16 places cannot be represented in type 'int'") when an IQ3_S model computes, in
+the AVX2 branch and the same way in the AVX branch. The IQ2_S kernel of the same file and the LoongArch
+IQ3_S kernel shift `(uint32_t) signs[1]` already; the four IQ3_S lines do now too. Every compiler this
+project builds with produces the same bits either way; the patch makes it defined.
+
+Guard: test-cpp-linux-x86_64-asan, built with -fsanitize=undefined and -fno-sanitize-recover=undefined, runs
+CApiEnumSweep.EveryQuantizationTypeOfTheJavaEnumGivesAModelThatLoadsAndAnswers and
+CApiEnumSweep.ATargetOfBitsPerWeightIsReachedAndTheModelAnswers, which compute with IQ3_S weights through the
+AVX2 kernel: UndefinedBehaviorSanitizer reported both lines there without the patch (measured, in recover
+mode), which the job's flags turn into an abort. The AVX branch is reached only by a build for AVX without
+AVX2 (the sandybridge and ivybridge CPU modules); no test runs it.
+
+Drop-check: read the four `signs[...] << 16` of ggml_vec_dot_iq3_s_q8_K -- once they shift an unsigned
+value, drop the patch.
+```
+
+## 0099-server-a-grammar-trigger-of-an-unknown-type-is-refused-before-it-is-an-enum-value.patch
+
+**Files (1):** `tools/server/server-common.h`
+
+The patch's own header, verbatim:
+
+```text
+server : a grammar trigger of an unknown type is refused before it is an enum value
+
+server_grammar_trigger's constructor (tools/server/server-common.h) cast the request's "type" to
+common_grammar_trigger_type unchecked, so a type no enumerator names (99, -1) became an enum value -- which
+is undefined behaviour to load, and was loaded several times (copied into the task's parameters and read in
+common_sampler_init(), whose switch refuses it since b12408). UndefinedBehaviorSanitizer reports each load
+("load of value 99, which is not a valid value for type 'common_grammar_trigger_type'"). The constructor
+refuses such a type now, with std::invalid_argument ("unknown grammar trigger type: 99"), which the request
+paths answer as an invalid request, as they answered the sampler's refusal.
+
+Guard: CApi.AGrammarTriggerOfAnUnknownTypeIsTheCallersFault in src/test/cpp/test_c_api.cpp (the request is
+JLLAMA_STATUS_INVALID_REQUEST naming the grammar trigger type, with and without the patch), which
+UndefinedBehaviorSanitizer reported five loads of in test-cpp-linux-x86_64-asan without the patch
+(measured, in recover mode); the job's -fno-sanitize-recover=undefined turns a report into an abort.
+
+Drop-check: read the json constructor of server_grammar_trigger -- once it checks the type before the cast,
+drop the patch.
 ```

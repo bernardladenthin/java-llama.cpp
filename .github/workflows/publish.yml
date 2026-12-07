@@ -2786,7 +2786,7 @@ jobs:
         run: ctest --test-dir llama/build --no-tests=error --timeout 1800 --output-on-failure
 
   test-cpp-linux-x86_64-asan:
-    name: C++ Tests Ubuntu Latest x86_64 (AddressSanitizer, LeakSanitizer)
+    name: C++ Tests Ubuntu Latest x86_64 (AddressSanitizer, LeakSanitizer, UndefinedBehaviorSanitizer)
     needs: startgate
     # The C++ unit suite once more, every TU (llama.cpp, ggml and this project's) built with
     # AddressSanitizer, and LeakSanitizer on (TODO ME4). It found what no other job sees: the sampler
@@ -2797,6 +2797,10 @@ jobs:
     # terabytes of shadow memory, which an RLIMIT_AS cannot leave room for), and the jinja template
     # that keeps `caller` past its call block (a reference cycle in llama.cpp's jinja closures, one
     # context per render of such a template, recorded in TODO ME4; no real template does it).
+    # UndefinedBehaviorSanitizer as well, without recovery, so a report ends the test: it found a signed
+    # shift overflow in the IQ3_S dot product (patches/0098) and a grammar trigger type cast into an
+    # enum no enumerator names (patches/0099). Alignment is not checked: ggml reads its quantized blocks
+    # through wider pointers at 2-byte offsets, which x86 allows (not counted).
     runs-on: ubuntu-latest
     env:
       SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
@@ -2810,17 +2814,18 @@ jobs:
         uses: bernardladenthin/actions/common/print-host-info@e7554f8d2e3f2e59dac55c5f6a7cb5be7b6d8606 # v1.2.3
       # CMake takes the flags of a first configure from CFLAGS / CXXFLAGS / LDFLAGS; build.sh splits
       # its argument string on spaces, so the flags cannot go through it
-      - name: Build libraries with AddressSanitizer
+      - name: Build libraries with AddressSanitizer and UndefinedBehaviorSanitizer
         env:
-          CFLAGS: -fsanitize=address -fno-omit-frame-pointer
-          CXXFLAGS: -fsanitize=address -fno-omit-frame-pointer
-          LDFLAGS: -fsanitize=address
+          CFLAGS: -fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize-recover=undefined -fno-omit-frame-pointer
+          CXXFLAGS: -fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize-recover=undefined -fno-omit-frame-pointer
+          LDFLAGS: -fsanitize=address,undefined
           SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         run: |
           .github/build.sh "-DOS_NAME=Linux -DOS_ARCH=x86_64 -DBUILD_TESTING=ON"
-      - name: Run C++ unit tests under AddressSanitizer and LeakSanitizer
+      - name: Run C++ unit tests under AddressSanitizer, LeakSanitizer and UndefinedBehaviorSanitizer
         env:
           ASAN_OPTIONS: detect_leaks=1
+          UBSAN_OPTIONS: print_stacktrace=1
           LSAN_OPTIONS: suppressions=${{ github.workspace }}/.github/lsan-suppressions.txt
         run: >-
           ctest --test-dir llama/build --no-tests=error --timeout 1800 --output-on-failure
