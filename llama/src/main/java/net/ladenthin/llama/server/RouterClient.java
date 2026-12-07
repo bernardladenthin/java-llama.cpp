@@ -109,7 +109,8 @@ public final class RouterClient {
      * @param port the router's HTTP port
      * @param apiKey the key to send as {@code Authorization: Bearer <key>}; {@code null} or empty
      *     sends no header, which is only correct for a router started without {@code --api-key}
-     * @throws IllegalArgumentException if the key holds a control character, which no HTTP header can carry
+     * @throws IllegalArgumentException if the key holds a control character other than a tab, which an HTTP
+     *     header value cannot carry
      */
     public RouterClient(int port, @Nullable String apiKey) {
         this(DEFAULT_HOST, port, apiKey);
@@ -122,7 +123,8 @@ public final class RouterClient {
      * @param port the router's HTTP port
      * @param apiKey the key to send as {@code Authorization: Bearer <key>}; {@code null} or empty
      *     sends no header, which is only correct for a router started without {@code --api-key}
-     * @throws IllegalArgumentException if the key holds a control character, which no HTTP header can carry
+     * @throws IllegalArgumentException if the key holds a control character other than a tab, which an HTTP
+     *     header value cannot carry
      */
     public RouterClient(String host, int port, @Nullable String apiKey) {
         this.host = host;
@@ -131,16 +133,17 @@ public final class RouterClient {
     }
 
     /**
-     * Refuses a key that would end its header line: {@link #openModelEvents()} writes the request's headers
-     * itself, and a line break in the key started a header of the key's choosing there.
+     * Refuses a key that would end or break its header line: {@link #openModelEvents()} writes the request's
+     * headers itself, and a line break in the key started a header of the key's choosing there. A tab is allowed
+     * inside a header value (RFC 9110), so it stays.
      */
     private static String requireHeaderValue(String apiKey) {
         for (int i = 0; i < apiKey.length(); i++) {
             char c = apiKey.charAt(i);
-            if (c < 0x20 || c == 0x7f) {
+            if ((c < 0x20 && c != '\t') || c == 0x7f) {
                 throw new IllegalArgumentException("the API key holds a control character (U+"
                         + String.format(Locale.ROOT, "%04X", (int) c) + " at " + i
-                        + "), which no HTTP header can carry");
+                        + "), which an HTTP header value cannot carry (only a tab can)");
             }
         }
         return apiKey;

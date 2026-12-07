@@ -14,3 +14,4 @@ net.ladenthin.llama.DecimalCommaLocaleIntegrationTest macOS|Windows only the Lin
 net.ladenthin.llama.server.RouterModeIntegrationTest macOS|Windows the router's worker relaunch (a JVM per worker) is tested on Linux only
 net.ladenthin.llama.server.RouterModeMemoryMarginIntegrationTest macOS|Windows the router's worker relaunch (a JVM per worker) is tested on Linux only
 net.ladenthin.llama.loader.CpuModuleIsolationTest macOS|Windows needs the modular CPU natives: the macOS build is static, and so is the Windows MSVC job's
+net.ladenthin.llama.loader.NativesWithoutApiVersionTest Windows builds its stand-in libjllama with cc, which the Windows runners do not offer; the loader path it pins is the same on every OS

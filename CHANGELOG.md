@@ -31,8 +31,8 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   workers' states and downloads, a single-model server its own download and load (llama.cpp b12637). The
   stream goes over a socket of its own (HTTP/1.1, chunked, length-delimited or close-delimited bodies),
   since `HttpURLConnection.disconnect()` does not reliably end a read in progress on another thread.
-  Since it writes its headers itself, a `RouterClient` refuses an API key with a control character
-  (`IllegalArgumentException`): a line break in the key started a header of its own there.
+  Since it writes its headers itself, a `RouterClient` refuses an API key with a control character other
+  than a tab (`IllegalArgumentException`): a line break in the key started a header of its own there.
 - **An RPC server on port 0, which names the port the system picked** (TODO X1-13): `RpcServer.startLocal(0)`
   / `startOnNetwork(host, 0, ...)` serve on a free port and `getEndpoint()` names it; the C API's
   `jllama_rpc_server_serve` takes port 0 and `jllama_rpc_server_port()` reports the port (from
@@ -1641,11 +1641,15 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   The local coding agent's `.mvn/jvm.config`, which pinned the `mvn` JVM's stdout and stderr to UTF-8 to match the
   switched console, is gone: the JVM's default, the console's code page, is the one that matches now (with
   `--base-url`, where nothing switched the console, the pin had written UTF-8 into a console of another code page).
+  The other side of it: llama.cpp's own log lines are UTF-8, and written straight to a console of another code
+  page (no `LlamaModel.setLogger`, no `--log-file`) a character outside ASCII in them shows wrongly; a logger, a
+  log file or a UTF-8 console (`chcp 65001`) shows them right.
 - **A request refused for its grammar leaks no sampler chain** (TODO ME4, `patches/0095`): llama.cpp's
   `common_sampler_init()` made the chain before it parsed the grammar, and a grammar that does not parse, a
   trigger of an unknown type or a prefill the grammar refuses left it allocated, once per refused request (found
-  by LeakSanitizer). The prefill's refusal also leaked the grammar sampler and failed the request with "Failed to
-  initialize samplers: std::exception"; it names the grammar's reason now.
+  by LeakSanitizer). The prefill's refusal also leaked the grammar sampler and, on Linux and macOS, failed the
+  request with "Failed to initialize samplers: std::exception" (the MSVC STL keeps the message of the sliced
+  copy); it names the grammar's reason now.
 - **A quantization, text to speech, the trainer and the importance matrix no longer allocate a logger target per
   call** (TODO ME4): each wrapped the llama logger it found in a new target that is never freed, also when the
   current one already forwarded to that logger, so a process that quantized after every load grew by one per

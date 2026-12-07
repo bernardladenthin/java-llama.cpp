@@ -3366,7 +3366,8 @@ its grammar leaked one -- 16 bytes for the chain and a vector per refusal, found
 C API tests that send such requests. In a server that answers refused requests for a long time (an
 embedding host, llama-server itself) it adds up. The prefill's refusal also left the grammar sampler
 allocated, and rethrew a sliced copy (`throw e;`), so the request failed with "Failed to initialize samplers:
-std::exception" instead of the grammar's reason.
+std::exception" instead of the grammar's reason -- with libstdc++ and libc++; the MSVC STL copies the message
+into the slice, so on Windows the reason survived.
 
 The chain is created after the last refusal, where the samplers are added to it, and the prefill's catch
 frees the grammar sampler and rethrows the grammar's own exception (`throw;`).
@@ -3378,7 +3379,9 @@ ASAN_OPTIONS=detect_leaks=1: "Direct leak ... llama_sampler_chain_init <- common
 patch, no leak with it), and CApiStructuredSentencePiece.AGenerationPromptTheGrammarRefusesFailsTheRequestAndTheModelGoesOn
 for the prefill's catch: a SentencePiece vocabulary whose first piece of the generation prompt is " <|" with no
 token "<|" makes the response_format grammar refuse the prompt; the error names the grammar's reason ("Unexpected
-empty grammar stack ..."), red in every build without the rethrow, and the grammar sampler is not leaked under
+empty grammar stack ..."), red without the rethrow on libstdc++ and libc++ builds (Linux, s390x, macOS; the
+MSVC STL keeps the message of a sliced std::exception, so the Windows jobs cannot see the slice), and the
+grammar sampler is not leaked under
 LeakSanitizer (without the free: 13 KB in 122 allocations from llama_sampler_init_grammar per refused request,
 measured). No CI job runs a sanitizer yet (TODO ME4).
 

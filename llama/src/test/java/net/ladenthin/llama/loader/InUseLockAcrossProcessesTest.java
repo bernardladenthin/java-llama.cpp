@@ -5,6 +5,7 @@ package net.ladenthin.llama.loader;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -13,10 +14,13 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.FileTime;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -32,12 +36,13 @@ import org.junit.jupiter.api.io.TempDir;
  * The in-use lock across two JVMs (TODO Ld6): a JVM that holds a stale extraction directory keeps another JVM's
  * sweep away from it. Within one JVM the sweep's exclusive lock attempt fails with an
  * {@link java.nio.channels.OverlappingFileLockException} whatever the lock's kind, so only a second process
- * shows that the hold is a shared lock and the sweep's an exclusive one (a shared sweep would take the
- * directory from under the holder).
+ * shows that the hold is a shared lock and the sweep's an exclusive one: a shared sweep would take the
+ * directory from under the holder, and an exclusive hold would keep every other JVM of the build waiting.
  */
 @ClaudeGenerated(
         purpose = "Pin that a stale extraction directory a child JVM holds in use survives a sweep of this JVM, and "
-                + "goes once the child exits: the shared hold and the exclusive sweep lock across processes.")
+                + "goes once the child exits, and that another JVM can hold it at the same time: the shared hold "
+                + "and the exclusive sweep lock across processes.")
 public class InUseLockAcrossProcessesTest {
 
     @Timeout(value = 300, unit = TimeUnit.SECONDS)
@@ -61,6 +66,14 @@ public class InUseLockAcrossProcessesTest {
                 seen.append(line).append('\n');
             }
             assertEquals("held", line, "the child did not hold the directory:\n" + seen);
+            // the hold is shared: a second JVM of the build holds the directory next to it (an exclusive hold
+            // made every other JVM of the build wait in LlamaLoader.initialize() until the first one exited)
+            try (FileChannel channel = FileChannel.open(
+                    stale.resolve(LlamaLoader.IN_USE_LOCK), StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+                FileLock shared = channel.tryLock(0, Long.MAX_VALUE, true);
+                assertNotNull(shared, "the child holds the directory exclusively");
+                shared.release();
+            }
             Instant now = Instant.now();
             Files.setLastModifiedTime(
                     stale,

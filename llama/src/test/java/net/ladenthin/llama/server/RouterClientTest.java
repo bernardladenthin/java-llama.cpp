@@ -118,18 +118,20 @@ public class RouterClientTest {
 
     /**
      * An API key with a control character is refused when the client is made: the model-event stream writes its
-     * headers itself, and a line break in the key started a header of the key's choosing there; no HTTP header
-     * value can carry one.
+     * headers itself, and a line break in the key started a header of the key's choosing there; an HTTP header
+     * value can carry none but a tab.
      */
     @Test
     public void anApiKeyWithAControlCharacterIsRefused() {
-        for (String key : new String[] {"k\r\nX-Injected: 1", "k\nX", "k\rX", "k\u0000", "k\u007f", "k\tk"}) {
+        for (String key : new String[] {"k\r\nX-Injected: 1", "k\nX", "k\rX", "k\u0000", "k\u007f", "k\u001b"}) {
             IllegalArgumentException e =
                     assertThrows(IllegalArgumentException.class, () -> new RouterClient(1, key), key);
             assertThat(e.getMessage(), containsString("control character"));
             assertThrows(IllegalArgumentException.class, () -> new RouterClient("127.0.0.1", 1, key), key);
         }
-        // spaces and characters beyond ASCII are no control characters; llama-server compares the key as given
+        // a tab is allowed inside a header value, and spaces and characters beyond ASCII are no control characters;
+        // llama-server compares the key as given
+        assertDoesNotThrow(() -> new RouterClient(1, "a\tkey"));
         assertDoesNotThrow(() -> new RouterClient(1, "a key with spaces"));
         assertDoesNotThrow(() -> new RouterClient(1, "schl\u00fcssel"));
     }

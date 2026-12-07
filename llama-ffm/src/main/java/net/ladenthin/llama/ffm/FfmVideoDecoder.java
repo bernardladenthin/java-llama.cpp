@@ -33,8 +33,9 @@ import net.ladenthin.llama.callback.VideoStream;
  * net.ladenthin.llama.callback.LoadProgressCallback, VideoDecoder)}: the core's {@link VideoDecoder} behind
  * upcall stubs, what {@code jllama.cpp}'s {@code jni_video_*} functions are for {@code LlamaModel}.
  *
- * <p>llama.cpp calls the functions on a thread of its own (the server reads a request's media there),
- * so the stubs live in a shared arena, and the open streams are kept in a table: the state pointer
+ * <p>llama.cpp calls the functions on the thread that made the request (it reads a request's media there,
+ * {@code patches/0094}) -- or, for an attached server, on its HTTP thread -- so the stubs live in a shared
+ * arena, and the open streams are kept in a table: the state pointer
  * llama.cpp hands back is a key into it, never a Java object. Nothing may cross an upcall boundary --
  * an exception there ends the JVM -- so every bridge method catches everything and answers the
  * failure value instead, which refuses the request. {@code read_audio} is not offered: the core's
