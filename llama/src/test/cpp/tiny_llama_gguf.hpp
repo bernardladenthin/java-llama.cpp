@@ -288,8 +288,9 @@ struct tiny_model_spec {
         return spec;
     }
 
-    // The selection bias of a sigmoid router (exp_probs_b, MiniCPM5 MoE and Ergo), one value per expert; empty: ones,
-    // like every 1-D tensor, which bias every expert alike and so choose nothing (TODO GN1).
+    // The selection bias of a sigmoid router (exp_probs_b, MiniCPM5 MoE and Ergo), one value per expert -- for ZAYA1
+    // one more, the skip class last; empty: ones, like every 1-D tensor, which bias every expert alike and so choose
+    // nothing (TODO GN1).
     std::vector<float> expert_selection_bias = {};
 
     // Further metadata of the architecture, written as <arch>.<key>: a number (F32) or a string.
@@ -1040,7 +1041,8 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
             add_random_tensor(to, ctx, rng, p + "ffn_router_fc2.weight", {ZAYA_ROUTER, ZAYA_ROUTER}, 0.5f);
             add_random_tensor(to, ctx, rng, p + "ffn_router_fc2.bias", {ZAYA_ROUTER}, 0.1f);
             add_random_tensor(to, ctx, rng, p + "ffn_router_out.weight", {ZAYA_ROUTER, spec.n_expert + 1}, 1.0f);
-            add_random_tensor(to, ctx, rng, p + "exp_probs_b.bias", {spec.n_expert + 1}, 0.1f);
+            set_expert_selection_bias(
+                add_random_tensor(to, ctx, rng, p + "exp_probs_b.bias", {spec.n_expert + 1}, 0.1f), spec);
             matrix(to, p + "ffn_gate_up_exps.weight", {spec.n_embd, 2 * spec.n_ff, spec.n_expert});
             matrix(to, p + "ffn_down_exps.weight", {spec.n_ff, spec.n_embd, spec.n_expert});
             add_random_tensor(to, ctx, rng, p + "ffn_res_scale_hs.weight", {spec.n_embd}, 1.0f);

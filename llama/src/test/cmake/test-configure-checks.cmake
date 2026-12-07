@@ -227,7 +227,7 @@ string(REPLACE "llama_log_set(common_log_default_callback, NULL);"
        "llama_log_set(common_log_default_callback, NULL);\n    common_log_set_colors(common_log_main(), true);"
        COMMON_INIT_CHANGED "${COMMON_INIT}")
 write_tree(common_init_changed "common/common.cpp" COMMON_INIT_CHANGED)
-expect(common_init_changed check-common-init.cmake jllama_check_common_init FAIL "is not what")
+expect(common_init_changed check-common-init.cmake jllama_check_common_init FAIL "common_init() in common/common.cpp changed")
 
 # --- the patch applier (cmake/apply-llama-patches.cmake) ----------------------------------------------------
 find_program(GIT git)

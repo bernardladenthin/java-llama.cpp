@@ -7482,6 +7482,55 @@ TEST(CApiMiniCpm5Moe, TheSelectionBiasChoosesTheExpertsAndLeavesTheirWeights) {
     }
 }
 
+TEST(CApiZaya1, TheSelectionBiasChoosesTheExpertAndTheSkipAndLeavesTheWeight) {
+    // TODO GN1: ZAYA1's router adds exp_probs_b to the softmax of its n_expert + 1 classes; the best real expert
+    // is chosen by the biased scores, the layer's experts are skipped (their output times 0) when the biased
+    // skip class scores higher than that expert, and the chosen expert's weight is its unbiased probability. The
+    // generator wrote the bias as ones, which changed nothing. The random router is saturated: in the first
+    // layer expert 1 has a probability of about 1 and the others almost 0 (measured with an eval callback), so
+    // an expert the bias forces on the router contributes about nothing. Hence: expert 1 by bias gives
+    // another answer than expert 0 by bias; the skip class by bias another one than expert 1 (its experts' output
+    // is dropped); a skip class biased above a biased expert 1 the same answer as the skip class alone (the skip
+    // decision compares the two biased scores); and a larger bias for the same expert the same answer bit for
+    // bit (the weight is the unbiased probability). Red with the bias not added and with the skip not applied.
+    const json request = {{"prompt", "Yellow paint, how are you"},
+                          {"n_predict", 4},
+                          {"temperature", 0},
+                          {"n_probs", 5},
+                          {"ignore_eos", true},
+                          {"cache_prompt", false}};
+    const auto probabilities = [&](const std::vector<float> &bias, const std::string &name) {
+        jllama_test::tiny_model_spec spec = jllama_test::tiny_model_spec::zaya1("jllama-c-api-zaya1-bias-" + name);
+        spec.expert_selection_bias = bias;
+        const std::string path = write_tiny_llama_gguf(spec);
+        EXPECT_FALSE(path.empty());
+        jllama_model *model = load_tiny(path, {});
+        EXPECT_NE(model, nullptr) << jllama_last_error();
+        std::string probs;
+        if (model != nullptr) {
+            Owned response;
+            EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
+                << jllama_last_error();
+            if (response.s != nullptr) {
+                probs = json::parse(response.str()).at("completion_probabilities").dump();
+            }
+            jllama_model_free(model);
+        }
+        std::remove(path.c_str());
+        return probs;
+    };
+    const std::string first = probabilities({8.0f, 0.0f, 0.0f}, "first");
+    const std::string second = probabilities({0.0f, 8.0f, 0.0f}, "second");
+    const std::string skipped = probabilities({0.0f, 0.0f, 8.0f}, "skip");
+    const std::string skip_over_second = probabilities({0.0f, 8.0f, 9.5f}, "skip-over-second");
+    const std::string first_larger = probabilities({16.0f, 0.0f, 0.0f}, "larger");
+    ASSERT_FALSE(first.empty());
+    EXPECT_NE(first, second) << "the selection bias chose no expert";
+    EXPECT_NE(second, skipped) << "the skip class dropped no expert's output";
+    EXPECT_EQ(skip_over_second, skipped) << "the skip decision did not compare the biased scores";
+    EXPECT_EQ(first, first_larger) << "the selection bias reached the weight of the chosen expert";
+}
+
 TEST(CApiMiniCpm5Moe, TwoSlotsAtOnceAnswerAsEachAlone) {
     // Two requests on two slots are decoded in one batch: their tokens are routed to the experts together, each
     // sequence attends to its own KV rows. Compared by the probabilities of the answers, which tell the prompts
