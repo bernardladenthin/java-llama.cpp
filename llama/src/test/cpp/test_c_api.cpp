@@ -4390,7 +4390,8 @@ std::string with_pre_norm_weights(const std::string &src, const std::string &pre
 // (when `key`): `w` is drawn per layer from [0.5, 2], one value for each pair of head dimensions normal RoPE rotates
 // together (2i, 2i + 1), so the rotation leaves q_i * w_i * k_i / w_i where it is, and every attention logit is the
 // one of weights all one.
-std::string with_qk_norm_weights(const std::string &src, const std::string &prefix, bool query, bool key) {
+std::string with_qk_norm_weights(const std::string &src, const std::string &prefix, bool query, bool key,
+                                 bool neox = false, int *rewritten = nullptr) {
     ggml_context *data = nullptr;
     gguf_init_params params = {false, &data};
     gguf_context *in = gguf_init_from_file(src.c_str(), params);
@@ -4411,10 +4412,21 @@ std::string with_qk_norm_weights(const std::string &src, const std::string &pref
             const std::string layer = name.substr(0, name.find(".attn_") + 1);
             std::vector<float> &w = per_layer[layer];
             if (w.empty()) {
+                // one value per rotated pair: adjacent dimensions for normal RoPE, j and j + n/2 for NeoX (and
+                // the multi-section RoPEs, which pair the same way)
                 w.resize(static_cast<size_t>(t->ne[0]));
+                const size_t half = w.size() / 2;
                 for (size_t j = 0; j + 1 < w.size(); j += 2) {
                     w[j] = w[j + 1] = dist(rng);
                 }
+                if (neox) {
+                    for (size_t j = 0; j < half; ++j) {
+                        w[j + half] = w[j];
+                    }
+                }
+            }
+            if (rewritten != nullptr) {
+                ++*rewritten;
             }
             auto *values = static_cast<float *>(t->data);
             for (int64_t j = 0; j < t->ne[0]; ++j) {
@@ -4522,6 +4534,50 @@ TEST(CApiNormWeights, TheQueryAndKeyNormWeightsMeetInTheDotProductOfTheirHeadDim
     std::error_code ec;
     for (const std::string &file : {path, query_only, key_only, both}) {
         std::filesystem::remove(file, ec);
+    }
+}
+
+TEST(CApiNormWeights, TheQueryAndKeyNormWeightsMeetInTheDotProductForTheNeoxArchitectures) {
+    // TODO GN1, the q/k norms of other architectures than Ergo: the same w and 1 / w, paired as NeoX RoPE pairs
+    // dimensions (j and j + n/2; IMROPE pairs the same way), over Apertus, HY-V3 (its MTP block too) and Qwen3-VL.
+    // Gemma 4 is left out: its KV-shared layers read the keys of another layer, normalised with
+    // that layer's weights. Each must answer what weights all one answer, and differently with either alone.
+    const std::vector<std::pair<std::string, tiny_model_spec>> specs = {
+        {"apertus", tiny_model_spec::apertus(0, "jllama-c-api-qk-neox-apertus")},
+        {"hy_v3", tiny_model_spec::mtp("jllama-c-api-qk-neox-hyv3")},
+        {"qwen3vl", tiny_model_spec::qwen3vl("jllama-c-api-qk-neox-qwen3vl")},
+    };
+    for (const auto &named : specs) {
+        SCOPED_TRACE(named.first);
+        const std::string path = write_tiny_llama_gguf(named.second);
+        ASSERT_FALSE(path.empty());
+        int rewritten = 0;
+        const std::string query_only = with_qk_norm_weights(path, named.second.prefix + "-q", true, false, true);
+        const std::string key_only = with_qk_norm_weights(path, named.second.prefix + "-k", false, true, true);
+        const std::string both = with_qk_norm_weights(path, named.second.prefix + "-qk", true, true, true, &rewritten);
+        ASSERT_FALSE(query_only.empty());
+        ASSERT_FALSE(key_only.empty());
+        ASSERT_FALSE(both.empty());
+        ASSERT_GE(rewritten, 2) << "no query and key norm in the model";
+        std::map<std::string, json> answers;
+        for (const std::string &file : {path, query_only, key_only, both}) {
+            jllama_model *model = load_tiny(file, {});
+            ASSERT_NE(model, nullptr) << jllama_last_error();
+            answers[file] = greedy_completion(model, 16);
+            jllama_model_free(model);
+        }
+        EXPECT_GT(largest_logprob_difference(answers[path], answers[query_only]), 1e-3)
+            << "the query-norm weights change nothing";
+        EXPECT_GT(largest_logprob_difference(answers[path], answers[key_only]), 1e-3)
+            << "the key-norm weights change nothing";
+        {
+            SCOPED_TRACE("a query-norm weight w and a key-norm weight 1 / w");
+            expect_same_greedy_answer(answers[path], answers[both]);
+        }
+        std::error_code ec;
+        for (const std::string &file : {path, query_only, key_only, both}) {
+            std::filesystem::remove(file, ec);
+        }
     }
 }
 
