@@ -1581,7 +1581,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `jllama_model_load` appended what llama.cpp's loader logged for a model that does not load; the other three
   named the file and nothing else. The scope that keeps the reason is a header of its own now
   (`load_error_scope.hpp`), used by every engine that loads a model
-  (`CApiLoadErrors.EveryEngineNamesTheLoadersReason`, red before for all three).
+  (`CApiLoadErrors.EveryEngineNamesTheLoadersReason`, red before for all three). The three install the
+  callback that keeps the reason before their load, so the fit's log scope of a first TTS or training load
+  saves that callback, not llama's default: a first `LlamaModel` load on another thread during that fit
+  kept its reasons and its lines in `common_log` afterwards, where the scope's end put the default back
+  (TODO CC3; no deterministic test, a race between two first loads).
 - **A continued message with media is refused by its cause** (`patches/0088`, TODO MM10): a final
   assistant message is continued (prefilled) with its text only, so an image, clip or video in it was
   refused later as "number of media markers in the prompt (0) does not match number of media files (1)" --

@@ -443,7 +443,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 #### CC -- Cross-cutting concurrency (agent 29)
 
 - [ ] **CC1** bug medium: the whole common_params_parse (incl. --api-key-file getline to EOF, -f, -sysf, --grammar-file, ... read_file) runs under registry_mutex + g_common_log_mutex (jllama_engine.cpp:686-693, 614-622): a FIFO / open stdin blocks every load, server start, setLogger, RpcServer start, TTS/trainer load. Read file options before the locks or lock only for the options that need it.
-- [ ] **CC3** bug low: first TTS/trainer fit scope saves ggml's default logger; a concurrent first LlamaModel load installs the keeping logger; the scope end restores default -> reasons lost for good, llama lines bypass common_log. Install in load_backend_modules / before every fit, or 0041 setter (also Lg9).
 - [ ] **CC4** test-gap: the CApiLoadErrors flake cause not found (traced, 37 pinned iterations); join with a deadline, print counts, TIMEOUT property in gtest_discover_tests.
 
 #### WN -- Windows code paths (agent 33)
