@@ -169,8 +169,15 @@ void llama_log_keeping_the_load_error(enum ggml_log_level level, const char *tex
     }
 }
 
+// Both ways of installing the callback below take it (TODO DL10): keep_llama_log_errors() reads the logger
+// that is set and stores it as the target, and a first load on another thread between its read and its store
+// was overwritten by the stderr default it had read -- llama's lines bypassed common_log until the next
+// set_log_sink.
+std::mutex g_llama_logger_install_mutex;
+
 // The callback above as llama's logger, forwarding to common_log (a load, a log sink).
 void install_llama_logger_to_common_log() {
+    std::lock_guard<std::mutex> lock(g_llama_logger_install_mutex);
     g_llama_log_target.store(&COMMON_LOG_TARGET, std::memory_order_release);
     llama_log_set(llama_log_keeping_the_load_error, nullptr);
 }
@@ -196,8 +203,7 @@ void init_common_for_load() {
 // in a process that never loaded a model, or a host's): what a quantization, text to speech, the trainer
 // and the importance matrix do, so that their reason is kept and their lines still go where they went.
 void keep_llama_log_errors() {
-    static std::mutex install_mutex;
-    std::lock_guard<std::mutex> lock(install_mutex);
+    std::lock_guard<std::mutex> lock(g_llama_logger_install_mutex);
     ggml_log_callback callback = nullptr;
     void *user_data = nullptr;
     llama_log_get(&callback, &user_data);

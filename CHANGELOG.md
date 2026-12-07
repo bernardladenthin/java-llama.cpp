@@ -1571,6 +1571,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A quantization racing the first load no longer sends llama's lines past common_log** (TODO DL10): the
+  logger install of a quantization (and since DL2 of text to speech, the trainer and imatrix) read the
+  logger that was set and stored it as its target under a lock of its own; a first load on another thread
+  between the two was overwritten by the stderr default it had read, so llama's and ggml's lines bypassed
+  `common_log` (and a Java logger) until the next `setLogger`. Both installs take one lock now. No
+  deterministic test: the window is two statements wide.
 - **Text to speech, the trainer and the importance matrix name the loader's reason** (TODO DL2): only
   `jllama_model_load` appended what llama.cpp's loader logged for a model that does not load; the other three
   named the file and nothing else. The scope that keeps the reason is a header of its own now
