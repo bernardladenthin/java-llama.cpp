@@ -1,49 +1,156 @@
-llama : a truncated sequence state file fails the load
+llama : a truncated state file fails the load, read only as far as it goes
 
 llama_state_seq_load_file() reads the state of a sequence through llama_file, whose reads past the
-end of the file are no error: the buffered read (a state file is opened "rb", without direct I/O)
-stops short and leaves the rest of the destination as it was, the direct-I/O read fills it with
-zeros, and both count the whole length -- on POSIX. On Windows llama_file::read_raw() refuses a read
-past the end since b12232 (#26014, only its read_raw_unsafe() clamps), so a cut file already failed the
-load there (llama_state_seq_load_file() catches the exception) and the guard can be red on POSIX only;
-an earlier version of this header said the opposite. state_seq_load_file() then asserted that it read no
-more than the file held, so a truncated or cut slot file -- an interrupted save, a disk that filled
+end of the file are no error on POSIX: the buffered read (a state file is opened "rb", without direct
+I/O) stops short and leaves the rest of the destination as it was, the direct-I/O read fills it with
+zeros, and both count the whole length. On Windows llama_file::read_raw() refuses a read past the end
+since b12232 (#26014, only its read_raw_unsafe() clamps), so a cut file already failed the load there
+(llama_state_seq_load_file() catches the exception). state_seq_load_file() then asserted that it read
+no more than the file held, so a truncated or cut slot file -- an interrupted save, a disk that filled
 up, a copy that did not finish -- ended the process on its restore (GGML_ASSERT(nread <= state_size)):
-the server's /slots restore, LlamaModel.restoreSlot(), and the C API's slot action, all with a file
-the caller names.
+the server's /slots restore, LlamaModel.restoreSlot(), and the C API's slot action, all with a file the
+caller names.
 
-The check now fails the load: an error is logged, the sequence is removed from the memory (it holds
-what the file had and whatever the short reads left), and 0 is returned, which the server answers as
-an invalid slot file. llama_state_load_file(), the whole-context loader, already compares the bytes
-read with the file.
+The first form of this patch (2026-11-19) turned that assertion into an error after the state was read,
+and the values the short reads left behind still steered the restore up to there: an empty file gave a
+magic and a version nobody wrote, a cut token list a count, a cut state a cell count, positions and
+sequence ids (valgrind, 2026-12-07: uninitialised values in state_seq_load_file() and the KV cache's
+state_read_meta()). Now every read of a state file -- the header and the tokens of
+state_seq_load_file() and state_load_file(), and each read of llama_io_read_file, the reader of the
+state itself -- checks the bytes left first and throws "unexpectedly reached end of file", as Windows'
+read_raw() does. state_seq_load_file() catches it, removes the sequence from the memory (it holds what
+the file had up to the failed read) and returns 0, which the server answers as an invalid slot file;
+llama_state_load_file() catches it for the whole context as before. The KV cache catches every exception
+of its data read and throws "failed to restore kv cache", so the reader remembers that it reached the end
+and the error names it.
 
-The guard is CApiSlotFiles in src/test/cpp/test_c_api.cpp: a slot file cut at its end and inside its
-state is refused, and the model answers the next request (an abort of the test process before on POSIX;
-the cut inside the header was refused by upstream already).
+The guard is CApiSlotFiles in src/test/cpp/test_c_api.cpp: a slot file cut at every byte of its first
+1 KB and every 97th after them is refused naming the end of the file (or, for a cut token list, upstream's
+own check of the count against the file size), the model answers the next request
+and the whole file restores (an abort of the test process before the first form on POSIX, and a refusal
+for another reason -- an unknown magic for the empty file -- before this one).
 
-Drop-check on every bump: read state_seq_load_file() in src/llama-context.cpp and the reads of
-llama_file in src/llama-mmap.cpp -- once a state larger than the file is an error and no assertion,
-or the POSIX read_raw() refuses a read past the end of the file as Windows' does, drop the patch.
+Drop-check on every bump: read state_seq_load_file() and llama_io_read_file in src/llama-context.cpp and
+the reads of llama_file in src/llama-mmap.cpp -- once the POSIX read_raw() refuses a read past the end of
+the file as Windows' does, drop the patch.
 
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 60ff15fda..5d8fdce23 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -4037,7 +4037,17 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
-             LLAMA_LOG_ERROR("%s: failed to restore sequence state\n", __func__);
+@@ -3509,11 +3509,24 @@ private:
+     std::vector<uint8_t> temp_buffer;
+ };
+ 
++// On POSIX a read past the end of the file is no error in llama_file: the buffered read stops short and
++// leaves the rest of the destination as it was (an uninitialised value read from a cut state file then
++// steered the restore), the direct-I/O read fills it with zeros. A state file is therefore read only as far
++// as it goes: every read checks the bytes left first (on Windows read_raw() throws on its own).
++static void llama_state_file_require(llama_file & file, size_t n) {
++    if (n > file.size() - file.tell()) {
++        throw std::runtime_error("unexpectedly reached end of file");
++    }
++}
++
+ class llama_io_read_file : public llama_io_read_i {
+ public:
+     llama_io_read_file(llama_file * f) : file(f) {}
+ 
+     void read(void * dst, size_t size) override {
++        // remembered: a memory may catch the exception and throw one of its own (the KV cache does)
++        ended = size > file->size() - file->tell();
++        llama_state_file_require(*file, size);
+         file->read_raw(dst, size);
+         size_read += size;
+     }
+@@ -3528,9 +3541,15 @@ public:
+         return size_read;
+     }
+ 
++    // whether a read found the file ending before it
++    bool reached_end() const {
++        return ended;
++    }
++
+ private:
+     llama_file * file;
+     size_t size_read = 0;
++    bool ended = false;
+     std::vector<uint8_t> temp_buffer;
+ };
+ 
+@@ -3961,6 +3980,7 @@ bool llama_context::state_load_file(const char * filepath, llama_token * tokens_
+ 
+     // sanity checks
+     {
++        llama_state_file_require(file, 2*sizeof(uint32_t));
+         const uint32_t magic   = file.read_u32();
+         const uint32_t version = file.read_u32();
+ 
+@@ -3972,6 +3992,7 @@ bool llama_context::state_load_file(const char * filepath, llama_token * tokens_
+ 
+     // load the prompt
+     {
++        llama_state_file_require(file, sizeof(uint32_t));
+         const uint32_t n_token_count = file.read_u32();
+ 
+         if (n_token_count > n_token_capacity) {
+@@ -3979,6 +4000,7 @@ bool llama_context::state_load_file(const char * filepath, llama_token * tokens_
+             return false;
+         }
+ 
++        llama_state_file_require(file, sizeof(llama_token) * n_token_count);
+         file.read_raw(tokens_out, sizeof(llama_token) * n_token_count);
+         *n_token_count_out = n_token_count;
+     }
+@@ -4021,6 +4043,7 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
+ 
+     // version checks
+     {
++        llama_state_file_require(file, 2*sizeof(uint32_t));
+         const uint32_t magic   = file.read_u32();
+         const uint32_t version = file.read_u32();
+ 
+@@ -4032,6 +4055,7 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
+ 
+     // load the prompt
+     {
++        llama_state_file_require(file, sizeof(uint32_t));
+         const uint32_t n_token_count = file.read_u32();
+ 
+         if (tokens_out == nullptr) {
+@@ -4050,20 +4074,31 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
              return 0;
          }
--        GGML_ASSERT(nread <= state_size);
-+        // on POSIX a read past the end of the file is no error in llama_file -- the buffered read stops short
-+        // and leaves the rest of the buffer as it was, the direct-I/O read fills it with zeros -- and counts
-+        // the whole length, so a truncated file arrives here as a state larger than the file (on Windows
-+        // read_raw throws first)
-+        if (nread > state_size) {
-+            LLAMA_LOG_ERROR("%s: the sequence state file is truncated: %zu bytes of state, %zu needed\n", __func__, state_size, nread);
+ 
++        llama_state_file_require(file, sizeof(llama_token) * n_token_count);
+         file.read_raw(tokens_out, sizeof(llama_token) * n_token_count);
+         *n_token_count_out = n_token_count;
+     }
+ 
+     // restore the context state
+     {
+-        const size_t state_size = file.size() - file.tell();
+         llama_io_read_file io(&file);
+-        const size_t nread = state_seq_read_data(io, seq_id, 0);
++        size_t nread = 0;
++        try {
++            nread = state_seq_read_data(io, seq_id, 0);
++        } catch (const std::exception & err) {
++            // a truncated file -- an interrupted save, a disk that filled up -- ends before its state does;
++            // the sequence is removed, it holds what the file had up to the failed read
++            LLAMA_LOG_ERROR("%s: failed to restore sequence state: %s%s\n", __func__, err.what(),
++                            io.reached_end() ? " (unexpectedly reached end of file)" : "");
 +            if (memory) {
 +                memory->seq_rm(seq_id, -1, -1);
 +            }
 +            return 0;
 +        }
+         if (!nread) {
+             LLAMA_LOG_ERROR("%s: failed to restore sequence state\n", __func__);
+             return 0;
+         }
+-        GGML_ASSERT(nread <= state_size);
          GGML_ASSERT(nread + sizeof(uint32_t) * 3 + sizeof(llama_token) * *n_token_count_out == file.tell());
      }
  

@@ -1596,6 +1596,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A video longer than the context is not decoded to its end** (TODO MM7): mtmd keeps every frame a
+  video decoder of the application hands over until the prompt is tokenized, and only then is the prompt
+  compared with the context, so an hour of video was decoded and held before it was refused. The stream
+  of a decoder passed to `jllama_model_load_video` / `LlamaModel(parameters, progress, decoder)` /
+  `FfmLlamaModel.load` ends after twice the slot context plus two frames, which keeps the refusal
+  (`CApiVideoDecoder.AVideoLongerThanTheContextIsNotReadToItsEnd`: 255 frames read before, 130 after).
+  Videos llama.cpp decodes through ffmpeg are not covered yet.
 - **A router or an attached `NativeServer` answers the first request after its start** (`patches/0075`): the
   start returns once the server reports that it listens, and the two reported it before they marked themselves
   ready, so a request right after `start` could be answered `503 Loading model` (seen once under load). They are
@@ -2893,7 +2900,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   file reader does not fail a read past the end of a file on POSIX (it stops short and counts the
   whole length), so `llama_state_seq_load_file` read a truncated slot file -- an interrupted save, a
   full disk -- as a state larger than the file and asserted. The restore is an invalid slot file now and the slot is left empty
-  (`CApiSlotFiles.ASlotFileCutInsideItsStateIsRefusedAndTheModelGoesOn`, an abort without the patch).
+  (`CApiSlotFiles.ASlotFileCutInsideItsStateIsRefusedAndTheModelGoesOn`, an abort without the patch). Since
+  2026-12-07 every read of the file is checked against the bytes left before it is made: the first form
+  checked the size after the state was read, and the values the short reads left behind (a token count, a
+  cell count, positions; valgrind: uninitialised values) steered the restore until then. The refusal names
+  the end of the file now.
 - **RPC servers are registered before the parse, never under the log lock.** The engine parses an
   argv under the lock of the process-wide log, and llama.cpp's `--rpc` handler registers -- connects
   to -- every server it sees: `patches/0015` re-checked a cached registration inside

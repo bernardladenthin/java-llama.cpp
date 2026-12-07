@@ -46,7 +46,7 @@ match a binary to this page.
 | 0032 | [`0032-common-the-warmup-and-the-memory-probe-take-the-context-batch.patch`](#0032-common-the-warmup-and-the-memory-probe-take-the-context-batchpatch) | common : the warmup and the memory probe take the context's batch | 1 | 3 |
 | 0033 | [`0033-server-a-slot-drafts-at-most-its-share-of-the-batch.patch`](#0033-server-a-slot-drafts-at-most-its-share-of-the-batchpatch) | server : a slot drafts at most its share of the batch | 1 | 1 |
 | 0034 | [`0034-llama-a-context-holds-an-output-row-for-every-sequence.patch`](#0034-llama-a-context-holds-an-output-row-for-every-sequencepatch) | llama : a context holds an output row for every sequence | 1 | 1 |
-| 0035 | [`0035-llama-a-truncated-sequence-state-file-fails-the-load.patch`](#0035-llama-a-truncated-sequence-state-file-fails-the-loadpatch) | llama : a truncated sequence state file fails the load | 1 | 1 |
+| 0035 | [`0035-llama-a-truncated-sequence-state-file-fails-the-load.patch`](#0035-llama-a-truncated-sequence-state-file-fails-the-loadpatch) | llama : a truncated state file fails the load, read only as far as it goes | 1 | 8 |
 | 0036 | [`0036-llama-a-non-causal-contexts-batch-is-its-ubatch.patch`](#0036-llama-a-non-causal-contexts-batch-is-its-ubatchpatch) | llama : a non-causal context's batch is its ubatch | 1 | 1 |
 | 0037 | [`0037-mtmd-a-model-the-projector-keeps-on-the-cpu-uses-no-other-device.patch`](#0037-mtmd-a-model-the-projector-keeps-on-the-cpu-uses-no-other-devicepatch) | mtmd : a model the projector keeps on the CPU uses no other device | 1 | 1 |
 | 0038 | [`0038-common-a-draft-or-a-lookup-cache-that-is-no-such-file-fails-the-load.patch`](#0038-common-a-draft-or-a-lookup-cache-that-is-no-such-file-fails-the-loadpatch) | common : a draft or a lookup cache that is no such file fails the load, not the process | 2 | 7 |
@@ -1242,32 +1242,41 @@ row per sequence, drop the patch.
 The patch's own header, verbatim:
 
 ```text
-llama : a truncated sequence state file fails the load
+llama : a truncated state file fails the load, read only as far as it goes
 
 llama_state_seq_load_file() reads the state of a sequence through llama_file, whose reads past the
-end of the file are no error: the buffered read (a state file is opened "rb", without direct I/O)
-stops short and leaves the rest of the destination as it was, the direct-I/O read fills it with
-zeros, and both count the whole length -- on POSIX. On Windows llama_file::read_raw() refuses a read
-past the end since b12232 (#26014, only its read_raw_unsafe() clamps), so a cut file already failed the
-load there (llama_state_seq_load_file() catches the exception) and the guard can be red on POSIX only;
-an earlier version of this header said the opposite. state_seq_load_file() then asserted that it read no
-more than the file held, so a truncated or cut slot file -- an interrupted save, a disk that filled
+end of the file are no error on POSIX: the buffered read (a state file is opened "rb", without direct
+I/O) stops short and leaves the rest of the destination as it was, the direct-I/O read fills it with
+zeros, and both count the whole length. On Windows llama_file::read_raw() refuses a read past the end
+since b12232 (#26014, only its read_raw_unsafe() clamps), so a cut file already failed the load there
+(llama_state_seq_load_file() catches the exception). state_seq_load_file() then asserted that it read
+no more than the file held, so a truncated or cut slot file -- an interrupted save, a disk that filled
 up, a copy that did not finish -- ended the process on its restore (GGML_ASSERT(nread <= state_size)):
-the server's /slots restore, LlamaModel.restoreSlot(), and the C API's slot action, all with a file
-the caller names.
+the server's /slots restore, LlamaModel.restoreSlot(), and the C API's slot action, all with a file the
+caller names.
 
-The check now fails the load: an error is logged, the sequence is removed from the memory (it holds
-what the file had and whatever the short reads left), and 0 is returned, which the server answers as
-an invalid slot file. llama_state_load_file(), the whole-context loader, already compares the bytes
-read with the file.
+The first form of this patch (2026-11-19) turned that assertion into an error after the state was read,
+and the values the short reads left behind still steered the restore up to there: an empty file gave a
+magic and a version nobody wrote, a cut token list a count, a cut state a cell count, positions and
+sequence ids (valgrind, 2026-12-07: uninitialised values in state_seq_load_file() and the KV cache's
+state_read_meta()). Now every read of a state file -- the header and the tokens of
+state_seq_load_file() and state_load_file(), and each read of llama_io_read_file, the reader of the
+state itself -- checks the bytes left first and throws "unexpectedly reached end of file", as Windows'
+read_raw() does. state_seq_load_file() catches it, removes the sequence from the memory (it holds what
+the file had up to the failed read) and returns 0, which the server answers as an invalid slot file;
+llama_state_load_file() catches it for the whole context as before. The KV cache catches every exception
+of its data read and throws "failed to restore kv cache", so the reader remembers that it reached the end
+and the error names it.
 
-The guard is CApiSlotFiles in src/test/cpp/test_c_api.cpp: a slot file cut at its end and inside its
-state is refused, and the model answers the next request (an abort of the test process before on POSIX;
-the cut inside the header was refused by upstream already).
+The guard is CApiSlotFiles in src/test/cpp/test_c_api.cpp: a slot file cut at every byte of its first
+1 KB and every 97th after them is refused naming the end of the file (or, for a cut token list, upstream's
+own check of the count against the file size), the model answers the next request
+and the whole file restores (an abort of the test process before the first form on POSIX, and a refusal
+for another reason -- an unknown magic for the empty file -- before this one).
 
-Drop-check on every bump: read state_seq_load_file() in src/llama-context.cpp and the reads of
-llama_file in src/llama-mmap.cpp -- once a state larger than the file is an error and no assertion,
-or the POSIX read_raw() refuses a read past the end of the file as Windows' does, drop the patch.
+Drop-check on every bump: read state_seq_load_file() and llama_io_read_file in src/llama-context.cpp and
+the reads of llama_file in src/llama-mmap.cpp -- once the POSIX read_raw() refuses a read past the end of
+the file as Windows' does, drop the patch.
 ```
 
 ## 0036-llama-a-non-causal-contexts-batch-is-its-ubatch.patch

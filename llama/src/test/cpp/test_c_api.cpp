@@ -1477,7 +1477,9 @@ TEST(CApiSlotFiles, ASlotFileCutInsideItsStateIsRefusedAndTheModelGoesOn) {
     // header, the token list and the cells' positions and sequences, where a short read leaves a
     // value unread) and every 97th byte after them. A cut inside the header was refused by upstream
     // already (the token count exceeds the file). Measured once over every byte of the first 4096 and
-    // every 61st after them, 4205 cuts of a 10.7 KB file: all refused, none aborted.
+    // every 61st after them, 4205 cuts of a 10.7 KB file: all refused, none aborted. Since 2026-12-07
+    // every read of the file is checked against the bytes left before it is made (patches/0035), so the
+    // refusal names the end of the file for every cut.
     const std::string path = write_tiny_llama_gguf("jllama-c-api-slot-cut");
     ASSERT_FALSE(path.empty());
     const std::filesystem::path dir =
@@ -1522,10 +1524,22 @@ TEST(CApiSlotFiles, ASlotFileCutInsideItsStateIsRefusedAndTheModelGoesOn) {
         std::filesystem::resize_file(dir / "cut.bin", cut, ec);
         ASSERT_FALSE(ec) << ec.message();
         Owned refused;
+        LogCapture log;
         EXPECT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "cut.bin", &refused.s),
                   JLLAMA_STATUS_INVALID_REQUEST);
         EXPECT_NE(std::string(jllama_last_error()).find("invalid slot save file"), std::string::npos)
             << jllama_last_error();
+        log.drain();
+        // refused at the end of the file, not after reading on: llama_file's buffered read past the end
+        // left its destination as it was, and the restore went on with those values -- a token count, a
+        // cell count, positions (valgrind: uninitialised values in state_seq_load_file and the cache's
+        // state_read_meta) -- until the size check after the state found the file too short. A cut token
+        // list is refused by upstream's own check of the count against the file, before it is read.
+        const std::string text = log.text();
+        EXPECT_TRUE(text.find("unexpectedly reached end of file") != std::string::npos ||
+                    text.find("token count in sequence state file exceeds the file size") != std::string::npos)
+            << text;
+        log.stop();
         const json after = complete();
         EXPECT_EQ(after.at("timings").at("cache_n").get<int>(), 0) << "the cut state stayed: " << after.dump();
     }
@@ -17491,6 +17505,40 @@ TEST_F(CApiVideoDecoder, AModelThatSleptDecodesWithTheSameDecoder) {
     EXPECT_EQ(decoder.released.load(), 1);
 }
 
+TEST_F(CApiVideoDecoder, AVideoLongerThanTheContextIsNotReadToItsEnd) {
+    // mtmd keeps every frame a decoder hands over until the prompt is tokenized, and only then does the
+    // server compare the tokens with the context (TODO MM7): a video of an hour at four frames a second
+    // was decoded and held whole before it was refused. Every frame costs at least one token (two frames
+    // at most share theirs, a model with temporal patches), so the frames after twice the context cannot
+    // change the answer, which is the refusal: the host's stream ends there.
+    FakeVideoDecoder decoder;
+    const jllama_video_decoder c_decoder = decoder.c_decoder();
+    // a slot holds the training context at most (the context itself is padded to 256): twice of it, and
+    // two more, are fewer than the video's 255 frames
+    const int n_ctx = 64;
+    jllama_test::tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-video-cap";
+    spec.n_ctx_train = n_ctx;
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny_vision(path, mmproj_, &c_decoder, {"-c", std::to_string(n_ctx)});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+
+    Owned refused;
+    EXPECT_EQ(jllama_completions(model, media_prompt_request(model, fake_video(255, 32, 32, 4)).c_str(), &refused.s),
+              JLLAMA_STATUS_INVALID_REQUEST);
+    EXPECT_NE(std::string(jllama_last_error()).find("context"), std::string::npos) << jllama_last_error();
+    EXPECT_LE(decoder.frames_read.load(), 2 * n_ctx + 2) << "frames past twice the context were read";
+    EXPECT_EQ(decoder.closed.load(), decoder.opened.load());
+
+    // a video that fits is read whole
+    const int before = decoder.frames_read.load();
+    EXPECT_GT(tokens_evaluated(model, media_prompt_request(model, fake_video(4, 32, 32, 4))), 4 * 4);
+    EXPECT_EQ(decoder.frames_read.load(), before + 4);
+    jllama_model_free(model);
+    std::remove(path.c_str());
+}
+
 TEST(CApiSleep, AModelWithAnIdleTimeoutSleepsAgainAfterEveryCall) {
     // llama.cpp b12387 (#32133): server_queue::wait_until_no_sleep() counts its caller as in flight,
     // and the idle timer does not fire while the count is positive. The engine wakes the server
@@ -26873,6 +26921,11 @@ TEST(CApiLogCallback, ALoggerSetDuringAFitIsTheLoggerAfterIt) {
     llama_log_set(logger_that_sets_the_log_callback, nullptr);
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = 0;
+    // the CPU alone: without a list llama.cpp takes every registered device, also the RPC device of a
+    // server an earlier test of this process stopped (a registration stays), and the fit's context fails
+    ggml_backend_dev_t cpu_only[] = {ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), nullptr};
+    ASSERT_NE(cpu_only[0], nullptr);
+    mparams.devices = cpu_only;
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = 64;
     std::vector<ggml_backend_dev_t> devs;

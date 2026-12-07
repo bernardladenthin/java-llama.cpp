@@ -476,6 +476,12 @@ namespace {
 struct video_decoder_host {
     video_decoder fns;
     mtmd_helper_video_decoder mtmd = {};
+    // The frames a stream may hand over, 0 for no limit; set once the context exists (TODO MM7). mtmd
+    // keeps every frame until the prompt is tokenized, and only then does the server compare the tokens
+    // with the context: every frame costs at least one token, two frames at most share theirs (a model
+    // with temporal patches), so the frames after twice the context cannot turn the refusal into an
+    // answer, and the stream ends there.
+    std::atomic<int64_t> max_frames{0};
 
     explicit video_decoder_host(const video_decoder &decoder) : fns(decoder) {
         mtmd.user_data = this;
@@ -499,7 +505,7 @@ struct video_decoder_host {
             info->duration = duration;
             // nothrow: the stream is the host's to close, and a std::bad_alloc would unwind through mtmd
             // with it open (TODO ME5)
-            auto *wrapped = new (std::nothrow) opened{host, state};
+            auto *wrapped = new (std::nothrow) opened{host, state, 0};
             if (wrapped == nullptr) {
                 host->fns.close(state);
             }
@@ -512,8 +518,22 @@ struct video_decoder_host {
             };
         }
         mtmd.read_frame = [](void *state, unsigned char *rgb, uint32_t width, uint32_t height) -> bool {
-            const auto *o = static_cast<const opened *>(state);
-            return o->host->fns.read_frame(o->state, rgb, width, height);
+            auto *o = static_cast<opened *>(state);
+            const int64_t limit = o->host->max_frames.load();
+            if (rgb != nullptr && limit > 0 && o->frames_kept >= limit) {
+                if (o->frames_kept == limit) {
+                    LOG_WRN("video_decoder_host: the video ends after %lld frames here, more than the context can "
+                            "hold\n",
+                            static_cast<long long>(limit));
+                    o->frames_kept++; // warned once
+                }
+                return false;
+            }
+            const bool read = o->host->fns.read_frame(o->state, rgb, width, height);
+            if (read && rgb != nullptr) {
+                o->frames_kept++;
+            }
+            return read;
         };
         if (fns.read_audio != nullptr) {
             mtmd.read_audio = [](void *state, int sample_rate, size_t *n_samples) -> const float * {
@@ -539,6 +559,7 @@ struct video_decoder_host {
     struct opened {
         const video_decoder_host *host;
         void *state;
+        int64_t frames_kept; // the frames read into mtmd's buffer (a skipped frame is not kept)
     };
 };
 
@@ -1201,6 +1222,11 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
     jctx->params = params;
 
     jctx->vocab = llama_model_get_vocab(llama_get_model(jctx->server.get_llama_context()));
+    if (video_host != nullptr) {
+        // the context of a slot: what one prompt may hold (the context is padded, and a slot is capped at
+        // the training context)
+        video_host->max_frames.store(2 * static_cast<int64_t>(jctx->server.get_meta().slot_n_ctx) + 2);
+    }
     // The handlers read the model's metadata from this copy; taken once, as upstream does after a load.
     jctx->routes->update_meta(jctx->server);
 
