@@ -431,7 +431,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 
 #### CC -- Cross-cutting concurrency (agent 29)
 
-- [ ] **CC4** test-gap: the CApiLoadErrors flake cause not found (traced, 37 pinned iterations); join with a deadline, print counts, TIMEOUT property in gtest_discover_tests.
+- [ ] **CC4** test-gap: the CApiLoadErrors flake cause not found (traced, 37 pinned iterations); join with a deadline, print counts, TIMEOUT property in gtest_discover_tests. Partly done 2026-12-07: the test says which of its two conditions failed, with the counts of both threads and the seconds, and prints what it waits for before the join (a hung load of the other thread would lose the counts at ctest's timeout, which every CI ctest sets: `--timeout 1800`, so no TIMEOUT property is needed); the bound for the other thread's 40 loads is five minutes instead of one (a test that is done ends as soon as both counts are reached, 0.3 s here). Not reproduced: 120 runs, three processes at once next to the trainer's address-space cases, all green. Open: the cause, once a CI log shows the counts.
 
 #### WN -- Windows code paths (agent 33)
 
@@ -777,9 +777,10 @@ item leaves this section once the round is committed. Duplicates across agents p
 - **`CApiLoadErrors.AFailedLoadNamesItsReasonWhileAnotherThreadLoads` failed once** in a full
   `ctest -j4` run on 2026-11-28 (b12843, next to the address-space-limit cases of `CApiTrainer`); its
   output was overwritten before it was read, and 60 runs (four in parallel) plus three `ctest -j4`
-  repeats next to the trainer cases passed. Either the reason of a failed load is still lost in a rare
-  interleaving, or the other thread did not load 40 times within the minute on a loaded machine (both
-  are assertions of the test). Next time: keep `LastTest.log`, and count which of the two failed.
+  repeats next to the trainer cases passed, and 120 more on 2026-12-07. Either the reason of a failed load
+  is still lost in a rare interleaving, or the other thread did not load 40 times within the minute on a
+  loaded machine (both are assertions of the test). Since 2026-12-07 the test names which of the two
+  failed, with the counts, and waits five minutes for the other thread (TODO CC4).
 
 - **No test stops the embedded server while a TLS client never sends its ClientHello** (from the review of
   the b12841 bump, cpp-httplib 0.68.0): the new cpp-httplib stops such a server at once (0.8 ms, was 19.8 s

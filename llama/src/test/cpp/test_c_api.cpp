@@ -8675,12 +8675,16 @@ TEST(CApiLoadErrors, AFailedLoadNamesItsReasonWhileAnotherThreadLoads) {
             other_loads.fetch_add(1);
         }
     });
-    // until the other thread has loaded 40 times (a loaded runner is slow; the bound is a minute) and this
-    // one at least 300 times
+    // until the other thread has loaded 40 times and this one at least 300 times. The bound is five minutes:
+    // the test failed once in a ctest -j4 run next to the trainer's address-space cases (TODO CC4), and its
+    // output was lost -- a minute may not have been enough for 40 loads of the other thread on a machine that
+    // swaps. Each failure says now which of the two conditions it was, with the counts.
     int without_reason = 0;
+    int loads = 0;
     std::string first_without;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-    for (int i = 0; (i < 300 || other_loads.load() < 40) && std::chrono::steady_clock::now() < deadline; ++i) {
+    const auto started = std::chrono::steady_clock::now();
+    const auto deadline = started + std::chrono::minutes(5);
+    for (; (loads < 300 || other_loads.load() < 40) && std::chrono::steady_clock::now() < deadline; ++loads) {
         EXPECT_EQ(load_tiny(not_gguf, {}), nullptr);
         const std::string error = jllama_last_error();
         if (error.find("not-a-model.gguf") == std::string::npos) {
@@ -8689,10 +8693,19 @@ TEST(CApiLoadErrors, AFailedLoadNamesItsReasonWhileAnotherThreadLoads) {
             }
         }
     }
+    const long long seconds =
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - started).count();
     stop.store(true);
+    // a load of the other thread that never returns would hold the join until ctest's timeout, which loses
+    // the counts: say what is waited for first
+    std::fprintf(stderr, "waiting for the other thread: %d loads of it, %d of this one, %lld s\n", other_loads.load(),
+                 loads, seconds);
     other.join();
-    EXPECT_GE(other_loads.load(), 40); // the other thread loaded while this one did
-    EXPECT_EQ(without_reason, 0) << "first message without the reason: " << first_without;
+    // the other thread loaded while this one did
+    EXPECT_GE(other_loads.load(), 40) << loads << " loads of this thread in " << seconds << " s";
+    EXPECT_EQ(without_reason, 0) << without_reason << " of " << loads << " failed loads named no reason, the "
+                                 << other_loads.load()
+                                 << " loads of the other thread meanwhile; the first: " << first_without;
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     std::filesystem::remove(path, ec);
