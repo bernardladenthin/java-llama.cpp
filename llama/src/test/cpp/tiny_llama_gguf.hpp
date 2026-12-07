@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <initializer_list>
 #include <random>
 #include <cstdio>
@@ -4354,5 +4355,271 @@ inline std::string write_tiny_voxcpm2_mmproj_gguf(const std::string &prefix = "j
 // A 2x2 red PNG, base64: an image stb_image decodes, small enough to inline, for the projector above.
 constexpr const char *TINY_PNG_BASE64 =
     "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg==";
+
+// A copy of the GGUF at src with every tensor handed to rewrite first (its name and its data, which may be
+// changed in place), written under a new name of prefix; empty when src cannot be read or the copy written.
+inline std::string with_tensors_rewritten(const std::string &src, const std::string &prefix,
+                                          const std::function<void(const std::string &, ggml_tensor *)> &rewrite) {
+    ggml_context *data = nullptr;
+    gguf_init_params params = {false, &data};
+    gguf_context *in = gguf_init_from_file(src.c_str(), params);
+    if (in == nullptr) {
+        return std::string();
+    }
+    gguf_context *out = gguf_init_empty();
+    gguf_set_kv(out, in);
+    for (int64_t i = 0; i < gguf_get_n_tensors(in); ++i) {
+        const std::string name = gguf_get_tensor_name(in, i);
+        ggml_tensor *t = ggml_get_tensor(data, name.c_str());
+        rewrite(name, t);
+        gguf_add_tensor(out, t);
+    }
+    static std::atomic<int> counter{0};
+    const std::string path =
+        (std::filesystem::temp_directory_path() /
+         (prefix + "-" + std::to_string(std::random_device{}()) + "-" + std::to_string(counter++) + ".gguf"))
+            .string();
+    const bool ok = gguf_write_to_file(out, path.c_str(), false);
+    gguf_free(out);
+    gguf_free(in);
+    ggml_free(data);
+    return ok ? path : std::string();
+}
+
+// Drama-3 (llama.cpp b12116, #31613) and Fish Audio S2 Pro (b12406, #32330): a backbone samples the main
+// token of every frame -- <|im_end|>, or one of the 4096 <|semantic:N|> tokens --, the projector predicts the
+// frame's 9 other codes (Drama-3: a codebook tower of one layer per residual codebook after its shared
+// layers, sampled; Fish S2: a fast AR of its own, greedy) and the backbone row of the next step, and the
+// Fish DAC decodes the frames (2048 samples each at 44.1 kHz). The layouts follow conversion/drama3.py and
+// conversion/fish_s2.py with every free width small.
+constexpr int TINY_FISH_SEMANTIC = 4096; // <|semantic:0..4095|>, n_cb_vocab of both pipelines
+constexpr int TINY_FISH_CODEBOOKS = 10;  // codes of a frame (the pipelines' n_cb)
+constexpr int TINY_FISH_RESIDUAL = 64;   // codes of a residual codebook (the heads' rows; real: 1024)
+constexpr int TINY_FISH_FRAME = 2048;    // samples of a frame: upsampling 2 x 2, the DAC 8 x 8 x 4 x 2
+// The backbone's hidden state carries this constant in its first element: every token embedding, and every
+// row the projector hands back (whose tables share the constant out), starts with it. The final norm keeps
+// that element large and positive, so the end-of-speech row of the output (eos_scale in its first element
+// only) decides alone: positive, a synthesis ends at its first frame; negative, it never does.
+constexpr float TINY_FISH_LEAD = 8.0f;
+
+// The control tokens of both vocabularies after the 256 byte tokens: the chat tags, two speaker tags and
+// the semantic band.
+inline std::vector<std::string> tiny_fish_special_tokens() {
+    std::vector<std::string> special = {"<|im_start|>", "<|im_end|>", "<|voice|>", "<|speaker:0|>", "<|speaker:1|>"};
+    for (int i = 0; i < TINY_FISH_SEMANTIC; ++i) {
+        special.push_back("<|semantic:" + std::to_string(i) + "|>");
+    }
+    return special;
+}
+
+// The backbone: Drama-3's is a Qwen3.5 (the real one a Qwen3.5-MoE: imrope, so the pipeline hands it its
+// speech rows with M-RoPE positions), Fish S2's a plain decoder (normal positions). eos_scale: see
+// TINY_FISH_LEAD. The semantic rows of the output read every element but the first, as noise of unit size.
+inline std::string write_tiny_fish_backbone_gguf(const std::string &prefix, bool drama3, float eos_scale = -10.0f) {
+    tiny_model_spec spec = drama3 ? tiny_model_spec::qwen35(prefix + "-raw") : tiny_model_spec();
+    spec.prefix = prefix + "-raw";
+    spec.special = tiny_fish_special_tokens();
+    spec.n_ctx_train = 4096;
+    const std::string raw = write_tiny_llama_gguf(spec);
+    if (raw.empty()) {
+        return raw;
+    }
+    // the special tokens follow the 256 byte tokens in the order above
+    const int64_t im_end = 256 + 1;
+    const int64_t sem_begin = 256 + 5;
+    std::mt19937 rng(71);
+    const std::string path = with_tensors_rewritten(raw, prefix, [&](const std::string &name, ggml_tensor *t) {
+        auto *data = (float *)t->data;
+        const int64_t n = t->ne[0];
+        if (name == "token_embd.weight") {
+            // the other elements ten times the generator's noise, so that the text weighs against the constant
+            for (int64_t row = 0; row < t->ne[1]; ++row) {
+                data[row * n] = TINY_FISH_LEAD;
+                for (int64_t i = 1; i < n; ++i) {
+                    data[row * n + i] *= 10.0f;
+                }
+            }
+        } else if (name == "output.weight") {
+            portable_normal noise(0.0f, 1.0f);
+            for (int64_t row = sem_begin; row < sem_begin + TINY_FISH_SEMANTIC; ++row) {
+                data[row * n] = 0.0f;
+                for (int64_t i = 1; i < n; ++i) {
+                    data[row * n + i] = noise(rng);
+                }
+            }
+            for (int64_t i = 0; i < n; ++i) {
+                data[im_end * n + i] = i == 0 ? eos_scale : 0.0f;
+            }
+        }
+    });
+    std::error_code ec;
+    std::filesystem::remove(std::filesystem::u8path(raw), ec);
+    return path;
+}
+
+// The Fish DAC decoder both projectors carry (a.gen.wav.*, no quantizer or transformer projections:
+// drama3-gen.cpp's build_codec): the codebook tables, 8 transformer layers of 16 heads (llama.cpp fixes both),
+// two upsampling blocks by 2 and the DAC of four blocks with Fish's strides 8, 8, 4, 2 (kernels twice the
+// stride), so a frame is 2048 samples.
+template <typename Add> inline void add_tiny_fish_dac(Add &add) {
+    constexpr int D = 16, W_HEAD = 4, W_FF = 32, D0 = 32;
+    const std::string w = "a.gen.wav";
+    add(w + ".quant.first.codebook.weight", {D, TINY_FISH_SEMANTIC}, -0.5f);
+    add(w + ".quant.rest.codebook.weight", {D, TINY_FISH_RESIDUAL, TINY_FISH_CODEBOOKS - 1}, -0.5f);
+    add(w + ".tfm.output_norm.weight", {D}, 1.0f);
+    for (int il = 0; il < 8; ++il) {
+        const std::string t = w + ".tfm.blk." + std::to_string(il);
+        add(t + ".ln1.weight", {D}, 1.0f);
+        add(t + ".ln2.weight", {D}, 1.0f);
+        add(t + ".ls1.weight", {D}, 0.1f);
+        add(t + ".ls2.weight", {D}, 0.1f);
+        add(t + ".attn_q.weight", {D, 16 * W_HEAD}, -0.1f);
+        add(t + ".attn_k.weight", {D, 16 * W_HEAD}, -0.1f);
+        add(t + ".attn_v.weight", {D, 16 * W_HEAD}, -0.1f);
+        add(t + ".attn_out.weight", {16 * W_HEAD, D}, -0.1f);
+        add(t + ".ffn_gate.weight", {D, W_FF}, -0.1f);
+        add(t + ".ffn_up.weight", {D, W_FF}, -0.1f);
+        add(t + ".ffn_down.weight", {W_FF, D}, -0.1f);
+    }
+    for (int il = 0; il < 2; ++il) {
+        const std::string u = w + ".up.blk." + std::to_string(il);
+        add(u + ".conv.weight", {2, D, D}, -0.1f);
+        add(u + ".conv.bias", {D}, 0.0f);
+        add(u + ".dwconv.weight", {7, 1, D}, -0.1f);
+        add(u + ".dwconv.bias", {D}, 0.0f);
+        add(u + ".norm.weight", {D}, 1.0f);
+        add(u + ".norm.bias", {D}, 0.0f);
+        add(u + ".pw1.weight", {D, 4 * D}, -0.1f);
+        add(u + ".pw1.bias", {4 * D}, 0.0f);
+        add(u + ".pw2.weight", {4 * D, D}, -0.1f);
+        add(u + ".pw2.bias", {D}, 0.0f);
+        add(u + ".gamma", {D}, 0.1f);
+    }
+    add(w + ".dac.entry.weight", {7, D, D0}, -0.1f);
+    add(w + ".dac.entry.bias", {D0}, 0.0f);
+    const int strides[] = {8, 8, 4, 2};
+    int d = D0;
+    for (int il = 0; il < 4; ++il) {
+        const std::string b = w + ".dac.blk." + std::to_string(il);
+        add(b + ".snake.alpha", {d}, 1.0f);
+        add(b + ".snake.beta", {d}, 1.0f);
+        add(b + ".conv.weight", {2 * strides[il], d / 2, d}, -0.1f);
+        add(b + ".conv.bias", {d / 2}, 0.0f);
+        d /= 2;
+        for (int ir = 0; ir < 3; ++ir) {
+            const std::string r = b + ".res." + std::to_string(ir);
+            add(r + ".act1.alpha", {d}, 1.0f);
+            add(r + ".act1.beta", {d}, 1.0f);
+            add(r + ".conv1.weight", {7, d, d}, -0.1f);
+            add(r + ".conv1.bias", {d}, 0.0f);
+            add(r + ".act2.alpha", {d}, 1.0f);
+            add(r + ".act2.beta", {d}, 1.0f);
+            add(r + ".conv2.weight", {1, d, d}, -0.1f);
+            add(r + ".conv2.bias", {d}, 0.0f);
+        }
+    }
+    add(w + ".dac.post_snake.alpha", {d}, 1.0f);
+    add(w + ".dac.post_snake.beta", {d}, 1.0f);
+    add(w + ".dac.post_conv.weight", {7, d, 1}, -0.1f);
+    add(w + ".dac.post_conv.bias", {1}, 0.0f);
+}
+
+// The projector of the backbone above. Drama-3 (drama3_gen): the codebook tower, one shared layer and one
+// layer per residual codebook (each with its embedding of the frame's code, the norms around it and the
+// projection that joins it with the hidden state, then a gated attention with heads of 64 -- the graph
+// rotates 64 dimensions -- and its out norm), sampling the residual codes from its 9 heads. Fish S2
+// (fish_s2_gen): a fast AR of two layers over the frame's codes, greedy, with its own token embedding and
+// head. Both: the backbone's semantic band (out_embd) and one table per codebook for the backbone row of
+// the next step, and the Fish DAC.
+inline std::string write_tiny_fish_mmproj_gguf(const std::string &prefix, bool drama3) {
+    constexpr int B = N_EMBD, FF = 64;
+    static std::atomic<int> counter{0};
+    static const unsigned run_id = std::random_device{}();
+    const std::string path = (std::filesystem::temp_directory_path() /
+                              (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
+                                 .string();
+    std::mt19937 rng(drama3 ? 73 : 79);
+    gguf_context *g = gguf_init_empty();
+    const int n_shared = 1;
+    const int n_layer = drama3 ? n_shared + TINY_FISH_CODEBOOKS - 1 : 2;
+    const int n_head = drama3 ? 1 : 2;
+    const int head = drama3 ? 64 : 8;
+    gguf_set_val_str(g, "general.architecture", "clip");
+    gguf_set_val_bool(g, "clip.has_gen_audio_encoder", true);
+    gguf_set_val_str(g, "clip.gen.audio.projector_type", drama3 ? "drama3_gen" : "fish_s2_gen");
+    gguf_set_val_u32(g, "clip.gen.audio.projection_dim", B);
+    gguf_set_val_u32(g, "clip.gen.audio.embedding_length", B);
+    gguf_set_val_u32(g, "clip.gen.audio.feed_forward_length", FF);
+    gguf_set_val_u32(g, "clip.gen.audio.block_count", n_layer);
+    gguf_set_val_u32(g, "clip.gen.audio.attention.head_count", n_head);
+    gguf_set_val_u32(g, "clip.gen.audio.attention.head_count_kv", 1);
+    gguf_set_val_f32(g, "clip.gen.audio.attention.layer_norm_epsilon", 1e-6f);
+
+    ggml_init_params ip = {64u * 1024 * 1024, nullptr, false};
+    ggml_context *ctx = ggml_init(ip);
+    // value < 0: noise of that magnitude (weights); otherwise every element is value (norms, biases)
+    auto add = [&](const std::string &name, std::vector<int64_t> ne, float value) {
+        ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(ne.size()), ne.data());
+        portable_normal dist(0.0f, value < 0 ? -value : 0.0f);
+        for (int64_t i = 0; i < ggml_nelements(t); ++i) {
+            ((float *)t->data)[i] = value < 0 ? dist(rng) : value;
+        }
+        ggml_set_name(t, name.c_str());
+        gguf_add_tensor(g, t);
+        return t;
+    };
+    // The backbone row of a step is a mean over these tables (Drama-3: the semantic band and the table of the
+    // first residual code, over sqrt 2; Fish S2: the band and all ten tables, over sqrt 11): their first
+    // elements share TINY_FISH_LEAD out, so that the row starts with it as a token embedding does.
+    const float lead = drama3 ? TINY_FISH_LEAD / std::sqrt(2.0f) : TINY_FISH_LEAD / std::sqrt(11.0f);
+    ggml_tensor *out_embd = add("a.gen.code.out_embd.weight", {B, TINY_FISH_SEMANTIC}, -0.5f);
+    ggml_tensor *tables = add("a.gen.code.embd.weight", {B, TINY_FISH_SEMANTIC, TINY_FISH_CODEBOOKS}, -0.5f);
+    for (int64_t row = 0; row < TINY_FISH_SEMANTIC; ++row) {
+        ((float *)out_embd->data)[row * B] = lead;
+        for (int64_t g_ = 0; g_ < TINY_FISH_CODEBOOKS; ++g_) {
+            if (!drama3 || g_ == 1) {
+                ((float *)tables->data)[(g_ * TINY_FISH_SEMANTIC + row) * B] = lead;
+            }
+        }
+    }
+    for (int il = 0; il < n_layer; ++il) {
+        const std::string c = "a.gen.code.blk." + std::to_string(il);
+        add(c + ".ln1.weight", {B}, 1.0f);
+        add(c + ".ln2.weight", {B}, 1.0f);
+        add(c + ".attn_q.weight", {B, n_head * head}, -0.1f);
+        add(c + ".attn_k.weight", {B, head}, -0.1f);
+        add(c + ".attn_v.weight", {B, head}, -0.1f);
+        add(c + ".attn_out.weight", {n_head * head, B}, -0.1f);
+        if (drama3) { // Fish's fast AR has no norms on its queries and keys
+            add(c + ".attn_q_norm.weight", {head}, 1.0f);
+            add(c + ".attn_k_norm.weight", {head}, 1.0f);
+        }
+        add(c + ".ffn_gate.weight", {B, FF}, -0.1f);
+        add(c + ".ffn_up.weight", {B, FF}, -0.1f);
+        add(c + ".ffn_down.weight", {FF, B}, -0.1f);
+        if (drama3) {
+            add(c + ".attn_gate.weight", {B, n_head * head}, -0.1f);
+            add(c + ".enorm.weight", {B}, 1.0f);
+            add(c + ".hnorm.weight", {B}, 1.0f);
+            add(c + ".eh_proj.weight", {2 * B, B}, -0.1f);
+            // the shared layers read the main code, the others the residual code the layer before sampled
+            add(c + ".embd.weight", {B, il <= n_shared ? TINY_FISH_SEMANTIC : TINY_FISH_RESIDUAL}, -0.5f);
+            add(c + ".out_norm.weight", {B}, 1.0f);
+        }
+    }
+    if (drama3) {
+        add("a.gen.code.head.weight", {B, TINY_FISH_RESIDUAL, TINY_FISH_CODEBOOKS - 1}, -0.5f);
+    } else {
+        // the fast AR reads the semantic code first, then the residual codes it picks
+        add("a.gen.code.tok_embd.weight", {B, TINY_FISH_SEMANTIC}, -0.5f);
+        add("a.gen.code.head.weight", {B, TINY_FISH_RESIDUAL}, -0.5f);
+        add("a.gen.code.output_norm.weight", {B}, 1.0f);
+    }
+    add_tiny_fish_dac(add);
+    const bool ok = write_gguf_whole(g, path);
+    gguf_free(g);
+    ggml_free(ctx);
+    return ok ? path : std::string();
+}
 
 } // namespace jllama_test

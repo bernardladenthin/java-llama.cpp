@@ -953,13 +953,13 @@ the log lock)
   pair flips that test, which then has to assert that the transcript changes the audio); MiniMax
   Music 3 (#32435, `MiniMax-Music3-GGUF` 9.1 GB + 6.6 GB, licence "other") and Kokoro's `tts_dict`
   (#32397), YuE2-3B (#32369, 5.4 GB, CC-BY-NC-4.0) and Fish Audio S2 (#32330, `s2-pro-GGUF` 6.3 GB,
-  licence "other") -- each covered by the generator (`CApiMusic3`, `CApiTtsDict`, `CApiZonos3`) on
+  licence "other") -- each covered by the generator (`CApiMusic3`, `CApiTtsDict`, `CApiYuE2`, `CApiFishCodec`) on
   random weights only; **VoxCPM2** (b12531, #32443; `CApiVoxCpm2` on a random pair): upstream's
   `docs/multimodal/tts.md` converts `openbmb/VoxCPM2` (2B) itself, ggml-org published no pair, and the
   third-party `*VoxCPM2-GGUF` repositories on Hugging Face were not checked against llama.cpp's
   format on 2026-11-19 -- a pair in CI's set would also exercise the real cloning path; and **Drama-3** (b12116 #31613): the smallest pair is 14.6 GB
   (`mradermacher/drama-3-GGUF`, research licence), so `TtsPipelineIntegrationTest` runs the contract
-  on it by property only. Its rows, should a runner for it exist: `drama-3.Q2_K.gguf` sha256
+  on it by property only (the generator's random pair, `CApiFishCodec`, since 2026-12-07). Its rows, should a runner for it exist: `drama-3.Q2_K.gguf` sha256
   `10c87623811b8948806801c8263b3d896f3cd751067d14eeddf5ba6c6732fc75`, `drama-3.mmproj-Q8_0.gguf`
   sha256 `dc7fe995f67a68f375d86b8f0ad6fe2d8b4761210a73dca9bc49768761edcc2f`, both at commit
   `690a670e47fb6bdd3ff5683b9f7dca9338aad448`.
@@ -1382,8 +1382,8 @@ CLAUDE.md, "Linux s390x".
   tests in the same round): lfm3-d1 decision packing (b12525, #32553; the generator would need the
   LFM3 backbone non-causal with `lfm3.decision.type = lfm3-d1`), video beyond the llava projector
   (LFM3-Omni's soundtrack through `jllama_video_decoder.read_audio`, the LFM3 and Qwen3-VL video
-  templates; needs their vision towers), Qwen3-TTS's ICL mode, Fish Audio S2 in the generator,
-  and the RPC server's `cache_dir` hash path (only weights above 10 MB are hashed). The PIT gate leaves
+  templates; needs their vision towers), Qwen3-TTS's ICL mode, and voice cloning through the Fish
+  codec encoder (Drama-3 and Fish S2; the generator writes both pipelines without it, `CApiFishCodec`). The PIT gate leaves
   the `server` package and the `json` stream parsers out (`llama/pom.xml`).
 
 ## Open — cross-cutting (slice for this repo)

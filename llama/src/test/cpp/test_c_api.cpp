@@ -4697,34 +4697,6 @@ TEST(CApiNormWeights, TheQueryAndKeyNormWeightsMeetInTheDotProductForTheNeoxArch
 
 namespace {
 // A copy of the GGUF at `src` with every tensor handed to `rewrite` (its name and its F32 data) before it is written.
-std::string with_tensors_rewritten(const std::string &src, const std::string &prefix,
-                                   const std::function<void(const std::string &, ggml_tensor *)> &rewrite) {
-    ggml_context *data = nullptr;
-    gguf_init_params params = {false, &data};
-    gguf_context *in = gguf_init_from_file(src.c_str(), params);
-    if (in == nullptr) {
-        return std::string();
-    }
-    gguf_context *out = gguf_init_empty();
-    gguf_set_kv(out, in);
-    for (int64_t i = 0; i < gguf_get_n_tensors(in); ++i) {
-        const std::string name = gguf_get_tensor_name(in, i);
-        ggml_tensor *t = ggml_get_tensor(data, name.c_str());
-        rewrite(name, t);
-        gguf_add_tensor(out, t);
-    }
-    static std::atomic<int> counter{0};
-    const std::string path =
-        (std::filesystem::temp_directory_path() /
-         (prefix + "-" + std::to_string(std::random_device{}()) + "-" + std::to_string(counter++) + ".gguf"))
-            .string();
-    const bool ok = gguf_write_to_file(out, path.c_str(), false);
-    gguf_free(out);
-    gguf_free(in);
-    ggml_free(data);
-    return ok ? path : std::string();
-}
-
 bool name_ends_with(const std::string &s, const std::string &suffix) {
     return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
@@ -15936,6 +15908,127 @@ TEST_F(CApiYuE2, ARawPromptMustBeThePromptOfItsTemplate) {
     ASSERT_EQ(sing(LYRICS, song{}, &after), JLLAMA_STATUS_OK) << jllama_last_error();
     EXPECT_EQ(after, templated);
 }
+
+// A random Drama-3 or Fish Audio S2 pair (tiny_llama_gguf.hpp): the two pipelines on the Fish DAC, which no
+// pair of CI's model set reaches (Drama-3's smallest is 14.6 GB, S2 Pro's 6.3 GB). The backbone's end-of-speech
+// row decides alone (TINY_FISH_LEAD): by default it never wins, so a synthesis speaks exactly max_frames frames.
+namespace {
+struct FishPair {
+    std::string backbone;
+    std::string mmproj;
+    jllama_tts_model *tts = nullptr;
+    FishPair(bool drama3, float eos_scale = -10.0f) {
+        const std::string name = drama3 ? "jllama-drama3" : "jllama-fish-s2";
+        backbone = jllama_test::write_tiny_fish_backbone_gguf(name, drama3, eos_scale);
+        mmproj = jllama_test::write_tiny_fish_mmproj_gguf(name + "-mmproj", drama3);
+        EXPECT_EQ(jllama_tts_load(backbone.c_str(), mmproj.c_str(), 0, 1, &tts), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+    }
+    ~FishPair() {
+        jllama_tts_free(tts);
+        std::remove(backbone.c_str());
+        std::remove(mmproj.c_str());
+    }
+    jllama_status speak(const char *text, int frames, std::vector<unsigned char> *wav, unsigned seed = 7) const {
+        jllama_tts_options options;
+        jllama_tts_options_init(&options);
+        options.max_frames = frames;
+        options.seed = seed;
+        unsigned char *bytes = nullptr;
+        size_t length = 0;
+        const jllama_status status = jllama_tts_synthesize_options(tts, text, &options, &bytes, &length);
+        if (status == JLLAMA_STATUS_OK && wav != nullptr) {
+            wav->assign(bytes, bytes + length);
+        }
+        jllama_bytes_free(bytes);
+        return status;
+    }
+};
+
+class CApiFishCodec : public ::testing::TestWithParam<bool> {};
+std::string fish_codec_name(const ::testing::TestParamInfo<bool> &info) { return info.param ? "drama3" : "fish_s2"; }
+} // namespace
+
+TEST_P(CApiFishCodec, SpeaksWholeFramesOfTheFishDacAt44100Hz) {
+    FishPair pair(GetParam());
+    ASSERT_NE(pair.tts, nullptr);
+    char **names = nullptr;
+    size_t count = 0;
+    ASSERT_EQ(jllama_tts_voices(pair.tts, &names, &count), JLLAMA_STATUS_OK);
+    EXPECT_EQ(count, 0u) << "no predefined voices";
+    jllama_strings_free(names, count);
+    bool clones = true;
+    ASSERT_EQ(jllama_tts_supports_speaker_reference(pair.tts, &clones), JLLAMA_STATUS_OK);
+    EXPECT_FALSE(clones) << "the mmproj has no codec encoder";
+    for (int frames : {1, 3, 8}) {
+        SCOPED_TRACE(frames);
+        std::vector<unsigned char> wav;
+        ASSERT_EQ(pair.speak("Hello there.", frames, &wav), JLLAMA_STATUS_OK) << jllama_last_error();
+        EXPECT_EQ(wav_rate(wav), 44100u);
+        ASSERT_GE(wav.size(), 44u);
+        EXPECT_EQ(wav[22], 1) << "mono";
+        EXPECT_EQ(wav_samples(wav), static_cast<size_t>(frames) * jllama_test::TINY_FISH_FRAME);
+    }
+}
+
+TEST_P(CApiFishCodec, TheSeedAndTheTextDecideTheAudio) {
+    // Drama-3 samples the main token and the residual codes, Fish S2 the main token (its fast AR is greedy):
+    // one seed gives one WAV, another seed and another text others
+    FishPair pair(GetParam());
+    ASSERT_NE(pair.tts, nullptr);
+    std::vector<unsigned char> a, b, other_seed, other_text;
+    ASSERT_EQ(pair.speak("Hello there.", 6, &a, 7), JLLAMA_STATUS_OK) << jllama_last_error();
+    ASSERT_EQ(pair.speak("Hello there.", 6, &b, 7), JLLAMA_STATUS_OK) << jllama_last_error();
+    ASSERT_EQ(pair.speak("Hello there.", 6, &other_seed, 8), JLLAMA_STATUS_OK) << jllama_last_error();
+    ASSERT_EQ(pair.speak("Goodbye now.", 6, &other_text, 7), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(a, b);
+    EXPECT_NE(a, other_seed);
+    EXPECT_NE(a, other_text);
+}
+
+TEST_P(CApiFishCodec, AnUntaggedTextIsSpeakerZero) {
+    // a text that does not start with a speaker tag is spoken as <|speaker:0|> (Drama-3 puts the tag and a space
+    // in front of it, Fish S2 the tag alone): the same prompt, so the same WAV; speaker 1 is another prompt
+    const bool drama3 = GetParam();
+    FishPair pair(drama3);
+    ASSERT_NE(pair.tts, nullptr);
+    std::vector<unsigned char> untagged, tagged, other;
+    ASSERT_EQ(pair.speak("Hello there.", 4, &untagged), JLLAMA_STATUS_OK) << jllama_last_error();
+    ASSERT_EQ(pair.speak(drama3 ? "<|speaker:0|> Hello there." : "<|speaker:0|>Hello there.", 4, &tagged),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    ASSERT_EQ(pair.speak(drama3 ? "<|speaker:1|> Hello there." : "<|speaker:1|>Hello there.", 4, &other),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(untagged, tagged);
+    EXPECT_NE(untagged, other);
+}
+
+TEST_P(CApiFishCodec, TheCodecDecodesSixtyFourFramesAtATimeAndKeepsItsState) {
+    // the decoder takes at most 64 frames a graph and is causal with a state between the pieces: the first 64
+    // frames of a 70-frame synthesis are bitwise those of a 64-frame one (the generation is the same up to there)
+    FishPair pair(GetParam());
+    ASSERT_NE(pair.tts, nullptr);
+    std::vector<unsigned char> short_wav, long_wav;
+    ASSERT_EQ(pair.speak("Hello there.", 64, &short_wav), JLLAMA_STATUS_OK) << jllama_last_error();
+    ASSERT_EQ(pair.speak("Hello there.", 70, &long_wav), JLLAMA_STATUS_OK) << jllama_last_error();
+    ASSERT_EQ(wav_samples(short_wav), 64u * jllama_test::TINY_FISH_FRAME);
+    ASSERT_EQ(wav_samples(long_wav), 70u * jllama_test::TINY_FISH_FRAME);
+    EXPECT_TRUE(std::equal(short_wav.begin() + 44, short_wav.end(), long_wav.begin() + 44));
+    EXPECT_FALSE(std::equal(long_wav.begin() + 44, long_wav.begin() + 44 + 2 * 6 * jllama_test::TINY_FISH_FRAME,
+                            long_wav.end() - 2 * 6 * jllama_test::TINY_FISH_FRAME))
+        << "the last six frames are not a copy of the first six";
+}
+
+TEST_P(CApiFishCodec, AnEndOfSpeechAtTheFirstFrameIsNoAudio) {
+    FishPair pair(GetParam(), 10.0f);
+    ASSERT_NE(pair.tts, nullptr);
+    std::vector<unsigned char> wav;
+    EXPECT_EQ(pair.speak("Hello there.", 8, &wav), JLLAMA_STATUS_ERROR);
+    EXPECT_NE(std::string(jllama_last_error()).find("no audio"), std::string::npos) << jllama_last_error();
+}
+
+INSTANTIATE_TEST_SUITE_P(FishDac, CApiFishCodec, ::testing::Bool(), fish_codec_name);
 
 // A random VoxCPM2 pair (tiny_llama_gguf.hpp, llama.cpp b12531, #32443), the first pipeline in the
 // suite whose backbone emits no audio token at all: the mmproj turns every hidden state into a patch of
@@ -30272,6 +30365,12 @@ std::vector<generated_speech_pipeline> generated_speech_pipelines() {
         {"yue2", []() { return write_tiny_yue2_gguf("jllama-c-api-every-speech-tensor-yue2"); },
          []() { return write_tiny_yue2_mmproj_gguf("jllama-c-api-every-speech-tensor-yue2-mmproj"); },
          "[Tags]\npop\n[Lyrics]\nla la la", 12, "off", 2},
+        {"drama3", []() { return write_tiny_fish_backbone_gguf("jllama-c-api-every-speech-tensor-drama3", true); },
+         []() { return write_tiny_fish_mmproj_gguf("jllama-c-api-every-speech-tensor-drama3-mmproj", true); },
+         "Hello there.", 6},
+        {"fish_s2", []() { return write_tiny_fish_backbone_gguf("jllama-c-api-every-speech-tensor-fish-s2", false); },
+         []() { return write_tiny_fish_mmproj_gguf("jllama-c-api-every-speech-tensor-fish-s2-mmproj", false); },
+         "Hello there.", 6},
     };
 }
 } // namespace
@@ -30377,5 +30476,6 @@ TEST_P(CApiEverySpeechTensor, ChangesTheAudioWhenItChanges) {
 INSTANTIATE_TEST_SUITE_P(SpeechPipelines, CApiEverySpeechTensor,
                          ::testing::Values(sweep_case{"zonos3"}, sweep_case{"pockettts"}, sweep_case{"qwen3tts"},
                                            sweep_case{"lfm3"}, sweep_case{"voxcpm2"}, sweep_case{"music3"},
-                                           sweep_case{"tinyvoca"}, sweep_case{"yue2"}),
+                                           sweep_case{"tinyvoca"}, sweep_case{"yue2"}, sweep_case{"drama3"},
+                                           sweep_case{"fish_s2"}),
                          sweep_case_name);
