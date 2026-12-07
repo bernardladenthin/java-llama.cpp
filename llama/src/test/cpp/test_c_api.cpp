@@ -22328,6 +22328,93 @@ TEST(CApiDraft, ADraftThatIsNoModelFailsTheLoadAndTheProcessGoesOn) {
     }
 }
 
+TEST(CApiServerRoutes, TheAttachedServerAnswersItsTokenLoraCompletionInfillCountAndSlotRoutes) {
+    // Coverage (TODO AB6): routes of the embedded server that no other test sent a request to, over the attached
+    // server of a model with FIM tokens and a slot directory -- each answers in its own shape, and a malformed
+    // request is the caller's fault (400).
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-routes", true);
+    ASSERT_FALSE(path.empty());
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-routes-slots");
+    jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string(), "-np", "1"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    {
+        AttachedServer attached(model);
+        httplib::Client client = attached.client();
+        const auto post = [&client](const std::string &route, const json &body) {
+            return client.Post(route, body.dump(), "application/json");
+        };
+
+        const auto tokenized = post("/tokenize", {{"content", "hello world"}});
+        ASSERT_TRUE(tokenized);
+        ASSERT_EQ(tokenized->status, 200) << tokenized->body;
+        const json tokens = json::parse(tokenized->body).at("tokens");
+        ASSERT_FALSE(tokens.empty());
+        const auto detokenized = post("/detokenize", {{"tokens", tokens}});
+        ASSERT_TRUE(detokenized);
+        ASSERT_EQ(detokenized->status, 200) << detokenized->body;
+        EXPECT_EQ(json::parse(detokenized->body).at("content").get<std::string>(), "hello world");
+
+        const auto adapters = client.Get("/lora-adapters");
+        ASSERT_TRUE(adapters);
+        ASSERT_EQ(adapters->status, 200) << adapters->body;
+        EXPECT_EQ(json::parse(adapters->body), json::array());
+        const auto no_array = post("/lora-adapters", json::object());
+        ASSERT_TRUE(no_array);
+        EXPECT_EQ(no_array->status, 400) << no_array->body;
+        const auto none = post("/lora-adapters", json::array());
+        ASSERT_TRUE(none);
+        EXPECT_EQ(none->status, 200) << none->body;
+
+        const auto completion = post("/v1/completions", {{"prompt", "Hello"}, {"max_tokens", 3}, {"temperature", 0}});
+        ASSERT_TRUE(completion);
+        ASSERT_EQ(completion->status, 200) << completion->body;
+        const json oai = json::parse(completion->body);
+        EXPECT_EQ(oai.at("object"), "text_completion");
+        EXPECT_TRUE(oai.at("choices").at(0).at("text").is_string());
+        EXPECT_LE(oai.at("usage").at("completion_tokens").get<int>(), 3);
+
+        const auto infill =
+            post("/infill", {{"input_prefix", "def f("}, {"input_suffix", ")"}, {"n_predict", 3}, {"temperature", 0}});
+        ASSERT_TRUE(infill);
+        ASSERT_EQ(infill->status, 200) << infill->body;
+        EXPECT_TRUE(json::parse(infill->body).at("content").is_string());
+
+        // the same user message counted through the Anthropic and the OpenAI route: one template, one count
+        const json messages = json::array({{{"role", "user"}, {"content", "hello there"}}});
+        const auto anthropic = post("/v1/messages/count_tokens", {{"model", "m"}, {"messages", messages}});
+        const auto openai = post("/v1/chat/completions/input_tokens", {{"model", "m"}, {"messages", messages}});
+        ASSERT_TRUE(anthropic);
+        ASSERT_TRUE(openai);
+        ASSERT_EQ(anthropic->status, 200) << anthropic->body;
+        ASSERT_EQ(openai->status, 200) << openai->body;
+        const int counted = json::parse(anthropic->body).at("input_tokens").get<int>();
+        EXPECT_GT(counted, 0);
+        EXPECT_EQ(json::parse(openai->body).at("input_tokens").get<int>(), counted);
+
+        const auto saved = post("/slots/0?action=save", {{"filename", "routes.bin"}});
+        ASSERT_TRUE(saved);
+        ASSERT_EQ(saved->status, 200) << saved->body;
+        EXPECT_GT(json::parse(saved->body).at("n_saved").get<int>(), 0);
+        const auto erased = post("/slots/0?action=erase", json::object());
+        ASSERT_TRUE(erased);
+        ASSERT_EQ(erased->status, 200) << erased->body;
+        const auto restored = post("/slots/0?action=restore", {{"filename", "routes.bin"}});
+        ASSERT_TRUE(restored);
+        ASSERT_EQ(restored->status, 200) << restored->body;
+        EXPECT_EQ(json::parse(restored->body).at("n_restored").get<int>(),
+                  json::parse(saved->body).at("n_saved").get<int>());
+        for (const char *route : {"/slots/0?action=bogus", "/slots/abc?action=erase"}) {
+            const auto refused = post(route, json::object());
+            ASSERT_TRUE(refused);
+            EXPECT_EQ(refused->status, 400) << route << ": " << refused->body;
+        }
+    }
+    jllama_model_free(model);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::remove(path, ec);
+}
+
 TEST(CApiNgramCache, ALookupCacheThatCannotBeReadDoesNotEndTheProcess) {
     // patches/0038: --spec-type ngram-cache with a static cache that cannot be read (-lcs), or a
     // dynamic one that exists and cannot be read (-lcd), was GGML_ABORT, and so was a cache cut short:
