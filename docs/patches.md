@@ -87,7 +87,7 @@ match a binary to this page.
 | 0076 | [`0076-common-block-drafts-fit-the-draft-batch.patch`](#0076-common-block-drafts-fit-the-draft-batchpatch) | common : block drafts fit the draft batch | 1 | 8 |
 | 0077 | [`0077-ggml-rpc-a-cached-tensor-is-read-by-its-hash-and-its-utf8-path.patch`](#0077-ggml-rpc-a-cached-tensor-is-read-by-its-hash-and-its-utf8-pathpatch) | ggml-rpc : a cached tensor is read by its hash and its UTF-8 path | 1 | 3 |
 | 0078 | [`0078-common-an-allof-merges-its-strings-and-arrays-and-refuses-a-contradiction.patch`](#0078-common-an-allof-merges-its-strings-and-arrays-and-refuses-a-contradictionpatch) | common : an allOf merges its strings and arrays and refuses a contradiction | 1 | 3 |
-| 0079 | [`0079-server-a-stop-during-the-models-download-ends-the-download.patch`](#0079-server-a-stop-during-the-models-download-ends-the-downloadpatch) | server : a stop during the model's download ends the download | 1 | 4 |
+| 0079 | [`0079-server-a-stop-during-the-models-download-ends-the-download.patch`](#0079-server-a-stop-during-the-models-download-ends-the-downloadpatch) | server : a stop during the model's download ends the download | 1 | 5 |
 | 0080 | [`0080-ggml-the-gradient-of-a-broadcast-second-source-of-sub-and-div-is-summed-back.patch`](#0080-ggml-the-gradient-of-a-broadcast-second-source-of-sub-and-div-is-summed-backpatch) | ggml : the gradient of a broadcast second source of SUB and DIV is summed back to its shape | 1 | 2 |
 | 0081 | [`0081-common-a-log-sink-swap-loses-no-line.patch`](#0081-common-a-log-sink-swap-loses-no-linepatch) | common : a log sink swap loses no line | 2 | 13 |
 | 0082 | [`0082-common-a-draft-for-another-target-is-refused-and-not-aborted-on.patch`](#0082-common-a-draft-for-another-target-is-refused-and-not-aborted-onpatch) | common : a draft for another target is refused and not aborted on | 1 | 2 |
@@ -2683,15 +2683,23 @@ download that sets it: the download ends at its next progress report, the server
 failed over /models/sse and ends, and the model file is not written (the download goes to a temporary file).
 A stop that comes as the download finishes skips the load. A stop during the load still waits for it.
 
+A router's download worker (server_run_download, a process of its own in the download role) had no shutdown
+handler either: only the router's exit command on its stdin cancelled the download, so a stop of its host -- a
+JVM worker's NativeServer.close() on SIGTERM, jllama_server_stop -- waited for the whole file as well (TODO
+N11). It installs one now that cancels the download as the exit command does; the worker reports the failed
+download, and the router answers it with the exit command, which ends the monitoring thread the role joins.
+
 Applies after 0006, 0046, 0053, 0057 and 0075 (same file).
 
 Guard: CApiServer.AStopDuringTheModelsDownloadEndsTheDownload in src/test/cpp/test_c_api.cpp (a loopback
 server sends the model 256 bytes every 50 ms; the stop returns within 10 s and no model file is left; red
-without the patch: the stop returned only after the test let the download finish).
+without the patch: the stop returned only after the test let the download finish), and
+CApiServer.AStopOfADownloadWorkerEndsTheDownload (POSIX, a process of its own that is a download worker, a
+thread playing its router over the stdin and stdout pipes; red without the download role's hunk the same way).
 
 Drop-check on every bump: read the download block of server_run_instance() in tools/server/server.cpp -- once
-a stop during the download ends it (should_stop set and a handler installed before the download), drop the
-patch.
+a stop during the download ends it (should_stop set and a handler installed before the download), and
+server_run_download() installs a handler that sets its cancelled flag, drop the patch.
 ```
 
 ## 0080-ggml-the-gradient-of-a-broadcast-second-source-of-sub-and-div-is-summed-back.patch

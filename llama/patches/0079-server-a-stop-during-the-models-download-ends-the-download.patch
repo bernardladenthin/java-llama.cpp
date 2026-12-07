@@ -11,20 +11,42 @@ download that sets it: the download ends at its next progress report, the server
 failed over /models/sse and ends, and the model file is not written (the download goes to a temporary file).
 A stop that comes as the download finishes skips the load. A stop during the load still waits for it.
 
+A router's download worker (server_run_download, a process of its own in the download role) had no shutdown
+handler either: only the router's exit command on its stdin cancelled the download, so a stop of its host -- a
+JVM worker's NativeServer.close() on SIGTERM, jllama_server_stop -- waited for the whole file as well (TODO
+N11). It installs one now that cancels the download as the exit command does; the worker reports the failed
+download, and the router answers it with the exit command, which ends the monitoring thread the role joins.
+
 Applies after 0006, 0046, 0053, 0057 and 0075 (same file).
 
 Guard: CApiServer.AStopDuringTheModelsDownloadEndsTheDownload in src/test/cpp/test_c_api.cpp (a loopback
 server sends the model 256 bytes every 50 ms; the stop returns within 10 s and no model file is left; red
-without the patch: the stop returned only after the test let the download finish).
+without the patch: the stop returned only after the test let the download finish), and
+CApiServer.AStopOfADownloadWorkerEndsTheDownload (POSIX, a process of its own that is a download worker, a
+thread playing its router over the stdin and stdout pipes; red without the download role's hunk the same way).
 
 Drop-check on every bump: read the download block of server_run_instance() in tools/server/server.cpp -- once
-a stop during the download ends it (should_stop set and a handler installed before the download), drop the
-patch.
+a stop during the download ends it (should_stop set and a handler installed before the download), and
+server_run_download() installs a handler that sets its cancelled flag, drop the patch.
 
 diff --git a/tools/server/server.cpp b/tools/server/server.cpp
 --- a/tools/server/server.cpp
 +++ b/tools/server/server.cpp
-@@ -766,6 +766,8 @@
+@@ -530,6 +530,13 @@
+ 
+ static int server_run_download(common_params & params, server_role & role) {
+     auto cancelled = std::make_shared<std::atomic<bool>>(false);
++    // [jllama] a stop of the embedding host (NativeServer.close(), jllama_server_stop) cancels the download as
++    // the router's exit command does; the router answers the reported result with that command, which ends the
++    // monitoring thread joined below. Without it the stop waited for the whole file.
++    llama_server_set_shutdown_handler([cancelled](int) {
++        cancelled->store(true, std::memory_order_relaxed);
++    });
++    llama_server_shutdown_handler_reset shutdown_handler_reset;
+ 
+     // monitor stdin for cancellation command from the router
+     std::thread signal_thread = role.setup([cancelled](int) {
+@@ -766,6 +773,8 @@
      const std::string model_name = server_get_model_name(params);
      server_models_sse sse(/* replay_last */ true);
      std::atomic<bool> sse_stopping = false;
@@ -33,7 +55,7 @@ diff --git a/tools/server/server.cpp b/tools/server/server.cpp
  
      auto notify = [&](const std::string & event, const json & data = nullptr) {
          if (!managed) {
-@@ -787,7 +789,7 @@
+@@ -787,7 +796,7 @@
  
      server_http_context ctx_http;
      // [jllama] declared after every local the shutdown handler captures (ctx_server, mcp_mgr,
@@ -42,7 +64,7 @@ diff --git a/tools/server/server.cpp b/tools/server/server.cpp
      llama_server_shutdown_handler_reset shutdown_handler_reset;
      if (!ctx_http.init(params)) {
          SRV_ERR("%s", "failed to initialize HTTP server\n");
-@@ -847,6 +849,13 @@
+@@ -847,6 +856,13 @@
      if (opts.resolve_model) {
          json progress = json::object(); // url -> {done, total}, the same shape as the router sends
          server_download_progress dl;
@@ -56,7 +78,7 @@ diff --git a/tools/server/server.cpp b/tools/server/server.cpp
          dl.on_progress = [&](const common_download_progress & p) {
              if (p.total == 0) {
                  return; // not started yet, or found in the cache
-@@ -871,6 +880,14 @@
+@@ -871,6 +887,14 @@
              ctx_http.join();
              return 1;
          }

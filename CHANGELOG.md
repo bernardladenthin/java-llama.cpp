@@ -1638,6 +1638,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 
 ### Fixed
 
+- **A router's download worker ends its download when its host stops it** (TODO N11, `patches/0079`): the worker
+  -- a process of its own in the download role, a JVM worker's `NativeServer` -- installed no shutdown handler, so
+  `NativeServer.close()` on SIGTERM or `jllama_server_stop` waited for the whole file; only the router's exit command
+  cancelled it. A stop cancels the download now, the worker reports it as failed, and the router's answer ends it.
 - **A video is not decoded beyond what the context can hold** (TODO MM7, `patches/0097`): mtmd keeps every frame
   until the prompt is tokenized, and the server compares the prompt with the context only then, so a video of
   an hour was decoded through ffmpeg and held whole -- 14400 frames at four a second -- before the refusal. A

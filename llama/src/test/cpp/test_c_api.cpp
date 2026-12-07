@@ -21580,6 +21580,113 @@ TEST(CApiServer, AStopDuringTheModelsDownloadEndsTheDownload) {
 }
 
 #ifndef _WIN32
+namespace {
+// The body of the test below, in a process of its own: this process is a router's download worker -- the
+// environment that makes it one, a pipe as its stdin for the router's commands and one as its stdout for its
+// reports -- and a thread plays the router, which answers the download's result with the exit command, as
+// server_models does. The worker downloads from a server that sends 256 bytes every 50 ms.
+void a_download_worker_ends_its_download_when_its_host_stops_it() {
+    const std::string source = write_tiny_llama_gguf("jllama-c-api-stop-download-worker-source");
+    ASSERT_FALSE(source.empty());
+    std::string bytes;
+    {
+        std::ifstream in(source, std::ios::binary);
+        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    ASSERT_GT(bytes.size(), 256u * 40) << "the trickle would end before the stop";
+    TricklingModelServer model_server(bytes);
+    ASSERT_GT(model_server.port, 0);
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() /
+                                      ("jllama-c-api-stop-download-worker-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir);
+    const std::string target = (dir / "downloaded.gguf").string();
+    const std::string url = "http://127.0.0.1:" + std::to_string(model_server.port) + "/model.gguf";
+
+    int commands[2];
+    int reports[2];
+    ASSERT_EQ(pipe(commands), 0);
+    ASSERT_EQ(pipe(reports), 0);
+    std::fflush(stdout);
+    ASSERT_EQ(dup2(commands[0], 0), 0);
+    ASSERT_EQ(dup2(reports[1], 1), 1);
+    close(commands[0]);
+    close(reports[1]);
+    // SERVER_ENV_ROUTER_PORT, SERVER_ENV_CHILD_ROLE and CMD_ROUTER_TO_CHILD_EXIT of tools/server/server-common.h
+    setenv("LLAMA_SERVER_ROUTER_PORT", "1", 1);
+    setenv("LLAMA_SERVER_CHILD_ROLE", "download", 1);
+
+    struct router_state {
+        std::atomic<bool> progress{false};
+        std::atomic<bool> result{false};
+    };
+    auto state = std::make_shared<router_state>();
+    const int command_fd = commands[1];
+    const int report_fd = reports[0];
+    std::thread router([state, command_fd, report_fd]() {
+        FILE *in = fdopen(report_fd, "r");
+        char line[8192];
+        while (in != nullptr && std::fgets(line, sizeof line, in) != nullptr) {
+            const std::string text = line;
+            if (text.find("\"downloaded\"") != std::string::npos) {
+                state->progress = true;
+            }
+            if (text.find("\"result\"") != std::string::npos) {
+                state->result = true;
+                const std::string exit_command = std::string("cmd_router_to_child:exit\n");
+                if (write(command_fd, exit_command.data(), exit_command.size()) < 0) {
+                    break;
+                }
+            }
+        }
+        if (in != nullptr) {
+            std::fclose(in);
+        }
+    });
+    router.detach(); // it ends with the worker's report stream; the process ends right after the test
+
+    const char *argv[] = {"llama-server", "-m", target.c_str(), "--model-url", url.c_str(), "-c", "64", "-ngl", "0"};
+    jllama_server *server = nullptr;
+    ASSERT_EQ(jllama_server_start(9, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
+    const auto started = std::chrono::steady_clock::now();
+    while (!state->progress.load() && std::chrono::steady_clock::now() - started < std::chrono::seconds(30)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ASSERT_TRUE(state->progress.load()) << "the worker reported no download progress";
+    auto stopped = std::make_shared<std::atomic<int>>(-1);
+    std::thread([server, stopped]() { stopped->store(jllama_server_stop(server)); }).detach();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (stopped->load() == -1 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    const bool stopped_in_time = stopped->load() != -1;
+    model_server.release(); // a stop that waits for the download ends once it is complete
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (stopped->load() == -1 && std::chrono::steady_clock::now() < end) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    EXPECT_EQ(stopped->load(), JLLAMA_STATUS_OK);
+    EXPECT_TRUE(stopped_in_time) << "the stop waited for the download";
+    EXPECT_TRUE(state->result.load()) << "the worker reported no result to its router";
+    if (stopped_in_time) {
+        EXPECT_FALSE(std::filesystem::exists(target)) << "a cancelled download left the model file";
+    }
+    std::error_code ec;
+    std::filesystem::remove(source, ec);
+    std::filesystem::remove_all(dir, ec);
+}
+} // namespace
+
+TEST(CApiServer, AStopOfADownloadWorkerEndsTheDownload) {
+    // A router's download worker -- a process of its own that runs the embedded server in the download role --
+    // had no shutdown handler: only the router's exit command on its stdin cancelled the download, so a stop of
+    // its host (NativeServer.close() on SIGTERM, jllama_server_stop) waited for the whole file (TODO N11). The
+    // stop cancels the download now, through the progress callback of upstream's downloader; the worker reports
+    // the failed download, and the router's answer, the exit command, ends it.
+    in_a_process_of_its_own(&a_download_worker_ends_its_download_when_its_host_stops_it);
+}
+#endif
+
+#ifndef _WIN32
 TEST(CApiServer, ARouterHandsItsWorkersItsArgvWithoutADeviceListOfItsOwn) {
     // With an RPC server registered in this process that the router's argv did not ask for, the argv got
     // a --device list before its parse, and router mode hands its argv on to every worker -- a process of
