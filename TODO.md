@@ -378,7 +378,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 #### GN -- tiny model generator (agent 26)
 
 - [ ] **GN1** test-gap (most serious): every 1-D tensor is 1.0 (tiny_llama_gguf.hpp:76) -> ZAYA1 exp_probs_b bias, cca_temp, DSpark ctx_mix/markov_ctx_mix (rms_norm cancels), all norm weights (q_norm vs k_norm, Domyn K-norm-with-weight), intended-noise biases unobservable. Separate rng for 1-D, noise for biases, 1+noise for norms, explicit ones(). Audit detail: the hy_v3 MTP block omits the optional nextn.shared_head_norm real checkpoints carry (hy-v3.cpp:86, fallback at 344-346), so the fallback path is always taken; with every norm weight 1, the wrong norm (q_norm/k_norm, post_attention/post_ffw, hy_v3 output_norm instead of shared_head_norm) computes the same result.
-- [ ] **GN3** test-gap: Gemma 4 rope_freqs all ones (converter writes 1.0*n_rot + 1e30*n_unrot); freq_base == freq_base_swa. Audit detail: write the converter's pattern (e.g. 1 of 4 dimensions rotated), plus freq_base 1e6 and freq_base_swa 1e4.
 
 #### CM -- CMake build (agent 22)
 

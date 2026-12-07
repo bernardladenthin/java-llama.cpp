@@ -253,6 +253,9 @@ struct tiny_model_spec {
     // arch "gemma4": the last n_kv_shared layers keep no KV of their own and read the KV of the last
     // layer before them with the same attention type (a sliding-window one or a full one).
     int n_kv_shared = 0;
+    // arch "gemma4": how many frequency pairs of a full-attention head RoPE rotates; rope_freqs holds 1 for
+    // them and 1e30 for the rest, as the converter writes it for a partial rotation (-1: every pair, all ones).
+    int rope_freqs_rotated = -1;
 
     // Qwen3-VL's text decoder (arch "qwen3vl"): the llama decoder with a norm on the query and key
     // heads, as hy_v3 has, and interleaved M-RoPE over rope.dimension_sections, where a token of a
@@ -821,10 +824,12 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
                               ? token_embd
                               : add_random_tensor(g, ctx, rng, "output.weight", {spec.n_embd, n_output_rows}, 0.1f);
     if (gemma4) {
-        // the frequency factors of the full-attention layers' RoPE, one tensor for all: plain RoPE
+        // the frequency factors of the full-attention layers' RoPE, one tensor for all: plain RoPE, or the
+        // pairs past rope_freqs_rotated left unrotated
         ggml_tensor *freqs = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, spec.head_dim / 2);
         for (int64_t i = 0; i < ggml_nelements(freqs); ++i) {
-            static_cast<float *>(freqs->data)[i] = 1.0f;
+            const bool rotated = spec.rope_freqs_rotated < 0 || i < spec.rope_freqs_rotated;
+            static_cast<float *>(freqs->data)[i] = rotated ? 1.0f : 1e30f;
         }
         ggml_set_name(freqs, "rope_freqs.weight");
         gguf_add_tensor(g, freqs);

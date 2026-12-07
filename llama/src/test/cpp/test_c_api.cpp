@@ -7685,6 +7685,100 @@ TEST(CApiInkling2, ADFlashDraftWithAUbatchTooSmallForTheRollbackFailsTheLoad) {
     std::filesystem::remove(draft, ec);
 }
 
+namespace {
+// A copy of the GGUF at `src` whose attention output projection is zero in the given layers: their attention
+// adds nothing to the residual stream, whatever it computes.
+std::string with_attention_outputs_zeroed(const std::string &src, const std::string &prefix,
+                                          const std::set<int> &layers) {
+    ggml_context *data = nullptr;
+    gguf_init_params params = {false, &data};
+    gguf_context *in = gguf_init_from_file(src.c_str(), params);
+    if (in == nullptr) {
+        return std::string();
+    }
+    gguf_context *out = gguf_init_empty();
+    gguf_set_kv(out, in);
+    for (int64_t i = 0; i < gguf_get_n_tensors(in); ++i) {
+        const std::string name = gguf_get_tensor_name(in, i);
+        ggml_tensor *t = ggml_get_tensor(data, name.c_str());
+        for (const int il : layers) {
+            if (name == "blk." + std::to_string(il) + ".attn_output.weight") {
+                std::memset(t->data, 0, ggml_nbytes(t));
+            }
+        }
+        gguf_add_tensor(out, t);
+    }
+    static std::atomic<int> counter{0};
+    const std::string path =
+        (std::filesystem::temp_directory_path() /
+         (prefix + "-" + std::to_string(std::random_device{}()) + "-" + std::to_string(counter++) + ".gguf"))
+            .string();
+    const bool ok = gguf_write_to_file(out, path.c_str(), false);
+    gguf_free(out);
+    gguf_free(in);
+    ggml_free(data);
+    return ok ? path : std::string();
+}
+} // namespace
+
+TEST(CApiGemma4, EachLayerTypeRotatesWithItsOwnBaseAndTheFactorsReachTheFullLayersOnly) {
+    // TODO GN3: the generator's Gemma 4 had one RoPE base for both layer types and frequency factors of
+    // ones, so a sliding-window layer rotating with the global base, or the factors reaching the wrong layers,
+    // changed nothing. Now the bases are 1e6 (rope.freq_base, the full-attention layers) and 1e4
+    // (rope.freq_base_swa), and rope_freqs rotates the first two of four pairs and leaves the others at 1e30,
+    // as the converter writes a partial rotation. With the full-attention layers silenced (their attention
+    // output projection zero) only the sliding-window base may change the answer; with the sliding-window
+    // layers silenced only the global base and the factors may.
+    struct variant {
+        const char *name;
+        float base;
+        float base_swa;
+        int rotated;
+    };
+    const variant reference = {"reference", 1e6f, 1e4f, 2};
+    const variant others[] = {{"another global base", 5e4f, 1e4f, 2},
+                              {"another sliding-window base", 1e6f, 100.0f, 2},
+                              {"every pair rotated", 1e6f, 1e4f, -1}};
+    const auto answer = [](const variant &v, const std::set<int> &silenced) {
+        tiny_model_spec spec = tiny_model_spec::gemma4(8, "jllama-c-api-gemma4-rope");
+        spec.extra_f32 = {{"rope.freq_base", v.base}, {"rope.freq_base_swa", v.base_swa}};
+        spec.rope_freqs_rotated = v.rotated;
+        const std::string path = write_tiny_llama_gguf(spec);
+        const std::string quiet = with_attention_outputs_zeroed(path, "jllama-c-api-gemma4-rope-quiet", silenced);
+        EXPECT_FALSE(quiet.empty());
+        json result = json::object();
+        jllama_model *model = quiet.empty() ? nullptr : load_tiny(quiet, {});
+        EXPECT_NE(model, nullptr) << jllama_last_error();
+        if (model != nullptr) {
+            result = greedy_completion(model, 6);
+            jllama_model_free(model);
+        }
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        std::filesystem::remove(quiet, ec);
+        return result;
+    };
+    const std::set<int> full = {1, 3}; // swa_pattern 1, 0, 1, 0
+    const std::set<int> sliding = {0, 2};
+    const json only_sliding = answer(reference, full);
+    const json only_full = answer(reference, sliding);
+    ASSERT_TRUE(only_sliding.contains("completion_probabilities"));
+    ASSERT_TRUE(only_full.contains("completion_probabilities"));
+    for (const variant &v : others) {
+        SCOPED_TRACE(v.name);
+        const double sliding_change = largest_logprob_difference(only_sliding, answer(v, full));
+        const double full_change = largest_logprob_difference(only_full, answer(v, sliding));
+        const bool global = v.base != reference.base || v.rotated != reference.rotated;
+        if (global) {
+            EXPECT_EQ(sliding_change, 0.0) << "the sliding-window layers read the global base or the factors";
+            EXPECT_GT(full_change, 1e-3) << "the full-attention layers do not read it";
+        } else {
+            EXPECT_GT(sliding_change, 1e-3) << "the sliding-window layers do not read their base";
+            EXPECT_EQ(full_change, 0.0) << "the full-attention layers read the sliding-window base";
+        }
+    }
+}
+
 // Gemma 4 through the server (b12588, #32342). The server decodes the slots that are busy at the same
 // time in one batch; with a batch of 8 tokens a prompt of a slot is evaluated in pieces, the piece
 // before its last with no output, while the other slots generate -- sequences with other numbers of
