@@ -27414,6 +27414,45 @@ TEST(CApiChatTokens, ANamedToolChoiceHoldsForASpecializedParser) {
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiChatTokens, ANamedToolChoiceKeepsEveryToolInThePromptAndTheCachedPrefix) {
+    // TODO M4: patches/0048 restricted a named tool choice by offering the chat template only the named tools, so
+    // the rendered prompt changed with every choice -- a conversation whose turns name different tools lost the
+    // KV cache from the tool list on, and a count of its tokens counted the named tools only. The prompt renders
+    // every tool now, as upstream's automatic parser does (its grammar admits only the named ones); the grammar
+    // and the parser come from the named tools. The Hermes-style template lists the tool names in its system
+    // turn; the second request names the other tool and takes everything but its last prompt token from the
+    // cache.
+    const std::string path = write_named_tool_model("jllama-c-api-named-tool-prefix");
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"-c", "2048", "-np", "1", "--chat-template", hermes_tool_template()});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const auto request = [](const char *name) {
+        return json{{"messages", json::array({json{{"role", "user"}, {"content", "Hi"}}})},
+                    {"tools", json::array({flag_tool("set"), flag_tool("get")})},
+                    {"tool_choice", {{"type", "function"}, {"function", {{"name", name}}}}},
+                    {"temperature", 0},
+                    {"n_predict", 1}};
+    };
+    for (const char *name : {"set", "get"}) {
+        SCOPED_TRACE(name);
+        Owned prompt;
+        ASSERT_EQ(jllama_apply_template(model, request(name).dump().c_str(), &prompt.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        EXPECT_NE(prompt.str().find("system\nset\nget\n"), std::string::npos) << prompt.str();
+    }
+    json timings;
+    for (const char *name : {"set", "get"}) {
+        Owned response;
+        ASSERT_EQ(jllama_chat_completions(model, request(name).dump().c_str(), &response.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        timings = json::parse(response.str()).at("timings");
+    }
+    EXPECT_EQ(timings.at("prompt_n").get<int>(), 1) << "the second turn evaluated its prompt again: " << timings.dump();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 #ifdef JLLAMA_HAS_NATIVE_SERVER
 TEST(CApiChatTokens, TheServerRoutesHonourANamedToolChoice) {
     // The attached server's two routes that name a tool in another shape than the chat API

@@ -1670,7 +1670,7 @@ Drop-check on every bump: read the two failure paths of server_run_instance() in
 
 ## 0048-server-a-named-tool-choice-reaches-every-chat-format-and-route.patch
 
-**Files (2):** `tools/server/server-common.cpp`, `tools/server/server-chat.cpp`
+**Files (2):** `common/chat.cpp`, `tools/server/server-chat.cpp`
 
 The patch's own header, verbatim:
 
@@ -1682,9 +1682,11 @@ allowed_tools since b12731 (#31564), but only the automatic parser restricts its
 they name (common_chat_foreach_tool). The specialized parsers -- Qwen3-Coder, the Harmony formats,
 DeepSeek, Kimi, Gemma 4, Inkling and others in common/parsers/ -- build their grammar over every tool
 they are given, so a model could call a tool the request did not allow (measured with the Qwen3-Coder
-format: naming "set" called "get"). oaicompat_chat_params_parse() now offers only the allowed tools,
-which restricts the call for every format; the chat template then renders only those tools, as a
-model may not call the others anyway.
+format: naming "set" called "get"). common_chat_templates_apply() (common/chat.cpp) takes the grammar,
+the triggers and the parser from the allowed tools now, which restricts the call for every format, and
+the prompt from a render with every tool, as the automatic parser has it. Until 2026-12-07 the server
+offered the template only the allowed tools, so the prompt changed with every choice and a conversation
+whose turns name different tools lost its cached prefix from the tool list on (TODO M4).
 
 Two routes named the tool in another shape and lost it:
 - /v1/responses passed the Responses shape on unchanged ({"type":"function","name":...},
@@ -1704,9 +1706,11 @@ The guards are in src/test/cpp/test_c_api.cpp: CApiChatTokens.ANamedToolChoiceHo
 attached server's /v1/responses
 and /v1/messages with a named tool (CApiChatTokens.TheServerRoutesHonourANamedToolChoice), and
 /v1/messages with disable_parallel_tool_use (CApiChatTokens.TheMessagesRouteMakesOneCallWhenParallelToolUseIsOff);
-each red without the patch.
+each red without the patch; and the prompt that keeps every tool, so that the next turn takes its prefix from
+the cache (CApiChatTokens.ANamedToolChoiceKeepsEveryToolInThePromptAndTheCachedPrefix, red with the
+server's filter).
 
-Drop-check on every bump: read oaicompat_chat_params_parse() in tools/server/server-common.cpp and the
+Drop-check on every bump: read common_chat_templates_apply() in common/chat.cpp and the
 tool_choice handling of server_chat_convert_responses_to_chatcmpl() and server_chat_convert_anthropic_to_oai()
 in tools/server/server-chat.cpp -- once every parser honours the allowed tools and both routes convert their
 named shapes, drop the patch.
