@@ -343,7 +343,7 @@ measurements behind the Windows step are in `docs/handover/local-agent-report-b1
   an extreme pattern at the 16-bit lanes' limit, one, two, seven and eight columns (eight reach x86's tiled
   kernel of the K-quants and IQ4_XS) and the CPU_REPACK buffer, which a CPU with AVX2, DOTPROD or VXE has to
   use for some type -- over 64 rows for one, seven and 24 columns (24 reach gemm's main loop of 16 columns),
-  on three threads and on one, whose call spans several groups of interleaved rows; `c_abi_implicit` runs
+  on three threads and on one, whose call spans several groups of interleaved rows, and MUL_MAT_ID over the repacked experts on both paths of `patches/0022`'s switch (TODO G4: a gather broken in the batched path fails it); `c_abi_implicit` runs
   the same check on the module the C API's own load chose; on
   s390x under qemu the `z15` module, its VXE dot products and llamafile's `tinyBLAS_QK_VXE` /
   `tinyBLAS_Q0_VXE` -- the latter only for even row and column counts, hence six rows --, which

@@ -42,6 +42,10 @@
 // CPU module takes (eight columns reach x86's tiled kernel of the K-quants and IQ4_XS). The weights
 // also go through the CPU_REPACK buffer where the CPU repacks their type (on s390x Q4_0's 4x4 gemv and
 // gemm; on x86 and ARM several types), and a CPU with AVX2, DOTPROD or VXE has to repack at least one.
+// MUL_MAT_ID goes through the same buffer -- four experts, tokens routed to two of them, one activation row
+// per token or one per slot -- on both paths of patches/0022's switch: upstream's token by token gemv and the
+// batched one that gathers an expert's tokens into gemm, which no other CI job runs on a shipped CPU module
+// (AVX-512, VNNI, AMX, i8mm, SVE, VXE).
 // JLLAMA_C_ABI_REQUIRE_CPU_FEATURE names a feature the CPU backend ggml chose has to report
 // (build-linux-s390x sets VXE: should qemu's CPU model lose VXE2, ggml would load the scalar z13
 // module, and every check here would pass on scalar code).
@@ -322,6 +326,153 @@ static int jllama_kq_check_type(ggml_backend_t backend, ggml_backend_buffer_type
     return failed;
 }
 
+/* MUL_MAT_ID: n_expert experts of m x k weights of `type` in a buffer of `wbuft`, n tokens each routed to two
+ * different experts, and `rows` activation rows per token -- 1, the row every slot reads (a mixture of experts'
+ * gate and up projections), or 2, a row per slot (its down projection). The routing gives every expert a share
+ * of the tokens and the token order differs per expert, so the batched path of patches/0022 gathers rows from
+ * all over the batch. Returns 0 when every product is within tolerance of the reference, or when `wbuft` does
+ * not repack the type on this CPU (said so, *ran left as it was; otherwise incremented), else 1. */
+static int jllama_kq_check_moe(ggml_backend_t backend, ggml_backend_buffer_type_t wbuft, enum ggml_type type,
+                               enum jllama_kq_mode mode, int64_t n_expert, int64_t m, int64_t n, int64_t rows,
+                               int64_t k, uint32_t seed, int *ran) {
+    const int64_t n_used = 2;
+    const struct ggml_init_params ip = {ggml_tensor_overhead() * 8 + ggml_graph_overhead(), NULL, true};
+    struct ggml_context *wctx = ggml_init(ip);
+    struct ggml_context *ctx = ggml_init(ip);
+    if (wctx == NULL || ctx == NULL) {
+        fprintf(stderr, "c_abi: mul_mat_id: ggml_init failed\n");
+        if (wctx != NULL) {
+            ggml_free(wctx);
+        }
+        if (ctx != NULL) {
+            ggml_free(ctx);
+        }
+        return 1;
+    }
+    struct ggml_tensor *w = ggml_new_tensor_3d(wctx, type, k, m, n_expert);
+    struct ggml_tensor *x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, rows, n);
+    struct ggml_tensor *ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n);
+    struct ggml_tensor *y = ggml_mul_mat_id(ctx, w, x, ids);
+    struct ggml_cgraph *gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, y);
+    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors_from_buft(wctx, wbuft);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    if (wbuf == NULL || buf == NULL) {
+        fprintf(stderr, "c_abi: mul_mat_id: no buffer for %s\n", ggml_type_name(type));
+        if (wbuf != NULL) {
+            ggml_backend_buffer_free(wbuf);
+        }
+        if (buf != NULL) {
+            ggml_backend_buffer_free(buf);
+        }
+        ggml_free(ctx);
+        ggml_free(wctx);
+        return 1;
+    }
+    if (w->extra == NULL) {
+        printf("c_abi: mul_mat_id: %s is not repacked on this CPU\n", ggml_type_name(type));
+        ggml_backend_buffer_free(buf);
+        ggml_backend_buffer_free(wbuf);
+        ggml_free(ctx);
+        ggml_free(wctx);
+        return 0;
+    }
+    (*ran)++;
+
+    uint32_t state = seed;
+    const int64_t w_values = m * n_expert * k;
+    float *wf = (float *)malloc(sizeof(float) * (size_t)w_values);
+    float *xf = (float *)malloc(sizeof(float) * (size_t)(n * rows * k));
+    float *xq = (float *)malloc(sizeof(float) * (size_t)(n * rows * k));
+    float *yf = (float *)malloc(sizeof(float) * (size_t)(m * n_used * n));
+    int32_t *route = (int32_t *)malloc(sizeof(int32_t) * (size_t)(n_used * n));
+    const size_t wbytes = ggml_row_size(type, k) * (size_t)(m * n_expert);
+    void *wq = malloc(wbytes);
+    int failed = 0;
+    if (wf == NULL || xf == NULL || xq == NULL || yf == NULL || route == NULL || wq == NULL) {
+        fprintf(stderr, "c_abi: mul_mat_id: out of memory\n");
+        failed = 1;
+    } else {
+        /* every row of every expert its own magnitude */
+        for (int64_t i = 0; i < m * n_expert; i++) {
+            const float row_scale = 0.25f + 0.5f * (float)(i % 7);
+            for (int64_t j = 0; j < k; j++) {
+                wf[i * k + j] =
+                    row_scale * (mode == JLLAMA_KQ_EXTREME ? jllama_kq_extreme_sign(j) : jllama_kq_random(&state));
+            }
+        }
+        for (int64_t r = 0; r < n * rows; r++) {
+            jllama_kq_grid_activations(xf + r * k, xq + r * k, k, jllama_kq_activation_block(type), mode, &state);
+        }
+        /* token c: expert c % n_expert and another one, 1 to n_expert - 1 further on, which changes every
+         * n_expert tokens */
+        for (int64_t c = 0; c < n; c++) {
+            const int64_t first = c % n_expert;
+            route[c * n_used] = (int32_t)first;
+            route[c * n_used + 1] = (int32_t)((first + 1 + (c / n_expert) % (n_expert - 1)) % n_expert);
+        }
+        ggml_quantize_chunk(type, wf, wq, 0, m * n_expert, k, NULL);
+        ggml_backend_tensor_set(w, wq, 0, wbytes);
+        ggml_backend_tensor_set(x, xf, 0, sizeof(float) * (size_t)(n * rows * k));
+        ggml_backend_tensor_set(ids, route, 0, sizeof(int32_t) * (size_t)(n_used * n));
+        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+            fprintf(stderr, "c_abi: mul_mat_id: the graph did not compute for %s\n", ggml_type_name(type));
+            failed = 1;
+        } else {
+            ggml_backend_tensor_get(y, yf, 0, sizeof(float) * (size_t)(m * n_used * n));
+            ggml_get_type_traits(type)->to_float(wq, wf, w_values);
+            double worst = 0.0;
+            for (int64_t c = 0; c < n && !failed; c++) {
+                for (int64_t sl = 0; sl < n_used && !failed; sl++) {
+                    const int64_t e = route[c * n_used + sl];
+                    const float *xr = xq + (c * rows + (rows == 1 ? 0 : sl)) * k;
+                    for (int64_t r = 0; r < m; r++) {
+                        const float *wr = wf + (e * m + r) * k;
+                        double sum = 0.0;
+                        double size = 0.0;
+                        for (int64_t j = 0; j < k; j++) {
+                            const double t = (double)wr[j] * (double)xr[j];
+                            sum += t;
+                            size += fabs(t);
+                        }
+                        const double got = (double)yf[(c * n_used + sl) * m + r];
+                        const double err = fabs(got - sum) / (size > 0.0 ? size : 1.0);
+                        if (err > worst) {
+                            worst = err;
+                        }
+                        if (!(err <= 1e-6)) {
+                            fprintf(stderr,
+                                    "c_abi: mul_mat_id: %s (%s, %lld rows per token) token %lld slot %lld expert %lld "
+                                    "row %lld: %.6f, the reference %.6f (relative %.3g)\n",
+                                    ggml_type_name(type), jllama_kq_mode_name(mode), (long long)rows, (long long)c,
+                                    (long long)sl, (long long)e, (long long)r, got, sum, err);
+                            failed = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!failed) {
+                printf("c_abi: mul_mat_id: %s (%s) %lld experts of %lldx%lld, %lld tokens, %lld rows per token "
+                       "within %.2g of the reference\n",
+                       ggml_type_name(type), jllama_kq_mode_name(mode), (long long)n_expert, (long long)m, (long long)k,
+                       (long long)n, (long long)rows, worst);
+            }
+        }
+    }
+    free(wq);
+    free(route);
+    free(yf);
+    free(xq);
+    free(xf);
+    free(wf);
+    ggml_backend_buffer_free(buf);
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(ctx);
+    ggml_free(wctx);
+    return failed;
+}
+
 /* The CPU device's CPU_REPACK buffer type, or NULL when the build has none. */
 static ggml_backend_buffer_type_t jllama_kq_repack_buffer_type(ggml_backend_t backend) {
     ggml_backend_dev_t dev = ggml_backend_get_device(backend);
@@ -441,6 +592,44 @@ static int jllama_check_kquant_matmul(void) {
             }
         }
         printf("c_abi: matmul: %d repacked checks ran\n", repacked);
+        /* MUL_MAT_ID over the repacked experts, on both paths of patches/0022's switch where the build has it
+         * (upstream's token-by-token gemv, and the batched one that gathers an expert's tokens into gemm):
+         * one token (gemv only), seven and 24 (an expert gets up to 12 rows), on three threads */
+        void *set_proc = ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_repack_mmid_batched");
+        void (*set_batched)(_Bool) = NULL;
+        if (set_proc != NULL) {
+            memcpy(&set_batched, &set_proc, sizeof(set_batched));
+        }
+        if (set_threads != NULL) {
+            set_threads(backend, 3);
+        }
+        const int64_t moe_tokens[] = {1, 7, 24};
+        int moe_ran = 0;
+        for (int path = 0; path < (set_batched != NULL ? 2 : 1); path++) {
+            const int before = moe_ran;
+            if (set_batched != NULL) {
+                set_batched(path == 0);
+            }
+            for (size_t t = 0; t < sizeof(repack_types) / sizeof(repack_types[0]); t++) {
+                for (size_t nt = 0; nt < sizeof(moe_tokens) / sizeof(moe_tokens[0]); nt++) {
+                    for (int64_t rows = 1; rows <= 2; rows++) {
+                        failed |= jllama_kq_check_moe(backend, repack, repack_types[t], JLLAMA_KQ_GRID, 4, 32,
+                                                      moe_tokens[nt], rows, 2 * JLLAMA_KQ_BLOCK,
+                                                      (uint32_t)(709 + 31 * t + 7 * nt + 3 * rows), &moe_ran);
+                    }
+                }
+            }
+            printf("c_abi: mul_mat_id: %s path: %d checks ran\n",
+                   set_batched == NULL ? "the build's" : (path == 0 ? "the batched" : "the token-by-token"),
+                   moe_ran - before);
+        }
+        if (set_batched != NULL) {
+            set_batched(1);
+        }
+        if (moe_ran == 0 && repacked != 0) {
+            fprintf(stderr, "c_abi: mul_mat_id: types are repacked for MUL_MAT but none for MUL_MAT_ID\n");
+            failed = 1;
+        }
         if (repacked == 0 && (jllama_kq_cpu_has_feature(reg, "AVX2") || jllama_kq_cpu_has_feature(reg, "DOTPROD") ||
                               jllama_kq_cpu_has_feature(reg, "VXE"))) {
             fprintf(stderr, "c_abi: matmul: the CPU reports AVX2, DOTPROD or VXE and repacked none of the types\n");
