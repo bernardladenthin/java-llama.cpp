@@ -117,6 +117,18 @@ public enum ModelFlag {
     /** Enable Jinja templating for chat templates. */
     JINJA("--jinja"),
 
+    /** Keep the reasoning of every assistant message in the rendered history (templates that support it). */
+    REASONING_PRESERVE("--reasoning-preserve"),
+
+    /** Drop the reasoning of the assistant messages before the last from the rendered history. */
+    NO_REASONING_PRESERVE("--no-reasoning-preserve"),
+
+    /** Parse a chat answer as pure content, reasoning and tool calls included, whatever the template. */
+    SKIP_CHAT_PARSING("--skip-chat-parsing"),
+
+    /** Treat a last assistant message as a full message instead of the start of the answer. */
+    NO_PREFILL_ASSISTANT("--no-prefill-assistant"),
+
     /** Only load the vocabulary for tokenization; no weights are loaded. */
     VOCAB_ONLY("--vocab-only", CliContract.PROJECT_PSEUDO),
 

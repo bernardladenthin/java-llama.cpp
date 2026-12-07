@@ -1388,8 +1388,71 @@ public final class ModelParameters extends CliParameters {
      * @return this builder
      */
     public ModelParameters setChatTemplate(String chatTemplate) {
+        removeOption(ModelOption.CHAT_TEMPLATE_FILE);
         putString(ModelOption.CHAT_TEMPLATE, chatTemplate);
         return this;
+    }
+
+    /**
+     * Read the chat template from a file ({@code --chat-template-file}), instead of the model's own.
+     * Replaces an earlier {@link #setChatTemplate(String)}: both set the same template. A file that
+     * cannot be read, or a template that does not parse, fails the load.
+     *
+     * @param chatTemplateFile the path of the Jinja template file
+     * @return this builder
+     */
+    public ModelParameters setChatTemplateFile(String chatTemplateFile) {
+        removeOption(ModelOption.CHAT_TEMPLATE);
+        putString(ModelOption.CHAT_TEMPLATE_FILE, chatTemplateFile);
+        return this;
+    }
+
+    /**
+     * Keep or drop the reasoning of the assistant messages before the last when the chat template renders
+     * the history ({@code --reasoning-preserve} / {@code --no-reasoning-preserve}; llama.cpp keeps it by
+     * default). Only templates that read {@code preserve_reasoning} are affected.
+     *
+     * @param preserve whether to keep the reasoning of every assistant message
+     * @return this builder
+     */
+    public ModelParameters setReasoningPreserve(boolean preserve) {
+        if (preserve) {
+            setFlag(ModelFlag.REASONING_PRESERVE);
+            return clearFlag(ModelFlag.NO_REASONING_PRESERVE);
+        }
+        setFlag(ModelFlag.NO_REASONING_PRESERVE);
+        return clearFlag(ModelFlag.REASONING_PRESERVE);
+    }
+
+    /**
+     * Parse every chat answer as pure content ({@code --skip-chat-parsing}): reasoning and tool calls stay
+     * in {@code content}, whatever the chat template's format.
+     *
+     * @return this builder
+     */
+    public ModelParameters enableSkipChatParsing() {
+        return setFlag(ModelFlag.SKIP_CHAT_PARSING);
+    }
+
+    /**
+     * Treat a last assistant message of a chat as a full message rather than the start of the answer
+     * ({@code --no-prefill-assistant}; llama.cpp prefills by default: the answer continues that message).
+     *
+     * @return this builder
+     */
+    public ModelParameters disablePrefillAssistant() {
+        return setFlag(ModelFlag.NO_PREFILL_ASSISTANT);
+    }
+
+    /**
+     * Log the prompt of every request into a directory ({@code --log-prompts-dir}), which is created when
+     * it does not exist; for debugging.
+     *
+     * @param directory the directory
+     * @return this builder
+     */
+    public ModelParameters setLogPromptsDir(String directory) {
+        return putString(ModelOption.LOG_PROMPTS_DIR, directory);
     }
 
     /**
@@ -2042,6 +2105,19 @@ public final class ModelParameters extends CliParameters {
      */
     public ModelParameters setReasoningFormat(net.ladenthin.llama.args.ReasoningFormat format) {
         return putEnum(ModelOption.REASONING_FORMAT, format);
+    }
+
+    /**
+     * Whether the chat thinks ({@code --reasoning}): {@link net.ladenthin.llama.args.Reasoning#ON} and
+     * {@link net.ladenthin.llama.args.Reasoning#OFF} render the chat template with {@code enable_thinking}
+     * true or false, {@link net.ladenthin.llama.args.Reasoning#AUTO} (llama.cpp's default) detects it from
+     * the template. A request's {@code chat_template_kwargs} still override it.
+     *
+     * @param reasoning the mode
+     * @return this builder
+     */
+    public ModelParameters setReasoning(net.ladenthin.llama.args.Reasoning reasoning) {
+        return putEnum(ModelOption.REASONING, reasoning);
     }
 
     /**

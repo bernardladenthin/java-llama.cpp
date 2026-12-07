@@ -1550,6 +1550,7 @@ if(BUILD_TESTING)
             --cache-type-k=${_jllama_args}/CacheType.java
             --cache-type-v=${_jllama_args}/CacheType.java
             --flash-attn=${_jllama_args}/FlashAttn.java
+            --reasoning=${_jllama_args}/Reasoning.java
             --split-mode=${_jllama_args}/GpuSplitMode.java
             --lazy-mode=${_jllama_args}/LazyMode.java
             --load-mode=${_jllama_args}/LoadMode.java

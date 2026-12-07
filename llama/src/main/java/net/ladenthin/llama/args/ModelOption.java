@@ -41,6 +41,9 @@ public enum ModelOption {
     /** CLI option {@code --chat-template}. */
     CHAT_TEMPLATE("--chat-template"),
 
+    /** CLI option {@code --chat-template-file}: the chat template read from a file. */
+    CHAT_TEMPLATE_FILE("--chat-template-file"),
+
     /** CLI option {@code --chat-template-kwargs}. */
     CHAT_TEMPLATE_KWARGS("--chat-template-kwargs"),
 
@@ -158,6 +161,9 @@ public enum ModelOption {
     /** CLI option {@code --log-file}. */
     LOG_FILE("--log-file"),
 
+    /** CLI option {@code --log-prompts-dir}: a directory every prompt is logged into (debugging). */
+    LOG_PROMPTS_DIR("--log-prompts-dir"),
+
     /** CLI option {@code --log-verbosity}. */
     LOG_VERBOSITY("--log-verbosity"),
 
@@ -247,6 +253,9 @@ public enum ModelOption {
 
     /** CLI option {@code --prio-batch}. */
     PRIO_BATCH("--prio-batch"),
+
+    /** CLI option {@code --reasoning}: whether the chat thinks ({@code on}, {@code off}, {@code auto}). */
+    REASONING("--reasoning"),
 
     /** CLI option {@code --reasoning-budget}. */
     REASONING_BUDGET("--reasoning-budget"),

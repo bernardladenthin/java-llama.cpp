@@ -26,6 +26,7 @@ import net.ladenthin.llama.args.ModelFlag;
 import net.ladenthin.llama.args.ModelOption;
 import net.ladenthin.llama.args.NumaStrategy;
 import net.ladenthin.llama.args.PoolingType;
+import net.ladenthin.llama.args.Reasoning;
 import net.ladenthin.llama.args.RopeScalingType;
 import net.ladenthin.llama.args.Sampler;
 import net.ladenthin.llama.args.SpecType;
@@ -617,6 +618,45 @@ public class ModelParametersTest {
         ModelParameters p = new ModelParameters().enableMmprojAuto().setMmprojAuto(false);
         assertThat(p.parameters, hasKey("--no-mmproj-auto"));
         assertThat(p.parameters, not(hasKey("--mmproj-auto")));
+    }
+
+    // TODO AB4: chat options llama-server reads at load that had no setter
+    @Test
+    public void theChatOptionsOfLlamaServerHaveSetters() {
+        ModelParameters p = new ModelParameters()
+                .setReasoning(Reasoning.OFF)
+                .enableSkipChatParsing()
+                .disablePrefillAssistant()
+                .setLogPromptsDir("/tmp/prompts");
+        assertThat(p.parameters.get("--reasoning"), is("off"));
+        assertThat(p.parameters, hasKey("--skip-chat-parsing"));
+        assertThat(p.parameters, hasKey("--no-prefill-assistant"));
+        assertThat(p.parameters.get("--log-prompts-dir"), is("/tmp/prompts"));
+        assertThat(new ModelParameters().setReasoning(Reasoning.AUTO).parameters.get("--reasoning"), is("auto"));
+        assertThat(new ModelParameters().setReasoning(Reasoning.ON).parameters.get("--reasoning"), is("on"));
+    }
+
+    @Test
+    public void reasoningPreserveIsOneOfTheTwoFlags() {
+        ModelParameters dropped =
+                new ModelParameters().setReasoningPreserve(true).setReasoningPreserve(false);
+        assertThat(dropped.parameters, hasKey("--no-reasoning-preserve"));
+        assertThat(dropped.parameters, not(hasKey("--reasoning-preserve")));
+        ModelParameters kept = new ModelParameters().setReasoningPreserve(false).setReasoningPreserve(true);
+        assertThat(kept.parameters, hasKey("--reasoning-preserve"));
+        assertThat(kept.parameters, not(hasKey("--no-reasoning-preserve")));
+    }
+
+    @Test
+    public void aChatTemplateAndAChatTemplateFileReplaceEachOther() {
+        // both set the same template upstream; the later setter wins, whatever order the argv has
+        ModelParameters file = new ModelParameters().setChatTemplate("{{ x }}").setChatTemplateFile("/t.jinja");
+        assertThat(file.parameters.get("--chat-template-file"), is("/t.jinja"));
+        assertThat(file.parameters, not(hasKey("--chat-template")));
+        ModelParameters inline =
+                new ModelParameters().setChatTemplateFile("/t.jinja").setChatTemplate("{{ x }}");
+        assertThat(inline.parameters.get("--chat-template"), is("{{ x }}"));
+        assertThat(inline.parameters, not(hasKey("--chat-template-file")));
     }
 
     @Test

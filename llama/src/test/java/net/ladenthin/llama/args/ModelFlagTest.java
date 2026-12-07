@@ -40,6 +40,10 @@ public class ModelFlagTest {
             {ModelFlag.NO_LOG_PREFIX, "--no-log-prefix"},
             {ModelFlag.NO_LOG_TIMESTAMPS, "--no-log-timestamps"},
             {ModelFlag.JINJA, "--jinja"},
+            {ModelFlag.REASONING_PRESERVE, "--reasoning-preserve"},
+            {ModelFlag.NO_REASONING_PRESERVE, "--no-reasoning-preserve"},
+            {ModelFlag.SKIP_CHAT_PARSING, "--skip-chat-parsing"},
+            {ModelFlag.NO_PREFILL_ASSISTANT, "--no-prefill-assistant"},
             {ModelFlag.VOCAB_ONLY, "--vocab-only"},
             {ModelFlag.KV_UNIFIED, "--kv-unified"},
             {ModelFlag.NO_KV_UNIFIED, "--no-kv-unified"},
@@ -81,10 +85,11 @@ public class ModelFlagTest {
         //   MLOCK, NO_MMAP -- deprecated at b10092, deleted at b10878.
         //                     Use ModelParameters#setLoadMode.
         //   DUMP_KV_CACHE  -- removed upstream with no replacement.
-        // The last two added: NO_LOG_PREFIX / NO_LOG_TIMESTAMPS (2026-12-06, the opposites of LOG_PREFIX /
-        // LOG_TIMESTAMPS).
+        // NO_LOG_PREFIX / NO_LOG_TIMESTAMPS (2026-12-06, the opposites of LOG_PREFIX / LOG_TIMESTAMPS); the
+        // last four added: REASONING_PRESERVE / NO_REASONING_PRESERVE, SKIP_CHAT_PARSING and NO_PREFILL_ASSISTANT
+        // (2026-12-07, TODO AB4).
         // src/test/cpp/test_model_flags.cpp enforces this against the real option table.
-        assertEquals(43, ModelFlag.values().length);
+        assertEquals(47, ModelFlag.values().length);
     }
 
     @ParameterizedTest(name = "{0} -> {1}")
