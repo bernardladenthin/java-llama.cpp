@@ -38,7 +38,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -602,6 +604,58 @@ bool has_long_option(const std::vector<std::string> &argv, const char *name) {
     return false;
 }
 
+// The files the server's parse reads (patches/0093), read here before the parse's locks are taken: a pipe, an
+// open standard input or a file on a slow mount held the registry and the log lock, and with them every other
+// load, server start and logger swap, for as long as its reader waited (TODO CC1). Read as the parse reads them
+// (text mode, the name as UTF-8); a file that cannot be opened is left to the parse, which names it. The value
+// of another option that is literally one of these names would be taken for the option, as in
+// take_log_file_option.
+const char *const PARSE_FILE_OPTIONS[] = {
+    "--grammar-file",      "-jf",           "--json-schema-file", "--chat-template-file", "--ui-config-file",
+    "--webui-config-file", "--api-key-file"};
+const char *const PARSE_FILE_VARIABLES[] = {"LLAMA_ARG_CHAT_TEMPLATE_FILE", "LLAMA_ARG_UI_CONFIG_FILE",
+                                            "LLAMA_ARG_API_KEY_FILE"};
+
+void read_parse_file(const std::string &path, std::map<std::string, std::string> &files) {
+    if (files.count(path) != 0) {
+        return;
+    }
+    std::ifstream file(std::filesystem::u8path(path));
+    if (!file) {
+        return;
+    }
+    files[path] = std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+}
+
+std::map<std::string, std::string> read_parse_files(const std::vector<std::string> &argv) {
+    std::map<std::string, std::string> files;
+    for (const char *name : PARSE_FILE_VARIABLES) {
+        if (const char *path = std::getenv(name)) {
+            read_parse_file(path, files);
+        }
+    }
+    for (size_t i = 1; i + 1 < argv.size(); i++) {
+        const std::string name = long_option_name(argv[i]);
+        for (const char *option : PARSE_FILE_OPTIONS) {
+            if (name == option) {
+                read_parse_file(argv[i + 1], files);
+                break;
+            }
+        }
+    }
+    return files;
+}
+
+// Hands the parses of this thread the files read before them, for the length of a scope.
+struct parse_files_scope {
+    explicit parse_files_scope(const std::map<std::string, std::string> &files) {
+        common_params_set_read_files(&files);
+    }
+    ~parse_files_scope() { common_params_set_read_files(nullptr); }
+    parse_files_scope(const parse_files_scope &) = delete;
+    parse_files_scope &operator=(const parse_files_scope &) = delete;
+};
+
 // Opens `path` as the log file (if any) and makes a new owner of the file now open; 0 when none was
 // opened. Caller holds g_common_log_mutex. `env_opened`: the parse just opened LLAMA_ARG_LOG_FILE's.
 // `disabled`: the argv has --log-disable, which the parse applied by pausing the log worker -- and
@@ -858,6 +912,8 @@ std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params 
     if (!attached) {
         init_common_for_load();
     }
+    // before the locks (patches/0093, TODO CC1)
+    const std::map<std::string, std::string> files = read_parse_files(parse_args);
     log_file_claim log_file;
     bool parsed = false;
     std::string refusal;
@@ -867,6 +923,7 @@ std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params 
         std::lock_guard<std::mutex> lk(g_common_log_mutex);
         {
             const jllama::c_numeric_locale numbers;
+            const parse_files_scope read_files(files);
             parsed = common_params_parse(static_cast<int>(parse_argv.size()), parse_argv.data(), params,
                                          LLAMA_EXAMPLE_SERVER);
         }
@@ -938,13 +995,16 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
     // before the parse, as llama_server() calls common_init(): it turns common_log's prefix and timestamps
     // on, and after the parse it turned off what --no-log-prefix / --no-log-timestamps had just set
     init_common_for_load();
+    // before the locks (patches/0093, TODO CC1)
+    const std::map<std::string, std::string> files = read_parse_files(parse_args);
     log_file_claim log_file;
     bool parsed = false;
     std::string refusal;
     {
         // Every parse holds the lock: --log-disable, --log-colors and LLAMA_ARG_LOG_FILE pause the log
         // worker inside it, and the server example's parse downloads nothing (common_params_parse_ex
-        // leaves that to the load) and connects to no RPC server (see above), so it is short. It
+        // leaves that to the load), reads no file of a file option (read before, patches/0093) and connects to
+        // no RPC server (see above), so it is short. It
         // registers LLAMA_ARG_RPC's servers again (answered from ggml-rpc's cache), so it holds the RPC
         // registry's mutex too -- taken first, before the log lock. No load connects to a server while it
         // holds that mutex (rpc::register_server, TODO R2).
@@ -952,6 +1012,7 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
         std::lock_guard<std::mutex> log_lock(g_common_log_mutex);
         {
             const jllama::c_numeric_locale numbers;
+            const parse_files_scope read_files(files);
             parsed = common_params_parse(static_cast<int>(parse_argv.size()), parse_argv.data(), params,
                                          LLAMA_EXAMPLE_SERVER);
         }

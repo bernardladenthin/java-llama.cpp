@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**80 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**81 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -102,6 +102,7 @@ match a binary to this page.
 | 0090 | [`0090-server-wire-audio-and-base64-embeddings-are-little-endian-on-every-host.patch`](#0090-server-wire-audio-and-base64-embeddings-are-little-endian-on-every-hostpatch) | server : wire audio and base64 embeddings are little-endian on every host | 5 | 8 |
 | 0091 | [`0091-common-a-tuple-honours-minitems-and-maxitems.patch`](#0091-common-a-tuple-honours-minitems-and-maxitemspatch) | common : a tuple honours minItems and maxItems | 1 | 1 |
 | 0092 | [`0092-ggml-cpu-the-wkv7-kernel-takes-a-head-of-any-width.patch`](#0092-ggml-cpu-the-wkv7-kernel-takes-a-head-of-any-widthpatch) | ggml-cpu : the WKV7 kernel takes a head of any width | 1 | 3 |
+| 0093 | [`0093-common-a-parse-takes-the-files-its-caller-read-before-it.patch`](#0093-common-a-parse-takes-the-files-its-caller-read-before-itpatch) | common : a parse takes the files its caller read before it | 2 | 5 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -3315,4 +3316,36 @@ held to the rule computed in double; 8, 24 and 40 red without the patch on an AV
 
 Drop-check: read the SIMD loops of ggml_compute_forward_rwkv_wkv7_f32 -- once they stop at the last whole
 block and take the rest scalar, drop the patch.
+```
+
+## 0093-common-a-parse-takes-the-files-its-caller-read-before-it.patch
+
+**Files (2):** `common/arg.cpp`, `common/arg.h`
+
+The patch's own header, verbatim:
+
+```text
+common : a parse takes the files its caller read before it
+
+The server's parse reads five file options itself (--grammar-file, --json-schema-file, --chat-template-file,
+--ui-config-file, --api-key-file, and the variables of the last three). An embedding host parses under its
+locks -- the engine holds the RPC registry and the common_log lock around common_params_parse, because
+options in the same argv change the device registry and the log --, so a pipe, an open standard input or a
+file on a slow mount held every other load, server start and logger swap of the process for as long as its
+reader waited (TODO CC1).
+
+common_params_set_read_files() hands the parses of the calling thread the contents of files the caller has
+read already, by the name an option gives them: read_file() takes a file in the map from there and opens
+nothing. The two handlers that opened their files themselves (--json-schema-file, --api-key-file) read
+through read_file() now, with the same text mode and the same lines. Without a map every file is opened as
+before; the engine reads the files before it takes its locks and leaves a file it cannot open to the parse,
+which names it.
+
+Guard: CApiParseFiles.AFileOptionThatWaitsForItsWriterHoldsNoLoggerSwap (POSIX, a FIFO: loads with
+--api-key-file, LLAMA_ARG_API_KEY_FILE, --json-schema-file and --grammar-file and a server start with
+--api-key-file wait for the writer while a logger swap returns; the swap waited for the writer without the
+patch, and the grammar written to the FIFO holds the answer).
+
+Drop-check: none upstream -- the standalone tools parse once, without locks. The patch goes when the engine
+no longer parses under a lock.
 ```

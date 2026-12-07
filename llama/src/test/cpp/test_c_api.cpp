@@ -93,6 +93,7 @@
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -10458,6 +10459,135 @@ TEST(CApiServer, AnApiKeyFileThatCanBeReadOnlyOnceProtectsTheServer) {
     close(fds[0]);
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
+}
+#endif
+
+#ifndef _WIN32
+namespace {
+
+// Runs `call` on a thread of its own and, once it has opened the FIFO `fifo` for reading, swaps the log callback
+// before anything is written to it; then writes `text`, closes the FIFO and waits for `call`. Returns how long the
+// swap took, or -1 ms when it did not return within five seconds (it returns once the text is written).
+std::chrono::milliseconds log_swap_while_a_reader_waits(const std::string &fifo, const std::string &text,
+                                                        const std::function<void()> &call) {
+    std::thread caller(call);
+    int writer = -1;
+    // a FIFO can be opened for writing without blocking only once a reader has it open
+    for (int i = 0; i < 3000 && writer < 0; ++i) {
+        writer = open(fifo.c_str(), O_WRONLY | O_NONBLOCK);
+        if (writer < 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    EXPECT_GE(writer, 0) << "the call never opened the file";
+    std::atomic<bool> swapped{false};
+    std::chrono::steady_clock::duration took{0};
+    std::thread swapper([&]() {
+        const auto started = std::chrono::steady_clock::now();
+        jllama_set_log_callback([](int, const char *, void *) {}, nullptr);
+        took = std::chrono::steady_clock::now() - started;
+        swapped = true;
+    });
+    for (int i = 0; i < 500 && !swapped.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const bool in_time = swapped.load();
+    if (writer >= 0) {
+        EXPECT_EQ(write(writer, text.data(), text.size()), static_cast<ssize_t>(text.size()));
+        close(writer);
+    }
+    caller.join();
+    swapper.join();
+    jllama_set_log_callback(nullptr, nullptr);
+    return in_time ? std::chrono::duration_cast<std::chrono::milliseconds>(took) : std::chrono::milliseconds(-1);
+}
+
+} // namespace
+
+TEST(CApiParseFiles, AFileOptionThatWaitsForItsWriterHoldsNoLoggerSwap) {
+    // The engine parses an argv under the RPC registry's and the log's locks, and llama.cpp's parse read the
+    // files of --api-key-file, --json-schema-file, --grammar-file, --chat-template-file and --ui-config-file
+    // itself: a pipe or an open standard input held every logger swap, load and server start of the process
+    // for as long as its writer took (TODO CC1). The engine reads them before it takes the locks and hands the
+    // parse their contents (patches/0093); a FIFO the test writes only after a swap stands in for the writer.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-parse-files");
+    ASSERT_FALSE(path.empty());
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / ("jllama-c-api-parse-files-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir);
+    const std::string fifo = (dir / "file").string();
+    struct env_reset {
+        ~env_reset() { unsetenv("LLAMA_ARG_API_KEY_FILE"); }
+    } reset;
+    struct round {
+        const char *name;
+        std::vector<std::string> extra;
+        bool from_env;
+        std::string text;
+    };
+    const std::vector<round> rounds = {
+        {"--api-key-file", {"--api-key-file", fifo}, false, "jllama-test-key\n"},
+        {"LLAMA_ARG_API_KEY_FILE", {}, true, "jllama-test-key\n"},
+        {"--json-schema-file", {"--json-schema-file", fifo}, false, R"({"type": "string"})"},
+        {"--grammar-file", {"--grammar-file", fifo}, false, "root ::= \"a\"\n"},
+    };
+    for (const round &r : rounds) {
+        SCOPED_TRACE(r.name);
+        ASSERT_EQ(mkfifo(fifo.c_str(), 0600), 0) << std::strerror(errno);
+        if (r.from_env) {
+            setenv("LLAMA_ARG_API_KEY_FILE", fifo.c_str(), 1);
+        }
+        jllama_model *model = nullptr;
+        const auto took = log_swap_while_a_reader_waits(fifo, r.text, [&]() {
+            std::vector<std::string> args = {"jllama", "-m", path, "-c", "64", "-ngl", "0", "--no-warmup", "-t", "2"};
+            args.insert(args.end(), r.extra.begin(), r.extra.end());
+            std::vector<const char *> argv;
+            for (const auto &a : args) {
+                argv.push_back(a.c_str());
+            }
+            EXPECT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model),
+                      JLLAMA_STATUS_OK)
+                << jllama_last_error();
+        });
+        unsetenv("LLAMA_ARG_API_KEY_FILE");
+        EXPECT_GE(took.count(), 0) << "a logger swap waited for the writer of the file the parse reads";
+        if (model != nullptr) {
+            if (std::string(r.name) == "--grammar-file") {
+                // the file the parse took is the one the test wrote: the answer is held to it (after "a" the
+                // grammar ends the answer, and the generator's end of generation is the byte '>', whose piece
+                // the content keeps)
+                Owned completion;
+                ASSERT_EQ(
+                    jllama_completions(model, R"({"prompt":"Hello","n_predict":3,"temperature":0})", &completion.s),
+                    JLLAMA_STATUS_OK)
+                    << jllama_last_error();
+                EXPECT_EQ(json::parse(completion.str()).at("content").get<std::string>(), "a>");
+            }
+            jllama_model_free(model);
+        }
+        std::filesystem::remove(fifo);
+    }
+#ifdef JLLAMA_HAS_NATIVE_SERVER
+    {
+        SCOPED_TRACE("jllama_server_start");
+        ASSERT_EQ(mkfifo(fifo.c_str(), 0600), 0) << std::strerror(errno);
+        const std::string models_dir = (dir / "models").string();
+        std::filesystem::create_directories(models_dir);
+        jllama_server *server = nullptr;
+        const auto took = log_swap_while_a_reader_waits(fifo, "jllama-test-key\n", [&]() {
+            const char *argv[] = {"llama-server", "--host",           "127.0.0.1",      "--port",    "0",
+                                  "--models-dir", models_dir.c_str(), "--api-key-file", fifo.c_str()};
+            EXPECT_EQ(jllama_server_start(9, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
+        });
+        EXPECT_GE(took.count(), 0) << "a logger swap waited for the writer of the file the parse reads";
+        if (server != nullptr) {
+            EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK) << jllama_last_error();
+        }
+    }
+#endif
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::remove(path, ec);
 }
 #endif
 

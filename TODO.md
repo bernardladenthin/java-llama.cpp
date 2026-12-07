@@ -431,7 +431,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 
 #### CC -- Cross-cutting concurrency (agent 29)
 
-- [ ] **CC1** bug medium: the whole common_params_parse (incl. --api-key-file getline to EOF, -f, -sysf, --grammar-file, ... read_file) runs under registry_mutex + g_common_log_mutex (jllama_engine.cpp:686-693, 614-622): a FIFO / open stdin blocks every load, server start, setLogger, RpcServer start, TTS/trainer load. Read file options before the locks or lock only for the options that need it.
 - [ ] **CC4** test-gap: the CApiLoadErrors flake cause not found (traced, 37 pinned iterations); join with a deadline, print counts, TIMEOUT property in gtest_discover_tests.
 
 #### WN -- Windows code paths (agent 33)
@@ -1240,7 +1239,7 @@ because each is a design decision in code this project does not own. And say pla
 downstream instead (the opt-in, the non-aborting registration, the `-w` on `ggml-hip`), so a
 maintainer can see what a merged change would let this project delete.
 
-`docs/patches.md` lists the patches carried today (80 on 2026-12-07); the list below names the ones
+`docs/patches.md` lists the patches carried today (81 on 2026-12-07); the list below names the ones
 reviewed for submission. Each accepted upstream change deletes a patch from the
 bump checklist once the pin is bumped past it.
 
