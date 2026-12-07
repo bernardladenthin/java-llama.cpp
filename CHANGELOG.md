@@ -1557,6 +1557,20 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A client that leaves before the first chunk ends its generation** (TODO O3): `OpenAiCompatServer`
+  swallowed a failed heartbeat, so a stream whose client went away while its request waited for a slot or
+  its prompt was evaluated generated on until its first chunk failed to write. A failed heartbeat cancels
+  the stream sink's token now (`ChunkSink.cancellation()`, a default method: a token nobody cancels), and
+  `LlamaModelBackend` ends the generation on it. Below it: `jllama_task_release()` on another thread ends a
+  receive in flight at its next poll (about a second) with `JLLAMA_STATUS_INTERRUPTED` -- before, the
+  receive held its own reference and waited for the task's next result; `CancellationToken.onCancel()`
+  runs an action on the cancelling thread, through which `LlamaModel.complete(params, token)` and the new
+  `streamChatCompletion(params, sink, token)` / `streamCompletionsOai(json, sink, token)` release their
+  task, so a cancel no longer waits for the first token (`CApiReceive.AReleaseFromAnotherThreadEndsAReceiveThatWaitsForTheTask`,
+  `LlamaModelTest#aCancelEndsACallThatWaitsForASlot` and `#aCancelEndsAStreamThatWaitsForASlot` with one
+  slot held by an endless completion, `OpenAiCompatServerHttpTest#aClientThatLeavesBeforeTheFirstChunkCancelsTheGeneration`
+  on four routes; each red before). Not covered: a blocking request (the JDK's HTTP server reports no
+  closed connection) and the Ollama NDJSON stream (no heartbeat a client would accept).
 - **A model that does not chat refuses completions** as llama-server does (501 there): a backbone loaded
   with a projector that generates speech and nothing else (mtmd's capability `chat` false, e.g. a ZONOS3
   pair through `--mmproj`) generated through every completion, chat and infill path of the C API, JNI and

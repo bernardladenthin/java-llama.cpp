@@ -407,6 +407,82 @@ public class LlamaModelTest {
     }
 
     /**
+     * A cancel reaches a call that waits without a token boundary. With one slot, held by an endless
+     * completion, a second call waits for the slot and receives nothing, and its cancel took effect only
+     * once the slot was free -- here never, since the first completion ends only through its own cancel
+     * (TODO O3). The cancel releases the native task from the cancelling thread now, which ends the wait
+     * at the next poll of the result queue.
+     */
+    @Test
+    public void aCancelEndsACallThatWaitsForASlot() throws Exception {
+        try (LlamaModel endless = openEndlessGenerationModel(1)) {
+            CancellationToken holding = new CancellationToken();
+            CancellationToken waiting = new CancellationToken();
+            java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+            try {
+                java.util.concurrent.Future<String> first =
+                        pool.submit(() -> endless.complete(endlessRequest(), holding));
+                awaitProcessingSlots(endless, true);
+                java.util.concurrent.Future<String> second =
+                        pool.submit(() -> endless.complete(endlessRequest(), waiting));
+                Thread.sleep(300L);
+                assertFalse(second.isDone(), "the second call got the slot the first one holds");
+                waiting.cancel();
+                // a poll of the result queue is a second; before, the wait lasted as long as the first call
+                assertEquals("", second.get(10L, java.util.concurrent.TimeUnit.SECONDS));
+                assertFalse(waiting.isCancelled(), "token should be reset after call returns");
+                assertFalse(first.isDone(), "the cancel of the waiting call ended the generating one");
+            } finally {
+                holding.cancel();
+                waiting.cancel();
+                pool.shutdown();
+                assertTrue(pool.awaitTermination(CANCEL_TIMEOUT_MILLIS, java.util.concurrent.TimeUnit.MILLISECONDS));
+            }
+            // Model is still usable
+            assertNotNull(endless.complete(new InferenceParameters(prefix).withNPredict(3)));
+        }
+    }
+
+    /**
+     * The streamed form of {@link #aCancelEndsACallThatWaitsForASlot()}: a stream that waits for the
+     * slot an endless completion holds returns once its token is cancelled, without a chunk and without
+     * an exception -- the path {@code OpenAiCompatServer} takes for a client that left before the first
+     * chunk (TODO O3).
+     */
+    @Test
+    public void aCancelEndsAStreamThatWaitsForASlot() throws Exception {
+        try (LlamaModel endless = openEndlessGenerationModel(1)) {
+            CancellationToken holding = new CancellationToken();
+            CancellationToken waiting = new CancellationToken();
+            java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+            java.util.List<String> chunks = new java.util.concurrent.CopyOnWriteArrayList<>();
+            try {
+                java.util.concurrent.Future<String> first =
+                        pool.submit(() -> endless.complete(endlessRequest(), holding));
+                awaitProcessingSlots(endless, true);
+                String body = JSON.createObjectNode()
+                        .put("prompt", prefix)
+                        .put("max_tokens", 8)
+                        .toString();
+                java.util.concurrent.Future<?> second =
+                        pool.submit(() -> endless.streamCompletionsOai(body, chunks::add, waiting));
+                Thread.sleep(300L);
+                assertFalse(second.isDone(), "the stream got the slot the completion holds");
+                waiting.cancel();
+                second.get(10L, java.util.concurrent.TimeUnit.SECONDS);
+                assertTrue(chunks.isEmpty(), "chunks of a stream that never had the slot: " + chunks);
+                assertTrue(waiting.isCancelled(), "a stream leaves its token as it is");
+                assertFalse(first.isDone(), "the cancel of the stream ended the generating completion");
+            } finally {
+                holding.cancel();
+                waiting.cancel();
+                pool.shutdown();
+                assertTrue(pool.awaitTermination(CANCEL_TIMEOUT_MILLIS, java.util.concurrent.TimeUnit.MILLISECONDS));
+            }
+        }
+    }
+
+    /**
      * Regression for the close()-vs-inference race: a {@link LlamaModel#close()}
      * racing an in-flight {@link LlamaModel#complete(InferenceParameters)} on another thread
      * must not crash the JVM (use-after-free) or hang. The native layer ref-counts in-flight
@@ -511,14 +587,28 @@ public class LlamaModelTest {
      * @return the model, to be closed by the caller
      */
     private static LlamaModel openEndlessGenerationModel() {
+        return openEndlessGenerationModel(0);
+    }
+
+    /**
+     * {@link #openEndlessGenerationModel()} with a number of slots.
+     *
+     * @param slots the slots, {@code 0} for the model's default
+     * @return the model, to be closed by the caller
+     */
+    private static LlamaModel openEndlessGenerationModel(int slots) {
         Assumptions.assumeTrue(new java.io.File(TestConstants.MODEL_PATH).exists(), "Model file not found, skipping");
         int gpuLayers = Integer.getInteger(TestConstants.PROP_TEST_NGL, TestConstants.DEFAULT_TEST_NGL);
-        return new LlamaModel(new ModelParameters()
+        ModelParameters parameters = new ModelParameters()
                 .setCtxSize(128)
                 .setModel(TestConstants.MODEL_PATH)
                 .setGpuLayers(gpuLayers)
                 .setFit(false)
-                .enableContextShift());
+                .enableContextShift();
+        if (slots > 0) {
+            parameters.setParallel(slots);
+        }
+        return new LlamaModel(parameters);
     }
 
     /**

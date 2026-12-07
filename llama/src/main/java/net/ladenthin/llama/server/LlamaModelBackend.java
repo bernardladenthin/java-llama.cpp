@@ -27,7 +27,10 @@ import org.jspecify.annotations.Nullable;
  * <p>The streaming sink may fail with {@link IOException} (client disconnect); because the underlying
  * model API takes a {@link java.util.function.Consumer} (no checked exceptions), that failure is
  * relayed across the boundary via {@link UncheckedIOException} and unwrapped here so the
- * in-flight native task is cancelled ({@link #relay}).
+ * in-flight native task is cancelled ({@link #relay}). A client that goes away before the first chunk --
+ * the request queued for a slot, a long prompt being evaluated -- is noticed by the server's heartbeat,
+ * which cancels the sink's {@link ChunkSink#cancellation()}; the model call releases its task on that
+ * cancel and returns.
  *
  * <p>A request the native layer rejects -- a body that is not valid JSON, a missing field, an empty
  * embedding input, a prompt over the context size -- arrives as
@@ -66,7 +69,7 @@ final class LlamaModelBackend implements OpenAiBackend {
     @Override
     public void stream(JsonNode request, ChunkSink sink) throws IOException {
         InferenceParameters params = mapper.toInferenceParameters(request);
-        relay(chunkConsumer -> model.streamChatCompletion(params, chunkConsumer), sink);
+        relay(chunkConsumer -> model.streamChatCompletion(params, chunkConsumer, sink.cancellation()), sink);
     }
 
     @Override
@@ -80,7 +83,7 @@ final class LlamaModelBackend implements OpenAiBackend {
         // The native handler parses the OpenAI body itself, as for the blocking request; forward it.
         ObjectNode body = request.deepCopy();
         body.put("stream", true);
-        relay(chunkConsumer -> model.streamCompletionsOai(body.toString(), chunkConsumer), sink);
+        relay(chunkConsumer -> model.streamCompletionsOai(body.toString(), chunkConsumer, sink.cancellation()), sink);
     }
 
     /**

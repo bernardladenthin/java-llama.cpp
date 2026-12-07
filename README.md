@@ -1402,7 +1402,10 @@ endpoint (the host/port go here, not in the form):
 
 Notes: BYOK powers the chat/agent experience only (inline completions and embeddings still require a
 GitHub account). On CPU, prefer a smaller model and a modest context window — the server emits SSE
-heartbeats so a long prompt prefill does not trip the client's stream-inactivity timeout, and ends the
+heartbeats so a long prompt prefill does not trip the client's stream-inactivity timeout -- a heartbeat
+that cannot be written ends the generation of a client that went away before the first chunk (a request
+queued for a slot, a long prompt being evaluated; `ChunkSink.cancellation()` for an own backend), while
+a blocking request runs to its end, since the JDK's HTTP server reports no closed connection -- and ends the
 stream of a client that stopped reading once a write has waited a minute
 (`OpenAiServerConfig.Builder.writeTimeoutMillis`); a request body that has not arrived within a minute
 closes its connection (`readTimeoutMillis`), and one of more than two million JSON tokens is refused with

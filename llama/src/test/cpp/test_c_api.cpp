@@ -8865,6 +8865,67 @@ TEST(CApiReceive, ATaskIsReceivedOnOneThreadAtATime) {
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiReceive, AReleaseFromAnotherThreadEndsAReceiveThatWaitsForTheTask) {
+    // A receive of a task waits until the task has a result, and a release of the task on another thread
+    // took its reader out of the map but left the receive waiting with its own reference -- until the task
+    // produced its first result, which for a task that waits for a slot (or evaluates a long prompt) can
+    // be never. A host that cancels a stream whose client went away (OpenAiCompatServer's heartbeat) found
+    // the generation still queued. The receive returns JLLAMA_STATUS_INTERRUPTED within a poll of the
+    // result queue now, and the released task is cancelled with it (TODO O3). One slot, held by an endless
+    // completion, keeps the second task waiting without a result.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-receive-release");
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"--context-shift", "-np", "1"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    std::atomic<int> endless_status{-1};
+    std::thread endless([model, &endless_status]() {
+        Owned completion;
+        endless_status.store(jllama_completions(
+            model, R"({"prompt":"Hello there","n_predict":-1,"ignore_eos":true,"temperature":0})", &completion.s));
+    });
+    int task = -1;
+    const bool held = generating(model, 8);
+    const jllama_status requested =
+        held ? jllama_completions_stream_request(
+                   model, R"({"prompt":"Hi","n_predict":4,"temperature":0,"stream":true})", &task)
+             : JLLAMA_STATUS_ERROR;
+    if (!held || requested != JLLAMA_STATUS_OK) {
+        ADD_FAILURE() << (held ? jllama_last_error() : "no slot generated the endless completion");
+        jllama_model_interrupt(model);
+        endless.join();
+        jllama_model_free(model);
+        return;
+    }
+    std::atomic<int> received{-1};
+    std::atomic<bool> returned{false};
+    std::thread receiver([model, task, &received, &returned]() {
+        Owned chunk;
+        bool stop = false;
+        received.store(jllama_completions_stream_receive(model, task, &chunk.s, &stop));
+        returned = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    EXPECT_FALSE(returned.load()) << "the waiting task produced a result although its slot is taken";
+    const auto released = std::chrono::steady_clock::now();
+    EXPECT_EQ(jllama_task_release(model, task), JLLAMA_STATUS_OK) << jllama_last_error();
+    const auto deadline = released + std::chrono::seconds(5);
+    while (!returned.load() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const bool ended_by_the_release = returned.load();
+    EXPECT_TRUE(ended_by_the_release) << "the receive went on waiting for the released task";
+    // the interrupt ends both waits whatever happened above, so the test never hangs
+    jllama_model_interrupt(model);
+    receiver.join();
+    endless.join();
+    if (ended_by_the_release) {
+        EXPECT_EQ(received.load(), JLLAMA_STATUS_INTERRUPTED);
+    }
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiInterrupt, AnInterruptedModelAttachesNoServer) {
     // An attached server holds a user reference of the model for its worker's lifetime, and the
     // model's free() waits for every user: an attach after jllama_model_interrupt started a server the

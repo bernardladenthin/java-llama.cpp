@@ -33,6 +33,8 @@ import net.ladenthin.llama.json.ChatStreamAssembler;
 import net.ladenthin.llama.value.ChatResponse;
 import nl.altindag.log.LogCaptor;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 /**
  * End-to-end HTTP tests for {@link OpenAiCompatServer} driven over a real socket with a
@@ -190,6 +192,56 @@ public class OpenAiCompatServerHttpTest extends OpenAiServerTestSupport {
             out.flush();
             // nothing is read: the socket stays open, its buffers full
             assertTrue(ended.await(30, TimeUnit.SECONDS), "the stream of a client that stopped reading never ended");
+        }
+    }
+
+    /**
+     * A client that goes away while its stream has nothing to write yet -- a request queued for a slot, a
+     * long prompt being evaluated -- was noticed only at the first chunk: a heartbeat that failed was
+     * swallowed, and the generation went on (TODO O3). A failed heartbeat cancels the sink's token now,
+     * which ends the backend's generation. One case per streaming route that writes heartbeats.
+     */
+    @ParameterizedTest
+    @CsvSource(
+            delimiter = '|',
+            value = {
+                "/v1/chat/completions|{\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                "/v1/completions|{\"stream\":true,\"prompt\":\"hi\"}",
+                "/v1/messages|{\"model\":\"m\",\"stream\":true,\"max_tokens\":16,"
+                        + "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                "/v1/responses|{\"model\":\"m\",\"stream\":true,\"input\":\"hi\"}"
+            })
+    public void aClientThatLeavesBeforeTheFirstChunkCancelsTheGeneration(String path, String json) throws Exception {
+        OpenAiServerConfig cfg = OpenAiServerConfig.builder()
+                .host("127.0.0.1")
+                .port(0)
+                .heartbeatMillis(50L)
+                .build();
+        WaitingForCancelBackend backend = new WaitingForCancelBackend();
+        try (OpenAiCompatServer server = new OpenAiCompatServer(backend, cfg).start()) {
+            try (Socket client = new Socket()) {
+                client.connect(new InetSocketAddress("127.0.0.1", server.getPort()));
+                client.setSoTimeout((int) TimeUnit.SECONDS.toMillis(BACKEND_RELEASE_TIMEOUT_SECONDS));
+                byte[] body = json.getBytes(StandardCharsets.UTF_8);
+                String head = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                        + "Content-Length: " + body.length + "\r\n\r\n";
+                OutputStream out = client.getOutputStream();
+                out.write(head.getBytes(StandardCharsets.US_ASCII));
+                out.write(body);
+                out.flush();
+                // the stream started and a heartbeat arrived: the backend is waiting, nothing written yet
+                BufferedReader reader =
+                        new BufferedReader(new InputStreamReader(client.getInputStream(), StandardCharsets.UTF_8));
+                String line;
+                do {
+                    line = reader.readLine();
+                } while (line != null && !line.startsWith(": ping"));
+                assertTrue(line != null, "the stream ended before a heartbeat");
+            }
+            assertTrue(
+                    backend.ended.await(BACKEND_RELEASE_TIMEOUT_SECONDS, TimeUnit.SECONDS),
+                    "the backend's generation never ended");
+            assertTrue(backend.cancelled, "the generation ran on after the client left");
         }
     }
 
@@ -2122,6 +2174,39 @@ public class OpenAiCompatServerHttpTest extends OpenAiServerTestSupport {
 
         private void pause() {
             awaitRelease(release);
+        }
+    }
+
+    /**
+     * Backend whose streams write nothing and wait until the sink's token is cancelled, for at most
+     * {@link #BACKEND_RELEASE_TIMEOUT_SECONDS}: a generation that has no chunk yet.
+     */
+    static final class WaitingForCancelBackend extends FakeBackend {
+        final CountDownLatch ended = new CountDownLatch(1);
+        volatile boolean cancelled;
+
+        @Override
+        public void stream(JsonNode request, ChunkSink sink) {
+            waitForCancel(sink);
+        }
+
+        @Override
+        public void streamCompletions(JsonNode request, ChunkSink sink) {
+            waitForCancel(sink);
+        }
+
+        private void waitForCancel(ChunkSink sink) {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(BACKEND_RELEASE_TIMEOUT_SECONDS);
+            try {
+                while (!sink.cancellation().isCancelled() && System.nanoTime() < deadline) {
+                    Thread.sleep(10L);
+                }
+                cancelled = sink.cancellation().isCancelled();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                ended.countDown();
+            }
         }
     }
 

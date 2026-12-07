@@ -82,7 +82,8 @@ typedef enum jllama_status {
     /**
      * The model is being stopped (jllama_model_interrupt, jllama_model_free): a wait in flight was cut
      * short, or the call was refused before it began -- every call on the handle after the interrupt,
-     * including one that would have woken a sleeping model.
+     * including one that would have woken a sleeping model. A receive also returns it when another
+     * thread released its task (jllama_task_release) while it waited.
      */
     JLLAMA_STATUS_INTERRUPTED = 4
 } jllama_status;
@@ -267,7 +268,12 @@ JLLAMA_API jllama_status jllama_chat_completions_stream_request(jllama_model *mo
 JLLAMA_API jllama_status jllama_chat_completions_stream_receive(jllama_model *model, int task_id, char **envelope_json,
                                                                 bool *stop);
 
-/** Cancels or releases a streaming task; an unknown id is ignored. */
+/**
+ * Cancels or releases a streaming task; an unknown id is ignored. Called while another thread receives
+ * the task, it ends that receive with JLLAMA_STATUS_INTERRUPTED at the receive's next poll of the result
+ * queue (about a second), also before the task's first result -- a task queued for a slot, a long prompt
+ * being evaluated. A host cancels a stream whose client went away this way.
+ */
 JLLAMA_API jllama_status jllama_task_release(jllama_model *model, int task_id);
 
 /**

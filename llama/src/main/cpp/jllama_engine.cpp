@@ -1639,10 +1639,25 @@ json stream_next(jllama_context *jctx, int id_task, bool &stop) {
         // Upstream b9437 added is_begin partial results whose to_json() returns a nullptr sentinel
         // meaning "HTTP-headers-only, no body". Loop past those so a consumer only ever sees real
         // events.
+        // Another thread released the task while this one waits for its result (jllama_task_release: a
+        // host cancelling a stream whose client went away). The wait held its own reference to the
+        // reader and went on until the task's next result -- for a task waiting for a slot, or evaluating
+        // a long prompt, a long time or never (TODO O3). It stops at its next poll of the result queue
+        // now, and the reader's destructor cancels the task.
+        const server_response_reader *const own = rd.get();
+        const auto released = [jctx, id_task, own] {
+            std::lock_guard<std::mutex> lk(jctx->readers_mutex);
+            const auto it = jctx->readers.find(id_task);
+            return it == jctx->readers.end() || it->second.get() != own;
+        };
         while (true) {
-            server_task_result_ptr result = rd->next([jctx] { return jctx->closing.load(); });
+            server_task_result_ptr result = rd->next([jctx, &released] { return jctx->closing.load() || released(); });
             if (!result && jctx->closing.load()) {
                 throw jllama_interrupted("inference interrupted by close()");
+            }
+            if (!result && released()) {
+                throw jllama_interrupted("task " + std::to_string(id_task) +
+                                         " was released by another thread while it was received");
             }
             require_result_ok(result);
             json payload = result->to_json();

@@ -313,12 +313,13 @@ public class LlamaModel implements AutoCloseable {
 
     /**
      * Cancellable variant of {@link #complete(InferenceParameters)}. Runs in streaming mode
-     * internally so the inference loop can observe a {@link net.ladenthin.llama.callback.CancellationToken#cancel()} call
-     * from another thread between token boundaries and return early with whatever text was
-     * accumulated so far.
+     * internally and returns early, with whatever text was accumulated so far, once
+     * {@link net.ladenthin.llama.callback.CancellationToken#cancel()} is called from another thread: the
+     * cancel releases the native task, which also ends a wait for the first token (a request queued for
+     * a slot, a long prompt being evaluated) within about a second.
      *
      * @param parameters the inference configuration (its {@code stream} flag is set to {@code true})
-     * @param token cancellation handle observed at each token boundary
+     * @param token cancellation handle, reset when the call returns
      * @return the text generated up to the point of stop or cancellation
      */
     public String complete(InferenceParameters parameters, CancellationToken token) {
@@ -329,16 +330,25 @@ public class LlamaModel implements AutoCloseable {
         InferenceParameters streaming = parameters.withStream(true);
         int taskId = requestCompletion(streaming.toJson());
         StringBuilder sb = new StringBuilder();
+        // a cancel releases the task from the cancelling thread: a receive waiting for it ends
+        CancellationToken.Registration release = token.onCancel(() -> releaseFromAnotherThread(taskId));
         try {
             while (true) {
                 if (token.isCancelled()) {
-                    // Best-effort native release. Safe to call here because we are not
-                    // concurrently inside receiveCompletionJson — the cooperative cancel
-                    // flag stopped the loop at a token boundary.
+                    // released by the cancel already; the release of an unknown task is ignored
                     cancelCompletion(taskId);
                     break;
                 }
-                String json = receiveCompletionJson(taskId);
+                String json;
+                try {
+                    json = receiveCompletionJson(taskId);
+                } catch (LlamaException e) {
+                    if (token.isCancelled()) {
+                        // the cancel released the task while it was received, or before
+                        break;
+                    }
+                    throw e;
+                }
                 LlamaOutput out = completionParser.parse(json);
                 sb.append(out.text);
                 if (out.stop) {
@@ -346,9 +356,24 @@ public class LlamaModel implements AutoCloseable {
                 }
             }
         } finally {
+            release.close();
             token.reset();
         }
         return sb.toString();
+    }
+
+    /**
+     * Releases a task from a thread other than the one receiving it, as a cancel does: the receive
+     * ends at its next poll. A model closed meanwhile has no task left to release.
+     *
+     * @param taskId the task
+     */
+    private void releaseFromAnotherThread(int taskId) {
+        try {
+            cancelCompletion(taskId);
+        } catch (LlamaException closed) {
+            // the receive ends with the close as well: nothing is left to release
+        }
     }
 
     /**
@@ -865,18 +890,58 @@ public class LlamaModel implements AutoCloseable {
      *     malformed stream envelope
      */
     public void streamChatCompletion(InferenceParameters parameters, Consumer<String> chunkSink) {
+        streamChatCompletion(parameters, chunkSink, new CancellationToken());
+    }
+
+    /**
+     * {@link #streamChatCompletion(InferenceParameters, Consumer)} that ends early, without an exception,
+     * once {@code token} is cancelled from another thread: the cancel releases the native task, which
+     * also ends a wait for the first chunk (a request queued for a slot, a long prompt being evaluated)
+     * within about a second. The token is left as it is.
+     *
+     * @param parameters the inference parameters including messages (and optional tools)
+     * @param chunkSink receiver for each {@code chat.completion.chunk} JSON string, in order
+     * @param token cancellation handle; already cancelled, the call returns at once
+     * @throws net.ladenthin.llama.exception.InvalidRequestException as for the variant without a token
+     * @throws net.ladenthin.llama.exception.LlamaException as for the variant without a token
+     */
+    public void streamChatCompletion(
+            InferenceParameters parameters, Consumer<String> chunkSink, CancellationToken token) {
         InferenceParameters streaming = parameters.withStream(true);
-        int taskId = requestChatCompletionStream(streaming.toJson());
+        streamChunks(requestChatCompletionStream(streaming.toJson()), chunkSink, token);
+    }
+
+    /**
+     * Receives the chunks of a streaming task until it stops or {@code token} is cancelled.
+     *
+     * @param taskId the task
+     * @param chunkSink receiver for each chunk
+     * @param token cancellation handle
+     */
+    private void streamChunks(int taskId, Consumer<String> chunkSink, CancellationToken token) {
         boolean stopped = false;
+        // a cancel releases the task from the cancelling thread: a receive waiting for it ends
+        CancellationToken.Registration release = token.onCancel(() -> releaseFromAnotherThread(taskId));
         try {
-            while (!stopped) {
-                stopped = StreamEnvelope.feed(chatStreamParser, receiveChatCompletionChunk(taskId), chunkSink);
+            while (!stopped && !token.isCancelled()) {
+                String envelope;
+                try {
+                    envelope = receiveChatCompletionChunk(taskId);
+                } catch (LlamaException e) {
+                    if (token.isCancelled()) {
+                        // the cancel released the task while it was received, or before
+                        return;
+                    }
+                    throw e;
+                }
+                stopped = StreamEnvelope.feed(chatStreamParser, envelope, chunkSink);
             }
         } finally {
+            release.close();
             // On a clean stop the native reader was already released when the final chunk was
-            // delivered; this best-effort cancel covers an early exit (e.g. chunkSink threw) so the
-            // native task/slot is not leaked. Safe here because we are not concurrently inside
-            // receiveChatCompletionChunk, and cancelling an already-finished task is a no-op.
+            // delivered; this best-effort cancel covers an early exit (e.g. chunkSink threw, or the
+            // token was cancelled) so the native task/slot is not leaked. Cancelling an
+            // already-finished or already-released task is a no-op.
             if (!stopped) {
                 cancelCompletion(taskId);
             }
@@ -904,18 +969,22 @@ public class LlamaModel implements AutoCloseable {
      *     malformed stream envelope
      */
     public void streamCompletionsOai(String requestJson, Consumer<String> chunkSink) {
-        int taskId = requestCompletionOaiStream(requestJson);
-        boolean stopped = false;
-        try {
-            while (!stopped) {
-                stopped = StreamEnvelope.feed(chatStreamParser, receiveChatCompletionChunk(taskId), chunkSink);
-            }
-        } finally {
-            // as in streamChatCompletion: an early exit (chunkSink threw) releases the native task
-            if (!stopped) {
-                cancelCompletion(taskId);
-            }
-        }
+        streamCompletionsOai(requestJson, chunkSink, new CancellationToken());
+    }
+
+    /**
+     * {@link #streamCompletionsOai(String, Consumer)} that ends early, without an exception, once
+     * {@code token} is cancelled from another thread, as
+     * {@link #streamChatCompletion(InferenceParameters, Consumer, CancellationToken)} does.
+     *
+     * @param requestJson the OpenAI completion body ({@code {"prompt": ..., "max_tokens": ..., ...}})
+     * @param chunkSink receiver for each {@code text_completion} chunk JSON string, in order
+     * @param token cancellation handle; already cancelled, the call returns at once
+     * @throws net.ladenthin.llama.exception.InvalidRequestException as for the variant without a token
+     * @throws net.ladenthin.llama.exception.LlamaException as for the variant without a token
+     */
+    public void streamCompletionsOai(String requestJson, Consumer<String> chunkSink, CancellationToken token) {
+        streamChunks(requestCompletionOaiStream(requestJson), chunkSink, token);
     }
 
     /**

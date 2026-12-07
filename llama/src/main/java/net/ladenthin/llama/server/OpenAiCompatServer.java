@@ -41,6 +41,7 @@ import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import net.ladenthin.llama.LlamaModel;
 import net.ladenthin.llama.TextToSpeech;
+import net.ladenthin.llama.callback.CancellationToken;
 import net.ladenthin.llama.exception.InvalidRequestException;
 import net.ladenthin.llama.json.ToolCallDeltaAccumulator;
 import net.ladenthin.llama.value.SlotMetrics;
@@ -500,7 +501,8 @@ public final class OpenAiCompatServer implements AutoCloseable {
                         config.getHeartbeatMillis(),
                         config.getHeartbeatMillis(),
                         TimeUnit.MILLISECONDS);
-                backend.streamCompletions(request, chunkJson -> out.writeStrict(OpenAiSseFormatter.sseData(chunkJson)));
+                backend.streamCompletions(
+                        request, out.sink(chunkJson -> out.writeStrict(OpenAiSseFormatter.sseData(chunkJson))));
                 out.writeStrict(OpenAiSseFormatter.sseDone());
             } catch (IllegalArgumentException | InvalidRequestException e) {
                 if (!out.answerIfNotStarted(
@@ -675,8 +677,8 @@ public final class OpenAiCompatServer implements AutoCloseable {
                         TimeUnit.MILLISECONDS);
                 backend.stream(
                         request,
-                        chunkJson -> out.writeStrict(
-                                OpenAiSseFormatter.sseData(OpenAiSseFormatter.ensureUsageCachedTokens(chunkJson))));
+                        out.sink(chunkJson -> out.writeStrict(
+                                OpenAiSseFormatter.sseData(OpenAiSseFormatter.ensureUsageCachedTokens(chunkJson)))));
                 out.writeStrict(OpenAiSseFormatter.sseDone());
             } catch (IllegalArgumentException | InvalidRequestException e) {
                 if (!out.answerIfNotStarted(
@@ -960,12 +962,12 @@ public final class OpenAiCompatServer implements AutoCloseable {
                         config.getHeartbeatMillis(),
                         config.getHeartbeatMillis(),
                         TimeUnit.MILLISECONDS);
-                backend.stream(withUsageChunk(openAiRequest), chunkJson -> {
+                backend.stream(withUsageChunk(openAiRequest), out.sink(chunkJson -> {
                     String events = translator.onChunk(chunkJson);
                     if (!events.isEmpty()) {
                         out.writeStrict(events);
                     }
-                });
+                }));
                 out.writeStrict(translator.end());
             } catch (IllegalArgumentException | InvalidRequestException e) {
                 String error = anthropicError(message(e), ANTHROPIC_ERROR_REQUEST);
@@ -1126,12 +1128,12 @@ public final class OpenAiCompatServer implements AutoCloseable {
                         config.getHeartbeatMillis(),
                         config.getHeartbeatMillis(),
                         TimeUnit.MILLISECONDS);
-                backend.stream(withUsageChunk(openAiRequest), chunkJson -> {
+                backend.stream(withUsageChunk(openAiRequest), out.sink(chunkJson -> {
                     String events = translator.onChunk(chunkJson);
                     if (!events.isEmpty()) {
                         out.writeStrict(events);
                     }
-                });
+                }));
                 out.writeStrict(translator.end());
             } catch (IllegalArgumentException | InvalidRequestException e) {
                 String error = OpenAiSseFormatter.errorJson(message(e), ERROR_TYPE_REQUEST, HTTP_BAD_REQUEST);
@@ -1499,6 +1501,13 @@ public final class OpenAiCompatServer implements AutoCloseable {
 
         private @Nullable ScheduledFuture<?> watchdog;
 
+        /**
+         * Cancelled once a heartbeat could not be written: the client went away while the generation had
+         * nothing to write. The backend's sink hands it out ({@link #sink(ChunkSink)}), so the generation
+         * ends without waiting for its first chunk.
+         */
+        private final CancellationToken clientGone = new CancellationToken();
+
         ResponseStream(HttpExchange exchange, String contentType) {
             this.exchange = exchange;
             this.contentType = contentType;
@@ -1548,8 +1557,30 @@ public final class OpenAiCompatServer implements AutoCloseable {
          */
         void heartbeat(String text) {
             if (!isWriting()) {
-                writeQuietly(text);
+                // a failed heartbeat: the client went away while the generation has no chunk yet (TODO O3)
+                write(text, clientGone::cancel);
             }
+        }
+
+        /**
+         * The sink a backend writes this stream's chunks through: {@code writer}, plus the token a failed
+         * heartbeat cancels ({@link ChunkSink#cancellation()}).
+         *
+         * @param writer how a chunk is written
+         * @return the sink
+         */
+        ChunkSink sink(ChunkSink writer) {
+            return new ChunkSink() {
+                @Override
+                public void accept(String chunkJson) throws IOException {
+                    writer.accept(chunkJson);
+                }
+
+                @Override
+                public CancellationToken cancellation() {
+                    return clientGone;
+                }
+            };
         }
 
         private void beginWrite() throws IOException {
@@ -1668,6 +1699,17 @@ public final class OpenAiCompatServer implements AutoCloseable {
 
         /** Write under the lock, swallowing failures (used for heartbeats and best-effort events). */
         void writeQuietly(String text) {
+            write(text, () -> {
+                // best effort: the stream's own end reports the failure
+            });
+        }
+
+        /**
+         * Write under the lock; a failure is logged and {@code onFailure} runs after the lock is released
+         * (the client likely went away).
+         */
+        private void write(String text, Runnable onFailure) {
+            IOException failure = null;
             synchronized (lock) {
                 try {
                     OutputStream out = body();
@@ -1675,8 +1717,12 @@ public final class OpenAiCompatServer implements AutoCloseable {
                         send(out, text.getBytes(StandardCharsets.UTF_8));
                     }
                 } catch (IOException e) {
-                    LOG.trace("stream write failed (client likely disconnected)", e);
+                    failure = e;
                 }
+            }
+            if (failure != null) {
+                LOG.trace("stream write failed (client likely disconnected)", failure);
+                onFailure.run();
             }
         }
 
