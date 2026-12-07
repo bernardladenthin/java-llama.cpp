@@ -26,6 +26,7 @@
 #include "output_file.hpp"
 #include "load_error_scope.hpp"
 
+#include <deque>
 #include <algorithm>
 #include <cctype>
 #include <atomic>
@@ -119,7 +120,8 @@ constexpr const char *QUANTIZE_ERROR_MARKER = "failed to quantize: ";
 
 // Where the callback forwards every line: common_log (common_log_default_callback), which a load and a
 // log sink want, or the logger a host had set before a quantization installed the callback
-// (keep_llama_log_errors()). A target is never freed: a line in flight on another thread may still read it.
+// (keep_llama_log_errors()). A target is never freed: a line in flight on another thread may still read it;
+// keep_llama_log_errors() keeps one per logger it wraps (g_llama_log_targets()).
 //
 // The logger a quantization finds may forward back to this callback: while a load on another thread is in
 // the fit's log scope (patches/0041), llama's logger is the fit's, which forwards to the logger the fit
@@ -177,6 +179,12 @@ void llama_log_keeping_the_load_error(enum ggml_log_level level, const char *tex
 // was overwritten by the stderr default it had read -- llama's lines bypassed common_log until the next
 // set_log_sink.
 std::mutex g_llama_logger_install_mutex;
+// Every target keep_llama_log_errors() made, under the mutex above. Never destroyed (a line on another thread
+// may read a target at exit), and a deque, so a target keeps its address.
+std::deque<llama_log_target> &g_llama_log_targets() {
+    static auto *targets = new std::deque<llama_log_target>();
+    return *targets;
+}
 
 // The callback above as llama's logger, forwarding to common_log (a load, a log sink).
 void install_llama_logger_to_common_log() {
@@ -213,10 +221,30 @@ void keep_llama_log_errors() {
     if (callback == llama_log_keeping_the_load_error) {
         return;
     }
-    g_llama_log_target.store(
-        new llama_log_target{callback, user_data, g_llama_log_target.load(std::memory_order_acquire)},
-        std::memory_order_release);
+    const llama_log_target *current = g_llama_log_target.load(std::memory_order_acquire);
+    // A target is never freed, so one is made per logger and kept: the current target when it forwards to the
+    // logger found already (a host that set its logger again, a quantization after every load), else an equal
+    // one made before. Each call made a new one, which the next install of the common_log target left
+    // unreachable (LeakSanitizer, TODO ME4) and which grew with every call.
+    if (current->callback != callback || current->user_data != user_data) {
+        const llama_log_target *target = nullptr;
+        for (const llama_log_target &made : g_llama_log_targets()) {
+            if (made.callback == callback && made.user_data == user_data && made.previous == current) {
+                target = &made;
+                break;
+            }
+        }
+        if (target == nullptr) {
+            target = &g_llama_log_targets().emplace_back(llama_log_target{callback, user_data, current});
+        }
+        g_llama_log_target.store(target, std::memory_order_release);
+    }
     llama_log_set(llama_log_keeping_the_load_error, nullptr);
+}
+
+std::size_t llama_log_target_count_for_testing() {
+    std::lock_guard<std::mutex> lock(g_llama_logger_install_mutex);
+    return g_llama_log_targets().size();
 }
 
 load_error_scope::load_error_scope(const char *marker)

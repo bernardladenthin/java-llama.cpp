@@ -1615,6 +1615,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+
+- **A quantization, text to speech, the trainer and the importance matrix no longer allocate a logger target per
+  call** (TODO ME4): each wrapped the llama logger it found in a new target that is never freed, also when the
+  current one already forwarded to that logger, so a process that quantized after every load grew by one per
+  call (found by a LeakSanitizer run of the C++ suite). The targets are kept in a registry and reused.
 - **The natives extraction directory of a starting JVM is not swept from under it** (TODO Ld6): a start
   removes the extraction directories of other builds once they are ten minutes old, and a JVM of such a
   build that started right after the age was read touched the directory and extracted into it while the

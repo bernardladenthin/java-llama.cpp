@@ -12,6 +12,7 @@
 #ifndef JLLAMA_LOAD_ERROR_SCOPE_HPP
 #define JLLAMA_LOAD_ERROR_SCOPE_HPP
 
+#include <cstddef>
 #include <string>
 
 namespace jllama::engine {
@@ -45,6 +46,10 @@ class load_error_scope {
 // (llama's own stderr logger in a process that never loaded a model through the engine, or a host's); a
 // no-op once it is installed. An engine that loads a model without the engine's load calls it first.
 void keep_llama_log_errors();
+
+// How many logger targets keep_llama_log_errors() has made in this process (a test hook): one per distinct
+// logger it wrapped, never one per call.
+std::size_t llama_log_target_count_for_testing();
 
 } // namespace jllama::engine
 

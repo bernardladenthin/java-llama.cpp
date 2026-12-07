@@ -34,7 +34,8 @@
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h" // a buffer type of the test's own (chunked_buffer_type)
 #include "ggml-cpu.h"
-#include "imatrix_engine.h" // jllama::imatrix::testing::collect_nodes
+#include "imatrix_engine.h"     // jllama::imatrix::testing::collect_nodes
+#include "load_error_scope.hpp" // keep_llama_log_errors, llama_log_target_count_for_testing
 #include "ggml-opt.h"
 #include "gguf.h"
 #include "llama.h"
@@ -27105,6 +27106,34 @@ TEST(CApiConcurrency, TwoModelsLoadedAtOnceOnTwoThreadsAnswerAsEachAlone) {
     std::error_code ignored;
     std::filesystem::remove(path_a, ignored);
     std::filesystem::remove(path_b, ignored);
+}
+
+TEST(CApiLogTargets, AQuantizationReusesTheLoggerTargetItMadeBefore) {
+    // A quantization, text to speech, the trainer and the importance matrix make the engine's logger llama's
+    // logger, forwarding to the logger they find (keep_llama_log_errors), and the target that names it is never
+    // freed: a line in flight on another thread may still read it. Every call that found a logger other than
+    // the engine's made a new one, also when the current target already forwarded to that logger -- each
+    // quantization after a host set llama's logger again. LeakSanitizer reported them (TODO ME4). The engine
+    // reuses the target now, so the count stays where the first call put it.
+    static int host_data = 0;
+    const auto host = [](ggml_log_level, const char *, void *) {};
+    ggml_log_callback before = nullptr;
+    void *before_user_data = nullptr;
+    llama_log_get(&before, &before_user_data);
+    llama_log_set(host, &host_data);
+    jllama::engine::keep_llama_log_errors();
+    const std::size_t after_first = jllama::engine::llama_log_target_count_for_testing();
+    for (int round = 0; round < 5; ++round) {
+        llama_log_set(host, &host_data); // a host sets its logger again
+        jllama::engine::keep_llama_log_errors();
+    }
+    EXPECT_EQ(jllama::engine::llama_log_target_count_for_testing(), after_first);
+    // and a line still reaches the host's logger through the engine's
+    ggml_log_callback now = nullptr;
+    void *now_user_data = nullptr;
+    llama_log_get(&now, &now_user_data);
+    EXPECT_NE(now, static_cast<ggml_log_callback>(host)) << "the engine's logger is installed";
+    llama_log_set(before, before_user_data);
 }
 
 TEST(CApiConcurrency, AQuantizationWhileAnotherThreadLoadsLeavesTheLlamaLoggerWorking) {
