@@ -9745,6 +9745,53 @@ TEST(CApiServer, TheAttachedServerReportsTheUiAgentModeOfTheModel) {
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiServer, TheAttachedServersPropsDescribeItsOwnFrontend) {
+    // GET /props tells the WebUI what the server it talks to offers. The attached frontend took every
+    // field from the model's parameters: cors_proxy_enabled was the model's --ui-mcp-proxy while
+    // attach mode answers /cors-proxy with 403, and --no-ui, --ui-agent and --ui-config of the attach
+    // argv were dropped (TODO UP3). The UI fields are the attach argv's now, the model's --ui-agent and
+    // --ui-config where the argv names none; the proxy is off.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-attach-props");
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"--ui-mcp-proxy", "--ui-config", R"({"from":"model"})"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const auto props = [model](const std::vector<std::string> &argv) {
+        AttachedServer attached(model, argv);
+        EXPECT_NE(attached.server, nullptr);
+        httplib::Client client = attached.client();
+        const auto res = client.Get("/props");
+        EXPECT_TRUE(res) << httplib::to_string(res.error());
+        return res && res->status == 200 ? json::parse(res->body) : json::object();
+    };
+    const json plain = props({});
+    EXPECT_EQ(plain.at("ui").dump(), "true") << plain.dump();
+    EXPECT_EQ(plain.at("cors_proxy_enabled").dump(), "false") << plain.dump();
+    EXPECT_EQ(plain.at("ui_agent").dump(), "false") << plain.dump();
+    EXPECT_EQ(plain.at("ui_settings").dump(), R"({"from":"model"})") << plain.dump();
+
+    const json own = props({"--no-ui", "--ui-agent", "--ui-config", R"({"from":"attach"})"});
+    EXPECT_EQ(own.at("ui").dump(), "false") << own.dump();
+    EXPECT_EQ(own.at("cors_proxy_enabled").dump(), "false") << own.dump();
+    EXPECT_EQ(own.at("ui_agent").dump(), "true") << own.dump();
+    EXPECT_EQ(own.at("ui_settings").dump(), R"({"from":"attach"})") << own.dump();
+
+    // a --ui-config that is no JSON fails the attach, as it fails a load
+    const char *bad[] = {"llama-server", "--host", "127.0.0.1", "--port", "0", "--ui-config", "{"};
+    jllama_server *server = nullptr;
+    EXPECT_NE(jllama_server_start_attached(model, 7, bad, &server), JLLAMA_STATUS_OK);
+    EXPECT_EQ(server, nullptr);
+    if (server != nullptr) {
+        jllama_server_stop(server);
+    }
+    // and the model's own fields are unchanged for the next attach
+    const json again = props({});
+    EXPECT_EQ(again.at("ui_settings").dump(), R"({"from":"model"})") << again.dump();
+    EXPECT_EQ(again.at("ui").dump(), "true") << again.dump();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST_F(CApi, TheAttachedServerServesTheModelAndLeavesItUsable) {
     httplib::Server probe;
     const int port = probe.bind_to_any_port("127.0.0.1");

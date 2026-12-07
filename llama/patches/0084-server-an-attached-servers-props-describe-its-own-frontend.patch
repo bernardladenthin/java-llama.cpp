@@ -1,0 +1,76 @@
+server : an attached server's props describe its own frontend
+
+GET /props tells the WebUI what the server it talks to offers. The attached frontend of patches/0007
+serves the model's own server_routes, so /props took every field from the model's parameters:
+cors_proxy_enabled was the model's --ui-mcp-proxy while attach mode answers /cors-proxy with 403, and
+--no-ui, --ui-agent and --ui-config of the attach argv were dropped -- ui stayed true for a frontend
+that serves no UI, and the WebUI offered a CORS proxy that refused every request.
+
+llama_server_attach_parsed() registers a /props that takes the model's answer and sets ui from the
+attach argv, cors_proxy_enabled to false, and ui_agent and ui_settings from the attach argv where it
+names them (the model's stay otherwise). The wrapper is put into the caller's routes only while the
+route table is registered, which takes the handlers by value, so a later attach wraps the model's
+handler again. A --ui-config that is no JSON fails the attach, as it fails a load. Applies after
+0007, 0057 and 0075 (same function).
+
+Guard: CApiServer.TheAttachedServersPropsDescribeItsOwnFrontend (red without the patch).
+
+Drop-check: goes with 0007; once upstream has an attach of its own, read how its /props treats the
+frontend's options.
+
+diff --git a/tools/server/server.cpp b/tools/server/server.cpp
+index 809de5bc1..7df33cd82 100644
+--- a/tools/server/server.cpp
++++ b/tools/server/server.cpp
+@@ -1143,6 +1143,20 @@ int llama_server_attach(int argc, char ** argv, server_context & ctx_server, ser
+ int llama_server_attach_parsed(common_params & params, server_context & ctx_server, server_routes & routes) {
+     std::setlocale(LC_NUMERIC, "C");
+ 
++    // [jllama] GET /props describes this frontend, not the model's: the attach argv decides whether the
++    // UI is served (--no-ui) and what the WebUI is told (--ui-agent, --ui-config), the model's --ui-agent
++    // and --ui-config stay where the argv names none, and the CORS proxy is the 403 stub below whatever the
++    // model's --ui-mcp-proxy says. A --ui-config that is no JSON fails the attach, as it fails a load.
++    json attach_ui_settings; // null: the argv names no --ui-config
++    if (!params.ui_config_json.empty()) {
++        try {
++            attach_ui_settings = json::parse(params.ui_config_json);
++        } catch (const std::exception & e) {
++            SRV_ERR("failed to parse UI config: %s\n", e.what());
++            return 1;
++        }
++    }
++
+     // stream session GC: lifecycle is symmetric with the HTTP frontend (same as llama_server)
+     server_stream_session_manager_start();
+ 
+@@ -1156,8 +1170,29 @@ int llama_server_attach_parsed(common_params & params, server_context & ctx_serv
+     }
+ 
+     // the same route table, GCP compat shim and instance (non-router) streaming handlers as
+-    // server_run_instance(), so the two entry points cannot drift on the endpoint set
++    // server_run_instance(), so the two entry points cannot drift on the endpoint set. The route table
++    // takes its handlers by value, so the caller's routes carry the model's /props again once it is
++    // registered (a later attach wraps the model's handler, not this one).
++    const server_http_context::handler_t model_props = routes.get_props;
++    routes.get_props = [model_props, &params, attach_ui_settings](const server_http_req & req) {
++        auto res = model_props(req);
++        if (res->status != 200) {
++            return res;
++        }
++        json props = json::parse(res->data);
++        props["ui"] = params.ui;
++        props["cors_proxy_enabled"] = false;
++        if (params.ui_agent) {
++            props["ui_agent"] = true;
++        }
++        if (!attach_ui_settings.is_null()) {
++            props["ui_settings"] = attach_ui_settings;
++        }
++        res->data = safe_json_to_str(props);
++        return res;
++    };
+     server_register_routes(ctx_http, routes);
++    routes.get_props = model_props;
+     server_register_stream_routes(ctx_http,
+         server_stream_make_get_handler(),
+         server_stream_make_lookup_handler(),

@@ -1550,6 +1550,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **The `/props` of an attached `NativeServer`** (`patches/0084`) describe its own frontend:
+  `cors_proxy_enabled` is false (attach mode answers `/cors-proxy` with 403; it reported the model's
+  `--ui-mcp-proxy`), and `--no-ui`, `--ui-agent` and `--ui-config` of the attach argv reach `ui`,
+  `ui_agent` and `ui_settings` (they were dropped; the model's own `--ui-agent` / `--ui-config` stay
+  where the argv names none). A `--ui-config` that is no JSON fails the start (TODO UP3).
+  `CApiServer.TheAttachedServersPropsDescribeItsOwnFrontend`.
 - **A boolean JSON schema on the chat path** (`patches/0083`): `"json_schema": true` and a
   `response_format` whose schema is `true` hold the chat answer to an object, as `{}` does there, and
   `false` is an invalid request (the converter's "false schema is not supported"). Both were passed on

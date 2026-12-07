@@ -1481,7 +1481,9 @@ In attach mode the arguments carry only the HTTP-side flags (`--host`, `--port`,
 `--ssl-key-file`, …; no `-m`); the routes served are the model's own, so route-level settings — the
 endpoint toggles `--metrics` / `--props` / `--slots`, `--slot-save-path`, the slot count — are set on
 the model's `ModelParameters` (`enableMetricsEndpoint()`, `enablePropsEndpoint()`,
-`enableSlotsEndpoint()` / `disableSlotsEndpoint()`), not in the attach arguments. The server reports
+`enableSlotsEndpoint()` / `disableSlotsEndpoint()`), not in the attach arguments. What `/props` tells
+the WebUI follows the attach arguments (`--no-ui`, `--ui-agent`, `--ui-config`, the model's where they
+name none), and it reports no CORS proxy, which attach mode does not serve. The server reports
 healthy immediately (the model is already loaded; `/models/sse`, a report of the download and load,
 is not served there), and the **caller keeps ownership of the model** —
 close the server before the model, never the other way around.

@@ -481,7 +481,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 
 #### UP -- After the b12844 bump: the upstream delta b12723..b12844 (agent "upstream delta")
 
-- [ ] **UP3** bug low: attached server `/props` says `cors_proxy_enabled: true` (model's `--ui-mcp-proxy`) while 0007's `/cors-proxy` stub answers 403; `--no-ui` in the attach argv still `ui: true`; `--ui-agent`/`--ui-config` in the attach argv silently dropped. Report false when attached / take `ui` from the HTTP params, or log route-level flags. Measured.
 - [ ] **UP4** test-gap: RAON-1-mini pre-tokenizer (#32176, `tokenizer.ggml.pre = raon`, NFC in the BPE session) untested; measured working (1234567 -> 1|234|567; e + U+0301 -> é). CApiTokenizers case.
 - [ ] **UP5** test-gap: DFlash2's softcap-after-correction and `tok_norm` (#33073) invisible to CApiInkling2's guard (target checks every draft). Pin accepted count / drafted ids, or probabilistic with a fixed seed, softcap_post on/off.
 - [ ] **UP6** test-gap: TANH backward (#32136) admitted by 0044 without a finite-difference case; add a `ggml_tanh` graph to the gradient harness.

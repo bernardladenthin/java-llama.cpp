@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**71 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**72 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -93,6 +93,7 @@ match a binary to this page.
 | 0081 | [`0081-common-a-log-sink-swap-loses-no-line.patch`](#0081-common-a-log-sink-swap-loses-no-linepatch) | common : a log sink swap loses no line | 2 | 13 |
 | 0082 | [`0082-common-a-draft-for-another-target-is-refused-and-not-aborted-on.patch`](#0082-common-a-draft-for-another-target-is-refused-and-not-aborted-onpatch) | common : a draft for another target is refused and not aborted on | 1 | 2 |
 | 0083 | [`0083-server-a-boolean-json-schema-is-read-on-the-chat-path.patch`](#0083-server-a-boolean-json-schema-is-read-on-the-chat-pathpatch) | server : a boolean JSON schema is read on the chat path | 1 | 1 |
+| 0084 | [`0084-server-an-attached-servers-props-describe-its-own-frontend.patch`](#0084-server-an-attached-servers-props-describe-its-own-frontendpatch) | server : an attached server's props describe its own frontend | 1 | 2 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -3068,4 +3069,32 @@ in three shapes of response_format, starts an object; false in three is refused;
 
 Drop-check: read the json_schema block of oaicompat_chat_params_parse() in
 tools/server/server-common.cpp -- once a boolean schema is read there, drop the patch.
+```
+
+## 0084-server-an-attached-servers-props-describe-its-own-frontend.patch
+
+**Files (1):** `tools/server/server.cpp`
+
+The patch's own header, verbatim:
+
+```text
+server : an attached server's props describe its own frontend
+
+GET /props tells the WebUI what the server it talks to offers. The attached frontend of patches/0007
+serves the model's own server_routes, so /props took every field from the model's parameters:
+cors_proxy_enabled was the model's --ui-mcp-proxy while attach mode answers /cors-proxy with 403, and
+--no-ui, --ui-agent and --ui-config of the attach argv were dropped -- ui stayed true for a frontend
+that serves no UI, and the WebUI offered a CORS proxy that refused every request.
+
+llama_server_attach_parsed() registers a /props that takes the model's answer and sets ui from the
+attach argv, cors_proxy_enabled to false, and ui_agent and ui_settings from the attach argv where it
+names them (the model's stay otherwise). The wrapper is put into the caller's routes only while the
+route table is registered, which takes the handlers by value, so a later attach wraps the model's
+handler again. A --ui-config that is no JSON fails the attach, as it fails a load. Applies after
+0007, 0057 and 0075 (same function).
+
+Guard: CApiServer.TheAttachedServersPropsDescribeItsOwnFrontend (red without the patch).
+
+Drop-check: goes with 0007; once upstream has an attach of its own, read how its /props treats the
+frontend's options.
 ```
