@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**78 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**79 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -100,6 +100,7 @@ match a binary to this page.
 | 0088 | [`0088-server-a-continued-message-with-media-is-refused-by-its-cause.patch`](#0088-server-a-continued-message-with-media-is-refused-by-its-causepatch) | server : a continued message with media is refused by its cause | 1 | 1 |
 | 0089 | [`0089-server-a-models-sse-stream-can-pause-after-every-chunk-for-tests.patch`](#0089-server-a-models-sse-stream-can-pause-after-every-chunk-for-testspatch) | server : a /models/sse stream can pause after every chunk, for tests | 2 | 4 |
 | 0090 | [`0090-server-wire-audio-and-base64-embeddings-are-little-endian-on-every-host.patch`](#0090-server-wire-audio-and-base64-embeddings-are-little-endian-on-every-hostpatch) | server : wire audio and base64 embeddings are little-endian on every host | 5 | 8 |
+| 0091 | [`0091-common-a-tuple-honours-minitems-and-maxitems.patch`](#0091-common-a-tuple-honours-minitems-and-maxitemspatch) | common : a tuple honours minItems and maxItems | 1 | 1 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -3263,4 +3264,28 @@ Drop-check: read pcm_f32_to_s16() and the base64 branch of format_embeddings_res
 in tools/server/server-common.cpp, the PCM16 decoders of the realtime routes, the pcm branch of
 the /tts handler and write_wav16_header() in tools/mtmd/mtmd-helper-gen.cpp -- once all of them
 are byte-order independent, drop the patch.
+```
+
+## 0091-common-a-tuple-honours-minitems-and-maxitems.patch
+
+**Files (1):** `common/json-schema.cpp`
+
+The patch's own header, verbatim:
+
+```text
+common : a tuple honours minItems and maxItems
+
+The JSON schema parser (common/json-schema.cpp) builds a tuple (prefixItems, or an array of items) at its
+length and returned before reading minItems or maxItems, so the converter wrote every item whatever the
+counts said: {"prefixItems": [integer, string, boolean], "maxItems": 2} let the model write three items,
+which the schema refuses. A maxItems below the length keeps the first items now (a shorter tuple is
+valid); a minItems above it needs items after the tuple, which the converter does not write, and is
+refused as unsupported; minItems above maxItems admits no value (refused, or cut out where the values can
+avoid the tuple, as patches/0042 does for an array).
+
+Guard: CApiStatic.ATuplesItemCountsAreHeld (red without the patch: the third item written, nothing
+refused).
+
+Drop-check: read the tuple branch of build_array in common/json-schema.cpp -- once it reads minItems and
+maxItems, drop the patch.
 ```

@@ -1582,6 +1582,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A JSON schema's tuple honours minItems and maxItems** (`patches/0091`, TODO M9): the converter wrote a
+  tuple (`prefixItems`, or an array of `items`) at its length whatever the counts said, so a `maxItems` below
+  the length let the model write more items than the schema allows. It keeps the first items now; a
+  `minItems` above the length is refused as unsupported, and `minItems` above `maxItems` as admitting no
+  value.
 - **A MinGW build exports the C API** (TODO WN9): `jllama_api.h` marked `jllama_*` with a visibility
   attribute under MinGW, which a PE DLL ignores; GNU ld exports every symbol only while none is marked, and
   the JNI entry points are (`JNIEXPORT`), so such a `jllama.dll` exported `Java_*` alone. MinGW takes

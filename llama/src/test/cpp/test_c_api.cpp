@@ -3168,6 +3168,44 @@ TEST(CApiStatic, AnAllOfMergesItsStringAndArrayPartsAndRefusesAContradiction) {
     }
 }
 
+TEST(CApiStatic, ATuplesItemCountsAreHeld) {
+    // TODO M9: the converter writes a tuple (prefixItems, or an array of items) at its length and read neither
+    // minItems nor maxItems next to it. A maxItems below the length let the model write more items than the
+    // schema allows; it keeps the first items now, a shorter tuple being valid. A minItems above the length
+    // needs items after the tuple, which the converter does not write: refused as unsupported instead of a
+    // grammar that admits no valid array. minItems above maxItems admits no value (patches/0091).
+    const auto convert = [](const char *schema) {
+        Owned grammar;
+        EXPECT_EQ(jllama_json_schema_to_grammar(schema, &grammar.s), JLLAMA_STATUS_OK)
+            << schema << ": " << jllama_last_error();
+        return grammar.str();
+    };
+    const std::string all = convert(R"({"prefixItems":[{"type":"integer"},{"type":"string"},{"type":"boolean"}]})");
+    EXPECT_NE(all.find("boolean"), std::string::npos) << all;
+    const std::string two =
+        convert(R"({"prefixItems":[{"type":"integer"},{"type":"string"},{"type":"boolean"}],"maxItems":2})");
+    EXPECT_NE(two.find("integer"), std::string::npos) << two;
+    EXPECT_NE(two.find("string"), std::string::npos) << two;
+    EXPECT_EQ(two.find("boolean"), std::string::npos) << "a third item beyond maxItems 2:\n" << two;
+    const std::string kept =
+        convert(R"({"type":"array","items":[{"type":"integer"},{"type":"boolean"}],"minItems":2,"maxItems":5})");
+    EXPECT_NE(kept.find("boolean"), std::string::npos) << kept;
+    const struct {
+        const char *schema;
+        const char *reason;
+    } refused[] = {
+        {R"({"prefixItems":[{"type":"integer"}],"minItems":2})", "minItems"},
+        {R"({"prefixItems":[{"type":"integer"},{"type":"string"}],"minItems":3,"maxItems":2})", "minItems"},
+    };
+    for (const auto &c : refused) {
+        Owned grammar;
+        EXPECT_EQ(jllama_json_schema_to_grammar(c.schema, &grammar.s), JLLAMA_STATUS_ERROR) << c.schema << "\n"
+                                                                                            << grammar.str();
+        EXPECT_NE(std::string(jllama_last_error()).find(c.reason), std::string::npos)
+            << c.schema << ": " << jllama_last_error();
+    }
+}
+
 TEST(CApiStatic, ASchemaWhoseEmptyPartOtherValuesAvoidIsConverted) {
     // A part of a schema whose bounds admit no value refuses the schema only when every value needs it:
     // the other alternative of a type list or an anyOf, an optional property left out, an array left
