@@ -4867,12 +4867,21 @@ namespace {
 // One perturbation of the sweep below, from the mildest: noise of the tensor's own root mean square (at least 0.1)
 // added to each value (0), ten times that (1), the values reversed and the noise added (2), a hundred times the
 // noise (3), every value NaN (4) -- a NaN goes through every product, also one by zero, so a tensor that is read at
-// all changes the answer then.
+// all changes the answer then --, and a ramp of 1000 per element upwards (5) and downwards (6): a bias read only by an
+// argsort, as a router's selection bias, may sort its NaNs onto the reference's choice, while one of the two ramps
+// makes the first or the last class win for every token. The noise is std::normal_distribution's, whose numbers
+// differ between standard libraries; the ramps do not (on Windows ZAYA1's selection bias needed them).
 void perturb_tensor(ggml_tensor *t, int strength) {
     auto *values = static_cast<float *>(t->data);
     const int64_t n = ggml_nelements(t);
     if (strength == 4) {
         std::fill(values, values + n, std::numeric_limits<float>::quiet_NaN());
+        return;
+    }
+    if (strength == 5 || strength == 6) {
+        for (int64_t j = 0; j < n; ++j) {
+            values[j] = 1000.0f * static_cast<float>(strength == 5 ? j : n - 1 - j);
+        }
         return;
     }
     if (strength == 2) {
@@ -4893,9 +4902,19 @@ void perturb_tensor(ggml_tensor *t, int strength) {
 }
 } // namespace
 
-class CApiEveryTensor : public ::testing::TestWithParam<std::string> {};
+// The parameter of the three sweeps: a name. A struct and not std::string, because GCC 14 on aarch64 crashed
+// instantiating gtest's value generator for std::string (internal compiler error in CheckedDowncastToActualType,
+// Publish run 47903276355), while a struct parameter compiles there (CApiVocabOnlyRefuses).
+struct sweep_case {
+    const char *name;
+};
+std::string sweep_case_name(const ::testing::TestParamInfo<sweep_case> &info) { return info.param.name; }
+void PrintTo(const sweep_case &c, std::ostream *os) { *os << c.name; }
+
+class CApiEveryTensor : public ::testing::TestWithParam<sweep_case> {};
 
 TEST_P(CApiEveryTensor, ChangesTheAnswerWhenItChanges) {
+    const std::string param = GetParam().name;
     // TODO GN1, the other tensors and architectures: a tensor llama.cpp loads and a graph never reads -- a norm
     // weight of ones, a bias of zeros, a weight the generator wrote but the graph replaced with another -- is
     // invisible to every test that only asks whether the model answers. Every tensor of the generated file is
@@ -4916,7 +4935,7 @@ TEST_P(CApiEveryTensor, ChangesTheAnswerWhenItChanges) {
     };
     std::vector<generated_architecture> all = generated_architectures();
     const auto found =
-        std::find_if(all.begin(), all.end(), [](const generated_architecture &a) { return a.name == GetParam(); });
+        std::find_if(all.begin(), all.end(), [&param](const generated_architecture &a) { return a.name == param; });
     ASSERT_NE(found, all.end());
     const std::string path = found->write();
     ASSERT_FALSE(path.empty());
@@ -4933,7 +4952,7 @@ TEST_P(CApiEveryTensor, ChangesTheAnswerWhenItChanges) {
     const json reference = answer(path);
     ASSERT_FALSE(reference.is_null());
     const std::vector<std::pair<std::string, std::string>> none;
-    const auto &exceptions = by_design.count(GetParam()) != 0 ? by_design.at(GetParam()) : none;
+    const auto &exceptions = by_design.count(param) != 0 ? by_design.at(param) : none;
     const auto excepted = [&exceptions](const std::string &tensor) -> const std::string * {
         for (const auto &e : exceptions) {
             const bool prefix = !e.first.empty() && e.first.back() == '.';
@@ -4943,8 +4962,8 @@ TEST_P(CApiEveryTensor, ChangesTheAnswerWhenItChanges) {
         }
         return nullptr;
     };
-    const auto perturbed_copy = [&path](const std::string &tensor, int strength) {
-        return with_tensors_rewritten(path, "jllama-c-api-every-tensor-" + GetParam(),
+    const auto perturbed_copy = [&path, &param](const std::string &tensor, int strength) {
+        return with_tensors_rewritten(path, "jllama-c-api-every-tensor-" + param,
                                       [&tensor, strength](const std::string &name, ggml_tensor *t) {
                                           if (name == tensor) {
                                               perturb_tensor(t, strength);
@@ -4960,7 +4979,7 @@ TEST_P(CApiEveryTensor, ChangesTheAnswerWhenItChanges) {
             continue;
         }
         bool changes = false;
-        for (int strength = 0; strength < 5 && !changes; ++strength) {
+        for (int strength = 0; strength < 7 && !changes; ++strength) {
             const std::string perturbed = perturbed_copy(tensor, strength);
             ASSERT_FALSE(perturbed.empty());
             changes = answer(perturbed) != reference;
@@ -4990,10 +5009,13 @@ TEST_P(CApiEveryTensor, ChangesTheAnswerWhenItChanges) {
 }
 
 INSTANTIATE_TEST_SUITE_P(Architectures, CApiEveryTensor,
-                         ::testing::Values("llama", "llama_moe", "qwen3vl", "apertus", "hy_v3", "cohere2", "domyn_edge",
-                                           "gemma4", "rwkv7", "rwkv6", "mamba", "qwen3next", "qwen35", "zaya1",
-                                           "minicpm5_moe", "ergo", "inkling2"),
-                         [](const ::testing::TestParamInfo<std::string> &info) { return info.param; });
+                         ::testing::Values(sweep_case{"llama"}, sweep_case{"llama_moe"}, sweep_case{"qwen3vl"},
+                                           sweep_case{"apertus"}, sweep_case{"hy_v3"}, sweep_case{"cohere2"},
+                                           sweep_case{"domyn_edge"}, sweep_case{"gemma4"}, sweep_case{"rwkv7"},
+                                           sweep_case{"rwkv6"}, sweep_case{"mamba"}, sweep_case{"qwen3next"},
+                                           sweep_case{"qwen35"}, sweep_case{"zaya1"}, sweep_case{"minicpm5_moe"},
+                                           sweep_case{"ergo"}, sweep_case{"inkling2"}),
+                         sweep_case_name);
 
 std::string base64_of(const std::vector<uint8_t> &bytes); // defined with the audio tests below
 
@@ -5051,9 +5073,10 @@ std::vector<generated_projector> generated_projectors() {
 }
 } // namespace
 
-class CApiEveryProjectorTensor : public ::testing::TestWithParam<std::string> {};
+class CApiEveryProjectorTensor : public ::testing::TestWithParam<sweep_case> {};
 
 TEST_P(CApiEveryProjectorTensor, ChangesTheAnswerToItsMediaWhenItChanges) {
+    const std::string param = GetParam().name;
     // The projector half of CApiEveryTensor: every tensor of a generated projector (mtmd's clip graphs, which may
     // load a tensor and never read it as llama.cpp's text graphs may) is perturbed on its own, as perturb_tensor
     // does, and the greedy answer to a prompt with the projector's medium must change. Not read by design, named by
@@ -5065,10 +5088,10 @@ TEST_P(CApiEveryProjectorTensor, ChangesTheAnswerToItsMediaWhenItChanges) {
            "(tools/mtmd/models/llava.cpp), so the last of the generator's two layers is loaded and not read"}}},
     };
     const std::vector<std::pair<std::string, std::string>> none;
-    const auto &exceptions = by_design.count(GetParam()) != 0 ? by_design.at(GetParam()) : none;
+    const auto &exceptions = by_design.count(param) != 0 ? by_design.at(param) : none;
     std::vector<generated_projector> all = generated_projectors();
     const auto found =
-        std::find_if(all.begin(), all.end(), [](const generated_projector &p) { return p.name == GetParam(); });
+        std::find_if(all.begin(), all.end(), [&param](const generated_projector &p) { return p.name == param; });
     ASSERT_NE(found, all.end());
     const std::string path = found->write_model();
     const std::string mmproj = found->write_mmproj();
@@ -5111,9 +5134,9 @@ TEST_P(CApiEveryProjectorTensor, ChangesTheAnswerToItsMediaWhenItChanges) {
             continue;
         }
         bool changes = false;
-        for (int strength = 0; strength < 5 && !changes; ++strength) {
+        for (int strength = 0; strength < 7 && !changes; ++strength) {
             const std::string perturbed =
-                with_tensors_rewritten(mmproj, "jllama-c-api-every-projector-tensor-" + GetParam(),
+                with_tensors_rewritten(mmproj, "jllama-c-api-every-projector-tensor-" + param,
                                        [&tensor, strength](const std::string &name, ggml_tensor *t) {
                                            if (name == tensor) {
                                                perturb_tensor(t, strength);
@@ -5147,8 +5170,9 @@ TEST_P(CApiEveryProjectorTensor, ChangesTheAnswerToItsMediaWhenItChanges) {
 }
 
 INSTANTIATE_TEST_SUITE_P(Projectors, CApiEveryProjectorTensor,
-                         ::testing::Values("llava", "gemma3", "ultravox", "qwen3a"),
-                         [](const ::testing::TestParamInfo<std::string> &info) { return info.param; });
+                         ::testing::Values(sweep_case{"llava"}, sweep_case{"gemma3"}, sweep_case{"ultravox"},
+                                           sweep_case{"qwen3a"}),
+                         sweep_case_name);
 
 TEST(CApiWeightScales, AScaleTensorIsTheSameModelAsTheScaledWeights) {
     // The per-tensor weight scales of NVFP4 and FP8 checkpoints: llama.cpp loads a <matrix>.scale for
@@ -30137,3 +30161,150 @@ TEST(CApiServerTools, GrepSearchPagesItsMatchesByOffsetInTheOrderOfTheFiles) {
     std::filesystem::remove_all(dir, ignored);
 }
 #endif // JLLAMA_HAS_NATIVE_SERVER
+
+namespace {
+// A speech pipeline of the generator for the sweep below: its backbone, its projector, the text it speaks and
+// the frames it may take.
+struct generated_speech_pipeline {
+    std::string name;
+    std::function<std::string()> write_backbone;
+    std::function<std::string()> write_mmproj;
+    std::string text;
+    int max_frames;
+    std::string voice = std::string(); // the model's own when empty
+    int flow_steps = 0;                // the model's own when 0
+};
+
+std::vector<generated_speech_pipeline> generated_speech_pipelines() {
+    using namespace jllama_test;
+    return {
+        {"zonos3", []() { return write_tiny_zonos3_gguf("jllama-c-api-every-speech-tensor-zonos3"); },
+         []() { return write_tiny_zonos3_mmproj_gguf("jllama-c-api-every-speech-tensor-zonos3-mmproj"); }, "Hello.",
+         40},
+        {"pockettts", []() { return write_tiny_pockettts_gguf("jllama-c-api-every-speech-tensor-pockettts"); },
+         []() {
+             return write_tiny_pockettts_mmproj_gguf("jllama-c-api-every-speech-tensor-pockettts-mmproj", -100.0f);
+         },
+         "Hello.", 8},
+        {"qwen3tts", []() { return write_tiny_qwen3tts_gguf("jllama-c-api-every-speech-tensor-qwen3tts", false); },
+         []() { return write_tiny_qwen3tts_mmproj_gguf("jllama-c-api-every-speech-tensor-qwen3tts-mmproj"); }, "Hello.",
+         8},
+        {"lfm3", []() { return write_tiny_lfm3_gguf("jllama-c-api-every-speech-tensor-lfm3"); },
+         []() { return write_tiny_lfm3_mmproj_gguf("jllama-c-api-every-speech-tensor-lfm3-mmproj"); }, "Hello.", 6},
+        {"voxcpm2", []() { return write_tiny_voxcpm2_gguf("jllama-c-api-every-speech-tensor-voxcpm2"); },
+         // a stop score of +1 from frame four on (min_len + 1 in llama.cpp), within twelve frames: the stop head and
+         // its projection decide where the audio ends
+         []() { return write_tiny_voxcpm2_mmproj_gguf("jllama-c-api-every-speech-tensor-voxcpm2-mmproj", 1.0f); },
+         "Hello.", 12},
+        {"music3", []() { return write_tiny_music3_gguf("jllama-c-api-every-speech-tensor-music3"); },
+         []() { return write_tiny_music3_mmproj_gguf("jllama-c-api-every-speech-tensor-music3-mmproj"); }, "Hello.", 4},
+        {"tinyvoca", []() { return write_tiny_voca_gguf("jllama-c-api-every-speech-tensor-tinyvoca"); },
+         // silent specials and punctuation, so that a phoneme lasts by its class (a.gen.token_class)
+         []() { return write_tiny_voca_mmproj_gguf("jllama-c-api-every-speech-tensor-tinyvoca-mmproj", 3, -1.0f); },
+         TINY_VOCA_HELLO, 0},
+        // the mode "off" (no score first) and two solver steps, as CApiYuE2 sings
+        {"yue2", []() { return write_tiny_yue2_gguf("jllama-c-api-every-speech-tensor-yue2"); },
+         []() { return write_tiny_yue2_mmproj_gguf("jllama-c-api-every-speech-tensor-yue2-mmproj"); },
+         "[Tags]\npop\n[Lyrics]\nla la la", 12, "off", 2},
+    };
+}
+} // namespace
+
+class CApiEverySpeechTensor : public ::testing::TestWithParam<sweep_case> {};
+
+TEST_P(CApiEverySpeechTensor, ChangesTheAudioWhenItChanges) {
+    const std::string param = GetParam().name;
+    // The speech half of CApiEveryTensor: every tensor of a generated speech projector -- codebook heads, codecs,
+    // vocoders, flow and depth decoders -- is perturbed on its own, as perturb_tensor does, and the WAV of one seeded
+    // synthesis must change. Not read by design, named with the reason as in CApiEveryTensor:
+    const std::string other_voice = "a predefined voice the synthesis does not choose (the first one is the default)";
+    const std::map<std::string, std::vector<std::pair<std::string, std::string>>> by_design = {
+        {"pockettts", {{"voice.marius", other_voice}}},
+        {"tinyvoca", {{"voice.F2", other_voice}}},
+        {"qwen3tts",
+         {{"a.gen.wav.quant.first.in_proj.weight",
+           "the RVQ's input projections encode audio into codes; code2wav decodes codes through the output "
+           "projections only (tools/mtmd/models/qwen3tts-gen.cpp), the real checkpoint carries both"},
+          {"a.gen.wav.quant.rest.in_proj.weight", "as a.gen.wav.quant.first.in_proj"}}},
+    };
+    const std::vector<std::pair<std::string, std::string>> none;
+    const auto &exceptions = by_design.count(param) != 0 ? by_design.at(param) : none;
+    std::vector<generated_speech_pipeline> all = generated_speech_pipelines();
+    const auto found =
+        std::find_if(all.begin(), all.end(), [&param](const generated_speech_pipeline &p) { return p.name == param; });
+    ASSERT_NE(found, all.end());
+    const std::string backbone = found->write_backbone();
+    const std::string mmproj = found->write_mmproj();
+    ASSERT_FALSE(backbone.empty());
+    ASSERT_FALSE(mmproj.empty());
+    const auto audio = [&](const std::string &projector) {
+        jllama_tts_model *tts = nullptr;
+        if (jllama_tts_load(backbone.c_str(), projector.c_str(), 0, 2, &tts) != JLLAMA_STATUS_OK) {
+            return std::string("refused at load: ") + jllama_last_error();
+        }
+        jllama_tts_options options;
+        jllama_tts_options_init(&options);
+        options.max_frames = found->max_frames;
+        options.seed = 7;
+        options.voice = found->voice.empty() ? nullptr : found->voice.c_str();
+        options.flow_steps = found->flow_steps;
+        unsigned char *bytes = nullptr;
+        size_t length = 0;
+        std::string result;
+        if (jllama_tts_synthesize_options(tts, found->text.c_str(), &options, &bytes, &length) == JLLAMA_STATUS_OK) {
+            result.assign(reinterpret_cast<const char *>(bytes), length);
+        } else {
+            result = std::string("refused: ") + jllama_last_error();
+        }
+        jllama_bytes_free(bytes);
+        jllama_tts_free(tts);
+        return result;
+    };
+    const std::string reference = audio(mmproj);
+    ASSERT_EQ(reference.rfind("refused", 0), std::string::npos) << reference;
+    std::vector<std::string> unread;
+    for (const auto &named : tensor_names(mmproj)) {
+        const std::string &tensor = named.first;
+        if (!named.second) {
+            continue; // only F32 tensors are perturbed
+        }
+        bool changes = false;
+        for (int strength = 0; strength < 7 && !changes; ++strength) {
+            const std::string perturbed =
+                with_tensors_rewritten(mmproj, "jllama-c-api-every-speech-tensor-" + param,
+                                       [&tensor, strength](const std::string &name, ggml_tensor *t) {
+                                           if (name == tensor) {
+                                               perturb_tensor(t, strength);
+                                           }
+                                       });
+            ASSERT_FALSE(perturbed.empty());
+            changes = audio(perturbed) != reference;
+            std::error_code ec;
+            std::filesystem::remove(perturbed, ec);
+        }
+        const auto reason =
+            std::find_if(exceptions.begin(), exceptions.end(),
+                         [&tensor](const std::pair<std::string, std::string> &e) { return tensor == e.first; });
+        if (!changes && reason == exceptions.end()) {
+            unread.push_back(tensor);
+        }
+        if (changes && reason != exceptions.end()) {
+            ADD_FAILURE() << tensor << " is named as not read by design (" << reason->second
+                          << "), and it changed the audio";
+        }
+    }
+    std::string list;
+    for (const std::string &t : unread) {
+        list += "\n  " + t;
+    }
+    EXPECT_TRUE(unread.empty()) << "speech projector tensors whose change changes nothing:" << list;
+    std::error_code ec;
+    std::filesystem::remove(backbone, ec);
+    std::filesystem::remove(mmproj, ec);
+}
+
+INSTANTIATE_TEST_SUITE_P(SpeechPipelines, CApiEverySpeechTensor,
+                         ::testing::Values(sweep_case{"zonos3"}, sweep_case{"pockettts"}, sweep_case{"qwen3tts"},
+                                           sweep_case{"lfm3"}, sweep_case{"voxcpm2"}, sweep_case{"music3"},
+                                           sweep_case{"tinyvoca"}, sweep_case{"yue2"}),
+                         sweep_case_name);
