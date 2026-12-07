@@ -6106,8 +6106,18 @@ TEST(CApiFp8Cache, TheCacheScalesAreAppliedOnStoreAndRead) {
         EXPECT_LT(distance(scaled_f8, reference), 0.2) << "the " << which << " scale was not multiplied back";
         EXPECT_LT(distance(plain_f8, reference), 0.2);
     }
+    // a scale so small that K and V leave the 8-bit range (448 for E4M3): they are stored saturated, and the
+    // answer is finite (TODO GN4)
+    const std::string saturated = write("jllama-c-api-fp8-grid-saturated", true, 1e-4f, 1e-4f);
+    ASSERT_FALSE(saturated.empty());
+    const auto saturated_f8 = logprobs_of(saturated, f8);
+    EXPECT_EQ(saturated_f8.size(), 12u);
+    for (const double logprob : saturated_f8) {
+        EXPECT_TRUE(std::isfinite(logprob)) << logprob;
+    }
+    EXPECT_GT(distance(saturated_f8, plain_f8), 1e-3) << "the saturating scale was not applied";
     std::error_code ignored;
-    for (const auto &path : {plain, k_scaled, v_scaled}) {
+    for (const auto &path : {plain, k_scaled, v_scaled, saturated}) {
         std::filesystem::remove(path, ignored);
     }
 }
