@@ -21666,6 +21666,84 @@ TEST(CApiServer, AStopDoesNotWaitForAClientThatSentHalfAHeader) {
 }
 
 #ifdef CPPHTTPLIB_SSL_ENABLED
+namespace {
+
+// A classic server on a model of its own behind TLS (a certificate from the openssl command), a client that
+// `client` starts on another thread and that then waits, and the server's stop, which has to return within 20
+// seconds: the child process ends with 0 then. A watchdog ends it with 5 should anything else hang.
+void stop_a_server_behind_tls_while(const std::function<void(int)> &client, const char *what) {
+    std::thread([]() {
+        std::this_thread::sleep_for(std::chrono::seconds(120));
+        std::fprintf(stderr, "the scenario did not end\n");
+        std::fflush(stderr);
+        std::_Exit(5);
+    }).detach();
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-stop-tls");
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / ("jllama-c-api-tls-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir);
+    const std::string key = (dir / "key.pem").string();
+    const std::string cert = (dir / "cert.pem").string();
+    const std::string make_cert = "openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 -keyout '" +
+                                  key + "' -out '" + cert + "' > /dev/null 2>&1";
+    if (std::system(make_cert.c_str()) != 0) {
+        std::_Exit(7);
+    }
+    const std::string port_text = "0";
+    const std::vector<const char *> argv = {"llama-server",
+                                            "-m",
+                                            path.c_str(),
+                                            "-c",
+                                            "64",
+                                            "-ngl",
+                                            "0",
+                                            "--host",
+                                            "127.0.0.1",
+                                            "--port",
+                                            port_text.c_str(),
+                                            "--ssl-key-file",
+                                            key.c_str(),
+                                            "--ssl-cert-file",
+                                            cert.c_str()};
+    jllama_server *server = nullptr;
+    if (jllama_server_start(static_cast<int>(argv.size()), argv.data(), &server) != JLLAMA_STATUS_OK) {
+        std::_Exit(6);
+    }
+    const int port = bound_port(server);
+    bool ready = false;
+    for (int i = 0; i < 200 && !ready; i++) {
+        httplib::SSLClient health("127.0.0.1", port);
+        health.enable_server_certificate_verification(false);
+        const auto res = health.Get("/health");
+        ready = res && res->status == 200;
+        if (!ready) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
+    if (!ready) {
+        std::_Exit(8);
+    }
+    client(port);
+    std::this_thread::sleep_for(std::chrono::milliseconds(800)); // a worker has taken the connection
+    auto stopped = std::make_shared<std::atomic<int>>(-1);
+    std::thread([stopped, server]() { stopped->store(jllama_server_stop(server)); }).detach();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (stopped->load() == -1 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (stopped->load() == -1) {
+        std::fprintf(stderr, "the stop waited for the client that %s\n", what);
+        std::fflush(stderr);
+        std::_Exit(3);
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::remove(path, ec);
+    std::_Exit(stopped->load() == JLLAMA_STATUS_OK ? 0 : 4);
+}
+
+} // namespace
+
 TEST(CApiServer, AStopOfAServerBehindTlsDoesNotWaitForAClientThatSentHalfABody) {
     // patches/0058 for TLS connections (process_server_socket_ssl): a client that completed the handshake and sent
     // half of a request's body held the worker that reads the body for the read timeout, and with it the stop. The
@@ -21673,59 +21751,7 @@ TEST(CApiServer, AStopOfAServerBehindTlsDoesNotWaitForAClientThatSentHalfABody) 
     if (std::system("openssl version > /dev/null 2>&1") != 0) {
         GTEST_SKIP() << "no openssl command for a certificate";
     }
-    const auto behind_tls = []() {
-        std::thread([]() {
-            std::this_thread::sleep_for(std::chrono::seconds(120));
-            std::fprintf(stderr, "the scenario did not end\n");
-            std::fflush(stderr);
-            std::_Exit(5);
-        }).detach();
-        const std::string path = write_tiny_llama_gguf("jllama-c-api-half-body-tls");
-        const std::filesystem::path dir =
-            std::filesystem::temp_directory_path() / ("jllama-c-api-tls-" + std::to_string(std::random_device{}()));
-        std::filesystem::create_directories(dir);
-        const std::string key = (dir / "key.pem").string();
-        const std::string cert = (dir / "cert.pem").string();
-        const std::string make_cert =
-            "openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 -keyout '" + key + "' -out '" +
-            cert + "' > /dev/null 2>&1";
-        if (std::system(make_cert.c_str()) != 0) {
-            std::_Exit(7);
-        }
-        const std::string port_text = "0";
-        const std::vector<const char *> argv = {"llama-server",
-                                                "-m",
-                                                path.c_str(),
-                                                "-c",
-                                                "64",
-                                                "-ngl",
-                                                "0",
-                                                "--host",
-                                                "127.0.0.1",
-                                                "--port",
-                                                port_text.c_str(),
-                                                "--ssl-key-file",
-                                                key.c_str(),
-                                                "--ssl-cert-file",
-                                                cert.c_str()};
-        jllama_server *server = nullptr;
-        if (jllama_server_start(static_cast<int>(argv.size()), argv.data(), &server) != JLLAMA_STATUS_OK) {
-            std::_Exit(6);
-        }
-        const int port = bound_port(server);
-        bool ready = false;
-        for (int i = 0; i < 200 && !ready; i++) {
-            httplib::SSLClient health("127.0.0.1", port);
-            health.enable_server_certificate_verification(false);
-            const auto res = health.Get("/health");
-            ready = res && res->status == 200;
-            if (!ready) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            }
-        }
-        if (!ready) {
-            std::_Exit(8);
-        }
+    const auto half_a_body = [](int port) {
         // a client that sends 10 of the 100 bytes of its body, then nothing (until its own thread is gone)
         std::thread([port]() {
             httplib::SSLClient client("127.0.0.1", port);
@@ -21742,25 +21768,31 @@ TEST(CApiServer, AStopOfAServerBehindTlsDoesNotWaitForAClientThatSentHalfABody) 
                 },
                 "application/json");
         }).detach();
-        std::this_thread::sleep_for(std::chrono::milliseconds(800)); // the worker reads the body
-        auto stopped = std::make_shared<std::atomic<int>>(-1);
-        std::thread([stopped, server]() { stopped->store(jllama_server_stop(server)); }).detach();
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-        while (stopped->load() == -1 && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
-        if (stopped->load() == -1) {
-            std::fprintf(stderr, "the stop waited for the client that sent half a body\n");
-            std::fflush(stderr);
-            std::_Exit(3);
-        }
-        std::error_code ec;
-        std::filesystem::remove_all(dir, ec);
-        std::filesystem::remove(path, ec);
-        std::_Exit(stopped->load() == JLLAMA_STATUS_OK ? 0 : 4);
     };
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    EXPECT_EXIT(behind_tls(), ::testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(stop_a_server_behind_tls_while(half_a_body, "sent half a body"), ::testing::ExitedWithCode(0), "");
+}
+
+TEST(CApiServer, AStopOfAServerBehindTlsDoesNotWaitForAClientThatNeverSendsItsClientHello) {
+    // A client that connects and never starts the handshake holds the worker in SSL_accept. cpp-httplib 0.68.0
+    // (b12841) stops such a server at once -- the review of that bump measured 0.8 ms, 19.8 s before --, and
+    // this keeps it so (coverage: written with that version, green when written).
+    if (std::system("openssl version > /dev/null 2>&1") != 0) {
+        GTEST_SKIP() << "no openssl command for a certificate";
+    }
+    const auto silent = [](int port) {
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(static_cast<uint16_t>(port));
+        if (fd < 0 || ::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
+            std::_Exit(2);
+        }
+        // the descriptor stays open, without a byte sent, until the child process ends
+    };
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    EXPECT_EXIT(stop_a_server_behind_tls_while(silent, "never sent its ClientHello"), ::testing::ExitedWithCode(0), "");
 }
 #endif
 #endif

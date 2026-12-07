@@ -780,12 +780,6 @@ item leaves this section once the round is committed. Duplicates across agents p
   loaded machine (both are assertions of the test). Since 2026-12-07 the test names which of the two
   failed, with the counts, and waits five minutes for the other thread (TODO CC4).
 
-- **No test stops the embedded server while a TLS client never sends its ClientHello** (from the review of
-  the b12841 bump, cpp-httplib 0.68.0): the new cpp-httplib stops such a server at once (0.8 ms, was 19.8 s
-  measured by the review), and nothing here would see it return to the old wait. A `CApiServer` case with
-  `--ssl-key-file` / `--ssl-cert-file` and a raw socket that connects and stays silent while
-  `jllama_server_stop` is timed would.
-
 - **The activation scale of `ggml_mul_mat_ext` is tested only on the CPU**, which ignores it (measured at
   b12843: a scale of 3 gives bit-identical output for NVFP4 and FP8). `test_scaled_matmul.cpp` holds the
   contract -- divided out before quantizing, multiplied back after, so the product is unchanged -- with a
