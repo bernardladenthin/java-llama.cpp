@@ -160,6 +160,22 @@ class at_scope_exit {
     std::_Exit(code);
 }
 
+// llama.cpp decides the Hugging Face cache directory once per process, on its first use
+// (hf_cache::get_cache_directory, a function-local static), so a test that points LLAMA_CACHE at a directory of
+// its own runs its body in a process of its own: in a run of the whole binary an earlier test -- a router start,
+// another download -- had fixed the directory before, and the download went into that one (the developer's real
+// ~/.cache, or an earlier test's deleted directory), where a second run found the file and fetched nothing.
+void in_a_process_of_its_own(void (*body)()) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    const auto child = [body]() {
+        body();
+        std::fprintf(stderr, "failed: %d\n", ::testing::Test::HasFailure() ? 1 : 0);
+        std::fflush(stderr);
+        exit_death_test_child(0, {});
+    };
+    EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "failed: 0");
+}
+
 // Every line the library logs while it lives (the log callback is process-wide), as one text.
 // stop() ends the capture and returns once the queued lines have reached it.
 class LogCapture {
@@ -26632,10 +26648,7 @@ TEST(CApiDownload, ARerankerWithoutAHeadIsRefusedAfterItsDownload) {
     std::filesystem::remove(encoder, ec);
 }
 
-TEST(CApiDownload, ARepositoryOfPresetsIsRefusedByItsCause) {
-    // -hf of a repository with a preset.ini at its root is a set of models: the models handler clears the
-    // model path so that llama_server() starts in router mode, and the load failed with "could not load
-    // model from given file path". A loopback server answers the Hugging Face API for such a repository.
+static void a_repository_of_presets_is_refused_by_its_cause() {
     const std::string commit = "0123456789abcdef0123456789abcdef01234567";
     const std::string preset = "[*]\nctx-size = 64\n";
     httplib::Server hub;
@@ -26677,11 +26690,14 @@ TEST(CApiDownload, ARepositoryOfPresetsIsRefusedByItsCause) {
     std::filesystem::remove_all(cache, ec);
 }
 
-TEST(CApiDownload, HfWithoutATagTakesAQ4KFileBeforeQ8_0) {
-    // b12987 (#33686): -hf without a tag takes the Q4_K_M file of a repository, else its Q8_0 one, so a
-    // repository shipping a bare Q4_K next to Q8_0 got the larger Q8_0. Q4_K comes between the two now. A
-    // loopback server answers the Hugging Face API for a repository of a BF16, a Q4_K and a Q8_0 file --
-    // each the tiny model -- and records which file is fetched.
+TEST(CApiDownload, ARepositoryOfPresetsIsRefusedByItsCause) {
+    // -hf of a repository with a preset.ini at its root is a set of models: the models handler clears the
+    // model path so that llama_server() starts in router mode, and the load failed with "could not load
+    // model from given file path". A loopback server answers the Hugging Face API for such a repository.
+    in_a_process_of_its_own(&a_repository_of_presets_is_refused_by_its_cause);
+}
+
+static void hf_without_a_tag_takes_a_q4k_file_before_q8_0() {
     const std::string tiny = write_tiny_llama_gguf("jllama-c-api-hf-q4k");
     ASSERT_FALSE(tiny.empty());
     std::string bytes;
@@ -26743,6 +26759,14 @@ TEST(CApiDownload, HfWithoutATagTakesAQ4KFileBeforeQ8_0) {
     std::filesystem::remove(tiny, ec);
 }
 
+TEST(CApiDownload, HfWithoutATagTakesAQ4KFileBeforeQ8_0) {
+    // b12987 (#33686): -hf without a tag takes the Q4_K_M file of a repository, else its Q8_0 one, so a
+    // repository shipping a bare Q4_K next to Q8_0 got the larger Q8_0. Q4_K comes between the two now. A
+    // loopback server answers the Hugging Face API for a repository of a BF16, a Q4_K and a Q8_0 file --
+    // each the tiny model -- and records which file is fetched.
+    in_a_process_of_its_own(&hf_without_a_tag_takes_a_q4k_file_before_q8_0);
+}
+
 #ifndef _WIN32
 TEST(CApiServer, AWorkerInARoleThatNeverListensStartsAndReportsToItsRouter) {
     // A router measures a model's memory and downloads a model with workers of its own
@@ -26800,13 +26824,9 @@ TEST(CApiServer, AWorkerInARoleThatNeverListensStartsAndReportsToItsRouter) {
 #endif
 
 #ifdef JLLAMA_SERVER_MAIN
-TEST(CApiServer, ARouterDownloadsAModelWithAWorkerOverTheCApiAndServesIt) {
-    // A router downloads a model (POST /models) in a worker of its own, in the download role, and serves it
-    // in another, in the instance role. The worker here is jllama_server_main, a llama-server over the C API
-    // (src/test/c), set as the host's worker command: the two roles run as a router runs them, in processes
-    // of their own -- no test ran the download role before (TODO AB7). A loopback server answers the Hugging
-    // Face API for one repository of the tiny model; the router finds the model in its cache afterwards,
-    // loads it and answers a chat request through it, and DELETE /models removes the file again.
+// The body of the test below, run in a process of its own (in_a_process_of_its_own): the router lists the models
+// of the Hugging Face cache, whose directory llama.cpp decides once per process.
+static void router_downloads_a_model_with_a_worker_over_the_c_api() {
     const std::string tiny = write_tiny_llama_gguf("jllama-c-api-router-download");
     ASSERT_FALSE(tiny.empty());
     std::string bytes;
@@ -26942,6 +26962,16 @@ TEST(CApiServer, ARouterDownloadsAModelWithAWorkerOverTheCApiAndServesIt) {
         gguf_left = gguf_left || entry.path().extension() == ".gguf";
     }
     EXPECT_FALSE(gguf_left) << "DELETE /models left the model's file in the cache";
+}
+
+TEST(CApiServer, ARouterDownloadsAModelWithAWorkerOverTheCApiAndServesIt) {
+    // A router downloads a model (POST /models) in a worker of its own, in the download role, and serves it
+    // in another, in the instance role. The worker here is jllama_server_main, a llama-server over the C API
+    // (src/test/c), set as the host's worker command: the two roles run as a router runs them, in processes
+    // of their own -- no test ran the download role before (TODO AB7). A loopback server answers the Hugging
+    // Face API for one repository of the tiny model; the router finds the model in its cache afterwards,
+    // loads it and answers a chat request through it, and DELETE /models removes the file again.
+    in_a_process_of_its_own(&router_downloads_a_model_with_a_worker_over_the_c_api);
 }
 #endif
 #endif // JLLAMA_HAS_NATIVE_SERVER
