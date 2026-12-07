@@ -18412,6 +18412,21 @@ TEST(CApiMtp, ADraftWithAnMtpBlockIsReadAsDraftMtpWithoutASpecType) {
 }
 
 #ifdef JLLAMA_HAS_NATIVE_SERVER
+// patches/0089: a pause after every chunk of a /models/sse stream (server-models.h, which this file cannot
+// include: its json is the server's)
+void llama_server_models_sse_set_pause_for_testing(int milliseconds);
+
+namespace {
+// The pause for one test: a stream that asks for its next chunk late makes the race of patches/0046 lose
+// every time instead of now and then.
+struct SseChunkPause {
+    explicit SseChunkPause(int milliseconds) { llama_server_models_sse_set_pause_for_testing(milliseconds); }
+    ~SseChunkPause() { llama_server_models_sse_set_pause_for_testing(0); }
+    SseChunkPause(const SseChunkPause &) = delete;
+    SseChunkPause &operator=(const SseChunkPause &) = delete;
+};
+} // namespace
+
 TEST(CApiDownload, AModelUrlIsDownloadedToItsPathAndLoaded) {
     // --model-url (ModelParameters.setModelUrl) with -m as the target: upstream's models handler
     // downloads it before the load. The load skipped the handler until 2026-11-19 and failed on a path
@@ -18723,7 +18738,9 @@ TEST(CApiServer, ASingleModelServerWhoseModelFailsToLoadSaysSoOverModelsSseAndEn
     // The load fails within a millisecond, and upstream stopped the HTTP server right after the
     // notification, before the stream had sent it: the event was lost whenever the stream had not
     // asked for its next chunk yet (macOS CI, run 45073054816; deterministic with a 30 ms pause after
-    // every chunk). patches/0046 lets the SSE clients send it and end first.
+    // every chunk, which patches/0089 gives this test). patches/0046 lets the SSE clients send it and end
+    // first.
+    const SseChunkPause pause(30);
     const std::string bytes(4096, 'x');
     HeldModelServer model_server(bytes);
     ASSERT_GT(model_server.port, 0);
@@ -19302,7 +19319,9 @@ TEST(CApiServer, ASingleModelServerWhoseDownloadFailsSaysSoOverModelsSseAndEnds)
     // The other failure path of a single-model server: the model URL answers 404, held until the SSE
     // client is connected. The stream reports the failed download and then the model unloaded with
     // the exit code, and ends; the server no longer runs. The download fails at once, so without
-    // patches/0046 the two events raced the stop of the HTTP server as the failed load's do.
+    // patches/0046 the two events raced the stop of the HTTP server as the failed load's do (lost every
+    // time with the 30 ms pause after each chunk).
+    const SseChunkPause pause(30);
     struct HeldNotFound {
         httplib::Server http;
         std::thread serving;

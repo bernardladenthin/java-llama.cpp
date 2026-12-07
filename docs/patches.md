@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**76 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**77 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -98,6 +98,7 @@ match a binary to this page.
 | 0086 | [`0086-server-a-cli-task-is-tokenized-once-also-when-it-waits-for-a-slot.patch`](#0086-server-a-cli-task-is-tokenized-once-also-when-it-waits-for-a-slotpatch) | server : a CLI task is tokenized once, also when it waits for a slot | 1 | 1 |
 | 0087 | [`0087-server-a-tts-speaker-reference-is-audio-and-leaves-no-decoder-behind.patch`](#0087-server-a-tts-speaker-reference-is-audio-and-leaves-no-decoder-behindpatch) | server : a /tts speaker reference is audio and leaves no decoder behind | 1 | 2 |
 | 0088 | [`0088-server-a-continued-message-with-media-is-refused-by-its-cause.patch`](#0088-server-a-continued-message-with-media-is-refused-by-its-causepatch) | server : a continued message with media is refused by its cause | 1 | 1 |
+| 0089 | [`0089-server-a-models-sse-stream-can-pause-after-every-chunk-for-tests.patch`](#0089-server-a-models-sse-stream-can-pause-after-every-chunk-for-testspatch) | server : a /models/sse stream can pause after every chunk, for tests | 2 | 4 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -3207,4 +3208,27 @@ answered).
 Drop-check: read common_chat_msg::render_content() in common/chat.cpp and the continuation check of
 oaicompat_chat_params_parse() -- once a continuation renders the media of the continued message, or
 upstream refuses it itself, drop the patch.
+```
+
+## 0089-server-a-models-sse-stream-can-pause-after-every-chunk-for-tests.patch
+
+**Files (2):** `tools/server/server-models.cpp`, `tools/server/server-models.h`
+
+The patch's own header, verbatim:
+
+```text
+server : a /models/sse stream can pause after every chunk, for tests
+
+A test seam for patches/0046: llama_server_models_sse_set_pause_for_testing(ms) makes every
+/models/sse stream sleep that long after each chunk before cpp-httplib writes it, so the stream asks
+for its next chunk late. The race 0046 fixes -- the HTTP server stopped before a stream asked for
+the last event of a failed download or load, and cpp-httplib asks a chunked stream only while the
+server runs -- then loses every time instead of now and then (measured on the macOS CI runner once,
+run 45073054816). 0, the default, pauses nowhere; nothing in the library sets it.
+
+Guard: it is the seam of CApiServer.ASingleModelServerWhoseModelFailsToLoadSaysSoOverModelsSseAndEnds
+and CApiServer.ASingleModelServerWhoseDownloadFailsSaysSoOverModelsSseAndEnds, which set 30 ms and
+fail every run with 0046's wait removed.
+
+Drop-check: goes with 0046.
 ```
