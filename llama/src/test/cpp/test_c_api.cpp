@@ -4972,6 +4972,8 @@ TEST_P(CApiEveryTensor, ChangesTheAnswerWhenItChanges) {
     };
     std::vector<std::string> unread;
     std::vector<std::string> not_f32;
+    // the first step of the reference and of every perturbed answer, for the message of a tensor that changed nothing
+    const auto first_step = [](const json &a) { return a.is_array() && !a.empty() ? a.front().dump() : a.dump(); };
     for (const auto &named : tensor_names(path)) {
         const std::string &tensor = named.first;
         if (!named.second) {
@@ -4979,16 +4981,19 @@ TEST_P(CApiEveryTensor, ChangesTheAnswerWhenItChanges) {
             continue;
         }
         bool changes = false;
+        std::string tried;
         for (int strength = 0; strength < 7 && !changes; ++strength) {
             const std::string perturbed = perturbed_copy(tensor, strength);
             ASSERT_FALSE(perturbed.empty());
-            changes = answer(perturbed) != reference;
+            const json got = answer(perturbed);
+            changes = got != reference;
+            tried += "\n    strength " + std::to_string(strength) + ": " + first_step(got);
             std::error_code ec;
             std::filesystem::remove(perturbed, ec);
         }
         const std::string *reason = excepted(tensor);
         if (!changes && reason == nullptr) {
-            unread.push_back(tensor);
+            unread.push_back(tensor + "\n    reference: " + first_step(reference) + tried);
         }
         if (changes && reason != nullptr) {
             ADD_FAILURE() << tensor << " is named as not read by design (" << *reason << "), and it changed the answer";
