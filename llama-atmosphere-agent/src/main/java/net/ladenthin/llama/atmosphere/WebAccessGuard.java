@@ -38,6 +38,11 @@ import org.jspecify.annotations.Nullable;
  * </ol>
  *
  * <p>The comparison of the token is constant-time, so its length and prefix cannot be probed.
+ *
+ * <p><b>A limit, stated rather than hidden:</b> a cookie is not scoped to a port, so the browser sends
+ * this one to every web server on the same host name it visits, and another local server receives the
+ * credential. Keeping the token in the page and sending it with every request would avoid that, but the
+ * console is Atmosphere's prebuilt one and authenticates by cookie; the README says so (TODO SEC5).
  */
 final class WebAccessGuard extends Handler.Wrapper {
 

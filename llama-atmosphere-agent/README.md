@@ -290,7 +290,11 @@ address carries a random token; opening it exchanges the token for an `HttpOnly`
 cookie and redirects, so the token leaves the address bar at once. Without the cookie (or
 `Authorization: Bearer <token>`) every request is `401`. Requests whose `Host` is not loopback while
 bound to loopback, and cross-origin requests, are refused, which is what stops DNS rebinding and other
-sites from reaching it. There is no TLS.
+sites from reaching it. There is no TLS. **A cookie is not scoped to a port**: the browser sends it to
+every web server on `127.0.0.1` it visits, so another local web server you open in the same browser
+receives it and, with it, the agent. Use `--web` while you trust the other servers on that machine, or
+close the tab and restart the agent (a new random token each start) afterwards; scripts can send
+`Authorization: Bearer <token>` and need no cookie at all.
 
 **From another machine, tunnel — do not bind to the network.** On a server you reach with SSH:
 
