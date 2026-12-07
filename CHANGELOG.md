@@ -1638,6 +1638,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 
 ### Fixed
 
+- **A video is not decoded beyond what the context can hold** (TODO MM7, `patches/0097`): mtmd keeps every frame
+  until the prompt is tokenized, and the server compares the prompt with the context only then, so a video of
+  an hour was decoded through ffmpeg and held whole -- 14400 frames at four a second -- before the refusal. A
+  video ends after twice the slot context and two frames now, for ffmpeg as for an application's decoder.
 - **An image larger than the ubatch of a non-causal projector is refused by its cause** (TODO B8,
   `patches/0096`): Gemma 3 and 4, SenseNova and DeepSeek-V4 have the model attend to every embedding of an image
   at once, all of them in one ubatch, and a projector with a fixed count per image (Gemma 3: 256) does not follow

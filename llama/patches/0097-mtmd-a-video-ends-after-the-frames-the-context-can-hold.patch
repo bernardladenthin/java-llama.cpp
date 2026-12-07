@@ -1,0 +1,97 @@
+mtmd : a video ends after the frames the context can hold
+
+mtmd keeps every frame of a video until the prompt is tokenized, and only then does the server compare the
+prompt's tokens with the context: a video of an hour at four frames a second was decoded through ffmpeg and
+held whole -- 14400 frames -- before the request was refused for its length. A request with a long video was
+a way to make the server decode and keep as much as the client liked.
+
+mtmd_helper_video_init_params gets max_frames, the frames a video hands over at most (<= 0, the default,
+every frame): mtmd_helper_video_seq::read_next_frame ends the video there, with a warning, whatever decoder
+reads it (ffmpeg or an application's). The server sets it when it loads the projector to twice the slot
+context and two: every frame costs at least one token and two frames share theirs at most (a model with
+temporal patches), so the frames after that cannot turn the refusal into an answer.
+
+Guard: CApiVideo.AVideoLongerThanTheContextIsNotDecodedToItsEnd (a minute at four frames a second, 240
+frames of four embeddings, against a slot of 64 tokens: the refusal names at most (2 * 64 + 2) * 4 tokens
+and a few words; 1093 tokens -- every frame -- without the patch; a short clip is still decoded whole).
+An application's decoder had this bound in libjllama's video_decoder_host already (TODO MM7).
+
+Drop-check: read read_next_frame() in tools/mtmd/mtmd-helper.cpp and the video parameters of load_model()
+in tools/server/server-context.cpp -- once a video is not decoded beyond what the context can hold, drop
+the patch.
+
+diff --git a/tools/mtmd/mtmd-helper.cpp b/tools/mtmd/mtmd-helper.cpp
+--- a/tools/mtmd/mtmd-helper.cpp
++++ b/tools/mtmd/mtmd-helper.cpp
+@@ -691,6 +691,14 @@
+ mtmd_bitmap * mtmd_helper_video_seq::read_next_frame() {
+     if (!src_alive) return nullptr;
+ 
++    // every frame is kept until the prompt is tokenized: a caller that knows how many frames can matter (the
++    // server: twice the context, every frame costing a token, two frames sharing theirs at most) ends the video there
++    if (max_frames > 0 && frames_out >= max_frames) {
++        LOG_WRN("%s: the video ends after %lld frames here, the rest is not decoded\n", __func__, (long long) max_frames);
++        src_alive = false;
++        return nullptr;
++    }
++
+     if (!frame_indices.empty()) {
+         if (next_index >= frame_indices.size()) {
+             return nullptr;
+@@ -711,6 +719,7 @@
+     }
+ 
+     LOG_DBG("%s: frame %d read OK\n", __func__, current_frame);
++    frames_out++;
+     mtmd_bitmap * frame = mtmd_bitmap_init(info.width, info.height, frame_buf.data());
+     mtmd_bitmap_set_mergeable(frame, true);
+     mtmd_bitmap_set_is_video(frame, true);
+@@ -902,6 +911,7 @@
+     }
+ 
+     ctx->timestamp_interval_ms = params.timestamp_interval_ms;
++    ctx->max_frames = params.max_frames;
+     ctx->configure(mtmd_get_video_config(mctx, src.width, src.height, src.n_frames, src.fps), src, params.fps_target);
+     if (!ctx->start(src, ctx->frame_indices.empty() ? ctx->fps_target : 0.0f)) {
+         return nullptr;
+@@ -1001,6 +1011,7 @@
+         /* timestamp_interval_ms  */ 5000,
+         /* no_soundtrack          */ false,
+         /* decoder                */ nullptr,
++        /* max_frames             */ 0,
+     };
+ }
+ 
+diff --git a/tools/mtmd/mtmd-helper.h b/tools/mtmd/mtmd-helper.h
+--- a/tools/mtmd/mtmd-helper.h
++++ b/tools/mtmd/mtmd-helper.h
+@@ -58,6 +58,7 @@
+     bool no_soundtrack;          // frames only, also for models that hear the soundtrack of a video (LFM3-Omni)
+     const struct mtmd_helper_video_decoder * decoder; // NULL means ffmpeg (requires MTMD_VIDEO)
+     // TODO @ngxson : allow "placeholder" bitmap output for counting tokens
++    int64_t max_frames;          // the frames a video hands over at most, the rest is not decoded; <= 0 means no limit
+ };
+ 
+ MTMD_API struct mtmd_helper_video_init_params mtmd_helper_video_init_params_default(void);
+@@ -543,6 +544,8 @@
+     mtmd_bitmap * pending_frame = nullptr;
+ 
+     int32_t            n_src_frames = 0;
++    int64_t            max_frames   = 0; // <= 0: every frame
++    int64_t            frames_out   = 0;
+     int                audio_rate   = 0;
+     std::vector<float> soundtrack;
+     mtmd_bitmap *      pending_audio = nullptr;
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1458,6 +1458,9 @@
+             init_opt.video_params.timestamp_interval_ms = params_base.video_timestamp_interval_ms;
+             init_opt.video_params.ffmpeg_bin_dir = params_base.video_ffmpeg_bin_dir.empty()
+                                 ? nullptr : params_base.video_ffmpeg_bin_dir.c_str();
++            // the frames after twice the context cannot turn the refusal of a too long prompt into an answer
++            // (jllama, TODO MM7): every frame costs a token at least, two frames share theirs at most
++            init_opt.video_params.max_frames = 2 * (int64_t) n_ctx_slot() + 2;
+ 
+             if (params_base.ctx_shift) {
+                 params_base.ctx_shift = false;

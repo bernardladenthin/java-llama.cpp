@@ -17614,6 +17614,47 @@ TEST_F(CApiVideo, TheFrameRateOptionDecidesHowManyFramesAreTaken) {
     EXPECT_EQ(tokens["2"] - tokens["1"], 2 * 4) << tokens["2"] << " / " << tokens["1"];
 }
 
+TEST_F(CApiVideo, AVideoLongerThanTheContextIsNotDecodedToItsEnd) {
+    // TODO MM7, patches/0097: mtmd keeps every frame until the prompt is tokenized, and only then does the server
+    // compare the tokens with the context -- for a host's decoder the stream ends after twice the slot context
+    // (video_decoder_host), ffmpeg's was decoded whole: an hour at four frames a second held 14400 frames before
+    // the refusal. A minute here, 240 frames of four embeddings each, against a slot of 64 tokens: the frames after
+    // twice the context (130) cannot change the answer, which is the refusal, and are not decoded.
+    REQUIRE_FFMPEG();
+    const int n_ctx = 64;
+    jllama_test::tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-video-ffmpeg-cap";
+    spec.n_ctx_train = n_ctx;
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"--mmproj", mmproj_, "-c", std::to_string(n_ctx)});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const std::vector<uint8_t> clip = ffmpeg_test_clip(60, 4);
+    ASSERT_FALSE(clip.empty()) << "ffmpeg wrote no clip";
+
+    Owned refused;
+    EXPECT_EQ(jllama_completions(model, media_prompt_request(model, clip).c_str(), &refused.s),
+              JLLAMA_STATUS_INVALID_REQUEST);
+    const std::string error = jllama_last_error();
+    // "request (N tokens) exceeds the available context size": N counts the frames that were decoded
+    int requested = -1;
+    const size_t at = error.find("request (");
+    ASSERT_NE(at, std::string::npos) << error;
+    requested = std::atoi(error.c_str() + at + std::strlen("request ("));
+    EXPECT_GT(requested, n_ctx) << error;
+    // the frames' embeddings, and the text around them: "Video:" and a timestamp every five seconds, which the byte
+    // vocabulary spells out (130 frames are 32 seconds); every frame, 240, is 1093 tokens
+    EXPECT_LE(requested, (2 * n_ctx + 2) * 4 + 160) << "frames past twice the context were decoded: " << error;
+
+    // a video that fits is decoded whole: two seconds, eight frames of four embeddings
+    const int text_tokens = tokens_evaluated(model, R"({"prompt":"look  now","n_predict":1,"temperature":0})");
+    const std::vector<uint8_t> short_clip = ffmpeg_test_clip(2, 4);
+    ASSERT_FALSE(short_clip.empty());
+    EXPECT_GE(tokens_evaluated(model, media_prompt_request(model, short_clip)), text_tokens + 8 * 4);
+    jllama_model_free(model);
+    std::remove(path.c_str());
+}
+
 TEST_F(CApiVideo, AFileThatIsNoMediaIsTheCallersFault) {
     // also without ffmpeg: neither an image, nor audio, nor a video anything decodes
     jllama_model *model = load();

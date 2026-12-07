@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**82 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**83 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -104,6 +104,7 @@ match a binary to this page.
 | 0094 | [`0094-server-a-prompt-with-media-is-tokenized-on-the-calling-thread.patch`](#0094-server-a-prompt-with-media-is-tokenized-on-the-calling-threadpatch) | server : a prompt with media is tokenized on the calling thread | 2 | 2 |
 | 0095 | [`0095-common-a-refused-grammar-leaks-no-sampler-chain.patch`](#0095-common-a-refused-grammar-leaks-no-sampler-chainpatch) | common : a refused grammar leaks no sampler chain | 1 | 3 |
 | 0096 | [`0096-server-an-image-larger-than-the-ubatch-of-a-non-causal-projector-is-refused-by-its-cause.patch`](#0096-server-an-image-larger-than-the-ubatch-of-a-non-causal-projector-is-refused-by-its-causepatch) | server : an image larger than the ubatch of a non-causal projector is refused by its cause | 1 | 1 |
+| 0097 | [`0097-mtmd-a-video-ends-after-the-frames-the-context-can-hold.patch`](#0097-mtmd-a-video-ends-after-the-frames-the-context-can-holdpatch) | mtmd : a video ends after the frames the context can hold | 3 | 7 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -3420,4 +3421,34 @@ process mtmd chunk" without the patch).
 Drop-check: read update_slots() of tools/server/server-context.cpp and the image_max_tokens cap of
 load_model() -- once a non-causal image larger than the ubatch is refused by its cause (or the load refuses
 such a configuration), drop the patch.
+```
+
+## 0097-mtmd-a-video-ends-after-the-frames-the-context-can-hold.patch
+
+**Files (3):** `tools/mtmd/mtmd-helper.cpp`, `tools/mtmd/mtmd-helper.h`, `tools/server/server-context.cpp`
+
+The patch's own header, verbatim:
+
+```text
+mtmd : a video ends after the frames the context can hold
+
+mtmd keeps every frame of a video until the prompt is tokenized, and only then does the server compare the
+prompt's tokens with the context: a video of an hour at four frames a second was decoded through ffmpeg and
+held whole -- 14400 frames -- before the request was refused for its length. A request with a long video was
+a way to make the server decode and keep as much as the client liked.
+
+mtmd_helper_video_init_params gets max_frames, the frames a video hands over at most (<= 0, the default,
+every frame): mtmd_helper_video_seq::read_next_frame ends the video there, with a warning, whatever decoder
+reads it (ffmpeg or an application's). The server sets it when it loads the projector to twice the slot
+context and two: every frame costs at least one token and two frames share theirs at most (a model with
+temporal patches), so the frames after that cannot turn the refusal into an answer.
+
+Guard: CApiVideo.AVideoLongerThanTheContextIsNotDecodedToItsEnd (a minute at four frames a second, 240
+frames of four embeddings, against a slot of 64 tokens: the refusal names at most (2 * 64 + 2) * 4 tokens
+and a few words; 1093 tokens -- every frame -- without the patch; a short clip is still decoded whole).
+An application's decoder had this bound in libjllama's video_decoder_host already (TODO MM7).
+
+Drop-check: read read_next_frame() in tools/mtmd/mtmd-helper.cpp and the video parameters of load_model()
+in tools/server/server-context.cpp -- once a video is not decoded beyond what the context can hold, drop
+the patch.
 ```
