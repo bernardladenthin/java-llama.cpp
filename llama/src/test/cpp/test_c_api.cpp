@@ -7291,6 +7291,52 @@ TEST(CApiMiniCpm5Moe, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiMiniCpm5Moe, TheSelectionBiasChoosesTheExpertsAndLeavesTheirWeights) {
+    // TODO GN1: the generator writes every 1-D tensor as ones, so the selection bias of a sigmoid router
+    // (exp_probs_b) favoured every expert alike and chose nothing, and no test could see whether it is read. A
+    // bias of 8 always chooses its two experts over the router's scores (sigmoids, below 1): another pair gives
+    // another answer, and a larger bias for the same pair the same answer bit for bit, since the bias only
+    // chooses and the weights of the chosen experts come from the router's scores (DeepSeek-V3's rule, which
+    // MiniCPM5 MoE and Ergo follow).
+    const json request = {{"prompt", "Yellow paint, how are you"},
+                          {"n_predict", 4},
+                          {"temperature", 0},
+                          {"n_probs", 5},
+                          {"ignore_eos", true},
+                          {"cache_prompt", false}};
+    for (const bool ergo : {false, true}) {
+        SCOPED_TRACE(ergo ? "ergo" : "minicpm5_moe");
+        const auto probabilities = [&](const std::vector<float> &bias, const std::string &name) {
+            jllama_test::tiny_model_spec spec =
+                ergo ? jllama_test::tiny_model_spec::ergo(8, "jllama-c-api-bias-" + name)
+                     : jllama_test::tiny_model_spec::minicpm5_moe("jllama-c-api-bias-" + name);
+            spec.expert_selection_bias = bias;
+            const std::string path = write_tiny_llama_gguf(spec);
+            EXPECT_FALSE(path.empty());
+            jllama_model *model = load_tiny(path, {});
+            EXPECT_NE(model, nullptr) << jllama_last_error();
+            std::string probs;
+            if (model != nullptr) {
+                Owned response;
+                EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
+                    << jllama_last_error();
+                if (response.s != nullptr) {
+                    probs = json::parse(response.str()).at("completion_probabilities").dump();
+                }
+                jllama_model_free(model);
+            }
+            std::remove(path.c_str());
+            return probs;
+        };
+        const std::string first_pair = probabilities({8.0f, 8.0f, 0.0f, 0.0f}, "first");
+        const std::string other_pair = probabilities({0.0f, 0.0f, 8.0f, 8.0f}, "other");
+        const std::string first_pair_larger = probabilities({16.0f, 16.0f, 0.0f, 0.0f}, "larger");
+        ASSERT_FALSE(first_pair.empty());
+        EXPECT_NE(first_pair, other_pair) << "the selection bias chose no experts";
+        EXPECT_EQ(first_pair, first_pair_larger) << "the selection bias reached the weights of the chosen experts";
+    }
+}
+
 TEST(CApiMiniCpm5Moe, TwoSlotsAtOnceAnswerAsEachAlone) {
     // Two requests on two slots are decoded in one batch: their tokens are routed to the experts together, each
     // sequence attends to its own KV rows. Compared by the probabilities of the answers, which tell the prompts

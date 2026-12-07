@@ -288,6 +288,10 @@ struct tiny_model_spec {
         return spec;
     }
 
+    // The selection bias of a sigmoid router (exp_probs_b, MiniCPM5 MoE and Ergo), one value per expert; empty: ones,
+    // like every 1-D tensor, which bias every expert alike and so choose nothing (TODO GN1).
+    std::vector<float> expert_selection_bias = {};
+
     // Further metadata of the architecture, written as <arch>.<key>: a number (F32) or a string.
     std::vector<std::pair<std::string, float>> extra_f32 = {};
     std::vector<std::pair<std::string, std::string>> extra_str = {};
@@ -489,6 +493,15 @@ inline bool write_gguf_whole(const gguf_context *g, const std::string &path) {
     std::error_code ec;
     std::filesystem::remove(std::filesystem::u8path(path), ec);
     return false;
+}
+
+// The spec's selection bias into the router's exp_probs_b, when it names one.
+inline void set_expert_selection_bias(ggml_tensor *bias, const tiny_model_spec &spec) {
+    if (spec.expert_selection_bias.empty()) {
+        return;
+    }
+    GGML_ASSERT(static_cast<int64_t>(spec.expert_selection_bias.size()) == ggml_nelements(bias));
+    std::copy(spec.expert_selection_bias.begin(), spec.expert_selection_bias.end(), static_cast<float *>(bias->data));
 }
 
 inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::string *shard_path = nullptr) {
@@ -1090,7 +1103,8 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
                 continue;
             }
             add_random_tensor(to, ctx, rng, p + "ffn_gate_inp.weight", {spec.n_embd, spec.n_expert}, 1.0f);
-            add_random_tensor(to, ctx, rng, p + "exp_probs_b.bias", {spec.n_expert}, 0.1f);
+            set_expert_selection_bias(add_random_tensor(to, ctx, rng, p + "exp_probs_b.bias", {spec.n_expert}, 0.1f),
+                                      spec);
             matrix(to, p + "ffn_up_exps.weight", {spec.n_embd, spec.n_ff, spec.n_expert});
             matrix(to, p + "ffn_down_exps.weight", {spec.n_ff, spec.n_embd, spec.n_expert});
             // one norm weight per expert, ones like every other norm
@@ -1204,7 +1218,8 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
             matrix(to, p + "ffn_up_exps.weight", {spec.n_embd, spec.n_ff, spec.n_expert});
             if (minicpm5) {
                 // the selection bias of the sigmoid router, and one shared expert (expert_shared_count)
-                add_random_tensor(to, ctx, rng, p + "exp_probs_b.bias", {spec.n_expert}, 0.1f);
+                set_expert_selection_bias(
+                    add_random_tensor(to, ctx, rng, p + "exp_probs_b.bias", {spec.n_expert}, 0.1f), spec);
                 matrix(to, p + "ffn_gate_shexp.weight", {spec.n_embd, spec.n_ff});
                 matrix(to, p + "ffn_up_shexp.weight", {spec.n_embd, spec.n_ff});
                 matrix(to, p + "ffn_down_shexp.weight", {spec.n_ff, spec.n_embd});
