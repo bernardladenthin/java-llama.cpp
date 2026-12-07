@@ -42,6 +42,7 @@
 #include "mtmd.h"
 
 #include <gtest/gtest.h>
+#include <gtest/gtest-spi.h>
 
 #include <nlohmann/json.hpp>
 
@@ -3348,7 +3349,100 @@ std::string greedy_answer(jllama_model *model, int n_predict = 8) {
     return completion.s != nullptr ? json::parse(completion.str()).at("content").get<std::string>() : std::string();
 }
 
+// The greedy completion of one prompt with the two best candidates of every step, evaluated whole: what
+// expect_same_greedy_answer compares.
+json greedy_completion(jllama_model *model, int n_predict = 8, const std::string &prompt = "Hello there") {
+    const json request = {{"prompt", prompt}, {"temperature", 0}, {"n_predict", n_predict}, {"n_probs", 2}};
+    Owned completion;
+    EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &completion.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    return completion.s != nullptr ? json::parse(completion.str()) : json::object();
+}
+
+// Two greedy answers of one model computed in different batch shapes -- one batch against one token at a time
+// (-ub 1), a target that verifies drafts in batches against one that decodes alone -- agree up to rounding, not
+// bit for bit (F272 class, TODO X1-1). Where the two best candidates of a step lie within that rounding the argmax
+// may fall either way, and the answers part there legitimately. So step by step: the logprobs of the two best
+// candidates agree within the tolerance, and the chosen token is the same unless the step was such a near tie,
+// after which nothing more is compared. Both results need n_probs >= 2 (greedy_completion).
+void expect_same_greedy_answer(const json &expected, const json &actual, double tolerance = 1e-3) {
+    const json &e = expected.at("completion_probabilities");
+    const json &a = actual.at("completion_probabilities");
+    ASSERT_FALSE(e.empty());
+    for (size_t step = 0; step < e.size() && step < a.size(); ++step) {
+        const json &te = e[step].at("top_logprobs");
+        const json &ta = a[step].at("top_logprobs");
+        ASSERT_GE(te.size(), 2u) << "step " << step;
+        ASSERT_GE(ta.size(), 2u) << "step " << step;
+        for (size_t i = 0; i < 2; ++i) {
+            EXPECT_NEAR(te[i].at("logprob").get<double>(), ta[i].at("logprob").get<double>(), tolerance)
+                << "step " << step << ", candidate " << i;
+        }
+        if (e[step].at("id") != a[step].at("id")) {
+            EXPECT_LT(te[0].at("logprob").get<double>() - te[1].at("logprob").get<double>(), 2 * tolerance)
+                << "the answers part at step " << step << ", which was no near tie";
+            return;
+        }
+    }
+    ASSERT_EQ(e.size(), a.size());
+    EXPECT_EQ(expected.at("content"), actual.at("content"));
+}
+
 } // namespace
+
+namespace {
+
+// A greedy completion of the shape greedy_completion returns: per step the chosen token and the two best
+// candidates as {id of the best, its logprob, id of the second, its logprob}.
+json fake_completion(std::initializer_list<std::array<double, 4>> steps) {
+    json probs = json::array();
+    std::string content;
+    for (const auto &step : steps) {
+        const json top = json::array({json{{"id", static_cast<int>(step[0])}, {"logprob", step[1]}},
+                                      json{{"id", static_cast<int>(step[2])}, {"logprob", step[3]}}});
+        probs.push_back(json{{"id", static_cast<int>(step[0])}, {"logprob", step[1]}, {"top_logprobs", top}});
+        content += std::to_string(static_cast<int>(step[0])) + " ";
+    }
+    return json{{"content", content}, {"completion_probabilities", probs}};
+}
+
+void same_answers() {
+    expect_same_greedy_answer(fake_completion({{1, -0.1, 2, -2.5}, {3, -0.2, 4, -1.9}}),
+                              fake_completion({{1, -0.1004, 2, -2.5003}, {3, -0.2002, 4, -1.8996}}));
+}
+
+void answers_that_part_at_a_near_tie() {
+    // the second step is a tie within the rounding, and after it the answers have nothing in common
+    expect_same_greedy_answer(fake_completion({{1, -0.1, 2, -2.5}, {3, -0.6930, 4, -0.6935}, {5, -0.1, 6, -3.0}}),
+                              fake_completion({{1, -0.1, 2, -2.5}, {4, -0.6931, 3, -0.6934}, {9, -0.2, 8, -0.4}}));
+}
+
+void answers_that_part_without_a_tie() {
+    expect_same_greedy_answer(fake_completion({{1, -0.1, 2, -2.5}, {3, -0.2, 4, -1.9}}),
+                              fake_completion({{1, -0.1, 2, -2.5}, {4, -0.2, 3, -1.9}}));
+}
+
+void answers_whose_probabilities_differ() {
+    expect_same_greedy_answer(fake_completion({{1, -0.1, 2, -2.5}, {3, -0.2, 4, -1.9}}),
+                              fake_completion({{1, -0.1, 2, -2.5}, {3, -0.25, 4, -1.9}}));
+}
+
+void answers_of_other_lengths() {
+    expect_same_greedy_answer(fake_completion({{1, -0.1, 2, -2.5}, {3, -0.2, 4, -1.9}}),
+                              fake_completion({{1, -0.1, 2, -2.5}}));
+}
+
+} // namespace
+
+TEST(GreedyComparison, AnswersPartOnlyAtANearTieAndAgreeUpToRoundingElsewhere) {
+    // expect_same_greedy_answer is what keeps the comparisons across batch shapes from failing on a near tie
+    // (F272 class, TODO X1-1); it must still fail every other difference.
+    same_answers();
+    answers_that_part_at_a_near_tie();
+    EXPECT_NONFATAL_FAILURE(answers_that_part_without_a_tie(), "which was no near tie");
+    EXPECT_NONFATAL_FAILURE(answers_whose_probabilities_differ(), "candidate 0");
+    EXPECT_FATAL_FAILURE(answers_of_other_lengths(), "a.size()");
+}
 
 namespace {
 
@@ -4594,17 +4688,17 @@ TEST(CApiDraft, TheDraftIsSampledOnTheBackendOrOnTheCpuWithTheSameAnswer) {
     // places pick the argmax, so the model drafts either way and answers the same text.
     const std::string path = write_tiny_llama_gguf("jllama-c-api-draft-backend-sampling");
     ASSERT_FALSE(path.empty());
-    std::vector<std::string> answers;
+    std::vector<json> answers;
     for (const char *flag : {"--spec-draft-backend-sampling", "--no-spec-draft-backend-sampling"}) {
         SCOPED_TRACE(flag);
         jllama_model *model = load_tiny(path, {"--spec-draft-model", path, "--spec-draft-ngl", "0", flag});
         ASSERT_NE(model, nullptr) << jllama_last_error();
-        answers.push_back(greedy_answer(model, 48));
+        answers.push_back(greedy_completion(model, 48));
         EXPECT_GT(drafted_tokens(model), 0);
         jllama_model_free(model);
     }
-    EXPECT_FALSE(answers[0].empty());
-    EXPECT_EQ(answers[0], answers[1]);
+    EXPECT_FALSE(answers[0].at("content").get<std::string>().empty());
+    expect_same_greedy_answer(answers[0], answers[1]);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -4668,14 +4762,14 @@ TEST(CApiDraft, APlainDraftModelGivesTheGreedyAnswerOfTheModelAlone) {
     ASSERT_FALSE(path.empty());
     jllama_model *alone = load_tiny(path, {});
     ASSERT_NE(alone, nullptr) << jllama_last_error();
-    const std::string expected = greedy_answer(alone, 32);
+    const json expected = greedy_completion(alone, 32);
     EXPECT_EQ(drafted_tokens(alone), 0);
     jllama_model_free(alone);
     jllama_model *drafted =
         load_tiny(path, {"--spec-draft-model", path, "--spec-draft-ngl", "0", "--spec-type", "draft-simple"});
     ASSERT_NE(drafted, nullptr) << jllama_last_error();
-    EXPECT_FALSE(expected.empty());
-    EXPECT_EQ(greedy_answer(drafted, 32), expected);
+    EXPECT_FALSE(expected.at("content").get<std::string>().empty());
+    expect_same_greedy_answer(expected, greedy_completion(drafted, 32));
     EXPECT_GT(drafted_tokens(drafted), 0);
     jllama_model_free(drafted);
     std::error_code ignored;
@@ -4694,7 +4788,7 @@ TEST(CApiQwen35, ARejectedDraftLeavesTheDeltaNetStateAsTheModelAloneHasIt) {
     ASSERT_FALSE(path.empty());
     jllama_model *alone = load_tiny(path, {});
     ASSERT_NE(alone, nullptr) << jllama_last_error();
-    const std::string expected = greedy_answer(alone, 48);
+    const json expected = greedy_completion(alone, 48);
     EXPECT_EQ(drafted_tokens(alone), 0);
     jllama_model_free(alone);
 
@@ -4715,8 +4809,8 @@ TEST(CApiQwen35, ARejectedDraftLeavesTheDeltaNetStateAsTheModelAloneHasIt) {
     ASSERT_NE(drafted, nullptr) << jllama_last_error();
     EXPECT_NE(sink.text.find("rs_replay             = true"), std::string::npos)
         << "the target context does not replay its delta net";
-    EXPECT_FALSE(expected.empty());
-    EXPECT_EQ(greedy_answer(drafted, 48), expected);
+    EXPECT_FALSE(expected.at("content").get<std::string>().empty());
+    expect_same_greedy_answer(expected, greedy_completion(drafted, 48));
     Owned metrics;
     ASSERT_EQ(jllama_metrics(drafted, &metrics.s), JLLAMA_STATUS_OK) << jllama_last_error();
     const json m = json::parse(metrics.str());
@@ -4779,7 +4873,7 @@ TEST(CApiQwen35, AnMtpSidecarWithATrimmedDraftVocabularyDrafts) {
     ASSERT_FALSE(mtp.empty());
     jllama_model *alone = load_tiny(path, {});
     ASSERT_NE(alone, nullptr) << jllama_last_error();
-    const std::string expected = greedy_answer(alone, 48);
+    const json expected = greedy_completion(alone, 48);
     jllama_model_free(alone);
 
     struct Sink {
@@ -4798,8 +4892,8 @@ TEST(CApiQwen35, AnMtpSidecarWithATrimmedDraftVocabularyDrafts) {
     ASSERT_EQ(jllama_set_log_callback(nullptr, nullptr), JLLAMA_STATUS_OK); // flushes
     ASSERT_NE(drafted, nullptr) << jllama_last_error();
     EXPECT_NE(sink.text.find("draft_vocab_size = 26"), std::string::npos) << "the sidecar's d2t was not read";
-    EXPECT_FALSE(expected.empty());
-    EXPECT_EQ(greedy_answer(drafted, 48), expected);
+    EXPECT_FALSE(expected.at("content").get<std::string>().empty());
+    expect_same_greedy_answer(expected, greedy_completion(drafted, 48));
     Owned metrics;
     ASSERT_EQ(jllama_metrics(drafted, &metrics.s), JLLAMA_STATUS_OK) << jllama_last_error();
     EXPECT_GT(json::parse(metrics.str()).at("n_draft_tokens_total").get<int>(), 0);
@@ -6359,14 +6453,7 @@ TEST(CApiZaya1, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
         answers.push_back(json::parse(response.str()));
         jllama_model_free(model);
     }
-    EXPECT_EQ(answers[0].at("content"), answers[1].at("content"));
-    const json &batched = answers[0].at("completion_probabilities").at(0).at("top_logprobs");
-    const json &stepped = answers[1].at("completion_probabilities").at(0).at("top_logprobs");
-    ASSERT_EQ(batched.size(), stepped.size());
-    for (size_t i = 0; i < batched.size(); ++i) {
-        EXPECT_EQ(batched[i].at("id"), stepped[i].at("id")) << i;
-        EXPECT_NEAR(batched[i].at("logprob").get<double>(), stepped[i].at("logprob").get<double>(), 1e-3) << i;
-    }
+    expect_same_greedy_answer(answers[0], answers[1]);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -6637,14 +6724,7 @@ TEST(CApiMiniCpm5Moe, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
         answers.push_back(json::parse(response.str()));
         jllama_model_free(model);
     }
-    EXPECT_EQ(answers[0].at("content"), answers[1].at("content"));
-    const json &batched = answers[0].at("completion_probabilities").at(0).at("top_logprobs");
-    const json &stepped = answers[1].at("completion_probabilities").at(0).at("top_logprobs");
-    ASSERT_EQ(batched.size(), stepped.size());
-    for (size_t i = 0; i < batched.size(); ++i) {
-        EXPECT_EQ(batched[i].at("id"), stepped[i].at("id")) << i;
-        EXPECT_NEAR(batched[i].at("logprob").get<double>(), stepped[i].at("logprob").get<double>(), 1e-3) << i;
-    }
+    expect_same_greedy_answer(answers[0], answers[1]);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -6802,7 +6882,7 @@ TEST(CApiInkling2, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
     const std::string path = write_tiny_inkling2_gguf("jllama-c-api-inkling2-ubatch");
     ASSERT_FALSE(path.empty());
     std::vector<std::vector<double>> answers;
-    std::vector<std::string> texts;
+    std::vector<json> results;
     for (const std::vector<std::string> extra : {std::vector<std::string>{}, std::vector<std::string>{"-ub", "1"}}) {
         jllama_model *model = load_tiny(path, extra);
         ASSERT_NE(model, nullptr) << jllama_last_error();
@@ -6813,15 +6893,13 @@ TEST(CApiInkling2, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
             << jllama_last_error();
         const json parsed = json::parse(response.str());
         answers.push_back(top_logprobs_of(parsed));
-        texts.push_back(parsed.at("content").get<std::string>());
+        results.push_back(parsed);
         jllama_model_free(model);
     }
-    EXPECT_EQ(texts[0], texts[1]);
+    expect_same_greedy_answer(results[0], results[1]);
     ASSERT_EQ(answers[0].size(), 18u); // 6 steps of 3
-    ASSERT_EQ(answers[1].size(), answers[0].size());
     std::string recorded;
     for (size_t i = 0; i < answers[0].size(); ++i) {
-        EXPECT_NEAR(answers[0][i], answers[1][i], 1e-3) << i;
         char value[32];
         std::snprintf(value, sizeof(value), "%s%.6f", i == 0 ? "" : " ", answers[0][i]);
         recorded += value;
@@ -6954,7 +7032,7 @@ void expect_dspark_drafts_and_answers_the_same(bool markov_context, const std::s
     const std::string draft = write_tiny_inkling2_dspark_gguf(prefix, 160, 8, markov_context);
     ASSERT_FALSE(path.empty());
     ASSERT_FALSE(draft.empty());
-    std::map<std::string, std::string> answers;
+    std::map<std::string, json> answers;
     std::map<std::string, int> drafted;
     for (const char *type : {"", "auto", "draft-dspark", "draft-dflash", "none"}) {
         SCOPED_TRACE(*type != 0 ? std::string("--spec-type ") + type : std::string("without the draft"));
@@ -6976,13 +7054,14 @@ void expect_dspark_drafts_and_answers_the_same(bool markov_context, const std::s
             EXPECT_NE(log.text.find(head), std::string::npos) << "the DSpark driver did not run";
         }
         // a fresh model evaluates the whole prompt: nothing is compared across a prompt-cache hit
-        answers[type] = greedy_answer(model, 48);
+        answers[type] = greedy_completion(model, 48);
         drafted[type] = drafted_tokens(model);
         jllama_model_free(model);
     }
-    EXPECT_FALSE(answers[""].empty());
+    EXPECT_FALSE(answers[""].at("content").get<std::string>().empty());
     for (const char *type : {"auto", "draft-dspark", "draft-dflash", "none"}) {
-        EXPECT_EQ(answers[type], answers[""]) << type;
+        SCOPED_TRACE(type);
+        expect_same_greedy_answer(answers[""], answers[type]);
     }
     for (const char *type : {"auto", "draft-dspark", "draft-dflash"}) {
         EXPECT_GT(drafted[type], 0) << type << ": the DSpark draft drafted nothing";
@@ -7048,9 +7127,9 @@ TEST(CApiInkling2, ADFlash2DraftDraftsWithItsSelectorAndAnswersWhatTheTargetAnsw
     ASSERT_FALSE(path.empty());
     jllama_model *alone = load_tiny(path, {});
     ASSERT_NE(alone, nullptr) << jllama_last_error();
-    const std::string expected = greedy_answer(alone, 48);
+    const json expected = greedy_completion(alone, 48);
     jllama_model_free(alone);
-    ASSERT_FALSE(expected.empty());
+    ASSERT_FALSE(expected.at("content").get<std::string>().empty());
     for (const bool softcap_post : {false, true}) {
         SCOPED_TRACE(softcap_post ? "softcap after correction" : "softcap on the logits");
         const std::string draft =
@@ -7072,7 +7151,7 @@ TEST(CApiInkling2, ADFlash2DraftDraftsWithItsSelectorAndAnswersWhatTheTargetAnsw
             if (*type == 0) {
                 EXPECT_NE(log.text.find("auto-detected speculative type 'draft-dflash'"), std::string::npos);
             }
-            EXPECT_EQ(greedy_answer(model, 48), expected);
+            expect_same_greedy_answer(expected, greedy_completion(model, 48));
             EXPECT_GT(drafted_tokens(model), 0) << "the DFlash2 draft drafted nothing";
             jllama_model_free(model);
         }
@@ -7085,7 +7164,7 @@ TEST(CApiInkling2, ADFlash2DraftDraftsWithItsSelectorAndAnswersWhatTheTargetAnsw
         EXPECT_NE(log.text.find("--spec-type draft-dspark does not match the draft model: use draft-dflash2"),
                   std::string::npos)
             << log.text;
-        EXPECT_EQ(greedy_answer(dspark, 48), expected);
+        expect_same_greedy_answer(expected, greedy_completion(dspark, 48));
         EXPECT_EQ(drafted_tokens(dspark), 0);
         jllama_model_free(dspark);
         std::error_code ec;
@@ -7164,7 +7243,7 @@ TEST(CApiInkling2, TwoSlotsDraftingWithDSparkAtOnceAnswerAsEachAlone) {
         return json{{"prompt", prompt}, {"n_predict", 24}, {"temperature", 0}, {"n_probs", 3}, {"cache_prompt", false}}
             .dump();
     };
-    std::vector<std::string> alone;
+    std::vector<json> alone;
     std::vector<std::vector<double>> alone_probs;
     {
         jllama_model *model = load_tiny(path, {"-c", "256"});
@@ -7174,7 +7253,7 @@ TEST(CApiInkling2, TwoSlotsDraftingWithDSparkAtOnceAnswerAsEachAlone) {
             ASSERT_EQ(jllama_completions(model, request(prompt).c_str(), &response.s), JLLAMA_STATUS_OK)
                 << jllama_last_error();
             const json result = json::parse(response.str());
-            alone.push_back(result.at("content").get<std::string>());
+            alone.push_back(result);
             alone_probs.push_back(top_logprobs_of(result));
         }
         jllama_model_free(model);
@@ -7202,13 +7281,9 @@ TEST(CApiInkling2, TwoSlotsDraftingWithDSparkAtOnceAnswerAsEachAlone) {
     for (size_t p = 0; p < prompts.size(); ++p) {
         ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p;
         const json result = json::parse(together[p].str());
-        EXPECT_EQ(result.at("content").get<std::string>(), alone[p]) << "prompt " << p;
-        // the target checks the drafts in batches, so the probabilities agree up to rounding
-        const std::vector<double> got = top_logprobs_of(result);
-        ASSERT_EQ(got.size(), alone_probs[p].size()) << p;
-        for (size_t i = 0; i < got.size(); ++i) {
-            EXPECT_NEAR(got[i], alone_probs[p][i], 1e-3) << "prompt " << p << ", value " << i;
-        }
+        SCOPED_TRACE("prompt " + std::to_string(p));
+        // the target checks the drafts in batches, so the answers agree up to rounding
+        expect_same_greedy_answer(alone[p], result);
     }
     EXPECT_GT(drafted_tokens(model), 0) << "the DSpark draft drafted nothing";
     jllama_model_free(model);
@@ -7228,9 +7303,10 @@ TEST(CApiInkling2, TwoSlotsDraftingBlocksIntoASmallBatchAnswerAsEachAlone) {
     ASSERT_FALSE(path.empty());
     const std::vector<std::string> prompts = {"Hello there, how are you", "Yellow paint, how are you"};
     const auto request = [](const std::string &prompt) {
-        return json{{"prompt", prompt}, {"n_predict", 24}, {"temperature", 0}, {"cache_prompt", false}}.dump();
+        return json{{"prompt", prompt}, {"n_predict", 24}, {"temperature", 0}, {"n_probs", 2}, {"cache_prompt", false}}
+            .dump();
     };
-    std::vector<std::string> alone;
+    std::vector<json> alone;
     {
         jllama_model *model = load_tiny(path, {"-c", "256"});
         ASSERT_NE(model, nullptr) << jllama_last_error();
@@ -7238,7 +7314,7 @@ TEST(CApiInkling2, TwoSlotsDraftingBlocksIntoASmallBatchAnswerAsEachAlone) {
             Owned response;
             ASSERT_EQ(jllama_completions(model, request(prompt).c_str(), &response.s), JLLAMA_STATUS_OK)
                 << jllama_last_error();
-            alone.push_back(json::parse(response.str()).at("content").get<std::string>());
+            alone.push_back(json::parse(response.str()));
         }
         jllama_model_free(model);
     }
@@ -7261,7 +7337,8 @@ TEST(CApiInkling2, TwoSlotsDraftingBlocksIntoASmallBatchAnswerAsEachAlone) {
         EXPECT_TRUE(run_at_once(model, requests, together, status)) << "the requests never shared a decode";
         for (size_t p = 0; p < prompts.size(); ++p) {
             ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p << ": " << jllama_last_error();
-            EXPECT_EQ(json::parse(together[p].str()).at("content").get<std::string>(), alone[p]) << "prompt " << p;
+            SCOPED_TRACE("prompt " + std::to_string(p));
+            expect_same_greedy_answer(alone[p], json::parse(together[p].str()));
         }
         EXPECT_GT(drafted_tokens(model), 0) << "the draft drafted nothing";
         jllama_model_free(model);
@@ -7283,12 +7360,12 @@ TEST(CApiInkling2, ADraftWhoseUbatchIsSmallerThanABlockDraftsWhatFits) {
     ASSERT_FALSE(draft.empty());
     jllama_model *alone = load_tiny(path, {});
     ASSERT_NE(alone, nullptr) << jllama_last_error();
-    const std::string expected = greedy_answer(alone, 24);
+    const json expected = greedy_completion(alone, 24);
     jllama_model_free(alone);
     jllama_model *model = load_tiny(path, {"--spec-draft-model", draft, "--spec-draft-ngl", "0", "--spec-type",
                                            "draft-dspark", "--spec-draft-n-ubatch", "2"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
-    EXPECT_EQ(greedy_answer(model, 24), expected);
+    expect_same_greedy_answer(expected, greedy_completion(model, 24));
     EXPECT_GT(drafted_tokens(model), 0) << "a block was refused as a whole";
     jllama_model_free(model);
     std::error_code ec;
@@ -7571,14 +7648,7 @@ TEST(CApiDomynEdge, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
         answers.push_back(json::parse(response.str()));
         jllama_model_free(model);
     }
-    EXPECT_EQ(answers[0].at("content"), answers[1].at("content"));
-    const json &batched = answers[0].at("completion_probabilities").at(0).at("top_logprobs");
-    const json &stepped = answers[1].at("completion_probabilities").at(0).at("top_logprobs");
-    ASSERT_EQ(batched.size(), stepped.size());
-    for (size_t i = 0; i < batched.size(); ++i) {
-        EXPECT_EQ(batched[i].at("id"), stepped[i].at("id")) << i;
-        EXPECT_NEAR(batched[i].at("logprob").get<double>(), stepped[i].at("logprob").get<double>(), 1e-3) << i;
-    }
+    expect_same_greedy_answer(answers[0], answers[1]);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -7730,14 +7800,7 @@ TEST(CApiErgo, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
         answers.push_back(json::parse(response.str()));
         jllama_model_free(model);
     }
-    EXPECT_EQ(answers[0].at("content"), answers[1].at("content"));
-    const json &batched = answers[0].at("completion_probabilities").at(0).at("top_logprobs");
-    const json &stepped = answers[1].at("completion_probabilities").at(0).at("top_logprobs");
-    ASSERT_EQ(batched.size(), stepped.size());
-    for (size_t i = 0; i < batched.size(); ++i) {
-        EXPECT_EQ(batched[i].at("id"), stepped[i].at("id")) << i;
-        EXPECT_NEAR(batched[i].at("logprob").get<double>(), stepped[i].at("logprob").get<double>(), 1e-3) << i;
-    }
+    expect_same_greedy_answer(answers[0], answers[1]);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -18452,7 +18515,7 @@ TEST(CApiRpc, AModelWhoseRpcServerWentAwayWhileItSleptIsNotWokenAndTheProcessGoe
 TEST(CApiMtp, AModelWithAnMtpBlockDraftsWithItAndAnswersTheSameWithout) {
     const std::string path = write_tiny_llama_gguf(tiny_model_spec::mtp());
     ASSERT_FALSE(path.empty());
-    std::map<std::string, std::string> answers;
+    std::map<std::string, json> answers;
     std::map<std::string, int> drafted;
     for (const char *type : {"", "none", "draft-mtp"}) {
         SCOPED_TRACE(std::string("--spec-type ") + type);
@@ -18462,14 +18525,14 @@ TEST(CApiMtp, AModelWithAnMtpBlockDraftsWithItAndAnswersTheSameWithout) {
         }
         jllama_model *model = load_tiny(path, extra);
         ASSERT_NE(model, nullptr) << jllama_last_error();
-        answers[type] = greedy_answer(model, 48);
+        answers[type] = greedy_completion(model, 48);
         drafted[type] = drafted_tokens(model);
         jllama_model_free(model);
     }
-    EXPECT_FALSE(answers[""].empty());
+    EXPECT_FALSE(answers[""].at("content").get<std::string>().empty());
     // drafts are checked by the model itself, so they change the speed and never the answer
-    EXPECT_EQ(answers["draft-mtp"], answers[""]);
-    EXPECT_EQ(answers["none"], answers[""]);
+    expect_same_greedy_answer(answers[""], answers["draft-mtp"]);
+    expect_same_greedy_answer(answers[""], answers["none"]);
     EXPECT_GT(drafted["draft-mtp"], 0) << "the MTP block drafted nothing";
     EXPECT_EQ(drafted["none"], 0);
     // an MTP block alone is not used: like a draft model, upstream wants the type named
@@ -18553,7 +18616,7 @@ TEST(CApiMtp, ADraftWithAnMtpBlockIsReadAsDraftMtpWithoutASpecType) {
     const std::string path = write_tiny_llama_gguf(tiny_model_spec::mtp("jllama-mtp-as-draft"));
     ASSERT_FALSE(path.empty());
     struct run {
-        std::string answer;
+        json answer;
         int drafted = -1;
         int accepted = -1;
         bool simple = false;
@@ -18582,7 +18645,7 @@ TEST(CApiMtp, ADraftWithAnMtpBlockIsReadAsDraftMtpWithoutASpecType) {
         ASSERT_NE(model, nullptr) << jllama_last_error();
         run &r = runs[type];
         r.simple = sink.text.find("using it as draft-simple") != std::string::npos;
-        r.answer = greedy_answer(model, 48);
+        r.answer = greedy_completion(model, 48);
         Owned metrics;
         ASSERT_EQ(jllama_metrics(model, &metrics.s), JLLAMA_STATUS_OK) << jllama_last_error();
         const json m = json::parse(metrics.str());
@@ -18594,8 +18657,10 @@ TEST(CApiMtp, ADraftWithAnMtpBlockIsReadAsDraftMtpWithoutASpecType) {
     EXPECT_GT(runs["draft-mtp"].drafted, 0);
     EXPECT_EQ(runs[""].drafted, runs["draft-mtp"].drafted);
     EXPECT_EQ(runs[""].accepted, runs["draft-mtp"].accepted);
-    EXPECT_EQ(runs[""].answer, runs["draft-mtp"].answer);
-    EXPECT_EQ(runs["draft-simple"].answer, runs["draft-mtp"].answer);
+    // the same draft type, so the same batches: bit for bit
+    EXPECT_EQ(runs[""].answer.at("completion_probabilities"), runs["draft-mtp"].answer.at("completion_probabilities"));
+    // another draft verified in other batches: the same answer up to rounding
+    expect_same_greedy_answer(runs["draft-mtp"].answer, runs["draft-simple"].answer);
     std::error_code ec;
     std::filesystem::remove(path, ec);
 }
@@ -20109,7 +20174,7 @@ void expect_eagle3_drafts_and_answers_the_same(tiny_model_spec target, bool own_
     const std::string draft = write_tiny_eagle3_gguf(target, own_head, target.prefix + "-eagle3");
     ASSERT_FALSE(path.empty());
     ASSERT_FALSE(draft.empty());
-    std::map<std::string, std::string> answers;
+    std::map<std::string, json> answers;
     std::map<std::string, int> drafted;
     // "auto": the draft without --spec-type, which the engine reads as draft-eagle3 from its file
     for (const char *type : {"", "none", "draft-eagle3", "auto"}) {
@@ -20141,15 +20206,16 @@ void expect_eagle3_drafts_and_answers_the_same(tiny_model_spec target, bool own_
                 << "an EAGLE-3 draft run as draft-simple reads layer inputs nobody wrote";
         }
         // a fresh model evaluates the whole prompt: nothing is compared across a prompt-cache hit
-        answers[type] = greedy_answer(model, 48);
+        answers[type] = greedy_completion(model, 48);
         drafted[type] = drafted_tokens(model);
         jllama_model_free(model);
     }
-    EXPECT_FALSE(answers[""].empty());
+    EXPECT_FALSE(answers[""].at("content").get<std::string>().empty());
     // the target checks every draft, so a draft changes the speed and never the answer
-    EXPECT_EQ(answers["draft-eagle3"], answers[""]);
-    EXPECT_EQ(answers["auto"], answers[""]);
-    EXPECT_EQ(answers["none"], answers[""]);
+    for (const char *type : {"draft-eagle3", "auto", "none"}) {
+        SCOPED_TRACE(type);
+        expect_same_greedy_answer(answers[""], answers[type]);
+    }
     EXPECT_GT(drafted["draft-eagle3"], 0) << "the EAGLE-3 draft drafted nothing";
     EXPECT_GT(drafted["auto"], 0) << "the EAGLE-3 draft drafted nothing without --spec-type";
     EXPECT_EQ(drafted["none"], 0);
