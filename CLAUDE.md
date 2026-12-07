@@ -1009,7 +1009,11 @@ natively on GitHub's free `windows-11-arm` runner (`ilammy/msvc-dev-cmd` `arch: 
 Multi-Config, `-DOS_ARCH=aarch64 -DJLLAMA_BACKEND_DL=ON`) and writes `Windows/aarch64/cpu/`: the
 modular layout (`jllama.dll`, `ggml.dll`, `ggml-base.dll`, `ggml-rpc.dll` and **one** `ggml-cpu.dll`
 -- ggml has no ARM variant list for Windows, so no `GGML_CPU_ALL_VARIANTS`), so the Vulkan and OpenCL
-module jars can join it. `ctest` moved to **`test-cpp-windows-arm64`** (a static `clang-cl` build with
+module jars can join it. **That one module is built for `armv8.2-a+dotprod+fp16`** (`GGML_CPU_ARM_ARCH`,
+since 2026-12-07, TODO WN1; `test-cpp-windows-arm64` the same): with `GGML_NATIVE` off and no arch, clang-cl
+defines NEON only, and the module ran ARMv8.0 kernels -- measured on Graviton's Linux modules, `armv8.0_1`
+116.6/43.3 t/s against `armv8.2_2` 271.4/61.6 (prompt/generation). Every Snapdragon Windows 11 supports has
+both extensions; upstream's own Windows arm64 CPU build goes further, `-march=armv8.7-a` in its toolchain file. `ctest` moved to **`test-cpp-windows-arm64`** (a static `clang-cl` build with
 the tests on the same runner), as on every modular platform. No Java change
 was needed: `OSInfo` already maps a Windows-on-ARM JVM (`os.arch=aarch64`)
 to `Windows/aarch64` (it isn't in `archMapping`, so it falls through `translateArchNameToFolderName`).

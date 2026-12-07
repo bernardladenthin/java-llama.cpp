@@ -431,7 +431,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 
 #### WN -- Windows code paths (agent 33)
 
-- [ ] **WN1** perf bug: Windows arm64 CPU jar built for plain ARMv8.0 (GGML_NATIVE off, no GGML_CPU_ARM_ARCH; clang-cl defines NEON only): no DOTPROD/FP16/I8MM (publish.yml:1919, :2905). Measured in run 45555863304's log; Graviton armv8.0_1 116.6/43.3 vs armv8.2_2 271.4/61.6. Pass -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16 to both jobs (test_moe_repack stops skipping).
+- [x] **WN1** perf bug: Windows arm64 CPU jar built for plain ARMv8.0 (GGML_NATIVE off, no GGML_CPU_ARM_ARCH; clang-cl defines NEON only): no DOTPROD/FP16/I8MM (publish.yml:1919, :2905). Measured in run 45555863304's log; Graviton armv8.0_1 116.6/43.3 vs armv8.2_2 271.4/61.6. Pass -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16 to both jobs (test_moe_repack stops skipping). Done 2026-12-07: both jobs pass `-DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16` (upstream ships `armv8.7-a`); the README names the CPU floor. Proved by the next CI run of the two jobs (no Windows arm64 host here); the speed-up itself is unmeasured on Windows.
 - [ ] **WN2** process: no Windows toolchain compiled the last 63 commits (last Windows build at 83946437); dispatch Publish before release.
 - [ ] **WN3** bug Windows: every load's common_init() sets the console to UTF-8 (SetConsoleOutputCP/SetConsoleCP), outliving the JVM; Java keeps the start code page. Skip common_init (check-common-init pins it) or save/restore, or document.
 - [ ] **WN5** test-gap: the OOM guards of 0050/0051 run only on Linux; Windows Job Object memory limit in the death-test child.

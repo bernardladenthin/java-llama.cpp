@@ -1616,6 +1616,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 
 ### Fixed
 
+- **The Windows arm64 CPU module uses the dot-product and FP16 kernels** (TODO WN1): it was built without an
+  ARM architecture, so clang-cl enabled NEON only and the module ran ARMv8.0 kernels (on Graviton the ARMv8.0
+  module is less than half as fast in prompt processing as the ARMv8.2 one). It targets
+  `armv8.2-a+dotprod+fp16` now, which every Snapdragon Windows 11 supports has; an ARMv8.0 Windows on ARM
+  device (Snapdragon 835) no longer runs it.
+
 - **A quantization, text to speech, the trainer and the importance matrix no longer allocate a logger target per
   call** (TODO ME4): each wrapped the llama logger it found in a new target that is never freed, also when the
   current one already forwarded to that logger, so a process that quantized after every load grew by one per
