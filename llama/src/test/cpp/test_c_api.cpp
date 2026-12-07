@@ -23087,6 +23087,25 @@ TEST(CApiTokenizers, ASentencePieceVocabularyWithBytePiecesSpellsOutWhatItHasNoP
         EXPECT_NE(std::string(jllama_last_error()).find(gap), std::string::npos) << jllama_last_error();
         static_cast<void>(greedy_answer(without, 2)); // asserts the status
     }
+    // the request's text the completion schema tokenizes names the cause too: a logit bias by text (both
+    // forms), the reasoning budget's tags and message, a preserved token and a grammar trigger's word, which
+    // answered the map's bare "unordered_map::at"; a field of the request is the caller's to change
+    for (const json &fields : {json{{"logit_bias", json::array({json::array({e_acute, 1.0})})}},
+                               json{{"preserved_tokens", json::array({e_acute})}},
+                               json{{"grammar_triggers", json::array({json{{"type", 1}, {"value", e_acute}}})}},
+                               json{{"logit_bias", json{{e_acute, 1.0}}}},
+                               json{{"reasoning_budget_start_tag", e_acute}, {"reasoning_budget_end_tag", "x"}},
+                               json{{"reasoning_budget_end_tag", e_acute}},
+                               json{{"reasoning_budget_end_tag", "x"}, {"reasoning_budget_message", e_acute}}}) {
+        json request = {{"prompt", "hello"}, {"n_predict", 2}, {"temperature", 0}};
+        request.update(fields);
+        Owned response;
+        EXPECT_EQ(jllama_completions(without, request.dump().c_str(), &response.s), JLLAMA_STATUS_INVALID_REQUEST)
+            << fields.dump();
+        EXPECT_NE(std::string(jllama_last_error()).find(gap), std::string::npos)
+            << fields.dump() << ": " << jllama_last_error();
+    }
+    static_cast<void>(greedy_answer(without, 2));
     // with them it is its two UTF-8 bytes, and comes back
     EXPECT_EQ(token_ids(with, e_acute), (std::vector<int>{space, first_byte + 0xC3, first_byte + 0xA9}));
     EXPECT_EQ(detokenized(with, token_ids(with, e_acute)), " " + e_acute);

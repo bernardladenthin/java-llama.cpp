@@ -901,8 +901,6 @@ found are fixed, these are what is left)
   the request's).
 - **The `--log-file` scan reads by name, not by position**: a value of another option that is
   literally `--log-file` is taken for the option.
-- **The vocabulary-gap message** does not reach the string fields the request schema tokenizes
-  (stop strings, `preserved_tokens`, a string `logit_bias`): those still answer `unordered_map::at`.
 - **That a freed model's teardown lines reach its log file** has no test: the random models and the
   draft model log nothing at teardown, even at `-lv 4`.
 

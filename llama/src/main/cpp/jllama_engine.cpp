@@ -325,6 +325,85 @@ template <typename F> auto naming_vocabulary_gaps(F &&tokenization) -> decltype(
     }
 }
 
+// The completion schema tokenizes some of the request's text itself -- a logit bias by text (both forms), the
+// reasoning budget's tags and message, the preserved tokens and the words of grammar triggers -- and wraps what
+// that throws into "Field '<name>': <what>", for a vocabulary gap the map's bare "unordered_map::at" (libstdc++'s
+// words; libc++ and MSVC word it otherwise). The texts are tokenized here first, as the schema tokenizes them, so
+// that a gap is named; a value of another type is left to the schema, which names it.
+void name_vocabulary_gaps_of_schema_texts(const llama_vocab *vocab, const json &data) {
+    const auto check = [vocab](const char *field, const std::string &text, bool parse_special) {
+        try {
+            static_cast<void>(
+                naming_vocabulary_gaps([&]() { return common_tokenize(vocab, text, false, parse_special); }));
+        } catch (const std::runtime_error &e) {
+            throw jllama_invalid_request(std::string("Field '") + field + "': " + e.what());
+        }
+    };
+    const auto string_of = [&data](const char *key) -> std::optional<std::string> {
+        if (data.contains(key) && data.at(key).is_string()) {
+            return data.at(key).get<std::string>();
+        }
+        return std::nullopt;
+    };
+    if (const auto tag = string_of("reasoning_budget_start_tag")) {
+        check("reasoning_budget_start_tag", *tag, true);
+    }
+    bool has_end_tag = false;
+    if (data.contains("reasoning_budget_end_tags") && data.at("reasoning_budget_end_tags").is_array()) {
+        for (const auto &tag : data.at("reasoning_budget_end_tags")) {
+            if (tag.is_string() && !tag.get<std::string>().empty()) {
+                check("reasoning_budget_end_tags", tag.get<std::string>(), true);
+                has_end_tag = true;
+            }
+        }
+    } else if (const auto tag = string_of("reasoning_budget_end_tag")) {
+        if (!tag->empty()) {
+            check("reasoning_budget_end_tag", *tag, true);
+            has_end_tag = true;
+        }
+    }
+    if (const auto message = string_of("reasoning_budget_message")) {
+        if (has_end_tag && !message->empty()) {
+            check("reasoning_budget_message", *message, true);
+        }
+    }
+    if (data.contains("preserved_tokens") && data.at("preserved_tokens").is_array()) {
+        for (const auto &token : data.at("preserved_tokens")) {
+            if (token.is_string()) {
+                check("preserved_tokens", token.get<std::string>(), true);
+            }
+        }
+    }
+    if (data.contains("grammar_triggers") && data.at("grammar_triggers").is_array()) {
+        for (const auto &trigger : data.at("grammar_triggers")) {
+            if (trigger.is_object() && trigger.contains("type") && trigger.at("type").is_number_integer() &&
+                trigger.at("type").get<int>() == COMMON_GRAMMAR_TRIGGER_TYPE_WORD && trigger.contains("value") &&
+                trigger.at("value").is_string()) {
+                check("grammar_triggers", trigger.at("value").get<std::string>(), true);
+            }
+        }
+    }
+    if (!data.contains("logit_bias")) {
+        return;
+    }
+    const json &logit_bias = data.at("logit_bias");
+    if (logit_bias.is_array()) {
+        for (const auto &el : logit_bias) {
+            if (el.is_array() && el.size() == 2 && el[0].is_string()) {
+                check("logit_bias", el[0].get<std::string>(), false);
+            }
+        }
+    } else if (logit_bias.is_object()) {
+        for (const auto &el : logit_bias.items()) {
+            char *end = nullptr;
+            static_cast<void>(std::strtol(el.key().c_str(), &end, 10));
+            if (*end != 0) { // a key that is no token id is text
+                check("logit_bias", el.key(), false);
+            }
+        }
+    }
+}
+
 // server_response_reader::wait_for_all, cut at the next result once free() or jllama_model_interrupt
 // set closing: upstream's asks its should_stop only after a poll without a result, so a batch whose
 // results kept coming (embeddings or rerank over many inputs) ran to its end after an interrupt and
@@ -1597,6 +1676,7 @@ void populate_completion_task(server_task &task, jllama_context *jctx,
             task.tokens = std::move(tokenized_prompts[0]);
         }
     }
+    name_vocabulary_gaps_of_schema_texts(jctx->vocab, data);
     task.params = server_schema::eval_llama_cmpl_schema(jctx->vocab, jctx->params, logit_bias_eog, data);
     // The completion schema sets the sequence the reasoning budget forces only in the handler of
     // reasoning_budget_message, so a request naming the end tags without a message armed a budget that

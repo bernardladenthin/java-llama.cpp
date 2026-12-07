@@ -1638,6 +1638,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 
 ### Fixed
 
+- **A request's text the vocabulary cannot spell is named in every field**: a logit bias by text, the reasoning
+  budget's tags and message, a preserved token and a grammar trigger's word with a character a vocabulary without
+  byte tokens has no token for answered "Field '<name>': unordered_map::at"; they name the cause now, as the
+  prompt does.
 - **The log worker leaves the JVM in ordinary code** (TODO WN7): the JNI log sink attaches common_log's worker
   thread to the JVM and detached it in a thread-local destructor, which on Windows runs under the loader lock,
   where `DetachCurrentThread` runs Java code -- a deadlock waiting for anything else in the JVM that needs that
