@@ -146,16 +146,7 @@ class at_scope_exit {
 // stop() ends the capture and returns once the queued lines have reached it.
 class LogCapture {
   public:
-    LogCapture() {
-        EXPECT_EQ(jllama_set_log_callback(
-                      [](int, const char *text, void *user) {
-                          auto *self = static_cast<LogCapture *>(user);
-                          std::lock_guard<std::mutex> lock(self->mutex_);
-                          self->text_ += text;
-                      },
-                      this),
-                  JLLAMA_STATUS_OK);
-    }
+    LogCapture() { EXPECT_EQ(jllama_set_log_callback(&LogCapture::on_line, this), JLLAMA_STATUS_OK); }
     ~LogCapture() { stop(); }
     LogCapture(const LogCapture &) = delete;
     LogCapture &operator=(const LogCapture &) = delete;
@@ -164,6 +155,14 @@ class LogCapture {
         if (active_) {
             jllama_set_log_callback(nullptr, nullptr);
             active_ = false;
+        }
+    }
+    // Returns once every line logged before the call has reached the capture, which keeps capturing: a
+    // swap to the same sink waits for the lines queued before it (patches/0081). A count that must not
+    // have grown is read after it; without it a line still on common_log's worker is not counted yet.
+    void drain() {
+        if (active_) {
+            EXPECT_EQ(jllama_set_log_callback(&LogCapture::on_line, this), JLLAMA_STATUS_OK);
         }
     }
     std::string text() {
@@ -191,6 +190,11 @@ class LogCapture {
     }
 
   private:
+    static void on_line(int, const char *text, void *user) {
+        auto *self = static_cast<LogCapture *>(user);
+        std::lock_guard<std::mutex> lock(self->mutex_);
+        self->text_ += text;
+    }
     std::mutex mutex_;
     std::string text_;
     bool active_ = true;
@@ -23968,6 +23972,7 @@ TEST(CApiSleep, AStreamDrainedAfterTheModelFellAsleepDeliversEveryChunk) {
             ++partial;
         }
     }
+    log.drain(); // a wake logged by the last receive would otherwise not be counted yet
     EXPECT_EQ(log.count(WAKING), 1) << "receiving the stream woke the model";
     EXPECT_EQ(partial, 8) << "a chunk was lost in the sleep";
     EXPECT_EQ(last.at("tokens_predicted").get<int>(), 8) << last.dump();
