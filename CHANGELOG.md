@@ -1652,7 +1652,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   removes the extraction directories of other builds once they are ten minutes old, and a JVM of such a
   build that started right after the age was read touched the directory and extracted into it while the
   sweep deleted its files. A JVM holds a shared lock on `jllama-in-use.lock` in its directory for its life
-  now, and the sweep deletes only a directory it can lock exclusively.
+  now, and the sweep deletes only a directory it can lock exclusively. A start whose directory a sweep
+  removed between preparing and holding it makes the directory again; it failed with "Failed to create the
+  natives extraction directory". `InUseLockAcrossProcessesTest` holds the lock across two JVMs (within one,
+  any second lock on the file fails, shared or not).
 - **A video longer than the context is not decoded to its end** (TODO MM7): mtmd keeps every frame a
   video decoder of the application hands over until the prompt is tokenized, and only then is the prompt
   compared with the context, so an hour of video was decoded and held before it was refused. The stream

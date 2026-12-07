@@ -495,16 +495,19 @@ public class LlamaLoader {
 
     /**
      * Holds {@code dir} in use for the rest of this JVM: a shared lock on its {@link #IN_USE_LOCK}. Waits
-     * while a sweep holds the file, and takes a new one when the sweep removed the file it waited for.
-     * Best-effort: without the lock the directory's age keeps a sweep away for
-     * {@link #STALE_EXTRACTION_AGE}, as before.
+     * while a sweep holds the file, and takes a new one when the sweep removed the file it waited for. A sweep
+     * that removed the whole directory before the hold (it was stale when this start prepared it) is answered
+     * by making the directory again ({@link #prepareExtractionDirectory}). Best-effort: without the lock the
+     * directory's age keeps a sweep away for {@link #STALE_EXTRACTION_AGE}, as before.
      *
      * @param dir an extraction directory of this user
+     * @return {@code null} when {@code dir} is there to extract into, else why it is not used (made again by
+     *     another user, say)
      */
-    static void holdInUse(Path dir) {
+    static @Nullable String holdInUse(Path dir) {
         Path key = dir.toAbsolutePath().normalize();
         if (IN_USE.containsKey(key)) {
-            return;
+            return null;
         }
         Path lockFile = key.resolve(IN_USE_LOCK);
         for (int attempt = 0; attempt < IN_USE_ATTEMPTS; attempt++) {
@@ -520,24 +523,33 @@ public class LlamaLoader {
                 channel.lock(0, Long.MAX_VALUE, true);
                 if (Files.exists(lockFile, LinkOption.NOFOLLOW_LINKS)) {
                     IN_USE.put(key, channel);
-                    return;
+                    return null;
                 }
                 // a sweep removed the file while this JVM waited for its lock, which then guards nothing
             } catch (IOException | RuntimeException e) {
                 // a sweep is removing it (Windows refuses to open a file that waits for its deletion)
             }
             closeQuietly(channel);
+            if (!Files.exists(key, LinkOption.NOFOLLOW_LINKS)) {
+                // the sweep removed the directory too: made again, it is young, and no sweep takes it
+                String unusable = prepareExtractionDirectory(key);
+                if (unusable != null) {
+                    return unusable;
+                }
+                continue;
+            }
             try {
                 // spaces the attempts; a latch that is never counted down is the project's Thread.sleep-free
                 // pause (LlamaArchitectureTest#noThreadSleep)
                 if (new CountDownLatch(1).await(20, TimeUnit.MILLISECONDS)) {
-                    return; // unreachable: nothing counts the latch down
+                    return null; // unreachable: nothing counts the latch down
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                return;
+                return null;
             }
         }
+        return null;
     }
 
     /**
@@ -1664,6 +1676,11 @@ public class LlamaLoader {
         final Path tempDir = getTempDir().toPath();
         Path targetDirPath = tempDir.resolve(directoryName);
         String unusable = prepareExtractionDirectory(targetDirPath);
+        if (unusable == null) {
+            // Held for the life of this JVM: the sweep of a JVM running another build deletes no directory a
+            // JVM holds (TODO Ld6). Best-effort; the time set below keeps such a sweep away for a while too.
+            unusable = holdInUse(targetDirPath);
+        }
         if (unusable != null) {
             Path ownDirectory;
             try {
@@ -1680,10 +1697,8 @@ public class LlamaLoader {
             System.err.println("[jllama] not using the natives extraction directory " + targetDirPath + ": " + unusable
                     + "; extracting into " + ownDirectory + " instead, which a later start does not reuse");
             targetDirPath = ownDirectory;
+            holdInUse(targetDirPath);
         }
-        // Held for the life of this JVM: the sweep of a JVM running another build deletes no directory a
-        // JVM holds (TODO Ld6). Best-effort; the time set below keeps such a sweep away for a while too.
-        holdInUse(targetDirPath);
         try {
             // Mark the directory as in use before the first file is touched: cleanup() of a JVM
             // running another build spares a directory younger than STALE_EXTRACTION_AGE, so a start

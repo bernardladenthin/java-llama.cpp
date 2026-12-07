@@ -15,6 +15,7 @@ import java.io.InputStream;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.attribute.FileTime;
@@ -999,6 +1000,26 @@ public class LlamaLoaderTest {
             assertTrue(Files.exists(own.resolve(LlamaLoader.IN_USE_LOCK)));
         } finally {
             LlamaLoader.releaseInUseForTesting(own);
+        }
+    }
+
+    /**
+     * A sweep of a JVM running another build may remove a stale directory between the start that prepared it
+     * and the start's hold: the hold then found no directory to put its lock file into, gave up, and the start
+     * failed setting the directory's time ("Failed to create the natives extraction directory"). The hold makes
+     * the directory again and holds it.
+     */
+    @Test
+    public void aDirectoryASweepRemovedBeforeTheHoldIsMadeAgainAndHeld(@TempDir Path dir) throws IOException {
+        Path gone = Files.createDirectory(dir.resolve(LlamaLoader.BACKEND_TEMP_DIR_PREFIX + "cpu-ffff-0006"));
+        Files.delete(gone);
+        try {
+            assertNull(LlamaLoader.holdInUse(gone));
+            assertTrue(LlamaLoader.isHeldInUse(gone), "the hold gave up on the removed directory");
+            assertTrue(Files.isDirectory(gone, LinkOption.NOFOLLOW_LINKS));
+            assertTrue(Files.exists(gone.resolve(LlamaLoader.IN_USE_LOCK)));
+        } finally {
+            LlamaLoader.releaseInUseForTesting(gone);
         }
     }
 
