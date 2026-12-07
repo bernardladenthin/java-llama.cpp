@@ -9538,6 +9538,51 @@ struct AttachedServer {
 // (CApiVisionTemplate); the server's own routes, which an attached or classic NativeServer serves,
 // tokenized it and then asserted on the empty batch (GGML_ASSERT(batch.size() > 0)) -- the process
 // ended at the request of any HTTP client. patches/0054 refuses it in process_mtmd_prompt.
+TEST(CApiServer, ARouterReportsItsUiAgentModeAndUiConfig) {
+    // The router answers GET /props itself (server-models.cpp): role, ui_agent (b12724) and ui_settings from
+    // its own argv. Coverage (TODO UP8): the attached server's case is TheAttachedServersPropsDescribeItsOwnFrontend.
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() /
+                                      ("jllama-c-api-router-props-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir);
+    const std::string models_dir = dir.string();
+    const auto props = [&models_dir](std::vector<std::string> extra) {
+        std::vector<std::string> args = {"llama-server", "--host",  "127.0.0.1", "--port", "0",
+                                         "--models-dir", models_dir};
+        args.insert(args.end(), extra.begin(), extra.end());
+        std::vector<const char *> argv;
+        for (const auto &a : args) {
+            argv.push_back(a.c_str());
+        }
+        jllama_server *server = nullptr;
+        EXPECT_EQ(jllama_server_start(static_cast<int>(argv.size()), argv.data(), &server), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        json answer = json::object();
+        if (server == nullptr) {
+            return answer;
+        }
+        Owned addresses;
+        EXPECT_EQ(jllama_server_listening_addresses(server, &addresses.s), JLLAMA_STATUS_OK) << jllama_last_error();
+        const std::string first = json::parse(addresses.str()).at(0).get<std::string>();
+        httplib::Client client("127.0.0.1", std::stoi(first.substr(first.rfind(':') + 1)));
+        client.set_read_timeout(std::chrono::seconds(30));
+        const auto res = client.Get("/props");
+        EXPECT_TRUE(res) << httplib::to_string(res.error());
+        if (res && res->status == 200) {
+            answer = json::parse(res->body);
+        }
+        EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK) << jllama_last_error();
+        return answer;
+    };
+    const json plain = props({});
+    EXPECT_EQ(plain.value("role", ""), "router") << plain.dump();
+    EXPECT_EQ(plain.at("ui_agent").dump(), "false") << plain.dump();
+    const json agent = props({"--ui-agent", "--ui-config", R"({"from":"router"})"});
+    EXPECT_EQ(agent.at("ui_agent").dump(), "true") << agent.dump();
+    EXPECT_EQ(agent.at("ui_settings").dump(), R"({"from":"router"})") << agent.dump();
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+}
+
 TEST(CApiServer, AServerNamesTheAddressesItListensOn) {
     // TODO N4: a server started with --port 0 listens on a port the system picked, and nothing said which --
     // patches/0075 hands the addresses to the engine, which used them only to wait for the start. A caller had

@@ -476,7 +476,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **UP4** test-gap: RAON-1-mini pre-tokenizer (#32176, `tokenizer.ggml.pre = raon`, NFC in the BPE session) untested; measured working (1234567 -> 1|234|567; e + U+0301 -> é). CApiTokenizers case.
 - [ ] **UP5** test-gap: DFlash2's softcap-after-correction and `tok_norm` (#33073) invisible to CApiInkling2's guard (target checks every draft). Pin accepted count / drafted ids, or probabilistic with a fixed seed, softcap_post on/off.
 - [ ] **UP7** test-gap: RWKV6/7 state reads rewritten (#30139) and a new graph-reuse condition; the generator writes no rwkv6/rwkv7 model.
-- [ ] **UP8** test-gap: `ui_agent` in router mode (server-models.cpp:2119) untested.
 - [ ] **UP10** nit: NativeServer.main does not handle CTRL_BREAK on Windows (#32080: llama-server shuts down on it; the JVM prints a thread dump). Document or handle Signal("BREAK").
 
 #### DL -- After the b12844 bump: java-llama.cpp's delta since ff107aaa (agent "branch delta")
