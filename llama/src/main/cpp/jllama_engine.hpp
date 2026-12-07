@@ -183,6 +183,12 @@ void task_release(jllama_context *jctx, int id_task);
 [[nodiscard]] std::string transcriptions(jllama_context *jctx, const unsigned char *audio, size_t audio_len,
                                          const std::string &body);
 
+// The same request streamed (TODO AB8): the task's results are upstream's transcript.text.delta events (an array
+// per result, empty when it carries no content) and transcript.text.done last; receive them with
+// chat_completions_stream_receive.
+int transcriptions_stream_request(jllama_context *jctx, const unsigned char *audio, size_t audio_len,
+                                  const std::string &body_text);
+
 /**
  * Installs (or, with null, removes) the log sink of common_log (patches/0014), the sink
  * LlamaModel.setLogger and jllama_set_log_callback share. Swaps are serialised with every other

@@ -1489,6 +1489,49 @@ public class LlamaModel implements AutoCloseable {
 
     private native String transcriptionsNative(byte[] audio, @Nullable String requestJson);
 
+    /**
+     * {@link #handleTranscriptions(byte[], String)} streamed, as llama.cpp's route streams it with
+     * {@code "stream": true}: each event's JSON string goes to {@code eventSink} as it is produced --
+     * {@code {"type": "transcript.text.delta", "delta": ...}} events, whose deltas add up to the text, and last
+     * the {@code transcript.text.done} object {@link #handleTranscriptions(byte[], String)} answers. Forward each
+     * event as one {@code data:} line and emit {@code data: [DONE]} after this method returns. If
+     * {@code eventSink} throws, the native task is cancelled and the exception propagates to the caller.
+     *
+     * @param audio the clip's bytes (WAV, MP3 or FLAC)
+     * @param requestJson the route's form fields as a JSON object, {@code null} for none, as for
+     *     {@link #handleTranscriptions(byte[], String)}; the stream is streamed whatever it says about
+     *     {@code stream}
+     * @param eventSink receiver for each event's JSON string, in order
+     * @throws NullPointerException if {@code audio} is null
+     * @throws net.ladenthin.llama.exception.InvalidRequestException as for
+     *     {@link #handleTranscriptions(byte[], String)}
+     * @throws net.ladenthin.llama.exception.LlamaException as for {@link #handleTranscriptions(byte[], String)},
+     *     or if the native layer delivers a malformed stream envelope
+     */
+    public void streamTranscriptions(byte[] audio, @Nullable String requestJson, Consumer<String> eventSink) {
+        streamTranscriptions(audio, requestJson, eventSink, new CancellationToken());
+    }
+
+    /**
+     * {@link #streamTranscriptions(byte[], String, Consumer)} that ends early, without an exception, once
+     * {@code token} is cancelled from another thread.
+     *
+     * @param audio the clip's bytes (WAV, MP3 or FLAC)
+     * @param requestJson the route's form fields as a JSON object, {@code null} for none
+     * @param eventSink receiver for each event's JSON string, in order
+     * @param token cancellation handle; already cancelled, the call returns at once
+     * @throws NullPointerException if {@code audio} is null
+     * @throws net.ladenthin.llama.exception.InvalidRequestException as for the variant without a token
+     * @throws net.ladenthin.llama.exception.LlamaException as for the variant without a token
+     */
+    public void streamTranscriptions(
+            byte[] audio, @Nullable String requestJson, Consumer<String> eventSink, CancellationToken token) {
+        streamChunks(
+                requestTranscriptionsStream(Objects.requireNonNull(audio, "audio"), requestJson), eventSink, token);
+    }
+
+    native int requestTranscriptionsStream(byte[] audio, @Nullable String requestJson);
+
     native int requestChatCompletion(String params);
 
     native int requestChatCompletionStream(String params);

@@ -1782,8 +1782,11 @@ std::string chat_completions(jllama_context *jctx, const std::string &body_text)
     return safe_json_to_str(results_to_json(results));
 }
 
-std::string transcriptions(jllama_context *jctx, const unsigned char *audio, size_t audio_len,
-                           const std::string &body_text) {
+// upstream's /v1/audio/transcriptions before it posts: the form fields and the clip converted to the chat request
+// of the template's ASR preset (convert_transcriptions_to_chatcmpl) and parsed as a chat request
+static json prepare_transcription(jllama_context *jctx, const unsigned char *audio, size_t audio_len,
+                                  const std::string &body_text, std::vector<raw_buffer> &files,
+                                  common_chat_session &session) {
     json body = parse_json_body(body_text);
     if (!body.is_object()) {
         throw jllama_invalid_request("a transcription request is a JSON object of the route's form fields");
@@ -1806,8 +1809,6 @@ std::string transcriptions(jllama_context *jctx, const unsigned char *audio, siz
     }
     std::map<std::string, uploaded_file> in_files;
     in_files["file"] = uploaded_file{raw_buffer(audio, audio + audio_len), "audio", ""};
-    std::vector<raw_buffer> files;
-    common_chat_session session;
     json data;
     try {
         json chat = convert_transcriptions_to_chatcmpl(body, meta.chat_params.tmpls.get(), in_files, files);
@@ -1821,9 +1822,28 @@ std::string transcriptions(jllama_context *jctx, const unsigned char *audio, siz
         throw jllama_invalid_request(std::string(e.what()) + " (a field of the transcription request: "
                                                              "max_tokens and temperature are numbers)");
     }
+    return data;
+}
+
+std::string transcriptions(jllama_context *jctx, const unsigned char *audio, size_t audio_len,
+                           const std::string &body_text) {
+    std::vector<raw_buffer> files;
+    common_chat_session session;
+    json data = prepare_transcription(jctx, audio, audio_len, body_text, files, session);
     auto results = blocking_completion(jctx, data, SERVER_TASK_TYPE_COMPLETION, TASK_RESPONSE_TYPE_OAI_ASR,
                                        std::move(files), session);
     return safe_json_to_str(results_to_json(results));
+}
+
+int transcriptions_stream_request(jllama_context *jctx, const unsigned char *audio, size_t audio_len,
+                                  const std::string &body_text) {
+    std::vector<raw_buffer> files;
+    common_chat_session session;
+    json data = prepare_transcription(jctx, audio, audio_len, body_text, files, session);
+    // a stream request streams whatever the form says about "stream", as the chat stream requests (TODO CT6)
+    data["stream"] = true;
+    return streaming_request(jctx, data, SERVER_TASK_TYPE_COMPLETION, TASK_RESPONSE_TYPE_OAI_ASR, std::move(files),
+                             session);
 }
 
 int chat_completions_stream_request(jllama_context *jctx, const std::string &body_text, bool oai_chunks) {

@@ -83,6 +83,17 @@ class FfmLlamaModelIntegrationTest {
         assertThrows(NullPointerException.class, () -> model.transcriptions(null, null));
     }
 
+    /** TODO AB8: the streamed transcription's binding reaches the engine and is refused the same way. */
+    @Test
+    void aStreamedTranscriptionOnAModelWithoutAudioInputIsRefusedAndAnEmptyClipIsTheCallersFault() {
+        byte[] wav = {'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E'};
+        LlamaException noAudio = assertThrows(LlamaException.class, () -> model.transcriptionsStream(wav, null));
+        assertFalse(noAudio instanceof InvalidRequestException, noAudio.toString());
+        assertTrue(noAudio.getMessage().contains("does not support audio input"), noAudio.getMessage());
+        assertThrows(InvalidRequestException.class, () -> model.transcriptionsStream(new byte[0], "{}"));
+        assertThrows(NullPointerException.class, () -> model.transcriptionsStream(null, null));
+    }
+
     @Test
     void metaDescribesTheModel() throws IOException {
         JsonNode meta = JSON.readTree(model.meta());

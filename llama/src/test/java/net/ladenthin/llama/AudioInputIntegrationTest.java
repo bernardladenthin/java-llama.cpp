@@ -15,6 +15,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -249,6 +250,40 @@ public class AudioInputIntegrationTest {
         assertTrue(refused.getMessage().contains("json"), refused.getMessage());
         assertThrows(InvalidRequestException.class, () -> model.handleTranscriptions(new byte[0], null));
         assertThrows(NullPointerException.class, () -> model.handleTranscriptions(null, null));
+    }
+
+    /**
+     * TODO AB8: the transcription streamed as upstream's route streams it: {@code transcript.text.delta} events
+     * whose deltas add up to the text, then {@code transcript.text.done}, which is the blocking answer.
+     */
+    @Test
+    @DisplayName("streamTranscriptions sends the text as deltas and ends with the blocking answer")
+    @Timeout(value = 240_000, unit = TimeUnit.MILLISECONDS)
+    public void streamTranscriptionsSendsDeltasAndTheDoneEvent() throws IOException {
+        byte[] clip = Files.readAllBytes(Paths.get(audioPath));
+        String request = "{\"language\":\"en\",\"max_tokens\":32,\"temperature\":0,\"cache_prompt\":false}";
+        JsonNode blocking = MAPPER.readTree(model.handleTranscriptions(clip, request));
+        List<JsonNode> events = new ArrayList<>();
+        model.streamTranscriptions(clip, request, event -> {
+            try {
+                events.add(MAPPER.readTree(event));
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        });
+        assertFalse(events.isEmpty());
+        JsonNode done = events.get(events.size() - 1);
+        assertEquals("transcript.text.done", done.path("type").asText(), done.toString());
+        StringBuilder deltas = new StringBuilder();
+        for (JsonNode event : events.subList(0, events.size() - 1)) {
+            assertEquals("transcript.text.delta", event.path("type").asText(), event.toString());
+            deltas.append(event.path("delta").asText());
+        }
+        assertTrue(events.size() > 1, "no delta event: " + events);
+        assertEquals(blocking.path("text").asText(), deltas.toString());
+        assertEquals(blocking.path("text"), done.path("text"));
+        assertEquals(
+                blocking.path("usage").path("output_tokens"), done.path("usage").path("output_tokens"));
     }
 
     /** Two greedy answers to one clip, each computed whole, are the same: the audio path is deterministic. */

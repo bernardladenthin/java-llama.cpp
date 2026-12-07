@@ -9,6 +9,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
+import java.util.ArrayList;
+import java.util.List;
 import net.ladenthin.llama.exception.InvalidRequestException;
 import net.ladenthin.llama.exception.LlamaException;
 import net.ladenthin.llama.parameters.ModelParameters;
@@ -37,6 +39,14 @@ public class TranscriptionRefusalTest {
             LlamaException e = assertThrows(LlamaException.class, () -> llama.handleTranscriptions(wav, null));
             assertFalse(e instanceof InvalidRequestException, e.toString());
             assertTrue(e.getMessage().contains("does not support audio input"), e.getMessage());
+            // the streamed transcription the same way, before any event
+            List<String> events = new ArrayList<>();
+            LlamaException streamed =
+                    assertThrows(LlamaException.class, () -> llama.streamTranscriptions(wav, null, events::add));
+            assertFalse(streamed instanceof InvalidRequestException, streamed.toString());
+            assertTrue(streamed.getMessage().contains("does not support audio input"), streamed.getMessage());
+            assertTrue(events.isEmpty(), events.toString());
+            assertThrows(NullPointerException.class, () -> llama.streamTranscriptions(null, null, events::add));
         }
     }
 }

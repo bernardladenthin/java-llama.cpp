@@ -503,6 +503,21 @@ public final class OpenAiCompatServer implements AutoCloseable {
     }
 
     private void streamCompletions(HttpExchange exchange, JsonNode request) throws IOException {
+        streamOaiEvents(exchange, "streaming completion", sink -> backend.streamCompletions(request, sink));
+    }
+
+    /** A backend call that hands the events of a stream to the sink it is given. */
+    @FunctionalInterface
+    private interface EventProducer {
+        void produce(ChunkSink sink) throws IOException;
+    }
+
+    /**
+     * Stream the events {@code producer} hands over as one {@code data:} line each, then {@code data: [DONE]}, as
+     * upstream frames {@code /v1/completions} and {@code /v1/audio/transcriptions}; a failure before the first
+     * event is answered as a plain error, one after it as an error event.
+     */
+    private void streamOaiEvents(HttpExchange exchange, String what, EventProducer producer) throws IOException {
         try (ResponseStream out = newStream(exchange, CONTENT_TYPE_SSE)) {
             ScheduledFuture<?> heartbeat = null;
             try {
@@ -511,8 +526,7 @@ public final class OpenAiCompatServer implements AutoCloseable {
                         config.getHeartbeatMillis(),
                         config.getHeartbeatMillis(),
                         TimeUnit.MILLISECONDS);
-                backend.streamCompletions(
-                        request, out.sink(chunkJson -> out.writeStrict(OpenAiSseFormatter.sseData(chunkJson))));
+                producer.produce(out.sink(chunkJson -> out.writeStrict(OpenAiSseFormatter.sseData(chunkJson))));
                 out.writeStrict(OpenAiSseFormatter.sseDone());
             } catch (IllegalArgumentException | InvalidRequestException e) {
                 if (!out.answerIfNotStarted(
@@ -529,7 +543,7 @@ public final class OpenAiCompatServer implements AutoCloseable {
                 }
             } catch (IOException | RuntimeException e) {
                 String error = OpenAiSseFormatter.errorJson(message(e), ERROR_TYPE_SERVER, HTTP_SERVER_ERROR);
-                failStream(out, e, "streaming completion", error, () -> OpenAiSseFormatter.sseData(error));
+                failStream(out, e, what, error, () -> OpenAiSseFormatter.sseData(error));
             } finally {
                 if (heartbeat != null) {
                     heartbeat.cancel(false);
@@ -655,8 +669,9 @@ public final class OpenAiCompatServer implements AutoCloseable {
     /**
      * OpenAI's (and llama.cpp's) {@code POST /v1/audio/transcriptions}: a {@code multipart/form-data} body with the
      * clip as the part {@code file} and the other options as text fields, which reach the backend as a JSON object
-     * of strings, as upstream's server builds it. The answer is the backend's transcript object; this server
-     * answers a transcription whole, so a {@code stream} request is refused.
+     * of strings, as upstream's server builds it. The answer is the backend's transcript object, or with the field
+     * {@code stream} {@code true} upstream's events ({@code transcript.text.delta}, then {@code transcript.text.done})
+     * as server-sent events ending with {@code data: [DONE]}.
      */
     private void handleTranscriptions(HttpExchange exchange) throws IOException {
         try {
@@ -690,11 +705,9 @@ public final class OpenAiCompatServer implements AutoCloseable {
             }
             JsonNode fields = form.fields();
             if ("true".equals(fields.path("stream").asText())) {
-                sendError(
-                        exchange,
-                        HTTP_BAD_REQUEST,
-                        ERROR_TYPE_REQUEST,
-                        "streaming is not supported for /v1/audio/transcriptions; send \"stream\": false");
+                byte[] audio = file.data();
+                streamOaiEvents(
+                        exchange, "streaming transcription", sink -> backend.streamTranscriptions(audio, fields, sink));
                 return;
             }
             final String answer;

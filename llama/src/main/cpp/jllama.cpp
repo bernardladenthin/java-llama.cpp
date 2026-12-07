@@ -1119,26 +1119,41 @@ JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_handleChatCompleti
     });
 }
 
+namespace {
+// The clip of a transcription as bytes; false with the JVM's exception pending. The Java side refuses a null
+// clip before it calls in.
+bool copy_audio(JNIEnv *env, jbyteArray jaudio, std::vector<unsigned char> &audio) {
+    const jsize length = env->GetArrayLength(jaudio);
+    audio.resize(static_cast<size_t>(length));
+    if (length > 0) {
+        env->GetByteArrayRegion(jaudio, 0, length, reinterpret_cast<jbyte *>(audio.data()));
+        if (env->ExceptionCheck()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// an empty clip still needs a pointer the C API accepts; it refuses the empty clip itself
+const unsigned char *audio_pointer(const std::vector<unsigned char> &audio) {
+    static const unsigned char no_audio = 0;
+    return audio.empty() ? &no_audio : audio.data();
+}
+} // namespace
+
 JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_transcriptionsNative(JNIEnv *env, jobject obj,
                                                                                    jbyteArray jaudio,
                                                                                    jstring jrequest) {
     return jni_guard_impl(env, c_llama_error, [&]() -> jstring {
         REQUIRE_SERVER_CONTEXT(nullptr);
-        // the Java side refuses a null clip before it calls in
-        const jsize length = env->GetArrayLength(jaudio);
-        std::vector<unsigned char> audio(static_cast<size_t>(length));
-        if (length > 0) {
-            env->GetByteArrayRegion(jaudio, 0, length, reinterpret_cast<jbyte *>(audio.data()));
-            if (env->ExceptionCheck()) {
-                return nullptr;
-            }
+        std::vector<unsigned char> audio;
+        if (!copy_audio(env, jaudio, audio)) {
+            return nullptr;
         }
         const std::string request = jrequest == nullptr ? std::string("{}") : parse_jstring(env, jrequest);
-        static const unsigned char no_audio = 0;
         char *response = nullptr;
-        const jllama_status status =
-            jllama_transcriptions(reinterpret_cast<jllama_model *>(jctx), audio.empty() ? &no_audio : audio.data(),
-                                  audio.size(), request.c_str(), &response);
+        const jllama_status status = jllama_transcriptions(reinterpret_cast<jllama_model *>(jctx), audio_pointer(audio),
+                                                           audio.size(), request.c_str(), &response);
         if (status != JLLAMA_STATUS_OK) {
             throw_api_status(env, status);
             return nullptr;
@@ -1146,6 +1161,23 @@ JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_transcriptionsNati
         jstring result = utf8_to_jstring(env, response);
         jllama_string_free(response);
         return result;
+    });
+}
+
+JNIEXPORT jint JNICALL Java_net_ladenthin_llama_LlamaModel_requestTranscriptionsStream(JNIEnv *env, jobject obj,
+                                                                                       jbyteArray jaudio,
+                                                                                       jstring jrequest) {
+    return jni_guard_impl(env, c_llama_error, [&]() -> jint {
+        REQUIRE_SERVER_CONTEXT(0);
+        std::vector<unsigned char> audio;
+        if (!copy_audio(env, jaudio, audio)) {
+            return 0;
+        }
+        const std::string request = jrequest == nullptr ? std::string("{}") : parse_jstring(env, jrequest);
+        int task_id = 0;
+        const jllama_status status = jllama_transcriptions_stream_request(api(jctx), audio_pointer(audio), audio.size(),
+                                                                          request.c_str(), &task_id);
+        return api_task(env, status, task_id);
     });
 }
 

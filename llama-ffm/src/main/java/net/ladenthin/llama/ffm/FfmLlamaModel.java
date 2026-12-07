@@ -322,6 +322,32 @@ public final class FfmLlamaModel implements AutoCloseable {
     }
 
     /**
+     * The same transcription streamed, as upstream's route streams it with {@code "stream": true}: each
+     * {@link FfmTaskStream#next()} is one {@code {"data": ..., "stop": <bool>}} envelope whose {@code data} is an
+     * array of {@code transcript.text.delta} events or, last, the {@code transcript.text.done} object
+     * {@link #transcriptions(byte[], String)} answers.
+     *
+     * @param audio the clip's bytes (WAV, MP3 or FLAC)
+     * @param requestJson the route's form fields as a JSON object, or {@code null}
+     * @return the stream; close it to release the task early
+     * @throws InvalidRequestException if the route refuses the request, or the audio is empty
+     * @throws LlamaException if the model has no audio input
+     */
+    public FfmTaskStream transcriptionsStream(byte[] audio, String requestJson) {
+        requireNonNull(audio, "audio");
+        final int task;
+        try (InUse _ = new InUse();
+                Arena arena = Arena.ofConfined()) {
+            MemorySegment id = arena.allocate(JAVA_INT);
+            MemorySegment clip = audio.length == 0 ? arena.allocate(JAVA_BYTE) : arena.allocateFrom(JAVA_BYTE, audio);
+            JllamaNative.call(JllamaNative.TRANSCRIPTIONS_STREAM_REQUEST, handle(), clip, (long) audio.length,
+                    requestJson == null ? MemorySegment.NULL : cString(arena, requestJson), id);
+            task = id.get(JAVA_INT, 0);
+        }
+        return new FfmTaskStream(this, task, JllamaNative.CHAT_COMPLETIONS_STREAM_RECEIVE);
+    }
+
+    /**
      * A streamed OpenAI chat completion: each {@link FfmTaskStream#next()} is one
      * {@code {"data": <chunk>, "stop": <bool>}} envelope, as {@code LlamaModel.receiveChatCompletionChunk}.
      *

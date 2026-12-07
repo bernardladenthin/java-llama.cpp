@@ -172,6 +172,14 @@ final class LlamaModelBackend implements OpenAiBackend {
     }
 
     @Override
+    public void streamTranscriptions(byte[] audio, JsonNode request, ChunkSink sink) throws IOException {
+        relay(
+                eventConsumer ->
+                        model.streamTranscriptions(audio, request.toString(), eventConsumer, sink.cancellation()),
+                sink);
+    }
+
+    @Override
     public String embeddings(JsonNode request) {
         // oaiCompat=true so the response uses the OpenAI {"object":"list","data":[{embedding}]} shape.
         return model.handleEmbeddings(request.toString(), true);

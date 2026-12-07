@@ -262,6 +262,17 @@ JLLAMA_API jllama_status jllama_transcriptions(jllama_model *model, const unsign
                                                const char *request_json, char **response_json);
 
 /**
+ * The same transcription streamed, as upstream's route streams it with "stream": true: returns the task id in
+ * *task_id (-1 on a failure). Receive with jllama_chat_completions_stream_receive until it reports stop: the
+ * envelope's "data" is an array of {"type": "transcript.text.delta", "delta": ...} events (empty for a result that
+ * adds no text, e.g. reasoning) and, last, the {"type": "transcript.text.done", ...} object jllama_transcriptions
+ * answers. A task not received to its end is released with jllama_task_release. The refusals are
+ * jllama_transcriptions'.
+ */
+JLLAMA_API jllama_status jllama_transcriptions_stream_request(jllama_model *model, const unsigned char *audio,
+                                                              size_t audio_len, const char *request_json, int *task_id);
+
+/**
  * Starts a streaming OpenAI chat completion (chat.completion.chunk deltas, whatever the body's
  * `"stream"` says) and returns its task id in *task_id (-1 when the call fails, as for
  * every function below that returns a task id; ids start at 0). Receive with

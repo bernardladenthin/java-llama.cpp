@@ -1307,6 +1307,12 @@ const vocab_only_call VOCAB_ONLY_REFUSED[] = {
          const unsigned char riff[] = {'R', 'I', 'F', 'F'};
          return call_returning_string(jllama_transcriptions(m, riff, sizeof(riff), nullptr, &s), s);
      }},
+    {"transcriptions_stream_request",
+     [](jllama_model *m) {
+         int task = -1;
+         const unsigned char riff[] = {'R', 'I', 'F', 'F'};
+         return jllama_transcriptions_stream_request(m, riff, sizeof(riff), nullptr, &task);
+     }},
     {"chat_completions_stream_request",
      [](jllama_model *m) {
          int task = -1;
@@ -13539,6 +13545,97 @@ TEST_F(CApiLfm3Audio, ATranscriptionIsTheChatAnswerToTheAsrPresetOfTheTemplate) 
     EXPECT_EQ(jllama_chat_completions(model(), chat.dump().c_str(), &again.s), JLLAMA_STATUS_OK) << jllama_last_error();
 }
 
+TEST_F(CApiLfm3Audio, AStreamedTranscriptionSendsTheTextAsDeltasAndEndsWithTheDoneEvent) {
+    // TODO AB8: upstream's route streams a transcription ("stream": true) as transcript.text.delta events, one per
+    // piece of the parsed content, and transcript.text.done with the whole text and the usage last.
+    // jllama_transcriptions_stream_request starts it, jllama_chat_completions_stream_receive hands out the events:
+    // the deltas add up to the text of the blocking answer, and the done event is that answer.
+    std::vector<float> tone(16000);
+    for (size_t i = 0; i < tone.size(); ++i) {
+        tone[i] = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 16000.0f);
+    }
+    const std::vector<uint8_t> wav = jllama_tts::pcm_to_wav16_bytes(tone, 16000);
+    // the random model answers bytes of no character (the blocking text is one U+FFFD); a grammar holds it to
+    // letters the deltas carry. Every chat field of the form reaches the chat request, as upstream converts it.
+    const json body = {{"language", "de"},
+                       {"temperature", 0},
+                       {"max_tokens", 6},
+                       {"cache_prompt", false},
+                       {"grammar", "root ::= [a-z]+"}};
+    Owned blocking;
+    ASSERT_EQ(jllama_transcriptions(model(), wav.data(), wav.size(), body.dump().c_str(), &blocking.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const json expected = json::parse(blocking.str());
+    ASSERT_FALSE(expected.at("text").get<std::string>().empty()) << "a transcript the deltas can be held to";
+    // the request streams whatever its form says about "stream"
+    for (const json &stream : {json(), json(true), json("true"), json(false)}) {
+        json request = body;
+        if (!stream.is_null()) {
+            request["stream"] = stream;
+        }
+        int task = -1;
+        ASSERT_EQ(jllama_transcriptions_stream_request(model(), wav.data(), wav.size(), request.dump().c_str(), &task),
+                  JLLAMA_STATUS_OK)
+            << jllama_last_error() << " for " << request.dump();
+        ASSERT_GE(task, 0);
+        std::string deltas;
+        int delta_events = 0;
+        json done;
+        bool stop = false;
+        while (!stop) {
+            Owned envelope;
+            ASSERT_EQ(jllama_chat_completions_stream_receive(model(), task, &envelope.s, &stop), JLLAMA_STATUS_OK)
+                << jllama_last_error();
+            const json data = json::parse(envelope.str()).at("data");
+            if (data.is_array()) {
+                for (const json &event : data) {
+                    ASSERT_EQ(event.at("type").get<std::string>(), "transcript.text.delta") << event.dump();
+                    deltas += event.at("delta").get<std::string>();
+                    ++delta_events;
+                }
+            } else {
+                ASSERT_TRUE(done.is_null()) << "a second done event: " << data.dump();
+                done = data;
+            }
+        }
+        EXPECT_GT(delta_events, 0) << request.dump();
+        EXPECT_EQ(deltas, expected.at("text").get<std::string>()) << request.dump();
+        ASSERT_FALSE(done.is_null()) << "no transcript.text.done for " << request.dump();
+        EXPECT_EQ(done.at("type").get<std::string>(), "transcript.text.done");
+        EXPECT_EQ(done.at("text"), expected.at("text"));
+        EXPECT_EQ(done.at("usage").at("input_tokens"), expected.at("usage").at("input_tokens"));
+        EXPECT_EQ(done.at("usage").at("output_tokens"), expected.at("usage").at("output_tokens"));
+    }
+    // a stream released before its end ends its task, and the model answers the next request
+    int abandoned = -1;
+    ASSERT_EQ(jllama_transcriptions_stream_request(model(), wav.data(), wav.size(), body.dump().c_str(), &abandoned),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(jllama_task_release(model(), abandoned), JLLAMA_STATUS_OK) << jllama_last_error();
+    // the refusals are the blocking call's, and a refused request starts no task
+    const auto refused = [&](const unsigned char *audio, size_t length, const char *request, const char *reason) {
+        int task = 7;
+        EXPECT_EQ(jllama_transcriptions_stream_request(model(), audio, length, request, &task),
+                  JLLAMA_STATUS_INVALID_REQUEST)
+            << (request == nullptr ? "(no body)" : request);
+        EXPECT_NE(std::string(jllama_last_error()).find(reason), std::string::npos) << jllama_last_error();
+        EXPECT_EQ(task, -1);
+    };
+    refused(wav.data(), wav.size(), R"({"response_format":"srt"})", "json");
+    refused(wav.data(), wav.size(), R"({"max_tokens":"many"})", "max_tokens");
+    refused(wav.data(), 0, nullptr, "audio");
+    int task = 7;
+    EXPECT_EQ(jllama_transcriptions_stream_request(model(), nullptr, wav.size(), nullptr, &task),
+              JLLAMA_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(jllama_transcriptions_stream_request(model(), wav.data(), wav.size(), nullptr, nullptr),
+              JLLAMA_STATUS_INVALID_ARGUMENT);
+    Owned again;
+    EXPECT_EQ(jllama_transcriptions(model(), wav.data(), wav.size(), body.dump().c_str(), &again.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(json::parse(again.str()).at("text"), expected.at("text"));
+}
+
 TEST_F(CApi, ATranscriptionNeedsAModelThatHears) {
     // TODO AB8: a model without an audio projector cannot transcribe, as upstream's route answers (501 there)
     const std::vector<uint8_t> wav = jllama_tts::pcm_to_wav16_bytes(std::vector<float>(1600, 0.25f), 16000);
@@ -13547,6 +13644,13 @@ TEST_F(CApi, ATranscriptionNeedsAModelThatHears) {
     EXPECT_NE(std::string(jllama_last_error()).find("does not support audio input"), std::string::npos)
         << jllama_last_error();
     EXPECT_EQ(out.s, nullptr);
+    // the same for a streamed transcription, which starts no task
+    int task = 7;
+    EXPECT_EQ(jllama_transcriptions_stream_request(model_, wav.data(), wav.size(), nullptr, &task),
+              JLLAMA_STATUS_ERROR);
+    EXPECT_NE(std::string(jllama_last_error()).find("does not support audio input"), std::string::npos)
+        << jllama_last_error();
+    EXPECT_EQ(task, -1);
 }
 
 #ifdef JLLAMA_HAS_NATIVE_SERVER

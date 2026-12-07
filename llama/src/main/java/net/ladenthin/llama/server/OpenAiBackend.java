@@ -137,6 +137,23 @@ public interface OpenAiBackend {
     }
 
     /**
+     * Transcribe an audio clip <em>streaming</em> ({@code POST /v1/audio/transcriptions} with {@code stream=true}),
+     * delivering upstream's events to {@code sink} in order: {@code transcript.text.delta} events and, last,
+     * {@code transcript.text.done}. Implementations must not emit the terminating {@code [DONE]} marker; the
+     * caller adds it. The default throws {@link UnsupportedOperationException}, which the server answers
+     * {@code 501}; backends whose model hears override it.
+     *
+     * @param audio the clip's bytes, as the form's {@code file} part carried them
+     * @param request the form's text fields as a JSON object of strings, as for
+     *     {@link #transcriptions(byte[], JsonNode)}
+     * @param sink receiver for each event's JSON
+     * @throws IOException if an event cannot be delivered or the transcription fails
+     */
+    default void streamTranscriptions(byte[] audio, JsonNode request, ChunkSink sink) throws IOException {
+        throw new UnsupportedOperationException("transcription is not supported by this backend");
+    }
+
+    /**
      * Generate embeddings ({@code POST /v1/embeddings}). Requires the model to have been loaded in
      * embedding mode; otherwise the native call fails and the caller surfaces a server error.
      *

@@ -830,6 +830,10 @@ lets the model's chat template choose the prompt (its ASR preset: LFM3's "Perfor
 context turn, a generic instruction otherwise) and answers upstream's transcript object. The request is the
 route's form fields as JSON (`language`, `prompt`, `response_format` `json`, `temperature`, `max_tokens`, any
 chat field), or `null`; the C API's `jllama_transcriptions` and `FfmLlamaModel.transcriptions` are the same call.
+`streamTranscriptions(audio, requestJson, eventSink)` streams it as the route does with `"stream": true`:
+`transcript.text.delta` events whose deltas add up to the text, then the `transcript.text.done` object (C API
+`jllama_transcriptions_stream_request`, received with `jllama_chat_completions_stream_receive`; FFM
+`transcriptionsStream`).
 
 ```java
 byte[] clip = Files.readAllBytes(Paths.get("speech.wav"));
@@ -1267,7 +1271,7 @@ built-in WebUI" below). It serves:
 | `POST /v1/rerank` (requires `--reranking`) | `LlamaModel.handleRerank` (reshaped to `results`/`data` with `usage`; a request with TEI's `texts` is answered as TEI's bare `[{index, score[, text]}]` array, `text` on `return_text`, as upstream; the query and each document are a string or `{"text": string or [strings]}`, as upstream reads them since llama.cpp b11820, and one with an `image` -- which upstream ranks through the projector -- is a `400` rather than its text alone; `NativeServer` serves upstream's route with images) |
 | `POST /infill` | `LlamaModel.handleInfill` (fill-in-the-middle autocomplete) |
 | `POST /v1/audio/speech` | a `SpeechBackend` handed to the server (`new OpenAiCompatServer(model, config, textToSpeech)`; on the command line `--tts-model <gguf> --tts-mmproj <gguf>`): `input`, `voice`, `lang`, `response_format` `wav` / `pcm`, and every field of `/tts` (`speed` and `loudness` included, b12431); `501` without one |
-| `POST /v1/audio/transcriptions` | a model that hears (an audio `--mmproj`): a `multipart/form-data` body with the clip as `file` and the text fields `language`, `prompt`, `response_format` (`json`), `temperature`, `max_tokens`; the answer is llama.cpp's transcript object (`LlamaModel.handleTranscriptions`). `stream` is refused, `501` for a model without audio input |
+| `POST /v1/audio/transcriptions` | a model that hears (an audio `--mmproj`): a `multipart/form-data` body with the clip as `file` and the text fields `language`, `prompt`, `response_format` (`json`), `temperature`, `max_tokens`; the answer is llama.cpp's transcript object (`LlamaModel.handleTranscriptions`); with `stream` `true` its `transcript.text.delta` / `transcript.text.done` events as server-sent events ending with `data: [DONE]` (`LlamaModel.streamTranscriptions`). `501` for a model without audio input |
 | `POST /tts` | the same `SpeechBackend`, with llama.cpp's own fields: `input` / `prompt`, `voice`, `lang`, `speaker_ref_b64`, `n_predict`, `top_k`, `seed`, `temperature`, `response_format` `wav` / `pcm` (float) / `pcm16`; `stream` is refused |
 | `GET /v1/models` | the configured model id |
 | `GET /metrics` | native server and per-slot token/cache counters (JSON) |

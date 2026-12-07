@@ -19,7 +19,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   transcript object. Form fields may be JSON numbers or strings; a model without audio input is a `LlamaException`
   (`JLLAMA_STATUS_ERROR`), what the route refuses an `InvalidRequestException`. It was reachable through the
   embedded server only. `OpenAiCompatServer` serves it as `POST /v1/audio/transcriptions` (a `multipart/form-data`
-  body with the clip as `file`, read by the new `MultipartFormData`; `stream` is refused).
+  body with the clip as `file`, read by the new `MultipartFormData`). Streamed as upstream streams it
+  (`"stream": true`): `LlamaModel.streamTranscriptions`, the C API's `jllama_transcriptions_stream_request`
+  (received with `jllama_chat_completions_stream_receive`), `FfmLlamaModel.transcriptionsStream`, and the route
+  answers server-sent `transcript.text.delta` events, `transcript.text.done` and `data: [DONE]`.
 - **`RouterClient.openModelEvents()`** (TODO AB7): the server's `GET /models/sse` stream as
   `RouterModelEvent`s (model, event, status, exit code, data), read one at a time from a
   `RouterModelEvents` whose `close()` ends a waiting `next()` from another thread. A router reports its

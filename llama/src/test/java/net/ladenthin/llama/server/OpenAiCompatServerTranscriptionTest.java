@@ -31,8 +31,9 @@ import org.junit.jupiter.api.Test;
  */
 @ClaudeGenerated(
         purpose = "Verify the OpenAI transcription route of OpenAiCompatServer against a fake backend: the clip "
-                + "and the fields as upstream passes them (strings), the answer passed through, 400 for no file, "
-                + "no multipart body, a stream request or a refused request, 501 without a transcribing backend, "
+                + "and the fields as upstream passes them (strings), the answer passed through, a stream request "
+                + "answered with the backend's events and [DONE], 400 for no file, no multipart body or a refused "
+                + "request, 501 without a transcribing backend, "
                 + "405 for another method and 401 without the key.")
 public class OpenAiCompatServerTranscriptionTest {
 
@@ -51,6 +52,18 @@ public class OpenAiCompatServerTranscriptionTest {
                 throw new InvalidRequestException("unknown language 'xx'");
             }
             return "{\"type\":\"transcript.text.done\",\"text\":\"hello\"}";
+        }
+
+        @Override
+        public void streamTranscriptions(byte[] audio, JsonNode request, ChunkSink sink) throws IOException {
+            clips.add(audio);
+            fields.add(request.toString());
+            if ("xx".equals(request.path("language").asText())) {
+                throw new InvalidRequestException("unknown language 'xx'");
+            }
+            sink.accept("{\"type\":\"transcript.text.delta\",\"delta\":\"hel\"}");
+            sink.accept("{\"type\":\"transcript.text.delta\",\"delta\":\"lo\"}");
+            sink.accept("{\"type\":\"transcript.text.done\",\"text\":\"hello\"}");
         }
     }
 
@@ -161,10 +174,6 @@ public class OpenAiCompatServerTranscriptionTest {
                     null);
             assertThat(json[0], is("400"));
             assertThat(json[1], containsString("multipart/form-data"));
-            String[] stream =
-                    send(port, "POST", "/v1/audio/transcriptions", form(clip, "stream", "true"), MULTIPART, null);
-            assertThat(stream[0], is("400"));
-            assertThat(stream[1], containsString("stream"));
             String[] refused =
                     send(port, "POST", "/v1/audio/transcriptions", form(clip, "language", "xx"), MULTIPART, null);
             assertThat(refused[0], is("400"));
@@ -172,6 +181,59 @@ public class OpenAiCompatServerTranscriptionTest {
             assertThat(send(port, "GET", "/v1/audio/transcriptions", null, MULTIPART, null)[0], is("405"));
         }
         assertThat(backend.clips.size(), is(1)); // only the refused language reached the backend
+    }
+
+    @Test
+    public void aStreamRequestIsAnsweredWithUpstreamsEventsAndDone() throws IOException {
+        // TODO AB8: with "stream" true the route sends the backend's events as server-sent events, one data line
+        // each, and data: [DONE], as upstream frames the route (it answered 400 before); the request's own error
+        // before the first event is a plain 400
+        Transcriber backend = new Transcriber();
+        byte[] clip = {'R', 'I', 'F', 'F'};
+        try (OpenAiCompatServer server = server(backend)) {
+            int port = server.getPort();
+            String[] stream = send(
+                    port,
+                    "POST",
+                    "/v1/audio/transcriptions",
+                    form(clip, "stream", "true", "language", "de"),
+                    MULTIPART,
+                    null);
+            assertThat(stream[1], stream[0], is("200"));
+            assertThat(
+                    stream[1],
+                    is("data: {\"type\":\"transcript.text.delta\",\"delta\":\"hel\"}\n\n"
+                            + "data: {\"type\":\"transcript.text.delta\",\"delta\":\"lo\"}\n\n"
+                            + "data: {\"type\":\"transcript.text.done\",\"text\":\"hello\"}\n\n"
+                            + "data: [DONE]\n\n"));
+            String[] refused = send(
+                    port,
+                    "POST",
+                    "/v1/audio/transcriptions",
+                    form(clip, "stream", "true", "language", "xx"),
+                    MULTIPART,
+                    null);
+            assertThat(refused[0], is("400"));
+            assertThat(refused[1], containsString("unknown language 'xx'"));
+            // "false" is a blocking request
+            String[] blocking =
+                    send(port, "POST", "/v1/audio/transcriptions", form(clip, "stream", "false"), MULTIPART, null);
+            assertThat(blocking[0], is("200"));
+            assertThat(blocking[1], is("{\"type\":\"transcript.text.done\",\"text\":\"hello\"}"));
+        }
+        assertArrayEquals(clip, backend.clips.get(0));
+        assertThat(backend.fields.get(0), is("{\"stream\":\"true\",\"language\":\"de\"}"));
+        try (OpenAiCompatServer server = server(new OpenAiCompatServerHttpTest.FakeBackend())) {
+            String[] answer = send(
+                    server.getPort(),
+                    "POST",
+                    "/v1/audio/transcriptions",
+                    form(clip, "stream", "true"),
+                    MULTIPART,
+                    null);
+            assertThat(answer[0], is("501"));
+            assertThat(answer[1], containsString("transcription"));
+        }
     }
 
     @Test
