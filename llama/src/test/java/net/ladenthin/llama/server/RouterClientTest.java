@@ -116,6 +116,24 @@ public class RouterClientTest {
         return "{\"id\":\"" + id + "\",\"status\":{\"value\":\"" + status + "\"}}";
     }
 
+    /**
+     * An API key with a control character is refused when the client is made: the model-event stream writes its
+     * headers itself, and a line break in the key started a header of the key's choosing there; no HTTP header
+     * value can carry one.
+     */
+    @Test
+    public void anApiKeyWithAControlCharacterIsRefused() {
+        for (String key : new String[] {"k\r\nX-Injected: 1", "k\nX", "k\rX", "k\u0000", "k\u007f", "k\tk"}) {
+            IllegalArgumentException e =
+                    assertThrows(IllegalArgumentException.class, () -> new RouterClient(1, key), key);
+            assertThat(e.getMessage(), containsString("control character"));
+            assertThrows(IllegalArgumentException.class, () -> new RouterClient("127.0.0.1", 1, key), key);
+        }
+        // spaces and characters beyond ASCII are no control characters; llama-server compares the key as given
+        assertDoesNotThrow(() -> new RouterClient(1, "a key with spaces"));
+        assertDoesNotThrow(() -> new RouterClient(1, "schl\u00fcssel"));
+    }
+
     @Test
     public void listModels_parsesRouterResponse() throws IOException {
         modelsBody.set(

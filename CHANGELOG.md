@@ -31,6 +31,8 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   workers' states and downloads, a single-model server its own download and load (llama.cpp b12637). The
   stream goes over a socket of its own (HTTP/1.1, chunked, length-delimited or close-delimited bodies),
   since `HttpURLConnection.disconnect()` does not reliably end a read in progress on another thread.
+  Since it writes its headers itself, a `RouterClient` refuses an API key with a control character
+  (`IllegalArgumentException`): a line break in the key started a header of its own there.
 - **An RPC server on port 0, which names the port the system picked** (TODO X1-13): `RpcServer.startLocal(0)`
   / `startOnNetwork(host, 0, ...)` serve on a free port and `getEndpoint()` names it; the C API's
   `jllama_rpc_server_serve` takes port 0 and `jllama_rpc_server_port()` reports the port (from
