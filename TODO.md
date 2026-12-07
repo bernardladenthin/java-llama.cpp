@@ -392,7 +392,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **A4** app bug: Load session enabled while a reply streams (MainActivity.kt:215, ChatViewModel.kt:512-527) -> restored history overwritten / model closed under the stream.
 - [ ] **A5** app bug: openModel builds the new model before closing the old; failure leaves the old resident; reload doubles peak memory (ChatViewModel.kt:295-343).
 - [ ] **A6** app bug vs spec R8.2: every picked model is current-model.gguf, so "re-open if different" never fires; modelName never compared.
-- [ ] **A7** app bug/doc: default jllamaVersion "5.1.0" cannot compile the app (needs MediaRetrieverVideoDecoder, 3-arg LlamaModel ctor) (app/build.gradle.kts:17). Derive from ../pom.xml. Measured.
 - [ ] **A8** spec gap: R12.1 "in either order" impossible (projector picker only before the model).
 - [ ] **A9** test-gap: no minified (R8) build runs on a device (connectedDebugAndroidTest only). Audit detail: testBuildType set to a minified type.
 - [ ] **A10** test-gap: API 28 floor never executed (emulators API 30); compile against platform 28 or an API 28 row.
