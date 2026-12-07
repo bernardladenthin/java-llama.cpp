@@ -205,9 +205,11 @@ same server over an argv the embedding host has parsed already. NativeServer's e
 argv once, under its log lock, to refuse a bad argv at the start and to own the log file; a second
 parse inside llama_server() read every file option again, and one from a pipe (--api-key-file
 /dev/stdin) the second time empty -- the server then ran without its API key. llama_server_parsed()
-does not call common_init(): the host calls it before its parse, as llama_server() does, since
-2026-11-19 -- called after the parse it turned common_log's prefix and timestamps on again, so
---no-log-prefix / --no-log-timestamps had no effect (CApiLogFile.TheLogPrefixAndTimestampOptionsOfTheArgvTakeEffect).
+does not call common_init(): the host sets common_log's prefix and timestamps before its parse, as
+llama_server() does through common_init(), since 2026-11-19 -- called after the parse it turned them on
+again, so --no-log-prefix / --no-log-timestamps had no effect
+(CApiLogFile.TheLogPrefixAndTimestampOptionsOfTheArgvTakeEffect). java-llama.cpp's host does not call
+common_init() at all since 2026-12-07 (it set the Windows console's code pages for good, TODO WN3).
 
 Refreshed at b12637: #32398 serves /models/sse on a single-model server too, so
 server_run_instance's shutdown handler also stops the SSE clients (sse_stopping, a local declared
@@ -3363,17 +3365,23 @@ parse, a generation prompt the grammar refuses. The chain was never freed, so ev
 its grammar leaked one -- 16 bytes for the chain and a vector per refusal, found by LeakSanitizer over the
 C API tests that send such requests. In a server that answers refused requests for a long time (an
 embedding host, llama-server itself) it adds up. The prefill's refusal also left the grammar sampler
-allocated.
+allocated, and rethrew a sliced copy (`throw e;`), so the request failed with "Failed to initialize samplers:
+std::exception" instead of the grammar's reason.
 
 The chain is created after the last refusal, where the samplers are added to it, and the prefill's catch
-frees the grammar sampler before it throws again.
+frees the grammar sampler and rethrows the grammar's own exception (`throw;`).
 
 Guard: LeakSanitizer over CApi.AGrammarThatDoesNotParseIsTheCallersFaultOnEveryRequestPath,
 CApi.AGrammarWhoseRepetitionEndsBeforeItBeginsIsRefusedWithItsReason and
-CApi.AGrammarTriggerOfAnUnknownTypeIsTheCallersFault (an ASan build of jllama_test with
+CApi.AGrammarTriggerOfAnUnknownTypeIsTheCallersFault for the chain (an ASan build of jllama_test with
 ASAN_OPTIONS=detect_leaks=1: "Direct leak ... llama_sampler_chain_init <- common_sampler_init" without the
-patch, no leak with it). No CI job runs a sanitizer yet (TODO ME4).
+patch, no leak with it), and CApiStructuredSentencePiece.AGenerationPromptTheGrammarRefusesFailsTheRequestAndTheModelGoesOn
+for the prefill's catch: a SentencePiece vocabulary whose first piece of the generation prompt is " <|" with no
+token "<|" makes the response_format grammar refuse the prompt; the error names the grammar's reason ("Unexpected
+empty grammar stack ..."), red in every build without the rethrow, and the grammar sampler is not leaked under
+LeakSanitizer. No CI job runs a sanitizer yet (TODO ME4).
 
-Drop-check: read common_sampler_init() -- once the chain is created after the grammar sampler, or freed on
-every throw, drop the patch.
+Drop-check: read common_sampler_init() -- the patch goes only when all three hold upstream: the chain is
+created after the grammar sampler (or freed on every throw), the prefill's catch frees the grammar sampler,
+and it rethrows the exception unsliced. Until then refresh the parts upstream has not taken.
 ```

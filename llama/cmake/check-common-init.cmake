@@ -2,8 +2,10 @@
 #
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
-# common_init() (common/common.cpp) does exactly what jllama_engine.cpp's init_common_for_load() repeats on
-# every load -- checked at configure time, on every platform, in every build.
+# common_init() (common/common.cpp) does nothing but what jllama_engine.cpp's init_common_for_load() does
+# itself or leaves out on purpose -- checked at configure time, on every platform, in every build. Repeated:
+# common_log's prefix and timestamps, on every load. Left out: the Windows console code pages (TODO WN3) and
+# llama_log_set(common_log_default_callback) (the engine installs its own logger, which forwards to it).
 #
 # Why: the engine does not call common_init(); it sets common_log's prefix and timestamps itself on every
 # load, because common_init() also points the process-wide llama logger at common_log_default_callback, which
@@ -34,12 +36,13 @@ function(jllama_check_common_init root)
     set(expected [[voidcommon_init(){#ifdefined(_WIN32)SetConsoleOutputCP(CP_UTF8);SetConsoleCP(CP_UTF8);#endifcommon_log_set_prefix(common_log_main(),true);common_log_set_timestamps(common_log_main(),true);llama_log_set(common_log_default_callback,NULL);]])
     if(NOT body STREQUAL expected)
         message(FATAL_ERROR
-            "common_init() in common/common.cpp is not what jllama_engine.cpp's init_common_for_load() "
-            "repeats on every load (it calls common_init() once per process, then sets common_log's prefix "
-            "and timestamps itself and keeps the llama logger that remembers a load's reason).\n"
+            "common_init() in common/common.cpp changed. jllama_engine.cpp's init_common_for_load() never "
+            "calls it: it sets common_log's prefix and timestamps itself on every load, installs its own llama "
+            "logger (the one that remembers a load's reason) and leaves the Windows console's code pages alone "
+            "(TODO WN3), so a statement upstream added does not run in libjllama at all.\n"
             "  found:    ${body}\n  expected: ${expected}\n"
-            "Repeat what upstream added in init_common_for_load(), then update the expected body here. "
-            "See llama/cmake/check-common-init.cmake.")
+            "Decide for each new statement: repeat it in init_common_for_load() or leave it out on purpose "
+            "(and say why there), then update the expected body here. See llama/cmake/check-common-init.cmake.")
     endif()
-    message(STATUS "common_init: its body is what init_common_for_load() repeats")
+    message(STATUS "common_init: its body is what init_common_for_load() repeats or leaves out on purpose")
 endfunction()

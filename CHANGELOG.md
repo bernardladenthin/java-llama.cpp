@@ -1627,10 +1627,14 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   (`SetConsoleOutputCP`, `SetConsoleCP`) -- a property of the console, which outlived the JVM in the terminal it
   ran in, while Java went on writing in the code page it started with. The engine does what `common_init()` does
   for common_log itself and no longer calls it (`CApiConsole.ALoadLeavesTheConsoleCodePagesAsTheyWere`, Windows).
+  The local coding agent's `.mvn/jvm.config`, which pinned the `mvn` JVM's stdout and stderr to UTF-8 to match the
+  switched console, is gone: the JVM's default, the console's code page, is the one that matches now (with
+  `--base-url`, where nothing switched the console, the pin had written UTF-8 into a console of another code page).
 - **A request refused for its grammar leaks no sampler chain** (TODO ME4, `patches/0095`): llama.cpp's
   `common_sampler_init()` made the chain before it parsed the grammar, and a grammar that does not parse, a
   trigger of an unknown type or a prefill the grammar refuses left it allocated, once per refused request (found
-  by LeakSanitizer).
+  by LeakSanitizer). The prefill's refusal also leaked the grammar sampler and failed the request with "Failed to
+  initialize samplers: std::exception"; it names the grammar's reason now.
 - **A quantization, text to speech, the trainer and the importance matrix no longer allocate a logger target per
   call** (TODO ME4): each wrapped the llama logger it found in a new target that is never freed, also when the
   current one already forwarded to that logger, so a process that quantized after every load grew by one per

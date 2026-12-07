@@ -112,13 +112,11 @@ lines: `AiConfig.configure` → `BuiltInAgentRuntime` → `AgentExecutionContext
 (`--base-url` = external server, `--model` = in-process `LlamaModel` + loopback `OpenAiCompatServer`
 with `enableJinja()` and `setLogVerbosity(2)` by default — llama.cpp logs to **stderr**, the console the
 streamed answer shares, so the per-request `slot …` INFO lines would interleave with it; `--log-verbosity <n>`
-/ `--verbose` override — one-shot `--prompt` or a `you>` REPL with `/clear` `/exit`). `.mvn/jvm.config`
-pins `-Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8` for the `mvn exec:java` JVM: on Windows,
-`common_init()` switches the console to UTF-8 (`SetConsoleOutputCP(CP_UTF8)`) after the JVM fixed its
-stdout encoding from the old code page, which turned umlauts/emoji in answers into `�`/`?`. It needs a
-sibling **`.mvn/jvm.config.license`** (the same two SPDX lines as the one next to the root `.mvn/jvm.config`):
-a `jvm.config` takes no comments, so REUSE can only read its metadata from that file, and without it the
-`REUSE Compliance Check` job fails on `main` — which is how it was found, the PR run having been cancelled.
+/ `--verbose` override — one-shot `--prompt` or a `you>` REPL with `/clear` `/exit`). The `mvn` JVM keeps the console's encoding: up to 6.0.x a model load switched the Windows console to UTF-8
+(`common_init()`), and a `.mvn/jvm.config` (with its `.mvn/jvm.config.license` sibling for REUSE) pinned
+`-Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8` to match; the library leaves the console alone now
+(TODO WN3 of the root project), so the pin would only write UTF-8 into a console of another code page,
+as it already did with `--base-url`. `LocalAgentTest.theMavenJvmKeepsTheConsolesEncoding` keeps it out.
 Spotless (palantir) is configured in its own pom; the model-free CI job runs `spotless:check`.
 
 **The REPL layer (commands, approval, status line, rendering).** Eight small classes and one dependency

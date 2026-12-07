@@ -79,7 +79,7 @@ TEST(CommonLogCallback, CallbackReceivesFormattedMessageAndLevel) {
 }
 
 TEST(CommonLogCallback, TextCarriesNoPrefixOrTimestampEvenWhenEnabled) {
-    // common_init() turns both on for every model load; the sink must still get the bare message,
+    // every model load turns both on (as common_init() does); the sink must still get the bare message,
     // because the Java side formats (or JSON-wraps) it itself.
     recorder rec;
     common_log *log = common_log_init();

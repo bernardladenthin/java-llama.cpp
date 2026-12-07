@@ -1796,8 +1796,8 @@ public final class ModelParameters extends CliParameters {
     /**
      * Enable prefix in log messages.
      *
-     * <p>The prefix is on by default (llama.cpp's {@code common_init()} turns it on before the
-     * parse), so this only undoes an earlier {@link #disableLogPrefix()}, which it replaces. The
+     * <p>The prefix is on by default (every load turns it on before the parse, as llama.cpp's
+     * {@code common_init()} does), so this only undoes an earlier {@link #disableLogPrefix()}, which it replaces. The
      * setting is process-wide, like the rest of the log configuration.
      *
      * @return this builder

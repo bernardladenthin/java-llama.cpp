@@ -913,11 +913,12 @@ public class LlamaModelTest {
     }
 
     /**
-     * Every model load runs llama.cpp's {@code common_init()}, which re-points {@code llama_log_set}
-     * at its default callback. The Java logger is a sink behind that callback (patches/0014), so a
+     * A model load used to run llama.cpp's {@code common_init()}, which re-points {@code llama_log_set}
+     * at its default callback; since 2026-12-07 the engine installs its own llama logger, which forwards
+     * to that callback, instead (TODO WN3). The Java logger is a sink behind it (patches/0014), so a
      * logger installed <em>before</em> the load keeps receiving lines through and after it. This
      * pins the ordering every consumer uses: {@code setLogger(…)} first, {@code new LlamaModel(…)}
-     * second. A vocab-only load is enough: it runs the same {@code common_init()} and logs the
+     * second. A vocab-only load is enough: it takes the same path and logs the
      * {@code srv … loading tokenizer} line at INFO.
      */
     @Test

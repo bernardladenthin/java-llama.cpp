@@ -79,7 +79,7 @@ platform at once. Every option below works the same way; only
 
 **1. Get this folder.** To build it yourself instead, clone the repository (or download it
 as a ZIP from GitHub) and work in `llama-atmosphere-agent/`. The folder is self-contained — you can
-copy it anywhere, `.mvn/jvm.config` included:
+copy it anywhere:
 
 ```bash
 git clone --depth 1 https://github.com/bernardladenthin/java-llama.cpp.git
@@ -216,11 +216,12 @@ loads the in-process model with `--log-verbosity 2` (warnings and errors only); 
 brings the INFO lines back and `--verbose` logs everything. With `--base-url` the server is a separate
 process and keeps its own log settings (`-lv` on `llama-server` / `NativeServer`). Two things stay
 true whatever the threshold: the agent's own status lines (`Loading …`, `Endpoint …`) also go to
-stderr, and `2> llama.log` therefore hides both. On Windows, loading a model switches the console to
-UTF-8 (llama.cpp calls `SetConsoleOutputCP(CP_UTF8)`), while the JVM keeps encoding stdout in the
-code page it saw at startup, so umlauts and emoji in the answer would turn into `�` / `?`; the
-project's `.mvn/jvm.config` pins `-Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8` for the `mvn`
-JVM so both sides agree.
+stderr, and `2> llama.log` therefore hides both. On Windows the console keeps its code page: the JVM
+encodes stdout and stderr in the code page it finds at startup, and a model load does not change it
+(up to 6.0.x it switched the console to UTF-8, and this project pinned the `mvn` JVM to UTF-8 to
+match). A character the code page lacks -- an emoji on code page 437 or 850 -- prints as `?`; for every
+character, start the agent from a UTF-8 console (`chcp 65001`, or Windows' "Use Unicode UTF-8 for
+worldwide language support"), which the JVM then picks up by itself.
 
 ### Two consoles: the full one, and `--plain`
 

@@ -47,10 +47,12 @@ import org.junit.jupiter.api.io.TempDir;
 
 /**
  * Model-free guard for {@link LlamaModel#setLogger}: a logger set <em>before</em> a load keeps
- * receiving lines through the load. Every load runs llama.cpp's {@code common_init()}, which
+ * receiving lines through the load. Every load ran llama.cpp's {@code common_init()}, which
  * re-points {@code llama_log_set} at its own default callback, and until patches/0014 that silently
- * dropped a previously set Java logger. The logger is now a sink on {@code common_log}, behind that
- * default callback, so it sees both the server's own {@code srv …} lines and the llama/ggml lines.
+ * dropped a previously set Java logger. The logger is now a sink on {@code common_log}, behind the
+ * llama logger the engine installs (which forwards to that default callback; no load calls
+ * {@code common_init()} since TODO WN3), so it sees both the server's own {@code srv …} lines and the
+ * llama/ggml lines.
  * The load here is made to fail on purpose (a file that is not a GGUF), which needs no model, no GPU
  * and no network and still produces an INFO line from the server and an ERROR line from llama.
  * Skips cleanly when {@code libjllama} is not on the classpath (pure-Java checkout).

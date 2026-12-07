@@ -73,7 +73,7 @@ public class RpcIntegrationTest {
                 is(true));
 
         // The server is gone now, but its device is still in ggml's registry. A load that does not
-        // ask for it must not touch it -- not even at -lv 4, where common_init() queries the memory
+        // ask for it must not touch it -- not even at -lv 4, where common_params_print_info() queries the memory
         // of every registered device (patches/0015 makes that query report 0/0 for a gone server).
         try (LlamaModel local = new LlamaModel(new ModelParameters()
                 .setModel(TestConstants.DRAFT_MODEL_PATH)

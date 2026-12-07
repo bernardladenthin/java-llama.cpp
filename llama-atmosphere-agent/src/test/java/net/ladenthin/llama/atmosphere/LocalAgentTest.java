@@ -443,16 +443,17 @@ class LocalAgentTest {
     }
 
     @Test
-    void mavenJvmConfigPinsAUtf8ConsoleForExecJava() throws Exception {
-        // On Windows llama.cpp's common_init() switches the console to UTF-8 after the JVM fixed its
-        // stdout encoding from the old code page; exec:java runs in Maven's JVM, so the fix has to
-        // live in .mvn/jvm.config (Maven reads it from the project root the user runs mvn in).
+    void theMavenJvmKeepsTheConsolesEncoding() throws Exception {
+        // Until 2026-12-07 a model load switched the Windows console to UTF-8 (llama.cpp's common_init()), and
+        // .mvn/jvm.config pinned the exec:java JVM's stdout and stderr to UTF-8 to match. The library leaves the
+        // console alone now (TODO WN3), so the JVM's own default -- the console's code page -- is the one that
+        // matches; a pin would write UTF-8 bytes into a console of another code page, as it already did with
+        // --base-url, where nothing switched the console.
         Path jvmConfig = Path.of(".mvn", "jvm.config").toAbsolutePath();
-        assertThat("expected " + jvmConfig, Files.exists(jvmConfig), is(true));
-        String content = Files.readString(jvmConfig);
+        String content = Files.exists(jvmConfig) ? Files.readString(jvmConfig) : "";
 
-        assertThat(content, containsString("-Dstdout.encoding=UTF-8"));
-        assertThat(content, containsString("-Dstderr.encoding=UTF-8"));
+        assertThat(content, not(containsString("stdout.encoding")));
+        assertThat(content, not(containsString("stderr.encoding")));
     }
 
     @Test

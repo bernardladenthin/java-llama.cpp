@@ -953,10 +953,11 @@ std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params 
     for (auto &arg : parse_args) {
         parse_argv.push_back(const_cast<char *>(arg.c_str()));
     }
-    // before the parse, as llama_server() calls it: it turns common_log's prefix and timestamps on,
-    // which --no-log-prefix / --no-log-timestamps in the argv turn off again (llama_server_parsed()
-    // does not call it, patches/0006). Not for an attached server: the model's load called it, and a
-    // second call turned on what the model's argv had turned off (llama_server_attach() never calls it).
+    // before the parse, as llama_server() calls common_init(): it turns common_log's prefix and timestamps
+    // on, which --no-log-prefix / --no-log-timestamps in the argv turn off again (llama_server_parsed()
+    // does not call common_init(), patches/0006). Not for an attached server: the model's load set them,
+    // and setting them again turned on what the model's argv had turned off (llama_server_attach() never
+    // does).
     if (!attached) {
         init_common_for_load();
     }

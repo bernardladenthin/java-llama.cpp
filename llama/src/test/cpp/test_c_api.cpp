@@ -22417,6 +22417,47 @@ TEST(CApiStructuredSentencePiece, ASchemaHoldsTheChatAnswerOfAVocabularyThatJoin
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiStructuredSentencePiece, AGenerationPromptTheGrammarRefusesFailsTheRequestAndTheModelGoesOn) {
+    // The other half of the case above: the first piece joins the space prefix with "<|", and no token is "<|"
+    // alone, so patches/0059 has no token to feed the grammar in its place and the grammar is fed
+    // "im_start|>assistant\n", which it refuses. common_sampler_init throws from the catch around that prefill;
+    // patches/0095 frees the grammar sampler there, which the request would leak otherwise, and rethrows the
+    // grammar's own exception, whose message names the reason. This test is the path's only runner: the
+    // message holds in every build, the free only under LeakSanitizer (ASAN_OPTIONS=detect_leaks=1).
+    tiny_model_spec spec;
+    spec.prefix = "jllama-structured-spm-refused";
+    spec.tokenizer = tiny_model_spec::tokenizer_kind::SENTENCEPIECE_BYTES;
+    spec.extra_pieces = {"\xE2\x96\x81<", "\xE2\x96\x81<|"}; // llama.cpp merges a pair only into a piece, so " <" too
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    Owned tokens;
+    ASSERT_EQ(jllama_tokenize_json(model, "<|im_start|>assistant\n", false, true, &tokens.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(json::parse(tokens.str()).at("tokens").at(0).at("piece"), " <|") << tokens.str();
+    for (const char *format : {YES_NO_NESTED, YES_NO_TOP_LEVEL}) {
+        Owned response;
+        const std::string request =
+            std::string(R"({"messages":[{"role":"user","content":"Answer."}],"temperature":0,"max_tokens":8)") +
+            format + "}";
+        EXPECT_NE(jllama_chat_completions(model, request.c_str(), &response.s), JLLAMA_STATUS_OK) << format;
+        // the grammar's reason, not "std::exception": upstream rethrew a sliced copy (`throw e;`)
+        EXPECT_NE(
+            std::string(jllama_last_error()).find("Failed to initialize samplers: Unexpected empty grammar stack"),
+            std::string::npos)
+            << format << ": " << jllama_last_error();
+    }
+    Owned response;
+    ASSERT_EQ(jllama_chat_completions(model, R"({"messages":[{"role":"user","content":"Answer."}],"max_tokens":4})",
+                                      &response.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiServerJsonSchema, TheServersJsonSchemaHoldsAChatAnswerWithoutAFormatOfItsOwn) {
     // b12853 (#31862): --json-schema (ModelParameters.setJsonSchema) holds a chat answer too, through the
     // chat template's own grammar, unless the request names its own response_format, json_schema or
@@ -22858,8 +22899,9 @@ size_t prefixed_lines(const std::filesystem::path &file) {
 TEST(CApiLogFile, TheLogPrefixAndTimestampOptionsOfTheArgvTakeEffect) {
     // common_init() turns common_log's prefix and timestamps on, and the engine called it after the
     // argv was parsed -- so --no-log-prefix / --no-log-timestamps (ModelParameters' log options) had no
-    // effect on the console and the --log-file. llama_server() calls it before its parse; so do the load
-    // and the embedded server now.
+    // effect on the console and the --log-file. llama_server() calls it before its parse; the load and the
+    // embedded server set the prefix and timestamps before theirs (init_common_for_load(), which does not call
+    // common_init() itself since TODO WN3).
     const std::string model = write_tiny_llama_gguf("jllama-c-api-log-format");
     ASSERT_FALSE(model.empty());
     const auto plain = log_file_path("jllama-c-api-log-format-plain");
@@ -26144,8 +26186,8 @@ TEST(CApiLocale, TheNumericLocaleGuardLeaksNothing) {
 TEST(CApiLogFile, AnAttachedServerKeepsTheModelsLogFormat) {
     // An attached server parsed its argv after common_init(), which turns common_log's prefix and
     // timestamps on process-wide: it undid the --no-log-prefix / --no-log-timestamps of the model it
-    // serves. The model's load calls common_init(); the attach does not any more, as llama_server_attach()
-    // never did.
+    // serves. The model's load sets them (init_common_for_load(), what common_init() sets on common_log); the
+    // attach does not any more, as llama_server_attach() never did.
     const std::string model_path = write_tiny_llama_gguf("jllama-c-api-attach-log-format");
     ASSERT_FALSE(model_path.empty());
     const auto log = log_file_path("jllama-c-api-attach-log-format");

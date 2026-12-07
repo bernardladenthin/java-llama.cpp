@@ -769,7 +769,7 @@ TEST(RpcClient, TheEnvironmentsServersAreRegisteredAndAnUnreachableOneIsRefused)
 }
 
 TEST(RpcClient, AGoneServersDeviceReportsNoMemoryInsteadOfAborting) {
-    // common_init() lists the memory of EVERY registered device at -lv 4, and --list-devices does
+    // common_params_print_info() lists the memory of EVERY registered device at -lv 4, and --list-devices does
     // too; a server that stopped after registering must not take the process down there.
     std::string endpoint;
     {
