@@ -533,7 +533,9 @@ public final class NativeServer implements AutoCloseable {
      * runs by default): starts the full native llama.cpp
      * server — WebUI included — forwarding every argument to it verbatim, and blocks until the
      * server exits or the JVM is asked to shut down (Ctrl-C / SIGTERM), stopping the server cleanly
-     * on the way out.
+     * on the way out. On Windows, Ctrl+Break is the JVM's: it prints a thread dump and the server
+     * keeps running, where a standalone llama-server shuts down on it (llama.cpp #32080); stop it
+     * with Ctrl+C.
      *
      * <p>This is the default runnable server. The Java-transport {@link OpenAiCompatServer} remains
      * available via its own {@code main} — run it explicitly with
