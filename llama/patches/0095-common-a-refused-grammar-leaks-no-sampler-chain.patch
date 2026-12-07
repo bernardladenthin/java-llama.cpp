@@ -20,7 +20,8 @@ patch, no leak with it), and CApiStructuredSentencePiece.AGenerationPromptTheGra
 for the prefill's catch: a SentencePiece vocabulary whose first piece of the generation prompt is " <|" with no
 token "<|" makes the response_format grammar refuse the prompt; the error names the grammar's reason ("Unexpected
 empty grammar stack ..."), red in every build without the rethrow, and the grammar sampler is not leaked under
-LeakSanitizer. No CI job runs a sanitizer yet (TODO ME4).
+LeakSanitizer (without the free: 13 KB in 122 allocations from llama_sampler_init_grammar per refused request,
+measured). No CI job runs a sanitizer yet (TODO ME4).
 
 Drop-check: read common_sampler_init() -- the patch goes only when all three hold upstream: the chain is
 created after the grammar sampler (or freed on every throw), the prefill's catch frees the grammar sampler,
