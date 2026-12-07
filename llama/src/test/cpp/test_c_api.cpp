@@ -4811,6 +4811,190 @@ TEST(CApiNormWeights, APostNormWeightActsOnTheOutputOfItsOwnSublayer) {
     }
 }
 
+namespace {
+// One architecture of the generator for the sweep below: its name and a writer of a fresh GGUF.
+struct generated_architecture {
+    std::string name;
+    std::function<std::string()> write;
+};
+
+std::vector<generated_architecture> generated_architectures() {
+    const auto spec = [](tiny_model_spec s) { return [s]() { return write_tiny_llama_gguf(s); }; };
+    tiny_model_spec llama;
+    llama.prefix = "jllama-c-api-every-tensor-llama";
+    tiny_model_spec moe;
+    moe.prefix = "jllama-c-api-every-tensor-moe";
+    moe.n_expert = 4;
+    moe.n_expert_used = 2;
+    return {
+        {"llama", spec(llama)},
+        {"llama_moe", spec(moe)},
+        {"qwen3vl", spec(tiny_model_spec::qwen3vl("jllama-c-api-every-tensor-qwen3vl"))},
+        {"apertus", spec(tiny_model_spec::apertus(0, "jllama-c-api-every-tensor-apertus"))},
+        {"hy_v3", spec(tiny_model_spec::mtp("jllama-c-api-every-tensor-hyv3"))},
+        {"cohere2", spec(tiny_model_spec::swa(16, "jllama-c-api-every-tensor-cohere2"))},
+        {"domyn_edge", spec(tiny_model_spec::domyn_edge(8, "jllama-c-api-every-tensor-domyn"))},
+        {"gemma4", spec(tiny_model_spec::gemma4(8, "jllama-c-api-every-tensor-gemma4"))},
+        {"rwkv7", spec(tiny_model_spec::rwkv7("jllama-c-api-every-tensor-rwkv7"))},
+        {"rwkv6", spec(tiny_model_spec::rwkv6("jllama-c-api-every-tensor-rwkv6"))},
+        {"mamba", spec(tiny_model_spec::recurrent("jllama-c-api-every-tensor-mamba"))},
+        {"qwen3next", spec(tiny_model_spec::qwen3next("jllama-c-api-every-tensor-qwen3next"))},
+        {"qwen35", spec(tiny_model_spec::qwen35("jllama-c-api-every-tensor-qwen35", 1))},
+        {"zaya1", spec(tiny_model_spec::zaya1("jllama-c-api-every-tensor-zaya1"))},
+        {"minicpm5_moe", spec(tiny_model_spec::minicpm5_moe("jllama-c-api-every-tensor-minicpm5"))},
+        {"ergo", spec(tiny_model_spec::ergo(8, "jllama-c-api-every-tensor-ergo"))},
+        {"inkling2", []() { return write_tiny_inkling2_gguf("jllama-c-api-every-tensor-inkling2"); }},
+    };
+}
+
+// The tensors of a generated GGUF in file order, with whether they are F32 (the ones the sweep perturbs).
+std::vector<std::pair<std::string, bool>> tensor_names(const std::string &path) {
+    std::vector<std::pair<std::string, bool>> names;
+    gguf_init_params params = {true, nullptr};
+    gguf_context *ctx = gguf_init_from_file(path.c_str(), params);
+    if (ctx == nullptr) {
+        return names;
+    }
+    for (int64_t i = 0; i < gguf_get_n_tensors(ctx); ++i) {
+        names.emplace_back(gguf_get_tensor_name(ctx, i), gguf_get_tensor_type(ctx, i) == GGML_TYPE_F32);
+    }
+    gguf_free(ctx);
+    return names;
+}
+} // namespace
+
+namespace {
+// One perturbation of the sweep below, from the mildest: noise of the tensor's own root mean square (at least 0.1)
+// added to each value (0), ten times that (1), the values reversed and the noise added (2), a hundred times the
+// noise (3), every value NaN (4) -- a NaN goes through every product, also one by zero, so a tensor that is read at
+// all changes the answer then.
+void perturb_tensor(ggml_tensor *t, int strength) {
+    auto *values = static_cast<float *>(t->data);
+    const int64_t n = ggml_nelements(t);
+    if (strength == 4) {
+        std::fill(values, values + n, std::numeric_limits<float>::quiet_NaN());
+        return;
+    }
+    if (strength == 2) {
+        std::reverse(values, values + n);
+    }
+    double square = 0.0;
+    for (int64_t j = 0; j < n; ++j) {
+        square += static_cast<double>(values[j]) * values[j];
+    }
+    const float rms = std::max(0.1f, static_cast<float>(std::sqrt(square / static_cast<double>(n))));
+    const float scale = strength == 1 ? 10.0f : strength == 3 ? 100.0f : 1.0f;
+    std::mt19937 rng(static_cast<unsigned>(std::hash<std::string>()(ggml_get_name(t))) +
+                     static_cast<unsigned>(strength));
+    std::normal_distribution<float> noise(0.0f, scale * rms);
+    for (int64_t j = 0; j < n; ++j) {
+        values[j] += noise(rng);
+    }
+}
+} // namespace
+
+class CApiEveryTensor : public ::testing::TestWithParam<std::string> {};
+
+TEST_P(CApiEveryTensor, ChangesTheAnswerWhenItChanges) {
+    // TODO GN1, the other tensors and architectures: a tensor llama.cpp loads and a graph never reads -- a norm
+    // weight of ones, a bias of zeros, a weight the generator wrote but the graph replaced with another -- is
+    // invisible to every test that only asks whether the model answers. Every tensor of the generated file is
+    // perturbed on its own, more strongly until the answer changes (perturb_tensor; a router that picks one expert
+    // is read through its choice only, which a small noise may leave as it was), last with NaN, which any read
+    // carries into the answer -- and the greedy answer must change. The tensors a graph does not
+    // read for this answer by design are named, by name or by the prefix of their layer, with the reason.
+    const std::string mtp =
+        "the MTP block, which drafts (--spec-type draft-mtp); the answer of the model does not read it";
+    const std::map<std::string, std::vector<std::pair<std::string, std::string>>> by_design = {
+        {"hy_v3", {{"blk.2.", mtp}}},
+        {"qwen35", {{"blk.2.", mtp}}},
+        {"rwkv7",
+         {{"blk.0.time_mix_v0.weight", "the first layer's value is v_first itself; RWKV7 mixes it in from layer 1 on "
+                                       "(llama.cpp loads layer 0's as 'actually not used')"},
+          {"blk.0.time_mix_v1.weight", "as time_mix_v0 of layer 0"},
+          {"blk.0.time_mix_v2.weight", "as time_mix_v0 of layer 0"}}},
+    };
+    std::vector<generated_architecture> all = generated_architectures();
+    const auto found =
+        std::find_if(all.begin(), all.end(), [](const generated_architecture &a) { return a.name == GetParam(); });
+    ASSERT_NE(found, all.end());
+    const std::string path = found->write();
+    ASSERT_FALSE(path.empty());
+    const auto answer = [](const std::string &file) {
+        jllama_model *model = load_tiny(file, {});
+        EXPECT_NE(model, nullptr) << jllama_last_error();
+        if (model == nullptr) {
+            return json();
+        }
+        json a = greedy_completion(model, 8);
+        jllama_model_free(model);
+        return a.contains("completion_probabilities") ? a.at("completion_probabilities") : json();
+    };
+    const json reference = answer(path);
+    ASSERT_FALSE(reference.is_null());
+    const std::vector<std::pair<std::string, std::string>> none;
+    const auto &exceptions = by_design.count(GetParam()) != 0 ? by_design.at(GetParam()) : none;
+    const auto excepted = [&exceptions](const std::string &tensor) -> const std::string * {
+        for (const auto &e : exceptions) {
+            const bool prefix = !e.first.empty() && e.first.back() == '.';
+            if (prefix ? tensor.rfind(e.first, 0) == 0 : tensor == e.first) {
+                return &e.second;
+            }
+        }
+        return nullptr;
+    };
+    const auto perturbed_copy = [&path](const std::string &tensor, int strength) {
+        return with_tensors_rewritten(path, "jllama-c-api-every-tensor-" + GetParam(),
+                                      [&tensor, strength](const std::string &name, ggml_tensor *t) {
+                                          if (name == tensor) {
+                                              perturb_tensor(t, strength);
+                                          }
+                                      });
+    };
+    std::vector<std::string> unread;
+    std::vector<std::string> not_f32;
+    for (const auto &named : tensor_names(path)) {
+        const std::string &tensor = named.first;
+        if (!named.second) {
+            not_f32.push_back(tensor);
+            continue;
+        }
+        bool changes = false;
+        for (int strength = 0; strength < 5 && !changes; ++strength) {
+            const std::string perturbed = perturbed_copy(tensor, strength);
+            ASSERT_FALSE(perturbed.empty());
+            changes = answer(perturbed) != reference;
+            std::error_code ec;
+            std::filesystem::remove(perturbed, ec);
+        }
+        const std::string *reason = excepted(tensor);
+        if (!changes && reason == nullptr) {
+            unread.push_back(tensor);
+        }
+        if (changes && reason != nullptr) {
+            ADD_FAILURE() << tensor << " is named as not read by design (" << *reason << "), and it changed the answer";
+        }
+    }
+    std::string list;
+    for (const std::string &t : unread) {
+        list += "\n  " + t;
+    }
+    EXPECT_TRUE(unread.empty()) << "tensors whose change changes nothing:" << list;
+    std::string types;
+    for (const std::string &t : not_f32) {
+        types += " " + t;
+    }
+    EXPECT_TRUE(not_f32.empty()) << "tensors the sweep cannot perturb (not F32):" << types;
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+INSTANTIATE_TEST_SUITE_P(Architectures, CApiEveryTensor,
+                         ::testing::Values("llama", "llama_moe", "qwen3vl", "apertus", "hy_v3", "cohere2", "domyn_edge",
+                                           "gemma4", "rwkv7", "rwkv6", "mamba", "qwen3next", "qwen35", "zaya1",
+                                           "minicpm5_moe", "ergo", "inkling2"),
+                         [](const ::testing::TestParamInfo<std::string> &info) { return info.param; });
+
 TEST(CApiWeightScales, AScaleTensorIsTheSameModelAsTheScaledWeights) {
     // The per-tensor weight scales of NVFP4 and FP8 checkpoints: llama.cpp loads a <matrix>.scale for
     // every architecture in one generic pass and multiplies the product of its matrix by it -- but
