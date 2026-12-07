@@ -4191,6 +4191,143 @@ void expect_weight_scales_applied(tiny_model_spec spec) {
 
 } // namespace
 
+namespace {
+// The generator's llama model (every norm weight one) with pre-norm weights of 1 + N(0, 0.5) each: attn_norm,
+// ffn_norm and output_norm. Without `fold` the norms carry them; with `fold` the norms stay ones and each
+// weight is multiplied into the input columns of the matrices after it -- attn_norm into attn_q, attn_k and
+// attn_v, ffn_norm into ffn_gate and ffn_up, output_norm into output --, which is the same model, since a
+// norm weight scales the input of those matrices channel by channel. `swapped` folds attn_norm into the
+// feed-forward and ffn_norm into the attention: another model.
+std::string with_pre_norm_weights(const std::string &src, const std::string &prefix, bool fold, bool swapped) {
+    ggml_context *data = nullptr;
+    gguf_init_params params = {false, &data};
+    gguf_context *in = gguf_init_from_file(src.c_str(), params);
+    if (in == nullptr) {
+        return std::string();
+    }
+    const auto is_norm = [](const std::string &name) {
+        return name == "output_norm.weight" ||
+               (name.rfind("blk.", 0) == 0 && (name.find(".attn_norm.weight") != std::string::npos ||
+                                               name.find(".ffn_norm.weight") != std::string::npos));
+    };
+    std::mt19937 rng(17);
+    std::normal_distribution<float> dist(1.0f, 0.5f);
+    std::map<std::string, std::vector<float>> weights;
+    for (int64_t i = 0; i < gguf_get_n_tensors(in); ++i) {
+        const std::string name = gguf_get_tensor_name(in, i);
+        if (is_norm(name)) {
+            std::vector<float> &w = weights[name];
+            w.resize(static_cast<size_t>(ggml_nelements(ggml_get_tensor(data, name.c_str()))));
+            for (float &x : w) {
+                x = dist(rng);
+            }
+        }
+    }
+    // the norm whose weight the matrix's input columns take, or none
+    const auto norm_of = [&](const std::string &name) -> std::string {
+        if (name == "output.weight") {
+            return "output_norm.weight";
+        }
+        const size_t dot = name.find('.', 4);
+        if (name.rfind("blk.", 0) != 0 || dot == std::string::npos) {
+            return std::string();
+        }
+        const std::string layer = name.substr(0, dot + 1);
+        const std::string rest = name.substr(dot + 1);
+        const bool attention = rest == "attn_q.weight" || rest == "attn_k.weight" || rest == "attn_v.weight";
+        const bool feed_forward = rest == "ffn_gate.weight" || rest == "ffn_up.weight";
+        if (!attention && !feed_forward) {
+            return std::string();
+        }
+        return layer + (attention != swapped ? "attn_norm.weight" : "ffn_norm.weight");
+    };
+    gguf_context *out = gguf_init_empty();
+    gguf_set_kv(out, in);
+    for (int64_t i = 0; i < gguf_get_n_tensors(in); ++i) {
+        const std::string name = gguf_get_tensor_name(in, i);
+        ggml_tensor *t = ggml_get_tensor(data, name.c_str());
+        auto *values = static_cast<float *>(t->data);
+        if (is_norm(name) && !fold) {
+            std::copy(weights[name].begin(), weights[name].end(), values);
+        }
+        const std::string norm = fold ? norm_of(name) : std::string();
+        if (!norm.empty()) {
+            const std::vector<float> &w = weights.at(norm);
+            for (int64_t row = 0; row < ggml_nrows(t); ++row) {
+                for (int64_t j = 0; j < t->ne[0]; ++j) {
+                    values[row * t->ne[0] + j] *= w[static_cast<size_t>(j)];
+                }
+            }
+        }
+        gguf_add_tensor(out, t);
+    }
+    static std::atomic<int> counter{0};
+    const std::string path =
+        (std::filesystem::temp_directory_path() /
+         (prefix + "-" + std::to_string(std::random_device{}()) + "-" + std::to_string(counter++) + ".gguf"))
+            .string();
+    const bool ok = gguf_write_to_file(out, path.c_str(), false);
+    gguf_free(out);
+    gguf_free(in);
+    ggml_free(data);
+    return ok ? path : std::string();
+}
+
+// The largest difference of the two best logprobs over the steps of two greedy answers, up to the first step
+// whose tokens differ.
+double largest_logprob_difference(const json &a, const json &b) {
+    const json &x = a.at("completion_probabilities");
+    const json &y = b.at("completion_probabilities");
+    double largest = 0.0;
+    for (size_t step = 0; step < x.size() && step < y.size(); ++step) {
+        const json &tx = x[step].at("top_logprobs");
+        const json &ty = y[step].at("top_logprobs");
+        for (size_t i = 0; i < 2 && i < tx.size() && i < ty.size(); ++i) {
+            largest =
+                std::max(largest, std::fabs(tx[i].at("logprob").get<double>() - ty[i].at("logprob").get<double>()));
+        }
+        if (x[step].at("id") != y[step].at("id")) {
+            break;
+        }
+    }
+    return largest;
+}
+} // namespace
+
+TEST(CApiNormWeights, APreNormWeightScalesTheInputOfTheMatricesAfterIt) {
+    // TODO GN1: every norm weight the generator writes is one, so a norm weight read for the wrong place --
+    // ffn_norm before the attention, output_norm skipped -- computed what the right one computes. Here the
+    // llama model's pre-norm weights are 1 + N(0, 0.5), and the same weights folded into the input columns of
+    // the matrices after each norm answer the same; folded into the other sublayer's matrices they do not.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-norm-weights");
+    ASSERT_FALSE(path.empty());
+    const std::string noisy = with_pre_norm_weights(path, "jllama-c-api-norm-weights-noisy", false, false);
+    const std::string folded = with_pre_norm_weights(path, "jllama-c-api-norm-weights-folded", true, false);
+    const std::string swapped = with_pre_norm_weights(path, "jllama-c-api-norm-weights-swapped", true, true);
+    ASSERT_FALSE(noisy.empty());
+    ASSERT_FALSE(folded.empty());
+    ASSERT_FALSE(swapped.empty());
+    std::map<std::string, json> answers;
+    for (const std::string &file : {path, noisy, folded, swapped}) {
+        jllama_model *model = load_tiny(file, {});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        answers[file] = greedy_completion(model, 16);
+        jllama_model_free(model);
+    }
+    EXPECT_GT(largest_logprob_difference(answers[path], answers[noisy]), 1e-3)
+        << "the norm weights change nothing: the test cannot see where they act";
+    {
+        SCOPED_TRACE("folded into the matrices after each norm");
+        expect_same_greedy_answer(answers[noisy], answers[folded]);
+    }
+    EXPECT_GT(largest_logprob_difference(answers[noisy], answers[swapped]), 1e-3)
+        << "folded into the other sublayer's matrices, the weights compute the same";
+    std::error_code ec;
+    for (const std::string &file : {path, noisy, folded, swapped}) {
+        std::filesystem::remove(file, ec);
+    }
+}
+
 TEST(CApiWeightScales, AScaleTensorIsTheSameModelAsTheScaledWeights) {
     // The per-tensor weight scales of NVFP4 and FP8 checkpoints: llama.cpp loads a <matrix>.scale for
     // every architecture in one generic pass and multiplies the product of its matrix by it -- but
@@ -4293,26 +4430,6 @@ std::string with_every_value_head_its_own_key_head(const std::string &src, const
     ggml_free(ctx);
     ggml_free(data);
     return ok ? path : std::string();
-}
-
-// The largest difference of the two best logprobs over the steps of two greedy answers, up to the first step
-// whose tokens differ.
-double largest_logprob_difference(const json &a, const json &b) {
-    const json &x = a.at("completion_probabilities");
-    const json &y = b.at("completion_probabilities");
-    double largest = 0.0;
-    for (size_t step = 0; step < x.size() && step < y.size(); ++step) {
-        const json &tx = x[step].at("top_logprobs");
-        const json &ty = y[step].at("top_logprobs");
-        for (size_t i = 0; i < 2 && i < tx.size() && i < ty.size(); ++i) {
-            largest =
-                std::max(largest, std::fabs(tx[i].at("logprob").get<double>() - ty[i].at("logprob").get<double>()));
-        }
-        if (x[step].at("id") != y[step].at("id")) {
-            break;
-        }
-    }
-    return largest;
 }
 
 void expect_key_heads_paired_with_value_heads(const tiny_model_spec &spec, bool interleaved) {
