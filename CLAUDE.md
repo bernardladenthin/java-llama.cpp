@@ -627,7 +627,11 @@ address-space-limit cases of `CApiTrainer` (ASan reserves terabytes of shadow me
 `CApiTemplate.AChatTemplateMayUseTheJinjaOfB12431` (a reference cycle of llama.cpp's jinja closures for
 a template that keeps `caller` past its call block, which no real template does; TODO ME4). A new leak
 in a test or in the library is a failure, not a suppression: the measured findings of the first run
-(the engine's logger targets, `patches/0095`) were fixed, not suppressed.
+(the engine's logger targets, `patches/0095`) were fixed, not suppressed. The router test's workers (`jllama_server_main`,
+sanitized builds too, which inherit the options) write their reports into a directory of the test
+(`log_path`), which the test reads at its end, and the instance worker's exit code is read from `GET
+/models`: a leak in a worker reached the router's log only, as the router keeps no exit code of a
+download worker (review of 2026-12-07, red with a leak planted in `jllama_server_main`).
 
 **Consequence for a new job:** if the configuration you ship can build `jllama_test`, run `ctest`
 in the same job. If it cannot, add a `test-cpp-<platform>` job that builds the default static

@@ -351,7 +351,8 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `test-cpp-linux-x86_64-asan` builds the static test build, llama.cpp included, with `-fsanitize=address`
   and runs `ctest` with leak detection; a memory error or a leak fails it. ggml-rpc's two process-lifetime
   caches are suppressed (`.github/lsan-suppressions.txt`), the five address-space-limit cases of the trainer
-  and one template case with a known reference cycle of llama.cpp's jinja closures are left out.
+  and one template case with a known reference cycle of llama.cpp's jinja closures are left out. The router
+  test's worker processes report into files the test reads, so a leak in a worker fails it too.
 - **An edited patch rebuilds an existing build directory** (TODO CM2): `llama/patches/*` is a configure
   dependency, and the applier puts a llama.cpp tree it patched back to its commit and applies the current
   set when the patch set changed -- only when the tree's fingerprint proves it holds exactly the stamped

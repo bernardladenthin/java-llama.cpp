@@ -146,6 +146,20 @@ class at_scope_exit {
     std::function<void()> cleanup_;
 };
 
+} // namespace
+
+// An AddressSanitizer build of the tests (the test-cpp-linux-x86_64-asan job): GCC says so with __SANITIZE_ADDRESS__,
+// clang with __has_feature.
+#if defined(__SANITIZE_ADDRESS__)
+#define JLLAMA_TEST_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define JLLAMA_TEST_ASAN 1
+#endif
+#endif
+
+namespace {
+
 // The child of a "threadsafe" death test is this program started again (--gtest_internal_run_death_test): it
 // runs the test from its start, so the files the test wrote before EXPECT_EXIT are its own, and std::_Exit
 // skips their cleanup -- each such child left its copies in the temporary directory (TODO GN6). Removes the
@@ -169,6 +183,15 @@ void in_a_process_of_its_own(void (*body)()) {
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
     const auto child = [body]() {
         body();
+        // a death-test child prints no failure of its own: the parent shows its stderr, so they go there
+        const ::testing::TestResult *result = ::testing::UnitTest::GetInstance()->current_test_info()->result();
+        for (int i = 0; i < result->total_part_count(); ++i) {
+            const ::testing::TestPartResult &part = result->GetTestPartResult(i);
+            if (part.failed()) {
+                std::fprintf(stderr, "%s:%d: %s\n", part.file_name() != nullptr ? part.file_name() : "?",
+                             part.line_number(), part.summary());
+            }
+        }
         std::fprintf(stderr, "failed: %d\n", ::testing::Test::HasFailure() ? 1 : 0);
         std::fflush(stderr);
         exit_death_test_child(0, {});
@@ -26870,6 +26893,16 @@ static void router_downloads_a_model_with_a_worker_over_the_c_api() {
     const scoped_env model_endpoint("MODEL_ENDPOINT", endpoint.c_str());
     const scoped_env hf_home("HF_HOME", cache.string().c_str());
     const scoped_env llama_cache("LLAMA_CACHE", cache.string().c_str());
+#ifdef JLLAMA_TEST_ASAN
+    // Under AddressSanitizer the workers are sanitized builds too, and a report of theirs reached the router's log
+    // only: the router keeps no exit code of a download worker. Their reports go to files the test reads at its end.
+    const std::filesystem::path worker_reports = fresh_dir("jllama-c-api-router-download-asan");
+    const char *inherited_options = std::getenv("ASAN_OPTIONS");
+    const std::string asan_options = std::string(inherited_options != nullptr ? inherited_options : "") +
+                                     (inherited_options != nullptr && *inherited_options != '\0' ? ":" : "") +
+                                     "log_path=" + (worker_reports / "worker").string();
+    const scoped_env asan("ASAN_OPTIONS", asan_options.c_str());
+#endif
     const char *worker[] = {JLLAMA_SERVER_MAIN};
     ASSERT_EQ(jllama_server_set_worker_argv(1, worker), JLLAMA_STATUS_OK) << jllama_last_error();
     struct ResetWorker {
@@ -26895,7 +26928,8 @@ static void router_downloads_a_model_with_a_worker_over_the_c_api() {
     httplib::Client client("127.0.0.1", port);
     client.set_read_timeout(std::chrono::seconds(60));
     std::string last_listing;
-    std::string listed_id; // the id the router lists the repository's model under (it adds the file's tag)
+    std::string listed_id;      // the id the router lists the repository's model under (it adds the file's tag)
+    bool worker_failed = false; // the router lists an instance worker that ended with an exit code but 0 as failed
     // the status of the repository's entry in GET /models, "" while it is not listed
     const auto status_of = [&]() {
         const auto res = client.Get("/models");
@@ -26909,6 +26943,7 @@ static void router_downloads_a_model_with_a_worker_over_the_c_api() {
             if (id.rfind("jllama/tiny", 0) == 0) {
                 listed_id = id;
                 const json &status = m.at("status");
+                worker_failed = status.is_object() && status.value("failed", false);
                 return status.is_object() ? status.value("value", std::string()) : status.get<std::string>();
             }
         }
@@ -26953,6 +26988,7 @@ static void router_downloads_a_model_with_a_worker_over_the_c_api() {
     ASSERT_TRUE(unloaded);
     ASSERT_EQ(unloaded->status, 200) << unloaded->body;
     ASSERT_EQ(wait_for({"unloaded"}), "unloaded") << last_listing;
+    EXPECT_FALSE(worker_failed) << "the instance worker ended with an exit code: " << last_listing;
     const auto deleted = client.Delete("/models?model=" + listed_id);
     ASSERT_TRUE(deleted);
     EXPECT_EQ(deleted->status, 200) << deleted->body;
@@ -26962,6 +26998,17 @@ static void router_downloads_a_model_with_a_worker_over_the_c_api() {
         gguf_left = gguf_left || entry.path().extension() == ".gguf";
     }
     EXPECT_FALSE(gguf_left) << "DELETE /models left the model's file in the cache";
+#ifdef JLLAMA_TEST_ASAN
+    jllama_server_stop(server); // waits for the workers, so every report is written
+    server = nullptr;
+    for (const auto &entry : std::filesystem::directory_iterator(worker_reports)) {
+        std::ifstream in(entry.path(), std::ios::binary);
+        ADD_FAILURE() << "a worker's sanitizer report " << entry.path().filename().string() << ":\n"
+                      << std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    std::error_code removed;
+    std::filesystem::remove_all(worker_reports, removed);
+#endif
 }
 
 TEST(CApiServer, ARouterDownloadsAModelWithAWorkerOverTheCApiAndServesIt) {
