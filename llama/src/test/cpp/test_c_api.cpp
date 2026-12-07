@@ -12841,6 +12841,55 @@ class CApiZonos3 : public ::testing::Test {
     }
 };
 
+TEST_F(CApiZonos3, AModelLoadedWithItsSpeechProjectorRefusesCompletionsAsUpstreamDoes) {
+    // A backbone loaded with a projector that generates speech and does not chat (mtmd's capability "chat"
+    // false) is no completion model: llama-server answers its completion and chat routes with 501 ("this
+    // server does not support chat/completions"). The engine's paths generated with it (TODO CT1); a
+    // backbone without an LM head of its own would hand the sampler no logits. They are refused now, the
+    // model answers what it supports (the meta, tokenization).
+    jllama_model *model = load_tiny(model_path(), {"--mmproj", mmproj_path()});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    Owned meta;
+    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    const json capabilities = json::parse(meta.str()).at("capabilities");
+    ASSERT_EQ(capabilities.at("chat").dump(), "false") << meta.str();
+    ASSERT_EQ(capabilities.at("audio_gen").dump(), "true") << meta.str();
+    const auto refused = [](jllama_status status, const char *what) {
+        EXPECT_EQ(status, JLLAMA_STATUS_ERROR) << what;
+        EXPECT_NE(std::string(jllama_last_error()).find("does not support chat/completions"), std::string::npos)
+            << what << ": " << jllama_last_error();
+    };
+    {
+        Owned out;
+        refused(jllama_completions(model, R"({"prompt":"Hi","n_predict":4})", &out.s), "completion");
+        EXPECT_EQ(out.s, nullptr);
+    }
+    {
+        Owned out;
+        refused(
+            jllama_chat_completions(model, R"({"messages":[{"role":"user","content":"Hi"}],"max_tokens":4})", &out.s),
+            "chat");
+    }
+    {
+        Owned out;
+        refused(jllama_completions_oai(model, R"({"prompt":"Hi","max_tokens":4})", &out.s), "OpenAI completion");
+    }
+    int task = 7;
+    refused(jllama_completions_stream_request(model, R"({"prompt":"Hi","n_predict":4})", &task), "stream");
+    EXPECT_EQ(task, -1);
+    task = 7;
+    refused(jllama_chat_completions_stream_request(
+                model, R"({"messages":[{"role":"user","content":"Hi"}],"max_tokens":4})", &task),
+            "chat stream");
+    EXPECT_EQ(task, -1);
+    // what it supports still answers
+    int *tokens = nullptr;
+    size_t count = 0;
+    EXPECT_EQ(jllama_tokenize(model, "Hi", false, &tokens, &count), JLLAMA_STATUS_OK) << jllama_last_error();
+    jllama_tokens_free(tokens);
+    jllama_model_free(model);
+}
+
 TEST_F(CApiZonos3, ItsVoiceIsListedAndItClonesNone) {
     char **names = nullptr;
     size_t count = 0;

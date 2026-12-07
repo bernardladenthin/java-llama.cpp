@@ -1557,6 +1557,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A model that does not chat refuses completions** as llama-server does (501 there): a backbone loaded
+  with a projector that generates speech and nothing else (mtmd's capability `chat` false, e.g. a ZONOS3
+  pair through `--mmproj`) generated through every completion, chat and infill path of the C API, JNI and
+  FFM, from whatever the backbone handed the sampler. Those paths are `JLLAMA_STATUS_ERROR` /
+  `LlamaException` now ("does not support chat/completions"); the meta and tokenization still answer
+  (TODO CT1). `CApiZonos3.AModelLoadedWithItsSpeechProjectorRefusesCompletionsAsUpstreamDoes`.
 - **The `/props` of an attached `NativeServer`** (`patches/0084`) describe its own frontend:
   `cors_proxy_enabled` is false (attach mode answers `/cors-proxy` with 403; it reported the model's
   `--ui-mcp-proxy`), and `--no-ui`, `--ui-agent` and `--ui-config` of the attach argv reach `ui`,

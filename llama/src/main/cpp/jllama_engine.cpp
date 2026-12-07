@@ -1543,12 +1543,26 @@ static std::shared_ptr<const common_chat_session> media_session(const std::vecto
     return raw_chat.session;
 }
 
+// llama-server answers its completion and chat routes with 501 for a model that does not chat: a backbone
+// whose projector generates speech and nothing else (mtmd's capability "chat" false). The engine's paths
+// generated with it, from whatever the backbone gives the sampler -- a backbone without an LM head of its
+// own gives it no logits (TODO CT1).
+namespace {
+void require_chat_capability(const server_context_meta &meta) {
+    if (!meta.has_cap_chat) {
+        throw std::runtime_error(
+            "this model does not support chat/completions: its projector generates audio and does not chat");
+    }
+}
+} // namespace
+
 std::vector<server_task_result_ptr> blocking_completion(jllama_context *jctx, const json &data,
                                                         server_task_type task_type, task_response_type res_type,
                                                         std::vector<raw_buffer> files,
                                                         const common_chat_session &session,
                                                         const raw_chat_sampling &raw_chat) {
     auto meta = wake_and_get_meta(jctx);
+    require_chat_capability(meta);
     auto rd = jctx->server.get_response_reader();
     server_task task(task_type);
     task.id = rd.get_new_id();
@@ -1582,6 +1596,7 @@ int streaming_request(jllama_context *jctx, const json &data, server_task_type t
         throw jllama_interrupted("inference interrupted by close()");
     }
     auto meta = wake_and_get_meta(jctx);
+    require_chat_capability(meta);
     auto rd = std::make_shared<server_response_reader>(jctx->server.get_response_reader());
     const int tid = rd->get_new_id();
     try {
