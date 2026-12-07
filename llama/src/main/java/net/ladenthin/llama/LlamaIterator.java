@@ -88,7 +88,8 @@ public final class LlamaIterator implements Iterator<LlamaOutput>, AutoCloseable
             if (!hasNext) {
                 // cancel() released the task on another thread while this call waited for its result,
                 // which ends the receive (TODO O3): the iterator is at its end
-                NoSuchElementException end = new NoSuchElementException("the iterator was cancelled");
+                NoSuchElementException end =
+                        new NoSuchElementException("the iterator of task " + taskId + " was cancelled");
                 end.initCause(e);
                 throw end;
             }

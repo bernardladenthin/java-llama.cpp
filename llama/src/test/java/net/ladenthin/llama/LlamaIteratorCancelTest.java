@@ -39,6 +39,7 @@ public class LlamaIteratorCancelTest {
         volatile boolean holdReceive;
         /** Whether a held receive fails as the native one does when its task is released meanwhile. */
         volatile boolean releasedReceiveFails;
+
         volatile String[] results = {CHUNK};
         private final AtomicInteger received = new AtomicInteger();
 
@@ -62,7 +63,8 @@ public class LlamaIteratorCancelTest {
                     Thread.currentThread().interrupt();
                 }
                 if (releasedReceiveFails && cancels.get() > 0) {
-                    throw new LlamaException("task " + taskId + " was released by another thread while it was received");
+                    throw new LlamaException(
+                            "task " + taskId + " was released by another thread while it was received");
                 }
             }
             String[] localResults = results;
@@ -109,14 +111,17 @@ public class LlamaIteratorCancelTest {
         source.holdReceive = true;
         source.releasedReceiveFails = true;
         LlamaIterator iterator = new LlamaIterator(source, new InferenceParameters("hello"), false);
-        java.util.concurrent.atomic.AtomicReference<Throwable> thrown = new java.util.concurrent.atomic.AtomicReference<>();
-        Thread consumer = new Thread(() -> {
-            try {
-                iterator.next();
-            } catch (Throwable e) {
-                thrown.set(e);
-            }
-        }, "consumer");
+        java.util.concurrent.atomic.AtomicReference<Throwable> thrown =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        Thread consumer = new Thread(
+                () -> {
+                    try {
+                        iterator.next();
+                    } catch (Throwable e) {
+                        thrown.set(e);
+                    }
+                },
+                "consumer");
         consumer.start();
         assertThat(source.receiveEntered.await(WAIT_SECONDS, TimeUnit.SECONDS), is(true));
 
