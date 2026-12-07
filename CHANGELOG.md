@@ -1571,6 +1571,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **s390x: wire audio and base64 embeddings are little-endian** (`patches/0090`, TODO X2-2): llama.cpp's
+  server wrote base64 embeddings, PCM16 (realtime audio, `/tts` `pcm16`), `/tts` float32 `pcm` and mtmd's WAV
+  output (header and samples) in host order and read realtime PCM16 input the same way, so the s390x jar
+  sent and read all of them byte-swapped. They are little-endian on every host now; nothing changes on the
+  other platforms.
 - **Out-of-memory paths of the C API release what they hold** (TODO ME5): `jllama_tts_voices` and
   `jllama_rpc_server_devices` freed nothing when a name could not be copied part way; a load with a video
   decoder owed the host's `release` and lost it when its wrapper could not be allocated; a stream the

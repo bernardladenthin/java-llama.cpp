@@ -27,6 +27,7 @@
 
 // Pull in all utils.hpp definitions.  No JNI headers needed.
 #include "utils.hpp"
+#include "base64.hpp"
 
 #include "k2_horizon_template.hpp"
 
@@ -949,6 +950,24 @@ TEST(FormatEmbeddingsResponse, Base64Format_EncodingFormatField) {
     EXPECT_EQ(elem.at("encoding_format").get<std::string>(), "base64");
     // embedding value should be a string (base64), not an array
     EXPECT_TRUE(elem.at("embedding").is_string());
+}
+
+// The bytes of a base64 embedding are OpenAI's: little-endian float32, on every host (TODO X2-2: a memcpy
+// sent big-endian floats from the s390x jar). 1.0f is 0x3F800000, -2.0f 0xC0000000.
+TEST(FormatEmbeddingsResponse, Base64Format_IsLittleEndianFloat32OnEveryHost) {
+    const json embeddings = json::array({make_embedding_elem({1.0f, -2.0f})});
+    const json res = format_embeddings_response_oaicompat(json::object(), "m", embeddings, /*use_base64=*/true);
+    const std::string bytes = base64::decode(res.at("data")[0].at("embedding").get<std::string>());
+    const std::string expected("\x00\x00\x80\x3F\x00\x00\x00\xC0", 8);
+    EXPECT_EQ(bytes, expected);
+}
+
+// PCM16 on the wire (realtime audio, /tts pcm16) is little-endian on every host (TODO X2-2).
+TEST(PcmF32ToS16, IsLittleEndianOnEveryHost) {
+    const float samples[] = {0.5f, -0.5f, 1.0f, -2.0f};
+    // 0.5 -> 16384 = 0x4000, -0.5 -> -16384 = 0xC000, 1 -> 32767 = 0x7FFF, -2 clamped -> -32767 = 0x8001
+    const std::string expected("\x00\x40\x00\xC0\xFF\x7F\x01\x80", 8);
+    EXPECT_EQ(pcm_f32_to_s16(samples, 4), expected);
 }
 
 // ============================================================

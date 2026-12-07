@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**77 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**78 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -99,6 +99,7 @@ match a binary to this page.
 | 0087 | [`0087-server-a-tts-speaker-reference-is-audio-and-leaves-no-decoder-behind.patch`](#0087-server-a-tts-speaker-reference-is-audio-and-leaves-no-decoder-behindpatch) | server : a /tts speaker reference is audio and leaves no decoder behind | 1 | 2 |
 | 0088 | [`0088-server-a-continued-message-with-media-is-refused-by-its-cause.patch`](#0088-server-a-continued-message-with-media-is-refused-by-its-causepatch) | server : a continued message with media is refused by its cause | 1 | 1 |
 | 0089 | [`0089-server-a-models-sse-stream-can-pause-after-every-chunk-for-tests.patch`](#0089-server-a-models-sse-stream-can-pause-after-every-chunk-for-testspatch) | server : a /models/sse stream can pause after every chunk, for tests | 2 | 4 |
+| 0090 | [`0090-server-wire-audio-and-base64-embeddings-are-little-endian-on-every-host.patch`](#0090-server-wire-audio-and-base64-embeddings-are-little-endian-on-every-hostpatch) | server : wire audio and base64 embeddings are little-endian on every host | 5 | 8 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -3231,4 +3232,35 @@ and CApiServer.ASingleModelServerWhoseDownloadFailsSaysSoOverModelsSseAndEnds, w
 fail every run with 0046's wait removed.
 
 Drop-check: goes with 0046.
+```
+
+## 0090-server-wire-audio-and-base64-embeddings-are-little-endian-on-every-host.patch
+
+**Files (5):** `tools/mtmd/mtmd-helper-gen.cpp`, `tools/server/server-common.cpp`, `tools/server/server-common.h`, `tools/server/server-context.cpp`, `tools/server/server-realtime.cpp`
+
+The patch's own header, verbatim:
+
+```text
+server : wire audio and base64 embeddings are little-endian on every host
+
+The server wrote and read the bytes of its wire formats in host order: a base64 embedding
+(format_embeddings_response_oaicompat, a memcpy of the floats), PCM16 out (pcm_f32_to_s16, the
+realtime route's audio and /tts response_format pcm16), PCM16 in (the realtime routes'
+input_audio_buffer.append, in server-context.cpp and server-realtime.cpp), /tts response_format pcm
+(the pipeline's float32 samples as they lie in memory) and mtmd's WAV writer (its header fields and
+samples). Every one of these formats is little-endian -- OpenAI's base64 embeddings are little-endian
+float32, PCM16 and WAV are little-endian by definition -- so on s390x, the one big-endian platform
+this project ships, a client read every embedding, every sample and every WAV header byte-swapped,
+and the realtime route read a client's audio byte-swapped. The bytes are written and read
+little-endian now (pcm_s16_at, f32_le_bytes, put_le); on a little-endian host nothing changes.
+
+Guard: FormatEmbeddingsResponse.Base64Format_IsLittleEndianFloat32OnEveryHost,
+PcmF32ToS16.IsLittleEndianOnEveryHost and CApiQwen3TtsServer.TheTtsRouteAnswersLittleEndianWavAndPcm
+hold the byte layout (red on the s390x job without the patch; locally red with the writers made
+big-endian), and the realtime and embedding tests of test_c_api.cpp send and decode little-endian.
+
+Drop-check: read pcm_f32_to_s16() and the base64 branch of format_embeddings_response_oaicompat()
+in tools/server/server-common.cpp, the PCM16 decoders of the realtime routes, the pcm branch of
+the /tts handler and write_wav16_header() in tools/mtmd/mtmd-helper-gen.cpp -- once all of them
+are byte-order independent, drop the patch.
 ```

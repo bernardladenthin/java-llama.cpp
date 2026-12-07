@@ -1,0 +1,177 @@
+server : wire audio and base64 embeddings are little-endian on every host
+
+The server wrote and read the bytes of its wire formats in host order: a base64 embedding
+(format_embeddings_response_oaicompat, a memcpy of the floats), PCM16 out (pcm_f32_to_s16, the
+realtime route's audio and /tts response_format pcm16), PCM16 in (the realtime routes'
+input_audio_buffer.append, in server-context.cpp and server-realtime.cpp), /tts response_format pcm
+(the pipeline's float32 samples as they lie in memory) and mtmd's WAV writer (its header fields and
+samples). Every one of these formats is little-endian -- OpenAI's base64 embeddings are little-endian
+float32, PCM16 and WAV are little-endian by definition -- so on s390x, the one big-endian platform
+this project ships, a client read every embedding, every sample and every WAV header byte-swapped,
+and the realtime route read a client's audio byte-swapped. The bytes are written and read
+little-endian now (pcm_s16_at, f32_le_bytes, put_le); on a little-endian host nothing changes.
+
+Guard: FormatEmbeddingsResponse.Base64Format_IsLittleEndianFloat32OnEveryHost,
+PcmF32ToS16.IsLittleEndianOnEveryHost and CApiQwen3TtsServer.TheTtsRouteAnswersLittleEndianWavAndPcm
+hold the byte layout (red on the s390x job without the patch; locally red with the writers made
+big-endian), and the realtime and embedding tests of test_c_api.cpp send and decode little-endian.
+
+Drop-check: read pcm_f32_to_s16() and the base64 branch of format_embeddings_response_oaicompat()
+in tools/server/server-common.cpp, the PCM16 decoders of the realtime routes, the pcm branch of
+the /tts handler and write_wav16_header() in tools/mtmd/mtmd-helper-gen.cpp -- once all of them
+are byte-order independent, drop the patch.
+
+diff --git a/tools/mtmd/mtmd-helper-gen.cpp b/tools/mtmd/mtmd-helper-gen.cpp
+index 34011eeb5..cba256787 100644
+--- a/tools/mtmd/mtmd-helper-gen.cpp
++++ b/tools/mtmd/mtmd-helper-gen.cpp
+@@ -72,6 +72,14 @@ static void put_bytes(std::vector<char> & buf, const void * p, size_t n) {
+     buf.insert(buf.end(), c, c + n);
+ }
+ 
++// [jllama] a WAV is little-endian on every host: the header fields and samples were written in host order,
++// big-endian on s390x
++static void put_le(std::vector<char> & buf, uint32_t v, size_t n) {
++    for (size_t b = 0; b < n; b++) {
++        buf.push_back((char) ((v >> (8 * b)) & 0xff));
++    }
++}
++
+ // data_sz == UINT32_MAX writes the "unknown length" sentinel (streaming), same as ffmpeg does on a pipe
+ // multi-channel PCM is interleaved
+ static void write_wav16_header(std::vector<char> & buf, uint32_t data_sz, int32_t rate, uint16_t ch = 1) {
+@@ -79,17 +87,17 @@ static void write_wav16_header(std::vector<char> & buf, uint32_t data_sz, int32_
+     const uint32_t fmt_sz    = 16, byte_rate = (uint32_t) rate * 2 * ch;
+     const uint16_t fmt = 1, align = 2 * ch, bits = 16;
+     const uint32_t rate32    = (uint32_t) rate;
+-    put_bytes(buf, "RIFF", 4); put_bytes(buf, &riff_sz, 4); put_bytes(buf, "WAVE", 4);
+-    put_bytes(buf, "fmt ", 4); put_bytes(buf, &fmt_sz, 4);
+-    put_bytes(buf, &fmt, 2); put_bytes(buf, &ch, 2); put_bytes(buf, &rate32, 4);
+-    put_bytes(buf, &byte_rate, 4); put_bytes(buf, &align, 2); put_bytes(buf, &bits, 2);
+-    put_bytes(buf, "data", 4); put_bytes(buf, &data_sz, 4);
++    put_bytes(buf, "RIFF", 4); put_le(buf, riff_sz, 4); put_bytes(buf, "WAVE", 4);
++    put_bytes(buf, "fmt ", 4); put_le(buf, fmt_sz, 4);
++    put_le(buf, fmt, 2); put_le(buf, ch, 2); put_le(buf, rate32, 4);
++    put_le(buf, byte_rate, 4); put_le(buf, align, 2); put_le(buf, bits, 2);
++    put_bytes(buf, "data", 4); put_le(buf, data_sz, 4);
+ }
+ 
+ static void append_wav16_pcm(std::vector<char> & buf, const float * pcm, size_t n) {
+     for (size_t i = 0; i < n; i++) {
+         int16_t s = (int16_t) std::lround(std::max(-1.0f, std::min(1.0f, pcm[i])) * 32767.0f);
+-        put_bytes(buf, &s, 2);
++        put_le(buf, (uint16_t) s, 2);
+     }
+ }
+ 
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+index c82946b83..729378550 100644
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -216,10 +216,31 @@ std::string get_media_marker(bool use_global) {
+ //
+ 
+ std::string pcm_f32_to_s16(const float * samples, size_t n) {
++    // [jllama] little-endian on every host, as PCM16 on the wire is: a memcpy wrote big-endian on s390x
+     std::string bytes(n * sizeof(int16_t), '\0');
+     for (size_t i = 0; i < n; i++) {
+         const int16_t v = (int16_t) std::lround(std::max(-1.0f, std::min(1.0f, samples[i])) * 32767.0f);
+-        memcpy(&bytes[2 * i], &v, sizeof(v));
++        const uint16_t u = (uint16_t) v;
++        bytes[2 * i]     = (char) (u & 0xff);
++        bytes[2 * i + 1] = (char) (u >> 8);
++    }
++    return bytes;
++}
++
++int16_t pcm_s16_at(const std::string & bytes, size_t i) {
++    const uint16_t lo = (uint8_t) bytes[2 * i];
++    const uint16_t hi = (uint8_t) bytes[2 * i + 1];
++    return (int16_t) (uint16_t) (lo | (hi << 8));
++}
++
++std::string f32_le_bytes(const float * values, size_t n) {
++    std::string bytes(n * sizeof(float), '\0');
++    for (size_t i = 0; i < n; i++) {
++        uint32_t u;
++        memcpy(&u, &values[i], sizeof(u));
++        for (size_t b = 0; b < 4; b++) {
++            bytes[4 * i + b] = (char) ((u >> (8 * b)) & 0xff);
++        }
+     }
+     return bytes;
+ }
+@@ -1885,10 +1906,10 @@ json format_embeddings_response_oaicompat(
+ 
+         if (use_base64) {
+             const auto& vec = json_value(elem, "embedding", json::array()).get<std::vector<float>>();
+-            const char* data_ptr = reinterpret_cast<const char*>(vec.data());
+-            size_t data_size = vec.size() * sizeof(float);
++            // [jllama] little-endian float32, as OpenAI's base64 embeddings are, on every host
++            const std::string le = f32_le_bytes(vec.data(), vec.size());
+             embedding_obj = {
+-                {"embedding", base64::encode(data_ptr, data_size)},
++                {"embedding", base64::encode(le.data(), le.size())},
+                 {"index", i++},
+                 {"object", "embedding"},
+                 {"encoding_format", "base64"}
+diff --git a/tools/server/server-common.h b/tools/server/server-common.h
+index 430c51532..786f81e9e 100644
+--- a/tools/server/server-common.h
++++ b/tools/server/server-common.h
+@@ -118,6 +118,9 @@ std::string get_media_marker(bool use_global = true);
+ 
+ // float samples to signed 16-bit PCM bytes, clamped to [-1, 1]
+ std::string pcm_f32_to_s16(const float * samples, size_t n);
++// [jllama] the i-th sample of little-endian PCM16 bytes, and float32 values as little-endian bytes, on every host
++int16_t pcm_s16_at(const std::string & bytes, size_t i);
++std::string f32_le_bytes(const float * values, size_t n);
+ 
+ //
+ // model output modalities
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 7bf760bd8..a63d5a1ce 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -6486,9 +6486,7 @@ void server_routes::init_routes() {
+                     }
+                     std::vector<float> samples(pcm.size() / 2);
+                     for (size_t i = 0; i < samples.size(); i++) {
+-                        int16_t v;
+-                        memcpy(&v, pcm.data() + 2 * i, sizeof(v));
+-                        samples[i] = v / 32768.0f;
++                        samples[i] = pcm_s16_at(pcm, i) / 32768.0f; // [jllama] little-endian on every host
+                     }
+                     if (!resampler) {
+                         resampler.reset(mtmd_helper_resampler_init(input_rate, model_rate));
+@@ -7386,9 +7384,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_tts_impl(const serve
+         : "audio/wav";
+ 
+     // the pipeline outputs float32 samples
+-    auto take_audio = [pcm16](server_task_result_tts * tts_res) {
++    const bool is_pcm_f32 = response_format == "pcm";
++    auto take_audio = [pcm16, is_pcm_f32](server_task_result_tts * tts_res) {
+         const std::string & audio = tts_res->audio;
+-        return pcm16 ? pcm_f32_to_s16((const float *) audio.data(), audio.size() / sizeof(float)) : std::move(tts_res->audio);
++        // [jllama] float32 PCM leaves as little-endian on every host (the pipeline's samples are in host order)
++        return pcm16 ? pcm_f32_to_s16((const float *) audio.data(), audio.size() / sizeof(float))
++             : is_pcm_f32 ? f32_le_bytes((const float *) audio.data(), audio.size() / sizeof(float))
++                          : std::move(tts_res->audio);
+     };
+ 
+     if (!stream) {
+diff --git a/tools/server/server-realtime.cpp b/tools/server/server-realtime.cpp
+index f0584272f..eaf766554 100644
+--- a/tools/server/server-realtime.cpp
++++ b/tools/server/server-realtime.cpp
+@@ -396,9 +396,7 @@ struct realtime_conversation {
+         }
+         std::vector<float> samples(pcm.size() / 2);
+         for (size_t i = 0; i < samples.size(); i++) {
+-            int16_t v;
+-            memcpy(&v, pcm.data() + 2 * i, sizeof(v));
+-            samples[i] = v / 32768.0f;
++            samples[i] = pcm_s16_at(pcm, i) / 32768.0f; // [jllama] little-endian on every host
+         }
+         if (samples.empty()) {
+             return;

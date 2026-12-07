@@ -5219,6 +5219,26 @@ TEST(CApiSlotFiles, ASlotFileThatDoesNotFitTheModelIsRefusedAndTheModelGoesOn) {
     std::filesystem::remove_all(dir, ignored);
 }
 
+// A PCM16 sample as the wire carries it: little-endian on every host (TODO X2-2).
+void append_pcm16_le(std::string &pcm, int16_t v) {
+    const auto u = static_cast<uint16_t>(v);
+    pcm.push_back(static_cast<char>(u & 0xff));
+    pcm.push_back(static_cast<char>(u >> 8));
+}
+
+// Little-endian float32 values (a base64 embedding), on every host.
+std::vector<float> floats_from_le(const std::vector<uint8_t> &bytes) {
+    std::vector<float> out(bytes.size() / 4);
+    for (size_t i = 0; i < out.size(); ++i) {
+        uint32_t u = 0;
+        for (size_t b = 0; b < 4; ++b) {
+            u |= static_cast<uint32_t>(bytes[4 * i + b]) << (8 * b);
+        }
+        std::memcpy(&out[i], &u, sizeof(u));
+    }
+    return out;
+}
+
 // Standard base64, for the media of a multimodal prompt.
 std::string base64_of(const std::vector<uint8_t> &bytes) {
     static const char *const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -12523,7 +12543,7 @@ TEST_F(CApiLfm3Audio, LiveTranscriptionHearsTheStreamedAudioAndCompletesTheItem)
     std::string pcm;
     for (int i = 0; i < 16000; ++i) {
         const auto v = static_cast<int16_t>(16000.0f * std::sin(2.0f * 3.14159265f * 440.0f * i / 16000.0f));
-        pcm.append(reinterpret_cast<const char *>(&v), sizeof(v));
+        append_pcm16_le(pcm, v);
     }
     ASSERT_TRUE(ws.send(
         json{{"type", "input_audio_buffer.append"}, {"audio", base64_of(std::vector<uint8_t>(pcm.begin(), pcm.end()))}}
@@ -12561,7 +12581,7 @@ TEST_F(CApiLfm3Audio, ALiveTranscriptionPromptGoesInBeforeTheAudio) {
     std::string pcm;
     for (int i = 0; i < 16000; ++i) {
         const auto v = static_cast<int16_t>(16000.0f * std::sin(2.0f * 3.14159265f * 440.0f * i / 16000.0f));
-        pcm.append(reinterpret_cast<const char *>(&v), sizeof(v));
+        append_pcm16_le(pcm, v);
     }
     const std::string audio = base64_of(std::vector<uint8_t>(pcm.begin(), pcm.end()));
     const auto transcribe = [&](const std::string &prompt, std::string *deltas) {
@@ -12861,7 +12881,7 @@ TEST_F(CApiLfm3Audio, ARealtimeSessionAnswersSpokenInput) {
     std::string pcm;
     for (int i = 0; i < 8000; ++i) {
         const auto v = static_cast<int16_t>(16000.0f * std::sin(2.0f * 3.14159265f * 440.0f * i / 16000.0f));
-        pcm.append(reinterpret_cast<const char *>(&v), sizeof(v));
+        append_pcm16_le(pcm, v);
     }
     ASSERT_TRUE(session.send(
         {{"type", "input_audio_buffer.append"}, {"audio", base64_of(std::vector<uint8_t>(pcm.begin(), pcm.end()))}}));
@@ -17161,8 +17181,7 @@ TEST(CApiBert, TheOpenAiEmbeddingsAnswerKeepsTheOrderOfItsInputsAndDecodesFromBa
         EXPECT_EQ(item.at("encoding_format").get<std::string>(), "base64");
         const std::vector<uint8_t> bytes = base64_bytes(item.at("embedding").get<std::string>());
         ASSERT_EQ(bytes.size(), 32u * sizeof(float));
-        std::vector<float> decoded(32);
-        std::memcpy(decoded.data(), bytes.data(), bytes.size());
+        const std::vector<float> decoded = floats_from_le(bytes); // OpenAI's layout on every host
         EXPECT_EQ(decoded, all.at("data").at(i).at("embedding").get<std::vector<float>>()) << inputs[i];
     }
     Owned refused;
@@ -24062,6 +24081,11 @@ struct AttachedTtsServer {
 
     // POST /tts with the given reference as speaker_ref_b64.
     httplib::Result speak_with(const std::vector<uint8_t> &reference) const {
+        return post({{"input", "hello"}, {"n_predict", 10}, {"speaker_ref_b64", base64_of(reference)}});
+    }
+
+    // POST /tts with the given body, once /health answers.
+    httplib::Result post(const json &body) const {
         httplib::Client client("127.0.0.1", port);
         client.set_read_timeout(std::chrono::seconds(60));
         for (int i = 0; i < 100; i++) {
@@ -24071,7 +24095,6 @@ struct AttachedTtsServer {
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
-        const json body = {{"input", "hello"}, {"n_predict", 10}, {"speaker_ref_b64", base64_of(reference)}};
         return client.Post("/tts", body.dump(), "application/json");
     }
 };
@@ -24117,6 +24140,62 @@ TEST(CApiQwen3TtsCloneServer, AReferenceThatIsNoAudioIsRefusedWithoutStartingADe
     setenv("PATH", saved.c_str(), 1);
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
+}
+#endif
+
+#ifndef _WIN32
+// What upstream's /tts route answers is little-endian on every host (TODO X2-2): mtmd's WAV writer wrote its
+// header fields and samples in host order and the route its float32 and PCM16 output, all big-endian on
+// s390x. The three formats of one synthesis (one seed) agree here byte for byte.
+TEST(CApiQwen3TtsServer, TheTtsRouteAnswersLittleEndianWavAndPcm) {
+    AttachedTtsServer tts("jllama-qwen3tts-server-le");
+    ASSERT_NE(tts.model, nullptr) << jllama_last_error();
+    ASSERT_NE(tts.server, nullptr) << jllama_last_error();
+    const auto u32 = [](const std::string &b, size_t at) {
+        return static_cast<uint32_t>(static_cast<uint8_t>(b[at])) |
+               static_cast<uint32_t>(static_cast<uint8_t>(b[at + 1])) << 8 |
+               static_cast<uint32_t>(static_cast<uint8_t>(b[at + 2])) << 16 |
+               static_cast<uint32_t>(static_cast<uint8_t>(b[at + 3])) << 24;
+    };
+    const auto u16 = [](const std::string &b, size_t at) {
+        return static_cast<uint16_t>(static_cast<uint8_t>(b[at]) | static_cast<uint8_t>(b[at + 1]) << 8);
+    };
+    const json body = {{"input", "hello"}, {"n_predict", 10}, {"seed", 7}};
+    const auto wav = tts.post(body);
+    ASSERT_TRUE(wav) << httplib::to_string(wav.error());
+    ASSERT_EQ(wav->status, 200) << wav->body;
+    const std::string &w = wav->body;
+    ASSERT_GT(w.size(), 44u);
+    EXPECT_EQ(w.substr(0, 4), "RIFF");
+    EXPECT_EQ(u32(w, 4), w.size() - 8);
+    EXPECT_EQ(w.substr(8, 4), "WAVE");
+    EXPECT_EQ(u16(w, 20), 1u) << "PCM";
+    EXPECT_EQ(u16(w, 22), 1u) << "one channel";
+    EXPECT_EQ(u32(w, 24), 24000u) << "the sample rate";
+    EXPECT_EQ(u16(w, 34), 16u) << "bits per sample";
+    EXPECT_EQ(w.substr(36, 4), "data");
+    EXPECT_EQ(u32(w, 40), w.size() - 44);
+
+    json as_pcm16 = body;
+    as_pcm16["response_format"] = "pcm16";
+    const auto pcm16 = tts.post(as_pcm16);
+    ASSERT_TRUE(pcm16) << httplib::to_string(pcm16.error());
+    ASSERT_EQ(pcm16->status, 200) << pcm16->body;
+    EXPECT_EQ(pcm16->body, w.substr(44)) << "the PCM16 samples are the WAV's";
+
+    json as_float = body;
+    as_float["response_format"] = "pcm";
+    const auto pcm = tts.post(as_float);
+    ASSERT_TRUE(pcm) << httplib::to_string(pcm.error());
+    ASSERT_EQ(pcm->status, 200) << pcm->body;
+    ASSERT_EQ(pcm->body.size(), 2 * pcm16->body.size());
+    for (size_t i = 0; i < pcm16->body.size() / 2; ++i) {
+        const uint32_t bits = u32(pcm->body, 4 * i);
+        float sample = 0.0f;
+        std::memcpy(&sample, &bits, sizeof(sample));
+        const auto expected = static_cast<int16_t>(std::lround(std::max(-1.0f, std::min(1.0f, sample)) * 32767.0f));
+        ASSERT_EQ(static_cast<int16_t>(u16(pcm16->body, 2 * i)), expected) << "sample " << i;
+    }
 }
 #endif
 
