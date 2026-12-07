@@ -1903,8 +1903,8 @@ TEST_F(CApiVision, TheMarkerTypedIntoAChatMessageIsText) {
     // media_marker typed into the text of a message is text, as upstream's
     // test_vision_chat_completion_media_marker_in_text expects. At b12979 it was a media slot: one image
     // and two markers were refused. The engine tokenizes a chat prompt through the session's marked parts
-    // (patches/0062), on the chat and the raw "messages" paths alike. Every byte is one token here, so
-    // the typed marker costs as many tokens as as many 'x' bytes, and the image its four patches.
+    // (process_mtmd_chat_prompt, patches/0094), on the chat and the raw "messages" paths alike. Every byte is one token
+    // here, so the typed marker costs as many tokens as as many 'x' bytes, and the image its four patches.
     const std::string marker = media_marker();
     ASSERT_FALSE(marker.empty());
     const json image_part = {{"type", "image_url"},
@@ -6998,21 +6998,23 @@ TEST(CApiZaya1, TwoSlotsAtOnceAnswerAsEachAlone) {
     std::filesystem::remove(path, ignored);
 }
 
-// RWKV7 (tiny_model_spec::rwkv7): no attention, a WKV state and two token-shift rows per layer and sequence. Since
-// b12872 (#30139) the recurrent cache's rows are read through views instead of copies, and a graph is reused
-// while its sequences keep their cells. The generator wrote no RWKV model until 2026-12-07 (TODO UP7).
-TEST(CApiRwkv7, AnRwkv7ModelAnswersTheSameOverItsCachedPromptAndFromARestoredSlot) {
-    const std::string path = write_tiny_llama_gguf(tiny_model_spec::rwkv7("jllama-c-api-rwkv7"));
+// RWKV7 and RWKV6 (tiny_model_spec::rwkv7, ::rwkv6): no attention, a WKV state and two token-shift rows per layer
+// and sequence. Since b12872 (#30139) the recurrent cache's rows are read through views instead of copies, and a
+// graph is reused while its sequences keep their cells. The generator wrote no RWKV model until 2026-12-07 (TODO
+// UP7). Each case runs for both architectures.
+namespace {
+void rwkv_answers_the_same_over_its_cached_prompt_and_from_a_restored_slot(const tiny_model_spec &spec) {
+    const std::string path = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(path.empty());
-    const std::filesystem::path dir =
-        std::filesystem::temp_directory_path() / ("jllama-slots-rwkv7-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() /
+                                      ("jllama-slots-" + spec.arch + "-" + std::to_string(std::random_device{}()));
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     // --cache-ram 0: the slot file is the only other source of the state
     jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string(), "--cache-ram", "0", "-np", "1"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
     Owned meta;
     ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
-    EXPECT_EQ(json::parse(meta.str()).at("architecture").get<std::string>(), "rwkv7") << meta.str();
+    EXPECT_EQ(json::parse(meta.str()).at("architecture").get<std::string>(), spec.arch) << meta.str();
     const auto answer = [model]() {
         Owned completion;
         const std::string request = R"({"prompt":"Hello there","temperature":0,"n_predict":16,"n_probs":2})";
@@ -7029,13 +7031,14 @@ TEST(CApiRwkv7, AnRwkv7ModelAnswersTheSameOverItsCachedPromptAndFromARestoredSlo
     EXPECT_EQ(second.at("content"), third.at("content")); // both over the cached prompt
 
     Owned saved;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "rwkv7.bin", &saved.s), JLLAMA_STATUS_OK)
+    const std::string file = spec.arch + ".bin";
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, file.c_str(), &saved.s), JLLAMA_STATUS_OK)
         << jllama_last_error();
     Owned erased;
     ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 0, nullptr, &erased.s), JLLAMA_STATUS_OK)
         << jllama_last_error();
     Owned restored;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "rwkv7.bin", &restored.s), JLLAMA_STATUS_OK)
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, file.c_str(), &restored.s), JLLAMA_STATUS_OK)
         << jllama_last_error();
     EXPECT_EQ(json::parse(restored.str()).at("n_read").get<size_t>(),
               json::parse(saved.str()).at("n_written").get<size_t>());
@@ -7049,10 +7052,10 @@ TEST(CApiRwkv7, AnRwkv7ModelAnswersTheSameOverItsCachedPromptAndFromARestoredSlo
     std::filesystem::remove_all(dir, ignored);
 }
 
-TEST(CApiRwkv7, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
-    // Whole, the token shift reads the previous position from the batch; one token at a time (-ub 1) from the
-    // state the step before left, and the WKV state carries over between the steps. The same computation.
-    const std::string path = write_tiny_llama_gguf(tiny_model_spec::rwkv7("jllama-c-api-rwkv7-ubatch"));
+// Whole, the token shift reads the previous position from the batch; one token at a time (-ub 1) from the
+// state the step before left, and the WKV state carries over between the steps. The same computation.
+void rwkv_the_prompt_in_one_batch_and_one_token_at_a_time_give_the_same_answer(const tiny_model_spec &spec) {
+    const std::string path = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(path.empty());
     const json request = {{"prompt", "Yellow paint, how are you"},
                           {"n_predict", 6},
@@ -7075,12 +7078,12 @@ TEST(CApiRwkv7, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
     std::filesystem::remove(path, ignored);
 }
 
-TEST(CApiRwkv7, TwoSlotsAtOnceAnswerAsEachAlone) {
-    // Two sequences in one batch, each with its own WKV state and token-shift rows; a state read from or written to
-    // the other sequence's cell changes the probabilities of an answer.
-    const std::string path = write_tiny_llama_gguf(tiny_model_spec::rwkv7("jllama-c-api-rwkv7-slots"));
+// Two sequences in one batch, each with its own WKV state and token-shift rows; a state read from or written to
+// the other sequence's cell changes the probabilities of an answer.
+void rwkv_two_slots_at_once_answer_as_each_alone(const tiny_model_spec &spec) {
+    const std::string path = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(path.empty());
-    // the state forgets fast in a random RWKV7, so the prompts end differently
+    // the state forgets fast in a random RWKV, so the prompts end differently
     const std::vector<std::string> prompts = {"Hello there, how are you", "Yellow paint is drying"};
     const auto request = [](const std::string &prompt) {
         return json{{"prompt", prompt}, {"n_predict", 4},     {"temperature", 0},
@@ -7118,6 +7121,33 @@ TEST(CApiRwkv7, TwoSlotsAtOnceAnswerAsEachAlone) {
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
+}
+} // namespace
+
+TEST(CApiRwkv7, AnRwkv7ModelAnswersTheSameOverItsCachedPromptAndFromARestoredSlot) {
+    rwkv_answers_the_same_over_its_cached_prompt_and_from_a_restored_slot(tiny_model_spec::rwkv7("jllama-c-api-rwkv7"));
+}
+
+TEST(CApiRwkv7, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
+    rwkv_the_prompt_in_one_batch_and_one_token_at_a_time_give_the_same_answer(
+        tiny_model_spec::rwkv7("jllama-c-api-rwkv7-ubatch"));
+}
+
+TEST(CApiRwkv7, TwoSlotsAtOnceAnswerAsEachAlone) {
+    rwkv_two_slots_at_once_answer_as_each_alone(tiny_model_spec::rwkv7("jllama-c-api-rwkv7-slots"));
+}
+
+TEST(CApiRwkv6, AnRwkv6ModelAnswersTheSameOverItsCachedPromptAndFromARestoredSlot) {
+    rwkv_answers_the_same_over_its_cached_prompt_and_from_a_restored_slot(tiny_model_spec::rwkv6("jllama-c-api-rwkv6"));
+}
+
+TEST(CApiRwkv6, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
+    rwkv_the_prompt_in_one_batch_and_one_token_at_a_time_give_the_same_answer(
+        tiny_model_spec::rwkv6("jllama-c-api-rwkv6-ubatch"));
+}
+
+TEST(CApiRwkv6, TwoSlotsAtOnceAnswerAsEachAlone) {
+    rwkv_two_slots_at_once_answer_as_each_alone(tiny_model_spec::rwkv6("jllama-c-api-rwkv6-slots"));
 }
 
 // MiniCPM5 MoE (b12847, #32644): llama attention whose output is gated by sigmoid(attn_gate x) before the output
@@ -9431,6 +9461,10 @@ TEST(CApiBatchSize, AServerWithABatchOfOneTokenStartsAndAnswers) {
 }
 #endif
 
+namespace jllama::server_engine {
+void set_listened_hook_for_testing(void (*hook)()); // native_server_engine.hpp, not exported
+} // namespace jllama::server_engine
+
 namespace jllama::engine {
 void set_worker_start_hook_for_testing(void (*hook)());   // jllama_engine.hpp, not exported
 void set_stream_keep_hook_for_testing(void (*hook)());    // jllama_engine.hpp, not exported
@@ -9746,6 +9780,63 @@ TEST(CApiReceive, ATaskIsReceivedOnOneThreadAtATime) {
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiVisionCheckpoints, AMultimodalChatKeepsACheckpointAtTheStartOfItsLastUserMessage) {
+    // TODO CT2: a chat task's message spans are found in its tokens (apply_chat_session), and the engine
+    // set them while a task with media had none yet -- the worker tokenized it later -- so a multimodal
+    // chat on a model that keeps context checkpoints got none at the start of its last user message.
+    // A follow-up that edits that message then evaluated the whole conversation again, the picture
+    // included. The generator's sliding-window model keeps checkpoints; the second chat differs from the
+    // first in its last user message only.
+    tiny_model_spec spec = tiny_model_spec::swa(16, "jllama-c-api-vision-swa");
+    spec.n_ctx_train = 2048; // the server caps a slot at the trained context
+    const std::string path = write_tiny_llama_gguf(spec);
+    const std::string mmproj = write_tiny_mmproj_gguf("jllama-c-api-vision-swa-mmproj");
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(mmproj.empty());
+    jllama_model *model = load_tiny(path, {"--mmproj", mmproj, "-c", "1024", "-np", "1", "-b", "16", "-ub", "16"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    // longer than the 256 cells the sliding-window cache keeps, so that its early positions are gone
+    std::string answer;
+    for (int i = 0; i < 12; i++) {
+        answer += "a small picture of a few colours. ";
+    }
+    const auto chat = [model, &answer](const std::string &last) {
+        const json image = {{"type", "image_url"},
+                            {"image_url", {{"url", std::string("data:image/png;base64,") + TINY_PNG_BASE64}}}};
+        const json request = {
+            {"messages",
+             json::array({{{"role", "user"},
+                           {"content", json::array({image, {{"type", "text"}, {"text", "what is in this picture"}}})}},
+                          {{"role", "assistant"}, {"content", answer}},
+                          {{"role", "user"}, {"content", last}}})},
+            {"max_tokens", 1},
+            {"temperature", 0}};
+        Owned response;
+        EXPECT_EQ(jllama_chat_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        return response.s == nullptr ? json::object() : json::parse(response.str());
+    };
+    // a last user message longer than that cache too: the positions before it are gone once it is
+    // evaluated, so the sliding-window layer can go back to its start only from a checkpoint there
+    std::string question;
+    for (int i = 0; i < 10; i++) {
+        question += " and tell me more about the colours";
+    }
+    const json first = chat("first" + question);
+    const json second = chat("again" + question);
+    ASSERT_TRUE(second.contains("timings")) << second.dump();
+    const int whole = first.at("timings").at("prompt_n").get<int>();
+    const int again = second.at("timings").at("prompt_n").get<int>();
+    // the second chat takes everything before its last user message from the checkpoint there, and
+    // evaluates that message and the generation prompt
+    EXPECT_GT(second.at("timings").at("cache_n").get<int>(), 0) << second.dump();
+    EXPECT_LT(again, whole) << "the whole conversation was evaluated again: " << first.dump() << "\n" << second.dump();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(mmproj, ignored);
+}
+
 TEST(CApiVisionEmbeddings, TypedContentAndMultimodalPromptsAreEmbeddedAsUpstreamDoes) {
     // An embedding input may be upstream's typed content ({"content": [{"type": "text"|"image_url"|...}]},
     // #29556) or a raw multimodal prompt object, which upstream's handler tokenizes with the projector.
@@ -9853,10 +9944,11 @@ TEST(CApiVisionEmbeddings, TypedContentAndMultimodalPromptsAreEmbeddedAsUpstream
 }
 
 TEST(CApiVisionDeferred, AMultimodalRequestThatWaitsForTheSlotIsEvaluatedWhole) {
-    // A request with media is tokenized on the worker (the task's CLI fields), which cleared those fields
+    // A request with media was tokenized on the worker (the task's CLI fields), which cleared those fields
     // and left the task marked as one to tokenize: a task that found no free slot was deferred, tokenized
     // again from nothing when a slot came free, and answered as an empty prompt -- no text, nothing
-    // evaluated (patches/0086). One slot, held by a stream until the request waits, makes the request
+    // evaluated (the dropped patches/0086; since patches/0094 the task carries its tokens from the
+    // start). One slot, held by a stream until the request waits, makes the request
     // wait; the release of the stream frees the slot. A projector turns context shift off, so the stream
     // is long by a context of 32768 tokens instead.
     tiny_model_spec spec;
@@ -10804,6 +10896,60 @@ TEST(CApiServer, ARouterReportsItsUiAgentModeAndUiConfig) {
     EXPECT_EQ(agent.at("ui_agent").dump(), "true") << agent.dump();
     EXPECT_EQ(agent.at("ui_settings").dump(), R"({"from":"router"})") << agent.dump();
     std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+}
+
+// The first port a server started with --port 0 listens on.
+int first_listening_port(jllama_server *server) {
+    Owned addresses;
+    EXPECT_EQ(jllama_server_listening_addresses(server, &addresses.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    const std::string first = json::parse(addresses.str()).at(0).get<std::string>();
+    return std::stoi(first.substr(first.rfind(':') + 1));
+}
+
+TEST(CApiServer, ARouterAndAnAttachedServerAreReadyWhenTheirStartReturns) {
+    // patches/0075 reports that a server listens, which ends the wait of jllama_server_start*. A router and an
+    // attached server set their ready flag only after the report, so a request right after the start could be
+    // answered 503 ("Loading model") -- seen once in a full ctest run under load, where
+    // CApiServer.ARouterReportsItsUiAgentModeAndUiConfig got no /props. The hook holds the server's thread right
+    // after the report, the window the load opened by chance.
+    struct hook_scope {
+        hook_scope() {
+            jllama::server_engine::set_listened_hook_for_testing(
+                +[]() { std::this_thread::sleep_for(std::chrono::milliseconds(300)); });
+        }
+        ~hook_scope() { jllama::server_engine::set_listened_hook_for_testing(nullptr); }
+    } hold;
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / ("jllama-c-api-ready-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir);
+    const std::string models_dir = dir.string();
+    {
+        const char *argv[] = {"llama-server", "--host", "127.0.0.1", "--port", "0", "--models-dir", models_dir.c_str()};
+        jllama_server *server = nullptr;
+        ASSERT_EQ(jllama_server_start(7, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
+        httplib::Client client("127.0.0.1", first_listening_port(server));
+        const auto health = client.Get("/health");
+        ASSERT_TRUE(health);
+        EXPECT_EQ(health->status, 200) << "the router: " << health->body;
+        EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK) << jllama_last_error();
+    }
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-server-ready");
+    jllama_model *model = load_tiny(path, {});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    {
+        const char *argv[] = {"llama-server", "--host", "127.0.0.1", "--port", "0"};
+        jllama_server *server = nullptr;
+        ASSERT_EQ(jllama_server_start_attached(model, 5, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
+        httplib::Client client("127.0.0.1", first_listening_port(server));
+        const auto health = client.Get("/health");
+        ASSERT_TRUE(health);
+        EXPECT_EQ(health->status, 200) << "the attached server: " << health->body;
+        EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK) << jllama_last_error();
+    }
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
     std::filesystem::remove_all(dir, ignored);
 }
 
@@ -16993,6 +17139,32 @@ struct FakeVideoDecoder {
     std::atomic<bool> picks_fps{false};
     std::atomic<bool> fail_start{false};
     std::atomic<float> fps_asked{-1.0f};
+    // With hold_first_frame, the first frame of every stream waits until open_gate() (at most 30 s);
+    // holding counts the frames waiting there.
+    std::atomic<bool> hold_first_frame{false};
+    std::atomic<int> holding{0};
+    std::mutex gate_mutex;
+    std::condition_variable gate_cv;
+    bool gate_open = false;
+    // The threads the decoder was called on (open, start, read_frame, close).
+    std::mutex threads_mutex;
+    std::set<std::thread::id> threads;
+
+    void record_thread() {
+        std::lock_guard<std::mutex> lock(threads_mutex);
+        threads.insert(std::this_thread::get_id());
+    }
+    std::set<std::thread::id> called_on() {
+        std::lock_guard<std::mutex> lock(threads_mutex);
+        return threads;
+    }
+    void open_gate() {
+        {
+            std::lock_guard<std::mutex> lock(gate_mutex);
+            gate_open = true;
+        }
+        gate_cv.notify_all();
+    }
 
     struct Stream {
         FakeVideoDecoder *owner;
@@ -17013,6 +17185,7 @@ struct FakeVideoDecoder {
                 return nullptr;
             }
             self->opened++;
+            self->record_thread();
             info->width = data[5];
             info->height = data[6];
             info->fps = static_cast<float>(data[7]);
@@ -17023,6 +17196,7 @@ struct FakeVideoDecoder {
         d.start = [](void *state, unsigned int width, unsigned int height, float fps, bool *fps_picked) -> bool {
             auto *stream = static_cast<Stream *>(state);
             stream->owner->started++;
+            stream->owner->record_thread();
             stream->owner->fps_asked = fps;
             stream->width = width;
             stream->height = height;
@@ -17033,6 +17207,14 @@ struct FakeVideoDecoder {
             auto *stream = static_cast<Stream *>(state);
             if (stream->next >= stream->n_frames) {
                 return false;
+            }
+            FakeVideoDecoder *owner = stream->owner;
+            owner->record_thread();
+            if (stream->next == 0 && owner->hold_first_frame.load()) {
+                owner->holding++;
+                std::unique_lock<std::mutex> lock(owner->gate_mutex);
+                owner->gate_cv.wait_for(lock, std::chrono::seconds(30), [owner]() { return owner->gate_open; });
+                owner->holding--;
             }
             if (width != stream->width || height != stream->height) {
                 stream->owner->bad_frame_sizes++;
@@ -17050,6 +17232,7 @@ struct FakeVideoDecoder {
         d.close = [](void *state) {
             auto *stream = static_cast<Stream *>(state);
             stream->owner->closed++;
+            stream->owner->record_thread();
             delete stream;
         };
         d.release = [](void *user_data) { static_cast<FakeVideoDecoder *>(user_data)->released++; };
@@ -17145,9 +17328,61 @@ TEST_F(CApiVideoDecoder, AModelLoadedWithADecoderTakesVideoThroughIt) {
         EXPECT_EQ(decoder.frames_read.load(), before + 8);
     }
     EXPECT_EQ(decoder.opened.load(), decoder.closed.load());
+    // every call above was made on this thread, and the media are decoded where the request is made,
+    // as upstream's HTTP routes decode them (TODO MM3)
+    EXPECT_EQ(decoder.called_on(), std::set<std::thread::id>{std::this_thread::get_id()});
     EXPECT_EQ(decoder.released.load(), 0) << "released while the model is loaded";
     jllama_model_free(model);
     EXPECT_EQ(decoder.released.load(), 1);
+}
+
+TEST_F(CApiVideoDecoder, AVideoIsDecodedOnTheCallersThreadWhileTheOtherSlotsGoOn) {
+    // TODO MM3: the engine handed a request's media to the server's one inference thread, which
+    // decoded them there (tokenize_cli_input) -- every other slot stood still for the length of the
+    // decode, and a decoder that called the model waited for itself. Upstream's HTTP routes tokenize
+    // media on the thread of the request; the engine does too. The first frame is held at a gate
+    // while another request runs on the second slot.
+    FakeVideoDecoder decoder;
+    decoder.hold_first_frame = true;
+    const jllama_video_decoder c_decoder = decoder.c_decoder();
+    jllama_model *model = load_tiny_vision(path_, mmproj_, &c_decoder, {"-np", "2"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const std::string video_request = media_prompt_request(model, fake_video(4, 32, 32, 4));
+    std::atomic<int> video_status{-1};
+    std::thread video([&]() {
+        Owned response;
+        video_status = jllama_completions(model, video_request.c_str(), &response.s);
+    });
+    const std::thread::id video_thread = video.get_id();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (decoder.holding.load() == 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const bool held = decoder.holding.load() == 1;
+
+    std::atomic<bool> answered{false};
+    std::atomic<int> text_status{-1};
+    std::thread text([&]() {
+        Owned response;
+        text_status = jllama_completions(model, R"({"prompt":"look  now","n_predict":4,"temperature":0})", &response.s);
+        answered = true;
+    });
+    const auto text_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (!answered.load() && std::chrono::steady_clock::now() < text_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const bool answered_while_decoding = answered.load();
+    decoder.open_gate();
+    text.join();
+    video.join();
+
+    EXPECT_TRUE(held) << "the decoder never reached the first frame";
+    EXPECT_TRUE(answered_while_decoding) << "the other slot waited for the decode of the video";
+    EXPECT_EQ(text_status.load(), JLLAMA_STATUS_OK);
+    EXPECT_EQ(video_status.load(), JLLAMA_STATUS_OK);
+    EXPECT_EQ(decoder.frames_read.load(), 4);
+    EXPECT_EQ(decoder.called_on(), std::set<std::thread::id>{video_thread});
+    jllama_model_free(model);
 }
 
 TEST_F(CApiVideoDecoder, TheFrameRateOptionDecidesWhichFramesAreRead) {

@@ -408,14 +408,14 @@ item leaves this section once the round is committed. Duplicates across agents p
 
 - [x] **MM1** bug high: WAV with one sample aborts (mtmd.cpp:2223 GGML_ASSERT(buf.size() > sizeof(float)); mtmd-helper.cpp:445-458 passes 1): chat input_audio, raw multimodal_data, transcription, TTS speaker reference (tts_engine.cpp:183) -> any HTTP client kills the JVM. Measured (ultravox, qwen3a, Qwen3-TTS; 2-3 samples give 500 for a request fault). Patch + guards.
 - [x] **MM2** bug high: rendered chat prompt ending with a media marker aborts (server-context.cpp:4644 GGML_ASSERT(batch.size() > 0)); engine guard only on the raw prompt object (jllama_engine.cpp:1082-1088). Measured (template without trailing text). Check in configure_multimodal_task_impl / patch process_mtmd_prompt (also NativeServer).
-- [ ] **MM3** bug/design medium: media decoded on the single inference worker (tokenize_cli_input): measured first chunk of another slot after 1707 ms vs 1 ms; Java VideoDecoder calling the model deadlocks; close() waits for the decode. Docs (VideoDecoder.java, CLAUDE.md) understate.
+- [x] **MM3** bug/design medium: media decoded on the single inference worker (tokenize_cli_input): measured first chunk of another slot after 1707 ms vs 1 ms; Java VideoDecoder calling the model deadlocks; close() waits for the decode. Docs (VideoDecoder.java, CLAUDE.md) understate. Done 2026-12-07: `patches/0094` (`server_context::tokenize_media_prompt`), the engine tokenizes media on the requesting thread; `CApiVideoDecoder.AVideoIsDecodedOnTheCallersThreadWhileTheOtherSlotsGoOn` (red before). Still open: close() waits for a decode in progress (the call holds its user reference), and a decoder that calls the model nests a call on the requesting thread -- not tested.
 - [x] **MM4** bug medium: a video as TTS speaker reference leaks a live ffmpeg child (tts_engine.cpp:183-193 drops wrapper.video_ctx). Measured 3 children after jllama_tts_free. Upstream /tts too (patches/0087).
 - [ ] **MM7** hardening low: no video frame cap before the context check (expand_lazy_bitmaps keeps every frame); cap in video_decoder_host::read_frame. Audit detail: the host-decoder cap does nothing for the ffmpeg path desktop users run; also pre-check duration x fps x size through mtmd_helper_get_media_meta for ffmpeg.
 - [x] **MM9** bug high (second half of MM2): NativeServer's routes reach upstream's process_mtmd_prompt without the engine's check, so an HTTP client whose chat prompt the template renders ending with its media marker still kills the JVM (GGML_ASSERT(batch.size() > 0), server-context.cpp:4644). Patch upstream's prompt path (or refuse in oaicompat_chat_params_parse) + a NativeServer test.
 
 #### CT -- Chat/completion semantics through the engine (agent 37)
 
-- [ ] **CT2** bug/perf medium (=MM3): multimodal chats: task is CLI, tokens empty when apply_chat_session computes message_spans -> no user-start checkpoints; media decoded on the worker. Tokenize eagerly on the caller. Audit detail: minimum fix = carry the session's delimiters and recompute the spans in tokenize_cli_input; doc: the raw path with messages posts no session, so it has no spans either.
+- [x] **CT2** bug/perf medium (=MM3): multimodal chats: task is CLI, tokens empty when apply_chat_session computes message_spans -> no user-start checkpoints; media decoded on the worker. Tokenize eagerly on the caller. Audit detail: minimum fix = carry the session's delimiters and recompute the spans in tokenize_cli_input; doc: the raw path with messages posts no session, so it has no spans either. Done 2026-12-07 with MM3: `CApiVisionCheckpoints.AMultimodalChatKeepsACheckpointAtTheStartOfItsLastUserMessage` (red with the spans empty). The raw path with messages still posts no session and has no spans (unchanged, as documented).
 - [ ] **CT8** test-gap: (done 2026-12-07, coverage: streamed tool calls, `CApiChatTokens.AStreamedToolCallIsTheCallOfTheBlockingAnswer`; json_object, json_schema next to a grammar refused and a streamed schema answer, `CApiStructured.AJsonObjectAnswerIsAnObjectASchemaNextToAGrammarIsRefusedAndAStreamHoldsTheSchema`) continuation fields on the chat path; raw messages+json_schema on a thinking template; chat:false pair; multimodal SWA checkpoints. Audit detail: on that template the raw path forces JSON inside the open <think>, while the chat path's session grammar allows reasoning first (kept on purpose 2026-12-07: a raw completion's json_schema is an output grammar from the first token, which `CApiReasoningBudget.ARawCompletionWithMessagesKeepsTheReasoningBudgetOfTheChatTemplate` asserts). Done 2026-12-07 (coverage): patch 0048's named choice with a specialised parser through the stream, in `CApiChatTokens.ANamedToolChoiceHoldsForASpecializedParser`.
 
 #### ME -- Native memory and ownership (agent 34)
@@ -447,7 +447,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 
 #### UP -- After the b12844 bump: the upstream delta b12723..b12844 (agent "upstream delta")
 
-- [ ] **UP7** test-gap (RWKV7 done 2026-12-07: `tiny_model_spec::rwkv7()` and `CApiRwkv7` -- cached prompt and restored slot, one batch against `-ub 1`, two slots at once; the last two red with the token-shift store zeroed; left: RWKV6, which the generator does not write; the RWKV7 kernel defect the first generator model found is patches/0092): RWKV6/7 state reads rewritten (#30139) and a new graph-reuse condition.
+- [x] **UP7** test-gap (RWKV7 done 2026-12-07: `tiny_model_spec::rwkv7()` and `CApiRwkv7` -- cached prompt and restored slot, one batch against `-ub 1`, two slots at once; the last two red with the token-shift store zeroed; the RWKV7 kernel defect the first generator model found is patches/0092. RWKV6 done 2026-12-07 too: `tiny_model_spec::rwkv6()` and `CApiRwkv6`, the same three cases): RWKV6/7 state reads rewritten (#30139) and a new graph-reuse condition.
 
 #### DL -- After the b12844 bump: java-llama.cpp's delta since ff107aaa (agent "branch delta")
 
@@ -721,11 +721,12 @@ item leaves this section once the round is committed. Duplicates across agents p
   - **Gemma 4's assistant heads with `-sm tensor`** (#33659) need several GPUs; not reachable here.
   - **`jllama_apply_template` with the model's `media_marker` typed into a message**: since b13000 the
     marker in a message's text is text, but the rendered prompt names the media with that same marker
-    (`patches/0062`'s translation, so that the output stays a raw multimodal prompt), so its raw form has
+    (the engine's translation in `jllama_apply_template`, so that the output stays a raw multimodal prompt), so its raw form has
     one marker more than images. Upstream's `/apply-template` writes the request's own marker instead,
     which nothing outside the request can use. Decide whether the typed marker should be escaped in the
     output, or the translation dropped (an API change of `applyTemplate`).
-  - **`patches/0062` and the extension of `0054`** are this project's own; not filed upstream (policy).
+  - **`patches/0094` (which replaced `0062`) and the extension of `0054`** are this project's own; not filed
+    upstream (policy).
 
 - **From the b12972-b12979 bump (2026-12-04)**:
   - **CUDA's batched concat** (#33463: contiguous slices in one launch) is built into the CUDA module by CI

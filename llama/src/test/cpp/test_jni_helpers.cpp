@@ -657,33 +657,74 @@ TEST_F(IntArrayFixture, TokensToJintArray_AllocFails_ThrowsOomAndReturnsNull) {
 // configure_multimodal_task_impl
 // ============================================================
 
-TEST(ConfigureMultimodalTask, TextOnlyReturnsFalseAndLeavesCliDisabled) {
+namespace {
+// A tokenizer that records what it was handed and returns one token, as the server's would return the
+// prompt's tokens.
+struct RecordingTokenizer {
+    int calls = 0;
+    std::string prompt;
+    std::vector<raw_buffer> files;
+    const common_chat_session *session = nullptr;
+    media_tokenizer fn() {
+        return [this](const std::string &p, const std::vector<raw_buffer> &f, const common_chat_session *s) {
+            calls++;
+            prompt = p;
+            files = f;
+            session = s;
+            return server_tokens(llama_tokens{7}, false);
+        };
+    }
+};
+} // namespace
+
+TEST(ConfigureMultimodalTask, TextOnlyReturnsFalseAndTokenizesNothing) {
     server_task task(SERVER_TASK_TYPE_COMPLETION);
-    EXPECT_FALSE(configure_multimodal_task_impl(task, true, {{"prompt", "hello"}}, {}));
-    EXPECT_FALSE(task.cli);
-    EXPECT_TRUE(task.cli_files.empty());
+    RecordingTokenizer tokenizer;
+    EXPECT_FALSE(configure_multimodal_task_impl(task, true, {{"prompt", "hello"}}, {}, nullptr, tokenizer.fn()));
+    EXPECT_EQ(tokenizer.calls, 0);
+    EXPECT_TRUE(task.tokens.empty());
 }
 
-TEST(ConfigureMultimodalTask, MovesPromptAndMediaToCliTask) {
+TEST(ConfigureMultimodalTask, HandsThePromptAndTheMediaToTheTokenizer) {
     server_task task(SERVER_TASK_TYPE_COMPLETION);
     std::vector<raw_buffer> files = {{0x01, 0x02, 0x03}};
-    EXPECT_TRUE(configure_multimodal_task_impl(task, true, {{"prompt", "before <__media__> after"}}, files));
-    EXPECT_TRUE(task.cli);
-    EXPECT_EQ(task.cli_prompt, "before <__media__> after");
-    ASSERT_EQ(task.cli_files.size(), 1u);
-    EXPECT_EQ(task.cli_files[0], files[0]);
+    RecordingTokenizer tokenizer;
+    const std::string prompt = "before " + get_media_marker() + " after";
+    EXPECT_TRUE(configure_multimodal_task_impl(task, true, {{"prompt", prompt}}, files, nullptr, tokenizer.fn()));
+    EXPECT_EQ(tokenizer.calls, 1);
+    EXPECT_EQ(tokenizer.prompt, prompt);
+    ASSERT_EQ(tokenizer.files.size(), 1u);
+    EXPECT_EQ(tokenizer.files[0], files[0]);
+    EXPECT_EQ(tokenizer.session, nullptr);
+    EXPECT_EQ(task.tokens.get_tokens(), llama_tokens{7});
+    EXPECT_FALSE(task.cli);
 }
 
 TEST(ConfigureMultimodalTask, MediaWithoutProjectorThrows) {
     server_task task(SERVER_TASK_TYPE_COMPLETION);
-    EXPECT_THROW((void)configure_multimodal_task_impl(task, false, {{"prompt", "<__media__>"}}, {{0x01}}),
+    RecordingTokenizer tokenizer;
+    EXPECT_THROW((void)configure_multimodal_task_impl(task, false, {{"prompt", get_media_marker() + " x"}}, {{0x01}},
+                                                      nullptr, tokenizer.fn()),
                  std::invalid_argument);
+    EXPECT_EQ(tokenizer.calls, 0);
 }
 
 TEST(ConfigureMultimodalTask, NonStringPromptThrows) {
     server_task task(SERVER_TASK_TYPE_COMPLETION);
-    EXPECT_THROW((void)configure_multimodal_task_impl(task, true, {{"prompt", json::array({1, 2})}}, {{0x01}}),
+    RecordingTokenizer tokenizer;
+    EXPECT_THROW((void)configure_multimodal_task_impl(task, true, {{"prompt", json::array({1, 2})}}, {{0x01}}, nullptr,
+                                                      tokenizer.fn()),
                  std::invalid_argument);
+    EXPECT_EQ(tokenizer.calls, 0);
+}
+
+TEST(ConfigureMultimodalTask, APromptThatEndsWithItsMediaIsRefusedBeforeTheTokenizer) {
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    RecordingTokenizer tokenizer;
+    EXPECT_THROW((void)configure_multimodal_task_impl(task, true, {{"prompt", "look " + get_media_marker()}}, {{0x01}},
+                                                      nullptr, tokenizer.fn()),
+                 std::invalid_argument);
+    EXPECT_EQ(tokenizer.calls, 0);
 }
 
 TEST(ConfigureTaskSlot, MissingIdUsesAutomaticSelection) {

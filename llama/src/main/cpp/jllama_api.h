@@ -159,9 +159,11 @@ typedef struct jllama_video_info {
  * A video decoder of the application, for jllama_model_load_video. Without one a video in a
  * request is decoded by the `ffmpeg` / `ffprobe` programs found on PATH (or in `--video-ffmpeg-dir`),
  * which a desktop build runs as child processes and an Android build cannot. The functions are
- * called in this order: open, start, read_audio, read_frame..., close -- on a thread of the library,
- * not on the thread that made the request (the server reads a request's media on its own thread).
- * One state is used by one thread; open may be called while another state is still open.
+ * called in this order: open, start, read_audio, read_frame..., close -- on the thread that made the
+ * request, which reads the media before the model's inference thread gets the request, as
+ * llama-server's routes read them; a request to an attached server on the thread of its HTTP route.
+ * One state is used by one thread; open may be called while another state is still open, also from
+ * another thread.
  */
 typedef struct jllama_video_decoder {
     /**

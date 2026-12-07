@@ -102,10 +102,17 @@ struct listen_wait {
     }
 };
 
+// set_listened_hook_for_testing(): run by the server's thread after it reported that it listens.
+std::atomic<void (*)()> g_listened_hook{nullptr};
+
 std::shared_ptr<listen_wait> expect_listening() {
     auto wait = std::make_shared<listen_wait>();
-    llama_server_set_listening_callback(
-        [wait](const std::vector<std::string> &addresses) { wait->listened(addresses); });
+    llama_server_set_listening_callback([wait](const std::vector<std::string> &addresses) {
+        wait->listened(addresses);
+        if (auto hook = g_listened_hook.load()) {
+            hook();
+        }
+    });
     return wait;
 }
 
@@ -270,5 +277,7 @@ int returned_code(const native_server *srv) {
 }
 
 void set_worker_command(std::vector<std::string> tokens) { llama_server_set_worker_command(std::move(tokens)); }
+
+void set_listened_hook_for_testing(void (*hook)()) { g_listened_hook.store(hook); }
 
 } // namespace jllama::server_engine

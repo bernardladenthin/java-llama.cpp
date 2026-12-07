@@ -1590,6 +1590,20 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A router or an attached `NativeServer` answers the first request after its start** (`patches/0075`): the
+  start returns once the server reports that it listens, and the two reported it before they marked themselves
+  ready, so a request right after `start` could be answered `503 Loading model` (seen once under load). They are
+  ready before they report now.
+- **A request's media no longer stop the other slots while they are decoded** (`patches/0094`, TODO MM3, CT2): the
+  engine handed a prompt with an image, a clip or a video to the server's one inference thread, which decoded it
+  there, so every other request stood still for the length of the decode, a `VideoDecoder` of the application
+  ran on a thread of the library, and a multimodal chat on a model that keeps context checkpoints got none at the
+  start of its last user message (its message spans were computed while the task had no tokens yet), so editing
+  that message evaluated the whole conversation again. The media are read on the thread that makes the request
+  now, as llama-server's own routes read them. **Behaviour change:** a `VideoDecoder` (JNI, FFM and the C API's
+  `jllama_video_decoder`) is called on the requesting thread for a `LlamaModel` / `FfmLlamaModel` / C API call;
+  an attached `NativeServer` calls it on the thread of its HTTP route (`jllama-video`) as before. `patches/0062`
+  and `0086` went with it.
 - **A named tool choice no longer changes the prompt** (`patches/0048`, TODO M4): to restrict the specialized chat parsers to the tools a `tool_choice` names, the server offered the chat template only those tools, so the rendered prompt changed with every choice -- a conversation whose turns name different tools evaluated its prompt again from the tool list on, and a count of its tokens counted the named tools only. The prompt renders every tool again, as llama.cpp's automatic parser has it, and the grammar and the parser come from the named tools. Held by `CApiChatTokens.ANamedToolChoiceKeepsEveryToolInThePromptAndTheCachedPrefix` (the second turn takes everything but its last prompt token from the cache) next to `ANamedToolChoiceHoldsForASpecializedParser`.
 - **A file option that waits for its writer no longer holds every other load** (`patches/0093`, TODO CC1): the engine parses an argv under the RPC registry's and the log's locks, and llama.cpp's parse read the files of `--api-key-file`, `--json-schema-file`, `--grammar-file`, `--chat-template-file` and `--ui-config-file` (and of `LLAMA_ARG_API_KEY_FILE`, `LLAMA_ARG_CHAT_TEMPLATE_FILE`, `LLAMA_ARG_UI_CONFIG_FILE`) itself, so a pipe, an open standard input or a file on a slow mount held every other model load, server start and `setLogger` of the process until its writer was done. The engine reads these files before it takes the locks and hands the parse their contents; a file it cannot open is still named by the parse. Held by `CApiParseFiles.AFileOptionThatWaitsForItsWriterHoldsNoLoggerSwap` (a FIFO written only after a logger swap returned).
 - **RWKV7 with heads of another width than 64 is computed right and no longer corrupts the heap** (`patches/0092`, TODO UP8): the SIMD path of the CPU kernel of RWKV7's WKV stepped through a head in blocks of `GGML_F32_STEP` floats (32 with AVX2, 64 with AVX-512, 16 with NEON) without a rest, so a GGUF whose `wkv.head_size` is no multiple of the block computed other heads' values into each head and wrote past the op's output -- measured with valgrind at a head of 8, a crash once a prompt spans several ubatches. Every real RWKV7 has heads of 64 and is computed as before. Found by the generator's first RWKV7 model; held by `Widths/Wkv7.TheOpComputesTheRuleForEveryWidthOfAHead` (heads of 8, 24, 40 and 64 against the rule computed in double).

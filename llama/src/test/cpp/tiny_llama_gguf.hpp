@@ -355,6 +355,19 @@ struct tiny_model_spec {
         return spec;
     }
 
+    // RWKV6: the same state as RWKV7 (a WKV state of head_dim x n_embd, two token-shift rows per layer and
+    // sequence), with RWKV6's data-dependent token shift (time_mix_w1/w2 over five mixes, rank 4), a
+    // data-dependent decay of rank 4, a bonus for the current token (time_mix_first) and a gated output;
+    // the channel mix has a receptance. Heads of 64 wide, as in every real RWKV6.
+    static tiny_model_spec rwkv6(const std::string &prefix = "jllama-rwkv6") {
+        tiny_model_spec spec = rwkv7(prefix);
+        spec.arch = "rwkv6";
+        // as many key/value heads as WKV heads (n_embd / head_dim): RWKV6's graph repeats k and v to another
+        // count (QRWKV6), and refuses one that does not divide it
+        spec.n_head_kv = spec.n_head;
+        return spec;
+    }
+
     // A recurrent model (Mamba).
     static tiny_model_spec recurrent(const std::string &prefix = "jllama-mamba") {
         tiny_model_spec spec;
@@ -492,6 +505,7 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     const bool cohere2 = spec.arch == "cohere2";
     const bool mamba = spec.arch == "mamba";
     const bool rwkv7 = spec.arch == "rwkv7";
+    const bool rwkv6 = spec.arch == "rwkv6";
     constexpr int RWKV_LORA = 4;
     const bool qwen3next = spec.arch == "qwen3next";
     const bool qwen35 = spec.arch == "qwen35";
@@ -552,6 +566,13 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         for (const char *rank : {"decay", "iclr", "value_residual_mix", "gate"}) {
             gguf_set_val_u32(g, (a + ".attention." + rank + "_lora_rank").c_str(), RWKV_LORA);
         }
+        gguf_set_val_u32(g, (a + ".token_shift_count").c_str(), 2);
+    }
+    if (rwkv6) {
+        gguf_set_val_u32(g, (a + ".wkv.head_size").c_str(), static_cast<uint32_t>(spec.head_dim));
+        gguf_set_val_f32(g, (a + ".attention.layer_norm_epsilon").c_str(), 1e-5f);
+        gguf_set_val_u32(g, (a + ".time_mix_extra_dim").c_str(), RWKV_LORA);
+        gguf_set_val_u32(g, (a + ".time_decay_extra_dim").c_str(), RWKV_LORA);
         gguf_set_val_u32(g, (a + ".token_shift_count").c_str(), 2);
     }
     if (mamba) {
@@ -843,7 +864,7 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     };
     ggml_tensor *token_embd = add_random_tensor(g, ctx, rng, "token_embd.weight", {spec.n_embd, n_vocab}, 0.1f);
     add_random_tensor(g, ctx, rng, "output_norm.weight", {spec.n_embd}, 1.0f);
-    if (rwkv7) {
+    if (rwkv7 || rwkv6) {
         // LayerNorms with a bias: before the first layer (the token embedding's) and before the output
         add_random_tensor(g, ctx, rng, "output_norm.bias", {spec.n_embd}, 0.1f);
         add_random_tensor(g, ctx, rng, "token_embd_norm.weight", {spec.n_embd}, 1.0f);
@@ -927,6 +948,33 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
             }
             matrix(to, p + "channel_mix_key.weight", {n, spec.n_ff});
             matrix(to, p + "channel_mix_value.weight", {spec.n_ff, n});
+            continue;
+        }
+        if (rwkv6) {
+            const int n = spec.n_embd;
+            for (const char *norm : {"attn_norm", "attn_norm_2", "time_mix_ln"}) {
+                add_random_tensor(to, ctx, rng, p + norm + ".weight", {n}, 1.0f);
+                add_random_tensor(to, ctx, rng, p + norm + ".bias", {n}, 0.1f);
+            }
+            // the data-dependent token shift: one mix for x, five more (w, k, v, r, g) through a rank-4 projection
+            matrix(to, p + "time_mix_w1.weight", {n, RWKV_LORA * 5});
+            add_random_tensor(to, ctx, rng, p + "time_mix_w2.weight", {RWKV_LORA, n, 5}, 0.1f);
+            add_random_tensor(to, ctx, rng, p + "time_mix_lerp_x.weight", {n, 1, 1}, 0.1f);
+            add_random_tensor(to, ctx, rng, p + "time_mix_lerp_fused.weight", {n, 1, 1, 5}, 0.1f);
+            // the bonus of the current token per head, and the decay: exp(-exp(decay + its rank-4 projection))
+            add_random_tensor(to, ctx, rng, p + "time_mix_first.weight", {spec.head_dim, n / spec.head_dim}, 0.1f);
+            add_random_tensor(to, ctx, rng, p + "time_mix_decay.weight", {n}, 1.0f);
+            matrix(to, p + "time_mix_decay_w1.weight", {n, RWKV_LORA});
+            matrix(to, p + "time_mix_decay_w2.weight", {RWKV_LORA, n});
+            for (const char *proj :
+                 {"time_mix_key", "time_mix_value", "time_mix_receptance", "time_mix_gate", "time_mix_output"}) {
+                matrix(to, p + proj + ".weight", {n, n});
+            }
+            add_random_tensor(to, ctx, rng, p + "channel_mix_lerp_k.weight", {n, 1, 1}, 0.1f);
+            add_random_tensor(to, ctx, rng, p + "channel_mix_lerp_r.weight", {n, 1, 1}, 0.1f);
+            matrix(to, p + "channel_mix_key.weight", {n, spec.n_ff});
+            matrix(to, p + "channel_mix_value.weight", {spec.n_ff, n});
+            matrix(to, p + "channel_mix_receptance.weight", {n, n});
             continue;
         }
         if (mamba) {

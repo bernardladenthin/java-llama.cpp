@@ -8,19 +8,26 @@ start was refused as "another NativeServer is already running" (TODO N4). The pa
 llama_server_set_listening_callback(): after ctx_http.start() succeeds -- in the router, the single-model
 instance (which listens before it downloads and loads its model) and the attach of patches/0007 -- the
 callback gets the listening addresses. native_server_engine.cpp sets it before it starts the worker and
-waits until the server listens or its function returned.
+waits until the server listens or its function returned. The router and the attach report it after they
+set their ready flag, and the callback runs outside the patch's lock: reported before the flag, a request
+right after the start was answered 503 ("Loading model"; seen once in a full ctest run under load), and a
+host's clearing of the callback waited for a callback in progress.
 
 The guard is CApiServer.AServerThatCannotListenFailsItsStartAndTheNextOneStarts in
 src/test/cpp/test_c_api.cpp: a router started on a port another socket listens on fails its start with
-the address, and a start on a free port afterwards succeeds (red without the patch: the start returned OK).
+the address, and a start on a free port afterwards succeeds (red without the patch: the start returned OK);
+CApiServer.ARouterAndAnAttachedServerAreReadyWhenTheirStartReturns holds the order (an engine hook holds
+the server's thread in the callback; /health right after the start was 503 with the ready flag set after
+the report).
 
 Drop-check on every bump: read the ctx_http.start() calls of tools/server/server.cpp -- once upstream
 reports the listening addresses to an embedding caller, drop the patch and use upstream's way.
 
 diff --git a/tools/server/server.cpp b/tools/server/server.cpp
+index 37011cd51..9b7eb4cc2 100644
 --- a/tools/server/server.cpp
 +++ b/tools/server/server.cpp
-@@ -66,6 +66,24 @@
+@@ -66,6 +66,31 @@ struct llama_server_shutdown_handler_reset {
      }
  };
  
@@ -35,25 +42,32 @@ diff --git a/tools/server/server.cpp b/tools/server/server.cpp
 +    g_listening_callback = std::move(callback);
 +}
 +
++// The callback is called outside the lock: the host clears it once its start returned, which must not wait for
++// a callback in progress. Call it after the server is ready -- the host's start returns on it, and a request
++// right after the start would be answered 503 otherwise.
 +static void llama_server_notify_listening(const std::vector<std::string> & addresses) {
-+    std::lock_guard<std::mutex> lock(g_listening_callback_mutex);
-+    if (g_listening_callback) {
-+        g_listening_callback(addresses);
++    std::function<void(const std::vector<std::string> &)> callback;
++    {
++        std::lock_guard<std::mutex> lock(g_listening_callback_mutex);
++        callback = g_listening_callback;
++    }
++    if (callback) {
++        callback(addresses);
 +    }
 +}
 +
  void llama_server_request_shutdown() {
      // Mirrors the SIGTERM path: invoke the installed shutdown_handler, which unblocks
      // ctx_server.start_loop() (instance) / ctx_http.stop() (router). No-op if the server has not
-@@ -690,6 +708,7 @@
-         SRV_ERR("%s", "exiting due to HTTP server error\n");
+@@ -691,6 +716,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
          return 1;
      }
-+    llama_server_notify_listening(ctx_http.listening_addresses);
      ctx_http.is_ready.store(true);
++    llama_server_notify_listening(ctx_http.listening_addresses);
  
      llama_server_set_shutdown_handler([&](int) {
-@@ -822,6 +841,7 @@
+         if (models_routes.has_value()) {
+@@ -822,6 +848,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
          SRV_ERR("%s", "exiting due to HTTP server error\n");
          return 1;
      }
@@ -61,11 +75,15 @@ diff --git a/tools/server/server.cpp b/tools/server/server.cpp
  
      // -hf / docker: download if needed and resolve the local path. a child resolves what the router downloaded
      if (opts.resolve_model) {
-@@ -1154,6 +1174,7 @@
+@@ -1154,10 +1181,10 @@ int llama_server_attach_parsed(common_params & params, server_context & ctx_serv
          server_stream_session_manager_stop();
          return 1;
      }
-+    llama_server_notify_listening(ctx_http.listening_addresses);
- 
+-
      // the caller's model is already loaded and its routes carry the model's metadata (the caller
      // ran update_meta() after the load), so the frontend is ready immediately
+     ctx_http.is_ready.store(true);
++    llama_server_notify_listening(ctx_http.listening_addresses);
+ 
+     llama_server_set_shutdown_handler([&](int) {
+         // [jllama] cancel the stream sessions before the HTTP server stops: its stop waits for a worker that

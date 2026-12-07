@@ -79,4 +79,10 @@ void stop(native_server *srv);
  */
 void set_worker_command(std::vector<std::string> tokens);
 
+/**
+ * Test seam: `hook` runs on the server's thread right after it reported that it listens (and the start's
+ * caller was released), before the role function goes on. Null removes it.
+ */
+void set_listened_hook_for_testing(void (*hook)());
+
 } // namespace jllama::server_engine

@@ -111,8 +111,8 @@ public final class FfmLlamaModel implements AutoCloseable {
     /**
      * Loads a model whose requests read their videos through {@code decoder}, as
      * {@code new LlamaModel(parameters, progress, decoder)} does: a video in a request is handed to the
-     * decoder instead of the {@code ffmpeg} program. The decoder is called on a thread of the library,
-     * not on the caller's.
+     * decoder instead of the {@code ffmpeg} program. The decoder is called on the thread that makes the
+     * request, before the model's inference thread gets it.
      *
      * @param parameters the model parameters (a vision {@code --mmproj} for the video to be seen)
      * @param progress the progress callback, or {@code null}

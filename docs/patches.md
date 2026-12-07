@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**81 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**80 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -71,7 +71,6 @@ match a binary to this page.
 | 0059 | [`0059-common-the-grammar-keeps-the-first-character-of-a-generation-prompt.patch`](#0059-common-the-grammar-keeps-the-first-character-of-a-generation-promptpatch) | common : the grammar keeps the first character of a generation prompt the vocabulary joins with its space prefix | 1 | 1 |
 | 0060 | [`0060-cpp-httplib-a-request-in-flight-sees-its-connection-closed-when-the-server-stops.patch`](#0060-cpp-httplib-a-request-in-flight-sees-its-connection-closed-when-the-server-stopspatch) | cpp-httplib : a request in flight sees its connection closed when the server stops | 1 | 1 |
 | 0061 | [`0061-vendor-stb-image-a-top-down-bmp-is-read-again.patch`](#0061-vendor-stb-image-a-top-down-bmp-is-read-againpatch) | vendor : stb_image reads a top-down BMP again | 1 | 1 |
-| 0062 | [`0062-server-a-task-the-embedding-host-renders-from-a-chat-takes-its-media-from-the-chat-session.patch`](#0062-server-a-task-the-embedding-host-renders-from-a-chat-takes-its-media-from-the-chat-sessionpatch) | server : a task the embedding host renders from a chat takes its media from the chat session | 2 | 2 |
 | 0063 | [`0063-mtmd-the-stacked-audio-frames-are-padded-by-division.patch`](#0063-mtmd-the-stacked-audio-frames-are-padded-by-divisionpatch) | mtmd : the stacked audio frames are padded by division, not by bit mask | 1 | 1 |
 | 0064 | [`0064-common-every-parse-replaces-the-default-dry-sequence-breakers.patch`](#0064-common-every-parse-replaces-the-default-dry-sequence-breakerspatch) | common : every parse replaces the default DRY sequence breakers | 2 | 2 |
 | 0065 | [`0065-common-a-json-call-format-makes-one-call-without-parallel-tool-calls.patch`](#0065-common-a-json-call-format-makes-one-call-without-parallel-tool-callspatch) | common : a JSON call format makes one call without parallel_tool_calls | 1 | 1 |
@@ -95,7 +94,6 @@ match a binary to this page.
 | 0083 | [`0083-server-a-boolean-json-schema-is-read-on-the-chat-path.patch`](#0083-server-a-boolean-json-schema-is-read-on-the-chat-pathpatch) | server : a boolean JSON schema is read on the chat path | 1 | 1 |
 | 0084 | [`0084-server-an-attached-servers-props-describe-its-own-frontend.patch`](#0084-server-an-attached-servers-props-describe-its-own-frontendpatch) | server : an attached server's props describe its own frontend | 1 | 2 |
 | 0085 | [`0085-server-the-media-of-a-content-array-can-be-loaded-by-an-embedding-host.patch`](#0085-server-the-media-of-a-content-array-can-be-loaded-by-an-embedding-hostpatch) | server : the media of a content array can be loaded by an embedding host | 2 | 2 |
-| 0086 | [`0086-server-a-cli-task-is-tokenized-once-also-when-it-waits-for-a-slot.patch`](#0086-server-a-cli-task-is-tokenized-once-also-when-it-waits-for-a-slotpatch) | server : a CLI task is tokenized once, also when it waits for a slot | 1 | 1 |
 | 0087 | [`0087-server-a-tts-speaker-reference-is-audio-and-leaves-no-decoder-behind.patch`](#0087-server-a-tts-speaker-reference-is-audio-and-leaves-no-decoder-behindpatch) | server : a /tts speaker reference is audio and leaves no decoder behind | 1 | 2 |
 | 0088 | [`0088-server-a-continued-message-with-media-is-refused-by-its-cause.patch`](#0088-server-a-continued-message-with-media-is-refused-by-its-causepatch) | server : a continued message with media is refused by its cause | 1 | 1 |
 | 0089 | [`0089-server-a-models-sse-stream-can-pause-after-every-chunk-for-tests.patch`](#0089-server-a-models-sse-stream-can-pause-after-every-chunk-for-testspatch) | server : a /models/sse stream can pause after every chunk, for tests | 2 | 4 |
@@ -103,6 +101,7 @@ match a binary to this page.
 | 0091 | [`0091-common-a-tuple-honours-minitems-and-maxitems.patch`](#0091-common-a-tuple-honours-minitems-and-maxitemspatch) | common : a tuple honours minItems and maxItems | 1 | 1 |
 | 0092 | [`0092-ggml-cpu-the-wkv7-kernel-takes-a-head-of-any-width.patch`](#0092-ggml-cpu-the-wkv7-kernel-takes-a-head-of-any-widthpatch) | ggml-cpu : the WKV7 kernel takes a head of any width | 1 | 3 |
 | 0093 | [`0093-common-a-parse-takes-the-files-its-caller-read-before-it.patch`](#0093-common-a-parse-takes-the-files-its-caller-read-before-itpatch) | common : a parse takes the files its caller read before it | 2 | 5 |
+| 0094 | [`0094-server-a-prompt-with-media-is-tokenized-on-the-calling-thread.patch`](#0094-server-a-prompt-with-media-is-tokenized-on-the-calling-threadpatch) | server : a prompt with media is tokenized on the calling thread | 2 | 2 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -2181,40 +2180,6 @@ Drop-check on every bump: read the size check at the start of stbi__bmp_load() i
 once the height is compared signed, drop the patch.
 ```
 
-## 0062-server-a-task-the-embedding-host-renders-from-a-chat-takes-its-media-from-the-chat-session.patch
-
-**Files (2):** `tools/server/server-context.cpp`, `tools/server/server-task.h`
-
-The patch's own header, verbatim:
-
-```text
-server : a task the embedding host renders from a chat takes its media from the chat session
-
-Since b13000 (#33555, "mark media using jinja bitmask") oaicompat_chat_params_parse() gives every request a
-media marker of its own (get_media_marker(false)) and the chat route tokenizes the rendered prompt with
-process_mtmd_chat_prompt(), which takes media only from the session's parts marked COMMON_CHAT_MARK_MEDIA:
-the process-wide marker a user types into the text of a message stays text. java-llama.cpp's engine cannot
-reach the mtmd context (it is private inside server_context) and hands a multimodal prompt to the worker
-through the CLI fields of server_task; tokenize_cli_input() split it with process_mtmd_prompt() at the
-process-wide marker, which the request's own marker is not, so every chat request with an image, a clip or a
-video failed ("number of bitmaps does not match number of markers"), and the raw completion with "messages"
-with it. The task carries the session now (cli_session, shared because a task is copied), and
-tokenize_cli_input() tokenizes such a task as the chat route does. A raw prompt with the process-wide marker
-(the C API's {"prompt_string", "multimodal_data"} object) is still split at that marker.
-
-Guards in java-llama.cpp's src/test/cpp/test_c_api.cpp:
-CApiVision.ARawCompletionWhoseMessagesCarryAnImageEvaluatesItsPatches,
-CApiVisionTemplate.AChatPromptThatEndsWithItsMediaIsRefusedAndTheModelGoesOn,
-CApiAudio.AModelWithAnAudioProjectorHearsAClipInAPrompt and the other chat cases with media (each failed at
-b13012 without the patch), and CApiVision.TheMarkerTypedIntoAChatMessageIsText (the process-wide marker in a
-message's text is text, as upstream's test_vision_chat_completion_media_marker_in_text expects; red without
-the patch's tokenization).
-
-Drop-check on every bump: read tokenize_cli_input() in tools/server/server-context.cpp -- once a CLI task can
-be tokenized from a chat session (or the engine can reach process_mtmd_chat_prompt with the mtmd context),
-drop the patch and post the session through upstream's way.
-```
-
 ## 0063-mtmd-the-stacked-audio-frames-are-padded-by-division.patch
 
 **Files (1):** `tools/mtmd/mtmd-graph.cpp`
@@ -2563,11 +2528,17 @@ start was refused as "another NativeServer is already running" (TODO N4). The pa
 llama_server_set_listening_callback(): after ctx_http.start() succeeds -- in the router, the single-model
 instance (which listens before it downloads and loads its model) and the attach of patches/0007 -- the
 callback gets the listening addresses. native_server_engine.cpp sets it before it starts the worker and
-waits until the server listens or its function returned.
+waits until the server listens or its function returned. The router and the attach report it after they
+set their ready flag, and the callback runs outside the patch's lock: reported before the flag, a request
+right after the start was answered 503 ("Loading model"; seen once in a full ctest run under load), and a
+host's clearing of the callback waited for a callback in progress.
 
 The guard is CApiServer.AServerThatCannotListenFailsItsStartAndTheNextOneStarts in
 src/test/cpp/test_c_api.cpp: a router started on a port another socket listens on fails its start with
-the address, and a start on a free port afterwards succeeds (red without the patch: the start returned OK).
+the address, and a start on a free port afterwards succeeds (red without the patch: the start returned OK);
+CApiServer.ARouterAndAnAttachedServerAreReadyWhenTheirStartReturns holds the order (an engine hook holds
+the server's thread in the callback; /health right after the start was 503 with the ready flag set after
+the report).
 
 Drop-check on every bump: read the ctx_http.start() calls of tools/server/server.cpp -- once upstream
 reports the listening addresses to an embedding caller, drop the patch and use upstream's way.
@@ -3135,32 +3106,6 @@ Drop-check: once server-common.h declares oaicompat_content_load_media, or the e
 projector to call tokenize_oai_content_array with it, drop the patch.
 ```
 
-## 0086-server-a-cli-task-is-tokenized-once-also-when-it-waits-for-a-slot.patch
-
-**Files (1):** `tools/server/server-context.cpp`
-
-The patch's own header, verbatim:
-
-```text
-server : a CLI task is tokenized once, also when it waits for a slot
-
-A task the host hands to the worker with its prompt and media in the CLI fields (cli_prompt,
-cli_files, cli_session) is tokenized by tokenize_cli_input() before the worker looks for a slot. The
-function cleared the fields and left task.cli set, so a task that found no free slot was deferred,
-came back, and was tokenized again from the cleared fields: an empty prompt, which the slot answered
-with an empty result ("empty prompt - releasing slot") -- no text, nothing evaluated. upstream's CLI
-runs one request at a time and never defers one; the engine of the C API sends every request with
-media this way (completions, chat, embeddings), so a request with an image that waited for a slot
-lost its prompt. The flag is cleared with the fields. Applies after 0062 (same lines).
-
-Guard: CApiVisionDeferred.AMultimodalRequestThatWaitsForTheSlotIsEvaluatedWhole (one slot held by a
-stream, a request with an image waits for it: 0 tokens evaluated without the patch, the text and the
-image's 4 embeddings with it).
-
-Drop-check: read tokenize_cli_input() in tools/server/server-context.cpp -- once a tokenized task
-is no longer tokenized again (the flag cleared, or deferral keeping the tokens), drop the patch.
-```
-
 ## 0087-server-a-tts-speaker-reference-is-audio-and-leaves-no-decoder-behind.patch
 
 **Files (1):** `tools/server/server-context.cpp`
@@ -3352,4 +3297,35 @@ patch, and the grammar written to the FIFO holds the answer).
 
 Drop-check: none upstream -- the standalone tools parse once, without locks. The patch goes when the engine
 no longer parses under a lock.
+```
+
+## 0094-server-a-prompt-with-media-is-tokenized-on-the-calling-thread.patch
+
+**Files (2):** `tools/server/server-context.cpp`, `tools/server/server-context.h`
+
+The patch's own header, verbatim:
+
+```text
+server : a prompt with media is tokenized on the calling thread
+
+An embedding host cannot reach the server's mtmd context, and handed a request's media to the inference
+thread through a task's CLI fields: tokenize_cli_input() decoded them there, so every other slot stood
+still for the length of the decode (measured: the first chunk of another slot after 1707 ms instead of
+1 ms), a video decoder the host hands in ran on a thread of the library, a Java decoder that called the
+model waited for itself, and the task's message spans were computed from no tokens, so a multimodal chat
+got no checkpoint at the start of a user message (TODO MM3, CT2).
+
+server_context::tokenize_media_prompt() tokenizes a prompt with media on the calling thread, as the HTTP
+routes do: with a session that has a template through process_mtmd_chat_prompt() (only the session's
+marked media parts are media), else through process_mtmd_prompt(). The engine calls it while it holds the
+server awake and posts the tokens. Its CLI path (patches 0062 and 0086, which carried a session in the task
+and kept a deferred task's prompt) is not used any more and went with this patch.
+
+Guard: CApiVideoDecoder.AVideoIsDecodedOnTheCallersThreadWhileTheOtherSlotsGoOn (the first frame held at a
+gate: another slot answers meanwhile, and every call of the decoder is on the requesting thread; the other
+slot waited for the gate and the decoder ran on the worker without the patch) and the thread check of
+CApiVideoDecoder.AModelLoadedWithADecoderTakesVideoThroughIt (raw, chat and stream requests).
+
+Drop-check: none upstream -- llama-server's routes reach the context themselves. The patch goes when the
+engine can reach the mtmd context otherwise.
 ```

@@ -679,13 +679,13 @@ bool jni_load_progress_trampoline(float progress, void *user_data) {
 
 namespace {
 
-// A Java VideoDecoder behind jllama_video_decoder. The callbacks run on a thread of the library,
-// not on the Java thread that made the request (measured: the server reads a request's media on its
-// own thread, also for a LlamaModel call); it is attached to the JVM on its first call and detached
-// when it exits (get_jni_env_attaching). Every call runs in a local frame of its own, and a Java exception
-// is described on stderr, cleared and turned into the failure value: nothing may unwind into
-// llama.cpp. The classes are looked up when the model is loaded, on the Java thread, because
-// FindClass on an attached native thread only sees the system class loader.
+// A Java VideoDecoder behind jllama_video_decoder. The callbacks run on the Java thread that made the
+// request (the engine reads a request's media there, patches/0094), or for an attached server on the
+// thread of its HTTP route, which is attached to the JVM on its first call and detached when it exits
+// (get_jni_env_attaching; a thread the JVM owns is used as it is). Every call runs in a local frame of its own, and a
+// Java exception is described on stderr, cleared and turned into the failure value: nothing may unwind into llama.cpp.
+// The classes are looked up when the model is loaded, on the Java thread, because FindClass on an attached native
+// thread only sees the system class loader.
 struct jni_video_decoder {
     jobject decoder = nullptr; // global
     jmethodID m_open = nullptr;
