@@ -7159,8 +7159,7 @@ TEST(CApiInkling2, ADFlash2DraftDraftsWithItsSelectorAndAnswersWhatTheTargetAnsw
     // draft-dspark does not match the draft: the server names the right type and runs without a draft. With and without
     // selector_softcap_after_correction (the final logit softcapping on the selector scores instead of the
     // logits, b12785) the draft drafts, and the target checks every draft, so the greedy answer is the
-    // target's alone. The case does not show that the flag is read: the softcap is monotonic, so a greedy
-    // draft picks the same candidates with it on the logits or on the scores.
+    // target's alone. That the flag is read, ADFlash2DraftSoftcapsItsSelectorScoresWhenItsFileSaysSo shows.
     const std::string path = write_tiny_inkling2_gguf("jllama-c-api-inkling2-dflash2-target", 8, 160);
     ASSERT_FALSE(path.empty());
     jllama_model *alone = load_tiny(path, {});
@@ -7263,6 +7262,78 @@ TEST(CApiInkling2, ADSparkDraftSampledAtATemperatureAnswersTheSameRequestTheSame
     std::error_code ec;
     std::filesystem::remove(path, ec);
     std::filesystem::remove(draft, ec);
+}
+
+TEST(CApiInkling2, ADFlash2DraftSoftcapsItsSelectorScoresWhenItsFileSaysSo) {
+    // TODO UP5: selector_softcap_after_correction (b12785, #33073) moves the final logit softcapping from the
+    // logits, which the selector reads as the unary score of each candidate, onto the selector's corrected
+    // scores. The target checks every draft, so the answer cannot show it; how sure the selector is can:
+    // with --spec-draft-p-min the driver stops a block at the first position whose best candidate has less
+    // than that probability. A cap of 0.3 over large transition scores (selector_scale 1): on the logits it
+    // bends only the unary part, and the transitions keep the scores far apart -- every block drafts; on the
+    // scores it keeps all four within 0.6, so no candidate reaches a probability of 0.38, and with p-min 0.5
+    // nothing drafts (red with the flag not read).
+    const std::string path = write_tiny_inkling2_gguf("jllama-c-api-inkling2-softcap-target", 8, 160);
+    ASSERT_FALSE(path.empty());
+    jllama_model *alone = load_tiny(path, {});
+    ASSERT_NE(alone, nullptr) << jllama_last_error();
+    const json expected = greedy_completion(alone, 48);
+    jllama_model_free(alone);
+    std::map<bool, int> drafted;
+    for (const bool softcap_post : {false, true}) {
+        SCOPED_TRACE(softcap_post ? "softcap after correction" : "softcap on the logits");
+        const std::string draft = write_tiny_inkling2_dspark_gguf("jllama-c-api-inkling2-softcap", 160, 8, false, false,
+                                                                  true, softcap_post, 3, 0.3f, true, 1.0f);
+        ASSERT_FALSE(draft.empty());
+        jllama_model *model = load_tiny(path, {"--spec-draft-model", draft, "--spec-draft-ngl", "0", "--spec-type",
+                                               "draft-dflash2", "--spec-draft-p-min", "0.5"});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        expect_same_greedy_answer(expected, greedy_completion(model, 48));
+        drafted[softcap_post] = drafted_tokens(model);
+        jllama_model_free(model);
+        std::error_code ec;
+        std::filesystem::remove(draft, ec);
+    }
+    EXPECT_GT(drafted[false], 0) << "with the softcap on the logits the selector is sure of nothing";
+    EXPECT_EQ(drafted[true], 0) << "the softcap did not reach the selector's scores";
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(CApiInkling2, ADFlash2DraftNormalisesTheEmbeddingsOfItsBlock) {
+    // TODO UP5: a DFlash2 draft has no mask embeddings; its block is the target's embedding of the anchor and
+    // of the mask token, which it normalises with token_embd_norm.weight (tok_norm, #33073) when the file
+    // has one. The norm's weight is ones here, so the norm alone makes the difference. Sampled at a
+    // temperature, the target's rejection sampling reads the draft's distribution of every proposal, and the
+    // answers of four seeds differ with and without the norm (the same without it read).
+    const std::string path = write_tiny_inkling2_gguf("jllama-c-api-inkling2-tok-norm-target", 8, 160);
+    ASSERT_FALSE(path.empty());
+    std::map<bool, std::vector<std::string>> answers;
+    for (const bool tok_norm : {true, false}) {
+        SCOPED_TRACE(tok_norm ? "with token_embd_norm" : "without token_embd_norm");
+        const std::string draft = write_tiny_inkling2_dspark_gguf("jllama-c-api-inkling2-tok-norm", 160, 8, false,
+                                                                  false, true, false, 3, 30.0f, tok_norm);
+        ASSERT_FALSE(draft.empty());
+        jllama_model *model = load_tiny(path, {"--spec-draft-model", draft, "--spec-draft-ngl", "0", "--spec-type",
+                                               "draft-dflash2", "--spec-draft-sampling", "probabilistic"});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        for (int seed = 1; seed <= 4; ++seed) {
+            const json request = without_prompt_cache(
+                json{{"prompt", "Hello there"}, {"temperature", 0.8}, {"seed", seed}, {"n_predict", 32}});
+            Owned completion;
+            EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &completion.s), JLLAMA_STATUS_OK)
+                << jllama_last_error();
+            answers[tok_norm].push_back(
+                completion.s != nullptr ? json::parse(completion.str()).at("content").get<std::string>() : "");
+        }
+        EXPECT_GT(drafted_tokens(model), 0) << "the DFlash2 draft drafted nothing";
+        jllama_model_free(model);
+        std::error_code ec;
+        std::filesystem::remove(draft, ec);
+    }
+    EXPECT_NE(answers[true], answers[false]) << "the draft's block is not normalised";
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
 }
 
 TEST(CApiInkling2, TwoSlotsDraftingWithDSparkAtOnceAnswerAsEachAlone) {

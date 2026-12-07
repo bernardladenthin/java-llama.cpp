@@ -1301,11 +1301,18 @@ inline std::string write_tiny_inkling2_gguf(const std::string &prefix = "jllama-
 // with the transitions from the candidates before (selector_predecessor / successor, rank 8, gated by
 // selector_hidden of the hidden state); softcap_post writes selector_softcap_after_correction, which
 // moves the final logit softcapping from the logits onto those scores. last_target_layer replaces the 3 of
-// target_layers: a draft built for a target of more layers.
+// target_layers: a draft built for a target of more layers. final_softcap is final_logit_softcapping (30
+// leaves the random logits almost as they are; a small one bends them, which DFlash2 does before or after
+// the selector's correction), and with tok_norm false token_embd_norm.weight is left out (DFlash2 normalises
+// the target's embeddings of the block with it; DSpark, whose block is its mask embeddings, does not).
+// selector_scale is the spread of DFlash2's three selector matrices: at 0.1 a transition score is a few
+// hundredths, at 1 a few units.
 inline std::string write_tiny_inkling2_dspark_gguf(const std::string &prefix = "jllama-inkling2-dspark", int embd = 160,
                                                    int n_swa = 8, bool markov_context = true,
                                                    bool stale_markov_norm = false, bool dflash2 = false,
-                                                   bool softcap_post = false, int32_t last_target_layer = 3) {
+                                                   bool softcap_post = false, int32_t last_target_layer = 3,
+                                                   float final_softcap = 30.0f, bool tok_norm = true,
+                                                   float selector_scale = 0.1f) {
     constexpr int N_HEAD_D = 4, N_HEAD_KV_D = 2, HEAD = 8, FF_D = 32, N_LAYER_D = 2, BLOCK = 4, RANK = 8;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
@@ -1332,7 +1339,7 @@ inline std::string write_tiny_inkling2_dspark_gguf(const std::string &prefix = "
     // the block sees W positions before the anchor, llama.cpp's sliding window n_swa - 1
     gguf_set_val_u32(g, (a + ".attention.sliding_window").c_str(), static_cast<uint32_t>(n_swa + 1));
     gguf_set_arr_data(g, (a + ".attention.sliding_window_pattern").c_str(), GGUF_TYPE_BOOL, swa, N_LAYER_D);
-    gguf_set_val_f32(g, (a + ".final_logit_softcapping").c_str(), 30.0f);
+    gguf_set_val_f32(g, (a + ".final_logit_softcapping").c_str(), final_softcap);
     gguf_set_val_u32(g, (a + ".block_size").c_str(), BLOCK);
     gguf_set_arr_data(g, (a + ".target_layers").c_str(), GGUF_TYPE_INT32, target_layers, 2);
     gguf_set_val_bool(g, (a + ".sample_from_anchor").c_str(), false);
@@ -1369,12 +1376,14 @@ inline std::string write_tiny_inkling2_dspark_gguf(const std::string &prefix = "
 
     ggml_init_params ip = {16u * 1024 * 1024, nullptr, false};
     ggml_context *ctx = ggml_init(ip);
-    add_random_tensor(g, ctx, rng, "token_embd_norm.weight", {embd}, 1.0f);
+    if (tok_norm) {
+        add_random_tensor(g, ctx, rng, "token_embd_norm.weight", {embd}, 1.0f);
+    }
     add_random_tensor(g, ctx, rng, "output_norm.weight", {embd}, 1.0f);
     if (dflash2) {
-        add_random_tensor(g, ctx, rng, "selector_predecessor.weight", {RANK, n_vocab}, 0.1f);
-        add_random_tensor(g, ctx, rng, "selector_successor.weight", {RANK, n_vocab}, 0.1f);
-        add_random_tensor(g, ctx, rng, "selector_hidden.weight", {embd, RANK}, 0.1f);
+        add_random_tensor(g, ctx, rng, "selector_predecessor.weight", {RANK, n_vocab}, selector_scale);
+        add_random_tensor(g, ctx, rng, "selector_successor.weight", {RANK, n_vocab}, selector_scale);
+        add_random_tensor(g, ctx, rng, "selector_hidden.weight", {embd, RANK}, selector_scale);
     } else {
         add_random_tensor(g, ctx, rng, "mask_embd.weight", {embd, BLOCK - 1}, 0.1f);
         add_random_tensor(g, ctx, rng, "markov_w1.weight", {RANK, n_vocab}, 0.1f);
