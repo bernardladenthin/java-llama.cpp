@@ -20,6 +20,7 @@ import java.net.ServerSocket;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.ladenthin.llama.exception.InvalidRequestException;
@@ -316,6 +317,18 @@ class FfmLlamaModelIntegrationTest {
             assertEquals(200, awaitHealth(port));
         }
         assertEquals("chat.completion", JSON.readTree(model.chatCompletions(CHAT_REQUEST)).path("object").asText());
+    }
+
+    @Test
+    void anAttachedServerOnPortZeroNamesTheAddressItListensOn() throws Exception {
+        // TODO N4: the port the system picked for --port 0 was known nowhere
+        try (FfmNativeServer server = FfmNativeServer.startAttached(model, "--host", "127.0.0.1", "--port", "0")) {
+            List<String> addresses = server.getListeningAddresses();
+            assertEquals(1, addresses.size(), addresses.toString());
+            assertTrue(addresses.get(0).startsWith("http://127.0.0.1:"), addresses.get(0));
+            int port = Integer.parseInt(addresses.get(0).substring("http://127.0.0.1:".length()));
+            assertEquals(200, awaitHealth(port));
+        }
     }
 
     @Test

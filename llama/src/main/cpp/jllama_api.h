@@ -602,6 +602,15 @@ JLLAMA_API jllama_status jllama_server_stop(jllama_server *server);
 JLLAMA_API bool jllama_server_is_running(const jllama_server *server);
 
 /**
+ * Where the server listens, as a JSON array of strings in *addresses_json (jllama_string_free), one per
+ * address of --host, as llama-server prints them: "http://<host>:<port>" ("https://" behind TLS) or
+ * "unix://<path>". A server started with --port 0 lists the port the system picked. Known from the start
+ * on (jllama_server_start returns once the server listens) and unchanged after; a null server or out
+ * is JLLAMA_STATUS_INVALID_ARGUMENT.
+ */
+JLLAMA_API jllama_status jllama_server_listening_addresses(const jllama_server *server, char **addresses_json);
+
+/**
  * What the server's worker returned once it has (llama-server's exit code: 0 for a stop, non-zero when
  * it failed -- a model that does not load, a port it cannot bind); -1 while it runs and for null.
  */

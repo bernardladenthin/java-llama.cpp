@@ -81,10 +81,12 @@ struct listen_wait {
     std::condition_variable changed;
     bool listening = false;
     bool ended = false;
+    std::vector<std::string> addresses;
 
-    void listened() {
+    void listened(const std::vector<std::string> &where) {
         std::lock_guard<std::mutex> lock(mutex);
         listening = true;
+        addresses = where;
         changed.notify_all();
     }
     void end() {
@@ -102,7 +104,8 @@ struct listen_wait {
 
 std::shared_ptr<listen_wait> expect_listening() {
     auto wait = std::make_shared<listen_wait>();
-    llama_server_set_listening_callback([wait](const std::vector<std::string> &) { wait->listened(); });
+    llama_server_set_listening_callback(
+        [wait](const std::vector<std::string> &addresses) { wait->listened(addresses); });
     return wait;
 }
 
@@ -112,6 +115,8 @@ void await_listening(native_server *srv, listen_wait &wait) {
     const bool listening = wait.wait();
     llama_server_set_listening_callback(nullptr);
     if (listening) {
+        std::lock_guard<std::mutex> lock(wait.mutex);
+        srv->addresses = wait.addresses;
         return;
     }
     if (srv->worker.joinable()) {
@@ -254,6 +259,10 @@ void stop(native_server *srv) {
 }
 
 bool running(const native_server *srv) { return srv != nullptr && !srv->finished.load(); }
+
+std::vector<std::string> listening_addresses(const native_server *srv) {
+    return srv != nullptr ? srv->addresses : std::vector<std::string>();
+}
 
 int returned_code(const native_server *srv) {
     // the worker stores the code before it sets `finished`

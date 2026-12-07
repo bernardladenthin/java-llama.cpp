@@ -153,6 +153,16 @@ public final class NativeServer implements AutoCloseable {
         default int exitCode(long handle) {
             return -1;
         }
+
+        /**
+         * Where the server listens, as llama-server prints it.
+         *
+         * @param handle a handle returned by a start method
+         * @return the addresses, {@code http://<host>:<port>} or {@code unix://<path>}
+         */
+        default List<String> listeningAddresses(long handle) {
+            return Collections.emptyList();
+        }
     }
 
     /**
@@ -198,6 +208,12 @@ public final class NativeServer implements AutoCloseable {
         @Override
         public int exitCode(long handle) {
             return exitCodeNative(handle);
+        }
+
+        @Override
+        public List<String> listeningAddresses(long handle) {
+            final String[] addresses = listeningAddressesNative(handle);
+            return Collections.unmodifiableList(Arrays.asList(addresses));
         }
     };
 
@@ -356,6 +372,22 @@ public final class NativeServer implements AutoCloseable {
         synchronized (lifecycleLock) {
             final long h = handle;
             return h == 0 ? -1 : backend.exitCode(h);
+        }
+    }
+
+    /**
+     * Where the running server listens, as llama-server prints it: {@code http://<host>:<port>}
+     * ({@code https://} behind TLS) or {@code unix://<path>}, one per address of {@code --host}. Unlike
+     * {@link #getPort()}, which reads the arguments, this is the port the server bound -- the one the
+     * system picked for {@code --port 0}, so a caller need not probe for a free port first, which another
+     * program could take before the server binds it.
+     *
+     * @return the addresses, empty before {@link #start()} and after {@link #close()}
+     */
+    public List<String> getListeningAddresses() {
+        synchronized (lifecycleLock) {
+            final long h = handle;
+            return h == 0 ? Collections.<String>emptyList() : backend.listeningAddresses(h);
         }
     }
 
@@ -616,4 +648,7 @@ public final class NativeServer implements AutoCloseable {
 
     /** What the worker of the given handle returned, {@code -1} while it runs. */
     private static native int exitCodeNative(long handle);
+
+    /** Where the server of the given handle listens (jllama_server_listening_addresses). */
+    private static native String[] listeningAddressesNative(long handle);
 }

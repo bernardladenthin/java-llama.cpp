@@ -6,15 +6,22 @@ package net.ladenthin.llama.server;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.startsWith;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.IOException;
+import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.ServerSocket;
+import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import net.ladenthin.llama.ClaudeGenerated;
 import net.ladenthin.llama.exception.LlamaException;
 import net.ladenthin.llama.loader.NativeLibraryPresence;
@@ -56,5 +63,30 @@ public class NativeServerTakenPortTest {
                 .start()) {
             assertThat(next.isRunning(), is(true));
         }
+    }
+
+    /**
+     * TODO N4: a server started with {@code --port 0} listens on a port the system picked, and nothing said
+     * which; a caller had to probe for a free port, which another program can take before the server binds it.
+     */
+    @Test
+    public void aServerStartedOnPortZeroNamesTheAddressItListensOn(@TempDir Path dir) throws IOException {
+        assumeTrue(
+                NativeLibraryPresence.onClasspath(), "libjllama not on classpath - skipping NativeServerTakenPortTest");
+        Path models = Files.createDirectories(dir.resolve("models"));
+        NativeServer server = new NativeServer("--host", "127.0.0.1", "--port", "0", "--models-dir", models.toString());
+        assertThat(server.getListeningAddresses(), is(empty()));
+        try (NativeServer started = server.start()) {
+            List<String> addresses = started.getListeningAddresses();
+            assertThat(addresses, hasSize(1));
+            assertThat(addresses.get(0), startsWith("http://127.0.0.1:"));
+            int port = Integer.parseInt(addresses.get(0).substring("http://127.0.0.1:".length()));
+            assertThat(port, greaterThan(0));
+            HttpURLConnection health =
+                    (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/health").openConnection();
+            assertThat(health.getResponseCode(), is(200));
+            health.disconnect();
+        }
+        assertThat(server.getListeningAddresses(), is(empty()));
     }
 }

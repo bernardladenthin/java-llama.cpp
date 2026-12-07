@@ -37,6 +37,9 @@ struct native_server {
     std::thread worker;
     std::atomic<bool> finished{false};
     std::atomic<int> exit_code{-1}; // llama_server's return value, once it has returned
+    // where the HTTP server listens ("http://127.0.0.1:43289", "unix://<path>"), set before start returns
+    // and never changed after (patches/0075 hands them over; TODO N4)
+    std::vector<std::string> addresses;
 };
 
 /**
@@ -62,6 +65,12 @@ void stop(native_server *srv);
 
 /** True while the worker runs (false for null and after the server returned on its own). */
 [[nodiscard]] bool running(const native_server *srv);
+
+/**
+ * Where the server listens, as llama-server prints it: "http://<host>:<port>" (https behind TLS) or
+ * "unix://<path>" per address of --host, with the port the system picked for --port 0. Empty for null.
+ */
+[[nodiscard]] std::vector<std::string> listening_addresses(const native_server *srv);
 
 /**
  * Sets (or, with no tokens, clears) the command router mode spawns its workers with (patches/0008):

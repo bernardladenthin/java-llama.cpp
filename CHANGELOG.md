@@ -10,6 +10,14 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **Where an embedded server listens:** `jllama_server_listening_addresses()` (C API),
+  `NativeServer.getListeningAddresses()` and `FfmNativeServer.getListeningAddresses()` list the addresses
+  as llama-server prints them (`http://127.0.0.1:43289`, `https://...` behind TLS, `unix://<path>`), with
+  the port the system picked for `--port 0`. A caller had to probe for a free port first, which another
+  program can take before the server binds it (TODO N4; `patches/0075` hands the addresses over). The C++
+  tests' attached servers start on port 0 now. `CApiServer.AServerNamesTheAddressesItListensOn`,
+  `NativeServerTakenPortTest#aServerStartedOnPortZeroNamesTheAddressItListensOn`,
+  `FfmLlamaModelIntegrationTest#anAttachedServerOnPortZeroNamesTheAddressItListensOn`.
 - **`ModelParameters.setMediaPath(String)`** (upstream `--media-path`): a `file://` URL in an image,
   audio or video part names a file below that directory. `ContentPart.videoUrl` promised such URLs,
   and Java could not set the directory (TODO AB3). `MediaPathIntegrationTest` holds it with CI's vision

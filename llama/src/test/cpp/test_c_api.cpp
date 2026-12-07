@@ -9482,13 +9482,9 @@ struct AttachedServer {
     jllama_server *server = nullptr;
     int port = 0;
     explicit AttachedServer(jllama_model *model, const std::vector<std::string> &extra = {}) {
-        httplib::Server probe;
-        port = probe.bind_to_any_port("127.0.0.1");
-        std::thread probe_listener([&probe]() { probe.listen_after_bind(); });
-        probe.wait_until_ready();
-        probe.stop();
-        probe_listener.join();
-        std::vector<std::string> args = {"llama-server", "--host", "127.0.0.1", "--port", std::to_string(port)};
+        // port 0, and the port the server bound read back: a port probed free first could be taken by
+        // another program (a parallel test) before the server bound it (TODO X1-13, N4)
+        std::vector<std::string> args = {"llama-server", "--host", "127.0.0.1", "--port", "0"};
         args.insert(args.end(), extra.begin(), extra.end());
         std::vector<const char *> argv;
         for (const auto &a : args) {
@@ -9497,6 +9493,12 @@ struct AttachedServer {
         EXPECT_EQ(jllama_server_start_attached(model, static_cast<int>(argv.size()), argv.data(), &server),
                   JLLAMA_STATUS_OK)
             << jllama_last_error();
+        if (server != nullptr) {
+            Owned addresses;
+            EXPECT_EQ(jllama_server_listening_addresses(server, &addresses.s), JLLAMA_STATUS_OK) << jllama_last_error();
+            const std::string first = json::parse(addresses.str()).at(0).get<std::string>();
+            port = std::stoi(first.substr(first.rfind(':') + 1));
+        }
         httplib::Client client("127.0.0.1", port);
         bool healthy = false;
         for (int i = 0; i < 100 && !healthy; i++) {
@@ -9525,6 +9527,55 @@ struct AttachedServer {
 // (CApiVisionTemplate); the server's own routes, which an attached or classic NativeServer serves,
 // tokenized it and then asserted on the empty batch (GGML_ASSERT(batch.size() > 0)) -- the process
 // ended at the request of any HTTP client. patches/0054 refuses it in process_mtmd_prompt.
+TEST(CApiServer, AServerNamesTheAddressesItListensOn) {
+    // TODO N4: a server started with --port 0 listens on a port the system picked, and nothing said which --
+    // patches/0075 hands the addresses to the engine, which used them only to wait for the start. A caller had
+    // to probe for a free port first, which another program can take before the server binds it (TODO X1-13).
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / ("jllama-c-api-models-addr-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir);
+    const std::string models_dir = dir.string();
+    const char *argv[] = {"llama-server", "--host", "127.0.0.1", "--port", "0", "--models-dir", models_dir.c_str()};
+    jllama_server *server = nullptr;
+    ASSERT_EQ(jllama_server_start(7, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
+    Owned addresses;
+    ASSERT_EQ(jllama_server_listening_addresses(server, &addresses.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    const json listed = json::parse(addresses.str());
+    ASSERT_TRUE(listed.is_array());
+    ASSERT_EQ(listed.size(), 1u) << listed.dump();
+    const std::string address = listed.at(0).get<std::string>();
+    const std::string prefix = "http://127.0.0.1:";
+    ASSERT_EQ(address.rfind(prefix, 0), 0u) << address;
+    const int port = std::stoi(address.substr(prefix.size()));
+    EXPECT_GT(port, 0);
+    httplib::Client client("127.0.0.1", port);
+    const auto health = client.Get("/health");
+    ASSERT_TRUE(health) << "nothing answers on " << address;
+    EXPECT_EQ(health->status, 200);
+    EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK) << jllama_last_error();
+
+    // an attached server names the port it was given
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-server-addresses");
+    jllama_model *model = load_tiny(path, {});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    {
+        AttachedServer attached(model);
+        Owned attached_addresses;
+        ASSERT_EQ(jllama_server_listening_addresses(attached.server, &attached_addresses.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        EXPECT_EQ(json::parse(attached_addresses.str()),
+                  json::array({"http://127.0.0.1:" + std::to_string(attached.port)}));
+    }
+    jllama_model_free(model);
+
+    Owned none;
+    EXPECT_EQ(jllama_server_listening_addresses(nullptr, &none.s), JLLAMA_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(none.s, nullptr);
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiVisionTemplateServer, AnHttpChatPromptThatEndsWithItsMediaIsRefusedAndTheServerGoesOn) {
     const std::string path = write_tiny_llama_gguf("jllama-c-api-vision-bare-template-server");
     const std::string mmproj = write_tiny_mmproj_gguf();

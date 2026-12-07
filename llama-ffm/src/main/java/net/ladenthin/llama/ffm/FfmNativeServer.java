@@ -9,8 +9,12 @@ import static net.ladenthin.llama.ffm.JllamaNative.cStrings;
 import static net.ladenthin.llama.ffm.JllamaNative.invoke;
 import static net.ladenthin.llama.ffm.JllamaNative.pointerSlot;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import net.ladenthin.llama.exception.LlamaException;
@@ -51,6 +55,16 @@ public final class FfmNativeServer implements AutoCloseable {
         default int exitCode(MemorySegment handle) {
             return -1;
         }
+
+        /**
+         * Where the server behind {@code handle} listens, as llama-server prints it.
+         *
+         * @param handle the server handle
+         * @return the addresses
+         */
+        default List<String> listeningAddresses(MemorySegment handle) {
+            return List.of();
+        }
     }
 
     /** The real calls into the library. */
@@ -69,7 +83,24 @@ public final class FfmNativeServer implements AutoCloseable {
         public int exitCode(MemorySegment handle) {
             return (int) invoke(JllamaNative.SERVER_EXIT_CODE, handle);
         }
+
+        @Override
+        public List<String> listeningAddresses(MemorySegment handle) {
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment out = pointerSlot(arena);
+                JllamaNative.call(JllamaNative.SERVER_LISTENING_ADDRESSES, handle, out);
+                List<String> addresses = new ArrayList<>();
+                for (JsonNode address : JSON.readTree(JllamaNative.takeString(out))) {
+                    addresses.add(address.asText());
+                }
+                return List.copyOf(addresses);
+            } catch (JsonProcessingException e) {
+                throw new LlamaException("the library listed the addresses in no JSON: " + e.getMessage());
+            }
+        }
     };
+
+    private static final ObjectMapper JSON = new ObjectMapper();
 
     private final MemorySegment handle;
     private final Backend backend;
@@ -186,6 +217,19 @@ public final class FfmNativeServer implements AutoCloseable {
     public boolean isRunning() {
         synchronized (lifecycleLock) {
             return !closed && backend.isRunning(handle);
+        }
+    }
+
+    /**
+     * Where the server listens, as llama-server prints it: {@code http://<host>:<port>} ({@code https://}
+     * behind TLS) or {@code unix://<path>}, one per address of {@code --host}, with the port the system
+     * picked for {@code --port 0}.
+     *
+     * @return the addresses, empty after {@link #close()}
+     */
+    public List<String> getListeningAddresses() {
+        synchronized (lifecycleLock) {
+            return closed ? List.of() : backend.listeningAddresses(handle);
         }
     }
 

@@ -110,6 +110,45 @@ JNIEXPORT jint JNICALL Java_net_ladenthin_llama_server_NativeServer_exitCodeNati
                           [&]() -> jint { return jllama_server_exit_code(reinterpret_cast<jllama_server *>(handle)); });
 }
 
+JNIEXPORT jobjectArray JNICALL Java_net_ladenthin_llama_server_NativeServer_listeningAddressesNative(JNIEnv *env,
+                                                                                                     jclass,
+                                                                                                     jlong handle) {
+    return jni_guard_impl(env, llama_exception_class(env), [&]() -> jobjectArray {
+        char *listed = nullptr;
+        if (jllama_server_listening_addresses(reinterpret_cast<jllama_server *>(handle), &listed) != JLLAMA_STATUS_OK) {
+            throw_llama_exception(env, jllama_last_error());
+            return nullptr;
+        }
+        std::vector<std::string> addresses;
+        try {
+            for (const auto &address : json::parse(listed)) {
+                addresses.push_back(address.get<std::string>());
+            }
+        } catch (...) {
+            jllama_string_free(listed);
+            throw;
+        }
+        jllama_string_free(listed);
+        jclass string_class = env->FindClass("java/lang/String");
+        if (string_class == nullptr) {
+            return nullptr; // NoClassDefFoundError pending
+        }
+        jobjectArray result = env->NewObjectArray(static_cast<jsize>(addresses.size()), string_class, nullptr);
+        if (result == nullptr) {
+            return nullptr; // OutOfMemoryError pending
+        }
+        for (size_t i = 0; i < addresses.size(); ++i) {
+            jstring element = new_string_utf8_impl(env, addresses[i].c_str());
+            if (element == nullptr) {
+                return nullptr;
+            }
+            env->SetObjectArrayElement(result, static_cast<jsize>(i), element);
+            env->DeleteLocalRef(element);
+        }
+        return result;
+    });
+}
+
 JNIEXPORT jlong JNICALL Java_net_ladenthin_llama_server_NativeServer_startAttachedNativeServer(JNIEnv *env, jclass,
                                                                                                jobject jmodel,
                                                                                                jobjectArray jargs) {

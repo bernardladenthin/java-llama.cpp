@@ -963,6 +963,27 @@ bool jllama_server_is_running(const jllama_server *server) {
     return jllama::server_engine::running(reinterpret_cast<const jllama::server_engine::native_server *>(server));
 }
 
+jllama_status jllama_server_listening_addresses(const jllama_server *server, char **addresses_json) {
+    if (addresses_json != nullptr) {
+        *addresses_json = nullptr;
+    }
+    if (server == nullptr || addresses_json == nullptr) {
+        return fail(JLLAMA_STATUS_INVALID_ARGUMENT, "server and addresses_json must not be null");
+    }
+    try {
+        json listed = json::array();
+        for (const std::string &address : jllama::server_engine::listening_addresses(
+                 reinterpret_cast<const jllama::server_engine::native_server *>(server))) {
+            listed.push_back(address);
+        }
+        *addresses_json = copy_out(safe_json_to_str(listed));
+        t_last_error.clear();
+        return JLLAMA_STATUS_OK;
+    } catch (const std::exception &e) {
+        return fail(JLLAMA_STATUS_ERROR, e.what());
+    }
+}
+
 int jllama_server_exit_code(const jllama_server *server) {
     return jllama::server_engine::returned_code(reinterpret_cast<const jllama::server_engine::native_server *>(server));
 }

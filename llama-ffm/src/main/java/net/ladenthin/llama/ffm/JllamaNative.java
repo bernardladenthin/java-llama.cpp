@@ -185,6 +185,8 @@ final class JllamaNative {
             downcall("jllama_server_is_running", FunctionDescriptor.of(JAVA_BOOLEAN, ADDRESS));
     static final MethodHandle SERVER_EXIT_CODE =
             downcall("jllama_server_exit_code", FunctionDescriptor.of(JAVA_INT, ADDRESS));
+    static final MethodHandle SERVER_LISTENING_ADDRESSES =
+            downcall("jllama_server_listening_addresses", json(ADDRESS, ADDRESS));
     static final MethodHandle SERVER_SET_WORKER_COMMAND = downcall("jllama_server_set_worker_command", json(ADDRESS));
     static final MethodHandle SERVER_SET_WORKER_ARGV =
             downcall("jllama_server_set_worker_argv", json(JAVA_INT, ADDRESS));
