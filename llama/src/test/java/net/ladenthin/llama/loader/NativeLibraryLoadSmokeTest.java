@@ -153,6 +153,17 @@ class NativeLibraryLoadSmokeTest {
     }
 
     /**
+     * The library reports the {@code net.ladenthin:llama} version it was built as ({@code jllama_api_version}),
+     * which the loader compares with the version of these classes -- the one version source on Android, where no
+     * {@code jllama-build.txt} ships (TODO AB9). A build of this checkout gives both the same version.
+     */
+    @Test
+    void theLibrarysVersionIsTheVersionOfTheseClasses() {
+        assumeTrue(NativeLibraryPresence.onClasspath(), "libjllama not on classpath — skipping native version check");
+        assertEquals(ForeignBuildCheck.classesVersion(), LlamaModel.getJllamaApiVersion());
+    }
+
+    /**
      * The provenance the build writes next to the library reaches Java: after a load from a natives
      * directory of this build, {@link LlamaModel#getJllamaBuildInfo()} names the pinned llama.cpp tag,
      * the carried patches and the rest of the keys {@code jllama-build.txt} carries. The tag is checked

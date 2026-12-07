@@ -1325,6 +1325,11 @@ JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_nativeLlamaCppBuil
     return jni_guard_impl(env, c_llama_error, [&]() -> jstring { return env->NewStringUTF(jllama_build_info()); });
 }
 
+// The net.ladenthin:llama version this library was built as (jllama_api_version): ASCII, like the build info.
+JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_nativeJllamaApiVersion(JNIEnv *env, jclass clazz) {
+    return jni_guard_impl(env, c_llama_error, [&]() -> jstring { return env->NewStringUTF(jllama_api_version()); });
+}
+
 JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_handleCompletions(JNIEnv *env, jobject obj,
                                                                                 jstring jparams) {
     return jni_guard_impl(env, c_llama_error, [&]() -> jstring {

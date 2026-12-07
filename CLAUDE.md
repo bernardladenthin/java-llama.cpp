@@ -2613,7 +2613,7 @@ If the local check passes (`BUILD SUCCESS`), the `mvn package` job in
   - The `server` package is a dedicated top layer in the ArchUnit `layeredArchitecture` rule (the only layer allowed to access the root `Api`); `noInternalJdkImports` carries an explicit exception for the supported `com.sun.net.httpserver` (the exported `jdk.httpserver` module, which `module-info.java` `requires`). See README "OpenAI-compatible HTTP server".
 
 **Native layer** (`src/main/cpp/`):
-- `jllama.cpp` — JNI implementation bridging Java calls to llama.cpp. 45 native methods (36 `LlamaModel` + 5 `TextToSpeech` + 4 `LlamaQuantizer`) plus `JNI_OnLoad`/`JNI_OnUnload`; since the C API (see "The C API" below) every one of them is a shell over `jllama_api.cpp` / `jllama_engine.cpp`, where the model logic lives.
+- `jllama.cpp` — JNI implementation bridging Java calls to llama.cpp. 46 native methods (37 `LlamaModel` + 5 `TextToSpeech` + 4 `LlamaQuantizer`) plus `JNI_OnLoad`/`JNI_OnUnload`; since the C API (see "The C API" below) every one of them is a shell over `jllama_api.cpp` / `jllama_engine.cpp`, where the model logic lives.
 - `utils.hpp` — Helper utilities (format helpers, argv stripping, token-piece serialisation).
 - `json_helpers.hpp` — Pure JSON transformation helpers (no JNI, no llama state). Independently unit-testable.
 - `jni_helpers.hpp` — JNI bridge helpers (handle management + server orchestration). Includes `json_helpers.hpp`.
@@ -2798,8 +2798,8 @@ The `_impl` functions are what the JNI shells (`jllama.cpp`, `native_server.cpp`
 
 An exception that escapes a native method and unwinds across the JNI boundary is **undefined
 behaviour and aborts the JVM** on most implementations. **Every `Java_*` entry point must therefore
-convert anything that escapes into a Java exception**, and there are 57 of them across four TUs —
-`jllama.cpp` (45), `native_server.cpp` (7), `rpc_bridge.cpp` (4), `train_engine.cpp` (1).
+convert anything that escapes into a Java exception**, and there are 58 of them across four TUs —
+`jllama.cpp` (46), `native_server.cpp` (7), `rpc_bridge.cpp` (4), `train_engine.cpp` (1).
 
 The mechanism is `jni_guard_impl(env, exception_class, [&]() -> Ret { … })` (`jni_helpers.hpp`,
 Layer A). It is **additive**: an entry point that already converts `std::exception` itself keeps
@@ -2877,7 +2877,10 @@ Java parameters are serialized to JSON strings and passed to native code, which 
    of the platform (`LIBRARY_BACKENDS`: `metal`, else `cpu`), extracted together with every GPU module
    directory present (`MODULE_BACKENDS`, filtered by `net.ladenthin.llama.backend`, each checked against
    the library's `jllama-build.txt`), then loaded (see "Natives jars"). `LlamaModel`'s static block warns
-   when the loaded build's tag differs from `LlamaCppVersion` (either branch).
+   when the loaded build's tag differs from `LlamaCppVersion`, or its `net.ladenthin:llama` version
+   (`jllama.version` of `jllama-build.txt`, else the library's own `jllama_api_version`,
+   `LlamaModel.getJllamaApiVersion()`) from the version of the classes (`loader.ForeignBuildCheck`, a
+   filtered resource next to it; since 2026-12-07, TODO AB9) (either branch).
 
 ### Cross-compilation
 Docker-based cross-compilation scripts are in `.github/dockcross/` for **Android** targets and the

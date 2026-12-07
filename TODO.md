@@ -454,7 +454,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **AB6** test-gap: NativeServer routes no test sends a request to. Done 2026-12-07 (coverage, `CApiServerRoutes.TheAttachedServerAnswersItsTokenLoraCompletionInfillCountAndSlotRoutes`): `/tokenize`, `/detokenize`, `GET`/`POST /lora-adapters`, `/v1/completions`, `/infill`, `/v1/messages/count_tokens`, `/v1/chat/completions/input_tokens`, `POST /slots/:id` (save, erase, restore, refusals); `/embeddings`, `/v1/embeddings`, `/rerank`, `/v1/rerank` (`TheAttachedServerAnswersItsEmbeddingAndRerankRoutes`, against `jllama_embed` / `jllama_rerank`). Left: `/v1/stream` (GET/DELETE), `/v1/streams/lookup`, `/tts`, `/v1/audio/speech`, `/v1/systemone`, router `POST`/`DELETE /models`.
 - [ ] **AB7** not-exposed: RouterClient lacks `POST /models` (download), `DELETE /models`, `GET /models/sse`; the download-role worker is never run in a test.
 - [ ] **AB8** not-exposed: `/v1/audio/transcriptions` only through NativeServer (no C/JNI/FFM call, no OpenAiCompatServer route).
-- [ ] **AB9** not-exposed low: Java never calls `jllama_api_version`; `warnOnForeignBuild` compares only the llama.cpp tag (two jllama versions on one tag mix silently; on Android the only version source). (F9 is the FFM half.)
 
 #### UP -- After the b12844 bump: the upstream delta b12723..b12844 (agent "upstream delta")
 

@@ -342,6 +342,11 @@ SPDX-License-Identifier: MIT
 				<directory>${project.basedir}/src/main/resources</directory>
 			</resource>
 			<resource>
+				<!-- the version of these classes for ForeignBuildCheck; filtered, so it holds ${project.version} -->
+				<directory>${project.basedir}/src/main/resources-filtered</directory>
+				<filtering>true</filtering>
+			</resource>
+			<resource>
 				<directory>${project.basedir}/..</directory>
 				<targetPath>META-INF/third-party/net.ladenthin/${project.artifactId}</targetPath>
 				<includes>

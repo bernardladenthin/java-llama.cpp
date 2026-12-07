@@ -129,6 +129,13 @@ JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_nativeLlamaCppBuil
 
 /*
  * Class:     net_ladenthin_llama_LlamaModel
+ * Method:    nativeJllamaApiVersion
+ * Signature: ()Ljava/lang/String;
+ */
+JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_nativeJllamaApiVersion(JNIEnv *, jclass);
+
+/*
+ * Class:     net_ladenthin_llama_LlamaModel
  * Method:    handleRerank
  * Signature: (Ljava/lang/String;[Ljava/lang/String;)Ljava/lang/String;
  */

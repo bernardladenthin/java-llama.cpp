@@ -24,6 +24,7 @@ import net.ladenthin.llama.json.ChatResponseParser;
 import net.ladenthin.llama.json.ChatStreamChunkParser;
 import net.ladenthin.llama.json.CompletionResponseParser;
 import net.ladenthin.llama.json.RerankResponseParser;
+import net.ladenthin.llama.loader.ForeignBuildCheck;
 import net.ladenthin.llama.loader.LlamaLoader;
 import net.ladenthin.llama.loader.OfflineModelGuard;
 import net.ladenthin.llama.parameters.ChatRequest;
@@ -90,11 +91,12 @@ public class LlamaModel implements AutoCloseable {
      * exact match where it must hold.
      */
     private static void warnOnForeignBuild() {
-        String tag = LlamaLoader.getBuildInfo().get("llama.cpp");
-        if (tag != null && !LlamaCppVersion.LLAMA_CPP_VERSION.equals(tag)) {
-            System.err.println("[jllama] the loaded natives were built from llama.cpp " + tag + ", this jar pins "
-                    + LlamaCppVersion.LLAMA_CPP_VERSION
-                    + " -- use the natives of the same net.ladenthin:llama version");
+        for (String warning : ForeignBuildCheck.warnings(
+                LlamaCppVersion.LLAMA_CPP_VERSION,
+                ForeignBuildCheck.classesVersion(),
+                LlamaLoader.getBuildInfo(),
+                nativeJllamaApiVersion())) {
+            System.err.println("[jllama] " + warning);
         }
     }
 
@@ -583,6 +585,18 @@ public class LlamaModel implements AutoCloseable {
         return LlamaLoader.getBuildInfo();
     }
 
+    /**
+     * The {@code net.ladenthin:llama} version the loaded native library was built as ({@code x.y.z} or
+     * {@code x.y.z-SNAPSHOT}), from the library itself ({@code jllama_api_version}). Unlike
+     * {@link #getJllamaBuildInfo()} it needs no {@code jllama-build.txt} next to the library, so it answers on
+     * Android too. The loader warns on stderr when it differs from the version of these classes.
+     *
+     * @return the version the native library reports
+     */
+    public static String getJllamaApiVersion() {
+        return nativeJllamaApiVersion();
+    }
+
     @Override
     public synchronized void close() {
         // synchronized so two concurrent close() calls cannot both observe a live native
@@ -633,6 +647,8 @@ public class LlamaModel implements AutoCloseable {
     private static native byte[] jsonSchemaToGrammarBytes(String schema);
 
     private static native String nativeLlamaCppBuildInfo();
+
+    private static native String nativeJllamaApiVersion();
 
     /**
      * Translates a JSON schema into the GBNF grammar that constrains generation to it, as

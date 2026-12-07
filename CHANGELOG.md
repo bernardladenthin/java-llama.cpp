@@ -10,6 +10,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **`LlamaModel.getJllamaApiVersion()`, and a warning for natives of another version** (TODO AB9): the
+  `net.ladenthin:llama` version the loaded native library was built as, from the library itself
+  (`jllama_api_version`), so it answers on Android, where no `jllama-build.txt` ships. The loader compared
+  only the llama.cpp tag with the classes, so natives of another version on the same tag mixed silently; it
+  warns on stderr now when the library's version (`jllama.version` of the build file, else its own) differs
+  from the version of the classes, which the build writes into a resource next to `loader.ForeignBuildCheck`.
 - **Chat options of llama-server as `ModelParameters` setters** (TODO AB4): `setReasoning(Reasoning)`
   (`--reasoning on|off|auto`: `enable_thinking` for every chat), `setReasoningPreserve(boolean)`
   (`--[no-]reasoning-preserve`), `enableSkipChatParsing()` (`--skip-chat-parsing`), `disablePrefillAssistant()`
