@@ -347,11 +347,12 @@ JNIEnv *get_jni_env_or_null() noexcept {
  * attached and detached per log line -- leak-free, but every attach creates a java.lang.Thread
  * object and fires the JVMTI thread events (measured: 13 lines of a failed load, 13 Thread objects),
  * which is noticeable at --verbose volumes. Now the attach lasts for the life of the thread: a
- * thread_local guard records it, and its destructor detaches when the thread exits.
- * common_log::pause() joins the worker, a normal exit on which C++ TLS destructors run (glibc,
- * macOS, MSVC -- also for a dlopen'd library, whose registered TLS destructors keep it mapped until
- * those threads are gone, and JNI_OnUnload joins the worker through common_log_set_callback(nullptr)
- * before anything else). Attached as a daemon, so DestroyJavaVM never waits for the singleton
+ * thread_local guard records it, and common_log's worker detaches right before it ends, through the
+ * hook of patches/0100 (jni_detach_log_worker) -- in ordinary code, since a thread-local destructor runs
+ * under the loader lock on Windows, where DetachCurrentThread runs Java code (TODO WN7). Every pause ends
+ * the worker (--log-disable, --log-colors, a flush). The guard's destructor stays the fallback for a
+ * thread the hook does not reach (a video decoder's, "jllama-video").
+ * Attached as a daemon, so DestroyJavaVM never waits for the singleton
  * logger's worker; should the worker outlive the VM (llama.cpp leaks the common_log singleton on
  * purpose, common_log_main(), so its worker runs until the process ends, after DestroyJavaVM),
  * HotSpot's DetachCurrentThread returns as soon as it sees the VM has exited. A thread the JVM already owns (GetEnv ==
@@ -389,6 +390,16 @@ JNIEnv *get_jni_env_attaching(const char *thread_name = "jllama-log-worker") noe
     }
     t_jni_attachment.attached = true;
     return env;
+}
+
+// common_log's worker calls this on its own thread right before it ends (patches/0100), after the last line
+// it delivered: the thread leaves the JVM here, in ordinary code, and the guard's destructor has nothing
+// left to do.
+void jni_detach_log_worker(void * /*user_data*/) noexcept {
+    if (t_jni_attachment.attached && g_vm != nullptr) {
+        g_vm->DetachCurrentThread();
+    }
+    t_jni_attachment.attached = false;
 }
 
 // The Java logger in force: the BiConsumer's global reference and the format, handed to the C API as
@@ -600,6 +611,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) try {
     }
 
     llama_backend_init();
+    // the log worker leaves the JVM before it ends, not in a thread-local destructor (TODO WN7)
+    common_log_set_worker_exit(common_log_main(), jni_detach_log_worker, nullptr);
 
     goto success;
 
@@ -635,6 +648,7 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) try {
     // the cached classes and the logger's reference, which are released only after it (until 2026-12-06
     // the classes went first, TODO J5). Every reference is nulled, so nothing can use a freed one.
     jllama_set_log_callback(nullptr, nullptr);
+    common_log_set_worker_exit(common_log_main(), nullptr, nullptr);
     if (g_java_logger != nullptr) {
         env->DeleteGlobalRef(g_java_logger->callback);
         delete g_java_logger;

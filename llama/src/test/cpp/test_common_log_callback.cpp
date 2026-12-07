@@ -313,3 +313,53 @@ TEST(CommonLogCallback, ALogFileOpenedOrClosedWhileAnotherThreadLogsLosesNoLine)
     EXPECT_EQ(read_file(path), "last\n");
     std::remove(path.c_str());
 }
+
+// patches/0100: the worker calls the host's hook on its own thread right before it ends -- after the last
+// entry it delivered, and before the pause that ends it returns -- so the JNI sink can detach the thread from
+// the JVM in ordinary code; a thread-local destructor runs under the loader lock on Windows (TODO WN7). A
+// flush pauses and resumes the worker, so it ends one worker; a removed hook is called no more.
+TEST(CommonLogCallback, TheWorkerExitHookRunsOnTheWorkerAfterItsLastEntryAndBeforeThePauseReturns) {
+    struct event_record {
+        std::mutex mtx;
+        std::vector<std::pair<std::string, std::thread::id>> events;
+        void add(std::string what) {
+            std::lock_guard<std::mutex> lk(mtx);
+            events.emplace_back(std::move(what), std::this_thread::get_id());
+        }
+        std::vector<std::pair<std::string, std::thread::id>> get() {
+            std::lock_guard<std::mutex> lk(mtx);
+            return events;
+        }
+    } rec;
+    common_log *log = common_log_init();
+    common_log_set_callback(
+        log, [](ggml_log_level, const char *text, void *ud) { static_cast<event_record *>(ud)->add(text); }, &rec);
+    common_log_set_worker_exit(log, [](void *ud) { static_cast<event_record *>(ud)->add("exit"); }, &rec);
+
+    common_log_add(log, GGML_LOG_LEVEL_INFO, "first\n");
+    common_log_flush(log);
+    std::vector<std::pair<std::string, std::thread::id>> got = rec.get();
+    ASSERT_EQ(got.size(), 2u);
+    EXPECT_EQ(got[0].first, "first\n");
+    EXPECT_EQ(got[1].first, "exit");
+    EXPECT_EQ(got[1].second, got[0].second) << "the hook ran on another thread than the worker";
+    EXPECT_NE(got[1].second, std::this_thread::get_id());
+
+    common_log_add(log, GGML_LOG_LEVEL_INFO, "second\n");
+    common_log_pause(log);
+    got = rec.get();
+    ASSERT_EQ(got.size(), 4u);
+    EXPECT_EQ(got[2].first, "second\n");
+    EXPECT_EQ(got[3].first, "exit");
+    EXPECT_EQ(got[3].second, got[2].second);
+
+    common_log_set_worker_exit(log, nullptr, nullptr);
+    common_log_resume(log);
+    common_log_add(log, GGML_LOG_LEVEL_INFO, "third\n");
+    common_log_pause(log);
+    got = rec.get();
+    ASSERT_EQ(got.size(), 5u);
+    EXPECT_EQ(got[4].first, "third\n");
+    common_log_set_callback(log, nullptr, nullptr);
+    common_log_free(log);
+}

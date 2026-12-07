@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**85 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**86 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -107,6 +107,7 @@ match a binary to this page.
 | 0097 | [`0097-mtmd-a-video-ends-after-the-frames-the-context-can-hold.patch`](#0097-mtmd-a-video-ends-after-the-frames-the-context-can-holdpatch) | mtmd : a video ends after the frames the context can hold | 3 | 7 |
 | 0098 | [`0098-ggml-cpu-the-iq3-s-dot-product-shifts-its-sign-masks-unsigned.patch`](#0098-ggml-cpu-the-iq3-s-dot-product-shifts-its-sign-masks-unsignedpatch) | ggml-cpu : the IQ3_S dot product shifts its sign masks unsigned | 1 | 3 |
 | 0099 | [`0099-server-a-grammar-trigger-of-an-unknown-type-is-refused-before-it-is-an-enum-value.patch`](#0099-server-a-grammar-trigger-of-an-unknown-type-is-refused-before-it-is-an-enum-valuepatch) | server : a grammar trigger of an unknown type is refused before it is an enum value | 1 | 1 |
+| 0100 | [`0100-common-the-log-worker-tells-the-host-when-it-ends.patch`](#0100-common-the-log-worker-tells-the-host-when-it-endspatch) | common : the log worker tells the host when it ends | 2 | 6 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -3524,4 +3525,113 @@ UndefinedBehaviorSanitizer reported five loads of in test-cpp-linux-x86_64-asan 
 
 Drop-check: read the json constructor of server_grammar_trigger -- once it checks the type before the cast,
 drop the patch.
+```
+
+## 0100-common-the-log-worker-tells-the-host-when-it-ends.patch
+
+**Files (2):** `common/log.h`, `common/log.cpp`
+
+The patch's own header, verbatim:
+
+```text
+common : the log worker tells the host when it ends
+
+A host that delivers common_log's lines into a runtime of its own attaches the worker thread to that
+runtime from the sink (patches/0014): the JNI binding attaches it to the JVM once per worker and detached
+it in a thread-local destructor when the thread ended. On Windows such a destructor runs from the TLS
+callback of the DLL, under the loader lock, and DetachCurrentThread runs Java code there; anything the
+JVM does meanwhile that needs the loader lock (a library loaded on another thread) waits for it. Every
+pause ends the worker: --log-disable, --log-colors, a flush (TODO WN7).
+
+common_log_set_worker_exit(log, fn, user_data) names a function the worker calls on its own thread right
+before it ends -- after the last entry it delivered, before the join of the pause that ended it returns,
+outside the log's lock and in ordinary code. NULL removes it. A worker the process ends without joining
+(the leaked singleton at exit) calls nothing. Applies after 0014, 0040 and 0081.
+
+The guard is src/test/cpp/test_common_log_callback.cpp:
+CommonLogCallback.TheWorkerExitHookRunsOnTheWorkerAfterItsLastEntryAndBeforeThePauseReturns (does not
+compile without the patch).
+
+Drop-check: goes with 0014; on upstream's own sink, read whether it offers a host a way to leave its
+worker thread before the thread ends.
+
+--- a/common/log.h
++++ b/common/log.h
+@@ -114,6 +114,14 @@
+ 
+ void common_log_set_callback(struct common_log * log, common_log_callback callback, void * user_data);
+ 
++// called on the worker thread right before it ends (a pause, --log-disable, a setter that restarts
++// the worker), after the last entry it delivered: a host that attached the thread to a runtime from
++// the sink can detach it there, in ordinary code. A thread-local destructor would run under the
++// loader lock on Windows. Not called for a worker the process ends without joining. NULL removes it.
++typedef void (*common_log_worker_exit_fn)(void * user_data);
++
++void common_log_set_worker_exit(struct common_log * log, common_log_worker_exit_fn fn, void * user_data);
++
+ // helper macros for logging
+ // use these to avoid computing log arguments if the verbosity of the log is higher than the threshold
+ //
+--- a/common/log.cpp
++++ b/common/log.cpp
+@@ -179,6 +179,9 @@
+         callback           = nullptr;
+         callback_user_data = nullptr;
+ 
++        worker_exit           = nullptr;
++        worker_exit_user_data = nullptr;
++
+         queue.resize(capacity, common_log_entry(256));
+         head = 0;
+         tail = 0;
+@@ -208,6 +211,10 @@
+     common_log_callback callback;
+     void *              callback_user_data;
+ 
++    // called by the worker thread right before it ends (under mtx)
++    common_log_worker_exit_fn worker_exit;
++    void *                    worker_exit_user_data;
++
+     // the swap entries set_callback() queued and the ones the worker passed (under mtx)
+     uint64_t swaps_queued;
+     uint64_t swaps_done;
+@@ -401,6 +408,14 @@
+                 cv_full.notify_all();
+ 
+                 if (stop) {
++                    // the host's hook runs on this thread, in ordinary code: not from a thread-exit
++                    // handler, which runs under the loader lock on Windows
++                    common_log_worker_exit_fn exit_fn = worker_exit;
++                    void *                    exit_data = worker_exit_user_data;
++                    lock.unlock();
++                    if (exit_fn) {
++                        exit_fn(exit_data);
++                    }
+                     break;
+                 }
+             }
+@@ -526,6 +541,12 @@
+         }
+     }
+ 
++    void set_worker_exit(common_log_worker_exit_fn fn, void * user_data) {
++        std::lock_guard<std::mutex> lock(mtx);
++        worker_exit           = fn;
++        worker_exit_user_data = user_data;
++    }
++
+     bool get_colors() const {
+         return colors;
+     }
+@@ -631,6 +652,10 @@
+     log->set_callback(callback, user_data);
+ }
+ 
++void common_log_set_worker_exit(struct common_log * log, common_log_worker_exit_fn fn, void * user_data) {
++    log->set_worker_exit(fn, user_data);
++}
++
+ void common_log_set_colors(struct common_log * log, log_colors colors) {
+     if (colors == LOG_COLORS_AUTO) {
+         log->set_colors(tty_can_use_colors());
 ```
