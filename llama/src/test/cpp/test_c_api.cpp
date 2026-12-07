@@ -399,11 +399,14 @@ TEST_F(CApi, StreamingDeliversChunksUntilStopAndReleasesTheTask) {
 }
 
 TEST_F(CApi, AStreamRequestStreamsWhateverTheBodySaysAboutStream) {
-    // TODO CT6: the stream requests took the body's "stream" as it was, and the server streams only when
-    // it is true: a body without it (or with false) gave one envelope with the whole answer -- a
-    // chat.completion object where every other envelope holds chunks. Each stream request streams now,
-    // as jllama_completions_oai_stream_request always did; a chat envelope's data is an array of chunks
-    // (empty when a token adds nothing to the message, e.g. an incomplete UTF-8 character).
+    // TODO CT6: the chat stream requests took the body's "stream" as it was, and the server streams only
+    // when it is true: a body without it (or with false) gave one envelope with the whole answer -- a
+    // chat.completion object where every other envelope holds chunks. Each chat stream request streams
+    // now, as jllama_completions_oai_stream_request always did; a chat envelope's data is an array of
+    // chunks (empty when a token adds nothing to the message, e.g. an incomplete UTF-8 character). The raw
+    // jllama_completions_stream_request reads the body's flag: without it, one result holds the whole
+    // answer, which LlamaModel.complete and the batch forms receive later (forcing it for them as well
+    // handed them the answer's first chunk).
     for (const char *stream : {"", R"(,"stream":false)", R"(,"stream":true)"}) {
         const std::string chat =
             std::string(R"({"messages":[{"role":"user","content":"Hi"}],"max_tokens":3,"temperature":0)") + stream +
@@ -443,8 +446,12 @@ TEST_F(CApi, AStreamRequestStreamsWhateverTheBodySaysAboutStream) {
                 ++results;
             }
             EXPECT_TRUE(stop);
-            EXPECT_GE(results, 2) << stream << (templated ? " (chat, raw results)" : " (raw completion)")
-                                  << ": the answer arrived as one result";
+            if (templated || std::string(stream) == R"(,"stream":true)") {
+                EXPECT_GE(results, 2) << stream << (templated ? " (chat, raw results)" : " (raw completion)")
+                                      << ": the answer arrived as one result";
+            } else {
+                EXPECT_EQ(results, 1) << stream << " (raw completion): a task that is not streamed has one result";
+            }
         }
     }
 }

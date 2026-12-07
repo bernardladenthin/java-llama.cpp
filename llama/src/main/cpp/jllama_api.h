@@ -356,10 +356,11 @@ JLLAMA_API jllama_status jllama_completions_oai_stream_request(jllama_model *mod
 JLLAMA_API jllama_status jllama_infill(jllama_model *model, const char *request_json, char **response_json);
 
 /**
- * Starts a raw streaming completion (it streams whatever the body's `"stream"` says; an infill
+ * Starts a raw completion and returns its task id, without waiting for it: it streams when the body's
+ * `"stream"` is true, and otherwise its one result holds the whole answer (receive once). An infill
  * one when the body carries `input_prefix`/`input_suffix`, a templated one when it carries
- * `messages`, both prepared as for jllama_completions) and returns its task id; receive with
- * jllama_completions_stream_receive. One prompt and one completion, as for jllama_completions.
+ * `messages`, both prepared as for jllama_completions; receive with jllama_completions_stream_receive.
+ * One prompt and one completion, as for jllama_completions.
  */
 JLLAMA_API jllama_status jllama_completions_stream_request(jllama_model *model, const char *request_json, int *task_id);
 

@@ -2066,7 +2066,10 @@ int completions_stream_request(jllama_context *jctx, const std::string &body_tex
     std::vector<raw_buffer> files;
     raw_chat_sampling raw_chat;
     const server_task_type type = prepare_raw_completion(jctx, data, files, raw_chat);
-    data["stream"] = true; // as for a chat stream (TODO CT6)
+    // The body's "stream" decides, unlike the chat stream requests: false (or none) is a task that is not
+    // streamed, posted now and received later as its one whole result -- how LlamaModel.complete,
+    // completeWithStats and the batch forms run requests without blocking the caller per request. Forcing
+    // it (2026-12-06) handed those the answer's first chunk.
     return streaming_request(jctx, data, type, TASK_RESPONSE_TYPE_NONE, std::move(files), {}, raw_chat);
 }
 
