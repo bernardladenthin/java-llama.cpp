@@ -22421,6 +22421,77 @@ TEST(CApiServerRoutes, TheAttachedServerAnswersItsTokenLoraCompletionInfillCount
     std::filesystem::remove(path, ec);
 }
 
+TEST(CApiServerRoutes, TheAttachedServerAnswersItsEmbeddingAndRerankRoutes) {
+    // Coverage (TODO AB6): the embedding and rerank routes of the embedded server over attached encoders -- the
+    // OpenAI embedding is the vector jllama_embed computes, and both rerank routes score every document as
+    // jllama_rerank does.
+    const std::string encoder = write_tiny_bert_gguf(false, 2 /* LLAMA_POOLING_TYPE_CLS */, "jllama-bert-routes");
+    const std::string reranker = write_tiny_bert_gguf(true, 4 /* LLAMA_POOLING_TYPE_RANK */, "jllama-bert-routes-rank");
+    ASSERT_FALSE(encoder.empty());
+    ASSERT_FALSE(reranker.empty());
+    {
+        jllama_model *model = load_tiny(encoder, {"--embedding"});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        float *values = nullptr;
+        size_t count = 0;
+        ASSERT_EQ(jllama_embed(model, "hello there", &values, &count), JLLAMA_STATUS_OK) << jllama_last_error();
+        const std::vector<float> expected(values, values + count);
+        jllama_floats_free(values);
+        {
+            AttachedServer attached(model);
+            httplib::Client client = attached.client();
+            const auto oai = client.Post("/v1/embeddings", json{{"input", "hello there"}}.dump(), "application/json");
+            ASSERT_TRUE(oai);
+            ASSERT_EQ(oai->status, 200) << oai->body;
+            const json data = json::parse(oai->body).at("data");
+            ASSERT_EQ(data.size(), 1u);
+            const std::vector<float> got = data.at(0).at("embedding").get<std::vector<float>>();
+            ASSERT_EQ(got.size(), expected.size());
+            for (size_t i = 0; i < got.size(); ++i) {
+                EXPECT_NEAR(got[i], expected[i], 1e-5) << i;
+            }
+            const auto native = client.Post("/embeddings", json{{"content", "hello there"}}.dump(), "application/json");
+            ASSERT_TRUE(native);
+            ASSERT_EQ(native->status, 200) << native->body;
+            EXPECT_TRUE(json::parse(native->body).is_array()) << native->body;
+        }
+        jllama_model_free(model);
+    }
+    {
+        jllama_model *model = load_tiny(reranker, {"--reranking"});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        const std::vector<const char *> documents = {"berlin", "the cat sat on the mat"};
+        Owned ranked;
+        ASSERT_EQ(jllama_rerank(model, "the capital", 2, documents.data(), &ranked.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        std::map<std::string, double> expected;
+        for (const json &r : json::parse(ranked.str())) {
+            expected[r.at("document").get<std::string>()] = r.at("score").get<double>();
+        }
+        {
+            AttachedServer attached(model);
+            httplib::Client client = attached.client();
+            const json body = {{"query", "the capital"}, {"documents", json::array({documents[0], documents[1]})}};
+            for (const char *route : {"/v1/rerank", "/rerank"}) {
+                SCOPED_TRACE(route);
+                const auto answer = client.Post(route, body.dump(), "application/json");
+                ASSERT_TRUE(answer);
+                ASSERT_EQ(answer->status, 200) << answer->body;
+                const json results = json::parse(answer->body).at("results");
+                ASSERT_EQ(results.size(), 2u);
+                for (const json &r : results) {
+                    const std::string document = documents[r.at("index").get<size_t>()];
+                    EXPECT_NEAR(r.at("relevance_score").get<double>(), expected.at(document), 1e-5) << document;
+                }
+            }
+        }
+        jllama_model_free(model);
+    }
+    std::error_code ec;
+    std::filesystem::remove(encoder, ec);
+    std::filesystem::remove(reranker, ec);
+}
+
 TEST(CApiNgramCache, ALookupCacheThatCannotBeReadDoesNotEndTheProcess) {
     // patches/0038: --spec-type ngram-cache with a static cache that cannot be read (-lcs), or a
     // dynamic one that exists and cannot be read (-lcd), was GGML_ABORT, and so was a cache cut short:
