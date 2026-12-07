@@ -1382,8 +1382,7 @@ CLAUDE.md, "Linux s390x".
   tests in the same round): lfm3-d1 decision packing (b12525, #32553; the generator would need the
   LFM3 backbone non-causal with `lfm3.decision.type = lfm3-d1`), video beyond the llava projector
   (LFM3-Omni's soundtrack through `jllama_video_decoder.read_audio`, the LFM3 and Qwen3-VL video
-  templates; needs their vision towers), Qwen3-TTS's ICL mode, and voice cloning through the Fish
-  codec encoder (Drama-3 and Fish S2; the generator writes both pipelines without it, `CApiFishCodec`). The PIT gate leaves
+  templates; needs their vision towers) and Qwen3-TTS's ICL mode. The PIT gate leaves
   the `server` package and the `json` stream parsers out (`llama/pom.xml`).
 
 ## Open — cross-cutting (slice for this repo)

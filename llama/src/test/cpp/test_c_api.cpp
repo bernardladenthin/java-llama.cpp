@@ -15917,10 +15917,10 @@ struct FishPair {
     std::string backbone;
     std::string mmproj;
     jllama_tts_model *tts = nullptr;
-    FishPair(bool drama3, float eos_scale = -10.0f) {
+    FishPair(bool drama3, float eos_scale = -10.0f, bool codec_encoder = false) {
         const std::string name = drama3 ? "jllama-drama3" : "jllama-fish-s2";
         backbone = jllama_test::write_tiny_fish_backbone_gguf(name, drama3, eos_scale);
-        mmproj = jllama_test::write_tiny_fish_mmproj_gguf(name + "-mmproj", drama3);
+        mmproj = jllama_test::write_tiny_fish_mmproj_gguf(name + "-mmproj", drama3, codec_encoder);
         EXPECT_EQ(jllama_tts_load(backbone.c_str(), mmproj.c_str(), 0, 1, &tts), JLLAMA_STATUS_OK)
             << jllama_last_error();
     }
@@ -15929,11 +15929,14 @@ struct FishPair {
         std::remove(backbone.c_str());
         std::remove(mmproj.c_str());
     }
-    jllama_status speak(const char *text, int frames, std::vector<unsigned char> *wav, unsigned seed = 7) const {
+    jllama_status speak(const char *text, int frames, std::vector<unsigned char> *wav, unsigned seed = 7,
+                        const char *reference = nullptr, const char *transcript = nullptr) const {
         jllama_tts_options options;
         jllama_tts_options_init(&options);
         options.max_frames = frames;
         options.seed = seed;
+        options.speaker_reference_path = reference;
+        options.speaker_reference_text = transcript;
         unsigned char *bytes = nullptr;
         size_t length = 0;
         const jllama_status status = jllama_tts_synthesize_options(tts, text, &options, &bytes, &length);
@@ -16026,6 +16029,49 @@ TEST_P(CApiFishCodec, AnEndOfSpeechAtTheFirstFrameIsNoAudio) {
     std::vector<unsigned char> wav;
     EXPECT_EQ(pair.speak("Hello there.", 8, &wav), JLLAMA_STATUS_ERROR);
     EXPECT_NE(std::string(jllama_last_error()).find("no audio"), std::string::npos) << jllama_last_error();
+}
+
+TEST_P(CApiFishCodec, TheCodecEncoderClonesAVoiceFromAClipAndItsTranscript) {
+    // With the codec encoder in the projector both pipelines clone: the clip's frames are encoded into codes and
+    // backbone rows that join the prompt -- Drama-3 as one reference after "Text: <transcript>\nSpeech: ", its
+    // tower forced to the clip's codes row by row (teacher forcing); Fish S2 as a system message of its own. A
+    // clip changes the audio, the same clip again does not, another clip and a transcript do. Over 30 frames: a
+    // reference moves a random backbone's last row little, and Fish S2's six frames of draws stayed the same for
+    // another clip (measured; its fast AR is greedy, so only the main token's draw can change).
+    const bool drama3 = GetParam();
+    FishPair pair(drama3, -10.0f, true);
+    ASSERT_NE(pair.tts, nullptr);
+    bool clones = false;
+    ASSERT_EQ(jllama_tts_supports_speaker_reference(pair.tts, &clones), JLLAMA_STATUS_OK);
+    EXPECT_TRUE(clones);
+    const auto clip = [](float hz) {
+        std::vector<float> tone(44100);
+        for (size_t i = 0; i < tone.size(); ++i) {
+            tone[i] = 0.4f * std::sin(2.0f * 3.14159265f * hz * static_cast<float>(i) / 44100.0f);
+        }
+        const std::string path = (std::filesystem::temp_directory_path() /
+                                  ("jllama-fish-ref-" + std::to_string(static_cast<int>(hz)) + ".wav"))
+                                     .string();
+        const std::vector<uint8_t> wav = jllama_tts::pcm_to_wav16_bytes(tone, 44100);
+        std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char *>(wav.data()), wav.size());
+        return path;
+    };
+    const std::string low = clip(220.0f);
+    const std::string high = clip(880.0f);
+    std::vector<unsigned char> own, cloned, again, other_clip, transcribed;
+    ASSERT_EQ(pair.speak("Hello there.", 30, &own), JLLAMA_STATUS_OK) << jllama_last_error();
+    ASSERT_EQ(pair.speak("Hello there.", 30, &cloned, 7, low.c_str()), JLLAMA_STATUS_OK) << jllama_last_error();
+    ASSERT_EQ(pair.speak("Hello there.", 30, &again, 7, low.c_str()), JLLAMA_STATUS_OK) << jllama_last_error();
+    ASSERT_EQ(pair.speak("Hello there.", 30, &other_clip, 7, high.c_str()), JLLAMA_STATUS_OK) << jllama_last_error();
+    ASSERT_EQ(pair.speak("Hello there.", 30, &transcribed, 7, low.c_str(), "A low tone."), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(wav_samples(cloned), 30u * jllama_test::TINY_FISH_FRAME);
+    EXPECT_NE(cloned, own);
+    EXPECT_EQ(cloned, again);
+    EXPECT_NE(cloned, other_clip);
+    EXPECT_NE(cloned, transcribed);
+    std::remove(low.c_str());
+    std::remove(high.c_str());
 }
 
 INSTANTIATE_TEST_SUITE_P(FishDac, CApiFishCodec, ::testing::Bool(), fish_codec_name);
@@ -30332,6 +30378,9 @@ struct generated_speech_pipeline {
     int max_frames;
     std::string voice = std::string(); // the model's own when empty
     int flow_steps = 0;                // the model's own when 0
+    // nonzero: the synthesis clones the voice of a one-second tone of this frequency, and only the speaker
+    // encoder's tensors (a.codec.*, a.blk.*, a.post_ln) are perturbed -- the row without it sweeps the rest
+    int clone_hz = 0;
 };
 
 std::vector<generated_speech_pipeline> generated_speech_pipelines() {
@@ -30371,6 +30420,16 @@ std::vector<generated_speech_pipeline> generated_speech_pipelines() {
         {"fish_s2", []() { return write_tiny_fish_backbone_gguf("jllama-c-api-every-speech-tensor-fish-s2", false); },
          []() { return write_tiny_fish_mmproj_gguf("jllama-c-api-every-speech-tensor-fish-s2-mmproj", false); },
          "Hello there.", 6},
+        // the codec encoder both clone with (one graph; Drama-3's differs in the rows it hands back, from tables
+        // the rows above sweep): 30 frames, as CApiFishCodec clones -- a reference moves a random backbone's last
+        // row little, and over 6 frames the draws may not change. Every load warms the encoder up on 30 s of
+        // audio, which makes this row the slowest (126 s here; Drama-3's took 212 s)
+        {"fish_s2_clone",
+         []() { return write_tiny_fish_backbone_gguf("jllama-c-api-every-speech-tensor-fish-s2-clone", false); },
+         []() {
+             return write_tiny_fish_mmproj_gguf("jllama-c-api-every-speech-tensor-fish-s2-clone-mmproj", false, true);
+         },
+         "Hello there.", 30, std::string(), 0, 220},
     };
 }
 } // namespace
@@ -30402,6 +30461,18 @@ TEST_P(CApiEverySpeechTensor, ChangesTheAudioWhenItChanges) {
     const std::string mmproj = found->write_mmproj();
     ASSERT_FALSE(backbone.empty());
     ASSERT_FALSE(mmproj.empty());
+    std::string clip;
+    if (found->clone_hz != 0) {
+        std::vector<float> tone(44100);
+        for (size_t i = 0; i < tone.size(); ++i) {
+            tone[i] = 0.4f * std::sin(2.0f * 3.14159265f * static_cast<float>(found->clone_hz) * static_cast<float>(i) /
+                                      44100.0f);
+        }
+        clip =
+            (std::filesystem::temp_directory_path() / ("jllama-c-api-every-speech-tensor-" + param + ".wav")).string();
+        const std::vector<uint8_t> wav = jllama_tts::pcm_to_wav16_bytes(tone, 44100);
+        std::ofstream(clip, std::ios::binary).write(reinterpret_cast<const char *>(wav.data()), wav.size());
+    }
     const auto audio = [&](const std::string &projector) {
         jllama_tts_model *tts = nullptr;
         // one thread: a sweep synthesizes once per tensor, and with two threads the Windows x86-64 runners took 20
@@ -30418,6 +30489,7 @@ TEST_P(CApiEverySpeechTensor, ChangesTheAudioWhenItChanges) {
         options.seed = 7;
         options.voice = found->voice.empty() ? nullptr : found->voice.c_str();
         options.flow_steps = found->flow_steps;
+        options.speaker_reference_path = clip.empty() ? nullptr : clip.c_str();
         unsigned char *bytes = nullptr;
         size_t length = 0;
         std::string result;
@@ -30437,6 +30509,11 @@ TEST_P(CApiEverySpeechTensor, ChangesTheAudioWhenItChanges) {
         const std::string &tensor = named.first;
         if (!named.second) {
             continue; // only F32 tensors are perturbed
+        }
+        const bool encoder =
+            tensor.rfind("a.codec.", 0) == 0 || tensor.rfind("a.blk.", 0) == 0 || tensor == "a.post_ln.weight";
+        if (found->clone_hz != 0 && !encoder) {
+            continue; // the row without a reference sweeps it
         }
         bool changes = false;
         for (int strength = 0; strength < 7 && !changes; ++strength) {
@@ -30471,11 +30548,14 @@ TEST_P(CApiEverySpeechTensor, ChangesTheAudioWhenItChanges) {
     std::error_code ec;
     std::filesystem::remove(backbone, ec);
     std::filesystem::remove(mmproj, ec);
+    if (!clip.empty()) {
+        std::filesystem::remove(clip, ec);
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(SpeechPipelines, CApiEverySpeechTensor,
                          ::testing::Values(sweep_case{"zonos3"}, sweep_case{"pockettts"}, sweep_case{"qwen3tts"},
                                            sweep_case{"lfm3"}, sweep_case{"voxcpm2"}, sweep_case{"music3"},
                                            sweep_case{"tinyvoca"}, sweep_case{"yue2"}, sweep_case{"drama3"},
-                                           sweep_case{"fish_s2"}),
+                                           sweep_case{"fish_s2"}, sweep_case{"fish_s2_clone"}),
                          sweep_case_name);

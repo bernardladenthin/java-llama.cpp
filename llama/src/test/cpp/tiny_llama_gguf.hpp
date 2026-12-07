@@ -4530,8 +4530,12 @@ template <typename Add> inline void add_tiny_fish_dac(Add &add) {
 // rotates 64 dimensions -- and its out norm), sampling the residual codes from its 9 heads. Fish S2
 // (fish_s2_gen): a fast AR of two layers over the frame's codes, greedy, with its own token embedding and
 // head. Both: the backbone's semantic band (out_embd) and one table per codebook for the backbone row of
-// the next step, and the Fish DAC.
-inline std::string write_tiny_fish_mmproj_gguf(const std::string &prefix, bool drama3) {
+// the next step, and the Fish DAC. codec_encoder: also the encoder half of the codec (fish_s2_spkenc, both
+// pipelines clone a voice with it): the DAC encoder with Fish's strides 2, 4, 8, 8 and channels doubling
+// from 2, its windowed transformer (4 layers), the quantizer's two downsampling blocks by 2 and its
+// transformer (8 layers; llama.cpp fixes 12 in all and 16 heads), and the residual VQ whose tables are the
+// decoder's -- one backbone row and ten codes per 2048 samples of the clip.
+inline std::string write_tiny_fish_mmproj_gguf(const std::string &prefix, bool drama3, bool codec_encoder = false) {
     constexpr int B = N_EMBD, FF = 64;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
@@ -4616,6 +4620,86 @@ inline std::string write_tiny_fish_mmproj_gguf(const std::string &prefix, bool d
         add("a.gen.code.output_norm.weight", {B}, 1.0f);
     }
     add_tiny_fish_dac(add);
+    if (codec_encoder) {
+        constexpr int C0 = 2, DL = 16, DQ = 8, E_FF = 64;
+        gguf_set_val_bool(g, "clip.has_audio_encoder", true);
+        gguf_set_val_str(g, "clip.audio.projector_type", "fish_s2_spkenc");
+        gguf_set_val_u32(g, "clip.audio.projection_dim", B);
+        gguf_set_val_u32(g, "clip.audio.num_mel_bins", 1);
+        gguf_set_val_u32(g, "clip.audio.block_count", 12);
+        gguf_set_val_u32(g, "clip.audio.embedding_length", 16 * C0);
+        gguf_set_val_u32(g, "clip.audio.feed_forward_length", E_FF);
+        gguf_set_val_u32(g, "clip.audio.attention.head_count", 16);
+        gguf_set_val_f32(g, "clip.audio.attention.layer_norm_epsilon", 1e-5f);
+        // convolutions taps-major: [stride * in, out, kernel / stride] (conversion/drama3.py, conv_wb)
+        add("a.codec.enc.entry.weight", {1, C0, 7}, -0.3f);
+        add("a.codec.enc.entry.bias", {C0}, 0.0f);
+        const int strides[] = {2, 4, 8, 8};
+        int c = C0;
+        for (int b = 0; b < 4; ++b) {
+            const std::string q = "a.codec.enc.blk." + std::to_string(b);
+            for (int r = 0; r < 3; ++r) {
+                const std::string u = q + ".res." + std::to_string(r);
+                add(u + ".act1.alpha", {c}, 1.0f);
+                add(u + ".act1.beta", {c}, 1.0f);
+                add(u + ".conv1.weight", {c, c, 7}, -0.3f);
+                add(u + ".conv1.bias", {c}, 0.0f);
+                add(u + ".act2.alpha", {c}, 1.0f);
+                add(u + ".act2.beta", {c}, 1.0f);
+                add(u + ".conv2.weight", {c, c, 1}, -0.3f);
+                add(u + ".conv2.bias", {c}, 0.0f);
+            }
+            add(q + ".snake.alpha", {c}, 1.0f);
+            add(q + ".snake.beta", {c}, 1.0f);
+            add(q + ".conv.weight", {strides[b] * c, 2 * c, 2}, -0.3f);
+            add(q + ".conv.bias", {2 * c}, 0.0f);
+            c *= 2;
+        }
+        // the transformers: the encoder's at the encoder's width, the quantizer's at the latent width
+        for (int il = 0; il < 12; ++il) {
+            const int width = il < 4 ? c : DL;
+            const std::string q = "a.blk." + std::to_string(il);
+            add(q + ".ln1.weight", {width}, 1.0f);
+            add(q + ".ln2.weight", {width}, 1.0f);
+            add(q + ".ls1.weight", {width}, 0.1f);
+            add(q + ".ls2.weight", {width}, 0.1f);
+            add(q + ".attn_q.weight", {width, 64}, -0.1f);
+            add(q + ".attn_k.weight", {width, 64}, -0.1f);
+            add(q + ".attn_v.weight", {width, 64}, -0.1f);
+            add(q + ".attn_out.weight", {64, width}, -0.1f);
+            add(q + ".ffn_gate.weight", {width, E_FF}, -0.1f);
+            add(q + ".ffn_up.weight", {width, E_FF}, -0.1f);
+            add(q + ".ffn_down.weight", {E_FF, width}, -0.1f);
+        }
+        add("a.post_ln.weight", {c}, 1.0f);
+        add("a.codec.enc.post_snake.alpha", {c}, 1.0f);
+        add("a.codec.enc.post_snake.beta", {c}, 1.0f);
+        add("a.codec.enc.post_conv.weight", {c, DL, 3}, -0.3f);
+        add("a.codec.enc.post_conv.bias", {DL}, 0.0f);
+        for (int b = 0; b < 2; ++b) {
+            const std::string q = "a.codec.down.blk." + std::to_string(b);
+            add(q + ".conv.weight", {2 * DL, DL, 1}, -0.3f);
+            add(q + ".conv.bias", {DL}, 0.0f);
+            add(q + ".dwconv.weight", {DL, 7}, -0.3f);
+            add(q + ".dwconv.bias", {DL}, 0.0f);
+            add(q + ".norm.weight", {DL}, 1.0f);
+            add(q + ".norm.bias", {DL}, 0.0f);
+            add(q + ".pw1.weight", {DL, 4 * DL}, -0.1f);
+            add(q + ".pw1.bias", {4 * DL}, 0.0f);
+            add(q + ".pw2.weight", {4 * DL, DL}, -0.1f);
+            add(q + ".pw2.bias", {DL}, 0.0f);
+            add(q + ".gamma", {DL}, 0.1f);
+        }
+        add("a.codec.pre_norm.weight", {DL}, 1.0f);
+        // the VQ searches with normalized codebooks (the converter normalizes them); random rows of unit noise
+        // are close enough to the sphere for the argmax
+        add("a.codec.vq.first.in_proj.weight", {DL, DQ}, -0.3f);
+        add("a.codec.vq.first.in_proj.bias", {DQ}, 0.0f);
+        add("a.codec.vq.first.codebook.weight", {DQ, TINY_FISH_SEMANTIC}, -1.0f);
+        add("a.codec.vq.rest.in_proj.weight", {DL, DQ, TINY_FISH_CODEBOOKS - 1}, -0.3f);
+        add("a.codec.vq.rest.in_proj.bias", {DQ, TINY_FISH_CODEBOOKS - 1}, 0.0f);
+        add("a.codec.vq.rest.codebook.weight", {DQ, TINY_FISH_RESIDUAL, TINY_FISH_CODEBOOKS - 1}, -1.0f);
+    }
     const bool ok = write_gguf_whole(g, path);
     gguf_free(g);
     ggml_free(ctx);
