@@ -473,7 +473,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **AB7** not-exposed: RouterClient lacks `POST /models` (download), `DELETE /models`, `GET /models/sse`; the download-role worker is never run in a test.
 - [ ] **AB8** not-exposed: `/v1/audio/transcriptions` only through NativeServer (no C/JNI/FFM call, no OpenAiCompatServer route).
 - [ ] **AB9** not-exposed low: Java never calls `jllama_api_version`; `warnOnForeignBuild` compares only the llama.cpp tag (two jllama versions on one tag mix silently; on Android the only version source). (F9 is the FFM half.)
-- [ ] **AB11** test-gap low: success paths of `jllama_tts_synthesize` / `_voice` / `_temperature` untested (only null refusals, test_c_api.cpp:7988-8005).
 - [ ] **AB12** test-gap low: `LlamaModel.chatCompleteAsync` / `chatCompleteTextAsync`, `FfmNativeServer.setWorkerCommand` untested.
 
 #### UP -- After the b12844 bump: the upstream delta b12723..b12844 (agent "upstream delta")

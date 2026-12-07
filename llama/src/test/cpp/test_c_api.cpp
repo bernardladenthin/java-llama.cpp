@@ -11142,6 +11142,45 @@ TEST_F(CApiPocketTts, ASynthesisIsAWavOfWholeFramesAt24kHz) {
     EXPECT_EQ(wav, again) << "the same seed gives the same audio";
 }
 
+TEST_F(CApiPocketTts, TheShortSynthesisCallsAnswerWhatTheOptionsCallAnswersForTheirValues) {
+    // jllama_tts_synthesize, _voice and _temperature are jllama_tts_synthesize_options with fewer fields
+    // (TODO AB11): each gives the audio the options call gives for the same values, and the values they
+    // add reach the model (another voice, another temperature, other audio).
+    jllama_tts_options defaults;
+    jllama_tts_options_init(&defaults);
+    const auto take = [](jllama_status status, unsigned char *bytes, size_t length) {
+        EXPECT_EQ(status, JLLAMA_STATUS_OK) << jllama_last_error();
+        std::vector<unsigned char> wav;
+        if (status == JLLAMA_STATUS_OK) {
+            wav.assign(bytes, bytes + length);
+        }
+        jllama_bytes_free(bytes);
+        return wav;
+    };
+    unsigned char *bytes = nullptr;
+    size_t length = 0;
+    std::vector<unsigned char> expected;
+    ASSERT_EQ(speak(eos_tts(), "Hi.", &expected, nullptr, 7), JLLAMA_STATUS_OK) << jllama_last_error();
+    const jllama_status plain_status =
+        jllama_tts_synthesize(eos_tts(), "Hi.", nullptr, nullptr, 0, defaults.top_k, 7, &bytes, &length);
+    const std::vector<unsigned char> plain = take(plain_status, bytes, length);
+    EXPECT_EQ(plain, expected);
+
+    ASSERT_EQ(speak(eos_tts(), "Hi.", &expected, "marius", 7), JLLAMA_STATUS_OK) << jllama_last_error();
+    const jllama_status voice_status = jllama_tts_synthesize_voice(eos_tts(), "Hi.", nullptr, nullptr, "marius", 0,
+                                                                   defaults.top_k, 7, &bytes, &length);
+    const std::vector<unsigned char> voice = take(voice_status, bytes, length);
+    EXPECT_EQ(voice, expected);
+    EXPECT_NE(voice, plain) << "the first voice is the default";
+
+    ASSERT_EQ(speak(eos_tts(), "Hi.", &expected, "marius", 7, 0.0f), JLLAMA_STATUS_OK) << jllama_last_error();
+    const jllama_status temp_status = jllama_tts_synthesize_temperature(eos_tts(), "Hi.", nullptr, nullptr, "marius", 0,
+                                                                        defaults.top_k, 7, 0.0f, &bytes, &length);
+    const std::vector<unsigned char> greedy = take(temp_status, bytes, length);
+    EXPECT_EQ(greedy, expected);
+    EXPECT_NE(greedy, voice) << "a frame temperature of 0 is not the model's own";
+}
+
 TEST_F(CApiPocketTts, ALongerChunkGetsThreeFramesAfterTheEndOfSpeech) {
     std::vector<unsigned char> wav;
     // "Hello." is 7 tokens already (the space piece, H, e, l, l, o, .): the pieces are lower case
