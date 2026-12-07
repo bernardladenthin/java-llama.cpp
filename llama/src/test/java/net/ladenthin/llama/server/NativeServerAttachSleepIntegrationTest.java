@@ -13,7 +13,6 @@ import static org.junit.jupiter.api.Assertions.fail;
 
 import java.io.File;
 import java.io.IOException;
-import java.net.ServerSocket;
 import java.util.concurrent.TimeUnit;
 import net.ladenthin.llama.ClaudeGenerated;
 import net.ladenthin.llama.LlamaModel;
@@ -88,12 +87,6 @@ public class NativeServerAttachSleepIntegrationTest extends OpenAiServerTestSupp
                 "the model never went to sleep after its idle window");
     }
 
-    private static int findFreePort() throws IOException {
-        try (ServerSocket socket = new ServerSocket(0)) {
-            return socket.getLocalPort();
-        }
-    }
-
     private void awaitHealthy(int port) throws Exception {
         long deadline = System.currentTimeMillis() + 30_000L;
         IOException last = null;
@@ -124,9 +117,8 @@ public class NativeServerAttachSleepIntegrationTest extends OpenAiServerTestSupp
     }
 
     private void sleepAndWakeAroundTwoServers(SleepWatcher watcher) throws Exception {
-        int firstPort = findFreePort();
-        try (NativeServer first =
-                new NativeServer(model, "--host", "127.0.0.1", "--port", Integer.toString(firstPort)).start()) {
+        try (NativeServer first = new NativeServer(model, "--host", "127.0.0.1", "--port", "0").start()) {
+            int firstPort = BoundPort.of(first);
             awaitHealthy(firstPort);
             Response completion =
                     post(firstPort, "/completion", "{\"prompt\":\"Hello\",\"n_predict\":2,\"temperature\":0}", "");
@@ -140,9 +132,8 @@ public class NativeServerAttachSleepIntegrationTest extends OpenAiServerTestSupp
         assertNotNull(afterFirstSleep, "completion after the first sleep returned null");
         assertTrue(watcher.wakes() >= 1, "the completion did not wake the sleeping model");
 
-        int secondPort = findFreePort();
-        try (NativeServer second =
-                new NativeServer(model, "--host", "127.0.0.1", "--port", Integer.toString(secondPort)).start()) {
+        try (NativeServer second = new NativeServer(model, "--host", "127.0.0.1", "--port", "0").start()) {
+            int secondPort = BoundPort.of(second);
             awaitHealthy(secondPort);
             Response props = get(secondPort, "/props", "");
             assertThat(props.body, props.code, is(200));

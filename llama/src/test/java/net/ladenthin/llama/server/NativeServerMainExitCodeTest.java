@@ -12,7 +12,6 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -49,10 +48,6 @@ public class NativeServerMainExitCodeTest {
     public void aModelThatDoesNotLoadEndsTheProcessWithAnErrorStatus(@TempDir Path dir) throws Exception {
         assumeTrue(NativeLibraryPresence.onClasspath(), "libjllama not on classpath — skipping the exit status check");
         Path broken = Files.write(dir.resolve("broken.gguf"), new byte[4096]);
-        int port;
-        try (ServerSocket socket = new ServerSocket(0)) {
-            port = socket.getLocalPort();
-        }
         List<String> command = new ArrayList<>();
         command.add(new File(System.getProperty("java.home"), "bin/java").getPath());
         command.add("-cp");
@@ -69,7 +64,7 @@ public class NativeServerMainExitCodeTest {
         command.add("--host");
         command.add("127.0.0.1");
         command.add("--port");
-        command.add(String.valueOf(port));
+        command.add("0");
         Process child = new ProcessBuilder(command).redirectErrorStream(true).start();
         final String[] output = {""};
         Thread reader = new Thread(() -> {

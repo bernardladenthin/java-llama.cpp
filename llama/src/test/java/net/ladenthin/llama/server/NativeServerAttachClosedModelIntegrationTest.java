@@ -92,9 +92,8 @@ public class NativeServerAttachClosedModelIntegrationTest extends OpenAiServerTe
         assertThat(refused.isRunning(), is(false));
         assertThrows(IOException.class, () -> get(port, "/health", ""), "the refused start bound the port");
         try (LlamaModel open = loadDraftModel();
-                NativeServer server =
-                        new NativeServer(open, "--host", "127.0.0.1", "--port", Integer.toString(port)).start()) {
-            awaitHealthy(port);
+                NativeServer server = new NativeServer(open, "--host", "127.0.0.1", "--port", "0").start()) {
+            awaitHealthy(BoundPort.of(server));
             assertThat(server.isRunning(), is(true));
         }
     }

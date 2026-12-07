@@ -74,12 +74,11 @@ public class RouterModeMemoryMarginIntegrationTest extends OpenAiServerTestSuppo
         workerCommandSet = true;
 
         int gpuLayers = Integer.getInteger(TestConstants.PROP_TEST_NGL, TestConstants.DEFAULT_TEST_NGL);
-        port = RouterModeIntegrationTest.findFreePort();
         server = new NativeServer(
                         "--host",
                         "127.0.0.1",
                         "--port",
-                        Integer.toString(port),
+                        "0",
                         "--models-dir",
                         modelsDir.toString(),
                         "--models-max",
@@ -91,6 +90,7 @@ public class RouterModeMemoryMarginIntegrationTest extends OpenAiServerTestSuppo
                         "-ngl",
                         Integer.toString(gpuLayers))
                 .start();
+        port = BoundPort.of(server);
 
         RouterClient client = new RouterClient(port);
         long deadline = System.currentTimeMillis() + 30_000L;
