@@ -26291,6 +26291,84 @@ TEST(CApiChatTokens, ANamedToolChoiceCallsTheToolItNames) {
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiChatTokens, AStreamedToolCallIsTheCallOfTheBlockingAnswer) {
+    // Coverage (TODO CT8): no C test streamed a tool call. The chunks of a streamed chat answer carry the call as
+    // delta.tool_calls -- its id and name in the first delta of the call, the arguments in pieces -- and their
+    // sum is the call the blocking answer makes, with finish_reason tool_calls on the last chunk. Both requests
+    // evaluate their whole prompt (no cache), so they are the same computation.
+    tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-streamed-call";
+    spec.eos = 4;
+    spec.eos_is_control = true;
+    spec.n_ctx_train = 2048;
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"-c", "2048", "--chat-template", hermes_tool_template()});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const json request{{"messages", json::array({json{{"role", "user"}, {"content", "Hi"}},
+                                                 json{{"role", "assistant"}, {"content", "<tool_call>\n"}}})},
+                       {"tools", json::array({flag_tool("set"), flag_tool("get")})},
+                       {"tool_choice", "required"},
+                       {"parallel_tool_calls", false},
+                       {"temperature", 0},
+                       {"cache_prompt", false},
+                       {"n_predict", 160}};
+    Owned blocking;
+    ASSERT_EQ(jllama_chat_completions(model, request.dump().c_str(), &blocking.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const json choice = json::parse(blocking.str()).at("choices").at(0);
+    ASSERT_TRUE(choice.at("message").contains("tool_calls")) << choice.dump();
+    const json call = choice.at("message").at("tool_calls").at(0);
+
+    int task = -1;
+    ASSERT_EQ(jllama_chat_completions_stream_request(model, request.dump().c_str(), &task), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    std::string id;
+    std::string name;
+    std::string arguments;
+    std::string finish_reason;
+    int calls_opened = 0;
+    for (bool stop = false; !stop;) {
+        Owned envelope;
+        ASSERT_EQ(jllama_chat_completions_stream_receive(model, task, &envelope.s, &stop), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        const json parsed = json::parse(envelope.str()); // kept: a range-for over a member of a temporary dangles
+        for (const json &chunk : parsed.at("data")) {
+            const json &c = chunk.at("choices").at(0);
+            if (c.contains("finish_reason") && c.at("finish_reason").is_string()) {
+                finish_reason = c.at("finish_reason").get<std::string>();
+            }
+            if (!c.contains("delta") || !c.at("delta").contains("tool_calls")) {
+                continue;
+            }
+            for (const json &delta : c.at("delta").at("tool_calls")) {
+                EXPECT_EQ(delta.value("index", -1), 0) << delta.dump();
+                if (delta.contains("id")) {
+                    id = delta.at("id").get<std::string>();
+                    ++calls_opened;
+                }
+                if (delta.contains("function")) {
+                    const json &f = delta.at("function");
+                    if (f.contains("name") && f.at("name").is_string()) {
+                        name += f.at("name").get<std::string>();
+                    }
+                    if (f.contains("arguments") && f.at("arguments").is_string()) {
+                        arguments += f.at("arguments").get<std::string>();
+                    }
+                }
+            }
+        }
+    }
+    EXPECT_EQ(calls_opened, 1);
+    EXPECT_FALSE(id.empty());
+    EXPECT_EQ(name, call.at("function").at("name").get<std::string>());
+    EXPECT_EQ(json::parse(arguments), json::parse(call.at("function").at("arguments").get<std::string>())) << arguments;
+    EXPECT_EQ(finish_reason, "tool_calls");
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiChatTokens, AJsonCallFormatMakesOneCallWithoutParallelToolCalls) {
     // llama.cpp's automatic parser builds the grammar of a JSON call between per-call tags (Hermes,
     // Qwen2.5) as one or more calls, also with parallel_tool_calls false, which its documentation says
