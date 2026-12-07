@@ -11,6 +11,10 @@ file", the same class as 0024-0029:
 - common/ngram-cache.cpp: common_ngram_cache_load() and _save() (--lookup-cache-static,
   --lookup-cache-dynamic of --spec-type ngram-cache), and in common/speculative.cpp the existence
   check of the dynamic cache.
+- --log-prompts-dir (the HTTP routes of a NativeServer write each prompt into it): common/arg.cpp
+  creates the directory, tools/server/server-context.cpp opens the file, both from the narrow string,
+  and the message of a failed write turned the path back into the code page (.string(), which throws
+  on Windows for a character the code page lacks); it names the directory as given now.
 
 They open std::filesystem::u8path(name) now, which is the identity elsewhere. Applies after 0038,
 which rewrites the same functions of the two cache files.
@@ -21,17 +25,19 @@ code page) before they reach ggml_fopen (UTF-8), so -hf and --model-url without 
 Windows user profile outside ASCII; and BoringSSL's file BIO behind --ssl-key-file / --ssl-cert-file.
 
 The guards are CApiNonAsciiPaths.ArgumentFilesAreReadUnderNonAsciiNames and
-CApiNonAsciiPaths.LookupCachesAreReadAndWrittenUnderNonAsciiNames in src/test/cpp/test_c_api.cpp,
+CApiNonAsciiPaths.LookupCachesAreReadAndWrittenUnderNonAsciiNames and
+CApiNonAsciiPaths.PromptsAreLoggedUnderANonAsciiDirectory in src/test/cpp/test_c_api.cpp,
 which only a Windows job can turn red (the names are UTF-8 elsewhere either way).
 
 Drop-check on every bump: read read_file(), the --json-schema-file and --api-key-file handlers of
-common/arg.cpp and the two functions of common/ngram-cache.cpp -- once none of them opens the narrow
-string, drop the patch.
+common/arg.cpp, the two functions of common/ngram-cache.cpp and the prompt log of
+tools/server/server-context.cpp -- once none of them opens the narrow string, drop the patch.
 
 diff --git a/common/arg.cpp b/common/arg.cpp
+index 06277806c..b43ade784 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -42,7 +42,9 @@
+@@ -42,7 +42,9 @@ static std::initializer_list<enum llama_example> mmproj_examples = {
  };
  
  static std::string read_file(const std::string & fname) {
@@ -42,7 +48,7 @@ diff --git a/common/arg.cpp b/common/arg.cpp
      if (!file) {
          throw std::runtime_error(string_format("error: failed to open file '%s'\n", fname.c_str()));
      }
-@@ -2308,7 +2310,7 @@
+@@ -2319,7 +2321,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          {"-jf", "--json-schema-file"}, "FILE",
          "File containing a JSON schema to constrain generations (https://json-schema.org/), e.g. `{\"type\": \"object\"}` for any JSON object",
          [](common_params & params, const std::string & value) {
@@ -51,7 +57,7 @@ diff --git a/common/arg.cpp b/common/arg.cpp
              if (!file) {
                  throw std::runtime_error(string_format("error: failed to open file '%s'\n", value.c_str()));
              }
-@@ -3579,7 +3581,7 @@
+@@ -3607,7 +3609,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
          {"--api-key-file"}, "FNAME",
          "path to file containing API keys, one per line; lines starting with a hash are treated as comments (default: none)",
          [](common_params & params, const std::string & value) {
@@ -60,10 +66,20 @@ diff --git a/common/arg.cpp b/common/arg.cpp
              if (!key_file) {
                  throw std::runtime_error(string_format("error: failed to open file '%s'\n", value.c_str()));
              }
+@@ -4015,7 +4017,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+         [](common_params & params, const std::string & value) {
+             params.path_prompts_log_dir = value;
+             std::error_code ec;
+-            std::filesystem::create_directories(value, ec);
++            std::filesystem::create_directories(std::filesystem::u8path(value), ec);
+             if (ec) {
+                 fprintf(stderr, "warning: failed to create prompts-log-dir '%s': %s\n", value.c_str(), ec.message().c_str());
+             }
 diff --git a/common/ngram-cache.cpp b/common/ngram-cache.cpp
+index 3f863ec95..239fc781c 100644
 --- a/common/ngram-cache.cpp
 +++ b/common/ngram-cache.cpp
-@@ -200,7 +200,11 @@
+@@ -200,7 +200,11 @@ void common_ngram_cache_save(common_ngram_cache & ngram_cache, const std::string
      // written beside the file and renamed over it: a save cut short (the process killed, a full disk)
      // leaves the previous cache rather than a truncated one
      const std::string filename_tmp = filename + ".tmp";
@@ -76,7 +92,7 @@ diff --git a/common/ngram-cache.cpp b/common/ngram-cache.cpp
      for (std::pair<common_ngram, common_ngram_cache_part> item : ngram_cache) {
          const common_ngram      ngram        = item.first;
          common_ngram_cache_part token_counts = item.second;
-@@ -223,18 +227,18 @@
+@@ -223,18 +227,18 @@ void common_ngram_cache_save(common_ngram_cache & ngram_cache, const std::string
      std::error_code ec;
      if (file_out.fail()) {
          LOG_ERR("%s: failed to write the lookup cache %s\n", __func__, filename_tmp.c_str());
@@ -100,9 +116,10 @@ diff --git a/common/ngram-cache.cpp b/common/ngram-cache.cpp
          throw std::ifstream::failure("Unable to open file " + filename);
      }
 diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 32b89bb37..65ba6d702 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
-@@ -2653,7 +2653,7 @@
+@@ -2785,7 +2785,7 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
                  }
              } catch (const std::ifstream::failure &) {
                  std::error_code ec;
@@ -111,3 +128,23 @@ diff --git a/common/speculative.cpp b/common/speculative.cpp
                  if (!exists && !ec) {
                      // missing file is created on destruction
                      SPC_WRN("dynamic lookup cache file does not exist: %s, starting with empty cache\n",
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index ba8637fea..362876678 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -5489,12 +5489,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+         //SRV_DBG("Prompt: %s\n", prompt.is_string() ? prompt.get<std::string>().c_str() : prompt.dump(2).c_str());
+ 
+         if (!params.path_prompts_log_dir.empty()) {
+-            const auto file_path = std::filesystem::path(params.path_prompts_log_dir) / string_format("%012" PRId64 ".txt", ggml_time_ms());
++            const auto file_name = string_format("%012" PRId64 ".txt", ggml_time_ms());
++            const auto file_path = std::filesystem::u8path(params.path_prompts_log_dir) / file_name;
+             std::ofstream f(file_path);
+             if (f) {
+                 f << (prompt.is_string() ? prompt.get<std::string>().c_str() : prompt.dump(2).c_str());
+             } else {
+-                SRV_ERR("failed to create %s\n", file_path.string().c_str());
++                SRV_ERR("failed to create %s/%s\n", params.path_prompts_log_dir.c_str(), file_name.c_str());
+             }
+         }
+ 

@@ -421,7 +421,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 
 #### DC -- Patch drop-checks vs upstream (agent 35)
 
-- [ ] **DC8** test-gap low: --log-prompts-dir narrow paths on Windows (arg.cpp:4020, server-context.cpp:5320) not in 0039.
 
 #### MM -- Multimodal + video decoder (agent 36)
 

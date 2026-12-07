@@ -1542,6 +1542,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **Windows: `--log-prompts-dir` outside ASCII.** The option created its directory and the embedded
+  server's HTTP routes wrote each prompt into it through narrow strings, which MSVC reads in the active
+  code page inside `java.exe`, and the message of a failed write turned the path back into the code page
+  (TODO DC8). `patches/0039` covers both now. `CApiNonAsciiPaths.PromptsAreLoggedUnderANonAsciiDirectory`
+  (a Windows job can turn it red; not measured on Windows).
 - **A slot file whose LoRA section names an adapter this server has not loaded is refused by the adapter's
   file name.** The refusal quoted the path from the file as it stood -- a file the request names, so a
   crafted one put any bytes into the error a client receives and into the log: the whole path, control

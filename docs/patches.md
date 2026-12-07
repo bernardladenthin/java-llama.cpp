@@ -50,7 +50,7 @@ match a binary to this page.
 | 0036 | [`0036-llama-a-non-causal-contexts-batch-is-its-ubatch.patch`](#0036-llama-a-non-causal-contexts-batch-is-its-ubatchpatch) | llama : a non-causal context's batch is its ubatch | 1 | 1 |
 | 0037 | [`0037-mtmd-a-model-the-projector-keeps-on-the-cpu-uses-no-other-device.patch`](#0037-mtmd-a-model-the-projector-keeps-on-the-cpu-uses-no-other-devicepatch) | mtmd : a model the projector keeps on the CPU uses no other device | 1 | 1 |
 | 0038 | [`0038-common-a-draft-or-a-lookup-cache-that-is-no-such-file-fails-the-load.patch`](#0038-common-a-draft-or-a-lookup-cache-that-is-no-such-file-fails-the-loadpatch) | common : a draft or a lookup cache that is no such file fails the load, not the process | 2 | 7 |
-| 0039 | [`0039-common-argument-files-and-lookup-caches-are-opened-by-their-utf8-names.patch`](#0039-common-argument-files-and-lookup-caches-are-opened-by-their-utf8-namespatch) | common : argument files and lookup caches are opened by their UTF-8 names | 3 | 6 |
+| 0039 | [`0039-common-argument-files-and-lookup-caches-are-opened-by-their-utf8-names.patch`](#0039-common-argument-files-and-lookup-caches-are-opened-by-their-utf8-namespatch) | common : argument files and lookup caches are opened by their UTF-8 names | 4 | 8 |
 | 0040 | [`0040-common-closing-a-log-sink-does-not-turn-a-disabled-log-back-on.patch`](#0040-common-closing-a-log-sink-does-not-turn-a-disabled-log-back-onpatch) | common : closing a log sink does not turn a disabled log back on | 1 | 3 |
 | 0041 | [`0041-common-the-log-scope-of-the-fit-is-safe-for-loads-on-several-threads.patch`](#0041-common-the-log-scope-of-the-fit-is-safe-for-loads-on-several-threadspatch) | common : the log scope of the fit is safe for loads on several threads | 1 | 2 |
 | 0042 | [`0042-common-a-json-schema-whose-bounds-admit-no-value-is-refused.patch`](#0042-common-a-json-schema-whose-bounds-admit-no-value-is-refusedpatch) | common : a JSON schema whose bounds admit no value is refused | 2 | 6 |
@@ -1367,7 +1367,7 @@ aborts on the file's content, drop those hunks).
 
 ## 0039-common-argument-files-and-lookup-caches-are-opened-by-their-utf8-names.patch
 
-**Files (3):** `common/arg.cpp`, `common/ngram-cache.cpp`, `common/speculative.cpp`
+**Files (4):** `common/arg.cpp`, `common/ngram-cache.cpp`, `common/speculative.cpp`, `tools/server/server-context.cpp`
 
 The patch's own header, verbatim:
 
@@ -1385,6 +1385,10 @@ file", the same class as 0024-0029:
 - common/ngram-cache.cpp: common_ngram_cache_load() and _save() (--lookup-cache-static,
   --lookup-cache-dynamic of --spec-type ngram-cache), and in common/speculative.cpp the existence
   check of the dynamic cache.
+- --log-prompts-dir (the HTTP routes of a NativeServer write each prompt into it): common/arg.cpp
+  creates the directory, tools/server/server-context.cpp opens the file, both from the narrow string,
+  and the message of a failed write turned the path back into the code page (.string(), which throws
+  on Windows for a character the code page lacks); it names the directory as given now.
 
 They open std::filesystem::u8path(name) now, which is the identity elsewhere. Applies after 0038,
 which rewrites the same functions of the two cache files.
@@ -1395,12 +1399,13 @@ code page) before they reach ggml_fopen (UTF-8), so -hf and --model-url without 
 Windows user profile outside ASCII; and BoringSSL's file BIO behind --ssl-key-file / --ssl-cert-file.
 
 The guards are CApiNonAsciiPaths.ArgumentFilesAreReadUnderNonAsciiNames and
-CApiNonAsciiPaths.LookupCachesAreReadAndWrittenUnderNonAsciiNames in src/test/cpp/test_c_api.cpp,
+CApiNonAsciiPaths.LookupCachesAreReadAndWrittenUnderNonAsciiNames and
+CApiNonAsciiPaths.PromptsAreLoggedUnderANonAsciiDirectory in src/test/cpp/test_c_api.cpp,
 which only a Windows job can turn red (the names are UTF-8 elsewhere either way).
 
 Drop-check on every bump: read read_file(), the --json-schema-file and --api-key-file handlers of
-common/arg.cpp and the two functions of common/ngram-cache.cpp -- once none of them opens the narrow
-string, drop the patch.
+common/arg.cpp, the two functions of common/ngram-cache.cpp and the prompt log of
+tools/server/server-context.cpp -- once none of them opens the narrow string, drop the patch.
 ```
 
 ## 0040-common-closing-a-log-sink-does-not-turn-a-disabled-log-back-on.patch

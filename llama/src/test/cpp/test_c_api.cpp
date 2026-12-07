@@ -20235,6 +20235,40 @@ TEST(CApiNonAsciiPaths, TheModelFilesAreReadUnderANonAsciiPath) {
     std::filesystem::remove_all(std::filesystem::path(shard).parent_path(), ignored); // the .shards directory
 }
 
+TEST(CApiNonAsciiPaths, PromptsAreLoggedUnderANonAsciiDirectory) {
+    // TODO DC8, patches/0039: --log-prompts-dir creates its directory and the HTTP routes write every
+    // prompt into it, both from the narrow string, which MSVC reads in the active code page; and the message
+    // of a failed write turned the path back into the code page. Red only on a Windows job: the names are
+    // UTF-8 elsewhere either way.
+    const std::string model = write_tiny_llama_gguf("jllama-c-api-utf8-prompts");
+    ASSERT_FALSE(model.empty());
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() /
+        std::filesystem::u8path("jllama-prompts-\xC3\xA4-\xE6\x97\xA5-" + std::to_string(std::random_device{}())) /
+        std::filesystem::u8path("log"); // not there yet: the option creates it
+    jllama_model *loaded = load_tiny(model, {"--log-prompts-dir", utf8(dir)});
+    ASSERT_NE(loaded, nullptr) << jllama_last_error();
+    EXPECT_TRUE(std::filesystem::is_directory(dir));
+    {
+        AttachedServer attached(loaded);
+        httplib::Client client("127.0.0.1", attached.port);
+        const auto res = client.Post("/completion", R"({"prompt":"Hello there","n_predict":1})", "application/json");
+        ASSERT_TRUE(res);
+        EXPECT_EQ(res->status, 200) << res->body;
+    }
+    std::vector<std::string> logged;
+    std::error_code ec;
+    for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+        std::ifstream in(entry.path(), std::ios::binary); // the path itself: .string() is the code page on Windows
+        logged.emplace_back((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    }
+    ASSERT_EQ(logged.size(), 1u) << "the prompt was not logged into the directory";
+    EXPECT_EQ(logged.front(), "Hello there");
+    jllama_model_free(loaded);
+    std::filesystem::remove_all(dir.parent_path(), ec);
+    std::filesystem::remove(model, ec);
+}
+
 TEST(CApiNonAsciiPaths, TheMediaDirectoryIsCheckedAsUtf8) {
     // --media-path goes through the same directory check as --slot-save-path (fs_is_directory,
     // patches/0024): a directory outside ASCII has to be accepted on every code page, and one that
