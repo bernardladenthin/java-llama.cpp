@@ -4695,6 +4695,122 @@ TEST(CApiNormWeights, TheQueryAndKeyNormWeightsMeetInTheDotProductForTheNeoxArch
     }
 }
 
+namespace {
+// A copy of the GGUF at `src` with every tensor handed to `rewrite` (its name and its F32 data) before it is written.
+std::string with_tensors_rewritten(const std::string &src, const std::string &prefix,
+                                   const std::function<void(const std::string &, ggml_tensor *)> &rewrite) {
+    ggml_context *data = nullptr;
+    gguf_init_params params = {false, &data};
+    gguf_context *in = gguf_init_from_file(src.c_str(), params);
+    if (in == nullptr) {
+        return std::string();
+    }
+    gguf_context *out = gguf_init_empty();
+    gguf_set_kv(out, in);
+    for (int64_t i = 0; i < gguf_get_n_tensors(in); ++i) {
+        const std::string name = gguf_get_tensor_name(in, i);
+        ggml_tensor *t = ggml_get_tensor(data, name.c_str());
+        rewrite(name, t);
+        gguf_add_tensor(out, t);
+    }
+    static std::atomic<int> counter{0};
+    const std::string path =
+        (std::filesystem::temp_directory_path() /
+         (prefix + "-" + std::to_string(std::random_device{}()) + "-" + std::to_string(counter++) + ".gguf"))
+            .string();
+    const bool ok = gguf_write_to_file(out, path.c_str(), false);
+    gguf_free(out);
+    gguf_free(in);
+    ggml_free(data);
+    return ok ? path : std::string();
+}
+
+bool name_ends_with(const std::string &s, const std::string &suffix) {
+    return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+} // namespace
+
+TEST(CApiNormWeights, APostNormWeightActsOnTheOutputOfItsOwnSublayer) {
+    // TODO GN1, the post norms: every post-norm weight the generator writes is one, so a graph that dropped one,
+    // or read the feed-forward's after the attention, computed what the right one computes. Gemma 4, Domyn Edge and
+    // Ergo put a norm after each sublayer (post_attention_norm, post_ffw_norm) before its output joins the residual
+    // stream. With every attention silenced (attn_output zero) its post norm sees zeros, so its weight may not change
+    // the answer, bit for bit, while the feed-forward's must; with every feed-forward silenced (ffn_down, the experts'
+    // and the shared expert's down projections zero) the other way round.
+    const std::vector<std::pair<std::string, tiny_model_spec>> specs = {
+        {"gemma4", tiny_model_spec::gemma4(8, "jllama-c-api-post-norm-gemma4")},
+        {"domyn_edge", tiny_model_spec::domyn_edge(8, "jllama-c-api-post-norm-domyn")},
+        {"ergo", tiny_model_spec::ergo(8, "jllama-c-api-post-norm-ergo")},
+    };
+    const auto noise = [](const std::string &suffix, unsigned seed) {
+        return [suffix, seed](const std::string &name, ggml_tensor *t) {
+            if (!name_ends_with(name, suffix)) {
+                return;
+            }
+            std::mt19937 rng(seed + static_cast<unsigned>(std::hash<std::string>()(name) % 1000));
+            std::normal_distribution<float> dist(1.0f, 0.5f);
+            auto *values = static_cast<float *>(t->data);
+            for (int64_t j = 0; j < ggml_nelements(t); ++j) {
+                values[j] = dist(rng);
+            }
+        };
+    };
+    const auto silence = [](const std::vector<std::string> &suffixes) {
+        return [suffixes](const std::string &name, ggml_tensor *t) {
+            for (const std::string &suffix : suffixes) {
+                if (name.rfind("blk.", 0) == 0 && name_ends_with(name, suffix)) {
+                    std::memset(t->data, 0, ggml_nbytes(t));
+                }
+            }
+        };
+    };
+    struct sublayer {
+        const char *name;
+        std::vector<std::string> outputs; // the projections that write its output
+        std::string own_post_norm;
+        std::string other_post_norm;
+    };
+    const sublayer sublayers[] = {
+        {"attention", {".attn_output.weight"}, ".post_attention_norm.weight", ".post_ffw_norm.weight"},
+        {"feed-forward",
+         {".ffn_down.weight", ".ffn_down_exps.weight", ".ffn_down_shexp.weight"},
+         ".post_ffw_norm.weight",
+         ".post_attention_norm.weight"},
+    };
+    for (const auto &named : specs) {
+        SCOPED_TRACE(named.first);
+        const std::string path = write_tiny_llama_gguf(named.second);
+        ASSERT_FALSE(path.empty());
+        for (const sublayer &s : sublayers) {
+            SCOPED_TRACE(std::string(s.name) + " silenced");
+            const std::string prefix = named.second.prefix + "-" + (s.outputs.size() == 1 ? "attn" : "ffn");
+            const std::string silenced = with_tensors_rewritten(path, prefix, silence(s.outputs));
+            ASSERT_FALSE(silenced.empty());
+            const std::string own = with_tensors_rewritten(silenced, prefix + "-own", noise(s.own_post_norm, 31));
+            const std::string other = with_tensors_rewritten(silenced, prefix + "-other", noise(s.other_post_norm, 37));
+            ASSERT_FALSE(own.empty());
+            ASSERT_FALSE(other.empty());
+            std::map<std::string, json> answers;
+            for (const std::string &file : {silenced, own, other}) {
+                jllama_model *model = load_tiny(file, {});
+                ASSERT_NE(model, nullptr) << jllama_last_error();
+                answers[file] = greedy_completion(model, 16);
+                jllama_model_free(model);
+            }
+            EXPECT_EQ(answers[silenced].at("completion_probabilities"), answers[own].at("completion_probabilities"))
+                << "the weight of the silenced sublayer's post norm changed the answer: it acts on another output";
+            EXPECT_GT(largest_logprob_difference(answers[silenced], answers[other]), 1e-3)
+                << "the weight of the other sublayer's post norm changes nothing";
+            std::error_code ec;
+            for (const std::string &file : {silenced, own, other}) {
+                std::filesystem::remove(file, ec);
+            }
+        }
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+}
+
 TEST(CApiWeightScales, AScaleTensorIsTheSameModelAsTheScaledWeights) {
     // The per-tensor weight scales of NVFP4 and FP8 checkpoints: llama.cpp loads a <matrix>.scale for
     // every architecture in one generic pass and multiplies the product of its matrix by it -- but
