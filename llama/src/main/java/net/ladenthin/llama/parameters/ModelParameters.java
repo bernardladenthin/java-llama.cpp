@@ -58,8 +58,9 @@ public final class ModelParameters extends CliParameters {
 
     /**
      * Set the memory the fit leaves free on each device ({@code --fit-target}), in MiB: one value
-     * for every device, or one per device in the order llama.cpp lists them (more values than devices
-     * fail the load). It applies while the fit is on ({@link #setFit(boolean)}, the default).
+     * for every device, or one per device in the order llama.cpp lists them. Values past the last device
+     * are not used; more values than llama.cpp's maximum number of devices ({@code llama_max_devices()},
+     * 16) fail the load. It applies while the fit is on ({@link #setFit(boolean)}, the default).
      *
      * @param mibPerDevice the margin in MiB, one value or one per device
      * @return this builder
@@ -907,7 +908,9 @@ public final class ModelParameters extends CliParameters {
 
     /**
      * Add a reverse prompt ({@code --reverse-prompt}): a text that stops a generation, next to the
-     * stops a request or the chat template names. Every call adds one.
+     * stops the chat template names. Every call adds one. A request that names stops of its own
+     * ({@code stop}) replaces the reverse prompts for that request. llama.cpp processes escapes in the
+     * text ({@code \n} is a line break) unless {@link #disableEscape()} turns that off.
      *
      * @param prompt the text that stops a generation
      * @return this builder
@@ -1955,21 +1958,6 @@ public final class ModelParameters extends CliParameters {
             throw new IllegalArgumentException("--spec-draft-n-ubatch needs 0 or more, got " + ubatchSize);
         }
         return putScalar(ModelOption.SPEC_DRAFT_N_UBATCH, ubatchSize);
-    }
-
-    /**
-     * Set the probability from which speculative decoding splits a draft ({@code --spec-draft-p-split},
-     * upstream's default 0.1).
-     *
-     * @param pSplit the split probability, from 0 to 1
-     * @return this builder
-     * @throws IllegalArgumentException if {@code pSplit} is not a number from 0 to 1
-     */
-    public ModelParameters setDraftPSplit(float pSplit) {
-        if (!(pSplit >= 0f && pSplit <= 1f)) {
-            throw new IllegalArgumentException("--spec-draft-p-split needs a probability from 0 to 1, got " + pSplit);
-        }
-        return putScalar(ModelOption.SPEC_DRAFT_P_SPLIT, pSplit);
     }
 
     /**

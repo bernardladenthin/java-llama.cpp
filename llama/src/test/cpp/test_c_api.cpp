@@ -5232,8 +5232,7 @@ TEST(CApiDraft, TheModelOptionsOfTheJavaApiLoadTheModelAndItAnswers) {
           std::vector<std::string>{"--spec-draft-cpu-moe"}, std::vector<std::string>{"--spec-draft-n-cpu-moe", "1"},
           std::vector<std::string>{"--spec-draft-threads", "1"},
           std::vector<std::string>{"--spec-draft-threads-batch", "1"},
-          std::vector<std::string>{"--spec-draft-n-ubatch", "8"},
-          std::vector<std::string>{"--spec-draft-p-split", "0.5"}}) {
+          std::vector<std::string>{"--spec-draft-n-ubatch", "8"}}) {
         std::vector<std::string> with_draft = draft;
         with_draft.insert(with_draft.end(), option.begin(), option.end());
         cases.push_back(with_draft);

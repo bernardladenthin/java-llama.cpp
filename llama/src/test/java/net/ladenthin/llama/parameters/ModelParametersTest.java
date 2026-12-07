@@ -1182,18 +1182,13 @@ public class ModelParametersTest {
                 .setDraftCacheTypeV(CacheType.Q4_0)
                 .setDraftThreads(2)
                 .setDraftThreadsBatch(4)
-                .setDraftUbatchSize(16)
-                .setDraftPSplit(0.25f);
+                .setDraftUbatchSize(16);
         assertThat(p.parameters.get("--spec-draft-type-k"), is("q8_0"));
         assertThat(p.parameters.get("--spec-draft-type-v"), is("q4_0"));
         assertThat(p.parameters.get("--spec-draft-threads"), is("2"));
         assertThat(p.parameters.get("--spec-draft-threads-batch"), is("4"));
         assertThat(p.parameters.get("--spec-draft-n-ubatch"), is("16"));
-        assertThat(p.parameters.get("--spec-draft-p-split"), is("0.25"));
         assertThrows(IllegalArgumentException.class, () -> new ModelParameters().setDraftUbatchSize(-1));
-        for (float bad : new float[] {-0.1f, 1.5f, Float.NaN}) {
-            assertThrows(IllegalArgumentException.class, () -> new ModelParameters().setDraftPSplit(bad));
-        }
     }
 
     @Test

@@ -347,9 +347,6 @@ public enum ModelOption {
     /** CLI option {@code --spec-draft-override-tensor}. */
     SPEC_DRAFT_OVERRIDE_TENSOR("--spec-draft-override-tensor"),
 
-    /** CLI option {@code --spec-draft-p-split}. */
-    SPEC_DRAFT_P_SPLIT("--spec-draft-p-split"),
-
     /** CLI option {@code --spec-draft-threads}. */
     SPEC_DRAFT_THREADS("--spec-draft-threads"),
 
