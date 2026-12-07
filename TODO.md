@@ -459,7 +459,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **WN5** test-gap: the OOM guards of 0050/0051 run only on Linux; Windows Job Object memory limit in the death-test child.
 - [ ] **WN6** test-gap: generator and tests pass .string() (ANSI) paths to UTF-8 APIs (~20 sites); %TEMP% under a non-ASCII user name breaks them. u8string helper.
 - [ ] **WN7** risk (read): the log worker detaches from the JVM in a TLS destructor (loader lock on MSVC) -> possible deadlock on every setLogger swap. Audit detail: detach outside DllMain on Windows, by attaching per line as before 5.2.x or by detaching explicitly before the worker exits.
-- [ ] **WN8** nit: check-common-init.cmake / check-backward-ops.cmake assume LF (autocrlf=true local checkouts fail falsely); normalise CRLF.
 - [ ] **WN9** nits: dead MODULE_ONLY branches (=CM11); jllama_api.h MinGW branch exports nothing; smoke-test-natives.ps1 unquoted paths with spaces; FinetuneTrainsTheRandomModelAndRefusesABadConfig "/dev/null" refused on Windows for the output.
 
 #### AB -- After the b12844 bump: surface parity, guards, routes (agent "absolute state")

@@ -199,6 +199,36 @@ write_tree(backward_crlf "ggml/src/ggml.c" GGML_C_CRLF "src/llama-context.cpp" C
 expect(backward_crlf check-backward-ops.cmake jllama_check_backward_ops PASS "backward ops: patches/0044 accepts"
        "-DJLLAMA_BACKWARD_ASSERTS_SHA256=${PINNED_HASH}")
 
+# --- common_init (check-common-init.cmake) ------------------------------------------------------------------
+set(COMMON_INIT "#include \"common.h\"
+
+void common_init() {
+#if defined(_WIN32)
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+#endif
+    common_log_set_prefix(common_log_main(), true);
+    common_log_set_timestamps(common_log_main(), true);
+    llama_log_set(common_log_default_callback, NULL);
+}
+
+std::string common_other() {
+    return {};
+}
+")
+write_tree(common_init_lf "common/common.cpp" COMMON_INIT)
+expect(common_init_lf check-common-init.cmake jllama_check_common_init PASS "its body is what")
+# CRLF line ends (git's autocrlf on Windows) are the same body: file(READ) drops the carriage returns
+# (measured with CMake 3.22.6 and 3.28.3; TODO WN8 assumed the check saw them)
+string(REPLACE "\n" "\r\n" COMMON_INIT_CRLF "${COMMON_INIT}")
+write_tree(common_init_crlf "common/common.cpp" COMMON_INIT_CRLF)
+expect(common_init_crlf check-common-init.cmake jllama_check_common_init PASS "its body is what")
+string(REPLACE "llama_log_set(common_log_default_callback, NULL);"
+       "llama_log_set(common_log_default_callback, NULL);\n    common_log_set_colors(common_log_main(), true);"
+       COMMON_INIT_CHANGED "${COMMON_INIT}")
+write_tree(common_init_changed "common/common.cpp" COMMON_INIT_CHANGED)
+expect(common_init_changed check-common-init.cmake jllama_check_common_init FAIL "is not what")
+
 # --- the patch applier (cmake/apply-llama-patches.cmake) ----------------------------------------------------
 find_program(GIT git)
 if(NOT GIT)
