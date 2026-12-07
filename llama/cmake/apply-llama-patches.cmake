@@ -312,6 +312,40 @@ if(stamp_matches)
     return()
 endif()
 
+# ---------------------------------------------------------------------------
+# Another patch set over a tree this applier patched: a patch was edited, added or removed since (in a build
+# directory, a reconfigure; patches/ is a configure dependency of llama/CMakeLists.txt). The stamp names this
+# commit and the fingerprint of the tree as the applier left it, so a tree that still has that fingerprint holds
+# exactly the modifications of the stamped set and nothing of anyone else's: put it back to its commit -- the
+# tracked files, and the untracked ones the fingerprint covers -- and apply the current set. A tree edited by
+# hand since, or of another commit, has another fingerprint or head and stays the error below (TODO CM2).
+# ---------------------------------------------------------------------------
+if(EXISTS "${stamp_file}")
+    file(STRINGS "${stamp_file}" stamp_head_line REGEX "^head ")
+    file(STRINGS "${stamp_file}" stamp_tree_line REGEX "^tree ")
+    if(stamp_head_line STREQUAL "head ${llama_head}" AND stamp_tree_line STREQUAL "tree ${current_fingerprint}")
+        execute_process(
+            COMMAND "${GIT_EXECUTABLE}" -C "${LLAMA_SRC}" reset -q --hard HEAD
+            RESULT_VARIABLE reset_rc ERROR_VARIABLE reset_err)
+        if(reset_rc EQUAL 0)
+            execute_process(
+                COMMAND "${GIT_EXECUTABLE}" -C "${LLAMA_SRC}" clean -q -f -d
+                RESULT_VARIABLE reset_rc ERROR_VARIABLE reset_err)
+        endif()
+        if(NOT reset_rc EQUAL 0)
+            message(FATAL_ERROR "apply-llama-patches: could not put ${LLAMA_SRC} back to ${llama_head}: ${reset_err}")
+        endif()
+        message(STATUS "apply-llama-patches: the patch set changed since ${LLAMA_SRC} was patched; "
+                       "put back to ${llama_head} and applied again")
+        foreach(patch IN LISTS patch_files)
+            apply_one_patch("${patch}")
+        endforeach()
+        compute_tree_fingerprint(applied_fingerprint)
+        file(WRITE "${stamp_file}" "${manifest}tree ${applied_fingerprint}\n")
+        return()
+    endif()
+endif()
+
 message(FATAL_ERROR
     "apply-llama-patches: ${LLAMA_SRC} has local modifications that do not match the current "
     "patch set.\n"

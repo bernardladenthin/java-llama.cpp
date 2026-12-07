@@ -422,6 +422,12 @@ FetchContent_Declare(
 		-P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/apply-llama-patches.cmake
 	${JLLAMA_LLAMA_SOURCE_SUBDIR}
 )
+# A patch edited, added or removed reconfigures the build directory (TODO CM2; before, the build went on with
+# the tree patched as it was, and only a later reconfigure stopped at the applier): the reconfigure runs the
+# applier, which puts a tree it patched back to its commit and applies the current set.
+file(GLOB _jllama_patch_files CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/patches/*.patch"
+     "${CMAKE_CURRENT_SOURCE_DIR}/patches/*.diff")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_jllama_patch_files})
 # The commit of an ARCHIVED llama.cpp source tree: the release asset
 # llama.cpp-b<nnnn>-jllama-<version>-src.tar.gz (publish.yml, archive-llama-source) is the patched
 # checkout with its .git removed, so git cannot answer for it -- but the applier's stamp it carries

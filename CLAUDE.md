@@ -1583,8 +1583,14 @@ The fetched llama.cpp source is patched before it compiles, via a generic mechan
   commit plus each patch's SHA-256) combined with git's clean/dirty state, not from per-patch
   probing: a **clean** source tree means nothing is applied yet (a fresh fetch) so everything is
   applied forward and the stamp written; a **dirty** tree is already patched, and the reconfigure is
-  a no-op when the stamp matches this exact commit + patch set, or aborts with a "configure into a
-  fresh build directory" message when it does not. A version bump in an existing build directory is
+  a no-op when the stamp matches this exact commit + patch set. When only the patch set differs and the
+  tree still has the fingerprint the stamp recorded -- it holds exactly the modifications the applier
+  wrote, at the stamped commit -- the applier puts it back to the commit (`git reset --hard`, `git clean
+  -fd`) and applies the current set (since 2026-12-07, TODO CM2: `patches/*` is a configure dependency of
+  `llama/CMakeLists.txt`, so editing, adding or removing a patch reconfigures the build directory and
+  rebuilds what it changes; before, the build went on with the old tree and the next reconfigure stopped
+  here). Every other mismatch -- a file edited by hand, another commit -- aborts with a "configure into a
+  fresh build directory" message. A version bump in an existing build directory is
   the second case, not the first: FetchContent's git update stashes the patched files, checks out
   the new commit and pops them again, so the tree is dirty with the old commit's stamp (TODO CM10).
   The stamp's tree fingerprint is computed with every git setting pinned that changes what `git diff`

@@ -298,6 +298,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   Tests now feed every enum value to llama.cpp's parser and run it against a model.
 
 ### Changed
+- **An edited patch rebuilds an existing build directory** (TODO CM2): `llama/patches/*` is a configure
+  dependency, and the applier puts a llama.cpp tree it patched back to its commit and applies the current
+  set when the patch set changed -- only when the tree's fingerprint proves it holds exactly the stamped
+  modifications; a hand edit still stops the configure. Before, the build went on with the old tree and the
+  next reconfigure failed with "configure into a FRESH build directory".
 - **A Metal build always embeds its shaders** (TODO CM11): `llama/CMakeLists.txt` forces
   `GGML_METAL_EMBED_LIBRARY` ON on Apple. A build without it looks for a compiled `default.metallib` or the
   `kernels/*.metal` sources at run time, which no natives jar ships; the configure copied a

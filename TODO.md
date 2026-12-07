@@ -384,7 +384,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 
 #### CM -- CMake build (agent 22)
 
-- [ ] **CM2** bug (local): editing/adding a patch does not reconfigure (no CMAKE_CONFIGURE_DEPENDS on patches/*), build keeps the old tree; a later reconfigure fails "FRESH build directory". GLOB CONFIGURE_DEPENDS + reset a FetchContent-owned tree.
 
 #### X2 -- test_c_api.cpp 8000-end test quality (agent 25)
 

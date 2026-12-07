@@ -328,6 +328,35 @@ else()
     run_applier("${REPO}" "${PATCHES}")
     expect_applier(applier_git_config PASS "already applied")
 
+    # the patch set changed over a tree the applier patched (a patch edited, added or removed in a build
+    # directory): the tree is put back to its commit and the current set applied. It failed with "configure
+    # into a FRESH build directory" before 2026-12-07 (TODO CM2). Only a tree whose modifications are exactly
+    # the stamped ones is reset: a hand edit stays a loud error.
+    set(PATCHES_EDITED "${WORK}/applier-patches-edited")
+    file(REMOVE_RECURSE "${PATCHES_EDITED}")
+    file(COPY "${PATCHES}/0001-change.patch" DESTINATION "${PATCHES_EDITED}")
+    file(WRITE "${PATCHES_EDITED}/0002-add.patch"
+         "diff --git a/b.txt b/b.txt\nnew file mode 100644\n--- /dev/null\n+++ b/b.txt\n@@ -0,0 +1 @@\n+edited\n")
+    run_applier("${REPO}" "${PATCHES_EDITED}")
+    expect_applier(applier_git_patch_edited PASS "applied 0002-add.patch")
+    expect_file(applier_git_patch_edited "${REPO}/b.txt" "edited\n")
+    expect_file(applier_git_patch_edited "${REPO}/a.txt" "one\nnew\nthree\n")
+    run_applier("${REPO}" "${PATCHES_EDITED}")
+    expect_applier(applier_git_patch_edited_again PASS "already applied")
+    set(PATCHES_FEWER "${WORK}/applier-patches-fewer")
+    file(REMOVE_RECURSE "${PATCHES_FEWER}")
+    file(COPY "${PATCHES}/0001-change.patch" DESTINATION "${PATCHES_FEWER}")
+    run_applier("${REPO}" "${PATCHES_FEWER}")
+    expect_applier(applier_git_patch_removed PASS "applied 0001-change.patch")
+    if(EXISTS "${REPO}/b.txt")
+        message(STATUS "FAIL applier_git_patch_removed: b.txt of the removed patch is still there")
+        math(EXPR failures "${failures} + 1")
+    endif()
+    file(WRITE "${REPO}/a.txt" "one\nnew\nthree\nby hand\n")
+    run_applier("${REPO}" "${PATCHES}")
+    expect_applier(applier_git_hand_edit FAIL "do not match the current patch set")
+    expect_file(applier_git_hand_edit "${REPO}/a.txt" "one\nnew\nthree\nby hand\n")
+
     # a tree that is no git checkout, below a git work tree that ignores it (an unpacked tree handed in with
     # FETCHCONTENT_SOURCE_DIR_LLAMA.CPP inside a project's build directory): rev-parse answered for the outer
     # repository, `git apply` skipped every path outside the directory it ran in, and the stamp said applied
