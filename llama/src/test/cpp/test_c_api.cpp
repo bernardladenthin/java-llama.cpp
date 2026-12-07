@@ -2019,6 +2019,43 @@ TEST_F(CApi, ARawCompletionWithMessagesRefusesTheChatOnlyFields) {
     EXPECT_EQ(jllama_completions(model_, allowed.dump().c_str(), &response.s), JLLAMA_STATUS_OK) << jllama_last_error();
 }
 
+TEST_F(CApi, ARawCompletionWithMessagesTakesLogprobsAsTheChatPathDoesAndRefusesTheOutputParsingFields) {
+    // TODO CT5: beside "messages", "logprobs": true reached the completion schema as the alias of n_probs,
+    // true read as 1 candidate per token, where the chat path takes top_logprobs or 20; and reasoning_format
+    // and echo, which only the chat path's output parser reads, were dropped without a word. logprobs is
+    // read as the chat path reads it, the two fields are refused like the other chat fields.
+    const json messages = json::array({json{{"role", "user"}, {"content", "Hi"}}});
+    const auto first_top = [this](const json &request) {
+        Owned response;
+        EXPECT_EQ(jllama_completions(model_, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        return response.s == nullptr
+                   ? json()
+                   : json::parse(response.str()).at("completion_probabilities").at(0).at("top_logprobs");
+    };
+    const json chat_like = {{"messages", messages}, {"n_predict", 1}, {"temperature", 0}, {"logprobs", true}};
+    EXPECT_EQ(first_top(chat_like).size(), 20u);
+    json counted = chat_like;
+    counted["n_probs"] = 3; // the raw field still says how many
+    EXPECT_EQ(first_top(counted).size(), 3u);
+    // a raw prompt keeps upstream's raw reading of the alias
+    EXPECT_EQ(first_top(json{{"prompt", "Hi"}, {"n_predict", 1}, {"temperature", 0}, {"logprobs", 2}}).size(), 2u);
+
+    for (const auto &field :
+         std::vector<std::pair<std::string, json>>{{"reasoning_format", "deepseek"}, {"echo", true}}) {
+        json request = {{"messages", messages}, {"n_predict", 1}, {"temperature", 0}};
+        request[field.first] = field.second;
+        Owned response;
+        EXPECT_EQ(jllama_completions(model_, request.dump().c_str(), &response.s), JLLAMA_STATUS_INVALID_REQUEST)
+            << field.first;
+        EXPECT_NE(std::string(jllama_last_error()).find("'" + field.first + "'"), std::string::npos)
+            << jllama_last_error();
+    }
+    json quiet = {{"messages", messages}, {"n_predict", 1}, {"temperature", 0}, {"echo", false}};
+    Owned response;
+    EXPECT_EQ(jllama_completions(model_, quiet.dump().c_str(), &response.s), JLLAMA_STATUS_OK) << jllama_last_error();
+}
+
 TEST(CApiTemplate, AToolCallWhoseArgumentsWereCutOffIsTheCallersFaultAndTheHistoryWithoutItIsRendered) {
     // b12663 (#32738) makes the WebUI drop a tool call that Stop cut off mid-stream, with the tool result
     // that answers it, from the next request: for a template that reads a call's arguments as an object,

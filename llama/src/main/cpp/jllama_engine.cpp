@@ -1890,8 +1890,10 @@ static void prepare_infill_prompt(jllama_context *jctx, const server_context_met
 // a word. The fields that act while rendering (chat_template_kwargs, reasoning_effort,
 // add_generation_prompt, continue_final_message) and the completion fields the schema reads itself
 // (json_schema, grammar, logprobs as n_probs, reasoning_budget_tokens, stop) stay allowed.
+// reasoning_format and echo are read by the chat path's output parser, which the raw paths do not run (TODO CT5)
 static constexpr const char *CHAT_ONLY_FIELDS[] = {"response_format",     "tools",        "tool_choice",
-                                                   "parallel_tool_calls", "top_logprobs", "thinking_budget_tokens"};
+                                                   "parallel_tool_calls", "top_logprobs", "thinking_budget_tokens",
+                                                   "reasoning_format"};
 
 // The stop strings a chat template adds of its own (upstream's Laguna workaround adds "</assistant>",
 // which the model can spell out as text), which the chat paths append to the request's stops in
@@ -1962,6 +1964,10 @@ static raw_chat_sampling render_messages_into_prompt(jllama_context *jctx, json 
                                          "send the request as a chat completion");
         }
     }
+    if (data.contains("echo") && data.at("echo").is_boolean() && data.at("echo").get<bool>()) {
+        throw jllama_invalid_request("'echo' is a chat field and has no effect on a raw completion with 'messages': "
+                                     "send the request as a chat completion");
+    }
     if (is_infill_request(data)) {
         throw jllama_invalid_request(
             "'messages' cannot be combined with 'input_prefix'/'input_suffix': send an infill request or a chat");
@@ -1977,6 +1983,12 @@ static raw_chat_sampling render_messages_into_prompt(jllama_context *jctx, json 
         throw std::runtime_error("the chat template did not produce a string prompt");
     }
     data["prompt"] = chat.at("prompt");
+    // "logprobs": true asks for the chat path's candidates (top_logprobs, refused above, or 20), which the
+    // chat parser wrote as n_probs; left to the completion schema, it is the alias of n_probs and true reads
+    // as 1 (TODO CT5). An n_probs of the request's own still says how many.
+    if (chat.contains("n_probs") && !data.contains("n_probs")) {
+        data["n_probs"] = chat.at("n_probs");
+    }
     add_template_stops(jctx, data, session.additional_stops());
     raw_chat_sampling raw_chat;
     if (!files.empty()) {

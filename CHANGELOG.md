@@ -1542,6 +1542,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A raw completion with `messages` reads `logprobs` as the chat path does and refuses the output-parsing
+  fields.** `"logprobs": true` reached the completion schema as the alias of `n_probs`, so a token came
+  with 1 candidate where the chat path gives 20 (or `top_logprobs`, which the raw path refuses); it gives
+  20 now, and an `n_probs` of the request's own still decides. `reasoning_format` and `echo: true`, which
+  only the chat path's output parser reads, were dropped without a word and are refused like the other chat
+  fields (TODO CT5). `CApi.ARawCompletionWithMessagesTakesLogprobsAsTheChatPathDoesAndRefusesTheOutputParsingFields`
+  (red before).
 - **A speaker reference too short for the speaker encoder is the request's fault.** A WAV of two or three
   samples passes mtmd's reader and fails the pipeline's input (`Unable to preprocess audio`), which the
   engine answered as `JLLAMA_STATUS_ERROR`, a `500` on the speech routes, as upstream's `/tts` does. A
