@@ -544,9 +544,10 @@ new job:**
 
 Today that means 1 job builds a shipped artifact **and** runs `ctest` (`build-macos-arm64-metal-15`
 -- the one static platform; every modular library-jar job additionally runs the one plain-C test
-`c_abi` against the shared `llama` it ships, see "Modular natives", the s390x one under qemu) and 8
+`c_abi` against the shared `llama` it ships, see "Modular natives", the s390x one under qemu) and 9
 only test
-(`test-cpp-linux-x86_64`, `test-cpp-linux-aarch64`, `test-cpp-linux-s390x`, `test-cpp-windows-x86_64`,
+(`test-cpp-linux-x86_64`, `test-cpp-linux-x86_64-asan` -- the same build under AddressSanitizer and
+LeakSanitizer, see below --, `test-cpp-linux-aarch64`, `test-cpp-linux-s390x`, `test-cpp-windows-x86_64`,
 `test-cpp-windows-arm64` -- forced, see below -- plus `build-windows-x86_64-msvc`, the MSVC
 toolchain build that ships no jar since the modular natives but still runs `ctest` and the Java
 suite, and `build-macos-arm64-metal` and `build-macos-arm64-no-metal`, whose artifacts are not
@@ -606,6 +607,20 @@ registers the tests per configuration; a `ctest` without `-C` found none there, 
 were found!!!` and exited 0. That is how the three Windows C++ jobs passed while running nothing,
 until 2026-10-25 (found in the review of PR #559, run 40185148270). `--no-tests=error` turns such
 an empty run red in every job.
+
+**The sanitizer job (`test-cpp-linux-x86_64-asan`, since 2026-12-07, TODO ME4).** The static test
+build of `test-cpp-linux-x86_64`, llama.cpp included, compiled with `-fsanitize=address` (CFLAGS and
+CXXFLAGS of `build.sh`'s configure; sccache caches it under its own command line), and `ctest` with
+`ASAN_OPTIONS=detect_leaks=1`: a memory error or a leak of a test fails it. Two kinds of exception,
+each written down: `.github/lsan-suppressions.txt` names ggml-rpc's two function-local static caches
+(`reg_map`, `buft_map`), whose destructors run at exit and leave what they point to -- process-lifetime
+by design, ggml's registry has no unregister; and the job's `ctest -E` leaves out the five
+address-space-limit cases of `CApiTrainer` (ASan reserves terabytes of shadow memory, so an
+`RLIMIT_AS` of a few GB fails the process before the test) and
+`CApiTemplate.AChatTemplateMayUseTheJinjaOfB12431` (a reference cycle of llama.cpp's jinja closures for
+a template that keeps `caller` past its call block, which no real template does; TODO ME4). A new leak
+in a test or in the library is a failure, not a suppression: the measured findings of the first run
+(the engine's logger targets, `patches/0095`) were fixed, not suppressed.
 
 **Consequence for a new job:** if the configuration you ship can build `jllama_test`, run `ctest`
 in the same job. If it cannot, add a `test-cpp-<platform>` job that builds the default static

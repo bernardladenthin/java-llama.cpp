@@ -2785,6 +2785,47 @@ jobs:
           JLLAMA_REQUIRE_DECIMAL_COMMA_LOCALE: "1"
         run: ctest --test-dir llama/build --no-tests=error --timeout 1800 --output-on-failure
 
+  test-cpp-linux-x86_64-asan:
+    name: C++ Tests Ubuntu Latest x86_64 (AddressSanitizer, LeakSanitizer)
+    needs: startgate
+    # The C++ unit suite once more, every TU (llama.cpp, ggml and this project's) built with
+    # AddressSanitizer, and LeakSanitizer on (TODO ME4). It found what no other job sees: the sampler
+    # chain of every request refused for its grammar (patches/0095), a logger target per quantization,
+    # TTS, trainer or imatrix call, and on the way the uninitialised reads of a cut slot file
+    # (patches/0035). .github/lsan-suppressions.txt names the process-lifetime caches LSan reports by
+    # design; anything else fails the job. Left out: the five address-space-limit cases (ASan reserves
+    # terabytes of shadow memory, which an RLIMIT_AS cannot leave room for), and the jinja template
+    # that keeps `caller` past its call block (a reference cycle in llama.cpp's jinja closures, one
+    # context per render of such a template, recorded in TODO ME4; no real template does it).
+    runs-on: ubuntu-latest
+    env:
+      SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version-file: .java-version
+      - name: Display CPU Info
+        uses: bernardladenthin/actions/common/print-host-info@e7554f8d2e3f2e59dac55c5f6a7cb5be7b6d8606 # v1.2.3
+      # CMake takes the flags of a first configure from CFLAGS / CXXFLAGS / LDFLAGS; build.sh splits
+      # its argument string on spaces, so the flags cannot go through it
+      - name: Build libraries with AddressSanitizer
+        env:
+          CFLAGS: -fsanitize=address -fno-omit-frame-pointer
+          CXXFLAGS: -fsanitize=address -fno-omit-frame-pointer
+          LDFLAGS: -fsanitize=address
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+        run: |
+          .github/build.sh "-DOS_NAME=Linux -DOS_ARCH=x86_64 -DBUILD_TESTING=ON"
+      - name: Run C++ unit tests under AddressSanitizer and LeakSanitizer
+        env:
+          ASAN_OPTIONS: detect_leaks=1
+          LSAN_OPTIONS: suppressions=${{ github.workspace }}/.github/lsan-suppressions.txt
+        run: >-
+          ctest --test-dir llama/build --no-tests=error --timeout 1800 --output-on-failure
+          -E 'CApiTrainer\.(ATrainingStepThatDoesNotFitInMemoryFailsTheRun|AnOptimizerStateThatDoesNotFitInMemoryFailsTheRun|ATrainingGraphOrContextThatDoesNotFitInMemoryFailsTheRunByName|StaticGraphsWhoseBuffersDoNotFitAreRefusedByGgmlOptAlloc|ACpuWorkBufferThatCannotBeAllocatedIsNotFreedTwice)$|CApiTemplate\.AChatTemplateMayUseTheJinjaOfB12431$'
+
   test-cpp-linux-aarch64:
     name: C++ Tests Ubuntu 24.04 aarch64
     needs: startgate
@@ -3353,6 +3394,7 @@ jobs:
       - build-linux-x86_64-openvino
       - build-windows-x86_64-openvino
       - test-cpp-linux-x86_64
+      - test-cpp-linux-x86_64-asan
       - test-cpp-linux-aarch64
       - test-cpp-linux-s390x
       - test-cpp-windows-x86_64
