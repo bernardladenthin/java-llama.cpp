@@ -24,7 +24,8 @@ import org.jspecify.annotations.Nullable;
 
 /**
  * Typed client for the upstream <em>router mode</em> model-management endpoints
- * ({@code GET /models}, {@code POST /models/load}, {@code POST /models/unload}) — the API a
+ * ({@code GET /models}, {@code POST /models/load}, {@code POST /models/unload}, {@code POST /models} to
+ * download, {@code DELETE /models}) — the API a
  * {@link NativeServer} exposes when started with {@code --models-dir} instead of a model
  * (see the README "Router mode" section and {@code patches/0008}).
  *
@@ -175,6 +176,57 @@ public final class RouterClient {
      */
     public void unloadModel(String modelId) throws IOException {
         request("POST", "/models/unload", modelBody(modelId));
+    }
+
+    /**
+     * Ask the router to download a model from Hugging Face ({@code POST /models}): a repository, with an
+     * optional {@code :tag} for the quantization ({@code ggml-org/gemma-3-1b-it-GGUF:Q4_K_M}). The router
+     * checks that the repository resolves a file, answers, and downloads in a worker of its own; the model
+     * then appears in {@link #listModels()} (its status shows the download) and loads like any other.
+     *
+     * @param hfRepo the Hugging Face repository, with an optional {@code :tag}
+     * @throws IOException if the request fails or the router refuses it (no such repository, nothing to
+     *     download) — the router's error body is included in the message
+     */
+    public void downloadModel(String hfRepo) throws IOException {
+        request("POST", "/models", modelBody(hfRepo));
+    }
+
+    /**
+     * Ask the router to remove a model it manages ({@code DELETE /models?model=...}): a running worker is
+     * stopped and the model's files go from the cache; for a download an earlier run left unfinished, its
+     * partial files go.
+     *
+     * @param modelId the model identifier
+     * @throws IOException if the request fails or the router refuses it — the router's error body is
+     *     included in the message
+     */
+    public void deleteModel(String modelId) throws IOException {
+        request("DELETE", "/models?model=" + queryValue(modelId), null);
+    }
+
+    /**
+     * {@code value} as a query parameter: its UTF-8 bytes, every one but the unreserved characters of RFC 3986
+     * percent-encoded (URLEncoder writes a space as {@code +}, and its Charset overload is Java 10).
+     */
+    static String queryValue(String value) {
+        StringBuilder encoded = new StringBuilder();
+        for (byte b : value.getBytes(StandardCharsets.UTF_8)) {
+            int c = b & 0xFF;
+            if ((c >= 'A' && c <= 'Z')
+                    || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9')
+                    || c == '-'
+                    || c == '.'
+                    || c == '_'
+                    || c == '~') {
+                encoded.append((char) c);
+            } else {
+                encoded.append('%').append(Character.toUpperCase(Character.forDigit(c >> 4, 16)));
+                encoded.append(Character.toUpperCase(Character.forDigit(c & 0xF, 16)));
+            }
+        }
+        return encoded.toString();
     }
 
     /**

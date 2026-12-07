@@ -1527,6 +1527,9 @@ client.loadModel("Qwen3-0.6B-Q4_K_M");                   // POST /models/load (n
 client.awaitModelLoaded("Qwen3-0.6B-Q4_K_M", 240_000L);  // poll until LOADED (or SLEEPING); fails fast if the
                                                          // worker died (exit code in the message)
 client.unloadModel("Qwen3-0.6B-Q4_K_M");                 // POST /models/unload
+client.downloadModel("ggml-org/gemma-3-1b-it-GGUF:Q4_K_M"); // POST /models: download from Hugging Face in a
+                                                         // worker of the router; listed as DOWNLOADING
+client.deleteModel("Qwen3-0.6B-Q4_K_M");                 // DELETE /models?model=...: worker stopped, files gone
 ```
 
 `RouterModel` carries the identifier, the lifecycle status

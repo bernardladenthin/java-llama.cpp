@@ -50,6 +50,9 @@ public class RouterClientTest {
 
     private final AtomicReference<String> lastLoadBody = new AtomicReference<>("");
     private final AtomicReference<String> lastUnloadBody = new AtomicReference<>("");
+    private final AtomicReference<String> lastDownloadBody = new AtomicReference<>("");
+    /** The decoded query of the most recent DELETE /models; "" when none came. */
+    private final AtomicReference<String> lastDeleteQuery = new AtomicReference<>("");
 
     @BeforeEach
     public void startStub() throws IOException {
@@ -63,6 +66,13 @@ public class RouterClientTest {
                 respond(exchange, 200, "{\"success\":true}");
             } else if ("/models/unload".equals(path)) {
                 lastUnloadBody.set(readBody(exchange));
+                respond(exchange, 200, "{\"success\":true}");
+            } else if ("POST".equals(exchange.getRequestMethod())) {
+                lastDownloadBody.set(readBody(exchange));
+                respond(exchange, 200, "{\"success\":true}");
+            } else if ("DELETE".equals(exchange.getRequestMethod())) {
+                String query = exchange.getRequestURI().getQuery();
+                lastDeleteQuery.set(query == null ? "" : query);
                 respond(exchange, 200, "{\"success\":true}");
             } else {
                 modelsCalls.incrementAndGet();
@@ -146,6 +156,32 @@ public class RouterClientTest {
         client.loadModel("qwen");
 
         assertThat(lastLoadBody.get(), is("{\"model\":\"qwen\"}"));
+    }
+
+    @Test
+    public void downloadModel_postsTheRepositoryToModels() throws IOException {
+        // POST /models: the router downloads a Hugging Face repository (with an optional :tag) in a worker of
+        // its own (TODO AB7)
+        client.downloadModel("ggml-org/tiny-GGUF:Q4_K_M");
+
+        assertThat(lastDownloadBody.get(), is("{\"model\":\"ggml-org/tiny-GGUF:Q4_K_M\"}"));
+        assertThat("no listing was asked for", modelsCalls.get(), is(0));
+    }
+
+    @Test
+    public void deleteModel_sendsTheModelAsAQueryParameter() throws IOException {
+        // DELETE /models?model=<id>: upstream reads the model from the query, not from a body (TODO AB7); the
+        // identifier is encoded, so a space or an ampersand in it stays part of it
+        client.deleteModel("ggml-org/tiny GGUF:Q4&x");
+
+        assertThat(lastDeleteQuery.get(), is("model=ggml-org/tiny GGUF:Q4&x"));
+    }
+
+    @Test
+    public void queryValue_percentEncodesAllButTheUnreservedCharacters() {
+        assertThat(RouterClient.queryValue("a-Z_0.9~"), is("a-Z_0.9~"));
+        assertThat(RouterClient.queryValue("a b/c:d&e+f"), is("a%20b%2Fc%3Ad%26e%2Bf"));
+        assertThat(RouterClient.queryValue("\u00e4\u65e5"), is("%C3%A4%E6%97%A5"));
     }
 
     @Test
