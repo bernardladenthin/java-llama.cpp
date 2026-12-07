@@ -1712,8 +1712,10 @@ inline std::string write_tiny_bert_gguf(bool classifier = false, int pooling_typ
 // weight matrix a tensor <name>.in_sum2 with one value per column and <name>.counts with the number
 // of tokens they were summed over, plus the imatrix.* metadata. The values are random and positive;
 // what matters to a test is that the quantizer finds an entry of the right size for every tensor.
+// chunk_count: what the matrix says it stands for (0: a matrix that does not say, which llama-quantize then
+// does not record)
 inline std::string write_tiny_imatrix_gguf(const tiny_model_spec &spec = tiny_model_spec(),
-                                           const std::string &prefix = "jllama-imatrix") {
+                                           const std::string &prefix = "jllama-imatrix", uint32_t chunk_count = 3) {
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
     const std::string path = (std::filesystem::temp_directory_path() /
@@ -1725,7 +1727,7 @@ inline std::string write_tiny_imatrix_gguf(const tiny_model_spec &spec = tiny_mo
     const char *datasets[] = {"random.txt"};
     gguf_set_val_str(g, "general.type", "imatrix");
     gguf_set_arr_str(g, "imatrix.datasets", datasets, 1);
-    gguf_set_val_u32(g, "imatrix.chunk_count", 3);
+    gguf_set_val_u32(g, "imatrix.chunk_count", chunk_count);
     gguf_set_val_u32(g, "imatrix.chunk_size", 16);
     ggml_init_params ip = {8u * 1024 * 1024, nullptr, false};
     ggml_context *ctx = ggml_init(ip);

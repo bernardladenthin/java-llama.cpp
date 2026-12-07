@@ -15335,6 +15335,58 @@ TEST_F(CApiEnumSweep, AnImportanceMatrixChangesTheWeightsAndIsRecorded) {
     std::filesystem::remove(weighted, ec);
 }
 
+// A matrix that does not say how many chunks it stands for records none (TODO Q11, DL5): upstream's
+// llama-quantize writes quantize.imatrix.chunks_count only when the count is above 0.
+TEST_F(CApiEnumSweep, AMatrixWithoutAChunkCountRecordsNone) {
+    const std::string counted = write_tiny_imatrix_gguf(model(), "jllama-imatrix-no-chunks", 0);
+    ASSERT_FALSE(counted.empty());
+    const std::string out = path_ + ".no-chunks.q4km.gguf";
+    ASSERT_EQ(jllama_quantize_imatrix(path_.c_str(), out.c_str(), 15, 1, false, counted.c_str()), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    gguf_init_params no_data = {true, nullptr};
+    gguf_context *g = gguf_init_from_file(out.c_str(), no_data);
+    ASSERT_NE(g, nullptr);
+    EXPECT_GE(gguf_find_key(g, "quantize.imatrix.entries_count"), 0) << "the matrix was recorded";
+    EXPECT_LT(gguf_find_key(g, "quantize.imatrix.chunks_count"), 0) << "a count of 0 was recorded";
+    gguf_free(g);
+    std::error_code ec;
+    std::filesystem::remove(counted, ec);
+    std::filesystem::remove(out, ec);
+}
+
+// The importance matrix as the output is refused and the matrix kept (TODO Q10, DL5): llama-quant opens its
+// output before it reads the matrix, and would have lost it.
+TEST_F(CApiEnumSweep, AnOutputThatIsTheImportanceMatrixIsRefusedAndTheMatrixKept) {
+    const std::string own = path_ + ".own.imatrix.gguf";
+    std::error_code ec;
+    std::filesystem::copy_file(imatrix_, own, std::filesystem::copy_options::overwrite_existing, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    const std::string before = file_contents(own);
+    EXPECT_EQ(jllama_quantize_imatrix(path_.c_str(), own.c_str(), 15, 1, false, own.c_str()), JLLAMA_STATUS_ERROR);
+    EXPECT_NE(std::string(jllama_last_error()).find("is its importance matrix"), std::string::npos)
+        << jllama_last_error();
+    EXPECT_EQ(file_contents(own), before) << "the matrix was changed";
+    EXPECT_EQ(leftovers_of(own), std::vector<std::string>());
+    std::filesystem::remove(own, ec);
+}
+
+// The matrix of another model (other widths) is refused naming the tensor it does not fit, and leaves no
+// output (TODO Q10, DL5).
+TEST_F(CApiEnumSweep, AMatrixOfAnotherModelIsRefusedAndLeavesNoOutput) {
+    tiny_model_spec wider = tiny_model_spec::wide(512, "jllama-imatrix-other-model");
+    wider.n_layer = 1;
+    const std::string other = write_tiny_imatrix_gguf(wider, "jllama-imatrix-other");
+    ASSERT_FALSE(other.empty());
+    const std::string out = path_ + ".other-imatrix.gguf";
+    EXPECT_EQ(jllama_quantize_imatrix(path_.c_str(), out.c_str(), 15, 1, false, other.c_str()), JLLAMA_STATUS_ERROR);
+    const std::string error = jllama_last_error();
+    EXPECT_NE(error.find("blk.0."), std::string::npos) << error;
+    EXPECT_FALSE(std::filesystem::exists(out));
+    EXPECT_EQ(leftovers_of(out), std::vector<std::string>());
+    std::error_code ec;
+    std::filesystem::remove(other, ec);
+}
+
 // jllama_quantize_watched / jllama_quantize_target_watched (TODO Q9): the report starts at 0, never goes
 // back and ends at 1 before the output is replaced; a false stops the run with JLLAMA_STATUS_INTERRUPTED,
 // leaves no file and keeps the output that was there -- at the start, at the end, and in the middle of a
