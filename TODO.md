@@ -948,7 +948,8 @@ the log lock)
   only the LFM3 order is tested.
 - **Speech pipelines without real weights in CI** (all reach `TextToSpeech` through upstream's
   helper): Qwen3-TTS's ICL mode (#32438: CI's mmproj, `ggml-org/Qwen3-TTS-12Hz-1.7B-Base-GGUF` at
-  `ca27d74`, predates it and `TtsIntegrationTest` holds the fallback; a reconverted mmproj carries the
+  `ca27d74`, predates it and `TtsIntegrationTest` holds the fallback; the generator's pair with the
+  encoder continues a clip, `CApiQwen3TtsClone.ATranscriptContinuesTheReferenceSpeechWithTheTokenizersEncoder`; a reconverted mmproj carries the
   reference encoder as `a.gen.enc.*` tensors -- none in llama.cpp's format on 2026-11-17; moving the
   pair flips that test, which then has to assert that the transcript changes the audio); MiniMax
   Music 3 (#32435, `MiniMax-Music3-GGUF` 9.1 GB + 6.6 GB, licence "other") and Kokoro's `tts_dict`
@@ -1382,7 +1383,7 @@ CLAUDE.md, "Linux s390x".
   tests in the same round): lfm3-d1 decision packing (b12525, #32553; the generator would need the
   LFM3 backbone non-causal with `lfm3.decision.type = lfm3-d1`), video beyond the llava projector
   (LFM3-Omni's soundtrack through `jllama_video_decoder.read_audio`, the LFM3 and Qwen3-VL video
-  templates; needs their vision towers) and Qwen3-TTS's ICL mode. The PIT gate leaves
+  templates; needs their vision towers). The PIT gate leaves
   the `server` package and the `json` stream parsers out (`llama/pom.xml`).
 
 ## Open — cross-cutting (slice for this repo)

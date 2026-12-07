@@ -3292,8 +3292,12 @@ inline std::string write_tiny_qwen3tts_gguf(const std::string &prefix = "jllama-
 // speaker_encoder: also the ECAPA-TDNN speaker encoder of the real pair (qwen3tts_spkenc: a stem TDNN,
 // three SE-Res2Net blocks at llama.cpp's fixed scale 8 and dilations 2, 3, 4, attentive statistics
 // pooling, the projection to one backbone row), which makes the pair clone a voice from a clip.
+// reference_encoder: also the speech tokenizer's encoder (llama.cpp b12491, #32438: a.seanet.*, a.gen.enc.*,
+// a.downsample.conv): mimi's SEANet with the ratios 4, 5, 6, 8 llama.cpp fixes (channels doubling from 4), a
+// transformer of one layer at 8 heads, the downsample by 2 and the RVQ into the code predictor's tables -- one
+// frame of codes per 1920 samples. With the speaker encoder and a transcript, a clip is then continued (ICL).
 inline std::string write_tiny_qwen3tts_mmproj_gguf(const std::string &prefix = "jllama-qwen3tts-mmproj",
-                                                   bool speaker_encoder = false) {
+                                                   bool speaker_encoder = false, bool reference_encoder = false) {
     // W_HEAD is code2wav's head size over llama.cpp's fixed 16 heads: 4 floats at least, since flash attention
     // asserts that the query's rows are a multiple of 16 bytes (b12946, #33172)
     constexpr int EMBD = 32, CP = 16, CP_HEAD = 8, CP_FF = 32, N_AC = 3, QD = 8, H0 = 16, C1 = 16, W2 = 16, W_HEAD = 4,
@@ -3455,6 +3459,45 @@ inline std::string write_tiny_qwen3tts_mmproj_gguf(const std::string &prefix = "
         add("a.asp_attn.bias", {3 * SC}, 0.0f);
         add("mm.a.fc.weight", {1, 6 * SC, EMBD}, -0.1f);
         add("mm.a.fc.bias", {EMBD}, 0.0f);
+    }
+    if (reference_encoder) {
+        constexpr int C0 = 4, RD = 32, RQ = 8, R_FF = 64;
+        // the waveform's convolutions as ggml lays them out: [kernel, in, out]
+        add("a.seanet.conv_in.weight", {7, 1, C0}, -0.3f);
+        add("a.seanet.conv_in.bias", {C0}, 0.0f);
+        const int ratios[] = {4, 5, 6, 8};
+        int c = C0;
+        for (int s = 0; s < 4; ++s) {
+            const std::string q = "a.seanet.blk." + std::to_string(s);
+            add(q + ".res_conv1.weight", {3, c, c / 2}, -0.3f);
+            add(q + ".res_conv1.bias", {c / 2}, 0.0f);
+            add(q + ".res_conv2.weight", {1, c / 2, c}, -0.3f);
+            add(q + ".res_conv2.bias", {c}, 0.0f);
+            add(q + ".scale_conv.weight", {2 * ratios[s], c, 2 * c}, -0.3f);
+            add(q + ".scale_conv.bias", {2 * c}, 0.0f);
+            c *= 2;
+        }
+        add("a.seanet.conv_out.weight", {3, c, RD}, -0.3f);
+        add("a.seanet.conv_out.bias", {RD}, 0.0f);
+        const std::string e = "a.gen.enc.tfm.blk.0";
+        add(e + ".ln1.weight", {RD}, 1.0f);
+        add(e + ".ln1.bias", {RD}, 0.0f);
+        add(e + ".attn_q.weight", {RD, RD}, -0.1f);
+        add(e + ".attn_k.weight", {RD, RD}, -0.1f);
+        add(e + ".attn_v.weight", {RD, RD}, -0.1f);
+        add(e + ".attn_out.weight", {RD, RD}, -0.1f);
+        add(e + ".ls1.weight", {RD}, 0.1f);
+        add(e + ".ln2.weight", {RD}, 1.0f);
+        add(e + ".ln2.bias", {RD}, 0.0f);
+        add(e + ".ffn_up.weight", {RD, R_FF}, -0.1f);
+        add(e + ".ffn_down.weight", {R_FF, RD}, -0.1f);
+        add(e + ".ls2.weight", {RD}, 0.1f);
+        add("a.downsample.conv.weight", {4, RD, RD}, -0.3f);
+        // the RVQ: codes index the backbone's codec rows (codebook 0) and the code predictor's tables
+        add("a.gen.enc.quant.first.in_proj.weight", {RD, RQ}, -0.3f);
+        add("a.gen.enc.quant.first.codebook.weight", {RQ, K}, -1.0f);
+        add("a.gen.enc.quant.rest.in_proj.weight", {RD, RQ}, -0.3f);
+        add("a.gen.enc.quant.rest.codebook.weight", {RQ, K, N_AC}, -1.0f);
     }
     const bool ok = write_gguf_whole(g, path);
     gguf_free(g);

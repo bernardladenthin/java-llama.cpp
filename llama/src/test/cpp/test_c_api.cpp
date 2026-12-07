@@ -13744,6 +13744,66 @@ TEST_F(CApiQwen3Tts, ItClonesNoVoiceAndATranscriptAloneChangesNothing) {
 // The same backbone with the speaker encoder in its mmproj, as CI's real pair: it clones a voice from a
 // clip. The clip becomes one row of the prompt (the speaker embedding), so a reference changes the
 // audio of a seed, and two references change it differently.
+TEST(CApiQwen3TtsClone, ATranscriptContinuesTheReferenceSpeechWithTheTokenizersEncoder) {
+    // b12491 (#32438): with the speech tokenizer's encoder in the projector, a clip and its transcript make the
+    // prompt continue the reference speech (upstream's ICL mode) -- the transcript goes in front of the text and the
+    // clip's frames of codes after the codec start, and the decoder continues from them. Without the encoder the
+    // pipeline warns and clones from the speaker embedding alone, so the transcript changes nothing.
+    const std::string backbone = jllama_test::write_tiny_qwen3tts_gguf("jllama-qwen3tts-icl");
+    const std::string with_encoder =
+        jllama_test::write_tiny_qwen3tts_mmproj_gguf("jllama-qwen3tts-icl-mmproj", true, true);
+    const std::string without_encoder =
+        jllama_test::write_tiny_qwen3tts_mmproj_gguf("jllama-qwen3tts-icl-plain-mmproj", true, false);
+    std::vector<float> tone(24000);
+    for (size_t i = 0; i < tone.size(); ++i) {
+        tone[i] = 0.4f * std::sin(2.0f * 3.14159265f * 220.0f * static_cast<float>(i) / 24000.0f);
+    }
+    const std::string clip = (std::filesystem::temp_directory_path() / "jllama-qwen3tts-icl-ref.wav").string();
+    const std::vector<uint8_t> clip_wav = jllama_tts::pcm_to_wav16_bytes(tone, 24000);
+    std::ofstream(clip, std::ios::binary).write(reinterpret_cast<const char *>(clip_wav.data()), clip_wav.size());
+    const auto synthesize = [&](const std::string &mmproj, const char *transcript) {
+        jllama_tts_model *tts = nullptr;
+        EXPECT_EQ(jllama_tts_load(backbone.c_str(), mmproj.c_str(), 0, 1, &tts), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        std::vector<unsigned char> wav;
+        if (tts == nullptr) {
+            return wav;
+        }
+        jllama_tts_options options;
+        jllama_tts_options_init(&options);
+        options.max_frames = 30;
+        options.top_k = 1; // greedy, as AReferenceClipClonesTheVoice: an argmax over 30 frames sees a prompt row
+        options.seed = 7;
+        options.speaker_reference_path = clip.c_str();
+        options.speaker_reference_text = transcript;
+        unsigned char *bytes = nullptr;
+        size_t length = 0;
+        EXPECT_EQ(jllama_tts_synthesize_options(tts, "hello world", &options, &bytes, &length), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        if (bytes != nullptr) {
+            wav.assign(bytes, bytes + length);
+        }
+        jllama_bytes_free(bytes);
+        jllama_tts_free(tts);
+        return wav;
+    };
+    const std::vector<unsigned char> embedding_only = synthesize(with_encoder, nullptr);
+    const std::vector<unsigned char> continued = synthesize(with_encoder, "a low tone");
+    const std::vector<unsigned char> continued_again = synthesize(with_encoder, "a low tone");
+    const std::vector<unsigned char> other_transcript = synthesize(with_encoder, "something else entirely");
+    ASSERT_FALSE(continued.empty());
+    EXPECT_EQ((continued.size() - 44) / 2, 30u * 1920) << "the frames spoken, not the reference's";
+    EXPECT_NE(continued, embedding_only) << "the transcript and the clip's codes join the prompt";
+    EXPECT_EQ(continued, continued_again);
+    EXPECT_NE(continued, other_transcript);
+    // without the encoder: the speaker embedding alone, whatever the transcript says
+    EXPECT_EQ(synthesize(without_encoder, "a low tone"), synthesize(without_encoder, nullptr));
+    std::remove(backbone.c_str());
+    std::remove(with_encoder.c_str());
+    std::remove(without_encoder.c_str());
+    std::remove(clip.c_str());
+}
+
 TEST(CApiQwen3TtsClone, AReferenceClipClonesTheVoice) {
     const std::string backbone = jllama_test::write_tiny_qwen3tts_gguf("jllama-qwen3tts-clone");
     const std::string mmproj = jllama_test::write_tiny_qwen3tts_mmproj_gguf("jllama-qwen3tts-clone-mmproj", true);
