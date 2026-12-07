@@ -287,7 +287,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [x] **F3** doc: FfmLlamaModel.close blocks while attached server runs; document. Done 2026-12-06 (close()'s Javadoc). Audit detail: alternative fix = startAttached registers with the model so close() can refuse or stop the server.
 - [x] **F4** doc: FfmNativeServer.java:86 "Java side does not enforce" stale (C refuses); no FFM test. Done 2026-11-29 (FfmNativeServer: a second start fails with a LlamaException).
 - [x] **F5** nit: FfmTaskStream.hasNext stays true after failed next(); set finished. Done 2026-11-29: a failed receive ends and releases the stream (`FfmLlamaModelIntegrationTest.aStreamWhoseReceiveFailedHasNoNextResult`, red before).
-- [ ] **F8** hardening: FFM frame buffer usable after frame freed; per-call confined arena.
 - [x] **F10** nit: cStrings null element -> "" silently (NativeServer rejects). Done 2026-11-29: `cStrings` throws `NullPointerException` naming the element (`JllamaNativeTest.cStringsRefusesANullElementInsteadOfPassingAnEmptyString`, red before).
 - [x] **F12** = S7 doc (24 kHz mono) in FfmTextToSpeech, package-info. Done 2026-12-06 with S7.
 #### R -- RPC (agent 3)

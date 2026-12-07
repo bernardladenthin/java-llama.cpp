@@ -13,6 +13,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -182,6 +183,35 @@ class FfmVideoDecoderTest {
             assertEquals(0, video.openStreams());
             assertFalse(video.onReadFrame(state, rgb, 4, 2), "a closed state is unknown");
             assertFalse(video.onStart(state, 4, 2, 2.0f, picked));
+        }
+    }
+
+    /**
+     * The buffer a stream gets is llama.cpp's frame memory, which is reused or freed once the call returns:
+     * a stream that kept the buffer wrote into memory it no longer owned (TODO F8). The buffer is bound to
+     * the call now, and an access afterwards throws instead.
+     */
+    @Test
+    void theFrameBufferCannotBeUsedAfterTheCall() {
+        ByteBuffer[] kept = new ByteBuffer[1];
+        Stream keeping = new Stream(1) {
+            @Override
+            public boolean readFrame(ByteBuffer rgb, int width, int height) {
+                kept[0] = rgb;
+                return super.readFrame(rgb, width, height);
+            }
+        };
+        try (Arena arena = Arena.ofConfined();
+                FfmVideoDecoder video = new FfmVideoDecoder(data -> keeping)) {
+            MemorySegment info = arena.allocate(FfmVideoDecoder.VIDEO_INFO);
+            MemorySegment state = video.onOpen(bytes(arena, (byte) 1), 1, info);
+            MemorySegment rgb = arena.allocate(4 * 2 * 3);
+            assertTrue(video.onReadFrame(state, rgb, 4, 2));
+            assertEquals(10, rgb.get(JAVA_BYTE, 0), "the frame was written during the call");
+            assertThrows(IllegalStateException.class, () -> kept[0].get(0));
+            assertThrows(IllegalStateException.class, () -> kept[0].put(0, (byte) 1));
+            assertEquals(10, rgb.get(JAVA_BYTE, 0));
+            video.onClose(state);
         }
     }
 

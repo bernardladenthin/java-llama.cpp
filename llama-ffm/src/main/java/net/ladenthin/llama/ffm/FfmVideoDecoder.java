@@ -176,16 +176,22 @@ final class FfmVideoDecoder implements AutoCloseable {
         }
     }
 
-    /** The upcall target of {@code read_frame}: the frame memory as a direct buffer, or null to skip. */
+    /**
+     * The upcall target of {@code read_frame}: the frame memory as a direct buffer, or null to skip. The
+     * buffer is llama.cpp's, valid for this call only: it is bound to an arena closed when the call
+     * returns, so a stream that keeps it gets an {@link IllegalStateException} instead of writing into
+     * memory it no longer owns (TODO F8). Shared, so that the stream may fill it from another thread
+     * during the call, as a JNI direct buffer allows.
+     */
     boolean onReadFrame(MemorySegment state, MemorySegment rgb, int width, int height) {
-        try {
+        try (Arena call = Arena.ofShared()) {
             VideoStream stream = streams.get(state.address());
             if (stream == null) {
                 return false;
             }
             ByteBuffer buffer = rgb.equals(MemorySegment.NULL)
                     ? null
-                    : rgb.reinterpret(3L * Integer.toUnsignedLong(width) * Integer.toUnsignedLong(height))
+                    : rgb.reinterpret(3L * Integer.toUnsignedLong(width) * Integer.toUnsignedLong(height), call, null)
                             .asByteBuffer();
             return stream.readFrame(buffer, width, height);
         } catch (Throwable e) {

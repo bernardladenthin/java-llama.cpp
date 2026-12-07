@@ -1564,6 +1564,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **llama-ffm: a video frame buffer is valid for its call only** (TODO F8): `FfmVideoDecoder` handed a
+  `VideoStream` llama.cpp's frame memory as a direct buffer that stayed usable after `readFrame` returned,
+  so a stream that kept it wrote into memory llama.cpp had reused or freed. The buffer is bound to an arena
+  closed when the call returns; an access afterwards throws `IllegalStateException`
+  (`FfmVideoDecoderTest.theFrameBufferCannotBeUsedAfterTheCall`, red before).
 - **A request with media that waits for a slot keeps its prompt** (`patches/0086`): a request whose image,
   audio or video the worker tokenizes was tokenized again from cleared fields when it had been deferred for
   want of a free slot, and answered as an empty prompt -- no text, nothing evaluated. Reached by every
