@@ -22520,8 +22520,9 @@ struct backward_graph {
         }
         return out;
     }
-    // the same gradients as central differences of the loss, computed forward only
-    std::vector<std::vector<float>> finite_differences() {
+    // the same gradients as central differences of the loss, computed forward only; a body that is not linear
+    // needs a smaller step, the difference's error growing with its square
+    std::vector<std::vector<float>> finite_differences(float step = 0.25f) {
         ggml_cgraph *forward = ggml_new_graph_custom(ctx, 512, false);
         ggml_build_forward_expand(forward, loss);
         const auto loss_value = [&]() {
@@ -22534,12 +22535,12 @@ struct backward_graph {
             float *x = static_cast<float *>(p->data);
             for (int64_t i = 0; i < ggml_nelements(p); ++i) {
                 const float saved = x[i];
-                x[i] = saved + 0.25f;
+                x[i] = saved + step;
                 const double plus = loss_value();
-                x[i] = saved - 0.25f;
+                x[i] = saved - step;
                 const double minus = loss_value();
                 x[i] = saved;
-                values.push_back(static_cast<float>((plus - minus) / 0.5));
+                values.push_back(static_cast<float>((plus - minus) / (2.0 * step)));
             }
             out.push_back(values);
         }
@@ -22554,9 +22555,9 @@ ggml_tensor *weighted(ggml_context *ctx, ggml_tensor *x) {
 }
 
 // the walk lets the graph through, and ggml's backward pass computes the gradients the loss has
-void expect_trains_with_the_right_gradients(backward_graph &g, bool accumulate = false) {
+void expect_trains_with_the_right_gradients(backward_graph &g, bool accumulate = false, float step = 0.25f) {
     EXPECT_EQ(g.refusal(), "");
-    const auto numeric = g.finite_differences();
+    const auto numeric = g.finite_differences(step);
     const auto computed = g.gradients(accumulate);
     for (int k = 0; k < 2; ++k) {
         for (size_t i = 0; i < numeric[k].size(); ++i) {
@@ -22888,6 +22889,27 @@ TEST(CApiTrainer, ABroadcastSecondSourceOfASubOrADivGetsItsGradientSummedBack) {
             SCOPED_TRACE(accumulate ? "with accumulators" : "without accumulators");
             backward_graph g(body.second);
             expect_trains_with_the_right_gradients(g, accumulate);
+        }
+    }
+}
+
+TEST(CApiTrainer, TheUnaryOpsWithABackwardPassGetTheirDerivatives) {
+    // patches/0044 lets a unary op through when ggml_compute_backward has a case for it; the smooth ones are held
+    // to a finite difference here, TANH among them, whose backward pass came with b12768 (#32136, TODO UP6).
+    // The op's input is a product of a and b, so both get a gradient through it; the step is 1/64, small enough
+    // for the curvature of these functions on [-0.5, 0.75].
+    const std::vector<std::pair<const char *, ggml_tensor *(*)(ggml_context *, ggml_tensor *)>> ops = {
+        {"TANH", ggml_tanh}, {"SIGMOID", ggml_sigmoid}, {"SILU", ggml_silu},
+        {"EXP", ggml_exp},   {"EXPM1", ggml_expm1},     {"SOFTPLUS", ggml_softplus},
+    };
+    for (const auto &op : ops) {
+        SCOPED_TRACE(op.first);
+        for (const bool accumulate : {false, true}) {
+            SCOPED_TRACE(accumulate ? "with accumulators" : "without accumulators");
+            backward_graph g([&](ggml_context *ctx, ggml_tensor *a, ggml_tensor *b) {
+                return weighted(ctx, op.second(ctx, ggml_mul(ctx, a, ggml_scale_bias(ctx, b, 1.0f, 1.0f))));
+            });
+            expect_trains_with_the_right_gradients(g, accumulate, 1.0f / 64.0f);
         }
     }
 }
