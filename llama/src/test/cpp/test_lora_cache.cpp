@@ -486,6 +486,13 @@ jllama_status slot_file(jllama_model *model, jllama_slot_op op, const char *name
 
 // The section's magic is a uint32_t the server writes in the host's byte order ("SLRA" on a
 // little-endian host, "ARLS" on s390x).
+// a section magic in the byte order the server writes it
+std::string native_magic(uint32_t magic) {
+    char bytes[sizeof(magic)];
+    std::memcpy(bytes, &magic, sizeof(magic));
+    return std::string(bytes, sizeof(bytes));
+}
+
 bool holds_section(const std::filesystem::path &file) {
     std::ifstream in(file, std::ios::binary);
     const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -496,6 +503,65 @@ bool holds_section(const std::filesystem::path &file) {
 }
 
 } // namespace
+
+TEST(LoraCacheFiles, ARefusalNamesTheAdapterByAShortPrintableFileName) {
+    // TODO SEC7: the refusal of a file whose LoRA section names an adapter this server has not loaded quoted
+    // the path from the file as it stood -- a file the request names, so a crafted one put any bytes into
+    // the error a client receives and the log line: the whole path, control characters and all, as long as
+    // the file. It names the file name only, printable and at most 80 bytes.
+    const std::string model_path = write_tiny_llama_gguf("jllama-lora-cache-crafted-model");
+    const std::string adapter_path = write_tiny_lora_gguf();
+    const std::string dir = (std::filesystem::temp_directory_path() /
+                             ("jllama-lora-cache-crafted-" + std::to_string(std::random_device{}())))
+                                .string();
+    ASSERT_FALSE(model_path.empty());
+    ASSERT_FALSE(adapter_path.empty());
+    ASSERT_TRUE(std::filesystem::create_directories(dir));
+    jllama_model *first = load_with_slots(model_path, adapter_path, dir);
+    ASSERT_NE(first, nullptr);
+    complete_slot_zero(first);
+    ASSERT_EQ(slot_file(first, JLLAMA_SLOT_SAVE, "scaled.bin"), JLLAMA_STATUS_OK) << jllama_last_error();
+    jllama_model_free(first);
+
+    std::ifstream in(std::filesystem::path(dir) / "scaled.bin", std::ios::binary);
+    const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    const size_t lora_size = 3 * sizeof(uint32_t) + sizeof(uint64_t) + adapter_path.size() + sizeof(float);
+    ASSERT_GT(bytes.size(), lora_size);
+    ASSERT_EQ(bytes.compare(bytes.size() - lora_size, 4, native_magic(0x41524c53)), 0);
+    // the section again, naming one adapter by a path no server has: a directory, then a name with an escape
+    // sequence, 5000 bytes and a line break
+    const std::string crafted = "/secret/dir/\x1b[2J" + std::string(5000, 'A') + "\n.gguf";
+    std::string section = native_magic(0x41524c53);
+    const uint32_t version = 1;
+    const uint32_t count = 1;
+    const uint64_t length = crafted.size();
+    const float scale = 1.0f;
+    section.append(reinterpret_cast<const char *>(&version), sizeof(version));
+    section.append(reinterpret_cast<const char *>(&count), sizeof(count));
+    section.append(reinterpret_cast<const char *>(&length), sizeof(length));
+    section += crafted;
+    section.append(reinterpret_cast<const char *>(&scale), sizeof(scale));
+    {
+        std::ofstream out(std::filesystem::path(dir) / "crafted.bin", std::ios::binary);
+        out << bytes.substr(0, bytes.size() - lora_size) << section;
+    }
+    jllama_model *model = load_with_slots(model_path, adapter_path, dir);
+    ASSERT_NE(model, nullptr);
+    EXPECT_EQ(slot_file(model, JLLAMA_SLOT_RESTORE, "crafted.bin"), JLLAMA_STATUS_INVALID_REQUEST);
+    const std::string error = jllama_last_error();
+    EXPECT_NE(error.find("which this server has not loaded"), std::string::npos) << error.substr(0, 300);
+    EXPECT_LT(error.size(), 400u) << error.substr(0, 300);
+    EXPECT_EQ(error.find("/secret/dir"), std::string::npos) << error.substr(0, 300);
+    for (const unsigned char c : error) {
+        EXPECT_FALSE(c < 0x20 || c == 0x7f) << "a control character in the error: " << static_cast<int>(c);
+    }
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+    std::filesystem::remove(model_path, ignored);
+    std::filesystem::remove(adapter_path, ignored);
+}
 
 TEST(LoraCacheFiles, AFileCarriesItsConfigIntoTheNextProcess) {
     // The config travels with the file, so a model loaded again -- the next process, as far as the
@@ -530,7 +596,8 @@ TEST(LoraCacheFiles, AFileCarriesItsConfigIntoTheNextProcess) {
         ASSERT_NE(plain, nullptr);
         EXPECT_EQ(slot_file(plain, JLLAMA_SLOT_RESTORE, "scaled.bin"), JLLAMA_STATUS_INVALID_REQUEST);
         const std::string error = jllama_last_error();
-        EXPECT_NE(error.find(adapter_path), std::string::npos) << error;
+        // the adapter's file name: the path is the file's, which the request names (TODO SEC7)
+        EXPECT_NE(error.find(std::filesystem::path(adapter_path).filename().string()), std::string::npos) << error;
         EXPECT_NE(error.find("which this server has not loaded"), std::string::npos) << error;
         const json refused = complete_slot_zero(plain);
         EXPECT_EQ(refused.at("timings").at("cache_n").get<int>(), 0) << refused.dump();
@@ -722,12 +789,6 @@ struct SlotSections {
     size_t draft = std::string::npos;
     size_t lora = std::string::npos;
 };
-
-std::string native_magic(uint32_t magic) {
-    char bytes[sizeof(magic)];
-    std::memcpy(bytes, &magic, sizeof(magic));
-    return std::string(bytes, sizeof(bytes));
-}
 
 template <typename T> bool read_at(const std::string &bytes, size_t &at, T &value) {
     if (at > bytes.size() || bytes.size() - at < sizeof(T)) {

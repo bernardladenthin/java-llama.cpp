@@ -418,7 +418,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [x] **SEC1** bug high: jllama_imatrix_merge writes through a file-controlled pointer: merge never checks sums.size() % counts.size(); save() memcpys the whole vector over the next tensor struct and writes counts->data[i] (imatrix_engine.cpp:205-213, 252-256, 401-437). Measured: fault at rdx=0x4141414141414141; SIGSEGV; legacy SIGFPE (per_matrix 0). Refuse like load_importance_matrix (jllama_engine.cpp:2047); crafted-GGUF test.
 - [x] **SEC2** bug medium (upstream; refused by the engine's pre-check, no patch): imatrix loader reads .in_sum as F32 whatever its type (common/imatrix-loader.cpp:201-204): I8 in_sum -> heap over-read, SIGSEGV via merge and quantize. Measured. Patch type check + test.
 - [ ] **SEC5** security low: agent cookie is the bearer token, not port-scoped (WebAccessGuard.java:89-91). Audit detail: fix = do not use a cookie for the credential; keep the token in sessionStorage and send it per request or per WebSocket connect, or document the limitation.
-- [ ] **SEC7** nit: 0021 refusal echoes the adapter path from the file unbounded (patch :146); file name only, strip control chars.
 
 #### DC -- Patch drop-checks vs upstream (agent 35)
 

@@ -668,7 +668,8 @@ compared one adapter with none and cleared it -- TODO L2). A section
 that cannot be read, data after the state that no section reads (a checkpoint or draft section that
 could not be read -- cut, or of another version -- behind which the config may lie), or a section
 that names an adapter at a scale other than 0 which this server has not loaded, refuses the restore
-(invalid request) and leaves the slot empty: no task of this server computes under that config, and
+(invalid request, naming the adapter by its file name -- printable, at most 80 bytes: the path is the
+file's, and the request names the file) and leaves the slot empty: no task of this server computes under that config, and
 "none" for an unknown config would reuse a state computed with adapters on a server without any.
 Upstream's reader ignores what follows its sections, so upstream reads these files as before. Not
 reset by a refused restore: the speculative state a draft section set, as upstream's SLOT_ERASE

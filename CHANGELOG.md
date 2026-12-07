@@ -1542,6 +1542,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A slot file whose LoRA section names an adapter this server has not loaded is refused by the adapter's
+  file name.** The refusal quoted the path from the file as it stood -- a file the request names, so a
+  crafted one put any bytes into the error a client receives and into the log: the whole path, control
+  characters and all, as long as the file. It names the file name only, control characters replaced, at
+  most 80 bytes (TODO SEC7, `patches/0021`). `LoraCacheFiles.ARefusalNamesTheAdapterByAShortPrintableFileName`
+  (a 5 KB path with an escape sequence and a line break; red before).
 - **A raw completion with `messages` reads `logprobs` as the chat path does and refuses the output-parsing
   fields.** `"logprobs": true` reached the completion schema as the alias of `n_probs`, so a token came
   with 1 candidate where the chat path gives 20 (or `top_logprobs`, which the raw path refuses); it gives
