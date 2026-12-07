@@ -25,7 +25,7 @@ import org.jspecify.annotations.Nullable;
 /**
  * Typed client for the upstream <em>router mode</em> model-management endpoints
  * ({@code GET /models}, {@code POST /models/load}, {@code POST /models/unload}, {@code POST /models} to
- * download, {@code DELETE /models}) — the API a
+ * download, {@code DELETE /models}, the event stream {@code GET /models/sse}) — the API a
  * {@link NativeServer} exposes when started with {@code --models-dir} instead of a model
  * (see the README "Router mode" section and {@code patches/0008}).
  *
@@ -203,6 +203,24 @@ public final class RouterClient {
      */
     public void deleteModel(String modelId) throws IOException {
         request("DELETE", "/models?model=" + queryValue(modelId), null);
+    }
+
+    /**
+     * Opens the server's event stream of its models ({@code GET /models/sse}): every change of a model's state,
+     * every download's progress, as the server reports them. A router reports its workers; a single-model
+     * server (llama.cpp b12637) its own download and load, and it sends its last event first to a client that
+     * connects later.
+     *
+     * <p>Close the stream when done; {@link RouterModelEvents#close()} also ends a {@link
+     * RouterModelEvents#next()} that waits on another thread. The stream goes over a socket of its own, so
+     * through no HTTP proxy.
+     *
+     * @return the open stream
+     * @throws IOException if the connection fails or the server answers anything but 2xx (its status and body
+     *     are in the message)
+     */
+    public RouterModelEvents openModelEvents() throws IOException {
+        return RouterModelEvents.open(host, port, apiKey, REQUEST_TIMEOUT_MILLIS);
     }
 
     /**

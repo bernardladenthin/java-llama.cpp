@@ -1559,6 +1559,22 @@ RouterClient client = new RouterClient(9931, System.getenv("LLAMA_API_KEY"));
 `findModel` and `awaitModelLoaded` accept a model's aliases (a preset's `--alias`) as well as its id, as
 the router itself does; `RouterModel.getAliases()` lists them.
 
+`openModelEvents()` reads the server's event stream, `GET /models/sse`: every change of a model's state
+and every download's progress as the server reports it, instead of polling. A router reports its workers;
+a single-model `NativeServer` (or `llama-server`) its own download and load, sending its last event first
+to a client that connects later. `close()` from another thread ends a `next()` that waits.
+
+```java
+try (RouterModelEvents events = client.openModelEvents()) {
+    RouterModelEvent event;
+    while ((event = events.next()) != null) {      // null: the stream ended or was closed
+        if (event.getStatus() == RouterModel.Status.LOADED) {
+            break;                                 // event.getModel() is loaded
+        }
+    }
+}
+```
+
 ### Distributed inference over RPC
 
 llama.cpp's RPC backend spreads one model over the devices of several machines: every machine

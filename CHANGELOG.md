@@ -13,6 +13,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 - **`RouterClient.downloadModel` and `deleteModel`** (TODO AB7): a router downloads a Hugging Face
   repository (`POST /models`, with an optional `:tag`) in a worker of its own, and removes a model with its
   files (`DELETE /models?model=...`); both were reachable over raw HTTP only.
+- **`RouterClient.openModelEvents()`** (TODO AB7): the server's `GET /models/sse` stream as
+  `RouterModelEvent`s (model, event, status, exit code, data), read one at a time from a
+  `RouterModelEvents` whose `close()` ends a waiting `next()` from another thread. A router reports its
+  workers' states and downloads, a single-model server its own download and load (llama.cpp b12637). The
+  stream goes over a socket of its own (HTTP/1.1, chunked, length-delimited or close-delimited bodies),
+  since `HttpURLConnection.disconnect()` does not reliably end a read in progress on another thread.
 - **An RPC server on port 0, which names the port the system picked** (TODO X1-13): `RpcServer.startLocal(0)`
   / `startOnNetwork(host, 0, ...)` serve on a free port and `getEndpoint()` names it; the C API's
   `jllama_rpc_server_serve` takes port 0 and `jllama_rpc_server_port()` reports the port (from

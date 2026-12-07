@@ -908,6 +908,18 @@ SPDX-License-Identifier: MIT
     </Match>
 
     <!--
+        RouterModelEvents reads GET /models/sse of the same router over a socket of its own (so that
+        close() from another thread ends a read in progress, which HttpURLConnection.disconnect() does
+        not reliably do). The router speaks plain HTTP, as RouterClient's HttpURLConnection does; the
+        host and port are the ones the DEVELOPER passed to the RouterClient, typically the loopback
+        address of an in-JVM NativeServer. A router behind TLS is out of scope for this client.
+    -->
+    <Match>
+        <Class name="net.ladenthin.llama.server.RouterModelEvents"/>
+        <Bug pattern="UNENCRYPTED_SOCKET"/>
+    </Match>
+
+    <!--
         GgufInspector.read: the "same method called redundantly" finding is the stateful
         sequential reader (each Reader.u64() consumes the next 8 bytes of the stream —
         tensor count then kv count are two different values by design). The "unrelated
