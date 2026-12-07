@@ -479,7 +479,11 @@ JLLAMA_API jllama_status jllama_configure(jllama_model *model, const char *confi
 /** A /v1/systemone request (a decision model); *response_json is the handler's answer body. */
 JLLAMA_API jllama_status jllama_systemone(jllama_model *model, const char *request_json, char **response_json);
 
-/** A JSON schema converted to a GBNF grammar (needs no model). */
+/**
+ * A JSON schema converted to a GBNF grammar (needs no model), as the raw path's `json_schema` is: `{}` and
+ * `true` admit any JSON value, `false` is refused. A chat request reads an empty schema and `true` as any
+ * object instead (upstream's reading on that path).
+ */
 JLLAMA_API jllama_status jllama_json_schema_to_grammar(const char *schema_json, char **grammar);
 
 /**

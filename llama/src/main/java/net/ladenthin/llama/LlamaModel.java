@@ -611,7 +611,9 @@ public class LlamaModel implements AutoCloseable {
 
     /**
      * Translates a JSON schema into the GBNF grammar that constrains generation to it, as
-     * {@link net.ladenthin.llama.parameters.InferenceParameters#withJsonSchema(String)} does internally.
+     * {@link net.ladenthin.llama.parameters.InferenceParameters#withJsonSchema(String)} does internally on
+     * the raw completion path: {@code {}} and {@code true} admit any JSON value, {@code false} is refused. A
+     * chat request reads an empty schema and {@code true} as any object instead (upstream's reading there).
      *
      * @param schema the JSON schema
      * @return the grammar, for {@link net.ladenthin.llama.parameters.InferenceParameters#withGrammar(String)}

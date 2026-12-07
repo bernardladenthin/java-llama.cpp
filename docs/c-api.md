@@ -53,7 +53,7 @@ Every operation of `LlamaModel` and `LlamaQuantizer` is in it (the roadmap's "B.
 | `jllama_lora_adapters()`, `jllama_set_lora_adapters()` | the LoRA list; the scales from `[{"id", "scale"}]` (an adapter not named gets 0; the answer is `{"success": true}`) |
 | `jllama_configure()` | `n_threads`, `n_threads_batch`, `slot_prompt_similarity` at run time |
 | `jllama_systemone()` | a `/v1/systemone` request to a decision model |
-| `jllama_json_schema_to_grammar()` | a JSON schema as GBNF (no model needed) |
+| `jllama_json_schema_to_grammar()` | a JSON schema as GBNF (no model needed), read as the raw path reads `json_schema`: `{}` and `true` admit any JSON value, `false` is refused; a chat request reads an empty schema and `true` as any object |
 | `jllama_quantize()`, `jllama_quantize_imatrix()` | `llama_model_quantize` over a GGUF file (no model needed), the second with an importance matrix |
 | `jllama_quantize_target()` | `llama_model_quantize` to a target, average bits per weight or a file size (b12669): llama.cpp picks every tensor's type from the importance matrix, which is required; a target out of range is `JLLAMA_STATUS_INVALID_ARGUMENT` |
 | `jllama_quantize_watched()`, `jllama_quantize_target_watched()` | the two above with a report on the calling thread: 0 first, then at least every 100 ms the fraction of the tensors started (0 during a target's search), 1 once the file is complete; a `false` stops the run with `JLLAMA_STATUS_INTERRUPTED`, no file written and the old output kept |
