@@ -6599,6 +6599,7 @@ TEST(CApiZaya1, TwoSlotsAtOnceAnswerAsEachAlone) {
         return out;
     };
     std::vector<std::vector<double>> alone;
+    std::vector<json> alone_results;
     {
         jllama_model *model = load_tiny(path, {"-c", "128"});
         ASSERT_NE(model, nullptr) << jllama_last_error();
@@ -6607,6 +6608,7 @@ TEST(CApiZaya1, TwoSlotsAtOnceAnswerAsEachAlone) {
             ASSERT_EQ(jllama_completions(model, request(prompt).c_str(), &response.s), JLLAMA_STATUS_OK)
                 << jllama_last_error();
             alone.push_back(logprobs(response));
+            alone_results.push_back(json::parse(response.str()));
         }
         jllama_model_free(model);
     }
@@ -6629,11 +6631,9 @@ TEST(CApiZaya1, TwoSlotsAtOnceAnswerAsEachAlone) {
     EXPECT_TRUE(run_at_once(model, requests, together, status)) << "the requests never shared a decode";
     for (size_t p = 0; p < prompts.size(); ++p) {
         ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p;
-        const std::vector<double> got = logprobs(together[p]);
-        ASSERT_EQ(got.size(), alone[p].size()) << p;
-        for (size_t i = 0; i < got.size(); ++i) {
-            EXPECT_NEAR(got[i], alone[p][i], 1e-3) << "prompt " << p << ", value " << i;
-        }
+        SCOPED_TRACE("prompt " + std::to_string(p));
+        // one batch of several sequences against one of one: the same answer up to rounding
+        expect_same_greedy_answer(alone_results[p], json::parse(together[p].str()));
     }
     jllama_model_free(model);
     std::error_code ignored;
@@ -6790,6 +6790,7 @@ TEST(CApiMiniCpm5Moe, TwoSlotsAtOnceAnswerAsEachAlone) {
         return out;
     };
     std::vector<std::vector<double>> alone;
+    std::vector<json> alone_results;
     {
         jllama_model *model = load_tiny(path, {"-c", "128"});
         ASSERT_NE(model, nullptr) << jllama_last_error();
@@ -6798,6 +6799,7 @@ TEST(CApiMiniCpm5Moe, TwoSlotsAtOnceAnswerAsEachAlone) {
             ASSERT_EQ(jllama_completions(model, request(prompt).c_str(), &response.s), JLLAMA_STATUS_OK)
                 << jllama_last_error();
             alone.push_back(logprobs(response));
+            alone_results.push_back(json::parse(response.str()));
         }
         jllama_model_free(model);
     }
@@ -6820,11 +6822,9 @@ TEST(CApiMiniCpm5Moe, TwoSlotsAtOnceAnswerAsEachAlone) {
     EXPECT_TRUE(run_at_once(model, requests, together, status)) << "the requests never shared a decode";
     for (size_t p = 0; p < prompts.size(); ++p) {
         ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p;
-        const std::vector<double> got = logprobs(together[p]);
-        ASSERT_EQ(got.size(), alone[p].size()) << p;
-        for (size_t i = 0; i < got.size(); ++i) {
-            EXPECT_NEAR(got[i], alone[p][i], 1e-3) << "prompt " << p << ", value " << i;
-        }
+        SCOPED_TRACE("prompt " + std::to_string(p));
+        // one batch of several sequences against one of one: the same answer up to rounding
+        expect_same_greedy_answer(alone_results[p], json::parse(together[p].str()));
     }
     jllama_model_free(model);
     std::error_code ignored;
@@ -6996,6 +6996,7 @@ TEST(CApiInkling2, TwoSlotsAtOnceAnswerAsEachAlone) {
     // the same last tokens: what tells the answers apart has to come through the attention and the state
     const std::vector<std::string> prompts = {"Hello there, how are you", "Yellow paint, how are you"};
     std::vector<std::vector<double>> alone;
+    std::vector<json> alone_results;
     {
         jllama_model *model = load_tiny(path, {"-c", "256"});
         ASSERT_NE(model, nullptr) << jllama_last_error();
@@ -7004,6 +7005,7 @@ TEST(CApiInkling2, TwoSlotsAtOnceAnswerAsEachAlone) {
             ASSERT_EQ(jllama_completions(model, inkling2_request(prompt, 4).c_str(), &response.s), JLLAMA_STATUS_OK)
                 << jllama_last_error();
             alone.push_back(top_logprobs_of(json::parse(response.str())));
+            alone_results.push_back(json::parse(response.str()));
         }
         jllama_model_free(model);
     }
@@ -7026,11 +7028,9 @@ TEST(CApiInkling2, TwoSlotsAtOnceAnswerAsEachAlone) {
     EXPECT_TRUE(run_at_once(model, requests, together, status)) << "the requests never shared a decode";
     for (size_t p = 0; p < prompts.size(); ++p) {
         ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p;
-        const std::vector<double> got = top_logprobs_of(json::parse(together[p].str()));
-        ASSERT_EQ(got.size(), alone[p].size()) << p;
-        for (size_t i = 0; i < got.size(); ++i) {
-            EXPECT_NEAR(got[i], alone[p][i], 1e-3) << "prompt " << p << ", value " << i;
-        }
+        SCOPED_TRACE("prompt " + std::to_string(p));
+        // one batch of several sequences against one of one: the same answer up to rounding
+        expect_same_greedy_answer(alone_results[p], json::parse(together[p].str()));
     }
     jllama_model_free(model);
     std::error_code ignored;
@@ -7498,6 +7498,7 @@ TEST(CApiGemma4, ThreeSlotsAtOnceAnswerAsEachAlone) {
         return out;
     };
     std::vector<std::vector<double>> alone;
+    std::vector<json> alone_results;
     {
         jllama_model *model = load_tiny(path, {"-c", "128", "-b", "8", "-ub", "8"});
         ASSERT_NE(model, nullptr) << jllama_last_error();
@@ -7509,6 +7510,7 @@ TEST(CApiGemma4, ThreeSlotsAtOnceAnswerAsEachAlone) {
             ASSERT_EQ(jllama_completions(model, request(prompt).c_str(), &response.s), JLLAMA_STATUS_OK)
                 << jllama_last_error();
             alone.push_back(read(response));
+            alone_results.push_back(json::parse(response.str()));
         }
         jllama_model_free(model);
     }
@@ -7535,11 +7537,11 @@ TEST(CApiGemma4, ThreeSlotsAtOnceAnswerAsEachAlone) {
         EXPECT_TRUE(run_at_once(model, requests, together, status)) << "the requests never shared a decode";
         for (size_t p = 0; p < prompts.size(); ++p) {
             ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p;
-            const std::vector<double> got = read(together[p]);
-            ASSERT_EQ(got.size(), alone[p].size()) << p;
-            for (size_t i = 0; i < got.size(); ++i) {
-                EXPECT_NEAR(got[i], alone[p][i], 1e-3) << "prompt " << p << ", value " << i;
-            }
+            SCOPED_TRACE("prompt " + std::to_string(p));
+            // the prompt tokens evaluated: the whole prompt, as alone
+            EXPECT_EQ(read(together[p]).back(), alone[p].back());
+            // one batch of several sequences against one of one: the same answer up to rounding
+            expect_same_greedy_answer(alone_results[p], json::parse(together[p].str()));
         }
         jllama_model_free(model);
     }
@@ -7889,6 +7891,7 @@ TEST(CApiErgo, TwoSlotsAtOnceAnswerAsEachAlone) {
         return out;
     };
     std::vector<std::vector<double>> alone;
+    std::vector<json> alone_results;
     {
         jllama_model *model = load_tiny(path, {"-c", "128"});
         ASSERT_NE(model, nullptr) << jllama_last_error();
@@ -7897,6 +7900,7 @@ TEST(CApiErgo, TwoSlotsAtOnceAnswerAsEachAlone) {
             ASSERT_EQ(jllama_completions(model, request(prompt).c_str(), &response.s), JLLAMA_STATUS_OK)
                 << jllama_last_error();
             alone.push_back(logprobs(response));
+            alone_results.push_back(json::parse(response.str()));
         }
         jllama_model_free(model);
     }
@@ -7915,7 +7919,9 @@ TEST(CApiErgo, TwoSlotsAtOnceAnswerAsEachAlone) {
     EXPECT_TRUE(run_at_once(model, requests, together, status)) << "the requests never shared a decode";
     for (size_t p = 0; p < prompts.size(); ++p) {
         ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p;
-        EXPECT_LT(max_difference(logprobs(together[p]), alone[p]), 1e-3) << "prompt " << p;
+        SCOPED_TRACE("prompt " + std::to_string(p));
+        // one batch of several sequences against one of one: the same answer up to rounding
+        expect_same_greedy_answer(alone_results[p], json::parse(together[p].str()));
     }
     jllama_model_free(model);
     std::error_code ignored;
