@@ -668,18 +668,43 @@ void read_parse_file(const std::string &path, std::map<std::string, std::string>
     if (files.count(path) != 0) {
         return;
     }
-    std::ifstream file(std::filesystem::u8path(path));
-    if (!file) {
-        return;
+    try {
+        std::ifstream file(std::filesystem::u8path(path));
+        if (!file) {
+            return;
+        }
+        files[path] = std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    } catch (const std::exception &) {
+        // a name that is no UTF-8 (u8path throws on Windows): left to the parse, which names the file
     }
-    files[path] = std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+}
+
+// The value of an environment variable as UTF-8, as the parse reads it (patches/0030): on Windows std::getenv()
+// answers in the active code page, and a file named there in other characters was looked up under another name
+// than the parse's -- or threw in u8path and failed the load.
+std::optional<std::string> env_utf8(const char *name) {
+#if defined(_WIN32)
+    const std::wstring wide_name(name, name + std::strlen(name)); // the variables are ASCII
+    const wchar_t *wide = _wgetenv(wide_name.c_str());
+    if (wide == nullptr) {
+        return std::nullopt;
+    }
+    const auto u8 = std::filesystem::path(wide).u8string();
+    return std::string(u8.begin(), u8.end());
+#else
+    const char *value = std::getenv(name);
+    if (value == nullptr) {
+        return std::nullopt;
+    }
+    return std::string(value);
+#endif
 }
 
 std::map<std::string, std::string> read_parse_files(const std::vector<std::string> &argv) {
     std::map<std::string, std::string> files;
     for (const char *name : PARSE_FILE_VARIABLES) {
-        if (const char *path = std::getenv(name)) {
-            read_parse_file(path, files);
+        if (const std::optional<std::string> path = env_utf8(name)) {
+            read_parse_file(*path, files);
         }
     }
     for (size_t i = 1; i + 1 < argv.size(); i++) {
@@ -729,8 +754,7 @@ std::uint64_t open_log_file_locked(const std::optional<std::string> &option, boo
     } else if (!env_opened) {
         return 0;
     } else {
-        const char *env_path = std::getenv("LLAMA_ARG_LOG_FILE");
-        g_log_file_path = env_path != nullptr ? env_path : "";
+        g_log_file_path = env_utf8("LLAMA_ARG_LOG_FILE").value_or("");
     }
     g_log_file_owner = g_next_log_file_owner++;
     return g_log_file_owner;

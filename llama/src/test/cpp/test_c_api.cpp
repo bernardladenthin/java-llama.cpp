@@ -22866,6 +22866,42 @@ TEST(CApiNonAsciiPaths, AnOptionFromTheEnvironmentIsReadAsUtf8) {
     std::filesystem::remove(model, ec);
 }
 
+TEST(CApiNonAsciiPaths, AFileOptionFromTheEnvironmentIsReadAsUtf8BeforeTheParse) {
+    // The engine reads the files of the parse before it takes the parse's locks (patches/0093), the files of
+    // LLAMA_ARG_CHAT_TEMPLATE_FILE and LLAMA_ARG_API_KEY_FILE among them. It took their names from
+    // std::getenv(), the active code page on Windows, while the parse reads them as UTF-8 (patches/0030): a
+    // name outside ASCII was looked up under another name, and std::filesystem::u8path threw on the code
+    // page's bytes, which failed the load. Only a Windows job can be red here.
+    const std::string model = write_tiny_llama_gguf("jllama-c-api-utf8-env-files");
+    ASSERT_FALSE(model.empty());
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() /
+        std::filesystem::u8path("jllama-env-files-\xC3\xA4-\xE6\x97\xA5-" + std::to_string(std::random_device{}()));
+    ASSERT_TRUE(std::filesystem::create_directories(dir));
+    const std::filesystem::path tmpl = dir / std::filesystem::u8path("vorlage-\xC3\xA4.jinja");
+    const std::filesystem::path key = dir / std::filesystem::u8path("schl\xC3\xBCssel.txt");
+    {
+        std::ofstream(tmpl, std::ios::binary) << "{%- for message in messages -%}[envtemplate]{{ message.content }}"
+                                                 "{%- endfor -%}";
+        std::ofstream(key, std::ios::binary) << "env-key\n";
+    }
+    set_env_utf8("LLAMA_ARG_CHAT_TEMPLATE_FILE", utf8(tmpl).c_str());
+    set_env_utf8("LLAMA_ARG_API_KEY_FILE", utf8(key).c_str());
+    jllama_model *loaded = load_tiny(model, {});
+    set_env_utf8("LLAMA_ARG_CHAT_TEMPLATE_FILE", nullptr);
+    set_env_utf8("LLAMA_ARG_API_KEY_FILE", nullptr);
+    ASSERT_NE(loaded, nullptr) << jllama_last_error();
+    Owned prompt;
+    ASSERT_EQ(jllama_apply_template(loaded, R"({"messages":[{"role":"user","content":"Hi"}]})", &prompt.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_NE(prompt.str().find("[envtemplate]Hi"), std::string::npos) << prompt.str();
+    jllama_model_free(loaded);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::remove(model, ec);
+}
+
 TEST(CApiNonAsciiPaths, TheLogFileIsWrittenUnderItsNonAsciiName) {
     // --log-file went through the C runtime's narrow fopen (patches/0027): on Windows the file was
     // created under the path as the active code page reads it. Freeing the model closes the file
