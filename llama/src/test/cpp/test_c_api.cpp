@@ -3648,6 +3648,60 @@ std::vector<std::string> leftovers_of(const std::string &path) {
 
 } // namespace
 
+TEST(CApiVisionNonCausal, AnImageLargerThanTheUbatchOfANonCausalProjectorIsRefusedByItsCause) {
+    // TODO B8, patches/0096: a Gemma 3 projector gives every image a fixed 16 embeddings, which the model attends
+    // to without causal masking -- all of them in one ubatch; --image-max-tokens cannot shrink a fixed count.
+    // With -ub 8 the request failed as "failed to process mtmd chunk", naming no cause.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-gemma3v");
+    const std::string mmproj = write_tiny_mmproj_gguf("jllama-c-api-gemma3v-mmproj", true);
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(mmproj.empty());
+    for (const char *ubatch : {"8", "16"}) {
+        SCOPED_TRACE(std::string("-ub ") + ubatch);
+        jllama_model *model = load_tiny(path, {"--mmproj", mmproj, "-c", "128", "-b", "64", "-ub", ubatch});
+        ASSERT_NE(model, nullptr);
+        Owned meta;
+        ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+        const std::string marker = json::parse(meta.str()).value("media_marker", std::string());
+        ASSERT_FALSE(marker.empty());
+        const json request = {
+            {"prompt",
+             {{"prompt_string", "look " + marker + " now"}, {"multimodal_data", json::array({TINY_PNG_BASE64})}}},
+            {"n_predict", 2},
+            {"temperature", 0}};
+        Owned completion;
+        const jllama_status status = jllama_completions(model, request.dump().c_str(), &completion.s);
+        if (std::string(ubatch) == "8") {
+            EXPECT_EQ(status, JLLAMA_STATUS_ERROR);
+            const std::string error = jllama_last_error();
+            EXPECT_NE(error.find("an image of the input takes 16 tokens"), std::string::npos) << error;
+            EXPECT_NE(error.find("current batch size: 8"), std::string::npos) << error;
+            Owned text;
+            EXPECT_EQ(jllama_completions(model, R"({"prompt":"look now","n_predict":2,"temperature":0})", &text.s),
+                      JLLAMA_STATUS_OK)
+                << jllama_last_error();
+        } else {
+            ASSERT_EQ(status, JLLAMA_STATUS_OK) << jllama_last_error();
+            // Gemma 3 frames an image with <start_of_image> and <end_of_image>, text the byte vocabulary spells out
+            Owned text_only;
+            ASSERT_EQ(jllama_completions(
+                          model,
+                          R"({"prompt":"look <start_of_image><end_of_image> now","n_predict":1,"temperature":0})",
+                          &text_only.s),
+                      JLLAMA_STATUS_OK)
+                << jllama_last_error();
+            // the 64x64 image in 8x8 patches, pooled 2x2: 16 embeddings between the text tokens
+            EXPECT_EQ(json::parse(completion.str()).at("tokens_evaluated").get<int>(),
+                      json::parse(text_only.str()).at("tokens_evaluated").get<int>() + 16)
+                << completion.str();
+        }
+        jllama_model_free(model);
+    }
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(mmproj, ignored);
+}
+
 TEST(CApiVisionTemplate, AContinuedMessageWithMediaIsRefusedByItsCause) {
     // A final assistant message is continued (prefilled): upstream renders the conversation before it and
     // appends the message's text, and only its text (common_chat_msg::render_content), so an image in it lost

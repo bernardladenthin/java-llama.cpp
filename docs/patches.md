@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**81 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**82 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -103,6 +103,7 @@ match a binary to this page.
 | 0093 | [`0093-common-a-parse-takes-the-files-its-caller-read-before-it.patch`](#0093-common-a-parse-takes-the-files-its-caller-read-before-itpatch) | common : a parse takes the files its caller read before it | 2 | 5 |
 | 0094 | [`0094-server-a-prompt-with-media-is-tokenized-on-the-calling-thread.patch`](#0094-server-a-prompt-with-media-is-tokenized-on-the-calling-threadpatch) | server : a prompt with media is tokenized on the calling thread | 2 | 2 |
 | 0095 | [`0095-common-a-refused-grammar-leaks-no-sampler-chain.patch`](#0095-common-a-refused-grammar-leaks-no-sampler-chainpatch) | common : a refused grammar leaks no sampler chain | 1 | 3 |
+| 0096 | [`0096-server-an-image-larger-than-the-ubatch-of-a-non-causal-projector-is-refused-by-its-cause.patch`](#0096-server-an-image-larger-than-the-ubatch-of-a-non-causal-projector-is-refused-by-its-causepatch) | server : an image larger than the ubatch of a non-causal projector is refused by its cause | 1 | 1 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -3388,4 +3389,35 @@ measured). No CI job runs a sanitizer yet (TODO ME4).
 Drop-check: read common_sampler_init() -- the patch goes only when all three hold upstream: the chain is
 created after the grammar sampler (or freed on every throw), the prefill's catch frees the grammar sampler,
 and it rethrows the exception unsliced. Until then refresh the parts upstream has not taken.
+```
+
+## 0096-server-an-image-larger-than-the-ubatch-of-a-non-causal-projector-is-refused-by-its-cause.patch
+
+**Files (1):** `tools/server/server-context.cpp`
+
+The patch's own header, verbatim:
+
+```text
+server : an image larger than the ubatch of a non-causal projector is refused by its cause
+
+Gemma 3 and 4, SenseNova and DeepSeek-V4 have the model attend to the embeddings of an image without
+causal masking (mtmd_decode_use_non_causal), so every embedding of an image goes into one ubatch:
+mtmd_helper_decode_image_chunk splits by the context's batch and llama_decode refuses a non-causal call
+larger than the ubatch (since b12982 it returns -1 there instead of asserting). The server's load caps
+--image-max-tokens to the ubatch for such a projector, which a projector of a fixed token count per image
+(Gemma 3: 256) does not follow, so with -ub below that count every image request failed as "failed to
+process mtmd chunk", naming no cause.
+
+When a slot starts its prompt, an image chunk the model attends to at once and that is larger than the
+ubatch is refused, like the input of an encoder that cannot split ("increase the physical batch size",
+the message of upstream's check next to it): the error names the image's tokens and the batch size.
+
+Guard: CApiVisionNonCausal.AnImageLargerThanTheUbatchOfANonCausalProjectorIsRefusedByItsCause (the
+generator's Gemma 3 projector, 16 embeddings per image: with -ub 8 the request is refused naming 16 tokens
+and the batch size 8 and a text request answers after it, with -ub 16 the image is answered; "failed to
+process mtmd chunk" without the patch).
+
+Drop-check: read update_slots() of tools/server/server-context.cpp and the image_max_tokens cap of
+load_model() -- once a non-causal image larger than the ubatch is refused by its cause (or the load refuses
+such a configuration), drop the patch.
 ```

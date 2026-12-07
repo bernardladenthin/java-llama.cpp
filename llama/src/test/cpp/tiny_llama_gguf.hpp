@@ -1908,9 +1908,15 @@ inline std::string write_tiny_imatrix_gguf(const tiny_model_spec &spec = tiny_mo
 // makes the server multimodal, so the image paths run end to end without a download; like the
 // model, its answers are noise. llava's preprocessing resizes every image to 32x32, so any image
 // stb_image decodes will do.
-inline std::string write_tiny_mmproj_gguf(const std::string &prefix = "jllama-mmproj") {
-    constexpr int IMG = 32, PATCH = 16, V_EMBD = 16, V_HEAD = 2, V_FF = 32, V_LAYER = 2, PROJ = 32;
-    constexpr int N_PATCHES = (IMG / PATCH) * (IMG / PATCH);
+//
+// With gemma3 it is a Gemma 3 projector instead (TODO B8): a SigLIP encoder over 64x64 images in 8x8 patches,
+// pooled 2x2 into 16 embeddings -- a fixed count, whatever --image-max-tokens says -- with the soft embedding norm
+// and the input projection; mtmd decodes its images with non-causal attention, every embedding of an image in
+// one ubatch.
+inline std::string write_tiny_mmproj_gguf(const std::string &prefix = "jllama-mmproj", bool gemma3 = false) {
+    const int IMG = gemma3 ? 64 : 32, PATCH = gemma3 ? 8 : 16;
+    constexpr int V_EMBD = 16, V_HEAD = 2, V_FF = 32, V_LAYER = 2, PROJ = 32;
+    const int N_PATCHES = (IMG / PATCH) * (IMG / PATCH);
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
     const std::string path = (std::filesystem::temp_directory_path() /
@@ -1919,9 +1925,12 @@ inline std::string write_tiny_mmproj_gguf(const std::string &prefix = "jllama-mm
     std::mt19937 rng(7);
     gguf_context *g = gguf_init_empty();
     gguf_set_val_str(g, "general.architecture", "clip");
-    gguf_set_val_str(g, "clip.projector_type", "mlp");
+    gguf_set_val_str(g, "clip.projector_type", gemma3 ? "gemma3" : "mlp");
     gguf_set_val_bool(g, "clip.has_vision_encoder", true);
     gguf_set_val_bool(g, "clip.use_gelu", true);
+    if (gemma3) {
+        gguf_set_val_u32(g, "clip.vision.projector.scale_factor", 2);
+    }
     gguf_set_val_u32(g, "clip.vision.image_size", IMG);
     gguf_set_val_u32(g, "clip.vision.patch_size", PATCH);
     gguf_set_val_u32(g, "clip.vision.embedding_length", V_EMBD);
@@ -1965,10 +1974,15 @@ inline std::string write_tiny_mmproj_gguf(const std::string &prefix = "jllama-mm
         add(p + "ffn_down.weight", {V_FF, V_EMBD}, -1);
         add(p + "ffn_down.bias", {V_EMBD}, -1);
     }
-    add("mm.0.weight", {V_EMBD, PROJ}, -1);
-    add("mm.0.bias", {PROJ}, -1);
-    add("mm.2.weight", {PROJ, N_EMBD}, -1);
-    add("mm.2.bias", {N_EMBD}, -1);
+    if (gemma3) {
+        add("mm.soft_emb_norm.weight", {V_EMBD}, 1.0f);
+        add("mm.input_projection.weight", {N_EMBD, V_EMBD}, -1);
+    } else {
+        add("mm.0.weight", {V_EMBD, PROJ}, -1);
+        add("mm.0.bias", {PROJ}, -1);
+        add("mm.2.weight", {PROJ, N_EMBD}, -1);
+        add("mm.2.bias", {N_EMBD}, -1);
+    }
     const bool ok = write_gguf_whole(g, path);
     gguf_free(g);
     ggml_free(ctx);

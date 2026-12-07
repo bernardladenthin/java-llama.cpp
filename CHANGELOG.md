@@ -1634,6 +1634,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 
 ### Fixed
 
+- **An image larger than the ubatch of a non-causal projector is refused by its cause** (TODO B8,
+  `patches/0096`): Gemma 3 and 4, SenseNova and DeepSeek-V4 have the model attend to every embedding of an image
+  at once, all of them in one ubatch, and a projector with a fixed count per image (Gemma 3: 256) does not follow
+  the load's `--image-max-tokens` cap. With `-ub` below that count every image request failed as "failed to process
+  mtmd chunk"; it names the image's tokens and the batch size now ("increase the physical batch size").
 - **Android tells why a backend module was not taken** (TODO A3): an app's stdout and stderr go nowhere and no
   Java logger can be set before `JNI_OnLoad` loads the modules by soname, so the registry line ("N backend(s)
   registered ... device(s): ...") reached no one, and dlopen's reason for a module it could not open was dropped
