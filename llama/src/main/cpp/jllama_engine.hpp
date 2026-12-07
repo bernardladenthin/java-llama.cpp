@@ -293,6 +293,13 @@ void set_stream_keep_hook_for_testing(void (*hook)());
 void set_stream_receive_hook_for_testing(void (*hook)());
 
 /**
+ * Test seam: called by set_log_sink() before it swaps the sink; a hook that throws stands for a swap that
+ * fails (a log worker that cannot start, an allocation). nullptr (the default) for none. Not exported; only
+ * the C++ tests set it.
+ */
+void set_log_sink_hook_for_testing(void (*hook)());
+
+/**
  * Parses an embedded server's argv into `params` before its worker starts -- the only parse: the
  * worker runs llama_server_parsed() / llama_server_attach_parsed() (patches/0006, 0007) on them, so a
  * file option is read once. A refused argv or batch (batch_refusal) throws std::runtime_error with

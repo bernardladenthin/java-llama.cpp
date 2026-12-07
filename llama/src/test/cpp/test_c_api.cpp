@@ -9779,6 +9779,7 @@ namespace jllama::engine {
 void set_worker_start_hook_for_testing(void (*hook)());   // jllama_engine.hpp, not exported
 void set_stream_keep_hook_for_testing(void (*hook)());    // jllama_engine.hpp, not exported
 void set_stream_receive_hook_for_testing(void (*hook)()); // jllama_engine.hpp, not exported
+void set_log_sink_hook_for_testing(void (*hook)());       // jllama_engine.hpp, not exported
 } // namespace jllama::engine
 
 namespace {
@@ -27907,6 +27908,36 @@ TEST(CApiLogCallback, ASwapOfTheCallbackLosesNoLine) {
         << "lines lost, of " << LINES << " over " << swaps << " swaps";
     EXPECT_EQ(std::count_if(seen.begin(), seen.end(), [](int n) { return n > 1; }), 0);
     EXPECT_GT(swaps, 1);
+}
+
+TEST(CApiLogCallback, ASwapThatFailsKeepsTheCallbackInForce) {
+    // TODO Lg8 (coverage): a swap of the sink can fail -- a log worker that cannot start, an allocation --
+    // and jllama_set_log_callback then answers JLLAMA_STATUS_ERROR with the reason and keeps the callback in
+    // force: the new pair is freed without reaching common_log, the old one stays (LlamaModel.setLogger
+    // throws that status and keeps its logger the same way). The seam makes the swap throw.
+    for (SwapRecorder *recorder : {&g_swap_first, &g_swap_second}) {
+        std::lock_guard<std::mutex> lock(recorder->mutex);
+        recorder->lines.clear();
+        recorder->foreign_user_data = 0;
+    }
+    ASSERT_EQ(jllama_set_log_callback(swap_first_callback, &g_swap_first), JLLAMA_STATUS_OK);
+    jllama::engine::set_log_sink_hook_for_testing([]() { throw std::runtime_error("the log worker could not start"); });
+    const jllama_status failed = jllama_set_log_callback(swap_second_callback, &g_swap_second);
+    const std::string error = jllama_last_error();
+    jllama::engine::set_log_sink_hook_for_testing(nullptr);
+    EXPECT_EQ(failed, JLLAMA_STATUS_ERROR);
+    EXPECT_NE(error.find("the log worker could not start"), std::string::npos) << error;
+    common_log_add(common_log_main(), GGML_LOG_LEVEL_INFO, "%s%d\n", SWAP_LINE_PREFIX, 7);
+    ASSERT_EQ(jllama_set_log_callback(nullptr, nullptr), JLLAMA_STATUS_OK); // drains to the callback in force
+    {
+        std::lock_guard<std::mutex> lock(g_swap_first.mutex);
+        EXPECT_EQ(g_swap_first.lines, std::vector<int>({7}));
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_swap_second.mutex);
+        EXPECT_TRUE(g_swap_second.lines.empty());
+    }
+    EXPECT_EQ(g_swap_first.foreign_user_data.load(), 0);
 }
 
 TEST(CApiLifecycle, AFreeRightAfterTheLoadStopsALoopThatHasNotStartedYet) {

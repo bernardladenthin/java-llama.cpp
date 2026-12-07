@@ -1918,8 +1918,18 @@ std::string chat_completions_stream_receive(jllama_context *jctx, int id_task, b
     return safe_json_to_str(wrap_stream_chunk(std::move(payload), stop));
 }
 
+namespace {
+// set_log_sink_hook_for_testing()
+std::atomic<void (*)()> g_log_sink_hook{nullptr};
+} // namespace
+
+void set_log_sink_hook_for_testing(void (*hook)()) { g_log_sink_hook.store(hook); }
+
 void set_log_sink(common_log_callback callback, void *user_data) {
     std::lock_guard<std::mutex> swap_lock(g_common_log_mutex);
+    if (void (*hook)() = g_log_sink_hook.load()) {
+        hook();
+    }
     // One swap through a mark in common_log's queue (patches/0081): every entry queued before it reaches
     // the OLD sink before this returns (a synchronous flush for the caller that sets null), every later
     // one the new sink, and a line another thread logs meanwhile is kept. Until 2026-12-06 this detached
