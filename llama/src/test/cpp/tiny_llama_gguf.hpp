@@ -10,6 +10,7 @@
 
 #include "ggml.h"
 #include "gguf.h"
+#include "test_temp_dir.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -555,7 +556,7 @@ inline void set_expert_selection_bias(ggml_tensor *bias, const tiny_model_spec &
 inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::string *shard_path = nullptr) {
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
-    const std::string path = (std::filesystem::temp_directory_path() /
+    const std::string path = (jllama_test::test_temp_directory() /
                               (spec.prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
     std::mt19937 rng(42);
@@ -1352,7 +1353,7 @@ inline std::string write_tiny_inkling2_gguf(const std::string &prefix = "jllama-
     constexpr int N_EXPERT_A = 4, N_EXPERT_USED_A = 2, N_REL = 4, REL_EXTENT = 16, N_CONV = 4, VOCAB_PAD = 2;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
-    const std::string path = (std::filesystem::temp_directory_path() /
+    const std::string path = (jllama_test::test_temp_directory() /
                               (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
     std::mt19937 rng(29);
@@ -1499,7 +1500,7 @@ inline std::string write_tiny_inkling2_dspark_gguf(const std::string &prefix = "
     constexpr int N_HEAD_D = 4, N_HEAD_KV_D = 2, HEAD = 8, FF_D = 32, N_LAYER_D = 2, BLOCK = 4, RANK = 8;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
-    const std::string path = (std::filesystem::temp_directory_path() /
+    const std::string path = (jllama_test::test_temp_directory() /
                               (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
     std::mt19937 rng(31);
@@ -1624,7 +1625,7 @@ inline std::string write_tiny_control_vector_gguf(const std::string &prefix = "j
                                                   int n_layer = N_LAYER, int n_embd = N_EMBD) {
     static std::atomic<int> counter{0};
     const std::string path =
-        (std::filesystem::temp_directory_path() /
+        (jllama_test::test_temp_directory() /
          (prefix + "-" + std::to_string(std::random_device{}()) + "-" + std::to_string(counter++) + ".gguf"))
             .string();
     std::mt19937 rng(11);
@@ -1690,7 +1691,7 @@ inline std::string write_tiny_eagle3_gguf(const tiny_model_spec &target, bool ow
     }
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
-    const std::string path = (std::filesystem::temp_directory_path() /
+    const std::string path = (jllama_test::test_temp_directory() /
                               (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
     std::mt19937 rng(43);
@@ -1780,7 +1781,7 @@ inline std::string write_tiny_bert_gguf(bool classifier = false, int pooling_typ
     constexpr int B_EMBD = 32, B_HEAD = 4, B_FF = 64, B_LAYER = 2, B_CTX = 64;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
-    const std::string path = (std::filesystem::temp_directory_path() /
+    const std::string path = (jllama_test::test_temp_directory() /
                               (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
     std::mt19937 rng(1234);
@@ -1910,7 +1911,7 @@ inline std::string write_tiny_imatrix_gguf(const tiny_model_spec &spec = tiny_mo
                                            const std::string &prefix = "jllama-imatrix", uint32_t chunk_count = 3) {
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
-    const std::string path = (std::filesystem::temp_directory_path() /
+    const std::string path = (jllama_test::test_temp_directory() /
                               (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
     std::mt19937 rng(7);
@@ -1966,7 +1967,7 @@ inline std::string write_tiny_mmproj_gguf(const std::string &prefix = "jllama-mm
     const int N_PATCHES = (IMG / PATCH) * (IMG / PATCH);
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
-    const std::string path = (std::filesystem::temp_directory_path() /
+    const std::string path = (jllama_test::test_temp_directory() /
                               (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
     std::mt19937 rng(7);
@@ -2056,7 +2057,7 @@ inline std::string write_tiny_audio_mmproj_gguf(const std::string &prefix = "jll
     constexpr int A_HEAD = 2, A_FF = 32, A_LAYER = 1, A_MEL = 16, A_POS = 1500, HIDDEN = 32;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
-    const std::string path = (std::filesystem::temp_directory_path() /
+    const std::string path = (jllama_test::test_temp_directory() /
                               (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
     std::mt19937 rng(11);
@@ -2142,7 +2143,7 @@ inline std::string write_tiny_qwen3a_mmproj_gguf(const std::string &prefix = "jl
     constexpr int HIDDEN = 32;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
-    const std::string path = (std::filesystem::temp_directory_path() /
+    const std::string path = (jllama_test::test_temp_directory() /
                               (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
     std::mt19937 rng(13);
@@ -2286,7 +2287,7 @@ inline std::string write_tiny_zonos3_gguf(const std::string &prefix = "jllama-zo
     constexpr int D_INNER = GDN_HEADS * GDN_HEAD_DIM;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
-    const std::string path = (std::filesystem::temp_directory_path() /
+    const std::string path = (jllama_test::test_temp_directory() /
                               (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
     std::mt19937 rng(23);
@@ -2437,7 +2438,7 @@ inline std::string write_tiny_zonos3_mmproj_gguf(const std::string &prefix = "jl
     constexpr int SPEC_ROWS = 736 + 2 + 2208 + 2;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
-    const std::string path = (std::filesystem::temp_directory_path() /
+    const std::string path = (jllama_test::test_temp_directory() /
                               (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
     std::mt19937 rng(29);
@@ -2521,7 +2522,7 @@ inline std::string write_tiny_music3_gguf(const std::string &prefix = "jllama-mu
     constexpr int EMBD = 32, N_HEAD = 2, HEAD = 16, FF = 64, N_VOCAB = 151675 + 16384;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
-    const std::string path = (std::filesystem::temp_directory_path() /
+    const std::string path = (jllama_test::test_temp_directory() /
                               (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
     std::mt19937 rng(31);
@@ -2613,7 +2614,7 @@ inline std::string write_tiny_music3_mmproj_gguf(const std::string &prefix = "jl
                   VAE = 4;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
-    const std::string path = (std::filesystem::temp_directory_path() /
+    const std::string path = (jllama_test::test_temp_directory() /
                               (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
     std::mt19937 rng(37);
@@ -2743,7 +2744,7 @@ inline std::string write_tiny_yue2_gguf(const std::string &prefix = "jllama-yue2
                   CODEC0 = 151853, N_CODEC = 32768, LATENT0 = CODEC0 + N_CODEC, N_VOCAB = LATENT0 + 3;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
-    const std::string path = (std::filesystem::temp_directory_path() /
+    const std::string path = (jllama_test::test_temp_directory() /
                               (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
     std::mt19937 rng(41);
@@ -2865,7 +2866,7 @@ inline std::string write_tiny_yue2_mmproj_gguf(const std::string &prefix = "jlla
     constexpr int EMBD = 32, N_HEAD = 2, HEAD = 16, FF = 64, N_LATENT = 64, N_FREQ = 256, VAE = 4;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
-    const std::string path = (std::filesystem::temp_directory_path() /
+    const std::string path = (jllama_test::test_temp_directory() /
                               (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
     std::mt19937 rng(43);
@@ -2958,7 +2959,7 @@ inline std::string write_tiny_pockettts_gguf(const std::string &prefix = "jllama
     constexpr int EMBD = 32, N_HEAD = 2, FF = 64, N_LAYER = 2;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
-    const std::string path = (std::filesystem::temp_directory_path() /
+    const std::string path = (jllama_test::test_temp_directory() /
                               (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
     std::mt19937 rng(41);
@@ -3054,7 +3055,7 @@ inline std::string write_tiny_pockettts_mmproj_gguf(const std::string &prefix = 
     constexpr int EMBD = 32, LAT = 8, FC = 16, TF = 8, WE = 16, WFF = 32, C0 = 16;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
-    const std::string path = (std::filesystem::temp_directory_path() /
+    const std::string path = (jllama_test::test_temp_directory() /
                               (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
     std::mt19937 rng(43);
@@ -3183,7 +3184,7 @@ inline std::string write_tiny_qwen3tts_gguf(const std::string &prefix = "jllama-
     constexpr int EMBD = 32, N_HEAD = 2, N_HEAD_KV = 1, HEAD = 16, FF = 64, N_LAYER = 2;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
-    const std::string path = (std::filesystem::temp_directory_path() /
+    const std::string path = (jllama_test::test_temp_directory() /
                               (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
     std::mt19937 rng(47);
@@ -3304,7 +3305,7 @@ inline std::string write_tiny_qwen3tts_mmproj_gguf(const std::string &prefix = "
                   W_FF = 32, D0 = 32;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
-    const std::string path = (std::filesystem::temp_directory_path() /
+    const std::string path = (jllama_test::test_temp_directory() /
                               (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
     std::mt19937 rng(53);
@@ -3522,7 +3523,7 @@ inline std::string write_tiny_lfm3_gguf(const std::string &prefix = "jllama-lfm3
     constexpr int EMBD = 32, N_HEAD = 2, HEAD = 16, FF = 64, L_CACHE = 3;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
-    const std::string path = (std::filesystem::temp_directory_path() /
+    const std::string path = (jllama_test::test_temp_directory() /
                               (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
     std::mt19937 rng(59);
@@ -3662,7 +3663,7 @@ inline std::string write_tiny_lfm3_mmproj_gguf(const std::string &prefix = "jlla
     constexpr int EMBD = 32, CP = 16, CP_HEAD = 8, N_CB = 12, V = 17, QO = 16, DEC = 512, D_HEAD = 8, DEC_FF = 32;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
-    const std::string path = (std::filesystem::temp_directory_path() /
+    const std::string path = (jllama_test::test_temp_directory() /
                               (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
     std::mt19937 rng(61);
@@ -3954,7 +3955,7 @@ inline std::string write_tiny_voca_gguf(const std::string &prefix = "jllama-tiny
     constexpr int EMBD = 16, N_HEAD = 2, FF = 32, N_LAYER = 2;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
-    const std::string path = (std::filesystem::temp_directory_path() /
+    const std::string path = (jllama_test::test_temp_directory() /
                               (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
     std::mt19937 rng(71);
@@ -4025,7 +4026,7 @@ inline std::string write_tiny_voca_mmproj_gguf(const std::string &prefix = "jlla
     constexpr int EMBD = 16, N_HEAD = 2, FF = 32, DUR = 8, G2P_W = 4, G2P_H = 4;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
-    const std::string path = (std::filesystem::temp_directory_path() /
+    const std::string path = (jllama_test::test_temp_directory() /
                               (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
     std::mt19937 rng(73);
@@ -4123,7 +4124,7 @@ inline std::string write_tiny_voxcpm2_gguf(const std::string &prefix = "jllama-v
     constexpr int EMBD = 32, N_HEAD = 2, FF = 64, N_LAYER = 2;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
-    const std::string path = (std::filesystem::temp_directory_path() /
+    const std::string path = (jllama_test::test_temp_directory() /
                               (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
     std::mt19937 rng(79);
@@ -4230,7 +4231,7 @@ inline std::string write_tiny_voxcpm2_mmproj_gguf(const std::string &prefix = "j
     constexpr int TEXT = 32, E = 32, FF = 64, HEAD = 128, LATENT = 64, FSQ = 8, STOP = 8, RES_FF = 64, D0 = 32;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
-    const std::string path = (std::filesystem::temp_directory_path() /
+    const std::string path = (jllama_test::test_temp_directory() /
                               (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
     std::mt19937 rng(83);
@@ -4419,7 +4420,7 @@ inline std::string with_tensors_rewritten(const std::string &src, const std::str
     }
     static std::atomic<int> counter{0};
     const std::string path =
-        (std::filesystem::temp_directory_path() /
+        (jllama_test::test_temp_directory() /
          (prefix + "-" + std::to_string(std::random_device{}()) + "-" + std::to_string(counter++) + ".gguf"))
             .string();
     const bool ok = gguf_write_to_file(out, path.c_str(), false);
@@ -4582,7 +4583,7 @@ inline std::string write_tiny_fish_mmproj_gguf(const std::string &prefix, bool d
     constexpr int B = N_EMBD, FF = 64;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
-    const std::string path = (std::filesystem::temp_directory_path() /
+    const std::string path = (jllama_test::test_temp_directory() /
                               (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
     std::mt19937 rng(drama3 ? 73 : 79);

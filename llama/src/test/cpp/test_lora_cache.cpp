@@ -55,9 +55,9 @@ constexpr int LORA_RANK = 4;
 std::string write_tiny_lora_gguf(const std::string &name = "adapter", unsigned seed = 7,
                                  const std::string &arch = "llama") {
     static const unsigned run_id = std::random_device{}();
-    const std::string path = (std::filesystem::temp_directory_path() /
-                              ("jllama-lora-cache-" + name + "-" + std::to_string(run_id) + ".gguf"))
-                                 .string();
+    const std::string path =
+        (jllama_test::test_temp_directory() / ("jllama-lora-cache-" + name + "-" + std::to_string(run_id) + ".gguf"))
+            .string();
     std::mt19937 rng(seed);
     gguf_context *g = gguf_init_empty();
     gguf_set_val_str(g, "general.type", "adapter");
@@ -260,9 +260,9 @@ class LoraCacheFreshSlot : public ::testing::Test {
     static void SetUpTestSuite() {
         model_path_ = write_tiny_llama_gguf("jllama-lora-cache-fresh-model");
         adapter_path_ = write_tiny_lora_gguf();
-        save_dir_ = (std::filesystem::temp_directory_path() /
-                     ("jllama-lora-cache-slots-" + std::to_string(std::random_device{}())))
-                        .string();
+        save_dir_ =
+            (jllama_test::test_temp_directory() / ("jllama-lora-cache-slots-" + std::to_string(std::random_device{}())))
+                .string();
         ASSERT_FALSE(model_path_.empty());
         ASSERT_FALSE(adapter_path_.empty());
         ASSERT_TRUE(std::filesystem::create_directories(save_dir_));
@@ -526,9 +526,9 @@ TEST(LoraCacheFiles, ARefusalNamesTheAdapterByAShortPrintableFileName) {
     // the file. It names the file name only, printable and at most 80 bytes.
     const std::string model_path = write_tiny_llama_gguf("jllama-lora-cache-crafted-model");
     const std::string adapter_path = write_tiny_lora_gguf();
-    const std::string dir = (std::filesystem::temp_directory_path() /
-                             ("jllama-lora-cache-crafted-" + std::to_string(std::random_device{}())))
-                                .string();
+    const std::string dir =
+        (jllama_test::test_temp_directory() / ("jllama-lora-cache-crafted-" + std::to_string(std::random_device{}())))
+            .string();
     ASSERT_FALSE(model_path.empty());
     ASSERT_FALSE(adapter_path.empty());
     ASSERT_TRUE(std::filesystem::create_directories(dir));
@@ -586,7 +586,7 @@ TEST(LoraCacheFiles, AFileCarriesItsConfigIntoTheNextProcess) {
     const std::string model_path = write_tiny_llama_gguf("jllama-lora-cache-files-model");
     const std::string adapter_path = write_tiny_lora_gguf();
     const std::string dir =
-        (std::filesystem::temp_directory_path() / ("jllama-lora-cache-files-" + std::to_string(std::random_device{}())))
+        (jllama_test::test_temp_directory() / ("jllama-lora-cache-files-" + std::to_string(std::random_device{}())))
             .string();
     ASSERT_FALSE(model_path.empty());
     ASSERT_FALSE(adapter_path.empty());
@@ -650,7 +650,7 @@ TEST(LoraCacheFiles, AFileWithoutASectionIsKeptByAServerWhoseAdaptersAreAtScaleZ
     const std::string model_path = write_tiny_llama_gguf("jllama-lora-cache-zero-model");
     const std::string adapter_path = write_tiny_lora_gguf();
     const std::string dir =
-        (std::filesystem::temp_directory_path() / ("jllama-lora-cache-zero-" + std::to_string(std::random_device{}())))
+        (jllama_test::test_temp_directory() / ("jllama-lora-cache-zero-" + std::to_string(std::random_device{}())))
             .string();
     ASSERT_FALSE(model_path.empty());
     ASSERT_FALSE(adapter_path.empty());
@@ -712,7 +712,7 @@ TEST(LoraCacheFiles, ASectionLostBehindADamagedDraftStateRefusesTheRestore) {
     const std::string model_path = write_tiny_llama_gguf("jllama-lora-cache-draft-model");
     const std::string adapter_path = write_tiny_lora_gguf();
     const std::string dir =
-        (std::filesystem::temp_directory_path() / ("jllama-lora-cache-draft-" + std::to_string(std::random_device{}())))
+        (jllama_test::test_temp_directory() / ("jllama-lora-cache-draft-" + std::to_string(std::random_device{}())))
             .string();
     ASSERT_FALSE(model_path.empty());
     ASSERT_FALSE(adapter_path.empty());
@@ -884,7 +884,7 @@ TEST(LoraCacheFiles, ASlotFileWithCheckpointsADraftStateAndAConfigRoundTripsAndR
     ASSERT_FALSE(draft_path.empty());
     ASSERT_FALSE(adapter_path.empty());
     const std::string leaf = "jllama-lora-cache-\xC3\xA4-\xE6\x97\xA5-" + std::to_string(std::random_device{}());
-    const std::filesystem::path dir = std::filesystem::temp_directory_path() / std::filesystem::u8path(leaf);
+    const std::filesystem::path dir = jllama_test::test_temp_directory() / std::filesystem::u8path(leaf);
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     const auto dir_u8 = dir.u8string();
     const std::string dir_arg(dir_u8.begin(), dir_u8.end());
@@ -1054,7 +1054,7 @@ TEST(LoraCacheSleep, AStateRestoredAfterTheModelSleptIsKept) {
     // address, and then the stale pointer compares equal; what this pins is the behaviour.
     const std::string model_path = write_tiny_llama_gguf("jllama-lora-cache-sleep-model");
     const std::string adapter_path = write_tiny_lora_gguf();
-    const std::string save_dir = (std::filesystem::temp_directory_path() /
+    const std::string save_dir = (jllama_test::test_temp_directory() /
                                   ("jllama-lora-cache-sleep-slots-" + std::to_string(std::random_device{}())))
                                      .string();
     ASSERT_FALSE(model_path.empty());
@@ -1285,8 +1285,7 @@ TEST(LoraCacheTwoAdapters, BothAdaptersApplyAndASlotFileMatchesThemByPathInEithe
     const std::string a = write_tiny_lora_gguf("adapter-a", 7);
     const std::string b = write_tiny_lora_gguf("adapter-b", 11);
     const std::string dir =
-        (std::filesystem::temp_directory_path() / ("jllama-lora-two-" + std::to_string(std::random_device{}())))
-            .string();
+        (jllama_test::test_temp_directory() / ("jllama-lora-two-" + std::to_string(std::random_device{}()))).string();
     ASSERT_FALSE(model_path.empty());
     ASSERT_FALSE(a.empty());
     ASSERT_FALSE(b.empty());
@@ -1379,8 +1378,7 @@ TEST(LoraCacheTwoAdapters, AnAdapterLoadedWithoutApplyAnswersAsNoAdapterUntilItI
     const std::string model_path = write_tiny_llama_gguf("jllama-lora-init-model");
     const std::string adapter = write_tiny_lora_gguf("adapter-init", 7);
     const std::string dir =
-        (std::filesystem::temp_directory_path() / ("jllama-lora-init-" + std::to_string(std::random_device{}())))
-            .string();
+        (jllama_test::test_temp_directory() / ("jllama-lora-init-" + std::to_string(std::random_device{}()))).string();
     ASSERT_FALSE(model_path.empty());
     ASSERT_FALSE(adapter.empty());
     ASSERT_TRUE(std::filesystem::create_directories(dir));

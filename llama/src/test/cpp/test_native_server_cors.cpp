@@ -18,6 +18,7 @@
 // The real llama_server() in router mode over an empty models directory: no model, a loopback port.
 
 #include "native_server_bridge.h"
+#include "test_temp_dir.hpp"
 
 #include <cpp-httplib/httplib.h>
 #include <gtest/gtest.h>
@@ -48,7 +49,7 @@ class cors_router {
     // --port 0: the server binds a port of its own and reports it through the listening callback
     // (patches/0075), so no other process can take a port between a probe and the bind
     explicit cors_router(const std::vector<std::string> &extra)
-        : dir_(std::filesystem::temp_directory_path() /
+        : dir_(jllama_test::test_temp_directory() /
                ("jllama-cors-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))),
           state_(std::make_shared<router_state>()) {
         std::filesystem::create_directories(dir_);

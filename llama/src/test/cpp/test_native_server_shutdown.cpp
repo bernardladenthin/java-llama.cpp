@@ -17,6 +17,7 @@
 // platform and fail deterministically instead of once in a while in a Java job.
 
 #include "native_server_bridge.h"
+#include "test_temp_dir.hpp"
 
 #include <gtest/gtest.h>
 
@@ -31,7 +32,7 @@ namespace {
 
 // An empty, unique models directory: router mode with nothing to route to starts and stops fast.
 std::filesystem::path empty_models_dir() {
-    const auto dir = std::filesystem::temp_directory_path() /
+    const auto dir = jllama_test::test_temp_directory() /
                      ("jllama-router-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(dir);
     return dir;

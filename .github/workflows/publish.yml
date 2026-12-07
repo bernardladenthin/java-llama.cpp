@@ -2949,7 +2949,17 @@ jobs:
         shell: bash
         run: .github/verify-patches-applied.sh
       - name: Run C++ unit tests
-        run: ctest --test-dir llama/build -C Release --no-tests=error --timeout 1800 --output-on-failure
+        # Under a %TEMP% outside ASCII, as on a machine whose user name has an umlaut: the tests hand their
+        # paths to APIs that read UTF-8 and take them from jllama_test::test_temp_directory(), not from the
+        # code page's narrow string of %TEMP% (TODO WN6). The character is one of code page 1252, so the
+        # ANSI functions of googletest and the runtime still find the directory.
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP "t-$([char]0xE4)"
+          New-Item -ItemType Directory -Force $tmp | Out-Null
+          $env:TEMP = $tmp
+          $env:TMP = $tmp
+          $env:JLLAMA_REQUIRE_NON_ASCII_TEMP = "1"
+          ctest --test-dir llama/build -C Release --no-tests=error --timeout 1800 --output-on-failure
 
   # The static arm64 build with the C++ suite: the shipped arm64 artifact is modular (see
   # build-windows-arm64), where jllama_test cannot link the CPU and RPC backends it calls directly,

@@ -33,6 +33,7 @@
 #include "llama.h"
 #include "gguf.h"
 #include "ggml.h"
+#include "test_temp_dir.hpp"
 
 #include <gtest/gtest.h>
 
@@ -375,7 +376,7 @@ Mat concat(const std::vector<Mat> &parts) {
 std::string write_gguf(const Weights &w, const Dialect &d) {
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
-    const std::string path = (std::filesystem::temp_directory_path() /
+    const std::string path = (jllama_test::test_temp_directory() /
                               ("jllama-kolibri1-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
 
