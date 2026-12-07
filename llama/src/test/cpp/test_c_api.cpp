@@ -22968,6 +22968,115 @@ TEST(CApiServerRoutes, TheAttachedServerAnswersItsEmbeddingAndRerankRoutes) {
     std::filesystem::remove(reranker, ec);
 }
 
+TEST(CApiServerRoutes, TheAttachedServerKeepsAStreamForItsConversationAndHandsItOutAgain) {
+    // Coverage (TODO AB6): a streamed request with an X-Conversation-Id header is teed into a stream session the
+    // WebUI resumes from -- POST /v1/streams/lookup lists the sessions of the ids it names, GET /v1/stream replays
+    // the bytes from an offset, DELETE /v1/stream drops the session (204, also when it is gone).
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-routes-streams");
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"-np", "1"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    {
+        AttachedServer attached(model);
+        httplib::Client client = attached.client();
+        const json request = {{"messages", json::array({{{"role", "user"}, {"content", "hello there"}}})},
+                              {"stream", true},
+                              {"max_tokens", 6},
+                              {"temperature", 0}};
+        const auto streamed = client.Post("/v1/chat/completions", {{"X-Conversation-Id", "conv-routes"}},
+                                          request.dump(), "application/json");
+        ASSERT_TRUE(streamed);
+        ASSERT_EQ(streamed->status, 200) << streamed->body;
+        const std::string sse = streamed->body;
+        ASSERT_NE(sse.find("data: "), std::string::npos) << sse;
+
+        const auto looked_up =
+            client.Post("/v1/streams/lookup", json{{"conversation_ids", {"conv-routes", "conv-unknown"}}}.dump(),
+                        "application/json");
+        ASSERT_TRUE(looked_up);
+        ASSERT_EQ(looked_up->status, 200) << looked_up->body;
+        const json sessions = json::parse(looked_up->body);
+        ASSERT_EQ(sessions.size(), 1u) << looked_up->body;
+        EXPECT_EQ(sessions[0].at("conversation_id").get<std::string>(), "conv-routes");
+        EXPECT_TRUE(sessions[0].at("is_done").get<bool>());
+        EXPECT_EQ(sessions[0].at("total_bytes").get<size_t>(), sse.size());
+
+        const auto replayed = client.Get("/v1/stream?conv_id=conv-routes");
+        ASSERT_TRUE(replayed);
+        ASSERT_EQ(replayed->status, 200) << replayed->body;
+        EXPECT_EQ(replayed->body, sse);
+        const auto rest = client.Get("/v1/stream?conv_id=conv-routes&from=10");
+        ASSERT_TRUE(rest);
+        ASSERT_EQ(rest->status, 200) << rest->body;
+        EXPECT_EQ(rest->body, sse.substr(10));
+
+        for (const char *refused : {"/v1/stream", "/v1/stream?conv_id=conv-routes&from=ten"}) {
+            const auto answer = client.Get(refused);
+            ASSERT_TRUE(answer);
+            EXPECT_EQ(answer->status, 400) << refused << ": " << answer->body;
+        }
+        const auto bad_body = client.Post("/v1/streams/lookup", "{", "application/json");
+        ASSERT_TRUE(bad_body);
+        EXPECT_EQ(bad_body->status, 400) << bad_body->body;
+
+        for (int round = 0; round < 2; ++round) { // idempotent: the second delete finds nothing
+            const auto deleted = client.Delete("/v1/stream?conv_id=conv-routes");
+            ASSERT_TRUE(deleted);
+            EXPECT_EQ(deleted->status, 204) << deleted->body;
+        }
+        const auto gone = client.Get("/v1/stream?conv_id=conv-routes");
+        ASSERT_TRUE(gone);
+        EXPECT_EQ(gone->status, 404) << gone->body;
+        const auto none =
+            client.Post("/v1/streams/lookup", json{{"conversation_ids", {"conv-routes"}}}.dump(), "application/json");
+        ASSERT_TRUE(none);
+        ASSERT_EQ(none->status, 200) << none->body;
+        EXPECT_EQ(json::parse(none->body), json::array());
+    }
+    jllama_model_free(model);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(CApiServerRoutes, TheAttachedServerAnswersADecisionAsTheCApiDoes) {
+    // Coverage (TODO AB6): POST /v1/systemone on the attached server of a decision model answers the probabilities
+    // jllama_systemone answers, and a request without questions is the caller's fault (400).
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::decision("jllama-c-api-routes-decision"));
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"-c", "1024", "-np", "1"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    Owned direct;
+    ASSERT_EQ(jllama_systemone(model, SYSTEMONE_REQUEST, &direct.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    const json expected = json::parse(direct.str()).at("answers");
+    {
+        AttachedServer attached(model);
+        httplib::Client client = attached.client();
+        const auto answer = client.Post("/v1/systemone", SYSTEMONE_REQUEST, "application/json");
+        ASSERT_TRUE(answer);
+        ASSERT_EQ(answer->status, 200) << answer->body;
+        const json answers = json::parse(answer->body).at("answers");
+        ASSERT_EQ(answers.size(), expected.size()) << answer->body;
+        for (const char *question : {"route", "urgency"}) {
+            SCOPED_TRACE(question);
+            const json &probabilities = answers.at(question).at("probabilities");
+            ASSERT_EQ(probabilities.size(), expected.at(question).at("probabilities").size());
+            for (const auto &option : probabilities.items()) {
+                // over the prompt cache of the first answer: equal up to rounding (F272)
+                EXPECT_NEAR(option.value().get<double>(),
+                            expected.at(question).at("probabilities").at(option.key()).get<double>(), 1e-3)
+                    << option.key();
+            }
+        }
+        EXPECT_NEAR(answers.at("angry").at("noul").get<double>(), expected.at("angry").at("noul").get<double>(), 1e-3);
+        const auto refused = client.Post("/v1/systemone", json{{"state", "no questions"}}.dump(), "application/json");
+        ASSERT_TRUE(refused);
+        EXPECT_EQ(refused->status, 400) << refused->body;
+    }
+    jllama_model_free(model);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
 TEST(CApiNgramCache, ALookupCacheThatCannotBeReadDoesNotEndTheProcess) {
     // patches/0038: --spec-type ngram-cache with a static cache that cannot be read (-lcs), or a
     // dynamic one that exists and cannot be read (-lcd), was GGML_ABORT, and so was a cache cut short:
@@ -24835,8 +24944,8 @@ struct AttachedTtsServer {
         return post({{"input", "hello"}, {"n_predict", 10}, {"speaker_ref_b64", base64_of(reference)}});
     }
 
-    // POST /tts with the given body, once /health answers.
-    httplib::Result post(const json &body) const {
+    // POST /tts (or another route) with the given body, once /health answers.
+    httplib::Result post(const json &body, const std::string &route = "/tts") const {
         httplib::Client client("127.0.0.1", port);
         client.set_read_timeout(std::chrono::seconds(60));
         for (int i = 0; i < 100; i++) {
@@ -24846,7 +24955,7 @@ struct AttachedTtsServer {
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
-        return client.Post("/tts", body.dump(), "application/json");
+        return client.Post(route, body.dump(), "application/json");
     }
 };
 
@@ -24895,6 +25004,41 @@ TEST(CApiQwen3TtsCloneServer, AReferenceThatIsNoAudioIsRefusedWithoutStartingADe
 #endif
 
 #ifndef _WIN32
+TEST(CApiQwen3TtsServer, TheSpeechRouteAnswersWhatTheTtsRouteAnswers) {
+    // Coverage (TODO AB6): POST /v1/audio/speech (and /audio/speech), OpenAI's shape, is converted to the /tts
+    // request and keeps its other fields, so the same text, frame cap and seed give the same WAV; pcm is the
+    // samples without the header, and a format the route does not know is the caller's fault.
+    AttachedTtsServer tts("jllama-qwen3tts-server-speech");
+    ASSERT_NE(tts.model, nullptr) << jllama_last_error();
+    ASSERT_NE(tts.server, nullptr) << jllama_last_error();
+    const json body = {{"input", "hello"}, {"n_predict", 10}, {"seed", 7}};
+    const auto wav = tts.post(body);
+    ASSERT_TRUE(wav) << httplib::to_string(wav.error());
+    ASSERT_EQ(wav->status, 200) << wav->body;
+    ASSERT_GT(wav->body.size(), 44u);
+    for (const char *route : {"/v1/audio/speech", "/audio/speech"}) {
+        SCOPED_TRACE(route);
+        json speech = body;
+        speech["model"] = "tts";
+        speech["response_format"] = "wav";
+        const auto answer = tts.post(speech, route);
+        ASSERT_TRUE(answer) << httplib::to_string(answer.error());
+        ASSERT_EQ(answer->status, 200) << answer->body;
+        EXPECT_EQ(answer->body, wav->body);
+    }
+    json as_pcm = body;
+    as_pcm["response_format"] = "pcm";
+    const auto pcm = tts.post(as_pcm, "/v1/audio/speech");
+    ASSERT_TRUE(pcm) << httplib::to_string(pcm.error());
+    ASSERT_EQ(pcm->status, 200) << pcm->body;
+    EXPECT_EQ(pcm->body, wav->body.substr(44)) << "pcm is OpenAI's 16-bit samples";
+    json unknown = body;
+    unknown["response_format"] = "ogg";
+    const auto refused = tts.post(unknown, "/v1/audio/speech");
+    ASSERT_TRUE(refused) << httplib::to_string(refused.error());
+    EXPECT_EQ(refused->status, 400) << refused->body;
+}
+
 // What upstream's /tts route answers is little-endian on every host (TODO X2-2): mtmd's WAV writer wrote its
 // header fields and samples in host order and the route its float32 and PCM16 output, all big-endian on
 // s390x. The three formats of one synthesis (one seed) agree here byte for byte.
