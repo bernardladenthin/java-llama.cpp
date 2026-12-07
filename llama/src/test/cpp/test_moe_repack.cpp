@@ -159,10 +159,16 @@ struct Case {
     bool row_per_slot; // src1 has one row per slot (down projection) instead of one per token
 };
 
-std::string case_name(const testing::TestParamInfo<Case> &info) {
-    return std::string(ggml_type_name(info.param.type)) + "_" + info.param.routing.name +
-           (info.param.row_per_slot ? "_row_per_slot" : "_row_per_token");
+std::string case_label(const Case &c) {
+    return std::string(ggml_type_name(c.type)) + "_" + c.routing.name +
+           (c.row_per_slot ? "_row_per_slot" : "_row_per_token");
 }
+
+std::string case_name(const testing::TestParamInfo<Case> &info) { return case_label(info.param); }
+
+// gtest prints a parameter it has no printer for byte by byte, the struct's padding included, which valgrind
+// reports as a read of uninitialised memory
+void PrintTo(const Case &c, std::ostream *os) { *os << case_label(c); }
 
 class MoeRepack : public testing::TestWithParam<Case> {
   protected:
