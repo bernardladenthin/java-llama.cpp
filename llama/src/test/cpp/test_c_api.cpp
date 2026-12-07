@@ -17570,6 +17570,67 @@ TEST(CApiImatrix, TheOutputIsNeitherTheModelNorTheTextAndAFailedRunKeepsTheOldFi
     std::filesystem::remove(text, ec);
 }
 
+#ifndef _WIN32
+// A matrix the file system cuts short keeps the file of that name that was there (TODO DL3): the computed
+// matrix and both formats of a merge are written next to the output and renamed over it once whole
+// (output_file.hpp). The cancelled run of the test above ends before anything is written, so it cannot see
+// whether the writer writes into the output itself; a file size limit at half the output's size can.
+TEST(CApiImatrix, AMatrixTheFileSystemCutsShortKeepsTheOldFile) {
+    tiny_model_spec spec = tiny_model_spec::wide(256, "jllama-imatrix-fsize");
+    spec.n_layer = 1;
+    const std::string model = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(model.empty());
+    const std::string text = write_calibration_text("jllama-imatrix-fsize", 200);
+    const std::string matrix = model + ".imatrix.gguf";
+    ASSERT_EQ(jllama_imatrix(model.c_str(), text.c_str(), matrix.c_str(), 32, 0, 2, 0, nullptr, nullptr, nullptr),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const char *inputs[] = {matrix.c_str()};
+    const std::string legacy = model + ".imatrix.dat";
+    ASSERT_EQ(jllama_imatrix_merge(inputs, 1, legacy.c_str(), true, nullptr), JLLAMA_STATUS_OK) << jllama_last_error();
+    std::error_code ec;
+    const auto smallest =
+        static_cast<rlim_t>(std::min(std::filesystem::file_size(matrix, ec), std::filesystem::file_size(legacy, ec)));
+    ASSERT_FALSE(ec) << ec.message();
+    const rlim_t limit = smallest / 2;
+    if (!file_size_limit_takes(model + ".fsize-probe", limit)) {
+        GTEST_SKIP() << "a file size limit does not take here";
+    }
+    const std::string out = model + ".fsize-out";
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    const auto child = [&](const char *what) {
+        signal(SIGXFSZ, SIG_IGN);
+        rlimit l{};
+        l.rlim_cur = l.rlim_max = limit;
+        if (setrlimit(RLIMIT_FSIZE, &l) != 0) {
+            exit_death_test_child(2, {model, text, matrix, legacy, out});
+        }
+        write_bytes(out, "an older matrix");
+        const std::string kind = what;
+        jllama_status status = JLLAMA_STATUS_OK;
+        if (kind == "computed") {
+            status = jllama_imatrix(model.c_str(), text.c_str(), out.c_str(), 32, 0, 2, 0, nullptr, nullptr, nullptr);
+        } else {
+            status = jllama_imatrix_merge(inputs, 1, out.c_str(), kind == "legacy", nullptr);
+        }
+        const bool kept = file_contents(out) == "an older matrix";
+        std::fprintf(stderr, "%s: %d %s | old file kept: %d | leftovers: %zu\n", what, static_cast<int>(status),
+                     jllama_last_error(), kept ? 1 : 0, leftovers_of(out).size());
+        exit_death_test_child(status == JLLAMA_STATUS_ERROR && kept && leftovers_of(out).empty() ? 0 : 1,
+                              {model, text, matrix, legacy, out});
+    };
+    for (const char *what : {"computed", "merged", "legacy"}) {
+        SCOPED_TRACE(what);
+        // the verdict is the exit code: the child's captured stderr is a file, which the log of the test's
+        // start has already filled past the limit, so the child's own line does not reach it
+        EXPECT_EXIT(child(what), ::testing::ExitedWithCode(0), "");
+    }
+    for (const std::string &p : {model, text, matrix, legacy, out}) {
+        std::filesystem::remove(p, ec);
+    }
+}
+#endif
+
 TEST(CApiImatrix, AComputedImportanceMatrixCoversEveryLayerMatrixAndQuantizesTheTypesThatNeedOne) {
     tiny_model_spec spec = tiny_model_spec::wide(256, "jllama-imatrix-model");
     spec.n_layer = 1;
