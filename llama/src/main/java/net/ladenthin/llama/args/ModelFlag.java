@@ -207,7 +207,31 @@ public enum ModelFlag {
     SPEC_DRAFT_BACKEND_SAMPLING("--spec-draft-backend-sampling"),
 
     /** Sample the speculative draft on the CPU instead of the backend. */
-    NO_SPEC_DRAFT_BACKEND_SAMPLING("--no-spec-draft-backend-sampling");
+    NO_SPEC_DRAFT_BACKEND_SAMPLING("--no-spec-draft-backend-sampling"),
+
+    /** Keep every Mixture-of-Experts weight of the model in host memory. */
+    CPU_MOE("--cpu-moe"),
+
+    /** Keep every Mixture-of-Experts weight of the draft model in host memory. */
+    SPEC_DRAFT_CPU_MOE("--spec-draft-cpu-moe"),
+
+    /** Bypass the host buffer, so extra buffer types (repacked weights) can be used with a GPU. */
+    NO_HOST("--no-host"),
+
+    /** Repack the weights for the CPU's kernels (upstream's default). */
+    REPACK("--repack"),
+
+    /** Keep the weights as they are in the file. */
+    NO_REPACK("--no-repack"),
+
+    /** Offload host tensor operations to the device (upstream's default). */
+    OP_OFFLOAD("--op-offload"),
+
+    /** Run host tensor operations on the host. */
+    NO_OP_OFFLOAD("--no-op-offload"),
+
+    /** Sample on the backend by default (experimental upstream; a request's {@code backend_sampling} overrides it). */
+    BACKEND_SAMPLING("--backend-sampling");
 
     private final String cliFlag;
     private final CliContract contract;

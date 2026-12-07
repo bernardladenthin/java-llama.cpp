@@ -1562,6 +1562,8 @@ if(BUILD_TESTING)
             --rope-scaling=${_jllama_args}/RopeScalingType.java
             --samplers=${_jllama_args}/Sampler.java
             --spec-draft-sampling=${_jllama_args}/DraftSampling.java
+            --spec-draft-type-k=${_jllama_args}/CacheType.java
+            --spec-draft-type-v=${_jllama_args}/CacheType.java
             --spec-type=${_jllama_args}/SpecType.java
         ARRAY_PREFIX     JLLAMA_JAVA_ENUM
         INT_ENUM         ${_jllama_args}/QuantizationType.java

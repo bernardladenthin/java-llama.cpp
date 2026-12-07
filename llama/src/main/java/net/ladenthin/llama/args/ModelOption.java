@@ -113,6 +113,12 @@ public enum ModelOption {
     /** CLI option {@code --fit}. */
     FIT("--fit"),
 
+    /** CLI option {@code --fit-ctx}. */
+    FIT_CTX("--fit-ctx"),
+
+    /** CLI option {@code --fit-target}. */
+    FIT_TARGET("--fit-target"),
+
     /** CLI option {@code --flash-attn}. */
     FLASH_ATTN("--flash-attn"),
 
@@ -169,6 +175,12 @@ public enum ModelOption {
 
     /** CLI option {@code --logit-bias}. */
     LOGIT_BIAS("--logit-bias"),
+
+    /** CLI option {@code --lookup-cache-dynamic}. */
+    LOOKUP_CACHE_DYNAMIC("--lookup-cache-dynamic"),
+
+    /** CLI option {@code --lookup-cache-static}. */
+    LOOKUP_CACHE_STATIC("--lookup-cache-static"),
 
     /** CLI option {@code --lora}. */
     LORA("--lora"),
@@ -230,6 +242,9 @@ public enum ModelOption {
     /** CLI option {@code --override-kv}. */
     OVERRIDE_KV("--override-kv"),
 
+    /** CLI option {@code --override-tensor}. */
+    OVERRIDE_TENSOR("--override-tensor"),
+
     /** CLI option {@code --parallel}. */
     PARALLEL("--parallel"),
 
@@ -268,6 +283,9 @@ public enum ModelOption {
 
     /** CLI option {@code --repeat-penalty}. */
     REPEAT_PENALTY("--repeat-penalty"),
+
+    /** CLI option {@code --reverse-prompt}. */
+    REVERSE_PROMPT("--reverse-prompt"),
 
     /** CLI option {@code --rope-freq-base}. */
     ROPE_FREQ_BASE("--rope-freq-base"),
@@ -314,11 +332,35 @@ public enum ModelOption {
     /** CLI option {@code --spec-draft-n-min}. */
     SPEC_DRAFT_N_MIN("--spec-draft-n-min"),
 
+    /** CLI option {@code --spec-draft-n-cpu-moe}. */
+    SPEC_DRAFT_N_CPU_MOE("--spec-draft-n-cpu-moe"),
+
+    /** CLI option {@code --spec-draft-n-ubatch}. */
+    SPEC_DRAFT_N_UBATCH("--spec-draft-n-ubatch"),
+
     /** CLI option {@code --spec-draft-ngl}. */
     SPEC_DRAFT_NGL("--spec-draft-ngl"),
 
     /** CLI option {@code --spec-draft-p-min}. */
     SPEC_DRAFT_P_MIN("--spec-draft-p-min"),
+
+    /** CLI option {@code --spec-draft-override-tensor}. */
+    SPEC_DRAFT_OVERRIDE_TENSOR("--spec-draft-override-tensor"),
+
+    /** CLI option {@code --spec-draft-p-split}. */
+    SPEC_DRAFT_P_SPLIT("--spec-draft-p-split"),
+
+    /** CLI option {@code --spec-draft-threads}. */
+    SPEC_DRAFT_THREADS("--spec-draft-threads"),
+
+    /** CLI option {@code --spec-draft-threads-batch}. */
+    SPEC_DRAFT_THREADS_BATCH("--spec-draft-threads-batch"),
+
+    /** CLI option {@code --spec-draft-type-k}. */
+    SPEC_DRAFT_TYPE_K("--spec-draft-type-k"),
+
+    /** CLI option {@code --spec-draft-type-v}. */
+    SPEC_DRAFT_TYPE_V("--spec-draft-type-v"),
 
     /** CLI option {@code --spec-type}. */
     SPEC_TYPE("--spec-type"),

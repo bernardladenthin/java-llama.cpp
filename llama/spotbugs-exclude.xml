@@ -94,6 +94,8 @@ SPDX-License-Identifier: MIT
         <Or>
             <Method name="setCacheTypeK"/>
             <Method name="setCacheTypeV"/>
+            <Method name="setDraftCacheTypeK"/>
+            <Method name="setDraftCacheTypeV"/>
             <Method name="setDraftSampling"/>
             <Method name="setFlashAttn"/>
             <Method name="setLazyMode"/>

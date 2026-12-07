@@ -5044,6 +5044,61 @@ TEST(CApiDraft, TheDraftIsSampledOnTheBackendOrOnTheCpuWithTheSameAnswer) {
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiDraft, TheModelOptionsOfTheJavaApiLoadTheModelAndItAnswers) {
+    // The options ModelParameters writes since 2026-12-07 (TODO AB5): test_model_flags.cpp holds that
+    // the server's parser takes their names, this that a model loaded with each answers. On a host
+    // without a GPU the placement options keep everything where it is; what they move on a GPU is
+    // llama.cpp's. Coverage, no fix.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-model-options");
+    ASSERT_FALSE(path.empty());
+    const std::vector<std::string> draft = {"--spec-draft-model", path, "--spec-draft-ngl", "0"};
+    std::vector<std::vector<std::string>> cases = {
+        {"--override-tensor", "token_embd.weight=CPU"},
+        {"--override-tensor", "token_embd.weight=CPU", "--override-tensor", "output.weight=CPU"},
+        {"--cpu-moe"},
+        {"--no-host"},
+        {"--repack"},
+        {"--no-repack"},
+        {"--op-offload"},
+        {"--no-op-offload"},
+        {"--backend-sampling"},
+        {"--fit-target", "512"},
+        {"--fit-target", "512,256"},
+        {"--fit-ctx", "64"},
+        {"--reverse-prompt", "zzz"},
+    };
+    for (const std::vector<std::string> &option :
+         {std::vector<std::string>{"--spec-draft-override-tensor", "output.weight=CPU"},
+          std::vector<std::string>{"--spec-draft-cpu-moe"}, std::vector<std::string>{"--spec-draft-n-cpu-moe", "1"},
+          std::vector<std::string>{"--spec-draft-threads", "1"},
+          std::vector<std::string>{"--spec-draft-threads-batch", "1"},
+          std::vector<std::string>{"--spec-draft-n-ubatch", "8"},
+          std::vector<std::string>{"--spec-draft-p-split", "0.5"}}) {
+        std::vector<std::string> with_draft = draft;
+        with_draft.insert(with_draft.end(), option.begin(), option.end());
+        cases.push_back(with_draft);
+    }
+    for (const std::vector<std::string> &extra : cases) {
+        std::string trace;
+        for (const std::string &arg : extra) {
+            trace += (arg == path ? "<draft>" : arg) + " ";
+        }
+        SCOPED_TRACE(trace);
+        jllama_model *model = load_tiny(path, extra);
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        Owned response;
+        EXPECT_EQ(jllama_completions(model, R"({"prompt":"Hello there","temperature":0,"n_predict":4})", &response.s),
+                  JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        jllama_model_free(model);
+    }
+    // a buffer type no device has fails the load with llama.cpp's reason
+    EXPECT_EQ(load_tiny(path, {"--override-tensor", "token_embd.weight=NO_SUCH_BUFFER"}), nullptr);
+    EXPECT_NE(std::string(jllama_last_error()).find("unknown buffer type"), std::string::npos) << jllama_last_error();
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiDraft, ADraftOfNoTokensIsRefusedAndTheProcessGoesOn) {
     // --spec-draft-n-max 0 next to a decoder that drafts: the server sizes its outputs for one token per
     // slot and the draft pushes a token before it reads n_max, so the first generated token ended the
@@ -16538,6 +16593,10 @@ TEST_F(CApiEnumSweep, EveryCliEnumValueLoadsTheModelAndIsUsable) {
         std::vector<std::string> extra = {option, value, "--fit", "off"};
         if (option == "--pooling") {
             extra.push_back("--embedding");
+        }
+        if (option.rfind("--spec-draft-type-", 0) == 0) {
+            // the draft's cache types need a draft: the model drafts for itself
+            extra.insert(extra.end(), {"--spec-draft-model", path_, "--spec-type", "draft-simple"});
         }
         jllama_model *model = load_tiny(path_, extra);
         if (expected_load_failure.count(option + " " + value) != 0) {

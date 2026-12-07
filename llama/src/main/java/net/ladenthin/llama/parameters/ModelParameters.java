@@ -57,6 +57,49 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
+     * Set the memory the fit leaves free on each device ({@code --fit-target}), in MiB: one value
+     * for every device, or one per device in the order llama.cpp lists them (more values than devices
+     * fail the load). It applies while the fit is on ({@link #setFit(boolean)}, the default).
+     *
+     * @param mibPerDevice the margin in MiB, one value or one per device
+     * @return this builder
+     * @throws IllegalArgumentException if no value is given or a value is negative
+     */
+    public ModelParameters setFitTarget(int... mibPerDevice) {
+        if (mibPerDevice.length == 0) {
+            throw new IllegalArgumentException(
+                    ModelOption.FIT_TARGET.getCliOption() + " needs at least one margin in MiB");
+        }
+        StringBuilder value = new StringBuilder();
+        for (int mib : mibPerDevice) {
+            if (mib < 0) {
+                throw new IllegalArgumentException("--fit-target needs margins of 0 MiB or more, got " + mib);
+            }
+            if (value.length() > 0) {
+                value.append(',');
+            }
+            value.append(mib);
+        }
+        putString(ModelOption.FIT_TARGET, value.toString());
+        return this;
+    }
+
+    /**
+     * Set the smallest context the fit may choose ({@code --fit-ctx}) when it lowers an unset context
+     * size to fit the model in device memory.
+     *
+     * @param minContext the smallest context size in tokens
+     * @return this builder
+     * @throws IllegalArgumentException if {@code minContext} is negative
+     */
+    public ModelParameters setFitContext(int minContext) {
+        if (minContext < 0) {
+            throw new IllegalArgumentException("--fit-ctx needs a context of 0 tokens or more, got " + minContext);
+        }
+        return putScalar(ModelOption.FIT_CTX, minContext);
+    }
+
+    /**
      * Set the number of threads to use during generation (default: -1).
      *
      * @param nThreads the number of threads to use during generation
@@ -819,6 +862,99 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
+     * Bypass the host buffer ({@code --no-host}), so that extra buffer types -- the CPU's repacked
+     * weights -- can be used next to a GPU.
+     *
+     * @return this builder
+     */
+    public ModelParameters disableHostBuffer() {
+        return setFlag(ModelFlag.NO_HOST);
+    }
+
+    /**
+     * Repack the weights for the CPU's kernels or keep them as they are in the file
+     * ({@code --repack} / {@code --no-repack}; upstream repacks by default). The last call wins.
+     *
+     * @param enabled {@code true} to repack
+     * @return this builder
+     */
+    public ModelParameters setRepack(boolean enabled) {
+        setFlag(enabled ? ModelFlag.REPACK : ModelFlag.NO_REPACK);
+        return clearFlag(enabled ? ModelFlag.NO_REPACK : ModelFlag.REPACK);
+    }
+
+    /**
+     * Offload host tensor operations to the device or keep them on the host ({@code --op-offload} /
+     * {@code --no-op-offload}; upstream offloads by default). The last call wins.
+     *
+     * @param enabled {@code true} to offload
+     * @return this builder
+     */
+    public ModelParameters setOpOffload(boolean enabled) {
+        setFlag(enabled ? ModelFlag.OP_OFFLOAD : ModelFlag.NO_OP_OFFLOAD);
+        return clearFlag(enabled ? ModelFlag.NO_OP_OFFLOAD : ModelFlag.OP_OFFLOAD);
+    }
+
+    /**
+     * Sample on the backend by default ({@code --backend-sampling}, experimental upstream); a request
+     * sets it for itself with {@link InferenceParameters#withBackendSampling(boolean)}.
+     *
+     * @return this builder
+     */
+    public ModelParameters enableBackendSampling() {
+        return setFlag(ModelFlag.BACKEND_SAMPLING);
+    }
+
+    /**
+     * Add a reverse prompt ({@code --reverse-prompt}): a text that stops a generation, next to the
+     * stops a request or the chat template names. Every call adds one.
+     *
+     * @param prompt the text that stops a generation
+     * @return this builder
+     * @throws IllegalArgumentException if {@code prompt} is empty
+     */
+    public ModelParameters addReversePrompt(String prompt) {
+        if (prompt.isEmpty()) {
+            throw new IllegalArgumentException(ModelOption.REVERSE_PROMPT.getCliOption() + " needs a non-empty text");
+        }
+        return appendRepeated(ModelOption.REVERSE_PROMPT, prompt);
+    }
+
+    /**
+     * Set the static lookup cache of {@code --spec-type ngram-cache} ({@code --lookup-cache-static}):
+     * read at the load, never written.
+     *
+     * @param path the cache file
+     * @return this builder
+     * @throws IllegalArgumentException if {@code path} is empty
+     */
+    public ModelParameters setLookupCacheStatic(String path) {
+        if (path.isEmpty()) {
+            throw new IllegalArgumentException(
+                    ModelOption.LOOKUP_CACHE_STATIC.getCliOption() + " needs a non-empty file path");
+        }
+        putString(ModelOption.LOOKUP_CACHE_STATIC, path);
+        return this;
+    }
+
+    /**
+     * Set the dynamic lookup cache of {@code --spec-type ngram-cache} ({@code --lookup-cache-dynamic}):
+     * read at the load and written with what the generations added when the model is freed.
+     *
+     * @param path the cache file
+     * @return this builder
+     * @throws IllegalArgumentException if {@code path} is empty
+     */
+    public ModelParameters setLookupCacheDynamic(String path) {
+        if (path.isEmpty()) {
+            throw new IllegalArgumentException(
+                    ModelOption.LOOKUP_CACHE_DYNAMIC.getCliOption() + " needs a non-empty file path");
+        }
+        putString(ModelOption.LOOKUP_CACHE_DYNAMIC, path);
+        return this;
+    }
+
+    /**
      * Set KV cache data type for K (default: {@link CacheType#F16}; every {@link CacheType} is
      * allowed).
      *
@@ -968,6 +1104,69 @@ public final class ModelParameters extends CliParameters {
                     "Invalid n-cpu-moe value: " + layers + " (must be >= 0; 0 = force no experts to the CPU)");
         }
         return putScalar(ModelOption.N_CPU_MOE, layers);
+    }
+
+    /**
+     * Keep every Mixture-of-Experts weight of the model in host memory ({@code --cpu-moe}): the
+     * expert tensors stay on the CPU, the rest of every layer goes to the GPU. The same as
+     * {@link #setCpuMoeLayers(int)} with every layer.
+     *
+     * @return this builder
+     */
+    public ModelParameters enableCpuMoe() {
+        return setFlag(ModelFlag.CPU_MOE);
+    }
+
+    /**
+     * Put the tensors whose names match {@code tensorPattern} into the buffer type {@code bufferType}
+     * ({@code --override-tensor}). Every call adds one rule; llama.cpp applies the first that matches.
+     *
+     * <p>The pattern is a regular expression over tensor names ({@code blk\.[0-9]+\.ffn_.*_exps});
+     * the buffer type is one of the names ggml lists for the devices ({@code CPU}, {@code CUDA0},
+     * {@code CUDA_Host}, ...), and an unknown one fails the load with the list. Naming a rule makes the
+     * parse load every ggml backend module it finds, as {@code --device} does.</p>
+     *
+     * @param tensorPattern the regular expression over tensor names
+     * @param bufferType the buffer type the matching tensors go to
+     * @return this builder
+     * @throws IllegalArgumentException if either is empty or contains a comma, or the pattern an
+     *     {@code =} (llama.cpp splits the value at both)
+     */
+    public ModelParameters addTensorOverride(String tensorPattern, String bufferType) {
+        return appendRepeated(
+                ModelOption.OVERRIDE_TENSOR, tensorOverride(ModelOption.OVERRIDE_TENSOR, tensorPattern, bufferType));
+    }
+
+    /**
+     * {@link #addTensorOverride(String, String)} for the draft model
+     * ({@code --spec-draft-override-tensor}).
+     *
+     * @param tensorPattern the regular expression over tensor names
+     * @param bufferType the buffer type the matching tensors go to
+     * @return this builder
+     * @throws IllegalArgumentException as {@link #addTensorOverride(String, String)}
+     */
+    public ModelParameters addDraftTensorOverride(String tensorPattern, String bufferType) {
+        return appendRepeated(
+                ModelOption.SPEC_DRAFT_OVERRIDE_TENSOR,
+                tensorOverride(ModelOption.SPEC_DRAFT_OVERRIDE_TENSOR, tensorPattern, bufferType));
+    }
+
+    private static String tensorOverride(ModelOption option, String tensorPattern, String bufferType) {
+        final String key = option.getCliOption();
+        if (tensorPattern.isEmpty() || bufferType.isEmpty()) {
+            throw new IllegalArgumentException(key + " needs a tensor pattern and a buffer type");
+        }
+        if (tensorPattern.indexOf(',') >= 0 || bufferType.indexOf(',') >= 0) {
+            throw new IllegalArgumentException(key + " cannot take a comma (llama.cpp splits the value there): "
+                    + tensorPattern + "=" + bufferType);
+        }
+        if (tensorPattern.indexOf('=') >= 0) {
+            throw new IllegalArgumentException(
+                    key + " cannot take an '=' in the tensor pattern (llama.cpp splits pattern and type there): "
+                            + tensorPattern);
+        }
+        return tensorPattern + "=" + bufferType;
     }
 
     /**
@@ -1671,6 +1870,106 @@ public final class ModelParameters extends CliParameters {
      */
     public ModelParameters setDraftPMin(float draftPMin) {
         return putScalar(ModelOption.SPEC_DRAFT_P_MIN, draftPMin);
+    }
+
+    /**
+     * Keep every Mixture-of-Experts weight of the draft model in host memory
+     * ({@code --spec-draft-cpu-moe}).
+     *
+     * @return this builder
+     */
+    public ModelParameters enableDraftCpuMoe() {
+        return setFlag(ModelFlag.SPEC_DRAFT_CPU_MOE);
+    }
+
+    /**
+     * Keep the Mixture-of-Experts weights of the draft model's first {@code layers} layers in host
+     * memory ({@code --spec-draft-n-cpu-moe}).
+     *
+     * @param layers the number of leading layers
+     * @return this builder
+     * @throws IllegalArgumentException if {@code layers} is negative
+     */
+    public ModelParameters setDraftCpuMoeLayers(int layers) {
+        if (layers < 0) {
+            throw new IllegalArgumentException("--spec-draft-n-cpu-moe needs 0 layers or more, got " + layers);
+        }
+        return putScalar(ModelOption.SPEC_DRAFT_N_CPU_MOE, layers);
+    }
+
+    /**
+     * Set the KV cache data type for K of the draft model ({@code --spec-draft-type-k}; default
+     * {@link CacheType#F16}).
+     *
+     * @param type the KV cache data type for K of the draft
+     * @return this builder
+     */
+    public ModelParameters setDraftCacheTypeK(CacheType type) {
+        return putEnum(ModelOption.SPEC_DRAFT_TYPE_K, type);
+    }
+
+    /**
+     * Set the KV cache data type for V of the draft model ({@code --spec-draft-type-v}; default
+     * {@link CacheType#F16}). A quantized V cache needs flash attention, as for the model.
+     *
+     * @param type the KV cache data type for V of the draft
+     * @return this builder
+     */
+    public ModelParameters setDraftCacheTypeV(CacheType type) {
+        return putEnum(ModelOption.SPEC_DRAFT_TYPE_V, type);
+    }
+
+    /**
+     * Set the number of threads the draft model generates with ({@code --spec-draft-threads};
+     * default: the model's). A value of 0 or less takes every hardware thread.
+     *
+     * @param nThreads the number of threads
+     * @return this builder
+     */
+    public ModelParameters setDraftThreads(int nThreads) {
+        return putScalar(ModelOption.SPEC_DRAFT_THREADS, nThreads);
+    }
+
+    /**
+     * Set the number of threads the draft model evaluates batches with
+     * ({@code --spec-draft-threads-batch}; default: its generation threads). A value of 0 or less
+     * takes every hardware thread.
+     *
+     * @param nThreads the number of threads
+     * @return this builder
+     */
+    public ModelParameters setDraftThreadsBatch(int nThreads) {
+        return putScalar(ModelOption.SPEC_DRAFT_THREADS_BATCH, nThreads);
+    }
+
+    /**
+     * Set the physical batch size of the draft context ({@code --spec-draft-n-ubatch}); a smaller one
+     * spares device memory. 0, the default, takes the model's ubatch size.
+     *
+     * @param ubatchSize the draft context's ubatch size
+     * @return this builder
+     * @throws IllegalArgumentException if {@code ubatchSize} is negative
+     */
+    public ModelParameters setDraftUbatchSize(int ubatchSize) {
+        if (ubatchSize < 0) {
+            throw new IllegalArgumentException("--spec-draft-n-ubatch needs 0 or more, got " + ubatchSize);
+        }
+        return putScalar(ModelOption.SPEC_DRAFT_N_UBATCH, ubatchSize);
+    }
+
+    /**
+     * Set the probability from which speculative decoding splits a draft ({@code --spec-draft-p-split},
+     * upstream's default 0.1).
+     *
+     * @param pSplit the split probability, from 0 to 1
+     * @return this builder
+     * @throws IllegalArgumentException if {@code pSplit} is not a number from 0 to 1
+     */
+    public ModelParameters setDraftPSplit(float pSplit) {
+        if (!(pSplit >= 0f && pSplit <= 1f)) {
+            throw new IllegalArgumentException("--spec-draft-p-split needs a probability from 0 to 1, got " + pSplit);
+        }
+        return putScalar(ModelOption.SPEC_DRAFT_P_SPLIT, pSplit);
     }
 
     /**
