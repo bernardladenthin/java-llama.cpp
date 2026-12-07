@@ -298,6 +298,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   Tests now feed every enum value to llama.cpp's parser and run it against a model.
 
 ### Changed
+- **A Metal build always embeds its shaders** (TODO CM11): `llama/CMakeLists.txt` forces
+  `GGML_METAL_EMBED_LIBRARY` ON on Apple. A build without it looks for a compiled `default.metallib` or the
+  `kernels/*.metal` sources at run time, which no natives jar ships; the configure copied a
+  `ggml-metal.metal` that upstream no longer has (behind the deprecated `LLAMA_METAL`), and `LlamaLoader`
+  extracted that file when a jar carried it. Both are gone, and the macOS CI jobs no longer pass the
+  deprecated `-DLLAMA_METAL_EMBED_LIBRARY=ON`.
 - **`jllama_finetune` reports a refused configuration as `JLLAMA_STATUS_INVALID_ARGUMENT`** (TODO T7), as
   the quantizer's target does: a configuration that does not parse or names a value out of its range (every
   refusal of `TrainingParameters`, and a missing `model_path` or `output_path`). What the file system refuses

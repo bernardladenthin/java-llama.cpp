@@ -166,8 +166,8 @@ Windows x86-64), of which `ggml_backend_load_best` loads the best for the runnin
 
 **What stays static**: macOS (`metal-macos-aarch64`: Metal is compiled into the library, upstream
 ships macOS static too). s390x was static until 6.1.0 (one scalar `libjllama.so`, no GPU can join
-it) and is modular now for its IBM Z CPU variants. There the loader extracts and loads a single file (plus `jllama-extras.txt` and a
-`ggml-metal.metal` a build does not embed).
+it) and is modular now for its IBM Z CPU variants. There the loader extracts and loads a single file (plus `jllama-extras.txt`; the Metal shaders
+are embedded, see "macOS arm64").
 
 **Every directory carries `jllama-build.txt`** (`llama.cpp=<tag>`, the `JLLAMA_GIT_TAG` number of this
 file's pin, `backend=`, `kind=library|module`), written with `file(GENERATE)`: the loader's build
@@ -1120,16 +1120,20 @@ jar `metal-macos-aarch64` (directory `Mac/aarch64/metal/`, in `llama-platform`):
 
 | Job | Build flags | Artifact | Role |
 |---|---|---|---|
-| `build-macos-arm64-metal-15` (macos-15) | `-DLLAMA_METAL_EMBED_LIBRARY=ON -DGGML_NATIVE=OFF` | `natives-metal-macos-aarch64` | **shipped** |
-| `build-macos-arm64-metal` (macos-26) | `-DLLAMA_METAL_EMBED_LIBRARY=ON` | `macos-26-metal` | test-only |
-| `build-macos-arm64-no-metal` (macos-15) | `-DLLAMA_METAL=OFF -DGGML_NATIVE=OFF` | `macos-15-no-metal` | test-only (writes `Mac/aarch64/cpu/`) |
+| `build-macos-arm64-metal-15` (macos-15) | `-DGGML_NATIVE=OFF` (Metal and embedded shaders are the defaults) | `natives-metal-macos-aarch64` | **shipped** |
+| `build-macos-arm64-metal` (macos-26) | (none) | `macos-26-metal` | test-only |
+| `build-macos-arm64-no-metal` (macos-15) | `-DGGML_METAL=OFF -DGGML_NATIVE=OFF` | `macos-15-no-metal` | test-only (writes `Mac/aarch64/cpu/`) |
 
 The shipped variant is the metal-15 build: it was chosen as the only one with Metal and
 `GGML_NATIVE=OFF`, and of the two Metal builds it is the one on the older image (macos-15 against
 macos-26); the other two exist to prove the no-Metal path and the newest macOS SDK still build and pass
 the Java suite. None of the three is host-native: `llama/CMakeLists.txt` forces `GGML_NATIVE` OFF in every build, whatever the job passes, so
 the `-DGGML_NATIVE=OFF` of two of them is redundant and the macos-26 job compiles for the same
-portable CPU baseline (TODO CM9; it was described as host-native before). The two Metal builds write
+portable CPU baseline (TODO CM9; it was described as host-native before). Every Metal build embeds its
+shaders: `llama/CMakeLists.txt` forces `GGML_METAL_EMBED_LIBRARY` ON on Apple, because a build without
+it looks for a compiled `default.metallib` or the `kernels/*.metal` sources at run time, which no jar
+ships (the two Metal jobs passed upstream's deprecated `-DLLAMA_METAL_EMBED_LIBRARY=ON` until
+2026-12-07, which reaches ggml only where llama.cpp adds ggml itself). The two Metal builds write
 the **same** directory, which is why the test-only artifacts are named outside the `natives-*` glob.
 The macos-26 Metal build ran on `macos-14`, which GitHub retires by 2026-11-02 (with brownouts in
 October 2026 that fail every `macos-14` job); it moved to a **pinned**
@@ -2328,7 +2332,7 @@ cmake -B build -DGGML_CUDA=ON
 cmake --build build --config Release
 
 # Metal (macOS)
-cmake -B build -DLLAMA_METAL=ON
+cmake -B build -DGGML_METAL=ON
 cmake --build build --config Release
 ```
 
@@ -2370,8 +2374,8 @@ folder name is produced on both ends.
 A plain `cmake -B build` is the **static** build: `CMakeLists.txt` forces `BUILD_SHARED_LIBS OFF`, so
 upstream `llama` and `ggml` are static libraries linked into one `jllama` library (what ships for
 macOS, and what every `test-cpp-*` job and the local test loop build). `LlamaLoader` then
-extracts and loads that single file (plus the files in its `jllama-extras.txt`, and `ggml-metal.metal`
-from a Metal build that does not embed it). The shipped Linux / Windows / Android library jars are
+extracts and loads that single file (plus the files in its `jllama-extras.txt`; a Metal build embeds
+its shaders). The shipped Linux / Windows / Android library jars are
 the **modular** build, `cmake -B build -DJLLAMA_BACKEND_DL=ON` (see "Modular natives"): ggml shared,
 the directory holding its libraries and the CPU modules, which the loader extracts without loading
 them (`jllama-files.txt`); a GPU module jar is `-DJLLAMA_MODULE_ONLY=ON -DGGML_<X>=ON` into the same

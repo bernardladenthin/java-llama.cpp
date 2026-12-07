@@ -311,9 +311,6 @@ public class LlamaLoader {
      */
     private static final Pattern FLAT_LAYOUT_TEMP_COPY = Pattern.compile("\\.\\d+\\.tmp$");
 
-    /** Shader source a non-embedding Metal build ships next to its library. */
-    private static final String METAL_SOURCE_FILE = "ggml-metal.metal";
-
     /** Static utility holder; not instantiable. */
     private LlamaLoader() {}
 
@@ -689,8 +686,8 @@ public class LlamaLoader {
             return false;
         }
         String fileName = fileNamePath.toString();
-        // "ggml" covers the ggml-metal.metal file that initialize() extracts on macOS — it was
-        // never matched here, so a stale extracted copy accumulated in the temp dir forever.
+        // "ggml" covers the ggml-metal.metal file the flat layout extracted on macOS up to 5.1.0 -- it
+        // was never matched here, so a stale extracted copy accumulated in the temp dir forever.
         return fileName.startsWith("jllama") || fileName.startsWith("llama") || fileName.startsWith("ggml");
     }
 
@@ -1560,11 +1557,6 @@ public class LlamaLoader {
                 }
                 placed++;
             }
-        }
-        // Only a Metal build that does not embed its shader source ships ggml-metal.metal
-        // (every CI build embeds it); ggml looks for it next to the library.
-        if (resource(libraryDir.resourcePath + "/" + METAL_SOURCE_FILE) != null) {
-            extractFile(libraryDir.resourcePath, METAL_SOURCE_FILE, targetFolder);
         }
         if (!extractAndLoadLibraryFile(libraryDir.resourcePath, libraryFileName, targetFolder)) {
             return false;

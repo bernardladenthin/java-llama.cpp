@@ -385,7 +385,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 #### CM -- CMake build (agent 22)
 
 - [ ] **CM2** bug (local): editing/adding a patch does not reconfigure (no CMAKE_CONFIGURE_DEPENDS on patches/*), build keeps the old tree; a later reconfigure fails "FRESH build directory". GLOB CONFIGURE_DEPENDS + reset a FetchContent-owned tree.
-- [ ] **CM11** nit/bug: dead code after module-only return() (:1210, :1266); Metal block :1301 tests deprecated LLAMA_METAL and copies a non-existent ggml-metal.metal path (GGML_METAL_EMBED_LIBRARY=OFF ships no shader); CLAUDE.md -DLLAMA_CURL/-DLLAMA_METAL deprecated (=D4).
 
 #### X2 -- test_c_api.cpp 8000-end test quality (agent 25)
 
@@ -449,7 +448,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **WN5** test-gap: the OOM guards of 0050/0051 run only on Linux; Windows Job Object memory limit in the death-test child.
 - [ ] **WN6** test-gap: generator and tests pass .string() (ANSI) paths to UTF-8 APIs (~20 sites); %TEMP% under a non-ASCII user name breaks them. u8string helper.
 - [ ] **WN7** risk (read): the log worker detaches from the JVM in a TLS destructor (loader lock on MSVC) -> possible deadlock on every setLogger swap. Audit detail: detach outside DllMain on Windows, by attaching per line as before 5.2.x or by detaching explicitly before the worker exits.
-- [ ] **WN9** nits: dead MODULE_ONLY branches (=CM11); jllama_api.h MinGW branch exports nothing; smoke-test-natives.ps1 unquoted paths with spaces; FinetuneTrainsTheRandomModelAndRefusesABadConfig "/dev/null" refused on Windows for the output.
+- [ ] **WN9** nits: jllama_api.h MinGW branch exports nothing; smoke-test-natives.ps1 unquoted paths with spaces; FinetuneTrainsTheRandomModelAndRefusesABadConfig "/dev/null" refused on Windows for the output.
 
 #### AB -- After the b12844 bump: surface parity, guards, routes (agent "absolute state")
 

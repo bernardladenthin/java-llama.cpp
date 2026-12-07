@@ -1730,7 +1730,7 @@ jobs:
         shell: bash
         run: |
           mvn --no-transfer-progress -f llama/pom.xml compile
-          .github/build.sh -DLLAMA_METAL_EMBED_LIBRARY=ON -DBUILD_TESTING=ON
+          .github/build.sh -DBUILD_TESTING=ON
       - name: Run C++ unit tests
         run: ctest --test-dir llama/build --no-tests=error --timeout 1800 --output-on-failure
       - name: Upload artifacts
@@ -2957,7 +2957,7 @@ jobs:
         shell: bash
         run: |
           mvn --no-transfer-progress -f llama/pom.xml compile
-          .github/build.sh -DLLAMA_METAL_EMBED_LIBRARY=ON -DGGML_NATIVE=OFF -DBUILD_TESTING=ON
+          .github/build.sh -DGGML_NATIVE=OFF -DBUILD_TESTING=ON
       - name: Run C++ unit tests
         run: ctest --test-dir llama/build --no-tests=error --timeout 1800 --output-on-failure
       - name: Upload artifacts

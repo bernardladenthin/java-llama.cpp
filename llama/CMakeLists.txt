@@ -304,6 +304,14 @@ endif()
 #   - MSVC's /arch:AVX512 applies to the entire TU — no per-function gating.
 #   - Frequency throttling and power draw make it a net loss for bursty work.
 set(GGML_NATIVE  OFF CACHE BOOL "" FORCE)
+# A Metal build always embeds its shaders. The natives jar carries the library alone, and a build with
+# GGML_METAL_EMBED_LIBRARY=OFF looks for a compiled default.metallib or its kernels/*.metal sources at
+# run time (the bundle of the library, GGML_METAL_PATH_RESOURCES) -- files no jar ships and LlamaLoader
+# does not extract. Upstream's deprecated LLAMA_METAL_EMBED_LIBRARY reaches ggml only where llama.cpp
+# adds ggml itself (the static build), and only as ON; this is what holds in every build.
+if(APPLE)
+    set(GGML_METAL_EMBED_LIBRARY ON CACHE BOOL "" FORCE)
+endif()
 if(NOT JLLAMA_BACKEND_DL)
 set(GGML_SSE42   ON  CACHE BOOL "" FORCE)
 set(GGML_AVX     ON  CACHE BOOL "" FORCE)
@@ -1298,14 +1306,11 @@ if(JLLAMA_BACKEND_DL)
     endif()
     # $ORIGIN only: the default build run path would also carry this machine's absolute build path.
     # (VERSION/SOVERSION of ggml and ggml-base are cleared where ggml is added, see there.)
-    # The two shared upstream libraries of layer A (llama, mtmd; absent in a module-only build) ride
+    # The two shared upstream libraries of layer A (llama, mtmd; a module-only build returned above) ride
     # with the ggml set: same directory, same $ORIGIN, same list files. On Windows they are imports
     # of jllama.dll like ggml.dll, so they go into jllama-extras.txt (preloaded by full path, in
     # dependency order) rather than jllama-files.txt.
-    set(JLLAMA_UPSTREAM_SHARED)
-    if(NOT JLLAMA_MODULE_ONLY)
-        set(JLLAMA_UPSTREAM_SHARED llama mtmd)
-    endif()
+    set(JLLAMA_UPSTREAM_SHARED llama mtmd)
     set_target_properties(jllama ${JLLAMA_UPSTREAM_SHARED} ${JLLAMA_GGML_TARGETS} PROPERTIES BUILD_WITH_INSTALL_RPATH TRUE INSTALL_RPATH "$ORIGIN")
     set(JLLAMA_FILES_CONTENT "# Written by llama/CMakeLists.txt (JLLAMA_BACKEND_DL): extracted, not loaded\njllama_api.h\n")
     if(OS_NAME STREQUAL "Windows")
@@ -1359,13 +1364,8 @@ if(JLLAMA_BACKEND_DL)
         # directory or PATH, and every model-backed test fails on the load.
         # Dependency order, which is also the alphabetical order the merge script writes:
         # ggml-base.dll < ggml.dll < llama.dll (imports both) < mtmd.dll (imports llama and ggml).
-        if(JLLAMA_MODULE_ONLY)
-            file(GENERATE OUTPUT ${JLLAMA_DIR}/jllama-extras.txt
-                 CONTENT "$<TARGET_FILE_NAME:ggml-base>\n$<TARGET_FILE_NAME:ggml>\n" NEWLINE_STYLE LF)
-        else()
-            file(GENERATE OUTPUT ${JLLAMA_DIR}/jllama-extras.txt
-                 CONTENT "$<TARGET_FILE_NAME:ggml-base>\n$<TARGET_FILE_NAME:ggml>\n$<TARGET_FILE_NAME:llama>\n$<TARGET_FILE_NAME:mtmd>\n" NEWLINE_STYLE LF)
-        endif()
+        file(GENERATE OUTPUT ${JLLAMA_DIR}/jllama-extras.txt
+             CONTENT "$<TARGET_FILE_NAME:ggml-base>\n$<TARGET_FILE_NAME:ggml>\n$<TARGET_FILE_NAME:llama>\n$<TARGET_FILE_NAME:mtmd>\n" NEWLINE_STYLE LF)
     endif()
     message(STATUS "ggml modules: ${JLLAMA_GGML_TARGETS}")
     # Android: the modules are not next to the library as files -- an app's native libraries stay
@@ -1392,11 +1392,6 @@ if(JLLAMA_BACKEND_DL)
         target_include_directories(jllama PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
         target_compile_definitions(jllama PRIVATE JLLAMA_MODULES_BY_SONAME)
     endif()
-endif()
-
-if (LLAMA_METAL AND NOT LLAMA_METAL_EMBED_LIBRARY)
-    # copy ggml-common.h and ggml-metal.metal to bin directory
-    configure_file(${llama.cpp_SOURCE_DIR}/ggml-metal.metal ${JLLAMA_DIR}/ggml-metal.metal COPYONLY)
 endif()
 
 #################### C++ unit tests ####################
