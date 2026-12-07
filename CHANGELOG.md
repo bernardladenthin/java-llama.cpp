@@ -1571,6 +1571,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A continued message with media is refused by its cause** (`patches/0088`, TODO MM10): a final
+  assistant message is continued (prefilled) with its text only, so an image, clip or video in it was
+  refused later as "number of media markers in the prompt (0) does not match number of media files (1)" --
+  and a stream request was accepted and failed only at its first receive. Such a request is refused when it
+  is parsed now ("Cannot continue a message that contains media"), on every path and over HTTP;
+  media in an earlier message is unchanged (`CApiVisionTemplate.AContinuedMessageWithMediaIsRefusedByItsCause`).
 - **NativeServer's `/tts` takes only audio as the speaker reference** (`patches/0087`, TODO MM11):
   upstream's route handed `speaker_ref` / `speaker_ref_b64` to mtmd's helper as it came, which reads what is
   no WAV, MP3 or FLAC as an image and then as a video -- bytes an HTTP client chose started `ffmpeg` and

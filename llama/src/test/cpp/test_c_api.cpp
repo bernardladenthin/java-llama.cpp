@@ -3382,6 +3382,57 @@ std::vector<std::string> leftovers_of(const std::string &path) {
 
 } // namespace
 
+TEST(CApiVisionTemplate, AContinuedMessageWithMediaIsRefusedByItsCause) {
+    // A final assistant message is continued (prefilled): upstream renders the conversation before it and
+    // appends the message's text, and only its text (common_chat_msg::render_content), so an image in it lost
+    // its marker while its file stayed in the request -- refused as "number of media markers in the prompt (0)
+    // does not match number of media files (1)", which named no cause (TODO MM10, patches/0088).
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-vision-prefill");
+    const std::string mmproj = write_tiny_mmproj_gguf();
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(mmproj.empty());
+    jllama_model *model = load_tiny(path, {"--mmproj", mmproj, "-c", "512", "--jinja", "--chat-template", "chatml"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const json image_part = {{"type", "image_url"},
+                             {"image_url", {{"url", std::string("data:image/png;base64,") + TINY_PNG_BASE64}}}};
+    const json text_part = {{"type", "text"}, {"text", "here"}};
+    const json continued =
+        json::array({json{{"role", "user"}, {"content", "describe"}},
+                     json{{"role", "assistant"}, {"content", json::array({text_part, image_part})}}});
+    const json request = {{"messages", continued}, {"n_predict", 2}, {"temperature", 0}};
+    const auto refused_by_its_cause = [](jllama_status status) {
+        EXPECT_EQ(status, JLLAMA_STATUS_INVALID_REQUEST);
+        EXPECT_NE(std::string(jllama_last_error()).find("Cannot continue a message that contains media"),
+                  std::string::npos)
+            << jllama_last_error();
+    };
+    Owned chat;
+    refused_by_its_cause(jllama_chat_completions(model, request.dump().c_str(), &chat.s));
+    Owned raw;
+    refused_by_its_cause(jllama_completions(model, request.dump().c_str(), &raw.s));
+    int task = -1;
+    refused_by_its_cause(jllama_chat_completions_stream_request(model, request.dump().c_str(), &task));
+    // continue_final_message named in the request: the same
+    json named = request;
+    named["continue_final_message"] = true;
+    named["add_generation_prompt"] = false;
+    Owned named_chat;
+    refused_by_its_cause(jllama_chat_completions(model, named.dump().c_str(), &named_chat.s));
+    // the image in an earlier message, the continued message text only: answered
+    const json earlier = json::array(
+        {json{{"role", "user"}, {"content", json::array({json{{"type", "text"}, {"text", "describe"}}, image_part})}},
+         json{{"role", "assistant"}, {"content", json::array({text_part})}}});
+    Owned answered;
+    EXPECT_EQ(jllama_chat_completions(
+                  model, json{{"messages", earlier}, {"n_predict", 2}, {"temperature", 0}}.dump().c_str(), &answered.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(mmproj, ignored);
+}
+
 TEST(CApiVisionTemplate, AChatPromptThatEndsWithItsMediaIsRefusedAndTheModelGoesOn) {
     // A template without text after the last message (a base model's, a user's own) renders a prompt that
     // ends with the image's marker: the slot then has no text token to take the logits from, and the server

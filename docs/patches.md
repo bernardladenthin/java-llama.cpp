@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**75 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**76 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -97,6 +97,7 @@ match a binary to this page.
 | 0085 | [`0085-server-the-media-of-a-content-array-can-be-loaded-by-an-embedding-host.patch`](#0085-server-the-media-of-a-content-array-can-be-loaded-by-an-embedding-hostpatch) | server : the media of a content array can be loaded by an embedding host | 2 | 2 |
 | 0086 | [`0086-server-a-cli-task-is-tokenized-once-also-when-it-waits-for-a-slot.patch`](#0086-server-a-cli-task-is-tokenized-once-also-when-it-waits-for-a-slotpatch) | server : a CLI task is tokenized once, also when it waits for a slot | 1 | 1 |
 | 0087 | [`0087-server-a-tts-speaker-reference-is-audio-and-leaves-no-decoder-behind.patch`](#0087-server-a-tts-speaker-reference-is-audio-and-leaves-no-decoder-behindpatch) | server : a /tts speaker reference is audio and leaves no decoder behind | 1 | 2 |
+| 0088 | [`0088-server-a-continued-message-with-media-is-refused-by-its-cause.patch`](#0088-server-a-continued-message-with-media-is-refused-by-its-causepatch) | server : a continued message with media is refused by its cause | 1 | 1 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -3178,4 +3179,32 @@ ffmpeg: three requests left three children without the patch).
 Drop-check: read the speaker_ref branch of handle_tts_impl() in tools/server/server-context.cpp --
 once it refuses what is no audio before the helper reads it, or frees wrapper.video_ctx, drop the
 patch.
+```
+
+## 0088-server-a-continued-message-with-media-is-refused-by-its-cause.patch
+
+**Files (1):** `tools/server/server-common.cpp`
+
+The patch's own header, verbatim:
+
+```text
+server : a continued message with media is refused by its cause
+
+A final assistant message is continued (prefilled, or continue_final_message): the chat code renders
+the conversation before it and appends the message's text -- common_chat_msg::render_content(), which
+every parser's continuation calls, keeps the text parts only. An image, a clip or a video in that
+message therefore lost its marker while oaicompat_chat_params_parse() had already put its file into
+the request, and the request was refused later as "number of media markers in the prompt (0) does
+not match number of media files (1)" ("Failed to tokenize prompt" on some paths), which named no
+cause. oaicompat_chat_params_parse() refuses such a message itself now, as it refuses a continued
+message with tool calls; media in an earlier message is unchanged.
+
+Guard: CApiVisionTemplate.AContinuedMessageWithMediaIsRefusedByItsCause (the chat, raw and stream
+paths and an explicit continue_final_message are refused naming the cause; the stream request was
+accepted and failed only at its first receive without the patch; an image in an earlier message is
+answered).
+
+Drop-check: read common_chat_msg::render_content() in common/chat.cpp and the continuation check of
+oaicompat_chat_params_parse() -- once a continuation renders the media of the continued message, or
+upstream refuses it itself, drop the patch.
 ```
