@@ -1036,14 +1036,16 @@ public class LlamaModel implements AutoCloseable {
 
     /**
      * Generate embeddings for the given input. The request JSON should contain
-     * an "input" (OAI-compat) or "content" field.
+     * an "input" (OAI-compat) or "content" field. An input is a string, token ids, a raw multimodal
+     * prompt object or typed content ({@code {"content": [{"type": "text"}, {"type": "image_url"}, ...]}}),
+     * as for llama-server's {@code /embeddings}; images, audio and video need the model's projector.
      *
      * @param paramsJson JSON string with embedding request
      * @param oaiCompat whether to format the response in OAI-compatible format
      * @return JSON response with embedding vectors
      * @throws net.ladenthin.llama.exception.InvalidRequestException if the request is rejected: not valid JSON, neither
-     *     {@code "input"} nor {@code "content"}, an empty input, an unknown {@code "encoding_format"}, or
-     *     (with {@code oaiCompat}) a model whose pooling type is {@code none}
+     *     {@code "input"} nor {@code "content"}, an empty input, an unknown {@code "encoding_format"}, media the
+     *     model takes no projector for, or (with {@code oaiCompat}) a model whose pooling type is {@code none}
      * @throws net.ladenthin.llama.exception.LlamaException if the model was not loaded for embeddings or inference fails
      */
     public native String handleEmbeddings(String paramsJson, boolean oaiCompat);

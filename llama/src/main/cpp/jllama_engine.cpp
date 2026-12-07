@@ -2203,14 +2203,11 @@ std::string embeddings(jllama_context *jctx, const std::string &body_text, bool 
     // The name an OpenAI answer carries when the request names none: the server's (the alias, else
     // the model's name), as upstream's handle_embeddings_impl passes it. It was "gpt-3.5-turbo".
     std::string model_name;
-    {
-        auto meta = wake_and_get_meta(jctx);
-        if (res_type != TASK_RESPONSE_TYPE_NONE && meta.pooling_type == LLAMA_POOLING_TYPE_NONE) {
-            throw jllama_invalid_request(
-                "Pooling type 'none' is not OAI compatible. Please use a different pooling type");
-        }
-        model_name = meta.model_name;
+    auto meta = wake_and_get_meta(jctx);
+    if (res_type != TASK_RESPONSE_TYPE_NONE && meta.pooling_type == LLAMA_POOLING_TYPE_NONE) {
+        throw jllama_invalid_request("Pooling type 'none' is not OAI compatible. Please use a different pooling type");
     }
+    model_name = meta.model_name;
     const json body = parse_json_body(body_text);
     bool force_no_oaicompat = false;
     json prompt;
@@ -2225,28 +2222,102 @@ std::string embeddings(jllama_context *jctx, const std::string &body_text, bool 
         res_type = TASK_RESPONSE_TYPE_NONE;
     }
     const int embd_normalize = embedding_normalisation(jctx, body);
-    std::vector<server_tokens> tokenized_prompts;
+    // The shapes of upstream's handle_embeddings_impl: an array that holds no token id is one input per
+    // element, anything else one input. An input is typed content ({"content": [{"type": "text" |
+    // "image_url" | "input_audio" | "input_video", ...}]}, #29556), a raw multimodal prompt object, or a
+    // prompt tokenize_input_subprompt reads. Upstream tokenizes media with the projector, which this engine
+    // cannot reach: an input with media goes to the worker as the completion paths send it (the task's CLI
+    // fields). Before, every input was tokenized without a projector, so typed content was refused as no
+    // prompt and a multimodal object as if the model had none (TODO AB2).
+    struct embedding_input {
+        server_tokens tokens;
+        json media_prompt; // {"prompt": <text with the process-wide marker>} for an input with media
+        std::vector<raw_buffer> files;
+    };
+    std::vector<embedding_input> inputs;
     try {
-        tokenized_prompts = naming_vocabulary_gaps([&]() {
-            return tokenize_input_prompts(jctx->vocab, nullptr, prompt, true, true, mtmd_helper_init_opt_default());
+        const auto read_input = [&](const json &entry) {
+            embedding_input input;
+            if (entry.is_object() && entry.contains("content")) {
+                json content = entry.at("content");
+                if (!content.is_array()) {
+                    throw std::invalid_argument("\"content\" must be an array");
+                }
+                try {
+                    oaicompat_content_load_media(content, meta.chat_params, input.files, get_media_marker());
+                } catch (const std::exception &e) {
+                    // a kind of media the model does not take, a file or URL that cannot be read: the
+                    // caller's, as on the chat path, which reads the same parts
+                    throw std::invalid_argument(e.what());
+                }
+                std::string text;
+                for (const auto &part : content) {
+                    text += json_value(part, "text", std::string());
+                }
+                if (input.files.empty()) {
+                    input.tokens = server_tokens(common_tokenize(jctx->vocab, text, true, true), false);
+                } else {
+                    input.media_prompt = json{{"prompt", text}};
+                }
+            } else if (entry.is_object() && entry.contains("prompt_string") && entry.contains("multimodal_data")) {
+                const json &media = entry.at("multimodal_data");
+                if (!media.is_array() || media.empty()) {
+                    throw std::invalid_argument("\"multimodal_data\" must be a non-empty array of base64 strings");
+                }
+                for (const auto &data : media) {
+                    if (!data.is_string()) {
+                        throw std::invalid_argument("\"multimodal_data\" must be a non-empty array of base64 strings");
+                    }
+                    const std::string bytes = base64::decode(data.get<std::string>());
+                    input.files.emplace_back(bytes.begin(), bytes.end());
+                }
+                input.media_prompt = json{{"prompt", entry.at("prompt_string")}};
+            } else {
+                input.tokens = tokenize_input_subprompt(jctx->vocab, nullptr, entry, true, true,
+                                                        mtmd_helper_init_opt_default());
+            }
+            return input;
+        };
+        naming_vocabulary_gaps([&]() {
+            if (prompt.is_array() && !json_is_array_and_contains_numbers(prompt)) {
+                for (const auto &entry : prompt) {
+                    inputs.push_back(read_input(entry));
+                }
+            } else {
+                inputs.push_back(read_input(prompt));
+            }
+            return 0;
         });
     } catch (const std::exception &e) {
         // `"prompt" must not be empty` is a std::invalid_argument, as upstream throws it
         rethrow_by_type(e);
     }
-    for (const auto &toks : tokenized_prompts) {
-        if (toks.get_tokens().empty()) {
+    if (inputs.empty()) {
+        throw jllama_invalid_request("\"input\" must not be empty");
+    }
+    for (const auto &input : inputs) {
+        if (input.files.empty() && input.tokens.get_tokens().empty()) {
             throw jllama_invalid_request("Input content cannot be empty");
         }
     }
     auto rd = jctx->server.get_response_reader();
     std::vector<server_task> tasks;
-    tasks.reserve(tokenized_prompts.size());
-    for (size_t i = 0; i < tokenized_prompts.size(); i++) {
+    tasks.reserve(inputs.size());
+    for (size_t i = 0; i < inputs.size(); i++) {
         tasks.push_back(indexed_token_task(rd, SERVER_TASK_TYPE_EMBEDDING,
-                                           server_tokens(tokenized_prompts[i].get_tokens(), false), static_cast<int>(i),
+                                           server_tokens(inputs[i].tokens.get_tokens(), false), static_cast<int>(i),
                                            res_type));
         tasks.back().params.embd_normalize = embd_normalize;
+        if (!inputs[i].files.empty()) {
+            try {
+                if (!configure_multimodal_task_impl(tasks.back(), meta.has_mtmd, inputs[i].media_prompt,
+                                                    std::move(inputs[i].files))) {
+                    throw std::logic_error("an embedding input with media carried none");
+                }
+            } catch (const std::invalid_argument &e) {
+                throw jllama_invalid_request(e.what());
+            }
+        }
     }
     wake_and_post(jctx, rd, std::move(tasks));
     auto br = wait_for_all_results(jctx, rd);

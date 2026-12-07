@@ -8865,6 +8865,164 @@ TEST(CApiReceive, ATaskIsReceivedOnOneThreadAtATime) {
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiVisionEmbeddings, TypedContentAndMultimodalPromptsAreEmbeddedAsUpstreamDoes) {
+    // An embedding input may be upstream's typed content ({"content": [{"type": "text"|"image_url"|...}]},
+    // #29556) or a raw multimodal prompt object, which upstream's handler tokenizes with the projector.
+    // The engine tokenized every input without one: typed content was refused as no prompt, a
+    // multimodal object as if the model had no projector (TODO AB2). Text parts are tokenized here, media
+    // go to the worker as the completion paths send them.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-vision-embd");
+    const std::string mmproj = write_tiny_mmproj_gguf("jllama-c-api-vision-embd-mmproj");
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(mmproj.empty());
+    jllama_model *model = load_tiny(path, {"--mmproj", mmproj, "--embedding", "--pooling", "mean"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    Owned meta;
+    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    const std::string marker = json::parse(meta.str()).value("media_marker", std::string());
+    ASSERT_FALSE(marker.empty());
+    const auto embed = [model](const json &body, json &out) {
+        Owned response;
+        const jllama_status status = jllama_embeddings(model, body.dump().c_str(), true, &response.s);
+        if (status == JLLAMA_STATUS_OK) {
+            out = json::parse(response.str());
+        }
+        return status;
+    };
+    const json image_part = {{"type", "image_url"},
+                             {"image_url", {{"url", std::string("data:image/png;base64,") + TINY_PNG_BASE64}}}};
+
+    json plain;
+    ASSERT_EQ(embed({{"input", "Look:  ok"}}, plain), JLLAMA_STATUS_OK) << jllama_last_error();
+    json typed_text;
+    ASSERT_EQ(embed({{"input", json::array({{{"content", json::array({{{"type", "text"}, {"text", "Look:  ok"}}})}}})}},
+                    typed_text),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(typed_text.at("data")[0].at("embedding"), plain.at("data")[0].at("embedding"));
+    EXPECT_EQ(typed_text.at("usage").at("prompt_tokens"), plain.at("usage").at("prompt_tokens"));
+
+    json typed_image;
+    ASSERT_EQ(embed({{"input",
+                      {{"content", json::array({{{"type", "text"}, {"text", "Look: "}},
+                                                image_part,
+                                                {{"type", "text"}, {"text", " ok"}}})}}}},
+                    typed_image),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    // the image's four patch embeddings between the text tokens, and another vector
+    EXPECT_EQ(typed_image.at("usage").at("prompt_tokens").get<int>(),
+              plain.at("usage").at("prompt_tokens").get<int>() + 4);
+    EXPECT_NE(typed_image.at("data")[0].at("embedding"), plain.at("data")[0].at("embedding"));
+
+    json object;
+    ASSERT_EQ(
+        embed({{"input",
+                {{"prompt_string", "Look: " + marker + " ok"}, {"multimodal_data", json::array({TINY_PNG_BASE64})}}}},
+              object),
+        JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(object.at("data")[0].at("embedding"), typed_image.at("data")[0].at("embedding"));
+
+    // two inputs, one with an image, keep their order
+    json both;
+    ASSERT_EQ(embed({{"input", json::array({"Look:  ok",
+                                            {{"content", json::array({{{"type", "text"}, {"text", "Look: "}},
+                                                                      image_part,
+                                                                      {{"type", "text"}, {"text", " ok"}}})}}})}},
+                    both),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    ASSERT_EQ(both.at("data").size(), 2u);
+    EXPECT_EQ(both.at("data")[0].at("embedding"), plain.at("data")[0].at("embedding"));
+    EXPECT_EQ(both.at("data")[1].at("embedding"), typed_image.at("data")[0].at("embedding"));
+
+    // a part of no known type and media that is no picture are the caller's
+    json refused;
+    EXPECT_EQ(embed({{"input", {{"content", json::array({{{"type", "speech"}}})}}}}, refused),
+              JLLAMA_STATUS_INVALID_REQUEST);
+    EXPECT_EQ(embed({{"input", {{"content", "Look"}}}}, refused), JLLAMA_STATUS_INVALID_REQUEST);
+    jllama_model_free(model);
+
+    // a model without a projector refuses the image and embeds the text
+    jllama_model *text_only = load_tiny(path, {"--embedding", "--pooling", "mean"});
+    ASSERT_NE(text_only, nullptr) << jllama_last_error();
+    Owned response;
+    EXPECT_EQ(jllama_embeddings(text_only,
+                                json{{"input",
+                                      {{"content", json::array({{{"type", "text"}, {"text", "Look: "}},
+                                                                image_part,
+                                                                {{"type", "text"}, {"text", " ok"}}})}}}}
+                                    .dump()
+                                    .c_str(),
+                                true, &response.s),
+              JLLAMA_STATUS_INVALID_REQUEST);
+    Owned text_answer;
+    ASSERT_EQ(
+        jllama_embeddings(
+            text_only,
+            json{{"input", {{"content", json::array({{{"type", "text"}, {"text", "Look:  ok"}}})}}}}.dump().c_str(),
+            true, &text_answer.s),
+        JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    jllama_model_free(text_only);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(mmproj, ignored);
+}
+
+TEST(CApiVisionDeferred, AMultimodalRequestThatWaitsForTheSlotIsEvaluatedWhole) {
+    // A request with media is tokenized on the worker (the task's CLI fields), which cleared those fields
+    // and left the task marked as one to tokenize: a task that found no free slot was deferred, tokenized
+    // again from nothing when a slot came free, and answered as an empty prompt -- no text, nothing
+    // evaluated (patches/0086). One slot, held by a stream until the request waits, makes the request
+    // wait; the release of the stream frees the slot. A projector turns context shift off, so the stream
+    // is long by a context of 32768 tokens instead.
+    tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-vision-deferred";
+    spec.n_ctx_train = 32768;
+    const std::string path = write_tiny_llama_gguf(spec);
+    const std::string mmproj = write_tiny_mmproj_gguf("jllama-c-api-vision-deferred-mmproj");
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(mmproj.empty());
+    jllama_model *model = load_tiny(path, {"--mmproj", mmproj, "-np", "1", "-c", "32768"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    Owned meta;
+    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    const std::string marker = json::parse(meta.str()).value("media_marker", std::string());
+    ASSERT_FALSE(marker.empty());
+    Owned text_only;
+    ASSERT_EQ(jllama_completions(model, R"({"prompt":"Look:  ok","n_predict":2,"temperature":0})", &text_only.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const int text_tokens = json::parse(text_only.str()).at("tokens_evaluated").get<int>();
+
+    int holder = -1;
+    ASSERT_EQ(jllama_completions_stream_request(
+                  model, R"({"prompt":"Hello there","n_predict":-1,"ignore_eos":true,"stream":true})", &holder),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    ASSERT_TRUE(generating(model, 4)) << "the stream did not take the slot";
+    std::atomic<int> status{-1};
+    std::string answer;
+    std::thread waiting([model, &marker, &status, &answer]() {
+        Owned completion;
+        status.store(jllama_completions(
+            model, multimodal_prompt_request("Look: " + marker + " ok", 1, "n_predict").c_str(), &completion.s));
+        answer = completion.s != nullptr ? completion.str() : std::string(jllama_last_error());
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    EXPECT_EQ(status.load(), -1) << "the request did not wait for the slot";
+    EXPECT_EQ(jllama_task_release(model, holder), JLLAMA_STATUS_OK) << jllama_last_error();
+    waiting.join();
+    ASSERT_EQ(status.load(), JLLAMA_STATUS_OK) << answer;
+    EXPECT_EQ(json::parse(answer).at("tokens_evaluated").get<int>(), text_tokens + 4) << answer;
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(mmproj, ignored);
+}
+
 TEST(CApiReceive, AReleaseFromAnotherThreadEndsAReceiveThatWaitsForTheTask) {
     // A receive of a task waits until the task has a result, and a release of the task on another thread
     // took its reader out of the map but left the receive waiting with its own reference -- until the task

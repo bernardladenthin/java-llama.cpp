@@ -1,0 +1,32 @@
+server : a CLI task is tokenized once, also when it waits for a slot
+
+A task the host hands to the worker with its prompt and media in the CLI fields (cli_prompt,
+cli_files, cli_session) is tokenized by tokenize_cli_input() before the worker looks for a slot. The
+function cleared the fields and left task.cli set, so a task that found no free slot was deferred,
+came back, and was tokenized again from the cleared fields: an empty prompt, which the slot answered
+with an empty result ("empty prompt - releasing slot") -- no text, nothing evaluated. upstream's CLI
+runs one request at a time and never defers one; the engine of the C API sends every request with
+media this way (completions, chat, embeddings), so a request with an image that waited for a slot
+lost its prompt. The flag is cleared with the fields. Applies after 0062 (same lines).
+
+Guard: CApiVisionDeferred.AMultimodalRequestThatWaitsForTheSlotIsEvaluatedWhole (one slot held by a
+stream, a request with an image waits for it: 0 tokens evaluated without the patch, the text and the
+image's 4 embeddings with it).
+
+Drop-check: read tokenize_cli_input() in tools/server/server-context.cpp -- once a tokenized task
+is no longer tokenized again (the flag cleared, or deferral keeping the tokens), drop the patch.
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 203a4eff0..0f4eb4c4e 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2671,6 +2671,9 @@ private:
+             task.cli_prompt.clear();
+             task.cli_files.clear();
+             task.cli_session.reset(); // jllama
++            // jllama: tokenized once -- a task deferred for want of a slot comes back here with the fields
++            // cleared, and was tokenized again from nothing into an empty prompt
++            task.cli = false;
+         } catch (const std::exception & e) {
+             send_error(task, std::string("Failed to format input: ") + e.what(), ERROR_TYPE_INVALID_REQUEST);
+             return false;

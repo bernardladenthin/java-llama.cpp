@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**72 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**74 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -94,6 +94,8 @@ match a binary to this page.
 | 0082 | [`0082-common-a-draft-for-another-target-is-refused-and-not-aborted-on.patch`](#0082-common-a-draft-for-another-target-is-refused-and-not-aborted-onpatch) | common : a draft for another target is refused and not aborted on | 1 | 2 |
 | 0083 | [`0083-server-a-boolean-json-schema-is-read-on-the-chat-path.patch`](#0083-server-a-boolean-json-schema-is-read-on-the-chat-pathpatch) | server : a boolean JSON schema is read on the chat path | 1 | 1 |
 | 0084 | [`0084-server-an-attached-servers-props-describe-its-own-frontend.patch`](#0084-server-an-attached-servers-props-describe-its-own-frontendpatch) | server : an attached server's props describe its own frontend | 1 | 2 |
+| 0085 | [`0085-server-the-media-of-a-content-array-can-be-loaded-by-an-embedding-host.patch`](#0085-server-the-media-of-a-content-array-can-be-loaded-by-an-embedding-hostpatch) | server : the media of a content array can be loaded by an embedding host | 2 | 2 |
+| 0086 | [`0086-server-a-cli-task-is-tokenized-once-also-when-it-waits-for-a-slot.patch`](#0086-server-a-cli-task-is-tokenized-once-also-when-it-waits-for-a-slotpatch) | server : a CLI task is tokenized once, also when it waits for a slot | 1 | 1 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -3097,4 +3099,53 @@ Guard: CApiServer.TheAttachedServersPropsDescribeItsOwnFrontend (red without the
 
 Drop-check: goes with 0007; once upstream has an attach of its own, read how its /props treats the
 frontend's options.
+```
+
+## 0085-server-the-media-of-a-content-array-can-be-loaded-by-an-embedding-host.patch
+
+**Files (2):** `tools/server/server-common.cpp`, `tools/server/server-common.h`
+
+The patch's own header, verbatim:
+
+```text
+server : the media of a content array can be loaded by an embedding host
+
+An embedding input may be typed content ({"content": [{"type": "text" | "image_url" | "input_audio" |
+"input_video", ...}]}, #29556), which handle_embeddings_impl tokenizes with tokenize_oai_content_array
+and the projector. The engine of the C API cannot reach the projector: it hands media to the worker
+through a task's CLI fields, as the completion paths do, and needs the prompt with the media marker
+and the media's bytes -- what oaicompat_content_load_media produces, which was static. The patch
+declares it in server-common.h; the function is unchanged.
+
+Guard: CApiVisionEmbeddings.TypedContentAndMultimodalPromptsAreEmbeddedAsUpstreamDoes (does not
+compile without the patch).
+
+Drop-check: once server-common.h declares oaicompat_content_load_media, or the engine can reach the
+projector to call tokenize_oai_content_array with it, drop the patch.
+```
+
+## 0086-server-a-cli-task-is-tokenized-once-also-when-it-waits-for-a-slot.patch
+
+**Files (1):** `tools/server/server-context.cpp`
+
+The patch's own header, verbatim:
+
+```text
+server : a CLI task is tokenized once, also when it waits for a slot
+
+A task the host hands to the worker with its prompt and media in the CLI fields (cli_prompt,
+cli_files, cli_session) is tokenized by tokenize_cli_input() before the worker looks for a slot. The
+function cleared the fields and left task.cli set, so a task that found no free slot was deferred,
+came back, and was tokenized again from the cleared fields: an empty prompt, which the slot answered
+with an empty result ("empty prompt - releasing slot") -- no text, nothing evaluated. upstream's CLI
+runs one request at a time and never defers one; the engine of the C API sends every request with
+media this way (completions, chat, embeddings), so a request with an image that waited for a slot
+lost its prompt. The flag is cleared with the fields. Applies after 0062 (same lines).
+
+Guard: CApiVisionDeferred.AMultimodalRequestThatWaitsForTheSlotIsEvaluatedWhole (one slot held by a
+stream, a request with an image waits for it: 0 tokens evaluated without the patch, the text and the
+image's 4 embeddings with it).
+
+Drop-check: read tokenize_cli_input() in tools/server/server-context.cpp -- once a tokenized task
+is no longer tokenized again (the flag cleared, or deferral keeping the tokens), drop the patch.
 ```

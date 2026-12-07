@@ -10,6 +10,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **Embeddings of typed and multimodal content** (TODO AB2): `jllama_embeddings()`, `LlamaModel.handleEmbeddings`
+  and `FfmLlamaModel.embeddings` take the inputs llama-server's `/embeddings` takes since #29556 -- typed
+  content (`{"content": [{"type": "text" | "image_url" | "input_audio" | "input_video", ...}]}`) and the raw
+  multimodal prompt object -- which they refused as no prompt or as if the model had no projector. Text is
+  tokenized as before, media reach the projector on the worker as on the completion paths; `patches/0085`
+  declares upstream's `oaicompat_content_load_media` for that
+  (`CApiVisionEmbeddings.TypedContentAndMultimodalPromptsAreEmbeddedAsUpstreamDoes`, red before).
 - **Tokenization without control tokens:** `jllama_tokenize_request()` (C API),
   `LlamaModel.handleTokenizeRequest(String)` and `FfmLlamaModel.tokenizeRequest(String)` take the body of
   llama-server's `POST /tokenize` -- `content` (a string, or an array of strings and token ids),
@@ -1557,6 +1564,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A request with media that waits for a slot keeps its prompt** (`patches/0086`): a request whose image,
+  audio or video the worker tokenizes was tokenized again from cleared fields when it had been deferred for
+  want of a free slot, and answered as an empty prompt -- no text, nothing evaluated. Reached by every
+  multimodal completion and chat request of the C API, JNI and FFM when the slots were busy
+  (`CApiVisionDeferred.AMultimodalRequestThatWaitsForTheSlotIsEvaluatedWhole`, 0 tokens evaluated before).
 - **A client that leaves before the first chunk ends its generation** (TODO O3): `OpenAiCompatServer`
   swallowed a failed heartbeat, so a stream whose client went away while its request waited for a slot or
   its prompt was evaluated generated on until its first chunk failed to write. A failed heartbeat cancels
