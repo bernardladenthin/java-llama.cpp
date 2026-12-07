@@ -2070,6 +2070,33 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
+     * The WebUI's default settings, as JSON ({@code --ui-config}): what {@code GET /props} reports as
+     * {@code ui_settings} and the WebUI starts from. An attached {@link net.ladenthin.llama.server.NativeServer}
+     * reports the model's settings unless its own argv names others. Replaces an earlier
+     * {@link #setUiConfigFile(String)}; a value that is no JSON fails the load.
+     *
+     * @param json the settings as a JSON object
+     * @return this builder
+     */
+    public ModelParameters setUiConfig(String json) {
+        removeOption(ModelOption.UI_CONFIG_FILE);
+        return putString(ModelOption.UI_CONFIG, json);
+    }
+
+    /**
+     * The WebUI's default settings, read from a JSON file ({@code --ui-config-file}); see
+     * {@link #setUiConfig(String)}, which it replaces. A file that cannot be read, or that holds no JSON,
+     * fails the load.
+     *
+     * @param path the path of the JSON file
+     * @return this builder
+     */
+    public ModelParameters setUiConfigFile(String path) {
+        removeOption(ModelOption.UI_CONFIG);
+        return putString(ModelOption.UI_CONFIG_FILE, path);
+    }
+
+    /**
      * Enable or disable GPU offload for the multimodal projector. This is independent of
      * {@link #setGpuLayers(int)} because upstream enables projector offload by default.
      *

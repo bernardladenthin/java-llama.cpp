@@ -359,6 +359,12 @@ public enum ModelOption {
     /** CLI option {@code --ubatch-size}. */
     UBATCH_SIZE("--ubatch-size"),
 
+    /** CLI option {@code --ui-config}: the WebUI's default settings, as JSON. */
+    UI_CONFIG("--ui-config"),
+
+    /** CLI option {@code --ui-config-file}: the WebUI's default settings, read from a JSON file. */
+    UI_CONFIG_FILE("--ui-config-file"),
+
     /** CLI option {@code --video-ffmpeg-dir}. */
     VIDEO_FFMPEG_DIR("--video-ffmpeg-dir"),
 

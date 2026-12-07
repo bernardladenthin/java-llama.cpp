@@ -10,6 +10,7 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **`ModelParameters.setUiConfig(String)` and `setUiConfigFile(String)`** (`--ui-config`, `--ui-config-file`; TODO AB4): the WebUI's default settings of a model, which `GET /props` reports as `ui_settings` -- an attached `NativeServer` reports the model's unless its own argv names others (`patches/0084`). The two replace each other, like `setChatTemplate` and `setChatTemplateFile`.
 - **`LlamaModel.getJllamaApiVersion()`, and a warning for natives of another version** (TODO AB9): the
   `net.ladenthin:llama` version the loaded native library was built as, from the library itself
   (`jllama_api_version`), so it answers on Android, where no `jllama-build.txt` ships. The loader compared

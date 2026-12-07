@@ -647,6 +647,19 @@ public class ModelParametersTest {
         assertThat(kept.parameters, not(hasKey("--no-reasoning-preserve")));
     }
 
+    // TODO AB4: the WebUI's default settings of the model, which llama-server reads at load and an attached
+    // NativeServer reports in /props where its own argv names none (patches/0084)
+    @Test
+    public void aUiConfigAndAUiConfigFileReplaceEachOther() {
+        ModelParameters file = new ModelParameters().setUiConfig("{\"a\":1}").setUiConfigFile("/ui.json");
+        assertThat(file.parameters.get("--ui-config-file"), is("/ui.json"));
+        assertThat(file.parameters, not(hasKey("--ui-config")));
+        ModelParameters inline =
+                new ModelParameters().setUiConfigFile("/ui.json").setUiConfig("{\"a\":1}");
+        assertThat(inline.parameters.get("--ui-config"), is("{\"a\":1}"));
+        assertThat(inline.parameters, not(hasKey("--ui-config-file")));
+    }
+
     @Test
     public void aChatTemplateAndAChatTemplateFileReplaceEachOther() {
         // both set the same template upstream; the later setter wins, whatever order the argv has
