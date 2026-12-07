@@ -238,6 +238,9 @@ struct tiny_model_spec {
     // " world" -- which only a vocabulary with ignore_merges takes as a whole word.
     std::string pre_tokenizer = "default";
     std::vector<std::string> unmerged_tokens = {};
+    // The BPE kinds: more merges, "a b" in rank order after the others, each adding the token "ab" when
+    // the vocabulary lacks it -- e.g. digit merges that show where a pre-tokenizer splits a number.
+    std::vector<std::string> extra_merges = {};
     // arch "domynedge" (Domyn Edge, b12568): per layer, 1 in swa_pattern is a sliding-window layer with
     // RoPE and heads of head_dim_swa, 0 a full-attention layer without RoPE (NoPE) and heads of head_dim;
     // n_rot_swa (-1: head_dim_swa) is how many dimensions of a sliding-window head RoPE rotates.
@@ -697,6 +700,15 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         for (const std::string &unmerged : spec.unmerged_tokens) {
             tokens.push_back(unmerged);
             token_types.push_back(1);
+        }
+        for (const std::string &merge : spec.extra_merges) {
+            const size_t space = merge.find(' ');
+            const std::string merged = merge.substr(0, space) + merge.substr(space + 1);
+            merges.push_back(merge);
+            if (std::find(tokens.begin(), tokens.end(), merged) == tokens.end()) {
+                tokens.push_back(merged);
+                token_types.push_back(1);
+            }
         }
     }
     tokens.insert(tokens.end(), spec.special.begin(), spec.special.end());

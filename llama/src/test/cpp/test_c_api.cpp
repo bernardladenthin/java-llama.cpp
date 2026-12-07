@@ -20167,6 +20167,47 @@ TEST(CApiTokenizers, AQwen4VocabularyTakesAWholeWordItHasAsOneTokenWithoutMerges
     std::filesystem::remove(qwen35_path, ec);
 }
 
+TEST(CApiTokenizers, ARaonVocabularyGroupsDigitsFromTheRightAndComposesAccents) {
+    // b12406 (#32176): the pre-tokenizer "raon" (Raon-1 mini) splits a number into groups of three from
+    // the right, 1|234|567, and normalizes the text to NFC before it splits, as the HF tokenizer does. The
+    // merges below build "123", "234" and "567"; llama.cpp's default pre-tokenizer groups digits by three
+    // from the left, 123|456|7, which those merges spell 123|4|56|7. Coverage of upstream's tokenizer
+    // (TODO UP4), measured working when it came.
+    const auto write_with_pre = [](const char *pre, const char *prefix) {
+        tiny_model_spec spec;
+        spec.prefix = prefix;
+        spec.pre_tokenizer = pre;
+        spec.extra_merges = {"1 2", "12 3", "2 3", "23 4", "5 6", "56 7"};
+        return write_tiny_llama_gguf(spec);
+    };
+    const std::string raon_path = write_with_pre("raon", "jllama-bpe-raon");
+    const std::string plain_path = write_with_pre("default", "jllama-bpe-raon-default");
+    jllama_model *raon = load_tiny(raon_path, {});
+    ASSERT_NE(raon, nullptr) << jllama_last_error();
+    jllama_model *plain = load_tiny(plain_path, {});
+    ASSERT_NE(plain, nullptr) << jllama_last_error();
+
+    const auto pieces = [](jllama_model *model, const std::string &text) {
+        std::vector<std::string> out;
+        for (int id : token_ids(model, text)) {
+            out.push_back(detokenized(model, {id}));
+        }
+        return out;
+    };
+    EXPECT_EQ(pieces(raon, "1234567"), (std::vector<std::string>{"1", "234", "567"}));
+    EXPECT_EQ(pieces(plain, "1234567"), (std::vector<std::string>{"123", "4", "56", "7"}));
+    const std::string composed = "caf\xC3\xA9";    // é, U+00E9
+    const std::string decomposed = "cafe\xCC\x81"; // e and U+0301, the combining acute accent
+    EXPECT_EQ(token_ids(raon, decomposed), token_ids(raon, composed));
+    EXPECT_NE(token_ids(plain, decomposed), token_ids(plain, composed));
+    EXPECT_EQ(detokenized(raon, token_ids(raon, "1234567 caf\xC3\xA9")), "1234567 caf\xC3\xA9");
+    jllama_model_free(raon);
+    jllama_model_free(plain);
+    std::error_code ec;
+    std::filesystem::remove(raon_path, ec);
+    std::filesystem::remove(plain_path, ec);
+}
+
 TEST(CApiTokenizers, ACaseSensitivePreTokenizerSplitsAWordWhereItsCaseChanges) {
     // b12886 (#33403): \p{Lu} and \p{Ll} of a pre-tokenizer regex match upper and lower case letters;
     // until then both matched every letter. The pre-tokenizers whose regex llama.cpp runs as written
