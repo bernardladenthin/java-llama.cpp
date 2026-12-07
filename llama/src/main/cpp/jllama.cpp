@@ -1308,10 +1308,9 @@ JNIEXPORT void JNICALL Java_net_ladenthin_llama_LlamaModel_setLogger(JNIEnv *env
 
         // The Java logger is a sink on common_log (patches/0014), not a llama_log_set() callback.
         // Every line reaches common_log -- the server's SRV_*/SLT_* macros write into it directly
-        // and llama/ggml lines arrive through common_log_default_callback -- and common_init(),
-        // which every model load runs, re-points llama_log_set() at that same default callback
-        // without touching the sink. So the logger survives the load whichever order the caller
-        // chose, and it sees the slot/srv lines llama_log_set() never carried.
+        // and llama/ggml lines arrive through the engine's llama logger, which forwards to
+        // common_log_default_callback and which a model load installs without touching the sink. So the logger survives
+        // the load whichever order the caller chose, and it sees the slot/srv lines llama_log_set() never carried.
         //
         // One swap through the C API (patches/0081): every line queued before it reaches the previous
         // logger before jllama_set_log_callback returns -- a synchronous flush for the caller that sets

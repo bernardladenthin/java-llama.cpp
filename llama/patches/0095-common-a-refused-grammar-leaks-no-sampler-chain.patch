@@ -1,0 +1,54 @@
+common : a refused grammar leaks no sampler chain
+
+common_sampler_init() (common/sampling.cpp) created the sampler chain at its start and threw afterwards
+when the grammar sampler could not be made: a grammar trigger of an unknown type, a grammar that does not
+parse, a generation prompt the grammar refuses. The chain was never freed, so every request refused for
+its grammar leaked one -- 16 bytes for the chain and a vector per refusal, found by LeakSanitizer over the
+C API tests that send such requests. In a server that answers refused requests for a long time (an
+embedding host, llama-server itself) it adds up. The prefill's refusal also left the grammar sampler
+allocated.
+
+The chain is created after the last refusal, where the samplers are added to it, and the prefill's catch
+frees the grammar sampler before it throws again.
+
+Guard: LeakSanitizer over CApi.AGrammarThatDoesNotParseIsTheCallersFaultOnEveryRequestPath,
+CApi.AGrammarWhoseRepetitionEndsBeforeItBeginsIsRefusedWithItsReason and
+CApi.AGrammarTriggerOfAnUnknownTypeIsTheCallersFault (an ASan build of jllama_test with
+ASAN_OPTIONS=detect_leaks=1: "Direct leak ... llama_sampler_chain_init <- common_sampler_init" without the
+patch, no leak with it). No CI job runs a sanitizer yet (TODO ME4).
+
+Drop-check: read common_sampler_init() -- once the chain is created after the grammar sampler, or freed on
+every throw, drop the patch.
+
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 9461676..92d61fa 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -216,7 +216,6 @@ struct common_sampler * common_sampler_init(
+ 
+     llama_sampler * grmr = nullptr;
+     llama_sampler * rbudget = nullptr;
+-    llama_sampler * chain = llama_sampler_chain_init(lparams);
+ 
+     std::vector<llama_sampler *> samplers;
+ 
+@@ -330,6 +329,8 @@ struct common_sampler * common_sampler_init(
+         } catch (std::exception &e) {
+             LOG_ERR("%s: error initializing grammar sampler for grammar:\n%s\n\nGeneration prompt:\n'%s'\n", __func__,
+                 common_grammar_value(params.grammar).c_str(), params.generation_prompt.c_str());
++            // jllama: the grammar sampler is the caller's only once this function returns
++            llama_sampler_free(grmr);
+             throw e;
+         }
+     }
+@@ -438,6 +439,10 @@ struct common_sampler * common_sampler_init(
+         GGML_ASSERT(false && "unknown mirostat version");
+     }
+ 
++    // jllama: the chain is made here, after the last refusal: made before the grammar was parsed, it leaked on
++    // every request refused for its grammar (an unknown trigger type, a grammar that does not parse, a prefill
++    // the grammar refuses), found by LeakSanitizer
++    llama_sampler * chain = llama_sampler_chain_init(lparams);
+     for (auto * smpl : samplers) {
+         llama_sampler_chain_add(chain, smpl);
+     }

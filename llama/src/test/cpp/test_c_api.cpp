@@ -27108,6 +27108,34 @@ TEST(CApiConcurrency, TwoModelsLoadedAtOnceOnTwoThreadsAnswerAsEachAlone) {
     std::filesystem::remove(path_b, ignored);
 }
 
+#ifdef _WIN32
+TEST(CApiConsole, ALoadLeavesTheConsoleCodePagesAsTheyWere) {
+    // TODO WN3: the first load of a process ran common_init(), which sets the console's code pages to UTF-8
+    // (SetConsoleOutputCP, SetConsoleCP) -- a property of the console, which outlived the JVM, while Java kept
+    // writing in the code page it started with. The engine does what common_init() does for common_log and
+    // llama's logger itself and leaves the console alone. ctest runs every test in a process of its own, so
+    // this load is the process's first.
+    const UINT output_before = GetConsoleOutputCP();
+    const UINT input_before = GetConsoleCP();
+    if (output_before == 0 || input_before == 0) {
+        GTEST_SKIP() << "this process has no console";
+    }
+    ASSERT_TRUE(SetConsoleOutputCP(437));
+    ASSERT_TRUE(SetConsoleCP(437));
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-console");
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {});
+    EXPECT_NE(model, nullptr) << jllama_last_error();
+    jllama_model_free(model);
+    EXPECT_EQ(GetConsoleOutputCP(), 437u);
+    EXPECT_EQ(GetConsoleCP(), 437u);
+    SetConsoleOutputCP(output_before);
+    SetConsoleCP(input_before);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+#endif
+
 TEST(CApiLogTargets, AQuantizationReusesTheLoggerTargetItMadeBefore) {
     // A quantization, text to speech, the trainer and the importance matrix make the engine's logger llama's
     // logger, forwarding to the logger they find (keep_llama_log_errors), and the target that names it is never

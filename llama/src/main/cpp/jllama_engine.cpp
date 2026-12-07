@@ -193,18 +193,17 @@ void install_llama_logger_to_common_log() {
     llama_log_set(llama_log_keeping_the_load_error, nullptr);
 }
 
-// What common_init() does at the start of every load and server start, except that the llama logger stays
-// the one that keeps the load's reason (see above). common_init() itself runs once per process, for the
-// rest of what it does (on Windows the console's UTF-8 code page); every other call sets only what it sets
-// on common_log -- the prefix and the timestamps, which --no-log-prefix / --no-log-timestamps of the
-// argv then turn off again. llama/cmake/check-common-init.cmake holds common_init()'s body to exactly
-// that, so a statement upstream adds there fails the configure instead of being skipped here.
+// What common_init() does at the start of every load and server start, except two things: the llama logger
+// stays the one that keeps the load's reason (see above), and the console's code pages stay what the host set.
+// common_init() set both to UTF-8 on Windows (SetConsoleOutputCP, SetConsoleCP), a property of the console that
+// outlived the JVM while Java went on writing in the code page it started with (TODO WN3); it is not called.
+// Every call sets what common_init() sets on common_log -- the prefix and the timestamps, which
+// --no-log-prefix / --no-log-timestamps of the argv then turn off again. llama/cmake/check-common-init.cmake
+// holds common_init()'s body to exactly that, so a statement upstream adds there fails the configure instead of
+// being skipped here.
 void init_common_for_load() {
     static std::once_flag once;
-    std::call_once(once, [] {
-        common_init();
-        install_llama_logger_to_common_log();
-    });
+    std::call_once(once, [] { install_llama_logger_to_common_log(); });
     common_log_set_prefix(common_log_main(), true);
     common_log_set_timestamps(common_log_main(), true);
 }
@@ -1043,6 +1042,7 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
     }
     // before the parse, as llama_server() calls common_init(): it turns common_log's prefix and timestamps
     // on, and after the parse it turned off what --no-log-prefix / --no-log-timestamps had just set
+    // (init_common_for_load does what common_init() does there, without the console's code pages)
     init_common_for_load();
     // before the locks (patches/0093, TODO CC1)
     const std::map<std::string, std::string> files = read_parse_files(parse_args);

@@ -5,12 +5,12 @@
 # common_init() (common/common.cpp) does exactly what jllama_engine.cpp's init_common_for_load() repeats on
 # every load -- checked at configure time, on every platform, in every build.
 #
-# Why: the engine calls common_init() once per process and afterwards sets only common_log's prefix and
-# timestamps itself, because common_init() also points the process-wide llama logger at
-# common_log_default_callback, which took the logger that keeps a load's reason away from every load on
-# another thread (a failed load named no reason in 769 of 1000 tries, measured 2026-11-27). A statement
-# upstream adds to common_init() would run once instead of on every load, unseen; this fails the configure
-# instead, so the engine is changed with it.
+# Why: the engine does not call common_init(); it sets common_log's prefix and timestamps itself on every
+# load, because common_init() also points the process-wide llama logger at common_log_default_callback, which
+# took the logger that keeps a load's reason away from every load on another thread (a failed load named no
+# reason in 769 of 1000 tries, measured 2026-11-27), and on Windows sets the console's code pages to UTF-8,
+# which outlived the JVM (TODO WN3). A statement upstream adds to common_init() would not run at all, unseen;
+# this fails the configure instead, so the engine is changed with it.
 
 function(jllama_check_common_init root)
     set(source "${root}/common/common.cpp")

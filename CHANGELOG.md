@@ -1622,6 +1622,15 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `armv8.2-a+dotprod+fp16` now, which every Snapdragon Windows 11 supports has; an ARMv8.0 Windows on ARM
   device (Snapdragon 835) no longer runs it.
 
+- **A model load on Windows leaves the console's code pages as they were** (TODO WN3): the first load called
+  llama.cpp's `common_init()`, which sets the console's output and input code pages to UTF-8
+  (`SetConsoleOutputCP`, `SetConsoleCP`) -- a property of the console, which outlived the JVM in the terminal it
+  ran in, while Java went on writing in the code page it started with. The engine does what `common_init()` does
+  for common_log itself and no longer calls it (`CApiConsole.ALoadLeavesTheConsoleCodePagesAsTheyWere`, Windows).
+- **A request refused for its grammar leaks no sampler chain** (TODO ME4, `patches/0095`): llama.cpp's
+  `common_sampler_init()` made the chain before it parsed the grammar, and a grammar that does not parse, a
+  trigger of an unknown type or a prefill the grammar refuses left it allocated, once per refused request (found
+  by LeakSanitizer).
 - **A quantization, text to speech, the trainer and the importance matrix no longer allocate a logger target per
   call** (TODO ME4): each wrapped the llama logger it found in a new target that is never freed, also when the
   current one already forwarded to that logger, so a process that quantized after every load grew by one per

@@ -199,7 +199,7 @@ int transcriptions_stream_request(jllama_context *jctx, const unsigned char *aud
  * thread doing so waits for the worker the callback runs on. Removing the sink first
  * drains every queued entry to the previous callback, which is what makes "set null" a
  * synchronous flush. With a sink installed, llama/ggml lines are routed into common_log as well,
- * so they reach it before the first model load runs common_init().
+ * so they reach it before the first model load installs the engine's llama logger.
  */
 void set_log_sink(common_log_callback callback, void *user_data);
 
@@ -300,8 +300,8 @@ void set_stream_receive_hook_for_testing(void (*hook)());
  * opened is closed again). Then the server's half of the --log-file ownership: takes "--log-file
  * <path>" out of `argv` and opens the file after the variable's, as upstream orders them, and
  * returns the owner id (0: no log file). The release closes the file unless a model's load or
- * another server has taken it over since. `attached`: the server serves a loaded model, whose load ran
- * common_init() already -- running it again turned the log prefix and timestamps of the model's
+ * another server has taken it over since. `attached`: the server serves a loaded model, whose load set
+ * common_log's prefix and timestamps already -- setting them again turned those of the model's
  * --no-log-prefix / --no-log-timestamps back on, process-wide.
  */
 [[nodiscard]] std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params &params, bool attached);

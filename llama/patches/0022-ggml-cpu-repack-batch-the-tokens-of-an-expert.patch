@@ -28,7 +28,8 @@ tokens start in a shared buffer. Every such group is gathered from src1 and quan
 with ggml_quantize_mat_t() -- the quantizer forward_mul_mat() uses for its gemm rows -- once, the
 groups split statically over the threads, then a barrier (both skipped when no expert got four
 tokens, as in token generation). The work is then (expert, column chunk) units, about 16 per
-thread, taken through ggml_threadpool_chunk_add(); a unit multiplies up to 16 of the expert's
+thread, taken through ggml_threadpool_chunk_add() (on a NUMA system statically, thread ith every nth unit, as forward_mul_mat()
+disables its chunking there; TODO G10); a unit multiplies up to 16 of the expert's
 shared rows at a time with gemm() into a per-thread tile and scatters them back to the token rows,
 and fewer than four leftover tokens take the gemv path from the rows quantized before.
 work_size() reserves the per-op state, the shared rows (one per routed token slot; 6.3 MB for
@@ -247,7 +248,7 @@ diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
  
          if (ith == 0) {
              // initialize matrix_row_counts
-@@ -4866,10 +4933,112 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4866,10 +4933,115 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                      matrix_row_counts[i02] += 1;
                  }
              }
@@ -320,7 +321,10 @@ diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
 +                ggml_barrier(params->threadpool);
 +            }
 +
-+            for (int64_t unit = ith; unit < n_units; unit = ggml_threadpool_chunk_add(params->threadpool, 1)) {
++            // static under NUMA, as forward_mul_mat chunks (each thread keeps the columns of its node)
++            const bool numa = ggml_is_numa();
++            for (int64_t unit = ith; unit < n_units;
++                 unit = numa ? unit + nth : ggml_threadpool_chunk_add(params->threadpool, 1)) {
 +                const int64_t k     = unit / nck;
 +                const int64_t cur_a = active[k];
 +                const int64_t c0    = (unit % nck) * cols_per;

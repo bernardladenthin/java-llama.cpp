@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**80 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**81 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -102,6 +102,7 @@ match a binary to this page.
 | 0092 | [`0092-ggml-cpu-the-wkv7-kernel-takes-a-head-of-any-width.patch`](#0092-ggml-cpu-the-wkv7-kernel-takes-a-head-of-any-widthpatch) | ggml-cpu : the WKV7 kernel takes a head of any width | 1 | 3 |
 | 0093 | [`0093-common-a-parse-takes-the-files-its-caller-read-before-it.patch`](#0093-common-a-parse-takes-the-files-its-caller-read-before-itpatch) | common : a parse takes the files its caller read before it | 2 | 5 |
 | 0094 | [`0094-server-a-prompt-with-media-is-tokenized-on-the-calling-thread.patch`](#0094-server-a-prompt-with-media-is-tokenized-on-the-calling-threadpatch) | server : a prompt with media is tokenized on the calling thread | 2 | 2 |
+| 0095 | [`0095-common-a-refused-grammar-leaks-no-sampler-chain.patch`](#0095-common-a-refused-grammar-leaks-no-sampler-chainpatch) | common : a refused grammar leaks no sampler chain | 1 | 3 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -755,7 +756,8 @@ tokens start in a shared buffer. Every such group is gathered from src1 and quan
 with ggml_quantize_mat_t() -- the quantizer forward_mul_mat() uses for its gemm rows -- once, the
 groups split statically over the threads, then a barrier (both skipped when no expert got four
 tokens, as in token generation). The work is then (expert, column chunk) units, about 16 per
-thread, taken through ggml_threadpool_chunk_add(); a unit multiplies up to 16 of the expert's
+thread, taken through ggml_threadpool_chunk_add() (on a NUMA system statically, thread ith every nth unit, as forward_mul_mat()
+disables its chunking there; TODO G10); a unit multiplies up to 16 of the expert's
 shared rows at a time with gemm() into a per-thread tile and scatters them back to the token rows,
 and fewer than four leftover tokens take the gemv path from the rows quantized before.
 work_size() reserves the per-op state, the shared rows (one per routed token slot; 6.3 MB for
@@ -1486,6 +1488,8 @@ test-gap review of 2026-11-19. The last scope puts back the logger the first one
 its own is still installed: a logger set in between (a host's, on another thread) stays, where it was
 replaced by the one before it -- llama's own stderr logger, in a process that set its logger while a
 model loaded, until the next load (TODO Lg9; the rest of that fit's lines are not demoted).
+The shared state is never destroyed: as a static object it was destroyed at exit while another thread
+could still log through the shared logger (a nit of the review of 2026-12-06, no test: an exit race).
 
 The guard is CApiConcurrency.TwoModelsLoadedAtOnceOnTwoThreadsAnswerAsEachAlone in
 src/test/cpp/test_c_api.cpp (two loads at once on two threads, each model answering what it answers
@@ -3342,4 +3346,34 @@ CApiVideoDecoder.AModelLoadedWithADecoderTakesVideoThroughIt (raw, chat and stre
 
 Drop-check: none upstream -- llama-server's routes reach the context themselves. The patch goes when the
 engine can reach the mtmd context otherwise.
+```
+
+## 0095-common-a-refused-grammar-leaks-no-sampler-chain.patch
+
+**Files (1):** `common/sampling.cpp`
+
+The patch's own header, verbatim:
+
+```text
+common : a refused grammar leaks no sampler chain
+
+common_sampler_init() (common/sampling.cpp) created the sampler chain at its start and threw afterwards
+when the grammar sampler could not be made: a grammar trigger of an unknown type, a grammar that does not
+parse, a generation prompt the grammar refuses. The chain was never freed, so every request refused for
+its grammar leaked one -- 16 bytes for the chain and a vector per refusal, found by LeakSanitizer over the
+C API tests that send such requests. In a server that answers refused requests for a long time (an
+embedding host, llama-server itself) it adds up. The prefill's refusal also left the grammar sampler
+allocated.
+
+The chain is created after the last refusal, where the samplers are added to it, and the prefill's catch
+frees the grammar sampler before it throws again.
+
+Guard: LeakSanitizer over CApi.AGrammarThatDoesNotParseIsTheCallersFaultOnEveryRequestPath,
+CApi.AGrammarWhoseRepetitionEndsBeforeItBeginsIsRefusedWithItsReason and
+CApi.AGrammarTriggerOfAnUnknownTypeIsTheCallersFault (an ASan build of jllama_test with
+ASAN_OPTIONS=detect_leaks=1: "Direct leak ... llama_sampler_chain_init <- common_sampler_init" without the
+patch, no leak with it). No CI job runs a sanitizer yet (TODO ME4).
+
+Drop-check: read common_sampler_init() -- once the chain is created after the grammar sampler, or freed on
+every throw, drop the patch.
 ```

@@ -16,6 +16,8 @@ test-gap review of 2026-11-19. The last scope puts back the logger the first one
 its own is still installed: a logger set in between (a host's, on another thread) stays, where it was
 replaced by the one before it -- llama's own stderr logger, in a process that set its logger while a
 model loaded, until the next load (TODO Lg9; the rest of that fit's lines are not demoted).
+The shared state is never destroyed: as a static object it was destroyed at exit while another thread
+could still log through the shared logger (a nit of the review of 2026-12-06, no test: an exit race).
 
 The guard is CApiConcurrency.TwoModelsLoadedAtOnceOnTwoThreadsAnswerAsEachAlone in
 src/test/cpp/test_c_api.cpp (two loads at once on two threads, each model answering what it answers
@@ -36,7 +38,7 @@ diff --git a/common/fit.cpp b/common/fit.cpp
  #include <set>
  #include <string>
  #include <vector>
-@@ -30,31 +31,80 @@
+@@ -30,31 +31,81 @@
  };
  
  // RAII: send llama logs below min_level to the debug log
@@ -95,8 +97,9 @@ diff --git a/common/fit.cpp b/common/fit.cpp
 +    };
 +
 +    static shared_state & state() {
-+        static shared_state s;
-+        return s;
++        // never destroyed: another thread may still log through forward() while the process exits
++        static shared_state * s = new shared_state();
++        return *s;
 +    }
 +
 +    static void forward(ggml_log_level level, const char * text, void * /*user_data*/) {
