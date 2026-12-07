@@ -37,7 +37,7 @@ import org.junit.jupiter.api.Test;
                 + "405 for another method and 401 without the key.")
 public class OpenAiCompatServerTranscriptionTest {
 
-    private static final String BOUNDARY = "jllama-form-7f3a";
+    static final String BOUNDARY = "jllama-form-7f3a";
 
     /** Records the clip and the fields it was asked with and answers a fixed transcript. */
     static final class Transcriber extends OpenAiCompatServerHttpTest.FakeBackend {
@@ -67,7 +67,7 @@ public class OpenAiCompatServerTranscriptionTest {
         }
     }
 
-    private static byte[] form(@Nullable byte[] clip, String... fields) {
+    static byte[] form(@Nullable byte[] clip, String... fields) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         StringBuilder head = new StringBuilder();
         for (int i = 0; i + 1 < fields.length; i += 2) {
@@ -95,7 +95,7 @@ public class OpenAiCompatServerTranscriptionTest {
         return out.toByteArray();
     }
 
-    private static String[] send(
+    static String[] send(
             int port, String method, String path, @Nullable byte[] body, String contentType, @Nullable String key)
             throws IOException {
         HttpURLConnection conn = (HttpURLConnection) new URL("http://127.0.0.1:" + port + path).openConnection();
@@ -124,7 +124,7 @@ public class OpenAiCompatServerTranscriptionTest {
         return new String[] {Integer.toString(code), new String(bytes.toByteArray(), StandardCharsets.UTF_8)};
     }
 
-    private static final String MULTIPART = "multipart/form-data; boundary=" + BOUNDARY;
+    static final String MULTIPART = "multipart/form-data; boundary=" + BOUNDARY;
 
     private static OpenAiCompatServer server(OpenAiBackend backend) throws IOException {
         return new OpenAiCompatServer(

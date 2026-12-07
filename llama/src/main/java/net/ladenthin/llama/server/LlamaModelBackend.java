@@ -168,15 +168,27 @@ final class LlamaModelBackend implements OpenAiBackend {
 
     @Override
     public String transcriptions(byte[] audio, JsonNode request) {
+        requireAudioInput();
         return model.handleTranscriptions(audio, request.toString());
     }
 
     @Override
     public void streamTranscriptions(byte[] audio, JsonNode request, ChunkSink sink) throws IOException {
+        requireAudioInput();
         relay(
                 eventConsumer ->
                         model.streamTranscriptions(audio, request.toString(), eventConsumer, sink.cancellation()),
                 sink);
+    }
+
+    /**
+     * Refuses a transcription on a model that does not hear, as llama.cpp's route does: a capability the server
+     * lacks ({@code 501}), not a failure of the request or of the server.
+     */
+    private void requireAudioInput() {
+        if (!model.getModelMeta().supportsAudio()) {
+            throw new UnsupportedOperationException("The current model does not support audio input.");
+        }
     }
 
     @Override

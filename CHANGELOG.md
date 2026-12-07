@@ -20,7 +20,8 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   (`JLLAMA_STATUS_ERROR`), what the route refuses an `InvalidRequestException`. It was reachable through the
   embedded server only. `OpenAiCompatServer` serves it as `POST /v1/audio/transcriptions` (a `multipart/form-data`
   body with the clip as `file`, read by the new `MultipartFormData`, which refuses a boundary longer than the 70
-  characters RFC 2046 allows: the delimiter search costs its length at every byte of the body). Streamed as upstream streams it
+  characters RFC 2046 allows: the delimiter search costs its length at every byte of the body; a model that does
+  not hear is answered `501`, as llama.cpp's route answers it). Streamed as upstream streams it
   (`"stream": true`): `LlamaModel.streamTranscriptions`, the C API's `jllama_transcriptions_stream_request`
   (received with `jllama_chat_completions_stream_receive`), `FfmLlamaModel.transcriptionsStream`, and the route
   answers server-sent `transcript.text.delta` events, `transcript.text.done` and `data: [DONE]`.
