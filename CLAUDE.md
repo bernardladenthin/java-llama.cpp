@@ -177,7 +177,9 @@ check and the merge step's completeness check read it (see "Natives jars").
 `llama/cmake/jllama-build-info.cmake`: `llama.cpp.commit` (the upstream commit actually fetched),
 `classifier` (derived from the directory, held to the `natives.csv` row by the merge step),
 `jllama.version` (the `<parent>` version of `llama/pom.xml`, or `-DJLLAMA_VERSION=`), `jllama.commit`
-(this repository's commit, `-dirty` with local changes, `GITHUB_SHA` as the fallback), `patches` (the
+(this repository's commit, `-dirty` with local changes, `GITHUB_SHA` as the fallback; a commit reconfigures the
+build since 2026-12-07 -- HEAD, the branch, packed-refs and the index are configure dependencies --, so it is not
+the value of the last configure, `configure_checks` case `build_info_follows_a_commit`), `patches` (the
 ids of `llama/patches/*.patch` in order) and `patches.sha256` (one hash over `<name> <sha256>\n` per
 patch, the lines the applier's stamp carries), `compiler`, `toolkit` (the vendor SDK a GPU module was
 built against, probed per backend) and `signed` (`no` until the signature step exists). A CycloneDX

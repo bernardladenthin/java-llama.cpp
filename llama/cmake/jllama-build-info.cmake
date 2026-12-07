@@ -181,6 +181,28 @@ function(jllama_git_commit out_var dir)
         set(head "${head}-dirty")
     endif()
     set(${out_var} "${head}" PARENT_SCOPE)
+    # The commit is read here, at configure time, and goes into jllama-build.txt and the record compiled into the
+    # library (TODO A12): a commit after the configure left both at the commit before it until the next configure
+    # (review of 2026-12-07). The files git writes on a commit -- HEAD, the branch it names, packed-refs, the index
+    # (also changed by `git add`) -- reconfigure the build. An edit that is not added leaves `-dirty` as it was read.
+    execute_process(COMMAND "${GIT_EXECUTABLE}" -c safe.directory=* -C "${dir}" symbolic-ref -q HEAD
+                    OUTPUT_VARIABLE branch_ref ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE)
+    set(git_path_args --git-path HEAD --git-path index --git-path packed-refs)
+    if(NOT branch_ref STREQUAL "")
+        list(APPEND git_path_args --git-path "${branch_ref}")
+    endif()
+    # --path-format needs git 2.31; an older git reconfigures on nothing, as before
+    execute_process(COMMAND "${GIT_EXECUTABLE}" -c safe.directory=* -C "${dir}" rev-parse --path-format=absolute
+                            ${git_path_args}
+                    OUTPUT_VARIABLE git_paths ERROR_QUIET RESULT_VARIABLE paths_rc OUTPUT_STRIP_TRAILING_WHITESPACE)
+    if(paths_rc EQUAL 0)
+        string(REPLACE "\n" ";" git_paths "${git_paths}")
+        foreach(git_path IN LISTS git_paths)
+            if(EXISTS "${git_path}")
+                set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${git_path}")
+            endif()
+        endforeach()
+    endif()
 endfunction()
 
 function(jllama_write_build_info)
