@@ -38,6 +38,8 @@ def cpu_entries():
             "net/ladenthin/llama/LlamaModel.class",
             "net/ladenthin/llama/android/MediaRetrieverVideoDecoder.class",
             "META-INF/third-party/llama-android/natives/llama.cpp/LICENSE",
+            # the core jar's one resource, the version ForeignBuildCheck compares the natives with (TODO AB9)
+            "net/ladenthin/llama/loader/jllama-version.properties",
         ]),
     }
     for abi in ("arm64-v8a", "x86_64"):
@@ -163,6 +165,7 @@ class ValidateAarTest(unittest.TestCase):
             "net/ladenthin/llama/LlamaModel.class",
             "net/ladenthin/llama/android/MediaRetrieverVideoDecoder.class",
             "META-INF/third-party/llama-android/natives/llama.cpp/LICENSE",
+            "net/ladenthin/llama/loader/jllama-version.properties",
             "previous-compilation-data.bin",
         ])
         self.assertIn("previous-compilation-data.bin", self.validate("llama-android", entries).stdout)
@@ -172,6 +175,31 @@ class ValidateAarTest(unittest.TestCase):
             "previous-compilation-data.bin",
         ])
         self.assertIn("previous-compilation-data.bin", self.validate("llama-android-opencl", entries).stdout)
+
+    def test_the_core_jars_version_resource_is_carried_and_no_other_resource(self):
+        # The CPU AAR's classes.jar is the classes jar, whose version resource ForeignBuildCheck reads (TODO AB9):
+        # the check refused it as a file that is no class, which failed every AAR build after it was added.
+        result = self.validate("llama-android", cpu_entries())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        entries = cpu_entries()
+        entries["classes.jar"] = classes_jar([
+            "net/ladenthin/llama/LlamaModel.class",
+            "net/ladenthin/llama/android/MediaRetrieverVideoDecoder.class",
+            "META-INF/third-party/llama-android/natives/llama.cpp/LICENSE",
+        ])
+        missing = self.validate("llama-android", entries)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("jllama-version.properties", missing.stdout)
+        entries["classes.jar"] = classes_jar([
+            "net/ladenthin/llama/LlamaModel.class",
+            "net/ladenthin/llama/android/MediaRetrieverVideoDecoder.class",
+            "META-INF/third-party/llama-android/natives/llama.cpp/LICENSE",
+            "net/ladenthin/llama/loader/jllama-version.properties",
+            "net/ladenthin/llama/loader/other.properties",
+        ])
+        other = self.validate("llama-android", entries)
+        self.assertNotEqual(other.returncode, 0)
+        self.assertIn("other.properties", other.stdout)
 
 
 if __name__ == "__main__":

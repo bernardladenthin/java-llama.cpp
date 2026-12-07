@@ -81,10 +81,18 @@ printf '%s\n' "$class_listing" | grep "META-INF/third-party/$flavor/natives/llam
 if printf '%s\n' "$class_listing" | grep -E "module-info\.class|net/ladenthin/llama/(Linux|Mac|Windows)/" > /dev/null; then
   echo "::error::$AAR classes.jar carries module-info or desktop native resources"; exit 1
 fi
-# Classes, directories and META-INF only: the core jar holds nothing else, and a build's own leftovers --
-# Gradle's previous-compilation-data.bin, which from(compileAndroidClasses) took with the classes (TODO A2) --
-# would otherwise ship in every app.
-stray="$(unzip -Z -1 "$classes" | grep -vE '(/|\.class)$' | grep -v '^META-INF/' || true)"
+# Classes, directories, META-INF and the core jar's own resources only: a build's own leftovers -- Gradle's
+# previous-compilation-data.bin, which from(compileAndroidClasses) took with the classes (TODO A2) -- would
+# otherwise ship in every app. The core jar carries one resource, the net.ladenthin:llama version
+# ForeignBuildCheck compares the natives with (TODO AB9); the CPU AAR's classes.jar is that jar, so it carries it.
+CORE_RESOURCES="net/ladenthin/llama/loader/jllama-version.properties"
+if [ "$flavor" = "llama-android" ]; then
+  for resource in $CORE_RESOURCES; do
+    printf '%s\n' "$class_listing" | grep "${resource}$" > /dev/null \
+      || { echo "::error::$AAR classes.jar lacks the core jar's resource $resource"; exit 1; }
+  done
+fi
+stray="$(unzip -Z -1 "$classes" | grep -vE '(/|\.class)$' | grep -v '^META-INF/' | grep -vxF "$CORE_RESOURCES" || true)"
 if [ -n "$stray" ]; then
   echo "::error::$AAR classes.jar carries files that are no classes: $(printf '%s' "$stray" | tr '\n' ' ')"; exit 1
 fi
