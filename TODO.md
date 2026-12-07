@@ -478,7 +478,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **AB7** not-exposed: RouterClient lacks `POST /models` (download), `DELETE /models`, `GET /models/sse`; the download-role worker is never run in a test.
 - [ ] **AB8** not-exposed: `/v1/audio/transcriptions` only through NativeServer (no C/JNI/FFM call, no OpenAiCompatServer route).
 - [ ] **AB9** not-exposed low: Java never calls `jllama_api_version`; `warnOnForeignBuild` compares only the llama.cpp tag (two jllama versions on one tag mix silently; on Android the only version source). (F9 is the FFM half.)
-- [ ] **AB10** test-gap: patches/0053's instance-role hunk unguarded (the guard starts router servers only). Add single-model server rounds.
 - [ ] **AB11** test-gap low: success paths of `jllama_tts_synthesize` / `_voice` / `_temperature` untested (only null refusals, test_c_api.cpp:7988-8005).
 - [ ] **AB12** test-gap low: `LlamaModel.chatCompleteAsync` / `chatCompleteTextAsync`, `FfmNativeServer.setWorkerCommand` untested.
 - [ ] **AB13** nit/API: tokenization always parses special tokens (jllama_engine.cpp:1887); upstream `/tokenize` takes `parse_special`. A host cannot tokenize untrusted text without control tokens.

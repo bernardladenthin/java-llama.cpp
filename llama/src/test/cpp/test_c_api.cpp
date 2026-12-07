@@ -9338,6 +9338,16 @@ TEST(CApiServer, StoppingAnEmbeddedServerLeavesAQuantizationOnAnotherThreadRunni
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK) << jllama_last_error();
     }
+    // and a server that runs its own model (the instance role, whose clean_up the patch changes too; TODO AB10)
+    const std::string served = write_tiny_llama_gguf("jllama-c-api-server-quantize-served");
+    const char *single[] = {"llama-server", "-m", served.c_str(), "-c", "64", "--host", "127.0.0.1", "--port", "0"};
+    for (int round = 0; round < 6; ++round) {
+        jllama_server *server = nullptr;
+        ASSERT_EQ(jllama_server_start(9, single, &server), JLLAMA_STATUS_OK) << jllama_last_error();
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK) << jllama_last_error();
+    }
+    std::remove(served.c_str());
     done.store(true);
     quantizer.join();
     EXPECT_GT(quantized.load(), 0);
