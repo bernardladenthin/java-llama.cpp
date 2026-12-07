@@ -1646,7 +1646,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   thread to the JVM and detached it in a thread-local destructor, which on Windows runs under the loader lock,
   where `DetachCurrentThread` runs Java code -- a deadlock waiting for anything else in the JVM that needs that
   lock. Every pause ends the worker (`--log-disable`, `--log-colors`, a flush). It now calls a hook
-  right before it ends (`patches/0100`, `common_log_set_worker_exit`), and the binding detaches there.
+  right before it ends (`patches/0100`, `common_log_set_worker_exit`), and the binding detaches there. The
+  thread a video decoder attaches (`jllama-video`, a request's own thread since `patches/0094`) is detached when
+  the stream it was attached for is closed, instead of when the thread ends; a thread that was a Java thread
+  already stays attached. `VideoDecoderIntegrationTest` checks that no `jllama-video` thread is left.
 - **Three kinds of undefined behaviour UndefinedBehaviorSanitizer found** (TODO ME4): the IQ3_S dot product of the
   x86 CPU backend shifted a 16-bit sign word with its top bit set by 16 as an `int` (`patches/0098`), and a
   grammar trigger of an unknown type was cast into the trigger enum before it was refused (`patches/0099`; the

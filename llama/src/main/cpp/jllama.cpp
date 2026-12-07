@@ -395,12 +395,14 @@ JNIEnv *get_jni_env_attaching(const char *thread_name = "jllama-log-worker") noe
 // common_log's worker calls this on its own thread right before it ends (patches/0100), after the last line
 // it delivered: the thread leaves the JVM here, in ordinary code, and the guard's destructor has nothing
 // left to do.
-void jni_detach_log_worker(void * /*user_data*/) noexcept {
+void jni_detach_this_thread() noexcept {
     if (t_jni_attachment.attached && g_vm != nullptr) {
         g_vm->DetachCurrentThread();
     }
     t_jni_attachment.attached = false;
 }
+
+void jni_detach_log_worker(void * /*user_data*/) noexcept { jni_detach_this_thread(); }
 
 // The Java logger in force: the BiConsumer's global reference and the format, handed to the C API as
 // the log callback's user data. common_log's swap (patches/0081) gives a line queued before setLogger to
@@ -715,8 +717,16 @@ struct jni_video_decoder {
 
 struct jni_video_stream {
     const jni_video_decoder *owner;
-    jobject stream; // global
+    jobject stream;        // global
+    bool detaches = false; // holds the attachment of the thread that opened it (opener)
+    std::thread::id opener;
 };
+
+// The streams open on this thread that hold the attachment their open made (jni_video_open). The last one closed on
+// it detaches the thread, in ordinary code: a thread of the library (an attached server's HTTP route) stayed attached
+// until it ended and left the JVM in a thread-local destructor, which on Windows runs under the loader lock (TODO
+// WN7). A thread the JVM owns, or one attached before, is never detached here.
+thread_local int t_video_streams_attached = 0;
 
 // True when a Java exception was pending; it is printed and cleared.
 bool jni_video_failed(JNIEnv *env) {
@@ -736,12 +746,27 @@ void jni_video_close_stream(JNIEnv *env, jni_video_stream *stream) {
     delete stream;
 }
 
+// Leaves the JVM when this thread's last stream that holds an attachment is gone.
+void jni_video_release_attachment(bool detaches) {
+    if (detaches && --t_video_streams_attached == 0) {
+        jni_detach_this_thread();
+    }
+}
+
 void *jni_video_open(void *user_data, const char * /*path*/, const unsigned char *data, size_t size,
                      jllama_video_info *info) {
     const auto *owner = static_cast<const jni_video_decoder *>(user_data);
+    const bool was_attached = t_jni_attachment.attached;
     JNIEnv *env = get_jni_env_attaching("jllama-video");
+    // the open attached this thread, or a stream open on it holds the attachment: the stream holds it too
+    const bool detaches =
+        env != nullptr && t_jni_attachment.attached && (!was_attached || t_video_streams_attached > 0);
+    if (detaches) {
+        ++t_video_streams_attached;
+    }
     // a Java array holds at most 2^31 - 1 bytes
     if (env == nullptr || data == nullptr || size > static_cast<size_t>(INT32_MAX)) {
+        jni_video_release_attachment(detaches);
         return nullptr;
     }
     if (env->PushLocalFrame(8) != JNI_OK) {
@@ -756,7 +781,7 @@ void *jni_video_open(void *user_data, const char * /*path*/, const unsigned char
         if (!jni_video_failed(env) && stream != nullptr) {
             jobject global = env->NewGlobalRef(stream);
             if (global != nullptr) {
-                result = new jni_video_stream{owner, global};
+                result = new jni_video_stream{owner, global, detaches, std::this_thread::get_id()};
                 // one getter at a time: a JNI call with an exception pending is undefined (CheckJNI,
                 // Android's included, aborts on it), so a getter that threw ends the questions
                 jint width = 0;
@@ -795,6 +820,9 @@ void *jni_video_open(void *user_data, const char * /*path*/, const unsigned char
     }
     jni_video_failed(env); // an allocation that failed
     env->PopLocalFrame(nullptr);
+    if (result == nullptr) {
+        jni_video_release_attachment(detaches);
+    }
     return result;
 }
 
@@ -841,20 +869,27 @@ bool jni_video_read_frame(void *state, unsigned char *rgb, unsigned int width, u
 
 void jni_video_close(void *state) {
     auto *stream = static_cast<jni_video_stream *>(state);
+    // a close on another thread than the open's leaves both threads as they are
+    const bool detaches = stream->detaches && stream->opener == std::this_thread::get_id();
     JNIEnv *env = get_jni_env_attaching("jllama-video");
     if (env == nullptr) {
         delete stream; // no JVM to release the reference in
         return;
     }
     jni_video_close_stream(env, stream);
+    jni_video_release_attachment(detaches);
 }
 
 // Called once by the C API when the model no longer uses the decoder (jllama_video_decoder::release).
 void jni_video_release(void *user_data) {
     auto *owner = static_cast<jni_video_decoder *>(user_data);
+    const bool was_attached = t_jni_attachment.attached;
     JNIEnv *env = get_jni_env_attaching("jllama-video");
     if (env != nullptr) {
         env->DeleteGlobalRef(owner->decoder);
+        if (!was_attached && t_video_streams_attached == 0) {
+            jni_detach_this_thread(); // attached for this call only
+        }
     }
     delete owner;
 }

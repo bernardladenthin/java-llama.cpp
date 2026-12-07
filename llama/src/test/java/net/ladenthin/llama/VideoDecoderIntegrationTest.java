@@ -400,7 +400,17 @@ public class VideoDecoderIntegrationTest {
             // an attached server reads the media on the thread of its HTTP route, a thread of the library,
             // which is attached to the JVM for that
             assertThat(RECORDER.threads, is(Collections.singletonList("jllama-video")));
+            // and leaves the JVM again when the video is closed, in ordinary code: it stayed attached until the
+            // server stopped and left in a thread-local destructor, which on Windows runs under the loader lock
+            // (TODO WN7)
+            assertThat(liveThreadsNamed("jllama-video"), is(0L));
         }
+    }
+
+    private static long liveThreadsNamed(String name) {
+        return Thread.getAllStackTraces().keySet().stream()
+                .filter(t -> name.equals(t.getName()))
+                .count();
     }
 
     private static void awaitHealthy(String base) throws Exception {
