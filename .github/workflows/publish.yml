@@ -2798,8 +2798,9 @@ jobs:
     # that keeps `caller` past its call block (a reference cycle in llama.cpp's jinja closures, one
     # context per render of such a template, recorded in TODO ME4; no real template does it).
     # UndefinedBehaviorSanitizer as well, without recovery, so a report ends the test: it found a signed
-    # shift overflow in the IQ3_S dot product (patches/0098) and a grammar trigger type cast into an
-    # enum no enumerator names (patches/0099). Alignment is not checked: ggml reads its quantized blocks
+    # shift overflow in the IQ3_S dot product (patches/0098), a grammar trigger type cast into an
+    # enum no enumerator names (patches/0099) and an int overflow of the n-gram lookup draft
+    # (patches/0073). Alignment is not checked: ggml reads its quantized blocks
     # through wider pointers at 2-byte offsets, which x86 allows (not counted).
     runs-on: ubuntu-latest
     env:

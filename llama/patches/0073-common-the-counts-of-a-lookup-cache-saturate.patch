@@ -7,12 +7,21 @@ written that way -- wrapped to a negative sum, and common_ngram_cache_save() ass
 positive (GGML_ASSERT(count > 0)): the process ended when the model was freed. The sum in
 common_ngram_cache_merge() and the increment in common_ngram_cache_update() saturate at INT32_MAX.
 
+The draft (try_draft) then multiplied such a count in int: count * 100 * static count, 100 * the largest
+count and the percentage times the sum overflow -- undefined behaviour, which UndefinedBehaviorSanitizer
+reported for a count of INT32_MAX ("2147483647 * 100 cannot be represented in type 'int'"); upstream
+reaches it without saturated counts too, a primary count of 1000 next to a static count of 30000 is past
+2^31 already. try_draft computes the counts, their products and the sum in int64_t.
+
 Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiNgramCache.ADynamicCacheWhoseCountsAreAtTheLimitIsSavedAgain
 (a death-test child: a run saves its cache, every count is set to INT32_MAX, the same run again frees
-the model and saves; an abort without the patch, every count positive with it).
+the model and saves; an abort without the patch, every count positive with it), which also drafts with the
+saturated counts: UndefinedBehaviorSanitizer in test-cpp-linux-x86_64-asan aborts it without the try_draft
+hunk (measured).
 
 Drop-check on every bump: read common_ngram_cache_merge() and common_ngram_cache_update() in
-common/ngram-cache.cpp -- once neither can wrap a count, drop the patch and keep the test.
+common/ngram-cache.cpp -- once neither can wrap a count and try_draft multiplies in more than 32 bits, drop
+the patch and keep the test.
 
 diff --git a/common/ngram-cache.cpp b/common/ngram-cache.cpp
 --- a/common/ngram-cache.cpp
@@ -27,7 +36,42 @@ diff --git a/common/ngram-cache.cpp b/common/ngram-cache.cpp
                      token_count_it->second++;
                  }
              }
-@@ -304,7 +305,11 @@
+@@ -111,9 +112,11 @@
+         }
+         const common_ngram_cache_part & part_primary = part_primary_it->second;
+ 
+-        int max_count_primary = 0;
+-        int max_count_static  = 0;
+-        int sum_count_primary = 0;
++        // [jllama] 64 bits: a count times a hundred times a static count, and the sum of the counts, overflow an int
++        // long before a count does (1000 * 100 * 30000 already), and a count may be INT32_MAX (it saturates)
++        int64_t max_count_primary = 0;
++        int64_t max_count_static  = 0;
++        int64_t sum_count_primary = 0;
+         llama_token max_token = LLAMA_TOKEN_NULL;
+ 
+         for (std::pair<llama_token, int> token_count_primary : part_primary) {
+@@ -121,8 +124,8 @@
+ 
+             common_ngram_cache_part::const_iterator token_count_static_it = part_static.find(token);
+ 
+-            const int32_t count_primary = token_count_primary.second;
+-            const int32_t count_static  = token_count_static_it != part_static.end() ? 100*token_count_static_it->second : 1;
++            const int64_t count_primary = token_count_primary.second;
++            const int64_t count_static  = token_count_static_it != part_static.end() ? 100*(int64_t) token_count_static_it->second : 1;
+ 
+             if (count_primary*count_static > max_count_primary*max_count_static) {
+                 max_token         = token;
+@@ -135,7 +138,7 @@
+         if (sum_count_primary < min_sample_size[i]) {
+             continue;
+         }
+-        if (100*max_count_primary < min_percent[i]*sum_count_primary) {
++        if (100*max_count_primary < (int64_t) min_percent[i]*sum_count_primary) {
+             continue;;
+         }
+         drafted_token = max_token;
+@@ -304,7 +307,11 @@
                  continue;
              }
  

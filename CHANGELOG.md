@@ -1638,10 +1638,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 
 ### Fixed
 
-- **Two kinds of undefined behaviour UndefinedBehaviorSanitizer found** (TODO ME4): the IQ3_S dot product of the
+- **Three kinds of undefined behaviour UndefinedBehaviorSanitizer found** (TODO ME4): the IQ3_S dot product of the
   x86 CPU backend shifted a 16-bit sign word with its top bit set by 16 as an `int` (`patches/0098`), and a
   grammar trigger of an unknown type was cast into the trigger enum before it was refused (`patches/0099`; the
-  request is still an invalid request). The sanitizer job builds with UndefinedBehaviorSanitizer too since.
+  request is still an invalid request), and the n-gram lookup draft multiplied the counts of its cache in `int`,
+  which overflowed for a saturated count and, upstream too, for large static caches (`patches/0073`). The sanitizer
+  job builds with UndefinedBehaviorSanitizer too since.
 - **A router's download worker ends its download when its host stops it** (TODO N11, `patches/0079`): the worker
   -- a process of its own in the download role, a JVM worker's `NativeServer` -- installed no shutdown handler, so
   `NativeServer.close()` on SIGTERM or `jllama_server_stop` waited for the whole file; only the router's exit command
