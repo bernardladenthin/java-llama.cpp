@@ -14538,10 +14538,18 @@ TEST_F(CApi, FinetuneTrainsTheRandomModelAndRefusesABadConfig) {
     EXPECT_EQ(jllama_finetune("{not json"), JLLAMA_STATUS_INVALID_ARGUMENT);
     EXPECT_NE(std::string(jllama_last_error()).find("invalid training config"), std::string::npos);
     EXPECT_EQ(jllama_finetune(nullptr), JLLAMA_STATUS_INVALID_ARGUMENT);
-    EXPECT_EQ(jllama_finetune(R"({"model_path":"/nonexistent.gguf","training_text":"abc","output_path":"/dev/null"})"),
-              JLLAMA_STATUS_ERROR);
-
+    // The output is a writable path, so that the refusal is the model's on every platform ("/dev/null" is a
+    // directory that does not exist on Windows, which refused the output instead).
     const std::string out = path_ + ".finetuned.gguf";
+    std::error_code ec;
+    std::filesystem::remove(out, ec);
+    const json missing_model = {
+        {"model_path", path_ + ".nonexistent.gguf"}, {"training_text", "abc"}, {"output_path", out}};
+    EXPECT_EQ(jllama_finetune(missing_model.dump().c_str()), JLLAMA_STATUS_ERROR);
+    EXPECT_NE(std::string(jllama_last_error()).find("failed to load model for training: "), std::string::npos)
+        << jllama_last_error();
+    EXPECT_FALSE(std::filesystem::exists(out));
+
     std::string corpus;
     for (int i = 0; i < 16; ++i) {
         corpus += "the quick brown fox jumps over the lazy dog. ";
@@ -14550,7 +14558,6 @@ TEST_F(CApi, FinetuneTrainsTheRandomModelAndRefusesABadConfig) {
                          {"epochs", 1},         {"learning_rate", 1e-4},   {"n_ctx", 64},
                          {"n_gpu_layers", 0},   {"val_split", 0.0}};
     ASSERT_EQ(jllama_finetune(config.dump().c_str()), JLLAMA_STATUS_OK) << jllama_last_error();
-    std::error_code ec;
     EXPECT_GT(std::filesystem::file_size(out, ec), 0u);
     std::filesystem::remove(out, ec);
 }

@@ -118,6 +118,12 @@ function New-NativesDirectory([string]$Dir, [string]$Out) {
     return (Resolve-Path $libDir).Path
 }
 
+# Start-Process joins -ArgumentList with spaces and quotes none of it, so every argument that can hold
+# a space (a path) is quoted here. None of them ends in a backslash, which would escape the quote.
+function ConvertTo-QuotedArgument([string]$Value) {
+    return '"' + $Value + '"'
+}
+
 function Dump-ServerLogs([string[]]$Logs) {
     foreach ($log in $Logs) {
         if (Test-Path $log) {
@@ -194,7 +200,7 @@ $httpsModelUrl = ($httpsModelUrl -split ',')[3]  # filename,feature,sha256,url
 # ---- Round 1: plain HTTP, the cached model -------------------------------------------------------
 $proc = Start-Process java -PassThru -NoNewWindow `
     -RedirectStandardOutput server-out.log -RedirectStandardError server-err.log `
-    -ArgumentList '-cp', "`"$cp`"", $Main, '-m', $Model, '--host', '127.0.0.1', '--port', "$Port", '--chat-template', 'chatml'
+    -ArgumentList '-cp', (ConvertTo-QuotedArgument $cp), $Main, '-m', (ConvertTo-QuotedArgument $Model), '--host', '127.0.0.1', '--port', "$Port", '--chat-template', 'chatml'
 try {
     Wait-Healthy $proc "http://127.0.0.1:$Port" @('server-out.log', 'server-err.log')
     Write-Host "health OK"
@@ -235,7 +241,7 @@ New-Item -ItemType Directory -Path $env:LLAMA_CACHE | Out-Null
 # -m names where the download lands; with --model-url alone the server starts in ROUTER mode.
 $proc = Start-Process java -PassThru -NoNewWindow `
     -RedirectStandardOutput server-tls-out.log -RedirectStandardError server-tls-err.log `
-    -ArgumentList '-cp', "`"$cp`"", $Main, '-m', (Join-Path $env:LLAMA_CACHE $HttpsModelName), '--model-url', $httpsModelUrl, `
+    -ArgumentList '-cp', (ConvertTo-QuotedArgument $cp), $Main, '-m', (ConvertTo-QuotedArgument (Join-Path $env:LLAMA_CACHE $HttpsModelName)), '--model-url', $httpsModelUrl, `
         '--host', '127.0.0.1', '--port', "$TlsPort", `
         '--chat-template', 'chatml', '--ssl-key-file', 'tls-key.pem', '--ssl-cert-file', 'tls-cert.pem'
 try {
@@ -273,7 +279,7 @@ if (-not (Select-String -Path (Join-Path $nativesDir 'jllama-build.txt') -Patter
 $cpNoNatives = Get-ClasspathWithoutNatives $SetDir
 $proc = Start-Process java -PassThru -NoNewWindow `
     -RedirectStandardOutput server-dir-out.log -RedirectStandardError server-dir-err.log `
-    -ArgumentList '-cp', "`"$cpNoNatives`"", "-Dnet.ladenthin.llama.lib.path=$nativesDir", $Main, '-m', $Model, `
+    -ArgumentList '-cp', (ConvertTo-QuotedArgument $cpNoNatives), (ConvertTo-QuotedArgument "-Dnet.ladenthin.llama.lib.path=$nativesDir"), $Main, '-m', (ConvertTo-QuotedArgument $Model), `
         '--host', '127.0.0.1', '--port', "$DirPort", '--chat-template', 'chatml'
 try {
     Wait-Healthy $proc "http://127.0.0.1:$DirPort" @('server-dir-out.log', 'server-dir-err.log')

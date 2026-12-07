@@ -1577,6 +1577,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A MinGW build exports the C API** (TODO WN9): `jllama_api.h` marked `jllama_*` with a visibility
+  attribute under MinGW, which a PE DLL ignores; GNU ld exports every symbol only while none is marked, and
+  the JNI entry points are (`JNIEXPORT`), so such a `jllama.dll` exported `Java_*` alone. MinGW takes
+  `dllexport` / `dllimport` now like the other Windows toolchains (measured with `x86_64-w64-mingw32-gcc`:
+  the export table had no `jllama_*` before and has it now). The PowerShell smoke quotes its path
+  arguments, which `Start-Process` passes on unquoted.
 - **s390x: wire audio and base64 embeddings are little-endian** (`patches/0090`, TODO X2-2): llama.cpp's
   server wrote base64 embeddings, PCM16 (realtime audio, `/tts` `pcm16`), `/tts` float32 `pcm` and mtmd's WAV
   output (header and samples) in host order and read realtime PCM16 input the same way, so the s390x jar

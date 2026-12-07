@@ -46,7 +46,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#if defined(_WIN32) && !defined(__MINGW32__)
+/* On Windows every toolchain exports by dllexport, MinGW included: GNU ld exports every symbol
+ * only while none is marked, and the JNI entry points are (JNIEXPORT), so a visibility attribute
+ * left the C API unexported there. */
+#if defined(_WIN32)
 #if defined(JLLAMA_BUILD)
 #define JLLAMA_API __declspec(dllexport)
 #else
