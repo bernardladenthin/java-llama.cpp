@@ -20939,6 +20939,51 @@ TEST_F(CApiStructured, AResponseFormatConstrainsTheAnswerInBothSpellingsOfTheSch
     EXPECT_TRUE(is_yes_or_no(chat_content(model_, YES_NO_TOP_LEVEL)));
 }
 
+TEST_F(CApiStructured, AJsonObjectAnswerIsAnObjectASchemaNextToAGrammarIsRefusedAndAStreamHoldsTheSchema) {
+    // Coverage (TODO CT8): response_format json_object holds the answer to a JSON object (a bias on "}" lets the
+    // random model close it within the limit); json_schema next to a grammar on the chat path is the caller's
+    // fault ("Cannot use both json_schema and grammar"), and the model answers the next request; a streamed
+    // answer is held to the schema like the blocking one.
+    Owned object;
+    const std::string object_request =
+        R"({"messages":[{"role":"user","content":"Answer."}],"temperature":0,"max_tokens":64,"cache_prompt":false,)"
+        R"("response_format":{"type":"json_object"},"logit_bias":[["}",8]]})";
+    ASSERT_EQ(jllama_chat_completions(model_, object_request.c_str(), &object.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const json choice = json::parse(object.str()).at("choices").at(0);
+    ASSERT_EQ(choice.value("finish_reason", std::string()), "stop") << choice.dump();
+    const json content = json::parse(choice.at("message").at("content").get<std::string>());
+    EXPECT_TRUE(content.is_object()) << content.dump();
+
+    Owned refused;
+    const std::string both = std::string(R"({"messages":[{"role":"user","content":"Answer."}],"max_tokens":8,)") +
+                             R"("json_schema":{"enum":["yes","no"]},"grammar":"root ::= \"a\""})";
+    EXPECT_EQ(jllama_chat_completions(model_, both.c_str(), &refused.s), JLLAMA_STATUS_INVALID_REQUEST);
+    EXPECT_NE(std::string(jllama_last_error()).find("Cannot use both json_schema and grammar"), std::string::npos)
+        << jllama_last_error();
+    EXPECT_TRUE(is_yes_or_no(chat_content(model_, YES_NO_NESTED)));
+
+    int task = -1;
+    const std::string streamed = std::string(R"({"messages":[{"role":"user","content":"Answer."}],"temperature":0,)") +
+                                 R"("max_tokens":24,"cache_prompt":false)" + YES_NO_NESTED + "}";
+    ASSERT_EQ(jllama_chat_completions_stream_request(model_, streamed.c_str(), &task), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    std::string text;
+    for (bool stop = false; !stop;) {
+        Owned envelope;
+        ASSERT_EQ(jllama_chat_completions_stream_receive(model_, task, &envelope.s, &stop), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        const json parsed = json::parse(envelope.str());
+        for (const json &chunk : parsed.at("data")) {
+            const json &delta = chunk.at("choices").at(0).value("delta", json::object());
+            if (delta.contains("content") && delta.at("content").is_string()) {
+                text += delta.at("content").get<std::string>();
+            }
+        }
+    }
+    EXPECT_TRUE(is_yes_or_no(text)) << text;
+}
+
 TEST_F(CApiStructured, AResponseFormatNextToToolsIsRefused) {
     // b12853 (#31862): a response_format or json_schema next to tools the model may call is refused, as
     // a custom grammar next to them already was -- "only a few models natively support response_format
