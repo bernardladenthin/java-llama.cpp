@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**79 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**80 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -101,6 +101,7 @@ match a binary to this page.
 | 0089 | [`0089-server-a-models-sse-stream-can-pause-after-every-chunk-for-tests.patch`](#0089-server-a-models-sse-stream-can-pause-after-every-chunk-for-testspatch) | server : a /models/sse stream can pause after every chunk, for tests | 2 | 4 |
 | 0090 | [`0090-server-wire-audio-and-base64-embeddings-are-little-endian-on-every-host.patch`](#0090-server-wire-audio-and-base64-embeddings-are-little-endian-on-every-hostpatch) | server : wire audio and base64 embeddings are little-endian on every host | 5 | 8 |
 | 0091 | [`0091-common-a-tuple-honours-minitems-and-maxitems.patch`](#0091-common-a-tuple-honours-minitems-and-maxitemspatch) | common : a tuple honours minItems and maxItems | 1 | 1 |
+| 0092 | [`0092-ggml-cpu-the-wkv7-kernel-takes-a-head-of-any-width.patch`](#0092-ggml-cpu-the-wkv7-kernel-takes-a-head-of-any-widthpatch) | ggml-cpu : the WKV7 kernel takes a head of any width | 1 | 3 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -3288,4 +3289,30 @@ refused).
 
 Drop-check: read the tuple branch of build_array in common/json-schema.cpp -- once it reads minItems and
 maxItems, drop the patch.
+```
+
+## 0092-ggml-cpu-the-wkv7-kernel-takes-a-head-of-any-width.patch
+
+**Files (1):** `ggml/src/ggml-cpu/ops.cpp`
+
+The patch's own header, verbatim:
+
+```text
+ggml-cpu : the WKV7 kernel takes a head of any width
+
+The SIMD path of ggml_compute_forward_rwkv_wkv7_f32 (ggml/src/ggml-cpu/ops.cpp) stepped through a head in
+blocks of GGML_F32_STEP floats (32 with AVX2, 64 with AVX-512, 16 with NEON) while the block's start was
+below the head's width, so a head that is no multiple of the block read the next heads' values into its sum
+and wrote its state into the next heads' rows and, for the last head, past the op's output; the scalar
+loop meant for the rest ("There shouldn't be left-overs though") was never reached. Every real RWKV7 has
+heads of 64, which no step leaves a rest of; a GGUF with another wkv.head_size computed other numbers and
+corrupted the heap -- measured with valgrind at a head of 8, a SIGSEGV in llm_graph_result::reset() once
+a prompt spans several ubatches. Both loops take whole blocks only now, and the rest goes through the
+scalar loops (the sum gets one of its own); a head of a whole number of blocks is computed as before.
+
+Guard: Widths/Wkv7.TheOpComputesTheRuleForEveryWidthOfAHead (test_wkv7.cpp: heads of 8, 24, 40 and 64
+held to the rule computed in double; 8, 24 and 40 red without the patch on an AVX2 host).
+
+Drop-check: read the SIMD loops of ggml_compute_forward_rwkv_wkv7_f32 -- once they stop at the last whole
+block and take the rest scalar, drop the patch.
 ```

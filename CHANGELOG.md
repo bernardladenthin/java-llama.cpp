@@ -1588,6 +1588,7 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **RWKV7 with heads of another width than 64 is computed right and no longer corrupts the heap** (`patches/0092`, TODO UP8): the SIMD path of the CPU kernel of RWKV7's WKV stepped through a head in blocks of `GGML_F32_STEP` floats (32 with AVX2, 64 with AVX-512, 16 with NEON) without a rest, so a GGUF whose `wkv.head_size` is no multiple of the block computed other heads' values into each head and wrote past the op's output -- measured with valgrind at a head of 8, a crash once a prompt spans several ubatches. Every real RWKV7 has heads of 64 and is computed as before. Found by the generator's first RWKV7 model; held by `Widths/Wkv7.TheOpComputesTheRuleForEveryWidthOfAHead` (heads of 8, 24, 40 and 64 against the rule computed in double).
 - **A JSON schema's tuple honours minItems and maxItems** (`patches/0091`, TODO M9): the converter wrote a
   tuple (`prefixItems`, or an array of `items`) at its length whatever the counts said, so a `maxItems` below
   the length let the model write more items than the schema allows. It keeps the first items now; a

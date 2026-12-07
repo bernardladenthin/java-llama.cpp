@@ -455,8 +455,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 
 #### UP -- After the b12844 bump: the upstream delta b12723..b12844 (agent "upstream delta")
 
-- [ ] **UP7** test-gap (RWKV7 done 2026-12-07: `tiny_model_spec::rwkv7()` and `CApiRwkv7` -- cached prompt and restored slot, one batch against `-ub 1`, two slots at once; the last two red with the token-shift store zeroed; left: RWKV6, which the generator does not write): RWKV6/7 state reads rewritten (#30139) and a new graph-reuse condition.
-- [ ] **UP8** bug (crafted file): the CPU kernel of RWKV7's WKV (`ggml_compute_forward_rwkv_wkv7_f32`, SIMD path) steps through a head in blocks of `GGML_F32_STEP` floats (32 with AVX2, 64 with AVX-512, 16 with NEON) without a remainder, so a GGUF whose `wkv.head_size` is no multiple of it computes other heads' values into each head and writes past the op's output into the compute buffer -- measured with valgrind at a head of 8 (the generator's first RWKV7), heap corruption and a SIGSEGV in `llm_graph_result::reset()` once the prompt spans several ubatches. Every real RWKV7 has 64. WKV6 and GLA handle the remainder. Fix the kernel's tails (or refuse the head size at load) with a reference test of the op.
+- [ ] **UP7** test-gap (RWKV7 done 2026-12-07: `tiny_model_spec::rwkv7()` and `CApiRwkv7` -- cached prompt and restored slot, one batch against `-ub 1`, two slots at once; the last two red with the token-shift store zeroed; left: RWKV6, which the generator does not write; the RWKV7 kernel defect the first generator model found is patches/0092): RWKV6/7 state reads rewritten (#30139) and a new graph-reuse condition.
 
 #### DL -- After the b12844 bump: java-llama.cpp's delta since ff107aaa (agent "branch delta")
 

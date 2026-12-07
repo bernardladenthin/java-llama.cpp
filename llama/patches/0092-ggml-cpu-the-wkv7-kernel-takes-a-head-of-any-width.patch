@@ -1,0 +1,60 @@
+ggml-cpu : the WKV7 kernel takes a head of any width
+
+The SIMD path of ggml_compute_forward_rwkv_wkv7_f32 (ggml/src/ggml-cpu/ops.cpp) stepped through a head in
+blocks of GGML_F32_STEP floats (32 with AVX2, 64 with AVX-512, 16 with NEON) while the block's start was
+below the head's width, so a head that is no multiple of the block read the next heads' values into its sum
+and wrote its state into the next heads' rows and, for the last head, past the op's output; the scalar
+loop meant for the rest ("There shouldn't be left-overs though") was never reached. Every real RWKV7 has
+heads of 64, which no step leaves a rest of; a GGUF with another wkv.head_size computed other numbers and
+corrupted the heap -- measured with valgrind at a head of 8, a SIGSEGV in llm_graph_result::reset() once
+a prompt spans several ubatches. Both loops take whole blocks only now, and the rest goes through the
+scalar loops (the sum gets one of its own); a head of a whole number of blocks is computed as before.
+
+Guard: Widths/Wkv7.TheOpComputesTheRuleForEveryWidthOfAHead (test_wkv7.cpp: heads of 8, 24, 40 and 64
+held to the rule computed in double; 8, 24 and 40 red without the patch on an AVX2 host).
+
+Drop-check: read the SIMD loops of ggml_compute_forward_rwkv_wkv7_f32 -- once they stop at the last whole
+block and take the rest scalar, drop the patch.
+
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index d960e94c4..b05f4bb45 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -12051,7 +12051,9 @@ static void ggml_compute_forward_rwkv_wkv7_f32(
+                             GGML_F32_VEC sum[GGML_F32_ARR] = { GGML_F32_VEC_ZERO };
+                             GGML_F32_VEC ax[GGML_F32_ARR];
+                             GGML_F32_VEC ay[GGML_F32_ARR];
+-                            for (int64_t j = 0; j < head_size; j += GGML_F32_STEP) {
++                            int64_t j = 0;
++                            // whole blocks only: a head that is no multiple of the block takes the rest below
++                            for (; j + GGML_F32_STEP <= head_size; j += GGML_F32_STEP) {
+                                 for (int64_t kk = 0; kk < GGML_F32_ARR; kk++) {
+                                     ax[kk] = GGML_F32_VEC_LOAD(&a[t_h_offset + j + kk * GGML_F32_EPR]);
+                                     ay[kk] = GGML_F32_VEC_LOAD(&state_prev[h_2d_i_offset + j + kk * GGML_F32_EPR]);
+@@ -12059,13 +12061,16 @@ static void ggml_compute_forward_rwkv_wkv7_f32(
+                                 }
+                             }
+                             GGML_F32_VEC_REDUCE(sa, sum);
++                            for (; j < head_size; j++) {
++                                sa += a[t_h_offset + j] * state_prev[h_2d_i_offset + j];
++                            }
+                         }
+ 
+                         GGML_F32_VEC sa_vec = GGML_F32_VEC_SET1(sa);
+ 
+                         int64_t j = 0;
+                         GGML_F32_VEC result_vec[GGML_F32_ARR] = { GGML_F32_VEC_ZERO };
+-                        for (; j < head_size; j += GGML_F32_STEP) {
++                        for (; j + GGML_F32_STEP <= head_size; j += GGML_F32_STEP) {
+                             for (int64_t kk = 0; kk < GGML_F32_ARR; kk++) {
+                                 int64_t t_h_j_offset = t_h_offset + j + kk * GGML_F32_EPR;
+                                 int64_t h_2d_i_j_offset = h_2d_i_offset + j + kk * GGML_F32_EPR;
+@@ -12088,7 +12093,7 @@ static void ggml_compute_forward_rwkv_wkv7_f32(
+                         }
+                         GGML_F32_VEC_REDUCE(dst_data[t_h_i_offset], result_vec);
+ 
+-                        // There shouldn't be left-overs though.
++                        // the rest of a head that is no multiple of the block
+                         for (; j < head_size; j++) {
+                             int64_t t_h_j_offset = t_h_offset + j;
+                             int64_t h_2d_i_j_offset = h_2d_i_offset + j;
