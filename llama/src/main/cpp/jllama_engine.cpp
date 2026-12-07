@@ -2273,8 +2273,8 @@ std::string embeddings(jllama_context *jctx, const std::string &body_text, bool 
                 }
                 input.media_prompt = json{{"prompt", entry.at("prompt_string")}};
             } else {
-                input.tokens = tokenize_input_subprompt(jctx->vocab, nullptr, entry, true, true,
-                                                        mtmd_helper_init_opt_default());
+                input.tokens =
+                    tokenize_input_subprompt(jctx->vocab, nullptr, entry, true, true, mtmd_helper_init_opt_default());
             }
             return input;
         };
