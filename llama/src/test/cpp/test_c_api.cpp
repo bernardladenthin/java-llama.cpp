@@ -23745,6 +23745,143 @@ TEST(CApiQwen3TtsClone, AReferenceThatIsNoAudioIsRefusedWithoutStartingADecoder)
 }
 #endif
 
+#ifndef _WIN32
+namespace {
+
+// The generated Qwen3-TTS pair with its speaker encoder, loaded as a model, and llama-server's frontend
+// attached to it: upstream's own /tts route, which NativeServer serves.
+struct AttachedTtsServer {
+    std::string backbone;
+    std::string mmproj;
+    jllama_model *model = nullptr;
+    jllama_server *server = nullptr;
+    int port = 0;
+
+    explicit AttachedTtsServer(const std::string &prefix) {
+        backbone = jllama_test::write_tiny_qwen3tts_gguf(prefix);
+        mmproj = jllama_test::write_tiny_qwen3tts_mmproj_gguf(prefix + "-mmproj", true);
+        model = load_tiny(backbone, {"--mmproj", mmproj, "-c", "512"});
+        if (model == nullptr) {
+            return;
+        }
+        httplib::Server probe;
+        port = probe.bind_to_any_port("127.0.0.1");
+        std::thread probe_listener([&probe]() { probe.listen_after_bind(); });
+        probe.wait_until_ready();
+        probe.stop();
+        probe_listener.join();
+        const std::string port_text = std::to_string(port);
+        const char *argv[] = {"llama-server", "--host", "127.0.0.1", "--port", port_text.c_str()};
+        if (jllama_server_start_attached(model, 5, argv, &server) != JLLAMA_STATUS_OK) {
+            server = nullptr;
+        }
+    }
+
+    AttachedTtsServer(const AttachedTtsServer &) = delete;
+    AttachedTtsServer &operator=(const AttachedTtsServer &) = delete;
+
+    ~AttachedTtsServer() {
+        if (server != nullptr) {
+            jllama_server_stop(server);
+        }
+        if (model != nullptr) {
+            jllama_model_free(model);
+        }
+        for (const std::string &p : {backbone, mmproj}) {
+            std::remove(p.c_str());
+        }
+    }
+
+    // POST /tts with the given reference as speaker_ref_b64.
+    httplib::Result speak_with(const std::vector<uint8_t> &reference) const {
+        httplib::Client client("127.0.0.1", port);
+        client.set_read_timeout(std::chrono::seconds(60));
+        for (int i = 0; i < 100; i++) {
+            const auto health = client.Get("/health");
+            if (health && health->status == 200) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        const json body = {{"input", "hello"}, {"n_predict", 10}, {"speaker_ref_b64", base64_of(reference)}};
+        return client.Post("/tts", body.dump(), "application/json");
+    }
+};
+
+} // namespace
+
+// The same for upstream's /tts route (TODO MM11): it handed speaker_ref_b64 to mtmd's helper as it came, so
+// bytes an HTTP client chose that are no WAV, MP3 or FLAC started ffmpeg and ffprobe on the server's machine
+// (patches/0087 refuses them first, as the engine does). Fake programs first on PATH leave a marker when
+// they run.
+TEST(CApiQwen3TtsCloneServer, AReferenceThatIsNoAudioIsRefusedWithoutStartingADecoder) {
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / ("jllama-fake-ffmpeg-tts-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir);
+    const std::filesystem::path marker = dir / "ran";
+    for (const char *tool : {"ffmpeg", "ffprobe"}) {
+        const std::filesystem::path script = dir / tool;
+        write_bytes(script.string(), "#!/bin/sh\ntouch '" + marker.string() + "'\nexit 1\n");
+        std::filesystem::permissions(script, std::filesystem::perms::owner_all);
+    }
+    const char *old_path = std::getenv("PATH");
+    const std::string saved = old_path != nullptr ? old_path : "";
+    setenv("PATH", (dir.string() + ":" + saved).c_str(), 1);
+    {
+        AttachedTtsServer tts("jllama-qwen3tts-server-text");
+        ASSERT_NE(tts.model, nullptr) << jllama_last_error();
+        ASSERT_NE(tts.server, nullptr) << jllama_last_error();
+        const std::string text = "this is a text and no audio at all, and no picture either";
+        const auto answer = tts.speak_with(std::vector<uint8_t>(text.begin(), text.end()));
+        ASSERT_TRUE(answer) << httplib::to_string(answer.error());
+        EXPECT_EQ(answer->status, 400) << answer->body;
+        EXPECT_NE(answer->body.find("no audio"), std::string::npos) << answer->body;
+        EXPECT_FALSE(std::filesystem::exists(marker)) << "ffmpeg or ffprobe ran on the reference";
+        // a reference that is audio is still taken
+        std::vector<float> tone(16000);
+        for (size_t i = 0; i < tone.size(); ++i) {
+            tone[i] = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 16000.0f);
+        }
+        const auto clip = tts.speak_with(jllama_tts::pcm_to_wav16_bytes(tone, 16000));
+        ASSERT_TRUE(clip) << httplib::to_string(clip.error());
+        EXPECT_EQ(clip->status, 200) << clip->body;
+    }
+    setenv("PATH", saved.c_str(), 1);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+#endif
+
+#if defined(__linux__)
+// A video as the reference of upstream's /tts route (TODO MM11): mtmd's helper decoded it with ffmpeg and
+// handed back the decoder next to the first frame, which the route dropped -- a running ffmpeg child, its
+// pipes and a feeder thread stayed for good, one per request.
+TEST(CApiQwen3TtsCloneServer, AVideoAsTheSpeakerReferenceIsRefusedAndLeavesNoDecoderRunning) {
+    if (!ffmpeg_is_installed()) {
+        if (std::getenv("JLLAMA_REQUIRE_FFMPEG") != nullptr) {
+            FAIL() << "JLLAMA_REQUIRE_FFMPEG is set, and ffmpeg / ffprobe are not on PATH";
+        }
+        GTEST_SKIP() << "ffmpeg / ffprobe are not on PATH";
+    }
+    const std::vector<uint8_t> clip = ffmpeg_test_clip(2, 4);
+    ASSERT_FALSE(clip.empty());
+    AttachedTtsServer tts("jllama-qwen3tts-server-video");
+    ASSERT_NE(tts.model, nullptr) << jllama_last_error();
+    ASSERT_NE(tts.server, nullptr) << jllama_last_error();
+    const int before = child_processes();
+    for (int i = 0; i < 3; ++i) {
+        const auto answer = tts.speak_with(clip);
+        ASSERT_TRUE(answer) << httplib::to_string(answer.error());
+        EXPECT_EQ(answer->status, 400) << answer->body;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (child_processes() > before && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    EXPECT_EQ(child_processes(), before) << "a video reference left its decoder running";
+}
+#endif
+
 TEST(CApiTtsLoad, ABackboneWhoseChatTemplateDoesNotParseFailsTheLoadByNameAndLeaksNothing) {
     // common_chat_templates_init throws on a template it cannot parse (and rethrows it sliced, as
     // std::exception), after the backbone, its context and the projector were loaded: the engine, a raw

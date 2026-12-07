@@ -1571,6 +1571,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **NativeServer's `/tts` takes only audio as the speaker reference** (`patches/0087`, TODO MM11):
+  upstream's route handed `speaker_ref` / `speaker_ref_b64` to mtmd's helper as it came, which reads what is
+  no WAV, MP3 or FLAC as an image and then as a video -- bytes an HTTP client chose started `ffmpeg` and
+  `ffprobe` on the server's machine, and a video left its decoder running (a ffmpeg child, pipes and a
+  thread per request) while the request failed with a 500. Such a reference is refused with 400 before the
+  helper reads it (`CApiQwen3TtsCloneServer`, both red before).
 - **The proc-address lookups of the RPC and CPU backends hold the registry lock** (TODO CC2):
   `rpc_proc<>` (the RPC server's serve, stop and listening check, every `--rpc` registration) and the MoE
   switch's `cpu_proc<>` read ggml's list of backend regs, which an RPC registration on another thread

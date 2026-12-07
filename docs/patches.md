@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**74 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**75 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -96,6 +96,7 @@ match a binary to this page.
 | 0084 | [`0084-server-an-attached-servers-props-describe-its-own-frontend.patch`](#0084-server-an-attached-servers-props-describe-its-own-frontendpatch) | server : an attached server's props describe its own frontend | 1 | 2 |
 | 0085 | [`0085-server-the-media-of-a-content-array-can-be-loaded-by-an-embedding-host.patch`](#0085-server-the-media-of-a-content-array-can-be-loaded-by-an-embedding-hostpatch) | server : the media of a content array can be loaded by an embedding host | 2 | 2 |
 | 0086 | [`0086-server-a-cli-task-is-tokenized-once-also-when-it-waits-for-a-slot.patch`](#0086-server-a-cli-task-is-tokenized-once-also-when-it-waits-for-a-slotpatch) | server : a CLI task is tokenized once, also when it waits for a slot | 1 | 1 |
+| 0087 | [`0087-server-a-tts-speaker-reference-is-audio-and-leaves-no-decoder-behind.patch`](#0087-server-a-tts-speaker-reference-is-audio-and-leaves-no-decoder-behindpatch) | server : a /tts speaker reference is audio and leaves no decoder behind | 1 | 2 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -3148,4 +3149,33 @@ image's 4 embeddings with it).
 
 Drop-check: read tokenize_cli_input() in tools/server/server-context.cpp -- once a tokenized task
 is no longer tokenized again (the flag cleared, or deferral keeping the tokens), drop the patch.
+```
+
+## 0087-server-a-tts-speaker-reference-is-audio-and-leaves-no-decoder-behind.patch
+
+**Files (1):** `tools/server/server-context.cpp`
+
+The patch's own header, verbatim:
+
+```text
+server : a /tts speaker reference is audio and leaves no decoder behind
+
+The /tts route (and /v1/audio/speech, which it serves) hands a speaker_ref, an uploaded file or
+speaker_ref_b64, to mtmd_helper_bitmap_init_from_buf(). The helper reads what is no WAV, MP3 or FLAC
+as an image and then as a video: bytes an HTTP client chose started ffmpeg and ffprobe on the
+server's machine, and for a video the helper handed back its decoder next to the first frame, which
+the route dropped -- a running ffmpeg child, its pipes and a feeder thread stayed for good, one per
+request (the request itself failed later, "failed to process TTS prompt", a 500). A speaker reference
+is audio: the route refuses anything whose first bytes are no WAV, MP3 or FLAC before the helper sees
+it ("is no audio", 400), and frees a decoder the helper hands back all the same. The engine's own
+speech path checks the same signatures (tts_params.hpp, starts_like_audio).
+
+Guard: CApiQwen3TtsCloneServer.AReferenceThatIsNoAudioIsRefusedWithoutStartingADecoder (POSIX: fake
+ffmpeg and ffprobe first on PATH leave a marker; they ran without the patch) and
+CApiQwen3TtsCloneServer.AVideoAsTheSpeakerReferenceIsRefusedAndLeavesNoDecoderRunning (Linux, real
+ffmpeg: three requests left three children without the patch).
+
+Drop-check: read the speaker_ref branch of handle_tts_impl() in tools/server/server-context.cpp --
+once it refuses what is no audio before the helper reads it, or frees wrapper.video_ctx, drop the
+patch.
 ```
