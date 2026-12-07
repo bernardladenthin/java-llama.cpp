@@ -451,7 +451,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **CC2** bug low-medium: rpc_proc (jllama_api.cpp:853,868,916) and cpu_proc (jllama_engine.cpp:1321-1338) read ggml's backend registry without registry_mutex; RpcServer.awaitListening polls every 10 ms while a --rpc load pushes. Cache the proc addresses / lock.
 - [ ] **CC3** bug low: first TTS/trainer fit scope saves ggml's default logger; a concurrent first LlamaModel load installs the keeping logger; the scope end restores default -> reasons lost for good, llama lines bypass common_log. Install in load_backend_modules / before every fit, or 0041 setter (also Lg9).
 - [ ] **CC4** test-gap: the CApiLoadErrors flake cause not found (traced, 37 pinned iterations); join with a deadline, print counts, TIMEOUT property in gtest_discover_tests.
-- [ ] **CC6** nit: wake_server writes jctx->vocab from every thread (formal data race, TSan).
 
 #### WN -- Windows code paths (agent 33)
 

@@ -46,8 +46,10 @@ struct jllama_context {
     // terminate() before start_loop() set its running flag is lost (start_loop sets it unconditionally)
     std::atomic<bool> worker_done{false};
 
-    // Cached after load_model() — valid for the lifetime of this context.
-    const llama_vocab *vocab = nullptr;
+    // Cached after load_model() and set again by every wake (a sleep replaced the model it came from).
+    // Atomic: every call wakes the server and writes it, from whichever thread the call is on, while
+    // other calls read it (TODO CC6); the value a call reads is the one of the model it holds awake.
+    std::atomic<const llama_vocab *> vocab{nullptr};
     // Non-null only in vocab-only mode (bypasses server_context entirely).
     llama_model *vocab_only_model = nullptr;
 
