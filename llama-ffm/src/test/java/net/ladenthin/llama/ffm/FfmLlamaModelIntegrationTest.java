@@ -230,6 +230,17 @@ class FfmLlamaModelIntegrationTest {
     }
 
     @Test
+    void aTokenizeRequestReadsParseSpecialAsUpstreamsRouteDoes() throws Exception {
+        // the draft model's BOS, a control token: one token parsed, text without parse_special (TODO AB13)
+        JsonNode parsed = JSON.readTree(model.tokenizeRequest("{\"content\":\"<s>\"}")).path("tokens");
+        assertEquals(1, parsed.size(), parsed.toString());
+        JsonNode plain =
+                JSON.readTree(model.tokenizeRequest("{\"content\":\"<s>\",\"parse_special\":false}")).path("tokens");
+        assertTrue(plain.size() > 1, plain.toString());
+        assertThrows(InvalidRequestException.class, () -> model.tokenizeRequest("{\"content\":7}"));
+    }
+
+    @Test
     void applyTemplateRendersAPrompt() {
         String prompt = model.applyTemplate("{\"messages\": [{\"role\": \"user\", \"content\": \"Hi\"}]}");
         assertTrue(prompt.contains("Hi"));

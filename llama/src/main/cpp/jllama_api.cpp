@@ -622,6 +622,16 @@ jllama_status jllama_tokenize_json(jllama_model *model, const char *text, bool a
     });
 }
 
+jllama_status jllama_tokenize_request(jllama_model *model, const char *request_json, char **response_json) {
+    if (request_json == nullptr || response_json == nullptr) {
+        return fail(JLLAMA_STATUS_INVALID_ARGUMENT, "request_json and response_json must not be null");
+    }
+    *response_json = nullptr;
+    return guarded_tokenizer(model, [&](jllama_context *jctx) {
+        *response_json = copy_out(jllama::engine::tokenize_request(jctx, request_json));
+    });
+}
+
 jllama_status jllama_detokenize(jllama_model *model, const int *tokens, size_t count, char **text, size_t *length) {
     if ((tokens == nullptr && count > 0) || text == nullptr || length == nullptr) {
         return fail(JLLAMA_STATUS_INVALID_ARGUMENT, "tokens, text and length must not be null");

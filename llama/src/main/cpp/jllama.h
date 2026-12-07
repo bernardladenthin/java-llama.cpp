@@ -220,6 +220,13 @@ JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_handleTokenize(JNI
 
 /*
  * Class:     net_ladenthin_llama_LlamaModel
+ * Method:    handleTokenizeRequest
+ * Signature: (Ljava/lang/String;)Ljava/lang/String;
+ */
+JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_handleTokenizeRequest(JNIEnv *, jobject, jstring);
+
+/*
+ * Class:     net_ladenthin_llama_LlamaModel
  * Method:    handleDetokenize
  * Signature: ([I)Ljava/lang/String;
  */

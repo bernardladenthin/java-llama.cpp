@@ -2272,8 +2272,10 @@ std::vector<llama_token> tokenize(jllama_context *jctx, const std::string &text,
     return naming_vocabulary_gaps([&]() { return tokenize_mixed(jctx->vocab, text, add_special, true); });
 }
 
-std::string tokenize_json(jllama_context *jctx, const std::string &text, bool add_special, bool with_pieces) {
-    const llama_tokens tokens = tokenize(jctx, text, add_special);
+namespace {
+
+// The /tokenize response for `tokens`: the ids, or {id, piece} objects.
+std::string tokens_response(jllama_context *jctx, const llama_tokens &tokens, bool with_pieces) {
     json tokens_response = json::array();
     if (with_pieces) {
         llama_context *lctx = jctx->vocab_only ? nullptr : jctx->server.get_llama_context();
@@ -2288,6 +2290,47 @@ std::string tokenize_json(jllama_context *jctx, const std::string &text, bool ad
         tokens_response = tokens;
     }
     return safe_json_to_str(format_tokenizer_response(tokens_response));
+}
+
+} // namespace
+
+std::string tokenize_json(jllama_context *jctx, const std::string &text, bool add_special, bool with_pieces) {
+    return tokens_response(jctx, tokenize(jctx, text, add_special), with_pieces);
+}
+
+std::string tokenize_request(jllama_context *jctx, const std::string &request) {
+    json body;
+    try {
+        body = json::parse(request);
+    } catch (const std::exception &e) {
+        throw jllama_invalid_request(std::string("the tokenize request is no JSON: ") + e.what());
+    }
+    if (!body.is_object()) {
+        throw jllama_invalid_request("the tokenize request is no JSON object");
+    }
+    if (body.count("content") == 0) {
+        return safe_json_to_str(format_tokenizer_response(json::array()));
+    }
+    // upstream's tokenize_mixed reads a string, or an array of strings and token ids; anything else made
+    // it throw a JSON type error, a server error there
+    const json &content = body.at("content");
+    bool valid = content.is_string() || content.is_array();
+    if (content.is_array()) {
+        for (const auto &part : content) {
+            valid = valid && (part.is_string() || part.is_number_integer());
+        }
+    }
+    if (!valid) {
+        throw jllama_invalid_request("content must be a string or an array of strings and token ids");
+    }
+    const bool add_special = json_value(body, "add_special", false);
+    const bool parse_special = json_value(body, "parse_special", true);
+    const bool with_pieces = json_value(body, "with_pieces", false);
+    // Idle sleep frees the model and invalidates the cached vocab; wake and re-sync first.
+    wake_server(jctx);
+    const llama_tokens tokens =
+        naming_vocabulary_gaps([&]() { return tokenize_mixed(jctx->vocab, content, add_special, parse_special); });
+    return tokens_response(jctx, tokens, with_pieces);
 }
 
 std::string detokenize(jllama_context *jctx, const std::vector<llama_token> &tokens) {

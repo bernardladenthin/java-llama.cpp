@@ -296,6 +296,12 @@ void release_log_file_of_server(std::uint64_t owner);
 [[nodiscard]] std::vector<llama_token> tokenize(jllama_context *jctx, const std::string &text, bool add_special);
 [[nodiscard]] std::string tokenize_json(jllama_context *jctx, const std::string &text, bool add_special,
                                         bool with_pieces);
+/**
+ * The body of upstream's POST /tokenize (content: a string or an array of strings and token ids;
+ * add_special, parse_special, with_pieces) to its response. A body that is no JSON object, or content
+ * of another shape, is jllama_invalid_request; no content is no tokens, upstream's answer.
+ */
+[[nodiscard]] std::string tokenize_request(jllama_context *jctx, const std::string &request);
 
 /** Detokenisation: the UTF-8 bytes (may hold any byte), or the /detokenize response. */
 [[nodiscard]] std::string detokenize(jllama_context *jctx, const std::vector<llama_token> &tokens);

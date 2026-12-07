@@ -1139,6 +1139,9 @@ a JSON response, matching the HTTP server's contract:
 
 `handleTokenize(String content, boolean addSpecial, boolean withPieces)` and `handleDetokenize(int... tokens)`
 take plain arguments and return the JSON response of the server's `/tokenize` and `/detokenize` routes.
+They read the text of a control token (`<s>`, `<|im_start|>`, ...) as that token; to tokenize untrusted
+text as text, `handleTokenizeRequest(String)` takes the body of the `/tokenize` route itself, with
+`"parse_special": false` (and `content`, `add_special`, `with_pieces`).
 
 Server state is exposed via `getMetrics()`, `eraseSlot(int)`, `saveSlot(int, String)`,
 `restoreSlot(int, String)`, and `getModelMeta()`. Saving and restoring a slot need a slot directory

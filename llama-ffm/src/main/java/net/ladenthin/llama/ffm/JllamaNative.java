@@ -167,6 +167,7 @@ final class JllamaNative {
     static final MethodHandle TOKENIZE = downcall("jllama_tokenize", json(ADDRESS, ADDRESS, JAVA_BOOLEAN, ADDRESS, ADDRESS));
     static final MethodHandle TOKENIZE_JSON =
             downcall("jllama_tokenize_json", json(ADDRESS, ADDRESS, JAVA_BOOLEAN, JAVA_BOOLEAN, ADDRESS));
+    static final MethodHandle TOKENIZE_REQUEST = downcall("jllama_tokenize_request", json(ADDRESS, ADDRESS, ADDRESS));
     static final MethodHandle DETOKENIZE = downcall("jllama_detokenize", json(ADDRESS, ADDRESS, JAVA_LONG, ADDRESS, ADDRESS));
     static final MethodHandle DETOKENIZE_JSON = downcall("jllama_detokenize_json", json(ADDRESS, ADDRESS, JAVA_LONG, ADDRESS));
     static final MethodHandle METRICS = downcall("jllama_metrics", json(ADDRESS, ADDRESS));

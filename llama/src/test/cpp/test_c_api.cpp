@@ -19635,6 +19635,69 @@ std::string detokenized(jllama_model *model, const std::vector<int> &ids) {
 
 } // namespace
 
+// jllama_tokenize_request takes the body of upstream's POST /tokenize: content (a string, or an array
+// of strings and token ids), add_special, parse_special and with_pieces. The other tokenizer calls
+// read control-token text in the content as the control token (parse_special true), so a host could
+// not tokenize untrusted text without them (TODO AB13).
+TEST(CApiTokenizeRequest, ParseSpecialDecidesWhetherTheTextOfAControlTokenIsThatToken) {
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-tokenize-request", false, 4, {"<think>"});
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const auto tokens = [model](const std::string &body) {
+        Owned response;
+        EXPECT_EQ(jllama_tokenize_request(model, body.c_str(), &response.s), JLLAMA_STATUS_OK)
+            << body << ": " << jllama_last_error();
+        return response.s != nullptr ? json::parse(response.str()).at("tokens") : json::array();
+    };
+    // parse_special is upstream's default, true: the text is one control token between two bytes
+    const json parsed = tokens(R"({"content":"a<think>b"})");
+    ASSERT_EQ(parsed.size(), 3u) << parsed.dump();
+    EXPECT_EQ(parsed.at(0).get<int>(), 'a');
+    EXPECT_EQ(parsed.at(2).get<int>(), 'b');
+    // false: one byte token per byte, the text stays text
+    const json plain = tokens(R"({"content":"a<think>b","parse_special":false})");
+    ASSERT_EQ(plain.size(), 9u) << plain.dump();
+    EXPECT_EQ(plain.at(1).get<int>(), '<');
+    // jllama_tokenize_json reads control-token text as the token, as before
+    Owned old;
+    ASSERT_EQ(jllama_tokenize_json(model, "a<think>b", false, false, &old.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(json::parse(old.str()).at("tokens"), parsed);
+    // with_pieces renders the control token's text
+    const json pieces = tokens(R"({"content":"a<think>","with_pieces":true})");
+    ASSERT_EQ(pieces.size(), 2u) << pieces.dump();
+    EXPECT_EQ(pieces.at(1).at("id"), parsed.at(1));
+    EXPECT_EQ(pieces.at(1).at("piece").get<std::string>(), "<think>");
+    // an array of text and token ids, as upstream's route reads it
+    EXPECT_EQ(tokens(R"({"content":["a",104,"<think>"],"parse_special":false})").size(), 9u);
+    EXPECT_EQ(tokens(R"({"content":["a",104,"b"]})").dump(), "[97,104,98]");
+    // no content: no tokens, upstream's answer
+    EXPECT_EQ(tokens("{}").dump(), "[]");
+    // what upstream would answer 400 or 500 for is the caller's fault here
+    for (const char *bad : {"{", "[]", R"({"content":7})", R"({"content":[{"a":1}]})", R"({"content":[1.5]})"}) {
+        Owned response;
+        EXPECT_EQ(jllama_tokenize_request(model, bad, &response.s), JLLAMA_STATUS_INVALID_REQUEST) << bad;
+        EXPECT_EQ(response.s, nullptr) << bad;
+    }
+    Owned response;
+    EXPECT_EQ(jllama_tokenize_request(model, nullptr, &response.s), JLLAMA_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(jllama_tokenize_request(model, "{}", nullptr), JLLAMA_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(jllama_tokenize_request(nullptr, "{}", &response.s), JLLAMA_STATUS_INVALID_ARGUMENT);
+    jllama_model_free(model);
+
+    // a vocab-only model answers it too
+    jllama_model *vocab = load_tiny(path, {"--vocab-only"});
+    ASSERT_NE(vocab, nullptr) << jllama_last_error();
+    Owned only;
+    ASSERT_EQ(jllama_tokenize_request(vocab, R"({"content":"a<think>b","parse_special":false})", &only.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(json::parse(only.str()).at("tokens"), plain);
+    jllama_model_free(vocab);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiTokenizers, ABpeVocabularyAppliesItsMergesAndTheByteVocabularyHasNone) {
     tiny_model_spec merged;
     merged.prefix = "jllama-bpe-merges";

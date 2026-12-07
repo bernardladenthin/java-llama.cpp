@@ -10,6 +10,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **Tokenization without control tokens:** `jllama_tokenize_request()` (C API),
+  `LlamaModel.handleTokenizeRequest(String)` and `FfmLlamaModel.tokenizeRequest(String)` take the body of
+  llama-server's `POST /tokenize` -- `content` (a string, or an array of strings and token ids),
+  `add_special`, `parse_special`, `with_pieces`. With `"parse_special": false` the text of a control token
+  stays text; every other tokenizer call reads it as the token, so a host could not tokenize untrusted text
+  without them (TODO AB13). `CApiTokenizeRequest.ParseSpecialDecidesWhetherTheTextOfAControlTokenIsThatToken`,
+  `TokenizeRequestTest`, `FfmLlamaModelIntegrationTest#aTokenizeRequestReadsParseSpecialAsUpstreamsRouteDoes`.
 - **Where an embedded server listens:** `jllama_server_listening_addresses()` (C API),
   `NativeServer.getListeningAddresses()` and `FfmNativeServer.getListeningAddresses()` list the addresses
   as llama-server prints them (`http://127.0.0.1:43289`, `https://...` behind TLS, `unix://<path>`), with

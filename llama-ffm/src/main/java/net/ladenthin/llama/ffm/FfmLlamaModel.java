@@ -484,6 +484,21 @@ public final class FfmLlamaModel implements AutoCloseable {
     }
 
     /**
+     * Tokenises with the body of llama-server's {@code POST /tokenize}: {@code content} (a string, or an
+     * array of strings and token ids), {@code add_special}, {@code parse_special} (default {@code true}: the
+     * text of a control token is that token; {@code false} tokenizes untrusted text as text) and
+     * {@code with_pieces} ({@code jllama_tokenize_request}).
+     *
+     * @param requestJson the request body
+     * @return the response object
+     * @throws net.ladenthin.llama.exception.InvalidRequestException if the body is no JSON object or the
+     *     content has another shape
+     */
+    public String tokenizeRequest(String requestJson) {
+        return stringOut(JllamaNative.TOKENIZE_REQUEST, requireNonNull(requestJson, "requestJson"));
+    }
+
+    /**
      * Turns tokens back into text.
      *
      * @param tokens the token ids

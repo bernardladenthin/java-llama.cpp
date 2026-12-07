@@ -988,6 +988,21 @@ public class LlamaModel implements AutoCloseable {
     public native String handleTokenize(String content, boolean addSpecial, boolean withPieces);
 
     /**
+     * Tokenize with the body of llama-server's {@code POST /tokenize}: {@code content} (a string, or an
+     * array of strings and token ids), {@code add_special} (default {@code false}), {@code parse_special}
+     * (default {@code true}) and {@code with_pieces} (default {@code false}). With {@code parse_special}
+     * {@code true} the text of a control token in the content is that token, as {@link #encode(String)} and
+     * {@link #handleTokenize(String, boolean, boolean)} read it; {@code false} tokenizes untrusted text as
+     * text, so a user cannot write a control token into a prompt this way. No {@code content} is no tokens.
+     *
+     * @param requestJson the request body
+     * @return JSON response with token data, as {@link #handleTokenize(String, boolean, boolean)} returns it
+     * @throws net.ladenthin.llama.exception.InvalidRequestException if the body is no JSON object or the
+     *     content is no string or array of strings and token ids
+     */
+    public native String handleTokenizeRequest(String requestJson);
+
+    /**
      * Detokenize an array of token IDs back to text.
      *
      * @param tokens array of token IDs

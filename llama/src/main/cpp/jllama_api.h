@@ -135,8 +135,8 @@ JLLAMA_API void jllama_string_free(char *s);
  * Loads a model from llama-server's command line: argv[0] is a program name (any), the rest the
  * flags llama-server accepts (`-m <gguf>`, `-c`, `-ngl`, ...; `--vocab-only` loads the tokenizer
  * only). `progress` may be null. On JLLAMA_STATUS_OK, *out holds the handle. A vocab-only model
- * answers jllama_model_meta, jllama_tokenize, jllama_tokenize_json, jllama_detokenize and
- * jllama_detokenize_json; every other call on it is JLLAMA_STATUS_ERROR with "<function> is not
+ * answers jllama_model_meta, jllama_tokenize, jllama_tokenize_json, jllama_tokenize_request,
+ * jllama_detokenize and jllama_detokenize_json; every other call on it is JLLAMA_STATUS_ERROR with "<function> is not
  * available in vocab-only mode ..." as jllama_last_error().
  */
 JLLAMA_API jllama_status jllama_model_load(int argc, const char *const *argv, jllama_load_progress_fn progress,
@@ -412,6 +412,15 @@ JLLAMA_API jllama_status jllama_tokenize(jllama_model *model, const char *text, 
 /** The /tokenize response for `text` (`{"tokens": [...]}`, ids or `{id, piece}` objects). */
 JLLAMA_API jllama_status jllama_tokenize_json(jllama_model *model, const char *text, bool add_special, bool with_pieces,
                                               char **response_json);
+
+/**
+ * The /tokenize response for the body of llama-server's POST /tokenize: `content` (a string, or an
+ * array of strings and token ids), `add_special` (default false), `parse_special` (default true: the
+ * text of a control token is that token, as jllama_tokenize and jllama_tokenize_json read it; false
+ * tokenizes untrusted text as text) and `with_pieces` (default false). No `content` is no tokens. A
+ * body that is no JSON object or content of another shape is JLLAMA_STATUS_INVALID_REQUEST.
+ */
+JLLAMA_API jllama_status jllama_tokenize_request(jllama_model *model, const char *request_json, char **response_json);
 
 /**
  * Detokenises `count` ids: *text holds the UTF-8 bytes with *length (jllama_string_free; the bytes

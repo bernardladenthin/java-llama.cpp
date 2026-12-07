@@ -1381,6 +1381,17 @@ JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_handleTokenize(JNI
     });
 }
 
+JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_handleTokenizeRequest(JNIEnv *env, jobject obj,
+                                                                                    jstring jrequest) {
+    return jni_guard_impl(env, c_llama_error, [&]() -> jstring {
+        REQUIRE_SERVER_CONTEXT(nullptr);
+        const std::string request = parse_jstring(env, jrequest);
+        char *response = nullptr;
+        const jllama_status status = jllama_tokenize_request(api(jctx), request.c_str(), &response);
+        return api_string(env, status, response);
+    });
+}
+
 JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_handleDetokenize(JNIEnv *env, jobject obj,
                                                                                jintArray jtokens) {
     return jni_guard_impl(env, c_llama_error, [&]() -> jstring {

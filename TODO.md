@@ -477,7 +477,6 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [ ] **AB9** not-exposed low: Java never calls `jllama_api_version`; `warnOnForeignBuild` compares only the llama.cpp tag (two jllama versions on one tag mix silently; on Android the only version source). (F9 is the FFM half.)
 - [ ] **AB11** test-gap low: success paths of `jllama_tts_synthesize` / `_voice` / `_temperature` untested (only null refusals, test_c_api.cpp:7988-8005).
 - [ ] **AB12** test-gap low: `LlamaModel.chatCompleteAsync` / `chatCompleteTextAsync`, `FfmNativeServer.setWorkerCommand` untested.
-- [ ] **AB13** nit/API: tokenization always parses special tokens (jllama_engine.cpp:1887); upstream `/tokenize` takes `parse_special`. A host cannot tokenize untrusted text without control tokens.
 
 #### UP -- After the b12844 bump: the upstream delta b12723..b12844 (agent "upstream delta")
 
