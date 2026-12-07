@@ -343,7 +343,8 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ### Changed
 - **`OSInfo.isAndroid()` starts `uname -o` once** (TODO Ld13): whether this is Termux cannot change while the
   JVM runs, and every call -- the loader, every `NativeServer`, the natives folder lookup -- spawned the
-  process again; the answer is kept per process runner.
+  process again; the answer is kept per process runner -- also the answer of a `uname` that could not be started
+  (Windows) or did not answer in time, which started the process, or waited the whole timeout, on every call.
 - **The C++ suite runs under AddressSanitizer and LeakSanitizer in CI** (TODO ME4): the new job
   `test-cpp-linux-x86_64-asan` builds the static test build, llama.cpp included, with `-fsanitize=address`
   and runs `ctest` with leak detection; a memory error or a leak fails it. ggml-rpc's two process-lifetime

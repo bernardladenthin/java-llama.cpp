@@ -257,8 +257,11 @@ public class OSInfo {
             return termux;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return false;
+            return false; // asked again later: an interrupted wait says nothing about uname
         } catch (Exception ignored) {
+            // a uname that cannot be started (Windows) or did not answer in time: no Termux, and asking again
+            // would start the process, or wait the whole timeout, on every isAndroid() call
+            termuxProbe = new TermuxProbe(runner, false);
             return false;
         }
     }

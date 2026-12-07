@@ -274,4 +274,32 @@ public class OSInfoTest {
             OSInfo.processRunner = original;
         }
     }
+
+    /**
+     * A {@code uname} that cannot be started (Windows without it on the path) or does not answer in time is
+     * no Termux either, and it gave that answer by failing on every call -- a process start, or the whole
+     * timeout, per {@link OSInfo#isAndroid()} call (review of TODO Ld13).
+     */
+    @Test
+    void theTermuxProbeKeepsTheAnswerOfAUnameThatFailed() {
+        ProcessRunner original = OSInfo.processRunner;
+        java.util.concurrent.atomic.AtomicInteger unameO = new java.util.concurrent.atomic.AtomicInteger();
+        try {
+            OSInfo.processRunner = new ProcessRunner() {
+                @Override
+                String runAndWaitFor(String command) throws java.io.IOException {
+                    if ("uname -o".equals(command)) {
+                        unameO.incrementAndGet();
+                    }
+                    throw new java.io.IOException("Cannot run program \"uname\"");
+                }
+            };
+            assertFalse(OSInfo.isAndroidTermux());
+            assertFalse(OSInfo.isAndroidTermux());
+            assertFalse(OSInfo.isAndroidTermux());
+            assertEquals(1, unameO.get());
+        } finally {
+            OSInfo.processRunner = original;
+        }
+    }
 }
