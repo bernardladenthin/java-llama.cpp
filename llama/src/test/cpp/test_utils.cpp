@@ -2505,3 +2505,70 @@ TEST(FsValidateFilename, AWindowsDeviceNameIsRefusedOnEveryPlatform) {
     }
     EXPECT_TRUE(fs_validate_filename("dir/nulx.bin", true));
 }
+
+// ============================================================
+// A named tool choice over every upstream template (TODO M10)
+//
+//   llama.cpp's automatic parser restricts its grammar to the tools a named tool_choice or allowed_tools
+//   names; the specialized parsers (common/parsers/: the Harmony formats, Gemma 4, Kimi, DeepSeek, MiniMax,
+//   Inkling, ...) build theirs over every tool they are given. patches/0048 hands every format the allowed
+//   tools for its grammar and parser, and the prompt of a render with every tool (TODO M4). Over every
+//   template of the fetched tree that writes a tool grammar: with `required` the grammar names both tools
+//   (which shows the names reach it at all), with the second one named it names only that one, and the
+//   prompt keeps every tool the template renders.
+// ============================================================
+
+TEST(NamedToolChoiceEveryTemplate, TheGrammarNamesOnlyTheNamedToolAndThePromptKeepsEveryTool) {
+    const std::filesystem::path dir = std::filesystem::path(JLLAMA_LLAMA_CPP_SOURCE_DIR) / "models" / "templates";
+    ASSERT_TRUE(std::filesystem::is_directory(dir)) << dir;
+    std::vector<std::filesystem::path> files;
+    for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+        if (entry.path().extension() == ".jinja") {
+            files.push_back(entry.path());
+        }
+    }
+    std::sort(files.begin(), files.end());
+    const std::vector<common_chat_tool> tools = {tool_with_one_argument("jllama_set_flag", "flag", "boolean"),
+                                                 tool_with_one_argument("jllama_get_flag", "flag", "boolean")};
+    const json named = {{"type", "function"}, {"function", {{"name", "jllama_get_flag"}}}};
+    int restricted = 0;
+    std::vector<std::string> unapplied;
+    for (const auto &file : files) {
+        SCOPED_TRACE(file.filename().string());
+        std::ifstream in(file, std::ios::binary);
+        std::stringstream text;
+        text << in.rdbuf();
+        common_chat_params required;
+        common_chat_params only_get;
+        common_chat_params automatic;
+        try {
+            required = params_with_tools(text.str().c_str(), "", tools, COMMON_CHAT_TOOL_CHOICE_REQUIRED);
+            only_get =
+                params_with_tools(text.str().c_str(), "", tools,
+                                  common_chat_tool_choice_parse_oaicompat(common_json::parse(named.dump()), tools));
+            automatic = params_with_tools(text.str().c_str(), "", tools, COMMON_CHAT_TOOL_CHOICE_AUTO);
+        } catch (const std::exception &e) {
+            unapplied.push_back(file.filename().string() + ": " + e.what());
+            continue;
+        }
+        const bool names_both = required.grammar.find("jllama_set_flag") != std::string::npos &&
+                                required.grammar.find("jllama_get_flag") != std::string::npos;
+        if (names_both) {
+            restricted++;
+            EXPECT_EQ(only_get.grammar.find("jllama_set_flag"), std::string::npos)
+                << "the grammar of a choice naming jllama_get_flag admits jllama_set_flag";
+            EXPECT_NE(only_get.grammar.find("jllama_get_flag"), std::string::npos);
+        }
+        if (automatic.prompt.str().find("jllama_set_flag") != std::string::npos &&
+            automatic.generation_prompt == only_get.generation_prompt) {
+            EXPECT_NE(only_get.prompt.str().find("jllama_set_flag"), std::string::npos)
+                << "the prompt of a named choice lost the tool it does not name";
+        }
+    }
+    // every specialized format of common/parsers/ and the automatic parser's templates: far more than ten
+    EXPECT_GE(restricted, 30) << "templates whose grammar names the tools";
+    for (const auto &reason : unapplied) {
+        std::printf("not applied: %s\n", reason.c_str());
+    }
+    std::printf("%d of %zu templates name the tools in their grammar\n", restricted, files.size());
+}
