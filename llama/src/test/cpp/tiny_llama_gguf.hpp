@@ -482,7 +482,10 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     constexpr int SSM_CONV = 4, SSM_STATE = 8, SSM_DT_RANK = 4;
     constexpr int ZAYA_CONV = 2;         // the only kernel llama.cpp's CCA takes
     const int ZAYA_ROUTER = spec.n_embd; // the router's hidden width, as upstream's own arch test has it
-    constexpr int GDN_HEADS = 2, GDN_HEAD_DIM = 8, GDN_INNER = GDN_HEADS * GDN_HEAD_DIM;
+    // the gated delta net has fewer key heads than value heads, as Qwen3-Next and Qwen3.5 do (16 and 32), so
+    // that every value head shares its key head with another one
+    constexpr int GDN_K_HEADS = 2, GDN_V_HEADS = 4, GDN_HEAD_DIM = 8;
+    constexpr int GDN_KEY = GDN_K_HEADS * GDN_HEAD_DIM, GDN_INNER = GDN_V_HEADS * GDN_HEAD_DIM;
     const int ssm_inner = 2 * spec.n_embd; // the only expansion factor llama.cpp loads
     const int n_layer_all = spec.n_layer + spec.n_layer_nextn;
     gguf_set_val_str(g, "general.architecture", a.c_str());
@@ -535,8 +538,8 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         gguf_set_val_u32(g, (a + ".ssm.conv_kernel").c_str(), SSM_CONV);
         gguf_set_val_u32(g, (a + ".ssm.inner_size").c_str(), GDN_INNER);
         gguf_set_val_u32(g, (a + ".ssm.state_size").c_str(), GDN_HEAD_DIM);
-        gguf_set_val_u32(g, (a + ".ssm.time_step_rank").c_str(), GDN_HEADS);
-        gguf_set_val_u32(g, (a + ".ssm.group_count").c_str(), GDN_HEADS);
+        gguf_set_val_u32(g, (a + ".ssm.time_step_rank").c_str(), GDN_V_HEADS);
+        gguf_set_val_u32(g, (a + ".ssm.group_count").c_str(), GDN_K_HEADS);
         gguf_set_val_u32(g, (a + ".full_attention_interval").c_str(), 2);
     }
     if (minicpm5) {
@@ -994,22 +997,25 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
             add_random_tensor(to, ctx, rng, p + "post_attention_norm.weight", {spec.n_embd}, 1.0f);
             if (il < spec.n_layer && il % 2 == 0) { // the gated delta net (an MTP block is attention)
                 if (spec.qwen3next_legacy) {
-                    matrix(to, p + "ssm_in.weight", {spec.n_embd, 4 * GDN_INNER});
+                    matrix(to, p + "ssm_in.weight", {spec.n_embd, 2 * GDN_KEY + 2 * GDN_INNER});
                 } else {
-                    matrix(to, p + "attn_qkv.weight", {spec.n_embd, 3 * GDN_INNER});
+                    matrix(to, p + "attn_qkv.weight", {spec.n_embd, 2 * GDN_KEY + GDN_INNER});
                     matrix(to, p + "attn_gate.weight", {spec.n_embd, GDN_INNER});
                 }
-                add_random_tensor(to, ctx, rng, p + "ssm_conv1d.weight", {SSM_CONV, 3 * GDN_INNER}, 0.1f);
-                add_random_tensor(to, ctx, rng, p + "ssm_dt.bias", {GDN_HEADS}, 1.0f);
-                ggml_tensor *ssm_a = add_random_tensor(to, ctx, rng, p + "ssm_a", {GDN_HEADS}, 1.0f);
-                for (int64_t i = 0; i < ggml_nelements(ssm_a); ++i) {
-                    static_cast<float *>(ssm_a->data)[i] = -0.5f; // -A_log.exp(): the state decays
+                add_random_tensor(to, ctx, rng, p + "ssm_conv1d.weight", {SSM_CONV, 2 * GDN_KEY + GDN_INNER}, 0.1f);
+                // a time-step bias and a decay of each value head's own
+                ggml_tensor *dt_bias = add_random_tensor(to, ctx, rng, p + "ssm_dt.bias", {GDN_V_HEADS}, 1.0f);
+                ggml_tensor *ssm_a = add_random_tensor(to, ctx, rng, p + "ssm_a", {GDN_V_HEADS}, 1.0f);
+                for (int64_t i = 0; i < GDN_V_HEADS; ++i) {
+                    static_cast<float *>(dt_bias->data)[i] = 0.5f * static_cast<float>(i + 1);
+                    // -A_log.exp(): the state decays
+                    static_cast<float *>(ssm_a->data)[i] = -0.3f - 0.2f * static_cast<float>(i);
                 }
                 if (qwen35) {
-                    add_random_tensor(to, ctx, rng, p + "ssm_beta.weight", {spec.n_embd, GDN_HEADS}, 0.1f);
-                    add_random_tensor(to, ctx, rng, p + "ssm_alpha.weight", {spec.n_embd, GDN_HEADS}, 0.1f);
+                    add_random_tensor(to, ctx, rng, p + "ssm_beta.weight", {spec.n_embd, GDN_V_HEADS}, 0.1f);
+                    add_random_tensor(to, ctx, rng, p + "ssm_alpha.weight", {spec.n_embd, GDN_V_HEADS}, 0.1f);
                 } else {
-                    add_random_tensor(to, ctx, rng, p + "ssm_ba.weight", {spec.n_embd, 2 * GDN_HEADS}, 0.1f);
+                    add_random_tensor(to, ctx, rng, p + "ssm_ba.weight", {spec.n_embd, 2 * GDN_V_HEADS}, 0.1f);
                 }
                 add_random_tensor(to, ctx, rng, p + "ssm_norm.weight", {GDN_HEAD_DIM}, 1.0f);
                 matrix(to, p + "ssm_out.weight", {GDN_INNER, spec.n_embd});

@@ -4208,6 +4208,155 @@ TEST(CApiWeightScales, AScaleTensorIsTheSameModelAsTheScaledWeights) {
     expect_weight_scales_applied(tiny_model_spec::recurrent("jllama-c-api-scales-mamba"));
 }
 
+namespace {
+// A copy of the GGUF at `src` (the generator's Qwen3-Next or Qwen3.5, two key heads and four value heads in
+// its gated delta net) with four key heads: the query and key rows of attn_qkv and the query and key channels
+// of ssm_conv1d of every delta-net layer repeated, head j of the copy being head j / 2 of the original when
+// `interleaved`, head j % 2 otherwise. llama.cpp pairs value head j with key head j / 2 in Qwen3-Next (the
+// graph repeats the keys interleaved, as Hugging Face's repeat_interleave) and with key head j % 2 in Qwen3.5
+// (the kernel tiles them; the converter reorders the value heads for that). Qwen3-Next's beta and alpha rows,
+// grouped by key head, are regrouped for four. The copy of the right order computes what the original
+// computes; the other order does not.
+std::string with_every_value_head_its_own_key_head(const std::string &src, const std::string &prefix,
+                                                   bool interleaved) {
+    constexpr int64_t K_HEADS = 2, V_HEADS = 4, HEAD = 8, KEY = K_HEADS * HEAD, VALUE = V_HEADS * HEAD;
+    ggml_context *data = nullptr;
+    gguf_init_params params = {false, &data};
+    gguf_context *in = gguf_init_from_file(src.c_str(), params);
+    if (in == nullptr) {
+        return std::string();
+    }
+    gguf_context *out = gguf_init_empty();
+    gguf_set_kv(out, in);
+    const std::string arch = gguf_get_val_str(in, gguf_find_key(in, "general.architecture"));
+    if (gguf_get_val_u32(in, gguf_find_key(in, (arch + ".ssm.group_count").c_str())) != K_HEADS ||
+        gguf_get_val_u32(in, gguf_find_key(in, (arch + ".ssm.time_step_rank").c_str())) != V_HEADS) {
+        gguf_free(out);
+        gguf_free(in);
+        ggml_free(data);
+        return std::string();
+    }
+    gguf_set_val_u32(out, (arch + ".ssm.group_count").c_str(), V_HEADS);
+    ggml_init_params ip = {16u * 1024 * 1024, nullptr, false};
+    ggml_context *ctx = ggml_init(ip);
+    // the channel of the original that channel c of the copy takes: the query heads, the key heads, the values
+    const auto source_channel = [&](int64_t c) {
+        if (c >= 2 * VALUE) {
+            return c - 2 * VALUE + 2 * KEY; // a value channel, where it was
+        }
+        const int64_t part = c / VALUE; // 0 query, 1 key
+        const int64_t head = (c % VALUE) / HEAD;
+        const int64_t from = interleaved ? head / (V_HEADS / K_HEADS) : head % K_HEADS;
+        return part * KEY + from * HEAD + c % HEAD;
+    };
+    for (int64_t i = 0; i < gguf_get_n_tensors(in); ++i) {
+        const std::string name = gguf_get_tensor_name(in, i);
+        ggml_tensor *t = ggml_get_tensor(data, name.c_str());
+        const bool qkv = name.find(".attn_qkv.weight") != std::string::npos && t->ne[1] == 2 * KEY + VALUE;
+        const bool conv = name.find(".ssm_conv1d.weight") != std::string::npos;
+        if (name.find(".ssm_ba.weight") != std::string::npos) {
+            // Qwen3-Next's beta and alpha rows come in groups per key head, [betas, alphas] of the value heads
+            // that share it: with four key heads every group is one beta and one alpha
+            constexpr int64_t SHARE = V_HEADS / K_HEADS;
+            ggml_tensor *ba = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, t->ne[0], t->ne[1]);
+            for (int64_t j = 0; j < V_HEADS; ++j) {
+                for (int64_t part = 0; part < 2; ++part) {
+                    const int64_t from = (j / SHARE) * 2 * SHARE + part * SHARE + j % SHARE;
+                    std::memcpy(static_cast<char *>(ba->data) + (2 * j + part) * ba->nb[1],
+                                static_cast<const char *>(t->data) + from * t->nb[1], t->nb[1]);
+                }
+            }
+            ggml_set_name(ba, name.c_str());
+            gguf_add_tensor(out, ba);
+            continue;
+        }
+        if (!qkv && !conv) {
+            gguf_add_tensor(out, t);
+            continue;
+        }
+        ggml_tensor *wide = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, t->ne[0], 3 * VALUE);
+        for (int64_t c = 0; c < 3 * VALUE; ++c) {
+            std::memcpy(static_cast<char *>(wide->data) + c * wide->nb[1],
+                        static_cast<const char *>(t->data) + source_channel(c) * t->nb[1], t->nb[1]);
+        }
+        ggml_set_name(wide, name.c_str());
+        gguf_add_tensor(out, wide);
+    }
+    static std::atomic<int> counter{0};
+    const std::string path =
+        (std::filesystem::temp_directory_path() /
+         (prefix + "-" + std::to_string(std::random_device{}()) + "-" + std::to_string(counter++) + ".gguf"))
+            .string();
+    const bool ok = gguf_write_to_file(out, path.c_str(), false);
+    gguf_free(out);
+    gguf_free(in);
+    ggml_free(ctx);
+    ggml_free(data);
+    return ok ? path : std::string();
+}
+
+// The largest difference of the two best logprobs over the steps of two greedy answers, up to the first step
+// whose tokens differ.
+double largest_logprob_difference(const json &a, const json &b) {
+    const json &x = a.at("completion_probabilities");
+    const json &y = b.at("completion_probabilities");
+    double largest = 0.0;
+    for (size_t step = 0; step < x.size() && step < y.size(); ++step) {
+        const json &tx = x[step].at("top_logprobs");
+        const json &ty = y[step].at("top_logprobs");
+        for (size_t i = 0; i < 2 && i < tx.size() && i < ty.size(); ++i) {
+            largest =
+                std::max(largest, std::fabs(tx[i].at("logprob").get<double>() - ty[i].at("logprob").get<double>()));
+        }
+        if (x[step].at("id") != y[step].at("id")) {
+            break;
+        }
+    }
+    return largest;
+}
+
+void expect_key_heads_paired_with_value_heads(const tiny_model_spec &spec, bool interleaved) {
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    const std::string right = with_every_value_head_its_own_key_head(path, spec.prefix + "-right", interleaved);
+    const std::string wrong = with_every_value_head_its_own_key_head(path, spec.prefix + "-wrong", !interleaved);
+    ASSERT_FALSE(right.empty());
+    ASSERT_FALSE(wrong.empty());
+    std::map<std::string, json> answers;
+    for (const std::string &file : {path, right, wrong}) {
+        jllama_model *model = load_tiny(file, {});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        answers[file] = greedy_completion(model, 24);
+        jllama_model_free(model);
+    }
+    {
+        SCOPED_TRACE("four key heads in the order llama.cpp pairs them");
+        expect_same_greedy_answer(answers[path], answers[right]);
+    }
+    EXPECT_GT(largest_logprob_difference(answers[path], answers[wrong]), 0.05)
+        << "the other order computes the same: the test cannot see the pairing";
+    std::error_code ec;
+    for (const std::string &file : {path, right, wrong}) {
+        std::filesystem::remove(file, ec);
+    }
+}
+} // namespace
+
+TEST(CApiDeltaNet, QwenNextPairsEachKeyHeadWithTheValueHeadsAfterIt) {
+    // TODO GN2: the generator's delta nets had as many key heads as value heads, so the branch that shares a key
+    // head between value heads never ran. Qwen3-Next repeats every key head for the value heads after it
+    // (Hugging Face's repeat_interleave), in its graph before the delta net: the model computes what a copy
+    // with four key heads in that order computes, and not what the other order computes.
+    expect_key_heads_paired_with_value_heads(tiny_model_spec::qwen3next("jllama-c-api-gdn-qwen3next"), true);
+}
+
+TEST(CApiDeltaNet, Qwen35PairsTheKeyHeadsWithTheValueHeadsInTurn) {
+    // TODO GN2: Qwen3.5 hands the delta net two key heads for four value heads, and the kernel pairs value head
+    // j with key head j % 2 (the converter reorders Hugging Face's value heads for that): the model computes
+    // what a copy with four key heads in that order computes, and not what the interleaved order computes.
+    expect_key_heads_paired_with_value_heads(tiny_model_spec::qwen35("jllama-c-api-gdn-qwen35"), false);
+}
+
 TEST(CApiWeightScales, QwenNextScalesEveryProjectionOfItsDeltaNet) {
     // Qwen3-Next's delta net multiplied its output projection without ssm_out.scale until b12493
     // (#32393), so an NVFP4 or FP8 model computed every recurrent layer with the wrong magnitude and
