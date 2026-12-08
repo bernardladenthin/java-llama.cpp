@@ -4815,6 +4815,7 @@ std::vector<generated_architecture> generated_architectures() {
         {"zaya1", spec(tiny_model_spec::zaya1("jllama-c-api-every-tensor-zaya1"))},
         {"minicpm5_moe", spec(tiny_model_spec::minicpm5_moe("jllama-c-api-every-tensor-minicpm5"))},
         {"ergo", spec(tiny_model_spec::ergo(8, "jllama-c-api-every-tensor-ergo"))},
+        {"olmo2", spec(tiny_model_spec::olmo2("jllama-c-api-every-tensor-olmo2"))},
         {"inkling2", []() { return write_tiny_inkling2_gguf("jllama-c-api-every-tensor-inkling2"); }},
     };
 }
@@ -4990,7 +4991,7 @@ INSTANTIATE_TEST_SUITE_P(Architectures, CApiEveryTensor,
                                            sweep_case{"domyn_edge"}, sweep_case{"gemma4"}, sweep_case{"rwkv7"},
                                            sweep_case{"rwkv6"}, sweep_case{"mamba"}, sweep_case{"qwen3next"},
                                            sweep_case{"qwen35"}, sweep_case{"zaya1"}, sweep_case{"minicpm5_moe"},
-                                           sweep_case{"ergo"}, sweep_case{"inkling2"}),
+                                           sweep_case{"ergo"}, sweep_case{"olmo2"}, sweep_case{"inkling2"}),
                          sweep_case_name);
 
 std::string base64_of(const std::vector<uint8_t> &bytes); // defined with the audio tests below
@@ -9977,6 +9978,68 @@ TEST(CApiYarn, ALlamaModelReadsTheYarnParametersOfItsFile) {
     std::error_code ignored;
     std::filesystem::remove(plain_path, ignored);
     std::filesystem::remove(keyed_path, ignored);
+}
+
+TEST(CApiYarn, AnOlmo2ModelTakesALegacyAttnFactorAsTheFinalYarnMagnitude) {
+    // b12865 (#33314): old OLMo 3 converters stored the final YaRN magnitude in rope.scaling.attn_factor, and an
+    // OLMo 2 model takes it as such: it skips the default magnitude, 1 + 0.1 ln(factor), which every other model
+    // multiplies with the file's attn_factor. The generator's OLMo 2 with YaRN scaling (factor 4 over an original
+    // context of 16) and a prompt past that context: a legacy factor equal to the default magnitude answers what the
+    // file without the key answers -- both scale by 1 + 0.1 ln 4, where the general rule scales by its square, which
+    // the llama model of the same files shows --, and a legacy factor of 1.5 answers otherwise, so the key is read.
+    const float magnitude = 1.0f + 0.1f * std::log(4.0f);
+    const auto write = [](tiny_model_spec spec, float attn_factor) {
+        spec.n_ctx_train = 256;
+        spec.extra_str = {{"rope.scaling.type", "yarn"}};
+        spec.extra_f32 = {{"rope.scaling.factor", 4.0f}};
+        if (attn_factor != 0.0f) {
+            spec.extra_f32.push_back({"rope.scaling.attn_factor", attn_factor});
+        }
+        return write_tiny_llama_gguf(spec);
+    };
+    const std::string prompt = "The quick brown fox jumps over the lazy dog, again and again and again.";
+    const auto probs = [&](const std::string &path) {
+        jllama_model *model = load_tiny(path, {"-c", "256", "--yarn-orig-ctx", "16"});
+        EXPECT_NE(model, nullptr) << jllama_last_error();
+        if (model == nullptr) {
+            return std::vector<double>();
+        }
+        const std::vector<double> out = domyn_first_logprobs(model, prompt);
+        jllama_model_free(model);
+        return out;
+    };
+    std::vector<std::string> paths;
+    for (const bool olmo2 : {true, false}) {
+        SCOPED_TRACE(olmo2 ? "olmo2" : "llama");
+        tiny_model_spec spec = tiny_model_spec::olmo2("jllama-c-api-olmo2-yarn");
+        if (!olmo2) {
+            spec = tiny_model_spec();
+            spec.prefix = "jllama-c-api-llama-yarn";
+        }
+        const std::string plain_path = write(spec, 0.0f);
+        const std::string legacy_path = write(spec, magnitude);
+        const std::string other_path = write(spec, 1.5f);
+        ASSERT_FALSE(plain_path.empty());
+        ASSERT_FALSE(legacy_path.empty());
+        ASSERT_FALSE(other_path.empty());
+        paths.insert(paths.end(), {plain_path, legacy_path, other_path});
+        const std::vector<double> plain = probs(plain_path);
+        const std::vector<double> legacy = probs(legacy_path);
+        const std::vector<double> other = probs(other_path);
+        ASSERT_EQ(plain.size(), 3u);
+        std::printf("%s: the legacy factor moves the first token by %.3g, a factor of 1.5 by %.3g\n",
+                    olmo2 ? "olmo2" : "llama", max_difference(plain, legacy), max_difference(plain, other));
+        if (olmo2) {
+            EXPECT_LT(max_difference(plain, legacy), 1e-4) << "the legacy factor was not the final magnitude";
+        } else {
+            EXPECT_GT(max_difference(plain, legacy), 1e-3) << "the general rule did not multiply the factors";
+        }
+        EXPECT_GT(max_difference(plain, other), 1e-3) << "rope.scaling.attn_factor was not read";
+    }
+    std::error_code ignored;
+    for (const std::string &p : paths) {
+        std::filesystem::remove(p, ignored);
+    }
 }
 
 TEST(CApiThreads, ALongPromptsEmbeddingLookupGivesTheSameAnswerOnOneAndOnFourThreads) {

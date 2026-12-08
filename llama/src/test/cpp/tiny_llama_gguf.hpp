@@ -375,6 +375,16 @@ struct tiny_model_spec {
         return spec;
     }
 
+    // OLMo 2: no norm before the attention or the feed-forward, a norm after each (post_attention_norm,
+    // post_ffw_norm, added to the residual), and norms on the queries and keys over their whole width
+    // (n_head * head_dim, n_head_kv * head_dim) instead of per head.
+    static tiny_model_spec olmo2(const std::string &prefix = "jllama-olmo2") {
+        tiny_model_spec spec;
+        spec.prefix = prefix;
+        spec.arch = "olmo2";
+        return spec;
+    }
+
     // Gemma 4, dense and without per-layer embeddings: sliding, full, sliding, full layer, the last two
     // sharing the KV of the first two (layer 2 reads layer 0's, layer 3 layer 1's), the sliding-window
     // heads half as wide; norms on the queries and keys, sandwich norms, a GELU feed-forward, the
@@ -577,6 +587,7 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     const bool minicpm5 = spec.arch == "minicpm5_moe";
     const bool apertus = spec.arch == "apertus";
     const bool ergo = spec.arch == "ergo";
+    const bool olmo2 = spec.arch == "olmo2";
     constexpr int SSM_CONV = 4, SSM_STATE = 8, SSM_DT_RANK = 4;
     constexpr int ZAYA_CONV = 2;         // the only kernel llama.cpp's CCA takes
     const int ZAYA_ROUTER = spec.n_embd; // the router's hidden width, as upstream's own arch test has it
@@ -1112,6 +1123,20 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
             add_random_tensor(to, ctx, rng, p + "attn_q_norm.weight", {hd}, 1.0f);
             add_random_tensor(to, ctx, rng, p + "post_attention_norm.weight", {spec.n_embd}, 1.0f);
             add_random_tensor(to, ctx, rng, p + "ffn_norm.weight", {spec.n_embd}, 1.0f);
+            matrix(to, p + "ffn_gate.weight", {spec.n_embd, spec.n_ff});
+            matrix(to, p + "ffn_up.weight", {spec.n_embd, spec.n_ff});
+            matrix(to, p + "ffn_down.weight", {spec.n_ff, spec.n_embd});
+            add_random_tensor(to, ctx, rng, p + "post_ffw_norm.weight", {spec.n_embd}, 1.0f);
+            continue;
+        }
+        if (olmo2) {
+            matrix(to, p + "attn_q.weight", {spec.n_embd, spec.n_head * spec.head_dim});
+            matrix(to, p + "attn_k.weight", {spec.n_embd, spec.n_head_kv * spec.head_dim});
+            matrix(to, p + "attn_v.weight", {spec.n_embd, spec.n_head_kv * spec.head_dim});
+            matrix(to, p + "attn_output.weight", {spec.n_head * spec.head_dim, spec.n_embd});
+            add_random_tensor(to, ctx, rng, p + "attn_q_norm.weight", {spec.n_head * spec.head_dim}, 1.0f);
+            add_random_tensor(to, ctx, rng, p + "attn_k_norm.weight", {spec.n_head_kv * spec.head_dim}, 1.0f);
+            add_random_tensor(to, ctx, rng, p + "post_attention_norm.weight", {spec.n_embd}, 1.0f);
             matrix(to, p + "ffn_gate.weight", {spec.n_embd, spec.n_ff});
             matrix(to, p + "ffn_up.weight", {spec.n_embd, spec.n_ff});
             matrix(to, p + "ffn_down.weight", {spec.n_ff, spec.n_embd});
