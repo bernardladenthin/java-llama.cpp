@@ -236,7 +236,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 #### Lg -- Logging (agent 2)
 
 - [x] **Lg1** = J1 (JSON log invalid UTF-8 -> terminate), also reachable at default verbosity via a GGUF key name with a cut multi-byte char (gguf.cpp:591), and -lv 4 with CJK general.name (substr(0,37)); g_log_active not RAII. Measured.
-- [x] **Lg3** bug/doc: every load naming the same --log-file (or LLAMA_ARG_LOG_FILE) truncates it ("w"); failed open silent. Keep same-path file open / append; report failed open. Audit detail: LLAMA_ARG_LOG_FILE's file is opened (and truncated) by the parse even when the argv's --log-file then replaces it (jllama_engine.cpp:430-445; the empty variable is B6). **Done 2026-12-06 for the argv:** a load naming the file the log writes already keeps it open (no second open, which emptied it), the later load owns it; a `--log-file` that cannot be opened for writing refuses the load naming it (`log_file_refusal`, a probe in append mode); `CApiLogFile.ASecondLoadOfTheSameFileKeepsItsLinesAndAFileThatCannotBeOpenedIsRefused` (the first model's lines were gone, and the load succeeded without its log). Still open: `LLAMA_ARG_LOG_FILE`'s file is opened (and emptied) by the parse itself, before the argv, also when it is the file already open or the argv's `--log-file` replaces it.
+- [x] **Lg3** bug/doc: every load naming the same --log-file (or LLAMA_ARG_LOG_FILE) truncates it ("w"); failed open silent. Keep same-path file open / append; report failed open. Audit detail: LLAMA_ARG_LOG_FILE's file is opened (and truncated) by the parse even when the argv's --log-file then replaces it (jllama_engine.cpp:430-445; the empty variable is B6). **Done 2026-12-06 for the argv:** a load naming the file the log writes already keeps it open (no second open, which emptied it), the later load owns it; a `--log-file` that cannot be opened for writing refuses the load naming it (`log_file_refusal`, a probe in append mode); `CApiLogFile.ASecondLoadOfTheSameFileKeepsItsLinesAndAFileThatCannotBeOpenedIsRefused` (the first model's lines were gone, and the load succeeded without its log). **The variable's half done 2026-12-08** (`patches/0109`): the parse opened `LLAMA_ARG_LOG_FILE`'s file (and emptied it) before the argv, also for a load refused for its argv -- which then closed it, so another model writing the file lost its lines for good -- and when it is the file already open or the argv's `--log-file` replaces it. The parse leaves the variable to the engine now (`common_params_set_skipped_env`), which applies it like the option after a successful parse; `CApiLogFile.TheFileOfLlamaArgLogFileIsOpenedOnlyByALoadThatSucceeds` (red before).
 - [x] **Lg4** doc: NativeServer.java:34-36 says classic server logs not to JNI callback; opposite since 0014. Measured. Done 2026-11-29 (NativeServer's class Javadoc: the classic server's lines go to the logger of `setLogger` when one is set).
 - [x] **Lg5** = J5 (JNI_OnUnload order). Audit detail: also null the pointers. Done with J5.
 - [x] **Lg8** test-gap: JNI setLogger throws the status of jllama_set_log_callback since the Lg2 rewrite (2026-12-06; it ignored it before) and keeps the previous logger then; no test, because the status is an error only when `set_log_sink` throws (a thread `common_log` cannot start, `bad_alloc`), which needs a fault-injection seam. Done 2026-12-07 (coverage): the seam `jllama::engine::set_log_sink_hook_for_testing` makes the swap throw, and `CApiLogCallback.ASwapThatFailsKeepsTheCallbackInForce` holds the C API's half -- `JLLAMA_STATUS_ERROR` with the reason, the new pair never called, a line logged afterwards reaches the callback in force. The JNI shell maps that status and releases its new state on the same path (read).
@@ -650,8 +650,12 @@ item leaves this section once the round is committed. Duplicates across agents p
       only `begin >= end`) was read to reach `mtmd_tokenize`'s assertion. Not so, measured 2026-12-08 with a
       generated LFM3-Omni projector (lfm3vl + lfm3a, `write_tiny_lfm3_mmproj_gguf(..., vision_encoder)`): the
       tokenizer joins a video's soundtrack pieces into one clip before it encodes them (`add_soundtrack_piece`), so
-      a last piece of one sample takes no row and a soundtrack of one sample is a clip of one row
-      (`CApiLfm3Omni.ASoundtrackOfAnyLengthIsHeardOrRefusedAndTheProcessGoesOn`, coverage).
+      a piece of one sample never reaches the assertion, and a soundtrack of one sample is a clip of one row
+      (`CApiLfm3Omni.ASoundtrackOfAnyLengthIsHeardOrRefusedAndTheProcessGoesOn`, coverage: 20001 and 20002 samples
+      leave the second pair of frames, from frame 5 at 20000 samples, a piece of one and two samples, traced). Such a
+      piece gets the rows the rounding of the pieces before it leaves (`nearbyint`, ties to even): none here, where
+      20000 / 1280 rounds to the 16 rows of the whole clip, one where the rounding leaves one (the review of
+      2026-12-08: a first piece of 16000 samples, 12.5 rows, rounds to 12).
 
 - **From the b13016-b13019 bump (2026-12-05)**:
   - **Not run on a device**: Vulkan's coopmat1 flash-attention flip shader for head widths divisible by
@@ -1365,8 +1369,12 @@ CLAUDE.md, "Linux s390x".
 - **Test gaps the review of 2026-11-19 named and that no hermetic test reaches yet** (the others got
   tests in the same round; lfm3-d1 decision packing has one since 2026-12-08,
   `CApiSystemOne.AnLfm3D1SetKeepsItsQuestionsApartInTheMask`; video beyond the llava projector since 2026-12-08:
-  LFM3-Omni's soundtrack through `jllama_video_decoder.read_audio` and the LFM3 video template, `CApiLfm3Omni`, over a
-  generated lfm3vl encoder; Qwen3-VL's video template, `CApiQwen3VlVideo`). The PIT gate leaves
+  LFM3-Omni's soundtrack through `jllama_video_decoder.read_audio` and the LFM3-Omni video template, `CApiLfm3Omni`,
+  over a generated lfm3vl encoder; the LFM3 video template of a projector without the audio encoder,
+  `CApiLfm3Omni.AVisionOnlyProjectorTakesTheLfm3VideoTemplateAndNoSoundtrack` (red with the template branch
+  returning the generic one); Qwen3-VL's video template, `CApiQwen3VlVideo`). Not covered: the 768-frame clamp of
+  the LFM3 template against LFM3-Omni's 384 (a video longer than 192 s at two frames a second, beyond what the
+  context of a generated model holds). The PIT gate leaves
   the `server` package and the `json` stream parsers out (`llama/pom.xml`).
 - **The Fish DAC's state between its 64-frame pieces is untested** (the review of 2026-12-08, finding 10):
   `CApiFishCodec.TheCodecDecodesSixtyFourFramesAtATime` holds that the first 64 frames of a 70-frame synthesis

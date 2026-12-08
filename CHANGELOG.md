@@ -1686,10 +1686,18 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 - **A `--reasoning-budget-message` the vocabulary cannot spell fails the load**, naming the option: the chat
   paths put the load's message into every request with a thinking template, so each such request failed as the
   caller's fault (`InvalidRequestException`, 400).
-- **A refused model load or server start leaves the log of the process as it was** (`patches/0107`): the log
+- **A failed model load or server start leaves the log of the process as it was** (`patches/0107`): the log
   options act on the process-wide log while the argv is read, so a load, server start or attach refused for another
-  parameter left every later line of the process disabled (`--log-disable`) or JSONL (`--log-jsonl`). And
-  `--log-colors` turned a log that `--log-disable` had paused back on; it no longer does.
+  parameter -- or a load that failed after the parse, a missing model file -- left every later line of the process
+  disabled (`--log-disable`), JSONL (`--log-jsonl`), at another verbosity, or with the prefix and timestamps a load
+  turns on. And `--log-colors` turned a log that `--log-disable` had paused back on; it no longer does. The log file
+  is the next entry's.
+- **`LLAMA_ARG_LOG_FILE` is opened only by a load or server start that succeeds** (`patches/0109`): llama.cpp's
+  parse opened the variable's file for writing -- which empties it -- before it read the argv, so a load refused for
+  its argv emptied the file another model of the process writes and closed it, and that model logged nowhere from
+  then on; every later load emptied it again. The variable is applied like `--log-file` now: after the parse
+  accepted the rest, the argv's `--log-file` first, a file the log writes already kept open, and a file that cannot
+  be opened refuses the load by its name.
 - **`--help`, `--version`, `--list-devices`, `--cache-list` and `--completion-bash` in an argv no longer end the JVM**: llama.cpp's
   parse prints and calls `exit(0)` for them, so one of them in the raw argv of `jllama_model_load`,
   `FfmLlamaModel.load(String[])` or a `NativeServer` (classic or attached) ended the host with status 0. The load and
@@ -1715,7 +1723,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   HTTP library cannot compile (`/predict(`) also left an attached server's `/props` handler over the parameters of
   the failed start behind, which the next attach to the model served; such a route is named with its variable
   (`AIP_PREDICT_ROUTE` or `AIP_HEALTH_ROUTE`) now. A router started with `--models-memory-margin` whose start failed
-  this way left the measurement workers it had spawned running; it stops them before it returns.
+  this way -- or failed while it was created, for a `--ui-config` that is no JSON or more models to load on startup
+  than `--models-max` allows -- left the measurement workers it had spawned running; it stops them before it
+  returns.
 - **Fine-tuning trains the latent of a multi-head latent attention** (`patches/0103`): llama.cpp's attention over the
   K-only cache (DeepSeek-V2/V3, Kimi K2, GLM 4.7 Flash) read the latent from the cache in training too, through which
   no gradient flows, so a run never trained the latent's projection (`attn_kv_a_mqa`) and its norm while everything

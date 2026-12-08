@@ -12,10 +12,11 @@ of an embedding host left every later line of the process disabled or JSONL. Col
 threshold have getters upstream; common_log_get_running, common_log_get_prefix and common_log_get_timestamps
 add the rest.
 
-Guard: CApiLogFile.ARefusedParseLeavesTheLogAsItWasAndColorsKeepItDisabled (POSIX, a death-test child,
+Guard: CApiLogFile.AFailedLoadOrStartLeavesTheLogAsItWasAndColorsKeepItDisabled (POSIX, a death-test child,
 stdout and stderr captured: a load with --log-disable --log-colors off prints nothing afterwards -- the log
-printed again before --; a refused load, server start and attach with --log-disable or --log-jsonl leave the
-log printing plain lines, which the engine restores with these getters).
+printed again before --; a refused load, server start and attach with --log-disable or --log-jsonl, and a load
+that fails after its parse, leave the log printing plain lines with the prefix and timestamps it had, which the
+engine restores with these getters).
 
 Drop-check on every bump: read set_colors in common/log.cpp -- once it resumes only a worker that ran,
 and common_log has getters for its running state, prefix and timestamps, drop the patch.

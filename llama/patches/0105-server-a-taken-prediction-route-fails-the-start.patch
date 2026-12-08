@@ -13,9 +13,11 @@ of std::regex_error's bare text; the port is read only with AIP_MODE=PREDICTION,
 65535) throws by name. An exception that leaves the router, the instance or the attach is the start's failure (the
 engine's run_catching names it). The attach gives the caller's routes their /props handler back (patches/0084)
 and stops the stream session GC on that way too: the wrapper it installs reads the attach's parameters, which a
-failed start frees, and a route the HTTP library cannot compile threw past the restore before. The router stops
-the children its models manager started when it ends before its clean-up exists (a guard after the manager,
-dismissed once clean_up is defined): the measurement workers of --models-memory-margin outlived such a start.
+failed start frees, and a route the HTTP library cannot compile threw past the restore before. The router's
+models manager stops the children it started when it goes (its destructor, and its constructor when
+load_models() throws after it started them): the measurement workers of --models-memory-margin outlived a start
+that failed before the router's clean-up existed -- a route the HTTP server cannot register, a --ui-config that
+is no JSON (parsed after the manager was made), more models to load on startup than --models-max allows.
 
 Guards: CApiServer.APredictionRouteThatIsTakenFailsTheServerStart (a death-test child: without AIP_MODE an
 AIP_HTTP_PORT that is no number is not read and every start starts; with AIP_MODE=PREDICTION a taken route, a
@@ -25,12 +27,15 @@ model's settings, not a failed attach's -- the child ended with exit code 1 at t
 earlier form of this patch, which returned false instead of throwing, left the /props wrapper of the failed
 attach behind) and CApiServer.AFailedRouterStartLeavesNoMeasureWorkerBehind (POSIX, a death-test child: a router
 with --models-memory-margin over a models directory and a taken or uncompilable prediction route fails by name and
-leaves no child process; waitpid found the measurement worker before).
+leaves no child process; waitpid found the measurement worker before) and
+CApiServer.ARouterThatFailsWhileItIsCreatedLeavesNoMeasureWorkerBehind (the same for a --ui-config that is no
+JSON and for two models to load on startup with --models-max 1, which fail inside the creation of the router's
+routes).
 
 Drop-check on every bump: read register_gcp_compat and gcp_params in tools/server/server-http.cpp -- once a
 conflict no longer calls exit() and AIP_HTTP_PORT is read only in the mode without throwing past the role
-function, drop the patch (keep the attach's restore of /props and the router's guard if the route table can still
-throw).
+function, drop the patch (keep the attach's restore of /props while the route table can throw, and the
+destructor of server_models until it stops its children itself).
 
 diff --git a/tools/server/server-http.cpp b/tools/server/server-http.cpp
 --- a/tools/server/server-http.cpp
@@ -116,35 +121,7 @@ diff --git a/tools/server/server-http.cpp b/tools/server/server-http.cpp
 diff --git a/tools/server/server.cpp b/tools/server/server.cpp
 --- a/tools/server/server.cpp
 +++ b/tools/server/server.cpp
-@@ -659,6 +659,19 @@
-         SRV_ERR("failed to initialize router models: %s\n", e.what());
-         return 1;
-     }
-+    // [jllama] a start that fails before clean_up exists (a route the HTTP server cannot register, a
-+    // feature that does not set up) stops the children the models manager started as clean_up would:
-+    // the measurement workers of --models-memory-margin outlived such a start
-+    struct models_guard_t {
-+        std::optional<server_models_routes> & models_routes;
-+        bool armed = true;
-+        ~models_guard_t() {
-+            if (armed && models_routes.has_value()) {
-+                models_routes->stopping.store(true);
-+                models_routes->models.unload_all();
-+            }
-+        }
-+    } models_guard{models_routes};
- 
-     // proxy handlers
-     // note: routes.get_health stays the same
-@@ -726,6 +739,7 @@
-             llama_backend_free();
-         }
-     };
-+    models_guard.armed = false; // every return from here on calls clean_up
- 
-     if (!ctx_http.start()) {
-         clean_up();
-@@ -1228,7 +1242,15 @@
+@@ -1228,7 +1228,15 @@
          res->data = safe_json_to_str(props);
          return res;
      };
@@ -161,3 +138,42 @@ diff --git a/tools/server/server.cpp b/tools/server/server.cpp
      routes.get_props = model_props;
      server_register_stream_routes(ctx_http,
          server_stream_make_get_handler(),
+diff --git a/tools/server/server-models.cpp b/tools/server/server-models.cpp
+--- a/tools/server/server-models.cpp
++++ b/tools/server/server-models.cpp
+@@ -478,11 +478,33 @@
+     }
+ 
+     unfinished_downloads.load();
+-    load_models();
++    // [jllama] load_models() starts the measurement workers of --models-memory-margin and can throw after that
++    // (more models to load on startup than --models-max): no destructor of this object runs then, so the
++    // workers are stopped here, as unload_all() stops them
++    try {
++        load_models();
++    } catch (...) {
++        try {
++            unload_all();
++        } catch (...) {
++            // the exception of load_models() is the one to report
++        }
++        throw;
++    }
+     debug_fake_timing = !common_get_env("LLAMA_SERVER_DEBUG_FAKE_TIMING").empty();
+ }
+ 
+-server_models::~server_models() = default;
++// [jllama] the children are stopped and reaped before the monitor and the scheduler go: a start that fails after
++// this object was made (a UI config that is no JSON, a route the HTTP server cannot register) returns without
++// the router's clean_up, and the measurement workers outlived it as children of the host. After clean_up there
++// is nothing left to stop.
++server_models::~server_models() {
++    try {
++        unload_all();
++    } catch (...) {
++        // a teardown: the children stay as they are
++    }
++}
+ 
+ void server_models::instance_t::request_exit() const {
+     request_child_exit(*subproc);

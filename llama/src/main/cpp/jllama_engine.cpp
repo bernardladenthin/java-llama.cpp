@@ -676,14 +676,14 @@ struct video_decoder_host {
 // --log-file (and its variable LLAMA_ARG_LOG_FILE) opens a file of the process-wide common_log
 // while the argv is parsed; common_params keeps no record of it. Without an owner the file stayed
 // open after the model was freed, later models of the process kept writing into it, and Windows
-// cannot delete it while the JVM runs. So the option is taken out of the argv and the file opened
-// here, after the parse accepted the rest: a refused parse opens nothing and closes nothing. The
-// load (later its model, or an embedded server) that opened the current file owns it, under an id
-// that is never reused; freeing the owner closes the file, a failed load closes it at once, and a
-// later --log-file takes the file and the ownership over, as it takes the file in common_log.
-// LLAMA_ARG_LOG_FILE is applied by the parse itself, before the argv (common_params_parse_ex), so a
-// load in a process with the variable set owns the file its parse opened. Guarded by
-// g_common_log_mutex.
+// cannot delete it while the JVM runs. So the option is taken out of the argv, the variable out of
+// the parse (patches/0109: the parse opened its file before the argv, which emptied it, also for a
+// refused load and for a file the log writes already -- TODO Lg3), and the file opened here, after the
+// parse accepted the rest: a refused parse opens nothing and closes nothing. The argv's option wins over
+// the variable, as in the parse. The load (later its model, or an embedded server) that opened the current
+// file owns it, under an id that is never reused; freeing the owner closes the file, a failed load closes
+// it at once, and a later --log-file takes the file and the ownership over, as it takes the file in
+// common_log. Guarded by g_common_log_mutex.
 std::uint64_t g_log_file_owner = 0; // 0: no file of this layer's open
 std::uint64_t g_next_log_file_owner = 1;
 // The path of the file g_log_file_owner owns (empty with none): a later load naming the same file keeps it
@@ -694,9 +694,14 @@ std::string g_log_file_path;
 using jllama::long_option_name;
 using jllama::option_positions;
 
-// Set, also when empty: llama.cpp's parse applies a variable that is set and empty (an empty
-// LLAMA_ARG_LOG_FILE closes the log's file, TODO B6).
-bool env_is_set(const char *name) { return std::getenv(name) != nullptr; }
+// The variables a parse of this layer leaves to it (patches/0109), for the length of a scope.
+const std::vector<std::string> SKIPPED_PARSE_VARIABLES = {"LLAMA_ARG_LOG_FILE"};
+struct skipped_env_scope {
+    skipped_env_scope() { common_params_set_skipped_env(&SKIPPED_PARSE_VARIABLES); }
+    ~skipped_env_scope() { common_params_set_skipped_env(nullptr); }
+    skipped_env_scope(const skipped_env_scope &) = delete;
+    skipped_env_scope &operator=(const skipped_env_scope &) = delete;
+};
 
 // Removes every "--log-file <path>" (index 0 is the program name) and returns the last path, as the
 // parse would keep it; none when there is none, and an empty path for --log-file "" (no log file:
@@ -722,6 +727,14 @@ std::optional<std::string> take_log_file_option(std::vector<std::string> &argv) 
     }
     argv = std::move(kept);
     return path;
+}
+
+// The log file a load asks for: the argv's --log-file (taken out of it), else LLAMA_ARG_LOG_FILE -- set, also
+// when empty: llama.cpp's parse applies a variable that is set and empty (an empty LLAMA_ARG_LOG_FILE closes the
+// log's file, TODO B6). Read as UTF-8, as the parse reads it (patches/0030).
+std::optional<std::string> take_log_file(std::vector<std::string> &argv) {
+    std::optional<std::string> path = take_log_file_option(argv);
+    return path.has_value() ? path : env_utf8("LLAMA_ARG_LOG_FILE");
 }
 
 // Removes every --vocab-only (index 0 is the program name) and says whether there was one. It is no option of
@@ -818,10 +831,13 @@ struct parse_files_scope {
 };
 
 // What the log options of an argv change in the process-wide common_log while it is read: --log-disable pauses
-// the worker, --log-jsonl, --log-colors, --log-prefix, --log-timestamps, -v and -lv set it. Read before a parse
-// and put back when the load or start is refused, so that a refused argv leaves the log of the process as it was
-// (it left it disabled or JSONL for good, the review of 2026-11-18; patches/0107 for the getters). The log file
-// is the owner record's (open_log_file_locked, log_file_claim). Caller holds g_common_log_mutex.
+// the worker, --log-jsonl, --log-colors, --log-prefix, --log-timestamps, -v and -lv set it (and every load or
+// classic server start turns the prefix and timestamps on before it, init_common_for_load). The state is read
+// before all of that and put back when the load or start fails, whatever made it fail -- the parse, a refusal
+// after it, a model that does not load, an exception --, so that a failed one leaves the log of the process as
+// it was (it left it disabled or JSONL for good, the review of 2026-11-18; patches/0107 for the getters). The log
+// file is the owner record's (open_log_file_locked, log_file_claim). A thread that changes the log while a load
+// runs and fails loses that change; not ruled out, as both act on one process-wide log.
 struct common_log_state {
     bool running;
     bool colors;
@@ -830,12 +846,14 @@ struct common_log_state {
     bool jsonl;
     int verbosity;
 
+    // caller holds g_common_log_mutex
     static common_log_state read() {
         common_log *log = common_log_main();
         return {common_log_get_running(log),    common_log_get_colors(log), common_log_get_prefix(log),
                 common_log_get_timestamps(log), common_log_get_jsonl(),     common_log_get_verbosity_thold()};
     }
 
+    // caller holds g_common_log_mutex
     void restore() const {
         common_log *log = common_log_main();
         common_log_set_jsonl(jsonl);
@@ -853,12 +871,39 @@ struct common_log_state {
     }
 };
 
+// The log's state at the start of a load or server start, put back unless the start hands it over (handed):
+// declared outside every scope that holds g_common_log_mutex, which its destructor takes.
+struct common_log_restore {
+    common_log_state before;
+    bool handed = false;
+
+    common_log_restore() : before(read_locked()) {}
+    common_log_restore(const common_log_restore &) = delete;
+    common_log_restore &operator=(const common_log_restore &) = delete;
+    ~common_log_restore() {
+        if (handed) {
+            return;
+        }
+        try {
+            std::lock_guard<std::mutex> lock(g_common_log_mutex);
+            before.restore();
+        } catch (...) {
+            // a worker that cannot be restarted (std::system_error from std::thread): the log stays as it is
+        }
+    }
+
+  private:
+    static common_log_state read_locked() {
+        std::lock_guard<std::mutex> lock(g_common_log_mutex);
+        return common_log_state::read();
+    }
+};
+
 // Opens `path` as the log file (if any) and makes a new owner of the file now open; 0 when none was
-// opened. Caller holds g_common_log_mutex. `env_opened`: the parse just opened LLAMA_ARG_LOG_FILE's.
-// `disabled`: the argv has --log-disable, which the parse applied by pausing the log worker -- and
-// opening a file resumes it, so it is paused again, as upstream's order (the file first, the
+// opened. Caller holds g_common_log_mutex. `disabled`: the argv has --log-disable, which the parse applied by pausing
+// the log worker -- and opening a file resumes it, so it is paused again, as upstream's order (the file first, the
 // option after it) leaves it.
-std::uint64_t open_log_file_locked(const std::optional<std::string> &option, bool env_opened, bool disabled) {
+std::uint64_t open_log_file_locked(const std::optional<std::string> &option, bool disabled) {
     if (option.has_value() && option->empty()) {
         // --log-file "": no log file, as llama.cpp's parse makes of it -- the file closed, its ownership
         // this load's (a later load naming the file opens it again, TODO B6)
@@ -867,18 +912,15 @@ std::uint64_t open_log_file_locked(const std::optional<std::string> &option, boo
     } else if (option.has_value()) {
         const std::string &path = *option;
         // the file the log writes already: kept open, not emptied (the --log-disable below still applies)
-        // (unless the parse just opened LLAMA_ARG_LOG_FILE's, which is the log's file now)
-        if (env_opened || g_log_file_owner == 0 || !jllama::same_file(path, g_log_file_path)) {
+        if (g_log_file_owner == 0 || !jllama::same_file(path, g_log_file_path)) {
             common_log_set_file(common_log_main(), path.c_str());
         }
         if (disabled) {
             common_log_pause(common_log_main());
         }
         g_log_file_path = path;
-    } else if (!env_opened) {
-        return 0;
     } else {
-        g_log_file_path = env_utf8("LLAMA_ARG_LOG_FILE").value_or("");
+        return 0;
     }
     g_log_file_owner = g_next_log_file_owner++;
     return g_log_file_owner;
@@ -1089,9 +1131,9 @@ std::string draft_length_refusal(const common_params &params, bool infers_a_draf
 std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params &params, bool attached) {
     // The only parse of the server's argv: llama_server_parsed() (patches/0006) runs on these
     // params, so a file option is read once -- a second parse read one from a pipe empty (an
-    // --api-key-file /dev/stdin, a server without its key). LLAMA_ARG_LOG_FILE is applied by the
-    // parse before the argv; the argv's --log-file is opened after it, as upstream orders them.
-    const std::optional<std::string> path = take_log_file_option(argv);
+    // --api-key-file /dev/stdin, a server without its key). The log file (--log-file, else
+    // LLAMA_ARG_LOG_FILE) is opened after it.
+    const std::optional<std::string> path = take_log_file(argv);
     // the `--rpc` servers are registered (rpc::register_requested_servers, before this): the parse under
     // the log lock connects to none of them
     const std::optional<std::string> rpc_env = env_utf8("LLAMA_ARG_RPC");
@@ -1108,6 +1150,7 @@ std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params 
     // does not call common_init(), patches/0006). Not for an attached server: the model's load set them,
     // and setting them again turned on what the model's argv had turned off (llama_server_attach() never
     // does).
+    common_log_restore log_restore;
     if (!attached) {
         init_common_for_load();
     }
@@ -1120,10 +1163,10 @@ std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params 
         // the registry before the log lock (see load())
         std::lock_guard<std::recursive_mutex> registry(jllama::rpc::registry_mutex());
         std::lock_guard<std::mutex> lk(g_common_log_mutex);
-        const common_log_state log_before = common_log_state::read();
         {
             const jllama::c_numeric_locale numbers;
             const parse_files_scope read_files(files);
+            const skipped_env_scope skipped;
             parsed = common_params_parse(static_cast<int>(parse_argv.size()), parse_argv.data(), params,
                                          LLAMA_EXAMPLE_SERVER);
         }
@@ -1139,17 +1182,14 @@ std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params 
         if (refusal.empty()) {
             refusal = log_file_refusal(path);
         }
-        // a file the variable opened is this start's whatever happens; a refused start closes it
-        log_file.owner = open_log_file_locked(refusal.empty() ? path : std::nullopt, env_is_set("LLAMA_ARG_LOG_FILE"),
-                                              has_long_option(argv, "--log-disable"));
-        if (!refusal.empty()) {
-            log_before.restore();
-        }
+        log_file.owner =
+            open_log_file_locked(refusal.empty() ? path : std::nullopt, has_long_option(argv, "--log-disable"));
     }
     if (!refusal.empty()) {
         throw std::runtime_error(refusal);
     }
     log_file.handed = true;
+    log_restore.handed = true;
     return log_file.owner;
 }
 
@@ -1183,7 +1223,7 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
     // std::invalid_argument); the RPC devices another model registered in this process are kept out
     // of this load after the parse (pin_devices) -- see rpc_support.hpp.
     const std::vector<std::string> requested_rpc = jllama::rpc::register_requested_servers(rpc_argv);
-    const std::optional<std::string> log_file_path = take_log_file_option(rpc_argv);
+    const std::optional<std::string> log_file_path = take_log_file(rpc_argv);
     // the parse below holds the log lock, and its `--rpc` handler would register -- connect to -- the
     // servers register_requested_servers has registered already
     std::vector<std::string> parse_args = jllama::rpc::without_rpc_options(rpc_argv);
@@ -1195,6 +1235,7 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
     // before the parse, as llama_server() calls common_init(): it turns common_log's prefix and timestamps
     // on, and after the parse it turned off what --no-log-prefix / --no-log-timestamps had just set
     // (init_common_for_load does what common_init() does there, without the console's code pages)
+    common_log_restore log_restore;
     init_common_for_load();
     // before the locks (patches/0093, TODO CC1)
     const std::map<std::string, std::string> files = read_parse_files(parse_args);
@@ -1202,7 +1243,7 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
     bool parsed = false;
     std::string refusal;
     {
-        // Every parse holds the lock: --log-disable, --log-colors and LLAMA_ARG_LOG_FILE pause the log
+        // Every parse holds the lock: --log-disable and --log-colors pause the log
         // worker inside it, and the server example's parse downloads nothing (common_params_parse_ex
         // leaves that to the load), reads no file of a file option (read before, patches/0093) and connects to
         // no RPC server (see above), so it is short. It
@@ -1211,10 +1252,10 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
         // holds that mutex (rpc::register_server, TODO R2).
         std::lock_guard<std::recursive_mutex> registry(jllama::rpc::registry_mutex());
         std::lock_guard<std::mutex> log_lock(g_common_log_mutex);
-        const common_log_state log_before = common_log_state::read();
         {
             const jllama::c_numeric_locale numbers;
             const parse_files_scope read_files(files);
+            const skipped_env_scope skipped;
             parsed = common_params_parse(static_cast<int>(parse_argv.size()), parse_argv.data(), params,
                                          LLAMA_EXAMPLE_SERVER);
         }
@@ -1236,15 +1277,8 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
         if (refusal.empty()) {
             refusal = log_file_refusal(log_file_path);
         }
-        // A parse in a process with LLAMA_ARG_LOG_FILE set opened that file before it read the argv;
-        // a refused one too (unless an earlier environment variable was refused first, which this
-        // cannot tell apart), and the claim closes it then.
-        log_file.owner =
-            open_log_file_locked(refusal.empty() ? log_file_path : std::nullopt, env_is_set("LLAMA_ARG_LOG_FILE"),
-                                 has_long_option(rpc_argv, "--log-disable"));
-        if (!refusal.empty()) {
-            log_before.restore();
-        }
+        log_file.owner = open_log_file_locked(refusal.empty() ? log_file_path : std::nullopt,
+                                              has_long_option(rpc_argv, "--log-disable"));
     }
     if (!refusal.empty()) {
         throw std::runtime_error(refusal);
@@ -1329,6 +1363,7 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
         jctx->vocab = llama_model_get_vocab(jctx->vocab_only_model);
         jctx->log_file_owner = log_file.owner;
         log_file.handed = true;
+        log_restore.handed = true;
         return jctx.release();
     }
 
@@ -1460,6 +1495,7 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
 
     jctx->log_file_owner = log_file.owner;
     log_file.handed = true;
+    log_restore.handed = true;
     return jctx.release();
 }
 

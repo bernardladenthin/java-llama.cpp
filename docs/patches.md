@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**94 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**95 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -112,10 +112,11 @@ match a binary to this page.
 | 0102 | [`0102-ggml-rpc-a-device-count-of-a-server-that-went-away-is-0.patch`](#0102-ggml-rpc-a-device-count-of-a-server-that-went-away-is-0patch) | ggml-rpc: a device count of a server that went away is 0, not the end of the process | 1 | 7 |
 | 0103 | [`0103-llama-fine-tuning-trains-the-latent-of-a-latent-attention.patch`](#0103-llama-fine-tuning-trains-the-latent-of-a-latent-attentionpatch) | llama: fine-tuning trains the latent of a latent attention | 1 | 3 |
 | 0104 | [`0104-common-a-config-file-asks-for-no-command-line-request.patch`](#0104-common-a-config-file-asks-for-no-command-line-requestpatch) | common: a config file asks for no request of a command line | 1 | 2 |
-| 0105 | [`0105-server-a-taken-prediction-route-fails-the-start.patch`](#0105-server-a-taken-prediction-route-fails-the-startpatch) | server: a taken prediction route fails the start and not the process | 2 | 8 |
+| 0105 | [`0105-server-a-taken-prediction-route-fails-the-start.patch`](#0105-server-a-taken-prediction-route-fails-the-startpatch) | server: a taken prediction route fails the start and not the process | 3 | 7 |
 | 0106 | [`0106-server-runtime-tuning-is-applied-by-the-loop.patch`](#0106-server-runtime-tuning-is-applied-by-the-looppatch) | server: runtime tuning is applied by the loop | 2 | 6 |
 | 0107 | [`0107-common-a-color-change-leaves-a-paused-log-paused.patch`](#0107-common-a-color-change-leaves-a-paused-log-pausedpatch) | common: a color change leaves a paused log paused, and a host can read the log's state | 2 | 4 |
 | 0108 | [`0108-server-an-audio-streams-rows-go-into-the-batch-a-share-at-a-time.patch`](#0108-server-an-audio-streams-rows-go-into-the-batch-a-share-at-a-timepatch) | server: an audio stream's rows go into the batch a slot's share at a time | 1 | 3 |
+| 0109 | [`0109-common-a-caller-can-apply-a-variable-of-the-parse-itself.patch`](#0109-common-a-caller-can-apply-a-variable-of-the-parse-itselfpatch) | common: a caller can apply a variable of the parse itself | 2 | 4 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -3799,7 +3800,7 @@ ask for a request that ends the process, drop the patch.
 
 ## 0105-server-a-taken-prediction-route-fails-the-start.patch
 
-**Files (2):** `tools/server/server-http.cpp`, `tools/server/server.cpp`
+**Files (3):** `tools/server/server-http.cpp`, `tools/server/server.cpp`, `tools/server/server-models.cpp`
 
 The patch's own header, verbatim:
 
@@ -3819,9 +3820,11 @@ of std::regex_error's bare text; the port is read only with AIP_MODE=PREDICTION,
 65535) throws by name. An exception that leaves the router, the instance or the attach is the start's failure (the
 engine's run_catching names it). The attach gives the caller's routes their /props handler back (patches/0084)
 and stops the stream session GC on that way too: the wrapper it installs reads the attach's parameters, which a
-failed start frees, and a route the HTTP library cannot compile threw past the restore before. The router stops
-the children its models manager started when it ends before its clean-up exists (a guard after the manager,
-dismissed once clean_up is defined): the measurement workers of --models-memory-margin outlived such a start.
+failed start frees, and a route the HTTP library cannot compile threw past the restore before. The router's
+models manager stops the children it started when it goes (its destructor, and its constructor when
+load_models() throws after it started them): the measurement workers of --models-memory-margin outlived a start
+that failed before the router's clean-up existed -- a route the HTTP server cannot register, a --ui-config that
+is no JSON (parsed after the manager was made), more models to load on startup than --models-max allows.
 
 Guards: CApiServer.APredictionRouteThatIsTakenFailsTheServerStart (a death-test child: without AIP_MODE an
 AIP_HTTP_PORT that is no number is not read and every start starts; with AIP_MODE=PREDICTION a taken route, a
@@ -3831,12 +3834,15 @@ model's settings, not a failed attach's -- the child ended with exit code 1 at t
 earlier form of this patch, which returned false instead of throwing, left the /props wrapper of the failed
 attach behind) and CApiServer.AFailedRouterStartLeavesNoMeasureWorkerBehind (POSIX, a death-test child: a router
 with --models-memory-margin over a models directory and a taken or uncompilable prediction route fails by name and
-leaves no child process; waitpid found the measurement worker before).
+leaves no child process; waitpid found the measurement worker before) and
+CApiServer.ARouterThatFailsWhileItIsCreatedLeavesNoMeasureWorkerBehind (the same for a --ui-config that is no
+JSON and for two models to load on startup with --models-max 1, which fail inside the creation of the router's
+routes).
 
 Drop-check on every bump: read register_gcp_compat and gcp_params in tools/server/server-http.cpp -- once a
 conflict no longer calls exit() and AIP_HTTP_PORT is read only in the mode without throwing past the role
-function, drop the patch (keep the attach's restore of /props and the router's guard if the route table can still
-throw).
+function, drop the patch (keep the attach's restore of /props while the route table can throw, and the
+destructor of server_models until it stops its children itself).
 ```
 
 ## 0106-server-runtime-tuning-is-applied-by-the-loop.patch
@@ -3888,10 +3894,11 @@ of an embedding host left every later line of the process disabled or JSONL. Col
 threshold have getters upstream; common_log_get_running, common_log_get_prefix and common_log_get_timestamps
 add the rest.
 
-Guard: CApiLogFile.ARefusedParseLeavesTheLogAsItWasAndColorsKeepItDisabled (POSIX, a death-test child,
+Guard: CApiLogFile.AFailedLoadOrStartLeavesTheLogAsItWasAndColorsKeepItDisabled (POSIX, a death-test child,
 stdout and stderr captured: a load with --log-disable --log-colors off prints nothing afterwards -- the log
-printed again before --; a refused load, server start and attach with --log-disable or --log-jsonl leave the
-log printing plain lines, which the engine restores with these getters).
+printed again before --; a refused load, server start and attach with --log-disable or --log-jsonl, and a load
+that fails after its parse, leave the log printing plain lines with the prefix and timestamps it had, which the
+engine restores with these getters).
 
 Drop-check on every bump: read set_colors in common/log.cpp -- once it resumes only a worker that ran,
 and common_log has getters for its running state, prefix and timestamps, drop the patch.
@@ -3924,4 +3931,33 @@ model answers afterwards; the child ended at the assertion before).
 Drop-check on every bump: read the audio branch of handle_last_sampled_token() in
 tools/server/server-context.cpp -- once rows that do not fit the batch are fed over several steps (or the session
 is refused), drop the patch.
+```
+
+## 0109-common-a-caller-can-apply-a-variable-of-the-parse-itself.patch
+
+**Files (2):** `common/arg.h`, `common/arg.cpp`
+
+The patch's own header, verbatim:
+
+```text
+common: a caller can apply a variable of the parse itself
+
+common_params_parse applies the environment before the argv, and LLAMA_ARG_LOG_FILE is applied by opening
+the file for writing, which empties it -- before the caller knows whether the parse accepts the argv. An
+embedding host that loads models into one process (one common_log for all of them) and has the variable set
+therefore emptied the file another model writes with every load, a refused one included, and could not keep a
+file the log writes already: the parse had opened it again. The host takes the option out of the argv and
+opens the file itself after the parse accepted the rest (see the engine's take_log_file_option); this lets it
+take the variable out of the parse as well.
+
+common_params_set_skipped_env(names) names the variables a parse on this thread leaves alone, as if they were
+not set (also for the warning that an argument overrides a variable); nullptr, the default, reads every one.
+
+Guard: CApiLogFile.TheFileOfLlamaArgLogFileIsOpenedOnlyByALoadThatSucceeds (a model logging into the file of
+the variable, then a load refused for its argv: the file was emptied and closed, the model's lines went
+nowhere; a second load with the variable and one whose --log-file replaces it do not empty it; a variable
+naming a file that cannot be opened refuses the load by its name).
+
+Drop-check on every bump: goes when the engine no longer parses in the process of the models it loads, or
+upstream applies LLAMA_ARG_LOG_FILE only after a successful parse.
 ```

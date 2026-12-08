@@ -20179,6 +20179,41 @@ TEST(CApiLfm3Omni, AVideosSoundtrackIsHeardWithItsFrames) {
     jllama_model_free(model);
 }
 
+TEST(CApiLfm3Omni, AVisionOnlyProjectorTakesTheLfm3VideoTemplateAndNoSoundtrack) {
+    // An LFM3-VL projector without the audio encoder takes llama.cpp's LFM3 video template
+    // (MTMD_VIDEO_TEMPLATE_LFM3): sampled at two frames a second, merged in pairs, a timestamp before each pair --
+    // the LFM3-Omni template without the soundtrack, which a projector that cannot hear is not asked for. So a
+    // video gives the vision-only pair the prompt the Omni pair gives it with a silent decoder; the generic
+    // template would read all eight frames and number no pairs.
+    const Lfm3OmniPair omni;
+    ASSERT_FALSE(omni.backbone.empty());
+    ASSERT_FALSE(omni.mmproj.empty());
+    int silent_tokens = 0;
+    {
+        FakeVideoDecoder decoder;
+        const jllama_video_decoder c_decoder = decoder.c_decoder();
+        jllama_model *model = load_lfm3_omni(omni, &c_decoder);
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        silent_tokens = tokens_evaluated(model, media_prompt_request(model, fake_video(8, 32, 32, 4)));
+        jllama_model_free(model);
+    }
+    Lfm3OmniPair vision_only;
+    std::remove(vision_only.mmproj.c_str());
+    vision_only.mmproj =
+        jllama_test::write_tiny_lfm3_mmproj_gguf("jllama-lfm3-vl-mmproj", -10.0f, false, 0.0f, true, false);
+    ASSERT_FALSE(vision_only.mmproj.empty());
+    FakeVideoDecoder decoder;
+    decoder.has_soundtrack = true;
+    decoder.soundtrack = tone_16k(2.0);
+    const jllama_video_decoder c_decoder = decoder.c_decoder();
+    jllama_model *model = load_lfm3_omni(vision_only, &c_decoder);
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    EXPECT_EQ(tokens_evaluated(model, media_prompt_request(model, fake_video(8, 32, 32, 4))), silent_tokens);
+    EXPECT_EQ(decoder.frames_read.load(), 4);
+    EXPECT_EQ(decoder.soundtrack_reads.load(), 0);
+    jllama_model_free(model);
+}
+
 namespace {
 
 void lfm3_omni_soundtrack_of_any_length() {
@@ -20191,10 +20226,11 @@ void lfm3_omni_soundtrack_of_any_length() {
     jllama_model *model = load_lfm3_omni(pair, &c_decoder);
     ASSERT_NE(model, nullptr) << jllama_last_error();
     const std::vector<float> full = tone_16k(2.5);
-    // the soundtrack of the first pair of frames ends at 16000 samples: 16001 leaves the second pair one sample
+    // eight frames at four a second are sampled as frames 0, 2, 5 and 7 (round(linspace(0, 7, 4))), so the
+    // soundtrack of the second pair of frames starts at frame 5, 1.25 s or 20000 samples: 20001 leaves it one sample
     std::map<size_t, int> tokens;
-    for (const size_t n : {size_t{0}, size_t{1}, size_t{2}, size_t{160}, size_t{16000}, size_t{16001}, size_t{16002},
-                           size_t{32000}, size_t{40000}}) {
+    for (const size_t n : {size_t{0}, size_t{1}, size_t{2}, size_t{160}, size_t{16000}, size_t{20000}, size_t{20001},
+                           size_t{20002}, size_t{32000}, size_t{40000}}) {
         SCOPED_TRACE(n);
         decoder.soundtrack.assign(full.begin(), full.begin() + static_cast<std::ptrdiff_t>(n));
         Owned response;
@@ -20207,11 +20243,14 @@ void lfm3_omni_soundtrack_of_any_length() {
     EXPECT_GT(tokens[1], tokens[0]);
     EXPECT_GE(tokens[160], tokens[1]);
     EXPECT_GT(tokens[16000], tokens[160]);
-    // a last piece of one or two samples is joined to the clip and takes no row of its own
-    EXPECT_EQ(tokens[16001], tokens[16000]);
-    EXPECT_EQ(tokens[16002], tokens[16000]);
+    EXPECT_GT(tokens[20000], tokens[16000]);
+    // a last piece of one or two samples is joined to the clip the first piece starts: 20000 samples are 16 rows,
+    // and so are 20001 and 20002, all of which the first piece's 20000 / 1280 samples a row already take (rounded,
+    // so in general such a piece may get the last row) -- the piece is encoded as part of the clip, not alone
+    EXPECT_EQ(tokens[20001], tokens[20000]);
+    EXPECT_EQ(tokens[20002], tokens[20000]);
     // the two seconds of the video stream are heard; what runs past them is cut
-    EXPECT_GT(tokens[32000], tokens[16000]);
+    EXPECT_GT(tokens[32000], tokens[20000]);
     EXPECT_EQ(tokens[40000], tokens[32000]);
     EXPECT_FALSE(greedy_answer(model, 4).empty());
     jllama_model_free(model);
@@ -20254,7 +20293,7 @@ TEST(CApiQwen3VlVideo, AVideoIsSampledAtTwoFramesASecondAndMergedInPairsWithoutI
     ASSERT_EQ(jllama_model_load_video(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &c_decoder, &model),
               JLLAMA_STATUS_OK)
         << jllama_last_error();
-    // two seconds at four frames a second: frames 0, 2, 4, 6 read, two pairs
+    // two seconds at four frames a second: frames 0, 2, 5, 7 read (round(linspace(0, 7, 4))), two pairs
     const int two_seconds = tokens_evaluated(model, media_prompt_request(model, fake_video(8, 32, 32, 4)));
     EXPECT_EQ(decoder.frames_read.load(), 4);
     // four seconds: eight frames read, four pairs
@@ -26160,6 +26199,63 @@ TEST(CApiLogFile, TheFileOfLlamaArgLogFileIsOwnedLikeTheOption) {
     std::filesystem::remove(model, ec);
 }
 
+TEST(CApiLogFile, TheFileOfLlamaArgLogFileIsOpenedOnlyByALoadThatSucceeds) {
+    // llama.cpp's parse applies LLAMA_ARG_LOG_FILE before it reads the argv, by opening the file for writing --
+    // which empties it. So a load refused for its argv emptied the file another model of the process writes,
+    // and the refusal closed it (the claim of the file its parse opened): that model's lines went nowhere for
+    // the rest of its life. A second load with the same variable emptied the file as well, and so did a load
+    // whose --log-file replaces it. The engine applies the variable itself now (patches/0109), like the
+    // option: after the parse accepted the rest, the file the log writes already kept open (TODO Lg3).
+    const std::string model = write_tiny_llama_gguf("jllama-c-api-log-file-env-kept");
+    ASSERT_FALSE(model.empty());
+    const auto log = log_file_path("jllama-c-api-log-file-env-kept");
+    const auto other = log_file_path("jllama-c-api-log-file-env-other");
+    const std::string log_name = log.string();
+    std::error_code ec;
+    std::filesystem::remove(log, ec);
+    std::filesystem::remove(other, ec);
+    struct EnvReset {
+        ~EnvReset() { set_env_utf8("LLAMA_ARG_LOG_FILE", nullptr); }
+    } env_reset;
+    set_env_utf8("LLAMA_ARG_LOG_FILE", log_name.c_str());
+    jllama_model *owner = load_tiny(model, {});
+    ASSERT_NE(owner, nullptr) << jllama_last_error();
+    EXPECT_FALSE(greedy_answer(owner).empty());
+    const auto written = drained_size(log);
+    ASSERT_GT(written, 0u) << "the model logged nothing into the file of the variable";
+
+    EXPECT_EQ(load_tiny(model, {"--no-such-option"}), nullptr);
+    const auto after_refusal = drained_size(log);
+    EXPECT_GE(after_refusal, written) << "a refused load emptied the file another model writes";
+    EXPECT_FALSE(greedy_answer(owner).empty());
+    const auto answered = drained_size(log);
+    EXPECT_GT(answered, after_refusal) << "a refused load closed the file another model writes";
+
+    jllama_model *second = load_tiny(model, {});
+    ASSERT_NE(second, nullptr) << jllama_last_error();
+    EXPECT_GE(drained_size(log), answered) << "a second load of the same variable emptied the file";
+
+    jllama_model *replaced = load_tiny(model, {"--log-file", other.string()});
+    ASSERT_NE(replaced, nullptr) << jllama_last_error();
+    EXPECT_GE(drained_size(log), answered) << "a load whose --log-file replaces the variable emptied its file";
+    EXPECT_GT(drained_size(other), 0u) << "the --log-file of the argv was not opened";
+    jllama_model_free(replaced);
+    jllama_model_free(second);
+    jllama_model_free(owner);
+
+    // a variable naming a file that cannot be opened refuses the load by its name, as --log-file does (the model
+    // ran without the log asked for)
+    const std::string missing = (jllama_test::test_temp_directory() / "jllama-no-such-directory" / "x.log").string();
+    set_env_utf8("LLAMA_ARG_LOG_FILE", missing.c_str());
+    EXPECT_EQ(load_tiny(model, {}), nullptr);
+    EXPECT_NE(std::string(jllama_last_error()).find("cannot open the log file"), std::string::npos)
+        << jllama_last_error();
+    set_env_utf8("LLAMA_ARG_LOG_FILE", nullptr);
+    std::filesystem::remove(log, ec);
+    std::filesystem::remove(other, ec);
+    std::filesystem::remove(model, ec);
+}
+
 TEST(CApiLogFile, AnEmptyLogFileNameClosesTheFileAndTakesItsOwnershipOver) {
     // llama.cpp's parse applies a LLAMA_ARG_LOG_FILE that is set but empty, and --log-file "", by closing
     // the log's file (common_log_set_file with ""). The engine took the variable for unset and dropped the
@@ -29920,6 +30016,64 @@ static void a_failed_router_start_leaves_no_measure_worker_behind() {
     std::filesystem::remove(tiny, ignored);
 }
 
+// The body of the test below, in a process of its own: the check is that this process has no child left.
+static void a_router_that_fails_while_it_is_created_leaves_no_measure_worker_behind() {
+    const std::string tiny = write_tiny_llama_gguf("jllama-c-api-router-measure-create");
+    ASSERT_FALSE(tiny.empty());
+    const std::filesystem::path models =
+        jllama_test::test_temp_directory() / ("jllama-router-measure-create-" + std::to_string(std::random_device{}()));
+    ASSERT_TRUE(std::filesystem::create_directories(models));
+    std::filesystem::copy_file(tiny, models / "tiny.gguf");
+    const std::filesystem::path preset = models / "preset.ini";
+    {
+        std::ofstream out(preset, std::ios::binary);
+        out << "[first]\nmodel = " << tiny << "\nload-on-startup = true\n[second]\nmodel = " << tiny
+            << "\nload-on-startup = true\n";
+    }
+    const char *worker[] = {JLLAMA_SERVER_MAIN};
+    ASSERT_EQ(jllama_server_set_worker_argv(1, worker), JLLAMA_STATUS_OK) << jllama_last_error();
+    const std::string models_dir = models.string();
+    const std::string preset_file = preset.string();
+    // a memory margin makes the router measure every model it knows, in a worker it starts while it is created;
+    // what fails after that inside the creation: a UI config that is no JSON, more models to load on startup than
+    // --models-max allows
+    const std::vector<std::vector<std::string>> cases = {
+        {"jllama", "--models-dir", models_dir, "--models-memory-margin", "1", "--ui-config", "{", "--host", "127.0.0.1",
+         "--port", "0"},
+        {"jllama", "--models-preset", preset_file, "--models-max", "1", "--models-memory-margin", "1", "--host",
+         "127.0.0.1", "--port", "0"}};
+    for (const auto &args : cases) {
+        SCOPED_TRACE(args[1] == "--models-dir" ? "a UI config that is no JSON" : "more models on startup than allowed");
+        std::vector<const char *> argv;
+        for (const auto &arg : args) {
+            argv.push_back(arg.c_str());
+        }
+        jllama_server *server = nullptr;
+        EXPECT_EQ(jllama_server_start(static_cast<int>(argv.size()), argv.data(), &server), JLLAMA_STATUS_ERROR);
+        if (server != nullptr) {
+            jllama_server_stop(server);
+        }
+        errno = 0;
+        const pid_t left = waitpid(-1, nullptr, WNOHANG);
+        EXPECT_EQ(left, -1) << "a child of the failed router start is left behind (waitpid answered " << left << ")";
+        EXPECT_EQ(errno, ECHILD);
+    }
+    jllama_server_set_worker_argv(0, nullptr);
+    std::error_code ignored;
+    std::filesystem::remove_all(models, ignored);
+    std::filesystem::remove(tiny, ignored);
+}
+
+TEST(CApiServer, ARouterThatFailsWhileItIsCreatedLeavesNoMeasureWorkerBehind) {
+    // The router's models manager starts the measurement worker of --models-memory-margin in its constructor, and
+    // two things can fail after that inside the creation of the router's routes: a --ui-config that is no JSON
+    // (parsed by the routes' constructor, after the manager) and more models to load on startup than --models-max
+    // allows (thrown by the manager's own constructor). Neither ran a destructor that stopped the worker, and the
+    // guard of patches/0105 is declared after the creation: the worker outlived the failed start as a child of
+    // the host. Red before: waitpid found the worker.
+    in_a_process_of_its_own(&a_router_that_fails_while_it_is_created_leaves_no_measure_worker_behind);
+}
+
 TEST(CApiServer, AFailedRouterStartLeavesNoMeasureWorkerBehind) {
     // A router with a memory margin measures the models it knows in a worker it starts while it is created, before
     // it registers its routes. A Vertex AI route that fails the start (patches/0105) skipped the router's clean-up,
@@ -30040,6 +30194,37 @@ void a_refused_parse_leaves_the_log_as_it_was() {
         EXPECT_EQ(printed.find("{\""), std::string::npos)
             << "a refused load left the log JSONL: " << printed.substr(0, 400);
     }
+    // what the getters read is put back too: the prefix and timestamps (which every load turns on before its parse),
+    // the verbosity threshold, also when the load fails after its parse -- a model file that does not load, a
+    // --reasoning-budget-message the vocabulary cannot spell
+    {
+        common_log *log = common_log_main();
+        common_log_set_prefix(log, false);
+        common_log_set_timestamps(log, false);
+        const int verbosity = common_log_get_verbosity_thold();
+        EXPECT_EQ(load_tiny(path, {"--log-prefix", "--log-timestamps", "-lv", "1", "--no-such-option"}), nullptr);
+        EXPECT_FALSE(common_log_get_prefix(log)) << "a refused load left the prefix on";
+        EXPECT_FALSE(common_log_get_timestamps(log)) << "a refused load left the timestamps on";
+        EXPECT_EQ(common_log_get_verbosity_thold(), verbosity);
+        const std::string missing = (jllama_test::test_temp_directory() / "jllama-no-such-model.gguf").string();
+        EXPECT_EQ(load_tiny(missing, {"--log-disable", "--log-jsonl", "-lv", "1"}), nullptr);
+        EXPECT_FALSE(common_log_get_jsonl()) << "a load that failed after its parse left the log JSONL";
+        EXPECT_TRUE(common_log_get_running(log)) << "a load that failed after its parse disabled the log";
+        EXPECT_EQ(common_log_get_verbosity_thold(), verbosity);
+        EXPECT_FALSE(common_log_get_prefix(log));
+        tiny_model_spec plain;
+        plain.prefix = "jllama-c-api-log-refused-parse-spm";
+        plain.tokenizer = tiny_model_spec::tokenizer_kind::SENTENCEPIECE;
+        const std::string spm = write_tiny_llama_gguf(plain);
+        ASSERT_FALSE(spm.empty());
+        EXPECT_EQ(load_tiny(spm, {"--log-disable", "--reasoning-budget-message", "caf\xC3\xA9"}), nullptr);
+        EXPECT_NE(std::string(jllama_last_error()).find("--reasoning-budget-message"), std::string::npos)
+            << jllama_last_error();
+        EXPECT_TRUE(common_log_get_running(log)) << "a refused budget message disabled the log";
+        std::remove(spm.c_str());
+    }
+    EXPECT_NE(printed_by_a_load().find("loading model"), std::string::npos) << "a failed load disabled the log";
+#ifdef JLLAMA_HAS_NATIVE_SERVER
     // the embedded server's argv, refused before its worker starts
     {
         const std::vector<std::string> args = {"jllama", "--models-dir", jllama_test::test_temp_directory().string(),
@@ -30066,6 +30251,7 @@ void a_refused_parse_leaves_the_log_as_it_was() {
         jllama_model_free(model);
         EXPECT_NE(printed_by_a_load().find("loading model"), std::string::npos) << "a refused attach disabled the log";
     }
+#endif
 
     // a load that disables its log and sets its colors: the colors turned the log back on
     jllama_model *quiet = load_tiny(path, {"--log-disable", "--log-colors", "off"});
@@ -30080,13 +30266,14 @@ void a_refused_parse_leaves_the_log_as_it_was() {
 
 } // namespace
 
-TEST(CApiLogFile, ARefusedParseLeavesTheLogAsItWasAndColorsKeepItDisabled) {
+TEST(CApiLogFile, AFailedLoadOrStartLeavesTheLogAsItWasAndColorsKeepItDisabled) {
     // TODO.md, the review of 2026-11-18: the log options act on the process-wide common_log while the argv is
-    // read, so a parse that is refused afterwards had already paused the log (--log-disable), made it JSONL
-    // (--log-jsonl) -- for every later load, server and quantization of the process. And common_log's
-    // set_colors resumes the worker, so --log-colors turned a log --log-disable had paused back on
-    // (patches/0040 has the same for the log file and the callback). In a process of its own: it changes the log
-    // of the process.
+    // read, so a load or start that failed afterwards -- its parse refused, a refusal after the parse, a model
+    // that does not load -- had already paused the log (--log-disable), made it JSONL (--log-jsonl), turned the
+    // prefix and timestamps on or set the verbosity, for every later load, server and quantization of the
+    // process. And common_log's set_colors resumes the worker, so --log-colors turned a log --log-disable had
+    // paused back on (patches/0040 has the same for the log file and the callback). In a process of its own: it
+    // changes the log of the process.
     in_a_process_of_its_own(&a_refused_parse_leaves_the_log_as_it_was);
 }
 #endif
