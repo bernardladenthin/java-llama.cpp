@@ -1614,6 +1614,7 @@ if(BUILD_TESTING)
         src/test/cpp/test_moe_repack.cpp
         src/test/cpp/test_scaled_matmul.cpp
         src/test/cpp/test_wkv7.cpp
+        src/test/cpp/test_flash_attn.cpp
         ${llama.cpp_SOURCE_DIR}/tools/server/server-common.cpp
         ${llama.cpp_SOURCE_DIR}/tools/server/server-chat.cpp
         ${llama.cpp_SOURCE_DIR}/tools/server/server-context.cpp

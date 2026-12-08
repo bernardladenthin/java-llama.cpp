@@ -1004,7 +1004,6 @@ the log lock)
 - **Upstream's Windows release builds with LLVM 22.1.8** (b12525, #32548, from Chocolatey); the
   Windows CPU job here takes the image's clang. `patches/0017` keeps either building; following
   upstream's version would be a decision of its own (sccache, the image's VS-bundled clang 22).
-- **The F32 accumulation** (b12309) needs a context long enough to overflow F16; not tested.
 - **`OriginGuard`** has no browser test (the rules are tested over a socket), and unlike upstream it
   has no page of its own to let a cross-site navigation through.
 - **The 8-bit float KV cache** (`CacheType.F8_E4M3`, #31922): memory and quality against `q8_0` on
