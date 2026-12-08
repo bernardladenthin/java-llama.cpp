@@ -5092,6 +5092,7 @@ std::vector<generated_architecture> generated_architectures() {
         {"ergo", spec(tiny_model_spec::ergo(8, "jllama-c-api-every-tensor-ergo"))},
         {"olmo2", spec(tiny_model_spec::olmo2("jllama-c-api-every-tensor-olmo2"))},
         {"inkling2", []() { return write_tiny_inkling2_gguf("jllama-c-api-every-tensor-inkling2"); }},
+        {"deepseek2", spec(tiny_model_spec::deepseek2("jllama-c-api-every-tensor-deepseek2"))},
     };
 }
 
@@ -5288,7 +5289,8 @@ INSTANTIATE_TEST_SUITE_P(Architectures, CApiEveryTensor,
                                            sweep_case{"domyn_edge"}, sweep_case{"gemma4"}, sweep_case{"rwkv7"},
                                            sweep_case{"rwkv6"}, sweep_case{"mamba"}, sweep_case{"qwen3next"},
                                            sweep_case{"qwen35"}, sweep_case{"zaya1"}, sweep_case{"minicpm5_moe"},
-                                           sweep_case{"ergo"}, sweep_case{"olmo2"}, sweep_case{"inkling2"}),
+                                           sweep_case{"ergo"}, sweep_case{"olmo2"}, sweep_case{"inkling2"},
+                                           sweep_case{"deepseek2"}),
                          sweep_case_name);
 
 std::string base64_of(const std::vector<uint8_t> &bytes); // defined with the audio tests below
@@ -5634,6 +5636,7 @@ TEST(CApiWeightScales, EveryDecoderOfTheGeneratorAppliesItsScales) {
     expect_weight_scales_applied(tiny_model_spec::minicpm5_moe("jllama-c-api-scales-minicpm5"));
     expect_weight_scales_applied(tiny_model_spec::apertus(128, "jllama-c-api-scales-apertus"));
     expect_weight_scales_applied(tiny_model_spec::ergo(8, "jllama-c-api-scales-ergo"));
+    expect_weight_scales_applied(tiny_model_spec::deepseek2("jllama-c-api-scales-deepseek2"));
 }
 
 TEST(CApiWeightScales, AScaledModelWithAnMtpBlockLoadsWithoutMtpDrafting) {
@@ -9784,6 +9787,198 @@ TEST(CApiErgo, TwoSlotsAtOnceAnswerAsEachAlone) {
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
+}
+
+// DeepSeek-V2/V3's decoder (arch "deepseek2", tiny_model_spec::deepseek2): multi-head latent attention, whose
+// KV cache keeps one latent row per token and whose heads absorb the key and value decompression (attn_k_b,
+// attn_v_b), RoPE over a part of each head only, a leading dense block and a mixture of experts with a sigmoid
+// router, a selection bias and a shared expert. DeepSeek V3, Kimi K2 and GLM 4.7 Flash load through the same
+// code; no model of the CI set does.
+TEST(CApiDeepseek2, ADeepseek2ModelAnswersAndRestoresItsSlot) {
+    // It has to load -- every tensor in the layout upstream's converter writes, the dense layer 0 without
+    // experts --, answer, answer the same over the cached prompt, and the same from a slot saved, erased and
+    // restored, which holds the latent rows of the KV cache.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::deepseek2("jllama-c-api-deepseek2"));
+    ASSERT_FALSE(path.empty());
+    const std::filesystem::path dir =
+        jllama_test::test_temp_directory() / ("jllama-slots-deepseek2-" + std::to_string(std::random_device{}()));
+    ASSERT_TRUE(std::filesystem::create_directories(dir));
+    jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string()});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+
+    Owned meta;
+    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(json::parse(meta.str()).at("architecture").get<std::string>(), "deepseek2") << meta.str();
+
+    const auto answer = [model]() {
+        Owned completion;
+        const std::string request = R"({"prompt":"Hello there","temperature":0,"n_predict":16})";
+        EXPECT_EQ(jllama_completions(model, request.c_str(), &completion.s), JLLAMA_STATUS_OK) << jllama_last_error();
+        return completion.s != nullptr ? json::parse(completion.str()) : json::object();
+    };
+    const auto timing = [](const json &response, const char *key) { return response.at("timings").at(key).get<int>(); };
+    const json first = answer();
+    EXPECT_FALSE(first.at("content").get<std::string>().empty());
+    const json second = answer();
+    const json third = answer();
+    EXPECT_GT(timing(second, "cache_n"), 0) << second.dump();
+    EXPECT_EQ(timing(third, "cache_n"), timing(second, "cache_n")) << third.dump();
+    EXPECT_EQ(second.at("content"), third.at("content")); // both over the cached prompt (F272)
+
+    Owned saved;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "deepseek2.bin", &saved.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const json saved_json = json::parse(saved.str());
+    EXPECT_GT(saved_json.at("n_written").get<size_t>(), 0u);
+    Owned erased;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 0, nullptr, &erased.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    Owned restored;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "deepseek2.bin", &restored.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(json::parse(restored.str()).at("n_read").get<size_t>(), saved_json.at("n_written").get<size_t>());
+    const json after_restore = answer();
+    EXPECT_EQ(timing(after_restore, "cache_n"), timing(third, "cache_n")) << after_restore.dump();
+    EXPECT_EQ(after_restore.at("content"), third.at("content"));
+
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove_all(dir, ignored);
+}
+
+TEST(CApiDeepseek2, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
+    // A token's experts are chosen from its own router scores whatever else is in the batch, and its latent row
+    // is its own: the prompt evaluated whole and one token at a time (-ub 1) give the same answer up to rounding,
+    // with flash attention (the latent read as both K and V, the decompression after it) and without -- and the
+    // two attention paths give the same answer too.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::deepseek2("jllama-c-api-deepseek2-ubatch"));
+    ASSERT_FALSE(path.empty());
+    const json request = {{"prompt", "Yellow paint, how are you"},
+                          {"n_predict", 6},
+                          {"temperature", 0},
+                          {"n_probs", 3},
+                          {"ignore_eos", true},
+                          {"cache_prompt", false}};
+    std::vector<json> whole;
+    for (const char *fa : {"on", "off"}) {
+        SCOPED_TRACE(std::string("flash attention ") + fa);
+        std::vector<json> answers;
+        for (const std::vector<std::string> extra :
+             {std::vector<std::string>{"-fa", fa}, std::vector<std::string>{"-fa", fa, "-ub", "1"}}) {
+            jllama_model *model = load_tiny(path, extra);
+            ASSERT_NE(model, nullptr) << jllama_last_error();
+            Owned response;
+            ASSERT_EQ(jllama_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
+                << jllama_last_error();
+            answers.push_back(json::parse(response.str()));
+            jllama_model_free(model);
+        }
+        expect_same_greedy_answer(answers[0], answers[1]);
+        whole.push_back(answers[0]);
+    }
+    SCOPED_TRACE("flash attention on against off");
+    expect_same_greedy_answer(whole[0], whole[1]);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiDeepseek2, TwoSlotsAtOnceAnswerAsEachAlone) {
+    // Two requests on two slots are decoded in one batch: their tokens are routed to the experts together, each
+    // sequence attends to its own latent rows.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::deepseek2("jllama-c-api-deepseek2-slots"));
+    ASSERT_FALSE(path.empty());
+    const std::vector<std::string> prompts = {"Hello there, how are you", "Yellow paint, how are you"};
+    const auto request = [](const std::string &prompt) {
+        return json{{"prompt", prompt}, {"n_predict", 4},     {"temperature", 0},
+                    {"n_probs", 3},     {"ignore_eos", true}, {"cache_prompt", false}}
+            .dump();
+    };
+    std::vector<json> alone;
+    {
+        jllama_model *model = load_tiny(path, {"-c", "128"});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        for (const std::string &prompt : prompts) {
+            Owned response;
+            ASSERT_EQ(jllama_completions(model, request(prompt).c_str(), &response.s), JLLAMA_STATUS_OK)
+                << jllama_last_error();
+            alone.push_back(json::parse(response.str()));
+        }
+        jllama_model_free(model);
+    }
+    EXPECT_GT(max_difference(top_logprobs_of(alone[0]), top_logprobs_of(alone[1])), 1e-3)
+        << "the two prompts are answered with other probabilities";
+
+    jllama_model *model = load_tiny(path, {"-c", "128", "-np", "2"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    std::vector<std::string> requests;
+    for (const std::string &prompt : prompts) {
+        requests.push_back(request(prompt));
+    }
+    std::vector<Owned> together;
+    std::vector<jllama_status> status;
+    EXPECT_TRUE(run_at_once(model, requests, together, status)) << "the requests never shared a decode";
+    for (size_t p = 0; p < prompts.size(); ++p) {
+        ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p;
+        SCOPED_TRACE("prompt " + std::to_string(p));
+        expect_same_greedy_answer(alone[p], json::parse(together[p].str()));
+    }
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiDeepseek2, YarnScalesTheSoftmaxByTheSquareOfMscaleAllDimAndLeavesTheRopeMagnitudeAtOne) {
+    // TODO.md, the b12849-b12874 bumps: DeepSeek-V2's YaRN magnitude (b12865, #33314 moved it into its model).
+    // DeepSeek's configs have mscale == mscale_all_dim, so the magnitude YaRN gives cos and sin cancels out to 1
+    // and the softmax scale is multiplied by mscale^2, where mscale = 1 + 0.1 * mscale_all_dim * ln(factor)
+    // (modeling_deepseek_v2.py; rope.scaling.yarn_log_multiplier holds 0.1 * mscale_all_dim). Every logit of the
+    // attention is then the plain YaRN logit times mscale^2. A file with mscale_all_dim 0.707 is therefore the
+    // same model as one with mscale_all_dim 1 -- which takes llama.cpp's general path, magnitude 1 and the
+    // square of 1 + 0.1 ln(factor) -- whose attn_q_b is multiplied by the ratio of the two squares: every logit
+    // is linear in the query. The same file without that factor answers otherwise, so the multiplier is read.
+    const float factor = 4.0f;
+    const float m_all = 0.707f;
+    const float scale_all = 1.0f + 0.1f * m_all * std::log(factor);
+    const float scale_one = 1.0f + 0.1f * std::log(factor);
+    const auto write = [&](float log_mul, float query_factor) {
+        tiny_model_spec spec = tiny_model_spec::deepseek2("jllama-c-api-deepseek2-yarn");
+        spec.n_ctx_train = 256;
+        spec.extra_str = {{"rope.scaling.type", "yarn"}};
+        spec.extra_f32 = {{"rope.scaling.factor", factor}, {"rope.scaling.yarn_log_multiplier", log_mul}};
+        spec.query_factor = query_factor;
+        return write_tiny_llama_gguf(spec);
+    };
+    const std::string prompt = "The quick brown fox jumps over the lazy dog, again and again and again.";
+    const auto probs = [&](const std::string &path) {
+        jllama_model *model = load_tiny(path, {"-c", "256", "--yarn-orig-ctx", "16"});
+        EXPECT_NE(model, nullptr) << jllama_last_error();
+        if (model == nullptr) {
+            return std::vector<double>();
+        }
+        const std::vector<double> out = domyn_first_logprobs(model, prompt);
+        jllama_model_free(model);
+        return out;
+    };
+    const std::string deepseek_path = write(0.1f * m_all, 1.0f);
+    const std::string folded_path = write(0.1f, (scale_all * scale_all) / (scale_one * scale_one));
+    const std::string unfolded_path = write(0.1f, 1.0f);
+    ASSERT_FALSE(deepseek_path.empty());
+    ASSERT_FALSE(folded_path.empty());
+    ASSERT_FALSE(unfolded_path.empty());
+    const std::vector<double> deepseek = probs(deepseek_path);
+    const std::vector<double> folded = probs(folded_path);
+    const std::vector<double> unfolded = probs(unfolded_path);
+    ASSERT_EQ(deepseek.size(), 3u);
+    std::printf("deepseek2 yarn: against the folded query %.3g, against mscale_all_dim 1 %.3g\n",
+                max_difference(deepseek, folded), max_difference(deepseek, unfolded));
+    EXPECT_LT(max_difference(deepseek, folded), 1e-4)
+        << "the attention is not the plain YaRN attention with its logits times mscale^2";
+    EXPECT_GT(max_difference(deepseek, unfolded), 1e-3) << "rope.scaling.yarn_log_multiplier was not read";
+    std::error_code ignored;
+    for (const std::string &p : {deepseek_path, folded_path, unfolded_path}) {
+        std::filesystem::remove(p, ignored);
+    }
 }
 
 TEST(CApiLoadErrors, HyperparametersOutOfRangeFailTheLoadAndTheProcessGoesOn) {
@@ -26423,6 +26618,7 @@ TEST(CApiTrainer, AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAnd
         {"zaya1", tiny_model_spec::zaya1("jllama-c-api-train-zaya1"), "MUL_MAT_ID"},
         {"minicpm5_moe", tiny_model_spec::minicpm5_moe("jllama-c-api-train-minicpm5"), "MUL_MAT_ID"},
         {"ergo", tiny_model_spec::ergo(8, "jllama-c-api-train-ergo"), "MUL_MAT_ID"},
+        {"deepseek2", tiny_model_spec::deepseek2("jllama-c-api-train-deepseek2"), "MUL_MAT_ID"},
         {"cohere2", tiny_model_spec::swa(16, "jllama-c-api-train-cohere2"), "NORM"},
     };
     const std::filesystem::path dir = fresh_dir("jllama-c-api-train-refused");

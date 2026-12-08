@@ -340,6 +340,9 @@ struct tiny_model_spec {
     // one more, the skip class last; empty: ones, like every 1-D tensor, which bias every expert alike and so choose
     // nothing (TODO GN1).
     std::vector<float> expert_selection_bias = {};
+    // deepseek2: every weight of attn_q_b multiplied by this factor after its draw, which multiplies every
+    // attention logit by it (the query's nope and rope parts both come out of attn_q_b, and RoPE is linear)
+    float query_factor = 1.0f;
 
     // Further metadata of the architecture, written as <arch>.<key>: a number (F32) or a string.
     std::vector<std::pair<std::string, float>> extra_f32 = {};
@@ -523,6 +526,24 @@ struct tiny_model_spec {
         return spec;
     }
 
+    // DeepSeek-V2/V3's decoder (arch "deepseek2", the layout of DeepSeek V3, Kimi K2 and GLM 4.7 Flash too):
+    // multi-head latent attention -- the query through a low-rank projection (attn_q_a, a norm, attn_q_b), the
+    // keys and values compressed into one latent row per token (attn_kv_a_mqa, a norm) that the KV cache keeps
+    // as a single head, with the nope part of each head's query absorbed into the latent through attn_k_b and the
+    // output decompressed through attn_v_b --, RoPE over the last head_dim dimensions of each head only; a
+    // leading dense block, then four experts behind a sigmoid router with a selection bias, plus a shared expert.
+    // Top-2 routing.
+    static tiny_model_spec deepseek2(const std::string &prefix = "jllama-deepseek2") {
+        tiny_model_spec spec;
+        spec.prefix = prefix;
+        spec.arch = "deepseek2";
+        spec.n_layer = 3;
+        spec.n_head_kv = 1; // the latent is one head (the converter writes num_key_value_heads 1)
+        spec.n_expert = 4;
+        spec.n_expert_used = 2;
+        return spec;
+    }
+
     // A decision model of type "openjev" (see decision_type).
     static tiny_model_spec decision(const std::string &prefix = "jllama-decision") {
         tiny_model_spec spec;
@@ -588,6 +609,10 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     const bool apertus = spec.arch == "apertus";
     const bool ergo = spec.arch == "ergo";
     const bool olmo2 = spec.arch == "olmo2";
+    const bool deepseek2 = spec.arch == "deepseek2";
+    // deepseek2's latent attention: the query's and the latent's low ranks, the nope part of a head's key and
+    // its value width; the rope part is head_dim (rope.dimension_count)
+    constexpr int DS_Q_LORA = 16, DS_KV_LORA = 16, DS_NOPE = 8, DS_V = 8;
     constexpr int SSM_CONV = 4, SSM_STATE = 8, SSM_DT_RANK = 4;
     constexpr int ZAYA_CONV = 2;         // the only kernel llama.cpp's CCA takes
     const int ZAYA_ROUTER = spec.n_embd; // the router's hidden width, as upstream's own arch test has it
@@ -672,6 +697,21 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         gguf_set_val_u32(g, (a + ".expert_shared_count").c_str(), 1);
         gguf_set_val_f32(g, (a + ".expert_weights_scale").c_str(), 2.0f);
         gguf_set_val_bool(g, (a + ".expert_weights_norm").c_str(), true);
+    }
+    if (deepseek2) {
+        gguf_set_val_u32(g, (a + ".leading_dense_block_count").c_str(), 1);
+        gguf_set_val_u32(g, (a + ".attention.q_lora_rank").c_str(), DS_Q_LORA);
+        gguf_set_val_u32(g, (a + ".attention.kv_lora_rank").c_str(), DS_KV_LORA);
+        // the KV cache keeps the latent and the rope part as one head; the heads after decompression are wider
+        gguf_set_val_u32(g, (a + ".attention.key_length").c_str(), static_cast<uint32_t>(DS_KV_LORA + spec.head_dim));
+        gguf_set_val_u32(g, (a + ".attention.value_length").c_str(), DS_KV_LORA);
+        gguf_set_val_u32(g, (a + ".attention.key_length_mla").c_str(), static_cast<uint32_t>(DS_NOPE + spec.head_dim));
+        gguf_set_val_u32(g, (a + ".attention.value_length_mla").c_str(), DS_V);
+        gguf_set_val_u32(g, (a + ".expert_feed_forward_length").c_str(), static_cast<uint32_t>(spec.n_ff));
+        gguf_set_val_u32(g, (a + ".expert_shared_count").c_str(), 1);
+        gguf_set_val_f32(g, (a + ".expert_weights_scale").c_str(), 2.0f);
+        gguf_set_val_bool(g, (a + ".expert_weights_norm").c_str(), true);
+        gguf_set_val_u32(g, (a + ".expert_gating_func").c_str(), 2); // sigmoid, as DeepSeek V3 and Kimi K2
     }
     if (ergo) {
         gguf_set_val_u32(g, (a + ".leading_dense_block_count").c_str(), 1);
@@ -1192,6 +1232,39 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
             matrix(to, p + "ffn_up_shexp.weight", {spec.n_embd, spec.n_ff});
             matrix(to, p + "ffn_down_shexp.weight", {spec.n_ff, spec.n_embd});
             add_random_tensor(to, ctx, rng, p + "ffn_post_shexp_norm.weight", {spec.n_embd}, 1.0f);
+            continue;
+        }
+        if (deepseek2) {
+            const int n_rope = spec.head_dim;
+            add_random_tensor(to, ctx, rng, p + "attn_norm.weight", {spec.n_embd}, 1.0f);
+            add_random_tensor(to, ctx, rng, p + "attn_q_a_norm.weight", {DS_Q_LORA}, 1.0f);
+            add_random_tensor(to, ctx, rng, p + "attn_kv_a_norm.weight", {DS_KV_LORA}, 1.0f);
+            matrix(to, p + "attn_q_a.weight", {spec.n_embd, DS_Q_LORA});
+            ggml_tensor *q_b = matrix(to, p + "attn_q_b.weight", {DS_Q_LORA, spec.n_head * (DS_NOPE + n_rope)});
+            for (int64_t i = 0; i < ggml_nelements(q_b); ++i) {
+                static_cast<float *>(q_b->data)[i] *= spec.query_factor;
+            }
+            matrix(to, p + "attn_kv_a_mqa.weight", {spec.n_embd, DS_KV_LORA + n_rope});
+            // the split form of attn_kv_b the converter writes: per head, the nope key rows and the value rows
+            matrix(to, p + "attn_k_b.weight", {DS_NOPE, DS_KV_LORA, spec.n_head});
+            matrix(to, p + "attn_v_b.weight", {DS_KV_LORA, DS_V, spec.n_head});
+            matrix(to, p + "attn_output.weight", {spec.n_head * DS_V, spec.n_embd});
+            add_random_tensor(to, ctx, rng, p + "ffn_norm.weight", {spec.n_embd}, 1.0f);
+            if (il == 0) { // the leading dense block
+                matrix(to, p + "ffn_gate.weight", {spec.n_embd, spec.n_ff});
+                matrix(to, p + "ffn_up.weight", {spec.n_embd, spec.n_ff});
+                matrix(to, p + "ffn_down.weight", {spec.n_ff, spec.n_embd});
+                continue;
+            }
+            add_random_tensor(to, ctx, rng, p + "ffn_gate_inp.weight", {spec.n_embd, spec.n_expert}, 1.0f);
+            set_expert_selection_bias(add_random_tensor(to, ctx, rng, p + "exp_probs_b.bias", {spec.n_expert}, 0.1f),
+                                      spec);
+            matrix(to, p + "ffn_gate_exps.weight", {spec.n_embd, spec.n_ff, spec.n_expert});
+            matrix(to, p + "ffn_down_exps.weight", {spec.n_ff, spec.n_embd, spec.n_expert});
+            matrix(to, p + "ffn_up_exps.weight", {spec.n_embd, spec.n_ff, spec.n_expert});
+            matrix(to, p + "ffn_gate_shexp.weight", {spec.n_embd, spec.n_ff});
+            matrix(to, p + "ffn_up_shexp.weight", {spec.n_embd, spec.n_ff});
+            matrix(to, p + "ffn_down_shexp.weight", {spec.n_ff, spec.n_embd});
             continue;
         }
         if (qwen3next || qwen35) {

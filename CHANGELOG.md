@@ -10,6 +10,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **A generated DeepSeek-V2 for the C++ tests** (`tiny_model_spec::deepseek2()`, `CApiDeepseek2`): the latent attention
+  and the expert layout of DeepSeek V3, Kimi K2 and GLM 4.7 Flash, which no CI model covers -- slot save and restore,
+  `-ub 1`, flash attention on and off, two slots at once, every tensor read, the weight scales, the trainer's refusal,
+  and DeepSeek-V2's YaRN magnitude (the cos/sin magnitude 1, the softmax scale times mscale_all_dim's mscale squared),
+  which no test reached since llama.cpp b12865 moved it into the model (TODO.md).
 - **The build record is compiled into the library** (TODO A12): `jllama_build_record()` returns the lines of the
   `jllama-build.txt` every natives directory carries (without `signed`, which the signing after the build
   decides), and `LlamaModel.getJllamaBuildInfo()` answers from it for a library loaded without that file -- on
