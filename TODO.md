@@ -542,15 +542,11 @@ that was red before (or a mutation guard where the code was right but untested);
   identity with the record's identity in `replaced`, `confirm_log_file` and the give-back (a live path of the identity
   reopened for appending), the path only as a fallback; and when a start joins by identity while the file at
   `g_log_file_path` no longer has `g_log_file_identity`, take the joiner's path.
-- [ ] **LF25** (round 5, verification pending at the time of writing) bug: `g_log_file_identity` is recorded only after
-  `common_log_set_file[_append]` returns. When the log is paused, `set_file` swaps the file and then `resume()` can throw
-  (`std::thread`, `std::system_error`); `release_log_file`'s give-back swallows the exception with `g_log_file_path` and
-  the holders already set and the identity still that of the file just closed, so a later start naming that file
-  matches by identity, joins, and its lines go to the give-back file -- the path check LF18 removed used to refuse that.
-  The same trust fails on NFS when a deleted open file's fileid is reused. Fix: clear the identity before the
-  `common_log` call, or read it from the opened `FILE` (`fstat(fileno)`, through a `common_log` getter) instead of a
-  later `stat` of the path, which also closes the window in which a rotation between the worker's `fopen` and the
-  `stat` records the wrong file. Needs a failing `std::thread` to test (see LF15).
+- [x] **LF25** (round 5, refuted by both verifiers) claim: `g_log_file_identity` stays stale when the give-back's
+  `resume()` throws, so a later start joins the wrong file. Not so: the load's claim is released before its log scope
+  pauses the worker, so the give-back takes `set_file`'s queue branch, which constructs no thread; and where `resume()`
+  does throw, `common_log` is left with `running` true and no worker, a dead log in which the old path check deadlocked
+  instead. The NFS fileid reuse needs a file deleted by another client while open here and matched the same way before.
 
 ## Open — jllama-specific
 
