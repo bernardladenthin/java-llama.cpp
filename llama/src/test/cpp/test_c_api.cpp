@@ -25094,11 +25094,19 @@ TEST(CApiNonAsciiPaths, TheDraftModelControlVectorAndSpeechFilesTakeNonAsciiPath
 // The fourth review round of 2026-11-19: what the reviewers found, each case red without its fix.
 
 namespace {
-// Sets (or, with nullptr, removes) an environment variable for the life of the object.
+// Sets (or, with nullptr, removes) an environment variable for the life of the object, and puts back the value
+// it had before.
 struct scoped_env {
     std::string name;
-    scoped_env(std::string n, const char *value) : name(std::move(n)) { set(value); }
-    ~scoped_env() { set(nullptr); }
+    bool had = false;
+    std::string before;
+    scoped_env(std::string n, const char *value) : name(std::move(n)) {
+        const char *old = std::getenv(name.c_str()); // NOLINT(concurrency-mt-unsafe): a test thread alone
+        had = old != nullptr;
+        before = had ? old : "";
+        set(value);
+    }
+    ~scoped_env() { set(had ? before.c_str() : nullptr); }
     void set(const char *value) const {
 #ifdef _WIN32
         _putenv_s(name.c_str(), value != nullptr ? value : "");
@@ -30571,6 +30579,11 @@ TEST(CApiServerTools, GrepSearchPagesItsMatchesByOffsetInTheOrderOfTheFiles) {
     const std::filesystem::path models = dir / "models";
     std::filesystem::create_directories(models);
     const std::string models_dir = models.string();
+    // the tool lists the files of a git work tree through `git ls-files`, which leaves out what the tree ignores:
+    // below a repository's ignored build directory -- where the tests write on a Windows runner whose %TEMP% is
+    // outside ASCII (test_temp_dir.hpp) -- it found no file at all (run 47967987702). The search directory is no
+    // part of a repository here
+    const scoped_env no_repository_above("GIT_CEILING_DIRECTORIES", dir.string().c_str());
     const std::string port_text = "0";
     const char *argv[] = {"llama-server", "--host",           "127.0.0.1", "--port",     port_text.c_str(),
                           "--models-dir", models_dir.c_str(), "--tools",   "grep_search"};
@@ -30667,8 +30680,13 @@ std::vector<generated_speech_pipeline> generated_speech_pipelines() {
         {"qwen3tts", []() { return write_tiny_qwen3tts_gguf("jllama-c-api-every-speech-tensor-qwen3tts", false); },
          []() { return write_tiny_qwen3tts_mmproj_gguf("jllama-c-api-every-speech-tensor-qwen3tts-mmproj"); }, "Hello.",
          8},
+        // an end of audio that never wins, so that every platform speaks the six frames: with the default row
+        // (logit 0) the end of audio is one of 17 sampled codes, and on the three macOS jobs -- whose matrix products
+        // round otherwise (Accelerate) -- the one tensor left unread was the embedding of the codes fed back for the
+        // next frame, a.gen.code.out_embd (run 47967987702), which an end after the first frame reads at most once
         {"lfm3", []() { return write_tiny_lfm3_gguf("jllama-c-api-every-speech-tensor-lfm3"); },
-         []() { return write_tiny_lfm3_mmproj_gguf("jllama-c-api-every-speech-tensor-lfm3-mmproj"); }, "Hello.", 6},
+         []() { return write_tiny_lfm3_mmproj_gguf("jllama-c-api-every-speech-tensor-lfm3-mmproj", -10.0f); }, "Hello.",
+         6},
         {"voxcpm2", []() { return write_tiny_voxcpm2_gguf("jllama-c-api-every-speech-tensor-voxcpm2"); },
          // a stop score of +1 from frame four on (min_len + 1 in llama.cpp), within twelve frames: the stop head and
          // its projection decide where the audio ends

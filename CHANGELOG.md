@@ -1668,6 +1668,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   overloads, the one over the static cache alone at 30 million, and the product of a saturated count with a static
   count of 43 million compared in 128 bits, past 2^63 -- the wrapped products drafted no token). The sanitizer
   job builds with UndefinedBehaviorSanitizer too since.
+- **The n-gram lookup draft reads no token before its input** (`patches/0101`): with `--spec-type ngram-cache`
+  a prompt of one or two tokens made llama.cpp build the longer n-grams from a start before the input, and read
+  before the draft's heap memory (AddressSanitizer: heap-buffer-overflow in `common_ngram_cache_draft`). An n-gram
+  longer than the tokens there are is left out.
 - **A router's download worker ends its download when its host stops it** (TODO N11, `patches/0079`): the worker
   -- a process of its own in the download role, a JVM worker's `NativeServer` -- installed no shutdown handler, so
   `NativeServer.close()` on SIGTERM or `jllama_server_stop` waited for the whole file; only the router's exit command

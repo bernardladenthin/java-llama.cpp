@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**86 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**87 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -108,6 +108,7 @@ match a binary to this page.
 | 0098 | [`0098-ggml-cpu-the-iq3-s-dot-product-shifts-its-sign-masks-unsigned.patch`](#0098-ggml-cpu-the-iq3-s-dot-product-shifts-its-sign-masks-unsignedpatch) | ggml-cpu : the IQ3_S dot product shifts its sign masks unsigned | 1 | 3 |
 | 0099 | [`0099-server-a-grammar-trigger-of-an-unknown-type-is-refused-before-it-is-an-enum-value.patch`](#0099-server-a-grammar-trigger-of-an-unknown-type-is-refused-before-it-is-an-enum-valuepatch) | server : a grammar trigger of an unknown type is refused before it is an enum value | 1 | 1 |
 | 0100 | [`0100-common-the-log-worker-tells-the-host-when-it-ends.patch`](#0100-common-the-log-worker-tells-the-host-when-it-endspatch) | common : the log worker tells the host when it ends | 2 | 6 |
+| 0101 | [`0101-common-a-lookup-draft-reads-no-token-before-its-input.patch`](#0101-common-a-lookup-draft-reads-no-token-before-its-inputpatch) | common : a lookup draft reads no token before its input | 1 | 1 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -3646,4 +3647,34 @@ worker thread before the thread ends.
  void common_log_set_colors(struct common_log * log, log_colors colors) {
      if (colors == LOG_COLORS_AUTO) {
          log->set_colors(tty_can_use_colors());
+```
+
+## 0101-common-a-lookup-draft-reads-no-token-before-its-input.patch
+
+**Files (1):** `common/ngram-cache.cpp`
+
+The patch's own header, verbatim:
+
+```text
+common : a lookup draft reads no token before its input
+
+common_ngram_cache_draft (common/ngram-cache.cpp) builds the n-grams of every size from ngram_min to
+ngram_max (1 to 4) that end at the last token of the input and the draft, and starts the one of size n at
+inp_size - n + draft.size() - 1. An input of two or three tokens -- the server's ngram-cache drafting passes
+the prompt and the last sampled token, so a prompt of one or two tokens -- gives a negative start for the
+larger sizes, and get_token, whose index is a size_t, reads draft[1 + i - inp.size()] with i wrapped around:
+a read before the draft's heap memory, at the request of any client of a server with --spec-type
+ngram-cache. AddressSanitizer reports a heap-buffer-overflow there. An n-gram longer than the tokens there
+are is now left out, as the static n-gram, which needs two tokens, already is (the function returns early
+for an input shorter than LLAMA_NGRAM_STATIC); try_draft takes the shorter list of n-grams as it is, by
+size.
+
+Guard: CApiNgramCache.TheDraftTakesTheMostFrequentContinuationAtAnyCount drafts over an input of two
+tokens; under AddressSanitizer (test-cpp-linux-x86_64-asan) it aborted with a heap-buffer-overflow in
+common_ngram_cache_draft without the patch (run 47967987702), and a standalone driver over the patched and
+unpatched file was red and green the same way (measured 2026-12-08). Without a sanitizer the read returns
+whatever lies before the draft, which no test can tell.
+
+Drop-check: read the n-gram loop of common_ngram_cache_draft -- once a size whose start is before the input
+is left out (or get_token refuses it), drop the patch.
 ```

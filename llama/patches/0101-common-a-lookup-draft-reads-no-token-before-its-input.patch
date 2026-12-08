@@ -1,0 +1,37 @@
+common : a lookup draft reads no token before its input
+
+common_ngram_cache_draft (common/ngram-cache.cpp) builds the n-grams of every size from ngram_min to
+ngram_max (1 to 4) that end at the last token of the input and the draft, and starts the one of size n at
+inp_size - n + draft.size() - 1. An input of two or three tokens -- the server's ngram-cache drafting passes
+the prompt and the last sampled token, so a prompt of one or two tokens -- gives a negative start for the
+larger sizes, and get_token, whose index is a size_t, reads draft[1 + i - inp.size()] with i wrapped around:
+a read before the draft's heap memory, at the request of any client of a server with --spec-type
+ngram-cache. AddressSanitizer reports a heap-buffer-overflow there. An n-gram longer than the tokens there
+are is now left out, as the static n-gram, which needs two tokens, already is (the function returns early
+for an input shorter than LLAMA_NGRAM_STATIC); try_draft takes the shorter list of n-grams as it is, by
+size.
+
+Guard: CApiNgramCache.TheDraftTakesTheMostFrequentContinuationAtAnyCount drafts over an input of two
+tokens; under AddressSanitizer (test-cpp-linux-x86_64-asan) it aborted with a heap-buffer-overflow in
+common_ngram_cache_draft without the patch (run 47967987702), and a standalone driver over the patched and
+unpatched file was red and green the same way (measured 2026-12-08). Without a sanitizer the read returns
+whatever lies before the draft, which no test can tell.
+
+Drop-check: read the n-gram loop of common_ngram_cache_draft -- once a size whose start is before the input
+is left out (or get_token refuses it), drop the patch.
+
+diff --git a/common/ngram-cache.cpp b/common/ngram-cache.cpp
+--- a/common/ngram-cache.cpp
++++ b/common/ngram-cache.cpp
+@@ -192,6 +192,11 @@
+         std::vector<common_ngram> ngrams_cd;
+         for (int ngram_size_cd = ngram_min; ngram_size_cd <= ngram_max; ++ngram_size_cd) {
+             const int ngram_start_cd = inp_size-ngram_size_cd + draft.size()-1;
++            if (ngram_start_cd < 0) {
++                // longer than the tokens there are: it would start before the input, and get_token read
++                // before the draft's own memory
++                break;
++            }
+             common_ngram ngram_cd;
+             for (int j = ngram_start_cd; j < ngram_start_cd + ngram_size_cd; ++j) {
+                 ngram_cd.tokens[j-ngram_start_cd] = get_token(inp, draft, j);
