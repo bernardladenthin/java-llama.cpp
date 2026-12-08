@@ -2427,17 +2427,13 @@ std::string apply_template(jllama_context *jctx, const std::string &body_text) {
     // Since b13000 the media parts carry a marker of the request's own, which nothing outside this request
     // knows. The rendered prompt names them with the model's media_marker (the model meta), so it is still
     // a raw multimodal prompt ({"prompt_string", "multimodal_data"}); a marker typed into the text stays as
-    // it was.
-    std::string prompt;
+    // it was. The marker is looked for in the whole text, as the server's tokenizer looks for it since
+    // b13041 (#33933): a template that runs a string operation over the content (replace(), join()) drops the
+    // media mark of the part and keeps the marker, which the rendered prompt carried as it was.
+    std::string prompt = session.prompt().str();
     const std::string &own = session.media_marker();
-    for (const auto &part : session.prompt().parts) {
-        if (!part.is_media() || own.empty()) {
-            prompt += part.text;
-            continue;
-        }
-        std::string text = part.text;
-        string_replace_all(text, own, get_media_marker());
-        prompt += text;
+    if (!own.empty()) {
+        string_replace_all(prompt, own, get_media_marker());
     }
     return prompt;
 }

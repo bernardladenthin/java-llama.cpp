@@ -1639,6 +1639,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 
 ### Fixed
 
+- **`jllama_apply_template` names an image with the model's marker also behind a template that rewrites the
+  content**: since b13000 the media of a request carry a marker of the request's own, which the engine swapped
+  for the model's `media_marker` in the parts still marked as media. A template that runs `replace()` or
+  `join()` over the content drops that mark (b13041 looks for the marker in the whole text since), and the
+  rendered prompt carried the request's marker, which no later request knows.
+
 - **A value that reads like an option is a value to the engine's argv scans too**: the engine takes
   `--vocab-only`, `--log-file` and the `--rpc` servers out of the argv before the parse, checks it for
   `--log-disable` and reads the files of the file options before the parse's locks, and found them by name --

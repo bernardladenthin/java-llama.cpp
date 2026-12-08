@@ -3926,6 +3926,21 @@ TEST(CApiVisionTemplate, ATemplateThatRewritesTheMessageTextKeepsItsImage) {
             // the image's four patch embeddings (write_tiny_mmproj_gguf), and the marker no longer as text
             EXPECT_GE(seen - plain, 4) << expr << (raw ? " (raw)" : " (chat)") << ": " << plain << " / " << seen;
         }
+        // The rendered prompt names the image with the model's media_marker, also where the template's string
+        // operation dropped the media mark around the request's own marker: the engine replaced that marker in
+        // the parts still marked as media only, and the prompt carried a marker nothing outside the request knows.
+        Owned meta;
+        ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+        const std::string marker = json::parse(meta.str()).at("media_marker").get<std::string>();
+        Owned rendered;
+        ASSERT_EQ(jllama_apply_template(model, json{{"messages", with_image}}.dump().c_str(), &rendered.s),
+                  JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        const std::string prompt = rendered.str();
+        const size_t at = prompt.find(marker);
+        EXPECT_NE(at, std::string::npos) << expr << ": " << prompt;
+        EXPECT_TRUE(at == std::string::npos || prompt.find(marker, at + marker.size()) == std::string::npos)
+            << expr << ": one image, one marker: " << prompt;
         jllama_model_free(model);
         std::error_code ignored;
         std::filesystem::remove(tmpl, ignored);
