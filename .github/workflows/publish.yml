@@ -2908,8 +2908,10 @@ jobs:
           .github/build.sh "-DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DBUILD_TESTING=ON -DCMAKE_TOOLCHAIN_FILE=$GITHUB_WORKSPACE/.github/manylinux/s390x-toolchain.cmake -DOS_NAME=Linux -DOS_ARCH=s390x"
       - name: Verify llama.cpp patches are applied
         run: .github/verify-patches-applied.sh
+      # Two tests at a time: under qemu the suite took 2.3 h serially (run 47910034581) and more than 4.5 h
+      # once the Fish/Drama-3 speech sweeps were added (run 47967987702), against the job's 6 h
       - name: Run C++ unit tests under qemu-s390x (big-endian gate)
-        run: ctest --test-dir llama/build --no-tests=error --timeout 3600 --output-on-failure
+        run: ctest --test-dir llama/build --no-tests=error --timeout 3600 --output-on-failure -j 2
 
   test-cpp-windows-x86_64:
     name: C++ Tests Windows 2025 x86_64 (clang)
