@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**91 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**92 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -113,6 +113,7 @@ match a binary to this page.
 | 0103 | [`0103-llama-fine-tuning-trains-the-latent-of-a-latent-attention.patch`](#0103-llama-fine-tuning-trains-the-latent-of-a-latent-attentionpatch) | llama: fine-tuning trains the latent of a latent attention | 1 | 3 |
 | 0104 | [`0104-common-a-config-file-asks-for-no-command-line-request.patch`](#0104-common-a-config-file-asks-for-no-command-line-requestpatch) | common: a config file asks for no request of a command line | 1 | 2 |
 | 0105 | [`0105-server-a-taken-prediction-route-fails-the-start.patch`](#0105-server-a-taken-prediction-route-fails-the-startpatch) | server: a taken prediction route fails the start and not the process | 3 | 8 |
+| 0106 | [`0106-server-runtime-tuning-is-applied-by-the-loop.patch`](#0106-server-runtime-tuning-is-applied-by-the-looppatch) | server: runtime tuning is applied by the loop | 2 | 6 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -3816,4 +3817,32 @@ patch).
 
 Drop-check on every bump: read register_gcp_compat in tools/server/server-http.cpp -- once a conflict no longer
 calls exit(), drop the patch.
+```
+
+## 0106-server-runtime-tuning-is-applied-by-the-loop.patch
+
+**Files (2):** `tools/server/server-context.cpp`, `tools/server/server-context.h`
+
+The patch's own header, verbatim:
+
+```text
+server: runtime tuning is applied by the loop
+
+An embedding host changes the context's thread counts and the slot-prompt-similarity threshold while the
+server runs (jllama_configure, LlamaModel.configureParallelInference). It called llama_set_n_threads() and
+set_slot_prompt_similarity() (patches/0003) on its own thread, while the loop reads the counts in
+llama_decode() and the threshold in its slot selection: a data race, formally undefined.
+
+server_context::set_runtime_tuning(n_threads, n_threads_batch, similarity) stores the values and posts a
+task that does nothing (SERVER_TASK_TYPE_NEXT_RESPONSE, upstream's own wake); the loop applies them on its own
+thread before it processes a task (not while it yields, when a task is processed next to a decode) and before it
+updates its slots, and the call returns once they are applied, or once the server terminated. It must not be
+called while the server sleeps: the engine wakes it first and holds it awake for the call.
+
+Guard: EngineTuning.ConfigureIsAppliedByTheInferenceThread (test_engine_tuning.cpp: with the inference thread
+held before its loop, jllama_configure waits and the context keeps its counts; the call returned at once with
+the counts changed under the held loop before).
+
+Drop-check on every bump: goes with patches/0003; if upstream applies runtime settings on the loop itself,
+port the engine to it and drop the patch.
 ```

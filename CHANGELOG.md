@@ -1690,6 +1690,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   parse applies the system's and the user's `llama.cpp/config.ini` before the argv, and a key there such as
   `list-devices` or `help` printed and called `exit(0)` at the next model load or server start. Such keys are left
   out with a warning; every other key applies as before.
+- **`jllama_configure` no longer races with the inference thread** (`patches/0106`): it set the context's thread
+  counts (`llama_set_n_threads`) and the slot similarity on the caller's thread while the inference thread read
+  them in its decode and slot selection, formally undefined. The inference thread applies them now, between two of
+  its steps, and the call (`LlamaModel.configureParallelInference`, `FfmLlamaModel.configure`) returns once it has.
 - **Vertex AI's environment no longer ends the process at a server start** (`patches/0105`): with `AIP_MODE=PREDICTION`
   an `AIP_PREDICT_ROUTE` that names a route of llama-server (`/health`, ...) called `exit(1)` while the routes were
   registered, and an `AIP_HTTP_PORT` that is no number threw `std::invalid_argument` on the server's thread

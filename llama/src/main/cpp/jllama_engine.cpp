@@ -2845,31 +2845,26 @@ void configure(jllama_context *jctx, const std::string &config_json) {
     } catch (const std::exception &e) {
         throw std::runtime_error(e.what());
     }
-    // n_threads / n_threads_batch through the public llama.h API. The setter requires both values;
-    // a missing one is filled from the cached common_params so a single-field update is a no-op for
-    // the other field, and the cache is kept in sync so a follow-up call reads back what was applied.
-    // Woken first: a sleeping model has no context to set, and a resume would rebuild it from the
-    // load-time params (wake_server applies these values again after every later resume).
+    // n_threads / n_threads_batch (llama_set_n_threads) and slot_prompt_similarity (validated above,
+    // [0.0, 1.0]). A value the call does not name is the one in force, from the cached common_params,
+    // and the cache is kept in sync so a follow-up call reads back what was applied. The inference
+    // thread applies them between two of its steps (patches/0106): llama_set_n_threads on this thread
+    // raced with its llama_decode, the similarity with its slot selection. Woken first: a sleeping
+    // model has no context to set, and a resume would rebuild it from the load-time params
+    // (wake_server applies these values again after every later resume).
     wake_server(jctx);
     std::lock_guard<std::mutex> tuning(jctx->tuning_mutex);
-    if (n_threads_opt.has_value() || n_threads_batch_opt.has_value()) {
-        llama_context *lctx = jctx->server.get_llama_context();
-        if (lctx == nullptr) {
-            throw std::runtime_error("configureParallelInference: llama_context not available "
-                                     "(model sleeping or not loaded)");
-        }
-        const int n = n_threads_opt.value_or(jctx->params.cpuparams.n_threads);
-        const int nb = n_threads_batch_opt.value_or(jctx->params.cpuparams_batch.n_threads);
-        llama_set_n_threads(lctx, n, nb);
-        jctx->params.cpuparams.n_threads = n;
-        jctx->params.cpuparams_batch.n_threads = nb;
+    if (jctx->server.get_llama_context() == nullptr) {
+        throw std::runtime_error("configureParallelInference: llama_context not available "
+                                 "(model sleeping or not loaded)");
     }
-    // slot_prompt_similarity: validated above ([0.0, 1.0]). Live mutation uses
-    // server_context::set_slot_prompt_similarity(), carried as patches/0003 (upstream #22393).
-    if (slot_sim_opt.has_value()) {
-        jctx->server.set_slot_prompt_similarity(*slot_sim_opt);
-        jctx->params.slot_prompt_similarity = *slot_sim_opt;
-    }
+    const int n = n_threads_opt.value_or(jctx->params.cpuparams.n_threads);
+    const int nb = n_threads_batch_opt.value_or(jctx->params.cpuparams_batch.n_threads);
+    const float similarity = slot_sim_opt.value_or(jctx->params.slot_prompt_similarity);
+    jctx->server.set_runtime_tuning(n, nb, similarity);
+    jctx->params.cpuparams.n_threads = n;
+    jctx->params.cpuparams_batch.n_threads = nb;
+    jctx->params.slot_prompt_similarity = similarity;
     jctx->configured.store(true);
 }
 
