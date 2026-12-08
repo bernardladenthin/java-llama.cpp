@@ -89,8 +89,12 @@ void set_worker_command(std::vector<std::string> tokens);
 void set_listened_hook_for_testing(void (*hook)());
 
 /**
- * Test seam: `hook` runs on the starting thread once the server listens, before the start returns. Null removes it.
+ * Test seam: `hook` runs on the starting thread once the server listens or ended (for a role that never listens,
+ * once its thread runs), before the start returns. Null removes it.
  */
 void set_started_hook_for_testing(void (*hook)(const native_server *));
+
+/** Test seam: `hook` runs on the server's thread before its role function. Null removes it. */
+void set_worker_begin_hook_for_testing(void (*hook)());
 
 } // namespace jllama::server_engine

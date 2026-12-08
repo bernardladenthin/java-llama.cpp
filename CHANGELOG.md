@@ -1705,12 +1705,18 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   models still writing it; one that named another file, or none, and failed gives the old file back, reopened for
   appending -- also when a second pending load named the same new file and failed after it, and to holders that
   hold it again (freeing them closes it). A load or server start that succeeded keeps what it took over -- a server
-  once it listens, also when its model then does not load. A load naming the file a pending load took over joins
-  its holders instead of emptying it. Naming the log file that is already open turns the log on as opening it does
+  once it listens, also when its model then does not load. A load naming the file a pending load took over reopens
+  it for appending instead of emptying it, gives the log back to the pending load's file when it fails, and its old
+  holders hold it again when it succeeds. A log file that was rotated (renamed or removed while it is open) is no
+  longer taken for the file at its path: a load naming the path opens the new file. Naming the log file that is already open turns the log on as opening it does
   (llama.cpp's `--log-file` resumes the log), so a failed load's `--log-disable` no longer stays after a load that
   joined its file succeeded, and a failed load that opened the file no longer pauses the log of a load that joined
   it; `LLAMA_ARG_NO_LOG_JSONL`, `LLAMA_ARG_NO_LOG_PREFIX` and `LLAMA_ARG_NO_LOG_TIMESTAMPS` count like their
   positive spellings.
+- **A server start that fails no longer leaves a second start waiting for ever**: the listening callback is one slot,
+  and a start whose server ended without listening cleared it after the server had given the server slot up -- a
+  start another thread had begun meanwhile then never learnt that its server listens (the C API and FFM, which
+  start servers from any thread). The server's thread clears it now, before it gives the slot up.
 - **`--help`, `--version`, `--list-devices`, `--cache-list` and `--completion-bash` in an argv no longer end the JVM**: llama.cpp's
   parse prints and calls `exit(0)` for them, so one of them in the raw argv of `jllama_model_load`,
   `FfmLlamaModel.load(String[])` or a `NativeServer` (classic or attached) ended the host with status 0. The load and
