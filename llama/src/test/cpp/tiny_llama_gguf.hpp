@@ -3543,9 +3543,19 @@ inline std::string write_tiny_qwen3tts_mmproj_gguf(const std::string &prefix = "
 // recognises an LFM3 template by (is_lfm3_template: it then builds the transcription prompt as
 // "Perform ASR[ in <language>]." in the system turn); the "asr" one is the real one's, the prompt of
 // live transcription.
+//
+// With `d1_decision` it is a decision model of type lfm3-d1 instead, without causal masking (llama.cpp gives such an
+// LFM3 no memory and evaluates the prompt in one batch, the only case in which the attention scopes of a packed
+// decision set reach the mask), and a "systemone" template in D1's layout -- the head
+// "<|startoftext|><|im_start|>user\n", the state and "QUESTION:\n" when there is one, the question and its options
+// -- which upstream splits into the shared head and one span per question. Two layers: a sliding-window one, which
+// LFM3 requires and keeps causal (LLAMA_NON_CAUSAL_TYPE_DENSE_ONLY), then a full-attention one, the scoped one. The
+// full one is the last: the state's tokens see every question there, and through a later layer a question would
+// see another one in them.
 inline std::string write_tiny_lfm3_gguf(const std::string &prefix = "jllama-lfm3", bool tts_template = true,
-                                        bool chat_templates = false) {
+                                        bool chat_templates = false, bool d1_decision = false) {
     constexpr int EMBD = 32, N_HEAD = 2, HEAD = 16, FF = 64, L_CACHE = 3;
+    const int n_layer = d1_decision ? 2 : 3;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
     const std::string path = (jllama_test::test_temp_directory() /
@@ -3555,15 +3565,19 @@ inline std::string write_tiny_lfm3_gguf(const std::string &prefix = "jllama-lfm3
     gguf_context *g = gguf_init_empty();
     const std::string a = "lfm3";
     gguf_set_val_str(g, "general.architecture", a.c_str());
-    gguf_set_val_u32(g, (a + ".block_count").c_str(), 3);
+    gguf_set_val_u32(g, (a + ".block_count").c_str(), static_cast<uint32_t>(n_layer));
     gguf_set_val_u32(g, (a + ".context_length").c_str(), 4096);
     gguf_set_val_u32(g, (a + ".embedding_length").c_str(), EMBD);
     gguf_set_val_u32(g, (a + ".feed_forward_length").c_str(), FF);
     gguf_set_val_u32(g, (a + ".attention.head_count").c_str(), N_HEAD);
-    const int32_t kv[3] = {0, 1, 1}; // 0: the short convolution
-    gguf_set_arr_data(g, (a + ".attention.head_count_kv").c_str(), GGUF_TYPE_INT32, kv, 3);
-    const bool swa[3] = {false, true, false};
-    gguf_set_arr_data(g, (a + ".attention.sliding_window_pattern").c_str(), GGUF_TYPE_BOOL, swa, 3);
+    const int32_t kv3[3] = {0, 1, 1}; // 0: the short convolution
+    const int32_t kv2[2] = {1, 1};
+    const int32_t *kv = d1_decision ? kv2 : kv3;
+    gguf_set_arr_data(g, (a + ".attention.head_count_kv").c_str(), GGUF_TYPE_INT32, kv, n_layer);
+    const bool swa3[3] = {false, true, false};
+    const bool swa2[2] = {true, false};
+    gguf_set_arr_data(g, (a + ".attention.sliding_window_pattern").c_str(), GGUF_TYPE_BOOL, d1_decision ? swa2 : swa3,
+                      n_layer);
     gguf_set_val_u32(g, (a + ".attention.sliding_window").c_str(), 64);
     gguf_set_val_f32(g, (a + ".rope.freq_base").c_str(), 1000000.0f);
     gguf_set_val_f32(g, (a + ".rope.freq_base_swa").c_str(), 10000.0f);
@@ -3599,6 +3613,16 @@ inline std::string write_tiny_lfm3_gguf(const std::string &prefix = "jllama-lfm3
     gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", static_cast<uint32_t>(first_control + 4));
     gguf_set_val_bool(g, "tokenizer.ggml.add_bos_token", false);
     gguf_set_val_bool(g, "tokenizer.ggml.add_eos_token", false);
+    if (d1_decision) {
+        gguf_set_val_bool(g, (a + ".attention.causal").c_str(), false);
+        gguf_set_val_str(g, (a + ".decision.type").c_str(), "lfm3-d1");
+        gguf_set_val_str(g, "tokenizer.chat_template.systemone",
+                         "<|startoftext|><|im_start|>user\n"
+                         "{% if state is not none %}{{ state }}\nQUESTION:\n{% endif %}"
+                         "{{ instructions }}\n"
+                         "{% for o in options %}{{ o.label }}: {{ o.key }}\n{% endfor %}"
+                         "<|im_end|>\n<|im_start|>assistant\n");
+    }
     if (tts_template) {
         gguf_set_val_str(
             g, "tokenizer.chat_template.tts",
@@ -3639,7 +3663,7 @@ inline std::string write_tiny_lfm3_gguf(const std::string &prefix = "jllama-lfm3
     add_random_tensor(g, ctx, rng, "token_embd.weight", {EMBD, n_vocab}, 0.1f);
     add_random_tensor(g, ctx, rng, "output_norm.weight", {EMBD}, 1.0f);
     add_random_tensor(g, ctx, rng, "rope_freqs.weight", {HEAD / 2}, 1.0f);
-    for (int il = 0; il < 3; ++il) {
+    for (int il = 0; il < n_layer; ++il) {
         const std::string p = "blk." + std::to_string(il) + ".";
         for (const char *n : {"attn_norm", "ffn_norm", "post_attention_norm", "post_ffw_norm"}) {
             add_random_tensor(g, ctx, rng, p + n + ".weight", {EMBD}, 1.0f);
@@ -3647,7 +3671,7 @@ inline std::string write_tiny_lfm3_gguf(const std::string &prefix = "jllama-lfm3
         add_random_tensor(g, ctx, rng, p + "ffn_gate.weight", {EMBD, FF}, 0.1f);
         add_random_tensor(g, ctx, rng, p + "ffn_up.weight", {EMBD, FF}, 0.1f);
         add_random_tensor(g, ctx, rng, p + "ffn_down.weight", {FF, EMBD}, 0.1f);
-        if (il == 0) {
+        if (kv[il] == 0) {
             add_random_tensor(g, ctx, rng, p + "shortconv.conv.weight", {L_CACHE, EMBD}, 0.1f);
             add_random_tensor(g, ctx, rng, p + "shortconv.in_proj.weight", {EMBD, 3 * EMBD}, 0.1f);
             add_random_tensor(g, ctx, rng, p + "shortconv.out_proj.weight", {EMBD, EMBD}, 0.1f);

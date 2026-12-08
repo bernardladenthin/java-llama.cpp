@@ -11618,6 +11618,56 @@ TEST(CApiSystemOne, AnLfm2D1OmniDecisionTakesAnImage) {
     std::filesystem::remove(mmproj, ignored);
 }
 
+TEST(CApiSystemOne, AnLfm3D1SetKeepsItsQuestionsApartInTheMask) {
+    // b12525 (#32553): lfm3-d1 packs up to 16 questions of a request into one pass -- the head and the state
+    // once, then each question's span -- and gives every span a scope of its own, which the attention mask keeps
+    // apart (llama_batch_ext_set_attn_scope): a question sees the shared head and state and itself, no other
+    // question. The generator's lfm3-d1 model ends with a full-attention layer without causal masking, where every
+    // token would see every other one (its sliding-window layer before it stays causal), so the first question's
+    // answer may not change when the second question's text changes at the same length; and the second question's
+    // own answer does change, which shows the text reached the model at all.
+    const std::string path =
+        jllama_test::write_tiny_lfm3_gguf("jllama-c-api-lfm3-d1", /*tts_template=*/false, false, /*d1_decision=*/true);
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"-c", "1024"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const auto ask = [&](const std::string &second) {
+        const json criteria = {{"yes", nullptr}, {"no", nullptr}};
+        const json request = {
+            {"state", "The order arrived broken and late."},
+            {"questions",
+             {{"first",
+               {{"type", "choice"}, {"instructions", "Does the customer want a refund?"}, {"criteria", criteria}}},
+              {"second", {{"type", "choice"}, {"instructions", second}, {"criteria", criteria}}}}}};
+        Owned response;
+        EXPECT_EQ(jllama_systemone(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        return response.s != nullptr ? json::parse(response.str()) : json();
+    };
+    const json angry = ask("Is the customer angry?");
+    const json sorry = ask("Is the customer sorry?"); // the same number of tokens
+    ASSERT_TRUE(angry.contains("answers")) << angry.dump();
+    ASSERT_TRUE(sorry.contains("answers")) << sorry.dump();
+    EXPECT_EQ(angry.at("usage").at("input_tokens"), sorry.at("usage").at("input_tokens"));
+    const json &first_a = angry.at("answers").at("first").at("probabilities");
+    const json &first_s = sorry.at("answers").at("first").at("probabilities");
+    for (const auto &option : first_a.items()) {
+        EXPECT_NEAR(option.value().get<double>(), first_s.at(option.key()).get<double>(), 1e-6)
+            << "the first question's answer depends on the second question's text: " << angry.dump() << " / "
+            << sorry.dump();
+    }
+    const json &second_a = angry.at("answers").at("second").at("probabilities");
+    const json &second_s = sorry.at("answers").at("second").at("probabilities");
+    double moved = 0.0;
+    for (const auto &option : second_a.items()) {
+        moved = std::max(moved, std::fabs(option.value().get<double>() - second_s.at(option.key()).get<double>()));
+    }
+    EXPECT_GT(moved, 1e-6) << "the second question's text did not reach the model";
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiSystemOne, SpokenInstructionsAreRefusedByEveryModelButLfm3D1OmniWithAudioInput) {
     // b12592 (#32578): a question whose instructions are an input_audio part is answered by an
     // lfm3-d1-omni model with audio input only. Every other decision model refuses it with that

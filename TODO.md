@@ -990,17 +990,6 @@ the log lock)
   (`CApiEnumSweep`); what they draft with a real draft model of their architecture is unmeasured.
   The generator writes a DFlash2 draft (`write_tiny_inkling2_dspark_gguf(..., dflash2=true)`, since
   b12785; `CApiInkling2` drafts with it), no LiliCorr draft.
-- **The `lfm3-d1` decision packing** (b12525, #32553): up to 16 questions of a `/v1/systemone` request
-  in one pass, kept apart in the full-attention mask. No model in `models.csv` has the type, and the
-  generator writes only `openjev` decision models. The test that would mean something: a generated
-  LFM3 with `lfm3.attention.causal = false` (llama.cpp gives it no memory, the only case the
-  decision groups reach the mask) and full-attention layers only (the mask is not applied to the
-  sliding-window and convolution layers), a `systemone` template in the D1 layout
-  (`<|startoftext|><|im_start|>user\n`, then `QUESTION:\n` per packed question), labels A..Z --
-  and the assertion that a question's distribution does not change when another question of the
-  set changes its text at the same token length (the positions stay, only the mask can keep them
-  apart). Checked 2026-11-18 and left for its own session: the generator needs the non-causal,
-  full-attention LFM3 variant and the template first.
 - **Upstream's Windows release builds with LLVM 22.1.8** (b12525, #32548, from Chocolatey); the
   Windows CPU job here takes the image's clang. `patches/0017` keeps either building; following
   upstream's version would be a decision of its own (sccache, the image's VS-bundled clang 22).
