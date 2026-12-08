@@ -14,6 +14,14 @@ cmake_minimum_required(VERSION 3.22)
 set(RUNNER "${CMAKE_CURRENT_LIST_DIR}/run-configure-check.cmake")
 set(failures 0)
 
+# Every git of these cases -- the throwaway repositories and the applier they run -- reads no global or system
+# configuration: a commit.gpgsign, a core.hooksPath or a hook there failed the throwaway commits, or signed them
+# with the developer's key (the review of 2026-12-08). The commits name their author themselves.
+file(MAKE_DIRECTORY "${WORK}")
+file(WRITE "${WORK}/empty-gitconfig" "")
+set(ENV{GIT_CONFIG_GLOBAL} "${WORK}/empty-gitconfig")
+set(ENV{GIT_CONFIG_NOSYSTEM} 1)
+
 # a tree below WORK/<name>: pairs of a path relative to the tree and the name of the variable holding its
 # text (a C source holds semicolons, which a list argument would split)
 function(write_tree name)
