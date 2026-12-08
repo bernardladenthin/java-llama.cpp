@@ -2534,6 +2534,38 @@ TEST(CApiTemplate, ModuloLoopsTruthinessAndStripFollowPython) {
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiTemplate, EqAndNeTestsCompareNoneUndefinedArraysAndObjects) {
+    // Jinja of b13066 (#33884): the comparison behind the eq / ne tests, selectattr / rejectattr with them,
+    // and unique answered false for any pair other than numbers, strings and booleans whatever the operator,
+    // so none was not equal to none, an array not equal to itself, and "is ne" false for any of them.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-jinja-b13066");
+    ASSERT_FALSE(path.empty());
+    const std::string tmpl = "{%- for message in messages -%}{{ message.content }}{%- endfor -%}"
+                             "|{{ 'y' if none is eq(none) else 'n' }}{{ 'y' if none is ne(1) else 'n' }}"
+                             "{{ 'y' if undefined_x is ne(1) else 'n' }}{{ 'y' if [1, 2] is eq([1, 2]) else 'n' }}"
+                             "{{ 'y' if {'a': 1} is eq({'a': 1}) else 'n' }}{{ 'y' if true is ne(2) else 'n' }}"
+                             "|{{ [{'n': 'a', 'v': 5}, {'n': 'b'}, {'n': 'c', 'v': 3}]|selectattr('v', 'ne', "
+                             "5)|map(attribute='n')|join(',') }}"
+                             "|{{ [none, none, [1], [1]]|unique|list|length }}";
+    const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
+                                           tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
+    std::vector<const char *> argv;
+    for (const auto &a : args) {
+        argv.push_back(a.c_str());
+    }
+    jllama_model *model = nullptr;
+    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    Owned rendered;
+    EXPECT_EQ(jllama_apply_template(model, R"({"messages":[{"role":"user","content":"x"}]})", &rendered.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(rendered.str(), "x|yyyyyy|b,c|2");
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiTemplate, AReasoningEffortTheTemplateRejectsIsTheCallersFaultAndNamesTheLevels) {
     // Since b12431 (upstream #32332) the template probe keeps the reasoning_effort levels a template
     // raises on, and the chat parser refuses such a level with an invalid_argument naming the levels
@@ -3210,6 +3242,30 @@ TEST(CApiStatic, AnAllOfOverNumbersIsOneRangeAndAnEmptyOneIsRefused) {
 // since b12604 without the reason, one item for minItems 2 / maxItems 1, the empty string for minLength 3
 // / maxLength 0, and the character range [6-5] for an integer from 6 to 5. Equal bounds and an open upper
 // bound stay what they were, and a number's bounds, which the grammar does not carry, stay unchecked.
+TEST(CApiStatic, PropertiesNextToOneOfOrAnyOfKeepTheObject) {
+    // An object whose properties stand next to a oneOf or anyOf that only names required keys -- "one of these
+    // two fields" -- was read as the alternatives alone, each of which says nothing of the properties: any
+    // value, so the grammar named no field at all. Since b13043 (#33927) the properties win and the object is
+    // built from them, upstream's two cases.
+    const struct {
+        const char *schema;
+        std::vector<std::string> keys;
+    } cases[] = {
+        {R"({"type": "object", "properties": {"entity_id": {"type": "string"}, "document_id": {"type": "string"}},
+             "additionalProperties": false, "oneOf": [{"required": ["entity_id"]}, {"required": ["document_id"]}]})",
+         {"entity_id", "document_id"}},
+        {R"({"properties": {"a_field": {"type": "string"}}, "anyOf": [{"required": ["a_field"]}]})", {"a_field"}},
+    };
+    for (const auto &c : cases) {
+        Owned grammar;
+        ASSERT_EQ(jllama_json_schema_to_grammar(c.schema, &grammar.s), JLLAMA_STATUS_OK) << jllama_last_error();
+        for (const std::string &key : c.keys) {
+            // a property name appears in the grammar as a quoted JSON string literal
+            EXPECT_NE(grammar.str().find("\\\"" + key + "\\\""), std::string::npos) << key << "\n" << grammar.str();
+        }
+    }
+}
+
 TEST(CApiStatic, ASchemaWhoseBoundsAdmitNoValueIsRefused) {
     const struct {
         const char *schema;
@@ -4469,6 +4525,121 @@ void expect_weight_scales_applied(tiny_model_spec spec) {
 }
 
 } // namespace
+
+namespace {
+// A model with an output.weight of its own: `factor` times its token embedding, every other tensor and key as
+// they are (the generator's Cohere2 ties its head to the token embedding and writes no output.weight).
+std::string with_untied_output(const std::string &src, const std::string &prefix, float factor) {
+    ggml_context *data = nullptr;
+    gguf_init_params params = {false, &data};
+    gguf_context *in = gguf_init_from_file(src.c_str(), params);
+    if (in == nullptr) {
+        return std::string();
+    }
+    gguf_context *out = gguf_init_empty();
+    gguf_set_kv(out, in);
+    for (int64_t i = 0; i < gguf_get_n_tensors(in); ++i) {
+        gguf_add_tensor(out, ggml_get_tensor(data, gguf_get_tensor_name(in, i)));
+    }
+    const ggml_tensor *embd = ggml_get_tensor(data, "token_embd.weight");
+    ggml_init_params ip = {ggml_nbytes(embd) + 4096, nullptr, false};
+    ggml_context *extra = ggml_init(ip);
+    bool ok = embd != nullptr && embd->type == GGML_TYPE_F32 && ggml_get_tensor(data, "output.weight") == nullptr;
+    if (ok) {
+        ggml_tensor *head = ggml_new_tensor_2d(extra, GGML_TYPE_F32, embd->ne[0], embd->ne[1]);
+        ggml_set_name(head, "output.weight");
+        for (int64_t i = 0; i < ggml_nelements(head); ++i) {
+            static_cast<float *>(head->data)[i] = factor * static_cast<const float *>(embd->data)[i];
+        }
+        gguf_add_tensor(out, head);
+    }
+    const std::string path =
+        (jllama_test::test_temp_directory() / (prefix + "-" + std::to_string(std::random_device{}()) + ".gguf"))
+            .string();
+    ok = ok && gguf_write_to_file(out, path.c_str(), false);
+    gguf_free(out);
+    gguf_free(in);
+    ggml_free(data);
+    ggml_free(extra);
+    return ok ? path : std::string();
+}
+} // namespace
+
+TEST(CApiDetokenize, APromptWhoseTextExceedsInt32IsRefusedAndTheModelGoesOn) {
+    // Every final completion result carries its prompt as text, detokenized with llama_detokenize, which summed
+    // the length it needs in an int32_t: 256 tokens of 16 MiB + 1 byte each need 2^32 + 256 bytes, which wrapped
+    // to 256 -- the length of the buffer it had --, so the request answered OK with 256 NUL bytes as its prompt
+    // (with clean_spaces it read and wrote before the caller's buffer). Since b13059 (#33802) the sum is 64-bit
+    // and a text larger than INT32_MAX fails the request; the model answers the next one. A vocabulary of such
+    // tokens is a crafted GGUF; deepseek-llm's pre-tokenizer keeps clean_spaces off.
+    tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-detok-overflow";
+    spec.pre_tokenizer = "deepseek-llm";
+    spec.n_ctx_train = 512;                                    // the slot holds the 256 tokens
+    spec.unmerged_tokens = {std::string((1u << 24) + 1, 'a')}; // id N_VOCAB, a piece of 16 MiB + 1 byte
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"-c", "512", "-np", "1"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    // the long token as prompt only: banned as output, so no answer is 16 MiB
+    const json request = {{"prompt", std::vector<int>(256, N_VOCAB)},
+                          {"n_predict", 1},
+                          {"logit_bias", json::array({json::array({N_VOCAB, false})})}};
+    Owned refused;
+    EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &refused.s), JLLAMA_STATUS_ERROR)
+        << refused.str().substr(0, 200);
+    EXPECT_NE(std::string(jllama_last_error()).find("Detokenization failed: output text too large"), std::string::npos)
+        << jllama_last_error();
+    Owned answered;
+    EXPECT_EQ(jllama_completions(model, R"({"prompt": "ab", "n_predict": 1})", &answered.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiCohere2, AnUntiedOutputWeightIsTheLmHead) {
+    // Cohere2 and Command-R tied their head to the token embedding in the loader, so a GGUF with an
+    // output.weight of its own -- what the converter writes for an untied lm_head since b13065 (#33896) -- had a
+    // tensor nothing created, and the load failed ("wrong number of tensors"). The loader takes it as the head
+    // now: equal to the embedding it answers like the tied model, doubled it sharpens the probabilities.
+    const std::string tied = write_tiny_llama_gguf(tiny_model_spec::swa(16, "jllama-c-api-cohere2-tied"));
+    ASSERT_FALSE(tied.empty());
+    const std::string same = with_untied_output(tied, "jllama-c-api-cohere2-untied-1", 1.0f);
+    const std::string sharp = with_untied_output(tied, "jllama-c-api-cohere2-untied-2", 2.0f);
+    ASSERT_FALSE(same.empty());
+    ASSERT_FALSE(sharp.empty());
+    const auto scored = [](const std::string &path) {
+        jllama_model *model = load_tiny(path, {});
+        EXPECT_NE(model, nullptr) << jllama_last_error();
+        if (model == nullptr) {
+            return json();
+        }
+        const json request = {{"prompt", "Hello there"}, {"n_predict", 4},       {"temperature", 0}, {"n_probs", 3},
+                              {"ignore_eos", true},      {"cache_prompt", false}};
+        Owned out;
+        EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &out.s), JLLAMA_STATUS_OK) << jllama_last_error();
+        jllama_model_free(model);
+        const json answer = out.s != nullptr ? json::parse(out.str(), nullptr, false) : json();
+        return answer.is_object() ? json{{"content", answer.value("content", std::string())},
+                                         {"probs", answer.value("completion_probabilities", json::array())}}
+                                  : json();
+    };
+    const json t = scored(tied);
+    const json s = scored(same);
+    const json d = scored(sharp);
+    ASSERT_FALSE(t.is_null());
+    ASSERT_FALSE(s.is_null());
+    ASSERT_FALSE(d.is_null());
+    EXPECT_FALSE(t.at("probs").empty());
+    EXPECT_EQ(s, t) << "an output equal to the embedding answers as the tied model";
+    EXPECT_NE(d.at("probs"), t.at("probs")) << "the file's output.weight is not the head";
+    EXPECT_EQ(d.at("content"), t.at("content")) << "doubling the logits keeps the greedy choice";
+    std::error_code ignored;
+    for (const std::string &p : {tied, same, sharp}) {
+        std::filesystem::remove(p, ignored);
+    }
+}
 
 namespace {
 // The generator's llama model (every norm weight one) with pre-norm weights of 1 + N(0, 0.5) each: attn_norm,
@@ -21300,6 +21471,48 @@ TEST(CApiDownload, AModelUrlIsDownloadedToItsPathAndLoaded) {
         << jllama_last_error();
     EXPECT_FALSE(std::filesystem::exists(missing));
 
+    std::error_code ec;
+    std::filesystem::remove(source, ec);
+    std::filesystem::remove_all(dir, ec);
+}
+
+TEST(CApiDownload, AModelUrlWhoseResponseCarriesAHeaderLineLongerThan8KbIsDownloaded) {
+    // cpp-httplib's client refused a response with a header line longer than 8192 bytes (its request-header
+    // limit, applied to responses as well) -- a long Link header, a signed URL --, so the download failed
+    // before its first byte. cpp-httplib 0.70.0 (b13055, #33829) allows a response 32768 bytes a line.
+    const std::string source = write_tiny_llama_gguf("jllama-c-api-download-long-header-source");
+    ASSERT_FALSE(source.empty());
+    std::string bytes;
+    {
+        std::ifstream in(source, std::ios::binary);
+        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    httplib::Server http;
+    http.Get("/model.gguf", [&bytes](const httplib::Request &, httplib::Response &res) {
+        res.set_header("X-Jllama-Long", std::string(16000, 'a'));
+        res.set_content(bytes, "application/octet-stream");
+    });
+    const int port = http.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port, 0);
+    std::thread serving([&http]() { http.listen_after_bind(); });
+    struct stop_http {
+        httplib::Server &http;
+        std::thread &serving;
+        ~stop_http() {
+            http.stop();
+            serving.join();
+        }
+    } stop{http, serving};
+    http.wait_until_ready();
+    const std::filesystem::path dir = jllama_test::test_temp_directory() /
+                                      ("jllama-c-api-download-long-header-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir);
+    const std::string target = (dir / "downloaded.gguf").string();
+    jllama_model *downloaded =
+        load_tiny(target, {"--model-url", "http://127.0.0.1:" + std::to_string(port) + "/model.gguf"});
+    ASSERT_NE(downloaded, nullptr) << jllama_last_error();
+    EXPECT_EQ(std::filesystem::file_size(target), bytes.size());
+    jllama_model_free(downloaded);
     std::error_code ec;
     std::filesystem::remove(source, ec);
     std::filesystem::remove_all(dir, ec);

@@ -2283,6 +2283,56 @@ TEST(OlalaToolCalls, ParallelCallsOverSeveralLinesAndToolMarkupInTheAnswerIsText
 }
 
 // ============================================================
+// Qwen3-Coder: an empty string argument (b13044, #33772)
+//
+//   Qwen3-Coder writes a string argument as `<parameter=NAME>\nVALUE\n</parameter>\n`, and an empty one as
+//   `<parameter=NAME>\n</parameter>\n`. Until b13043 the parameter's opener took the newline, so the value
+//   ran to the next "\n</parameter>\n" -- the closer and the whole next parameter became the empty
+//   argument's value, and the next argument was lost. Upstream's case, over its own template read from the
+//   fetched llama.cpp tree (models/templates/Qwen3-Coder.jinja), with thinking off.
+// ============================================================
+
+TEST(Qwen3CoderToolCalls, AnEmptyStringArgumentDoesNotSwallowTheNextOne) {
+    std::ifstream in(std::string(JLLAMA_LLAMA_CPP_SOURCE_DIR) + "/models/templates/Qwen3-Coder.jinja",
+                     std::ios::binary);
+    std::stringstream text;
+    text << in.rdbuf();
+    ASSERT_FALSE(text.str().empty()) << "the Qwen3-Coder template is not in the fetched llama.cpp tree";
+    common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, text.str(), "");
+    common_chat_tool edit;
+    edit.name = "edit";
+    edit.description = "Edit file";
+    edit.parameters = R"({"type":"object","properties":{"filename":{"type":"string"},"oldString":{"type":"string"},)"
+                      R"("newString":{"type":"string"}},"required":["filename","oldString","newString"]})";
+    common_chat_msg user;
+    user.role = "user";
+    user.content = "Hey";
+    common_chat_templates_inputs inputs;
+    inputs.messages = {user};
+    inputs.tools = {edit};
+    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+    inputs.enable_thinking = false;
+    inputs.add_generation_prompt = true;
+    inputs.use_jinja = true;
+    const common_chat_params params = common_chat_templates_apply(tmpls.get(), inputs);
+    for (const std::string empty : {"\n", "\n\n"}) {
+        const common_chat_msg msg = parse_answer(params, "<tool_call>\n<function=edit>\n"
+                                                         "<parameter=filename>\nfoo.cpp\n</parameter>\n"
+                                                         "<parameter=newString>" +
+                                                             empty +
+                                                             "</parameter>\n"
+                                                             "<parameter=oldString>\nfoo\n</parameter>\n"
+                                                             "</function>\n</tool_call>");
+        ASSERT_EQ(msg.tool_calls.size(), 1u) << "content: " << msg.content;
+        EXPECT_EQ(msg.tool_calls[0].name, "edit");
+        EXPECT_EQ(json::parse(msg.tool_calls[0].arguments),
+                  json::parse(R"({"filename": "foo.cpp", "newString": "", "oldString": "foo"})"))
+            << msg.tool_calls[0].arguments;
+    }
+}
+
+// ============================================================
 // Qwen4: Qwen3-Coder tool calls with a compact thought (b12969, #33626)
 //
 //   Qwen4 writes `<think>` + reasoning + `</think>` + content with no separators, where Qwen3.5 writes

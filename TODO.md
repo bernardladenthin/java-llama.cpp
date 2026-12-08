@@ -968,6 +968,14 @@ the log lock)
   predictor and text width at 512 (`KOKORO_N_HIDDEN`), 9 harmonics, an ISTFT of 20/5 and 300 samples
   per F0 step, so a random pair could not be small, and the host reads its LSTMs itself (about 120
   coupled tensors). The real pair covers the pipeline in CI.
+- **GroveMoE has no generator** (b13067, #33071 fixed the input of its adjugate experts and their routing
+  weights): `tools`-free numerics a CPU build reaches, but only with a GroveMoE GGUF -- the experts in groups
+  (`grovemoe.experts_per_group`), the adjugate (`ffn_*_chexps`) experts, `expert_group_scale`. A generator
+  model with the adjugate experts' down projection zeroed and then not would tell the fixed input from the old
+  one; not written.
+- **The MoE cache's pinned host experts and direct-I/O reads** (b13024 #33698, b13042 #33612, b13068 #33966)
+  need a GPU backend with a pinned host buffer: the cache refuses a CPU-only build ("MoE cache requires a GPU
+  backend"), and an RPC device has no host buffer type. Not measured.
 - **Hibiki has no generator** (b12619, #32491): Kyutai's full-duplex speech translation, a Moshi
   backbone (`moshi`) with a depformer over the Mimi codes and a Mimi encoder for the audio it listens
   to, served on `NativeServer`'s `/v1/realtime` only (its pipeline refuses a text prompt and a speaker
