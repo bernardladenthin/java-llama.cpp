@@ -3879,8 +3879,19 @@ inline std::string write_tiny_lfm3_gguf(const std::string &prefix = "jllama-lfm3
 constexpr int LFM3A_MEL = 16, LFM3A_CH = 4, LFM3A_EMBD = 16, LFM3A_WINDOW = 4;
 // audio_temp: the projector's default temperature of the audio codes (clip.gen.audio.sampling.temp, the
 // real one's 1.0), which a caller that names none -- the realtime conversation -- samples with.
+//
+// vision_encoder: the vision half as well (lfm3vl, LFM3-Omni's): the patchifier of two kernels (a still
+// image fills both temporal slices, video frames are merged in pairs), the embedding norm, a short 2D
+// convolution layer and an attention layer with q/k norms and fewer key heads (the two kinds the real
+// encoder mixes), the projector's input LayerNorm and the GELU MLP over 2x2 merged patches. Patches of
+// LFM3VL_PATCH pixels, so an image of 32x32 is 16 patches and 4 embeddings; images between
+// LFM3VL_MIN_PIXELS and LFM3VL_MAX_PIXELS. With audio_encoder too, a video's soundtrack is heard
+// (llama.cpp's LFM3-Omni video template, MTMD_VIDEO_TEMPLATE_LFM3_OMNI). speech_generator false leaves the
+// speech half out (a projector that only sees or hears, for the tensor sweep).
+constexpr int LFM3VL_PATCH = 8, LFM3VL_MIN_PIXELS = 4 * 256, LFM3VL_MAX_PIXELS = 16 * 256;
 inline std::string write_tiny_lfm3_mmproj_gguf(const std::string &prefix = "jllama-lfm3-mmproj", float eos_scale = 0.0f,
-                                               bool audio_encoder = false, float audio_temp = 1.0f) {
+                                               bool audio_encoder = false, float audio_temp = 1.0f,
+                                               bool vision_encoder = false, bool speech_generator = true) {
     constexpr int EMBD = 32, CP = 16, CP_HEAD = 8, N_CB = 12, V = 17, QO = 16, DEC = 512, D_HEAD = 8, DEC_FF = 32;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
@@ -3890,19 +3901,21 @@ inline std::string write_tiny_lfm3_mmproj_gguf(const std::string &prefix = "jlla
     std::mt19937 rng(61);
     gguf_context *g = gguf_init_empty();
     gguf_set_val_str(g, "general.architecture", "clip");
-    gguf_set_val_bool(g, "clip.has_gen_audio_encoder", true);
-    gguf_set_val_str(g, "clip.gen.audio.projector_type", "lfm3a_gen");
-    gguf_set_val_u32(g, "clip.gen.audio.projection_dim", EMBD);
-    gguf_set_val_u32(g, "clip.gen.audio.embedding_length", CP);
-    gguf_set_val_u32(g, "clip.gen.audio.feed_forward_length", 32);
-    gguf_set_val_u32(g, "clip.gen.audio.block_count", 1);
-    gguf_set_val_u32(g, "clip.gen.audio.attention.head_count", 2);
-    gguf_set_val_u32(g, "clip.gen.audio.attention.head_count_kv", 1);
-    gguf_set_val_f32(g, "clip.gen.audio.attention.layer_norm_epsilon", 1e-5f);
-    gguf_set_val_f32(g, "clip.gen.audio.sampling.temp", audio_temp);
-    gguf_set_val_i32(g, "clip.gen.audio.sampling.top_k", 128);
-    gguf_set_val_f32(g, "clip.gen.audio.sampling.penalty_repeat", 1.1f);
-    gguf_set_val_i32(g, "clip.gen.audio.sampling.penalty_last_n", 4096);
+    if (speech_generator) {
+        gguf_set_val_bool(g, "clip.has_gen_audio_encoder", true);
+        gguf_set_val_str(g, "clip.gen.audio.projector_type", "lfm3a_gen");
+        gguf_set_val_u32(g, "clip.gen.audio.projection_dim", EMBD);
+        gguf_set_val_u32(g, "clip.gen.audio.embedding_length", CP);
+        gguf_set_val_u32(g, "clip.gen.audio.feed_forward_length", 32);
+        gguf_set_val_u32(g, "clip.gen.audio.block_count", 1);
+        gguf_set_val_u32(g, "clip.gen.audio.attention.head_count", 2);
+        gguf_set_val_u32(g, "clip.gen.audio.attention.head_count_kv", 1);
+        gguf_set_val_f32(g, "clip.gen.audio.attention.layer_norm_epsilon", 1e-5f);
+        gguf_set_val_f32(g, "clip.gen.audio.sampling.temp", audio_temp);
+        gguf_set_val_i32(g, "clip.gen.audio.sampling.top_k", 128);
+        gguf_set_val_f32(g, "clip.gen.audio.sampling.penalty_repeat", 1.1f);
+        gguf_set_val_i32(g, "clip.gen.audio.sampling.penalty_last_n", 4096);
+    }
     if (audio_encoder) {
         gguf_set_val_bool(g, "clip.has_audio_encoder", true);
         gguf_set_val_str(g, "clip.audio.projector_type", "lfm3a");
@@ -3930,75 +3943,77 @@ inline std::string write_tiny_lfm3_mmproj_gguf(const std::string &prefix = "jlla
         gguf_add_tensor(g, t);
         return t;
     };
-    // the depthformer; its head is tied to the code embedding
-    ggml_tensor *embd = add("a.gen.code.embd.weight", {CP, V, N_CB}, -0.1f);
-    // the end-of-audio row of every codebook is eos_scale in every element: 0 gives it the logit 0,
-    // which greedy decoding never picks over 16 random codes; a large value wins in every codebook
-    // whose normed hidden state sums positive, which with 12 codebooks is all but certain
-    for (int cb = 0; cb < N_CB; ++cb) {
-        for (int i = 0; i < CP; ++i) {
-            // eos_scale < 0: the row is eos_scale in the first element only, which the input bias below
-            // keeps positive after every norm, so the end of audio never wins (a sign the random weights
-            // cannot flip, unlike a row of one value over a normed random vector)
-            ((float *)embd->data)[(static_cast<int64_t>(cb) * V + (V - 1)) * CP + i] =
-                eos_scale < 0 && i > 0 ? 0.0f : eos_scale;
-        }
-    }
-    add("a.gen.code.head_norm.weight", {CP, N_CB}, 1.0f);
-    add("a.gen.code.mask_embd", {CP}, 0.0f);
-    add("a.gen.code.out_embd.weight", {EMBD, N_CB * V}, -0.1f);
-    add("a.gen.code.output_norm.weight", {CP}, 1.0f);
-    add("a.gen.code.proj_in.weight", {EMBD, N_CB * CP}, -0.1f);
-    ggml_tensor *proj_in_bias = add("a.gen.code.proj_in.bias", {N_CB * CP}, 0.0f);
-    if (eos_scale < 0) {
+    if (speech_generator) {
+        // the depthformer; its head is tied to the code embedding
+        ggml_tensor *embd = add("a.gen.code.embd.weight", {CP, V, N_CB}, -0.1f);
+        // the end-of-audio row of every codebook is eos_scale in every element: 0 gives it the logit 0,
+        // which greedy decoding never picks over 16 random codes; a large value wins in every codebook
+        // whose normed hidden state sums positive, which with 12 codebooks is all but certain
         for (int cb = 0; cb < N_CB; ++cb) {
-            ((float *)proj_in_bias->data)[cb * CP] = 50.0f; // dominates the first element of every codebook input
+            for (int i = 0; i < CP; ++i) {
+                // eos_scale < 0: the row is eos_scale in the first element only, which the input bias below
+                // keeps positive after every norm, so the end of audio never wins (a sign the random weights
+                // cannot flip, unlike a row of one value over a normed random vector)
+                ((float *)embd->data)[(static_cast<int64_t>(cb) * V + (V - 1)) * CP + i] =
+                    eos_scale < 0 && i > 0 ? 0.0f : eos_scale;
+            }
         }
-    }
-    const std::string c = "a.gen.code.blk.0";
-    add(c + ".ln1.weight", {CP}, 1.0f);
-    add(c + ".ln2.weight", {CP}, 1.0f);
-    add(c + ".attn_q.weight", {CP, 2 * CP_HEAD}, -0.1f);
-    add(c + ".attn_k.weight", {CP, CP_HEAD}, -0.1f);
-    add(c + ".attn_v.weight", {CP, CP_HEAD}, -0.1f);
-    add(c + ".attn_out.weight", {2 * CP_HEAD, CP}, -0.1f);
-    add(c + ".attn_q_norm.weight", {CP_HEAD}, 1.0f);
-    add(c + ".attn_k_norm.weight", {CP_HEAD}, 1.0f);
-    add(c + ".attn_gate.weight", {CP, 2}, -0.1f);
-    add(c + ".ffn_gate.weight", {CP, 32}, -0.1f);
-    add(c + ".ffn_up.weight", {CP, 32}, -0.1f);
-    add(c + ".ffn_down.weight", {32, CP}, -0.1f);
+        add("a.gen.code.head_norm.weight", {CP, N_CB}, 1.0f);
+        add("a.gen.code.mask_embd", {CP}, 0.0f);
+        add("a.gen.code.out_embd.weight", {EMBD, N_CB * V}, -0.1f);
+        add("a.gen.code.output_norm.weight", {CP}, 1.0f);
+        add("a.gen.code.proj_in.weight", {EMBD, N_CB * CP}, -0.1f);
+        ggml_tensor *proj_in_bias = add("a.gen.code.proj_in.bias", {N_CB * CP}, 0.0f);
+        if (eos_scale < 0) {
+            for (int cb = 0; cb < N_CB; ++cb) {
+                ((float *)proj_in_bias->data)[cb * CP] = 50.0f; // dominates the first element of every codebook input
+            }
+        }
+        const std::string c = "a.gen.code.blk.0";
+        add(c + ".ln1.weight", {CP}, 1.0f);
+        add(c + ".ln2.weight", {CP}, 1.0f);
+        add(c + ".attn_q.weight", {CP, 2 * CP_HEAD}, -0.1f);
+        add(c + ".attn_k.weight", {CP, CP_HEAD}, -0.1f);
+        add(c + ".attn_v.weight", {CP, CP_HEAD}, -0.1f);
+        add(c + ".attn_out.weight", {2 * CP_HEAD, CP}, -0.1f);
+        add(c + ".attn_q_norm.weight", {CP_HEAD}, 1.0f);
+        add(c + ".attn_k_norm.weight", {CP_HEAD}, 1.0f);
+        add(c + ".attn_gate.weight", {CP, 2}, -0.1f);
+        add(c + ".ffn_gate.weight", {CP, 32}, -0.1f);
+        add(c + ".ffn_up.weight", {CP, 32}, -0.1f);
+        add(c + ".ffn_down.weight", {32, CP}, -0.1f);
 
-    // the codec decoder: FSQ levels (4 per code), one projection over all codebooks, the LFM layers
-    const std::string w = "a.gen.wav";
-    add(w + ".quant.first.codebook.weight", {4, V - 1}, -0.5f);
-    add(w + ".quant.first.out_proj.weight", {4 * N_CB, QO}, -0.1f);
-    add(w + ".quant.first.out_proj.bias", {QO}, 0.0f);
-    add(w + ".tfm.in_proj.weight", {QO, DEC}, -0.1f);
-    add(w + ".tfm.in_proj.bias", {DEC}, 0.0f);
-    add(w + ".tfm.out_proj.weight", {DEC, 1282}, -0.01f);
-    add(w + ".tfm.out_proj.bias", {1282}, 0.0f);
-    add(w + ".tfm.output_norm.weight", {DEC}, 1.0f);
-    for (int il = 0; il < 8; ++il) {
-        const std::string t = w + ".tfm.blk." + std::to_string(il);
-        for (const char *n : {"ln1", "attn_post_norm", "ln2", "ffn_post_norm"}) {
-            add(t + "." + n + ".weight", {DEC}, 1.0f);
-        }
-        add(t + ".ffn_gate.weight", {DEC, DEC_FF}, -0.05f);
-        add(t + ".ffn_up.weight", {DEC, DEC_FF}, -0.05f);
-        add(t + ".ffn_down.weight", {DEC_FF, DEC}, -0.05f);
-        if (il % 2 == 0) {
-            add(t + ".conv_pw1.weight", {DEC, 3 * DEC}, -0.05f);
-            add(t + ".conv_dw.weight", {7, DEC}, -0.1f);
-            add(t + ".conv_pw2.weight", {DEC, DEC}, -0.05f);
-        } else {
-            add(t + ".attn_q.weight", {DEC, 2 * D_HEAD}, -0.05f);
-            add(t + ".attn_k.weight", {DEC, D_HEAD}, -0.05f);
-            add(t + ".attn_v.weight", {DEC, D_HEAD}, -0.05f);
-            add(t + ".attn_out.weight", {2 * D_HEAD, DEC}, -0.05f);
-            add(t + ".attn_q_norm.weight", {D_HEAD}, 1.0f);
-            add(t + ".attn_k_norm.weight", {D_HEAD}, 1.0f);
-            add(t + ".attn_gate.weight", {DEC, 2}, -0.05f);
+        // the codec decoder: FSQ levels (4 per code), one projection over all codebooks, the LFM layers
+        const std::string w = "a.gen.wav";
+        add(w + ".quant.first.codebook.weight", {4, V - 1}, -0.5f);
+        add(w + ".quant.first.out_proj.weight", {4 * N_CB, QO}, -0.1f);
+        add(w + ".quant.first.out_proj.bias", {QO}, 0.0f);
+        add(w + ".tfm.in_proj.weight", {QO, DEC}, -0.1f);
+        add(w + ".tfm.in_proj.bias", {DEC}, 0.0f);
+        add(w + ".tfm.out_proj.weight", {DEC, 1282}, -0.01f);
+        add(w + ".tfm.out_proj.bias", {1282}, 0.0f);
+        add(w + ".tfm.output_norm.weight", {DEC}, 1.0f);
+        for (int il = 0; il < 8; ++il) {
+            const std::string t = w + ".tfm.blk." + std::to_string(il);
+            for (const char *n : {"ln1", "attn_post_norm", "ln2", "ffn_post_norm"}) {
+                add(t + "." + n + ".weight", {DEC}, 1.0f);
+            }
+            add(t + ".ffn_gate.weight", {DEC, DEC_FF}, -0.05f);
+            add(t + ".ffn_up.weight", {DEC, DEC_FF}, -0.05f);
+            add(t + ".ffn_down.weight", {DEC_FF, DEC}, -0.05f);
+            if (il % 2 == 0) {
+                add(t + ".conv_pw1.weight", {DEC, 3 * DEC}, -0.05f);
+                add(t + ".conv_dw.weight", {7, DEC}, -0.1f);
+                add(t + ".conv_pw2.weight", {DEC, DEC}, -0.05f);
+            } else {
+                add(t + ".attn_q.weight", {DEC, 2 * D_HEAD}, -0.05f);
+                add(t + ".attn_k.weight", {DEC, D_HEAD}, -0.05f);
+                add(t + ".attn_v.weight", {DEC, D_HEAD}, -0.05f);
+                add(t + ".attn_out.weight", {2 * D_HEAD, DEC}, -0.05f);
+                add(t + ".attn_q_norm.weight", {D_HEAD}, 1.0f);
+                add(t + ".attn_k_norm.weight", {D_HEAD}, 1.0f);
+                add(t + ".attn_gate.weight", {DEC, 2}, -0.05f);
+            }
         }
     }
     if (audio_encoder) {
@@ -4042,6 +4057,57 @@ inline std::string write_tiny_lfm3_mmproj_gguf(const std::string &prefix = "jlla
         add("mm.a.mlp.1.bias", {EMBD}, 0.0f);
         add("mm.a.mlp.3.weight", {EMBD, EMBD}, -0.3f);
         add("mm.a.mlp.3.bias", {EMBD}, 0.0f);
+    }
+    if (vision_encoder) {
+        constexpr int V_EMBD = 16, V_HEAD = 2, V_HEAD_KV = 1, V_D_HEAD = V_EMBD / V_HEAD, V_FF = 32, HIDDEN = 32;
+        gguf_set_val_bool(g, "clip.has_vision_encoder", true);
+        gguf_set_val_str(g, "clip.vision.projector_type", "lfm3vl");
+        gguf_set_val_bool(g, "clip.use_silu", true);
+        gguf_set_val_u32(g, "clip.vision.image_size", 32);
+        gguf_set_val_u32(g, "clip.vision.patch_size", LFM3VL_PATCH);
+        gguf_set_val_u32(g, "clip.vision.embedding_length", V_EMBD);
+        gguf_set_val_u32(g, "clip.vision.feed_forward_length", V_FF);
+        gguf_set_val_u32(g, "clip.vision.block_count", 2);
+        gguf_set_val_u32(g, "clip.vision.projection_dim", EMBD);
+        gguf_set_val_u32(g, "clip.vision.attention.head_count", V_HEAD);
+        gguf_set_val_u32(g, "clip.vision.attention.head_count_kv", V_HEAD_KV);
+        gguf_set_val_f32(g, "clip.vision.attention.layer_norm_epsilon", 1e-6f);
+        gguf_set_val_str(g, "clip.vision.image_resize_algo", "bilinear");
+        gguf_set_val_u32(g, "clip.vision.spatial_merge_size", 2);
+        gguf_set_val_u32(g, "clip.vision.image_min_pixels", LFM3VL_MIN_PIXELS);
+        gguf_set_val_u32(g, "clip.vision.image_max_pixels", LFM3VL_MAX_PIXELS);
+        const float mean_std[] = {0.5f, 0.5f, 0.5f};
+        gguf_set_arr_data(g, "clip.vision.image_mean", GGUF_TYPE_FLOAT32, mean_std, 3);
+        gguf_set_arr_data(g, "clip.vision.image_std", GGUF_TYPE_FLOAT32, mean_std, 3);
+        add("v.patch_embd.weight", {LFM3VL_PATCH, LFM3VL_PATCH, 3, V_EMBD}, -0.1f);
+        add("v.patch_embd.weight.1", {LFM3VL_PATCH, LFM3VL_PATCH, 3, V_EMBD}, -0.1f);
+        add("v.embedding_norm.weight", {V_EMBD}, 1.0f);
+        for (int il = 0; il < 2; ++il) {
+            const std::string b = "v.blk." + std::to_string(il) + ".";
+            add(b + "ln1.weight", {V_EMBD}, 1.0f);
+            add(b + "ln2.weight", {V_EMBD}, 1.0f);
+            add(b + "ffn_gate.weight", {V_EMBD, V_FF}, -0.2f);
+            add(b + "ffn_up.weight", {V_EMBD, V_FF}, -0.2f);
+            add(b + "ffn_down.weight", {V_FF, V_EMBD}, -0.2f);
+            if (il == 0) {
+                add(b + "conv2d_in_proj.weight", {V_EMBD, 3 * V_EMBD}, -0.2f);
+                add(b + "conv2d_spatial.weight", {3, 3, 1, V_EMBD}, -0.3f);
+                add(b + "conv2d_out_proj.weight", {V_EMBD, V_EMBD}, -0.2f);
+            } else {
+                add(b + "attn_q.weight", {V_EMBD, V_HEAD * V_D_HEAD}, -0.2f);
+                add(b + "attn_k.weight", {V_EMBD, V_HEAD_KV * V_D_HEAD}, -0.2f);
+                add(b + "attn_v.weight", {V_EMBD, V_HEAD_KV * V_D_HEAD}, -0.2f);
+                add(b + "attn_out.weight", {V_HEAD * V_D_HEAD, V_EMBD}, -0.2f);
+                add(b + "attn_q_norm.weight", {V_D_HEAD}, 1.0f);
+                add(b + "attn_k_norm.weight", {V_D_HEAD}, 1.0f);
+            }
+        }
+        add("mm.input_norm.weight", {V_EMBD}, 1.0f);
+        add("mm.input_norm.bias", {V_EMBD}, 0.0f);
+        add("mm.0.weight", {4 * V_EMBD, HIDDEN}, -0.2f);
+        add("mm.0.bias", {HIDDEN}, 0.0f);
+        add("mm.2.weight", {HIDDEN, EMBD}, -0.2f);
+        add("mm.2.bias", {EMBD}, 0.0f);
     }
     const bool ok = write_gguf_whole(g, path);
     gguf_free(g);

@@ -646,8 +646,12 @@ item leaves this section once the round is committed. Duplicates across agents p
       (L1, C1, R2, B1, B4, O1, O2, S1, G2, F2, P3 are rated high); the Responses part check and
       `completeAsync`'s token are done (2026-12-06). The review workflow's agents for
       todo-3/todo-4 and docs-tests had not reported; rerun them on a later state rather than resuming.
-    - [ ] **A one-sample soundtrack slice of a video** (`mtmd_helper_video_seq::soundtrack_slice` checks
-      only `begin >= end`) reaches `mtmd_tokenize`'s assertion; `patches/0052` covers decoded files only.
+    - [x] **A one-sample soundtrack slice of a video** (`mtmd_helper_video_seq::soundtrack_slice` checks
+      only `begin >= end`) was read to reach `mtmd_tokenize`'s assertion. Not so, measured 2026-12-08 with a
+      generated LFM3-Omni projector (lfm3vl + lfm3a, `write_tiny_lfm3_mmproj_gguf(..., vision_encoder)`): the
+      tokenizer joins a video's soundtrack pieces into one clip before it encodes them (`add_soundtrack_piece`), so
+      a last piece of one sample takes no row and a soundtrack of one sample is a clip of one row
+      (`CApiLfm3Omni.ASoundtrackOfAnyLengthIsHeardOrRefusedAndTheProcessGoesOn`, coverage).
 
 - **From the b13016-b13019 bump (2026-12-05)**:
   - **Not run on a device**: Vulkan's coopmat1 flash-attention flip shader for head widths divisible by
@@ -1357,9 +1361,9 @@ CLAUDE.md, "Linux s390x".
   headless integration coverage does not replace that check.
 - **Test gaps the review of 2026-11-19 named and that no hermetic test reaches yet** (the others got
   tests in the same round; lfm3-d1 decision packing has one since 2026-12-08,
-  `CApiSystemOne.AnLfm3D1SetKeepsItsQuestionsApartInTheMask`): video beyond the llava projector
-  (LFM3-Omni's soundtrack through `jllama_video_decoder.read_audio`, the LFM3 and Qwen3-VL video
-  templates; needs their vision towers). The PIT gate leaves
+  `CApiSystemOne.AnLfm3D1SetKeepsItsQuestionsApartInTheMask`; video beyond the llava projector since 2026-12-08:
+  LFM3-Omni's soundtrack through `jllama_video_decoder.read_audio` and the LFM3 video template, `CApiLfm3Omni`, over a
+  generated lfm3vl encoder; Qwen3-VL's video template, `CApiQwen3VlVideo`). The PIT gate leaves
   the `server` package and the `json` stream parsers out (`llama/pom.xml`).
 - **The Fish DAC's state between its 64-frame pieces is untested** (the review of 2026-12-08, finding 10):
   `CApiFishCodec.TheCodecDecodesSixtyFourFramesAtATime` holds that the first 64 frames of a 70-frame synthesis

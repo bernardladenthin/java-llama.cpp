@@ -5306,6 +5306,9 @@ struct generated_projector {
     std::function<std::string()> write_mmproj;
     std::vector<std::string> options;
     std::function<std::string()> media;
+    // fields the request adds (a grammar: the server reports no probabilities for a token that ends the generation
+    // or a byte of an unfinished UTF-8 character, which the random LFM3 backbone answers the tone with)
+    json request_fields = json::object();
 };
 
 std::string half_a_second_of_a_tone() {
@@ -5347,6 +5350,24 @@ std::vector<generated_projector> generated_projectors() {
          []() { return write_tiny_qwen3a_mmproj_gguf("jllama-c-api-every-projector-tensor-qwen3a-mmproj"); },
          {"-c", "1024", "-b", "1024", "-ub", "1024"},
          half_a_second_of_a_tone},
+        // LFM3-Omni's two encoders, each without the speech generator of the real pair
+        {"lfm3vl",
+         []() { return write_tiny_lfm3_gguf("jllama-c-api-every-projector-tensor-lfm3vl", true, true); },
+         []() {
+             return write_tiny_lfm3_mmproj_gguf("jllama-c-api-every-projector-tensor-lfm3vl-mmproj", 0.0f, false, 1.0f,
+                                                true, false);
+         },
+         {"-c", "512"},
+         image},
+        {"lfm3a",
+         []() { return write_tiny_lfm3_gguf("jllama-c-api-every-projector-tensor-lfm3a", true, true); },
+         []() {
+             return write_tiny_lfm3_mmproj_gguf("jllama-c-api-every-projector-tensor-lfm3a-mmproj", 0.0f, true, 1.0f,
+                                                false, false);
+         },
+         {"-c", "512"},
+         half_a_second_of_a_tone,
+         {{"grammar", "root ::= [a-z]+"}}},
     };
 }
 } // namespace
@@ -5388,11 +5409,12 @@ TEST_P(CApiEveryProjectorTensor, ChangesTheAnswerToItsMediaWhenItChanges) {
         Owned meta;
         EXPECT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
         const std::string marker = json::parse(meta.str()).value("media_marker", std::string());
-        const json request = {
+        json request = {
             {"prompt", {{"prompt_string", "look " + marker + " now"}, {"multimodal_data", json::array({media})}}},
             {"n_predict", 4},
             {"n_probs", 2},
             {"temperature", 0}};
+        request.update(found->request_fields);
         Owned completion;
         json result;
         if (jllama_completions(model, request.dump().c_str(), &completion.s) == JLLAMA_STATUS_OK) {
@@ -5450,7 +5472,7 @@ TEST_P(CApiEveryProjectorTensor, ChangesTheAnswerToItsMediaWhenItChanges) {
 
 INSTANTIATE_TEST_SUITE_P(Projectors, CApiEveryProjectorTensor,
                          ::testing::Values(sweep_case{"llava"}, sweep_case{"gemma3"}, sweep_case{"ultravox"},
-                                           sweep_case{"qwen3a"}),
+                                           sweep_case{"qwen3a"}, sweep_case{"lfm3vl"}, sweep_case{"lfm3a"}),
                          sweep_case_name);
 
 TEST(CApiWeightScales, AScaleTensorIsTheSameModelAsTheScaledWeights) {
@@ -19465,6 +19487,11 @@ struct FakeVideoDecoder {
     // Called before the first frame of every stream, on the thread that reads it (a decoder that calls
     // the library itself).
     std::function<void()> before_first_frame;
+    // With has_soundtrack, read_audio answers `soundtrack` (mono, at the rate asked) and counts the calls.
+    bool has_soundtrack = false;
+    std::vector<float> soundtrack;
+    std::atomic<int> soundtrack_reads{0};
+    std::atomic<int> soundtrack_rate{0};
 
     void record_thread() {
         std::lock_guard<std::mutex> lock(threads_mutex);
@@ -19555,6 +19582,15 @@ struct FakeVideoDecoder {
             delete stream;
         };
         d.release = [](void *user_data) { static_cast<FakeVideoDecoder *>(user_data)->released++; };
+        if (has_soundtrack) {
+            d.read_audio = [](void *state, int sample_rate, size_t *n_samples) -> const float * {
+                FakeVideoDecoder *owner = static_cast<Stream *>(state)->owner;
+                owner->soundtrack_reads++;
+                owner->soundtrack_rate = sample_rate;
+                *n_samples = owner->soundtrack.size();
+                return owner->soundtrack.empty() ? nullptr : owner->soundtrack.data();
+            };
+        }
         return d;
     }
 };
@@ -19984,6 +20020,193 @@ TEST_F(CApiVideoDecoder, AVideoLongerThanTheContextIsNotReadToItsEnd) {
     EXPECT_EQ(decoder.frames_read.load(), before + 4);
     jllama_model_free(model);
     std::remove(path.c_str());
+}
+
+namespace {
+
+// LFM3-Omni: the generated LFM3 backbone with a projector that sees (lfm3vl) and hears (lfm3a). llama.cpp samples
+// a video at two frames a second, merges the frames in pairs (the patchifier's two temporal slices) and, when the
+// application's decoder has a soundtrack, hears it too: cut after every pair of frames, the pieces joined into one
+// clip and encoded once, each piece taking its rows (MTMD_VIDEO_TEMPLATE_LFM3_OMNI).
+struct Lfm3OmniPair {
+    std::string backbone = jllama_test::write_tiny_lfm3_gguf("jllama-lfm3-omni", true, true);
+    std::string mmproj = jllama_test::write_tiny_lfm3_mmproj_gguf("jllama-lfm3-omni-mmproj", -10.0f, true, 0.0f, true);
+    Lfm3OmniPair() = default;
+    Lfm3OmniPair(const Lfm3OmniPair &) = delete;
+    Lfm3OmniPair &operator=(const Lfm3OmniPair &) = delete;
+    ~Lfm3OmniPair() {
+        std::remove(backbone.c_str());
+        std::remove(mmproj.c_str());
+    }
+};
+
+jllama_model *load_lfm3_omni(const Lfm3OmniPair &pair, const jllama_video_decoder *decoder) {
+    const std::vector<std::string> args = {"jllama", "-m",   pair.backbone, "--mmproj",    pair.mmproj, "-c",
+                                           "2048",   "-ngl", "0",           "--no-warmup", "-t",        "2"};
+    std::vector<const char *> argv;
+    for (const auto &a : args) {
+        argv.push_back(a.c_str());
+    }
+    jllama_model *model = nullptr;
+    if (jllama_model_load_video(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, decoder, &model) !=
+        JLLAMA_STATUS_OK) {
+        return nullptr;
+    }
+    return model;
+}
+
+// `seconds` of a 440 Hz tone at 16 kHz, LFM3-Audio's rate
+std::vector<float> tone_16k(double seconds) {
+    std::vector<float> pcm(static_cast<size_t>(seconds * 16000));
+    for (size_t i = 0; i < pcm.size(); ++i) {
+        pcm[i] = 0.3f * static_cast<float>(std::sin(2.0 * 3.14159265358979 * 440.0 * static_cast<double>(i) / 16000.0));
+    }
+    return pcm;
+}
+
+} // namespace
+
+TEST(CApiLfm3Omni, AnImageIsItsPatchesMergedTwoByTwo) {
+    // a 32x32 image is 16 patches of 8 pixels, 4 embeddings after the 2x2 merge; 64x64 is 64 patches, 16 embeddings
+    const Lfm3OmniPair pair;
+    ASSERT_FALSE(pair.backbone.empty());
+    ASSERT_FALSE(pair.mmproj.empty());
+    jllama_model *model = load_lfm3_omni(pair, nullptr);
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    {
+        Owned meta;
+        ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+        const json modalities = json::parse(meta.str()).at("modalities");
+        EXPECT_TRUE(modalities.at("vision").get<bool>()) << meta.str();
+        EXPECT_TRUE(modalities.at("audio").get<bool>()) << meta.str();
+    }
+    const int small = tokens_evaluated(model, media_prompt_request(model, bmp_solid(32, 32, {200, 10, 10})));
+    const int large = tokens_evaluated(model, media_prompt_request(model, bmp_solid(64, 64, {200, 10, 10})));
+    EXPECT_EQ(large - small, 12);
+    jllama_model_free(model);
+}
+
+TEST(CApiLfm3Omni, AVideosSoundtrackIsHeardWithItsFrames) {
+    // eight frames at four a second are sampled at two a second (four frames) and merged in pairs; a decoder with a
+    // soundtrack is asked for it at the projector's rate, and the two seconds of it are heard as well
+    const Lfm3OmniPair pair;
+    ASSERT_FALSE(pair.backbone.empty());
+    ASSERT_FALSE(pair.mmproj.empty());
+    int silent_tokens = 0;
+    {
+        FakeVideoDecoder decoder;
+        const jllama_video_decoder c_decoder = decoder.c_decoder();
+        jllama_model *model = load_lfm3_omni(pair, &c_decoder);
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        silent_tokens = tokens_evaluated(model, media_prompt_request(model, fake_video(8, 32, 32, 4)));
+        EXPECT_EQ(decoder.frames_read.load(), 4);
+        jllama_model_free(model);
+    }
+    FakeVideoDecoder decoder;
+    decoder.has_soundtrack = true;
+    decoder.soundtrack = tone_16k(2.0);
+    const jllama_video_decoder c_decoder = decoder.c_decoder();
+    jllama_model *model = load_lfm3_omni(pair, &c_decoder);
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const int heard_tokens = tokens_evaluated(model, media_prompt_request(model, fake_video(8, 32, 32, 4)));
+    EXPECT_EQ(decoder.frames_read.load(), 4);
+    EXPECT_EQ(decoder.soundtrack_reads.load(), 1);
+    EXPECT_EQ(decoder.soundtrack_rate.load(), 16000);
+    // 32000 samples are 200 mel frames, 25 rows after the encoder's three stride-2 convolutions
+    EXPECT_GE(heard_tokens - silent_tokens, 20) << silent_tokens << " " << heard_tokens;
+    jllama_model_free(model);
+}
+
+namespace {
+
+void lfm3_omni_soundtrack_of_any_length() {
+    const Lfm3OmniPair pair;
+    ASSERT_FALSE(pair.backbone.empty());
+    ASSERT_FALSE(pair.mmproj.empty());
+    FakeVideoDecoder decoder;
+    decoder.has_soundtrack = true;
+    const jllama_video_decoder c_decoder = decoder.c_decoder();
+    jllama_model *model = load_lfm3_omni(pair, &c_decoder);
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const std::vector<float> full = tone_16k(2.5);
+    // the soundtrack of the first pair of frames ends at 16000 samples: 16001 leaves the second pair one sample
+    std::map<size_t, int> tokens;
+    for (const size_t n : {size_t{0}, size_t{1}, size_t{2}, size_t{160}, size_t{16000}, size_t{16001}, size_t{16002},
+                           size_t{32000}, size_t{40000}}) {
+        SCOPED_TRACE(n);
+        decoder.soundtrack.assign(full.begin(), full.begin() + static_cast<std::ptrdiff_t>(n));
+        Owned response;
+        ASSERT_EQ(jllama_completions(model, media_prompt_request(model, fake_video(8, 32, 32, 4)).c_str(), &response.s),
+                  JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        tokens[n] = json::parse(response.str()).at("tokens_evaluated").get<int>();
+    }
+    // none: the video has no soundtrack; one sample is a clip of its own
+    EXPECT_GT(tokens[1], tokens[0]);
+    EXPECT_GE(tokens[160], tokens[1]);
+    EXPECT_GT(tokens[16000], tokens[160]);
+    // a last piece of one or two samples is joined to the clip and takes no row of its own
+    EXPECT_EQ(tokens[16001], tokens[16000]);
+    EXPECT_EQ(tokens[16002], tokens[16000]);
+    // the two seconds of the video stream are heard; what runs past them is cut
+    EXPECT_GT(tokens[32000], tokens[16000]);
+    EXPECT_EQ(tokens[40000], tokens[32000]);
+    EXPECT_FALSE(greedy_answer(model, 4).empty());
+    jllama_model_free(model);
+}
+
+} // namespace
+
+TEST(CApiLfm3Omni, ASoundtrackOfAnyLengthIsHeardOrRefusedAndTheProcessGoesOn) {
+    // TODO.md (2026-12-05): a slice of one sample of a video's soundtrack was read to reach mtmd_tokenize's
+    // assertion on a clip of one sample. llama.cpp joins the slices into one clip before it encodes them, so a
+    // short last slice is part of a longer clip; this holds soundtracks of every short length, the whole of it one
+    // sample included, in a process of its own
+    in_a_process_of_its_own(&lfm3_omni_soundtrack_of_any_length);
+}
+
+TEST(CApiQwen3VlVideo, AVideoIsSampledAtTwoFramesASecondAndMergedInPairsWithoutItsSoundtrack) {
+    // Qwen3-VL's video template (MTMD_VIDEO_TEMPLATE_QWEN3VL): sampled at two frames a second, two frames merged
+    // into one image through the patchifier's two kernels, timestamps between the pairs. Only LFM3-Omni hears a
+    // soundtrack: a decoder that has one is not asked for it here.
+    const std::string text = [] {
+        tiny_model_spec spec = tiny_model_spec::qwen3vl("jllama-c-api-qwen3vl-video");
+        spec.n_ctx_train = 2048;
+        spec.n_deepstack = 1;
+        return write_tiny_llama_gguf(spec);
+    }();
+    const std::string mmproj = write_tiny_qwen3a_mmproj_gguf("jllama-mmproj-qwen3vl-video", true);
+    ASSERT_FALSE(text.empty());
+    ASSERT_FALSE(mmproj.empty());
+    FakeVideoDecoder decoder;
+    decoder.has_soundtrack = true;
+    decoder.soundtrack = tone_16k(4.0);
+    const jllama_video_decoder c_decoder = decoder.c_decoder();
+    const std::vector<std::string> args = {"jllama", "-m",   text, "--mmproj",    mmproj, "-c",
+                                           "2048",   "-ngl", "0",  "--no-warmup", "-t",   "2"};
+    std::vector<const char *> argv;
+    for (const auto &a : args) {
+        argv.push_back(a.c_str());
+    }
+    jllama_model *model = nullptr;
+    ASSERT_EQ(jllama_model_load_video(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &c_decoder, &model),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    // two seconds at four frames a second: frames 0, 2, 4, 6 read, two pairs
+    const int two_seconds = tokens_evaluated(model, media_prompt_request(model, fake_video(8, 32, 32, 4)));
+    EXPECT_EQ(decoder.frames_read.load(), 4);
+    // four seconds: eight frames read, four pairs
+    const int four_seconds = tokens_evaluated(model, media_prompt_request(model, fake_video(16, 32, 32, 4)));
+    EXPECT_EQ(decoder.frames_read.load(), 4 + 8);
+    EXPECT_GT(four_seconds, two_seconds);
+    // an odd number of sampled frames: the last pair is the last frame twice
+    const int one_and_a_half = tokens_evaluated(model, media_prompt_request(model, fake_video(10, 32, 32, 4)));
+    EXPECT_EQ(decoder.frames_read.load(), 4 + 8 + 5);
+    EXPECT_GT(one_and_a_half, two_seconds);
+    EXPECT_EQ(decoder.soundtrack_reads.load(), 0) << "a Qwen3-VL video's soundtrack was asked for";
+    jllama_model_free(model);
+    std::remove(text.c_str());
+    std::remove(mmproj.c_str());
 }
 
 TEST(CApiSleep, AModelWithAnIdleTimeoutSleepsAgainAfterEveryCall) {
