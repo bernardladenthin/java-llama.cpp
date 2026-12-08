@@ -387,9 +387,11 @@ void name_vocabulary_gaps_of_schema_texts(const llama_vocab *vocab, const json &
         return;
     }
     const json &logit_bias = data.at("logit_bias");
+    // the schema skips an entry whose bias is neither a number nor false before it tokenizes the text
+    const auto takes_bias = [](const json &v) { return v.is_number() || (v.is_boolean() && !v.get<bool>()); };
     if (logit_bias.is_array()) {
         for (const auto &el : logit_bias) {
-            if (el.is_array() && el.size() == 2 && el[0].is_string()) {
+            if (el.is_array() && el.size() == 2 && el[0].is_string() && takes_bias(el[1])) {
                 check("logit_bias", el[0].get<std::string>(), false);
             }
         }
@@ -397,7 +399,7 @@ void name_vocabulary_gaps_of_schema_texts(const llama_vocab *vocab, const json &
         for (const auto &el : logit_bias.items()) {
             char *end = nullptr;
             static_cast<void>(std::strtol(el.key().c_str(), &end, 10));
-            if (*end != 0) { // a key that is no token id is text
+            if (*end != 0 && takes_bias(el.value())) { // a key that is no token id is text
                 check("logit_bias", el.key(), false);
             }
         }

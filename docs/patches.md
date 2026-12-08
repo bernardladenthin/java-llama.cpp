@@ -81,7 +81,7 @@ match a binary to this page.
 | 0070 | [`0070-ggml-rpc-the-clients-handshake-has-a-deadline.patch`](#0070-ggml-rpc-the-clients-handshake-has-a-deadlinepatch) | ggml-rpc : the client's handshake has a deadline | 3 | 5 |
 | 0071 | [`0071-server-a-model-that-cannot-be-loaded-again-after-sleeping-keeps-the-server-asleep.patch`](#0071-server-a-model-that-cannot-be-loaded-again-after-sleeping-keeps-the-server-asleeppatch) | server : a model that cannot be loaded again after sleeping keeps the server asleep, not the process down | 3 | 6 |
 | 0072 | [`0072-server-a-batch-of-tasks-is-answered-and-cancelled-in-linear-time.patch`](#0072-server-a-batch-of-tasks-is-answered-and-cancelled-in-linear-timepatch) | server : a batch of tasks is answered and cancelled in time in proportion to its size | 2 | 6 |
-| 0073 | [`0073-common-the-counts-of-a-lookup-cache-saturate.patch`](#0073-common-the-counts-of-a-lookup-cache-saturatepatch) | common : the counts of a lookup cache saturate instead of wrapping | 1 | 5 |
+| 0073 | [`0073-common-the-counts-of-a-lookup-cache-saturate.patch`](#0073-common-the-counts-of-a-lookup-cache-saturatepatch) | common : the counts of a lookup cache saturate instead of wrapping | 1 | 7 |
 | 0074 | [`0074-llama-fine-tuning-leaves-the-models-context-length-as-it-was.patch`](#0074-llama-fine-tuning-leaves-the-models-context-length-as-it-waspatch) | llama : fine-tuning leaves the model's context length as it was | 2 | 3 |
 | 0075 | [`0075-server-an-embedded-server-reports-when-it-listens.patch`](#0075-server-an-embedded-server-reports-when-it-listenspatch) | server : an embedded server reports when it listens | 1 | 4 |
 | 0076 | [`0076-common-block-drafts-fit-the-draft-batch.patch`](#0076-common-block-drafts-fit-the-draft-batchpatch) | common : block drafts fit the draft batch | 1 | 8 |
@@ -2504,17 +2504,24 @@ The draft (try_draft) then multiplied such a count in int: count * 100 * static 
 count and the percentage times the sum overflow -- undefined behaviour, which UndefinedBehaviorSanitizer
 reported for a count of INT32_MAX ("2147483647 * 100 cannot be represented in type 'int'"); upstream
 reaches it without saturated counts too, a primary count of 1000 next to a static count of 30000 is past
-2^31 already. try_draft computes the counts, their products and the sum in int64_t.
+2^31 already, and the overload that drafts from the static cache alone at a static count of 30 million.
+Both overloads compute the counts and the sum in int64_t, and the one over the primary caches compares
+count * 100 * static count in 128 bits (two 64-bit halves): a saturated count next to a static count of
+43 million is past 2^63. At -O3 the wrapped products drafted another token than the most frequent one, or
+none.
 
 Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiNgramCache.ADynamicCacheWhoseCountsAreAtTheLimitIsSavedAgain
 (a death-test child: a run saves its cache, every count is set to INT32_MAX, the same run again frees
 the model and saves; an abort without the patch, every count positive with it), which also drafts with the
 saturated counts: UndefinedBehaviorSanitizer in test-cpp-linux-x86_64-asan aborts it without the try_draft
-hunk (measured).
+hunk (measured); and CApiNgramCache.TheDraftTakesTheMostFrequentContinuationAtAnyCount (static counts of 30
+million and up through either overload, a saturated dynamic count next to static counts of 43 million and
+INT32_MAX: the most frequent continuation is drafted; red with the int static overload and the 64-bit
+product, measured).
 
 Drop-check on every bump: read common_ngram_cache_merge() and common_ngram_cache_update() in
-common/ngram-cache.cpp -- once neither can wrap a count and try_draft multiplies in more than 32 bits, drop
-the patch and keep the test.
+common/ngram-cache.cpp -- once neither can wrap a count and both try_draft overloads compare their counts
+without an overflow (the primary one's products need more than 64 bits), drop the patch and keep the tests.
 ```
 
 ## 0074-llama-fine-tuning-leaves-the-models-context-length-as-it-was.patch

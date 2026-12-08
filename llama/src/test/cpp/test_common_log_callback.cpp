@@ -11,8 +11,10 @@
 #include <gtest/gtest.h>
 
 #include "log.h"
+#include "test_temp_dir.hpp"
 
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <algorithm>
 #include <atomic>
@@ -47,14 +49,16 @@ entries snapshot(recorder &rec) {
 }
 
 std::string read_file(const std::string &path) {
-    std::ifstream in(path);
+    std::ifstream in(std::filesystem::u8path(path));
     std::stringstream ss;
     ss << in.rdbuf();
     return ss.str();
 }
 
 std::string temp_log_path(const char *tag) {
-    return (std::string(testing::TempDir()) + "jllama-common-log-" + tag + ".log");
+    // below the tests' directory, not googletest's TempDir(): that is %TEMP% in the code page on Windows, and
+    // common_log opens the file through ggml_fopen, which reads the name as UTF-8 (TODO WN6)
+    return (jllama_test::test_temp_directory() / (std::string("jllama-common-log-") + tag + ".log")).string();
 }
 
 } // namespace

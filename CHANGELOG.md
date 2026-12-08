@@ -1641,7 +1641,8 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 - **A request's text the vocabulary cannot spell is named in every field**: a logit bias by text, the reasoning
   budget's tags and message, a preserved token and a grammar trigger's word with a character a vocabulary without
   byte tokens has no token for answered "Field '<name>': unordered_map::at"; they name the cause now, as the
-  prompt does.
+  prompt does. A logit bias the schema skips (a value that is neither a number nor `false`) is not checked, as
+  llama.cpp does not tokenize it.
 - **The log worker leaves the JVM in ordinary code** (TODO WN7): the JNI log sink attaches common_log's worker
   thread to the JVM and detached it in a thread-local destructor, which on Windows runs under the loader lock,
   where `DetachCurrentThread` runs Java code -- a deadlock waiting for anything else in the JVM that needs that
@@ -1663,7 +1664,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   x86 CPU backend shifted a 16-bit sign word with its top bit set by 16 as an `int` (`patches/0098`), and a
   grammar trigger of an unknown type was cast into the trigger enum before it was refused (`patches/0099`; the
   request is still an invalid request), and the n-gram lookup draft multiplied the counts of its cache in `int`,
-  which overflowed for a saturated count and, upstream too, for large static caches (`patches/0073`). The sanitizer
+  which overflowed for a saturated count and, upstream too, for large static caches (`patches/0073`; both of its
+  overloads, the one over the static cache alone at 30 million, and the product of a saturated count with a static
+  count of 43 million compared in 128 bits, past 2^63 -- the wrapped products drafted no token). The sanitizer
   job builds with UndefinedBehaviorSanitizer too since.
 - **A router's download worker ends its download when its host stops it** (TODO N11, `patches/0079`): the worker
   -- a process of its own in the download role, a JVM worker's `NativeServer` -- installed no shutdown handler, so

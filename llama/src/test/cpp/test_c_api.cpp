@@ -17,6 +17,7 @@
 #include "rpc_support.hpp"
 #include "k2_horizon_template.hpp"
 #include "tiny_llama_gguf.hpp"
+#include "ngram-cache.h"
 #include "tts_params.hpp"
 #include "tts_wav.hpp"
 #include "numeric_locale.hpp"
@@ -23373,6 +23374,17 @@ TEST(CApiTokenizers, ASentencePieceVocabularyWithBytePiecesSpellsOutWhatItHasNoP
         EXPECT_NE(std::string(jllama_last_error()).find(gap), std::string::npos)
             << fields.dump() << ": " << jllama_last_error();
     }
+    // an entry of the logit bias whose value is neither a number nor false is skipped by the schema before it
+    // tokenizes the text, so its text is no cause to refuse the request (the review of 2026-12-08: the check before
+    // the schema tokenized every text of the logit bias)
+    for (const json &bias : {json::array({json::array({e_acute, true})}), json::array({json::array({e_acute, "x"})}),
+                             json::array({json::array({e_acute, nullptr})}), json{{e_acute, true}},
+                             json{{e_acute, "x"}}, json{{e_acute, nullptr}}}) {
+        const json request = {{"prompt", "hello"}, {"n_predict", 2}, {"temperature", 0}, {"logit_bias", bias}};
+        Owned response;
+        EXPECT_EQ(jllama_completions(without, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
+            << bias.dump() << ": " << jllama_last_error();
+    }
     static_cast<void>(greedy_answer(without, 2));
     // with them it is its two UTF-8 bytes, and comes back
     EXPECT_EQ(token_ids(with, e_acute), (std::vector<int>{space, first_byte + 0xC3, first_byte + 0xA9}));
@@ -23856,12 +23868,49 @@ TEST(CApiNonAsciiPaths, TheTestsWriteToADirectoryWhoseNarrowNameIsItsUtf8) {
     EXPECT_TRUE(std::filesystem::exists(probe, ec)) << utf8(probe);
     std::filesystem::remove(probe, ec);
     if (std::getenv("JLLAMA_REQUIRE_NON_ASCII_TEMP") != nullptr) {
-        const std::filesystem::path temp = std::filesystem::temp_directory_path();
+        const std::filesystem::path temp = std::filesystem::temp_directory_path(); // jllama-env-temp: on purpose
         EXPECT_FALSE(jllama_test::path_is_ascii(temp)) << utf8(temp);
 #ifdef _WIN32
         EXPECT_NE(temp.string(), utf8(temp)) << "the narrow string of %TEMP% is UTF-8 here: nothing is exercised";
 #endif
     }
+}
+
+TEST(CApiNonAsciiPaths, NoTestTakesItsDirectoryFromTheEnvironment) {
+    // A test that builds a path from googletest's TempDir() or std::filesystem::temp_directory_path() gets %TEMP% in
+    // the code page on Windows and hands it to an API that reads UTF-8: test_common_log_callback.cpp did, and failed
+    // under the Windows C++ job's %TEMP% with an umlaut. Every test writes below jllama_test::test_temp_directory();
+    // a line that reads the environment's directory on purpose says so with the marker below.
+    const std::string needles[] = {std::string("Temp") + "Dir()", std::string("temp_directory") + "_path("};
+    const std::string marker = std::string("jllama-env") + "-temp";
+    std::vector<std::string> offenders;
+    for (const char *sub : {"cpp", "c"}) {
+        for (const auto &entry :
+             std::filesystem::directory_iterator(std::filesystem::u8path(JLLAMA_TEST_SOURCE_DIR) / sub)) {
+            const std::string name = entry.path().filename().string();
+            if (name == "test_temp_dir.hpp") {
+                continue;
+            }
+            std::ifstream in(entry.path());
+            std::string line;
+            for (int number = 1; std::getline(in, line); ++number) {
+                const size_t start = line.find_first_not_of(" \t");
+                if (start != std::string::npos && line.compare(start, 2, "//") == 0) {
+                    continue; // a comment
+                }
+                for (const std::string &needle : needles) {
+                    if (line.find(needle) != std::string::npos && line.find(marker) == std::string::npos) {
+                        offenders.push_back(name + ":" + std::to_string(number) + ": " + line);
+                    }
+                }
+            }
+        }
+    }
+    std::string list;
+    for (const std::string &o : offenders) {
+        list += "\n  " + o;
+    }
+    EXPECT_TRUE(offenders.empty()) << "paths built from the environment's temporary directory:" << list;
 }
 
 TEST(CApiNonAsciiPaths, TheModelFilesAreReadUnderANonAsciiPath) {
@@ -25496,6 +25545,36 @@ TEST(CApiNgramCache, ADynamicCacheWhoseCountsAreAtTheLimitIsSavedAgain) {
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     std::filesystem::remove(path, ec);
+}
+
+// The draft of the n-gram lookup cache over large counts (patches/0073): the static-only overload of try_draft took a
+// hundred times a count and the sum of the counts in an int, and the one over the context and dynamic caches multiplied
+// a count by a hundred times a static count in 64 bits, which a saturated dynamic count next to a static count of
+// 43 million overflows (the review of 2026-12-08). Undefined behaviour, which UndefinedBehaviorSanitizer reports; at
+// -O3 the product wrapped and the most frequent continuation was not drafted.
+TEST(CApiNgramCache, TheDraftTakesTheMostFrequentContinuationAtAnyCount) {
+    const llama_token a = 1, b = 2, next = 3, rare = 4;
+    std::vector<llama_token> inp = {a, b};
+    const auto ngram = [](std::vector<llama_token> tokens) {
+        return common_ngram(tokens.data(), static_cast<int>(tokens.size()));
+    };
+    // the static cache alone
+    for (const int32_t count : {20000000, 30000000, INT32_MAX - 1000000}) {
+        common_ngram_cache context, dynamic, stat;
+        stat[ngram({a, b})] = {{next, count}, {rare, 1000000}};
+        std::vector<llama_token> draft = {b};
+        common_ngram_cache_draft(inp, draft, 1, LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX, context, dynamic, stat);
+        EXPECT_EQ(draft, (std::vector<llama_token>{b, next})) << "static count " << count;
+    }
+    // a dynamic count at the limit, checked against the static cache
+    for (const int32_t count : {1000, 43000000, INT32_MAX}) {
+        common_ngram_cache context, dynamic, stat;
+        dynamic[ngram({b})] = {{next, INT32_MAX}, {rare, 1}};
+        stat[ngram({a, b})] = {{next, count}};
+        std::vector<llama_token> draft = {b};
+        common_ngram_cache_draft(inp, draft, 1, LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX, context, dynamic, stat);
+        EXPECT_EQ(draft, (std::vector<llama_token>{b, next})) << "static count " << count;
+    }
 }
 
 TEST(CApiControlVector, ADirectionOnTheMtpBlockIsRefused) {

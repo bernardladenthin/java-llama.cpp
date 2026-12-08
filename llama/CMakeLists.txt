@@ -1704,6 +1704,8 @@ if(BUILD_TESTING)
         JLLAMA_LLAMA_CPP_SOURCE_DIR="${llama.cpp_SOURCE_DIR}"
         # the jllama-build.txt jllama_build_record() is compiled from (CApiStatic)
         JLLAMA_BUILD_FILE="${JLLAMA_DIR}/jllama-build.txt"
+        # the test sources, which CApiNonAsciiPaths scans for a directory taken from the environment
+        JLLAMA_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/src/test"
     )
 
     # gtest_discover_tests runs the freshly built jllama_test executable at build
