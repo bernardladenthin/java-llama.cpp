@@ -25,7 +25,7 @@ Drop-check on every bump: read process_mtmd_prompt, process_mtmd_chat_prompt and
 once a prompt ending with media is refused or evaluated without the assertion, drop the patch.
 
 diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
-index af3df29..e8c379f 100644
+index 88261ea7d..97b8083cd 100644
 --- a/tools/server/server-common.cpp
 +++ b/tools/server/server-common.cpp
 @@ -1169,6 +1169,17 @@ static void load_mtmd_bitmaps(
@@ -46,7 +46,7 @@ index af3df29..e8c379f 100644
  server_tokens process_mtmd_chat_prompt(
          mtmd_context * mctx,
          const common_chat_session & session,
-@@ -1238,6 +1249,7 @@ server_tokens process_mtmd_chat_prompt(
+@@ -1228,6 +1239,7 @@ server_tokens process_mtmd_chat_prompt(
      if (mtmd_tokenize_from_parts(mctx, chunks.ptr.get(), parts_ptr.data(), parts_ptr.size(), /* add_special */ true) != 0) {
          throw std::runtime_error("Failed to tokenize prompt");
      }
@@ -54,7 +54,7 @@ index af3df29..e8c379f 100644
      return server_tokens(chunks, true);
  }
  
-@@ -1246,7 +1258,8 @@ server_tokens process_mtmd_prompt(
+@@ -1236,7 +1248,8 @@ server_tokens process_mtmd_prompt(
          const std::string & prompt,
          const std::vector<raw_buffer> & files,
          const mtmd_helper_init_opt & init_opt,
@@ -64,7 +64,7 @@ index af3df29..e8c379f 100644
      // these will be freed upon going out of scope
      mtmd::bitmaps bitmaps;
      std::vector<mtmd_helper::video_ptr> videos;
-@@ -1270,6 +1283,9 @@ server_tokens process_mtmd_prompt(
+@@ -1260,6 +1273,9 @@ server_tokens process_mtmd_prompt(
      if (tokenized != 0) {
          throw std::runtime_error("Failed to tokenize prompt");
      }
@@ -75,7 +75,7 @@ index af3df29..e8c379f 100644
      return result;
  }
 diff --git a/tools/server/server-common.h b/tools/server/server-common.h
-index 6762730..9a06beb 100644
+index f75796024..afbf00b79 100644
 --- a/tools/server/server-common.h
 +++ b/tools/server/server-common.h
 @@ -339,7 +339,9 @@ server_tokens process_mtmd_prompt(
@@ -88,9 +88,9 @@ index 6762730..9a06beb 100644
 +                                          bool media_may_end = false);
  
  // same as process_mtmd_prompt(), but takes the prompt of the chat session
- // only the session's media markers in COMMON_CHAT_MARK_MEDIA parts are replaced by files
+ // only the session's media marker is replaced by files, other markers are normal text
 diff --git a/tools/server/server-decision.cpp b/tools/server/server-decision.cpp
-index bfe4b4a..4e55fec 100644
+index bfe4b4ab7..4e55fec53 100644
 --- a/tools/server/server-decision.cpp
 +++ b/tools/server/server-decision.cpp
 @@ -1378,7 +1378,7 @@ void server_decision_context::fill_task_d1omni(

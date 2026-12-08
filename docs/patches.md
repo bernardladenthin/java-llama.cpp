@@ -1721,10 +1721,11 @@ Two routes named the tool in another shape and lost it:
   {"type":"allowed_tools","mode":...,"tools":[{"type":"function","name":...}]}), which the chat parser
   refuses (it reads "function" / "allowed_tools"): a named choice there was a 400. It is converted to
   the chat shape now.
-- /v1/messages turned Anthropic's {"type":"tool","name":...} into "required", so the model could call
-  any tool, and dropped {"type":"none"}, so it could call one. They become the named function and
-  "none". And it dropped tool_choice.disable_parallel_tool_use, Anthropic's way of asking for one call:
-  it becomes parallel_tool_calls false (found by the review of 2026-11-29, TODO M5).
+- /v1/messages dropped Anthropic's {"type":"none"}, so the model could call a tool; it becomes "none".
+  And it dropped tool_choice.disable_parallel_tool_use, Anthropic's way of asking for one call: it
+  becomes parallel_tool_calls false (found by the review of 2026-11-29, TODO M5). Until b13039 it also
+  turned {"type":"tool","name":...} into "required", so the model could call any tool; upstream converts
+  it to the named function itself since b13040 (#33931), and the patch's half of it went.
 
 Since b12999 (#33701) Qwen3-Coder's parser restricts its grammar itself; the others still do not
 (`grep -ln foreach_function common/parsers/*.cpp` names them).

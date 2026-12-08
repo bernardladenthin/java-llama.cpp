@@ -16,10 +16,11 @@ Two routes named the tool in another shape and lost it:
   {"type":"allowed_tools","mode":...,"tools":[{"type":"function","name":...}]}), which the chat parser
   refuses (it reads "function" / "allowed_tools"): a named choice there was a 400. It is converted to
   the chat shape now.
-- /v1/messages turned Anthropic's {"type":"tool","name":...} into "required", so the model could call
-  any tool, and dropped {"type":"none"}, so it could call one. They become the named function and
-  "none". And it dropped tool_choice.disable_parallel_tool_use, Anthropic's way of asking for one call:
-  it becomes parallel_tool_calls false (found by the review of 2026-11-29, TODO M5).
+- /v1/messages dropped Anthropic's {"type":"none"}, so the model could call a tool; it becomes "none".
+  And it dropped tool_choice.disable_parallel_tool_use, Anthropic's way of asking for one call: it
+  becomes parallel_tool_calls false (found by the review of 2026-11-29, TODO M5). Until b13039 it also
+  turned {"type":"tool","name":...} into "required", so the model could call any tool; upstream converts
+  it to the named function itself since b13040 (#33931), and the patch's half of it went.
 
 Since b12999 (#33701) Qwen3-Coder's parser restricts its grammar itself; the others still do not
 (`grep -ln foreach_function common/parsers/*.cpp` names them).
@@ -80,7 +81,7 @@ index a315a5260..9c2074729 100644
  
  std::string common_chat_prompt::str() const {
 diff --git a/tools/server/server-chat.cpp b/tools/server/server-chat.cpp
-index 385a1bec1..013dd3eed 100644
+index e258cffa7..42c7d949d 100644
 --- a/tools/server/server-chat.cpp
 +++ b/tools/server/server-chat.cpp
 @@ -297,6 +297,34 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
@@ -118,19 +119,10 @@ index 385a1bec1..013dd3eed 100644
      if (response_body.contains("max_output_tokens")) {
          chatcmpl_body.erase("max_output_tokens");
          chatcmpl_body["max_tokens"] = response_body["max_output_tokens"];
-@@ -624,8 +652,20 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
-             std::string type = json_value(tc, "type", std::string());
-             if (type == "auto") {
-                 oai_body["tool_choice"] = "auto";
--            } else if (type == "any" || type == "tool") {
-+            } else if (type == "any") {
+@@ -631,6 +659,12 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
+                 };
+             } else if (type == "any") {
                  oai_body["tool_choice"] = "required";
-+            } else if (type == "tool") {
-+                // [jllama] the named tool, as OpenAI's named function; "required" let the model call any tool
-+                oai_body["tool_choice"] = {
-+                    {"type",     "function"},
-+                    {"function", {{"name", json_value(tc, "name", std::string())}}},
-+                };
 +            } else if (type == "none") {
 +                oai_body["tool_choice"] = "none";
 +            }

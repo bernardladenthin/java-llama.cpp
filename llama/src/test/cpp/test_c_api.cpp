@@ -3793,6 +3793,57 @@ TEST(CApiVisionTemplate, AContinuedMessageWithMediaIsRefusedByItsCause) {
     std::filesystem::remove(mmproj, ignored);
 }
 
+TEST(CApiVisionTemplate, ATemplateThatRewritesTheMessageTextKeepsItsImage) {
+    // A template that runs a string operation over the content -- replace(), join(), split() -- turns the content
+    // parts into one string and drops the media mark around the marker, so the server found no image in the
+    // prompt and refused the request ("number of media markers in the prompt (0) does not match number of media
+    // files (1)"). Since b13041 (#33933) the marker is looked for in the whole text; the four expressions of
+    // upstream's test, on the chat and the raw path with messages.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-vision-string-ops");
+    const std::string mmproj = write_tiny_mmproj_gguf();
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(mmproj.empty());
+    const json image_part = {{"type", "image_url"},
+                             {"image_url", {{"url", std::string("data:image/png;base64,") + TINY_PNG_BASE64}}}};
+    const json with_image = json::array(
+        {json{{"role", "user"}, {"content", json::array({json{{"type", "text"}, {"text", "hello"}}, image_part})}}});
+    const json without_image = json::array({json{{"role", "user"}, {"content", "hello"}}});
+    for (const std::string expr : {"m.content.replace('/think', '')", "m.content.replace('hello', 'hi')",
+                                   "[m.content, 'x'] | join('\\n\\n')", "m.content.split('zzz') | join('zzz')"}) {
+        const std::filesystem::path tmpl =
+            jllama_test::test_temp_directory() /
+            ("jllama-c-api-vision-string-ops-" + std::to_string(std::random_device{}()) + ".jinja");
+        std::ofstream(tmpl, std::ios::binary)
+            << "{%- for m in messages -%}<start_of_turn>{{ m.role }}\n{{ " << expr
+            << " }}<end_of_turn>\n{%- endfor -%}{%- if add_generation_prompt -%}<start_of_turn>model\n{%- endif -%}";
+        jllama_model *model =
+            load_tiny(path, {"--mmproj", mmproj, "-c", "512", "--jinja", "--chat-template-file", tmpl.string()});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        const auto prompt_tokens = [&](const json &messages, bool raw) {
+            const json request = {
+                {"messages", messages}, {"n_predict", 1}, {"temperature", 0}, {"cache_prompt", false}};
+            Owned out;
+            const jllama_status status = raw ? jllama_completions(model, request.dump().c_str(), &out.s)
+                                             : jllama_chat_completions(model, request.dump().c_str(), &out.s);
+            EXPECT_EQ(status, JLLAMA_STATUS_OK) << expr << ": " << jllama_last_error();
+            const json answer = out.s != nullptr ? json::parse(out.str(), nullptr, false) : json();
+            return answer.is_object() && answer.contains("timings") ? answer.at("timings").value("prompt_n", -1) : -1;
+        };
+        for (const bool raw : {false, true}) {
+            const int plain = prompt_tokens(without_image, raw);
+            const int seen = prompt_tokens(with_image, raw);
+            // the image's four patch embeddings (write_tiny_mmproj_gguf), and the marker no longer as text
+            EXPECT_GE(seen - plain, 4) << expr << (raw ? " (raw)" : " (chat)") << ": " << plain << " / " << seen;
+        }
+        jllama_model_free(model);
+        std::error_code ignored;
+        std::filesystem::remove(tmpl, ignored);
+    }
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(mmproj, ignored);
+}
+
 TEST(CApiVisionTemplate, AChatPromptThatEndsWithItsMediaIsRefusedAndTheModelGoesOn) {
     // A template without text after the last message (a base model's, a user's own) renders a prompt that
     // ends with the image's marker: the slot then has no text token to take the logits from, and the server
