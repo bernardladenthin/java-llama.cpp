@@ -656,9 +656,13 @@ TEST(LoraCacheFiles, AnAdapterUnderAnotherSpellingOfItsPathIsTheSameAdapter) {
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     const std::filesystem::path adapter(adapter_path);
     std::vector<std::string> spellings = {(adapter.parent_path() / "." / adapter.filename()).string()};
+    // lexically: std::filesystem::relative() resolves symbolic links, and on macOS the temporary directory below
+    // /var is /private/var, a path that names the file through a link -- another adapter to the restore, which
+    // compares paths without asking the file system (the macOS job of run 48060342205)
     std::error_code ec;
-    const std::filesystem::path relative = std::filesystem::relative(adapter, std::filesystem::current_path(), ec);
-    if (!ec && !relative.empty() && relative.is_relative()) {
+    const std::filesystem::path cwd = std::filesystem::current_path(ec);
+    const std::filesystem::path relative = ec ? std::filesystem::path() : adapter.lexically_relative(cwd);
+    if (!relative.empty() && relative.is_relative()) {
         spellings.push_back(relative.string()); // not on Windows across drives
     }
     for (const std::string &spelling : spellings) {
