@@ -2549,9 +2549,10 @@ TEST(ServerQueue, CancellingABatchTakesTimeInProportionToItsSize) {
     };
     // eight times the size: 15 to 24 times the time when linear (a large queue leaves the caches; measured),
     // about 67 when quadratic
-    const long long small = cancel(1024);
-    const long long large = cancel(8192);
-    EXPECT_LT(large, 40 * small) << "1024 cancels took " << small << " us, 8192 took " << large << " us";
+    const long long time_1024 = cancel(1024);
+    const long long time_8192 = cancel(8192);
+    EXPECT_LT(time_8192, 40 * time_1024) << "1024 cancels took " << time_1024 << " us, 8192 took " << time_8192
+                                         << " us";
 }
 
 // Every result looked for its task by walking the whole set of waiting tasks (server_response::send),
@@ -2577,9 +2578,10 @@ TEST(ServerResponse, SendingTheResultsOfABatchTakesTimeInProportionToItsSize) {
         });
     };
     // eight times the size: about 8 times the time when linear (measured), 64 when quadratic
-    const long long small = send(4096);
-    const long long large = send(32768);
-    EXPECT_LT(large, 32 * small) << "4096 results took " << small << " us, 32768 took " << large << " us";
+    const long long time_4096 = send(4096);
+    const long long time_32768 = send(32768);
+    EXPECT_LT(time_32768, 32 * time_4096)
+        << "4096 results took " << time_4096 << " us, 32768 took " << time_32768 << " us";
 }
 
 // stop() leaves the waiting list in one call now, and that call drops the results that already arrived

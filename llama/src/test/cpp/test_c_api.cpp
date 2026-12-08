@@ -20142,9 +20142,10 @@ TEST(CApiLfm3Omni, AnImageIsItsPatchesMergedTwoByTwo) {
         EXPECT_TRUE(modalities.at("vision").get<bool>()) << meta.str();
         EXPECT_TRUE(modalities.at("audio").get<bool>()) << meta.str();
     }
-    const int small = tokens_evaluated(model, media_prompt_request(model, bmp_solid(32, 32, {200, 10, 10})));
-    const int large = tokens_evaluated(model, media_prompt_request(model, bmp_solid(64, 64, {200, 10, 10})));
-    EXPECT_EQ(large - small, 12);
+    // not `small`: rpcndr.h defines it as a macro on Windows
+    const int tokens_32 = tokens_evaluated(model, media_prompt_request(model, bmp_solid(32, 32, {200, 10, 10})));
+    const int tokens_64 = tokens_evaluated(model, media_prompt_request(model, bmp_solid(64, 64, {200, 10, 10})));
+    EXPECT_EQ(tokens_64 - tokens_32, 12);
     jllama_model_free(model);
 }
 
@@ -25377,6 +25378,41 @@ TEST(CApiNonAsciiPaths, NoTestTakesItsDirectoryFromTheEnvironment) {
         list += "\n  " + o;
     }
     EXPECT_TRUE(offenders.empty()) << "paths built from the environment's temporary directory:" << list;
+}
+
+TEST(CApiSources, NoSourceDeclaresANameWindowsDefinesAsAMacro) {
+    // windows.h pulls in rpcndr.h, which defines `small` (char) and `hyper`, and minwindef.h `near` and `far`, as
+    // macros: a variable of that name compiles on Linux and macOS and fails every Windows job (`const int small`
+    // in this file, run 48126108480). A translation unit without windows.h compiles either way, so every source of
+    // the library and the tests is held to it.
+    const std::regex declaration(R"(\b[A-Za-z_][A-Za-z0-9_:<>]*[&*]?\s+(small|hyper|near|far)\s*[=;({\[,)])");
+    std::vector<std::string> offenders;
+    for (const char *dir : {"test/cpp", "test/c", "main/cpp"}) {
+        const std::filesystem::path root =
+            std::filesystem::u8path(JLLAMA_TEST_SOURCE_DIR).parent_path() / std::filesystem::u8path(dir);
+        for (const auto &entry : std::filesystem::directory_iterator(root)) {
+            if (!entry.is_regular_file()) {
+                continue;
+            }
+            std::ifstream in(entry.path());
+            std::string line;
+            for (int number = 1; std::getline(in, line); ++number) {
+                const size_t start = line.find_first_not_of(" \t");
+                if (start == std::string::npos || line.compare(start, 2, "//") == 0 ||
+                    line.compare(start, 2, "/*") == 0 || line[start] == '*') {
+                    continue; // a comment
+                }
+                if (std::regex_search(line, declaration)) {
+                    offenders.push_back(entry.path().filename().string() + ":" + std::to_string(number) + ": " + line);
+                }
+            }
+        }
+    }
+    std::string list;
+    for (const std::string &o : offenders) {
+        list += "\n  " + o;
+    }
+    EXPECT_TRUE(offenders.empty()) << "names Windows defines as macros:" << list;
 }
 
 TEST(CApiNonAsciiPaths, TheModelFilesAreReadUnderANonAsciiPath) {
