@@ -5,11 +5,16 @@ prompt's tokens with the context: a video of an hour at four frames a second was
 held whole -- 14400 frames -- before the request was refused for its length. A request with a long video was
 a way to make the server decode and keep as much as the client liked.
 
-mtmd_helper_video_init_params gets max_frames, the frames a video hands over at most (<= 0, the default,
-every frame): mtmd_helper_video_seq::read_next_frame ends the video there, with a warning, whatever decoder
-reads it (ffmpeg or an application's). The server sets it when it loads the projector to twice the slot
-context and two: every frame costs at least one token and two frames share theirs at most (a model with
-temporal patches), so the frames after that cannot turn the refusal into an answer.
+mtmd_set_video_max_frames(ctx, n) / mtmd_get_video_max_frames(ctx) give an mtmd context the frames a video
+hands over at most (<= 0, the default, every frame): mtmd_helper_video_seq::read_next_frame ends the video
+there, with a warning, whatever decoder reads it (ffmpeg or an application's). The server sets it when it
+loads the projector to twice the slot context and two: every frame costs at least one token and two frames
+share theirs at most (a model with temporal patches), so the frames after that cannot turn the refusal into
+an answer. On the context and not in mtmd_helper_video_init_params, whose first form of this patch it was:
+that struct (and mtmd_helper_init_opt around it) crosses libmtmd by value, returned by the _default()
+functions and passed to the bitmap and video initialisers, and a member appended to it made a program built
+against upstream's header read and write past its copy of 40 bytes (the review of 2026-12-08;
+CApiMtmdAbi.UpstreamsVideoParametersKeepTheirLayout holds the layout, red against the first form).
 
 Guard: CApiVideo.AVideoLongerThanTheContextIsNotDecodedToItsEnd (a minute at four frames a second, 240
 frames of four embeddings, against a slot of 64 tokens: the refusal names at most (2 * 64 + 2) * 4 tokens
@@ -50,30 +55,14 @@ diff --git a/tools/mtmd/mtmd-helper.cpp b/tools/mtmd/mtmd-helper.cpp
      }
  
      ctx->timestamp_interval_ms = params.timestamp_interval_ms;
-+    ctx->max_frames = params.max_frames;
++    ctx->max_frames = mtmd_get_video_max_frames(mctx);
      ctx->configure(mtmd_get_video_config(mctx, src.width, src.height, src.n_frames, src.fps), src, params.fps_target);
      if (!ctx->start(src, ctx->frame_indices.empty() ? ctx->fps_target : 0.0f)) {
          return nullptr;
-@@ -1001,6 +1011,7 @@
-         /* timestamp_interval_ms  */ 5000,
-         /* no_soundtrack          */ false,
-         /* decoder                */ nullptr,
-+        /* max_frames             */ 0,
-     };
- }
- 
 diff --git a/tools/mtmd/mtmd-helper.h b/tools/mtmd/mtmd-helper.h
 --- a/tools/mtmd/mtmd-helper.h
 +++ b/tools/mtmd/mtmd-helper.h
-@@ -58,6 +58,7 @@
-     bool no_soundtrack;          // frames only, also for models that hear the soundtrack of a video (LFM3-Omni)
-     const struct mtmd_helper_video_decoder * decoder; // NULL means ffmpeg (requires MTMD_VIDEO)
-     // TODO @ngxson : allow "placeholder" bitmap output for counting tokens
-+    int64_t max_frames;          // the frames a video hands over at most, the rest is not decoded; <= 0 means no limit
- };
- 
- MTMD_API struct mtmd_helper_video_init_params mtmd_helper_video_init_params_default(void);
-@@ -543,6 +544,8 @@
+@@ -543,6 +543,8 @@
      mtmd_bitmap * pending_frame = nullptr;
  
      int32_t            n_src_frames = 0;
@@ -82,6 +71,47 @@ diff --git a/tools/mtmd/mtmd-helper.h b/tools/mtmd/mtmd-helper.h
      int                audio_rate   = 0;
      std::vector<float> soundtrack;
      mtmd_bitmap *      pending_audio = nullptr;
+diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -853,6 +853,7 @@
+ 
+     bool print_timings;
+     int n_threads;
++    int64_t video_max_frames = 0; // jllama: mtmd_set_video_max_frames, <= 0 means every frame
+     std::string media_marker;
+     const int n_embd_text = -1; // -1 means llm context not provided, skip checking this
+     const llama_vocab * vocab = nullptr; // can be nullptr if text_model is not provided
+@@ -4861,6 +4862,14 @@
+     return cfg;
+ }
+ 
++void mtmd_set_video_max_frames(mtmd_context * ctx, int64_t max_frames) {
++    ctx->video_max_frames = max_frames;
++}
++
++int64_t mtmd_get_video_max_frames(const mtmd_context * ctx) {
++    return ctx ? ctx->video_max_frames : 0;
++}
++
+ mtmd_video_config mtmd_get_video_config(const mtmd_context * ctx,
+                                         int32_t src_width, int32_t src_height,
+                                         int32_t src_n_frames, float src_fps) {
+diff --git a/tools/mtmd/mtmd.h b/tools/mtmd/mtmd.h
+--- a/tools/mtmd/mtmd.h
++++ b/tools/mtmd/mtmd.h
+@@ -178,6 +178,11 @@
+                                                         int32_t src_width, int32_t src_height,
+                                                         int32_t src_n_frames, float src_fps);
+ 
++// the frames a video of this context hands over at most, the rest is not decoded; <= 0 (the default) means no limit
++// (jllama: on the context, not in mtmd_helper_video_init_params, which crosses the library by value)
++MTMD_API void    mtmd_set_video_max_frames(mtmd_context * ctx, int64_t max_frames);
++MTMD_API int64_t mtmd_get_video_max_frames(const mtmd_context * ctx);
++
+ // get the current marker string
+ MTMD_API const char * mtmd_get_marker(const mtmd_context * ctx);
+ 
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
@@ -91,7 +121,7 @@ diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
                                  ? nullptr : params_base.video_ffmpeg_bin_dir.c_str();
 +            // the frames after twice the context cannot turn the refusal of a too long prompt into an answer
 +            // (jllama, TODO MM7): every frame costs a token at least, two frames share theirs at most
-+            init_opt.video_params.max_frames = 2 * (int64_t) n_ctx_slot() + 2;
++            mtmd_set_video_max_frames(mctx, 2 * (int64_t) n_ctx_slot() + 2);
  
              if (params_base.ctx_shift) {
                  params_base.ctx_shift = false;

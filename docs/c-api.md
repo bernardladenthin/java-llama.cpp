@@ -15,7 +15,8 @@ without a JVM can use:
 | B, this project's | `libjllama.so` / `jllama.dll` / `libjllama.dylib` | `jllama_api.h`, shipped in the directory | this repository |
 
 Layer A is the drop-in surface: the same file names and symbols as upstream's release zips, built
-from the patched source. Layer B is what upstream will never offer in that form -- llama.cpp's
+from the patched source. The patches add functions to it and change no struct that crosses it by value
+(`CApiMtmdAbi` holds `mtmd_helper_video_init_params`, to which `patches/0097` once appended a member). Layer B is what upstream will never offer in that form -- llama.cpp's
 *server* core (OpenAI chat completions with templates, tool calls and reasoning, streaming by task
 id, the log sink) as plain C functions over an opaque handle, with JSON text in and out. The Java
 entry points of `LlamaModel` are a thin shell over the same functions, so what is tested here is

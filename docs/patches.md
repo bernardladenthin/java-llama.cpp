@@ -104,7 +104,7 @@ match a binary to this page.
 | 0094 | [`0094-server-a-prompt-with-media-is-tokenized-on-the-calling-thread.patch`](#0094-server-a-prompt-with-media-is-tokenized-on-the-calling-threadpatch) | server : a prompt with media is tokenized on the calling thread | 2 | 2 |
 | 0095 | [`0095-common-a-refused-grammar-leaks-no-sampler-chain.patch`](#0095-common-a-refused-grammar-leaks-no-sampler-chainpatch) | common : a refused grammar leaks no sampler chain | 1 | 3 |
 | 0096 | [`0096-server-an-image-larger-than-the-ubatch-of-a-non-causal-projector-is-refused-by-its-cause.patch`](#0096-server-an-image-larger-than-the-ubatch-of-a-non-causal-projector-is-refused-by-its-causepatch) | server : an image larger than the ubatch of a non-causal projector is refused by its cause | 1 | 1 |
-| 0097 | [`0097-mtmd-a-video-ends-after-the-frames-the-context-can-hold.patch`](#0097-mtmd-a-video-ends-after-the-frames-the-context-can-holdpatch) | mtmd : a video ends after the frames the context can hold | 3 | 7 |
+| 0097 | [`0097-mtmd-a-video-ends-after-the-frames-the-context-can-hold.patch`](#0097-mtmd-a-video-ends-after-the-frames-the-context-can-holdpatch) | mtmd : a video ends after the frames the context can hold | 5 | 8 |
 | 0098 | [`0098-ggml-cpu-the-iq3-s-dot-product-shifts-its-sign-masks-unsigned.patch`](#0098-ggml-cpu-the-iq3-s-dot-product-shifts-its-sign-masks-unsignedpatch) | ggml-cpu : the IQ3_S dot product shifts its sign masks unsigned | 1 | 3 |
 | 0099 | [`0099-server-a-grammar-trigger-of-an-unknown-type-is-refused-before-it-is-an-enum-value.patch`](#0099-server-a-grammar-trigger-of-an-unknown-type-is-refused-before-it-is-an-enum-valuepatch) | server : a grammar trigger of an unknown type is refused before it is an enum value | 1 | 1 |
 | 0100 | [`0100-common-the-log-worker-tells-the-host-when-it-ends.patch`](#0100-common-the-log-worker-tells-the-host-when-it-endspatch) | common : the log worker tells the host when it ends | 2 | 6 |
@@ -3452,7 +3452,7 @@ such a configuration), drop the patch.
 
 ## 0097-mtmd-a-video-ends-after-the-frames-the-context-can-hold.patch
 
-**Files (3):** `tools/mtmd/mtmd-helper.cpp`, `tools/mtmd/mtmd-helper.h`, `tools/server/server-context.cpp`
+**Files (5):** `tools/mtmd/mtmd-helper.cpp`, `tools/mtmd/mtmd-helper.h`, `tools/mtmd/mtmd.cpp`, `tools/mtmd/mtmd.h`, `tools/server/server-context.cpp`
 
 The patch's own header, verbatim:
 
@@ -3464,11 +3464,16 @@ prompt's tokens with the context: a video of an hour at four frames a second was
 held whole -- 14400 frames -- before the request was refused for its length. A request with a long video was
 a way to make the server decode and keep as much as the client liked.
 
-mtmd_helper_video_init_params gets max_frames, the frames a video hands over at most (<= 0, the default,
-every frame): mtmd_helper_video_seq::read_next_frame ends the video there, with a warning, whatever decoder
-reads it (ffmpeg or an application's). The server sets it when it loads the projector to twice the slot
-context and two: every frame costs at least one token and two frames share theirs at most (a model with
-temporal patches), so the frames after that cannot turn the refusal into an answer.
+mtmd_set_video_max_frames(ctx, n) / mtmd_get_video_max_frames(ctx) give an mtmd context the frames a video
+hands over at most (<= 0, the default, every frame): mtmd_helper_video_seq::read_next_frame ends the video
+there, with a warning, whatever decoder reads it (ffmpeg or an application's). The server sets it when it
+loads the projector to twice the slot context and two: every frame costs at least one token and two frames
+share theirs at most (a model with temporal patches), so the frames after that cannot turn the refusal into
+an answer. On the context and not in mtmd_helper_video_init_params, whose first form of this patch it was:
+that struct (and mtmd_helper_init_opt around it) crosses libmtmd by value, returned by the _default()
+functions and passed to the bitmap and video initialisers, and a member appended to it made a program built
+against upstream's header read and write past its copy of 40 bytes (the review of 2026-12-08;
+CApiMtmdAbi.UpstreamsVideoParametersKeepTheirLayout holds the layout, red against the first form).
 
 Guard: CApiVideo.AVideoLongerThanTheContextIsNotDecodedToItsEnd (a minute at four frames a second, 240
 frames of four embeddings, against a slot of 64 tokens: the refusal names at most (2 * 64 + 2) * 4 tokens

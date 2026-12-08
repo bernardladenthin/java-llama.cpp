@@ -16191,13 +16191,15 @@ TEST_P(CApiFishCodec, TheCodecEncoderClonesAVoiceFromAClipAndItsTranscript) {
     bool clones = false;
     ASSERT_EQ(jllama_tts_supports_speaker_reference(pair.tts, &clones), JLLAMA_STATUS_OK);
     EXPECT_TRUE(clones);
-    const auto clip = [](float hz) {
+    // named by the pipeline too: ctest may run the two instances at once, and one removed the other's clip
+    const auto clip = [drama3](float hz) {
         std::vector<float> tone(44100);
         for (size_t i = 0; i < tone.size(); ++i) {
             tone[i] = 0.4f * std::sin(2.0f * 3.14159265f * hz * static_cast<float>(i) / 44100.0f);
         }
         const std::string path =
-            (jllama_test::test_temp_directory() / ("jllama-fish-ref-" + std::to_string(static_cast<int>(hz)) + ".wav"))
+            (jllama_test::test_temp_directory() / (std::string("jllama-fish-ref-") + (drama3 ? "drama3-" : "fish-s2-") +
+                                                   std::to_string(static_cast<int>(hz)) + ".wav"))
                 .string();
         const std::vector<uint8_t> wav = jllama_tts::pcm_to_wav16_bytes(tone, 44100);
         std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char *>(wav.data()), wav.size());
@@ -18385,6 +18387,19 @@ TEST_F(CApiVideo, TheFrameRateOptionDecidesHowManyFramesAreTaken) {
     // 8, 4 and 2 frames of four embeddings
     EXPECT_EQ(tokens["4"] - tokens["2"], 4 * 4) << tokens["4"] << " / " << tokens["2"];
     EXPECT_EQ(tokens["2"] - tokens["1"], 2 * 4) << tokens["2"] << " / " << tokens["1"];
+}
+
+// libmtmd is layer A, the drop-in surface with upstream's symbols, and mtmd_helper_video_init_params and
+// mtmd_helper_init_opt cross it by value: the _default() functions return them, the bitmap and video initialisers take
+// them. A member a patch appended made a program built against upstream's header read and write past its copy
+// (patches/0097 appended the frame bound; the review of 2026-12-08). decoder is b13019's last member; when an upstream
+// bump appends one, name that one here.
+TEST(CApiMtmdAbi, UpstreamsVideoParametersKeepTheirLayout) {
+    using params = mtmd_helper_video_init_params;
+    const size_t end = offsetof(params, decoder) + sizeof(params::decoder);
+    const size_t align = alignof(params);
+    EXPECT_EQ(sizeof(params), (end + align - 1) / align * align) << "a member after decoder";
+    EXPECT_EQ(sizeof(mtmd_helper_init_opt), sizeof(params));
 }
 
 TEST_F(CApiVideo, AVideoLongerThanTheContextIsNotDecodedToItsEnd) {
@@ -30626,9 +30641,14 @@ struct generated_speech_pipeline {
     int max_frames;
     std::string voice = std::string(); // the model's own when empty
     int flow_steps = 0;                // the model's own when 0
-    // nonzero: the synthesis clones the voice of a one-second tone of this frequency, and only the speaker
-    // encoder's tensors (a.codec.*, a.blk.*, a.post_ln) are perturbed -- the row without it sweeps the rest
+    // nonzero: the synthesis clones the voice of a one-second tone of this frequency at clone_rate
     int clone_hz = 0;
+    int clone_rate = 44100;
+    std::string transcript = std::string(); // of the clip (speaker_reference_text), none when empty
+    int top_k = 0;                          // the model's own when 0
+    // the names a row perturbs (prefixes), every F32 tensor when empty: a row with a clip sweeps the encoder that
+    // reads it, the row without one the rest
+    std::vector<std::string> only = std::vector<std::string>();
 };
 
 std::vector<generated_speech_pipeline> generated_speech_pipelines() {
@@ -30677,7 +30697,33 @@ std::vector<generated_speech_pipeline> generated_speech_pipelines() {
          []() {
              return write_tiny_fish_mmproj_gguf("jllama-c-api-every-speech-tensor-fish-s2-clone-mmproj", false, true);
          },
-         "Hello there.", 30, std::string(), 0, 220},
+         "Hello there.",
+         30,
+         std::string(),
+         0,
+         220,
+         44100,
+         std::string(),
+         0,
+         {"a.codec.", "a.blk.", "a.post_ln.weight"}},
+        // Qwen3-TTS's ICL mode (b12491): the speech tokenizer's encoder turns the clip into frames of codes that
+        // join the prompt after its transcript; greedy over 30 frames, as
+        // CApiQwen3TtsClone.ATranscriptContinuesTheReferenceSpeechWithTheTokenizersEncoder speaks, which passed with
+        // every weight of this encoder zero (the review of 2026-12-08): the rows above write no such encoder
+        {"qwen3tts_icl",
+         []() { return write_tiny_qwen3tts_gguf("jllama-c-api-every-speech-tensor-qwen3tts-icl"); },
+         []() {
+             return write_tiny_qwen3tts_mmproj_gguf("jllama-c-api-every-speech-tensor-qwen3tts-icl-mmproj", true, true);
+         },
+         "hello world",
+         30,
+         std::string(),
+         0,
+         220,
+         24000,
+         "a low tone",
+         1,
+         {"a.seanet.", "a.gen.enc.", "a.downsample."}},
     };
 }
 } // namespace
@@ -30712,13 +30758,13 @@ TEST_P(CApiEverySpeechTensor, ChangesTheAudioWhenItChanges) {
     ASSERT_FALSE(mmproj.empty());
     std::string clip;
     if (found->clone_hz != 0) {
-        std::vector<float> tone(44100);
+        std::vector<float> tone(static_cast<size_t>(found->clone_rate));
         for (size_t i = 0; i < tone.size(); ++i) {
             tone[i] = 0.4f * std::sin(2.0f * 3.14159265f * static_cast<float>(found->clone_hz) * static_cast<float>(i) /
-                                      44100.0f);
+                                      static_cast<float>(found->clone_rate));
         }
         clip = (jllama_test::test_temp_directory() / ("jllama-c-api-every-speech-tensor-" + param + ".wav")).string();
-        const std::vector<uint8_t> wav = jllama_tts::pcm_to_wav16_bytes(tone, 44100);
+        const std::vector<uint8_t> wav = jllama_tts::pcm_to_wav16_bytes(tone, found->clone_rate);
         std::ofstream(clip, std::ios::binary).write(reinterpret_cast<const char *>(wav.data()), wav.size());
     }
     const auto audio = [&](const std::string &projector) {
@@ -30736,6 +30782,10 @@ TEST_P(CApiEverySpeechTensor, ChangesTheAudioWhenItChanges) {
         options.voice = found->voice.empty() ? nullptr : found->voice.c_str();
         options.flow_steps = found->flow_steps;
         options.speaker_reference_path = clip.empty() ? nullptr : clip.c_str();
+        options.speaker_reference_text = found->transcript.empty() ? nullptr : found->transcript.c_str();
+        if (found->top_k != 0) {
+            options.top_k = found->top_k;
+        }
         unsigned char *bytes = nullptr;
         size_t length = 0;
         std::string result;
@@ -30751,16 +30801,18 @@ TEST_P(CApiEverySpeechTensor, ChangesTheAudioWhenItChanges) {
     const std::string reference = audio(mmproj);
     ASSERT_EQ(reference.rfind("refused", 0), std::string::npos) << reference;
     std::vector<std::string> unread;
+    size_t swept = 0;
     for (const auto &named : tensor_names(mmproj)) {
         const std::string &tensor = named.first;
         if (!named.second) {
             continue; // only F32 tensors are perturbed
         }
-        const bool encoder =
-            tensor.rfind("a.codec.", 0) == 0 || tensor.rfind("a.blk.", 0) == 0 || tensor == "a.post_ln.weight";
-        if (found->clone_hz != 0 && !encoder) {
-            continue; // the row without a reference sweeps it
+        if (!found->only.empty() &&
+            std::none_of(found->only.begin(), found->only.end(),
+                         [&tensor](const std::string &prefix) { return tensor.rfind(prefix, 0) == 0; })) {
+            continue; // another row sweeps it
         }
+        ++swept;
         bool changes = false;
         for (int strength = 0; strength < 7 && !changes; ++strength) {
             const std::string perturbed =
@@ -30791,6 +30843,7 @@ TEST_P(CApiEverySpeechTensor, ChangesTheAudioWhenItChanges) {
         list += "\n  " + t;
     }
     EXPECT_TRUE(unread.empty()) << "speech projector tensors whose change changes nothing:" << list;
+    EXPECT_GT(swept, 0u) << "the row's names match no tensor of its projector";
     std::error_code ec;
     std::filesystem::remove(backbone, ec);
     std::filesystem::remove(mmproj, ec);
@@ -30803,5 +30856,6 @@ INSTANTIATE_TEST_SUITE_P(SpeechPipelines, CApiEverySpeechTensor,
                          ::testing::Values(sweep_case{"zonos3"}, sweep_case{"pockettts"}, sweep_case{"qwen3tts"},
                                            sweep_case{"lfm3"}, sweep_case{"voxcpm2"}, sweep_case{"music3"},
                                            sweep_case{"tinyvoca"}, sweep_case{"yue2"}, sweep_case{"drama3"},
-                                           sweep_case{"fish_s2"}, sweep_case{"fish_s2_clone"}),
+                                           sweep_case{"fish_s2"}, sweep_case{"fish_s2_clone"},
+                                           sweep_case{"qwen3tts_icl"}),
                          sweep_case_name);
