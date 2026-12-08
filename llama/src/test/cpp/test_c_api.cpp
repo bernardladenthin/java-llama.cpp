@@ -21338,6 +21338,57 @@ TEST(CApiRpc, ASecondLoadOfAnRpcServerThatWentAwayIsRefusedWhileTheFirstModelIsO
     in_a_process_of_its_own(&a_second_load_of_a_dead_rpc_server_is_refused_while_the_first_model_is_open);
 }
 
+static void a_load_of_an_rpc_server_restarted_on_its_port_answers_while_the_first_model_is_open() {
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-rpc-restarted-second-load");
+    ASSERT_FALSE(path.empty());
+    std::unique_ptr<loopback_rpc_server> server(new loopback_rpc_server());
+    ASSERT_NE(server->port, 0) << "no RPC server could bind";
+    const int port = server->port;
+    const std::string endpoint = server->endpoint();
+    jllama_model *first = load_tiny(path, {"--rpc", endpoint});
+    ASSERT_NE(first, nullptr) << jllama_last_error();
+    const std::string answer = greedy_answer(first);
+    EXPECT_FALSE(answer.empty());
+    server.reset();
+    std::unique_ptr<rpc_serve_run> restarted(new rpc_serve_run(port));
+    for (int i = 0;
+         i < 500 && !jllama_rpc_server_listening() && !restarted->returned_within(std::chrono::milliseconds(0)); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_TRUE(jllama_rpc_server_listening()) << "the server does not listen on its port again";
+    // the connection the first model keeps is gone; the count is asked once more over a new one
+    jllama_model *second = load_tiny(path, {"--rpc", endpoint});
+    ASSERT_NE(second, nullptr) << jllama_last_error();
+    EXPECT_EQ(greedy_answer(second), answer);
+    jllama_model_free(second);
+    // the first model is not freed: its buffers lived on the server that went away (see above)
+    std::remove(path.c_str());
+}
+
+TEST(CApiRpc, ALoadOfAnRpcServerRestartedOnItsPortAnswersWhileTheFirstModelIsOpen) {
+    // The other half of the case above: the connection the first model keeps is lost, and the count is asked again
+    // over a new connection, which reaches a server restarted on the same port -- the second load runs on it.
+    in_a_process_of_its_own(&a_load_of_an_rpc_server_restarted_on_its_port_answers_while_the_first_model_is_open);
+}
+
+TEST(CApiRpc, AValueOfAnotherOptionThatReadsLikeRpcIsAValue) {
+    // The engine takes the --rpc servers out of the argv before the parse (it registers them itself, outside the
+    // log lock) and read the argv by name: in "--alias --rpc -n 8" it took "-n" for a server, refused the load
+    // ("invalid RPC endpoint") and cut "--rpc -n" out of what the parse saw. Read by position, it is a model named
+    // "--rpc" that answers.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-rpc-as-value");
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"--alias", "--rpc", "-n", "8"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    Owned meta;
+    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(json::parse(meta.str()).at("name").get<std::string>(), "--rpc") << meta.str();
+    EXPECT_FALSE(greedy_answer(model).empty());
+    jllama_model_free(model);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
 TEST(CApiRpc, AModelWhoseRpcServerWentAwayWhileItSleptIsNotWokenAndTheProcessGoesOn) {
     // The wake loads the model again onto the RPC server it asked for; once that server is gone the
     // reload fails and upstream ends the process. The engine asks the server before the wake, as it
@@ -24648,6 +24699,98 @@ TEST(CApiLogFile, AValueOfAnotherOptionThatReadsLikeTheLogFileOptionIsAValue) {
     std::filesystem::remove(stray, ec);
     std::filesystem::remove(path, ec);
 }
+
+TEST(CApiLogFile, AValueOfAnotherOptionThatReadsLikeTheLogDisableOptionIsAValue) {
+    // The engine asks the argv for --log-disable (a log file it opens stays paused then) and asked by name: a value
+    // of another option that reads "--log-disable" paused the log, and the --log-file of the same load stayed empty.
+    // It reads the argv by position, as the parse does: "--alias --log-disable" names the model and logs.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-log-disable-as-value");
+    ASSERT_FALSE(path.empty());
+    const auto log = log_file_path("jllama-c-api-log-disable-as-value");
+    std::error_code ec;
+    std::filesystem::remove(log, ec);
+    jllama_model *model = load_tiny(path, {"--alias", "--log-disable", "--log-file", log.string()});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    Owned meta;
+    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(json::parse(meta.str()).at("name").get<std::string>(), "--log-disable") << meta.str();
+    EXPECT_FALSE(greedy_answer(model).empty());
+    jllama_model_free(model);
+    EXPECT_GT(drained_size(log), 0u) << "the log was paused for a value that reads --log-disable";
+    std::filesystem::remove(log, ec);
+    std::filesystem::remove(path, ec);
+}
+
+TEST(CApiVocabOnlyArgv, AValueOfAnotherOptionThatReadsLikeVocabOnlyIsAValue) {
+    // The engine takes --vocab-only out of the argv before the parse (it is no option of llama.cpp's) and took it
+    // by name: a value of another option that reads "--vocab-only" made the model vocab-only and left that option
+    // without its value. It reads the argv by position, as the parse does: "--alias --vocab-only -n 8" is a whole
+    // model named "--vocab-only".
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-vocab-only-as-value");
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"--alias", "--vocab-only", "-n", "8"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    Owned meta;
+    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(json::parse(meta.str()).at("name").get<std::string>(), "--vocab-only") << meta.str();
+    Owned completion;
+    EXPECT_EQ(jllama_completions(model, R"({"prompt":"Hello there","temperature":0,"n_predict":4})", &completion.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    jllama_model_free(model);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+#ifndef _WIN32
+TEST(CApiParseFiles, AValueOfAnotherOptionThatReadsLikeAFileOptionOpensNoFile) {
+    // The engine reads the files of the file options before the parse (patches/0093), by position as the parse
+    // reads the argv: in "--alias --grammar-file <fifo>" the FIFO is no grammar file, and the load must not wait
+    // for a writer it never gets (the parse refuses the FIFO's path as an argument it does not know).
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-file-option-as-value");
+    ASSERT_FALSE(path.empty());
+    const std::filesystem::path dir = jllama_test::test_temp_directory() /
+                                      ("jllama-c-api-file-option-as-value-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir);
+    const std::string fifo = (dir / "file").string();
+    ASSERT_EQ(mkfifo(fifo.c_str(), 0600), 0) << std::strerror(errno);
+    std::atomic<bool> returned{false};
+    jllama_model *model = nullptr;
+    std::string error;
+    std::thread loading([&]() {
+        model = load_tiny(path, {"--alias", "--grammar-file", fifo});
+        error = jllama_last_error();
+        returned = true;
+    });
+    for (int i = 0; i < 500 && !returned.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const bool in_time = returned.load();
+    if (!in_time) {
+        // the load waits in the FIFO's open: a writer that comes and goes ends its read
+        int writer = -1;
+        for (int i = 0; i < 3000 && writer < 0; ++i) {
+            writer = open(fifo.c_str(), O_WRONLY | O_NONBLOCK);
+            if (writer < 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+        if (writer >= 0) {
+            close(writer);
+        }
+    }
+    loading.join();
+    EXPECT_TRUE(in_time) << "the load opened the FIFO as a grammar file and waited for its writer";
+    EXPECT_EQ(model, nullptr) << "the FIFO's path is no argument of the parse";
+    EXPECT_NE(error.find(fifo), std::string::npos) << error;
+    if (model != nullptr) {
+        jllama_model_free(model);
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::remove(path, ec);
+}
+#endif
 
 TEST(CApiLogFile, AFreedModelClosesTheLogFileItsLoadOpened) {
     // --log-file sets the file of the process-wide common_log, and nothing closed it again: every

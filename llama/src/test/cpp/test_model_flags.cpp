@@ -54,8 +54,8 @@
 namespace {
 
 // A name the Java layer emits on purpose that llama.cpp is NOT expected to know declares itself
-// as PROJECT_PSEUDO on its own enum constant. Today that is `--vocab-only`: `jllama.cpp`'s
-// `loadModel` calls `strip_flag_from_argv(argv, argc, "--vocab-only", &vocab_only)` and removes it
+// as PROJECT_PSEUDO on its own enum constant. Today that is `--vocab-only`: the engine's load
+// (`take_vocab_only_flag` in jllama_engine.cpp) removes it by position
 // *before* `common_params_parse` ever sees the argv, using it to select the vocab-only path that
 // owns its model directly and never starts a server_context. Marking a constant PROJECT_PSEUDO is
 // a deliberate statement that some project code removes it from argv -- never a way to silence

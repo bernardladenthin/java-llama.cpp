@@ -37,6 +37,7 @@
 #include "ggml-backend.h"
 #include "ggml-rpc.h"
 
+#include "argv_options.hpp"
 #include "env_utf8.hpp"
 
 #include <algorithm>
@@ -129,19 +130,18 @@ struct device_info {
 }
 
 // Every endpoint the argv asks for, in order, across repeated `--rpc` options (each one registers
-// its servers, so they accumulate in upstream too). argv[0] is treated like any other element. A
-// parse applies the environment before the argv, so LLAMA_ARG_RPC's endpoints (`env`, may be null
-// or empty: not set) come first. The argv is read by name, not by position: a value of another
-// option that is literally "--rpc" is taken for the option (as take_log_file_option does for
-// --log-file), which a parse would not do.
+// its servers, so they accumulate in upstream too). argv[0] is the program name. A parse applies the
+// environment before the argv, so LLAMA_ARG_RPC's endpoints (`env`, may be null or empty: not set)
+// come first. The argv is read by position, as the parse reads it (option_positions): a value of
+// another option that reads "--rpc" is that option's value.
 [[nodiscard]] inline std::vector<std::string> requested_endpoints(const std::vector<std::string> &argv,
                                                                   const char *env = nullptr) {
     std::vector<std::string> out;
     if (env != nullptr && *env != '\0') {
         out = split_rpc_value(env);
     }
-    for (size_t i = 0; i + 1 < argv.size(); ++i) {
-        if (argv[i] == "--rpc") {
+    for (const size_t i : option_positions(argv)) {
+        if (i + 1 < argv.size() && argv[i] == "--rpc") {
             for (auto &ep : split_rpc_value(argv[i + 1])) {
                 out.push_back(ep);
             }
@@ -152,17 +152,22 @@ struct device_info {
 
 // The argv without its `--rpc <servers>` pairs: the argv a parse sees once register_requested_servers() has
 // registered those servers, so that the parse -- whose `--rpc` handler only registers devices --
-// does no network I/O. A `--rpc` without a value is left for the parse to refuse. Read by name, like
+// does no network I/O. A `--rpc` without a value is left for the parse to refuse. Read by position, like
 // requested_endpoints().
 [[nodiscard]] inline std::vector<std::string> without_rpc_options(const std::vector<std::string> &argv) {
+    std::vector<bool> taken(argv.size(), false);
+    for (const size_t i : option_positions(argv)) {
+        if (i + 1 < argv.size() && argv[i] == "--rpc") {
+            taken[i] = true;
+            taken[i + 1] = true;
+        }
+    }
     std::vector<std::string> out;
     out.reserve(argv.size());
     for (size_t i = 0; i < argv.size(); ++i) {
-        if (argv[i] == "--rpc" && i + 1 < argv.size()) {
-            ++i;
-            continue;
+        if (!taken[i]) {
+            out.push_back(argv[i]);
         }
-        out.push_back(argv[i]);
     }
     return out;
 }

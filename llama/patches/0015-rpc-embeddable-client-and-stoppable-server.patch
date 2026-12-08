@@ -10,11 +10,11 @@ JVM) cannot use ggml-rpc as it is:
    server.
 
    A server that vanishes mid-run stays fatal: the paths after registration (buffer, graph and
-   tensor calls) abort through RPC_STATUS_ASSERT when a send fails. That includes
-   ggml_backend_rpc_get_device_count() for an endpoint whose dispatcher a still-open model keeps
-   alive (get_dispatcher() reuses it): a second load of a server that died while the first model on
-   it is still open ends the process in the host's re-check below. It needs a real error path
-   through the backend interface.
+   tensor calls) abort through RPC_STATUS_ASSERT when a send fails. They need a real error path
+   through the backend interface. ggml_backend_rpc_get_device_count() for an endpoint whose
+   dispatcher a still-open model keeps alive is not among them any more: patches/0102 answers it
+   with 0 (and asks a server restarted on the same port over a new connection), so the host's
+   re-check below refuses a second load of a server that went away by its name.
 
 2. add_server() returns a cached registration without checking that the server is still
    there, so re-using an endpoint whose server had stopped passed registration and aborted

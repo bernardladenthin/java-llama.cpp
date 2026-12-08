@@ -22,6 +22,7 @@
 #include "jllama_engine.hpp"
 #include "json_helpers.hpp"
 #include "rpc_support.hpp"
+#include "argv_options.hpp"
 #include "env_utf8.hpp"
 #include "numeric_locale.hpp"
 #include "output_file.hpp"
@@ -690,54 +691,8 @@ std::uint64_t g_next_log_file_owner = 1;
 // writing to it were gone (TODO Lg3).
 std::string g_log_file_path;
 
-// What the parse does to a long option: "--log_file" is "--log-file".
-std::string long_option_name(const std::string &arg) {
-    std::string name = arg;
-    if (name.rfind("--", 0) == 0) {
-        std::replace(name.begin(), name.end(), '_', '-');
-    }
-    return name;
-}
-
-// How many values each option of the server's parse takes, by every name it has: the parse's own option table
-// (common_params_parser_init), so the argv is walked as common_params_parse walks it -- an option without a value
-// or with a boolean takes none, one with two handlers' values two, every other one.
-const std::map<std::string, int> &server_option_values() {
-    static const std::map<std::string, int> table = [] {
-        std::map<std::string, int> values;
-        common_params params;
-        const common_params_context ctx = common_params_parser_init(params, LLAMA_EXAMPLE_SERVER);
-        for (const common_arg &opt : ctx.options) {
-            const int n = (opt.handler_void != nullptr || opt.handler_bool != nullptr) ? 0
-                          : opt.handler_str_str != nullptr                             ? 2
-                                                                                       : 1;
-            for (const char *name : opt.args) {
-                values[name] = n;
-            }
-            for (const char *name : opt.args_neg) {
-                values[name] = n;
-            }
-        }
-        return values;
-    }();
-    return table;
-}
-
-// The positions of the argv's option names (index 0 is the program name), as the parse reads them: the tokens
-// after an option that takes values are its values, whatever they read like. A token the table does not know
-// counts as a name, which the parse refuses.
-std::vector<size_t> option_positions(const std::vector<std::string> &argv) {
-    const std::map<std::string, int> &table = server_option_values();
-    std::vector<size_t> positions;
-    for (size_t i = 1; i < argv.size(); i++) {
-        positions.push_back(i);
-        const auto it = table.find(long_option_name(argv[i]));
-        if (it != table.end()) {
-            i += static_cast<size_t>(it->second);
-        }
-    }
-    return positions;
-}
+using jllama::long_option_name;
+using jllama::option_positions;
 
 // Set, also when empty: llama.cpp's parse applies a variable that is set and empty (an empty
 // LLAMA_ARG_LOG_FILE closes the log's file, TODO B6).
@@ -767,6 +722,30 @@ std::optional<std::string> take_log_file_option(std::vector<std::string> &argv) 
     }
     argv = std::move(kept);
     return path;
+}
+
+// Removes every --vocab-only (index 0 is the program name) and says whether there was one. It is no option of
+// llama.cpp's parse, so the option table does not know it and option_positions counts it as a name of its own; read
+// by position, as the parse reads the argv: a value of another option that reads "--vocab-only" is that option's
+// value (it was taken by name, which made the model vocab-only and left the option without its value).
+bool take_vocab_only_flag(std::vector<std::string> &argv) {
+    std::vector<bool> taken(argv.size(), false);
+    bool found = false;
+    for (const size_t i : option_positions(argv)) {
+        if (long_option_name(argv[i]) == "--vocab-only") {
+            taken[i] = true;
+            found = true;
+        }
+    }
+    std::vector<std::string> kept;
+    kept.reserve(argv.size());
+    for (size_t i = 0; i < argv.size(); i++) {
+        if (!taken[i]) {
+            kept.push_back(argv[i]);
+        }
+    }
+    argv = std::move(kept);
+    return found;
 }
 
 // Whether the argv names the long option `name` (index 0 is the program name), read by position as the parse
@@ -1152,20 +1131,12 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
     }
     common_params params;
 
-    // Strip --vocab-only before common_params_parse (not a common_params flag).
-    std::vector<char *> raw;
-    std::vector<std::string> argv_copy = argv_in;
-    raw.reserve(argv_copy.size());
-    for (auto &a : argv_copy) {
-        raw.push_back(a.data());
-    }
-    bool vocab_only = false;
-    std::vector<char *> filtered_argv =
-        strip_flag_from_argv(raw.data(), static_cast<int>(raw.size()), "--vocab-only", &vocab_only);
+    // --vocab-only is no option of llama.cpp's parse: taken out before it
+    std::vector<std::string> rpc_argv = argv_in;
+    const bool vocab_only = take_vocab_only_flag(rpc_argv);
     // Register the `--rpc` servers up front (a clear error for an unreachable one, as
     // std::invalid_argument); the RPC devices another model registered in this process are kept out
     // of this load after the parse (pin_devices) -- see rpc_support.hpp.
-    std::vector<std::string> rpc_argv(filtered_argv.begin(), filtered_argv.end());
     const std::vector<std::string> requested_rpc = jllama::rpc::register_requested_servers(rpc_argv);
     const std::optional<std::string> log_file_path = take_log_file_option(rpc_argv);
     // the parse below holds the log lock, and its `--rpc` handler would register -- connect to -- the

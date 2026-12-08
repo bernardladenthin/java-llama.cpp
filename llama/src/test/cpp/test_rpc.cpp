@@ -129,9 +129,20 @@ TEST(RpcSupport, TheParsedArgvHasNoRpcOptionLeft) {
     // a --rpc without a value stays, for the parse to refuse
     EXPECT_EQ(jllama::rpc::without_rpc_options({"llama", "-m", "x.gguf", "--rpc"}),
               (std::vector<std::string>{"llama", "-m", "x.gguf", "--rpc"}));
-    // read by name, not by position: a "--rpc" at the end stays even when it is another option's value
+    // a "--rpc" at the end that is another option's value stays too
     EXPECT_EQ(jllama::rpc::without_rpc_options({"llama", "--alias", "--rpc"}),
               (std::vector<std::string>{"llama", "--alias", "--rpc"}));
+}
+
+TEST(RpcSupport, AValueOfAnotherOptionThatReadsLikeRpcIsAValue) {
+    // The argv is read by position, as the parse reads it (the server's option table says how many values each
+    // option takes): a value of another option that reads "--rpc" is that option's value. Read by name, the token
+    // after it was taken for an endpoint and the pair cut out of the argv the parse sees.
+    const std::vector<std::string> argv = {"llama", "--alias", "--rpc", "a:1", "--rpc", "b:2"};
+    EXPECT_EQ(jllama::rpc::requested_endpoints(argv), (std::vector<std::string>{"b:2"}));
+    EXPECT_EQ(jllama::rpc::without_rpc_options(argv), (std::vector<std::string>{"llama", "--alias", "--rpc", "a:1"}));
+    // an option of two values (--control-vector-layer-range) consumes both
+    EXPECT_TRUE(jllama::rpc::requested_endpoints({"llama", "--control-vector-layer-range", "--rpc", "a:1"}).empty());
 }
 
 TEST(RpcSupport, NoRpcDeviceLeavesTheArgvAlone) {
