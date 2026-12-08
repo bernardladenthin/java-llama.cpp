@@ -44,7 +44,8 @@ int llama_server_attach_parsed(common_params &params, server_context &ctx_server
 void llama_server_set_embedded(bool embedded);
 void llama_server_request_shutdown();
 // Called with the listening addresses once the HTTP server of llama_server() / llama_server_attach() listens
-// (patches/0075); null clears it. One server per process.
+// (patches/0075); null clears it. One server per process; the engine clears it on the server's thread before
+// that thread gives the server slot up.
 void llama_server_set_listening_callback(std::function<void(const std::vector<std::string> &)> callback);
 // The command router mode spawns its model workers with, each token as it is; empty clears it
 // (patches/0008). Kept under a lock, not in the environment.

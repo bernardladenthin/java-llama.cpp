@@ -1707,8 +1707,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   hold it again (freeing them closes it). A load or server start that succeeded keeps what it took over -- a server
   once it listens, also when its model then does not load. A load naming the file a pending load took over reopens
   it for appending instead of emptying it, gives the log back to the pending load's file when it fails, and its old
-  holders hold it again when it succeeds. A log file that was rotated (renamed or removed while it is open) is no
-  longer taken for the file at its path: a load naming the path opens the new file. Naming the log file that is already open turns the log on as opening it does
+  holders hold it again when it succeeds, also when the pending load succeeded first. A log file that was rotated
+  (renamed or removed while it is open) is no longer taken for the file at its path: a load naming the path opens
+  the new file (and leaves the log there when it fails, since the rotated file cannot be reopened); and the open
+  file under another name -- a hard link, `/dev/stdout`, a FIFO -- is the same file, no longer emptied as a new one. Naming the log file that is already open turns the log on as opening it does
   (llama.cpp's `--log-file` resumes the log), so a failed load's `--log-disable` no longer stays after a load that
   joined its file succeeded, and a failed load that opened the file no longer pauses the log of a load that joined
   it; `LLAMA_ARG_NO_LOG_JSONL`, `LLAMA_ARG_NO_LOG_PREFIX` and `LLAMA_ARG_NO_LOG_TIMESTAMPS` count like their

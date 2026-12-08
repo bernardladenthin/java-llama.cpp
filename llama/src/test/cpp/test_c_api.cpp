@@ -30615,10 +30615,11 @@ struct held_load {
             load->cv.notify_all();
         });
     }
-    // false when the load did not reach its progress callback within a minute (it returned before it, or hangs)
+    // false when the load did not reach its progress callback: it returned before it, or hangs (a minute)
     bool wait_parsed() {
         std::unique_lock<std::mutex> lock(shared->mutex);
-        return shared->cv.wait_for(lock, std::chrono::seconds(60), [this] { return shared->parsed; });
+        shared->cv.wait_for(lock, std::chrono::seconds(60), [this] { return shared->parsed || shared->returned; });
+        return shared->parsed;
     }
     // why the load ended before its callback, when it did
     std::string error() {
@@ -30821,7 +30822,9 @@ TEST(CApiLogFile, AWorkerRoleThatNeverListensKeepsTheFileItTookOverWhicheverThre
     // A router's measure and download workers never listen: their start succeeds once the role runs. The start
     // confirmed the takeover of its log file on the starting thread after it had started the role, while the role's
     // thread gives the hold up when the role returns -- at once for a model that cannot be found. When that came
-    // first, the old file was given back (the review of 264d9c88). The hook holds the start until the role returned.
+    // first, the old file was given back (the review of 264d9c88). The hook holds the start until the role returned;
+    // a confirm on the starting thread after the hook is red, one before it would almost always come first and is
+    // not (a seam can only hold the start where it is).
     const std::string model = write_tiny_llama_gguf("jllama-c-api-log-role-race");
     ASSERT_FALSE(model.empty());
     const auto a = log_file_path("jllama-c-api-log-role-race-a");
@@ -30889,6 +30892,7 @@ std::atomic<bool> g_callback_race_done{false};
 std::atomic<jllama_status> g_callback_race_status{JLLAMA_STATUS_ERROR};
 std::atomic<jllama_server *> g_callback_race_server{nullptr};
 std::string g_callback_race_models_dir;
+std::string g_callback_race_error; // the second start's jllama_last_error() (thread-local), read after the join
 std::thread g_callback_race_second;
 
 void a_failed_start_leaves_the_listening_callback_of_the_next_start() {
@@ -30927,6 +30931,7 @@ void a_failed_start_leaves_the_listening_callback_of_the_next_start() {
                                   g_callback_race_models_dir.c_str()};
             jllama_server *server = nullptr;
             g_callback_race_status.store(jllama_server_start(7, argv, &server));
+            g_callback_race_error = jllama_last_error();
             g_callback_race_server.store(server);
             g_callback_race_done.store(true);
         });
@@ -30962,7 +30967,7 @@ void a_failed_start_leaves_the_listening_callback_of_the_next_start() {
     g_callback_race_second.join();
     jllama::server_engine::set_started_hook_for_testing(nullptr);
     jllama::server_engine::set_worker_begin_hook_for_testing(nullptr);
-    EXPECT_EQ(g_callback_race_status.load(), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(g_callback_race_status.load(), JLLAMA_STATUS_OK) << g_callback_race_error;
     if (jllama_server *second = g_callback_race_server.load()) {
         EXPECT_EQ(jllama_server_stop(second), JLLAMA_STATUS_OK);
     }
@@ -30979,7 +30984,9 @@ TEST(CApiServer, AFailedStartLeavesTheListeningCallbackOfTheNextStart) {
     // after the server had given the server slot up, so a second start that had installed its callback meanwhile
     // never learnt that its server listens and waited for ever -- a C API or FFM host that starts servers from two
     // threads (the review of 264d9c88). The server's thread clears it before it gives the slot up. In a process of
-    // its own: a failure leaves the second start waiting.
+    // its own: a failure leaves the second start waiting. The window is opened by the started hook, right after the
+    // first start's wait: a clear on the starting thread after that point is red, one put back before the hook (the
+    // code before the fix cleared right after the wait) would clear before the second start began and is not.
     in_a_process_of_its_own(&a_failed_start_leaves_the_listening_callback_of_the_next_start);
 }
 
@@ -31128,6 +31135,87 @@ TEST(CApiLogFile, ALoadThatNamesAReplacedFileAndFailsGivesTheLogBackToTheTakeove
     }
     std::filesystem::remove(a, ec);
     std::filesystem::remove(b, ec);
+    std::filesystem::remove(model, ec);
+}
+
+TEST(CApiLogFile, TheHoldersOfAReplacedFileHoldItAgainWhicheverStartSucceedsFirst) {
+    // A load naming the file a pending takeover replaced: when the takeover succeeded first, the record of the file's
+    // old holders was dropped, and when the load naming the file again then succeeded, they did not hold it again --
+    // freeing that load closed the file the owner still writes. In the other order they held it (the review of the
+    // record stack, round four). Both orders give the same result now.
+    const std::string model = write_tiny_llama_gguf("jllama-c-api-log-rejoin-order");
+    ASSERT_FALSE(model.empty());
+    const auto a = log_file_path("jllama-c-api-log-rejoin-order-a");
+    const auto b = log_file_path("jllama-c-api-log-rejoin-order-b");
+    std::error_code ec;
+    for (const bool taker_first : {true, false}) {
+        SCOPED_TRACE(taker_first ? "the takeover succeeds first" : "the load naming the file again succeeds first");
+        std::filesystem::remove(a, ec);
+        std::filesystem::remove(b, ec);
+        jllama_model *owner = load_tiny(model, {"--log-file", a.string()});
+        ASSERT_NE(owner, nullptr) << jllama_last_error();
+        held_load taker;
+        taker.start(model, {"--log-file", b.string()});
+        ASSERT_TRUE(taker.wait_parsed()) << taker.error();
+        held_load rejoin;
+        rejoin.start(model, {"--log-file", a.string()});
+        ASSERT_TRUE(rejoin.wait_parsed()) << rejoin.error();
+        jllama_model *taken = nullptr;
+        jllama_model *rejoined = nullptr;
+        if (taker_first) {
+            taken = taker.succeed();
+            rejoined = rejoin.succeed();
+        } else {
+            rejoined = rejoin.succeed();
+            taken = taker.succeed();
+        }
+        ASSERT_NE(taken, nullptr);
+        ASSERT_NE(rejoined, nullptr);
+        jllama_model_free(rejoined);
+        const auto before = drained_size(a);
+        EXPECT_FALSE(greedy_answer(owner).empty());
+        EXPECT_GT(drained_size(a), before) << "freeing the load that named the file again closed it for its old holder";
+        jllama_model_free(taken);
+        jllama_model_free(owner);
+    }
+    std::filesystem::remove(a, ec);
+    std::filesystem::remove(b, ec);
+    std::filesystem::remove(model, ec);
+}
+
+TEST(CApiLogFile, TheOpenLogFileUnderAnotherNameIsTheFileTheLogWrites) {
+    // The file the log writes was taken for "another file" whenever its recorded path no longer named it: a hard link
+    // to it, with the recorded name renamed away, was opened as a new file -- for writing, which emptied the file the
+    // models still write (the review of the record stack, round four). The identity read at the open decides.
+    const std::string model = write_tiny_llama_gguf("jllama-c-api-log-hard-link");
+    ASSERT_FALSE(model.empty());
+    const auto a = log_file_path("jllama-c-api-log-hard-link-a");
+    const auto linked = log_file_path("jllama-c-api-log-hard-link-b");
+    const auto moved = log_file_path("jllama-c-api-log-hard-link-a-1");
+    std::error_code ec;
+    for (const auto &file : {a, linked, moved}) {
+        std::filesystem::remove(file, ec);
+    }
+    jllama_model *owner = load_tiny(model, {"--log-file", a.string()});
+    ASSERT_NE(owner, nullptr) << jllama_last_error();
+    EXPECT_FALSE(greedy_answer(owner).empty());
+    std::filesystem::create_hard_link(a, linked, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    std::filesystem::rename(a, moved, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    const auto written = drained_size(linked);
+    ASSERT_GT(written, 0u);
+    jllama_model *later = load_tiny(model, {"--log-file", linked.string()});
+    ASSERT_NE(later, nullptr) << jllama_last_error();
+    EXPECT_GE(drained_size(linked), written) << "the file the log writes was emptied under its other name";
+    jllama_model_free(later);
+    const auto before = drained_size(linked);
+    EXPECT_FALSE(greedy_answer(owner).empty());
+    EXPECT_GT(drained_size(linked), before) << "freeing the later load closed the file for the first";
+    jllama_model_free(owner);
+    for (const auto &file : {a, linked, moved}) {
+        std::filesystem::remove(file, ec);
+    }
     std::filesystem::remove(model, ec);
 }
 

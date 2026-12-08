@@ -717,13 +717,32 @@ std::optional<std::pair<unsigned long long, unsigned long long>> log_file_identi
 #endif
 }
 
-// Whether `path` names the file the log writes (caller holds g_common_log_mutex).
+// Whether two paths name the same file: on POSIX by the identity of the files at them (std::filesystem::equivalent
+// answers false for a FIFO, a character device or /dev/stdout, which a log can be), else as std::filesystem does.
+bool same_log_file(const std::string &a, const std::string &b) {
+    if (a.empty() || b.empty()) {
+        return false;
+    }
+#ifndef _WIN32
+    const auto identity_a = log_file_identity(a);
+    const auto identity_b = log_file_identity(b);
+    if (identity_a.has_value() && identity_b.has_value()) {
+        return *identity_a == *identity_b;
+    }
+#endif
+    return jllama::same_file(a, b);
+}
+
+// Whether `path` names the file the log writes (caller holds g_common_log_mutex): on POSIX the file at the path must
+// be the one that was opened -- whatever the path it was opened under: a hard link to it, with that name renamed away,
+// is the same file, and a new file at the old path after a rotation is not; on Windows, where an open file cannot be
+// renamed or removed, the paths decide.
 bool is_current_log_file(const std::string &path) {
-    if (path.empty() || g_log_file_holders.empty() || !jllama::same_file(path, g_log_file_path)) {
+    if (path.empty() || g_log_file_holders.empty()) {
         return false;
     }
 #ifdef _WIN32
-    return true;
+    return jllama::same_file(path, g_log_file_path);
 #else
     const auto now = log_file_identity(path);
     return now.has_value() && g_log_file_identity.has_value() && *now == *g_log_file_identity;
@@ -1068,8 +1087,13 @@ unsigned log_parts_named(const std::vector<std::string> &argv) {
 struct taken_log_file {
     std::string path;
     std::set<std::uint64_t> holders;
+    // holders of this file whose own record a takeover that succeeded dropped while the start holding this one was
+    // pending: they hold the file again when such a start succeeds (and lose it when every one of them failed)
+    std::set<std::uint64_t> deferred;
 };
 std::vector<taken_log_file> g_log_files_taken;
+// the deferred holders of the current file (see taken_log_file)
+std::set<std::uint64_t> g_log_file_deferred;
 
 // Opens `path` for the log -- appending when `append` -- and records what it is (caller holds g_common_log_mutex).
 void open_log_file_path(common_log *log, const std::string &path, bool append) {
@@ -1093,8 +1117,11 @@ void open_log_file_path(common_log *log, const std::string &path, bool append) {
 // none (--log-file ""), takes the log over from every holder of the current one: recorded, so that a start that
 // fails gives it back. The file a pending takeover replaced is reopened for appending (its holders still write it,
 // and get it back when the takeover fails), and its holders hold it again once the start that names it succeeds
-// (confirm_log_file) -- merged at once, a failure of that start left the log on it (the review of 264d9c88). A
-// common_log call that throws (std::system_error from std::thread) leaves the records as they were.
+// (confirm_log_file) -- merged at once, a failure of that start left the log on it (the review of 264d9c88). The path
+// of a log file that was rotated (renamed or removed while open) names a new file: a start naming it takes the log
+// over to that file, and gives it back by its path when it fails -- the new file again, since the rotated one cannot
+// be reopened by any path, which leaves the log where a log reopen after a rotation puts it. A common_log call that
+// throws (std::system_error from std::thread) leaves the records as they were.
 std::uint64_t open_log_file_locked(const std::optional<std::string> &option, bool disabled, log_start_scope &scope) {
     if (!option.has_value()) {
         return 0;
@@ -1104,6 +1131,7 @@ std::uint64_t open_log_file_locked(const std::optional<std::string> &option, boo
     const std::uint64_t holder = g_next_log_file_owner++;
     const std::vector<taken_log_file> taken_before = g_log_files_taken;
     const std::set<std::uint64_t> holders_before = g_log_file_holders;
+    const std::set<std::uint64_t> deferred_before = g_log_file_deferred;
     const std::string path_before = g_log_file_path;
     const auto identity_before = g_log_file_identity;
     try {
@@ -1114,12 +1142,13 @@ std::uint64_t open_log_file_locked(const std::optional<std::string> &option, boo
         } else {
             const bool replaced = !path.empty() && std::any_of(g_log_files_taken.begin(), g_log_files_taken.end(),
                                                                [&path](const taken_log_file &taken) {
-                                                                   return jllama::same_file(path, taken.path);
+                                                                   return same_log_file(path, taken.path);
                                                                });
             if (!g_log_file_holders.empty()) {
-                g_log_files_taken.push_back({g_log_file_path, g_log_file_holders});
+                g_log_files_taken.push_back({g_log_file_path, g_log_file_holders, g_log_file_deferred});
             }
             g_log_file_holders = {holder};
+            g_log_file_deferred.clear();
             g_log_file_path = path;
             // --log-file "": no log file, as llama.cpp's parse makes of it -- the file closed for every holder (a
             // later load naming the file opens it again, TODO B6)
@@ -1131,6 +1160,7 @@ std::uint64_t open_log_file_locked(const std::optional<std::string> &option, boo
     } catch (...) {
         g_log_files_taken = taken_before;
         g_log_file_holders = holders_before;
+        g_log_file_deferred = deferred_before;
         g_log_file_path = path_before;
         g_log_file_identity = identity_before;
         throw;
@@ -1142,34 +1172,59 @@ std::uint64_t open_log_file_locked(const std::optional<std::string> &option, boo
 }
 
 // The start of `holder` succeeded: its takeover stands, and so does every one before it -- the files those took over
-// are not given back any more; their holders that write the file it holds (a file named again while a takeover of it
-// was pending) hold it again. A holder of an older file that took it over itself keeps the record of that file's
-// replacement only (what a later pending takeover gives back to it).
+// are not given back any more. Their holders that write the file it holds (a file named again while a takeover of it
+// was pending) hold it again, and so do the deferred holders of its file; the holders of a file a pending start
+// above names again are deferred to that start (they hold the file again when it succeeds: dropped here, they lost
+// it when the takeover succeeded before that start, and kept it in the other order -- the review of the record
+// stack, round four); the others lose their file, which the takeover took.
 void confirm_log_file(std::uint64_t holder) noexcept {
     if (holder == 0) {
         return;
     }
     try {
         std::lock_guard<std::mutex> lk(g_common_log_mutex);
-        const auto stand = [](std::set<std::uint64_t> &holders, const std::string &path, size_t level) {
-            for (size_t below = 0; below < level; below++) {
-                const taken_log_file &taken = g_log_files_taken[below];
-                if (!path.empty() && jllama::same_file(path, taken.path)) {
-                    holders.insert(taken.holders.begin(), taken.holders.end());
+        const size_t current = g_log_files_taken.size();
+        size_t level = current;
+        if (g_log_file_holders.count(holder) == 0) {
+            level = current + 1;
+            for (size_t candidate = current; candidate-- > 0;) {
+                if (g_log_files_taken[candidate].holders.count(holder) != 0) {
+                    level = candidate;
+                    break;
                 }
             }
-            g_log_files_taken.erase(g_log_files_taken.begin(), g_log_files_taken.begin() + level);
-        };
-        if (g_log_file_holders.count(holder) != 0) {
-            stand(g_log_file_holders, g_log_file_path, g_log_files_taken.size());
-            return;
-        }
-        for (size_t level = g_log_files_taken.size(); level-- > 0;) {
-            if (g_log_files_taken[level].holders.count(holder) != 0) {
-                stand(g_log_files_taken[level].holders, g_log_files_taken[level].path, level);
+            if (level > current) {
                 return;
             }
         }
+        const auto path_of = [current](size_t at) -> const std::string & {
+            return at == current ? g_log_file_path : g_log_files_taken[at].path;
+        };
+        const auto holders_of = [current](size_t at) -> std::set<std::uint64_t> & {
+            return at == current ? g_log_file_holders : g_log_files_taken[at].holders;
+        };
+        const auto deferred_of = [current](size_t at) -> std::set<std::uint64_t> & {
+            return at == current ? g_log_file_deferred : g_log_files_taken[at].deferred;
+        };
+        std::set<std::uint64_t> &holders = holders_of(level);
+        std::set<std::uint64_t> &deferred = deferred_of(level);
+        holders.insert(deferred.begin(), deferred.end());
+        deferred.clear();
+        for (size_t below = 0; below < level; below++) {
+            const taken_log_file &taken = g_log_files_taken[below];
+            if (same_log_file(path_of(level), taken.path)) {
+                holders.insert(taken.holders.begin(), taken.holders.end());
+                holders.insert(taken.deferred.begin(), taken.deferred.end());
+                continue;
+            }
+            for (size_t above = level + 1; above <= current; above++) {
+                if (same_log_file(path_of(above), taken.path)) {
+                    deferred_of(above).insert(taken.holders.begin(), taken.holders.end());
+                    deferred_of(above).insert(taken.deferred.begin(), taken.deferred.end());
+                }
+            }
+        }
+        g_log_files_taken.erase(g_log_files_taken.begin(), g_log_files_taken.begin() + level);
     } catch (...) {
         // a teardown keeps the records; a later failure would give a file back
     }
@@ -1207,7 +1262,9 @@ void release_log_file(std::uint64_t owner) noexcept {
         std::lock_guard<std::mutex> lk(g_common_log_mutex);
         for (auto &taken : g_log_files_taken) {
             taken.holders.erase(owner);
+            taken.deferred.erase(owner);
         }
+        g_log_file_deferred.erase(owner);
         g_log_files_taken.erase(std::remove_if(g_log_files_taken.begin(), g_log_files_taken.end(),
                                                [](const taken_log_file &taken) { return taken.holders.empty(); }),
                                 g_log_files_taken.end());
@@ -1219,6 +1276,7 @@ void release_log_file(std::uint64_t owner) noexcept {
             const taken_log_file taken = std::move(g_log_files_taken.back());
             g_log_files_taken.pop_back();
             g_log_file_holders = taken.holders;
+            g_log_file_deferred = taken.deferred;
             g_log_file_path = taken.path;
             const bool running = common_log_get_running(log);
             open_log_file_path(log, taken.path, true);
@@ -1228,6 +1286,7 @@ void release_log_file(std::uint64_t owner) noexcept {
             return;
         }
         g_log_file_path.clear();
+        g_log_file_deferred.clear();
         open_log_file_path(log, std::string(), false);
     } catch (...) {
         // the file stays open; nothing else to do in a teardown

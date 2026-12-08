@@ -11,7 +11,10 @@ callback gets the listening addresses. native_server_engine.cpp sets it before i
 waits until the server listens or its function returned. The router and the attach report it after they
 set their ready flag, and the callback runs outside the patch's lock: reported before the flag, a request
 right after the start was answered 503 ("Loading model"; seen once in a full ctest run under load), and a
-host's clearing of the callback waited for a callback in progress.
+host's clearing of the callback waited for a callback in progress. The host clears the callback on the
+server's thread, before that thread gives the server slot up: a starting thread that cleared it after a
+server that never listened had given the slot up cleared the callback of the next start, whose server then
+listened unseen (CApiServer.AFailedStartLeavesTheListeningCallbackOfTheNextStart).
 
 The guard is CApiServer.AServerThatCannotListenFailsItsStartAndTheNextOneStarts in
 src/test/cpp/test_c_api.cpp: a router started on a port another socket listens on fails its start with
@@ -45,9 +48,9 @@ index 816476d48..c4c0d6c75 100644
 +    g_listening_callback = std::move(callback);
 +}
 +
-+// The callback is called outside the lock: the host clears it once its start returned, which must not wait for
-+// a callback in progress. Call it after the server is ready -- the host's start returns on it, and a request
-+// right after the start would be answered 503 otherwise.
++// The callback is called outside the lock: the host clears it from the server's thread when the server returns,
++// and the callback may take the host's locks. Call it after the server is ready -- the host's start returns on
++// it, and a request right after the start would be answered 503 otherwise.
 +static void llama_server_notify_listening(const std::vector<std::string> & addresses) {
 +    std::function<void(const std::vector<std::string> &)> callback;
 +    {

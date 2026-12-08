@@ -2588,7 +2588,10 @@ callback gets the listening addresses. native_server_engine.cpp sets it before i
 waits until the server listens or its function returned. The router and the attach report it after they
 set their ready flag, and the callback runs outside the patch's lock: reported before the flag, a request
 right after the start was answered 503 ("Loading model"; seen once in a full ctest run under load), and a
-host's clearing of the callback waited for a callback in progress.
+host's clearing of the callback waited for a callback in progress. The host clears the callback on the
+server's thread, before that thread gives the server slot up: a starting thread that cleared it after a
+server that never listened had given the slot up cleared the callback of the next start, whose server then
+listened unseen (CApiServer.AFailedStartLeavesTheListeningCallbackOfTheNextStart).
 
 The guard is CApiServer.AServerThatCannotListenFailsItsStartAndTheNextOneStarts in
 src/test/cpp/test_c_api.cpp: a router started on a port another socket listens on fails its start with
