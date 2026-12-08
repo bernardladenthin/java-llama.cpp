@@ -245,6 +245,8 @@ class NativeLibraryLoadSmokeTest {
         assertTrue(output.contains("native backend '") && output.contains("' loaded from " + dir), output);
         assertTrue(output.contains("named by " + LlamaSystemProperties.PREFIX + ".lib.path"), output);
         assertTrue(output.contains("child build llama.cpp=" + LlamaCppVersion.LLAMA_CPP_VERSION), output);
+        // only the file has "signed": the record compiled into the library, which answers without it, has not
+        assertTrue(output.contains(" signed=") && !output.contains(" signed=null"), output);
     }
 
     /** What the lib.path child runs: load the library through {@link LlamaModel}, print the build facts. */
@@ -254,8 +256,8 @@ class NativeLibraryLoadSmokeTest {
         public static void main(String[] args) throws ClassNotFoundException {
             Class.forName("net.ladenthin.llama.LlamaModel");
             Map<String, String> build = LlamaModel.getJllamaBuildInfo();
-            System.out.println(
-                    "child build llama.cpp=" + build.get("llama.cpp") + " linked=" + LlamaModel.getLlamaCppBuildInfo());
+            System.out.println("child build llama.cpp=" + build.get("llama.cpp") + " signed=" + build.get("signed")
+                    + " linked=" + LlamaModel.getLlamaCppBuildInfo());
         }
     }
 

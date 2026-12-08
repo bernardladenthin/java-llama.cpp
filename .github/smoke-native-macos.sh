@@ -171,6 +171,8 @@ java -cp "$SMOKE_CLASSES:$CP_NO_NATIVES" "-Dnet.ladenthin.llama.lib.path=$NATIVE
 cat load-dir-out.log
 grep -h "\[jllama\] native backend '[^']*' loaded from $NATIVES_DIR" load-dir-out.log load-dir-err.log | grep -q . \
     || { cat load-dir-err.log; fail "the loader did not load from the lib.path directory $NATIVES_DIR"; }
+! grep -h "(no jllama-build.txt)" load-dir-out.log load-dir-err.log \
+    || fail "the loader read no jllama-build.txt in the lib.path directory $NATIVES_DIR"
 echo "lib.path round OK"
 
 echo "smoke test PASSED"
