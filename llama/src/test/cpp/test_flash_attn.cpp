@@ -20,6 +20,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <ostream>
 #include <vector>
 
 namespace {
@@ -29,6 +30,9 @@ struct fa_case {
     int64_t n_kv;
     int n_threads;
 };
+
+// googletest prints a parameter without a printer as its bytes, the struct's padding included
+void PrintTo(const fa_case &c, std::ostream *os) { *os << "q" << c.n_q << " kv" << c.n_kv << " t" << c.n_threads; }
 
 class FlashAttnAccumulation : public ::testing::TestWithParam<fa_case> {};
 

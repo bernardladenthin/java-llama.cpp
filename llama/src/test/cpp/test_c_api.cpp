@@ -21351,7 +21351,7 @@ static void a_second_load_of_a_dead_rpc_server_is_refused_while_the_first_model_
     std::unique_ptr<loopback_rpc_server> server(new loopback_rpc_server());
     ASSERT_NE(server->port, 0) << "no RPC server could bind";
     const std::string endpoint = server->endpoint();
-    jllama_model *first = load_tiny(path, {"--rpc", endpoint});
+    jllama_model *first = load_tiny(path, {"--rpc", endpoint, "-ngl", "99"}); // its layers on the server
     ASSERT_NE(first, nullptr) << jllama_last_error();
     EXPECT_FALSE(greedy_answer(first).empty());
     server.reset();
@@ -21384,7 +21384,8 @@ static void a_load_of_an_rpc_server_restarted_on_its_port_answers_while_the_firs
     ASSERT_NE(server->port, 0) << "no RPC server could bind";
     const int port = server->port;
     const std::string endpoint = server->endpoint();
-    jllama_model *first = load_tiny(path, {"--rpc", endpoint});
+    // every layer on the server, so that the second model computes on the restarted one
+    jllama_model *first = load_tiny(path, {"--rpc", endpoint, "-ngl", "99"});
     ASSERT_NE(first, nullptr) << jllama_last_error();
     const std::string answer = greedy_answer(first);
     EXPECT_FALSE(answer.empty());
@@ -21396,7 +21397,7 @@ static void a_load_of_an_rpc_server_restarted_on_its_port_answers_while_the_firs
     }
     ASSERT_TRUE(jllama_rpc_server_listening()) << "the server does not listen on its port again";
     // the connection the first model keeps is gone; the count is asked once more over a new one
-    jllama_model *second = load_tiny(path, {"--rpc", endpoint});
+    jllama_model *second = load_tiny(path, {"--rpc", endpoint, "-ngl", "99"});
     ASSERT_NE(second, nullptr) << jllama_last_error();
     EXPECT_EQ(greedy_answer(second), answer);
     jllama_model_free(second);
@@ -28817,7 +28818,9 @@ static void a_router_relays_the_download_of_an_instance() {
                      .is_null());
     const auto listing = client.Get("/models");
     ASSERT_TRUE(listing);
-    for (const auto &m : json::parse(listing->body).at("data")) {
+    // named: a range-for over a member of a temporary reads it after its end in C++17 (ASan: heap-use-after-free)
+    const json models = json::parse(listing->body);
+    for (const auto &m : models.at("data")) {
         if (m.value("id", std::string()) == "instance-dl-fail") {
             EXPECT_TRUE(m.at("status").value("failed", false)) << m.dump();
             EXPECT_EQ(m.at("status").value("exit_code", 0), 1) << m.dump();
@@ -31431,10 +31434,57 @@ std::vector<generated_speech_pipeline> generated_speech_pipelines() {
          // silent specials and punctuation, so that a phoneme lasts by its class (a.gen.token_class)
          []() { return write_tiny_voca_mmproj_gguf("jllama-c-api-every-speech-tensor-tinyvoca-mmproj", 3, -1.0f); },
          TINY_VOCA_HELLO, 0},
-        // the mode "off" (no score first) and two solver steps, as CApiYuE2 sings
-        {"yue2", []() { return write_tiny_yue2_gguf("jllama-c-api-every-speech-tensor-yue2"); },
+        // the mode "off" (no score first) and two solver steps, as CApiYuE2 sings. Four rows of its 109 tensors: one
+        // row took more than the hour ctest gives a test on s390x under qemu (run 48005253710), where a synthesis of
+        // this pair runs 70 to 100 times as long as on x86
+        {"yue2",
+         []() { return write_tiny_yue2_gguf("jllama-c-api-every-speech-tensor-yue2"); },
          []() { return write_tiny_yue2_mmproj_gguf("jllama-c-api-every-speech-tensor-yue2-mmproj"); },
-         "[Tags]\npop\n[Lyrics]\nla la la", 12, "off", 2},
+         "[Tags]\npop\n[Lyrics]\nla la la",
+         12,
+         "off",
+         2,
+         0,
+         44100,
+         std::string(),
+         0,
+         {"a.gen.nar"}},
+        {"yue2_vae0",
+         []() { return write_tiny_yue2_gguf("jllama-c-api-every-speech-tensor-yue2_vae0"); },
+         []() { return write_tiny_yue2_mmproj_gguf("jllama-c-api-every-speech-tensor-yue2_vae0-mmproj"); },
+         "[Tags]\npop\n[Lyrics]\nla la la",
+         12,
+         "off",
+         2,
+         0,
+         44100,
+         std::string(),
+         0,
+         {"a.gen.vae.conv_in.", "a.gen.vae.blk.0."}},
+        {"yue2_vae1",
+         []() { return write_tiny_yue2_gguf("jllama-c-api-every-speech-tensor-yue2_vae1"); },
+         []() { return write_tiny_yue2_mmproj_gguf("jllama-c-api-every-speech-tensor-yue2_vae1-mmproj"); },
+         "[Tags]\npop\n[Lyrics]\nla la la",
+         12,
+         "off",
+         2,
+         0,
+         44100,
+         std::string(),
+         0,
+         {"a.gen.vae.blk.1."}},
+        {"yue2_vae2",
+         []() { return write_tiny_yue2_gguf("jllama-c-api-every-speech-tensor-yue2_vae2"); },
+         []() { return write_tiny_yue2_mmproj_gguf("jllama-c-api-every-speech-tensor-yue2_vae2-mmproj"); },
+         "[Tags]\npop\n[Lyrics]\nla la la",
+         12,
+         "off",
+         2,
+         0,
+         44100,
+         std::string(),
+         0,
+         {"a.gen.vae.blk.2.", "a.gen.vae.post_snake.", "a.gen.vae.conv_out."}},
         {"drama3", []() { return write_tiny_fish_backbone_gguf("jllama-c-api-every-speech-tensor-drama3", true); },
          []() { return write_tiny_fish_mmproj_gguf("jllama-c-api-every-speech-tensor-drama3-mmproj", true); },
          "Hello there.", 6},
@@ -31444,7 +31494,8 @@ std::vector<generated_speech_pipeline> generated_speech_pipelines() {
         // the codec encoder both clone with (one graph; Drama-3's differs in the rows it hands back, from tables
         // the rows above sweep): 30 frames, as CApiFishCodec clones -- a reference moves a random backbone's last
         // row little, and over 6 frames the draws may not change. Every load warms the encoder up on 30 s of
-        // audio, which makes this row the slowest (126 s here; Drama-3's took 212 s)
+        // audio, which makes this the slowest row pair (126 s here; Drama-3's took 212 s): two rows, the codec and the
+        // encoder's transformers, since one took 57 minutes on s390x under qemu, near the hour ctest gives it
         {"fish_s2_clone",
          []() { return write_tiny_fish_backbone_gguf("jllama-c-api-every-speech-tensor-fish-s2-clone", false); },
          []() {
@@ -31458,7 +31509,22 @@ std::vector<generated_speech_pipeline> generated_speech_pipelines() {
          44100,
          std::string(),
          0,
-         {"a.codec.", "a.blk.", "a.post_ln.weight"}},
+         {"a.codec."}},
+        {"fish_s2_clone_blk",
+         []() { return write_tiny_fish_backbone_gguf("jllama-c-api-every-speech-tensor-fish-s2-clone-blk", false); },
+         []() {
+             return write_tiny_fish_mmproj_gguf("jllama-c-api-every-speech-tensor-fish-s2-clone-blk-mmproj", false,
+                                                true);
+         },
+         "Hello there.",
+         30,
+         std::string(),
+         0,
+         220,
+         44100,
+         std::string(),
+         0,
+         {"a.blk.", "a.post_ln.weight"}},
         // Qwen3-TTS's ICL mode (b12491): the speech tokenizer's encoder turns the clip into frames of codes that
         // join the prompt after its transcript; greedy over 30 frames, as
         // CApiQwen3TtsClone.ATranscriptContinuesTheReferenceSpeechWithTheTokenizersEncoder speaks, which passed with
@@ -31608,7 +31674,8 @@ TEST_P(CApiEverySpeechTensor, ChangesTheAudioWhenItChanges) {
 INSTANTIATE_TEST_SUITE_P(SpeechPipelines, CApiEverySpeechTensor,
                          ::testing::Values(sweep_case{"zonos3"}, sweep_case{"pockettts"}, sweep_case{"qwen3tts"},
                                            sweep_case{"lfm3"}, sweep_case{"voxcpm2"}, sweep_case{"music3"},
-                                           sweep_case{"tinyvoca"}, sweep_case{"yue2"}, sweep_case{"drama3"},
+                                           sweep_case{"tinyvoca"}, sweep_case{"yue2"}, sweep_case{"yue2_vae0"},
+                                           sweep_case{"yue2_vae1"}, sweep_case{"yue2_vae2"}, sweep_case{"drama3"},
                                            sweep_case{"fish_s2"}, sweep_case{"fish_s2_clone"},
-                                           sweep_case{"qwen3tts_icl"}),
+                                           sweep_case{"fish_s2_clone_blk"}, sweep_case{"qwen3tts_icl"}),
                          sweep_case_name);
