@@ -699,6 +699,46 @@ std::string long_option_name(const std::string &arg) {
     return name;
 }
 
+// How many values each option of the server's parse takes, by every name it has: the parse's own option table
+// (common_params_parser_init), so the argv is walked as common_params_parse walks it -- an option without a value
+// or with a boolean takes none, one with two handlers' values two, every other one.
+const std::map<std::string, int> &server_option_values() {
+    static const std::map<std::string, int> table = [] {
+        std::map<std::string, int> values;
+        common_params params;
+        const common_params_context ctx = common_params_parser_init(params, LLAMA_EXAMPLE_SERVER);
+        for (const common_arg &opt : ctx.options) {
+            const int n = (opt.handler_void != nullptr || opt.handler_bool != nullptr) ? 0
+                          : opt.handler_str_str != nullptr                             ? 2
+                                                                                       : 1;
+            for (const char *name : opt.args) {
+                values[name] = n;
+            }
+            for (const char *name : opt.args_neg) {
+                values[name] = n;
+            }
+        }
+        return values;
+    }();
+    return table;
+}
+
+// The positions of the argv's option names (index 0 is the program name), as the parse reads them: the tokens
+// after an option that takes values are its values, whatever they read like. A token the table does not know
+// counts as a name, which the parse refuses.
+std::vector<size_t> option_positions(const std::vector<std::string> &argv) {
+    const std::map<std::string, int> &table = server_option_values();
+    std::vector<size_t> positions;
+    for (size_t i = 1; i < argv.size(); i++) {
+        positions.push_back(i);
+        const auto it = table.find(long_option_name(argv[i]));
+        if (it != table.end()) {
+            i += static_cast<size_t>(it->second);
+        }
+    }
+    return positions;
+}
+
 // Set, also when empty: llama.cpp's parse applies a variable that is set and empty (an empty
 // LLAMA_ARG_LOG_FILE closes the log's file, TODO B6).
 bool env_is_set(const char *name) { return std::getenv(name) != nullptr; }
@@ -706,27 +746,33 @@ bool env_is_set(const char *name) { return std::getenv(name) != nullptr; }
 // Removes every "--log-file <path>" (index 0 is the program name) and returns the last path, as the
 // parse would keep it; none when there is none, and an empty path for --log-file "" (no log file:
 // llama.cpp's parse closes the file then). An option without a value stays, for the parse to
-// refuse ("expected value for argument"). A value of another option that is literally "--log-file"
-// would be taken for the option -- the parse reads values by position, which this scan does not.
+// refuse ("expected value for argument"). The argv is read by position, as the parse reads it: a value of
+// another option that reads "--log-file" is that option's value.
 std::optional<std::string> take_log_file_option(std::vector<std::string> &argv) {
     std::optional<std::string> path;
+    std::vector<bool> taken(argv.size(), false);
+    for (const size_t i : option_positions(argv)) {
+        if (i + 1 < argv.size() && long_option_name(argv[i]) == "--log-file") {
+            path = argv[i + 1];
+            taken[i] = true;
+            taken[i + 1] = true;
+        }
+    }
     std::vector<std::string> kept;
     kept.reserve(argv.size());
     for (size_t i = 0; i < argv.size(); i++) {
-        if (i > 0 && i + 1 < argv.size() && long_option_name(argv[i]) == "--log-file") {
-            path = argv[i + 1];
-            i++;
-            continue;
+        if (!taken[i]) {
+            kept.push_back(argv[i]);
         }
-        kept.push_back(argv[i]);
     }
     argv = std::move(kept);
     return path;
 }
 
-// Whether the argv names the long option `name` (index 0 is the program name).
+// Whether the argv names the long option `name` (index 0 is the program name), read by position as the parse
+// reads it.
 bool has_long_option(const std::vector<std::string> &argv, const char *name) {
-    for (size_t i = 1; i < argv.size(); i++) {
+    for (const size_t i : option_positions(argv)) {
         if (long_option_name(argv[i]) == name) {
             return true;
         }
@@ -737,9 +783,8 @@ bool has_long_option(const std::vector<std::string> &argv, const char *name) {
 // The files the server's parse reads (patches/0093), read here before the parse's locks are taken: a pipe, an
 // open standard input or a file on a slow mount held the registry and the log lock, and with them every other
 // load, server start and logger swap, for as long as its reader waited (TODO CC1). Read as the parse reads them
-// (text mode, the name as UTF-8); a file that cannot be opened is left to the parse, which names it. The value
-// of another option that is literally one of these names would be taken for the option, as in
-// take_log_file_option.
+// (text mode, the name as UTF-8); a file that cannot be opened is left to the parse, which names it. The argv
+// is read by position, as in take_log_file_option.
 const char *const PARSE_FILE_OPTIONS[] = {
     "--grammar-file",      "-jf",           "--json-schema-file", "--chat-template-file", "--ui-config-file",
     "--webui-config-file", "--api-key-file"};
@@ -768,7 +813,10 @@ std::map<std::string, std::string> read_parse_files(const std::vector<std::strin
             read_parse_file(*path, files);
         }
     }
-    for (size_t i = 1; i + 1 < argv.size(); i++) {
+    for (const size_t i : option_positions(argv)) {
+        if (i + 1 >= argv.size()) {
+            continue;
+        }
         const std::string name = long_option_name(argv[i]);
         for (const char *option : PARSE_FILE_OPTIONS) {
             if (name == option) {

@@ -24578,6 +24578,27 @@ std::filesystem::path log_file_path(const std::string &name) {
 }
 } // namespace
 
+TEST(CApiLogFile, AValueOfAnotherOptionThatReadsLikeTheLogFileOptionIsAValue) {
+    // The engine takes --log-file out of the argv before the parse (it opens the file itself) and found it by
+    // name: a value of another option that reads "--log-file" was taken for the option, and the token after it
+    // for the path. The argv is walked as the parse walks it now, by the server's option table: "--alias
+    // --log-file -n 8" names the model "--log-file" and opens no file named "-n".
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-log-file-as-value");
+    ASSERT_FALSE(path.empty());
+    const std::filesystem::path stray = std::filesystem::current_path() / "-n";
+    std::error_code ec;
+    std::filesystem::remove(stray, ec);
+    jllama_model *model = load_tiny(path, {"--alias", "--log-file", "-n", "8"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    Owned meta;
+    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(json::parse(meta.str()).at("name").get<std::string>(), "--log-file") << meta.str();
+    jllama_model_free(model);
+    EXPECT_FALSE(std::filesystem::exists(stray)) << "a log file named after the next option was opened";
+    std::filesystem::remove(stray, ec);
+    std::filesystem::remove(path, ec);
+}
+
 TEST(CApiLogFile, AFreedModelClosesTheLogFileItsLoadOpened) {
     // --log-file sets the file of the process-wide common_log, and nothing closed it again: every
     // later model of the process wrote into it, and Windows could not delete it while the JVM ran.

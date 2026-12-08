@@ -1639,6 +1639,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 
 ### Fixed
 
+- **A value that reads like an option is a value to the engine's argv scans too**: the engine takes
+  `--log-file` out of the argv before the parse, checks it for `--log-disable` and reads the files of the file
+  options before the parse's locks, and found them by name -- `--alias --log-file -n 8` opened a log file named
+  `-n` and named the model `8`. The scans walk the argv by the parse's own option table now, as the parse does.
+
 - **A second load of an RPC server that went away fails by the server's name** (`patches/0102`): a load with
   `--rpc` to a server that was gone while an earlier model of it was still open ended the process, because
   ggml-rpc asked the device count over that model's broken connection and asserted on the failed send. The

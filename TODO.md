@@ -896,8 +896,6 @@ found are fixed, these are what is left)
 - **A vocabulary gap in the server's own `--reasoning-budget-message`** is answered as
   `JLLAMA_STATUS_INVALID_REQUEST` (the completion wrapper takes every error of the task's setup for
   the request's).
-- **The `--log-file` scan reads by name, not by position**: a value of another option that is
-  literally `--log-file` is taken for the option.
 - **That a freed model's teardown lines reach its log file** has no test: the random models and the
   draft model log nothing at teardown, even at `-lv 4`.
 
