@@ -106,10 +106,17 @@ struct listen_wait {
 
 // set_listened_hook_for_testing(): run by the server's thread after it reported that it listens.
 std::atomic<void (*)()> g_listened_hook{nullptr};
+// set_started_hook_for_testing(): run by the starting thread once the server listens, before the start returns.
+std::atomic<void (*)(const native_server *)> g_started_hook{nullptr};
 
-std::shared_ptr<listen_wait> expect_listening() {
+// The server listens: the start succeeds, so what its log file took over stays taken (confirm_log_file) -- confirmed
+// here, on the server's thread, before the role function goes on: confirmed by the starting thread after the wait,
+// a server that ended right after it listened (a model that does not load) released its hold first, and the old file
+// was given back or not depending on which thread came first (the review of 5db82e2b).
+std::shared_ptr<listen_wait> expect_listening(std::uint64_t log_file) {
     auto wait = std::make_shared<listen_wait>();
-    llama_server_set_listening_callback([wait](const std::vector<std::string> &addresses) {
+    llama_server_set_listening_callback([wait, log_file](const std::vector<std::string> &addresses) {
+        jllama::engine::confirm_log_file_of_server(log_file);
         wait->listened(addresses);
         if (auto hook = g_listened_hook.load()) {
             hook();
@@ -171,6 +178,22 @@ void await_listening(native_server *srv, listen_wait &wait) {
 // A router's download and measure workers never listen: server_run_download and server_run_measure report to
 // the router on stdout and return. The role is what llama_server() reads (server_role_detect): a process a router
 // spawned (LLAMA_SERVER_ROUTER_PORT) in the role LLAMA_SERVER_CHILD_ROLE names.
+// The hold a start has on its log file until the server's thread takes it over (and gives it up when it returns): a
+// start that throws before -- the argv's storage, the wait, the thread that cannot be created -- gives it back, as a
+// failed start does (an exception there left a holder nobody released).
+struct server_log_file_hold {
+    std::uint64_t owner = 0;
+    bool handed = false;
+    server_log_file_hold(const server_log_file_hold &) = delete;
+    server_log_file_hold &operator=(const server_log_file_hold &) = delete;
+    explicit server_log_file_hold(std::uint64_t holder) : owner(holder) {}
+    ~server_log_file_hold() {
+        if (!handed) {
+            jllama::engine::release_log_file_of_server(owner);
+        }
+    }
+};
+
 bool role_listens() {
     if (std::getenv(SERVER_ENV_ROUTER_PORT) == nullptr) {
         return true;
@@ -207,6 +230,7 @@ native_server *start(const std::vector<std::string> &argv_in) {
     // puts the log back when the start fails, also after the parse: a server that does not listen
     jllama::engine::log_start_scope log_scope(true);
     const std::uint64_t log_file = jllama::engine::prepare_server_argv(owned->args, *owned->params, false, log_scope);
+    server_log_file_hold hold(log_file);
     bind_argv(owned.get());
 
     // Embedded mode: no process signal handlers, the host's log and backend left alone (patches/0006,
@@ -214,7 +238,7 @@ native_server *start(const std::vector<std::string> &argv_in) {
     llama_server_set_embedded(true);
     native_server *srv = owned.get();
     // a worker in a role that never listens is started and left to its role: jllama_server_exit_code is its result
-    const std::shared_ptr<listen_wait> wait = role_listens() ? expect_listening() : nullptr;
+    const std::shared_ptr<listen_wait> wait = role_listens() ? expect_listening(log_file) : nullptr;
     try {
         srv->worker = std::thread([srv, log_file, wait]() {
             srv->exit_code = run_catching(srv, [srv]() {
@@ -231,15 +255,19 @@ native_server *start(const std::vector<std::string> &argv_in) {
         if (wait) {
             llama_server_set_listening_callback(nullptr);
         }
-        jllama::engine::release_log_file_of_server(log_file);
         throw;
     }
+    hold.handed = true;
     claim.hand_to_worker();
     if (wait) {
         await_listening(srv, *wait); // a server that did not listen has returned: `owned` deletes it
+        if (auto hook = g_started_hook.load()) {
+            hook(srv);
+        }
+    } else {
+        jllama::engine::confirm_log_file_of_server(log_file); // started in its role: it succeeded
     }
     log_scope.hand_over();
-    jllama::engine::confirm_log_file_of_server(log_file);
     return owned.release();
 }
 
@@ -274,6 +302,7 @@ native_server *start_attached(jllama_context *jctx, const std::vector<std::strin
     owned->params = std::make_shared<common_params>();
     jllama::engine::log_start_scope log_scope(false);
     const std::uint64_t log_file = jllama::engine::prepare_server_argv(owned->args, *owned->params, true, log_scope);
+    server_log_file_hold hold(log_file);
     bind_argv(owned.get());
 
     // The attach entry always parses the forwarded argv; set the embedded flag anyway so any shared
@@ -289,10 +318,9 @@ native_server *start_attached(jllama_context *jctx, const std::vector<std::strin
     if (jctx->closing.load()) {
         // an interrupt between the check above and the reference: give it back, as a failed start does
         release_jllama_context_impl(held);
-        jllama::engine::release_log_file_of_server(log_file);
         throw jllama_interrupted("the model was interrupted (jllama_model_interrupt): no server attaches to it");
     }
-    const std::shared_ptr<listen_wait> wait = expect_listening();
+    const std::shared_ptr<listen_wait> wait = expect_listening(log_file);
     try {
         srv->worker = std::thread([srv, ctx_server, routes, held, log_file, wait]() {
             srv->exit_code = run_catching(srv, [srv, ctx_server, routes]() {
@@ -307,13 +335,15 @@ native_server *start_attached(jllama_context *jctx, const std::vector<std::strin
     } catch (...) {
         llama_server_set_listening_callback(nullptr);
         release_jllama_context_impl(held);
-        jllama::engine::release_log_file_of_server(log_file);
         throw;
     }
+    hold.handed = true;
     claim.hand_to_worker();
     await_listening(srv, *wait);
+    if (auto hook = g_started_hook.load()) {
+        hook(srv);
+    }
     log_scope.hand_over();
-    jllama::engine::confirm_log_file_of_server(log_file);
     return owned.release();
 }
 
@@ -352,5 +382,7 @@ int returned_code(const native_server *srv) {
 void set_worker_command(std::vector<std::string> tokens) { llama_server_set_worker_command(std::move(tokens)); }
 
 void set_listened_hook_for_testing(void (*hook)()) { g_listened_hook.store(hook); }
+
+void set_started_hook_for_testing(void (*hook)(const native_server *)) { g_started_hook.store(hook); }
 
 } // namespace jllama::server_engine

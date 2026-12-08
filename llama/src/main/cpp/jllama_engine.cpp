@@ -1038,34 +1038,66 @@ std::vector<taken_log_file> g_log_files_taken;
 // Opens `path` as the log file (if any) and makes a new holder of it; 0 when the start names none. Caller holds
 // g_common_log_mutex. `disabled`: the argv has --log-disable, which the parse applied by pausing the log worker --
 // and opening a file resumes it, so it is paused again, as upstream's order (the file first, the option after it)
-// leaves it. Another file, or none (--log-file ""), takes the log over from every holder of the current one:
-// recorded, so that a start that fails gives it back. A file it opens resumes the worker, which `scope` records as
-// a part the start set.
+// leaves it. Naming a file turns the log on as llama.cpp's --log-file does (common_log_set_file resumes the
+// worker), also when it is the file already open, and `scope` records the running state as a part the start set:
+// a start that joined the file without resuming claimed a pause another start made, and one that claimed nothing
+// lost its log when the start that opened the file failed (the reviews of dc101fb4 and 5db82e2b). Another file, or
+// none (--log-file ""), takes the log over from every holder of the current one: recorded, so that a start that
+// fails gives it back -- unless it is the file a pending takeover replaced, whose holders it joins (reopened for
+// appending: they still write it).
 std::uint64_t open_log_file_locked(const std::optional<std::string> &option, bool disabled, log_start_scope &scope) {
     if (!option.has_value()) {
         return 0;
     }
     const std::string &path = *option;
+    common_log *log = common_log_main();
     const std::uint64_t holder = g_next_log_file_owner++;
-    // the file the log writes already: kept open, not emptied, one holder more (the --log-disable below still
-    // applies)
     if (!path.empty() && !g_log_file_holders.empty() && jllama::same_file(path, g_log_file_path)) {
+        // the file the log writes already: kept open, not emptied, one holder more
         g_log_file_holders.insert(holder);
+        common_log_resume(log);
     } else {
+        const std::vector<taken_log_file> taken_before = g_log_files_taken;
+        const std::set<std::uint64_t> holders_before = g_log_file_holders;
+        const std::string path_before = g_log_file_path;
+        std::set<std::uint64_t> holders = {holder};
+        bool rejoined = false;
+        if (!path.empty()) {
+            for (auto taken = g_log_files_taken.begin(); taken != g_log_files_taken.end(); ++taken) {
+                if (!taken->path.empty() && jllama::same_file(path, taken->path)) {
+                    holders.insert(taken->holders.begin(), taken->holders.end());
+                    g_log_files_taken.erase(taken);
+                    rejoined = true;
+                    break;
+                }
+            }
+        }
         if (!g_log_file_holders.empty()) {
             g_log_files_taken.push_back({g_log_file_path, g_log_file_holders});
         }
-        // --log-file "": no log file, as llama.cpp's parse makes of it -- the file closed for every holder (a
-        // later load naming the file opens it again, TODO B6)
-        common_log_set_file(common_log_main(), path.empty() ? nullptr : path.c_str());
-        if (!path.empty()) {
-            scope.name_parts(1u << PART_RUNNING);
-        }
-        g_log_file_holders = {holder};
+        g_log_file_holders = std::move(holders);
         g_log_file_path = path;
+        try {
+            // --log-file "": no log file, as llama.cpp's parse makes of it -- the file closed for every holder (a
+            // later load naming the file opens it again, TODO B6)
+            if (rejoined) {
+                common_log_set_file_append(log, path.c_str());
+            } else {
+                common_log_set_file(log, path.empty() ? nullptr : path.c_str());
+            }
+        } catch (...) {
+            // a worker that cannot be restarted (std::system_error from std::thread): the records as they were
+            g_log_files_taken = taken_before;
+            g_log_file_holders = holders_before;
+            g_log_file_path = path_before;
+            throw;
+        }
+    }
+    if (!path.empty()) {
+        scope.name_parts(1u << PART_RUNNING);
     }
     if (disabled) {
-        common_log_pause(common_log_main());
+        common_log_pause(log);
     }
     return holder;
 }
@@ -1133,9 +1165,13 @@ void release_log_file(std::uint64_t owner) noexcept {
             return;
         }
         common_log *log = common_log_main();
+        // the records first: a worker that cannot be restarted below (std::system_error from std::thread) leaves
+        // them naming the file the log was to write, held by those who hold it, not a holder nobody releases
         if (!g_log_files_taken.empty()) {
-            taken_log_file taken = std::move(g_log_files_taken.back());
+            const taken_log_file taken = std::move(g_log_files_taken.back());
             g_log_files_taken.pop_back();
+            g_log_file_holders = taken.holders;
+            g_log_file_path = taken.path;
             const bool running = common_log_get_running(log);
             if (taken.path.empty()) {
                 common_log_set_file(log, nullptr);
@@ -1145,8 +1181,6 @@ void release_log_file(std::uint64_t owner) noexcept {
             if (!running) {
                 common_log_pause(log);
             }
-            g_log_file_holders = std::move(taken.holders);
-            g_log_file_path = std::move(taken.path);
             return;
         }
         g_log_file_path.clear();
