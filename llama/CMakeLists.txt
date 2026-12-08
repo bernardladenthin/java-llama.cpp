@@ -81,6 +81,22 @@ elseif(WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT GGML_SYCL AND NOT
         "SHELL:-Xlinker $<IF:$<CONFIG:Debug>,ucrtd.lib,ucrt.lib>")
 endif()
 
+# EXCEPTIONS THROUGH A C API on the MSVC front ends (cl.exe, clang-cl, icx). CMake's default flags carry /EHsc,
+# whose "c" lets the compiler assume that a function with C linkage never throws (clang-cl passes
+# -fexternc-nounwind). llama.cpp and ggml throw through their C API -- llama_opt_init when it cannot reserve the
+# training graph, a CPU graph compute std::bad_alloc for a work buffer it cannot allocate (patches/0051) -- and
+# under /EHsc a catch around such a call is dropped and the frames the exception passes may skip their cleanup: on
+# the Windows arm64 C++ job (clang-cl) the trainer's catch around llama_opt_init and a test's catch around
+# ggml_backend_graph_compute never ran (run 48060342205, the first run of those tests on Windows). /EHs keeps
+# synchronous exceptions without that assumption, for this project and everything it adds (ggml, llama.cpp,
+# googletest). Plain clang (the GNU driver) passes no /EH and makes no such assumption.
+if(MSVC)
+    string(REPLACE "/EHsc" "/EHs" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+    if(NOT CMAKE_CXX_FLAGS MATCHES "/EH")
+        string(APPEND CMAKE_CXX_FLAGS " /EHs")
+    endif()
+endif()
+
 include(FetchContent)
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)

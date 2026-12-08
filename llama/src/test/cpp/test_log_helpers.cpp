@@ -10,6 +10,7 @@
 #include "nlohmann/json.hpp"
 
 #include <ctime>
+#include <stdexcept>
 #include <string>
 
 using json = nlohmann::json;
@@ -99,3 +100,8 @@ TEST(FormatLogAsJson, InvalidUtf8BecomesAReplacementCharacterAndDoesNotThrow) {
     EXPECT_EQ(json::parse(format_log_as_json(GGML_LOG_LEVEL_INFO, "\xE6\x97\xA5", 0)).at("message").get<std::string>(),
               "\xE6\x97\xA5");
 }
+
+// A function with C linkage that throws, as llama.cpp's llama_opt_init and ggml_backend_graph_compute do, for
+// BuildFlags.AnExceptionThroughAFunctionWithCLinkageIsCaughtWhereItIsCalled (test_utils.cpp): defined here, in another
+// translation unit than its caller, so that the compiler sees the call and not the throw.
+extern "C" void jllama_test_throw_with_c_linkage(const char *what) { throw std::runtime_error(what); }

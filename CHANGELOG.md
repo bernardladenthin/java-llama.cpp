@@ -10,6 +10,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **A generated GroveMoE for the C++ tests** (`tiny_model_spec::grovemoe()`, `CApiGroveMoe`): its adjugate experts,
+  whose input and routing weights llama.cpp b13067 fixed, are held by an equivalence with a model of plain experts, red
+  against either half of the fix; a group size that does not divide the expert count is refused by name (TODO.md).
 - **A generated DeepSeek-V2 for the C++ tests** (`tiny_model_spec::deepseek2()`, `CApiDeepseek2`): the latent attention
   and the expert layout of DeepSeek V3, Kimi K2 and GLM 4.7 Flash, which no CI model covers -- slot save and restore,
   `-ub 1`, flash attention on and off, two slots at once, every tensor read, the weight scales, the trainer's refusal,
@@ -1668,6 +1671,14 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 
 ### Fixed
 
+- **Exceptions llama.cpp throws through its C API are caught where they are called on the MSVC front ends**: CMake's
+  `/EHsc` lets cl.exe and clang-cl assume that a function with C linkage never throws, and `llama_opt_init` or a CPU
+  graph compute does throw (a training graph that cannot be reserved, a work buffer that cannot be allocated). The
+  handler around such a call was dropped: in the Windows arm64 build (clang-cl, the shipped `cpu-windows-aarch64` jar)
+  a fine-tuning run whose graph did not fit in memory reported llama.cpp's raw "failed to allocate compute pp buffers"
+  instead of the trainer's message, and the frames between may have skipped their cleanup. Everything builds with
+  `/EHs` there now (llama.cpp and ggml included); the Linux, macOS, Android and plain-clang Windows x86-64 builds
+  were not affected. Found by the first Windows run of the trainer's memory-limit tests.
 - **`jllama_apply_template` names an image with the model's marker also behind a template that rewrites the
   content**: since b13000 the media of a request carry a marker of the request's own, which the engine swapped
   for the model's `media_marker` in the parts still marked as media. A template that runs `replace()` or

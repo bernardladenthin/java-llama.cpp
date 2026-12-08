@@ -2507,3 +2507,25 @@ TEST(NamedToolChoiceEveryTemplate, TheGrammarNamesOnlyTheNamedToolAndThePromptKe
     }
     std::printf("%d of %zu templates name the tools in their grammar\n", restricted, files.size());
 }
+
+extern "C" void jllama_test_throw_with_c_linkage(const char *what); // test_log_helpers.cpp
+
+namespace {
+// A try that holds only the call with C linkage: the handler /EHsc lets an MSVC front end drop.
+bool caught_where_called() {
+    try {
+        jllama_test_throw_with_c_linkage("thrown through C linkage");
+    } catch (const std::runtime_error &e) {
+        return std::string(e.what()) == "thrown through C linkage";
+    }
+    return false;
+}
+} // namespace
+
+TEST(BuildFlags, AnExceptionThroughAFunctionWithCLinkageIsCaughtWhereItIsCalled) {
+    // llama.cpp and ggml throw through their C API (llama_opt_init, a CPU graph compute's std::bad_alloc), and the
+    // library catches there. CMake's /EHsc for cl.exe and clang-cl lets the compiler assume that a function with C
+    // linkage never throws and drop such a catch (clang-cl: -fexternc-nounwind); llama/CMakeLists.txt builds with
+    // /EHs instead. Without it the exception passes this handler (the Windows arm64 job, run 48060342205).
+    EXPECT_TRUE(caught_where_called()) << "the exception was not caught where the function with C linkage was called";
+}

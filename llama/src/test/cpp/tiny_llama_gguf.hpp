@@ -343,6 +343,16 @@ struct tiny_model_spec {
     // deepseek2: every weight of attn_q_b multiplied by this factor after its draw, which multiplies every
     // attention logit by it (the query's nope and rope parts both come out of attn_q_b, and RoPE is linear)
     float query_factor = 1.0f;
+    // grovemoe: the experts in groups of experts_per_group, each group with one adjugate expert (ffn_*_chexps)
+    // whose output, weighted by the routing weights of the chosen experts of its group, is added times
+    // expert_group_scale. With grove_mirror every expert of a group is a copy of the group's first and the
+    // group's adjugate expert a copy of it too; then the experts' down projections are multiplied by
+    // grove_experts_factor and the adjugate experts' by grove_chunk_factor.
+    int experts_per_group = 2;
+    float expert_group_scale = 0.5f;
+    bool grove_mirror = false;
+    float grove_experts_factor = 1.0f;
+    float grove_chunk_factor = 1.0f;
 
     // Further metadata of the architecture, written as <arch>.<key>: a number (F32) or a string.
     std::vector<std::pair<std::string, float>> extra_f32 = {};
@@ -544,6 +554,18 @@ struct tiny_model_spec {
         return spec;
     }
 
+    // GroveMoE (arch "grovemoe"): the decoder with norms on the query and key heads and NeoX RoPE, and a mixture
+    // of four experts in two groups of two, each group with an adjugate expert (see experts_per_group). Top-2.
+    static tiny_model_spec grovemoe(const std::string &prefix = "jllama-grovemoe") {
+        tiny_model_spec spec;
+        spec.prefix = prefix;
+        spec.arch = "grovemoe";
+        spec.n_head_kv = 2;
+        spec.n_expert = 4;
+        spec.n_expert_used = 2;
+        return spec;
+    }
+
     // A decision model of type "openjev" (see decision_type).
     static tiny_model_spec decision(const std::string &prefix = "jllama-decision") {
         tiny_model_spec spec;
@@ -610,6 +632,7 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     const bool ergo = spec.arch == "ergo";
     const bool olmo2 = spec.arch == "olmo2";
     const bool deepseek2 = spec.arch == "deepseek2";
+    const bool grovemoe = spec.arch == "grovemoe";
     // deepseek2's latent attention: the query's and the latent's low ranks, the nope part of a head's key and
     // its value width; the rope part is head_dim (rope.dimension_count)
     constexpr int DS_Q_LORA = 16, DS_KV_LORA = 16, DS_NOPE = 8, DS_V = 8;
@@ -712,6 +735,12 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         gguf_set_val_f32(g, (a + ".expert_weights_scale").c_str(), 2.0f);
         gguf_set_val_bool(g, (a + ".expert_weights_norm").c_str(), true);
         gguf_set_val_u32(g, (a + ".expert_gating_func").c_str(), 2); // sigmoid, as DeepSeek V3 and Kimi K2
+    }
+    if (grovemoe) {
+        gguf_set_val_u32(g, (a + ".expert_feed_forward_length").c_str(), static_cast<uint32_t>(spec.n_ff));
+        gguf_set_val_u32(g, (a + ".expert_chunk_feed_forward_length").c_str(), static_cast<uint32_t>(spec.n_ff));
+        gguf_set_val_u32(g, (a + ".experts_per_group").c_str(), static_cast<uint32_t>(spec.experts_per_group));
+        gguf_set_val_f32(g, (a + ".expert_group_scale").c_str(), spec.expert_group_scale);
     }
     if (ergo) {
         gguf_set_val_u32(g, (a + ".leading_dense_block_count").c_str(), 1);
@@ -1232,6 +1261,46 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
             matrix(to, p + "ffn_up_shexp.weight", {spec.n_embd, spec.n_ff});
             matrix(to, p + "ffn_down_shexp.weight", {spec.n_ff, spec.n_embd});
             add_random_tensor(to, ctx, rng, p + "ffn_post_shexp_norm.weight", {spec.n_embd}, 1.0f);
+            continue;
+        }
+        if (grovemoe) {
+            add_random_tensor(to, ctx, rng, p + "attn_norm.weight", {spec.n_embd}, 1.0f);
+            matrix(to, p + "attn_q.weight", {spec.n_embd, spec.n_head * spec.head_dim});
+            matrix(to, p + "attn_k.weight", {spec.n_embd, spec.n_head_kv * spec.head_dim});
+            matrix(to, p + "attn_v.weight", {spec.n_embd, spec.n_head_kv * spec.head_dim});
+            matrix(to, p + "attn_output.weight", {spec.n_head * spec.head_dim, spec.n_embd});
+            add_random_tensor(to, ctx, rng, p + "attn_q_norm.weight", {spec.head_dim}, 1.0f);
+            add_random_tensor(to, ctx, rng, p + "attn_k_norm.weight", {spec.head_dim}, 1.0f);
+            add_random_tensor(to, ctx, rng, p + "ffn_norm.weight", {spec.n_embd}, 1.0f);
+            add_random_tensor(to, ctx, rng, p + "ffn_gate_inp.weight", {spec.n_embd, spec.n_expert}, 1.0f);
+            const int group = spec.experts_per_group > 0 ? spec.experts_per_group : 1;
+            const int n_chunk = spec.n_expert / group;
+            const int64_t per_expert = static_cast<int64_t>(spec.n_embd) * spec.n_ff;
+            for (const char *proj : {"gate", "down", "up"}) {
+                const bool down = std::string(proj) == "down";
+                const int64_t rows = down ? spec.n_ff : spec.n_embd, cols = down ? spec.n_embd : spec.n_ff;
+                ggml_tensor *exps = matrix(to, p + "ffn_" + proj + "_exps.weight", {rows, cols, spec.n_expert});
+                ggml_tensor *chexps = matrix(to, p + "ffn_" + proj + "_chexps.weight", {rows, cols, n_chunk});
+                auto *e = static_cast<float *>(exps->data);
+                auto *c = static_cast<float *>(chexps->data);
+                if (spec.grove_mirror) {
+                    for (int x = 0; x < spec.n_expert; ++x) {
+                        const int first = (x / group) * group;
+                        std::copy(e + first * per_expert, e + (first + 1) * per_expert, e + x * per_expert);
+                    }
+                    for (int ch = 0; ch < n_chunk; ++ch) {
+                        std::copy(e + ch * group * per_expert, e + (ch * group + 1) * per_expert, c + ch * per_expert);
+                    }
+                }
+                if (down) {
+                    for (int64_t i = 0; i < ggml_nelements(exps); ++i) {
+                        e[i] *= spec.grove_experts_factor;
+                    }
+                    for (int64_t i = 0; i < ggml_nelements(chexps); ++i) {
+                        c[i] *= spec.grove_chunk_factor;
+                    }
+                }
+            }
             continue;
         }
         if (deepseek2) {

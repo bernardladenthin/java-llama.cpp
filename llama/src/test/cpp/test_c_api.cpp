@@ -5093,6 +5093,7 @@ std::vector<generated_architecture> generated_architectures() {
         {"olmo2", spec(tiny_model_spec::olmo2("jllama-c-api-every-tensor-olmo2"))},
         {"inkling2", []() { return write_tiny_inkling2_gguf("jllama-c-api-every-tensor-inkling2"); }},
         {"deepseek2", spec(tiny_model_spec::deepseek2("jllama-c-api-every-tensor-deepseek2"))},
+        {"grovemoe", spec(tiny_model_spec::grovemoe("jllama-c-api-every-tensor-grovemoe"))},
     };
 }
 
@@ -5290,7 +5291,7 @@ INSTANTIATE_TEST_SUITE_P(Architectures, CApiEveryTensor,
                                            sweep_case{"rwkv6"}, sweep_case{"mamba"}, sweep_case{"qwen3next"},
                                            sweep_case{"qwen35"}, sweep_case{"zaya1"}, sweep_case{"minicpm5_moe"},
                                            sweep_case{"ergo"}, sweep_case{"olmo2"}, sweep_case{"inkling2"},
-                                           sweep_case{"deepseek2"}),
+                                           sweep_case{"deepseek2"}, sweep_case{"grovemoe"}),
                          sweep_case_name);
 
 std::string base64_of(const std::vector<uint8_t> &bytes); // defined with the audio tests below
@@ -9979,6 +9980,131 @@ TEST(CApiDeepseek2, YarnScalesTheSoftmaxByTheSquareOfMscaleAllDimAndLeavesTheRop
     for (const std::string &p : {deepseek_path, folded_path, unfolded_path}) {
         std::filesystem::remove(p, ignored);
     }
+}
+
+// GroveMoE (arch "grovemoe", tiny_model_spec::grovemoe): its experts in groups, each group with an adjugate expert
+// (ffn_*_chexps) that answers for the chosen experts of its group. b13067 (#33071) fixed both of its inputs.
+TEST(CApiGroveMoe, AGroveMoeModelAnswersAndRestoresItsSlot) {
+    // It has to load -- every tensor in the layout upstream's loader asks for --, answer, answer the same over the
+    // cached prompt, and the same from a slot saved, erased and restored (coverage).
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::grovemoe("jllama-c-api-grovemoe"));
+    ASSERT_FALSE(path.empty());
+    const std::filesystem::path dir =
+        jllama_test::test_temp_directory() / ("jllama-slots-grovemoe-" + std::to_string(std::random_device{}()));
+    ASSERT_TRUE(std::filesystem::create_directories(dir));
+    jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string()});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    Owned meta;
+    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(json::parse(meta.str()).at("architecture").get<std::string>(), "grovemoe") << meta.str();
+
+    const auto answer = [model]() {
+        Owned completion;
+        const std::string request = R"({"prompt":"Hello there","temperature":0,"n_predict":16})";
+        EXPECT_EQ(jllama_completions(model, request.c_str(), &completion.s), JLLAMA_STATUS_OK) << jllama_last_error();
+        return completion.s != nullptr ? json::parse(completion.str()) : json::object();
+    };
+    const auto timing = [](const json &response, const char *key) { return response.at("timings").at(key).get<int>(); };
+    const json first = answer();
+    EXPECT_FALSE(first.at("content").get<std::string>().empty());
+    const json second = answer();
+    const json third = answer();
+    EXPECT_GT(timing(second, "cache_n"), 0) << second.dump();
+    EXPECT_EQ(second.at("content"), third.at("content")); // both over the cached prompt (F272)
+
+    Owned saved;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "grovemoe.bin", &saved.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    Owned erased;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 0, nullptr, &erased.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    Owned restored;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "grovemoe.bin", &restored.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const json after_restore = answer();
+    EXPECT_EQ(timing(after_restore, "cache_n"), timing(third, "cache_n")) << after_restore.dump();
+    EXPECT_EQ(after_restore.at("content"), third.at("content"));
+
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove_all(dir, ignored);
+}
+
+TEST(CApiGroveMoe, TheAdjugateExpertsTakeTheExpertsInputAndTheirRoutingWeights) {
+    // An adjugate expert answers for the chosen experts of its group: it takes the input the experts take, and each
+    // chosen expert's routing weight (b13067, #33071; before it, it took the experts' output and the weight of the
+    // expert whose index is the group's). With every expert of a group a copy of the group's first and its adjugate
+    // expert a copy too (grove_mirror), the adjugate output is then exactly the experts' output, and the layer adds
+    // expert_group_scale (0.5) times it: the same model as one whose experts' down projections are 1.5 times as large
+    // and whose adjugate experts give nothing. Without the adjugate contribution (its down projection zero, the
+    // experts as they are) the model answers otherwise, so the adjugate experts are read.
+    const auto write = [](float experts_factor, float chunk_factor, const char *name) {
+        tiny_model_spec spec = tiny_model_spec::grovemoe(std::string("jllama-c-api-grovemoe-") + name);
+        spec.grove_mirror = true;
+        spec.grove_experts_factor = experts_factor;
+        spec.grove_chunk_factor = chunk_factor;
+        return write_tiny_llama_gguf(spec);
+    };
+    const std::string prompt = "The quick brown fox jumps over the lazy dog, again and again and again.";
+    const auto probs = [&](const std::string &path) {
+        jllama_model *model = load_tiny(path, {});
+        EXPECT_NE(model, nullptr) << jllama_last_error();
+        if (model == nullptr) {
+            return std::vector<double>();
+        }
+        const std::vector<double> out = domyn_first_logprobs(model, prompt);
+        jllama_model_free(model);
+        return out;
+    };
+    const std::string grove_path = write(1.0f, 1.0f, "grove");
+    const std::string folded_path = write(1.5f, 0.0f, "folded");
+    const std::string without_path = write(1.0f, 0.0f, "without");
+    ASSERT_FALSE(grove_path.empty());
+    ASSERT_FALSE(folded_path.empty());
+    ASSERT_FALSE(without_path.empty());
+    const std::vector<double> grove = probs(grove_path);
+    const std::vector<double> folded = probs(folded_path);
+    const std::vector<double> without = probs(without_path);
+    ASSERT_EQ(grove.size(), 3u);
+    std::printf("grovemoe: against the folded experts %.3g, against no adjugate output %.3g\n",
+                max_difference(grove, folded), max_difference(grove, without));
+    EXPECT_LT(max_difference(grove, folded), 1e-4)
+        << "the adjugate experts did not answer with the experts' input and routing weights";
+    EXPECT_GT(max_difference(grove, without), 1e-3) << "the adjugate experts were not read";
+    std::error_code ignored;
+    for (const std::string &p : {grove_path, folded_path, without_path}) {
+        std::filesystem::remove(p, ignored);
+    }
+}
+
+TEST(CApiGroveMoe, AGroupSizeThatDoesNotDivideTheExpertsIsRefusedAndTheProcessGoesOn) {
+    // b13067 (#33071): experts_per_group must divide the expert count -- a group size of 3 over four experts left
+    // the last expert without an adjugate expert, and the load went on; 0 ended the process (GGML_ASSERT). Both fail
+    // the load by name now, and the process loads the next model.
+    for (const int group : {3, 0}) {
+        SCOPED_TRACE("experts_per_group " + std::to_string(group));
+        tiny_model_spec spec = tiny_model_spec::grovemoe("jllama-c-api-grovemoe-group");
+        spec.experts_per_group = group;
+        const std::string path = write_tiny_llama_gguf(spec);
+        ASSERT_FALSE(path.empty());
+        jllama_model *model = load_tiny(path, {});
+        EXPECT_EQ(model, nullptr);
+        if (model != nullptr) {
+            jllama_model_free(model);
+        }
+        EXPECT_NE(std::string(jllama_last_error()).find("n_group_experts must be > 0 and divide n_expert"),
+                  std::string::npos)
+            << jllama_last_error();
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+    }
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::grovemoe("jllama-c-api-grovemoe-after"));
+    jllama_model *model = load_tiny(path, {});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
 }
 
 TEST(CApiLoadErrors, HyperparametersOutOfRangeFailTheLoadAndTheProcessGoesOn) {
@@ -26619,6 +26745,7 @@ TEST(CApiTrainer, AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAnd
         {"minicpm5_moe", tiny_model_spec::minicpm5_moe("jllama-c-api-train-minicpm5"), "MUL_MAT_ID"},
         {"ergo", tiny_model_spec::ergo(8, "jllama-c-api-train-ergo"), "MUL_MAT_ID"},
         {"deepseek2", tiny_model_spec::deepseek2("jllama-c-api-train-deepseek2"), "MUL_MAT_ID"},
+        {"grovemoe", tiny_model_spec::grovemoe("jllama-c-api-train-grovemoe"), "MUL_MAT_ID"},
         {"cohere2", tiny_model_spec::swa(16, "jllama-c-api-train-cohere2"), "NORM"},
     };
     const std::filesystem::path dir = fresh_dir("jllama-c-api-train-refused");
@@ -27197,7 +27324,7 @@ TEST(CApiTrainer, StaticGraphsWhoseBuffersDoNotFitAreRefusedByGgmlOptAlloc) {
     // optimizer moments; when they do not fit, ggml_opt_alloc returns false -- also over a period of two steps,
     // where it reset the accumulators first and asserted on the missing ones (GGML_ASSERT(tensor->data)). One
     // parameter of 32 million F32 values (128 MB) whose state, 384 MB, does not fit under the limit.
-    constexpr int64_t n = 32 * 1024 * 1024;
+    static constexpr int64_t n = 32 * 1024 * 1024; // static: MSVC wants a local constexpr captured (C3493)
     if (!address_space_limit_takes(static_cast<memory_limit_t>(address_space_in_use() + (200u << 20)), 400u << 20)) {
         GTEST_SKIP() << "an address-space limit does not take here (qemu-user ignores RLIMIT_AS)";
     }
