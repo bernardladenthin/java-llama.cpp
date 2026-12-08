@@ -463,6 +463,8 @@ item leaves this section once the round is committed. Duplicates across agents p
 Five adversarial review rounds over the log-file and log-part logic of `jllama_engine.cpp` / `native_server_engine.cpp`
 (commits dc101fb4, 5db82e2b, 264d9c88, 78754625, 2ced1d2f). Every confirmed finding of rounds 1-4 is fixed with a test
 that was red before (or a mutation guard where the code was right but untested); what is left open is marked `[ ]`.
+Round 5 (on 2ced1d2f: a POSIX finder and an exhaustive model of the record bookkeeping, every finding checked by two
+verifiers) confirmed LF23, LF24 and LF26-LF28 and refuted LF25; none of them is fixed yet.
 
 - [x] **LF1** (round 1) bug: a load that only joined the log file already open claimed the running state, so a failed
   load's `--log-disable` stayed. Fixed: naming a log file resumes the worker as `--log-file` does, also the file already
@@ -547,6 +549,43 @@ that was red before (or a mutation guard where the code was right but untested);
   pauses the worker, so the give-back takes `set_file`'s queue branch, which constructs no thread; and where `resume()`
   does throw, `common_log` is left with `running` true and no worker, a dead log in which the old path check deadlocked
   instead. The NFS fileid reuse needs a file deleted by another client while open here and matched the same way before.
+
+The next three come from an exhaustive model: a line-by-line Python copy of `open_log_file_locked`, `confirm_log_file`
+and `release_log_file` over every interleaving of up to five starts naming the files A, B, C or none, next to a model
+holding A from before, with and without frees, compared with a reference of the contract. The reference keeps
+"epochs": a start that names the current file joins its epoch, any other start opens one; an epoch stands once one of
+its members succeeded; the current epoch is the last one at or after the latest standing epoch that still has a live
+holder; and an epoch's holders are its live members plus -- per member that succeeded -- the holders of the earlier
+epochs of the same file that a pending takeover had replaced when that member opened ("strict" reading: only a start
+that named the file while the takeover was pending brings the old holders back). Under that reference removing a
+failed start changes nothing and the order in which starts end never matters (checked up to four starts, three with
+frees). The code has no mismatch with three starts or fewer and several with four or five. A flat `deferred` set
+cannot carry the condition "one of these starts must succeed"; a fix needs per-entry conditions (a holder plus the
+groups of starts of which one must succeed), carried through merges and deferrals, or an epoch structure like the
+reference's. The model and its reference lived in the session's scratchpad and are not in the repository; rebuild
+them from this description before fixing, and keep `TheHoldersOfAReplacedFileHoldItAgainWhicheverStartSucceedsFirst`
+(the two-start case) green.
+
+- [ ] **LF26** (round 5, confirmed by two verifiers, one with a Python copy of its own) bug: `confirm_log_file`'s
+  same-file branch turns a merged record's deferred holders into unconditional holders while that record's own holders
+  are still pending (`holders.insert(taken.deferred...)`). Scenario: h0 holds A; s1 opens B, s2 opens A, s3 opens C, s1
+  succeeds (h0 deferred to s2's level), s4 opens A -- records `[B s1] [A s2 d{h0}] [C s3]`, current `A s4`. If s3
+  fails, s4 succeeds and s2 fails, A ends with holders {h0, s4} and stays open for h0 after s4 is freed; if s2 fails
+  first, A ends with {s4} and closes with s4. Expected in both orders: {s4} (h0 gets A back only through s2, which
+  failed). The struct comment's own rule ("lose it when every one of them failed") is broken.
+- [ ] **LF27** (round 5, confirmed by two verifiers) bug: the deferral branch of `confirm_log_file` copies a below
+  record's deferred set into the deferred set of a level above, so those holders then depend only on the level above.
+  Same scenario as LF26: s3 succeeds first (deferred of the current A becomes {s2, h0}), then s2 fails and s4 succeeds:
+  A ends with {h0, s4}; with s2 failing before s3's success, {s4}. Expected {s4}. Same root cause as LF26.
+- [ ] **LF28** (round 5, confirmed by two verifiers; minor: the file stays open while a holder that named it is alive)
+  contract mismatch: `confirm_log_file` promotes a level's whole deferred set for any of its holders, also a start that
+  joined the file after the takeover of the old holders' file had already succeeded, which the CHANGELOG and the 0109
+  row do not allow ("its old holders hold it again when that start succeeds" -- the start that named the file while
+  the takeover was pending). Scenario: h0 holds A; s1 opens B, s2 opens A, s1 succeeds (h0 deferred), s3 opens A and
+  joins, s2 fails, s3 succeeds: A ends with {h0, s3}. If s2 fails before s3 opens, or never existed, A ends with {s3}.
+  Four-start variant: s1 opens B, s2 opens A, s3 opens B, s1 and s2 succeed, s4 joins s3's B, s3 fails, s4 succeeds:
+  B {s1, s4}, expected {s4}. Either restrict the promotion to the members that named the file while the takeover was
+  pending, or change the contract (and the struct comment, which allows the code's reading) to "any later holder".
 
 ## Open — jllama-specific
 
