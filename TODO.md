@@ -782,13 +782,12 @@ item leaves this section once the round is committed. Duplicates across agents p
   contract -- divided out before quantizing, multiplied back after, so the product is unchanged -- with a
   scale of 4 and per-expert scales; a backend that reads it (CUDA's FP8 path) runs in no job here.
 
-- **Smaller findings of the patch review of 2026-11-19, not fixed:** the engine sets the slot-prompt
+- **A smaller finding of the patch review of 2026-11-19, not fixed:** the engine sets the slot-prompt
   similarity (`patches/0003`'s accessor) from the caller's thread, which the accessor's comment rules
-  out -- a formal data race with the worker's slot selection over one float, benign in practice;
-  `patches/0008` replaces only `args[0]`, so an `LLAMA_APP_CMD` in the JVM's environment (a JVM
-  started below `llama serve`) leaves the subcommand in a worker's argv, which `NativeServer` then
-  refuses; `--log-prompts-dir` (not exposed in Java) opens its files through a narrow path, the class
-  of `0024`-`0030`.
+  out -- a formal data race with the worker's slot selection over one float, benign in practice. (The
+  other two of that review are fixed: `LLAMA_APP_CMD`'s subcommand goes with the replaced path since
+  2026-12-06, `patches/0008`, TODO DC7; `--log-prompts-dir` opens its files by their UTF-8 names since
+  2026-12-07, `patches/0039`, TODO DC8.)
 
 - **Done 2026-12-06 (`patches/0067`, with B4): A GGUF whose `block_count` is 0 or above 512 ends the process** (found at the b12616 bump,
   measured at b12631 with a death test over a hand-written llama GGUF with 0 and with 600 blocks): the
