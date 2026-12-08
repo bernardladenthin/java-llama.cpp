@@ -34,7 +34,8 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 - **`RouterClient.openModelEvents()`** (TODO AB7): the server's `GET /models/sse` stream as
   `RouterModelEvent`s (model, event, status, exit code, data), read one at a time from a
   `RouterModelEvents` whose `close()` ends a waiting `next()` from another thread. A router reports its
-  workers' states and downloads, a single-model server its own download and load (llama.cpp b12637). The
+  workers' states and downloads -- since llama.cpp b13085 also the files an instance fetches while it loads (a
+  model of a preset that is not in the cache) --, a single-model server its own download and load (llama.cpp b12637). The
   stream goes over a socket of its own (HTTP/1.1, chunked, length-delimited or close-delimited bodies),
   since `HttpURLConnection.disconnect()` does not reliably end a read in progress on another thread.
   Since it writes its headers itself, a `RouterClient` refuses an API key with a control character other

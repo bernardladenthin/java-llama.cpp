@@ -1666,7 +1666,7 @@ every colon and both refuse a scale that is no finite number, drop the patch.
 
 ## 0046-server-a-failed-download-or-load-lets-models-sse-send-its-last-event.patch
 
-**Files (3):** `tools/server/server-models.h`, `tools/server/server-models.cpp`, `tools/server/server.cpp`
+**Files (3):** `tools/server/server-models.cpp`, `tools/server/server-models.h`, `tools/server/server.cpp`
 
 The patch's own header, verbatim:
 
@@ -1691,6 +1691,9 @@ The guards are CApiServer.ASingleModelServerWhoseModelFailsToLoadSaysSoOverModel
 CApiServer.ASingleModelServerWhoseDownloadFailsSaysSoOverModelsSseAndEnds in src/test/cpp/test_c_api.cpp
 (the last event is the model unloaded with exit code 1); with the 30 ms pause both are red without the
 patch and green with it.
+
+Refreshed at the b13085 bump (upstream #33835: a router child reports a failed download to its router
+first, server_notify_download_result): the drain follows that report; the + lines are unchanged.
 
 Drop-check on every bump: read the two failure paths of server_run_instance() in tools/server/server.cpp
 -- once the HTTP server is stopped only after the SSE clients have their last event, drop the patch.
@@ -2586,6 +2589,9 @@ CApiServer.ARouterAndAnAttachedServerAreReadyWhenTheirStartReturns holds the ord
 the server's thread in the callback; /health right after the start was 503 with the ready flag set after
 the report).
 
+Refreshed at the b13085 bump (upstream #33835 rewrote the comment of the download block the report
+precedes); the + lines are unchanged.
+
 Drop-check on every bump: read the ctx_http.start() calls of tools/server/server.cpp -- once upstream
 reports the listening addresses to an embedding caller, drop the patch and use upstream's way.
 ```
@@ -2720,6 +2726,9 @@ server sends the model 256 bytes every 50 ms; the stop returns within 10 s and n
 without the patch: the stop returned only after the test let the download finish), and
 CApiServer.AStopOfADownloadWorkerEndsTheDownload (POSIX, a process of its own that is a download worker, a
 thread playing its router over the stdin and stdout pipes; red without the download role's hunk the same way).
+
+Refreshed at the b13085 bump (upstream #33835: an instance managed by a router downloads too and relays
+its progress, and the block's comment changed); the + lines are unchanged.
 
 Drop-check on every bump: read the download block of server_run_instance() in tools/server/server.cpp -- once
 a stop during the download ends it (should_stop set and a handler installed before the download), and

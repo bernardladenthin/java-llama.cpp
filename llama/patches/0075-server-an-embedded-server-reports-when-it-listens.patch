@@ -20,11 +20,14 @@ CApiServer.ARouterAndAnAttachedServerAreReadyWhenTheirStartReturns holds the ord
 the server's thread in the callback; /health right after the start was 503 with the ready flag set after
 the report).
 
+Refreshed at the b13085 bump (upstream #33835 rewrote the comment of the download block the report
+precedes); the + lines are unchanged.
+
 Drop-check on every bump: read the ctx_http.start() calls of tools/server/server.cpp -- once upstream
 reports the listening addresses to an embedding caller, drop the patch and use upstream's way.
 
 diff --git a/tools/server/server.cpp b/tools/server/server.cpp
-index 37011cd51..9b7eb4cc2 100644
+index 816476d48..c4c0d6c75 100644
 --- a/tools/server/server.cpp
 +++ b/tools/server/server.cpp
 @@ -66,6 +66,31 @@ struct llama_server_shutdown_handler_reset {
@@ -59,7 +62,7 @@ index 37011cd51..9b7eb4cc2 100644
  void llama_server_request_shutdown() {
      // Mirrors the SIGTERM path: invoke the installed shutdown_handler, which unblocks
      // ctx_server.start_loop() (instance) / ctx_http.stop() (router). No-op if the server has not
-@@ -691,6 +716,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
+@@ -701,6 +726,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
          return 1;
      }
      ctx_http.is_ready.store(true);
@@ -67,15 +70,15 @@ index 37011cd51..9b7eb4cc2 100644
  
      llama_server_set_shutdown_handler([&](int) {
          if (models_routes.has_value()) {
-@@ -822,6 +848,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
+@@ -832,6 +858,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
          SRV_ERR("%s", "exiting due to HTTP server error\n");
          return 1;
      }
 +    llama_server_notify_listening(ctx_http.listening_addresses);
  
-     // -hf / docker: download if needed and resolve the local path. a child resolves what the router downloaded
+     // -hf / docker: download if needed and resolve the local path; a router child relays the transfer to the router, a single-model server to its own SSE clients
      if (opts.resolve_model) {
-@@ -1154,10 +1181,10 @@ int llama_server_attach_parsed(common_params & params, server_context & ctx_serv
+@@ -1177,10 +1204,10 @@ int llama_server_attach_parsed(common_params & params, server_context & ctx_serv
          server_stream_session_manager_stop();
          return 1;
      }

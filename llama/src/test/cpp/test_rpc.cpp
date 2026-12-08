@@ -362,6 +362,100 @@ TEST(RpcLoopback, ServerComputesTheSameResultAsTheLocalCpu) {
     }
 }
 
+// b13085 (upstream #33709): an asynchronous read of zero bytes (a split input without rows, its destination
+// null) went to the server as a command without an answer, and the server answered it all the same: the next
+// command with an answer read that one's header and ended the process. A read of no bytes sends nothing now.
+TEST(RpcLoopback, AnAsynchronousReadOfNoBytesLeavesNoAnswerOnTheConnection) {
+    loopback_server server;
+    ASSERT_TRUE(server.listening()) << "no free port found for the loopback RPC server";
+    ggml_backend_t rpc = ggml_backend_rpc_init(server.endpoint().c_str(), 0);
+    ASSERT_NE(rpc, nullptr);
+    ggml_init_params params = {ggml_tensor_overhead() * 2, nullptr, true};
+    ggml_context *ctx = ggml_init(params);
+    ggml_tensor *src = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, rpc);
+    ASSERT_NE(buffer, nullptr);
+    const float data[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    ggml_backend_tensor_set(src, data, 0, sizeof(data));
+
+    ggml_backend_tensor_get_async(rpc, src, nullptr, 0, 0);
+    float result[4] = {};
+    ggml_backend_tensor_get(src, result, 0, sizeof(result));
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_FLOAT_EQ(result[i], data[i]) << "at " << i;
+    }
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    ggml_backend_free(rpc);
+}
+
+// b13085 (upstream #33716): the scheduler placed an in-place op by its sources, so an add into a tensor of the
+// CPU buffer whose other source lives on the RPC device ran on the RPC backend, which cannot write the CPU's
+// buffer -- the result never reached the tensor it was computed into. The op is placed on a backend that can
+// write its view source now.
+TEST(RpcLoopback, AnInPlaceOpRunsOnABackendThatCanWriteItsTensor) {
+    loopback_server server;
+    ASSERT_TRUE(server.listening()) << "no free port found for the loopback RPC server";
+    ggml_backend_t rpc = ggml_backend_rpc_init(server.endpoint().c_str(), 0);
+    ASSERT_NE(rpc, nullptr);
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    ASSERT_NE(cpu, nullptr);
+    const int64_t n = 32;
+    std::vector<ggml_backend_t> backends = {rpc, cpu}; // the CPU last, as the scheduler requires
+    std::vector<ggml_tensor *> zero, one;
+    std::vector<ggml_context *> input_ctxs;
+    std::vector<ggml_backend_buffer_t> input_bufs;
+    for (ggml_backend_t backend : backends) {
+        ggml_init_params params = {2 * ggml_tensor_overhead(), nullptr, true};
+        ggml_context *ctx = ggml_init(params);
+        ggml_tensor *z = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+        ggml_tensor *o = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        ASSERT_NE(buf, nullptr);
+        const std::vector<float> zeros(n, 0.0f), ones(n, 1.0f);
+        ggml_backend_tensor_set(z, zeros.data(), 0, ggml_nbytes(z));
+        ggml_backend_tensor_set(o, ones.data(), 0, ggml_nbytes(o));
+        zero.push_back(z);
+        one.push_back(o);
+        input_ctxs.push_back(ctx);
+        input_bufs.push_back(buf);
+    }
+    const size_t graph_size = 16;
+    ggml_backend_sched_t sched =
+        ggml_backend_sched_new(backends.data(), nullptr, static_cast<int>(backends.size()), graph_size, false, true);
+    ASSERT_NE(sched, nullptr);
+    ggml_init_params params = {ggml_graph_overhead_custom(graph_size, false) + graph_size * ggml_tensor_overhead(),
+                               nullptr, true};
+    ggml_context *ctx = ggml_init(params);
+    ggml_cgraph *graph = ggml_new_graph_custom(ctx, graph_size, false);
+    ggml_tensor *base = ggml_add(ctx, one[1], one[1]);  // 2, on the CPU
+    ggml_tensor *mask = ggml_add(ctx, zero[0], one[0]); // 1, on the RPC device
+    ggml_tensor *sum = ggml_add_inplace(ctx, base, mask);
+    ggml_build_forward_expand(graph, sum);
+    ggml_backend_sched_set_tensor_backend(sched, base, cpu);
+    ggml_backend_sched_set_tensor_backend(sched, mask, rpc);
+    ASSERT_TRUE(ggml_backend_sched_alloc_graph(sched, graph));
+    ggml_backend_t placed = ggml_backend_sched_get_tensor_backend(sched, sum);
+    ASSERT_NE(placed, nullptr);
+    EXPECT_TRUE(ggml_backend_supports_buft(placed, ggml_backend_buffer_get_type(sum->buffer)))
+        << ggml_backend_name(placed) << " cannot write the in-place result in "
+        << ggml_backend_buffer_name(sum->buffer);
+    ASSERT_EQ(ggml_backend_sched_graph_compute(sched, graph), GGML_STATUS_SUCCESS);
+    std::vector<float> data(n);
+    ggml_backend_tensor_get(base, data.data(), 0, ggml_nbytes(base));
+    for (int64_t i = 0; i < n; ++i) {
+        EXPECT_FLOAT_EQ(data[i], 3.0f) << "at " << i;
+    }
+    ggml_free(ctx);
+    ggml_backend_sched_free(sched);
+    for (size_t b = 0; b < backends.size(); ++b) {
+        ggml_backend_buffer_free(input_bufs[b]);
+        ggml_free(input_ctxs[b]);
+    }
+    ggml_backend_free(cpu);
+    ggml_backend_free(rpc);
+}
+
 // GGML_OP_SLEEP (b12550, protocol 10.0.1) busy-waits on the device that runs it and returns its input
 // as a view. Over RPC that device is the server's: the client's compute takes at least the wait, and
 // the data comes back as it went in. A server whose op table lacks the new op would not wait.

@@ -2566,6 +2566,41 @@ TEST(CApiTemplate, EqAndNeTestsCompareNoneUndefinedArraysAndObjects) {
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiTemplate, AFloatIsWrittenAsPythonsStrWrites) {
+    // Jinja of b13085 (#33820): {{ x }} and ~ wrote a float with six decimals, trailing zeros cut, so a
+    // default of 5e-07 in a tool's parameters reached the prompt as 0.0 and 40.6892494 as 40.689249;
+    // |string wrote it as Python's str() already. The floats come from the tools of the request and from
+    // chat_template_kwargs, the two ways a float of the request reaches a template.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-jinja-b13085");
+    ASSERT_FALSE(path.empty());
+    const std::string tmpl = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}"
+                             "[{{ tools[0].function.parameters.properties.t.default }}]"
+                             "|{{ a }} {{ b }} {{ c }} {{ d }} {{ e }}|{{ 'x=' ~ b }}";
+    const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
+                                           tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
+    std::vector<const char *> argv;
+    for (const auto &a : args) {
+        argv.push_back(a.c_str());
+    }
+    jllama_model *model = nullptr;
+    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    Owned rendered;
+    EXPECT_EQ(jllama_apply_template(
+                  model,
+                  R"({"messages":[{"role":"user","content":"x"}],)"
+                  R"("tools":[{"type":"function","function":{"name":"set","parameters":{"type":"object",)"
+                  R"("properties":{"t":{"type":"number","default":5e-07}}}}}],)"
+                  R"("chat_template_kwargs":{"a":5e-07,"b":40.6892494,"c":0.30000000000000004,"d":1e20,"e":1.0}})",
+                  &rendered.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(rendered.str(), "x[5e-07]|5e-07 40.6892494 0.30000000000000004 1e+20 1.0|x=40.6892494");
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiTemplate, AReasoningEffortTheTemplateRejectsIsTheCallersFaultAndNamesTheLevels) {
     // Since b12431 (upstream #32332) the template probe keeps the reasoning_effort levels a template
     // raises on, and the chat parser refuses such a level with an invalid_argument naming the levels
@@ -28374,6 +28409,113 @@ static void router_downloads_a_model_with_a_worker_over_the_c_api() {
     std::error_code removed;
     std::filesystem::remove_all(worker_reports, removed);
 #endif
+}
+
+// The body of the test below, run in a process of its own: the instance downloads into the Hugging Face cache,
+// whose directory llama.cpp decides once per process.
+static void a_router_relays_the_download_of_an_instance() {
+    const std::string tiny = write_tiny_llama_gguf("jllama-c-api-router-instance-download");
+    ASSERT_FALSE(tiny.empty());
+    std::string bytes;
+    {
+        std::ifstream in(tiny, std::ios::binary);
+        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    HeldModelServer held(bytes); // /model.gguf, its second half held until release(); any other path is 404
+    ASSERT_GT(held.port, 0);
+    const std::string url = "http://127.0.0.1:" + std::to_string(held.port) + "/model.gguf";
+    const std::filesystem::path cache = fresh_dir("jllama-c-api-router-instance-download-cache");
+    const std::filesystem::path preset = cache / "presets.ini";
+    {
+        std::ofstream out(preset, std::ios::binary);
+        out << "[instance-dl]\nmodel-url = " << url << "\n\n"
+            << "[instance-dl-fail]\nmodel-url = http://127.0.0.1:" << held.port << "/missing.gguf\n";
+    }
+    const scoped_env hf_home("HF_HOME", cache.string().c_str());
+    const scoped_env llama_cache("LLAMA_CACHE", cache.string().c_str());
+    const char *worker[] = {JLLAMA_SERVER_MAIN};
+    ASSERT_EQ(jllama_server_set_worker_argv(1, worker), JLLAMA_STATUS_OK) << jllama_last_error();
+    struct ResetWorker {
+        const std::filesystem::path &cache;
+        const std::string &tiny;
+        ~ResetWorker() {
+            jllama_server_set_worker_argv(0, nullptr);
+            std::error_code ec;
+            std::filesystem::remove_all(cache, ec);
+            std::filesystem::remove(tiny, ec);
+        }
+    } reset_worker{cache, tiny};
+
+    const std::string preset_path = preset.string();
+    const char *argv[] = {"llama-server",      "--host", "127.0.0.1", "--port", "0", "--models-preset",
+                          preset_path.c_str(), "-c",     "64",        "-ngl",   "0", "--no-warmup"};
+    std::unique_ptr<ModelsSseReader> sse; // destroyed after the router is stopped, which ends its stream
+    jllama_server *server = nullptr;
+    ASSERT_EQ(jllama_server_start(12, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
+    struct StopOnExit {
+        jllama_server *&server;
+        HeldModelServer &held;
+        ~StopOnExit() {
+            held.release();
+            jllama_server_stop(server);
+        }
+    } stop_on_exit{server, held};
+    const int port = bound_port(server);
+    ASSERT_GT(port, 0);
+    sse = std::make_unique<ModelsSseReader>(port);
+    ASSERT_TRUE(sse->await_connected());
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(std::chrono::seconds(60));
+    const auto of = [](const char *model, const char *event) {
+        return [model, event](const json &e) {
+            return e.value("model", std::string()) == model && e.value("event", std::string()) == event;
+        };
+    };
+
+    // the instance downloads its file while it loads, and the router passes the progress on
+    const auto load = client.Post("/models/load", R"({"model":"instance-dl"})", "application/json");
+    ASSERT_TRUE(load);
+    ASSERT_EQ(load->status, 200) << load->body;
+    const json progress = sse->await(of("instance-dl", "download_progress"), 60);
+    ASSERT_FALSE(progress.is_null()) << "no download_progress of the instance reached /models/sse";
+    const json &file = progress.at("data").at("progress").at(url);
+    EXPECT_EQ(file.at("total").get<uint64_t>(), bytes.size());
+    EXPECT_LT(file.at("done").get<uint64_t>(), bytes.size()) << "the download was reported only once it was done";
+    held.release();
+    EXPECT_FALSE(sse->await(of("instance-dl", "download_finished"), 60).is_null());
+    EXPECT_FALSE(
+        sse->await(
+               [](const json &e) { return e.value("model", std::string()) == "instance-dl" && is_status(e, "loaded"); },
+               60)
+            .is_null());
+
+    // a download that fails before any byte is reported too, and the instance ends with an exit code
+    const auto failing = client.Post("/models/load", R"({"model":"instance-dl-fail"})", "application/json");
+    ASSERT_TRUE(failing);
+    ASSERT_EQ(failing->status, 200) << failing->body;
+    EXPECT_FALSE(sse->await(of("instance-dl-fail", "download_failed"), 60).is_null());
+    EXPECT_FALSE(sse->await(
+                        [](const json &e) {
+                            return e.value("model", std::string()) == "instance-dl-fail" && is_status(e, "unloaded");
+                        },
+                        60)
+                     .is_null());
+    const auto listing = client.Get("/models");
+    ASSERT_TRUE(listing);
+    for (const auto &m : json::parse(listing->body).at("data")) {
+        if (m.value("id", std::string()) == "instance-dl-fail") {
+            EXPECT_TRUE(m.at("status").value("failed", false)) << m.dump();
+            EXPECT_EQ(m.at("status").value("exit_code", 0), 1) << m.dump();
+        }
+    }
+}
+
+TEST(CApiServer, ARouterPassesOnTheDownloadOfAnInstanceOverModelsSse) {
+    // b13085 (upstream #33835): a router child in the instance role that downloads its file while it loads (a
+    // model of a preset that is not in the cache, a draft it fetches) reported nothing to the router, so a client
+    // of the router's /models/sse saw no progress and no end of the download, and a failed download only as the
+    // instance ending. The instance relays its progress and result now. The worker is jllama_server_main.
+    in_a_process_of_its_own(&a_router_relays_the_download_of_an_instance);
 }
 
 TEST(CApiServer, ARouterDownloadsAModelWithAWorkerOverTheCApiAndServesIt) {

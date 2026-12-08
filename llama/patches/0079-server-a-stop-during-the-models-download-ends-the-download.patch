@@ -25,14 +25,18 @@ without the patch: the stop returned only after the test let the download finish
 CApiServer.AStopOfADownloadWorkerEndsTheDownload (POSIX, a process of its own that is a download worker, a
 thread playing its router over the stdin and stdout pipes; red without the download role's hunk the same way).
 
+Refreshed at the b13085 bump (upstream #33835: an instance managed by a router downloads too and relays
+its progress, and the block's comment changed); the + lines are unchanged.
+
 Drop-check on every bump: read the download block of server_run_instance() in tools/server/server.cpp -- once
 a stop during the download ends it (should_stop set and a handler installed before the download), and
 server_run_download() installs a handler that sets its cancelled flag, drop the patch.
 
 diff --git a/tools/server/server.cpp b/tools/server/server.cpp
+index c4c0d6c75..5b09d2ac7 100644
 --- a/tools/server/server.cpp
 +++ b/tools/server/server.cpp
-@@ -530,6 +530,13 @@
+@@ -546,6 +546,13 @@ static void server_notify_download_result(server_role & role, bool ok) {
  
  static int server_run_download(common_params & params, server_role & role) {
      auto cancelled = std::make_shared<std::atomic<bool>>(false);
@@ -46,7 +50,7 @@ diff --git a/tools/server/server.cpp b/tools/server/server.cpp
  
      // monitor stdin for cancellation command from the router
      std::thread signal_thread = role.setup([cancelled](int) {
-@@ -766,6 +773,8 @@
+@@ -783,6 +790,8 @@ static int server_run_instance(common_params & params, server_role & role, commo
      const std::string model_name = server_get_model_name(params);
      server_models_sse sse(/* replay_last */ true);
      std::atomic<bool> sse_stopping = false;
@@ -55,7 +59,7 @@ diff --git a/tools/server/server.cpp b/tools/server/server.cpp
  
      auto notify = [&](const std::string & event, const json & data = nullptr) {
          if (!managed) {
-@@ -787,7 +796,7 @@
+@@ -804,7 +813,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
  
      server_http_context ctx_http;
      // [jllama] declared after every local the shutdown handler captures (ctx_server, mcp_mgr,
@@ -64,9 +68,9 @@ diff --git a/tools/server/server.cpp b/tools/server/server.cpp
      llama_server_shutdown_handler_reset shutdown_handler_reset;
      if (!ctx_http.init(params)) {
          SRV_ERR("%s", "failed to initialize HTTP server\n");
-@@ -847,6 +856,13 @@
+@@ -864,6 +873,13 @@ static int server_run_instance(common_params & params, server_role & role, commo
      if (opts.resolve_model) {
-         json progress = json::object(); // url -> {done, total}, the same shape as the router sends
+         json progress = json::object(); // url -> {done, total}, empty when nothing was downloaded
          server_download_progress dl;
 +        // [jllama] a stop during the download ends it (the handler of the loaded server is installed
 +        // after the load, and an embedding host's stop waited for the whole file until then)
@@ -78,7 +82,7 @@ diff --git a/tools/server/server.cpp b/tools/server/server.cpp
          dl.on_progress = [&](const common_download_progress & p) {
              if (p.total == 0) {
                  return; // not started yet, or found in the cache
-@@ -871,6 +887,14 @@
+@@ -901,6 +917,14 @@ static int server_run_instance(common_params & params, server_role & role, commo
              ctx_http.join();
              return 1;
          }

@@ -154,3 +154,91 @@ TEST(GallocrLeafOrder, TwoLeafsOfTheSameSizeThatSwapPlacesAreAllocatedAgain) {
     ggml_gallocr_free(galloc);
     ggml_backend_free(backend);
 }
+
+// Since b13085 (upstream #34030) the allocator computes an op that reads a reshaped parent in the
+// parent's place, as it does for the parent itself: the branch for a view parent had been dead since
+// addresses are assigned lazily (the ownership check asked about the view, which is never allocated).
+// The reuse is right only for a view at offset 0 that is the parent's only consumer, so the next two
+// cases hold that the values stay right where it must not happen.
+namespace {
+
+struct view_graph {
+    ggml_backend_t backend = nullptr;
+    ctx_ptr ctx;
+    ggml_tensor *x = nullptr;
+    ggml_tensor *n1 = nullptr;
+    ggml_gallocr_t galloc = nullptr;
+
+    view_graph() {
+        backend = ggml_backend_cpu_init();
+        ctx = new_no_alloc_context(16, 1);
+        x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 4, 6);
+        ggml_set_name(x, "x");
+        ggml_set_input(x);
+        n1 = ggml_scale(ctx.get(), x, 2.0f);
+        ggml_set_name(n1, "n1");
+    }
+    ~view_graph() {
+        if (galloc != nullptr) {
+            ggml_gallocr_free(galloc);
+        }
+        ggml_backend_free(backend);
+    }
+
+    // allocates and computes the graph of out with x = 0, 1, 2, ..., and returns out
+    std::vector<float> compute(ggml_tensor *out) {
+        ggml_set_output(out);
+        ggml_cgraph *graph = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(graph, out);
+        galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        EXPECT_TRUE(ggml_gallocr_alloc_graph(galloc, graph));
+        std::vector<float> xv(ggml_nelements(x));
+        for (size_t i = 0; i < xv.size(); i++) {
+            xv[i] = static_cast<float>(i);
+        }
+        ggml_backend_tensor_set(x, xv.data(), 0, ggml_nbytes(x));
+        EXPECT_EQ(ggml_backend_graph_compute(backend, graph), GGML_STATUS_SUCCESS);
+        std::vector<float> ov(ggml_nelements(out));
+        ggml_backend_tensor_get(out, ov.data(), 0, ggml_nbytes(out));
+        return ov;
+    }
+};
+
+} // namespace
+
+TEST(GallocrViewParents, AnOpOverAReshapedParentIsComputedInTheParentsPlace) {
+    view_graph g;
+    ggml_tensor *v = ggml_reshape_1d(g.ctx.get(), g.n1, 24);
+    ggml_tensor *n2 = ggml_scale(g.ctx.get(), v, 3.0f);
+    const std::vector<float> out = g.compute(n2);
+    EXPECT_EQ(n2->data, g.n1->data) << "the op over the reshaped parent got a place of its own";
+    for (size_t i = 0; i < out.size(); i++) {
+        EXPECT_FLOAT_EQ(out[i], 6.0f * static_cast<float>(i)) << "at " << i;
+    }
+}
+
+TEST(GallocrViewParents, AViewAtAnOffsetIsNotOverwrittenByTheOpReadingIt) {
+    // coverage: the offset view reads the second half of n1, which an op in n1's place would write over
+    view_graph g;
+    ggml_tensor *v = ggml_view_1d(g.ctx.get(), g.n1, 12, 12 * sizeof(float));
+    ggml_tensor *n2 = ggml_scale(g.ctx.get(), v, 3.0f);
+    const std::vector<float> out = g.compute(n2);
+    EXPECT_NE(n2->data, g.n1->data);
+    for (size_t i = 0; i < out.size(); i++) {
+        EXPECT_FLOAT_EQ(out[i], 6.0f * static_cast<float>(12 + i)) << "at " << i;
+    }
+}
+
+TEST(GallocrViewParents, AParentWithAnotherViewIsNotOverwritten) {
+    // coverage: n1 is read through a second view after n2, so n2 may not take its place
+    view_graph g;
+    ggml_tensor *v1 = ggml_reshape_1d(g.ctx.get(), g.n1, 24);
+    ggml_tensor *v2 = ggml_reshape_1d(g.ctx.get(), g.n1, 24);
+    ggml_tensor *n2 = ggml_scale(g.ctx.get(), v1, 3.0f);
+    ggml_tensor *n3 = ggml_add(g.ctx.get(), n2, v2);
+    const std::vector<float> out = g.compute(n3);
+    EXPECT_NE(n2->data, g.n1->data);
+    for (size_t i = 0; i < out.size(); i++) {
+        EXPECT_FLOAT_EQ(out[i], 8.0f * static_cast<float>(i)) << "at " << i; // 3 * 2x + 2x
+    }
+}
