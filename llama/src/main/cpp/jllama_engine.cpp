@@ -990,8 +990,9 @@ struct record_log_state_on_exit {
 
 // The parts the argv (and the variables of its parse) set whatever they held: a start that sets the value a part has
 // sets it all the same, and owns it as the last one that did. The threshold is set by every parse anyway; a log file
-// opened sets the worker running (common_log_set_file resumes it).
-unsigned log_parts_named(const std::vector<std::string> &argv, const std::optional<std::string> &log_file) {
+// the start opens sets the worker running, which open_log_file_locked names (a start that joins the file already
+// open resumes nothing, and claimed a pause another start made -- the review of dc101fb4).
+unsigned log_parts_named(const std::vector<std::string> &argv) {
     unsigned mask = 0;
     for (const size_t i : option_positions(argv)) {
         const std::string name = long_option_name(argv[i]);
@@ -1007,35 +1008,40 @@ unsigned log_parts_named(const std::vector<std::string> &argv, const std::option
             mask |= 1u << PART_TIMESTAMPS;
         }
     }
+    // an option with a negative form is also set by LLAMA_ARG_NO_<name>, which the parse reads as <name>=0
+    // (common_arg::get_value_from_env)
     const std::pair<const char *, log_part> variables[] = {{"LLAMA_ARG_LOG_JSONL", PART_JSONL},
+                                                           {"LLAMA_ARG_NO_LOG_JSONL", PART_JSONL},
                                                            {"LLAMA_ARG_LOG_COLORS", PART_COLORS},
                                                            {"LLAMA_ARG_LOG_PREFIX", PART_PREFIX},
-                                                           {"LLAMA_ARG_LOG_TIMESTAMPS", PART_TIMESTAMPS}};
+                                                           {"LLAMA_ARG_NO_LOG_PREFIX", PART_PREFIX},
+                                                           {"LLAMA_ARG_LOG_TIMESTAMPS", PART_TIMESTAMPS},
+                                                           {"LLAMA_ARG_NO_LOG_TIMESTAMPS", PART_TIMESTAMPS}};
     for (const auto &[variable, part] : variables) {
         if (std::getenv(variable) != nullptr) {
             mask |= 1u << part;
         }
     }
-    if (log_file.has_value() && !log_file->empty()) {
-        mask |= 1u << PART_RUNNING;
-    }
     return mask;
 }
 
-// The file a holder took over from others while its start has not succeeded yet (confirm_log_file): what to give
-// back when the start fails. Guarded by g_common_log_mutex.
+// The files the log wrote before the starts that are still pending took it over, oldest first, each with the
+// holders it had then: what is given back when every holder of the file that replaced it is gone without a start
+// that succeeded (release_log_file). Guarded by g_common_log_mutex. A start that succeeds (confirm_log_file) makes
+// its takeover stand, and with it every one before it.
 struct taken_log_file {
     std::string path;
     std::set<std::uint64_t> holders;
 };
-std::map<std::uint64_t, taken_log_file> g_log_file_taken;
+std::vector<taken_log_file> g_log_files_taken;
 
 // Opens `path` as the log file (if any) and makes a new holder of it; 0 when the start names none. Caller holds
 // g_common_log_mutex. `disabled`: the argv has --log-disable, which the parse applied by pausing the log worker --
 // and opening a file resumes it, so it is paused again, as upstream's order (the file first, the option after it)
 // leaves it. Another file, or none (--log-file ""), takes the log over from every holder of the current one:
-// recorded, so that a start that fails gives it back.
-std::uint64_t open_log_file_locked(const std::optional<std::string> &option, bool disabled) {
+// recorded, so that a start that fails gives it back. A file it opens resumes the worker, which `scope` records as
+// a part the start set.
+std::uint64_t open_log_file_locked(const std::optional<std::string> &option, bool disabled, log_start_scope &scope) {
     if (!option.has_value()) {
         return 0;
     }
@@ -1047,11 +1053,14 @@ std::uint64_t open_log_file_locked(const std::optional<std::string> &option, boo
         g_log_file_holders.insert(holder);
     } else {
         if (!g_log_file_holders.empty()) {
-            g_log_file_taken[holder] = {g_log_file_path, g_log_file_holders};
+            g_log_files_taken.push_back({g_log_file_path, g_log_file_holders});
         }
         // --log-file "": no log file, as llama.cpp's parse makes of it -- the file closed for every holder (a
         // later load naming the file opens it again, TODO B6)
         common_log_set_file(common_log_main(), path.empty() ? nullptr : path.c_str());
+        if (!path.empty()) {
+            scope.name_parts(1u << PART_RUNNING);
+        }
         g_log_file_holders = {holder};
         g_log_file_path = path;
     }
@@ -1061,16 +1070,27 @@ std::uint64_t open_log_file_locked(const std::optional<std::string> &option, boo
     return holder;
 }
 
-// The start of `holder` succeeded: what it took over stays taken.
+// The start of `holder` succeeded: its takeover stands, and so does every one before it -- the files those took over
+// are not given back any more. A holder of an older file that took it over itself keeps the record of that file's
+// replacement only (what a later pending takeover gives back to it).
 void confirm_log_file(std::uint64_t holder) noexcept {
     if (holder == 0) {
         return;
     }
     try {
         std::lock_guard<std::mutex> lk(g_common_log_mutex);
-        g_log_file_taken.erase(holder);
+        if (g_log_file_holders.count(holder) != 0) {
+            g_log_files_taken.clear();
+            return;
+        }
+        for (size_t level = g_log_files_taken.size(); level-- > 0;) {
+            if (g_log_files_taken[level].holders.count(holder) != 0) {
+                g_log_files_taken.erase(g_log_files_taken.begin(), g_log_files_taken.begin() + level);
+                return;
+            }
+        }
     } catch (...) {
-        // a teardown keeps the record; a later failure of this holder would give the file back
+        // a teardown keeps the records; a later failure would give a file back
     }
 }
 
@@ -1090,49 +1110,47 @@ std::string log_file_refusal(const std::optional<std::string> &option) {
     return std::string();
 }
 
-// Gives up the hold `owner` has on the log file; the last holder closes it. A holder whose start took the file over
-// and did not succeed (confirm_log_file) gives it back to the holders it took it from -- reopened for appending
-// (patches/0107), the worker paused as it was -- when nobody took it over since: a load or start that named another
-// file, or none, and failed left the models writing the old one without a file (the review of 50dd3f41). Called
-// from destructors and from free(): a failure to restart common_log's worker (std::system_error from std::thread)
-// must not end the process.
+// Gives up the hold `owner` has on the log file; the last holder closes it -- or, when the file was a takeover by
+// starts that did not succeed (confirm_log_file), gives the file it replaced back to the holders it had: reopened
+// for appending (patches/0107), the worker paused as it was. A load or start that named another file, or none, and
+// failed left the models writing the old one without a file (the review of 50dd3f41), also when another pending
+// start joined the new file and failed after it (the review of dc101fb4). A holder of a file taken over is gone from
+// that record too, and a record nobody holds any more is passed over. Called from destructors and from free(): a
+// failure to restart common_log's worker (std::system_error from std::thread) must not end the process.
 void release_log_file(std::uint64_t owner) noexcept {
     if (owner == 0) {
         return;
     }
     try {
         std::lock_guard<std::mutex> lk(g_common_log_mutex);
-        std::optional<taken_log_file> taken;
-        if (auto found = g_log_file_taken.find(owner); found != g_log_file_taken.end()) {
-            taken = std::move(found->second);
-            g_log_file_taken.erase(found);
+        for (auto &taken : g_log_files_taken) {
+            taken.holders.erase(owner);
         }
-        // the holder is gone from every file a pending start took over too; a start that took over from this one
-        // alone gets what this one took (the file is given back further when that start fails)
-        for (auto &[taker, from] : g_log_file_taken) {
-            if (from.holders.erase(owner) != 0 && from.holders.empty() && taken.has_value()) {
-                from = *taken;
-            }
+        g_log_files_taken.erase(std::remove_if(g_log_files_taken.begin(), g_log_files_taken.end(),
+                                               [](const taken_log_file &taken) { return taken.holders.empty(); }),
+                                g_log_files_taken.end());
+        if (g_log_file_holders.erase(owner) == 0 || !g_log_file_holders.empty()) {
+            return;
         }
         common_log *log = common_log_main();
-        if (taken.has_value() && !taken->holders.empty() && g_log_file_holders == std::set<std::uint64_t>{owner}) {
+        if (!g_log_files_taken.empty()) {
+            taken_log_file taken = std::move(g_log_files_taken.back());
+            g_log_files_taken.pop_back();
             const bool running = common_log_get_running(log);
-            if (taken->path.empty()) {
+            if (taken.path.empty()) {
                 common_log_set_file(log, nullptr);
             } else {
-                common_log_set_file_append(log, taken->path.c_str());
+                common_log_set_file_append(log, taken.path.c_str());
             }
             if (!running) {
                 common_log_pause(log);
             }
-            g_log_file_holders = taken->holders;
-            g_log_file_path = taken->path;
+            g_log_file_holders = std::move(taken.holders);
+            g_log_file_path = std::move(taken.path);
             return;
         }
-        if (g_log_file_holders.erase(owner) != 0 && g_log_file_holders.empty()) {
-            g_log_file_path.clear();
-            common_log_set_file(log, nullptr);
-        }
+        g_log_file_path.clear();
+        common_log_set_file(log, nullptr);
     } catch (...) {
         // the file stays open; nothing else to do in a teardown
     }
@@ -1341,7 +1359,7 @@ std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params 
         std::lock_guard<std::recursive_mutex> registry(jllama::rpc::registry_mutex());
         std::lock_guard<std::mutex> lk(g_common_log_mutex);
         log_scope.begin_locked();
-        log_scope.name_parts(log_parts_named(argv, path));
+        log_scope.name_parts(log_parts_named(argv));
         const record_log_state_on_exit record{log_scope};
         {
             const jllama::c_numeric_locale numbers;
@@ -1362,8 +1380,8 @@ std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params 
         if (refusal.empty()) {
             refusal = log_file_refusal(path);
         }
-        log_file.owner =
-            open_log_file_locked(refusal.empty() ? path : std::nullopt, has_long_option(argv, "--log-disable"));
+        log_file.owner = open_log_file_locked(refusal.empty() ? path : std::nullopt,
+                                              has_long_option(argv, "--log-disable"), log_scope);
     }
     if (!refusal.empty()) {
         throw std::runtime_error(refusal);
@@ -1434,7 +1452,7 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
         std::lock_guard<std::recursive_mutex> registry(jllama::rpc::registry_mutex());
         std::lock_guard<std::mutex> log_lock(g_common_log_mutex);
         log_scope.begin_locked();
-        log_scope.name_parts(log_parts_named(rpc_argv, log_file_path));
+        log_scope.name_parts(log_parts_named(rpc_argv));
         const record_log_state_on_exit record{log_scope};
         {
             const jllama::c_numeric_locale numbers;
@@ -1462,7 +1480,7 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
             refusal = log_file_refusal(log_file_path);
         }
         log_file.owner = open_log_file_locked(refusal.empty() ? log_file_path : std::nullopt,
-                                              has_long_option(rpc_argv, "--log-disable"));
+                                              has_long_option(rpc_argv, "--log-disable"), log_scope);
     }
     if (!refusal.empty()) {
         throw std::runtime_error(refusal);

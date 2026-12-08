@@ -1703,7 +1703,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   be opened refuses the load by its name. Every load naming a log file holds it and the last one to go closes it,
   so a load or server start that fails after its parse (a missing model, a taken port) leaves the file open for the
   models still writing it; one that named another file, or none, and failed gives the old file back, reopened for
-  appending.
+  appending -- also when a second pending load named the same new file and failed after it, and to holders that
+  hold it again (freeing them closes it). A load or server start that succeeded keeps what it took over. A load
+  that only joins the file already open no longer counts as setting the log's running state, so a failed load's
+  `--log-disable` is put back even when such a load succeeded meanwhile, and `LLAMA_ARG_NO_LOG_JSONL`,
+  `LLAMA_ARG_NO_LOG_PREFIX` and `LLAMA_ARG_NO_LOG_TIMESTAMPS` count like their positive spellings.
 - **`--help`, `--version`, `--list-devices`, `--cache-list` and `--completion-bash` in an argv no longer end the JVM**: llama.cpp's
   parse prints and calls `exit(0)` for them, so one of them in the raw argv of `jllama_model_load`,
   `FfmLlamaModel.load(String[])` or a `NativeServer` (classic or attached) ended the host with status 0. The load and

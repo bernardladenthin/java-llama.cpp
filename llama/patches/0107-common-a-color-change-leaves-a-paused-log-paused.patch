@@ -18,10 +18,13 @@ Guard: CApiLogFile.AFailedLoadOrStartLeavesTheLogAsItWasAndColorsKeepItDisabled 
 stdout and stderr captured: a load with --log-disable --log-colors off prints nothing afterwards -- the log
 printed again before --; a refused load, server start and attach with --log-disable or --log-jsonl, and a load
 that fails after its parse, leave the log printing plain lines with the prefix and timestamps it had, which the
-engine restores with these getters).
+engine restores with these getters) and CApiLogFile.AFailedLoadThatNamedAnotherLogFileGivesTheFileBack and
+CApiLogFile.AFailedTakeoverWhoseFileAnotherLoadJoinedGivesTheFileBack for common_log_set_file_append (the file
+given back keeps what the models wrote into it before the takeover: "the file was emptied" with "w").
 
-Drop-check on every bump: read set_colors in common/log.cpp -- once it resumes only a worker that ran,
-and common_log has getters for its running state, prefix and timestamps, drop the patch.
+Drop-check on every bump: read set_colors and set_file in common/log.cpp -- once set_colors resumes only a
+worker that ran, common_log has getters for its running state, prefix and timestamps, and a file can be
+opened for appending, drop the patch (and call upstream's append form in release_log_file).
 
 diff --git a/common/log.h b/common/log.h
 --- a/common/log.h

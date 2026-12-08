@@ -26371,9 +26371,27 @@ TEST(CApiLogFile, AFailedLoadThatNamedAnotherLogFileGivesTheFileBack) {
         still_writes_a("a server start that failed after its parse and named another file");
     }
 #endif
-    // a load that succeeds keeps what it took over, and its free closes the file
+    // the holders of a file given back hold it again: freeing them closes it (the give-back left the failed load's
+    // holder on it, and the file stayed open for every later line of the process -- the review of dc101fb4)
+    {
+        jllama_model *keeper = load_tiny(model, {"--log-file", b.string()});
+        ASSERT_NE(keeper, nullptr) << jllama_last_error();
+        EXPECT_EQ(load_tiny(missing, {"--log-file", a.string()}), nullptr);
+        jllama_model_free(keeper);
+        const auto b_closed = drained_size(b);
+        jllama_model *plain = load_tiny(model, {});
+        ASSERT_NE(plain, nullptr) << jllama_last_error();
+        EXPECT_FALSE(greedy_answer(plain).empty());
+        jllama_model_free(plain);
+        EXPECT_EQ(drained_size(b), b_closed) << "the file given back stayed open after its holders were freed";
+        jllama_model_free(owner);
+        owner = load_tiny(model, {"--log-file", a.string()});
+        ASSERT_NE(owner, nullptr) << jllama_last_error();
+    }
+    // a load that succeeds keeps what it took over, and its free closes the file: the old file is not given back
     jllama_model *taker = load_tiny(model, {"--log-file", b.string()});
     ASSERT_NE(taker, nullptr) << jllama_last_error();
+    const auto a_taken = drained_size(a);
     jllama_model_free(taker);
     const auto b_closed = drained_size(b);
     jllama_model *plain = load_tiny(model, {});
@@ -26381,6 +26399,50 @@ TEST(CApiLogFile, AFailedLoadThatNamedAnotherLogFileGivesTheFileBack) {
     EXPECT_FALSE(greedy_answer(plain).empty());
     jllama_model_free(plain);
     EXPECT_EQ(drained_size(b), b_closed) << "the file a freed model took over stayed open for the old holders";
+    EXPECT_EQ(drained_size(a), a_taken) << "a load that succeeded gave the file it took over back when it was freed";
+#ifdef JLLAMA_HAS_NATIVE_SERVER
+    {
+        // the same for a server that listens: what its start took over stays taken
+        jllama_model_free(owner);
+        owner = load_tiny(model, {"--log-file", a.string()});
+        ASSERT_NE(owner, nullptr) << jllama_last_error();
+        const std::filesystem::path models_dir =
+            jllama_test::test_temp_directory() /
+            ("jllama-log-give-back-models-" + std::to_string(std::random_device{}()));
+        std::filesystem::create_directories(models_dir, ec);
+        const std::string models_name = models_dir.string();
+        const std::string b_name = b.string();
+        const char *argv[] = {"jllama",     "--models-dir", models_name.c_str(),
+                              "--log-file", b_name.c_str(), "--host",
+                              "127.0.0.1",  "--port",       "0"};
+        jllama_server *server = nullptr;
+        ASSERT_EQ(jllama_server_start(9, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
+        auto a_served = drained_size(a);
+        EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK);
+        jllama_model *after = load_tiny(model, {});
+        ASSERT_NE(after, nullptr) << jllama_last_error();
+        EXPECT_FALSE(greedy_answer(after).empty());
+        EXPECT_EQ(drained_size(a), a_served)
+            << "a server that listened gave the file it took over back when it stopped";
+        // and an attached one (to the model loaded after it, which holds no file)
+        jllama_model_free(owner);
+        owner = load_tiny(model, {"--log-file", a.string()});
+        ASSERT_NE(owner, nullptr) << jllama_last_error();
+        const char *attach_argv[] = {"jllama", "--log-file", b_name.c_str(), "--host", "127.0.0.1", "--port", "0"};
+        ASSERT_EQ(jllama_server_start_attached(after, 7, attach_argv, &server), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        a_served = drained_size(a);
+        EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK);
+        jllama_model_free(after);
+        jllama_model *last = load_tiny(model, {});
+        ASSERT_NE(last, nullptr) << jllama_last_error();
+        EXPECT_FALSE(greedy_answer(last).empty());
+        jllama_model_free(last);
+        EXPECT_EQ(drained_size(a), a_served)
+            << "an attached server that listened gave the file it took over back when it stopped";
+        std::filesystem::remove_all(models_dir, ec);
+    }
+#endif
     jllama_model_free(owner);
     std::filesystem::remove(a, ec);
     std::filesystem::remove(b, ec);
@@ -30532,19 +30594,34 @@ struct held_load {
             status = jllama_model_load(static_cast<int>(argv.size()), argv.data(), &held_load::hold, this, &model);
         });
     }
-    void wait_parsed() {
+    // false when the load did not reach its progress callback within a minute (it returned before it, or hangs):
+    // the caller fails instead of waiting for ever
+    bool wait_parsed() {
         std::unique_lock<std::mutex> lock(mutex);
-        cv.wait(lock, [this] { return parsed; });
+        return cv.wait_for(lock, std::chrono::seconds(60), [this] { return parsed; });
     }
-    void fail() {
+    void release() {
         {
             std::lock_guard<std::mutex> lock(mutex);
             released = true;
         }
         cv.notify_all();
-        thread.join();
+        if (thread.joinable()) {
+            thread.join();
+        }
+    }
+    void fail() {
+        release();
         EXPECT_EQ(status, JLLAMA_STATUS_ERROR);
         EXPECT_EQ(model, nullptr);
+    }
+    // an ASSERT that leaves the test with the load still held: released and joined, not std::terminate on a
+    // joinable thread (which lost the failure's message in a death-test child)
+    ~held_load() {
+        release();
+        if (model != nullptr) {
+            jllama_model_free(model);
+        }
     }
 };
 
@@ -30558,7 +30635,7 @@ void a_failed_load_undoes_only_what_it_set_and_nobody_set_since() {
     {
         held_load failing;
         failing.start(path, {"-lv", "1", "--log-disable"});
-        failing.wait_parsed();
+        ASSERT_TRUE(failing.wait_parsed()) << jllama_last_error();
         jllama_model *later = load_tiny(path, {"-lv", "1", "--log-disable"});
         ASSERT_NE(later, nullptr) << jllama_last_error();
         failing.fail();
@@ -30572,14 +30649,52 @@ void a_failed_load_undoes_only_what_it_set_and_nobody_set_since() {
     {
         held_load first;
         first.start(path, {"-lv", "1"});
-        first.wait_parsed();
+        ASSERT_TRUE(first.wait_parsed());
         held_load second;
         second.start(path, {"-lv", "2"});
-        second.wait_parsed();
+        ASSERT_TRUE(second.wait_parsed());
         first.fail();
         second.fail();
         EXPECT_EQ(common_log_get_verbosity_thold(), verbosity) << "two failed loads left the threshold one of them set";
         common_log_set_verbosity_thold(verbosity);
+    }
+    // a load that only joins the log file already open resumes nothing and sets no part of the log: a failed load's
+    // --log-disable stays that load's, which puts the log back on (the joiner claimed the running state, and the
+    // pause outlived the only load that asked for it -- the review of dc101fb4)
+    {
+        const std::filesystem::path file = jllama_test::test_temp_directory() /
+                                           ("jllama-log-joined-" + std::to_string(std::random_device{}()) + ".log");
+        held_load failing;
+        failing.start(path, {"--log-disable", "--log-file", file.string()});
+        ASSERT_TRUE(failing.wait_parsed()) << jllama_last_error();
+        jllama_model *joined = load_tiny(path, {"--log-file", file.string()});
+        ASSERT_NE(joined, nullptr) << jllama_last_error();
+        failing.fail();
+        EXPECT_TRUE(common_log_get_running(log))
+            << "a load that joined the log file took a failed load's --log-disable over";
+        jllama_model_free(joined);
+        common_log_resume(log);
+        std::error_code ec;
+        std::filesystem::remove(file, ec);
+    }
+    // LLAMA_ARG_NO_LOG_JSONL is read by the parse as LLAMA_ARG_LOG_JSONL=0: a load whose environment says it sets the
+    // part as the other spelling does, and a failed load does not undo it (the review of dc101fb4)
+    {
+        jllama_model *jsonl = load_tiny(path, {"--log-jsonl"}); // the argv over the variable: JSONL on
+        ASSERT_NE(jsonl, nullptr) << jllama_last_error();
+        ASSERT_EQ(setenv("LLAMA_ARG_NO_LOG_JSONL", "1", 1), 0);
+        held_load failing;
+        failing.start(path, {});
+        const bool parsed = failing.wait_parsed();
+        jllama_model *later = parsed ? load_tiny(path, {}) : nullptr;
+        unsetenv("LLAMA_ARG_NO_LOG_JSONL");
+        ASSERT_TRUE(parsed);
+        ASSERT_NE(later, nullptr) << jllama_last_error();
+        failing.fail();
+        EXPECT_FALSE(common_log_get_jsonl()) << "a failed load undid a later load's LLAMA_ARG_NO_LOG_JSONL";
+        jllama_model_free(later);
+        jllama_model_free(jsonl);
+        common_log_set_jsonl(false);
     }
     // a change made after a load began and before its parse (the load waits for a file option here) is not the
     // load's: a load that fails afterwards leaves it
@@ -30598,14 +30713,26 @@ void a_failed_load_undoes_only_what_it_set_and_nobody_set_since() {
             jllama_model *model = nullptr;
             status = jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model);
         });
+        // writes the FIFO and joins the waiting load -- also when an ASSERT leaves the block first (a joinable
+        // thread ended the child with std::terminate and lost the failure's message)
+        struct write_fifo_and_join {
+            std::thread &waiting;
+            const std::filesystem::path &fifo;
+            void operator()() {
+                if (waiting.joinable()) {
+                    {
+                        std::ofstream writer(fifo);
+                        writer << "root ::= \"a\"\n";
+                    }
+                    waiting.join();
+                }
+            }
+            ~write_fifo_and_join() { (*this)(); }
+        } write_fifo{waiting, fifo};
         std::this_thread::sleep_for(std::chrono::milliseconds(300)); // the load waits for the FIFO's writer
         jllama_model *quiet = load_tiny(path, {"--log-disable"});
         ASSERT_NE(quiet, nullptr) << jllama_last_error();
-        {
-            std::ofstream writer(fifo);
-            writer << "root ::= \"a\"\n";
-        }
-        waiting.join();
+        write_fifo();
         EXPECT_EQ(status, JLLAMA_STATUS_ERROR);
         EXPECT_FALSE(common_log_get_running(log)) << "a failed load undid a --log-disable made before its parse";
         jllama_model_free(quiet);
@@ -30625,6 +30752,47 @@ TEST(CApiLogFile, AFailedLoadUndoesOnlyWhatItSetAndNobodySetSince) {
     // before the failed load's parse counted as its own (the review of 50dd3f41). In a process of its own: it
     // changes the log of the process.
     in_a_process_of_its_own(&a_failed_load_undoes_only_what_it_set_and_nobody_set_since);
+}
+
+TEST(CApiLogFile, AFailedTakeoverWhoseFileAnotherLoadJoinedGivesTheFileBack) {
+    // A load that names another log file takes the log over, and gives the old file back when it fails. A second
+    // load naming the same new file joins it while the first is pending; when the first failed before the second,
+    // the record of the old file was dropped, and when the second failed too it closed the new file: the model
+    // writing the old one had no file for the rest of its life (the review of dc101fb4). Either order gives it back.
+    const std::string model = write_tiny_llama_gguf("jllama-c-api-log-joined-takeover");
+    ASSERT_FALSE(model.empty());
+    const auto a = log_file_path("jllama-c-api-log-joined-takeover-a");
+    const auto b = log_file_path("jllama-c-api-log-joined-takeover-b");
+    std::error_code ec;
+    std::filesystem::remove(a, ec);
+    std::filesystem::remove(b, ec);
+    jllama_model *owner = load_tiny(model, {"--log-file", a.string()});
+    ASSERT_NE(owner, nullptr) << jllama_last_error();
+    for (const bool taker_fails_first : {true, false}) {
+        SCOPED_TRACE(taker_fails_first ? "the taker fails first" : "the joiner fails first");
+        held_load taker;
+        taker.start(model, {"--log-file", b.string()});
+        ASSERT_TRUE(taker.wait_parsed()) << jllama_last_error();
+        held_load joiner;
+        joiner.start(model, {"--log-file", b.string()});
+        ASSERT_TRUE(joiner.wait_parsed()) << jllama_last_error();
+        if (taker_fails_first) {
+            taker.fail();
+            joiner.fail();
+        } else {
+            joiner.fail();
+            taker.fail();
+        }
+        const auto before = drained_size(a);
+        const auto b_before = drained_size(b);
+        EXPECT_FALSE(greedy_answer(owner).empty());
+        EXPECT_GT(drained_size(a), before) << "the model's file was not given back";
+        EXPECT_EQ(drained_size(b), b_before) << "the failed loads' file stayed open";
+    }
+    jllama_model_free(owner);
+    std::filesystem::remove(a, ec);
+    std::filesystem::remove(b, ec);
+    std::filesystem::remove(model, ec);
 }
 #endif
 
