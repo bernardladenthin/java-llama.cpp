@@ -5094,6 +5094,7 @@ std::vector<generated_architecture> generated_architectures() {
         {"inkling2", []() { return write_tiny_inkling2_gguf("jllama-c-api-every-tensor-inkling2"); }},
         {"deepseek2", spec(tiny_model_spec::deepseek2("jllama-c-api-every-tensor-deepseek2"))},
         {"grovemoe", spec(tiny_model_spec::grovemoe("jllama-c-api-every-tensor-grovemoe"))},
+        {"qwen1", spec(tiny_model_spec::qwen1("jllama-c-api-every-tensor-qwen1"))},
     };
 }
 
@@ -5291,7 +5292,7 @@ INSTANTIATE_TEST_SUITE_P(Architectures, CApiEveryTensor,
                                            sweep_case{"rwkv6"}, sweep_case{"mamba"}, sweep_case{"qwen3next"},
                                            sweep_case{"qwen35"}, sweep_case{"zaya1"}, sweep_case{"minicpm5_moe"},
                                            sweep_case{"ergo"}, sweep_case{"olmo2"}, sweep_case{"inkling2"},
-                                           sweep_case{"deepseek2"}, sweep_case{"grovemoe"}),
+                                           sweep_case{"deepseek2"}, sweep_case{"grovemoe"}, sweep_case{"qwen1"}),
                          sweep_case_name);
 
 std::string base64_of(const std::vector<uint8_t> &bytes); // defined with the audio tests below
@@ -5638,6 +5639,7 @@ TEST(CApiWeightScales, EveryDecoderOfTheGeneratorAppliesItsScales) {
     expect_weight_scales_applied(tiny_model_spec::apertus(128, "jllama-c-api-scales-apertus"));
     expect_weight_scales_applied(tiny_model_spec::ergo(8, "jllama-c-api-scales-ergo"));
     expect_weight_scales_applied(tiny_model_spec::deepseek2("jllama-c-api-scales-deepseek2"));
+    expect_weight_scales_applied(tiny_model_spec::qwen1("jllama-c-api-scales-qwen1"));
 }
 
 TEST(CApiWeightScales, AScaledModelWithAnMtpBlockLoadsWithoutMtpDrafting) {
@@ -6411,6 +6413,45 @@ TEST(CApiExaone, AnEpsilonUnderTheLayerNormKeyIsTheRmsNormsEpsilon) {
     };
     jllama_model *a = load_tiny(rms_key, {});
     ASSERT_NE(a, nullptr) << jllama_last_error();
+    const std::string answer = greedy_answer(a, 32);
+    const json probs = first_probs(a);
+    jllama_model_free(a);
+    jllama_model *b = load_tiny(layer_norm_key, {});
+    ASSERT_NE(b, nullptr) << jllama_last_error();
+    EXPECT_FALSE(answer.empty());
+    EXPECT_EQ(greedy_answer(b, 32), answer);
+    EXPECT_EQ(first_probs(b), probs);
+    jllama_model_free(b);
+    std::error_code ignored;
+    std::filesystem::remove(rms_key, ignored);
+    std::filesystem::remove(layer_norm_key, ignored);
+}
+
+TEST(CApiQwen1, AnEpsilonUnderTheLayerNormKeyIsTheRmsNormsEpsilon) {
+    // b12990 (#33693), the Qwen (v1) half of the EXAONE case above: a converted Qwen file with the RMS norm's
+    // epsilon under attention.layer_norm_epsilon did not load (the RMS key was required); llama.cpp reads it from
+    // there when the RMS key is missing. The two files differ only in the key, and answer alike.
+    tiny_model_spec spec = tiny_model_spec::qwen1("jllama-qwen1-rms-key");
+    const std::string rms_key = write_tiny_llama_gguf(spec);
+    spec.prefix = "jllama-qwen1-layer-norm-key";
+    spec.rms_eps_under_layer_norm_key = true;
+    const std::string layer_norm_key = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(rms_key.empty());
+    ASSERT_FALSE(layer_norm_key.empty());
+    jllama_model *a = load_tiny(rms_key, {});
+    ASSERT_NE(a, nullptr) << jllama_last_error();
+    Owned meta;
+    ASSERT_EQ(jllama_model_meta(a, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(json::parse(meta.str()).at("architecture").get<std::string>(), "qwen") << meta.str();
+    const auto first_probs = [](jllama_model *model) {
+        Owned completion;
+        const json request = {{"prompt", "Hello there"}, {"n_predict", 1}, {"n_probs", 8}, {"temperature", 0}};
+        if (jllama_completions(model, request.dump().c_str(), &completion.s) != JLLAMA_STATUS_OK) {
+            ADD_FAILURE() << jllama_last_error();
+            return json();
+        }
+        return json::parse(completion.str()).at("completion_probabilities").at(0).at("top_logprobs");
+    };
     const std::string answer = greedy_answer(a, 32);
     const json probs = first_probs(a);
     jllama_model_free(a);

@@ -10,6 +10,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **A generated Qwen (v1) for the C++ tests** (`tiny_model_spec::qwen1()`, `CApiQwen1`): its file with the RMS
+  norm's epsilon under the LayerNorm key loads and answers as the one with the RMS key (llama.cpp b12990), the half of
+  that change no test reached; every tensor read (`CApiEveryTensor`), its weight scales applied.
 - **A generated GroveMoE for the C++ tests** (`tiny_model_spec::grovemoe()`, `CApiGroveMoe`): its adjugate experts,
   whose input and routing weights llama.cpp b13067 fixed, are held by an equivalence with a model of plain experts, red
   against either half of the fix; a group size that does not divide the expert count is refused by name (TODO.md).

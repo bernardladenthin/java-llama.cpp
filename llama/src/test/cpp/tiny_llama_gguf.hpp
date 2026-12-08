@@ -391,6 +391,16 @@ struct tiny_model_spec {
         return spec;
     }
 
+    // Qwen (v1, arch "qwen"): the decoder with one QKV matrix and its bias, NeoX RoPE and a feed-forward whose
+    // matrices are n_ff / 2 wide, as its loader reads them; every head its own key and value head.
+    static tiny_model_spec qwen1(const std::string &prefix = "jllama-qwen1") {
+        tiny_model_spec spec;
+        spec.prefix = prefix;
+        spec.arch = "qwen";
+        spec.n_head_kv = spec.n_head;
+        return spec;
+    }
+
     // OLMo 2: no norm before the attention or the feed-forward, a norm after each (post_attention_norm,
     // post_ffw_norm, added to the residual), and norms on the queries and keys over their whole width
     // (n_head * head_dim, n_head_kv * head_dim) instead of per head.
@@ -636,6 +646,7 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     const bool olmo2 = spec.arch == "olmo2";
     const bool deepseek2 = spec.arch == "deepseek2";
     const bool grovemoe = spec.arch == "grovemoe";
+    const bool qwen1 = spec.arch == "qwen";
     // deepseek2's latent attention: the query's and the latent's low ranks, the nope part of a head's key and
     // its value width; the rope part is head_dim (rope.dimension_count, 8). Pairwise distinct, with nope == v as
     // in the real models (DeepSeek-V3: 1536, 512, 128, 64, 128), so that a size taken for another one fails the
@@ -1202,6 +1213,17 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
             matrix(to, p + "ffn_up.weight", {spec.n_embd, spec.n_ff});
             matrix(to, p + "ffn_down.weight", {spec.n_ff, spec.n_embd});
             add_random_tensor(to, ctx, rng, p + "post_ffw_norm.weight", {spec.n_embd}, 1.0f);
+            continue;
+        }
+        if (qwen1) { // Qwen (v1): one QKV matrix with a bias, a feed-forward of n_ff / 2 (the loader's halves)
+            add_random_tensor(to, ctx, rng, p + "attn_norm.weight", {spec.n_embd}, 1.0f);
+            matrix(to, p + "attn_qkv.weight", {spec.n_embd, 3 * spec.n_embd});
+            add_random_tensor(to, ctx, rng, p + "attn_qkv.bias", {3 * spec.n_embd}, 0.1f);
+            matrix(to, p + "attn_output.weight", {spec.n_embd, spec.n_embd});
+            add_random_tensor(to, ctx, rng, p + "ffn_norm.weight", {spec.n_embd}, 1.0f);
+            matrix(to, p + "ffn_gate.weight", {spec.n_embd, spec.n_ff / 2});
+            matrix(to, p + "ffn_up.weight", {spec.n_embd, spec.n_ff / 2});
+            matrix(to, p + "ffn_down.weight", {spec.n_ff / 2, spec.n_embd});
             continue;
         }
         if (olmo2) {
