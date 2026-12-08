@@ -601,6 +601,30 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13085** (from b13068, 17 upstream commits; pinned by commit). A router's instance that downloads
+  its model while it loads reports the download to its router, which passes `download_progress`,
+  `download_finished` and a failed download on over `/models/sse` (b13084, #33835; `patches/0046`, `0075` and
+  `0079` were refreshed around the changed block, their `+` lines unchanged). Jinja writes a float as
+  Python's `str()` does (b13072, #33820: `5e-07` and `40.6892494`, where it wrote `0.0` and `40.689249`). The
+  scheduler places an in-place op on a backend that can write its tensor (b13074, #33716), an asynchronous RPC
+  read of no bytes sends no command (b13079, #33709: the process ended at the next command), and the graph
+  allocator computes an op over a reshaped parent in the parent's place (b13083, #34030). Each has a test that
+  is red with the change reverted.
+- **llama.cpp b13068** (from b13041, 27 upstream commits; pinned by commit). No source change of this project.
+  An object's properties next to a `oneOf` / `anyOf` of required keys stay in the grammar (b13043, #33927),
+  Qwen3-Coder's parser no longer lets an empty string argument swallow the next one (b13044, #33772),
+  cpp-httplib 0.70.0 reads response header lines longer than 8 KB (b13055), a prompt whose text exceeds an
+  `int32` is refused by name instead of answered with NUL bytes (b13059, #33802), a Cohere2 GGUF with its own
+  `output.weight` loads and takes it as the head (b13065, #33896), and Jinja's `eq` / `ne` / `selectattr` /
+  `unique` compare none, undefined, arrays and objects (b13066, #33884); each has a test that is red with the
+  change reverted. GroveMoE's adjugate experts (b13067) and the MoE cache's pinned experts are recorded in
+  `TODO.md` as untested.
+- **llama.cpp b13041** (from b13019, 22 upstream commits; pinned by commit). Upstream converts Anthropic's named
+  tool to the named function itself (b13040, #33931), so `patches/0048` keeps only `{"type":"none"}` and
+  `disable_parallel_tool_use` of the Messages route. The server looks for a request's media marker in the
+  whole rendered prompt (b13041, #33933): a template whose `replace()`, `join()` or `split()` over the content
+  drops the media mark keeps its image, on the chat and the raw path (refused before, "number of media markers
+  in the prompt (0) does not match number of media files (1)"); `patches/0054`'s header hunk was refreshed.
 - **llama.cpp b13019** (from b13016, three upstream commits; pinned by commit). Q5_K's repacked gemv has
   an SVE kernel for a 256-bit vector length with i8mm (b13018, #31736: a Graviton3, i.e. a Neoverse V1),
   which the `armv8.6_1` CPU module of the Linux aarch64 library jar compiles and other vector lengths

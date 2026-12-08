@@ -1368,8 +1368,8 @@ CLAUDE.md, "Linux s390x".
 - **Interactive agent:** real console/terminal behaviour needs a person at a terminal; model-backed
   headless integration coverage does not replace that check.
 - **Test gaps the review of 2026-11-19 named and that no hermetic test reaches yet** (the others got
-  tests in the same round): lfm3-d1 decision packing (b12525, #32553; the generator would need the
-  LFM3 backbone non-causal with `lfm3.decision.type = lfm3-d1`), video beyond the llava projector
+  tests in the same round; lfm3-d1 decision packing has one since 2026-12-08,
+  `CApiSystemOne.AnLfm3D1SetKeepsItsQuestionsApartInTheMask`): video beyond the llava projector
   (LFM3-Omni's soundtrack through `jllama_video_decoder.read_audio`, the LFM3 and Qwen3-VL video
   templates; needs their vision towers). The PIT gate leaves
   the `server` package and the `json` stream parsers out (`llama/pom.xml`).

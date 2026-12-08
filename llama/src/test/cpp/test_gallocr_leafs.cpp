@@ -155,7 +155,7 @@ TEST(GallocrLeafOrder, TwoLeafsOfTheSameSizeThatSwapPlacesAreAllocatedAgain) {
     ggml_backend_free(backend);
 }
 
-// Since b13085 (upstream #34030) the allocator computes an op that reads a reshaped parent in the
+// Since b13083 (upstream #34030) the allocator computes an op that reads a reshaped parent in the
 // parent's place, as it does for the parent itself: the branch for a view parent had been dead since
 // addresses are assigned lazily (the ownership check asked about the view, which is never allocated).
 // The reuse is right only for a view at offset 0 that is the parent's only consumer, so the next two

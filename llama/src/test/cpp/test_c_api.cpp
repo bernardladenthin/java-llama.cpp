@@ -2567,7 +2567,7 @@ TEST(CApiTemplate, EqAndNeTestsCompareNoneUndefinedArraysAndObjects) {
 }
 
 TEST(CApiTemplate, AFloatIsWrittenAsPythonsStrWrites) {
-    // Jinja of b13085 (#33820): {{ x }} and ~ wrote a float with six decimals, trailing zeros cut, so a
+    // Jinja of b13072 (#33820): {{ x }} and ~ wrote a float with six decimals, trailing zeros cut, so a
     // default of 5e-07 in a tool's parameters reached the prompt as 0.0 and 40.6892494 as 40.689249;
     // |string wrote it as Python's str() already. The floats come from the tools of the request and from
     // chat_template_kwargs, the two ways a float of the request reaches a template.
@@ -11634,7 +11634,7 @@ TEST(CApiSystemOne, AnLfm2D1OmniDecisionTakesAnImage) {
 }
 
 TEST(CApiSystemOne, AnLfm3D1SetKeepsItsQuestionsApartInTheMask) {
-    // b12525 (#32553): lfm3-d1 packs up to 16 questions of a request into one pass -- the head and the state
+    // b12523 (#32553): lfm3-d1 packs up to 16 questions of a request into one pass -- the head and the state
     // once, then each question's span -- and gives every span a scope of its own, which the attention mask keeps
     // apart (llama_batch_ext_set_attn_scope): a question sees the shared head and state and itself, no other
     // question. The generator's lfm3-d1 model ends with a full-attention layer without causal masking, where every
@@ -11646,14 +11646,21 @@ TEST(CApiSystemOne, AnLfm3D1SetKeepsItsQuestionsApartInTheMask) {
     ASSERT_FALSE(path.empty());
     jllama_model *model = load_tiny(path, {"-c", "1024"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
+    const json criteria = {{"yes", nullptr}, {"no", nullptr}};
+    const json first_question = {
+        {"type", "choice"}, {"instructions", "Does the customer want a refund?"}, {"criteria", criteria}};
+    const auto ask_questions = [&](const json &questions) {
+        const json request = {{"state", "The order arrived broken and late."}, {"questions", questions}};
+        Owned response;
+        EXPECT_EQ(jllama_systemone(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        return response.s != nullptr ? json::parse(response.str()) : json();
+    };
     const auto ask = [&](const std::string &second) {
-        const json criteria = {{"yes", nullptr}, {"no", nullptr}};
-        const json request = {
-            {"state", "The order arrived broken and late."},
-            {"questions",
-             {{"first",
-               {{"type", "choice"}, {"instructions", "Does the customer want a refund?"}, {"criteria", criteria}}},
-              {"second", {{"type", "choice"}, {"instructions", second}, {"criteria", criteria}}}}}};
+        const json request = {{"state", "The order arrived broken and late."},
+                              {"questions",
+                               {{"first", first_question},
+                                {"second", {{"type", "choice"}, {"instructions", second}, {"criteria", criteria}}}}}};
         Owned response;
         EXPECT_EQ(jllama_systemone(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
             << jllama_last_error();
@@ -11678,6 +11685,23 @@ TEST(CApiSystemOne, AnLfm3D1SetKeepsItsQuestionsApartInTheMask) {
         moved = std::max(moved, std::fabs(option.value().get<double>() - second_s.at(option.key()).get<double>()));
     }
     EXPECT_GT(moved, 1e-6) << "the second question's text did not reach the model";
+    // Packed: the head and the state are evaluated once for both questions, so the set costs fewer input tokens
+    // than the two questions asked alone; and the first question, asked alone, gets the answer it gets in the set
+    // (its span follows the state at the same positions either way; another batch shape, so within rounding).
+    const json alone_first = ask_questions({{"first", first_question}});
+    const json alone_second = ask_questions(
+        {{"second", {{"type", "choice"}, {"instructions", "Is the customer angry?"}, {"criteria", criteria}}}});
+    ASSERT_TRUE(alone_first.contains("usage")) << alone_first.dump();
+    ASSERT_TRUE(alone_second.contains("usage")) << alone_second.dump();
+    EXPECT_LT(angry.at("usage").at("input_tokens").get<int>(),
+              alone_first.at("usage").at("input_tokens").get<int>() +
+                  alone_second.at("usage").at("input_tokens").get<int>())
+        << "the set was not packed: " << angry.dump() << " / " << alone_first.dump() << " / " << alone_second.dump();
+    for (const auto &option : first_a.items()) {
+        EXPECT_NEAR(option.value().get<double>(),
+                    alone_first.at("answers").at("first").at("probabilities").at(option.key()).get<double>(), 1e-3)
+            << "the first question answers otherwise alone: " << angry.dump() << " / " << alone_first.dump();
+    }
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
@@ -28714,6 +28738,16 @@ static void a_router_relays_the_download_of_an_instance() {
     }
     const scoped_env hf_home("HF_HOME", cache.string().c_str());
     const scoped_env llama_cache("LLAMA_CACHE", cache.string().c_str());
+#ifdef JLLAMA_TEST_ASAN
+    // As in the test above: the instance workers are sanitized builds too, and their reports go to files the test
+    // reads at its end (the failing instance's exit code alone says nothing about a leak).
+    const std::filesystem::path worker_reports = fresh_dir("jllama-c-api-router-instance-download-asan");
+    const char *inherited_options = std::getenv("ASAN_OPTIONS");
+    const std::string asan_options = std::string(inherited_options != nullptr ? inherited_options : "") +
+                                     (inherited_options != nullptr && *inherited_options != '\0' ? ":" : "") +
+                                     "log_path=" + (worker_reports / "worker").string();
+    const scoped_env asan("ASAN_OPTIONS", asan_options.c_str());
+#endif
     const char *worker[] = {JLLAMA_SERVER_MAIN};
     ASSERT_EQ(jllama_server_set_worker_argv(1, worker), JLLAMA_STATUS_OK) << jllama_last_error();
     struct ResetWorker {
@@ -28789,10 +28823,22 @@ static void a_router_relays_the_download_of_an_instance() {
             EXPECT_EQ(m.at("status").value("exit_code", 0), 1) << m.dump();
         }
     }
+#ifdef JLLAMA_TEST_ASAN
+    held.release();
+    jllama_server_stop(server); // waits for the workers, so every report is written
+    server = nullptr;
+    for (const auto &entry : std::filesystem::directory_iterator(worker_reports)) {
+        std::ifstream in(entry.path(), std::ios::binary);
+        ADD_FAILURE() << "a worker's sanitizer report " << entry.path().filename().string() << ":\n"
+                      << std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    std::error_code removed;
+    std::filesystem::remove_all(worker_reports, removed);
+#endif
 }
 
 TEST(CApiServer, ARouterPassesOnTheDownloadOfAnInstanceOverModelsSse) {
-    // b13085 (upstream #33835): a router child in the instance role that downloads its file while it loads (a
+    // b13084 (upstream #33835): a router child in the instance role that downloads its file while it loads (a
     // model of a preset that is not in the cache, a draft it fetches) reported nothing to the router, so a client
     // of the router's /models/sse saw no progress and no end of the download, and a failed download only as the
     // instance ending. The instance relays its progress and result now. The worker is jllama_server_main.

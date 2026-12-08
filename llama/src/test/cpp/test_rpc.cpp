@@ -373,7 +373,7 @@ TEST(RpcLoopback, ServerComputesTheSameResultAsTheLocalCpu) {
     }
 }
 
-// b13085 (upstream #33709): an asynchronous read of zero bytes (a split input without rows, its destination
+// b13079 (upstream #33709): an asynchronous read of zero bytes (a split input without rows, its destination
 // null) went to the server as a command without an answer, and the server answered it all the same: the next
 // command with an answer read that one's header and ended the process. A read of no bytes sends nothing now.
 TEST(RpcLoopback, AnAsynchronousReadOfNoBytesLeavesNoAnswerOnTheConnection) {
@@ -400,7 +400,7 @@ TEST(RpcLoopback, AnAsynchronousReadOfNoBytesLeavesNoAnswerOnTheConnection) {
     ggml_backend_free(rpc);
 }
 
-// b13085 (upstream #33716): the scheduler placed an in-place op by its sources, so an add into a tensor of the
+// b13074 (upstream #33716): the scheduler placed an in-place op by its sources, so an add into a tensor of the
 // CPU buffer whose other source lives on the RPC device ran on the RPC backend, which cannot write the CPU's
 // buffer -- the result never reached the tensor it was computed into. The op is placed on a backend that can
 // write its view source now.

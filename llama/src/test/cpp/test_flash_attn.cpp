@@ -2,14 +2,16 @@
 //
 // SPDX-License-Identifier: MIT
 //
-// The CPU's flash attention accumulates V in F32 (b12309, upstream #29810; TODO.md, "The F32 accumulation"). It
-// sums the values of every key, weighted by exp(score - max), before it divides by the sum of the weights, and an
-// F16 accumulator overflowed once that sum passed 65504: an F16 V cache of large activations gave inf. Here every
-// key scores the same, so each value enters the sum with weight 1: sixteen values of 40000 sum to 640000, and the
-// output is their mean, 40000 -- an F16 accumulator gives inf. One query row (the kernel that walks the keys one
-// at a time, on 1 and 4 threads, which split the keys and combine partial sums) and 64 rows (the tiled kernel).
+// The CPU's flash attention accumulates V in F32 (b12309, upstream #29810). It sums the values of every key,
+// weighted by exp(score - max), before it divides by the sum of the weights, and an F16 accumulator overflowed
+// once that sum passed 65504: an F16 V cache of large activations gave inf. Here every key scores the same, so
+// each value enters the sum with weight 1: sixteen values of 40000 sum to 640000, and the output is their mean,
+// 40000 -- an F16 accumulator gives inf. One query row over 16 keys (the kernel that walks the keys one at a
+// time), one row over 512 keys (from 512 keys a single row takes use_split_kv_path: the keys are split between the
+// threads, one chunk on one thread, and the partial sums are combined) and 64 rows (the tiled kernel), each on 1
+// and 4 threads.
 // Coverage: the F16 accumulator is gone at this tag; the test is red with the accumulator rounded through F16
-// after every key.
+// after every key, and the 512-key rows with the combined partial sums rounded through F16.
 
 #include "ggml-cpu.h"
 #include "ggml.h"
@@ -24,6 +26,7 @@ namespace {
 
 struct fa_case {
     int64_t n_q;
+    int64_t n_kv;
     int n_threads;
 };
 
@@ -32,7 +35,7 @@ class FlashAttnAccumulation : public ::testing::TestWithParam<fa_case> {};
 TEST_P(FlashAttnAccumulation, ASumOfValuesBeyondF16IsAveragedRight) {
     const fa_case c = GetParam();
     const int64_t D = 64;
-    const int64_t n_kv = 16;
+    const int64_t n_kv = c.n_kv;
     const int64_t n_head = 2;
     const float value = 40000.0f;
     ggml_init_params ip = {32u * 1024 * 1024, nullptr, false};
@@ -70,9 +73,11 @@ TEST_P(FlashAttnAccumulation, ASumOfValuesBeyondF16IsAveragedRight) {
 }
 
 INSTANTIATE_TEST_SUITE_P(Rows, FlashAttnAccumulation,
-                         ::testing::Values(fa_case{1, 1}, fa_case{1, 4}, fa_case{64, 1}, fa_case{64, 4}),
+                         ::testing::Values(fa_case{1, 16, 1}, fa_case{1, 16, 4}, fa_case{1, 512, 1}, fa_case{1, 512, 4},
+                                           fa_case{64, 16, 1}, fa_case{64, 16, 4}),
                          [](const ::testing::TestParamInfo<fa_case> &info) {
-                             return "q" + std::to_string(info.param.n_q) + "_t" + std::to_string(info.param.n_threads);
+                             return "q" + std::to_string(info.param.n_q) + "_kv" + std::to_string(info.param.n_kv) +
+                                    "_t" + std::to_string(info.param.n_threads);
                          });
 
 } // namespace
