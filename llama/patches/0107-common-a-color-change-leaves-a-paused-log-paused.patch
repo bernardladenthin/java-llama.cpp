@@ -1,0 +1,95 @@
+common: a color change leaves a paused log paused, and a host can read the log's state
+
+common_log's set_colors pauses the worker and resumes it, whatever it was before, so --log-colors after
+--log-disable (or LLAMA_ARG_LOG_COLORS in a process whose log a load disabled) turned the log back on -- the
+same as patches/0040 fixed for the log file and the callback. set_colors resumes the worker now only when it
+ran before.
+
+And a host that reads an argv in a process whose log it shares needs to put the log back when it refuses the
+argv: the log options act on the process-wide common_log while the argv is read (--log-disable pauses it,
+--log-jsonl, --log-colors, --log-prefix, --log-timestamps, -v and -lv set it), so a refused load or server start
+of an embedding host left every later line of the process disabled or JSONL. Colors, JSONL and the verbosity
+threshold have getters upstream; common_log_get_running, common_log_get_prefix and common_log_get_timestamps
+add the rest.
+
+Guard: CApiLogFile.ARefusedParseLeavesTheLogAsItWasAndColorsKeepItDisabled (POSIX, a death-test child,
+stdout and stderr captured: a load with --log-disable --log-colors off prints nothing afterwards -- the log
+printed again before --; a refused load, server start and attach with --log-disable or --log-jsonl leave the
+log printing plain lines, which the engine restores with these getters).
+
+Drop-check on every bump: read set_colors in common/log.cpp -- once it resumes only a worker that ran,
+and common_log has getters for its running state, prefix and timestamps, drop the patch.
+
+diff --git a/common/log.h b/common/log.h
+--- a/common/log.h
++++ b/common/log.h
+@@ -95,6 +95,10 @@
+ void common_log_set_stdo      (struct common_log * log, bool enabled);      // whether to output to stdout/stderr
+ void common_log_set_colors    (struct common_log * log, log_colors colors); // not thread-safe
+ bool common_log_get_colors    (struct common_log * log);                    // whether colors are enabled
++// [jllama] the rest of what a host reads to put the log back as it was (a refused argv parse)
++bool common_log_get_running   (struct common_log * log);                    // whether the worker runs (not paused)
++bool common_log_get_prefix    (struct common_log * log);                    // whether a prefix is printed
++bool common_log_get_timestamps(struct common_log * log);                    // whether timestamps are printed
+ void common_log_set_prefix    (struct common_log * log, bool prefix);       // whether to output prefix to each log
+ void common_log_set_timestamps(struct common_log * log, bool timestamps);   // whether to output timestamps in the prefix
+ void common_log_flush         (struct common_log * log);                    // flush all pending log messages
+diff --git a/common/log.cpp b/common/log.cpp
+--- a/common/log.cpp
++++ b/common/log.cpp
+@@ -551,7 +551,25 @@
+         return colors;
+     }
+ 
++    // [jllama] read by a host that puts the log back as it was (a refused argv parse)
++    bool get_running() {
++        std::lock_guard<std::mutex> lock(mtx);
++        return running;
++    }
++
++    bool get_prefix() {
++        std::lock_guard<std::mutex> lock(mtx);
++        return prefix;
++    }
++
++    bool get_timestamps() {
++        std::lock_guard<std::mutex> lock(mtx);
++        return timestamps;
++    }
++
+     void set_colors(bool colors) {
++        // [jllama] a paused log stays paused: --log-colors after --log-disable turned the log back on
++        const bool was_running = get_running();
+         pause();
+ 
+         this->colors = colors && tty_enable_ansi();
+@@ -572,7 +590,9 @@
+             }
+         }
+ 
+-        resume();
++        if (was_running) {
++            resume();
++        }
+     }
+ 
+     void set_prefix(bool prefix) {
+@@ -675,6 +695,18 @@
+     return log->get_colors();
+ }
+ 
++bool common_log_get_running(struct common_log * log) {
++    return log->get_running();
++}
++
++bool common_log_get_prefix(struct common_log * log) {
++    return log->get_prefix();
++}
++
++bool common_log_get_timestamps(struct common_log * log) {
++    return log->get_timestamps();
++}
++
+ void common_log_set_prefix(struct common_log * log, bool prefix) {
+     log->set_prefix(prefix);
+ }

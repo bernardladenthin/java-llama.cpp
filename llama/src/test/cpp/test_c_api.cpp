@@ -15709,6 +15709,68 @@ TEST_F(CApiLfm3Audio, LiveTranscriptionHearsTheStreamedAudioAndCompletesTheItem)
     EXPECT_EQ(completed.at("transcript").get<std::string>(), deltas) << completed.dump();
     ws.close();
 }
+namespace {
+
+void a_live_transcription_on_a_small_batch() {
+    const std::string backbone = jllama_test::write_tiny_lfm3_gguf("jllama-lfm3-small-batch", true, true);
+    const std::string mmproj =
+        jllama_test::write_tiny_lfm3_mmproj_gguf("jllama-lfm3-small-batch-mmproj", -10.0f, true, 0.0f);
+    ASSERT_FALSE(backbone.empty());
+    ASSERT_FALSE(mmproj.empty());
+    jllama_model *model = load_tiny(backbone, {"--mmproj", mmproj, "-c", "1024", "-b", "8", "-ub", "8", "--seed", "5"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    {
+        AttachedServer attached(model);
+        ASSERT_NE(attached.server, nullptr);
+        httplib::ws::WebSocketClient ws("ws://127.0.0.1:" + std::to_string(attached.port) +
+                                        "/v1/realtime?intent=transcription");
+        ws.set_read_timeout(std::chrono::seconds(60));
+        ASSERT_TRUE(ws.connect());
+        std::string message;
+        ASSERT_EQ(ws.read(message), httplib::ws::ReadResult::Text);
+        std::string pcm;
+        for (int i = 0; i < 32000; ++i) {
+            const auto v = static_cast<int16_t>(16000.0f * std::sin(2.0f * 3.14159265f * 440.0f * i / 16000.0f));
+            append_pcm16_le(pcm, v);
+        }
+        ASSERT_TRUE(ws.send(json{{"type", "input_audio_buffer.append"},
+                                 {"audio", base64_of(std::vector<uint8_t>(pcm.begin(), pcm.end()))}}
+                                .dump()));
+        ASSERT_TRUE(ws.send(json{{"type", "input_audio_buffer.commit"}, {"final", true}}.dump()));
+        // the rows of each step go in over several steps, and the item is completed with the text of its deltas
+        std::string deltas;
+        json completed;
+        while (completed.is_null()) {
+            message.clear();
+            ASSERT_EQ(ws.read(message), httplib::ws::ReadResult::Text) << "deltas so far: " << deltas;
+            const json event = json::parse(message);
+            const std::string type = event.value("type", std::string());
+            ASSERT_NE(type, "error") << message;
+            if (type == "conversation.item.input_audio_transcription.delta") {
+                deltas += event.at("delta").get<std::string>();
+            } else if (type == "conversation.item.input_audio_transcription.completed") {
+                completed = event;
+            }
+        }
+        EXPECT_FALSE(deltas.empty()) << "the model answered the audio in text";
+        EXPECT_EQ(completed.at("transcript").get<std::string>(), deltas) << completed.dump();
+        ws.close();
+    }
+    EXPECT_FALSE(greedy_answer(model, 4).empty());
+    jllama_model_free(model);
+    std::remove(backbone.c_str());
+    std::remove(mmproj.c_str());
+}
+
+} // namespace
+
+TEST(CApiLfm3AudioSmallBatch, ALiveTranscriptionOnABatchSmallerThanAStepsRowsGoesOn) {
+    // patches/0108 (TODO.md, patches/0033): a step of LFM3's live transcription put its audio rows -- twelve and
+    // the markers around them -- into the server's one batch at once, which a model loaded with a batch of eight
+    // cannot hold: llama.cpp's assertion ended the process. In a process of its own, as it did.
+    in_a_process_of_its_own(&a_live_transcription_on_a_small_batch);
+}
+
 TEST_F(CApiLfm3Audio, ALiveTranscriptionPromptGoesInBeforeTheAudio) {
     // a realtime session switched to the type "transcription" (session.update; ?intent=transcription
     // with an "asr" template takes the slot's own live transcription instead) builds its instruction
@@ -24740,6 +24802,30 @@ TEST(CApiTokenizers, ASentencePieceVocabularyWithBytePiecesSpellsOutWhatItHasNoP
     std::filesystem::remove(bytes_path, ec);
 }
 
+TEST(CApiTokenizers, AReasoningBudgetMessageOfTheLoadThatTheVocabularyCannotSpellFailsTheLoad) {
+    // TODO.md (the review of 2026-11-18): the chat paths put the load's --reasoning-budget-message into every
+    // request's body, where the completion schema tokenizes it, and a character the vocabulary cannot spell then
+    // failed every chat request with a thinking template as the request's fault (JLLAMA_STATUS_INVALID_REQUEST,
+    // 400). It is the load's: refused there, naming the option.
+    tiny_model_spec plain;
+    plain.prefix = "jllama-spm-budget-message";
+    plain.tokenizer = tiny_model_spec::tokenizer_kind::SENTENCEPIECE;
+    const std::string path = write_tiny_llama_gguf(plain);
+    ASSERT_FALSE(path.empty());
+    const std::string e_acute = "\xC3\xA9";
+    EXPECT_EQ(load_tiny(path, {"--reasoning-budget-message", "caf" + e_acute}), nullptr);
+    EXPECT_NE(std::string(jllama_last_error()).find("--reasoning-budget-message"), std::string::npos)
+        << jllama_last_error();
+    EXPECT_NE(std::string(jllama_last_error()).find("has no token for, and the vocabulary has no byte tokens"),
+              std::string::npos)
+        << jllama_last_error();
+    // a message it can spell loads
+    jllama_model *model = load_tiny(path, {"--reasoning-budget-message", "cafe"});
+    EXPECT_NE(model, nullptr) << jllama_last_error();
+    jllama_model_free(model);
+    std::remove(path.c_str());
+}
+
 TEST(CApiTokenizers, AUnigramVocabularyTakesTheBestScoringPiecesAndEndsWithItsEos) {
     tiny_model_spec spec;
     spec.prefix = "jllama-unigram";
@@ -29900,6 +29986,108 @@ TEST(CApiLogFile, ClosingALogSinkLeavesADisabledLogDisabled) {
     std::filesystem::remove(captured, ec);
     std::filesystem::remove(log, ec);
     std::filesystem::remove(path, ec);
+}
+
+namespace {
+
+void a_refused_parse_leaves_the_log_as_it_was() {
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-log-refused-parse");
+    ASSERT_FALSE(path.empty());
+    jllama_set_log_callback(nullptr, nullptr);
+    const std::filesystem::path captured =
+        jllama_test::test_temp_directory() / "jllama-c-api-log-refused-parse-captured.txt";
+    // what a load without log options prints to stdout and stderr
+    const auto printed_by_a_load = [&]() {
+        std::fflush(stdout);
+        std::fflush(stderr);
+        const int fd = open(captured.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        if (fd < 0) {
+            return std::string("(no capture)");
+        }
+        const int saved_out = dup(1);
+        const int saved_err = dup(2);
+        dup2(fd, 1);
+        dup2(fd, 2);
+        jllama_model *model = load_tiny(path, {});
+        jllama_model_free(model);
+        common_log_flush(common_log_main()); // a running worker prints what it queued; a paused one nothing
+        std::fflush(stdout);
+        std::fflush(stderr);
+        dup2(saved_out, 1);
+        dup2(saved_err, 2);
+        close(saved_out);
+        close(saved_err);
+        close(fd);
+        std::ifstream in(captured);
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    const auto argv_of = [](const std::vector<std::string> &args, std::vector<const char *> &argv) {
+        argv.clear();
+        for (const auto &a : args) {
+            argv.push_back(a.c_str());
+        }
+    };
+    ASSERT_NE(printed_by_a_load().find("loading model"), std::string::npos) << "the capture saw no log line";
+
+    // a load whose parse is refused: --log-disable paused the log of the process for good
+    EXPECT_EQ(load_tiny(path, {"--log-disable", "--no-such-option"}), nullptr);
+    EXPECT_NE(printed_by_a_load().find("loading model"), std::string::npos) << "a refused load disabled the log";
+    // --log-jsonl of a refused load turned every later line into JSON
+    EXPECT_EQ(load_tiny(path, {"--log-jsonl", "--no-such-option"}), nullptr);
+    {
+        const std::string printed = printed_by_a_load();
+        EXPECT_NE(printed.find("loading model"), std::string::npos) << printed.substr(0, 400);
+        EXPECT_EQ(printed.find("{\""), std::string::npos)
+            << "a refused load left the log JSONL: " << printed.substr(0, 400);
+    }
+    // the embedded server's argv, refused before its worker starts
+    {
+        const std::vector<std::string> args = {"jllama", "--models-dir", jllama_test::test_temp_directory().string(),
+                                               "--log-disable", "--no-such-option"};
+        std::vector<const char *> argv;
+        argv_of(args, argv);
+        jllama_server *server = nullptr;
+        EXPECT_NE(jllama_server_start(static_cast<int>(argv.size()), argv.data(), &server), JLLAMA_STATUS_OK);
+        EXPECT_EQ(server, nullptr);
+        EXPECT_NE(printed_by_a_load().find("loading model"), std::string::npos)
+            << "a refused server start disabled the log";
+    }
+    // and an attached server's
+    {
+        jllama_model *model = load_tiny(path, {});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        const std::vector<std::string> args = {"jllama", "--log-disable", "--no-such-option"};
+        std::vector<const char *> argv;
+        argv_of(args, argv);
+        jllama_server *server = nullptr;
+        EXPECT_NE(jllama_server_start_attached(model, static_cast<int>(argv.size()), argv.data(), &server),
+                  JLLAMA_STATUS_OK);
+        EXPECT_EQ(server, nullptr);
+        jllama_model_free(model);
+        EXPECT_NE(printed_by_a_load().find("loading model"), std::string::npos) << "a refused attach disabled the log";
+    }
+
+    // a load that disables its log and sets its colors: the colors turned the log back on
+    jllama_model *quiet = load_tiny(path, {"--log-disable", "--log-colors", "off"});
+    ASSERT_NE(quiet, nullptr) << jllama_last_error();
+    jllama_model_free(quiet);
+    EXPECT_EQ(printed_by_a_load().find("loading model"), std::string::npos) << "--log-colors resumed a disabled log";
+    common_log_resume(common_log_main());
+    std::error_code ec;
+    std::filesystem::remove(captured, ec);
+    std::filesystem::remove(path, ec);
+}
+
+} // namespace
+
+TEST(CApiLogFile, ARefusedParseLeavesTheLogAsItWasAndColorsKeepItDisabled) {
+    // TODO.md, the review of 2026-11-18: the log options act on the process-wide common_log while the argv is
+    // read, so a parse that is refused afterwards had already paused the log (--log-disable), made it JSONL
+    // (--log-jsonl) -- for every later load, server and quantization of the process. And common_log's
+    // set_colors resumes the worker, so --log-colors turned a log --log-disable had paused back on
+    // (patches/0040 has the same for the log file and the callback). In a process of its own: it changes the log
+    // of the process.
+    in_a_process_of_its_own(&a_refused_parse_leaves_the_log_as_it_was);
 }
 #endif
 

@@ -817,6 +817,42 @@ struct parse_files_scope {
     parse_files_scope &operator=(const parse_files_scope &) = delete;
 };
 
+// What the log options of an argv change in the process-wide common_log while it is read: --log-disable pauses
+// the worker, --log-jsonl, --log-colors, --log-prefix, --log-timestamps, -v and -lv set it. Read before a parse
+// and put back when the load or start is refused, so that a refused argv leaves the log of the process as it was
+// (it left it disabled or JSONL for good, the review of 2026-11-18; patches/0107 for the getters). The log file
+// is the owner record's (open_log_file_locked, log_file_claim). Caller holds g_common_log_mutex.
+struct common_log_state {
+    bool running;
+    bool colors;
+    bool prefix;
+    bool timestamps;
+    bool jsonl;
+    int verbosity;
+
+    static common_log_state read() {
+        common_log *log = common_log_main();
+        return {common_log_get_running(log),    common_log_get_colors(log), common_log_get_prefix(log),
+                common_log_get_timestamps(log), common_log_get_jsonl(),     common_log_get_verbosity_thold()};
+    }
+
+    void restore() const {
+        common_log *log = common_log_main();
+        common_log_set_jsonl(jsonl);
+        common_log_set_verbosity_thold(verbosity);
+        common_log_set_prefix(log, prefix);
+        common_log_set_timestamps(log, timestamps);
+        if (common_log_get_colors(log) != colors) {
+            common_log_set_colors(log, colors ? LOG_COLORS_ENABLED : LOG_COLORS_DISABLED);
+        }
+        if (running) {
+            common_log_resume(log);
+        } else {
+            common_log_pause(log);
+        }
+    }
+};
+
 // Opens `path` as the log file (if any) and makes a new owner of the file now open; 0 when none was
 // opened. Caller holds g_common_log_mutex. `env_opened`: the parse just opened LLAMA_ARG_LOG_FILE's.
 // `disabled`: the argv has --log-disable, which the parse applied by pausing the log worker -- and
@@ -1084,6 +1120,7 @@ std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params 
         // the registry before the log lock (see load())
         std::lock_guard<std::recursive_mutex> registry(jllama::rpc::registry_mutex());
         std::lock_guard<std::mutex> lk(g_common_log_mutex);
+        const common_log_state log_before = common_log_state::read();
         {
             const jllama::c_numeric_locale numbers;
             const parse_files_scope read_files(files);
@@ -1105,6 +1142,9 @@ std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params 
         // a file the variable opened is this start's whatever happens; a refused start closes it
         log_file.owner = open_log_file_locked(refusal.empty() ? path : std::nullopt, env_is_set("LLAMA_ARG_LOG_FILE"),
                                               has_long_option(argv, "--log-disable"));
+        if (!refusal.empty()) {
+            log_before.restore();
+        }
     }
     if (!refusal.empty()) {
         throw std::runtime_error(refusal);
@@ -1171,6 +1211,7 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
         // holds that mutex (rpc::register_server, TODO R2).
         std::lock_guard<std::recursive_mutex> registry(jllama::rpc::registry_mutex());
         std::lock_guard<std::mutex> log_lock(g_common_log_mutex);
+        const common_log_state log_before = common_log_state::read();
         {
             const jllama::c_numeric_locale numbers;
             const parse_files_scope read_files(files);
@@ -1201,6 +1242,9 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
         log_file.owner =
             open_log_file_locked(refusal.empty() ? log_file_path : std::nullopt, env_is_set("LLAMA_ARG_LOG_FILE"),
                                  has_long_option(rpc_argv, "--log-disable"));
+        if (!refusal.empty()) {
+            log_before.restore();
+        }
     }
     if (!refusal.empty()) {
         throw std::runtime_error(refusal);
@@ -1362,6 +1406,18 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
     jctx->params = params;
 
     jctx->vocab = llama_model_get_vocab(llama_get_model(jctx->server.get_llama_context()));
+    // The load's --reasoning-budget-message: the chat paths put it into the body of every request with a
+    // thinking template, where the completion schema tokenizes it, so a character the vocabulary cannot spell
+    // failed each such request as the request's fault. It is the load's, refused here by the option's name.
+    if (!jctx->params.sampling.reasoning_budget_message.empty()) {
+        try {
+            static_cast<void>(naming_vocabulary_gaps([&]() {
+                return common_tokenize(jctx->vocab, jctx->params.sampling.reasoning_budget_message, false, true);
+            }));
+        } catch (const std::runtime_error &e) {
+            throw std::runtime_error(std::string("--reasoning-budget-message: ") + e.what());
+        }
+    }
     if (video_host != nullptr) {
         // the context of a slot: what one prompt may hold (the context is padded, and a slot is capped at
         // the training context)

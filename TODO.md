@@ -880,9 +880,11 @@ fix every site measured, [`docs/handover/local-agent-report-windows-non-ascii-pa
 
 **Left open by the review of 2026-11-18** (two review agents over the branch; the defects they
 found are fixed, these are what is left)
-- **A refused parse does not undo its log side effects.** `--log-disable` pauses the process-wide
-  log for good and `--log-colors` stays switched; `patches/0031` restores the parameters, not
-  `common_log`.
+- **Done 2026-12-08 (`patches/0107`): a refused parse did not undo its log side effects.** `--log-disable`
+  paused the process-wide log for good and `--log-jsonl` / `--log-colors` stayed switched (`patches/0031` restores
+  the parameters, not `common_log`); the engine puts the log back now, and `--log-colors` no longer resumes a
+  paused log (`CApiLogFile.ARefusedParseLeavesTheLogAsItWasAndColorsKeepItDisabled`). A load that fails after its
+  parse (a model file that does not load) keeps the log options it was given, as llama-server does.
 - **Keys of `/etc/llama.cpp/config.ini`** (`common_params_apply_system_config`, applied inside every
   parse): the log keys bypass the log-file owner record and the scan for `--log-disable`; an `rpc` key
   connects to its server inside the parse, under the log lock (the argv and `LLAMA_ARG_RPC` no longer
@@ -896,9 +898,11 @@ found are fixed, these are what is left)
   reach every `LlamaModel` load as llama-server takes them -- `-hf` replaces an explicit `-m`, and a
   `--model-url` downloads onto the `-m` file when no `.etag` matches. Upstream's semantics, the same
   as for every other `LLAMA_ARG_*` variable the parse reads; not changed, named in the README.
-- **A vocabulary gap in the server's own `--reasoning-budget-message`** is answered as
-  `JLLAMA_STATUS_INVALID_REQUEST` (the completion wrapper takes every error of the task's setup for
-  the request's).
+- **Done 2026-12-08: a vocabulary gap in the load's own `--reasoning-budget-message`** was answered as
+  `JLLAMA_STATUS_INVALID_REQUEST` on every chat request with a thinking template (the chat paths put the message
+  into the request's body); the load refuses it now by the option's name
+  (`CApiTokenizers.AReasoningBudgetMessageOfTheLoadThatTheVocabularyCannotSpellFailsTheLoad`). The embedded
+  server's own routes answer it as upstream does.
 - **That a freed model's teardown lines reach its log file** has no test: the random models and the
   draft model log nothing at teardown, even at `-lv 4`.
 
@@ -912,9 +916,11 @@ the log lock)
   (and the engine's parse takes the mutex before the log lock), but a model load running at the same
   time on another thread enumerates the devices inside llama.cpp without it. A first registration of
   a new RPC server next to such a load can still race on the registry's vectors.
-- **`patches/0033`'s share assumes one row per slot that does not draft**: a slot that streams audio
-  (a realtime transcription) adds its embedding rows, so on a very small batch the others' drafts
-  can still overflow it.
+- **Done 2026-12-08 (`patches/0108`): `patches/0033`'s share assumed one row per slot that does not draft**: a
+  slot that streams audio (a realtime transcription) added a step's embedding rows at once, and on a batch smaller
+  than them (`-b 8`, LFM3's twelve rows and markers) llama.cpp's assertion ended the process even without a draft.
+  The rows go in a slot's share at a time now
+  (`CApiLfm3AudioSmallBatch.ALiveTranscriptionOnABatchSmallerThanAStepsRowsGoesOn`).
 - **A slot file's LoRA section names an adapter by the path the server was given.** Another spelling
   of the same path (relative against absolute, a `.` component) is the same adapter since 2026-12-08
   (`patches/0021`, compared as strings); a symbolic link or a hard link to the file, and a relative path
@@ -1009,7 +1015,7 @@ the SYCL XMX (DPAS) code paths (b11980, #31125). Not benchmarked: the NEON 4x4 `
 aarch64 (CI builds and runs it).
 
 **Compatibility notes to carry into the release notes**
-- **RPC protocol 10** (b12387; 9 since b12217; 10.0.1 since b12550, `GGML_OP_SLEEP`): `RpcServer` and
+- **RPC protocol 11** (b12931, `RPC_CMD_SUPPORTS_OP`; 10 since b12387, 9 since b12217): `RpcServer` and
   a `--rpc` client must run the same version of this library.
 - **`TextToSpeech` voice handling** changed for models with predefined voices (first voice by
   default, voice + speaker reference refused).
@@ -1096,14 +1102,12 @@ aarch64 (CI builds and runs it).
   upstream change: carry a failed-state flag through the dispatcher, fail the pending futures, and
   surface it as a `GGML_STATUS_FAILED` at the next `graph_compute`, which llama.cpp already turns into
   a decode error. File upstream first; do not carry it downstream.
-- **A served device that cannot run an operation aborts the server process.** ggml-rpc's client
-  answers every `supports_op` with `true` (upstream `//TODO: call the remote backend and cache the
-  results` in `ggml_backend_rpc_device_supports_op`), so the scheduler never falls back and the
-  server hits `GGML_ABORT("unsupported op")` in the device's graph compute. Seen on the macOS CI
-  runners, whose paravirtual Metal GPU has no `MUL_MAT`: an in-JVM `RpcServer` serving it takes the
-  JVM down on the first inference. Mitigated, not fixed: `RpcServer`'s device list (`--device CPU`)
-  and the tests serve the CPU. The fix is upstream — forward `supports_op` over the protocol (a new
-  command, with a per-op cache on the client) — and belongs there, not in `0015`.
+- **Done upstream at b12931 (#32532, protocol 11.0.0): a served device that cannot run an operation aborted
+  the server process.** ggml-rpc's client answered every `supports_op` with `true`, so the scheduler never fell
+  back and the server hit `GGML_ABORT("unsupported op")` (seen on the macOS CI runners' paravirtual Metal GPU).
+  The client asks its server per op now (`RPC_CMD_SUPPORTS_OP`, cached per device), held by
+  `RpcLoopback.TheDeviceAnswersSupportsOpAsTheServedDeviceDoes`. The tests still serve the CPU: what they test
+  is the transport.
 - **Android RPC is untested on a device.** Bionic sockets build (upstream ships RPC in its Android
   release too), but the app needs `android.permission.INTERNET` even for loopback, which the AAR
   deliberately does not declare and the emulator fixture does not have. A loopback test on the
@@ -1190,7 +1194,7 @@ release, and which get a documented component decision in FOSSA, is the owner's 
 **Nothing is filed upstream before the release is out**, neither issues nor PRs; the drafts are not
 written before that either. Everything below is the inventory for that day, so it is not rediscovered.
 
-#### The five issues to file, prepared
+#### The four issues to file, prepared
 
 These are the ones with **no patch to offer** -- a measurement and a question. The work left on each is
 writing it; the evidence exists and is linked. File them as **separate issues**, since they touch
@@ -1200,18 +1204,17 @@ different subsystems and a combined report gets triaged as one.
 |---|---|---|---|
 | 1 | `ggml_backend_load_best picks the richest CPU module, not the fastest` | the three tables in [`docs/benchmarks/cpu-backend-modules.md`](docs/benchmarks/cpu-backend-modules.md): on Granite Rapids the pick gives up 10-11% of token generation, on Graviton 4 **27% of prompt processing** as well | scoring is by feature level by construction. Is a throughput-aware choice wanted at all, or should a consumer be able to override the pick? There is no downstream lever today -- `net.ladenthin.llama.backend` cannot select a *CPU* module |
 | 2 | `ggml-rpc: a server lost mid-inference aborts the process` | `patches/0015`'s header plus the RPC section of `CLAUDE.md`: registration was made non-aborting downstream, every path *after* registration still ends in `GGML_ABORT` | the ggml backend interface has no error return for a device that went away. Is adding one in scope, or is aborting the intended contract for a lost device? This is the blocker for using RPC from a long-lived host process |
-| 3 | `ggml-rpc: the client answers every supports_op with true` | the RPC section of `CLAUDE.md`: a served device that lacks an op **aborts the server**. Reproduced on the macOS CI runners' paravirtual Metal GPU, which has no `MUL_MAT` and took the first run down; it is why every test here serves `CPU` by name | upstream's own TODO comment admits it. Should the client forward the query to the server, or should `rpc-server -d` refuse a device whose op set it cannot report? |
-| 4 | `windows-rocm: 83,362 compiler warnings, against 9 on linux-rocm` | the table below in this section (714,345 log lines against 2,455; the per-class counts; all of them in `ggml/src/ggml-cuda/*.cu`) | the cause is the language, not the arch count: HIP sources are compiled as plain C++ on Windows (`CXX_IS_HIPCC` on `WIN32`) and as HIP on Linux. Fix the warnings, or the C++-on-Windows choice? Their own `windows-rocm` job pays the identical cost |
-| 5 | `server: /v1/completions no longer refuses suffix, best_of and echo since #17216` | `oaicompat_completion_params_parse` (`tools/server/server-common.cpp`) refuses OpenAI's `suffix`, `best_of` other than 1 and `echo` true; the route stopped calling it at b7090 (#17216) and ignores them, while embedders that call the parser (this project's C API, `CApiServerRoutes.TheOaiCompletionRefusesTheFieldsTheServerRouteIgnores`) refuse them | was dropping the validation intended, and if so, should the parser drop it too? (TODO CT3) |
+| 3 | `windows-rocm: 83,362 compiler warnings, against 9 on linux-rocm` | the table below in this section (714,345 log lines against 2,455; the per-class counts; all of them in `ggml/src/ggml-cuda/*.cu`) | the cause is the language, not the arch count: HIP sources are compiled as plain C++ on Windows (`CXX_IS_HIPCC` on `WIN32`) and as HIP on Linux. Fix the warnings, or the C++-on-Windows choice? Their own `windows-rocm` job pays the identical cost |
+| 4 | `server: /v1/completions no longer refuses suffix, best_of and echo since #17216` | `oaicompat_completion_params_parse` (`tools/server/server-common.cpp`) refuses OpenAI's `suffix`, `best_of` other than 1 and `echo` true; the route stopped calling it at b7090 (#17216) and ignores them, while embedders that call the parser (this project's C API, `CApiServerRoutes.TheOaiCompletionRefusesTheFieldsTheServerRouteIgnores`) refuse them | was dropping the validation intended, and if so, should the parser drop it too? (TODO CT3) |
 
 #### Submission rules and remaining patches
 
-**Two rules for the day.** State the measurement and ask the question; do not propose the fix for 1-3,
+**Two rules for the day.** State the measurement and ask the question; do not propose the fix for 1-2,
 because each is a design decision in code this project does not own. And say plainly what was done
 downstream instead (the opt-in, the non-aborting registration, the `-w` on `ggml-hip`), so a
 maintainer can see what a merged change would let this project delete.
 
-`docs/patches.md` lists the patches carried today (81 on 2026-12-07); the list below names the ones
+`docs/patches.md` lists the patches carried today (93 on 2026-12-08); the list below names the ones
 reviewed for submission. Each accepted upstream change deletes a patch from the
 bump checklist once the pin is bumped past it.
 
@@ -1233,10 +1236,10 @@ bump checklist once the pin is bumped past it.
   submission: the embedding-host half of #31329), `0031` (`common_params_parse` answers false with
   its reason instead of `exit(1)`).
 - **Permanent:** `0003` carries upstream PR #22393, which upstream closed without merging.
-- **Two upstream-only defects worth an issue on that day, no patch here:** a lost RPC server
+- **An upstream-only defect worth an issue on that day, no patch here:** a lost RPC server
   mid-inference still aborts the process (the ggml backend interface has no error return for a lost
-  device), and ggml-rpc's client answers every `supports_op` with `true`, so a served device without
-  an op aborts the server (both under "RPC backend" above). The separate sccache flag proposal is
+  device; under "RPC backend" above). (The other one, ggml-rpc's client answering every `supports_op` with
+  `true`, upstream fixed at b12931, #32532.) The separate sccache flag proposal is
   listed under "sccache — optional upstream and nvcc follow-ups"; the local workaround already
   permits plain-clang Windows caching.
 - **A fourth, measured 2026-10-11 and again 2026-10-12: the Windows HIP build produces 83,362

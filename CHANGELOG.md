@@ -1679,6 +1679,17 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 
 ### Fixed
 
+- **A live transcription on a model with a small batch no longer ends the process** (`patches/0108`): a step of
+  the audio stream put its rows (twelve and the markers around them for LFM3) into the server's batch at once, and
+  a batch smaller than that (`-b 8`) failed llama.cpp's assertion at the first step of a
+  `/v1/realtime?intent=transcription` session. The rows go in over several steps now.
+- **A `--reasoning-budget-message` the vocabulary cannot spell fails the load**, naming the option: the chat
+  paths put the load's message into every request with a thinking template, so each such request failed as the
+  caller's fault (`InvalidRequestException`, 400).
+- **A refused model load or server start leaves the log of the process as it was** (`patches/0107`): the log
+  options act on the process-wide log while the argv is read, so a load, server start or attach refused for another
+  parameter left every later line of the process disabled (`--log-disable`) or JSONL (`--log-jsonl`). And
+  `--log-colors` turned a log that `--log-disable` had paused back on; it no longer does.
 - **`--help`, `--version`, `--list-devices`, `--cache-list` and `--completion-bash` in an argv no longer end the JVM**: llama.cpp's
   parse prints and calls `exit(0)` for them, so one of them in the raw argv of `jllama_model_load`,
   `FfmLlamaModel.load(String[])` or a `NativeServer` (classic or attached) ended the host with status 0. The load and

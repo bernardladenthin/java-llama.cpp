@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**92 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**94 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -114,6 +114,8 @@ match a binary to this page.
 | 0104 | [`0104-common-a-config-file-asks-for-no-command-line-request.patch`](#0104-common-a-config-file-asks-for-no-command-line-requestpatch) | common: a config file asks for no request of a command line | 1 | 2 |
 | 0105 | [`0105-server-a-taken-prediction-route-fails-the-start.patch`](#0105-server-a-taken-prediction-route-fails-the-startpatch) | server: a taken prediction route fails the start and not the process | 2 | 8 |
 | 0106 | [`0106-server-runtime-tuning-is-applied-by-the-loop.patch`](#0106-server-runtime-tuning-is-applied-by-the-looppatch) | server: runtime tuning is applied by the loop | 2 | 6 |
+| 0107 | [`0107-common-a-color-change-leaves-a-paused-log-paused.patch`](#0107-common-a-color-change-leaves-a-paused-log-pausedpatch) | common: a color change leaves a paused log paused, and a host can read the log's state | 2 | 4 |
+| 0108 | [`0108-server-an-audio-streams-rows-go-into-the-batch-a-share-at-a-time.patch`](#0108-server-an-audio-streams-rows-go-into-the-batch-a-share-at-a-timepatch) | server: an audio stream's rows go into the batch a slot's share at a time | 1 | 3 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -3863,4 +3865,63 @@ the counts changed under the held loop before).
 
 Drop-check on every bump: goes with patches/0003; if upstream applies runtime settings on the loop itself,
 port the engine to it and drop the patch.
+```
+
+## 0107-common-a-color-change-leaves-a-paused-log-paused.patch
+
+**Files (2):** `common/log.h`, `common/log.cpp`
+
+The patch's own header, verbatim:
+
+```text
+common: a color change leaves a paused log paused, and a host can read the log's state
+
+common_log's set_colors pauses the worker and resumes it, whatever it was before, so --log-colors after
+--log-disable (or LLAMA_ARG_LOG_COLORS in a process whose log a load disabled) turned the log back on -- the
+same as patches/0040 fixed for the log file and the callback. set_colors resumes the worker now only when it
+ran before.
+
+And a host that reads an argv in a process whose log it shares needs to put the log back when it refuses the
+argv: the log options act on the process-wide common_log while the argv is read (--log-disable pauses it,
+--log-jsonl, --log-colors, --log-prefix, --log-timestamps, -v and -lv set it), so a refused load or server start
+of an embedding host left every later line of the process disabled or JSONL. Colors, JSONL and the verbosity
+threshold have getters upstream; common_log_get_running, common_log_get_prefix and common_log_get_timestamps
+add the rest.
+
+Guard: CApiLogFile.ARefusedParseLeavesTheLogAsItWasAndColorsKeepItDisabled (POSIX, a death-test child,
+stdout and stderr captured: a load with --log-disable --log-colors off prints nothing afterwards -- the log
+printed again before --; a refused load, server start and attach with --log-disable or --log-jsonl leave the
+log printing plain lines, which the engine restores with these getters).
+
+Drop-check on every bump: read set_colors in common/log.cpp -- once it resumes only a worker that ran,
+and common_log has getters for its running state, prefix and timestamps, drop the patch.
+```
+
+## 0108-server-an-audio-streams-rows-go-into-the-batch-a-share-at-a-time.patch
+
+**Files (1):** `tools/server/server-context.cpp`
+
+The patch's own header, verbatim:
+
+```text
+server: an audio stream's rows go into the batch a slot's share at a time
+
+A step of a live transcription (an audio stream, mtmd_audio_stream_step) hands the slot its rows -- twelve audio
+rows and the markers around them for LFM3's, the chunk the encoder makes -- and handle_last_sampled_token() put
+them into the server's one batch at once. A batch smaller than a step's rows (a model loaded with -b 8) failed
+its assertion ("batch must be large enough to hold the sampled and draft tokens") and ended the process, at the
+first step of a /v1/realtime?intent=transcription session of any client of a NativeServer.
+
+The rows go in at most a slot's share of the batch (n_tokens_alloc / n_parallel, the share patches/0033 gives a
+drafting slot) per step, without an output; the rest stays in inp_embd, which slot_audio_step() hands back
+without a new step, and the slot is sampled once its last row is in -- what it is sampled on is the same last row.
+A step's rows that fit go in as before.
+
+Guard: CApiLfm3AudioSmallBatch.ALiveTranscriptionOnABatchSmallerThanAStepsRowsGoesOn (a death-test child: the
+generated LFM3 pair with -b 8 transcribes two seconds of a tone over the attached server's realtime route and the
+model answers afterwards; the child ended at the assertion before).
+
+Drop-check on every bump: read the audio branch of handle_last_sampled_token() in
+tools/server/server-context.cpp -- once rows that do not fit the batch are fed over several steps (or the session
+is refused), drop the patch.
 ```
