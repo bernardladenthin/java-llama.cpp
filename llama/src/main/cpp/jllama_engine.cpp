@@ -48,6 +48,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <set>
 #include <optional>
 #include <thread>
 
@@ -680,13 +681,15 @@ struct video_decoder_host {
 // the parse (patches/0109: the parse opened its file before the argv, which emptied it, also for a
 // refused load and for a file the log writes already -- TODO Lg3), and the file opened here, after the
 // parse accepted the rest: a refused parse opens nothing and closes nothing. The argv's option wins over
-// the variable, as in the parse. The load (later its model, or an embedded server) that opened the current
-// file owns it, under an id that is never reused; freeing the owner closes the file, a failed load closes
-// it at once, and a later --log-file takes the file and the ownership over, as it takes the file in
-// common_log. Guarded by g_common_log_mutex.
-std::uint64_t g_log_file_owner = 0; // 0: no file of this layer's open
+// the variable, as in the parse. Every load (later its model, or an embedded server) that names the current
+// file holds it, under an id that is never reused, and the last holder that goes closes it: freeing a model,
+// a load or start that fails (a failed one gave up the file another model of the same file writes -- with
+// LLAMA_ARG_LOG_FILE every load of the process names it, the review of 2026-12-08). A load naming another
+// file takes the file over from all of them, as it takes it in common_log, which writes one file. Guarded by
+// g_common_log_mutex.
+std::set<std::uint64_t> g_log_file_holders; // empty: no file of this layer's open
 std::uint64_t g_next_log_file_owner = 1;
-// The path of the file g_log_file_owner owns (empty with none): a later load naming the same file keeps it
+// The path of the file the holders hold (empty with none): a later load naming the same file keeps it
 // open, since common_log opens a file for writing, which empties it -- the lines of the model still
 // writing to it were gone (TODO Lg3).
 std::string g_log_file_path;
@@ -834,96 +837,103 @@ struct parse_files_scope {
 // the worker, --log-jsonl, --log-colors, --log-prefix, --log-timestamps, -v and -lv set it (and every load or
 // classic server start turns the prefix and timestamps on before it, init_common_for_load). The state is read
 // before all of that and put back when the load or start fails, whatever made it fail -- the parse, a refusal
-// after it, a model that does not load, an exception --, so that a failed one leaves the log of the process as
-// it was (it left it disabled or JSONL for good, the review of 2026-11-18; patches/0107 for the getters). The log
-// file is the owner record's (open_log_file_locked, log_file_claim). A thread that changes the log while a load
-// runs and fails loses that change; not ruled out, as both act on one process-wide log.
-struct common_log_state {
-    bool running;
-    bool colors;
-    bool prefix;
-    bool timestamps;
-    bool jsonl;
-    int verbosity;
+// after it, a model that does not load, a server that does not listen, an exception --, so that a failed one
+// leaves the log of the process as it was (it left it disabled or JSONL for good, the review of 2026-11-18;
+// patches/0107 for the getters). Only what still is as the start left it is put back: another thread may change
+// the log while a load downloads or loads, and a failed load undid a concurrent load's --log-disable or a host's
+// setLogger (the review of 2026-12-08). The log file is the holders' (open_log_file_locked, log_file_claim).
+} // namespace
 
-    // caller holds g_common_log_mutex
-    static common_log_state read() {
-        common_log *log = common_log_main();
-        return {common_log_get_running(log),    common_log_get_colors(log), common_log_get_prefix(log),
-                common_log_get_timestamps(log), common_log_get_jsonl(),     common_log_get_verbosity_thold()};
+static log_start_scope::state read_log_state() {
+    common_log *log = common_log_main();
+    return {common_log_get_running(log),    common_log_get_colors(log), common_log_get_prefix(log),
+            common_log_get_timestamps(log), common_log_get_jsonl(),     common_log_get_verbosity_thold()};
+}
+
+log_start_scope::log_start_scope(bool turn_on_prefix_and_timestamps) {
+    std::lock_guard<std::mutex> lock(g_common_log_mutex);
+    before_ = read_log_state();
+    if (turn_on_prefix_and_timestamps) {
+        init_common_for_load();
     }
+    mine_ = read_log_state();
+}
 
-    // caller holds g_common_log_mutex
-    void restore() const {
-        common_log *log = common_log_main();
-        common_log_set_jsonl(jsonl);
-        common_log_set_verbosity_thold(verbosity);
-        common_log_set_prefix(log, prefix);
-        common_log_set_timestamps(log, timestamps);
-        if (common_log_get_colors(log) != colors) {
-            common_log_set_colors(log, colors ? LOG_COLORS_ENABLED : LOG_COLORS_DISABLED);
-        }
-        if (running) {
-            common_log_resume(log);
-        } else {
-            common_log_pause(log);
-        }
+void log_start_scope::record_locked() { mine_ = read_log_state(); }
+
+log_start_scope::~log_start_scope() {
+    if (handed_) {
+        return;
     }
-};
-
-// The log's state at the start of a load or server start, put back unless the start hands it over (handed):
-// declared outside every scope that holds g_common_log_mutex, which its destructor takes.
-struct common_log_restore {
-    common_log_state before;
-    bool handed = false;
-
-    common_log_restore() : before(read_locked()) {}
-    common_log_restore(const common_log_restore &) = delete;
-    common_log_restore &operator=(const common_log_restore &) = delete;
-    ~common_log_restore() {
-        if (handed) {
-            return;
-        }
-        try {
-            std::lock_guard<std::mutex> lock(g_common_log_mutex);
-            before.restore();
-        } catch (...) {
-            // a worker that cannot be restarted (std::system_error from std::thread): the log stays as it is
-        }
-    }
-
-  private:
-    static common_log_state read_locked() {
+    try {
         std::lock_guard<std::mutex> lock(g_common_log_mutex);
-        return common_log_state::read();
+        common_log *log = common_log_main();
+        const state now = read_log_state();
+        if (now.jsonl == mine_.jsonl) {
+            common_log_set_jsonl(before_.jsonl);
+        }
+        if (now.verbosity == mine_.verbosity) {
+            common_log_set_verbosity_thold(before_.verbosity);
+        }
+        if (now.prefix == mine_.prefix) {
+            common_log_set_prefix(log, before_.prefix);
+        }
+        if (now.timestamps == mine_.timestamps) {
+            common_log_set_timestamps(log, before_.timestamps);
+        }
+        if (now.colors == mine_.colors && now.colors != before_.colors) {
+            common_log_set_colors(log, before_.colors ? LOG_COLORS_ENABLED : LOG_COLORS_DISABLED);
+        }
+        if (now.running == mine_.running && now.running != before_.running) {
+            if (before_.running) {
+                common_log_resume(log);
+            } else {
+                common_log_pause(log);
+            }
+        }
+    } catch (...) {
+        // a worker that cannot be restarted (std::system_error from std::thread): the log stays as it is
     }
+}
+
+namespace {
+// Records what a start has set on the log when the scope of the log lock it is declared in ends -- declared after
+// the lock, so it runs while the lock is held, also when the scope is left by an exception.
+struct record_log_state_on_exit {
+    log_start_scope &scope;
+    ~record_log_state_on_exit() { scope.record_locked(); }
 };
 
-// Opens `path` as the log file (if any) and makes a new owner of the file now open; 0 when none was
+// Opens `path` as the log file (if any) and makes a new holder of the file now open; 0 when none was
 // opened. Caller holds g_common_log_mutex. `disabled`: the argv has --log-disable, which the parse applied by pausing
 // the log worker -- and opening a file resumes it, so it is paused again, as upstream's order (the file first, the
 // option after it) leaves it.
 std::uint64_t open_log_file_locked(const std::optional<std::string> &option, bool disabled) {
     if (option.has_value() && option->empty()) {
-        // --log-file "": no log file, as llama.cpp's parse makes of it -- the file closed, its ownership
-        // this load's (a later load naming the file opens it again, TODO B6)
+        // --log-file "": no log file, as llama.cpp's parse makes of it -- the file closed for every holder (a
+        // later load naming the file opens it again, TODO B6)
         common_log_set_file(common_log_main(), nullptr);
+        g_log_file_holders.clear();
         g_log_file_path.clear();
-    } else if (option.has_value()) {
-        const std::string &path = *option;
-        // the file the log writes already: kept open, not emptied (the --log-disable below still applies)
-        if (g_log_file_owner == 0 || !jllama::same_file(path, g_log_file_path)) {
-            common_log_set_file(common_log_main(), path.c_str());
-        }
-        if (disabled) {
-            common_log_pause(common_log_main());
-        }
-        g_log_file_path = path;
-    } else {
         return 0;
     }
-    g_log_file_owner = g_next_log_file_owner++;
-    return g_log_file_owner;
+    if (!option.has_value()) {
+        return 0;
+    }
+    const std::string &path = *option;
+    // the file the log writes already: kept open, not emptied, one holder more (the --log-disable below still
+    // applies); another file takes it over from every holder
+    if (g_log_file_holders.empty() || !jllama::same_file(path, g_log_file_path)) {
+        common_log_set_file(common_log_main(), path.c_str());
+        g_log_file_holders.clear();
+        g_log_file_path = path;
+    }
+    if (disabled) {
+        common_log_pause(common_log_main());
+    }
+    const std::uint64_t holder = g_next_log_file_owner++;
+    g_log_file_holders.insert(holder);
+    return holder;
 }
 
 // Why the log file `path` asks for cannot be used, empty when it can (or none is asked for). common_log
@@ -931,7 +941,7 @@ std::uint64_t open_log_file_locked(const std::optional<std::string> &option, boo
 // file the log writes already needs no second open. Caller holds g_common_log_mutex.
 std::string log_file_refusal(const std::optional<std::string> &option) {
     const std::string path = option.value_or(std::string());
-    if (path.empty() || (g_log_file_owner != 0 && jllama::same_file(path, g_log_file_path))) {
+    if (path.empty() || (!g_log_file_holders.empty() && jllama::same_file(path, g_log_file_path))) {
         return std::string();
     }
     FILE *probe = ggml_fopen(path.c_str(), "a"); // appends nothing: the open below empties it anyway
@@ -942,16 +952,15 @@ std::string log_file_refusal(const std::optional<std::string> &option) {
     return std::string();
 }
 
-// Closes the log file if `owner` still owns it. Called from destructors and from free(): a failure
-// to restart common_log's worker (std::system_error from std::thread) must not end the process.
+// Gives up the hold `owner` has on the log file; the last holder closes it. Called from destructors and from
+// free(): a failure to restart common_log's worker (std::system_error from std::thread) must not end the process.
 void release_log_file(std::uint64_t owner) noexcept {
     if (owner == 0) {
         return;
     }
     try {
         std::lock_guard<std::mutex> lk(g_common_log_mutex);
-        if (g_log_file_owner == owner) {
-            g_log_file_owner = 0;
+        if (g_log_file_holders.erase(owner) != 0 && g_log_file_holders.empty()) {
             g_log_file_path.clear();
             common_log_set_file(common_log_main(), nullptr);
         }
@@ -1128,7 +1137,8 @@ std::string draft_length_refusal(const common_params &params, bool infers_a_draf
                   : std::string();
 }
 
-std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params &params, bool attached) {
+std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params &params, bool attached,
+                                  log_start_scope &log_scope) {
     // The only parse of the server's argv: llama_server_parsed() (patches/0006) runs on these
     // params, so a file option is read once -- a second parse read one from a pipe empty (an
     // --api-key-file /dev/stdin, a server without its key). The log file (--log-file, else
@@ -1145,15 +1155,8 @@ std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params 
     for (auto &arg : parse_args) {
         parse_argv.push_back(const_cast<char *>(arg.c_str()));
     }
-    // before the parse, as llama_server() calls common_init(): it turns common_log's prefix and timestamps
-    // on, which --no-log-prefix / --no-log-timestamps in the argv turn off again (llama_server_parsed()
-    // does not call common_init(), patches/0006). Not for an attached server: the model's load set them,
-    // and setting them again turned on what the model's argv had turned off (llama_server_attach() never
-    // does).
-    common_log_restore log_restore;
-    if (!attached) {
-        init_common_for_load();
-    }
+    // the caller's log_scope turned common_log's prefix and timestamps on before this, as llama_server() calls
+    // common_init(), unless the server is attached (see the declaration)
     // before the locks (patches/0093, TODO CC1)
     const std::map<std::string, std::string> files = read_parse_files(parse_args);
     log_file_claim log_file;
@@ -1163,6 +1166,7 @@ std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params 
         // the registry before the log lock (see load())
         std::lock_guard<std::recursive_mutex> registry(jllama::rpc::registry_mutex());
         std::lock_guard<std::mutex> lk(g_common_log_mutex);
+        const record_log_state_on_exit record{log_scope};
         {
             const jllama::c_numeric_locale numbers;
             const parse_files_scope read_files(files);
@@ -1189,7 +1193,6 @@ std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params 
         throw std::runtime_error(refusal);
     }
     log_file.handed = true;
-    log_restore.handed = true;
     return log_file.owner;
 }
 
@@ -1234,9 +1237,9 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
     }
     // before the parse, as llama_server() calls common_init(): it turns common_log's prefix and timestamps
     // on, and after the parse it turned off what --no-log-prefix / --no-log-timestamps had just set
-    // (init_common_for_load does what common_init() does there, without the console's code pages)
-    common_log_restore log_restore;
-    init_common_for_load();
+    // (init_common_for_load does what common_init() does there, without the console's code pages). The scope puts
+    // the log back on every way out of a load that fails.
+    log_start_scope log_scope(true);
     // before the locks (patches/0093, TODO CC1)
     const std::map<std::string, std::string> files = read_parse_files(parse_args);
     log_file_claim log_file;
@@ -1252,6 +1255,7 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
         // holds that mutex (rpc::register_server, TODO R2).
         std::lock_guard<std::recursive_mutex> registry(jllama::rpc::registry_mutex());
         std::lock_guard<std::mutex> log_lock(g_common_log_mutex);
+        const record_log_state_on_exit record{log_scope};
         {
             const jllama::c_numeric_locale numbers;
             const parse_files_scope read_files(files);
@@ -1363,7 +1367,7 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
         jctx->vocab = llama_model_get_vocab(jctx->vocab_only_model);
         jctx->log_file_owner = log_file.owner;
         log_file.handed = true;
-        log_restore.handed = true;
+        log_scope.hand_over();
         return jctx.release();
     }
 
@@ -1495,7 +1499,7 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
 
     jctx->log_file_owner = log_file.owner;
     log_file.handed = true;
-    log_restore.handed = true;
+    log_scope.hand_over();
     return jctx.release();
 }
 

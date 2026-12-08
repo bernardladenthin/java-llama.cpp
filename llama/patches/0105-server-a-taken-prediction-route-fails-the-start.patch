@@ -34,8 +34,9 @@ routes).
 
 Drop-check on every bump: read register_gcp_compat and gcp_params in tools/server/server-http.cpp -- once a
 conflict no longer calls exit() and AIP_HTTP_PORT is read only in the mode without throwing past the role
-function, drop the patch (keep the attach's restore of /props while the route table can throw, and the
-destructor of server_models until it stops its children itself).
+function, drop the patch (keep the attach's restore of /props while the route table can throw, and both halves
+of server_models' cleanup -- the destructor and the constructor's catch around load_models(), which no destructor
+covers -- until upstream stops the children in both cases itself).
 
 diff --git a/tools/server/server-http.cpp b/tools/server/server-http.cpp
 --- a/tools/server/server-http.cpp
@@ -141,7 +142,7 @@ diff --git a/tools/server/server.cpp b/tools/server/server.cpp
 diff --git a/tools/server/server-models.cpp b/tools/server/server-models.cpp
 --- a/tools/server/server-models.cpp
 +++ b/tools/server/server-models.cpp
-@@ -478,11 +478,33 @@
+@@ -478,11 +478,35 @@
      }
  
      unfinished_downloads.load();
@@ -163,10 +164,12 @@ diff --git a/tools/server/server-models.cpp b/tools/server/server-models.cpp
  }
  
 -server_models::~server_models() = default;
-+// [jllama] the children are stopped and reaped before the monitor and the scheduler go: a start that fails after
-+// this object was made (a UI config that is no JSON, a route the HTTP server cannot register) returns without
-+// the router's clean_up, and the measurement workers outlived it as children of the host. After clean_up there
-+// is nothing left to stop.
++// [jllama] the children are stopped before the monitor and the scheduler go, as clean_up stops them: a start that
++// fails after this object was made (a UI config that is no JSON, a route the HTTP server cannot register) returns
++// without the router's clean_up, and the measurement workers outlived it as children of the host. unload_all()
++// waits for the measurement and instance workers to exit; a download worker that reported its result is told to
++// exit and is not waited for (unload_all() waits only while a download runs). After clean_up this finds nothing
++// left to stop.
 +server_models::~server_models() {
 +    try {
 +        unload_all();

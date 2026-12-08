@@ -26016,8 +26016,8 @@ TEST(CApiLogFile, ALaterLogFileTakesTheFileAndItsOwnershipOver) {
 
 // common_log opens its file for writing, which empties it: a second load naming the file the first model
 // still wrote to emptied it, and the first model's lines were gone (TODO Lg3). The file stays open and goes
-// on, the later load owns it. A file that cannot be opened -- in a directory that is not there -- was
-// ignored without a word, and the model ran without the log asked for; the load is refused naming it.
+// on, both loads hold it, the last one to go closes it. A file that cannot be opened -- in a directory that is not
+// there -- was ignored without a word, and the model ran without the log asked for; the load is refused naming it.
 TEST(CApiLogFile, ASecondLoadOfTheSameFileKeepsItsLinesAndAFileThatCannotBeOpenedIsRefused) {
     const std::string model_a = write_tiny_llama_gguf("jllama-c-api-log-same-a");
     const std::string model_b = write_tiny_llama_gguf("jllama-c-api-log-same-b");
@@ -26039,7 +26039,7 @@ TEST(CApiLogFile, ASecondLoadOfTheSameFileKeepsItsLinesAndAFileThatCannotBeOpene
     const std::string both = read_all(log);
     EXPECT_NE(both.find("jllama-c-api-log-same-a"), std::string::npos) << "the second load emptied the file";
     EXPECT_NE(both.find("jllama-c-api-log-same-b"), std::string::npos) << "the second load did not log into it";
-    // the later load owns it: freeing the first leaves it open, freeing the second closes it
+    // both loads hold it: freeing the first leaves it open, freeing the second, the last holder, closes it
     jllama_model_free(a);
     const auto before = drained_size(log);
     EXPECT_FALSE(greedy_answer(b).empty());
@@ -26147,9 +26147,10 @@ TEST(CApiLogFile, LogDisableAfterTheLogFileStillDisablesTheLog) {
 }
 
 TEST(CApiLogFile, TheFileOfLlamaArgLogFileIsOwnedLikeTheOption) {
-    // LLAMA_ARG_LOG_FILE opens its file inside the parse, before the argv, so the engine cannot take it
-    // out of the argv as it takes --log-file: the load whose parse opened it owns it -- its free closes
-    // it, a load refused after its parse closes it at once, and so does a refused server argv.
+    // LLAMA_ARG_LOG_FILE is applied like --log-file (patches/0109: the parse leaves it to the engine, which opens
+    // it after the parse accepted the rest): the load that opened it holds it and its free closes it, and a load
+    // refused after its parse or a refused server argv opens none -- before 0109 the parse opened it and the
+    // refusal closed it again, so these two cases hold that a refusal leaves no file of the variable open.
     const std::string model = write_tiny_llama_gguf("jllama-c-api-log-file-env");
     ASSERT_FALSE(model.empty());
     const auto log = log_file_path("jllama-c-api-log-file-env");
@@ -26234,6 +26235,32 @@ TEST(CApiLogFile, TheFileOfLlamaArgLogFileIsOpenedOnlyByALoadThatSucceeds) {
     jllama_model *second = load_tiny(model, {});
     ASSERT_NE(second, nullptr) << jllama_last_error();
     EXPECT_GE(drained_size(log), answered) << "a second load of the same variable emptied the file";
+    // every load of the file holds it: freeing one leaves it to the other, and a load that fails after its parse --
+    // a model file that does not load -- gives back only its own hold
+    jllama_model_free(second);
+    EXPECT_FALSE(greedy_answer(owner).empty());
+    const auto after_free = drained_size(log);
+    EXPECT_GT(after_free, answered) << "freeing a second holder of the file closed it for the first";
+    const std::string missing_model = (jllama_test::test_temp_directory() / "jllama-no-such-model.gguf").string();
+    EXPECT_EQ(load_tiny(missing_model, {}), nullptr);
+    EXPECT_FALSE(greedy_answer(owner).empty());
+    const auto after_failure = drained_size(log);
+    EXPECT_GT(after_failure, after_free) << "a load that failed after its parse closed the file another model writes";
+#ifdef JLLAMA_HAS_NATIVE_SERVER
+    {
+        // a router that fails while it is created, after its parse
+        const std::string models_dir = jllama_test::test_temp_directory().string();
+        const char *argv[] = {
+            "jllama", "--models-dir", models_dir.c_str(), "--ui-config", "{", "--host", "127.0.0.1", "--port", "0"};
+        jllama_server *server = nullptr;
+        EXPECT_EQ(jllama_server_start(9, argv, &server), JLLAMA_STATUS_ERROR);
+        EXPECT_FALSE(greedy_answer(owner).empty());
+        EXPECT_GT(drained_size(log), after_failure)
+            << "a server start that failed after its parse closed the file another model writes";
+    }
+#endif
+    second = load_tiny(model, {});
+    ASSERT_NE(second, nullptr) << jllama_last_error();
 
     jllama_model *replaced = load_tiny(model, {"--log-file", other.string()});
     ASSERT_NE(replaced, nullptr) << jllama_last_error();
@@ -30069,8 +30096,9 @@ TEST(CApiServer, ARouterThatFailsWhileItIsCreatedLeavesNoMeasureWorkerBehind) {
     // two things can fail after that inside the creation of the router's routes: a --ui-config that is no JSON
     // (parsed by the routes' constructor, after the manager) and more models to load on startup than --models-max
     // allows (thrown by the manager's own constructor). Neither ran a destructor that stopped the worker, and the
-    // guard of patches/0105 is declared after the creation: the worker outlived the failed start as a child of
-    // the host. Red before: waitpid found the worker.
+    // guard the first form of patches/0105 had was declared after the creation: the worker outlived the failed start
+    // as a child of the host. Red before: waitpid found the worker. The manager stops its children itself now, in
+    // its destructor and in its constructor's catch around load_models().
     in_a_process_of_its_own(&a_router_that_fails_while_it_is_created_leaves_no_measure_worker_behind);
 }
 
@@ -30251,7 +30279,94 @@ void a_refused_parse_leaves_the_log_as_it_was() {
         jllama_model_free(model);
         EXPECT_NE(printed_by_a_load().find("loading model"), std::string::npos) << "a refused attach disabled the log";
     }
+    // starts that fail after their parse: a router that fails while it is created (a --ui-config that is no JSON),
+    // and an attached server whose port another socket holds
+    {
+        const std::vector<std::string> args = {"jllama",
+                                               "--models-dir",
+                                               jllama_test::test_temp_directory().string(),
+                                               "--log-jsonl",
+                                               "-lv",
+                                               "1",
+                                               "--ui-config",
+                                               "{",
+                                               "--host",
+                                               "127.0.0.1",
+                                               "--port",
+                                               "0"};
+        std::vector<const char *> argv;
+        argv_of(args, argv);
+        const int verbosity = common_log_get_verbosity_thold();
+        jllama_server *server = nullptr;
+        EXPECT_EQ(jllama_server_start(static_cast<int>(argv.size()), argv.data(), &server), JLLAMA_STATUS_ERROR);
+        EXPECT_EQ(server, nullptr);
+        EXPECT_FALSE(common_log_get_jsonl()) << "a router that failed while it was created left the log JSONL";
+        EXPECT_EQ(common_log_get_verbosity_thold(), verbosity);
+    }
+    {
+        const int holder = socket(AF_INET, SOCK_STREAM, 0);
+        ASSERT_GE(holder, 0);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        address.sin_port = 0;
+        ASSERT_EQ(bind(holder, reinterpret_cast<sockaddr *>(&address), sizeof(address)), 0);
+        ASSERT_EQ(listen(holder, 1), 0);
+        socklen_t length = sizeof(address);
+        ASSERT_EQ(getsockname(holder, reinterpret_cast<sockaddr *>(&address), &length), 0);
+        const std::string port = std::to_string(ntohs(address.sin_port));
+        jllama_model *model = load_tiny(path, {});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        const std::vector<std::string> args = {"jllama", "--log-disable", "--host", "127.0.0.1", "--port", port};
+        std::vector<const char *> argv;
+        argv_of(args, argv);
+        jllama_server *server = nullptr;
+        EXPECT_EQ(jllama_server_start_attached(model, static_cast<int>(argv.size()), argv.data(), &server),
+                  JLLAMA_STATUS_ERROR);
+        EXPECT_EQ(server, nullptr);
+        EXPECT_TRUE(common_log_get_running(common_log_main())) << "an attach that could not listen disabled the log";
+        jllama_model_free(model);
+        close(holder);
+    }
 #endif
+    // a load that succeeds keeps the threshold its argv set, llama.cpp's default (3) without -lv: the last load
+    // that succeeds sets it, a failed one leaves it as it found it
+    {
+        jllama_model *chatty = load_tiny(path, {"-lv", "1"});
+        ASSERT_NE(chatty, nullptr) << jllama_last_error();
+        EXPECT_EQ(common_log_get_verbosity_thold(), 1);
+        jllama_model_free(chatty);
+        const std::string missing = (jllama_test::test_temp_directory() / "jllama-no-such-model.gguf").string();
+        EXPECT_EQ(load_tiny(missing, {"-lv", "4"}), nullptr);
+        EXPECT_EQ(common_log_get_verbosity_thold(), 1) << "a failed load left its threshold";
+        jllama_model *plain = load_tiny(path, {});
+        ASSERT_NE(plain, nullptr) << jllama_last_error();
+        EXPECT_EQ(common_log_get_verbosity_thold(), 3) << "a load without -lv did not set llama.cpp's default";
+        jllama_model_free(plain);
+    }
+    // what another thread changes while a load runs and fails is that thread's: the failed load puts back only what
+    // it left (a progress callback, on the loading thread after the parse, stands in for the other thread)
+    {
+        struct other_thread {
+            static bool sets_the_verbosity(float, void *) {
+                common_log_set_verbosity_thold(5);
+                return false; // and the load fails
+            }
+        };
+        const int verbosity = common_log_get_verbosity_thold();
+        ASSERT_NE(verbosity, 5);
+        const std::vector<std::string> args = {"jllama", "-m", path, "--log-jsonl", "-lv", "1", "-c", "64"};
+        std::vector<const char *> argv;
+        argv_of(args, argv);
+        jllama_model *model = nullptr;
+        EXPECT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), &other_thread::sets_the_verbosity,
+                                    nullptr, &model),
+                  JLLAMA_STATUS_ERROR);
+        EXPECT_EQ(model, nullptr);
+        EXPECT_EQ(common_log_get_verbosity_thold(), 5) << "a failed load undid what another thread set meanwhile";
+        EXPECT_FALSE(common_log_get_jsonl()) << "a failed load left the log JSONL";
+        common_log_set_verbosity_thold(verbosity);
+    }
 
     // a load that disables its log and sets its colors: the colors turned the log back on
     jllama_model *quiet = load_tiny(path, {"--log-disable", "--log-colors", "off"});

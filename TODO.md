@@ -236,7 +236,7 @@ item leaves this section once the round is committed. Duplicates across agents p
 #### Lg -- Logging (agent 2)
 
 - [x] **Lg1** = J1 (JSON log invalid UTF-8 -> terminate), also reachable at default verbosity via a GGUF key name with a cut multi-byte char (gguf.cpp:591), and -lv 4 with CJK general.name (substr(0,37)); g_log_active not RAII. Measured.
-- [x] **Lg3** bug/doc: every load naming the same --log-file (or LLAMA_ARG_LOG_FILE) truncates it ("w"); failed open silent. Keep same-path file open / append; report failed open. Audit detail: LLAMA_ARG_LOG_FILE's file is opened (and truncated) by the parse even when the argv's --log-file then replaces it (jllama_engine.cpp:430-445; the empty variable is B6). **Done 2026-12-06 for the argv:** a load naming the file the log writes already keeps it open (no second open, which emptied it), the later load owns it; a `--log-file` that cannot be opened for writing refuses the load naming it (`log_file_refusal`, a probe in append mode); `CApiLogFile.ASecondLoadOfTheSameFileKeepsItsLinesAndAFileThatCannotBeOpenedIsRefused` (the first model's lines were gone, and the load succeeded without its log). **The variable's half done 2026-12-08** (`patches/0109`): the parse opened `LLAMA_ARG_LOG_FILE`'s file (and emptied it) before the argv, also for a load refused for its argv -- which then closed it, so another model writing the file lost its lines for good -- and when it is the file already open or the argv's `--log-file` replaces it. The parse leaves the variable to the engine now (`common_params_set_skipped_env`), which applies it like the option after a successful parse; `CApiLogFile.TheFileOfLlamaArgLogFileIsOpenedOnlyByALoadThatSucceeds` (red before).
+- [x] **Lg3** bug/doc: every load naming the same --log-file (or LLAMA_ARG_LOG_FILE) truncates it ("w"); failed open silent. Keep same-path file open / append; report failed open. Audit detail: LLAMA_ARG_LOG_FILE's file is opened (and truncated) by the parse even when the argv's --log-file then replaces it (jllama_engine.cpp:430-445; the empty variable is B6). **Done 2026-12-06 for the argv:** a load naming the file the log writes already keeps it open (no second open, which emptied it), the later load owns it; a `--log-file` that cannot be opened for writing refuses the load naming it (`log_file_refusal`, a probe in append mode); `CApiLogFile.ASecondLoadOfTheSameFileKeepsItsLinesAndAFileThatCannotBeOpenedIsRefused` (the first model's lines were gone, and the load succeeded without its log). **The variable's half done 2026-12-08** (`patches/0109`): the parse opened `LLAMA_ARG_LOG_FILE`'s file (and emptied it) before the argv, also for a load refused for its argv -- which then closed it, so another model writing the file lost its lines for good -- and when it is the file already open or the argv's `--log-file` replaces it. The parse leaves the variable to the engine now (`common_params_set_skipped_env`), which applies it like the option after the parse accepted the argv; and every load naming the file holds it, the last holder to go closing it -- a load or start failing after its parse closed the file for every model before (the review of 19e76f74); `CApiLogFile.TheFileOfLlamaArgLogFileIsOpenedOnlyByALoadThatSucceeds` (red before).
 - [x] **Lg4** doc: NativeServer.java:34-36 says classic server logs not to JNI callback; opposite since 0014. Measured. Done 2026-11-29 (NativeServer's class Javadoc: the classic server's lines go to the logger of `setLogger` when one is set).
 - [x] **Lg5** = J5 (JNI_OnUnload order). Audit detail: also null the pointers. Done with J5.
 - [x] **Lg8** test-gap: JNI setLogger throws the status of jllama_set_log_callback since the Lg2 rewrite (2026-12-06; it ignored it before) and keeps the previous logger then; no test, because the status is an error only when `set_log_sink` throws (a thread `common_log` cannot start, `bad_alloc`), which needs a fault-injection seam. Done 2026-12-07 (coverage): the seam `jllama::engine::set_log_sink_hook_for_testing` makes the swap throw, and `CApiLogCallback.ASwapThatFailsKeepsTheCallbackInForce` holds the C API's half -- `JLLAMA_STATUS_ERROR` with the reason, the new pair never called, a line logged afterwards reaches the callback in force. The JNI shell maps that status and releases its new state on the same path (read).
@@ -882,13 +882,22 @@ fix every site measured, [`docs/handover/local-agent-report-windows-non-ascii-pa
 - **`/tts` on `OpenAiCompatServer`** leaves out `stream` (refused: `TextToSpeech` has no streaming
   entry point, the audio is answered in one piece) and a multipart `speaker_ref` upload.
 
+- **A router's download worker can outlive a stop as a zombie of the host** (the review of 19e76f74, pre-existing):
+  `server_models::unload_all()` waits only while a model's status is `DOWNLOADING`, and a download worker that
+  reported its result (status `DOWNLOADED`) is told to exit by the router and exits a few milliseconds later -- after
+  the monitor quit, so nobody reaps it. One zombie per download that runs while a `NativeServer` router stops, until
+  the JVM ends. A fix waits for every live child in `unload_all()` (a count the monitor keeps).
+
 **Left open by the review of 2026-11-18** (two review agents over the branch; the defects they
 found are fixed, these are what is left)
 - **Done 2026-12-08 (`patches/0107`): a refused parse did not undo its log side effects.** `--log-disable`
   paused the process-wide log for good and `--log-jsonl` / `--log-colors` stayed switched (`patches/0031` restores
   the parameters, not `common_log`); the engine puts the log back now, and `--log-colors` no longer resumes a
-  paused log (`CApiLogFile.ARefusedParseLeavesTheLogAsItWasAndColorsKeepItDisabled`). A load that fails after its
-  parse (a model file that does not load) keeps the log options it was given, as llama-server does.
+  paused log (`CApiLogFile.AFailedLoadOrStartLeavesTheLogAsItWasAndColorsKeepItDisabled`). Since the same day also
+  for a load or server start that fails after its parse -- a model file that does not load, a server that does not
+  listen, a router that fails while it is created (`jllama::engine::log_start_scope`, held by the server engine until
+  the server listens) --, and only what still is as the failed start left it, so a concurrent load's or a host's
+  change of the log stays (the review of 19e76f74).
 - **Keys of `/etc/llama.cpp/config.ini`** (`common_params_apply_system_config`, applied inside every
   parse): the log keys bypass the log-file owner record and the scan for `--log-disable`; an `rpc` key
   connects to its server inside the parse, under the log lock (the argv and `LLAMA_ARG_RPC` no longer

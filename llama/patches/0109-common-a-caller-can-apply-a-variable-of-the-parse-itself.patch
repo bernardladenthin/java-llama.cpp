@@ -13,8 +13,10 @@ not set (also for the warning that an argument overrides a variable); nullptr, t
 
 Guard: CApiLogFile.TheFileOfLlamaArgLogFileIsOpenedOnlyByALoadThatSucceeds (a model logging into the file of
 the variable, then a load refused for its argv: the file was emptied and closed, the model's lines went
-nowhere; a second load with the variable and one whose --log-file replaces it do not empty it; a variable
-naming a file that cannot be opened refuses the load by its name).
+nowhere; a second load with the variable and one whose --log-file replaces it do not empty it; freeing the
+second, a load that fails after its parse and a router that fails while it is created leave the file to the first,
+which the engine's holders of the log file decide; a variable naming a file that cannot be opened refuses the load
+by its name).
 
 Drop-check on every bump: goes when the engine no longer parses in the process of the models it loads, or
 upstream applies LLAMA_ARG_LOG_FILE only after a successful parse.

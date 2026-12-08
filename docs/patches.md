@@ -3841,8 +3841,9 @@ routes).
 
 Drop-check on every bump: read register_gcp_compat and gcp_params in tools/server/server-http.cpp -- once a
 conflict no longer calls exit() and AIP_HTTP_PORT is read only in the mode without throwing past the role
-function, drop the patch (keep the attach's restore of /props while the route table can throw, and the
-destructor of server_models until it stops its children itself).
+function, drop the patch (keep the attach's restore of /props while the route table can throw, and both halves
+of server_models' cleanup -- the destructor and the constructor's catch around load_models(), which no destructor
+covers -- until upstream stops the children in both cases itself).
 ```
 
 ## 0106-server-runtime-tuning-is-applied-by-the-loop.patch
@@ -3955,8 +3956,10 @@ not set (also for the warning that an argument overrides a variable); nullptr, t
 
 Guard: CApiLogFile.TheFileOfLlamaArgLogFileIsOpenedOnlyByALoadThatSucceeds (a model logging into the file of
 the variable, then a load refused for its argv: the file was emptied and closed, the model's lines went
-nowhere; a second load with the variable and one whose --log-file replaces it do not empty it; a variable
-naming a file that cannot be opened refuses the load by its name).
+nowhere; a second load with the variable and one whose --log-file replaces it do not empty it; freeing the
+second, a load that fails after its parse and a router that fails while it is created leave the file to the first,
+which the engine's holders of the log file decide; a variable naming a file that cannot be opened refuses the load
+by its name).
 
 Drop-check on every bump: goes when the engine no longer parses in the process of the models it loads, or
 upstream applies LLAMA_ARG_LOG_FILE only after a successful parse.

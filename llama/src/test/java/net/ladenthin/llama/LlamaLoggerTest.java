@@ -274,34 +274,29 @@ class LlamaLoggerTest {
     }
 
     /**
-     * The verbosity threshold is process-wide and applies before the sink: {@code -lv 1} hides the
-     * server's INFO line but keeps llama's ERROR line. It is set by <em>every</em> load, not only by
-     * one that passes {@code -lv}: {@code common_params_parse} ends with
-     * {@code common_log_set_verbosity_thold(params.verbosity)}, whose default is 3, so a load without
-     * the flag resets the threshold to llama.cpp's default. The last model loaded wins, whichever
-     * way it was loaded. (Written down because the opposite was assumed once, in a review.)
+     * The verbosity threshold applies before the sink, to the lines of the load whose argv sets it: {@code -lv 1}
+     * hides the server's INFO line but keeps llama's ERROR line, and a load without the flag runs at llama.cpp's
+     * default (3), which shows the INFO line. The threshold is process-wide: a load that succeeds keeps the one it
+     * set ({@code common_params_parse} ends with {@code common_log_set_verbosity_thold(params.verbosity)}), a load
+     * that fails -- both loads here -- puts back the one it found (since 2026-12-08; the C++ suite's
+     * {@code CApiLogFile.AFailedLoadOrStartLeavesTheLogAsItWasAndColorsKeepItDisabled} holds that half, which needs a
+     * load that succeeds).
      */
     @Test
-    void verbosityThresholdIsProcessWideAndEveryLoadSetsIt() throws IOException {
+    void verbosityThresholdFiltersTheLinesOfTheLoadThatSetsIt() throws IOException {
         assumeTrue(NativeLibraryPresence.onClasspath(), "libjllama not on classpath — skipping logger guard");
-        try {
-            List<Line> errorsOnly = linesOfAFailedLoad(LogFormat.TEXT, new ModelParameters().setLogVerbosity(1));
-            assertThat("-lv 1 must drop the server's INFO line: " + errorsOnly, sawLoadingModel(errorsOnly), is(false));
-            assertThat(
-                    "-lv 1 must keep llama's ERROR line: " + errorsOnly,
-                    errorsOnly.stream().map(l -> l.level).collect(Collectors.toList()),
-                    hasItem(LogLevel.ERROR));
+        List<Line> errorsOnly = linesOfAFailedLoad(LogFormat.TEXT, new ModelParameters().setLogVerbosity(1));
+        assertThat("-lv 1 must drop the server's INFO line: " + errorsOnly, sawLoadingModel(errorsOnly), is(false));
+        assertThat(
+                "-lv 1 must keep llama's ERROR line: " + errorsOnly,
+                errorsOnly.stream().map(l -> l.level).collect(Collectors.toList()),
+                hasItem(LogLevel.ERROR));
 
-            List<Line> reset = linesOfAFailedLoad(LogFormat.TEXT, new ModelParameters());
-            assertThat(
-                    "a load without -lv resets the threshold to llama.cpp's default (3), so the INFO line is back: "
-                            + reset,
-                    sawLoadingModel(reset),
-                    is(true));
-        } finally {
-            // Belt and braces for the other tests: leave the process at llama.cpp's default.
-            linesOfAFailedLoad(LogFormat.TEXT, new ModelParameters().setLogVerbosity(3));
-        }
+        List<Line> defaults = linesOfAFailedLoad(LogFormat.TEXT, new ModelParameters());
+        assertThat(
+                "a load without -lv runs at llama.cpp's default (3), so the INFO line is there: " + defaults,
+                sawLoadingModel(defaults),
+                is(true));
     }
 
     /**

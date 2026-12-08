@@ -110,7 +110,9 @@ And the `jllama_api.h` header ships in every natives directory, so a consumer of
   callback and returns once that callback is called no more, so its `user_data` may be released
   afterwards (with `NULL` it is a synchronous drain); a line another thread logs meanwhile is kept and
   reaches the new callback. The verbosity threshold
-  is process-wide and reset by every load (`-lv` on the argv), as for Java.
+  is process-wide and set by every load that succeeds (`-lv` on the argv, else 3); a load or server start
+  that fails puts back the log as it found it (the threshold, `--log-disable`, `--log-jsonl`, the prefix and
+  timestamps), as for Java.
 
 ## Example
 

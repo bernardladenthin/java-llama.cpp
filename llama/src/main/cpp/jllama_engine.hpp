@@ -300,18 +300,57 @@ void set_stream_receive_hook_for_testing(void (*hook)());
 void set_log_sink_hook_for_testing(void (*hook)());
 
 /**
+ * The process-wide common_log at the start of a model load or an embedded server's start, put back when the
+ * load or start fails -- the parse, a refusal after it, a model that does not load, a server that does not
+ * listen, an exception -- unless the start hands it over (hand_over()). The log options of an argv act on the
+ * process-wide log while it is read (--log-disable, --log-jsonl, --log-colors, --log-prefix, --log-timestamps,
+ * -v, -lv), and a failed start left every later line of the process disabled or JSONL. Only what still is as the
+ * start left it is put back: another thread may change the log while a load downloads or loads. The log file is
+ * not part of it (see release_log_file_of_server).
+ */
+class log_start_scope {
+  public:
+    /** Reads the log; `turn_on_prefix_and_timestamps`: what llama_server()'s common_init() does before its parse
+     * (a load and a classic server start; not an attached server, whose model's load did it). */
+    explicit log_start_scope(bool turn_on_prefix_and_timestamps);
+    ~log_start_scope();
+    log_start_scope(const log_start_scope &) = delete;
+    log_start_scope &operator=(const log_start_scope &) = delete;
+    /** The load or start succeeded: what it set on the log stays. */
+    void hand_over() noexcept { handed_ = true; }
+    /** Records what the start has set on the log so far; the caller holds the engine's log lock. */
+    void record_locked();
+
+    struct state {
+        bool running;
+        bool colors;
+        bool prefix;
+        bool timestamps;
+        bool jsonl;
+        int verbosity;
+    };
+
+  private:
+    state before_{};
+    state mine_{};
+    bool handed_ = false;
+};
+
+/**
  * Parses an embedded server's argv into `params` before its worker starts -- the only parse: the
  * worker runs llama_server_parsed() / llama_server_attach_parsed() (patches/0006, 0007) on them, so a
  * file option is read once. A refused argv or batch (batch_refusal) throws std::runtime_error with
- * the reason, synchronously and before the argv's log file is opened (a file LLAMA_ARG_LOG_FILE
- * opened is closed again). Then the server's half of the --log-file ownership: takes "--log-file
- * <path>" out of `argv` and opens the file after the variable's, as upstream orders them, and
- * returns the owner id (0: no log file). The release closes the file unless a model's load or
- * another server has taken it over since. `attached`: the server serves a loaded model, whose load set
- * common_log's prefix and timestamps already -- setting them again turned those of the model's
- * --no-log-prefix / --no-log-timestamps back on, process-wide.
+ * the reason, synchronously and before any log file is opened. Then the server's half of the log-file
+ * holding: takes "--log-file <path>" out of `argv` (else takes LLAMA_ARG_LOG_FILE, which the parse leaves
+ * alone, patches/0109), opens the file, and returns the holder id (0: no log file). The release gives up the
+ * hold; the last holder of the file closes it. `log_scope`, made by the caller before this call
+ * (log_start_scope(!attached): an attached server serves a loaded model, whose load set common_log's prefix
+ * and timestamps already -- setting them again turned those of the model's --no-log-prefix /
+ * --no-log-timestamps back on, process-wide), records what the parse set on the log; the caller hands it over
+ * once the server listens.
  */
-[[nodiscard]] std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params &params, bool attached);
+[[nodiscard]] std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params &params, bool attached,
+                                                log_start_scope &log_scope);
 void release_log_file_of_server(std::uint64_t owner);
 
 /** Tokenisation: the ids, or the /tokenize response (optionally with pieces). */

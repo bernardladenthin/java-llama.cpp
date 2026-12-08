@@ -203,7 +203,9 @@ native_server *start(const std::vector<std::string> &argv_in) {
     // argv's log file is opened. A --log-file is opened here too; the server owns the file until it
     // returns, then the file is closed (unless a model or another server took it).
     owned->params = std::make_shared<common_params>();
-    const std::uint64_t log_file = jllama::engine::prepare_server_argv(owned->args, *owned->params, false);
+    // puts the log back when the start fails, also after the parse: a server that does not listen
+    jllama::engine::log_start_scope log_scope(true);
+    const std::uint64_t log_file = jllama::engine::prepare_server_argv(owned->args, *owned->params, false, log_scope);
     bind_argv(owned.get());
 
     // Embedded mode: no process signal handlers, the host's log and backend left alone (patches/0006,
@@ -235,6 +237,7 @@ native_server *start(const std::vector<std::string> &argv_in) {
     if (wait) {
         await_listening(srv, *wait); // a server that did not listen has returned: `owned` deletes it
     }
+    log_scope.hand_over();
     return owned.release();
 }
 
@@ -267,7 +270,8 @@ native_server *start_attached(jllama_context *jctx, const std::vector<std::strin
     (void)jllama::rpc::register_requested_servers(argv);
     owned->args = argv;
     owned->params = std::make_shared<common_params>();
-    const std::uint64_t log_file = jllama::engine::prepare_server_argv(owned->args, *owned->params, true);
+    jllama::engine::log_start_scope log_scope(false);
+    const std::uint64_t log_file = jllama::engine::prepare_server_argv(owned->args, *owned->params, true, log_scope);
     bind_argv(owned.get());
 
     // The attach entry always parses the forwarded argv; set the embedded flag anyway so any shared
@@ -306,6 +310,7 @@ native_server *start_attached(jllama_context *jctx, const std::vector<std::strin
     }
     claim.hand_to_worker();
     await_listening(srv, *wait);
+    log_scope.hand_over();
     return owned.release();
 }
 
