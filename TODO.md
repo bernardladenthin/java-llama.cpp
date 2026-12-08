@@ -751,7 +751,8 @@ item leaves this section once the round is committed. Duplicates across agents p
   projections were not trained either until 2026-11-28; that half was this project's, see CHANGELOG. Nor was
   the latent of a multi-head latent attention, `attn_kv_a_mqa` and its norm, until 2026-12-08: upstream's
   attention over the K-only cache read it from the cache in training, `patches/0103`. Still read from the cache
-  in training: DSA's sparse attention (`llm_graph_input_attn_k_dsa`: DeepSeek-V3.2, GLM-DSA), and the hybrid
+  in training: the K-only iSWA input (`llm_graph_input_attn_k_iswa`: DeepSeek-V4's MTP graph, the DSpark drafts),
+  DSA's sparse attention (`llm_graph_input_attn_k_dsa`: DeepSeek-V3.2, GLM-DSA), and the hybrid
   K-only input sets its index input unguarded -- both behind models the trainer refuses for their experts or
   recurrent layers, see the patch's scope.)
 
@@ -898,11 +899,6 @@ found are fixed, these are what is left)
 
 **Left open by the changes of 2026-11-19** (small batches, the slot file's LoRA section, RPC outside
 the log lock)
-- **Two slots drafting into a small batch have no deterministic guard.** `patches/0033` gives each
-  slot at most its share of the batch; `CApiBatchSize` holds it with one slot (`-b 3` next to the
-  default draft of three tokens aborts without the patch), while two slots on a batch of four reach
-  the abort only when both draft long at the same step, which the random model does not do on
-  demand.
 - **The slow-server test of the log lock is POSIX only**
   (`CApiRpc.ALoadWithASlowRpcServerDoesNotHoldTheLogLockWhileItConnects`): its delaying proxy uses BSD
   sockets and `poll`; the code it guards is the same on Windows.
@@ -914,9 +910,6 @@ the log lock)
 - **`patches/0033`'s share assumes one row per slot that does not draft**: a slot that streams audio
   (a realtime transcription) adds its embedding rows, so on a very small batch the others' drafts
   can still overflow it.
-- **`set_slot_prompt_similarity` from a caller thread** (`patches/0003`, used by `wake_server` and
-  `configure`) writes the scheduler's float while the server loop reads it: a benign data race that
-  ThreadSanitizer would report.
 - **A slot file's LoRA section names an adapter by the path the server was given.** Another spelling
   of the same path (relative against absolute, a `.` component) is the same adapter since 2026-12-08
   (`patches/0021`, compared as strings); a symbolic link or a hard link to the file, and a relative path

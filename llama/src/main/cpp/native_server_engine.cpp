@@ -121,9 +121,10 @@ std::shared_ptr<listen_wait> expect_listening() {
 // After the worker started: returns once the server listens; otherwise joins the worker (its role function
 // returned already) and throws with the address it could not listen on.
 // Runs the server on its thread. An exception that escapes llama_server would end the process there
-// (std::terminate): upstream throws past its role functions -- std::stoi of an AIP_HTTP_PORT that is no number
-// (Vertex AI compat, server-http.cpp), for one. It is the server's failure instead, exit code 1, which the start
-// that waits for the server names.
+// (std::terminate): upstream throws past its role functions -- a route of the Vertex AI compat that is taken or
+// that the HTTP library cannot compile, an AIP_HTTP_PORT that is no port (patches/0105), for some. It is the
+// server's failure instead, exit code 1: logged, and named by the start that waits for the server when it comes
+// before the server listens.
 template <typename Run> int run_catching(native_server *srv, Run run) {
     try {
         return run();
@@ -132,6 +133,7 @@ template <typename Run> int run_catching(native_server *srv, Run run) {
     } catch (...) {
         srv->failure = "an exception of an unknown type";
     }
+    SRV_ERR("the server ended on an exception: %s\n", srv->failure.c_str());
     // as the server's own failures after it started the stream session GC do (the attach's)
     server_stream_session_manager_stop();
     return 1;
@@ -151,9 +153,15 @@ void await_listening(native_server *srv, listen_wait &wait) {
     if (!srv->failure.empty()) {
         throw std::runtime_error("the server could not start: " + srv->failure);
     }
+    // with AIP_MODE=PREDICTION (Vertex AI) the server listens on AIP_HTTP_PORT instead of --port
+    const char *aip_mode = std::getenv("AIP_MODE");
+    const char *aip_port = std::getenv("AIP_HTTP_PORT");
+    const bool vertex = aip_mode != nullptr && std::string(aip_mode) == "PREDICTION";
+    const std::string port = vertex ? (aip_port != nullptr && aip_port[0] != '\0' ? std::string(aip_port) : "8080")
+                                    : std::to_string(srv->params->port);
     std::string hosts;
     for (const std::string &host : srv->params->hostnames) {
-        hosts += (hosts.empty() ? "" : ", ") + host + ":" + std::to_string(srv->params->port);
+        hosts += (hosts.empty() ? "" : ", ") + host + ":" + port;
     }
     throw std::runtime_error("the server could not listen on " + hosts + " (exit code " +
                              std::to_string(srv->exit_code.load()) +

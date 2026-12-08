@@ -1696,10 +1696,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   its steps, and the call (`LlamaModel.configureParallelInference`, `FfmLlamaModel.configure`) returns once it has.
 - **Vertex AI's environment no longer ends the process at a server start** (`patches/0105`): with `AIP_MODE=PREDICTION`
   an `AIP_PREDICT_ROUTE` that names a route of llama-server (`/health`, ...) called `exit(1)` while the routes were
-  registered, and an `AIP_HTTP_PORT` that is no number threw `std::invalid_argument` on the server's thread
-  (`std::terminate`). The classic, router and attached starts fail instead (`JLLAMA_STATUS_ERROR`, a
-  `LlamaException`), and the model goes on; an exception that escapes llama-server on its thread is a failed start
-  in general now, named in the error.
+  registered, and llama-server read `AIP_HTTP_PORT` with `std::stoi` at every start, with `AIP_MODE` or without
+  it, so a value that is no number threw on the server's thread (`std::terminate`). The classic, router and
+  attached starts fail instead (`JLLAMA_STATUS_ERROR`, a `LlamaException`) naming the route or the port, the port is
+  read only with `AIP_MODE=PREDICTION`, and the model goes on. An exception that escapes llama-server on its thread
+  ends the server with exit code 1 and is logged; before the server listens, the start fails naming it. A route the
+  HTTP library cannot compile (`/predict(`) also left an attached server's `/props` handler over the parameters of
+  the failed start behind, which the next attach to the model served.
 - **Fine-tuning trains the latent of a multi-head latent attention** (`patches/0103`): llama.cpp's attention over the
   K-only cache (DeepSeek-V2/V3, Kimi K2, GLM 4.7 Flash) read the latent from the cache in training too, through which
   no gradient flows, so a run never trained the latent's projection (`attn_kv_a_mqa`) and its norm while everything

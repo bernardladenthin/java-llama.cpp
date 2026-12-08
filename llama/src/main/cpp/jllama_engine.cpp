@@ -2861,6 +2861,9 @@ void configure(jllama_context *jctx, const std::string &config_json) {
     const int n = n_threads_opt.value_or(jctx->params.cpuparams.n_threads);
     const int nb = n_threads_batch_opt.value_or(jctx->params.cpuparams_batch.n_threads);
     const float similarity = slot_sim_opt.value_or(jctx->params.slot_prompt_similarity);
+    // Waits for the loop while holding tuning_mutex, which the loop takes only in its wake callback
+    // (apply_configured_tuning): no wake runs meanwhile, since the call holds the server awake (the
+    // loop does not sleep while a call is in flight).
     jctx->server.set_runtime_tuning(n, nb, similarity);
     jctx->params.cpuparams.n_threads = n;
     jctx->params.cpuparams_batch.n_threads = nb;

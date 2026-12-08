@@ -10876,8 +10876,8 @@ TEST(CApiBatchSize, SlotsShareABatchSmallerThanTheirTokens) {
     // batch holds: the server decodes them a batch at a time, and each request answers what it
     // answers alone. A context of more sequences than batch tokens ended the process while it was
     // being created (patches/0034); two slots that draft get half of a batch of four each
-    // (patches/0033; no guard of it: the abort needs both slots to draft long at the same step, which
-    // the random model does not do on demand).
+    // (patches/0033; here the first slot's draft fills the batch and the second waits for it, so the guard
+    // is TwoSlotsThatDraftAtTheSameStepShareTheBatch, which holds the loop until both requests wait).
     const std::string path = write_tiny_llama_gguf("jllama-c-api-batch-size-slots");
     ASSERT_FALSE(path.empty());
     struct row {
@@ -11879,81 +11879,6 @@ TEST(CApiParseErrors, AnArgumentTheParserRefusesIsNamedWithoutTheUsageText) {
 // The options of llama.cpp's parse that print and call exit(0): a load, an embedded server and an attached one
 // refuse them by name, in a process that goes on (a death-test child, so that an exit(0) in the parse cannot pass
 // for an answer); a value of another option that reads like one of them is that option's value.
-// Vertex AI's custom containers set AIP_MODE=PREDICTION and name the prediction route in AIP_PREDICT_ROUTE; the
-// server registers a route there (server_http_context::register_gcp_compat), and one that is already a route of
-// llama-server ended the process with exit(1) -- the JVM of an embedded server, at its start (patches/0105). And
-// AIP_HTTP_PORT, which replaces the server's port in that mode, was read with std::stoi, whose exception escaped
-// the server's thread: std::terminate. Both fail the start now, the attached one, a router and an instance, and
-// the process goes on: the model answers and, without the conflict, a server starts.
-void set_variable(const char *name, const char *value) {
-#if defined(_WIN32)
-    _putenv_s(name, value);
-#else
-    setenv(name, value, 1);
-#endif
-}
-
-void a_prediction_route_that_is_taken_fails_the_server_start() {
-    const std::string path = write_tiny_llama_gguf("jllama-c-api-gcp-route");
-    ASSERT_FALSE(path.empty());
-    const std::filesystem::path models =
-        jllama_test::test_temp_directory() / ("jllama-gcp-models-" + std::to_string(std::random_device{}()));
-    ASSERT_TRUE(std::filesystem::create_directories(models));
-    const std::string models_dir = models.string();
-    set_variable("AIP_MODE", "PREDICTION");
-    set_variable("AIP_HTTP_PORT", "0"); // the mode's port replaces --port: 0, any free one
-    jllama_model *model = load_tiny(path, {});
-    ASSERT_NE(model, nullptr) << jllama_last_error();
-    const char *attach_argv[] = {"jllama", "--host", "127.0.0.1", "--port", "0"};
-    const char *router_argv[] = {"jllama", "--models-dir", models_dir.c_str(), "--host", "127.0.0.1", "--port", "0"};
-    const char *instance_argv[] = {"jllama", "-m", path.c_str(), "-c", "64", "--host", "127.0.0.1", "--port", "0"};
-    const auto every_start_fails = [&](const char *expected) {
-        jllama_server *server = nullptr;
-        EXPECT_EQ(jllama_server_start_attached(model, 5, attach_argv, &server), JLLAMA_STATUS_ERROR);
-        EXPECT_EQ(server, nullptr);
-        EXPECT_NE(std::string(jllama_last_error()).find(expected), std::string::npos) << jllama_last_error();
-        if (server != nullptr) {
-            jllama_server_stop(server);
-            server = nullptr;
-        }
-        EXPECT_EQ(jllama_server_start(7, router_argv, &server), JLLAMA_STATUS_ERROR) << "router";
-        EXPECT_EQ(server, nullptr);
-        EXPECT_NE(std::string(jllama_last_error()).find(expected), std::string::npos) << jllama_last_error();
-        if (server != nullptr) {
-            jllama_server_stop(server);
-            server = nullptr;
-        }
-        EXPECT_EQ(jllama_server_start(9, instance_argv, &server), JLLAMA_STATUS_ERROR) << "instance";
-        EXPECT_EQ(server, nullptr);
-        EXPECT_NE(std::string(jllama_last_error()).find(expected), std::string::npos) << jllama_last_error();
-        if (server != nullptr) {
-            jllama_server_stop(server);
-        }
-        EXPECT_FALSE(greedy_answer(model, 4).empty());
-    };
-    set_variable("AIP_PREDICT_ROUTE", "/health");
-    every_start_fails("could not listen"); // a failure of the server's own: its exit code
-    // a port that is no number: std::invalid_argument on the server's thread
-    set_variable("AIP_PREDICT_ROUTE", "/predict");
-    set_variable("AIP_HTTP_PORT", "no-port");
-    every_start_fails("the server could not start: "); // what() of stoi differs by standard library
-    // a route that is no route of llama-server is registered, and the server starts
-    set_variable("AIP_HTTP_PORT", "0");
-    jllama_server *attached = nullptr;
-    ASSERT_EQ(jllama_server_start_attached(model, 5, attach_argv, &attached), JLLAMA_STATUS_OK) << jllama_last_error();
-    EXPECT_EQ(jllama_server_stop(attached), JLLAMA_STATUS_OK);
-    jllama_model_free(model);
-    std::error_code ignored;
-    std::filesystem::remove_all(models, ignored);
-    std::filesystem::remove(path, ignored);
-}
-
-TEST(CApiServer, APredictionRouteThatIsTakenFailsTheServerStart) {
-    // patches/0105 and the engine's run_catching: red before -- the child ended with exit code 1 at the attached
-    // server's start (the route), and with std::terminate (the port)
-    in_a_process_of_its_own(&a_prediction_route_that_is_taken_fails_the_server_start);
-}
-
 void an_option_that_ends_the_process_is_refused() {
     const std::string path = write_tiny_llama_gguf("jllama-c-api-exiting-options");
     ASSERT_FALSE(path.empty());
@@ -13045,6 +12970,125 @@ TEST(CApiServer, TheAttachedServerReportsTheUiAgentModeOfTheModel) {
     jllama_model_free(agent);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
+}
+
+// Vertex AI's custom containers set AIP_MODE=PREDICTION and name the prediction route in AIP_PREDICT_ROUTE; the
+// server registers a route there after its own (server_http_context::register_gcp_compat), and one that is already a
+// route of llama-server ended the process with exit(1) -- the JVM of an embedded server, at its start. A route the
+// HTTP library cannot compile (a parenthesis: std::regex_error) threw while an attached server had swapped the
+// model's /props handler for one over the attach's parameters, which the failed start freed. And llama-server read
+// AIP_HTTP_PORT with std::stoi at every start, whatever AIP_MODE said, on the server's thread: std::terminate. Each
+// fails the start by name now (patches/0105, the engine's run_catching), the attached one, a router and an instance,
+// and the process goes on; AIP_HTTP_PORT matters only with AIP_MODE=PREDICTION.
+void set_variable(const char *name, const char *value) {
+#if defined(_WIN32)
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+void a_prediction_route_that_is_taken_fails_the_server_start() {
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-gcp-route");
+    ASSERT_FALSE(path.empty());
+    const std::filesystem::path models =
+        jllama_test::test_temp_directory() / ("jllama-gcp-models-" + std::to_string(std::random_device{}()));
+    ASSERT_TRUE(std::filesystem::create_directories(models));
+    const std::string models_dir = models.string();
+    jllama_model *model = load_tiny(path, {});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const std::vector<std::string> attach_args = {"--ui-config", R"({"from":"failed-attach"})"};
+    const std::vector<std::string> router_args = {"jllama",    "--models-dir", models_dir, "--host",
+                                                  "127.0.0.1", "--port",       "0"};
+    const std::vector<std::string> instance_args = {"jllama", "-m",        path,     "-c", "64",
+                                                    "--host", "127.0.0.1", "--port", "0"};
+    const auto start = [](const std::vector<std::string> &args, jllama_server **out) {
+        std::vector<const char *> argv;
+        for (const auto &a : args) {
+            argv.push_back(a.c_str());
+        }
+        return jllama_server_start(static_cast<int>(argv.size()), argv.data(), out);
+    };
+    const auto attach = [model, &attach_args](jllama_server **out) {
+        std::vector<std::string> args = {"jllama", "--host", "127.0.0.1", "--port", "0"};
+        args.insert(args.end(), attach_args.begin(), attach_args.end());
+        std::vector<const char *> argv;
+        for (const auto &a : args) {
+            argv.push_back(a.c_str());
+        }
+        return jllama_server_start_attached(model, static_cast<int>(argv.size()), argv.data(), out);
+    };
+    const auto every_start_fails = [&](const std::string &expected) {
+        SCOPED_TRACE(expected);
+        jllama_server *server = nullptr;
+        EXPECT_EQ(attach(&server), JLLAMA_STATUS_ERROR) << "attached";
+        EXPECT_NE(std::string(jllama_last_error()).find(expected), std::string::npos) << jllama_last_error();
+        if (server != nullptr) {
+            jllama_server_stop(server);
+            server = nullptr;
+        }
+        EXPECT_EQ(start(router_args, &server), JLLAMA_STATUS_ERROR) << "router";
+        EXPECT_NE(std::string(jllama_last_error()).find(expected), std::string::npos) << jllama_last_error();
+        if (server != nullptr) {
+            jllama_server_stop(server);
+            server = nullptr;
+        }
+        EXPECT_EQ(start(instance_args, &server), JLLAMA_STATUS_ERROR) << "instance";
+        EXPECT_NE(std::string(jllama_last_error()).find(expected), std::string::npos) << jllama_last_error();
+        if (server != nullptr) {
+            jllama_server_stop(server);
+        }
+        EXPECT_FALSE(greedy_answer(model, 4).empty());
+    };
+    const auto every_start_starts = [&]() {
+        jllama_server *server = nullptr;
+        EXPECT_EQ(start(router_args, &server), JLLAMA_STATUS_OK) << "router: " << jllama_last_error();
+        if (server != nullptr) {
+            EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK);
+            server = nullptr;
+        }
+        EXPECT_EQ(start(instance_args, &server), JLLAMA_STATUS_OK) << "instance: " << jllama_last_error();
+        if (server != nullptr) {
+            EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK);
+        }
+        // the attached server answers /props with the model's settings, not those of a failed attach before it
+        AttachedServer attached(model);
+        ASSERT_NE(attached.server, nullptr);
+        httplib::Client client = attached.client();
+        const auto res = client.Get("/props");
+        ASSERT_TRUE(res) << httplib::to_string(res.error());
+        ASSERT_EQ(res->status, 200);
+        EXPECT_EQ(json::parse(res->body).value("ui_settings", json()).dump(), "{}") << res->body;
+    };
+
+    // AIP_HTTP_PORT that is no number, without AIP_MODE: not read at all
+    set_variable("AIP_MODE", "");
+    set_variable("AIP_HTTP_PORT", "no-port");
+    every_start_starts();
+
+    set_variable("AIP_MODE", "PREDICTION");
+    set_variable("AIP_HTTP_PORT", "0"); // the mode's port replaces --port: 0, any free one
+    set_variable("AIP_PREDICT_ROUTE", "/health");
+    every_start_fails("AIP_PREDICT_ROUTE=/health conflicts with an existing llama-server route");
+    set_variable("AIP_PREDICT_ROUTE", "/predict(");
+    every_start_fails("the server could not start: "); // std::regex_error's text differs by standard library
+    set_variable("AIP_PREDICT_ROUTE", "/predict");
+    set_variable("AIP_HTTP_PORT", "no-port");
+    every_start_fails("AIP_HTTP_PORT='no-port' is no port number");
+    set_variable("AIP_HTTP_PORT", "0");
+    every_start_starts();
+
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove_all(models, ignored);
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiServer, APredictionRouteThatIsTakenFailsTheServerStart) {
+    // patches/0105 and the engine's run_catching: red before -- the child ended with exit code 1 at the attached
+    // server's start (the route), with std::terminate (the port, with AIP_MODE and without it), and /props of the
+    // attach after a failed one read the freed parameters of the failed one
+    in_a_process_of_its_own(&a_prediction_route_that_is_taken_fails_the_server_start);
 }
 
 TEST(CApiServer, TheAttachedServersPropsDescribeItsOwnFrontend) {
@@ -30621,6 +30665,89 @@ TEST(CApiLifecycle, AFreeRightAfterTheLoadStopsALoopThatHasNotStartedYet) {
         exit_death_test_child(0, {path});
     };
     EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "freed");
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+namespace {
+
+// The worker of the next load waits here, between reporting ready and entering its task loop, until the test opens
+// the gate: requests made meanwhile wait in the queue, and the loop takes them all in its first step.
+std::mutex g_loop_gate_mutex;
+std::condition_variable g_loop_gate_changed;
+bool g_loop_gate_open = false;
+
+void hold_the_loop_until_the_gate_opens() {
+    std::unique_lock<std::mutex> lock(g_loop_gate_mutex);
+    g_loop_gate_changed.wait(lock, []() { return g_loop_gate_open; });
+}
+
+void set_the_loop_gate(bool open) {
+    {
+        std::lock_guard<std::mutex> lock(g_loop_gate_mutex);
+        g_loop_gate_open = open;
+    }
+    g_loop_gate_changed.notify_all();
+}
+
+BatchAnswer short_prompt_answer(jllama_model *model) {
+    BatchAnswer a;
+    Owned completion;
+    const char *request = R"({"prompt":"H","temperature":0,"n_predict":12,"cache_prompt":false})";
+    if (jllama_completions(model, request, &completion.s) == JLLAMA_STATUS_OK) {
+        a.content = json::parse(completion.str()).at("content").get<std::string>();
+    } else {
+        a.error = jllama_last_error();
+    }
+    return a;
+}
+
+} // namespace
+
+TEST(CApiBatchSize, TwoSlotsThatDraftAtTheSameStepShareTheBatch) {
+    // The sampled token and the draft of every generating slot go into one batch of the target, and a slot drafts at
+    // most its share of it (patches/0033): on a batch of four tokens two slots get one draft token each. They draft
+    // at the same step only when they generate at the same step -- here the loop is held until both requests wait,
+    // so their short prompts go into its first batch together and both draft in the next one. Without the patch each
+    // drafted three tokens (the draft model is the target, so every draft is as long as allowed) and the process
+    // ended: GGML_ASSERT "batch must be large enough to hold the sampled and draft tokens". Without the held loop the
+    // first slot's draft filled the batch and the second waited for it, which is why the case had no guard.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-batch-two-drafting-slots");
+    ASSERT_FALSE(path.empty());
+    jllama_model *alone = load_tiny(path, {"-b", "64", "-np", "2"});
+    ASSERT_NE(alone, nullptr) << jllama_last_error();
+    const BatchAnswer reference = short_prompt_answer(alone);
+    jllama_model_free(alone);
+    ASSERT_TRUE(reference.error.empty()) << reference.error;
+    ASSERT_FALSE(reference.content.empty());
+
+    set_the_loop_gate(false);
+    jllama::engine::set_worker_start_hook_for_testing(&hold_the_loop_until_the_gate_opens);
+    struct Release {
+        ~Release() {
+            set_the_loop_gate(true);
+            jllama::engine::set_worker_start_hook_for_testing(nullptr);
+        }
+    } release;
+    jllama_model *model =
+        load_tiny(path, {"-b", "4", "-ub", "1", "-np", "2", "--spec-draft-model", path, "--spec-draft-ngl", "0"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    std::vector<BatchAnswer> answers(2);
+    std::vector<std::thread> callers;
+    for (size_t i = 0; i < answers.size(); ++i) {
+        callers.emplace_back([&answers, i, model]() { answers[i] = short_prompt_answer(model); });
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(300)); // both requests wait in the queue
+    set_the_loop_gate(true);
+    for (auto &caller : callers) {
+        caller.join();
+    }
+    for (const BatchAnswer &a : answers) {
+        EXPECT_TRUE(a.error.empty()) << a.error;
+        EXPECT_EQ(a.content, reference.content);
+    }
+    EXPECT_GT(drafted_tokens(model), 0) << "the slots did not draft at all";
+    jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }

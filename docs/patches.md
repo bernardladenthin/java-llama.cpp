@@ -112,7 +112,7 @@ match a binary to this page.
 | 0102 | [`0102-ggml-rpc-a-device-count-of-a-server-that-went-away-is-0.patch`](#0102-ggml-rpc-a-device-count-of-a-server-that-went-away-is-0patch) | ggml-rpc: a device count of a server that went away is 0, not the end of the process | 1 | 7 |
 | 0103 | [`0103-llama-fine-tuning-trains-the-latent-of-a-latent-attention.patch`](#0103-llama-fine-tuning-trains-the-latent-of-a-latent-attentionpatch) | llama: fine-tuning trains the latent of a latent attention | 1 | 3 |
 | 0104 | [`0104-common-a-config-file-asks-for-no-command-line-request.patch`](#0104-common-a-config-file-asks-for-no-command-line-requestpatch) | common: a config file asks for no request of a command line | 1 | 2 |
-| 0105 | [`0105-server-a-taken-prediction-route-fails-the-start.patch`](#0105-server-a-taken-prediction-route-fails-the-startpatch) | server: a taken prediction route fails the start and not the process | 3 | 8 |
+| 0105 | [`0105-server-a-taken-prediction-route-fails-the-start.patch`](#0105-server-a-taken-prediction-route-fails-the-startpatch) | server: a taken prediction route fails the start and not the process | 2 | 4 |
 | 0106 | [`0106-server-runtime-tuning-is-applied-by-the-loop.patch`](#0106-server-runtime-tuning-is-applied-by-the-looppatch) | server: runtime tuning is applied by the loop | 2 | 6 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
@@ -3751,12 +3751,14 @@ trained -- silently.
 In training the attention reads k_cur itself, and the values are its latent part, as the cache view has them;
 the index input of the cache, left unallocated then, is not set (as the K/V variant's set_input does).
 
-Scope: the patched build_attn is the one every K-only attention reaches, the hybrid models' (through
-llm_graph_input_mem_hybrid_k) and the sliding half of DSA's iSWA cache included. Not covered: the sparse
+Scope: the patched build_attn is the one every llm_graph_input_attn_k reaches, the hybrid models' (through
+llm_graph_input_mem_hybrid_k) and the sliding half of DSA's iSWA cache (llm_graph_input_attn_k_dsa_iswa)
+included. Not covered: the K-only iSWA input (llm_graph_input_attn_k_iswa, the overload after the K/V iSWA one:
+DeepSeek-V4's MTP graph and the DSpark drafts), which still stores k_cur and reads the cache; the sparse
 attention of DSA (llm_graph_input_attn_k_dsa: DeepSeek-V3.2, GLM-DSA), which selects its keys from the cache
-through its own indexer, and llm_graph_input_mem_hybrid_k::set_input, which still sets the index input
-unguarded. Neither is reachable from the trainer: it refuses those models for their experts or their recurrent
-layers (patches/0044).
+through its own indexer; and llm_graph_input_mem_hybrid_k::set_input, which still sets the index input
+unguarded. None is reachable from the trainer: it refuses those models for their experts or their recurrent
+layers (patches/0044), and it trains no draft.
 
 Guard: CApiTrainer.ADeepseek2WithoutRoutedExpertsTrainsItsLatentAttention (the generated DeepSeek-V2 with
 every block dense: every matrix of the attention changes; attn_kv_a_mqa of every layer stayed as it was
@@ -3795,7 +3797,7 @@ ask for a request that ends the process, drop the patch.
 
 ## 0105-server-a-taken-prediction-route-fails-the-start.patch
 
-**Files (3):** `tools/server/server-http.cpp`, `tools/server/server-http.h`, `tools/server/server.cpp`
+**Files (2):** `tools/server/server-http.cpp`, `tools/server/server.cpp`
 
 The patch's own header, verbatim:
 
@@ -3806,17 +3808,27 @@ With AIP_MODE=PREDICTION (Vertex AI's custom containers) the server registers it
 AIP_PREDICT_ROUTE (default /predict) after the route table, and a route that is already one of llama-server's
 (/health, /v1/chat/completions, ...) ended the process with exit(1) in server_http_context::register_gcp_compat --
 the JVM of an embedded server, at the start of a classic or an attached NativeServer, from an environment
-variable the host may not know about. register_gcp_compat and server_register_routes answer false there, and the
-router, the instance and the attach return 1, which the host sees as a failed start; the attach first gives the
-caller's routes their /props handler back (patches/0084) and stops the stream session GC, as its other failures do.
+variable the host may not know about. And gcp_params read AIP_HTTP_PORT with std::stoi at every server start,
+whatever AIP_MODE said, so a value that is no number threw on the server's thread (std::terminate).
 
-Guard: CApiServer.APredictionRouteThatIsTakenFailsTheServerStart (a death-test child with AIP_MODE=PREDICTION and
-AIP_PREDICT_ROUTE=/health: the attached server, a router and an instance fail their start, the model answers, and
-with a route that is free the server starts; the child ended with exit code 1 at the first start without the
-patch).
+register_gcp_compat throws std::runtime_error naming the route instead; the port is read only with
+AIP_MODE=PREDICTION, and a value that is no port (0 to 65535) throws by name. An exception that leaves the
+router, the instance or the attach is the start's failure (the engine's run_catching names it). The attach gives
+the caller's routes their /props handler back (patches/0084) and stops the stream session GC on that way too: the
+wrapper it installs reads the attach's parameters, which a failed start frees, and a route the HTTP library
+cannot compile (AIP_PREDICT_ROUTE=/predict(, std::regex_error) threw past the restore before.
 
-Drop-check on every bump: read register_gcp_compat in tools/server/server-http.cpp -- once a conflict no longer
-calls exit(), drop the patch.
+Guard: CApiServer.APredictionRouteThatIsTakenFailsTheServerStart (a death-test child: without AIP_MODE an
+AIP_HTTP_PORT that is no number is not read and every start starts; with AIP_MODE=PREDICTION a taken route, a
+route the library cannot compile and a port that is no number each fail the attached, router and instance starts
+by name and the model answers; with a free route every start starts and the attached server's /props carries the
+model's settings, not a failed attach's -- the child ended with exit code 1 at the first start before, and an
+earlier form of this patch, which returned false instead of throwing, left the /props wrapper of the failed
+attach behind).
+
+Drop-check on every bump: read register_gcp_compat and gcp_params in tools/server/server-http.cpp -- once a
+conflict no longer calls exit() and AIP_HTTP_PORT is read only in the mode without throwing past the role
+function, drop the patch (keep the attach's restore of /props if the route table can still throw).
 ```
 
 ## 0106-server-runtime-tuning-is-applied-by-the-loop.patch

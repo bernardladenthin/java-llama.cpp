@@ -4,117 +4,92 @@ With AIP_MODE=PREDICTION (Vertex AI's custom containers) the server registers it
 AIP_PREDICT_ROUTE (default /predict) after the route table, and a route that is already one of llama-server's
 (/health, /v1/chat/completions, ...) ended the process with exit(1) in server_http_context::register_gcp_compat --
 the JVM of an embedded server, at the start of a classic or an attached NativeServer, from an environment
-variable the host may not know about. register_gcp_compat and server_register_routes answer false there, and the
-router, the instance and the attach return 1, which the host sees as a failed start; the attach first gives the
-caller's routes their /props handler back (patches/0084) and stops the stream session GC, as its other failures do.
+variable the host may not know about. And gcp_params read AIP_HTTP_PORT with std::stoi at every server start,
+whatever AIP_MODE said, so a value that is no number threw on the server's thread (std::terminate).
 
-Guard: CApiServer.APredictionRouteThatIsTakenFailsTheServerStart (a death-test child with AIP_MODE=PREDICTION and
-AIP_PREDICT_ROUTE=/health: the attached server, a router and an instance fail their start, the model answers, and
-with a route that is free the server starts; the child ended with exit code 1 at the first start without the
-patch).
+register_gcp_compat throws std::runtime_error naming the route instead; the port is read only with
+AIP_MODE=PREDICTION, and a value that is no port (0 to 65535) throws by name. An exception that leaves the
+router, the instance or the attach is the start's failure (the engine's run_catching names it). The attach gives
+the caller's routes their /props handler back (patches/0084) and stops the stream session GC on that way too: the
+wrapper it installs reads the attach's parameters, which a failed start frees, and a route the HTTP library
+cannot compile (AIP_PREDICT_ROUTE=/predict(, std::regex_error) threw past the restore before.
 
-Drop-check on every bump: read register_gcp_compat in tools/server/server-http.cpp -- once a conflict no longer
-calls exit(), drop the patch.
+Guard: CApiServer.APredictionRouteThatIsTakenFailsTheServerStart (a death-test child: without AIP_MODE an
+AIP_HTTP_PORT that is no number is not read and every start starts; with AIP_MODE=PREDICTION a taken route, a
+route the library cannot compile and a port that is no number each fail the attached, router and instance starts
+by name and the model answers; with a free route every start starts and the attached server's /props carries the
+model's settings, not a failed attach's -- the child ended with exit code 1 at the first start before, and an
+earlier form of this patch, which returned false instead of throwing, left the /props wrapper of the failed
+attach behind).
+
+Drop-check on every bump: read register_gcp_compat and gcp_params in tools/server/server-http.cpp -- once a
+conflict no longer calls exit() and AIP_HTTP_PORT is read only in the mode without throwing past the role
+function, drop the patch (keep the attach's restore of /props if the route table can still throw).
 
 diff --git a/tools/server/server-http.cpp b/tools/server/server-http.cpp
 --- a/tools/server/server-http.cpp
 +++ b/tools/server/server-http.cpp
-@@ -995,17 +995,18 @@
+@@ -15,6 +15,7 @@
+ #include <string>
+ #include <thread>
+ #include <mutex>
++#include <stdexcept>
+ 
+ //
+ // HTTP implementation using cpp-httplib
+@@ -179,7 +180,23 @@
+         enabled = getenv("AIP_MODE", "") == "PREDICTION";
+         path_health = getenv("AIP_HEALTH_ROUTE", "", true); // default: using the route defined in server.cpp
+         path_predict = getenv("AIP_PREDICT_ROUTE", "/predict", true);
+-        port = std::stoi(getenv("AIP_HTTP_PORT", "8080"));
++        // [jllama] the port matters only in the mode, and a value that is no port fails the start by name: std::stoi
++        // read it at every start, whatever AIP_MODE said, and threw on the server's thread (std::terminate)
++        port = 8080;
++        if (enabled) {
++            const std::string value = getenv("AIP_HTTP_PORT", "8080");
++            size_t end = 0;
++            int parsed = -1;
++            try {
++                parsed = std::stoi(value, &end);
++            } catch (const std::exception &) {
++                end = 0;
++            }
++            if (end != value.size() || parsed < 0 || parsed > 65535) {
++                throw std::runtime_error("AIP_HTTP_PORT='" + value + "' is no port number (AIP_MODE=PREDICTION)");
++            }
++            port = parsed;
++        }
      }
- }
  
--void server_http_context::register_gcp_compat() const {
-+bool server_http_context::register_gcp_compat() const {
-     const gcp_params gcp;
- 
-     if (!gcp.enabled) {
-         // do nothing
--        return;
-+        return true;
+     static std::string getenv(const char * name, const std::string & default_value, bool ensure_leading_slash = false) {
+@@ -1004,8 +1021,8 @@
      }
  
      if (handlers.count(gcp.path_predict)) {
-         SRV_ERR("AIP_PREDICT_ROUTE=%s conflicts with an existing llama-server route\n", gcp.path_predict.c_str());
+-        SRV_ERR("AIP_PREDICT_ROUTE=%s conflicts with an existing llama-server route\n", gcp.path_predict.c_str());
 -        exit(1);
-+        // [jllama] the caller fails its start: exit(1) ended the process of an embedding host
-+        return false;
++        // [jllama] the caller's start fails with the reason: exit(1) ended the process of an embedding host
++        throw std::runtime_error("AIP_PREDICT_ROUTE=" + gcp.path_predict + " conflicts with an existing llama-server route");
      }
  
      // camelCase alias -> canonical path (first registration wins on collision)
-@@ -1121,4 +1122,5 @@
-         res->data = safe_json_to_str({{"predictions", predictions}});
-         return res;
-     });
-+    return true;
- }
-diff --git a/tools/server/server-http.h b/tools/server/server-http.h
---- a/tools/server/server-http.h
-+++ b/tools/server/server-http.h
-@@ -107,7 +107,8 @@
- 
-     // Register the Google Cloud Platform (Vertex AI) compat (AIP_PREDICT_ROUTE env var, or /predict)
-     // Must be called AFTER all other API routes are registered
--    void register_gcp_compat() const;
-+    // [jllama] false when AIP_PREDICT_ROUTE names a route of llama-server: the start fails (it was exit(1))
-+    bool register_gcp_compat() const;
- 
-     // for debugging
-     std::vector<std::string> listening_addresses;
 diff --git a/tools/server/server.cpp b/tools/server/server.cpp
 --- a/tools/server/server.cpp
 +++ b/tools/server/server.cpp
-@@ -259,7 +259,8 @@
- }
- 
- // the API of every server; a router points the handlers in routes at its proxies before calling this
--static void server_register_routes(server_http_context & ctx_http, server_routes & routes) {
-+// [jllama] false when the Vertex AI compat cannot register its prediction route: the caller fails its start
-+static bool server_register_routes(server_http_context & ctx_http, server_routes & routes) {
-     ctx_http.get ("/health",                   ex_wrapper(routes.get_health)); // public endpoint (no API key check)
-     ctx_http.get ("/v1/health",                ex_wrapper(routes.get_health)); // public endpoint (no API key check)
-     ctx_http.get ("/metrics",                  ex_wrapper(routes.get_metrics));
-@@ -308,7 +309,7 @@
-     ctx_http.post("/slots/:id_slot",           ex_wrapper(routes.post_slots));
- 
-     // Google Cloud Platform (Vertex AI) compat
--    ctx_http.register_gcp_compat();
-+    return ctx_http.register_gcp_compat();
- }
- 
- // resumable streaming, see server-stream.h: an instance binds the local session factories,
-@@ -700,7 +701,9 @@
-     ctx_http.get ("/models/sse",           ex_wrapper(models_routes->get_router_models_sse));
-     ctx_http.del ("/models",               ex_wrapper(models_routes->del_router_models));
- 
--    server_register_routes(ctx_http, routes);
-+    if (!server_register_routes(ctx_http, routes)) {
-+        return 1;
-+    }
-     server_register_stream_routes(ctx_http,
-         models_routes->router_stream_get,
-         models_routes->router_streams_lookup,
-@@ -820,7 +823,9 @@
-         return 1;
-     }
- 
--    server_register_routes(ctx_http, routes);
-+    if (!server_register_routes(ctx_http, routes)) {
-+        return 1;
-+    }
-     server_register_stream_routes(ctx_http,
-         server_stream_make_get_handler(),
-         server_stream_make_lookup_handler(),
-@@ -1228,8 +1233,12 @@
+@@ -1228,7 +1228,15 @@
          res->data = safe_json_to_str(props);
          return res;
      };
 -    server_register_routes(ctx_http, routes);
-+    const bool registered = server_register_routes(ctx_http, routes);
-     routes.get_props = model_props;
-+    if (!registered) {
++    // [jllama] on every way out: the wrapper reads the attach's parameters, which a failed start frees (a route
++    // the Vertex AI compat cannot register throws)
++    try {
++        server_register_routes(ctx_http, routes);
++    } catch (...) {
++        routes.get_props = model_props;
 +        server_stream_session_manager_stop();
-+        return 1;
++        throw;
 +    }
+     routes.get_props = model_props;
      server_register_stream_routes(ctx_http,
          server_stream_make_get_handler(),
-         server_stream_make_lookup_handler(),
