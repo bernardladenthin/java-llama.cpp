@@ -11870,6 +11870,48 @@ TEST(CApiParseErrors, AnArgumentTheParserRefusesIsNamedWithoutTheUsageText) {
     std::filesystem::remove(path, ignored);
 }
 
+// The options of llama.cpp's parse that print and call exit(0): a load, an embedded server and an attached one
+// refuse them by name, in a process that goes on (a death-test child, so that an exit(0) in the parse cannot pass
+// for an answer); a value of another option that reads like one of them is that option's value.
+void an_option_that_ends_the_process_is_refused() {
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-exiting-options");
+    ASSERT_FALSE(path.empty());
+    for (const char *option :
+         {"--help", "-h", "--usage", "--version", "--list-devices", "-cl", "--cache-list", "--completion-bash"}) {
+        EXPECT_EQ(load_tiny(path, {"-c", "64", option}), nullptr) << option;
+        const std::string error = jllama_last_error();
+        EXPECT_NE(error.find(std::string(option) + " "), std::string::npos) << option << ": " << error;
+        EXPECT_NE(error.find("ends the process"), std::string::npos) << option << ": " << error;
+        const char *server_argv[] = {"jllama", "--models-dir", ".", "--host", "127.0.0.1", "--port", "0", option};
+        jllama_server *server = nullptr;
+        EXPECT_EQ(jllama_server_start(8, server_argv, &server), JLLAMA_STATUS_ERROR) << option;
+        EXPECT_EQ(server, nullptr) << option;
+        if (server != nullptr) {
+            jllama_server_stop(server);
+        }
+    }
+    jllama_model *model = load_tiny(path, {"--alias", "--version"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const char *attach_argv[] = {"jllama", "--host", "127.0.0.1", "--port", "0", "--help"};
+    jllama_server *attached = nullptr;
+    EXPECT_EQ(jllama_server_start_attached(model, 6, attach_argv, &attached), JLLAMA_STATUS_ERROR);
+    EXPECT_EQ(attached, nullptr);
+    if (attached != nullptr) {
+        jllama_server_stop(attached);
+    }
+    EXPECT_FALSE(greedy_answer(model, 4).empty());
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiParseErrors, AnOptionThatPrintsAndEndsTheProcessIsRefused) {
+    // --help, --version, --list-devices, --cache-list and --completion-bash call exit(0) inside the parse
+    // (patches/0031 keeps them for the command-line tools): in a raw argv of jllama_model_load or a NativeServer they
+    // ended the host -- the JVM -- with status 0
+    in_a_process_of_its_own(&an_option_that_ends_the_process_is_refused);
+}
+
 // The request of upstream's own /v1/systemone test: one question of each type.
 const char *const SYSTEMONE_REQUEST = R"({
   "state": "I was charged twice for my order last week and nobody has replied.",

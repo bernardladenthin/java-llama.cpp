@@ -10,6 +10,7 @@
 #include "server-common.h"
 #include "server-chat.h"
 #include "native_server_engine.hpp"
+#include "argv_options.hpp"
 #include "jllama_engine.hpp"
 #include "native_server_bridge.h"
 #include "rpc_support.hpp"
@@ -153,6 +154,11 @@ bool role_listens() {
 } // namespace
 
 native_server *start(const std::vector<std::string> &argv) {
+    // before anything connects, opens or parses: the parse would end the process for these
+    const std::string ending = jllama::process_ending_option_refusal(argv);
+    if (!ending.empty()) {
+        throw std::runtime_error("Failed to parse server parameters: " + ending);
+    }
     std::unique_ptr<native_server> owned(new native_server());
     live_server_claim claim(owned.get());
     // Same RPC preparation as a model load (rpc_support.hpp): an unreachable `--rpc` server fails
@@ -215,6 +221,10 @@ native_server *start_attached(jllama_context *jctx, const std::vector<std::strin
     if (jctx->closing.load()) {
         // the server would hold a user reference the free() that follows the interrupt waits for
         throw jllama_interrupted("the model was interrupted (jllama_model_interrupt): no server attaches to it");
+    }
+    const std::string ending = jllama::process_ending_option_refusal(argv);
+    if (!ending.empty()) {
+        throw std::runtime_error("Failed to parse server parameters: " + ending);
     }
     std::unique_ptr<native_server> owned(new native_server());
     live_server_claim claim(owned.get());

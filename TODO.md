@@ -871,11 +871,6 @@ fix every site measured, [`docs/handover/local-agent-report-windows-non-ascii-pa
 
 **Left open by the review of 2026-11-18** (two review agents over the branch; the defects they
 found are fixed, these are what is left)
-- **A command line can still end the process.** `--help`, `--usage`, `--version`, `--list-devices`,
-  `--cache-list` and `--completion-bash` call `exit(0)` inside the parse (`patches/0031` keeps them
-  on purpose). No `ModelParameters` setter writes one, but the raw argv of `jllama_model_load`,
-  `FfmLlamaModel.load(String[])` and a `NativeServer` reaches them; refusing them in the engine (or
-  making them answer without exiting) is undecided.
 - **A refused parse does not undo its log side effects.** `--log-disable` pauses the process-wide
   log for good and `--log-colors` stays switched; `patches/0031` restores the parameters, not
   `common_log`.

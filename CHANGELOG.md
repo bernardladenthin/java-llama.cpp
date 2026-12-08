@@ -1677,6 +1677,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 
 ### Fixed
 
+- **`--help`, `--version`, `--list-devices`, `--cache-list` and `--completion-bash` no longer end the JVM**: llama.cpp's
+  parse prints and calls `exit(0)` for them, so one of them in the raw argv of `jllama_model_load`,
+  `FfmLlamaModel.load(String[])` or a `NativeServer` (classic or attached) ended the host with status 0. The load and
+  both server starts refuse them by name before anything is parsed, connected or opened.
 - **Fine-tuning trains the latent of a multi-head latent attention** (`patches/0103`): llama.cpp's attention over the
   K-only cache (DeepSeek-V2/V3, Kimi K2, GLM 4.7 Flash) read the latent from the cache in training too, through which
   no gradient flows, so a run never trained the latent's projection (`attn_kv_a_mqa`) and its norm while everything

@@ -1130,6 +1130,11 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
         }
     }
     common_params params;
+    // before anything connects, opens or parses: the parse would end the process for these
+    const std::string ending = jllama::process_ending_option_refusal(argv_in);
+    if (!ending.empty()) {
+        throw std::runtime_error("Failed to parse model parameters: " + ending);
+    }
 
     // --vocab-only is no option of llama.cpp's parse: taken out before it
     std::vector<std::string> rpc_argv = argv_in;

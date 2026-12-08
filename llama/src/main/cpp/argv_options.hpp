@@ -69,6 +69,32 @@ namespace jllama {
     return positions;
 }
 
+// The options of the parse that print something and call exit(0) (common/arg.cpp): the requests of the command-line
+// tools. In a library they ended the host -- a JVM -- with status 0, so the engine refuses them before any parse.
+// Returns the first such option of the argv as written, empty for none.
+[[nodiscard]] inline std::string process_ending_option(const std::vector<std::string> &argv) {
+    static const char *const names[] = {"-h",  "--help",       "--usage",          "--version", "--list-devices",
+                                        "-cl", "--cache-list", "--completion-bash"};
+    for (const size_t i : option_positions(argv)) {
+        const std::string name = long_option_name(argv[i]);
+        for (const char *ending : names) {
+            if (name == ending) {
+                return argv[i];
+            }
+        }
+    }
+    return {};
+}
+
+// The refusal of such an option, empty when the argv has none.
+[[nodiscard]] inline std::string process_ending_option_refusal(const std::vector<std::string> &argv) {
+    const std::string option = process_ending_option(argv);
+    if (option.empty()) {
+        return {};
+    }
+    return option + " prints and ends the process in llama.cpp's command-line tools, which a library does not do";
+}
+
 } // namespace jllama
 
 #endif // JLLAMA_ARGV_OPTIONS_HPP
