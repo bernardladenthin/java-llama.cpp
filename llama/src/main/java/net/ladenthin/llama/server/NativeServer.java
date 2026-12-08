@@ -107,6 +107,15 @@ public final class NativeServer implements AutoCloseable {
     private static final int DEFAULT_PORT = 9931;
 
     /**
+     * The first argument with which {@link #main(String[])} tells the native server that it runs as
+     * llama-server's command line: its requests ({@code --help}, {@code --version},
+     * {@code --list-devices}, ...) then print their answer and end the process with status 0, as
+     * {@code llama-server --version} does. Without it the native server refuses them, since they would
+     * end the JVM of the program that started the server. The native side takes it out before the parse.
+     */
+    static final String COMMAND_LINE_MARKER = "--jllama-command-line";
+
+    /**
      * The native calls behind {@link NativeServer}'s lifecycle. The JNI methods themselves stay in
      * this class (their symbol names are bound to it); this seam exists so the lifecycle's locking
      * can be tested with a fake that cannot crash the JVM on a made-up handle.
@@ -556,7 +565,10 @@ public final class NativeServer implements AutoCloseable {
         // idempotent and serialized on lifecycleLock (see close()), so the finally block and the
         // shutdown hook may fire concurrently -- shutdown hooks run on their own thread -- and the
         // native server is stopped exactly once.
-        final NativeServer server = new NativeServer(args);
+        final String[] commandLine = new String[args.length + 1];
+        commandLine[0] = COMMAND_LINE_MARKER;
+        System.arraycopy(args, 0, commandLine, 1, args.length);
+        final NativeServer server = new NativeServer(commandLine);
         try {
             // Signalled by the shutdown hook so the main thread wakes immediately on Ctrl-C / SIGTERM
             // rather than waiting out a poll tick — and so the wait uses a bounded latch await instead

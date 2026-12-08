@@ -750,7 +750,10 @@ item leaves this section once the round is committed. Duplicates across agents p
   Javadoc; whether to report it is open -- not before the release (policy). (The key and value
   projections were not trained either until 2026-11-28; that half was this project's, see CHANGELOG. Nor was
   the latent of a multi-head latent attention, `attn_kv_a_mqa` and its norm, until 2026-12-08: upstream's
-  attention over the K-only cache read it from the cache in training, `patches/0103`.)
+  attention over the K-only cache read it from the cache in training, `patches/0103`. Still read from the cache
+  in training: DSA's sparse attention (`llm_graph_input_attn_k_dsa`: DeepSeek-V3.2, GLM-DSA), and the hybrid
+  K-only input sets its index input unguarded -- both behind models the trainer refuses for their experts or
+  recurrent layers, see the patch's scope.)
 
 - **Fine-tuning: two failures `patches/0050` does not report** (read, not measured, 2026-11-28):
   `ggml_opt_eval` drops the status of `ggml_backend_sched_graph_compute`, and on Linux the kernel may
@@ -878,8 +881,10 @@ found are fixed, these are what is left)
   parse): the log keys bypass the log-file owner record and the scan for `--log-disable`; an `rpc` key
   connects to its server inside the parse, under the log lock (the argv and `LLAMA_ARG_RPC` no longer
   do, see "RPC backend"), and `prepare_argv`, which does not know that server, counts it stale on the
-  next load; a `version` or `list-devices` key would `exit(0)`. A file an administrator writes for the
-  host, not one the caller hands in; not handled (the review of 2026-11-19).
+  next load. The user's file is read too (`$XDG_CONFIG_HOME/llama.cpp/config.ini`, `%APPDATA%` on
+  Windows). The keys of the requests that print and `exit(0)` (`help`, `list-devices`, `cache-list`, ...)
+  are dropped with a warning since 2026-12-08 (`patches/0104`; `version` was never read, the preset reader
+  skips that key); the log and `rpc` keys are not handled (the review of 2026-11-19).
 - **`jllama_configure` sets the thread counts on the caller's thread** (`llama_set_n_threads`), while
   the worker reads them in `llama_decode`: a data race on two ints, formally undefined and in practice a
   decode that runs with the old or the new count. A fix would post the change to the worker as upstream

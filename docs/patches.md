@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**89 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**91 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -111,6 +111,8 @@ match a binary to this page.
 | 0101 | [`0101-common-a-lookup-draft-reads-no-token-before-its-input.patch`](#0101-common-a-lookup-draft-reads-no-token-before-its-inputpatch) | common : a lookup draft reads no token before its input | 1 | 1 |
 | 0102 | [`0102-ggml-rpc-a-device-count-of-a-server-that-went-away-is-0.patch`](#0102-ggml-rpc-a-device-count-of-a-server-that-went-away-is-0patch) | ggml-rpc: a device count of a server that went away is 0, not the end of the process | 1 | 7 |
 | 0103 | [`0103-llama-fine-tuning-trains-the-latent-of-a-latent-attention.patch`](#0103-llama-fine-tuning-trains-the-latent-of-a-latent-attentionpatch) | llama: fine-tuning trains the latent of a latent attention | 1 | 3 |
+| 0104 | [`0104-common-a-config-file-asks-for-no-command-line-request.patch`](#0104-common-a-config-file-asks-for-no-command-line-requestpatch) | common: a config file asks for no request of a command line | 1 | 2 |
+| 0105 | [`0105-server-a-taken-prediction-route-fails-the-start.patch`](#0105-server-a-taken-prediction-route-fails-the-startpatch) | server: a taken prediction route fails the start and not the process | 3 | 8 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -1617,7 +1619,7 @@ ggml_compute_backward at configure time: an op upstream gives a backward pass (b
 b12768 TANH's, b12832 CONCAT's) would otherwise be refused here although ggml could train it.
 
 The guards are in src/test/cpp/test_c_api.cpp:
-CApiTrainer.AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAndTheProcessGoesOn (eight
+CApiTrainer.AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAndTheProcessGoesOn (ten
 architectures refused by their op, then a llama model trains; an abort of the test process without the
 check), CApiTrainer.TheGeneratorsArchitecturesGgmlCanDifferentiateStillTrain (Domyn Edge, HY-V3 and
 Qwen3-VL's text model) and CApiTrainer.AModelWithWeightScalesIsRefusedBecauseTheBackwardPassIgnoresThem
@@ -3748,10 +3750,70 @@ trained -- silently.
 In training the attention reads k_cur itself, and the values are its latent part, as the cache view has them;
 the index input of the cache, left unallocated then, is not set (as the K/V variant's set_input does).
 
+Scope: the patched build_attn is the one every K-only attention reaches, the hybrid models' (through
+llm_graph_input_mem_hybrid_k) and the sliding half of DSA's iSWA cache included. Not covered: the sparse
+attention of DSA (llm_graph_input_attn_k_dsa: DeepSeek-V3.2, GLM-DSA), which selects its keys from the cache
+through its own indexer, and llm_graph_input_mem_hybrid_k::set_input, which still sets the index input
+unguarded. Neither is reachable from the trainer: it refuses those models for their experts or their recurrent
+layers (patches/0044).
+
 Guard: CApiTrainer.ADeepseek2WithoutRoutedExpertsTrainsItsLatentAttention (the generated DeepSeek-V2 with
 every block dense: every matrix of the attention changes; attn_kv_a_mqa of every layer stayed as it was
 without the patch). A model with experts is refused anyway (MUL_MAT_ID, patches/0044).
 
 Drop-check on every bump: read the build_attn of llm_graph_input_attn_k in src/llama-graph.cpp -- once it
 reads k_cur in training (cparams.training), drop the patch.
+```
+
+## 0104-common-a-config-file-asks-for-no-command-line-request.patch
+
+**Files (1):** `common/arg.cpp`
+
+The patch's own header, verbatim:
+
+```text
+common: a config file asks for no request of a command line
+
+Every parse applies llama.cpp's config files before the argv (common_params_apply_system_config: the system's
+/etc/llama.cpp/config.ini, %PROGRAMDATA% on Windows, and the user's ${XDG_CONFIG_HOME:-~/.config}/llama.cpp/
+config.ini, %APPDATA% on Windows), and a key there is any option of the program's parser without its dashes.
+The requests of a command line -- help, h, usage, completion-bash, list-devices, cache-list, cl -- print and
+call exit(0): a file with one of them ended every program that parses at its next parse, a library's host too (a
+JVM, at its next model load or server start), where the engine refuses the same options in an argv. (version
+cannot come from a file: the preset reader skips that key.)
+
+They are left out of the file's options with a warning; every other key applies as before.
+
+Guard: CApiParseErrors.AConfigFileThatAsksForACommandLineRequestDoesNotEndTheProcess (a death-test child with the
+user's config directory pointed at a file of one such key per load: each load answers, and a key that is no
+request, alias, still applies; the child printed and ended with status 0 at its first load without the patch).
+
+Drop-check on every bump: read common_params_apply_system_config in common/arg.cpp -- once a config file cannot
+ask for a request that ends the process, drop the patch.
+```
+
+## 0105-server-a-taken-prediction-route-fails-the-start.patch
+
+**Files (3):** `tools/server/server-http.cpp`, `tools/server/server-http.h`, `tools/server/server.cpp`
+
+The patch's own header, verbatim:
+
+```text
+server: a taken prediction route fails the start and not the process
+
+With AIP_MODE=PREDICTION (Vertex AI's custom containers) the server registers its prediction route at
+AIP_PREDICT_ROUTE (default /predict) after the route table, and a route that is already one of llama-server's
+(/health, /v1/chat/completions, ...) ended the process with exit(1) in server_http_context::register_gcp_compat --
+the JVM of an embedded server, at the start of a classic or an attached NativeServer, from an environment
+variable the host may not know about. register_gcp_compat and server_register_routes answer false there, and the
+router, the instance and the attach return 1, which the host sees as a failed start; the attach first gives the
+caller's routes their /props handler back (patches/0084) and stops the stream session GC, as its other failures do.
+
+Guard: CApiServer.APredictionRouteThatIsTakenFailsTheServerStart (a death-test child with AIP_MODE=PREDICTION and
+AIP_PREDICT_ROUTE=/health: the attached server, a router and an instance fail their start, the model answers, and
+with a route that is free the server starts; the child ended with exit code 1 at the first start without the
+patch).
+
+Drop-check on every bump: read register_gcp_compat in tools/server/server-http.cpp -- once a conflict no longer
+calls exit(), drop the patch.
 ```

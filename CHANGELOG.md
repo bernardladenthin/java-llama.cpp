@@ -14,16 +14,18 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   norm's epsilon under the LayerNorm key loads and answers as the one with the RMS key (llama.cpp b12990), the half of
   that change no test reached; every tensor read (`CApiEveryTensor`), its weight scales applied.
 - **A generated GroveMoE for the C++ tests** (`tiny_model_spec::grovemoe()`, `CApiGroveMoe`): its adjugate experts,
-  whose input and routing weights llama.cpp b13067 fixed, are held by an equivalence with a model of plain experts, red
-  against either half of the fix; a group size that does not divide the expert count is refused by name (TODO.md).
+  whose input, routing weights and views llama.cpp b13067 fixed, are held by an equivalence with a model of plain
+  experts, with two and with three experts per token, red against each of the fix's three changes (with three experts
+  the old views read past the expert outputs); a group size that does not divide the expert count is refused by name.
 - **A generated DeepSeek-V2 for the C++ tests** (`tiny_model_spec::deepseek2()`, `CApiDeepseek2`): the latent attention
   and the expert layout of DeepSeek V3, Kimi K2 and GLM 4.7 Flash, which no CI model covers -- slot save and restore,
   `-ub 1`, flash attention on and off, two slots at once, every tensor read, the weight scales, the trainer's refusal,
   and DeepSeek-V2's YaRN magnitude (the cos/sin magnitude 1, the softmax scale times mscale_all_dim's mscale squared),
-  which no test reached since llama.cpp b12865 moved it into the model (TODO.md). `test_deepseek2.cpp` holds every
+  which no test reached since llama.cpp b12865 moved it into the model. `test_deepseek2.cpp` holds every
   logit of the model, plain and with DeepSeek-V2's YaRN, to a double-precision reference written from DeepSeek's own
-  implementation (8e-7 apart), so a magnitude or a scale both sides of an equivalence share is seen too; the latent
-  attention's sizes are pairwise distinct, as in the real models.
+  implementation (about 1e-6 apart, with a router selection bias that changes the chosen experts and norm weights away
+  from one), so a magnitude or a scale both sides of an equivalence share is seen too; the latent attention's sizes
+  differ from each other except the nope and value head widths, which DeepSeek-V2/V3 share as well (128).
 - **The build record is compiled into the library** (TODO A12): `jllama_build_record()` returns the lines of the
   `jllama-build.txt` every natives directory carries (without `signed`, which the signing after the build
   decides), and `LlamaModel.getJllamaBuildInfo()` answers from it for a library loaded without that file -- on
@@ -1677,10 +1679,23 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 
 ### Fixed
 
-- **`--help`, `--version`, `--list-devices`, `--cache-list` and `--completion-bash` no longer end the JVM**: llama.cpp's
+- **`--help`, `--version`, `--list-devices`, `--cache-list` and `--completion-bash` in an argv no longer end the JVM**: llama.cpp's
   parse prints and calls `exit(0)` for them, so one of them in the raw argv of `jllama_model_load`,
   `FfmLlamaModel.load(String[])` or a `NativeServer` (classic or attached) ended the host with status 0. The load and
-  both server starts refuse them by name before anything is parsed, connected or opened.
+  both server starts refuse them by name before anything is parsed, connected or opened. `NativeServer.main` and
+  `ServerLauncher` are llama-server's command line and still answer them (`java -cp ... NativeServer --version` prints
+  the version and ends with 0): `main` passes `--jllama-command-line` as the first argument, which the C API's
+  `jllama_server_start` takes out before the parse.
+- **A llama.cpp config file no longer ends the process with a request of the command line** (`patches/0104`): every
+  parse applies the system's and the user's `llama.cpp/config.ini` before the argv, and a key there such as
+  `list-devices` or `help` printed and called `exit(0)` at the next model load or server start. Such keys are left
+  out with a warning; every other key applies as before.
+- **Vertex AI's environment no longer ends the process at a server start** (`patches/0105`): with `AIP_MODE=PREDICTION`
+  an `AIP_PREDICT_ROUTE` that names a route of llama-server (`/health`, ...) called `exit(1)` while the routes were
+  registered, and an `AIP_HTTP_PORT` that is no number threw `std::invalid_argument` on the server's thread
+  (`std::terminate`). The classic, router and attached starts fail instead (`JLLAMA_STATUS_ERROR`, a
+  `LlamaException`), and the model goes on; an exception that escapes llama-server on its thread is a failed start
+  in general now, named in the error.
 - **Fine-tuning trains the latent of a multi-head latent attention** (`patches/0103`): llama.cpp's attention over the
   K-only cache (DeepSeek-V2/V3, Kimi K2, GLM 4.7 Flash) read the latent from the cache in training too, through which
   no gradient flows, so a run never trained the latent's projection (`attn_kv_a_mqa`) and its norm while everything

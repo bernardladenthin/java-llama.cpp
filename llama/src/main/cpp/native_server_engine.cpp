@@ -14,6 +14,7 @@
 #include "jllama_engine.hpp"
 #include "native_server_bridge.h"
 #include "rpc_support.hpp"
+#include "server-stream.h"
 
 #include <algorithm>
 #include <atomic>
@@ -119,6 +120,23 @@ std::shared_ptr<listen_wait> expect_listening() {
 
 // After the worker started: returns once the server listens; otherwise joins the worker (its role function
 // returned already) and throws with the address it could not listen on.
+// Runs the server on its thread. An exception that escapes llama_server would end the process there
+// (std::terminate): upstream throws past its role functions -- std::stoi of an AIP_HTTP_PORT that is no number
+// (Vertex AI compat, server-http.cpp), for one. It is the server's failure instead, exit code 1, which the start
+// that waits for the server names.
+template <typename Run> int run_catching(native_server *srv, Run run) {
+    try {
+        return run();
+    } catch (const std::exception &e) {
+        srv->failure = e.what();
+    } catch (...) {
+        srv->failure = "an exception of an unknown type";
+    }
+    // as the server's own failures after it started the stream session GC do (the attach's)
+    server_stream_session_manager_stop();
+    return 1;
+}
+
 void await_listening(native_server *srv, listen_wait &wait) {
     const bool listening = wait.wait();
     llama_server_set_listening_callback(nullptr);
@@ -129,6 +147,9 @@ void await_listening(native_server *srv, listen_wait &wait) {
     }
     if (srv->worker.joinable()) {
         srv->worker.join();
+    }
+    if (!srv->failure.empty()) {
+        throw std::runtime_error("the server could not start: " + srv->failure);
     }
     std::string hosts;
     for (const std::string &host : srv->params->hostnames) {
@@ -153,10 +174,13 @@ bool role_listens() {
 
 } // namespace
 
-native_server *start(const std::vector<std::string> &argv) {
-    // before anything connects, opens or parses: the parse would end the process for these
+native_server *start(const std::vector<std::string> &argv_in) {
+    std::vector<std::string> argv = argv_in;
+    // before anything connects, opens or parses: the parse would end the process for these -- unless the host runs
+    // the server as its command line (NativeServer.main), where they print their answer and end it as llama-server's do
+    const bool command_line = jllama::take_command_line_marker(argv);
     const std::string ending = jllama::process_ending_option_refusal(argv);
-    if (!ending.empty()) {
+    if (!command_line && !ending.empty()) {
         throw std::runtime_error("Failed to parse server parameters: " + ending);
     }
     std::unique_ptr<native_server> owned(new native_server());
@@ -182,7 +206,9 @@ native_server *start(const std::vector<std::string> &argv) {
     const std::shared_ptr<listen_wait> wait = role_listens() ? expect_listening() : nullptr;
     try {
         srv->worker = std::thread([srv, log_file, wait]() {
-            srv->exit_code = llama_server_parsed(*srv->params, static_cast<int>(srv->argv.size()), srv->argv.data());
+            srv->exit_code = run_catching(srv, [srv]() {
+                return llama_server_parsed(*srv->params, static_cast<int>(srv->argv.size()), srv->argv.data());
+            });
             if (wait) {
                 wait->end();
             }
@@ -255,7 +281,9 @@ native_server *start_attached(jllama_context *jctx, const std::vector<std::strin
     const std::shared_ptr<listen_wait> wait = expect_listening();
     try {
         srv->worker = std::thread([srv, ctx_server, routes, held, log_file, wait]() {
-            srv->exit_code = llama_server_attach_parsed(*srv->params, *ctx_server, *routes);
+            srv->exit_code = run_catching(srv, [srv, ctx_server, routes]() {
+                return llama_server_attach_parsed(*srv->params, *ctx_server, *routes);
+            });
             wait->end();
             jllama::engine::release_log_file_of_server(log_file);
             srv->finished.store(true);

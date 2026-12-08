@@ -88,8 +88,10 @@ endif()
 # under /EHsc a catch around such a call is dropped and the frames the exception passes may skip their cleanup: on
 # the Windows arm64 C++ job (clang-cl) the trainer's catch around llama_opt_init and a test's catch around
 # ggml_backend_graph_compute never ran (run 48060342205, the first run of those tests on Windows). /EHs keeps
-# synchronous exceptions without that assumption, for this project and everything it adds (ggml, llama.cpp,
-# googletest). Plain clang (the GNU driver) passes no /EH and makes no such assumption.
+# synchronous exceptions without that assumption, for this project, ggml and llama.cpp. googletest's own targets
+# keep the -EHsc its internal_utils.cmake sets, and ggml-cuda's .cu host code the /EHsc of CMAKE_CUDA_FLAGS: neither
+# catches around a function with C linkage (jllama_test's own sources, whose catches do, get /EHs). Plain clang (the
+# GNU driver) passes no /EH and makes no such assumption.
 if(MSVC)
     string(REPLACE "/EHsc" "/EHs" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
     if(NOT CMAKE_CXX_FLAGS MATCHES "/EH")

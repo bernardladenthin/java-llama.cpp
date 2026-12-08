@@ -9,14 +9,16 @@
 // token in its cache, where the reference decompresses every key and value per head.
 //
 // The model is the generator's tiny_model_spec::deepseek2() (three layers: a dense one, then four experts
-// behind a sigmoid router with a selection bias plus a shared expert), read back from its GGUF. The CApiDeepseek2
+// behind a sigmoid router with a selection bias plus a shared expert), with a selection bias that chooses and
+// norm weights that are not one (the generator writes both as ones), read back from its GGUF. The CApiDeepseek2
 // tests of test_c_api.cpp compare the model only with itself (cached against restored, one batch against one
 // token at a time, two slots, YaRN against a file with its query folded); this file holds the absolute numbers:
 //
 //  - the latent attention: the query through its low rank and norm, the latent through its norm, attn_k_b and
 //    attn_v_b in the layout the converter writes, RoPE over the last rope dimensions of each head and of the one
-//    shared key row, and the softmax scale 1/sqrt(nope + rope) -- the generator keeps the sizes pairwise apart,
-//    so a size taken for another one is off;
+//    shared key row, the norms of the query's rank and of the latent, and the softmax scale 1/sqrt(nope + rope)
+//    -- the generator keeps the sizes apart (query rank 28, latent 16, rope 8, a cached key row 24, a head's query
+//    and key 20; only nope == v == 12, as in the real models), so a size taken for another one is off;
 //  - YaRN with DeepSeek's magnitude (b12865, #33314): mscale == mscale_all_dim, so cos and sin keep magnitude 1
 //    and the softmax scale is multiplied by (1 + 0.1 mscale_all_dim ln factor)^2; the frequencies of the YaRN
 //    ramp, which an original context of 4096 makes fractional for one pair;
@@ -40,6 +42,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <numeric>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -453,14 +456,52 @@ const std::vector<llama_token> TOKENS = {3,  141, 59, 26,  53,  58,  97,  93, 23
                                          26, 43,  72, 101, 108, 108, 111, 44, 32,  87};
 
 // the generator's deepseek2 with YaRN when factor > 1
+// Every norm weight of the file 1 + N(0, 0.5): the generator writes the 1-D tensors as ones, which leave a norm
+// weight read for another place, or not at all, unseen. Returns the new file and removes the old one.
+std::string with_noisy_norms(const std::string &src) {
+    ggml_context *data = nullptr;
+    gguf_init_params params = {false, &data};
+    gguf_context *in = gguf_init_from_file(src.c_str(), params);
+    if (in == nullptr) {
+        return std::string();
+    }
+    std::mt19937 rng(23);
+    portable_normal dist(1.0f, 0.5f);
+    const std::string suffix = "norm.weight";
+    gguf_context *out = gguf_init_empty();
+    gguf_set_kv(out, in);
+    for (int64_t i = 0; i < gguf_get_n_tensors(in); ++i) {
+        const std::string name = gguf_get_tensor_name(in, i);
+        ggml_tensor *t = ggml_get_tensor(data, name.c_str());
+        if (name.size() >= suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            float *w = static_cast<float *>(t->data);
+            for (int64_t j = 0; j < ggml_nelements(t); ++j) {
+                w[j] = dist(rng);
+            }
+        }
+        gguf_add_tensor(out, t);
+    }
+    const std::string dst = src + ".norms.gguf";
+    const bool written = gguf_write_to_file(out, dst.c_str(), false);
+    gguf_free(out);
+    gguf_free(in);
+    ggml_free(data);
+    std::error_code ignored;
+    std::filesystem::remove(src, ignored);
+    return written ? dst : std::string();
+}
+
+// the generator's deepseek2 with a selection bias that chooses (a bias of ones, the generator's default, biases
+// every expert alike), norm weights that are not one, and YaRN when factor > 1
 std::string write_model(const Yarn &yarn, const std::string &prefix) {
     tiny_model_spec spec = tiny_model_spec::deepseek2(prefix);
+    spec.expert_selection_bias = {0.6f, -0.6f, 0.3f, -0.3f};
     if (yarn.factor > 1.0) {
         spec.extra_str = {{"rope.scaling.type", "yarn"}};
         spec.extra_f32 = {{"rope.scaling.factor", static_cast<float>(yarn.factor)},
                           {"rope.scaling.yarn_log_multiplier", static_cast<float>(0.1 * yarn.mscale_all)}};
     }
-    return write_tiny_llama_gguf(spec);
+    return with_noisy_norms(write_tiny_llama_gguf(spec));
 }
 
 void expect_matches_reference(const Yarn &yarn, const std::string &prefix) {

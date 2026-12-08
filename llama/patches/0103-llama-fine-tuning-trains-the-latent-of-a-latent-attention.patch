@@ -11,6 +11,13 @@ trained -- silently.
 In training the attention reads k_cur itself, and the values are its latent part, as the cache view has them;
 the index input of the cache, left unallocated then, is not set (as the K/V variant's set_input does).
 
+Scope: the patched build_attn is the one every K-only attention reaches, the hybrid models' (through
+llm_graph_input_mem_hybrid_k) and the sliding half of DSA's iSWA cache included. Not covered: the sparse
+attention of DSA (llm_graph_input_attn_k_dsa: DeepSeek-V3.2, GLM-DSA), which selects its keys from the cache
+through its own indexer, and llm_graph_input_mem_hybrid_k::set_input, which still sets the index input
+unguarded. Neither is reachable from the trainer: it refuses those models for their experts or their recurrent
+layers (patches/0044).
+
 Guard: CApiTrainer.ADeepseek2WithoutRoutedExpertsTrainsItsLatentAttention (the generated DeepSeek-V2 with
 every block dense: every matrix of the attention changes; attn_kv_a_mqa of every layer stayed as it was
 without the patch). A model with experts is refused anyway (MUL_MAT_ID, patches/0044).

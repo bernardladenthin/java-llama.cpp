@@ -86,6 +86,20 @@ namespace jllama {
     return {};
 }
 
+// The first argument (after the program name) with which a host says that the server runs as llama-server's command
+// line -- NativeServer.main does, the process is the server's (jllama_server_start only): its requests print their
+// answer and end the process with status 0, as llama-server's do. take_command_line_marker() takes it out of the
+// argv before anything reads it and answers whether it was there.
+inline constexpr const char *COMMAND_LINE_MARKER = "--jllama-command-line";
+
+[[nodiscard]] inline bool take_command_line_marker(std::vector<std::string> &argv) {
+    if (argv.size() < 2 || argv[1] != COMMAND_LINE_MARKER) {
+        return false;
+    }
+    argv.erase(argv.begin() + 1);
+    return true;
+}
+
 // The refusal of such an option, empty when the argv has none.
 [[nodiscard]] inline std::string process_ending_option_refusal(const std::vector<std::string> &argv) {
     const std::string option = process_ending_option(argv);

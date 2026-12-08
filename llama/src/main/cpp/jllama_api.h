@@ -644,6 +644,10 @@ typedef struct jllama_server jllama_server;
  * holds); a model that fails to load later ends the worker, which jllama_server_is_running reports. A
  * worker a router started in a role that never listens (LLAMA_SERVER_CHILD_ROLE download or measure: it
  * reports to the router on stdout) returns once it runs, and jllama_server_exit_code is the role's result.
+ * The requests of llama-server's command line (--help, --version, --list-devices, ...) print and end the
+ * process there, so they are refused (JLLAMA_STATUS_ERROR) -- unless argv[1] is "--jllama-command-line": a
+ * program that IS the server's command line (NativeServer.main) asks with it for llama-server's behaviour, and
+ * the argument is taken out before the parse.
  */
 JLLAMA_API jllama_status jllama_server_start(int argc, const char *const *argv, jllama_server **out);
 

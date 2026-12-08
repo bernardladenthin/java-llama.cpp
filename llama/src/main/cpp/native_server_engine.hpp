@@ -40,6 +40,9 @@ struct native_server {
     // where the HTTP server listens ("http://127.0.0.1:43289", "unix://<path>"), set before start returns
     // and never changed after (patches/0075 hands them over; TODO N4)
     std::vector<std::string> addresses;
+    // what an exception that escaped llama_server said ("" when none did); written by the worker before it ends,
+    // read after the join
+    std::string failure;
 };
 
 /**

@@ -10082,43 +10082,49 @@ TEST(CApiGroveMoe, TheAdjugateExpertsTakeTheExpertsInputAndTheirRoutingWeights) 
     // expert a copy too (grove_mirror), the adjugate output is then exactly the experts' output, and the layer adds
     // expert_group_scale (0.5) times it: the same model as one whose experts' down projections are 1.5 times as large
     // and whose adjugate experts give nothing. Without the adjugate contribution (its down projection zero, the
-    // experts as they are) the model answers otherwise, so the adjugate experts are read.
-    const auto write = [](float experts_factor, float chunk_factor, const char *name) {
-        tiny_model_spec spec = tiny_model_spec::grovemoe(std::string("jllama-c-api-grovemoe-") + name);
-        spec.grove_mirror = true;
-        spec.grove_experts_factor = experts_factor;
-        spec.grove_chunk_factor = chunk_factor;
-        return write_tiny_llama_gguf(spec);
-    };
-    const std::string prompt = "The quick brown fox jumps over the lazy dog, again and again and again.";
-    const auto probs = [&](const std::string &path) {
-        jllama_model *model = load_tiny(path, {});
-        EXPECT_NE(model, nullptr) << jllama_last_error();
-        if (model == nullptr) {
-            return std::vector<double>();
+    // experts as they are) the model answers otherwise, so the adjugate experts are read. With top-3 of four experts
+    // in two groups more experts are chosen than there are groups, and the adjugate experts take all three of them
+    // too (the same fix: before it they took the top min(3, 2), another set and other normalised weights).
+    for (const int n_used : {2, 3}) {
+        SCOPED_TRACE("top-" + std::to_string(n_used));
+        const auto write = [n_used](float experts_factor, float chunk_factor, const char *name) {
+            tiny_model_spec spec = tiny_model_spec::grovemoe(std::string("jllama-c-api-grovemoe-") + name);
+            spec.n_expert_used = n_used;
+            spec.grove_mirror = true;
+            spec.grove_experts_factor = experts_factor;
+            spec.grove_chunk_factor = chunk_factor;
+            return write_tiny_llama_gguf(spec);
+        };
+        const std::string prompt = "The quick brown fox jumps over the lazy dog, again and again and again.";
+        const auto probs = [&](const std::string &path) {
+            jllama_model *model = load_tiny(path, {});
+            EXPECT_NE(model, nullptr) << jllama_last_error();
+            if (model == nullptr) {
+                return std::vector<double>();
+            }
+            const std::vector<double> out = domyn_first_logprobs(model, prompt);
+            jllama_model_free(model);
+            return out;
+        };
+        const std::string grove_path = write(1.0f, 1.0f, "grove");
+        const std::string folded_path = write(1.5f, 0.0f, "folded");
+        const std::string without_path = write(1.0f, 0.0f, "without");
+        ASSERT_FALSE(grove_path.empty());
+        ASSERT_FALSE(folded_path.empty());
+        ASSERT_FALSE(without_path.empty());
+        const std::vector<double> grove = probs(grove_path);
+        const std::vector<double> folded = probs(folded_path);
+        const std::vector<double> without = probs(without_path);
+        ASSERT_EQ(grove.size(), 3u);
+        std::printf("grovemoe top-%d: against the folded experts %.3g, against no adjugate output %.3g\n", n_used,
+                    max_difference(grove, folded), max_difference(grove, without));
+        EXPECT_LT(max_difference(grove, folded), 1e-4)
+            << "the adjugate experts did not answer with the experts' input and routing weights";
+        EXPECT_GT(max_difference(grove, without), 1e-3) << "the adjugate experts were not read";
+        std::error_code ignored;
+        for (const std::string &p : {grove_path, folded_path, without_path}) {
+            std::filesystem::remove(p, ignored);
         }
-        const std::vector<double> out = domyn_first_logprobs(model, prompt);
-        jllama_model_free(model);
-        return out;
-    };
-    const std::string grove_path = write(1.0f, 1.0f, "grove");
-    const std::string folded_path = write(1.5f, 0.0f, "folded");
-    const std::string without_path = write(1.0f, 0.0f, "without");
-    ASSERT_FALSE(grove_path.empty());
-    ASSERT_FALSE(folded_path.empty());
-    ASSERT_FALSE(without_path.empty());
-    const std::vector<double> grove = probs(grove_path);
-    const std::vector<double> folded = probs(folded_path);
-    const std::vector<double> without = probs(without_path);
-    ASSERT_EQ(grove.size(), 3u);
-    std::printf("grovemoe: against the folded experts %.3g, against no adjugate output %.3g\n",
-                max_difference(grove, folded), max_difference(grove, without));
-    EXPECT_LT(max_difference(grove, folded), 1e-4)
-        << "the adjugate experts did not answer with the experts' input and routing weights";
-    EXPECT_GT(max_difference(grove, without), 1e-3) << "the adjugate experts were not read";
-    std::error_code ignored;
-    for (const std::string &p : {grove_path, folded_path, without_path}) {
-        std::filesystem::remove(p, ignored);
     }
 }
 
@@ -11873,6 +11879,81 @@ TEST(CApiParseErrors, AnArgumentTheParserRefusesIsNamedWithoutTheUsageText) {
 // The options of llama.cpp's parse that print and call exit(0): a load, an embedded server and an attached one
 // refuse them by name, in a process that goes on (a death-test child, so that an exit(0) in the parse cannot pass
 // for an answer); a value of another option that reads like one of them is that option's value.
+// Vertex AI's custom containers set AIP_MODE=PREDICTION and name the prediction route in AIP_PREDICT_ROUTE; the
+// server registers a route there (server_http_context::register_gcp_compat), and one that is already a route of
+// llama-server ended the process with exit(1) -- the JVM of an embedded server, at its start (patches/0105). And
+// AIP_HTTP_PORT, which replaces the server's port in that mode, was read with std::stoi, whose exception escaped
+// the server's thread: std::terminate. Both fail the start now, the attached one, a router and an instance, and
+// the process goes on: the model answers and, without the conflict, a server starts.
+void set_variable(const char *name, const char *value) {
+#if defined(_WIN32)
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+void a_prediction_route_that_is_taken_fails_the_server_start() {
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-gcp-route");
+    ASSERT_FALSE(path.empty());
+    const std::filesystem::path models =
+        jllama_test::test_temp_directory() / ("jllama-gcp-models-" + std::to_string(std::random_device{}()));
+    ASSERT_TRUE(std::filesystem::create_directories(models));
+    const std::string models_dir = models.string();
+    set_variable("AIP_MODE", "PREDICTION");
+    set_variable("AIP_HTTP_PORT", "0"); // the mode's port replaces --port: 0, any free one
+    jllama_model *model = load_tiny(path, {});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const char *attach_argv[] = {"jllama", "--host", "127.0.0.1", "--port", "0"};
+    const char *router_argv[] = {"jllama", "--models-dir", models_dir.c_str(), "--host", "127.0.0.1", "--port", "0"};
+    const char *instance_argv[] = {"jllama", "-m", path.c_str(), "-c", "64", "--host", "127.0.0.1", "--port", "0"};
+    const auto every_start_fails = [&](const char *expected) {
+        jllama_server *server = nullptr;
+        EXPECT_EQ(jllama_server_start_attached(model, 5, attach_argv, &server), JLLAMA_STATUS_ERROR);
+        EXPECT_EQ(server, nullptr);
+        EXPECT_NE(std::string(jllama_last_error()).find(expected), std::string::npos) << jllama_last_error();
+        if (server != nullptr) {
+            jllama_server_stop(server);
+            server = nullptr;
+        }
+        EXPECT_EQ(jllama_server_start(7, router_argv, &server), JLLAMA_STATUS_ERROR) << "router";
+        EXPECT_EQ(server, nullptr);
+        EXPECT_NE(std::string(jllama_last_error()).find(expected), std::string::npos) << jllama_last_error();
+        if (server != nullptr) {
+            jllama_server_stop(server);
+            server = nullptr;
+        }
+        EXPECT_EQ(jllama_server_start(9, instance_argv, &server), JLLAMA_STATUS_ERROR) << "instance";
+        EXPECT_EQ(server, nullptr);
+        EXPECT_NE(std::string(jllama_last_error()).find(expected), std::string::npos) << jllama_last_error();
+        if (server != nullptr) {
+            jllama_server_stop(server);
+        }
+        EXPECT_FALSE(greedy_answer(model, 4).empty());
+    };
+    set_variable("AIP_PREDICT_ROUTE", "/health");
+    every_start_fails("could not listen"); // a failure of the server's own: its exit code
+    // a port that is no number: std::invalid_argument on the server's thread
+    set_variable("AIP_PREDICT_ROUTE", "/predict");
+    set_variable("AIP_HTTP_PORT", "no-port");
+    every_start_fails("the server could not start: "); // what() of stoi differs by standard library
+    // a route that is no route of llama-server is registered, and the server starts
+    set_variable("AIP_HTTP_PORT", "0");
+    jllama_server *attached = nullptr;
+    ASSERT_EQ(jllama_server_start_attached(model, 5, attach_argv, &attached), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(jllama_server_stop(attached), JLLAMA_STATUS_OK);
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove_all(models, ignored);
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiServer, APredictionRouteThatIsTakenFailsTheServerStart) {
+    // patches/0105 and the engine's run_catching: red before -- the child ended with exit code 1 at the attached
+    // server's start (the route), and with std::terminate (the port)
+    in_a_process_of_its_own(&a_prediction_route_that_is_taken_fails_the_server_start);
+}
+
 void an_option_that_ends_the_process_is_refused() {
     const std::string path = write_tiny_llama_gguf("jllama-c-api-exiting-options");
     ASSERT_FALSE(path.empty());
@@ -11903,6 +11984,74 @@ void an_option_that_ends_the_process_is_refused() {
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
+}
+
+// A program that is the server's command line (NativeServer.main, ServerLauncher) asks with "--jllama-command-line" as
+// its first argument for llama-server's behaviour: --version prints its answer and ends the process with status 0
+// (refused before, as in any host, since 2026-12-08). The marker counts as the first argument only.
+TEST(CApiServer, TheCommandLineMarkerLetsARequestPrintAndEndTheProcess) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    const auto version = []() {
+        const char *argv[] = {"jllama", "--jllama-command-line", "--version"};
+        jllama_server *server = nullptr;
+        const jllama_status status = jllama_server_start(3, argv, &server);
+        std::fprintf(stderr, "returned: %d %s\n", static_cast<int>(status), jllama_last_error());
+        std::exit(3);
+    };
+    EXPECT_EXIT(version(), ::testing::ExitedWithCode(0), "version: ");
+    const char *later[] = {"jllama", "--version", "--jllama-command-line"};
+    jllama_server *server = nullptr;
+    EXPECT_EQ(jllama_server_start(3, later, &server), JLLAMA_STATUS_ERROR);
+    EXPECT_EQ(server, nullptr);
+    EXPECT_NE(std::string(jllama_last_error()).find("--version "), std::string::npos) << jllama_last_error();
+}
+
+// Every parse reads llama.cpp's config files before the argv (common_params_apply_system_config: the user's
+// $XDG_CONFIG_HOME/llama.cpp/config.ini, %APPDATA%\llama.cpp\config.ini on Windows, and the system's), and a key there
+// is any option without its dashes: one of the requests that print and call exit(0) ended the process at the next
+// load. Here the user's file names each of them in turn (one key per load: a key that ends the process ends this
+// child), and each load answers.
+void a_config_file_that_asks_for_a_command_line_request_does_not_end_the_process() {
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-config-requests");
+    ASSERT_FALSE(path.empty());
+    const std::filesystem::path dir =
+        jllama_test::test_temp_directory() / ("jllama-config-requests-" + std::to_string(std::random_device{}()));
+    ASSERT_TRUE(std::filesystem::create_directories(dir / "llama.cpp"));
+#if defined(_WIN32)
+    _putenv_s("APPDATA", dir.string().c_str());
+#else
+    setenv("XDG_CONFIG_HOME", dir.string().c_str(), 1);
+#endif
+    for (const char *key : {"help", "h", "usage", "completion-bash", "list-devices", "cache-list", "cl"}) {
+        {
+            std::ofstream config(dir / "llama.cpp" / "config.ini", std::ios::binary | std::ios::trunc);
+            config << key << " = true\n";
+        }
+        jllama_model *model = load_tiny(path, {});
+        ASSERT_NE(model, nullptr) << key << ": " << jllama_last_error();
+        EXPECT_FALSE(greedy_answer(model, 4).empty()) << key;
+        jllama_model_free(model);
+    }
+    // the file is read: a key of it that is no request applies, here the model's name
+    {
+        std::ofstream config(dir / "llama.cpp" / "config.ini", std::ios::binary | std::ios::trunc);
+        config << "list-devices = true\nalias = from-config\n";
+    }
+    jllama_model *model = load_tiny(path, {});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    Owned meta;
+    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(json::parse(meta.str()).at("name").get<std::string>(), "from-config") << meta.str();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiParseErrors, AConfigFileThatAsksForACommandLineRequestDoesNotEndTheProcess) {
+    // patches/0104: red before -- the child printed the usage, the devices, the cache or the completion script and
+    // ended with status 0 at its first load
+    in_a_process_of_its_own(&a_config_file_that_asks_for_a_command_line_request_does_not_end_the_process);
 }
 
 TEST(CApiParseErrors, AnOptionThatPrintsAndEndsTheProcessIsRefused) {

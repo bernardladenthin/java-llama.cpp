@@ -648,11 +648,13 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     const bool grovemoe = spec.arch == "grovemoe";
     const bool qwen1 = spec.arch == "qwen";
     // deepseek2's latent attention: the query's and the latent's low ranks, the nope part of a head's key and
-    // its value width; the rope part is head_dim (rope.dimension_count, 8). Pairwise distinct, with nope == v as
-    // in the real models (DeepSeek-V3: 1536, 512, 128, 64, 128), so that a size taken for another one fails the
-    // load or the reference of test_deepseek2.cpp: the query's rank against the latent's, the nope part against
-    // the rope part, kq_scale's 1/sqrt(nope + rope) against 1/sqrt(kv_lora + rope), and n_head * v against n_embd.
-    constexpr int DS_Q_LORA = 24, DS_KV_LORA = 16, DS_NOPE = 12, DS_V = 12;
+    // its value width; the rope part is head_dim (rope.dimension_count, 8). Apart from each other and from the
+    // sizes made of them -- the cached key row kv_lora + rope (24), a head's query and key nope + rope (20) --,
+    // except nope == v as in the real models (DeepSeek-V3: 1536, 512, 128, 64, 128), so that a size taken for
+    // another one fails the load or the reference of test_deepseek2.cpp: the query's rank against the latent's or
+    // the cached key row, the nope part against the rope part, kq_scale's 1/sqrt(nope + rope) against
+    // 1/sqrt(kv_lora + rope), and n_head * v against n_embd.
+    constexpr int DS_Q_LORA = 28, DS_KV_LORA = 16, DS_NOPE = 12, DS_V = 12;
     constexpr int SSM_CONV = 4, SSM_STATE = 8, SSM_DT_RANK = 4;
     constexpr int ZAYA_CONV = 2;         // the only kernel llama.cpp's CCA takes
     const int ZAYA_ROUTER = spec.n_embd; // the router's hidden width, as upstream's own arch test has it
