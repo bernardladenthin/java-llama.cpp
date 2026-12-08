@@ -458,6 +458,100 @@ item leaves this section once the round is committed. Duplicates across agents p
 - [x] **DL6** bug low: `ChatRequest.withToolChoiceFunction` dropped silently without tools (LlamaModel.java:769 forwards tool_choice only with tools); upstream refuses, the Java server twins answer 400, the Javadoc promises the refusal. Forward or throw IAE + test. **Done 2026-11-29:** `chat()` forwards the name with or without tools, llama.cpp's refusal arrives as `InvalidRequestException`; `NullArrayArgumentIntegrationTest.aNamedFunctionWithoutToolsIsRefusedNotIgnored`, red before (answered).
 - [x] **DL7** doc: the b12844 CHANGELOG entry and test_gemma4.cpp:236-237 claim the size label reaches the C API meta and /props; only llama_model_desc and the load log line change, the binding exposes neither.
 
+#### LF -- Log-file holders, takeovers and log parts (five review rounds of 2026-12-08)
+
+Five adversarial review rounds over the log-file and log-part logic of `jllama_engine.cpp` / `native_server_engine.cpp`
+(commits dc101fb4, 5db82e2b, 264d9c88, 78754625, 2ced1d2f). Every confirmed finding of rounds 1-4 is fixed with a test
+that was red before (or a mutation guard where the code was right but untested); what is left open is marked `[ ]`.
+
+- [x] **LF1** (round 1) bug: a load that only joined the log file already open claimed the running state, so a failed
+  load's `--log-disable` stayed. Fixed: naming a log file resumes the worker as `--log-file` does, also the file already
+  open, and names the part (`AFailedLoadUndoesOnlyWhatItSetAndNobodySetSince`).
+- [x] **LF2** (round 1) bug: `LLAMA_ARG_NO_LOG_JSONL` / `_PREFIX` / `_TIMESTAMPS` did not name their part. Fixed
+  (`log_parts_named`).
+- [x] **LF3** (round 1) bug: a pending start that joined a pending takeover's new file kept no record; when both failed
+  the old file was lost. Fixed: the record stack `g_log_files_taken`
+  (`AFailedTakeoverWhoseFileAnotherLoadJoinedGivesTheFileBack`).
+- [x] **LF4** (round 1) test-gap: the confirm of a load, a classic and an attached server, and the holders of a file
+  given back, were untested. Mutation guards added (`AFailedLoadThatNamedAnotherLogFileGivesTheFileBack`).
+- [x] **LF5** (round 1) test: `held_load` hung instead of failing and lost the message in a death-test child. Rewritten
+  (shared state, bounded wait, detached when it hangs, the load thread's error).
+- [x] **LF6** (round 1) doc: patch 0107's drop-check and guard ignored `common_log_set_file_append`. Fixed.
+- [x] **LF7** (round 2) bug (regression of LF1's first fix): a joiner of a file a pending start opened after a
+  `--log-disable` lost its log when the opener failed. Fixed with LF1's final form.
+- [x] **LF8** (round 2) bug: a start naming the file a pending takeover replaced emptied it and became its only holder.
+  Fixed: reopened for appending (`ALoadNamingTheFileAPendingTakeoverReplacedJoinsItsHolders`).
+- [x] **LF9** (round 2) bug: a server confirmed its takeover on the starting thread after the wait, racing its own
+  thread's release (a server whose model does not load). Fixed: confirmed in the listening callback
+  (`AServerThatListenedKeepsTheFileItTookOverWhicheverThreadComesFirst`, seam `set_started_hook_for_testing`).
+- [x] **LF10** (round 2) bug: a server start that threw between `prepare_server_argv` and its thread leaked its
+  holder. Fixed (`server_log_file_hold`; no test, needs a `bad_alloc` there).
+- [x] **LF11** (round 3) bug: a start naming a replaced file merged into its old holders at once, so its failure left
+  the log there and a later success of the pending takeover was undone. Fixed: a takeover of its own
+  (`ALoadThatNamesAReplacedFileAndFailsGivesTheLogBackToTheTakeover`).
+- [x] **LF12** (round 3) bug: a rotated log file (renamed or removed while open) was compared by path, so a start naming
+  the path joined the rotated file. Fixed: identified by device and inode on POSIX
+  (`ALoadNamingARotatedLogFileOpensTheNewFileAtThePath`).
+- [x] **LF13** (round 3) bug: a router's measure or download worker confirmed on the starting thread, racing its
+  release. Fixed: confirmed on the worker before the role (`AWorkerRoleThatNeverListensKeeps...`).
+- [x] **LF14** (round 3) bug: a start whose server ended without listening cleared the listening callback after the
+  server slot was free, so a second start waited for ever. Fixed: the server's thread clears it before it gives the
+  slot up (`CApiServer.AFailedStartLeavesTheListeningCallbackOfTheNextStart`, seam `set_worker_begin_hook_for_testing`).
+- [x] **LF15** (round 3) bug: an exception from `common_log_resume` / `common_log_pause` in `open_log_file_locked` left a
+  holder nobody releases. Fixed: every record rolled back (no test: needs a failing `std::thread`).
+- [x] **LF16** (round 3) doc/test: comments, the CLAUDE.md count of confirms, the joined-takeover test's missing
+  emptiness check, `jllama_last_error()` read on the wrong thread. Fixed.
+- [x] **LF17** (round 4) bug: the old holders of a renamed-back file held it again only when the start naming it
+  succeeded before the pending takeover. Fixed: deferred holders
+  (`TheHoldersOfAReplacedFileHoldItAgainWhicheverStartSucceedsFirst`).
+- [x] **LF18** (round 4) bug: the identity check came after a path check, so the open file under another name (a hard
+  link with the first name renamed away), a FIFO or `/dev/stdout` was taken for a new file and emptied. Fixed:
+  identity first (`TheOpenLogFileUnderAnotherNameIsTheFileTheLogWrites`).
+- [x] **LF19** (round 4) doc: patch 0075's comment on who clears the listening callback; the second start's error read
+  on the wrong thread; `wait_parsed` did not end when the load returned. Fixed.
+- [ ] **LF20** (round 4) by design, documented: a start naming the path of a rotated log file takes the log to the new
+  file there and, when it fails, gives it back by its path -- the new file, since the rotated one cannot be reopened.
+  "A failed start leaves the log as it was" does not hold here. A fix would need the old file's descriptor kept
+  (e.g. reopened through `/proc/self/fd`), which `common_log` cannot take.
+- [ ] **LF21** (round 4) test limit: `AFailedStartLeavesTheListeningCallbackOfTheNextStart` and
+  `AWorkerRoleThatNeverListensKeeps...` see a clear / confirm on the starting thread only when it is placed after the
+  started hook; one placed before it (where the code before the fixes had it) wins its race almost always and stays
+  green. A seam can only hold the start where it is.
+- [ ] **LF22** (round 4) Windows: the file the log writes is compared by path there (`std::filesystem::equivalent`);
+  an open file cannot be renamed or removed with the C runtime's share mode, so a rotation cannot happen -- unverified
+  on a Windows machine.
+- [ ] **LF23** (round 5, confirmed by two verifiers, 8/8 and 6/6 runs of a reduction) bug: a FIFO named as the log
+  file hangs the process. `log_file_refusal()` opens the path with "a" and closes it again; for a FIFO that close
+  removes the only writer, so a reader such as `cat fifo` reads EOF and exits, and the `fopen("w")` of
+  `common_log_set_file` that follows blocks for ever -- while the engine holds `g_common_log_mutex` and the RPC registry
+  mutex, so every later load, server start and `setLogger` waits behind it. A takeover closes the FIFO too, and the
+  give-back in `release_log_file` (inside the noexcept `jllama_model_free`) then blocks the same way. The probe is from
+  82a5fbf3; the CHANGELOG entry of 2ced1d2f now names a FIFO as a log file that is "no longer emptied". Fix: skip the
+  probe for anything that is not a regular file (`S_ISREG`), or probe with `open(O_WRONLY|O_NONBLOCK)`, and either keep
+  a FIFO open across a takeover or document FIFOs as unsupported (and drop the CHANGELOG sentence).
+- [ ] **LF24** (round 5, confirmed by two verifiers, one reproduced against the built library with a small
+  C++ driver) bug: after a rotation the records keep the dead path. A start that joins by identity (LF18)
+  leaves `g_log_file_path` at the renamed-away path, the takeover record stores that path, and every later comparison of
+  a record (`replaced`, the merge and deferral of `confirm_log_file`, the give-back) goes through `same_log_file` on it,
+  which falls back to `same_file` (false for a missing path). So: a start naming the rotated file by a live name (the
+  hard link or the rotated name) while another start's takeover is pending is not `replaced` and opens it with "w",
+  emptying the holders' lines (measured: 2528 -> 1264 bytes); a failed takeover gives the log back to a new empty file
+  at the dead path although a live name of the file exists (the CHANGELOG's "the rotated file cannot be reopened" is
+  wrong there); and `confirm_log_file` cannot match the record, so the old holders are dropped. A symlink pointed at
+  another target behaves the same. Fix: store the identity in `taken_log_file` at the push and compare a path's
+  identity with the record's identity in `replaced`, `confirm_log_file` and the give-back (a live path of the identity
+  reopened for appending), the path only as a fallback; and when a start joins by identity while the file at
+  `g_log_file_path` no longer has `g_log_file_identity`, take the joiner's path.
+- [ ] **LF25** (round 5, verification pending at the time of writing) bug: `g_log_file_identity` is recorded only after
+  `common_log_set_file[_append]` returns. When the log is paused, `set_file` swaps the file and then `resume()` can throw
+  (`std::thread`, `std::system_error`); `release_log_file`'s give-back swallows the exception with `g_log_file_path` and
+  the holders already set and the identity still that of the file just closed, so a later start naming that file
+  matches by identity, joins, and its lines go to the give-back file -- the path check LF18 removed used to refuse that.
+  The same trust fails on NFS when a deleted open file's fileid is reused. Fix: clear the identity before the
+  `common_log` call, or read it from the opened `FILE` (`fstat(fileno)`, through a `common_log` getter) instead of a
+  later `stat` of the path, which also closes the window in which a rotation between the worker's `fopen` and the
+  `stat` records the wrong file. Needs a failing `std::thread` to test (see LF15).
+
 ## Open — jllama-specific
 
 ### Deferred API features from the b11800–b11827 range
