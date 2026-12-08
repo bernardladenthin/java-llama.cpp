@@ -105,6 +105,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+// after windows.h: K32GetProcessMemoryInfo, the committed memory the memory-limit tests measure
+#include <psapi.h>
 #endif
 
 namespace {
@@ -26646,8 +26648,11 @@ TEST(CApiTrainer, AnEncoderIsRefusedAndTheProcessGoesOn) {
     std::filesystem::remove_all(dir, ec);
 }
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
 namespace {
+
+#if defined(__linux__)
+using memory_limit_t = rlim_t;
 
 // Whether an address-space limit of `limit` bytes makes an allocation of `size` bytes fail in this process:
 // qemu-user, which runs test-cpp-linux-s390x, accepts setrlimit(RLIMIT_AS) and does not apply it.
@@ -26708,6 +26713,72 @@ void lift_address_space_limit() {
     setrlimit(RLIMIT_AS, &l);
 }
 
+#else
+// Windows has no RLIMIT_AS: a Job Object limits the memory a process commits (JOB_OBJECT_LIMIT_PROCESS_MEMORY), which
+// is what a failed allocation of ggml (_aligned_malloc) or of new[] runs into there (TODO WN5). The tests set it in a
+// death-test child, a process of its own, which the job keeps for its life; a later call sets another limit on it.
+using memory_limit_t = size_t;
+
+HANDLE memory_limit_job() {
+    static const HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    return job;
+}
+
+// Sets the limit (0: none); false when the job cannot be made or this process cannot join it.
+bool set_memory_limit(size_t bytes) {
+    const HANDLE job = memory_limit_job();
+    if (job == nullptr) {
+        return false;
+    }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+    if (bytes != 0) {
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        info.ProcessMemoryLimit = bytes;
+    }
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info))) {
+        return false;
+    }
+    static const bool joined = AssignProcessToJobObject(job, GetCurrentProcess()) != 0;
+    return joined;
+}
+
+// A job's limit is enforced by the kernel; nothing like qemu-user's RLIMIT_AS can ignore it here.
+bool address_space_limit_takes(size_t, size_t) { return true; }
+
+// The memory this process has committed (its private bytes), the measure the job's limit applies to; 0 when it
+// cannot be read.
+size_t address_space_in_use() {
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    counters.cb = sizeof(counters);
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&counters),
+                                 sizeof(counters))) {
+        return 0;
+    }
+    return counters.PrivateUsage;
+}
+
+// What the threads of a run commit besides: a thread commits its stack as it uses it, a megabyte at most here.
+size_t thread_stacks() { return (static_cast<size_t>(std::max(1, common_cpu_get_num_math())) + 4) * (1u << 20); }
+
+bool limit_address_space(size_t bytes) { return set_memory_limit(bytes); }
+
+void lift_address_space_limit() { set_memory_limit(0); }
+
+#endif
+
+// Sets (or, for a null value, removes) a variable of this process's environment, which a death-test child inherits.
+void set_test_env(const char *name, const char *value) {
+#ifdef _WIN32
+    _putenv_s(name, value != nullptr ? value : "");
+#else
+    if (value != nullptr) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
 // A death test's child runs the whole test again; the model its parent wrote reaches it through this variable,
 // so that the child writes none of its own (which only it could remove, and a red run left behind).
 constexpr const char *DEATH_TEST_MODEL = "JLLAMA_TEST_DEATH_TEST_MODEL";
@@ -26718,14 +26789,14 @@ std::string death_test_model(const tiny_model_spec &spec) {
     }
     const std::string model = write_tiny_llama_gguf(spec);
     if (!model.empty()) {
-        setenv(DEATH_TEST_MODEL, model.c_str(), 1);
+        set_test_env(DEATH_TEST_MODEL, model.c_str());
     }
     return model;
 }
 
-// Runs jllama_finetune(config) in a death-test child under an address-space limit of `limit(in use)` bytes and
-// exits 0 when the run failed with `reason`.
-void expect_finetune_fails_under_a_limit(const std::string &config, const std::function<rlim_t(size_t)> &limit,
+// Runs jllama_finetune(config) in a death-test child under a memory limit of `limit(in use)` bytes and exits 0 when
+// the run failed with `reason`.
+void expect_finetune_fails_under_a_limit(const std::string &config, const std::function<memory_limit_t(size_t)> &limit,
                                          const std::string &reason) {
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
     const auto child = [&]() {
@@ -26733,7 +26804,7 @@ void expect_finetune_fails_under_a_limit(const std::string &config, const std::f
         mallopt(M_ARENA_MAX, 1); // a malloc arena per thread reserves 64 MB of address space each
 #endif
         if (!limit_address_space(limit(address_space_in_use()))) {
-            std::fprintf(stderr, "setrlimit failed\n");
+            std::fprintf(stderr, "the memory limit was refused\n");
             std::_Exit(2);
         }
         const jllama_status status = jllama_finetune(config.c_str());
@@ -26745,7 +26816,7 @@ void expect_finetune_fails_under_a_limit(const std::string &config, const std::f
 }
 
 void remove_death_test_model(const std::string &model) {
-    unsetenv(DEATH_TEST_MODEL);
+    set_test_env(DEATH_TEST_MODEL, nullptr);
     std::error_code ec;
     std::filesystem::remove(model, ec);
     std::filesystem::remove(model + ".trained.gguf", ec);
@@ -26775,7 +26846,7 @@ TEST(CApiTrainer, ATrainingStepThatDoesNotFitInMemoryFailsTheRun) {
                       {"epochs", 1},         {"learning_rate", 1e-4},   {"n_ctx", 0},
                       {"n_gpu_layers", 0},   {"val_split", 0.0}};
     expect_finetune_fails_under_a_limit(
-        cfg.dump(), [](size_t) { return static_cast<rlim_t>(6ull << 30); },
+        cfg.dump(), [](size_t) { return static_cast<memory_limit_t>(6ull << 30); },
         "not enough memory for the compute buffers of a training step of 12288 tokens");
     remove_death_test_model(model);
 }
@@ -26801,7 +26872,7 @@ TEST(CApiTrainer, ATrainingGraphOrContextThatDoesNotFitInMemoryFailsTheRunByName
         corpus += training_corpus(24);
     }
     const size_t stacks = thread_stacks();
-    const auto limit = [stacks](size_t in_use) { return static_cast<rlim_t>(in_use + stacks + (1ull << 30)); };
+    const auto limit = [stacks](size_t in_use) { return static_cast<memory_limit_t>(in_use + stacks + (1ull << 30)); };
     for (const int64_t n_ctx : {int64_t{0}, int64_t{8388608}}) {
         SCOPED_TRACE(n_ctx);
         const json cfg = {{"model_path", model}, {"training_text", corpus}, {"output_path", model + ".trained.gguf"},
@@ -26829,7 +26900,7 @@ TEST(CApiTrainer, AnOptimizerStateThatDoesNotFitInMemoryFailsTheRun) {
     const size_t model_size = std::filesystem::file_size(model);
     ASSERT_GT(model_size, 160u << 20);
     const size_t stacks = thread_stacks();
-    if (!address_space_limit_takes(static_cast<rlim_t>(address_space_in_use() + 3 * model_size + stacks),
+    if (!address_space_limit_takes(static_cast<memory_limit_t>(address_space_in_use() + 3 * model_size + stacks),
                                    4 * model_size + stacks)) {
         // the probe needs the model's size, so the model is written first: a skip removes it and the variable
         // naming it, or later death tests of this process inherited the wide model (TODO X2-3)
@@ -26846,7 +26917,7 @@ TEST(CApiTrainer, AnOptimizerStateThatDoesNotFitInMemoryFailsTheRun) {
                       {"val_split", 0.0}};
     expect_finetune_fails_under_a_limit(
         cfg.dump(),
-        [model_size, stacks](size_t in_use) { return static_cast<rlim_t>(in_use + 3 * model_size + stacks); },
+        [model_size, stacks](size_t in_use) { return static_cast<memory_limit_t>(in_use + 3 * model_size + stacks); },
         "not enough memory for the gradients and the optimizer state of the trainable weights");
     remove_death_test_model(model);
 }
@@ -26931,7 +27002,7 @@ TEST(CApiTrainer, StaticGraphsWhoseBuffersDoNotFitAreRefusedByGgmlOptAlloc) {
     // where it reset the accumulators first and asserted on the missing ones (GGML_ASSERT(tensor->data)). One
     // parameter of 32 million F32 values (128 MB) whose state, 384 MB, does not fit under the limit.
     constexpr int64_t n = 32 * 1024 * 1024;
-    if (!address_space_limit_takes(static_cast<rlim_t>(address_space_in_use() + (200u << 20)), 400u << 20)) {
+    if (!address_space_limit_takes(static_cast<memory_limit_t>(address_space_in_use() + (200u << 20)), 400u << 20)) {
         GTEST_SKIP() << "an address-space limit does not take here (qemu-user ignores RLIMIT_AS)";
     }
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
@@ -26955,7 +27026,7 @@ TEST(CApiTrainer, StaticGraphsWhoseBuffersDoNotFitAreRefusedByGgmlOptAlloc) {
             params.inputs = x;
             params.outputs = ggml_sum(ctx, ggml_mul(ctx, w, x));
             params.opt_period = period;
-            if (!limit_address_space(static_cast<rlim_t>(address_space_in_use() + (200u << 20)))) {
+            if (!limit_address_space(static_cast<memory_limit_t>(address_space_in_use() + (200u << 20)))) {
                 std::_Exit(2);
             }
             ggml_opt_context_t opt = ggml_opt_init(params);
@@ -26981,7 +27052,7 @@ TEST(CApiTrainer, ACpuWorkBufferThatCannotBeAllocatedIsNotFreedTwice) {
     // trainer catches the exception and frees the context with the backend. A Q8_0 matmul quantizes its 1 GB of
     // F32 activations to Q8_0 in the work buffer, 272 MB, which does not fit under a limit of 128 MB besides what
     // the process holds (an F16 matmul does not do: measured at b12843, its plan needs no work buffer).
-    if (!address_space_limit_takes(static_cast<rlim_t>(address_space_in_use() + (128u << 20)), 272u << 20)) {
+    if (!address_space_limit_takes(static_cast<memory_limit_t>(address_space_in_use() + (128u << 20)), 272u << 20)) {
         GTEST_SKIP() << "an address-space limit does not take here (qemu-user ignores RLIMIT_AS)";
     }
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
@@ -27001,7 +27072,8 @@ TEST(CApiTrainer, ACpuWorkBufferThatCannotBeAllocatedIsNotFreedTwice) {
             }
             bool threw = false;
             ggml_status status = GGML_STATUS_FAILED;
-            if (under_a_limit && !limit_address_space(static_cast<rlim_t>(address_space_in_use() + (128u << 20)))) {
+            if (under_a_limit &&
+                !limit_address_space(static_cast<memory_limit_t>(address_space_in_use() + (128u << 20)))) {
                 std::_Exit(2);
             }
             try {
