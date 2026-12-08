@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**87 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**88 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -109,6 +109,7 @@ match a binary to this page.
 | 0099 | [`0099-server-a-grammar-trigger-of-an-unknown-type-is-refused-before-it-is-an-enum-value.patch`](#0099-server-a-grammar-trigger-of-an-unknown-type-is-refused-before-it-is-an-enum-valuepatch) | server : a grammar trigger of an unknown type is refused before it is an enum value | 1 | 1 |
 | 0100 | [`0100-common-the-log-worker-tells-the-host-when-it-ends.patch`](#0100-common-the-log-worker-tells-the-host-when-it-endspatch) | common : the log worker tells the host when it ends | 2 | 6 |
 | 0101 | [`0101-common-a-lookup-draft-reads-no-token-before-its-input.patch`](#0101-common-a-lookup-draft-reads-no-token-before-its-inputpatch) | common : a lookup draft reads no token before its input | 1 | 1 |
+| 0102 | [`0102-ggml-rpc-a-device-count-of-a-server-that-went-away-is-0.patch`](#0102-ggml-rpc-a-device-count-of-a-server-that-went-away-is-0patch) | ggml-rpc: a device count of a server that went away is 0, not the end of the process | 1 | 7 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -3690,4 +3691,38 @@ whatever lies before the draft, which no test can tell.
 
 Drop-check: read the n-gram loop of common_ngram_cache_draft -- once a size whose start is before the input
 is left out (or get_token refuses it), drop the patch.
+```
+
+## 0102-ggml-rpc-a-device-count-of-a-server-that-went-away-is-0.patch
+
+**Files (1):** `ggml/src/ggml-rpc/ggml-rpc.cpp`
+
+The patch's own header, verbatim:
+
+```text
+ggml-rpc: a device count of a server that went away is 0, not the end of the process
+
+ggml_backend_rpc_get_device_count() asks the server over the dispatcher get_dispatcher() returns, the
+connection a model of the endpoint keeps open. When that server went away, the send failed in the
+dispatcher's thread, and a failed send there is RPC_STATUS_ASSERT: the process ended. libjllama asks a
+registered endpoint for its count before every load (rpc_support.hpp's register_server, because
+ggml_backend_rpc_add_server answers a known endpoint from its cache), so a second load with --rpc to a
+server that was gone while the first model was still open ended the JVM instead of failing by the
+server's name.
+
+The count goes through try_send() now: a send or an answer that fails marks the message failed and the
+dispatcher lost instead of aborting, and the count is 0. get_dispatcher() leaves a lost dispatcher to the
+models that hold it and connects again for a new user, so the count is asked once more over a new
+connection -- a server restarted on the same port answers it. Every other command keeps upstream's
+assertion: a model that uses a server lost mid-inference still ends the process (no error path
+upstream).
+
+Guard: CApiRpc.ASecondLoadOfAnRpcServerThatWentAwayIsRefusedWhileTheFirstModelIsOpen (a model over a
+loopback server, the server stopped, a second load with --rpc to it refused as "cannot reach RPC server
+<endpoint>" and a load without --rpc answering; the process ended at ggml-rpc.cpp's
+RPC_STATUS_ASSERT without the patch).
+
+Drop-check on every bump: read ggml_backend_rpc_get_device_count() and the dispatcher's work loop in
+ggml/src/ggml-rpc/ggml-rpc.cpp -- once a failed device count is reported instead of asserted, drop the
+patch.
 ```

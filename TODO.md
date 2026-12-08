@@ -916,10 +916,6 @@ the log lock)
   (and the engine's parse takes the mutex before the log lock), but a model load running at the same
   time on another thread enumerates the devices inside llama.cpp without it. A first registration of
   a new RPC server next to such a load can still race on the registry's vectors.
-- **A second load of a dead RPC server whose first model is still open ends the process.**
-  `ggml_backend_rpc_get_device_count`, with which `register_server` re-checks a known endpoint,
-  reuses the dispatcher the open model keeps alive, and a failed send there is upstream's
-  `RPC_STATUS_ASSERT` -- the same class as a server lost mid-inference (upstream has no error path).
 - **`patches/0033`'s share assumes one row per slot that does not draft**: a slot that streams audio
   (a realtime transcription) adds its embedding rows, so on a very small batch the others' drafts
   can still overflow it.

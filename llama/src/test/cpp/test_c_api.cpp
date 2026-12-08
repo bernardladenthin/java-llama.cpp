@@ -21255,6 +21255,39 @@ TEST(CApiRpc, ASleepingModelWakesOnItsOwnDevicesAndNotOnAnRpcServerRegisteredWhi
     std::remove(path.c_str());
 }
 
+// The body of the test below, run in a process of its own: before the fix it ended the process.
+static void a_second_load_of_a_dead_rpc_server_is_refused_while_the_first_model_is_open() {
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-rpc-dead-second-load");
+    ASSERT_FALSE(path.empty());
+    std::unique_ptr<loopback_rpc_server> server(new loopback_rpc_server());
+    ASSERT_NE(server->port, 0) << "no RPC server could bind";
+    const std::string endpoint = server->endpoint();
+    jllama_model *first = load_tiny(path, {"--rpc", endpoint});
+    ASSERT_NE(first, nullptr) << jllama_last_error();
+    EXPECT_FALSE(greedy_answer(first).empty());
+    server.reset();
+    jllama_model *second = load_tiny(path, {"--rpc", endpoint});
+    EXPECT_EQ(second, nullptr) << "a load with an RPC server that is gone";
+    EXPECT_NE(std::string(jllama_last_error()).find("cannot reach RPC server " + endpoint), std::string::npos)
+        << jllama_last_error();
+    // a load without --rpc leaves the dead server out and answers
+    jllama_model *plain = load_tiny(path, {});
+    ASSERT_NE(plain, nullptr) << jllama_last_error();
+    EXPECT_FALSE(greedy_answer(plain).empty());
+    jllama_model_free(plain);
+    // the first model is not freed: its buffers live on the server that is gone, and a free of a lost RPC
+    // device ends the process (upstream has no error path for a server lost while a model uses it)
+    std::remove(path.c_str());
+}
+
+TEST(CApiRpc, ASecondLoadOfAnRpcServerThatWentAwayIsRefusedWhileTheFirstModelIsOpen) {
+    // register_server asks a server it registered before for its device count, since ggml-rpc answers a known
+    // endpoint from its cache. The count went over the connection the first model keeps open, and a send that
+    // failed there is upstream's RPC_STATUS_ASSERT: the second load of a server that went away ended the process
+    // instead of failing by the server's name.
+    in_a_process_of_its_own(&a_second_load_of_a_dead_rpc_server_is_refused_while_the_first_model_is_open);
+}
+
 TEST(CApiRpc, AModelWhoseRpcServerWentAwayWhileItSleptIsNotWokenAndTheProcessGoesOn) {
     // The wake loads the model again onto the RPC server it asked for; once that server is gone the
     // reload fails and upstream ends the process. The engine asks the server before the wake, as it

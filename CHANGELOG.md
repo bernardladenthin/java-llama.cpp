@@ -1639,6 +1639,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 
 ### Fixed
 
+- **A second load of an RPC server that went away fails by the server's name** (`patches/0102`): a load with
+  `--rpc` to a server that was gone while an earlier model of it was still open ended the process, because
+  ggml-rpc asked the device count over that model's broken connection and asserted on the failed send. The
+  count reports the failure now and connects again, so a server restarted on the same port is asked anew; a
+  model that uses a server lost mid-inference still ends the process (upstream has no error path).
+
 - **Windows: an RPC server of `LLAMA_ARG_RPC` outside ASCII is the server the variable names**: the engine
   registers the variable's servers before the parse and read it in the active code page, while the parse reads
   it as UTF-8 (`patches/0030`), so a host name outside ASCII was registered and refused under another name. Both
