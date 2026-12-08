@@ -682,8 +682,11 @@ restored state kept that slot's label.
 
 The patch appends the config to the slot file, after the checkpoints and the draft state, as a
 section of its own ("SLRA", version 1: per adapter its path and its scale), and a restore labels the
-state with it on the adapters loaded at that time, matched by path; an adapter the section does not
-name has scale 0. A state computed under no adapters writes no section, and a file without one --
+state with it on the adapters loaded at that time, matched by path -- as written, or as another
+spelling of the same path (relative against absolute, a "." component), compared as strings without
+asking the file system, since the path read comes from the file the request names (until 2026-12-08
+only as written, so an adapter loaded as dir/./a.gguf was another adapter to a file saved with dir/a.gguf);
+an adapter the section does not name has scale 0. A state computed under no adapters writes no section, and a file without one --
 upstream's format, or one saved by a server without adapters -- counts as computed under none, which
 is what upstream assumes for a never-used slot: the first task with adapters clears it. It is labelled
 with the loaded adapters at scale 0, as a section of none would be: a server whose adapters are all at
@@ -715,8 +718,8 @@ The guard is src/test/cpp/test_lora_cache.cpp: its LoraCacheFreshSlot fixture re
 saved state into the never-used slot 1, which must reuse it; restores a state saved under other
 scales, which may not be reused, and a copy of a file under another name, which may; and refuses a
 truncated section. LoraCacheFiles restores a file into a model loaded again, which must reuse it,
-refuses it in a model without the adapter, restores a file saved without adapters, which the first
-task clears, keeps such a file on a server whose adapter is at scale 0, and refuses a file whose
+refuses it in a model without the adapter, keeps a state saved with the adapter under another spelling
+of its path, restores a file saved without adapters, which the first task clears, keeps such a file on a server whose adapter is at scale 0, and refuses a file whose
 draft section was cut (the section behind it lost);
 LoraCacheSleep restores a state after the model slept, which must be reused. The other cases hold
 upstream's half.

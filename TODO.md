@@ -928,10 +928,13 @@ the log lock)
 - **`set_slot_prompt_similarity` from a caller thread** (`patches/0003`, used by `wake_server` and
   `configure`) writes the scheduler's float while the server loop reads it: a benign data race that
   ThreadSanitizer would report.
-- **A slot file's LoRA section matches adapters by the path the server was given.** The same adapter
-  file loaded under another spelling of its path (relative against absolute, a symbolic link) is
-  another adapter to the restore, which then refuses a state computed with it at a scale other
-  than 0.
+- **A slot file's LoRA section names an adapter by the path the server was given.** Another spelling
+  of the same path (relative against absolute, a `.` component) is the same adapter since 2026-12-08
+  (`patches/0021`, compared as strings); a symbolic link or a hard link to the file, and a relative path
+  saved under another working directory, are still another adapter to the restore, which then refuses a
+  state computed with it at a scale other than 0. Asking the file system (`std::filesystem::equivalent`)
+  would close that, but the path comes from the file the request names, and on Windows a UNC path there
+  would make the server open a network share.
 
 **Not tested, for want of a model or a case**
 - **ZAYA1 with real weights** (b12521, #32071): the generator's model has the architecture's shapes

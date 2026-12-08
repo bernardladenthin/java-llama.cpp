@@ -641,6 +641,47 @@ TEST(LoraCacheFiles, AFileCarriesItsConfigIntoTheNextProcess) {
     std::filesystem::remove_all(dir, ignored);
 }
 
+TEST(LoraCacheFiles, AnAdapterUnderAnotherSpellingOfItsPathIsTheSameAdapter) {
+    // The section names an adapter by the path the server was given, and a restore matched that string: the
+    // same file loaded as dir/./adapter.gguf, or relative where it was saved absolute, was another adapter to
+    // the restore, which refused a state computed with it at scale 1 (TODO, "A slot file's LoRA section matches
+    // adapters by the path the server was given"). A path that names the same file is the same adapter.
+    const std::string model_path = write_tiny_llama_gguf("jllama-lora-cache-spelling-model");
+    const std::string adapter_path = write_tiny_lora_gguf();
+    const std::string dir =
+        (jllama_test::test_temp_directory() / ("jllama-lora-cache-spelling-" + std::to_string(std::random_device{}())))
+            .string();
+    ASSERT_FALSE(model_path.empty());
+    ASSERT_FALSE(adapter_path.empty());
+    ASSERT_TRUE(std::filesystem::create_directories(dir));
+    const std::filesystem::path adapter(adapter_path);
+    std::vector<std::string> spellings = {(adapter.parent_path() / "." / adapter.filename()).string()};
+    std::error_code ec;
+    const std::filesystem::path relative = std::filesystem::relative(adapter, std::filesystem::current_path(), ec);
+    if (!ec && !relative.empty() && relative.is_relative()) {
+        spellings.push_back(relative.string()); // not on Windows across drives
+    }
+    for (const std::string &spelling : spellings) {
+        ASSERT_NE(spelling, adapter_path);
+        jllama_model *first = load_with_slots(model_path, spelling, dir);
+        ASSERT_NE(first, nullptr) << spelling;
+        complete_slot_zero(first); // at scale 1
+        EXPECT_EQ(slot_file(first, JLLAMA_SLOT_SAVE, "spelled.bin"), JLLAMA_STATUS_OK) << jllama_last_error();
+        jllama_model_free(first);
+        jllama_model *again = load_with_slots(model_path, adapter_path, dir);
+        ASSERT_NE(again, nullptr);
+        EXPECT_EQ(slot_file(again, JLLAMA_SLOT_RESTORE, "spelled.bin"), JLLAMA_STATUS_OK)
+            << spelling << ": " << jllama_last_error();
+        const json kept = complete_slot_zero(again);
+        EXPECT_LE(kept.at("timings").at("prompt_n").get<int>(), 2) << spelling << ": " << kept.dump();
+        jllama_model_free(again);
+    }
+    std::error_code ignored;
+    std::filesystem::remove(model_path, ignored);
+    std::filesystem::remove(adapter_path, ignored);
+    std::filesystem::remove_all(dir, ignored);
+}
+
 TEST(LoraCacheFiles, AFileWithoutASectionIsKeptByAServerWhoseAdaptersAreAtScaleZero) {
     // A file without a section -- upstream's format, or saved without adapters -- was computed under
     // none. A server that loaded its adapters at scale 0 computes under none as well, and its tasks
@@ -1355,15 +1396,11 @@ TEST(LoraCacheTwoAdapters, BothAdaptersApplyAndASlotFileMatchesThemByPathInEithe
     EXPECT_EQ(listed, (std::map<std::string, float>{{alt_a, 1.0f}, {alt_b, 0.5f}}));
     // both applied at their own scales from the load on: the answer of the pair set to them
     EXPECT_EQ(fresh_answer_of(scaled), scaled_answer);
-    // The section names the paths the first model was given, and the match is by path: these are
-    // other spellings of the same files, so the file names adapters this server has not loaded,
-    // and the restore is refused -- the conservative answer, never a state reused under adapters
-    // it may not have been computed with.
-    Owned restored;
-    EXPECT_EQ(jllama_slot_action(scaled, JLLAMA_SLOT_RESTORE, 0, "pair.bin", &restored.s),
-              JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("which this server has not loaded"), std::string::npos)
-        << jllama_last_error();
+    // The section names the paths the first model was given: these are other spellings of the same files,
+    // which are the same adapters at the same scales, so the state is kept (until 2026-12-08 the match was by
+    // the string, and the restore refused them as adapters this server has not loaded)
+    const json kept = restore_and_complete(scaled);
+    EXPECT_LE(kept.at("timings").at("prompt_n").get<int>(), 2) << kept.dump();
     jllama_model_free(scaled);
     std::filesystem::remove(model_path, ec);
     std::filesystem::remove(a, ec);

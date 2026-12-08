@@ -1668,6 +1668,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   overloads, the one over the static cache alone at 30 million, and the product of a saturated count with a static
   count of 43 million compared in 128 bits, past 2^63 -- the wrapped products drafted no token). The sanitizer
   job builds with UndefinedBehaviorSanitizer too since.
+- **A slot file's LoRA adapter is matched under another spelling of its path** (`patches/0021`): the section
+  names each adapter by the path the server was given, and a restore compared that string, so the same file
+  loaded as `dir/./a.gguf`, or relative where it was saved absolute, was refused as an adapter the server has not
+  loaded. Another spelling of the same path is the same adapter now (compared as strings: the path comes from the
+  file the request names, so the file system is not asked, and a symbolic link stays another adapter).
 - **The n-gram lookup draft reads no token before its input** (`patches/0101`): with `--spec-type ngram-cache`
   a prompt of one or two tokens made llama.cpp build the longer n-grams from a start before the input, and read
   before the draft's heap memory (AddressSanitizer: heap-buffer-overflow in `common_ngram_cache_draft`). An n-gram
