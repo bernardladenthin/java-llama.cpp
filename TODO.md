@@ -1064,12 +1064,14 @@ aarch64 (CI builds and runs it).
   workaround in `llama/cmake/msvc-runtime-gnu-clang.cmake` already permits caching; see CLAUDE.md
   "sccache on every Windows Ninja job". This is independent of the nvcc issue below.
 - **The Windows CUDA job is the pipeline's critical path, uncached: 96 min** in run 40217818548,
-  nearly all of it nvcc, because `build.bat` does not wrap nvcc (12 compile requests through
+  nearly all of it nvcc, because `build.bat` did not wrap nvcc (12 compile requests through
   sccache, all C/C++). The Linux CUDA job wraps it again since 2026-10-25 and hit 2640 of 2640
   (CUDA, PTX and CUBIN at 100 %, build step ~12 min) in the same run. Whether sccache 0.19.0 parses
-  the Windows nvcc command line (#2470, fixed by #2811 since 0.18.0) is untested: try
-  `-DCMAKE_CUDA_COMPILER_LAUNCHER=sccache` in `build.bat` on a branch, with the existing uncached
-  retry as the fallback, and read two runs (the first fills the cache).
+  the Windows nvcc command line (#2470, fixed by #2811 since 0.18.0) was untested; since 2026-12-08
+  `build.bat` passes `-DCMAKE_CUDA_COMPILER_LAUNCHER=sccache` in a CUDA build, with the existing uncached
+  retry as the fallback. Open: read two runs of `build-windows-x86_64-cuda` (the first fills the cache) --
+  "sccache will also wrap nvcc" and no "retrying ONCE ... WITHOUT the cache" in the log, the CUDA rows of the
+  stats table, the step's time against the 96 min.
 - **Upstream sccache, open on their side:** mozilla/sccache#2809 (the `-virtual` arch fix, not ours;
   not in 0.20.0).
 

@@ -924,10 +924,13 @@ local / self-hosted.
 
 Windows-specific wiring (the rest is the natives-jar wiring, see "Natives jars" above):
 
-1. **`.github/build.bat`** — the sccache probe guard (mirrors `build.sh`) wraps the **cl.exe** C/C++ TUs
-   only. Unlike `build.sh` (Linux), it does **not** wrap `nvcc`: sccache on Windows can't parse the nvcc
-   command line (`sccache: error: Could not parse shell line`) and fails every `.cu` compile, so CUDA
-   device code builds with nvcc directly (uncached). `build.bat` also propagates a `cmake --build`
+1. **`.github/build.bat`** — the sccache probe guard (mirrors `build.sh`) wraps the **cl.exe** C/C++ TUs,
+   and since 2026-12-08 `nvcc` too in a build with `-DGGML_CUDA=ON` (`CMAKE_CUDA_COMPILER_LAUNCHER`,
+   `SCCACHE_WRAP_NVCC=false` opts out), as `build.sh` does. Until then it did not: sccache on Windows could
+   not parse the nvcc command line (`sccache: error: Could not parse shell line`, mozilla/sccache#2470, fixed
+   by #2811 in 0.18.0), and the Windows CUDA job built its device code uncached, 96 min on the pipeline's
+   critical path; should a `.cu` compile fail through sccache again, the unconditional retry without a
+   launcher builds it as before (TODO.md, "sccache"). `build.bat` also propagates a `cmake --build`
    failure as a non-zero exit (a prior bug let a failed CUDA build exit 0 → empty artifact → late
    `package` failure); the GPU upload steps additionally use `if-no-files-found: error` as a backstop.
 2. **`.github/build_opencl_windows.bat`** — stages Khronos OpenCL-Headers + builds OpenCL-ICD-Loader

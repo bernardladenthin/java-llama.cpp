@@ -47,11 +47,16 @@ if /I "%USE_CACHE%"=="true" (
     )
 )
 
-REM NOTE: nvcc is NOT wrapped with sccache on Windows. Unlike build.sh (Linux) -- where
-REM sccache caches the per-arch .cu device passes -- sccache on Windows cannot parse the
-REM nvcc command line (it dies with `sccache: error: Could not parse shell line` and
-REM fails every .cu compile). So CUDA device code is built by nvcc directly (uncached)
-REM here; the cl.exe C/C++ TUs still cache via the C/CXX launcher set above.
+REM nvcc goes through sccache too in a CUDA build (since 2026-12-08), as in build.sh:
+REM the per-arch .cu device passes are nearly all of the Windows CUDA job (96 min uncached
+REM in run 40217818548). sccache once failed every .cu compile here (`sccache: error:
+REM Could not parse shell line`, mozilla/sccache#2470, fixed by #2811 in 0.18.0; the
+REM pinned version is 0.20.0); should a .cu compile fail through it again, the retry
+REM below builds once more without any launcher. SCCACHE_WRAP_NVCC=false opts out.
+set "WRAP_NVCC="
+if defined LAUNCH if /I not "%SCCACHE_WRAP_NVCC%"=="false" echo %* | findstr /I /C:"-DGGML_CUDA=ON" >nul && set "WRAP_NVCC=1"
+if defined WRAP_NVCC set "LAUNCH=!LAUNCH! -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache"
+if defined WRAP_NVCC echo build.bat: sccache will also wrap nvcc ^(CUDA build; SCCACHE_WRAP_NVCC=false opts out^).
 
 REM The probe above only proves sccache can wrap cl.exe. Several jobs compile with a
 REM different compiler (clang-cl on arm64, ROCm's clang, Intel icx), which sccache may
