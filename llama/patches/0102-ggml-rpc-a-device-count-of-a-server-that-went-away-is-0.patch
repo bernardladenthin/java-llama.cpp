@@ -1,0 +1,140 @@
+ggml-rpc: a device count of a server that went away is 0, not the end of the process
+
+ggml_backend_rpc_get_device_count() asks the server over the dispatcher get_dispatcher() returns, the
+connection a model of the endpoint keeps open. When that server went away, the send failed in the
+dispatcher's thread, and a failed send there is RPC_STATUS_ASSERT: the process ended. libjllama asks a
+registered endpoint for its count before every load (rpc_support.hpp's register_server, because
+ggml_backend_rpc_add_server answers a known endpoint from its cache), so a second load with --rpc to a
+server that was gone while the first model was still open ended the JVM instead of failing by the
+server's name.
+
+The count goes through try_send() now: a send or an answer that fails marks the message failed and the
+dispatcher lost instead of aborting, and the count is 0. get_dispatcher() leaves a lost dispatcher to the
+models that hold it and connects again for a new user, so the count is asked once more over a new
+connection -- a server restarted on the same port answers it. Every other command keeps upstream's
+assertion: a model that uses a server lost mid-inference still ends the process (no error path
+upstream).
+
+Guard: CApiRpc.ASecondLoadOfAnRpcServerThatWentAwayIsRefusedWhileTheFirstModelIsOpen (a model over a
+loopback server, the server stopped, a second load with --rpc to it refused as "cannot reach RPC server
+<endpoint>" and a load without --rpc answering; the process ended at ggml-rpc.cpp's
+RPC_STATUS_ASSERT without the patch).
+
+Drop-check on every bump: read ggml_backend_rpc_get_device_count() and the dispatcher's work loop in
+ggml/src/ggml-rpc/ggml-rpc.cpp -- once a failed device count is reported instead of asserted, drop the
+patch.
+
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+index 822018da0..333afce98 100644
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -660,6 +660,10 @@ public:
+ 
+     void send(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, const void * payload, size_t payload_size, void * output, size_t output_size);
+     void send_async(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, void * output = nullptr, size_t output_size = 0);
++    // [jllama] send() for a question the caller can do without: a command that cannot be sent or answered
++    // returns false instead of ending the process, and the dispatcher counts as lost from then on
++    bool try_send(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, void * output, size_t output_size);
++    bool is_lost() const { return lost; }
+ 
+     // sends the request of `cmd` and waits for the response, if the command has one
+     template <rpc_cmd cmd>
+@@ -716,6 +720,8 @@ private:
+         size_t                        output_size;
+         const void                  * payload      = nullptr;
+         size_t                        payload_size = 0;
++        bool                          may_fail     = false; // [jllama] try_send()
++        bool                          failed       = false;
+         std::promise<void>            completion;
+     };
+     using rpc_msg_ptr   = std::shared_ptr<rpc_msg>;
+@@ -736,6 +742,7 @@ private:
+ 
+     std::atomic_uint busy_spin_users = 0;
+     std::atomic_bool running;
++    std::atomic_bool lost = false; // [jllama] a try_send() failed: the connection is gone
+     std::thread      thread;
+ };
+ 
+@@ -758,6 +765,22 @@ void rpc_dispatcher::send(enum rpc_cmd cmd, std::shared_ptr<const void> input, s
+     future.wait();
+ }
+ 
++bool rpc_dispatcher::try_send(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, void * output, size_t output_size) {
++    if (lost) {
++        return false;
++    }
++    auto msg = std::make_shared<rpc_msg>();
++    msg->cmd = cmd;
++    msg->input = std::move(input);
++    msg->input_size = input_size;
++    msg->output = output;
++    msg->output_size = output_size;
++    msg->may_fail = true;
++    GGML_ASSERT(queue.push(msg));
++    msg->completion.get_future().wait();
++    return !msg->failed;
++}
++
+ void rpc_dispatcher::send_async(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, void * output, size_t output_size) {
+     auto msg = std::make_shared<rpc_msg>();
+     msg->cmd = cmd;
+@@ -891,11 +914,17 @@ void rpc_dispatcher::work() {
+                      rpc_log_format_size(msg_ptr->input_size).c_str(), rpc_log_format_size(msg_ptr->output_size).c_str());
+             const bool trace = rpc_log_debug_level() >= 3;
+             const auto t0 = std::chrono::steady_clock::now();
++            bool status;
+             if (msg_ptr->output) {
+-                bool status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->output, msg_ptr->output_size);
+-                RPC_STATUS_ASSERT(status);
++                status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->output, msg_ptr->output_size);
++            } else {
++                status = send_rpc_cmd_payload(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->payload, msg_ptr->payload_size);
++            }
++            if (!status && msg_ptr->may_fail) {
++                // [jllama] a question the caller can do without (try_send): the connection is gone, say so
++                msg_ptr->failed = true;
++                lost = true;
+             } else {
+-                bool status = send_rpc_cmd_payload(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->payload, msg_ptr->payload_size);
+                 RPC_STATUS_ASSERT(status);
+             }
+             if (trace) {
+@@ -926,7 +955,9 @@ static std::shared_ptr<rpc_dispatcher> get_dispatcher(const std::string & endpoi
+ 
+     auto it = dispatchers.find(endpoint);
+     if (it != dispatchers.end()) {
+-        if (auto dispatcher = it->second.lock()) {
++        // [jllama] a dispatcher whose connection is gone (try_send) is left to the models that hold it: a new
++        // user connects again
++        if (auto dispatcher = it->second.lock(); dispatcher && !dispatcher->is_lost()) {
+             return dispatcher;
+         }
+     }
+@@ -3391,13 +3422,20 @@ ggml_backend_reg_t ggml_backend_rpc_reg(void) {
+ }
+ 
+ static uint32_t ggml_backend_rpc_get_device_count(const char * endpoint) {
+-    auto dispatcher = get_dispatcher(endpoint);
+-    if (dispatcher == nullptr) {
+-        return 0;
++    // [jllama] the count goes over the connection a model of the endpoint keeps open, and a failed send there
++    // ended the process: a load that asks a server that went away is refused (0) instead, and a server that
++    // was restarted is asked once more over a new connection
++    rpc_msg_device_count_rsp response = {};
++    for (int attempt = 0; attempt < 2; ++attempt) {
++        auto dispatcher = get_dispatcher(endpoint);
++        if (dispatcher == nullptr) {
++            return 0;
++        }
++        if (dispatcher->try_send(RPC_CMD_DEVICE_COUNT, nullptr, 0, &response, sizeof(response))) {
++            return response.device_count;
++        }
+     }
+-    rpc_msg_device_count_rsp response;
+-    dispatcher->send(RPC_CMD_DEVICE_COUNT, nullptr, 0, nullptr, 0, &response, sizeof(response));
+-    return response.device_count;
++    return 0;
+ }
+ 
+ static const ggml_backend_reg_i ggml_backend_rpc_reg_interface = {

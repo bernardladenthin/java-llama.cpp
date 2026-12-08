@@ -12,7 +12,7 @@ import java.nio.file.Paths;
  * Resolves the GGUF paths the model-backed integration tests are pointed at.
  *
  * <p>Surefire's working directory defaults to the module basedir ({@code <repo>/llama-langchain4j}),
- * while CI restores the shared GGUF cache to {@code <repo>/models} and passes the paths as bare
+ * while CI fetches the models into {@code <repo>/models} and passes the paths as bare
  * {@code models/<name>}. Resolving those against the module directory finds nothing, every test
  * self-skips on its {@code Assumptions.assumeTrue(exists)}, and the job still reports success. This
  * helper accepts either layout &mdash; module-relative first, then reactor-root &mdash; so the tests

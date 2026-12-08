@@ -32,7 +32,11 @@ function(jllama_check_aligned_free_pairing root)
          "${root}/ggml/src/*.cpp"
          "${root}/ggml/src/*.cu"
          "${root}/ggml/src/*.m"
-         "${root}/ggml/src/*.mm")
+         "${root}/ggml/src/*.mm"
+         # an inline function in a header allocates too (ggml-impl.h declares both)
+         "${root}/ggml/src/*.h"
+         "${root}/ggml/src/*.hpp"
+         "${root}/ggml/src/*.cuh")
 
     set(offenders "")
     set(checked 0)
@@ -44,10 +48,14 @@ function(jllama_check_aligned_free_pairing root)
             continue()
         endif()
         math(EXPR checked "${checked} + 1")
+        file(RELATIVE_PATH shown "${root}" "${source}")
         string(FIND "${text}" "ggml_aligned_free" has_free)
         if(has_free EQUAL -1)
-            file(RELATIVE_PATH shown "${root}" "${source}")
             list(APPEND offenders "${shown}")
+        # The shape 0018 fixes, in a file that also calls ggml_aligned_free somewhere else: a plain free()
+        # of a buffer's context (another allocator's free, hbw_free() say, is no plain free) (TODO CM6).
+        elseif(text MATCHES "(^|[^_A-Za-z0-9])free[ \t]*\\([ \t]*buffer->context[ \t]*\\)")
+            list(APPEND offenders "${shown} (free(buffer->context))")
         endif()
     endforeach()
 
@@ -60,6 +68,15 @@ function(jllama_check_aligned_free_pairing root)
             "at cleanup with STATUS_HEAP_CORRUPTION, after the work already succeeded. This is the "
             "defect llama/patches/0018 fixes -- check whether that patch still applies, or whether "
             "upstream reintroduced the shape elsewhere. See llama/cmake/check-aligned-free-pairing.cmake.")
+    endif()
+
+    # a glob that reaches nothing passes vacuously: at b13019 six files use the allocator (ggml.c,
+    # ggml-impl.h, ggml-backend.cpp, ggml-cpu.c, ggml-zdnn.cpp, amx.cpp)
+    if(checked LESS 4)
+        message(FATAL_ERROR
+            "aligned-free pairing: only ${checked} ggml source(s) use ggml_aligned_malloc below ${root}/ggml/src, "
+            "where at least 4 are expected -- the sources moved or the root is wrong, and the check would pass "
+            "without looking. See llama/cmake/check-aligned-free-pairing.cmake.")
     endif()
 
     message(STATUS "aligned-free pairing: ${checked} ggml source(s) use ggml_aligned_malloc, all paired")

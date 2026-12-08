@@ -46,21 +46,23 @@ bool engine_supports_speaker_reference(const tts_engine *engine);
 // Empty for a model without them, and on nullptr.
 const std::vector<std::string> &engine_voices(const tts_engine *engine);
 
-// Synthesize `text` to a 24 kHz mono 16-bit WAV byte stream in `out_wav`. `speaker_reference_path`
+// Synthesize `text` to a 16-bit WAV byte stream in `out_wav`, at the pipeline's sample rate and channel
+// count (24 kHz mono for most; ZONOS3 and MiniMax Music 3 44.1 kHz, YuE2 and VoxCPM2 48 kHz, YuE2 and
+// MiniMax Music 3 stereo). `speaker_reference_path`
 // may be empty (uses the model's default voice) and is refused for a pair that does not support one
 // (engine_supports_speaker_reference). A model with a "tts" chat template (LFM3-Audio) speaks the
 // prompt rendered from it with `text`, `lang` and `voice`, as upstream's /tts route and llama-tts do;
 // the others speak `text` itself. `lang` is the model's language (Qwen3-TTS: "english", "chinese", ...,
-// empty = "english"; LFM3-Audio: "en", "de", ..., empty = the template's default, see upstream
-// tools/tts/README.md) and `voice` a model-dependent preset (LFM3-Audio: "female", "male"), empty for
-// the model's default. `temperature` is the audio frame temperature of a pipeline that samples its
-// frames (Pocket TTS, llama.cpp b12233): negative = the model's default, 0 = greedy; the other
-// pipelines ignore it. `top_p` and `repeat_penalty` shape the backbone sampler (top-p also the code
-// predictor), `speed` and `loudness` the delivery of a model that supports it (Zonos3, b12431) --
-// another model refuses values other than 1 and 0. Returns false and sets `err` on failure; `request_fault` (may be
-// null) is then set when the request is what was refused -- a voice the model does not have, a voice next to a speaker
-// reference, a reference the pair cannot use or that cannot be read -- and cleared for a failure of the synthesis
-// itself. Thread-compatible but not re-entrant on the same engine instance.
+// empty = llama.cpp's "english"; LFM3-Audio: "en", "de", ..., empty = the template's default, see
+// upstream tools/tts/README.md; Chatterbox Multilingual: "fr", ..., empty = no language tag) and `voice` a
+// model-dependent preset (LFM3-Audio: "female", "male"), empty for the model's default. `temperature` is the audio
+// frame temperature of a pipeline that samples its frames (Pocket TTS, llama.cpp b12233) and the last step of the
+// backbone sampler, as upstream's /tts: negative = the model's default (no such step), 0 = greedy. `top_p` and
+// `repeat_penalty` shape the backbone sampler (top-p also the code predictor), `speed` and `loudness` the delivery of a
+// model that supports it (Zonos3, b12431) -- another model refuses values other than 1 and 0. Returns false and sets
+// `err` on failure; `request_fault` (may be null) is then set when the request is what was refused -- a voice the model
+// does not have, a voice next to a speaker reference, a reference the pair cannot use or that cannot be read -- and
+// cleared for a failure of the synthesis itself. Thread-compatible but not re-entrant on the same engine instance.
 bool engine_synthesize(tts_engine *engine, const std::string &text, const synthesis_options &options,
                        std::vector<uint8_t> &out_wav, std::string &err, bool *request_fault = nullptr);
 

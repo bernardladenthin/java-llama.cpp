@@ -73,7 +73,17 @@ final class JllamaNative {
 
     // -- the model-free calls ---------------------------------------------------------------------
     static final MethodHandle API_VERSION = downcall("jllama_api_version", FunctionDescriptor.of(ADDRESS));
+
+    static {
+        // before any other binding is used: a library of another version may lay a struct out differently
+        String mismatch = ApiVersionCheck.mismatch(
+                readString((MemorySegment) invoke(API_VERSION)), ApiVersionCheck.moduleVersion());
+        if (mismatch != null) {
+            throw new UnsatisfiedLinkError(mismatch);
+        }
+    }
     static final MethodHandle BUILD_INFO = downcall("jllama_build_info", FunctionDescriptor.of(ADDRESS));
+    static final MethodHandle BUILD_RECORD = downcall("jllama_build_record", FunctionDescriptor.of(ADDRESS));
     static final MethodHandle LAST_ERROR = downcall("jllama_last_error", FunctionDescriptor.of(ADDRESS));
     static final MethodHandle STRING_FREE = downcall("jllama_string_free", FunctionDescriptor.ofVoid(ADDRESS));
     static final MethodHandle FLOATS_FREE = downcall("jllama_floats_free", FunctionDescriptor.ofVoid(ADDRESS));
@@ -101,6 +111,23 @@ final class JllamaNative {
             "jllama_quantize_target",
             FunctionDescriptor.of(
                     JAVA_INT, ADDRESS, ADDRESS, JAVA_INT, JAVA_BOOLEAN, ADDRESS, JAVA_DOUBLE, JAVA_LONG));
+    static final MethodHandle QUANTIZE_WATCHED = downcall(
+            "jllama_quantize_watched",
+            FunctionDescriptor.of(
+                    JAVA_INT, ADDRESS, ADDRESS, JAVA_INT, JAVA_INT, JAVA_BOOLEAN, ADDRESS, ADDRESS, ADDRESS));
+    static final MethodHandle QUANTIZE_TARGET_WATCHED = downcall(
+            "jllama_quantize_target_watched",
+            FunctionDescriptor.of(
+                    JAVA_INT,
+                    ADDRESS,
+                    ADDRESS,
+                    JAVA_INT,
+                    JAVA_BOOLEAN,
+                    ADDRESS,
+                    JAVA_DOUBLE,
+                    JAVA_LONG,
+                    ADDRESS,
+                    ADDRESS));
     static final MethodHandle FINETUNE = downcall("jllama_finetune", FunctionDescriptor.of(JAVA_INT, ADDRESS));
     static final MethodHandle SET_CPU_MOE_BATCHED =
             downcall("jllama_set_cpu_moe_batched", FunctionDescriptor.of(JAVA_INT, JAVA_BOOLEAN));
@@ -118,6 +145,10 @@ final class JllamaNative {
             downcall("jllama_model_interrupt", FunctionDescriptor.ofVoid(ADDRESS));
     static final MethodHandle MODEL_META = downcall("jllama_model_meta", json(ADDRESS, ADDRESS));
     static final MethodHandle CHAT_COMPLETIONS = downcall("jllama_chat_completions", json(ADDRESS, ADDRESS, ADDRESS));
+    static final MethodHandle TRANSCRIPTIONS =
+            downcall("jllama_transcriptions", json(ADDRESS, ADDRESS, JAVA_LONG, ADDRESS, ADDRESS));
+    static final MethodHandle TRANSCRIPTIONS_STREAM_REQUEST =
+            downcall("jllama_transcriptions_stream_request", json(ADDRESS, ADDRESS, JAVA_LONG, ADDRESS, ADDRESS));
     static final MethodHandle CHAT_COMPLETIONS_STREAM_REQUEST =
             downcall("jllama_chat_completions_stream_request", json(ADDRESS, ADDRESS, ADDRESS));
     static final MethodHandle CHAT_COMPLETIONS_STREAM_RECEIVE =
@@ -141,6 +172,7 @@ final class JllamaNative {
     static final MethodHandle TOKENIZE = downcall("jllama_tokenize", json(ADDRESS, ADDRESS, JAVA_BOOLEAN, ADDRESS, ADDRESS));
     static final MethodHandle TOKENIZE_JSON =
             downcall("jllama_tokenize_json", json(ADDRESS, ADDRESS, JAVA_BOOLEAN, JAVA_BOOLEAN, ADDRESS));
+    static final MethodHandle TOKENIZE_REQUEST = downcall("jllama_tokenize_request", json(ADDRESS, ADDRESS, ADDRESS));
     static final MethodHandle DETOKENIZE = downcall("jllama_detokenize", json(ADDRESS, ADDRESS, JAVA_LONG, ADDRESS, ADDRESS));
     static final MethodHandle DETOKENIZE_JSON = downcall("jllama_detokenize_json", json(ADDRESS, ADDRESS, JAVA_LONG, ADDRESS));
     static final MethodHandle METRICS = downcall("jllama_metrics", json(ADDRESS, ADDRESS));
@@ -159,7 +191,11 @@ final class JllamaNative {
             downcall("jllama_server_is_running", FunctionDescriptor.of(JAVA_BOOLEAN, ADDRESS));
     static final MethodHandle SERVER_EXIT_CODE =
             downcall("jllama_server_exit_code", FunctionDescriptor.of(JAVA_INT, ADDRESS));
+    static final MethodHandle SERVER_LISTENING_ADDRESSES =
+            downcall("jllama_server_listening_addresses", json(ADDRESS, ADDRESS));
     static final MethodHandle SERVER_SET_WORKER_COMMAND = downcall("jllama_server_set_worker_command", json(ADDRESS));
+    static final MethodHandle SERVER_SET_WORKER_ARGV =
+            downcall("jllama_server_set_worker_argv", json(JAVA_INT, ADDRESS));
 
     // -- the RPC server -------------------------------------------------------------------------------
     static final MethodHandle RPC_SERVER_SERVE =
@@ -167,6 +203,7 @@ final class JllamaNative {
     static final MethodHandle RPC_SERVER_STOP = downcall("jllama_rpc_server_stop", FunctionDescriptor.of(JAVA_INT));
     static final MethodHandle RPC_SERVER_LISTENING =
             downcall("jllama_rpc_server_listening", FunctionDescriptor.of(JAVA_BOOLEAN));
+    static final MethodHandle RPC_SERVER_PORT = downcall("jllama_rpc_server_port", FunctionDescriptor.of(JAVA_INT));
     static final MethodHandle RPC_SERVER_DEVICES = downcall("jllama_rpc_server_devices", json(ADDRESS, ADDRESS, ADDRESS));
 
     // -- text to speech -------------------------------------------------------------------------------

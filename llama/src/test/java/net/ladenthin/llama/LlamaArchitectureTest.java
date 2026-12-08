@@ -103,7 +103,8 @@ public class LlamaArchitectureTest {
      * triggers {@code LlamaLoader.initialize()} before starting the embedded native server) and the
      * {@code Args} enums ({@code OpenAiServerCli} maps {@code -ctk}/{@code -ctv} to {@code CacheType}), and
      * the {@code Exception} layer ({@code OpenAiCompatServer} answers an {@code InvalidRequestException}
-     * with {@code 400}).
+     * with {@code 400}), and the {@code Callback} layer ({@code ChunkSink} carries the
+     * {@code CancellationToken} a failed heartbeat cancels).
      */
     @ArchTest
     static final ArchRule layeredArchitecture = layeredArchitecture()
@@ -138,8 +139,10 @@ public class LlamaArchitectureTest {
             .mayOnlyBeAccessedByLayers("Api", "Loader", "Server")
             .whereLayer("Value")
             .mayOnlyBeAccessedByLayers("Api", "Json", "Parameters", "Server")
+            // Server: ChunkSink.cancellation() hands a backend the CancellationToken a failed heartbeat
+            // cancels (a client that left before the first chunk)
             .whereLayer("Callback")
-            .mayOnlyBeAccessedByLayers("Api")
+            .mayOnlyBeAccessedByLayers("Api", "Server")
             .whereLayer("Exception")
             .mayOnlyBeAccessedByLayers("Api", "Loader", "Server")
             .whereLayer("Args")

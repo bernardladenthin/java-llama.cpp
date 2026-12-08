@@ -106,6 +106,25 @@ public class ParameterJsonSerializerTest {
         assertThat(function.get("arguments").asText(), is("{\"city\":\"Berlin\"}"));
     }
 
+    /**
+     * An assistant turn's reasoning goes back as {@code reasoning_content}, which upstream reads from
+     * the history; a message without reasoning writes no such key (TODO Jc4).
+     */
+    @Test
+    public void testBuildMessages_reasoningContent_isSentBackWithTheTurn() {
+        ArrayNode arr = serializer.buildMessages(Arrays.asList(
+                ChatMessage.assistantToolCalls("", Collections.singletonList(new ToolCall("call_1", "get_time", "{}")))
+                        .withReasoningContent("I need the time."),
+                new ChatMessage("assistant", "hi").withReasoningContent("greet back"),
+                new ChatMessage("assistant", "plain"),
+                new ChatMessage("assistant", "empty").withReasoningContent("")));
+        assertThat(arr.get(0).path("reasoning_content").asText(), is("I need the time."));
+        assertThat(arr.get(0).path("tool_calls").size(), is(1));
+        assertThat(arr.get(1).path("reasoning_content").asText(), is("greet back"));
+        assertThat(arr.get(2).has("reasoning_content"), is(false));
+        assertThat(arr.get(3).has("reasoning_content"), is(false));
+    }
+
     @Test
     public void testBuildMessages_withSystemMessage() {
         List<Pair<String, String>> msgs = Collections.singletonList(new Pair<>("user", "Hello"));

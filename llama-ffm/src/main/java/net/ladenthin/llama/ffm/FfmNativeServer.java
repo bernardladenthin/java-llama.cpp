@@ -9,8 +9,13 @@ import static net.ladenthin.llama.ffm.JllamaNative.cStrings;
 import static net.ladenthin.llama.ffm.JllamaNative.invoke;
 import static net.ladenthin.llama.ffm.JllamaNative.pointerSlot;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import net.ladenthin.llama.exception.LlamaException;
 
@@ -50,6 +55,16 @@ public final class FfmNativeServer implements AutoCloseable {
         default int exitCode(MemorySegment handle) {
             return -1;
         }
+
+        /**
+         * Where the server behind {@code handle} listens, as llama-server prints it.
+         *
+         * @param handle the server handle
+         * @return the addresses
+         */
+        default List<String> listeningAddresses(MemorySegment handle) {
+            return List.of();
+        }
     }
 
     /** The real calls into the library. */
@@ -68,7 +83,24 @@ public final class FfmNativeServer implements AutoCloseable {
         public int exitCode(MemorySegment handle) {
             return (int) invoke(JllamaNative.SERVER_EXIT_CODE, handle);
         }
+
+        @Override
+        public List<String> listeningAddresses(MemorySegment handle) {
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment out = pointerSlot(arena);
+                JllamaNative.call(JllamaNative.SERVER_LISTENING_ADDRESSES, handle, out);
+                List<String> addresses = new ArrayList<>();
+                for (JsonNode address : JSON.readTree(JllamaNative.takeString(out))) {
+                    addresses.add(address.asText());
+                }
+                return List.copyOf(addresses);
+            } catch (JsonProcessingException e) {
+                throw new LlamaException("the library listed the addresses in no JSON: " + e.getMessage());
+            }
+        }
     };
+
+    private static final ObjectMapper JSON = new ObjectMapper();
 
     private final MemorySegment handle;
     private final Backend backend;
@@ -143,14 +175,37 @@ public final class FfmNativeServer implements AutoCloseable {
     }
 
     /**
-     * Sets (or clears, with {@code null}) the command router mode spawns its model workers with
-     * ({@code LLAMA_SERVER_WORKER_CMD}), e.g. a {@code java -cp ... NativeServer} line.
+     * Sets (or clears, with {@code null}) the command router mode spawns its model workers with, e.g.
+     * a {@code java -cp ... NativeServer} line, split at whitespace into its tokens; a token cannot
+     * contain a space here -- {@link #setWorkerCommand(List)} takes them as they are.
      *
      * @param command the command, or {@code null} to clear it
      */
     public static void setWorkerCommand(String command) {
         try (Arena arena = Arena.ofConfined()) {
             JllamaNative.call(JllamaNative.SERVER_SET_WORKER_COMMAND, cString(arena, command == null ? "" : command));
+        }
+    }
+
+    /**
+     * Sets (or clears, with an empty list) the command router mode spawns its model workers with, each
+     * token as it is -- a JDK under {@code C:\Program Files} or a classpath entry with spaces included.
+     * The library keeps it, not the process environment; a running router uses it for the workers it
+     * spawns afterwards.
+     *
+     * @param tokens the command's tokens, e.g. {@code [java, -cp, app.jar,
+     *     net.ladenthin.llama.server.NativeServer]}
+     * @throws IllegalArgumentException if a token is null or empty
+     */
+    public static void setWorkerCommand(List<String> tokens) {
+        String[] argv = tokens.toArray(new String[0]);
+        for (String token : argv) {
+            if (token == null || token.isEmpty()) {
+                throw new IllegalArgumentException("worker command tokens must be non-empty, got: " + token);
+            }
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            JllamaNative.call(JllamaNative.SERVER_SET_WORKER_ARGV, argv.length, cStrings(arena, argv));
         }
     }
 
@@ -162,6 +217,19 @@ public final class FfmNativeServer implements AutoCloseable {
     public boolean isRunning() {
         synchronized (lifecycleLock) {
             return !closed && backend.isRunning(handle);
+        }
+    }
+
+    /**
+     * Where the server listens, as llama-server prints it: {@code http://<host>:<port>} ({@code https://}
+     * behind TLS) or {@code unix://<path>}, one per address of {@code --host}, with the port the system
+     * picked for {@code --port 0}.
+     *
+     * @return the addresses, empty after {@link #close()}
+     */
+    public List<String> getListeningAddresses() {
+        synchronized (lifecycleLock) {
+            return closed ? List.of() : backend.listeningAddresses(handle);
         }
     }
 

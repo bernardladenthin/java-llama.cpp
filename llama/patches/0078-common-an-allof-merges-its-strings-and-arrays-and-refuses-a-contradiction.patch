@@ -1,0 +1,272 @@
+common : an allOf merges its strings and arrays and refuses a contradiction
+
+The JSON schema converter (common/json-schema-to-grammar.cpp) merged the parts of an allOf only when
+every part was a number, and fell back to the grammar of an empty object otherwise: a string between two
+and five characters (`{"allOf":[{"type":"string","minLength":2},{"type":"string","maxLength":5}]}`)
+became `"{" space "}"`, and so did an allOf of two arrays, two booleans, a string and an integer, two
+enums without a common value and two different consts -- the model was held to an answer the schema
+refuses. The parts of one type are merged now: the lengths of strings (at most one pattern or format),
+the item counts of arrays (at most one items schema; a tuple is not merged with another array), booleans
+and nulls as one. A const is an enum of one value, the values every enum part names are kept when every
+other part admits them (by type, and an integer by its range), and an anyOf that admits something
+besides its values restricts nothing. An allOf whose parts have no value in common -- two types, an
+object and another type, enums without a common admitted value, lengths or counts that do not meet -- is
+refused by name (std::invalid_argument, an invalid request on the request paths); two patterns, two
+formats or two items schemas are refused as unsupported rather than over-approximated.
+
+Guard: CApiStatic.AnAllOfMergesItsStringAndArrayPartsAndRefusesAContradiction (red without the patch:
+every kept case was the empty-object grammar, every refused one was accepted).
+
+Drop-check on every bump: read _visit_all_of in common/json-schema-to-grammar.cpp -- once it merges
+strings and arrays and refuses parts of different types, drop the patch.
+
+diff --git a/common/json-schema-to-grammar.cpp b/common/json-schema-to-grammar.cpp
+--- a/common/json-schema-to-grammar.cpp
++++ b/common/json-schema-to-grammar.cpp
+@@ -859,10 +859,130 @@
+         return _add_primitive(rule_name == "root" ? "root" : type, PRIMITIVE_RULES.at(type));
+     }
+ 
++    // the JSON type every value of a part of an allOf has, or "" when the part does not say
++    static std::string all_of_part_type(const common_chat_schema & part) {
++        switch (part.kind()) {
++            case common_chat_schema::KIND_STRING:  return "string";
++            case common_chat_schema::KIND_INTEGER:
++            case common_chat_schema::KIND_NUMBER:  return "number";
++            case common_chat_schema::KIND_BOOLEAN: return "boolean";
++            case common_chat_schema::KIND_NULL:    return "null";
++            case common_chat_schema::KIND_ARRAY:
++            case common_chat_schema::KIND_TUPLE:   return "array";
++            case common_chat_schema::KIND_OBJECT:  return "object";
++            default:                               return "";
++        }
++    }
++
++    // whether a value of an enum or a const can satisfy a part of the allOf: its type, and an integer's range
++    static bool all_of_admits(const common_chat_schema & part, const common_json & value) {
++        switch (part.kind()) {
++            case common_chat_schema::KIND_STRING:  return value.is_string();
++            case common_chat_schema::KIND_NUMBER:  return value.is_number();
++            case common_chat_schema::KIND_BOOLEAN: return value.is_boolean();
++            case common_chat_schema::KIND_NULL:    return value.is_null();
++            case common_chat_schema::KIND_ARRAY:
++            case common_chat_schema::KIND_TUPLE:   return value.is_array();
++            case common_chat_schema::KIND_OBJECT:  return value.is_object();
++            case common_chat_schema::KIND_INTEGER: {
++                if (!value.is_number_integer()) {
++                    return false;
++                }
++                const auto & range = as<common_chat_schema_integer>(part);
++                // an integer above int64_t's range is admitted only without a maximum (a bound saturates)
++                if (value.dump()[0] != '-' &&
++                    value.get<unsigned long long>() > (unsigned long long) std::numeric_limits<int64_t>::max()) {
++                    return range.maximum == std::numeric_limits<int64_t>::max();
++                }
++                const long long v = value.get<long long>();
++                return v >= range.minimum && v <= range.maximum;
++            }
++            default: return true;
++        }
++    }
++
++    // the strings of an allOf: the lengths merged, at most one pattern or format (the grammar of one
++    // ignores the lengths, as for a single string)
++    std::string _visit_all_of_strings(const std::vector<const common_chat_schema *> & leaves, const std::string & name) {
++        common_chat_schema_string merged;
++        for (const auto * leaf : leaves) {
++            const auto & str = as<common_chat_schema_string>(*leaf);
++            merged.min_length = std::max(merged.min_length, str.min_length);
++            if (str.max_length >= 0) {
++                merged.max_length = merged.max_length < 0 ? str.max_length : std::min(merged.max_length, str.max_length);
++            }
++            if (!str.pattern.empty()) {
++                if (!merged.pattern.empty() && merged.pattern != str.pattern) {
++                    throw std::invalid_argument("allOf over strings with more than one pattern is not supported");
++                }
++                merged.pattern = str.pattern;
++            }
++            if (str.format != common_chat_schema::FORMAT_NONE) {
++                if (merged.format != common_chat_schema::FORMAT_NONE && merged.format != str.format) {
++                    throw std::invalid_argument("allOf over strings with more than one format is not supported");
++                }
++                merged.format = str.format;
++            }
++        }
++        if (!merged.pattern.empty() && merged.format != common_chat_schema::FORMAT_NONE) {
++            throw std::invalid_argument("allOf over strings with a pattern and a format is not supported");
++        }
++        if (merged.max_length >= 0 && merged.min_length > merged.max_length) {
++            throw std::invalid_argument("allOf over strings has no length in common: the largest minLength (" +
++                                        std::to_string(merged.min_length) + ") is above the smallest maxLength (" +
++                                        std::to_string(merged.max_length) + ")");
++        }
++        return visit(merged, name);
++    }
++
++    // the arrays of an allOf: the item counts merged, at most one schema for the items (a tuple is
++    // not merged with another array)
++    std::string _visit_all_of_arrays(const std::vector<const common_chat_schema *> & leaves, const std::string & name, const std::string & rule_name) {
++        const common_chat_schema * items = nullptr;
++        int min_items = 0;
++        int max_items = -1;
++        for (const auto * leaf : leaves) {
++            if (leaf->kind() == common_chat_schema::KIND_TUPLE) {
++                throw std::invalid_argument("allOf over a tuple (prefixItems) and another array is not supported");
++            }
++            const auto & arr = as<common_chat_schema_array>(*leaf);
++            min_items = std::max(min_items, arr.min_items);
++            if (arr.max_items >= 0) {
++                max_items = max_items < 0 ? arr.max_items : std::min(max_items, arr.max_items);
++            }
++            if (arr.items->kind() != common_chat_schema::KIND_ANY) {
++                if (items != nullptr) {
++                    throw std::invalid_argument("allOf over arrays with more than one items schema is not supported");
++                }
++                items = arr.items.get();
++            }
++        }
++        if (max_items >= 0 && min_items > max_items) {
++            throw std::invalid_argument("allOf over arrays has no item count in common: the largest minItems (" +
++                                        std::to_string(min_items) + ") is above the smallest maxItems (" +
++                                        std::to_string(max_items) + ")");
++        }
++        if (items == nullptr && min_items == 0 && max_items < 0) {
++            return _visit_primitive(rule_name, "array");
++        }
++        const std::string sub_name = name + (name.empty() ? "" : "-");
++        const std::string item_rule_name = items != nullptr ? visit(*items, sub_name + "item")
++                                                            : _add_primitive("value", PRIMITIVE_RULES.at("value"));
++        const int max = max_items < 0 ? std::numeric_limits<int>::max() : max_items;
++        return _add_rule(rule_name, "\"[\" space " + build_repetition(item_rule_name, min_items, max, "\",\" space") + " space \"]\"");
++    }
++
+     std::string _visit_all_of(const common_chat_schema_all_of & schema, const std::string & name, const std::string & rule_name) {
+         std::unordered_set<std::string> required;
+         std::vector<std::pair<std::string, const common_chat_schema *>> properties;
+         std::map<std::string, size_t> enum_values;
++        std::map<std::string, common_json> enum_json; // the value of each rule in enum_values
++        size_t enum_parts = 0;                        // the parts that name their values
++        // the values the part being added names, and whether it names nothing else (an enum, a const,
++        // or an anyOf of those)
++        std::map<std::string, common_json> part_values;
++        bool part_only_values = true;
++        bool object_required = false; // a part is an object
+         std::vector<const common_chat_schema *> leaves;
+         std::function<void(const common_chat_schema &, bool, int)> add_component = [&](const common_chat_schema & comp, bool is_required, int depth) {
+             if (depth >= COMMON_RECURSIVE_LIMIT) {
+@@ -873,23 +993,36 @@
+                     add_component(*target, is_required, depth + 1);
+                 }
+             } else if (comp.kind() == common_chat_schema::KIND_OBJECT) {
++                object_required = object_required || is_required;
++                part_only_values = false;
+                 for (const auto & prop : as<common_chat_schema_object>(comp).properties) {
+                     properties.emplace_back(prop.name, prop.schema.get());
+                     if (is_required) {
+                         required.insert(prop.name);
+                     }
+                 }
+-            } else if (comp.kind() == common_chat_schema::KIND_ENUM) {
+-                for (const auto & v : as<common_chat_schema_enum>(comp).values) {
+-                    enum_values[_generate_constant_rule(v)] += 1;
++            } else if (comp.kind() == common_chat_schema::KIND_ENUM || comp.kind() == common_chat_schema::KIND_CONST) {
++                // a const is an enum of one value
++                std::vector<common_json> values;
++                if (comp.kind() == common_chat_schema::KIND_ENUM) {
++                    values = as<common_chat_schema_enum>(comp).values;
++                } else {
++                    values.push_back(as<common_chat_schema_const>(comp).value);
++                }
++                for (const auto & v : values) {
++                    part_values.emplace(_generate_constant_rule(v), v);
+                 }
+-            } else if (is_required && comp.kind() != common_chat_schema::KIND_ANY) {
++            } else if (!is_required) {
++                part_only_values = false;
++            } else if (comp.kind() != common_chat_schema::KIND_ANY) {
+                 // Direct non-structural children are used for merging. anyOf alternatives are not merged.
+                 // Empty schemas are skipped.
+                 leaves.push_back(&comp);
+             }
+         };
+         for (const auto & child : schema.children) {
++            part_values.clear();
++            part_only_values = true;
+             if (child->kind() == common_chat_schema::KIND_ANY_OF) {
+                 for (const auto & alt : as<common_chat_schema_any_of>(*child).children) {
+                     add_component(*alt, false, 0);
+@@ -897,23 +1030,70 @@
+             } else {
+                 add_component(*child, true, 0);
+             }
++            // a part that names its values restricts the allOf to them; an anyOf that also admits
++            // something else does not
++            if (!part_values.empty() && part_only_values) {
++                ++enum_parts;
++                for (const auto & v : part_values) {
++                    enum_values[v.first] += 1;
++                    enum_json.emplace(v.first, v.second);
++                }
++            }
+         }
+-        if (!enum_values.empty()) {
++        // A value satisfies every part. Parts that say different types have no value in common (a
++        // number is an integer or not, so the two are one type here), and an object part with
++        // properties is an object.
++        std::string type;
++        bool every_leaf_typed = true; // a nested allOf, say, is not merged below
++        for (const auto * leaf : leaves) {
++            const std::string t = all_of_part_type(*leaf);
++            if (t.empty()) {
++                every_leaf_typed = false;
++                continue;
++            }
++            if (!type.empty() && t != type) {
++                throw std::invalid_argument("allOf combines a " + type + " and a " + t + ": no value is both");
++            }
++            type = t;
++        }
++        if (object_required && !type.empty() && type != "object") {
++            throw std::invalid_argument("allOf combines an object and a " + type + ": no value is both");
++        }
++        if (enum_parts > 0) {
++            // the values every part that names values names, and that every other part admits
+             std::vector<std::string> enum_intersection;
+             for (const auto & p : enum_values) {
+-                if (p.second == schema.children.size()) {
++                if (p.second != enum_parts) {
++                    continue;
++                }
++                const common_json & value = enum_json.at(p.first);
++                bool admitted = !object_required || value.is_object();
++                for (const auto * leaf : leaves) {
++                    admitted = admitted && all_of_admits(*leaf, value);
++                }
++                if (admitted) {
+                     enum_intersection.push_back(p.first);
+                 }
+             }
+-            if (!enum_intersection.empty()) {
+-                return _add_rule(rule_name, "(" + string_join(enum_intersection, " | ") + ")");
++            if (enum_intersection.empty()) {
++                throw std::invalid_argument("allOf has no value in common: no value of its enums or consts is admitted by every part");
+             }
++            return _add_rule(rule_name, "(" + string_join(enum_intersection, " | ") + ")");
+         }
+ 
+         if (properties.empty() && !leaves.empty()) {
+             if (leaves.size() == 1) {
+                 return visit(*leaves[0], name);
+             }
++            if (every_leaf_typed && type == "string") {
++                return _visit_all_of_strings(leaves, name);
++            }
++            if (every_leaf_typed && type == "array") {
++                return _visit_all_of_arrays(leaves, name, rule_name);
++            }
++            if (every_leaf_typed && (type == "boolean" || type == "null")) {
++                return visit(*leaves[0], name);
++            }
+             bool all_numeric = true;
+             bool any_integer = false;
+             int64_t lo = std::numeric_limits<int64_t>::min();

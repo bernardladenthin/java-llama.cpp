@@ -17,16 +17,31 @@
 #include "mtmd.h"
 
 #include <cmath>
+#include <cstddef>
+#include <cstring>
 #include <cstdint>
 #include <string>
 
 namespace jllama_tts {
 
-/// Context size the TTS backbone is initialised with.
+/// Context size the TTS backbone is initialised with, unless it runs classifier-free guidance (see
+/// build_tts_params).
 inline constexpr int TTS_N_CTX = 8192;
 
 /// Fallback thread count when the caller passes a non-positive value.
 inline constexpr int TTS_DEFAULT_THREADS = 4;
+
+// ---------------------------------------------------------------------------
+// Whether the pipeline of the projector whose clip.gen.audio.projector_type is `gen_projector_type`
+// needs the backbone's training context: llama.cpp's YuE2 driver refuses a sequence shorter than it
+// (check_context, "use the default context size"), and MiniMax Music 3 sings until its context is full.
+// Not every backbone with classifier-free guidance: Chatterbox's declares it too, with 131072 positions,
+// twice for the guidance -- a KV cache the size of the machine, which failed or silenced every synthesis
+// from 2026-12-06 until the decision moved to the projector the same day.
+// ---------------------------------------------------------------------------
+[[nodiscard]] inline bool projector_needs_training_context(const std::string &gen_projector_type) {
+    return gen_projector_type == "yue2_gen" || gen_projector_type == "minimax_music3_gen";
+}
 
 // ---------------------------------------------------------------------------
 // Builds the common_params for the TTS backbone.
@@ -35,11 +50,16 @@ inline constexpr int TTS_DEFAULT_THREADS = 4;
 // common_params reaches ggml_threadpool_new with n_threads == -1 and the process dies on a
 // memset of NULL. See cpu_params.hpp for the full mechanism; it is shared with train_engine.cpp,
 // which assembles its params by hand for the same reason.
+//
+// training_context: the backbone gets the context it was trained with (n_ctx 0) instead of TTS_N_CTX.
+// The engine asks for it for the pipelines that need it (projector_needs_training_context below). The
+// others keep 8192, which a backbone trained on 32768 positions (Qwen3-TTS, LFM3-Audio) or 131072
+// (Chatterbox) does not need for its KV cache.
 // ---------------------------------------------------------------------------
 [[nodiscard]] inline common_params build_tts_params(const std::string &model_path, int n_gpu_layers, int n_threads,
-                                                    int n_batch) {
+                                                    int n_batch, bool training_context = false) {
     common_params params;
-    params.n_ctx = TTS_N_CTX;
+    params.n_ctx = training_context ? 0 : TTS_N_CTX;
     params.n_batch = n_batch;
     params.n_gpu_layers = n_gpu_layers;
     params.cpuparams.n_threads = n_threads > 0 ? n_threads : TTS_DEFAULT_THREADS;
@@ -104,6 +124,25 @@ inline constexpr int TTS_DEFAULT_THREADS = 4;
 }
 
 // ---------------------------------------------------------------------------
+// The refusal at load for a projector whose pipeline cannot speak a text, or "" when it can. The Moshi
+// pipeline (Moshi, Hibiki: speech to speech, b12880) answers an audio stream it listens to and refuses
+// a prompt in set_input; loaded as text to speech, every synthesis was refused as the caller's fault.
+// A type this list does not know loads: a new pipeline speaks a text unless it says otherwise.
+// ---------------------------------------------------------------------------
+[[nodiscard]] inline std::string pipeline_load_refusal(mtmd_gen_audio_type type, const std::string &mmproj_path) {
+    switch (type) {
+    case MTMD_GEN_AUDIO_TYPE_NONE:
+        return "mmproj does not support audio generation: " + mmproj_path;
+    case MTMD_GEN_AUDIO_TYPE_MOSHI:
+        return "the mmproj is a speech to speech model (it answers an audio stream and takes no text), which "
+               "text to speech cannot drive: " +
+               mmproj_path;
+    default:
+        return std::string();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The refusal for a speaker reference the loaded pair cannot use, or "" when the request may go on.
 // `supported` is pair_takes_speaker_reference() above: false for a pipeline that does not clone (Soprano,
 // whose set_input rejects any speaker reference -- before this check that surfaced as the generic "TTS
@@ -144,17 +183,15 @@ enum class predefined_voice {
 }
 
 // ---------------------------------------------------------------------------
-// The language handed to the pipeline (mtmd_helper_gen_audio_inp::lang), "" for none. A model whose
-// "tts" chat template rendered the prompt (LFM3-Audio, b11941, #31257) takes the caller's value as
-// given -- its codes are "en", "de", ... and its template supplies the default -- so an empty one stays
-// empty, as upstream's /tts route and llama-tts leave it. A pipeline without such a template
-// (Qwen3-TTS) keeps this library's default "english", which it has always sent.
+// The language handed to the pipeline (mtmd_helper_gen_audio_inp::lang), "" for none: the caller's
+// value as given. A model whose "tts" chat template rendered the prompt (LFM3-Audio, b11941, #31257)
+// takes codes ("en", "de", ...) and its template supplies the default; llama.cpp takes "english" for
+// Qwen3-TTS itself, and Chatterbox Multilingual puts a language into its text only when one is given.
+// Until 2026-12-06 this library sent "english" for a pipeline without such a template, which became
+// Chatterbox Multilingual's prefix "[english]", no language code (TODO S2).
 // ---------------------------------------------------------------------------
-[[nodiscard]] inline std::string tts_pipeline_lang(bool prompt_from_template, const std::string &lang) {
-    if (!lang.empty() || prompt_from_template) {
-        return lang;
-    }
-    return "english";
+[[nodiscard]] inline std::string tts_pipeline_lang(bool /*prompt_from_template*/, const std::string &lang) {
+    return lang;
 }
 
 // ---------------------------------------------------------------------------
@@ -230,6 +267,47 @@ struct synthesis_options {
 // The top-p handed on, 1 (off) for 0 -- upstream's "0 to use the defaults".
 [[nodiscard]] inline float synthesis_top_p(const synthesis_options &options) {
     return options.top_p > 0.0f && options.top_p < 1.0f ? options.top_p : 1.0f;
+}
+
+// The backbone sampler: top-k always (4 when the caller gives none), the repetition penalty over the
+// whole generation and top-p when the request asks for them (upstream's /tts sets penalty_last_n to the
+// frame cap the same way), and the request's temperature as the last step when it gives one (upstream's
+// /tts sets the server sampler's temp from it; a pipeline that samples audio frames reads it too).
+[[nodiscard]] inline common_params_sampling build_tts_sampling(const synthesis_options &options, int top_k) {
+    common_params_sampling sparams;
+    sparams.top_k = top_k > 0 ? top_k : 4;
+    sparams.seed = options.seed;
+    sparams.samplers = {};
+    if (options.repeat_penalty != 1.0f) {
+        sparams.penalty_repeat = options.repeat_penalty;
+        sparams.penalty_last_n = synthesis_penalty_window(options.max_frames);
+        sparams.samplers.push_back(COMMON_SAMPLER_TYPE_PENALTIES);
+    }
+    sparams.samplers.push_back(COMMON_SAMPLER_TYPE_TOP_K);
+    const float top_p = synthesis_top_p(options);
+    if (top_p < 1.0f) {
+        sparams.top_p = top_p;
+        sparams.samplers.push_back(COMMON_SAMPLER_TYPE_TOP_P);
+    }
+    if (options.temperature >= 0.0f) {
+        sparams.temp = options.temperature;
+        sparams.samplers.push_back(COMMON_SAMPLER_TYPE_TEMPERATURE);
+    }
+    return sparams;
+}
+
+// Whether the first bytes of a file are the start of audio as mtmd's helper decides it (is_audio_file in
+// tools/mtmd/mtmd-helper.cpp): a WAV (RIFF...WAVE), an MP3 (an ID3 tag or an MPEG frame sync) or a FLAC
+// (fLaC). The helper reads anything else as an image and then hands it to ffmpeg, so a speaker reference is
+// checked here before the helper sees it (TODO S11).
+[[nodiscard]] inline bool starts_like_audio(const unsigned char *bytes, size_t length) {
+    if (bytes == nullptr || length < 12) {
+        return false;
+    }
+    const bool wav = std::memcmp(bytes, "RIFF", 4) == 0 && std::memcmp(bytes + 8, "WAVE", 4) == 0;
+    const bool mp3 = std::memcmp(bytes, "ID3", 3) == 0 || (bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0);
+    const bool flac = std::memcmp(bytes, "fLaC", 4) == 0;
+    return wav || mp3 || flac;
 }
 
 } // namespace jllama_tts

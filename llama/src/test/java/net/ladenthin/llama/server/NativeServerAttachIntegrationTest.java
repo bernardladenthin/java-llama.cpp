@@ -14,7 +14,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.File;
 import java.io.IOException;
-import java.net.ServerSocket;
 import net.ladenthin.llama.ClaudeGenerated;
 import net.ladenthin.llama.LlamaModel;
 import net.ladenthin.llama.TestConstants;
@@ -52,8 +51,8 @@ public class NativeServerAttachIntegrationTest extends OpenAiServerTestSupport {
                 .setCtxSize(1024)
                 .setGpuLayers(gpuLayers)
                 .setFit(false));
-        port = findFreePort();
-        server = new NativeServer(model, "--host", "127.0.0.1", "--port", Integer.toString(port)).start();
+        server = new NativeServer(model, "--host", "127.0.0.1", "--port", "0").start();
+        port = BoundPort.of(server);
         awaitHealthy();
     }
 
@@ -65,12 +64,6 @@ public class NativeServerAttachIntegrationTest extends OpenAiServerTestSupport {
         }
         if (model != null) {
             model.close();
-        }
-    }
-
-    private static int findFreePort() throws IOException {
-        try (ServerSocket socket = new ServerSocket(0)) {
-            return socket.getLocalPort();
         }
     }
 

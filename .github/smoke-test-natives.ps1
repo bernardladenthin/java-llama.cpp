@@ -118,6 +118,12 @@ function New-NativesDirectory([string]$Dir, [string]$Out) {
     return (Resolve-Path $libDir).Path
 }
 
+# Start-Process joins -ArgumentList with spaces and quotes none of it, so every argument that can hold
+# a space (a path) is quoted here. None of them ends in a backslash, which would escape the quote.
+function ConvertTo-QuotedArgument([string]$Value) {
+    return '"' + $Value + '"'
+}
+
 function Dump-ServerLogs([string[]]$Logs) {
     foreach ($log in $Logs) {
         if (Test-Path $log) {
@@ -149,6 +155,24 @@ function Wait-Healthy($Proc, [string]$Base, [string[]]$Logs) {
 }
 
 # A chat completion with one valid choice, over $Base.
+# The embedded WebUI answers GET /: 200, text/html, the app shell (smoke_assert_webui in smoke-lib.sh, which
+# says why: a build without the webui-generated artifact compiles the empty-asset stub silently, and the stub
+# answers 404).
+function Test-WebUi([string]$Base) {
+    try {
+        $page = Invoke-WebRequest -Uri "$Base/" -UseBasicParsing -TimeoutSec 30
+    } catch {
+        Write-Error "GET $Base/ failed: $($_.Exception.Message) - the WebUI is not embedded (the stub answers 404)"
+        return
+    }
+    if ($page.StatusCode -ne 200) { Write-Error "GET $Base/ answered $($page.StatusCode)" }
+    if ("$($page.Headers['Content-Type'])" -notmatch '^text/html') {
+        Write-Error "GET $Base/ is not text/html: $($page.Headers['Content-Type'])"
+    }
+    if ("$($page.Content)" -notmatch '(?i)<script') { Write-Error "GET $Base/ is no app shell (no <script>)" }
+    Write-Host "WebUI at $Base/: OK"
+}
+
 function Test-ChatCompletion([string]$Base) {
     $body = '{"messages":[{"role":"user","content":"Say hello."}],"max_tokens":16,"temperature":0}'
     $response = Invoke-RestMethod -Uri "$Base/v1/chat/completions" -SkipCertificateCheck `
@@ -176,11 +200,12 @@ $httpsModelUrl = ($httpsModelUrl -split ',')[3]  # filename,feature,sha256,url
 # ---- Round 1: plain HTTP, the cached model -------------------------------------------------------
 $proc = Start-Process java -PassThru -NoNewWindow `
     -RedirectStandardOutput server-out.log -RedirectStandardError server-err.log `
-    -ArgumentList '-cp', "`"$cp`"", $Main, '-m', $Model, '--host', '127.0.0.1', '--port', "$Port", '--chat-template', 'chatml'
+    -ArgumentList '-cp', (ConvertTo-QuotedArgument $cp), $Main, '-m', (ConvertTo-QuotedArgument $Model), '--host', '127.0.0.1', '--port', "$Port", '--chat-template', 'chatml'
 try {
     Wait-Healthy $proc "http://127.0.0.1:$Port" @('server-out.log', 'server-err.log')
     Write-Host "health OK"
     Test-ChatCompletion "http://127.0.0.1:$Port"
+    Test-WebUi "http://127.0.0.1:$Port"
 
     # The loader must have reported its backend decision (a chosen backend on a GPU
     # machine, the CPU fallback on a GPU-less runner) — this pins that the smoke really
@@ -216,7 +241,7 @@ New-Item -ItemType Directory -Path $env:LLAMA_CACHE | Out-Null
 # -m names where the download lands; with --model-url alone the server starts in ROUTER mode.
 $proc = Start-Process java -PassThru -NoNewWindow `
     -RedirectStandardOutput server-tls-out.log -RedirectStandardError server-tls-err.log `
-    -ArgumentList '-cp', "`"$cp`"", $Main, '-m', (Join-Path $env:LLAMA_CACHE $HttpsModelName), '--model-url', $httpsModelUrl, `
+    -ArgumentList '-cp', (ConvertTo-QuotedArgument $cp), $Main, '-m', (ConvertTo-QuotedArgument (Join-Path $env:LLAMA_CACHE $HttpsModelName)), '--model-url', $httpsModelUrl, `
         '--host', '127.0.0.1', '--port', "$TlsPort", `
         '--chat-template', 'chatml', '--ssl-key-file', 'tls-key.pem', '--ssl-cert-file', 'tls-cert.pem'
 try {
@@ -232,6 +257,9 @@ try {
         # expected: the TLS server rejects the plain request
     }
     if ($plainAnswered) { Write-Error "the TLS port answered a plain-HTTP request - the server did not use the certificate" }
+    # ... by a server that is still there: a dead one refuses every request too.
+    if ($proc.HasExited) { Write-Error "the TLS server died during the plain-HTTP probe" }
+    Wait-Healthy $proc "https://127.0.0.1:$TlsPort" @('server-tls-out.log', 'server-tls-err.log')
     Write-Host "plain HTTP on the TLS port refused: OK"
     # The model came over HTTPS into this run's cache, not from the runner's model directory.
     $downloaded = @(Get-ChildItem -Path $env:LLAMA_CACHE -Recurse -File -Filter '*.gguf')
@@ -251,7 +279,7 @@ if (-not (Select-String -Path (Join-Path $nativesDir 'jllama-build.txt') -Patter
 $cpNoNatives = Get-ClasspathWithoutNatives $SetDir
 $proc = Start-Process java -PassThru -NoNewWindow `
     -RedirectStandardOutput server-dir-out.log -RedirectStandardError server-dir-err.log `
-    -ArgumentList '-cp', "`"$cpNoNatives`"", "-Dnet.ladenthin.llama.lib.path=$nativesDir", $Main, '-m', $Model, `
+    -ArgumentList '-cp', (ConvertTo-QuotedArgument $cpNoNatives), (ConvertTo-QuotedArgument "-Dnet.ladenthin.llama.lib.path=$nativesDir"), $Main, '-m', (ConvertTo-QuotedArgument $Model), `
         '--host', '127.0.0.1', '--port', "$DirPort", '--chat-template', 'chatml'
 try {
     Wait-Healthy $proc "http://127.0.0.1:$DirPort" @('server-dir-out.log', 'server-dir-err.log')

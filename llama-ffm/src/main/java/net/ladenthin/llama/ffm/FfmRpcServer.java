@@ -32,17 +32,23 @@ public final class FfmRpcServer {
      * returned, since a stop before the serving thread has entered it is lost.
      *
      * @param host the IPv4 literal to bind
-     * @param port the port
-     * @param threads the compute threads, {@code 0} for the default
+     * @param port the port, 0 to 65535; 0 for a free one the system picks, which {@link #port()} names once
+     *        the server listens
+     * @param threads the compute threads, {@code 0} for the default (half the hardware threads, at
+     *        least one, upstream's {@code rpc-server} default)
      * @param cacheDir the tensor cache directory, or {@code null}
      * @param devices the devices to serve, comma-separated ({@code "CPU"}, {@code "CUDA0,CPU"}), or empty
      *        for every accelerator else the CPU
+     * @throws IllegalArgumentException when the host is no IPv4 literal, the port is out of range or the
+     *         thread count is negative
      * @throws LlamaException when the server cannot start
      */
     public static void serve(String host, int port, int threads, String cacheDir, String devices) {
         Objects.requireNonNull(host, "host");
+        // the C API takes at least one thread; 0 was this method's default before it refused it
+        int effectiveThreads = threads == 0 ? Math.max(1, Runtime.getRuntime().availableProcessors() / 2) : threads;
         try (Arena arena = Arena.ofConfined()) {
-            JllamaNative.call(JllamaNative.RPC_SERVER_SERVE, cString(arena, host), port, threads,
+            JllamaNative.call(JllamaNative.RPC_SERVER_SERVE, cString(arena, host), port, effectiveThreads,
                     cString(arena, cacheDir), cString(arena, devices == null ? "" : devices));
         }
     }
@@ -68,6 +74,17 @@ public final class FfmRpcServer {
      */
     public static boolean isListening() {
         return (boolean) invoke(JllamaNative.RPC_SERVER_LISTENING);
+    }
+
+    /**
+     * The port the server listens on -- for a serve on port 0 the one the system picked --, 0 while it does
+     * not listen. A caller that serves on port 0 waits for {@link #isListening()} and reads the port here,
+     * instead of probing for a free port, which another program can take before the server binds it.
+     *
+     * @return the port, or {@code 0}
+     */
+    public static int port() {
+        return (int) invoke(JllamaNative.RPC_SERVER_PORT);
     }
 
     /**

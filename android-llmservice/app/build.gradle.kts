@@ -12,10 +12,18 @@ plugins {
 }
 
 // Injected by CI (-PjllamaVersion=<reactor version>) so the app always runs against the AAR
-// + facade that were just built and published to mavenLocal. Falls back to the last release
-// when built by hand / in Android Studio without the property.
+// + facade that were just built and published to mavenLocal. Without the property (by hand, in
+// Android Studio) it is the version of the reactor this app lives in, read from the root pom.xml
+// next to android-llmservice/: the app uses API only the current llama-android and llama-kotlin
+// have (MediaRetrieverVideoDecoder, the LlamaModel constructor with a video decoder), so the last
+// release does not compile it. Publish both to mavenLocal first (README, "Building").
+val reactorVersion: String = rootProject.file("../pom.xml").let { pom ->
+    Regex("<artifactId>llama-parent</artifactId>\\s*<version>([^<]+)</version>")
+        .find(pom.readText())?.groupValues?.get(1)
+        ?: error("no llama-parent <version> in ${pom.path}")
+}
 val jllamaVersion: String =
-    providers.gradleProperty("jllamaVersion").getOrElse("5.1.0")
+    providers.gradleProperty("jllamaVersion").getOrElse(reactorVersion)
 
 // -- Release signing (Play upload key) -------------------------------------------------
 // The APK/AAB signing key is a Java keystore (PKCS12/JKS + RSA), NOT the Maven Central

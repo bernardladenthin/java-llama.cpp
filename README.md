@@ -12,7 +12,7 @@
 **Build:**  
 ![Java 8+](https://img.shields.io/badge/Java-8%2B-informational)  
 ![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Android-lightgrey)  
-[![llama.cpp b13019](https://img.shields.io/badge/llama.cpp-%23b13019-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b13019)  
+[![llama.cpp b13085](https://img.shields.io/badge/llama.cpp-%23b13085-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b13085)  
 [![JPMS](https://img.shields.io/badge/JPMS-modular%20JAR-25A162)](https://openjdk.org/projects/jigsaw/)  
 ![JUnit](https://img.shields.io/badge/tested%20with-JUnit6-25A162)  
 [![JSpecify](https://img.shields.io/badge/JSpecify-1.0.1%20%40NullMarked-25A162)](https://jspecify.dev)  
@@ -267,12 +267,12 @@ iGPU, the example being a Core Ultra 7 165U).
 | `cpu-linux-aarch64` | CPU | Linux aarch64 | glibc ≥ 2.28 (RHEL 8, Ubuntu 20.04, Debian 10, Amazon Linux 2023 and later) — built in the manylinux_2_28 image on an arm64 runner. Ships one CPU backend module per ARM feature level (armv8.0 up to armv9.2: dotprod, fp16, SVE, i8mm, SVE2, SME), chosen at start-up like the x86-64 ones. |
 | `cpu-linux-s390x` | CPU | Linux s390x (IBM Z, big-endian) | A JDK 8+ JVM; glibc ≥ 2.28 (RHEL 8, Ubuntu 20.04, Debian 10 and later) on z13 or newer — cross-compiled against the manylinux_2_28 s390x image, so the floor of the other Linux CPU jars applies; CI loads it on RHEL 8.10. Three CPU modules, of which the best for the machine is loaded at start: `z13` (scalar), `z15` (vector, VXE2) and `z16` (VXE2 + NNPA); on a z16 the vector modules process prompts about 4.5x and generate about 4x faster than the scalar library of 6.0.x. (The 6.0.0 jar needed glibc 2.38 and did not load on RHEL 8/9 or Ubuntu 22.04.) |
 | `cpu-windows-x86-64` | CPU | Windows x86-64 | A JDK 8+ JVM; **Windows 10 or newer**. Ships one CPU backend module per instruction-set level (as the Linux x86-64 jar: x86-64 baseline, SSE4.2, AVX, AVX2, AVX-512, AVX-VNNI, AMX), of which ggml loads the best for the running CPU at start-up. Built with clang, hybrid CRT: the STL and vcruntime are static (no `msvcp140.dll` / `vcruntime140.dll`, no VC++ redistributable), the Universal CRT is the OS one (`ucrtbase.dll`), so Microsoft's UCRT security updates apply. |
-| `cpu-windows-aarch64` | CPU | Windows on ARM (Snapdragon X / Surface) | A JDK 8+ JVM; **Windows 10 or newer**. Built natively on `windows-11-arm` with `clang-cl`, same hybrid CRT as the x86-64 jar; one CPU backend module (ggml builds no ARM variant set for Windows), so the Vulkan and OpenCL module jars can join it. |
+| `cpu-windows-aarch64` | CPU | Windows on ARM (Snapdragon X / Surface) | A JDK 8+ JVM; **Windows 10 or newer** on an ARMv8.2 CPU with the dot-product and FP16 extensions (every Snapdragon Windows 11 supports, from the 7c on; not the ARMv8.0 Snapdragon 835). Built natively on `windows-11-arm` with `clang-cl`, same hybrid CRT as the x86-64 jar; one CPU backend module (ggml builds no ARM variant set for Windows), so the Vulkan and OpenCL module jars can join it. |
 | `metal-macos-aarch64` | Metal + CPU | macOS aarch64 (Apple silicon) | A JDK 8+ JVM. |
-| `cpu-android-aarch64` / `cpu-android-x86-64` | CPU | Android | For Android use the [`llama-android` AAR](#importing-in-android); these jars are the same libraries (with the CPU modules, aarch64 one per ARM feature level) for other Android JVM setups. |
+| `cpu-android-aarch64` / `cpu-android-x86-64` | CPU | Android | The libraries of the [`llama-android` AAR](#importing-in-android) (with the CPU modules, aarch64 one per ARM feature level), which is how an app gets them: bionic finds `libjllama`'s siblings and the CPU modules by soname in the app's native-library directory, so these jars cannot be loaded from the classpath on Android, and the loader says so. |
 | `cuda13-linux-x86-64` | CUDA 13 | Linux x86-64 with NVIDIA GPU | NVIDIA driver + CUDA 13 runtime libraries (`libcudart.so.13`, `libcublas.so.13`). **The driver must be new enough for CUDA 13.5** -- see the note below. |
 | `cuda13-windows-x86-64` | CUDA 13 | Windows x86-64 with NVIDIA GPU | NVIDIA driver + CUDA 13 Toolkit (`cudart64_13.dll`, `cublas64_13.dll`, `cublasLt64_13.dll` on `PATH`). **The driver must be new enough for CUDA 13.5** -- see the note below. |
-| `vulkan-linux-x86-64` | Vulkan | Linux x86-64 with a Vulkan 1.2+ GPU (NVIDIA / AMD / Intel) | A Vulkan runtime (`libvulkan.so.1`), which current GPU drivers install. The most portable Linux GPU option. glibc ≈ 2.39 (built on `ubuntu-latest`). |
+| `vulkan-linux-x86-64` | Vulkan | Linux x86-64 with a Vulkan 1.2+ GPU (NVIDIA / AMD / Intel) | A Vulkan runtime (`libvulkan.so.1`), which current GPU drivers install. The most portable Linux GPU option. glibc ≈ 2.39 (built on `ubuntu-24.04`). |
 | `vulkan-linux-aarch64` | Vulkan | Linux aarch64 with a Vulkan 1.2+ GPU | A Vulkan runtime (`libvulkan.so.1`). glibc ≥ 2.39. |
 | `vulkan-windows-x86-64` | Vulkan | Windows x86-64 with a Vulkan 1.2+ GPU | A Vulkan runtime (`vulkan-1.dll`), which current GPU drivers install. The most portable Windows GPU option. |
 | `vulkan-windows-aarch64` | Vulkan | Windows on ARM (Snapdragon X) with a Vulkan 1.2+ GPU | A Vulkan runtime (`vulkan-1.dll`), which current GPU drivers install. Built natively on `windows-11-arm` with `clang-cl`, like upstream's Windows arm64 Vulkan release. |
@@ -348,6 +348,12 @@ iGPU, the example being a Core Ultra 7 165U).
 > (`net.ladenthin.llama.natives.<classifier>`, with `_` for `-`) that nothing requires, so
 > resolve them with `--add-modules ALL-MODULE-PATH` (or keep the natives jars on the
 > classpath).
+
+> [!NOTE]
+> A JVM gives a native library to **one class loader**. Two web applications of one servlet
+> container, or two plugins with class loaders of their own, cannot each load `net.ladenthin:llama`:
+> the second fails with "already loaded in another classloader". Put the jars into a class loader
+> both share (the container's own `lib` directory, a common parent loader) instead.
 
 > [!NOTE]
 > Android `armeabi-v7a` (32-bit ARM) is **not** published. Only 64-bit
@@ -453,7 +459,12 @@ fails to load is reported on stderr and the next place is tried; on Android,
   This is the "natives outside Maven" path, see the next section.
 - **java.library.path**: every entry of the JVM's library path is tried as a natives directory
   (`System.out.println(System.getProperty("java.library.path"))` prints them). Use this to install
-  the natives as system libraries.
+  the natives as system libraries. Mind what the default holds: on Windows the JVM puts every `PATH`
+  directory and the current directory (`.`) into it, on Linux `LD_LIBRARY_PATH`, so a `jllama.dll` /
+  `libjllama.so` in one of those wins over the natives jars -- one somebody else could write there is
+  loaded into your process. Where that matters, start the JVM with an explicit
+  `-Djava.library.path=` (empty, or directories only you can write) or name the natives directory with
+  `net.ladenthin.llama.lib.path`.
 - The **natives jars** on the classpath: the library directory of your platform plus every GPU
   module directory found, extracted into the temp directory and loaded from there, as described in
   [Choosing the natives jars](#choosing-the-natives-jars).
@@ -506,7 +517,8 @@ which the loader checks when the jars are on the classpath and you check by taki
 version here). What the directory tells you: `jllama-build.txt` names the llama.cpp tag and commit,
 this project's version and commit, the [carried patches](docs/patches.md), the compiler and the
 toolkit; `jllama-sbom.json` is the same as a CycloneDX bill of materials; `LlamaModel.getJllamaBuildInfo()`
-returns the keys at run time, and a tag that differs from the classes jar's pin is reported on
+returns the keys at run time (from the same record compiled into the library, without `signed`, where the
+directory has no `jllama-build.txt` -- on Android, for one), and a tag that differs from the classes jar's pin is reported on
 stderr at start. `net.ladenthin.llama.backend` has no effect on a directory (ggml loads every module
 that lies in it); the loader says so when it is set. Nothing is extracted and nothing is written:
 the directory may be read-only.
@@ -551,7 +563,7 @@ Every `net.ladenthin.llama.*` system property recognised by the library, deep-sc
 | `net.ladenthin.llama.nomic.path` | `models/nomic-embed-text-v1.5.f16.gguf` (test self-skips if missing) | test | `LlamaEmbeddingsTest#testNomicEmbedLoads` | Path to a Nomic embedding model (`nomic-embed-text-v1.5.f16.gguf` or a compatible BERT-family encoder). Regression test for upstream issue #98 (BERT-encoder `result_output` assertion). |
 | `net.ladenthin.llama.vision.model` | `models/SmolVLM-500M-Instruct-Q8_0.gguf` (test self-skips if missing) | test | `MultimodalIntegrationTest` | Path to a vision-capable model GGUF. Any vision-capable GGUF works; CI default is `SmolVLM-500M-Instruct-Q8_0.gguf`. |
 | `net.ladenthin.llama.vision.mmproj` | `models/mmproj-SmolVLM-500M-Instruct-Q8_0.gguf` (test self-skips if missing) | test | `MultimodalIntegrationTest` | Matching mmproj GGUF for the vision model. |
-| `net.ladenthin.llama.vision.image` | `llama/src/test/resources/images/test-image.jpg` (a CC-BY-4.0 / MIT-granted photo committed to the repo) | test | `MultimodalIntegrationTest` | Visual prompt image. Any png/jpeg/webp/gif works; the extension drives MIME detection. |
+| `net.ladenthin.llama.vision.image` | `llama/src/test/resources/images/test-image.jpg` (a CC-BY-4.0 / MIT-granted photo committed to the repo) | test | `MultimodalIntegrationTest` | Visual prompt image. Any png/jpeg/gif works (webp too where llama.cpp's video decoder, `ffmpeg`, is installed: llama.cpp decodes WebP as a video of one frame); the extension drives MIME detection. |
 | `net.ladenthin.llama.decision.model` | `models/tinylaya-for-testing-Q8_0.gguf` | test | `SystemOneIntegrationTest` | Path to a decision model GGUF (laya, julia-1, lev, openjev, kev, MiniCPM-OCR-Jev, LFM3 d1, ...) for the `/v1/systemone` tests of `LlamaModel.handleSystemOne`; the default is upstream's own test model (`ggml-org/tinylaya-for-testing-gguf`, in CI's set). While the file is missing only the rejection of a non-decision model runs. |
 | `net.ladenthin.llama.mtp.model` | `models/small-test-f16.gguf` | test | `MtpDraftIntegrationTest` | Path to a GGUF with a trained multi-token-prediction head for speculative decoding with `--spec-type draft-mtp`; the default is llama.cpp's own server CI fixture (`ggml-org-dev/small-test`, a 95M Qwen3.5, in CI's set). The test self-skips while the file is missing. |
 | `net.ladenthin.llama.audio.model` | `models/Llama-3.2-1B-Instruct-Q4_K_M.gguf` (CI's Ultravox pair) | test | `AudioInputIntegrationTest` (llama.cpp discussion #13759) | Path to an audio-input model GGUF (e.g. Ultravox, Qwen2.5-Omni). |
@@ -777,7 +789,8 @@ try (LlamaModel model = new LlamaModel(modelParams)) {
   decoder uses it instead of ffmpeg on every platform.
 - **Every container and codec that `ffmpeg` reads** works; the MIME type of `videoBytes` is not what
   decides it. `videoUrl` takes a `data:video/...;base64,` URI, an `http(s)` URL of a public address
-  (`allowPrivateMediaUrls()` for others) or a `file://` URL below `--media-path`.
+  (`allowPrivateMediaUrls()` for others) or a `file://` URL naming a file below the directory
+  `setMediaPath(String)` (`--media-path`) names, as `imageUrl` does.
 - **The frame rate decides the cost.** `setVideoFps(float)` (default 4 per second) is how many frames
   per second reach the model, each as many prompt tokens as an image of its size;
   `setVideoTimestampInterval(long)` is how often a `[1m05.00s]` timestamp is put between them. A minute
@@ -811,6 +824,22 @@ try (LlamaModel model = new LlamaModel(modelParams)) {
             .withNPredict(64));
     System.out.println(answer);
 }
+```
+
+**Transcription** is llama.cpp's `/v1/audio/transcriptions` without HTTP: `handleTranscriptions(audio, requestJson)`
+lets the model's chat template choose the prompt (its ASR preset: LFM3's "Perform ASR in German.", Qwen3-ASR's
+context turn, a generic instruction otherwise) and answers upstream's transcript object. The request is the
+route's form fields as JSON (`language`, `prompt`, `response_format` `json`, `temperature`, `max_tokens`, any
+chat field), or `null`; the C API's `jllama_transcriptions` and `FfmLlamaModel.transcriptions` are the same call.
+`streamTranscriptions(audio, requestJson, eventSink)` streams it as the route does with `"stream": true`:
+`transcript.text.delta` events whose deltas add up to the text, then the `transcript.text.done` object (C API
+`jllama_transcriptions_stream_request`, received with `jllama_chat_completions_stream_receive`; FFM
+`transcriptionsStream`).
+
+```java
+byte[] clip = Files.readAllBytes(Paths.get("speech.wav"));
+String transcript = model.handleTranscriptions(clip, "{\"language\": \"de\", \"max_tokens\": 128}");
+// {"type": "transcript.text.done", "text": "...", "usage": {"input_tokens": ..., "output_tokens": ...}}
 ```
 
 `LlamaModel.supportsVision()` / `supportsAudio()` / `supportsVideo()` report which modalities the loaded projector enables.
@@ -978,15 +1007,20 @@ process as well, matched by the adapter's path. A file without the section (save
 without adapters, or by llama.cpp itself) counts as computed under none, which the first request
 with adapters clears; a file saved under an adapter the model has not loaded is refused by the
 adapter's path (unless its scale was 0, which is no adapter at all), and so is a file whose sections
-cannot be read up to the LoRA config.
+cannot be read up to the LoRA config. Mind the files written before the section existed (up to 6.0.x)
+and by llama.cpp's own server: they carry no LoRA config either, so a state saved under adapters there
+counts as computed under none -- reused by a server without adapters (or with every adapter at
+scale 0) although it holds the adapters' effect. Save such slots again with this version.
 
 ### Text-to-Speech
 
 `TextToSpeech` synthesizes audio from text over llama.cpp's upstream Qwen3-TTS pipeline
 (`mtmd_helper::gen_audio`). It is a separate `AutoCloseable` native type (not a `LlamaModel`)
 because TTS loads its own **model pair**: a backbone (text) GGUF and an mmproj GGUF bundling the
-speaker encoder, code predictor, and code2wav decoder. `synthesize(String)` returns a
-24&nbsp;kHz mono 16-bit WAV byte stream.
+speaker encoder, code predictor, and code2wav decoder. `synthesize(String)` returns a 16-bit WAV
+byte stream at the pipeline's sample rate and channel count: 24&nbsp;kHz mono for Qwen3-TTS and most
+others, 44.1&nbsp;kHz for ZONOS3 and MiniMax Music 3, 48&nbsp;kHz for YuE2 and VoxCPM2, stereo for
+YuE2 and MiniMax Music 3.
 
 ```java
 try (TextToSpeech tts = new TextToSpeech(
@@ -1023,14 +1057,15 @@ try (TextToSpeech tts = new TextToSpeech(
 ```
 
 One more overload ends in a `float temperature`: the temperature a pipeline samples its audio
-frames at (Pocket TTS; `0` is greedy, `TextToSpeech.MODEL_DEFAULT_TEMPERATURE` the model's own).
+frames at (Pocket TTS, LFM3-Audio, ZONOS3, YuE2, MiniMax Music 3, VoxCPM2; `0` is greedy,
+`TextToSpeech.MODEL_DEFAULT_TEMPERATURE` the model's own).
 
 Every option of llama.cpp's own `/tts` route goes in a `SpeechParameters` (llama.cpp b12431): the
 voice, the sampling (`topK`, `topP`, `repeatPenalty`, `seed`, `temperature`) and the delivery,
-`speed` (relative to the model's own pace) and `loudness` (LUFS, below 0). Only a model with
-delivery control speaks those two, **ZONOS3 Mini** (`ggml-org/ZONOS3-Mini-GGUF`) at this pin;
-another one refuses a speed other than 1 or a loudness other than 0 with an
-`InvalidRequestException`, as it refuses values out of range:
+`speed` (relative to the model's own pace) and `loudness` (LUFS, below 0). **ZONOS3 Mini**
+(`ggml-org/ZONOS3-Mini-GGUF`) speaks both at this pin, Kokoro and tiny-voca take a speed (their
+durations are divided by it); another model refuses a speed other than 1 or a loudness other than 0
+with an `InvalidRequestException` naming the one asked for, as it refuses values out of range:
 
 ```java
 try (TextToSpeech tts = new TextToSpeech(
@@ -1052,7 +1087,8 @@ mmproj carries the AudioVAE encoder (it clones without the transcript and ignore
 `speakerReferenceText`). No VoxCPM2 conversion is in CI's model set; the C++ suite drives the pipeline
 over a random pair. **Hibiki** (b12619, Kyutai's full-duplex speech translation over Moshi) speaks while
 it listens: llama.cpp's pipeline for it takes neither a text prompt nor a speaker reference and only
-streams PCM, so `TextToSpeech` cannot drive it (a synthesis is refused as an invalid request, read from
+streams PCM, so `TextToSpeech` cannot drive it and refuses the pair at load, naming it a speech to speech
+model (until 2026-12-06 it loaded and every synthesis was refused as an invalid request; read from
 upstream's code: no Hibiki conversion is in CI's set and the C++ suite has no generator for it);
 `NativeServer` serves it on `/v1/realtime`, where the first audio opens a response that runs until it is
 cancelled. `speakerReferenceText` (b12453) is the
@@ -1095,12 +1131,20 @@ LlamaQuantizer.mergeImportanceMatrices(
 // type of every tensor from the importance matrix, which these need, so that the file reaches it.
 LlamaQuantizer.quantizeToBitsPerWeight("model-f16.gguf", "model-3.5bpw.gguf", 3.5, "model.imatrix.gguf");
 LlamaQuantizer.quantizeToSize("model-f16.gguf", "model-4gb.gguf", 4L << 30, "model.imatrix.gguf");
+// With a report: the fraction of the tensors started, at least every 100 ms; returning false cancels
+// the run, which then throws and keeps the output that was there.
+LlamaQuantizer.quantize("model-f16.gguf", "model-q4_k_m.gguf", QuantizationType.Q4_K_M, 0, false, null,
+        fraction -> {
+            System.out.printf("%.0f %%%n", fraction * 100);
+            return true;
+        });
 ```
 
 The target search runs on the CPU, evaluates several types for every tensor and takes longer than a
 quantization to one type; the file names the type `llama-quantize` starts from (for bits per weight
 the first type whose own are not below the target, for a size F16), its tensors the types the search
-chose.
+chose. During the search the report stays at 0 and still comes every 100 ms, so the search can be
+cancelled too (`quantizeToBitsPerWeight` / `quantizeToSize` with a callback).
 
 ### Raw JSON Endpoints
 
@@ -1112,6 +1156,9 @@ a JSON response, matching the HTTP server's contract:
 
 `handleTokenize(String content, boolean addSpecial, boolean withPieces)` and `handleDetokenize(int... tokens)`
 take plain arguments and return the JSON response of the server's `/tokenize` and `/detokenize` routes.
+They read the text of a control token (`<s>`, `<|im_start|>`, ...) as that token; to tokenize untrusted
+text as text, `handleTokenizeRequest(String)` takes the body of the `/tokenize` route itself, with
+`"parse_special": false` (and `content`, `add_special`, `with_pieces`).
 
 Server state is exposed via `getMetrics()`, `eraseSlot(int)`, `saveSlot(int, String)`,
 `restoreSlot(int, String)`, and `getModelMeta()`. Saving and restoring a slot need a slot directory
@@ -1124,11 +1171,17 @@ unmeasured, `--models-dir` in router mode. The model, mmproj, LoRA and shard fil
 the importance matrix, the trainer's files, `--log-file`, the output of
 `LlamaQuantizer.quantize` and a `file://` media URL below `--media-path` are read and written under
 any path, and so is a value llama.cpp takes from an environment variable
-(`LLAMA_ARG_SLOT_SAVE_PATH`, ...). One limit is the JVM's: the directory the natives are extracted
-to (`java.io.tmpdir`, `net.ladenthin.llama.tmpdir`) must be representable in the system's ANSI code
-page -- `System.load` passes the path in it, so `tmp-日` on a code-page-1252 system fails with "Can't
-find dependent libraries", while `Prüfung` works; the loader's error then says so and names the two
-properties.
+(`LLAMA_ARG_SLOT_SAVE_PATH`, ...). Still read in the ANSI code page on Windows, so ASCII is the
+safe choice there: the TLS key and certificate of the embedded server (`--ssl-key-file`,
+`--ssl-cert-file`), `--mcp-servers-config`, the built-in file tools of `--tools` (the paths a model
+names), `--log-prompts-dir`, and the tensor cache of `RpcServer` (its `cacheDir`). Two limits are the
+JVM's. The directory the natives are extracted to (`java.io.tmpdir`, `net.ladenthin.llama.tmpdir`)
+must be representable in the system's ANSI code page -- `System.load` passes the path in it, so
+`tmp-日` on a code-page-1252 system fails with "Can't find dependent libraries", while `Prüfung`
+works; the loader's error then says so and names the two properties. And `java.exe` reads its
+command line in that code page, so the `main` methods (`ServerLauncher`, `NativeServer`,
+`OpenAiCompatServer`, `RpcServer`) and the worker JVMs a router starts (`NativeServer.setWorkerCommand`)
+get a character outside it as `?`; a path handed to the Java API is not affected.
 
 ### Conversation checkpoints: rewind + fork (`Session`)
 
@@ -1219,6 +1272,7 @@ built-in WebUI" below). It serves:
 | `POST /v1/rerank` (requires `--reranking`) | `LlamaModel.handleRerank` (reshaped to `results`/`data` with `usage`; a request with TEI's `texts` is answered as TEI's bare `[{index, score[, text]}]` array, `text` on `return_text`, as upstream; the query and each document are a string or `{"text": string or [strings]}`, as upstream reads them since llama.cpp b11820, and one with an `image` -- which upstream ranks through the projector -- is a `400` rather than its text alone; `NativeServer` serves upstream's route with images) |
 | `POST /infill` | `LlamaModel.handleInfill` (fill-in-the-middle autocomplete) |
 | `POST /v1/audio/speech` | a `SpeechBackend` handed to the server (`new OpenAiCompatServer(model, config, textToSpeech)`; on the command line `--tts-model <gguf> --tts-mmproj <gguf>`): `input`, `voice`, `lang`, `response_format` `wav` / `pcm`, and every field of `/tts` (`speed` and `loudness` included, b12431); `501` without one |
+| `POST /v1/audio/transcriptions` | a model that hears (an audio `--mmproj`): a `multipart/form-data` body with the clip as `file` and the text fields `language`, `prompt`, `response_format` (`json`), `temperature`, `max_tokens`; the answer is llama.cpp's transcript object (`LlamaModel.handleTranscriptions`); with `stream` `true` its `transcript.text.delta` / `transcript.text.done` events as server-sent events ending with `data: [DONE]` (`LlamaModel.streamTranscriptions`). `501` for a model without audio input |
 | `POST /tts` | the same `SpeechBackend`, with llama.cpp's own fields: `input` / `prompt`, `voice`, `lang`, `speaker_ref_b64`, `n_predict`, `top_k`, `seed`, `temperature`, `response_format` `wav` / `pcm` (float) / `pcm16`; `stream` is refused |
 | `GET /v1/models` | the configured model id |
 | `GET /metrics` | native server and per-slot token/cache counters (JSON) |
@@ -1235,7 +1289,8 @@ last); embeddings, rerank and infill are non-streaming.
 Every route is also reachable **without the `/v1` prefix**, the server answers **CORS preflight**
 (`OPTIONS`) and stamps `Access-Control-Allow-Origin` (so browser/webview clients work), and
 `POST /infill` is the llama.cpp-native FIM endpoint for local ghost-text autocomplete plugins
-(llama.vscode, Twinny, Tabby, Continue's `llama.cpp` provider). Note: GitHub Copilot's **inline**
+(llama.vscode, Twinny, Tabby, Continue's `llama.cpp` provider); it answers whole, so a request with
+`"stream": true` is refused with `400` (llama.cpp's own server streams it). Note: GitHub Copilot's **inline**
 completions cannot be served by any local endpoint — only its chat/agent surfaces — so use one of
 those autocomplete plugins for ghost text.
 Continue's **Ollama** provider decides FIM support from a `{{ .Suffix }}` in the model's `template`
@@ -1322,7 +1377,7 @@ java -cp 'target/llama-<version>.jar:target/llama-<version>-cpu-linux-x86-64.jar
 Run with `--help` for the full option list (`-m/--model`, `--host`, `-p/--port`, `-c/--ctx-size`,
 `-b/--batch-size`, `-ub/--ubatch-size`, `-ngl/--n-gpu-layers`, `-t/--threads`, `-tb/--threads-batch`,
 `-ctk/--cache-type-k`, `-ctv/--cache-type-v`, `--jinja`, `--chat-template-kwargs`, `--parallel`,
-`--model-id`, `--api-key`, `--cors-origins`, `--mmproj`, `-mmdev/--mmproj-device`, `--rpc`, `--embedding`, `--reranking`,
+`--model-id`, `--api-key` / `--api-key-file` (or `LLAMA_API_KEY` in the environment), `--cors-origins`, `--mmproj`, `-mmdev/--mmproj-device`, `--rpc`, `--embedding`, `--reranking`,
 `--tts-model` + `--tts-mmproj` for a speech model, with `--tts-lang` / `--tts-voice` as its defaults). The tuning flags mirror
 llama.cpp's server, so an invocation like
 `--jinja --chat-template-kwargs '{"reasoning_effort":"low"}' -ctk q8_0 -ctv q8_0 -b 4096 -ub 2048`
@@ -1365,8 +1420,15 @@ endpoint (the host/port go here, not in the form):
 
 Notes: BYOK powers the chat/agent experience only (inline completions and embeddings still require a
 GitHub account). On CPU, prefer a smaller model and a modest context window — the server emits SSE
-heartbeats so a long prompt prefill does not trip the client's stream-inactivity timeout. Agent-mode
-tool calling depends on the model's own tool-calling quality. Pass `--api-key` (or `OpenAiServerConfig.builder().apiKey(...)`) to require the key, sent as
+heartbeats so a long prompt prefill does not trip the client's stream-inactivity timeout -- a heartbeat
+that cannot be written ends the generation of a client that went away before the first chunk (a request
+queued for a slot, a long prompt being evaluated; `ChunkSink.cancellation()` for an own backend), while
+a blocking request runs to its end, since the JDK's HTTP server reports no closed connection -- and ends the
+stream of a client that stopped reading once a write has waited a minute
+(`OpenAiServerConfig.Builder.writeTimeoutMillis`); a request body that has not arrived within a minute
+closes its connection (`readTimeoutMillis`), and one of more than two million JSON tokens is refused with
+413. Agent-mode
+tool calling depends on the model's own tool-calling quality. Pass `--api-key` (or `--api-key-file`, which keeps the key out of the process list, or `OpenAiServerConfig.builder().apiKey(...)`) to require the key, sent as
 `Authorization: Bearer <key>` (or as `x-api-key`, the header Anthropic clients send); the server binds to
 `127.0.0.1` by default. Browser pages of every origin may call it (`corsAllowOrigin` `*`); name the
 origins with `--cors-origins` / `corsAllowOrigin(...)` (`localhost` for the server's own origin only --
@@ -1443,7 +1505,9 @@ In attach mode the arguments carry only the HTTP-side flags (`--host`, `--port`,
 `--ssl-key-file`, …; no `-m`); the routes served are the model's own, so route-level settings — the
 endpoint toggles `--metrics` / `--props` / `--slots`, `--slot-save-path`, the slot count — are set on
 the model's `ModelParameters` (`enableMetricsEndpoint()`, `enablePropsEndpoint()`,
-`enableSlotsEndpoint()` / `disableSlotsEndpoint()`), not in the attach arguments. The server reports
+`enableSlotsEndpoint()` / `disableSlotsEndpoint()`), not in the attach arguments. What `/props` tells
+the WebUI follows the attach arguments (`--no-ui`, `--ui-agent`, `--ui-config`, the model's where they
+name none), and it reports no CORS proxy, which attach mode does not serve. The server reports
 healthy immediately (the model is already loaded; `/models/sse`, a report of the download and load,
 is not served there), and the **caller keeps ownership of the model** —
 close the server before the model, never the other way around.
@@ -1467,7 +1531,8 @@ try (NativeServer router = new NativeServer(
 }
 ```
 
-Worker-command tokens may not contain whitespace (the value is whitespace-split natively).
+Each worker-command token is passed as it is, spaces included (a JDK under `C:\Program Files`, a
+classpath entry with spaces); the library keeps the command, not the process environment.
 
 **Typed model management (`RouterClient`).** Instead of hand-rolling HTTP+JSON against the
 management endpoints, use `server.RouterClient` — a plain-HTTP typed client (works against the
@@ -1480,6 +1545,9 @@ client.loadModel("Qwen3-0.6B-Q4_K_M");                   // POST /models/load (n
 client.awaitModelLoaded("Qwen3-0.6B-Q4_K_M", 240_000L);  // poll until LOADED (or SLEEPING); fails fast if the
                                                          // worker died (exit code in the message)
 client.unloadModel("Qwen3-0.6B-Q4_K_M");                 // POST /models/unload
+client.downloadModel("ggml-org/gemma-3-1b-it-GGUF:Q4_K_M"); // POST /models: download from Hugging Face in a
+                                                         // worker of the router; listed as DOWNLOADING
+client.deleteModel("Qwen3-0.6B-Q4_K_M");                 // DELETE /models?model=...: worker stopped, files gone
 ```
 
 `RouterModel` carries the identifier, the lifecycle status
@@ -1508,6 +1576,22 @@ RouterClient client = new RouterClient(9931, System.getenv("LLAMA_API_KEY"));
 
 `findModel` and `awaitModelLoaded` accept a model's aliases (a preset's `--alias`) as well as its id, as
 the router itself does; `RouterModel.getAliases()` lists them.
+
+`openModelEvents()` reads the server's event stream, `GET /models/sse`: every change of a model's state
+and every download's progress as the server reports it, instead of polling. A router reports its workers;
+a single-model `NativeServer` (or `llama-server`) its own download and load, sending its last event first
+to a client that connects later. `close()` from another thread ends a `next()` that waits.
+
+```java
+try (RouterModelEvents events = client.openModelEvents()) {
+    RouterModelEvent event;
+    while ((event = events.next()) != null) {      // null: the stream ended or was closed
+        if (event.getStatus() == RouterModel.Status.LOADED) {
+            break;                                 // event.getModel() is loaded
+        }
+    }
+}
+```
 
 ### Distributed inference over RPC
 
@@ -1543,8 +1627,12 @@ ModelParameters params = new ModelParameters()
 ```
 
 The same works for both HTTP servers: `--rpc 10.0.0.2:50052,10.0.0.3:50052` is forwarded to the
-native server as-is, and `OpenAiCompatServer` accepts it too. Any upstream `rpc-server` works as a
-server, and this library's `RpcServer` works for any llama.cpp client.
+native server as-is, and `OpenAiCompatServer` accepts it too. An upstream `rpc-server` works as a
+server, and this library's `RpcServer` for an upstream client, **when both ends are the same llama.cpp
+build** (`LlamaCppVersion` names this library's): ggml-rpc refuses a peer of another protocol major
+version at the handshake (6.0.0 speaks 8, this release 11), and within one major an older end can
+compute differently without an error -- in major 10 a server older than b12818 computed a matmul with
+a weight scale (FP8, NVFP4, `<matrix>.scale`) without the scale.
 
 > [!WARNING]
 > The RPC protocol has **no authentication and no encryption**: whoever reaches the port can use the
@@ -1559,7 +1647,9 @@ also interrupts peer setup when the other server is absent or has not completed 
 What to know:
 
 - **An unreachable server fails the load** with a `LlamaException` naming it, instead of reaching
-  llama.cpp. A server that disappears **after** the model loaded still terminates the process —
+  llama.cpp. So does a server that accepts the connection and never answers, after 10 seconds
+  (`GGML_RPC_HELLO_TIMEOUT_MS` in the environment, milliseconds, 0 for no bound); other loads of the
+  process do not wait for it. A server that disappears **after** the model loaded still terminates the process —
   llama.cpp has no error path for a device lost mid-inference.
 - **One `RpcServer` per process.** A second `start` while one runs throws `IllegalStateException`.
 - **Endpoints are IPv4 addresses or host names** (`host:port`); llama.cpp's RPC transport has no
@@ -1578,10 +1668,10 @@ What to know:
   loads the same model again sends the large tensors only once.
 - **Choose the served devices when the default is wrong.** `RpcServer.startLocal(port, threads,
   cacheDir, Arrays.asList("CPU"))` (or `--device CPU` on the command line; names as llama.cpp
-  prints them, e.g. `CUDA0`, `Vulkan1`, `MTL0`) replaces the default of every accelerator. It
-  matters because llama.cpp's RPC client treats every operation as supported by the remote device:
-  a served GPU that cannot run one terminates the server process on the first graph that needs it.
-  The paravirtual GPU of a macOS virtual machine is such a device — serve `CPU` there.
+  prints them, e.g. `CUDA0`, `Vulkan1`, `MTL0`) replaces the default of every accelerator. Since
+  llama.cpp b12931 the client asks the server which operations a served device runs and keeps the
+  others on its own devices; before it, a served GPU that could not run one terminated the server
+  process (the paravirtual GPU of a macOS virtual machine), and serving `CPU` was the way around.
 
 ### LangChain4j integration
 

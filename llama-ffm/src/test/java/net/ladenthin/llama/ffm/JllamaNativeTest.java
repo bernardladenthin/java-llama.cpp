@@ -5,12 +5,14 @@ package net.ladenthin.llama.ffm;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.startsWith;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static java.lang.foreign.ValueLayout.ADDRESS;
 import static java.lang.foreign.ValueLayout.JAVA_FLOAT;
 import static java.lang.foreign.ValueLayout.JAVA_INT;
@@ -22,11 +24,15 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import net.ladenthin.llama.exception.LlamaException;
 import net.ladenthin.llama.parameters.SpeechParameters;
+import net.ladenthin.llama.LlamaModel;
 import net.ladenthin.llama.value.LlamaCppVersion;
 import net.ladenthin.llama.value.LogLevel;
 import org.junit.jupiter.api.BeforeAll;
@@ -150,6 +156,15 @@ class JllamaNativeTest {
     }
 
     @Test
+    void buildRecordIsWhatTheCoreReadsAsTheBuildInfo() {
+        // jllama_build_record(): the jllama-build.txt the library's directory carries, compiled in, without `signed`
+        java.util.Map<String, String> expected = new java.util.LinkedHashMap<>(LlamaModel.getJllamaBuildInfo());
+        expected.remove("signed");
+        assertEquals(expected, Jllama.buildRecord());
+        assertEquals(LlamaCppVersion.LLAMA_CPP_VERSION, Jllama.buildRecord().get("llama.cpp"));
+    }
+
+    @Test
     void jsonSchemaToGrammarRendersARootRule() {
         String grammar = Jllama.jsonSchemaToGrammar("{\"type\": \"object\"}");
         assertThat(grammar, containsString("root ::="));
@@ -174,6 +189,61 @@ class JllamaNativeTest {
         }
         assertThat(lines, not(org.hamcrest.Matchers.empty()));
         assertThat(lines.toString(), containsString(LogLevel.ERROR.name()));
+    }
+
+    /**
+     * The callback runs on the logger's own thread. setLogCallback from there is refused by the library
+     * (the swap would stop that thread from itself); but the swap is {@code synchronized}, and while
+     * another thread swapped -- holding the lock and waiting for the callbacks in flight to finish -- a
+     * callback that called it waited for that lock: both waited for ever. It is refused before the lock.
+     */
+    @Test
+    void aCallbackThatSetsTheCallbackIsRefusedWhileAnotherThreadSwapsIt() {
+        AtomicBoolean first = new AtomicBoolean(true);
+        AtomicReference<Throwable> fromCallback = new AtomicReference<>();
+        assertTimeoutPreemptively(Duration.ofSeconds(60), () -> {
+            Jllama.setLogCallback((level, text) -> {
+                if (!first.getAndSet(false)) {
+                    return;
+                }
+                try {
+                    Thread.sleep(300); // the main thread is in its swap by now
+                    Jllama.setLogCallback(null);
+                } catch (Throwable t) {
+                    fromCallback.set(t);
+                }
+            });
+            assertThrows(LlamaException.class, () -> FfmLlamaModel.load(
+                    new String[] {"jllama", "-m", "/nonexistent/model.gguf", "--no-warmup"}, null));
+            Jllama.setLogCallback(null);
+        });
+        assertThat(String.valueOf(fromCallback.get()), containsString("cannot be called from a log callback"));
+        assertTrue(fromCallback.get() instanceof LlamaException, String.valueOf(fromCallback.get()));
+    }
+
+    /**
+     * A swap from one callback straight to another (not through null): the first sees its load's lines
+     * and none after the swap returned -- its upcall stub is freed then, so a line that still reached it
+     * would end the JVM --, the second sees the next load's.
+     */
+    @Test
+    void aSwapFromOneCallbackToAnotherDrainsTheFirstAndFreesItsStub() {
+        List<String> first = new CopyOnWriteArrayList<>();
+        List<String> second = new CopyOnWriteArrayList<>();
+        String[] failing = {"jllama", "-m", "/nonexistent/model.gguf", "--no-warmup"};
+        try {
+            Jllama.setLogCallback((level, text) -> first.add(text));
+            assertThrows(LlamaException.class, () -> FfmLlamaModel.load(failing, null));
+            Jllama.setLogCallback((level, text) -> second.add(text)); // drains to the first before it returns
+            int linesOfTheFirst = first.size();
+            assertThat(linesOfTheFirst, greaterThan(0));
+            assertThrows(LlamaException.class, () -> FfmLlamaModel.load(failing, null));
+            Jllama.setLogCallback((level, text) -> second.add(text)); // a swap to a callback of the same shape
+            assertThat(second, not(org.hamcrest.Matchers.empty()));
+            assertEquals(linesOfTheFirst, first.size(), "the first callback saw a line after it was replaced");
+        } finally {
+            Jllama.setLogCallback(null);
+        }
     }
 
     @Test
@@ -322,13 +392,20 @@ class JllamaNativeTest {
     }
 
     @Test
-    void finetuneReportsAMissingTrainingFileAndABrokenConfiguration() {
+    void finetuneReportsAMissingTrainingFileAndRefusesABrokenConfiguration() {
         LlamaException missing = assertThrows(LlamaException.class, () -> Jllama.finetune(
                 "{\"model_path\": \"/nonexistent/m.gguf\", \"training_file\": \"/nonexistent/t.txt\","
                         + " \"output_path\": \"/nonexistent/out.gguf\"}"));
         assertThat(missing.getMessage(), containsString("/nonexistent/t.txt"));
-        LlamaException broken = assertThrows(LlamaException.class, () -> Jllama.finetune("{not json"));
+        // what the configuration itself refuses is an IllegalArgumentException, as TrainingParameters
+        // throws it before a JNI run (JLLAMA_STATUS_INVALID_ARGUMENT, TODO T7)
+        IllegalArgumentException broken =
+                assertThrows(IllegalArgumentException.class, () -> Jllama.finetune("{not json"));
         assertThat(broken.getMessage(), containsString("invalid training config"));
+        IllegalArgumentException rate = assertThrows(IllegalArgumentException.class, () -> Jllama.finetune(
+                "{\"model_path\": \"/nonexistent/m.gguf\", \"training_text\": \"a b c\","
+                        + " \"output_path\": \"/nonexistent/out.gguf\", \"learning_rate\": 0}"));
+        assertThat(rate.getMessage(), containsString("learning_rate must be a finite number above 0"));
     }
 
     @Test
@@ -398,5 +475,21 @@ class JllamaNativeTest {
         assertThrows(
                 IllegalArgumentException.class,
                 () -> Jllama.mergeImportanceMatrices(List.of(), "/nonexistent/out.gguf", true));
+    }
+
+    /**
+     * The worker command is a list of tokens, each as it is (TODO N8); an empty token is refused before
+     * the native call. (That the library keeps it out of the environment is the C++ suite's to check:
+     * System.getenv is the JVM's snapshot of its start.)
+     */
+    @Test
+    public void theWorkerCommandTakesTokensWithSpaces() {
+        try {
+            FfmNativeServer.setWorkerCommand(List.of("C:\\Program Files\\Java\\bin\\java.exe", "-cp", "a b.jar"));
+            assertThrows(IllegalArgumentException.class, () -> FfmNativeServer.setWorkerCommand(List.of("java", "")));
+            FfmNativeServer.setWorkerCommand("java -cp app.jar Main");
+        } finally {
+            FfmNativeServer.setWorkerCommand(List.of());
+        }
     }
 }

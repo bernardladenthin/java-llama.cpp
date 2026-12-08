@@ -17,7 +17,10 @@ import java.lang.foreign.MemorySegment;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.function.BiConsumer;
 import net.ladenthin.llama.callback.LoadProgressCallback;
@@ -32,6 +35,8 @@ public final class Jllama {
 
     /** The upcall stub of the current log callback, kept alive until the next swap. */
     private static Arena logArena;
+    /** Whether this thread runs the log callback (the logger's own thread, inside {@link #onLog}). */
+    private static final ThreadLocal<Boolean> IN_LOG_CALLBACK = ThreadLocal.withInitial(() -> Boolean.FALSE);
 
     private Jllama() {}
 
@@ -55,6 +60,25 @@ public final class Jllama {
     }
 
     /**
+     * What this project's build wrote next to the library as {@code jllama-build.txt}, compiled into it:
+     * the llama.cpp tag and commit, the {@code net.ladenthin:llama} version and commit, the carried patches
+     * and their hash, the compiler and the toolkit (every key of the file but {@code signed}).
+     *
+     * @return the keys and values of {@code jllama_build_record()}, in record order, unmodifiable
+     */
+    public static Map<String, String> buildRecord() {
+        // the lines of jllama-build.txt, read as the core's loader reads the file (its package is not exported)
+        final Map<String, String> record = new LinkedHashMap<>();
+        for (String line : readString((MemorySegment) invoke(JllamaNative.BUILD_RECORD)).split("\n", -1)) {
+            final int separator = line.indexOf('=');
+            if (!line.startsWith("#") && separator > 0) {
+                record.put(line.substring(0, separator).trim(), line.substring(separator + 1).trim());
+            }
+        }
+        return Collections.unmodifiableMap(record);
+    }
+
+    /**
      * Routes every log line of the library (llama.cpp, ggml, the server) to {@code callback} instead of
      * the console; {@code null} restores the console after flushing the lines queued for the previous
      * callback, synchronously. Process-wide, and the same sink as {@code LlamaModel.setLogger} of the
@@ -62,11 +86,24 @@ public final class Jllama {
      * callback runs on the logger's own worker thread, never on the thread that logged, and gets the bare
      * formatted message (no prefix, no timestamp; a {@code CONT} line arrives as {@link LogLevel#INFO}).
      * Anything it throws, an {@code Error} included, is swallowed: an exception crossing an FFM upcall
-     * would end the JVM.
+     * would end the JVM. A callback must not set the callback, load a model or start a server: those
+     * calls stop or fill the logger's thread the callback runs on, and are refused from it with a
+     * {@link LlamaException}; closing a model from it frees the model on a thread of its own.
      *
      * @param callback the sink, or {@code null} for the console
+     * @throws LlamaException when called from a log callback
      */
-    public static synchronized void setLogCallback(BiConsumer<LogLevel, String> callback) {
+    public static void setLogCallback(BiConsumer<LogLevel, String> callback) {
+        // Before the lock: a swap on another thread holds it while it waits for the callbacks in flight,
+        // and a callback that waited for it here would wait for itself.
+        if (IN_LOG_CALLBACK.get()) {
+            throw new LlamaException("setLogCallback cannot be called from a log callback: the callback runs on "
+                    + "the logger's own thread, which this call would have to stop or wait for");
+        }
+        swapLogCallback(callback);
+    }
+
+    private static synchronized void swapLogCallback(BiConsumer<LogLevel, String> callback) {
         Arena previous = logArena;
         if (callback == null) {
             call(JllamaNative.SET_LOG_CALLBACK, MemorySegment.NULL, MemorySegment.NULL);
@@ -129,10 +166,13 @@ public final class Jllama {
     @SuppressWarnings("unused") // the upcall target of setLogCallback
     private static void onLog(BiConsumer<LogLevel, String> callback, int level, MemorySegment text,
             MemorySegment userData) {
+        IN_LOG_CALLBACK.set(Boolean.TRUE);
         try {
             callback.accept(logLevel(level), readString(text));
         } catch (Throwable ignored) {
             // Nothing may cross the upcall boundary: a RuntimeException or an Error alike would end the JVM.
+        } finally {
+            IN_LOG_CALLBACK.set(Boolean.FALSE);
         }
     }
 
@@ -273,17 +313,47 @@ public final class Jllama {
             int nthread,
             boolean allowRequantize,
             String importanceMatrixPath) {
+        quantize(inputPath, outputPath, ftype, nthread, allowRequantize, importanceMatrixPath, null);
+    }
+
+    /**
+     * Quantises a GGUF file with a report (the C API's {@code jllama_quantize_watched}), as
+     * {@code LlamaQuantizer.quantize} with a callback does: called on this thread first with
+     * {@code 0}, then at least every 100 ms with the fraction of the input's tensors started, and
+     * with {@code 1} once the file is complete, before it replaces the output.
+     *
+     * @param inputPath the model to read
+     * @param outputPath the model to write
+     * @param ftype the target {@code llama_ftype} value (e.g. 7 for Q8_0)
+     * @param nthread the threads to use, {@code 0} for the default
+     * @param allowRequantize whether an already quantised tensor may be quantised again
+     * @param importanceMatrixPath the importance matrix, or {@code null} for none
+     * @param progress the report; returning {@code false} (or throwing) cancels the run, which then
+     *     leaves the output as it was. May be {@code null}
+     * @throws LlamaException when the quantisation fails or was cancelled
+     */
+    public static void quantize(
+            String inputPath,
+            String outputPath,
+            int ftype,
+            int nthread,
+            boolean allowRequantize,
+            String importanceMatrixPath,
+            LoadProgressCallback progress) {
         Objects.requireNonNull(inputPath, "inputPath");
         Objects.requireNonNull(outputPath, "outputPath");
         try (Arena arena = Arena.ofConfined()) {
+            // the report runs on this thread, so the confined arena of the call holds its stub
             call(
-                    JllamaNative.QUANTIZE_IMATRIX,
+                    JllamaNative.QUANTIZE_WATCHED,
                     cString(arena, inputPath),
                     cString(arena, outputPath),
                     ftype,
                     nthread,
                     allowRequantize,
-                    importanceMatrixPath != null ? cString(arena, importanceMatrixPath) : MemorySegment.NULL);
+                    importanceMatrixPath != null ? cString(arena, importanceMatrixPath) : MemorySegment.NULL,
+                    FfmLlamaModel.progressStub(arena, progress),
+                    MemorySegment.NULL);
         }
     }
 
@@ -308,7 +378,35 @@ public final class Jllama {
             String importanceMatrixPath,
             int nthread,
             boolean allowRequantize) {
-        quantizeTarget(inputPath, outputPath, importanceMatrixPath, nthread, allowRequantize, bitsPerWeight, -1L);
+        quantizeToBitsPerWeight(
+                inputPath, outputPath, bitsPerWeight, importanceMatrixPath, nthread, allowRequantize, null);
+    }
+
+    /**
+     * {@link #quantizeToBitsPerWeight(String, String, double, String, int, boolean)} with the report
+     * of {@link #quantize(String, String, int, int, boolean, String, LoadProgressCallback)}; during the
+     * search for the types of the tensors the fraction stays at {@code 0}.
+     *
+     * @param inputPath the model to read
+     * @param outputPath the model to write
+     * @param bitsPerWeight the average bits per weight, above 0 and at most 16
+     * @param importanceMatrixPath the importance matrix of this model
+     * @param nthread the threads to use, {@code 0} for the default
+     * @param allowRequantize whether an already quantised tensor may be quantised again
+     * @param progress the report, or {@code null}
+     * @throws IllegalArgumentException when the target is out of range
+     * @throws LlamaException when the quantisation fails or was cancelled
+     */
+    public static void quantizeToBitsPerWeight(
+            String inputPath,
+            String outputPath,
+            double bitsPerWeight,
+            String importanceMatrixPath,
+            int nthread,
+            boolean allowRequantize,
+            LoadProgressCallback progress) {
+        quantizeTarget(
+                inputPath, outputPath, importanceMatrixPath, nthread, allowRequantize, bitsPerWeight, -1L, progress);
     }
 
     /**
@@ -331,7 +429,32 @@ public final class Jllama {
             String importanceMatrixPath,
             int nthread,
             boolean allowRequantize) {
-        quantizeTarget(inputPath, outputPath, importanceMatrixPath, nthread, allowRequantize, -1.0, sizeBytes);
+        quantizeToSize(inputPath, outputPath, sizeBytes, importanceMatrixPath, nthread, allowRequantize, null);
+    }
+
+    /**
+     * {@link #quantizeToSize(String, String, long, String, int, boolean)} with the report of
+     * {@link #quantize(String, String, int, int, boolean, String, LoadProgressCallback)}.
+     *
+     * @param inputPath the model to read
+     * @param outputPath the model to write
+     * @param sizeBytes the file size, above 0
+     * @param importanceMatrixPath the importance matrix of this model
+     * @param nthread the threads to use, {@code 0} for the default
+     * @param allowRequantize whether an already quantised tensor may be quantised again
+     * @param progress the report, or {@code null}
+     * @throws IllegalArgumentException when the target is not above 0
+     * @throws LlamaException when the quantisation fails or was cancelled
+     */
+    public static void quantizeToSize(
+            String inputPath,
+            String outputPath,
+            long sizeBytes,
+            String importanceMatrixPath,
+            int nthread,
+            boolean allowRequantize,
+            LoadProgressCallback progress) {
+        quantizeTarget(inputPath, outputPath, importanceMatrixPath, nthread, allowRequantize, -1.0, sizeBytes, progress);
     }
 
     private static void quantizeTarget(
@@ -341,20 +464,23 @@ public final class Jllama {
             int nthread,
             boolean allowRequantize,
             double bitsPerWeight,
-            long sizeBytes) {
+            long sizeBytes,
+            LoadProgressCallback progress) {
         Objects.requireNonNull(inputPath, "inputPath");
         Objects.requireNonNull(outputPath, "outputPath");
         Objects.requireNonNull(importanceMatrixPath, "importanceMatrixPath");
         try (Arena arena = Arena.ofConfined()) {
             call(
-                    JllamaNative.QUANTIZE_TARGET,
+                    JllamaNative.QUANTIZE_TARGET_WATCHED,
                     cString(arena, inputPath),
                     cString(arena, outputPath),
                     nthread,
                     allowRequantize,
                     cString(arena, importanceMatrixPath),
                     bitsPerWeight,
-                    sizeBytes);
+                    sizeBytes,
+                    FfmLlamaModel.progressStub(arena, progress),
+                    MemorySegment.NULL);
         }
     }
 
@@ -363,6 +489,8 @@ public final class Jllama {
      * writes, see the core's {@code TrainingParameters#toJson()}).
      *
      * @param configJson the configuration object
+     * @throws IllegalArgumentException when the configuration is refused before anything is read: it
+     *     does not parse, or a value is out of its range ({@code jllama_finetune} names it)
      * @throws LlamaException when the run fails
      */
     public static void finetune(String configJson) {

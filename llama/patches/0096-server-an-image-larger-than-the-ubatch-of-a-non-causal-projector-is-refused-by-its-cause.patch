@@ -1,0 +1,61 @@
+server : an image larger than the ubatch of a non-causal projector is refused by its cause
+
+Gemma 3 and 4, SenseNova and DeepSeek-V4 have the model attend to the embeddings of an image without
+causal masking (mtmd_decode_use_non_causal), so every embedding of an image goes into one ubatch:
+mtmd_helper_decode_image_chunk splits by the context's batch and llama_decode refuses a non-causal call
+larger than the ubatch (since b12982 it returns -1 there instead of asserting). The server's load caps
+--image-max-tokens to the ubatch for such a projector, which a projector of a fixed token count per image
+(Gemma 3: 256) does not follow, so with -ub below that count every image request failed as "failed to
+process mtmd chunk", naming no cause.
+
+When a slot starts its prompt, an image chunk the model attends to at once and that is larger than the
+ubatch is refused, like the input of an encoder that cannot split ("increase the physical batch size",
+the message of upstream's check next to it): the error names the image's tokens and the batch size.
+
+Guard: CApiVisionNonCausal.AnImageLargerThanTheUbatchOfANonCausalProjectorIsRefusedByItsCause (the
+generator's Gemma 3 projector, 16 embeddings per image: with -ub 8 the request is refused naming 16 tokens
+and the batch size 8 and a text request answers after it, with -ub 16 the image is answered; "failed to
+process mtmd chunk" without the patch).
+
+Drop-check: read update_slots() of tools/server/server-context.cpp and the image_max_tokens cap of
+load_model() -- once a non-causal image larger than the ubatch is refused by its cause (or the load refuses
+such a configuration), drop the patch.
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4244,6 +4244,34 @@
+                             return;
+                         }
+ 
++                        // a projector whose images the model attends to without causal masking (Gemma 3 and 4,
++                        // SenseNova, DeepSeek-V4) needs every embedding of an image in one ubatch; the load caps
++                        // --image-max-tokens to fit, which a projector of a fixed token count does not follow
++                        // (jllama, TODO B8: the request failed as "failed to process mtmd chunk")
++                        if (mctx) {
++                            for (size_t idx = 0; idx < input_tokens.size();) {
++                                if (input_tokens[idx] != LLAMA_TOKEN_NULL) {
++                                    ++idx;
++                                    continue;
++                                }
++                                const mtmd::input_chunk_ptr & chunk = input_tokens.find_chunk(idx);
++                                const int n_chunk = (int) mtmd_input_chunk_get_n_tokens(chunk.get());
++                                if (mtmd_input_chunk_get_type(chunk.get()) == MTMD_INPUT_CHUNK_TYPE_IMAGE &&
++                                    mtmd_decode_use_non_causal(mctx, chunk.get()) && n_chunk > n_ubatch) {
++                                    send_error(slot,
++                                               string_format(
++                                                   "an image of the input takes %d tokens, which the model attends to "
++                                                   "at once in one physical batch. increase the physical batch size "
++                                                   "(current batch size: %d)",
++                                                   n_chunk, n_ubatch),
++                                               ERROR_TYPE_SERVER);
++                                    slot.release();
++                                    return;
++                                }
++                                idx += std::max(n_chunk, 1);
++                            }
++                        }
++
+                         if (!slot.can_split()) {
+                             if (slot.task->n_tokens() > n_ubatch) {
+                                 send_error(slot,

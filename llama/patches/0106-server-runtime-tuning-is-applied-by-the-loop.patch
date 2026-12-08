@@ -1,0 +1,131 @@
+server: runtime tuning is applied by the loop
+
+An embedding host changes the context's thread counts and the slot-prompt-similarity threshold while the
+server runs (jllama_configure, LlamaModel.configureParallelInference). It called llama_set_n_threads() and
+set_slot_prompt_similarity() (patches/0003) on its own thread, while the loop reads the counts in
+llama_decode() and the threshold in its slot selection: a data race, formally undefined.
+
+server_context::set_runtime_tuning(n_threads, n_threads_batch, similarity) stores the values and posts a
+task that does nothing (SERVER_TASK_TYPE_NEXT_RESPONSE, upstream's own wake); the loop applies them on its own
+thread before it processes a task (not while it yields, when a task is processed next to a decode) and before it
+updates its slots, and the call returns once they are applied, or once the server terminated. It must not be
+called while the server sleeps: the engine wakes it first and holds it awake for the call.
+
+Guard: EngineTuning.ConfigureIsAppliedByTheInferenceThread (test_engine_tuning.cpp: with the inference thread
+held before its loop, jllama_configure waits and the context keeps its counts; the call returned at once with
+the counts changed under the held loop before).
+
+Drop-check on every bump: goes with patches/0003; if upstream applies runtime settings on the loop itself,
+port the engine to it and drop the patch.
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1,5 +1,6 @@
+ #include "server-context.h"
+ #include <atomic>
++#include <condition_variable>
+ #include <cstring>
+ #include <thread>
+ #include "base64.hpp"
+@@ -1162,6 +1163,31 @@
+ 
+     server_slot_sched slot_sched;
+ 
++    // [jllama] runtime tuning a host sets from another thread (server_context::set_runtime_tuning), applied by
++    // the loop on its own thread between two of its steps
++    std::mutex              tuning_mutex;
++    std::condition_variable tuning_changed;
++    uint64_t tuning_requested       = 0;
++    uint64_t tuning_applied         = 0;
++    bool     tuning_stopped         = false;
++    int      tuning_n_threads       = 0;
++    int      tuning_n_threads_batch = 0;
++    float    tuning_similarity      = 0.0f;
++
++    // the loop's thread, outside a decode
++    void apply_runtime_tuning() {
++        std::lock_guard<std::mutex> lock(tuning_mutex);
++        if (tuning_applied == tuning_requested) {
++            return;
++        }
++        if (ctx_tgt != nullptr) {
++            llama_set_n_threads(ctx_tgt, tuning_n_threads, tuning_n_threads_batch);
++        }
++        slot_sched.slot_prompt_similarity = tuning_similarity;
++        tuning_applied = tuning_requested;
++        tuning_changed.notify_all();
++    }
++
+     std::string model_name; // name of the loaded model, to be used by API
+     std::set<std::string> model_aliases; // additional names for the model
+     std::set<std::string> model_tags;    // informational tags
+@@ -1710,9 +1736,14 @@
+ 
+         // wiring up server queues
+         queue_tasks.on_new_task([this](server_task && task, bool is_yielding) {
++            // [jllama] while yielding, a task is processed on the queue's worker next to a decode
++            if (!is_yielding) {
++                apply_runtime_tuning();
++            }
+             return process_single_task(std::move(task), is_yielding);
+         });
+         queue_tasks.on_update_slots([this]() {
++            apply_runtime_tuning(); // [jllama]
+             update_slots();
+         });
+         queue_tasks.on_sleeping_state([this](bool sleeping) {
+@@ -5427,6 +5458,12 @@
+ void server_context::terminate() {
+     impl->queue_tasks.terminate();
+     impl->queue_results.terminate();
++    {
++        // [jllama] a set_runtime_tuning() that waits for the loop
++        std::lock_guard<std::mutex> lock(impl->tuning_mutex);
++        impl->tuning_stopped = true;
++    }
++    impl->tuning_changed.notify_all();
+ }
+ 
+ llama_context * server_context::get_llama_context() const {
+@@ -5445,6 +5482,23 @@
+     impl->slot_sched.slot_prompt_similarity = value;
+ }
+ 
++void server_context::set_runtime_tuning(int n_threads, int n_threads_batch, float slot_prompt_similarity) {
++    uint64_t ticket = 0;
++    {
++        std::lock_guard<std::mutex> lock(impl->tuning_mutex);
++        impl->tuning_n_threads       = n_threads;
++        impl->tuning_n_threads_batch = n_threads_batch;
++        impl->tuning_similarity      = slot_prompt_similarity;
++        ticket = ++impl->tuning_requested;
++    }
++    // a task that does nothing wakes the loop, which applies the values before it processes it
++    server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
++    task.id = impl->queue_tasks.get_new_id();
++    impl->queue_tasks.post(std::move(task));
++    std::unique_lock<std::mutex> lock(impl->tuning_mutex);
++    impl->tuning_changed.wait(lock, [&]() { return impl->tuning_applied >= ticket || impl->tuning_stopped; });
++}
++
+ server_context_meta server_context::get_meta() const {
+     auto bos_id = llama_vocab_bos(impl->vocab);
+     auto eos_id = llama_vocab_eos(impl->vocab);
+diff --git a/tools/server/server-context.h b/tools/server/server-context.h
+--- a/tools/server/server-context.h
++++ b/tools/server/server-context.h
+@@ -94,6 +94,13 @@
+     float get_slot_prompt_similarity() const;
+     void  set_slot_prompt_similarity(float value);
+ 
++    // [jllama] the thread counts of the context and the slot-prompt-similarity threshold, set from any thread
++    // while the loop runs: the loop applies them on its own thread, before it processes its next task or updates
++    // its slots (outside a decode), and the call returns once it has -- or once the server terminated.
++    // llama_set_n_threads() from another thread raced with llama_decode(), which reads the counts.
++    // must not be called from the loop's thread, nor while the server sleeps (it would wait for ever)
++    void set_runtime_tuning(int n_threads, int n_threads_batch, float slot_prompt_similarity);
++
+     // note: must be set before load_model() is called
+     void set_state_callback(server_state_callback_t callback);
+ 

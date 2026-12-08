@@ -51,6 +51,13 @@ public final class NativeLoadSmoke {
         if (info.get("patches") == null || info.get("patches").isEmpty()) {
             throw new IllegalStateException("jllama-build.txt names no carried patches: " + info);
         }
+        // "signed" is the one key only the file has (the signing after the build decides it): without the file,
+        // getJllamaBuildInfo() answers from the record compiled into the library, which carries every other key, and
+        // the checks above passed with no jllama-build.txt read at all (the review of 2026-12-08)
+        if (info.get("signed") == null) {
+            throw new IllegalStateException("no jllama-build.txt was read next to the loaded library, only the record "
+                    + "compiled into it (no 'signed' key): " + info);
+        }
         System.out.println("native load smoke OK: pinned=" + pinned + " linked=" + build + " build-info=" + info);
     }
 }

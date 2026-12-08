@@ -140,40 +140,17 @@ final class ResponsesStreamTranslator {
         StringBuilder out = new StringBuilder();
         ArrayNode output = OBJECT_MAPPER.createArrayNode();
 
-        if (reasoningOpen) {
-            ObjectNode reasoningDone = ResponsesApiSupport.dataObject();
-            reasoningDone.put("item_id", reasoningItemId);
-            reasoningDone.put("output_index", reasoningOutputIndex);
-            reasoningDone.put("content_index", 0);
-            reasoningDone.put("text", reasoning.toString());
-            out.append(ResponsesApiSupport.sseEvent("response.reasoning_text.done", sequence++, reasoningDone));
-
-            ObjectNode item = reasoningItem("completed", reasoning.toString());
-            output.add(item);
-            out.append(outputItemDone(reasoningOutputIndex, item));
-        }
-
-        if (messageOpen) {
-            ObjectNode textDone = ResponsesApiSupport.dataObject();
-            textDone.put("item_id", messageItemId);
-            textDone.put("output_index", messageOutputIndex);
-            textDone.put("content_index", 0);
-            textDone.put("text", text.toString());
-            out.append(ResponsesApiSupport.sseEvent("response.output_text.done", sequence++, textDone));
-
-            ObjectNode partDone = ResponsesApiSupport.dataObject();
-            partDone.put("item_id", messageItemId);
-            partDone.put("output_index", messageOutputIndex);
-            partDone.put("content_index", 0);
-            ObjectNode part = partDone.putObject("part");
-            part.put("type", "output_text");
-            part.put("text", text.toString());
-            out.append(ResponsesApiSupport.sseEvent("response.content_part.done", sequence++, partDone));
-
-            ObjectNode messageItem = finishedMessageItem(
-                    truncated ? ResponsesApiSupport.STATUS_INCOMPLETE : ResponsesApiSupport.STATUS_COMPLETED);
-            output.add(messageItem);
-            out.append(outputItemDone(messageOutputIndex, messageItem));
+        // the items in the order of their output_index: the text may come before the thought
+        if (reasoningOpen && messageOpen && messageOutputIndex < reasoningOutputIndex) {
+            finishMessage(out, output, truncated);
+            finishReasoning(out, output);
+        } else {
+            if (reasoningOpen) {
+                finishReasoning(out, output);
+            }
+            if (messageOpen) {
+                finishMessage(out, output, truncated);
+            }
         }
 
         for (JsonNode toolCall : accumulator.toOpenAiToolCalls()) {
@@ -313,5 +290,43 @@ final class ResponsesStreamTranslator {
         part.put("type", "output_text");
         part.put("text", "");
         return ResponsesApiSupport.sseEvent("response.content_part.added", sequence++, data);
+    }
+
+    /** The done events of the reasoning item, which is added to {@code output}. */
+    private void finishReasoning(StringBuilder out, ArrayNode output) {
+        final String reasoningText = reasoning.toString();
+        ObjectNode reasoningDone = ResponsesApiSupport.dataObject();
+        reasoningDone.put("item_id", reasoningItemId);
+        reasoningDone.put("output_index", reasoningOutputIndex);
+        reasoningDone.put("content_index", 0);
+        reasoningDone.put("text", reasoningText);
+        out.append(ResponsesApiSupport.sseEvent("response.reasoning_text.done", sequence++, reasoningDone));
+
+        ObjectNode item = reasoningItem("completed", reasoningText);
+        output.add(item);
+        out.append(outputItemDone(reasoningOutputIndex, item));
+    }
+
+    /** The done events of the message item, which is added to {@code output}. */
+    private void finishMessage(StringBuilder out, ArrayNode output, boolean truncated) {
+        final String messageText = text.toString();
+        ObjectNode textDone = ResponsesApiSupport.dataObject();
+        textDone.put("item_id", messageItemId);
+        textDone.put("output_index", messageOutputIndex);
+        textDone.put("content_index", 0);
+        // the same item_id, output_index and content_index, taken before the event adds its own fields
+        ObjectNode partDone = textDone.deepCopy();
+        textDone.put("text", messageText);
+        out.append(ResponsesApiSupport.sseEvent("response.output_text.done", sequence++, textDone));
+
+        ObjectNode part = partDone.putObject("part");
+        part.put("type", "output_text");
+        part.put("text", messageText);
+        out.append(ResponsesApiSupport.sseEvent("response.content_part.done", sequence++, partDone));
+
+        ObjectNode messageItem = finishedMessageItem(
+                truncated ? ResponsesApiSupport.STATUS_INCOMPLETE : ResponsesApiSupport.STATUS_COMPLETED);
+        output.add(messageItem);
+        out.append(outputItemDone(messageOutputIndex, messageItem));
     }
 }

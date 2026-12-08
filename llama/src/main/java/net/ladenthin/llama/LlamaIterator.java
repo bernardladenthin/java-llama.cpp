@@ -8,6 +8,7 @@ package net.ladenthin.llama;
 import java.util.Iterator;
 import java.util.NoSuchElementException;
 import lombok.ToString;
+import net.ladenthin.llama.exception.LlamaException;
 import net.ladenthin.llama.json.CompletionResponseParser;
 import net.ladenthin.llama.parameters.InferenceParameters;
 import net.ladenthin.llama.value.LlamaOutput;
@@ -80,7 +81,20 @@ public final class LlamaIterator implements Iterator<LlamaOutput>, AutoCloseable
         if (!hasNext) {
             throw new NoSuchElementException();
         }
-        String json = model.receiveCompletionJson(taskId);
+        String json;
+        try {
+            json = model.receiveCompletionJson(taskId);
+        } catch (LlamaException e) {
+            if (!hasNext) {
+                // cancel() released the task on another thread while this call waited for its result,
+                // which ends the receive (TODO O3): the iterator is at its end
+                NoSuchElementException end =
+                        new NoSuchElementException("the iterator of task " + taskId + " was cancelled");
+                end.initCause(e);
+                throw end;
+            }
+            throw e;
+        }
         LlamaOutput output = completionParser.parse(json);
         // hasNext only ever goes from true to false. Writing !output.stop here would revive an
         // iterator that cancel() ended from another thread while this call waited for the result.
@@ -92,12 +106,11 @@ public final class LlamaIterator implements Iterator<LlamaOutput>, AutoCloseable
     }
 
     /**
-     * Cancel the ongoing generation process. Releases the native JNI reader for this task
-     * so subsequent calls to {@link #next()} no longer return values.
-     * <p>
-     * Note: the underlying llama.cpp slot may continue running until its natural stop
-     * condition, but the iterator stops yielding tokens immediately and the reader is
-     * cleaned up. Safe to call multiple times.
+     * Cancel the ongoing generation process. Releases the native reader of this task, which
+     * cancels the task in llama.cpp: its slot stops generating and is free for the next request.
+     * Subsequent calls to {@link #next()} no longer return values, and a {@link #next()} that waits
+     * on another thread ends within about a second with {@link NoSuchElementException}. Safe to call
+     * multiple times.
      */
     public void cancel() {
         model.cancelCompletion(taskId);

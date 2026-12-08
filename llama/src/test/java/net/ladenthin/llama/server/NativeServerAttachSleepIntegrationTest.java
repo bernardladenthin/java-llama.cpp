@@ -8,14 +8,15 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.is;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import java.io.File;
 import java.io.IOException;
-import java.net.ServerSocket;
 import java.util.concurrent.TimeUnit;
 import net.ladenthin.llama.ClaudeGenerated;
 import net.ladenthin.llama.LlamaModel;
+import net.ladenthin.llama.SleepWatcher;
 import net.ladenthin.llama.TestConstants;
 import net.ladenthin.llama.parameters.InferenceParameters;
 import net.ladenthin.llama.parameters.ModelParameters;
@@ -78,10 +79,12 @@ public class NativeServerAttachSleepIntegrationTest extends OpenAiServerTestSupp
         }
     }
 
-    private static int findFreePort() throws IOException {
-        try (ServerSocket socket = new ServerSocket(0)) {
-            return socket.getLocalPort();
-        }
+    /** Waits for the next sleep the model's log reports, then for the wake the next call causes. */
+    private static void awaitSleep(SleepWatcher watcher) throws InterruptedException {
+        int sleeps = watcher.sleeps();
+        assertTrue(
+                watcher.awaitSleeps(sleeps + 1, IDLE_WAIT_MILLIS * 5),
+                "the model never went to sleep after its idle window");
     }
 
     private void awaitHealthy(int port) throws Exception {
@@ -108,9 +111,14 @@ public class NativeServerAttachSleepIntegrationTest extends OpenAiServerTestSupp
     @Test
     @Timeout(value = 180, unit = TimeUnit.SECONDS)
     public void theModelSleepsAndWakesAfterTheAttachedServerClosed_andASecondServerAttaches() throws Exception {
-        int firstPort = findFreePort();
-        try (NativeServer first =
-                new NativeServer(model, "--host", "127.0.0.1", "--port", Integer.toString(firstPort)).start()) {
+        try (SleepWatcher watcher = new SleepWatcher()) {
+            sleepAndWakeAroundTwoServers(watcher);
+        }
+    }
+
+    private void sleepAndWakeAroundTwoServers(SleepWatcher watcher) throws Exception {
+        try (NativeServer first = new NativeServer(model, "--host", "127.0.0.1", "--port", "0").start()) {
+            int firstPort = BoundPort.of(first);
             awaitHealthy(firstPort);
             Response completion =
                     post(firstPort, "/completion", "{\"prompt\":\"Hello\",\"n_predict\":2,\"temperature\":0}", "");
@@ -119,13 +127,13 @@ public class NativeServerAttachSleepIntegrationTest extends OpenAiServerTestSupp
 
         // The model is idle now and crosses its threshold: the sleep transition runs every callback
         // the queue holds -- with the defect, the one the first server left behind.
-        Thread.sleep(IDLE_WAIT_MILLIS);
+        awaitSleep(watcher);
         String afterFirstSleep = model.complete(new InferenceParameters("Say hi.").withNPredict(2));
         assertNotNull(afterFirstSleep, "completion after the first sleep returned null");
+        assertTrue(watcher.wakes() >= 1, "the completion did not wake the sleeping model");
 
-        int secondPort = findFreePort();
-        try (NativeServer second =
-                new NativeServer(model, "--host", "127.0.0.1", "--port", Integer.toString(secondPort)).start()) {
+        try (NativeServer second = new NativeServer(model, "--host", "127.0.0.1", "--port", "0").start()) {
+            int secondPort = BoundPort.of(second);
             awaitHealthy(secondPort);
             Response props = get(secondPort, "/props", "");
             assertThat(props.body, props.code, is(200));
@@ -137,9 +145,10 @@ public class NativeServerAttachSleepIntegrationTest extends OpenAiServerTestSupp
         }
 
         // A second sleep after the second server closed: two dead callbacks before the fix.
-        Thread.sleep(IDLE_WAIT_MILLIS);
+        awaitSleep(watcher);
         String afterSecondSleep = model.complete(new InferenceParameters("And again.").withNPredict(2));
         assertNotNull(afterSecondSleep, "completion after the second sleep returned null");
+        assertTrue(watcher.wakes() >= 2, "the completion did not wake the model a second time");
         assertNotNull(model.getMetrics(), "getMetrics() must still be serviced after waking");
     }
 }

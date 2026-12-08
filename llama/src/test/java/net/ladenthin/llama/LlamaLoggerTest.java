@@ -5,14 +5,17 @@
 package net.ladenthin.llama;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasKey;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.not;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -21,6 +24,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -28,7 +32,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import net.ladenthin.llama.args.LogFormat;
 import net.ladenthin.llama.exception.LlamaException;
@@ -41,10 +47,12 @@ import org.junit.jupiter.api.io.TempDir;
 
 /**
  * Model-free guard for {@link LlamaModel#setLogger}: a logger set <em>before</em> a load keeps
- * receiving lines through the load. Every load runs llama.cpp's {@code common_init()}, which
+ * receiving lines through the load. Every load ran llama.cpp's {@code common_init()}, which
  * re-points {@code llama_log_set} at its own default callback, and until patches/0014 that silently
- * dropped a previously set Java logger. The logger is now a sink on {@code common_log}, behind that
- * default callback, so it sees both the server's own {@code srv …} lines and the llama/ggml lines.
+ * dropped a previously set Java logger. The logger is now a sink on {@code common_log}, behind the
+ * llama logger the engine installs (which forwards to that default callback; no load calls
+ * {@code common_init()} since TODO WN3), so it sees both the server's own {@code srv …} lines and the
+ * llama/ggml lines.
  * The load here is made to fail on purpose (a file that is not a GGUF), which needs no model, no GPU
  * and no network and still produces an INFO line from the server and an ERROR line from llama.
  * Skips cleanly when {@code libjllama} is not on the classpath (pure-Java checkout).
@@ -210,34 +218,85 @@ class LlamaLoggerTest {
     }
 
     /**
-     * The verbosity threshold is process-wide and applies before the sink: {@code -lv 1} hides the
-     * server's INFO line but keeps llama's ERROR line. It is set by <em>every</em> load, not only by
-     * one that passes {@code -lv}: {@code common_params_parse} ends with
-     * {@code common_log_set_verbosity_thold(params.verbosity)}, whose default is 3, so a load without
-     * the flag resets the threshold to llama.cpp's default. The last model loaded wins, whichever
-     * way it was loaded. (Written down because the opposite was assumed once, in a review.)
+     * A swap of the logger loses no line another thread logs meanwhile (TODO Lg2). setLogger detached the
+     * sink and attached the new one, each a pause of llama.cpp's log worker, which discards every line
+     * logged while it is paused, and between the two a line went to the console. One swap through a mark
+     * in the log queue now (patches/0081): every failed load's {@code srv … loading model '…'} line reaches
+     * one of the two loggers while a second thread swaps them as fast as it can.
      */
     @Test
-    void verbosityThresholdIsProcessWideAndEveryLoadSetsIt() throws IOException {
+    void aSwapOfTheLoggerLosesNoLineAnotherThreadLogs() throws Exception {
         assumeTrue(NativeLibraryPresence.onClasspath(), "libjllama not on classpath — skipping logger guard");
+        final int loads = 60;
+        Set<String> seen = Collections.synchronizedSet(new HashSet<>());
+        java.util.function.BiConsumer<LogLevel, String> collect = (level, text) -> {
+            int at = text.indexOf("jllama-swap-");
+            if (text.startsWith("srv ") && text.contains("loading model '") && at >= 0) {
+                seen.add(text.substring(at, text.indexOf(".gguf", at)));
+            }
+        };
+        java.util.function.BiConsumer<LogLevel, String> first = (level, text) -> collect.accept(level, text);
+        java.util.function.BiConsumer<LogLevel, String> second = (level, text) -> collect.accept(level, text);
+        AtomicBoolean loading = new AtomicBoolean(true);
+        AtomicInteger swaps = new AtomicInteger();
+        LlamaModel.setLogger(LogFormat.TEXT, first);
+        Thread swapper = new Thread(() -> {
+            while (loading.get()) {
+                LlamaModel.setLogger(LogFormat.TEXT, swaps.incrementAndGet() % 2 == 0 ? first : second);
+            }
+        });
+        swapper.start();
         try {
-            List<Line> errorsOnly = linesOfAFailedLoad(LogFormat.TEXT, new ModelParameters().setLogVerbosity(1));
-            assertThat("-lv 1 must drop the server's INFO line: " + errorsOnly, sawLoadingModel(errorsOnly), is(false));
-            assertThat(
-                    "-lv 1 must keep llama's ERROR line: " + errorsOnly,
-                    errorsOnly.stream().map(l -> l.level).collect(Collectors.toList()),
-                    hasItem(LogLevel.ERROR));
-
-            List<Line> reset = linesOfAFailedLoad(LogFormat.TEXT, new ModelParameters());
-            assertThat(
-                    "a load without -lv resets the threshold to llama.cpp's default (3), so the INFO line is back: "
-                            + reset,
-                    sawLoadingModel(reset),
-                    is(true));
+            for (int i = 0; i < loads; i++) {
+                Path file = tempDir.resolve("jllama-swap-" + i + ".gguf");
+                Files.write(file, "this is not a GGUF file".getBytes(StandardCharsets.UTF_8));
+                assertThrows(
+                        LlamaException.class,
+                        () -> new LlamaModel(new ModelParameters()
+                                        .setModel(file.toString())
+                                        .setDevices("none"))
+                                .close());
+            }
         } finally {
-            // Belt and braces for the other tests: leave the process at llama.cpp's default.
-            linesOfAFailedLoad(LogFormat.TEXT, new ModelParameters().setLogVerbosity(3));
+            loading.set(false);
+            swapper.join(Duration.ofMinutes(1).toMillis());
+            // removing the logger flushes every queued line to the previous one
+            LlamaModel.setLogger(LogFormat.TEXT, null);
         }
+        List<String> lost = new ArrayList<>();
+        for (int i = 0; i < loads; i++) {
+            if (!seen.contains("jllama-swap-" + i)) {
+                lost.add("jllama-swap-" + i);
+            }
+        }
+        assertThat("lines lost over " + swaps.get() + " swaps: " + lost, lost.isEmpty(), is(true));
+        assertThat(swaps.get(), greaterThan(1));
+    }
+
+    /**
+     * The verbosity threshold applies before the sink, to the lines of the load whose argv sets it: {@code -lv 1}
+     * hides the server's INFO line but keeps llama's ERROR line, and a load without the flag runs at llama.cpp's
+     * default (3), which shows the INFO line. The threshold is process-wide: a load that succeeds keeps the one it
+     * set ({@code common_params_parse} ends with {@code common_log_set_verbosity_thold(params.verbosity)}), a load
+     * that fails -- both loads here -- puts back the one it found (since 2026-12-08; the C++ suite's
+     * {@code CApiLogFile.AFailedLoadOrStartLeavesTheLogAsItWasAndColorsKeepItDisabled} holds that half, which needs a
+     * load that succeeds).
+     */
+    @Test
+    void verbosityThresholdFiltersTheLinesOfTheLoadThatSetsIt() throws IOException {
+        assumeTrue(NativeLibraryPresence.onClasspath(), "libjllama not on classpath — skipping logger guard");
+        List<Line> errorsOnly = linesOfAFailedLoad(LogFormat.TEXT, new ModelParameters().setLogVerbosity(1));
+        assertThat("-lv 1 must drop the server's INFO line: " + errorsOnly, sawLoadingModel(errorsOnly), is(false));
+        assertThat(
+                "-lv 1 must keep llama's ERROR line: " + errorsOnly,
+                errorsOnly.stream().map(l -> l.level).collect(Collectors.toList()),
+                hasItem(LogLevel.ERROR));
+
+        List<Line> defaults = linesOfAFailedLoad(LogFormat.TEXT, new ModelParameters());
+        assertThat(
+                "a load without -lv runs at llama.cpp's default (3), so the INFO line is there: " + defaults,
+                sawLoadingModel(defaults),
+                is(true));
     }
 
     /**
@@ -282,5 +341,49 @@ class LlamaLoggerTest {
         }
         System.out.println("[LlamaLoggerTest] " + atReturn + " lines delivered on " + deliveringThreads.size()
                 + " distinct Thread object(s)");
+    }
+
+    /**
+     * A logger runs on llama.cpp's log worker thread. Setting the logger from there waited for the very
+     * callback it ran in (the swap drains the callbacks in flight) and stopped the worker from itself,
+     * and a load from there logs into the queue that worker has to drain: the JVM hung, or ended at the
+     * next swap of the logger (std::terminate). Both are refused from a logger now.
+     */
+    @Test
+    void aLoggerThatSetsTheLoggerOrLoadsAModelIsRefusedAndTheLogGoesOn() throws Exception {
+        assumeTrue(NativeLibraryPresence.onClasspath(), "libjllama not on classpath — skipping logger guard");
+        Path file = notAGguf();
+        AtomicBoolean first = new AtomicBoolean(true);
+        AtomicReference<Throwable> fromSetLogger = new AtomicReference<>();
+        AtomicReference<Throwable> fromLoad = new AtomicReference<>();
+        assertTimeoutPreemptively(Duration.ofSeconds(60), () -> {
+            LlamaModel.setLogger(LogFormat.TEXT, (level, text) -> {
+                if (!first.getAndSet(false)) {
+                    return;
+                }
+                try {
+                    LlamaModel.setLogger(LogFormat.TEXT, null);
+                } catch (Throwable t) {
+                    fromSetLogger.set(t);
+                }
+                try {
+                    new LlamaModel(new ModelParameters()
+                                    .setModel(file.toString())
+                                    .setDevices("none"))
+                            .close();
+                } catch (Throwable t) {
+                    fromLoad.set(t);
+                }
+            });
+            failingLoad(new ModelParameters());
+            LlamaModel.setLogger(LogFormat.TEXT, null);
+            // the swap that ended the process when the logger had stopped the worker from itself
+            LlamaModel.setLogger(LogFormat.TEXT, (level, text) -> {});
+            LlamaModel.setLogger(LogFormat.TEXT, null);
+        });
+        assertThat(fromSetLogger.get(), instanceOf(LlamaException.class));
+        assertThat(fromSetLogger.get().getMessage(), containsString("cannot be called from a log callback"));
+        assertThat(fromLoad.get(), instanceOf(LlamaException.class));
+        assertThat(fromLoad.get().getMessage(), containsString("cannot be called from a log callback"));
     }
 }

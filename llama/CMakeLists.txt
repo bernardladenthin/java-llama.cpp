@@ -81,6 +81,24 @@ elseif(WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT GGML_SYCL AND NOT
         "SHELL:-Xlinker $<IF:$<CONFIG:Debug>,ucrtd.lib,ucrt.lib>")
 endif()
 
+# EXCEPTIONS THROUGH A C API on the MSVC front ends (cl.exe, clang-cl, icx). CMake's default flags carry /EHsc,
+# whose "c" lets the compiler assume that a function with C linkage never throws (clang-cl passes
+# -fexternc-nounwind). llama.cpp and ggml throw through their C API -- llama_opt_init when it cannot reserve the
+# training graph, a CPU graph compute std::bad_alloc for a work buffer it cannot allocate (patches/0051) -- and
+# under /EHsc a catch around such a call is dropped and the frames the exception passes may skip their cleanup: on
+# the Windows arm64 C++ job (clang-cl) the trainer's catch around llama_opt_init and a test's catch around
+# ggml_backend_graph_compute never ran (run 48060342205, the first run of those tests on Windows). /EHs keeps
+# synchronous exceptions without that assumption, for this project, ggml and llama.cpp. googletest's own targets
+# keep the -EHsc its internal_utils.cmake sets, and ggml-cuda's .cu host code the /EHsc of CMAKE_CUDA_FLAGS: neither
+# catches around a function with C linkage (jllama_test's own sources, whose catches do, get /EHs). Plain clang (the
+# GNU driver) passes no /EH and makes no such assumption.
+if(MSVC)
+    string(REPLACE "/EHsc" "/EHs" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+    if(NOT CMAKE_CXX_FLAGS MATCHES "/EH")
+        string(APPEND CMAKE_CXX_FLAGS " /EHs")
+    endif()
+endif()
+
 include(FetchContent)
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -254,7 +272,11 @@ set(LLAMA_BUILD_COMMON ON)
 # distro's libgomp -- right for a zip onto a developer's distro, wrong for a Maven dependency landing
 # in someone else's container. s390x already passed -DGGML_OPENMP=OFF from its job for a different
 # reason (cross-libgomp), and the Windows jobs pass it because it measured 1.9x/2.7x FASTER there.
-if(OS_NAME MATCHES "^Linux" AND NOT OS_NAME MATCHES "Android" AND NOT ANDROID_ABI)
+# OS_NAME is the CI's -DOS_NAME here; a configure without it (the local recipe, a consumer's source build)
+# computes it from OSInfo further down, after this point, and kept OpenMP ON on Linux (TODO CM1): the
+# system the compiler targets says the same.
+if((OS_NAME MATCHES "^Linux" OR (NOT DEFINED OS_NAME AND CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+   AND NOT OS_NAME MATCHES "Android" AND NOT ANDROID_ABI AND NOT ANDROID)
     set(GGML_OPENMP OFF CACHE BOOL
         "Linux: no libgomp.so.1 dependency -- slim and distroless images do not have it, and it costs nothing measurable"
         FORCE)
@@ -300,6 +322,14 @@ endif()
 #   - MSVC's /arch:AVX512 applies to the entire TU — no per-function gating.
 #   - Frequency throttling and power draw make it a net loss for bursty work.
 set(GGML_NATIVE  OFF CACHE BOOL "" FORCE)
+# A Metal build always embeds its shaders. The natives jar carries the library alone, and a build with
+# GGML_METAL_EMBED_LIBRARY=OFF looks for a compiled default.metallib or its kernels/*.metal sources at
+# run time (the bundle of the library, GGML_METAL_PATH_RESOURCES) -- files no jar ships and LlamaLoader
+# does not extract. Upstream's deprecated LLAMA_METAL_EMBED_LIBRARY reaches ggml only where llama.cpp
+# adds ggml itself (the static build), and only as ON; this is what holds in every build.
+if(APPLE)
+    set(GGML_METAL_EMBED_LIBRARY ON CACHE BOOL "" FORCE)
+endif()
 if(NOT JLLAMA_BACKEND_DL)
 set(GGML_SSE42   ON  CACHE BOOL "" FORCE)
 set(GGML_AVX     ON  CACHE BOOL "" FORCE)
@@ -366,8 +396,8 @@ endif()
 # hash, every other consumer keeps the number, and the pin check after FetchContent_MakeAvailable
 # asserts that the fetched commit's count IS the number. Clear it once the tag exists;
 # `llama-next-version.sh` says when, and `llama-next-version.sh --resolve b<nnnn>` prints the hash.
-set(JLLAMA_GIT_TAG    b13019)
-set(JLLAMA_GIT_COMMIT "7f6ead10de4fdc3ddd5028db4de6d1dd3d8694b2")   # the commit the number b13019 names (the commit stays the pin)
+set(JLLAMA_GIT_TAG    b13085)
+set(JLLAMA_GIT_COMMIT "aa16847d7c49c1094d076dc8e1cdd2413b485a98")   # the commit the number b13085 names (the commit stays the pin)
 if(NOT JLLAMA_GIT_TAG MATCHES "^b[0-9]+$")
     message(FATAL_ERROR "JLLAMA_GIT_TAG must be a llama.cpp release number b<nnnn>, got '${JLLAMA_GIT_TAG}'")
 endif()
@@ -410,6 +440,12 @@ FetchContent_Declare(
 		-P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/apply-llama-patches.cmake
 	${JLLAMA_LLAMA_SOURCE_SUBDIR}
 )
+# A patch edited, added or removed reconfigures the build directory (TODO CM2; before, the build went on with
+# the tree patched as it was, and only a later reconfigure stopped at the applier): the reconfigure runs the
+# applier, which puts a tree it patched back to its commit and applies the current set.
+file(GLOB _jllama_patch_files CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/patches/*.patch"
+     "${CMAKE_CURRENT_SOURCE_DIR}/patches/*.diff")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_jllama_patch_files})
 # The commit of an ARCHIVED llama.cpp source tree: the release asset
 # llama.cpp-b<nnnn>-jllama-<version>-src.tar.gz (publish.yml, archive-llama-source) is the patched
 # checkout with its .git removed, so git cannot answer for it -- but the applier's stamp it carries
@@ -587,6 +623,13 @@ if(JLLAMA_BACKEND_DL)
         set(_jllama_dl_ok ON)
         set(_jllama_all_variants ON)
     elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "s390x")
+        # GGML_VXE adds VXE2 to every variant, the scalar z13 one of patches/0023 included, which then
+        # scores 0 without VXE2 and leaves a z13/z14 without a CPU backend (TODO G5)
+        if(GGML_VXE)
+            message(FATAL_ERROR "GGML_VXE adds VXE2 to every IBM Z CPU variant, the z13 baseline included, so a "
+                                "z13 or z14 would load no CPU backend: build the s390x variants without it (the "
+                                "z15 and z16 modules carry VXE2 through their own -march)")
+        endif()
         set(_jllama_dl_ok ON)
         set(_jllama_all_variants ON)
     elseif(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
@@ -645,6 +688,14 @@ if(JLLAMA_BACKEND_DL)
     # docs/handover/local-agent-report-b11538-windows.md, finding B): ggml's own default is OFF, llama.cpp turns it ON for itself.
     set(GGML_LLAMAFILE_DEFAULT   ON)
     set(GGML_CUDA_GRAPHS_DEFAULT ON)
+    # The same holds for the compile options llama.cpp's root sets for every directory below it: under MSVC
+    # (cl.exe, clang-cl) /utf-8 and /bigobj. ggml sets them itself for ggml-base, ggml and the CPU modules
+    # only, so a GPU module compiled by cl.exe read its sources in the code page -- the em dash in
+    # ggml-opencl.cpp's log strings became 0x97 (TODO CM13; read, not measured: no Windows here).
+    if(MSVC)
+        add_compile_options("$<$<COMPILE_LANGUAGE:C>:/utf-8>" "$<$<COMPILE_LANGUAGE:CXX>:/utf-8>"
+                            "$<$<COMPILE_LANGUAGE:C>:/bigobj>" "$<$<COMPILE_LANGUAGE:CXX>:/bigobj>")
+    endif()
     add_subdirectory(${llama.cpp_SOURCE_DIR}/ggml ${llama.cpp_BINARY_DIR}/ggml)
     set(BUILD_SHARED_LIBS OFF)
     # Unversioned: LlamaLoader extracts plain files, not the libggml.so -> .so.0 -> .so.0.x.y
@@ -703,7 +754,9 @@ if(JLLAMA_BACKEND_DL)
             set(LLAMA_BUILD_COMMIT "unknown")
             message(WARNING "llama-common build info: git could not answer in ${llama.cpp_SOURCE_DIR}; using ${JLLAMA_GIT_TAG}-unknown")
         endif()
-        set(BUILD_COMPILER "${CMAKE_C_COMPILER_ID} ${CMAKE_C_COMPILER_VERSION}")
+        # upstream names the C compiler; C is enabled in ggml's directory, not in this one, where its id is
+        # empty -- the C++ compiler is the same toolchain here
+        set(BUILD_COMPILER "${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
         if(CMAKE_VS_PLATFORM_NAME)
             set(BUILD_TARGET ${CMAKE_VS_PLATFORM_NAME})
         else()
@@ -719,6 +772,13 @@ if(JLLAMA_BACKEND_DL)
         # added here, before common/, which links it.
         add_subdirectory(${llama.cpp_SOURCE_DIR}/vendor/cpp-httplib ${llama.cpp_BINARY_DIR}/vendor/cpp-httplib)
         add_subdirectory(${llama.cpp_SOURCE_DIR}/common ${llama.cpp_BINARY_DIR}/common)
+        # common/ wrote the values above into build-info.cpp, which common_init() logs ("build ... with
+        # <compiler> for <target>"): an empty compiler there read "with   for" in every modular jar (TODO CM8)
+        file(READ "${llama.cpp_BINARY_DIR}/common/build-info.cpp" _jllama_build_info_cpp)
+        if(NOT _jllama_build_info_cpp MATCHES "LLAMA_COMPILER = \"[^ \"][^\"]*\"")
+            string(REGEX MATCH "LLAMA_COMPILER = [^;]*" _jllama_compiler_line "${_jllama_build_info_cpp}")
+            message(FATAL_ERROR "llama-common build info: ${_jllama_compiler_line} names no compiler")
+        endif()
         foreach(t llama-common cpp-httplib)
             get_target_property(_jllama_t_type ${t} TYPE)
             if(NOT _jllama_t_type STREQUAL "STATIC_LIBRARY")
@@ -1193,7 +1253,19 @@ target_link_libraries(jllama PRIVATE llama-common mtmd llama cpp-httplib)
 # static platforms get a jllama-files.txt for that one entry; without the list the merge step would
 # derive the header into jllama-extras.txt and LlamaLoader would System.load a header).
 target_compile_definitions(jllama PRIVATE JLLAMA_BUILD JLLAMA_VERSION_STRING="${JLLAMA_VERSION_RESOLVED}")
-file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/jllama_api.h DESTINATION ${JLLAMA_DIR})
+# jllama_build_record(): the record of jllama-build.txt (cmake/jllama-build-info.cmake) compiled into the library,
+# in a translation unit of its own, since the commit in it changes with every commit (TODO A12)
+string(REPLACE "\\" "\\\\" _jllama_build_record "${JLLAMA_BUILD_RECORD}")
+string(REPLACE "\"" "\\\"" _jllama_build_record "${_jllama_build_record}")
+string(REPLACE "\n" "\\n" _jllama_build_record "${_jllama_build_record}")
+file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/generated/jllama_build_record.h
+     CONTENT "// generated by llama/CMakeLists.txt from cmake/jllama-build-info.cmake\n#define JLLAMA_BUILD_RECORD \"@_jllama_build_record@\"\n"
+     @ONLY)
+target_sources(jllama PRIVATE src/main/cpp/jllama_build_record.cpp)
+target_include_directories(jllama PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
+# configure_file, not file(COPY): it makes the header a configure dependency, so an edit reaches the natives
+# directory with the next build (file(COPY) copied it once and left the stale copy, TODO CM12)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/jllama_api.h ${JLLAMA_DIR}/jllama_api.h COPYONLY)
 target_compile_features(jllama PRIVATE cxx_std_11)
 
 target_compile_definitions(jllama PRIVATE
@@ -1268,14 +1340,11 @@ if(JLLAMA_BACKEND_DL)
     endif()
     # $ORIGIN only: the default build run path would also carry this machine's absolute build path.
     # (VERSION/SOVERSION of ggml and ggml-base are cleared where ggml is added, see there.)
-    # The two shared upstream libraries of layer A (llama, mtmd; absent in a module-only build) ride
+    # The two shared upstream libraries of layer A (llama, mtmd; a module-only build returned above) ride
     # with the ggml set: same directory, same $ORIGIN, same list files. On Windows they are imports
     # of jllama.dll like ggml.dll, so they go into jllama-extras.txt (preloaded by full path, in
     # dependency order) rather than jllama-files.txt.
-    set(JLLAMA_UPSTREAM_SHARED)
-    if(NOT JLLAMA_MODULE_ONLY)
-        set(JLLAMA_UPSTREAM_SHARED llama mtmd)
-    endif()
+    set(JLLAMA_UPSTREAM_SHARED llama mtmd)
     set_target_properties(jllama ${JLLAMA_UPSTREAM_SHARED} ${JLLAMA_GGML_TARGETS} PROPERTIES BUILD_WITH_INSTALL_RPATH TRUE INSTALL_RPATH "$ORIGIN")
     set(JLLAMA_FILES_CONTENT "# Written by llama/CMakeLists.txt (JLLAMA_BACKEND_DL): extracted, not loaded\njllama_api.h\n")
     if(OS_NAME STREQUAL "Windows")
@@ -1329,13 +1398,8 @@ if(JLLAMA_BACKEND_DL)
         # directory or PATH, and every model-backed test fails on the load.
         # Dependency order, which is also the alphabetical order the merge script writes:
         # ggml-base.dll < ggml.dll < llama.dll (imports both) < mtmd.dll (imports llama and ggml).
-        if(JLLAMA_MODULE_ONLY)
-            file(GENERATE OUTPUT ${JLLAMA_DIR}/jllama-extras.txt
-                 CONTENT "$<TARGET_FILE_NAME:ggml-base>\n$<TARGET_FILE_NAME:ggml>\n" NEWLINE_STYLE LF)
-        else()
-            file(GENERATE OUTPUT ${JLLAMA_DIR}/jllama-extras.txt
-                 CONTENT "$<TARGET_FILE_NAME:ggml-base>\n$<TARGET_FILE_NAME:ggml>\n$<TARGET_FILE_NAME:llama>\n$<TARGET_FILE_NAME:mtmd>\n" NEWLINE_STYLE LF)
-        endif()
+        file(GENERATE OUTPUT ${JLLAMA_DIR}/jllama-extras.txt
+             CONTENT "$<TARGET_FILE_NAME:ggml-base>\n$<TARGET_FILE_NAME:ggml>\n$<TARGET_FILE_NAME:llama>\n$<TARGET_FILE_NAME:mtmd>\n" NEWLINE_STYLE LF)
     endif()
     message(STATUS "ggml modules: ${JLLAMA_GGML_TARGETS}")
     # Android: the modules are not next to the library as files -- an app's native libraries stay
@@ -1361,12 +1425,9 @@ if(JLLAMA_BACKEND_DL)
              NEWLINE_STYLE LF)
         target_include_directories(jllama PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
         target_compile_definitions(jllama PRIVATE JLLAMA_MODULES_BY_SONAME)
+        # backend_modules.cpp writes what the module loading decided to logcat (liblog, a system library).
+        target_link_libraries(jllama PRIVATE log)
     endif()
-endif()
-
-if (LLAMA_METAL AND NOT LLAMA_METAL_EMBED_LIBRARY)
-    # copy ggml-common.h and ggml-metal.metal to bin directory
-    configure_file(${llama.cpp_SOURCE_DIR}/ggml-metal.metal ${JLLAMA_DIR}/ggml-metal.metal COPYONLY)
 endif()
 
 #################### C++ unit tests ####################
@@ -1374,9 +1435,9 @@ endif()
 # The plain-C consumer of both layers: a modular build (JLLAMA_BACKEND_DL, not module-only) builds
 # src/test/c/test_c_abi.c against the shared llama and ggml-base libraries it just put next to
 # libjllama (layer A) and against libjllama itself (layer B: jllama_api.h must compile as C and the
-# jllama_* symbols must be exported) and registers it as the ctest `c_abi` -- the first and only test of the modular build
-# jobs, which refuse BUILD_TESTING (jllama_test needs the CPU backend statically). build.sh and
-# build.bat run `ctest -R c_abi` right after the build. Off when cross-compiling, with one exception:
+# jllama_* symbols must be exported) and registers it as the ctests `c_abi` and `c_abi_implicit` --
+# the only tests of the modular build jobs, which refuse BUILD_TESTING (jllama_test needs the CPU
+# backend statically). build.sh and build.bat run them right after the build. Off when cross-compiling, with one exception:
 # s390x runs it through the emulator of its own toolchain (s390x-toolchain.cmake, qemu with the
 # sysroot as loader prefix), which also makes ggml score the IBM Z variants against qemu's CPU
 # model. "Has an emulator" is not the test: the dockcross Android images set
@@ -1447,14 +1508,22 @@ endif()
 
 # BUILD_TESTING is declared at the top of this file, before any subproject (see there).
 if(BUILD_TESTING)
+    # The archive extracts with the time of extraction as every mtime (CMake's default since 3.24).
+    if(POLICY CMP0135)
+        cmake_policy(SET CMP0135 NEW)
+    endif()
     FetchContent_Declare(
         googletest
-        GIT_REPOSITORY https://github.com/google/googletest.git
         # No constraint behind this exact version — GoogleTest is only used by this repo's own
         # C++ unit tests (jllama_test), not by the shipped library and not tied to llama.cpp.
         # It is just "latest stable at the time"; bump it from time to time (see CLAUDE.md).
-        # Pinned by commit, not by the tag name it stands for (v1.18.0): tags move, commits do not.
-        GIT_TAG        063de7e9578f82b369302001269680b4b1553359 # v1.18.0
+        # The release archive of v1.18.0, pinned by its SHA-256: its tree is that of commit
+        # 063de7e9578f82b369302001269680b4b1553359. Not a git clone since 2026-12-05: on the macOS
+        # runners the clone of github.com/google/googletest failed in two runs in a row ("could not
+        # read Username for 'https://github.com'", three attempts each) while llama.cpp cloned fine in
+        # the same configure; a download names no git credentials, and the hash pins the content.
+        URL      https://github.com/google/googletest/releases/download/v1.18.0/googletest-1.18.0.tar.gz
+        URL_HASH SHA256=6e3191c1455468b3fc35a417fb565c1c5071aee1b7e7f85e30cf48a98d37d8b5
     )
     # Keep GTest on the same CRT as the rest of the project.
     # OFF means GTest respects CMAKE_MSVC_RUNTIME_LIBRARY (static /MT here).
@@ -1512,6 +1581,7 @@ if(BUILD_TESTING)
             --cache-type-k=${_jllama_args}/CacheType.java
             --cache-type-v=${_jllama_args}/CacheType.java
             --flash-attn=${_jllama_args}/FlashAttn.java
+            --reasoning=${_jllama_args}/Reasoning.java
             --split-mode=${_jllama_args}/GpuSplitMode.java
             --lazy-mode=${_jllama_args}/LazyMode.java
             --load-mode=${_jllama_args}/LoadMode.java
@@ -1522,6 +1592,8 @@ if(BUILD_TESTING)
             --rope-scaling=${_jllama_args}/RopeScalingType.java
             --samplers=${_jllama_args}/Sampler.java
             --spec-draft-sampling=${_jllama_args}/DraftSampling.java
+            --spec-draft-type-k=${_jllama_args}/CacheType.java
+            --spec-draft-type-v=${_jllama_args}/CacheType.java
             --spec-type=${_jllama_args}/SpecType.java
         ARRAY_PREFIX     JLLAMA_JAVA_ENUM
         INT_ENUM         ${_jllama_args}/QuantizationType.java
@@ -1533,6 +1605,7 @@ if(BUILD_TESTING)
         src/test/cpp/test_c_api.cpp
         src/main/cpp/jllama_engine.cpp
         src/main/cpp/jllama_api.cpp
+        src/main/cpp/jllama_build_record.cpp
         src/main/cpp/backend_modules.cpp
         # The engines behind the C API's TTS and trainer functions (test_c_api.cpp drives them).
         src/main/cpp/tts_engine.cpp
@@ -1549,6 +1622,7 @@ if(BUILD_TESTING)
         src/test/cpp/test_prefetch.cpp
         src/test/cpp/test_kolibri1.cpp
         src/test/cpp/test_gemma4.cpp
+        src/test/cpp/test_deepseek2.cpp
         src/test/cpp/test_model_flags.cpp
         src/test/cpp/test_wire_contracts.cpp
         src/test/cpp/test_rpc.cpp
@@ -1558,6 +1632,8 @@ if(BUILD_TESTING)
         src/test/cpp/test_engine_tuning.cpp
         src/test/cpp/test_moe_repack.cpp
         src/test/cpp/test_scaled_matmul.cpp
+        src/test/cpp/test_wkv7.cpp
+        src/test/cpp/test_flash_attn.cpp
         ${llama.cpp_SOURCE_DIR}/tools/server/server-common.cpp
         ${llama.cpp_SOURCE_DIR}/tools/server/server-chat.cpp
         ${llama.cpp_SOURCE_DIR}/tools/server/server-context.cpp
@@ -1610,6 +1686,17 @@ if(BUILD_TESTING)
         )
         target_include_directories(jllama_test PRIVATE ${CMAKE_SOURCE_DIR}/src/main/cpp/webui_stub)
         target_compile_definitions(jllama_test PRIVATE JLLAMA_HAS_NATIVE_SERVER)
+        # A llama-server over the C API (src/test/c/jllama_server_main.c), linked against the shipped jllama:
+        # the worker program of the router tests whose roles run in a process of their own. Not on Windows,
+        # where the program would not find jllama.dll next to it.
+        if(NOT WIN32)
+            enable_language(C)
+            add_executable(jllama_server_main src/test/c/jllama_server_main.c)
+            target_link_libraries(jllama_server_main PRIVATE jllama)
+            target_include_directories(jllama_server_main PRIVATE src/main/cpp)
+            add_dependencies(jllama_test jllama_server_main)
+            target_compile_definitions(jllama_test PRIVATE JLLAMA_SERVER_MAIN="$<TARGET_FILE:jllama_server_main>")
+        endif()
         if(MSVC)
             target_compile_options(jllama_test PRIVATE /utf-8)
         endif()
@@ -1635,6 +1722,10 @@ if(BUILD_TESTING)
         # upstream's chat templates (models/templates), which test_utils.cpp reads where a parser is chosen by
         # a template too long to copy
         JLLAMA_LLAMA_CPP_SOURCE_DIR="${llama.cpp_SOURCE_DIR}"
+        # the jllama-build.txt jllama_build_record() is compiled from (CApiStatic)
+        JLLAMA_BUILD_FILE="${JLLAMA_DIR}/jllama-build.txt"
+        # the test sources, which CApiNonAsciiPaths scans for a directory taken from the environment
+        JLLAMA_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/src/test"
     )
 
     # gtest_discover_tests runs the freshly built jllama_test executable at build
@@ -1647,4 +1738,11 @@ if(BUILD_TESTING)
     # well under the default. Raise the budget so 32-bit discovery is not flaky;
     # this is a maximum, so fast platforms still return immediately.
     gtest_discover_tests(jllama_test DISCOVERY_TIMEOUT 120)
+
+    # The configure-time checks of cmake/ over trees the test writes, each with the outcome it must have: a
+    # check that passes a tree it should refuse guards nothing (src/test/cmake/test-configure-checks.cmake).
+    add_test(NAME configure_checks
+             COMMAND "${CMAKE_COMMAND}" "-DCHECKS=${CMAKE_CURRENT_SOURCE_DIR}/cmake"
+                     "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/configure-checks"
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/src/test/cmake/test-configure-checks.cmake")
 endif()

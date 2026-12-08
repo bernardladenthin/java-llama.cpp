@@ -70,6 +70,25 @@ class LangChain4jMappingTest {
     }
 
     @Test
+    void aToolResultNamesItsToolAndAUserTurnItsSpeaker() {
+        // ToolExecutionResultMessage.toolName() and UserMessage.name() reach the request as the
+        // message's name, which upstream hands to the template (TODO K12)
+        ChatRequest request = ChatRequest.builder()
+                .messages(
+                        UserMessage.from("alice", "hi"),
+                        UserMessage.from("plain"),
+                        ToolExecutionResultMessage.from("call_1", "search", "42"))
+                .build();
+
+        List<ChatMessage> messages = LangChain4jMapping.toJllamaRequest(request).getMessages();
+
+        assertThat(messages.get(0).getName().orElse(null), is("alice"));
+        assertThat(messages.get(1).getName().isPresent(), is(false));
+        assertThat(messages.get(2).getName().orElse(null), is("search"));
+        assertThat(messages.get(2).getToolCallId().orElse(null), is("call_1"));
+    }
+
+    @Test
     void flattensMultiTextUserMessageToText() {
         ChatRequest request =
                 ChatRequest.builder()
@@ -302,6 +321,39 @@ class LangChain4jMappingTest {
     }
 
     @Test
+    void aToolResultWithAnImageOrSeveralTextPartsKeepsEveryPart() {
+        // ToolExecutionResultMessage.text() throws for anything but a single text (TODO K2): a tool that
+        // returns a screenshot, or its text in several parts, failed the whole request
+        ToolExecutionResultMessage withImage = ToolExecutionResultMessage.builder()
+                .id("call_8")
+                .toolName("screenshot")
+                .contents(TextContent.from("the screen:"), ImageContent.from("iVBORw0KGgo=", "image/png"))
+                .build();
+        ToolExecutionResultMessage twoTexts = ToolExecutionResultMessage.builder()
+                .id("call_9")
+                .toolName("lines")
+                .contents(TextContent.from("first"), TextContent.from("second"))
+                .build();
+        ChatRequest request = ChatRequest.builder()
+                .messages(UserMessage.from("look"), withImage, twoTexts)
+                .build();
+
+        List<ChatMessage> messages = LangChain4jMapping.toJllamaRequest(request).getMessages();
+
+        ChatMessage image = messages.get(1);
+        assertThat(image.getRole(), is("tool"));
+        assertThat(image.getToolCallId().orElse(""), is("call_8"));
+        List<ContentPart> parts = image.getParts().orElseThrow(AssertionError::new);
+        assertThat(parts.size(), is(2));
+        assertThat(parts.get(0).getText(), is("the screen:"));
+        assertThat(parts.get(1).getImageUrl(), is("data:image/png;base64,iVBORw0KGgo="));
+        ChatMessage text = messages.get(2);
+        assertThat(text.getToolCallId().orElse(""), is("call_9"));
+        assertThat(text.getContent(), containsString("first"));
+        assertThat(text.getContent(), containsString("second"));
+    }
+
+    @Test
     void blockingResponseCarriesTheThinkingLikeTheStreamedOne() {
         // The streamed final response sets AiMessage.thinking() from reasoning_content; the blocking
         // one must carry the same reasoning, which the native answer holds in the raw JSON.
@@ -467,5 +519,35 @@ class LangChain4jMappingTest {
                 IllegalArgumentException.class,
                 () -> LangChain4jMapping.toContentPart(
                         VideoContent.from(Video.builder().mimeType("video/mp4").build())));
+    }
+
+    /**
+     * An assistant turn's thinking goes back with the turn ({@code reasoning_content}), with and without
+     * tool calls, so a template that renders an earlier thought renders the prompt the model saw (TODO
+     * K12, through the core's ChatMessage reasoning of TODO Jc4).
+     */
+    @Test
+    void anAssistantTurnsThinkingGoesBackWithTheTurn() {
+        ChatRequest request = ChatRequest.builder()
+                .messages(
+                        UserMessage.from("Hi"),
+                        AiMessage.builder().text("Hello").thinking("greet back").build(),
+                        AiMessage.builder()
+                                .thinking("look it up")
+                                .toolExecutionRequests(List.of(ToolExecutionRequest.builder()
+                                        .id("c1")
+                                        .name("get")
+                                        .arguments("{}")
+                                        .build()))
+                                .build(),
+                        AiMessage.from("plain"))
+                .build();
+
+        List<ChatMessage> messages = LangChain4jMapping.toJllamaRequest(request).getMessages();
+
+        assertThat(messages.get(1).getReasoningContent().orElse(null), is("greet back"));
+        assertThat(messages.get(2).getReasoningContent().orElse(null), is("look it up"));
+        assertThat(messages.get(2).getToolCalls().size(), is(1));
+        assertThat(messages.get(3).getReasoningContent().isPresent(), is(false));
     }
 }

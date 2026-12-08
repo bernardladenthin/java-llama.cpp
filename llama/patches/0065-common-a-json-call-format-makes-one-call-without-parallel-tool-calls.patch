@@ -1,0 +1,32 @@
+common : a JSON call format makes one call without parallel_tool_calls
+
+The automatic parser builds the grammar of a JSON tool call between per-call tags (no section around the
+calls: Hermes 2 Pro, Qwen2.5 and every template of that shape) as one_or_more of the tagged call, whatever
+parallel_tool_calls says, while llama.cpp's own documentation (docs/function-calling.md) has parallel calls
+off unless a request turns them on. Measured with Qwen2.5-1.5B-Instruct, tool_choice "required" over two
+tools and parallel_tool_calls false: the answer called both tools. Without parallel calls the grammar now
+admits one tagged call; the sections of the other branch (standard_json_tools) already honour the flag.
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiChatTokens.AJsonCallFormatMakesOneCallWithoutParallelToolCalls
+(a Hermes-style template, a logit bias on "<" that makes the random model open another call wherever the
+grammar lets it: one call without parallel calls -- two without the patch --, more than one with them).
+
+Drop-check on every bump: read build_tool_parser_json_native() in common/chat-auto-parser-generator.cpp --
+once the per-call branch repeats the call only with parallel_tool_calls, drop the patch.
+
+diff --git a/common/chat-auto-parser-generator.cpp b/common/chat-auto-parser-generator.cpp
+--- a/common/chat-auto-parser-generator.cpp
++++ b/common/chat-auto-parser-generator.cpp
+@@ -226,7 +226,11 @@ common_peg_parser analyze_tools::build_tool_parser_json_native(parser_build_cont
+             format.per_call_start, format.per_call_end, inputs.tools, inputs.parallel_tool_calls,
+             inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED, name_field, args_field, format.tools_array_wrapped,
+             format.fun_name_is_key, format.id_field, format.gen_id_field, format.parameter_order, format.openai_wrapper_trigger, inputs.tool_choice);
+-        tools_parser = p.trigger_rule("tool-calls", p.one_or_more(single_tool_parser + p.space()));
++        // jllama: one call between the per-call tags unless parallel calls are on; one_or_more admitted a
++        // second call also with parallel_tool_calls false, which turns parallel calls off
++        tools_parser = p.trigger_rule("tool-calls", inputs.parallel_tool_calls ?
++                                                        p.one_or_more(single_tool_parser + p.space()) :
++                                                        single_tool_parser + p.space());
+     } else {
+         tools_parser = p.standard_json_tools(
+             format.section_start, format.section_end, inputs.tools, inputs.parallel_tool_calls,

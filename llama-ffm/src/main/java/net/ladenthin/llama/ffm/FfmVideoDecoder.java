@@ -33,8 +33,9 @@ import net.ladenthin.llama.callback.VideoStream;
  * net.ladenthin.llama.callback.LoadProgressCallback, VideoDecoder)}: the core's {@link VideoDecoder} behind
  * upcall stubs, what {@code jllama.cpp}'s {@code jni_video_*} functions are for {@code LlamaModel}.
  *
- * <p>llama.cpp calls the functions on a thread of its own (the server reads a request's media there),
- * so the stubs live in a shared arena, and the open streams are kept in a table: the state pointer
+ * <p>llama.cpp calls the functions on the thread that made the request (it reads a request's media there,
+ * {@code patches/0094}) -- or, for an attached server, on its HTTP thread -- so the stubs live in a shared
+ * arena, and the open streams are kept in a table: the state pointer
  * llama.cpp hands back is a key into it, never a Java object. Nothing may cross an upcall boundary --
  * an exception there ends the JVM -- so every bridge method catches everything and answers the
  * failure value instead, which refuses the request. {@code read_audio} is not offered: the core's
@@ -51,8 +52,9 @@ final class FfmVideoDecoder implements AutoCloseable {
             JAVA_INT.withName("n_frames"),
             JAVA_FLOAT.withName("duration"));
 
-    /** {@code jllama_video_decoder}: six function pointers and the user data. */
+    /** {@code jllama_video_decoder}: its own size, six function pointers and the user data. */
     static final StructLayout DECODER = MemoryLayout.structLayout(
+            JAVA_LONG.withName("struct_size"),
             ADDRESS.withName("open"),
             ADDRESS.withName("start"),
             ADDRESS.withName("read_frame"),
@@ -89,6 +91,7 @@ final class FfmVideoDecoder implements AutoCloseable {
         if (struct.equals(MemorySegment.NULL)) {
             Linker linker = Linker.nativeLinker();
             MemorySegment segment = arena.allocate(DECODER);
+            segment.set(JAVA_LONG, DECODER.byteOffset(path("struct_size")), DECODER.byteSize());
             // user_data and path are dropped: the struct's user_data is null, and path is null today (the
             // bytes come in data), see jllama_api.h
             segment.set(ADDRESS, DECODER.byteOffset(path("open")), linker.upcallStub(target("onOpen",
@@ -174,16 +177,22 @@ final class FfmVideoDecoder implements AutoCloseable {
         }
     }
 
-    /** The upcall target of {@code read_frame}: the frame memory as a direct buffer, or null to skip. */
+    /**
+     * The upcall target of {@code read_frame}: the frame memory as a direct buffer, or null to skip. The
+     * buffer is llama.cpp's, valid for this call only: it is bound to an arena closed when the call
+     * returns, so a stream that keeps it gets an {@link IllegalStateException} instead of writing into
+     * memory it no longer owns (TODO F8). Shared, so that the stream may fill it from another thread
+     * during the call, as a JNI direct buffer allows.
+     */
     boolean onReadFrame(MemorySegment state, MemorySegment rgb, int width, int height) {
-        try {
+        try (Arena call = Arena.ofShared()) {
             VideoStream stream = streams.get(state.address());
             if (stream == null) {
                 return false;
             }
             ByteBuffer buffer = rgb.equals(MemorySegment.NULL)
                     ? null
-                    : rgb.reinterpret(3L * Integer.toUnsignedLong(width) * Integer.toUnsignedLong(height))
+                    : rgb.reinterpret(3L * Integer.toUnsignedLong(width) * Integer.toUnsignedLong(height), call, null)
                             .asByteBuffer();
             return stream.readFrame(buffer, width, height);
         } catch (Throwable e) {

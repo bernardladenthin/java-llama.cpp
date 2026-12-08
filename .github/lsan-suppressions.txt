@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: 2026 Bernard Ladenthin <bernard.ladenthin@gmail.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# LeakSanitizer suppressions of the test-cpp-linux-x86_64-asan job (TODO ME4). Each entry is a
+# process-lifetime cache by design, which LSan reports because its owner is a function-local static
+# whose destructor runs at exit and leaves what it points to; none of them grows while the process
+# runs. Anything else LSan reports fails the job.
+#
+# ggml-rpc: the registrations of ggml_backend_rpc_add_server (reg_map) and the buffer types of
+# ggml_backend_rpc_buffer_type (buft_map); ggml's backend registry has no unregister, so an RPC
+# server's registration lives as long as the process (see "RPC backend" in CLAUDE.md). Anchored: a pattern
+# matches a substring of any frame's function, and ggml_backend_rpc_buffer_type alone also matched
+# ggml_backend_rpc_buffer_type_alloc_buffer -- an RPC buffer a test or the library failed to free.
+leak:^ggml_backend_rpc_add_server$
+leak:^ggml_backend_rpc_buffer_type$

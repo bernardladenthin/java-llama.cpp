@@ -179,9 +179,11 @@ public class ChatResponseParser {
                 String role = msg.path("role").asText("assistant");
                 String content = msg.path("content").asText("");
                 List<ToolCall> toolCalls = parseToolCalls(msg.path("tool_calls"));
-                ChatMessage message = toolCalls.isEmpty()
-                        ? new ChatMessage(role, content)
-                        : ChatMessage.assistantToolCalls(content, toolCalls);
+                ChatMessage message = (toolCalls.isEmpty()
+                                ? new ChatMessage(role, content)
+                                : ChatMessage.assistantToolCalls(content, toolCalls))
+                        // the thought goes back with the turn when the caller appends it to the history
+                        .withReasoningContent(msg.path("reasoning_content").asText(""));
                 String finishReason = c.path("finish_reason").asText("");
                 out.add(new ChatChoice(index, message, finishReason));
             }

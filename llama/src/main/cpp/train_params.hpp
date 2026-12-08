@@ -127,6 +127,10 @@ namespace jllama_train {
     return {};
 }
 
+// An automatic context (n_ctx 0) above this many tokens is named in a warning before the trainer loads the
+// model: the whole context is one micro-batch, and its memory grows with its square (TODO DL8).
+inline constexpr int AUTOMATIC_CONTEXT_WARNING_TOKENS = 4096;
+
 // The largest n_ctx padded_training_context rounds up without leaving an int (2147483392); a larger one
 // overflowed in build_train_params, which then kept the unpadded context and the native batch sizes.
 inline constexpr int64_t MAX_TRAINING_CONTEXT = (static_cast<int64_t>(std::numeric_limits<int32_t>::max()) / 256) * 256;
@@ -198,6 +202,9 @@ inline constexpr int64_t MAX_TRAINING_CONTEXT = (static_cast<int64_t>(std::numer
     }
     if (cfg.model_path.empty()) {
         return "model_path is required";
+    }
+    if (cfg.output_path.empty()) {
+        return "output_path is required";
     }
     return {};
 }

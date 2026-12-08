@@ -166,6 +166,11 @@ final class ResponsesApiSupport {
                 if (tool.path("parameters").isObject()) {
                     function.set("parameters", tool.path("parameters").deepCopy());
                 }
+                // a tool the model learns of only through a tool search; upstream's convert_responses_tools
+                // copies every field of the tool into the function, where the chat parser reads it
+                if (tool.has("defer_loading")) {
+                    function.set("defer_loading", tool.get("defer_loading").deepCopy());
+                }
             }
             // The Responses API uses the same tool_choice + parallel_tool_calls fields as chat; forward
             // them so the shared chat core honors them. The string form (auto/none/required) goes as is,
@@ -312,8 +317,8 @@ final class ResponsesApiSupport {
                     appendReasoningItem(messages, item);
                     break;
                 case "message":
-                    rejectInputFiles(item.path("content"));
                     String role = item.path("role").asText("user");
+                    checkContentParts(item.path("content"), "assistant".equals(role));
                     JsonNode imageContent = inputContentWithImages(item.path("content"));
                     JsonNode content =
                             imageContent != null ? imageContent : new TextNode(inputContentText(item.path("content")));
@@ -477,18 +482,47 @@ final class ResponsesApiSupport {
     }
 
     /**
-     * Rejects an {@code input_file} content part the way upstream's {@code convert_responses_to_chatcmpl}
-     * does (400, "not supported"); dropping it let the model answer as if the file had not been sent.
+     * Checks every content part of a message the way upstream's {@code convert_responses_to_chatcmpl}
+     * does (400 with its message): a user, system or developer message takes {@code input_text} with a
+     * {@code text}, {@code input_image} and (refused, "not supported") {@code input_file}; an assistant
+     * message {@code output_text} or {@code input_text} with a {@code text} and {@code refusal} with a
+     * {@code refusal} -- and, where upstream refuses it, an {@code input_image}, which the chat parser
+     * reads from any role. Read as text, every other part was dropped, and the model answered the rest.
      */
-    private static void rejectInputFiles(JsonNode content) {
+    private static void checkContentParts(JsonNode content, boolean assistant) {
         if (!content.isArray()) {
             return;
         }
         for (JsonNode part : content) {
-            if ("input_file".equals(part.path("type").asText(""))) {
+            String type = part.path("type").asText("");
+            if ("input_file".equals(type)) {
                 throw new IllegalArgumentException("'input_file' is not supported by llamacpp at this moment (file "
                         + part.path("file_id").asText(part.path("filename").asText("")) + ")");
             }
+            if ("input_image".equals(type)) {
+                continue;
+            }
+            if (assistant) {
+                if ("output_text".equals(type) || "input_text".equals(type)) {
+                    requireText(part, "text", "'Output text' requires 'text'");
+                } else if ("refusal".equals(type)) {
+                    requireText(part, "refusal", "'Refusal' requires 'refusal'");
+                } else {
+                    throw new IllegalArgumentException(
+                            "'type' must be one of 'output_text', 'refusal' or 'input_image' (got '" + type + "')");
+                }
+            } else if ("input_text".equals(type)) {
+                requireText(part, "text", "'Input text' requires 'text'");
+            } else {
+                throw new IllegalArgumentException(
+                        "'type' must be one of 'input_text', 'input_image', or 'input_file' (got '" + type + "')");
+            }
+        }
+    }
+
+    private static void requireText(JsonNode part, String field, String message) {
+        if (!part.path(field).isTextual()) {
+            throw new IllegalArgumentException(message);
         }
     }
 

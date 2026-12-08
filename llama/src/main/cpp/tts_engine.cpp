@@ -9,15 +9,19 @@
 #include "tts_params.hpp"  // build_tts_params
 #include "tts_wav.hpp"     // pcm_to_wav16_bytes
 #include "rpc_support.hpp" // exclude_stale_devices
+#include "load_error_scope.hpp"
 
 #include "chat.h"
 #include "common.h"
+#include "ggml.h"
+#include "gguf.h"
 #include "llama.h"
 #include "log.h"
 #include "mtmd-helper.h"
 #include "mtmd.h"
 #include "sampling.h"
 
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -85,6 +89,24 @@ struct tts_engine {
     std::mutex synthesize_mutex;
 };
 
+// The pipeline type of the mmproj (clip.gen.audio.projector_type), read before the backbone loads,
+// since it decides the backbone's context (projector_needs_training_context); "" when the file cannot
+// be read, which the projector's own load then reports.
+static std::string mmproj_gen_projector_type(const std::string &mmproj_path) {
+    gguf_init_params gguf_params = {true, nullptr};
+    gguf_context *gguf = gguf_init_from_file(mmproj_path.c_str(), gguf_params);
+    if (gguf == nullptr) {
+        return std::string();
+    }
+    std::string type;
+    const int64_t key = gguf_find_key(gguf, "clip.gen.audio.projector_type");
+    if (key >= 0 && gguf_get_kv_type(gguf, key) == GGUF_TYPE_STRING) {
+        type = gguf_get_val_str(gguf, key);
+    }
+    gguf_free(gguf);
+    return type;
+}
+
 tts_engine *engine_init(const std::string &model_path, const std::string &mmproj_path, int n_gpu_layers, int n_threads,
                         std::string &err) {
     llama_backend_init();
@@ -99,15 +121,24 @@ tts_engine *engine_init(const std::string &model_path, const std::string &mmproj
 
     // Built by tts_params.hpp so the exact params the engine uses are unit-testable without a
     // model -- see the header for why the CPU-thread resolution there is load-bearing.
-    common_params params = build_tts_params(model_path, n_gpu_layers, engine->n_threads, engine->n_batch);
+    common_params params =
+        build_tts_params(model_path, n_gpu_layers, engine->n_threads, engine->n_batch,
+                         jllama_tts::projector_needs_training_context(mmproj_gen_projector_type(mmproj_path)));
     // Keep RPC servers another load registered in this JVM out of this one (see rpc_support.hpp).
     const auto mmproj_device = jllama::rpc::exclude_stale_devices(params.devices);
 
-    engine->init = common_init_from_params(params);
+    // the loader's reason follows the message (load_error_scope.hpp)
+    jllama::engine::keep_llama_log_errors();
+    std::string load_reason;
+    {
+        jllama::engine::load_error_scope load_error;
+        engine->init = common_init_from_params(params);
+        load_reason = load_error.suffix();
+    }
     engine->model = engine->init ? engine->init->model() : nullptr;
     engine->ctx = engine->init ? engine->init->context() : nullptr;
     if (engine->model == nullptr || engine->ctx == nullptr) {
-        err = "failed to load TTS backbone model: " + model_path;
+        err = "failed to load TTS backbone model: " + model_path + load_reason;
         return nullptr;
     }
 
@@ -123,8 +154,8 @@ tts_engine *engine_init(const std::string &model_path, const std::string &mmproj
         return nullptr;
     }
     const mtmd_gen_audio_info info = mtmd_gen_audio_get_info(engine->mctx.get());
-    if (info.type == MTMD_GEN_AUDIO_TYPE_NONE) {
-        err = "mmproj does not support audio generation: " + mmproj_path;
+    if (const std::string refusal = jllama_tts::pipeline_load_refusal(info.type, mmproj_path); !refusal.empty()) {
+        err = refusal;
         return nullptr;
     }
     engine->channels = info.n_channels > 0 ? info.n_channels : 1;
@@ -202,23 +233,7 @@ bool synthesize(tts_engine *engine, const std::string &text, const synthesis_opt
     }
 
     const float top_p = synthesis_top_p(options);
-
-    // The backbone sampler: top-k always, the repetition penalty over the whole generation and top-p
-    // when the request asks for them (upstream's /tts sets penalty_last_n to the frame cap the same way).
-    common_params_sampling sparams;
-    sparams.top_k = top_k > 0 ? top_k : 4;
-    sparams.seed = options.seed;
-    sparams.samplers = {};
-    if (options.repeat_penalty != 1.0f) {
-        sparams.penalty_repeat = options.repeat_penalty;
-        sparams.penalty_last_n = synthesis_penalty_window(options.max_frames);
-        sparams.samplers.push_back(COMMON_SAMPLER_TYPE_PENALTIES);
-    }
-    sparams.samplers.push_back(COMMON_SAMPLER_TYPE_TOP_K);
-    if (top_p < 1.0f) {
-        sparams.top_p = top_p;
-        sparams.samplers.push_back(COMMON_SAMPLER_TYPE_TOP_P);
-    }
+    common_params_sampling sparams = build_tts_sampling(options, top_k);
     // Owned: a template or a pipeline call below can throw, and a raw pointer leaked the sampler then.
     common_sampler_ptr smpl(common_sampler_init(engine->model, sparams));
     if (smpl == nullptr) {
@@ -228,6 +243,17 @@ bool synthesize(tts_engine *engine, const std::string &text, const synthesis_opt
 
     mtmd::bitmap_ptr speaker_bitmap;
     if (!speaker_reference_path.empty()) {
+        // checked before the helper reads it: the helper takes what is no audio for an image and then for a
+        // video, which starts ffmpeg on bytes an HTTP client chose (TODO S11). A file that cannot be opened
+        // is left to the helper, which reports it as before.
+        if (FILE *file = ggml_fopen(speaker_reference_path.c_str(), "rb")) {
+            unsigned char head[12] = {};
+            const size_t read = std::fread(head, 1, sizeof(head), file);
+            std::fclose(file);
+            if (!jllama_tts::starts_like_audio(head, read)) {
+                return refuse("the speaker reference is no audio (WAV, MP3 or FLAC): " + speaker_reference_path);
+            }
+        }
         // b10649 added a fourth `mtmd_helper_init_opt` parameter carrying the video-decode settings
         // (fps target, ffmpeg binary dir, timestamp interval). None of it applies to a speaker
         // reference clip, which is audio, so pass upstream's own defaults rather than inventing values.
@@ -337,22 +363,41 @@ bool synthesize(tts_engine *engine, const std::string &text, const synthesis_opt
     llama_memory_seq_rm(llama_get_memory(engine->ctx), inp.seq_id, -1, -1);
 
     const int32_t input_status = gen.set_input(&inp);
-    if (input_status == 2) {
+    const bool generation = synthesis_uses_generation_control(options);
+    const bool delivery = synthesis_uses_delivery(options);
+    if (input_status == 2 && (generation || delivery)) {
         // the engine's ranges are checked above, so what is left is a model without delivery or generation
         // control, or a value outside the model's own range (VoxCPM2 takes flow_steps 2 to 32 only), which
-        // llama.cpp names in its log only
+        // llama.cpp names in its log only. A 2 for a request that sets neither is no fault of the request
+        // (the Moshi pipeline, which refuses every prompt, is refused at load) and fails as an error below.
         // both asked for: llama.cpp checks the delivery first, and either can be the cause
-        const bool generation = synthesis_uses_generation_control(options);
-        const bool delivery = synthesis_uses_delivery(options);
+        // what the request set: Kokoro and tiny-voca take a speed and no loudness, ZONOS3 both
+        const std::string asked = options.speed != 1.0f && options.loudness != 0.0f ? "speed or loudness"
+                                  : options.speed != 1.0f                           ? "speed"
+                                                                                    : "loudness";
         return refuse(generation && delivery
-                          ? "the model does not support speed or loudness, or cfg_scale or flow_steps, or not these "
-                            "values (llama.cpp's log names which)"
-                      : generation ? "the model does not support cfg_scale or flow_steps, or not these values (its own "
-                                     "range is in llama.cpp's log)"
-                      : delivery   ? "the model does not support speed or loudness"
-                                   : "the TTS input is invalid for the model");
+                          ? "the model does not support " + asked +
+                                ", or cfg_scale or flow_steps, or not these values (llama.cpp's log names which)"
+                      : generation ? std::string("the model does not support cfg_scale or flow_steps, or not these "
+                                                 "values (its own range is in llama.cpp's log)")
+                                   : "the model does not support " + asked);
     }
     if (input_status != 0) {
+        // A speaker reference the request sent that the pipeline cannot use -- a clip of two or three
+        // samples, shorter than its speaker encoder's window -- is the request's fault (TODO MM12), which
+        // upstream's /tts answers as a server error too. Told apart by asking again without it: an input
+        // that is taken then was refused for the reference.
+        if (!speaker_reference_path.empty() && inp.speaker_ref != nullptr) {
+            mtmd_helper::gen_audio probe;
+            probe.init(engine->ctx, engine->mctx.get());
+            mtmd_helper_gen_audio_inp without = inp;
+            without.speaker_ref = nullptr;
+            without.speaker_ref_text = nullptr;
+            if (probe.valid() && probe.set_input(&without) == 0) {
+                return refuse("the speaker reference cannot be used by this model (too short a clip?): " +
+                              speaker_reference_path);
+            }
+        }
         err = "failed to set TTS input (prompt/speaker-reference/lang rejected)";
         return false;
     }

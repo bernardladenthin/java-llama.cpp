@@ -13,6 +13,9 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.URISyntaxException;
 import java.net.URL;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
@@ -22,6 +25,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.nio.file.attribute.PosixFileAttributeView;
@@ -41,6 +45,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.jar.JarFile;
 import java.util.regex.Matcher;
@@ -262,6 +269,13 @@ public class LlamaLoader {
     static final String BUILD_KEY_SIGNED = "signed";
 
     /**
+     * The keys besides the tag a module must share with its library where the library records them
+     * (see {@link #requireSameBuild}): the same tag from another version or patch set is another ggml.
+     */
+    private static final List<String> SAME_BUILD_KEYS =
+            Collections.unmodifiableList(Arrays.asList(BUILD_KEY_JLLAMA_VERSION, BUILD_KEY_PATCHES_SHA256));
+
+    /**
      * The parsed {@link #BACKEND_BUILD_FILE} of the library that was loaded, empty before a load and
      * for a library loaded from a directory that carries none. Set by the branch that loaded it --
      * only after its {@code System.load} succeeded, so a refused or failed start leaves it as it was --
@@ -303,9 +317,6 @@ public class LlamaLoader {
      * number, and moved into place; a JVM that died mid-copy left {@code <name>.<digits>.tmp}.
      */
     private static final Pattern FLAT_LAYOUT_TEMP_COPY = Pattern.compile("\\.\\d+\\.tmp$");
-
-    /** Shader source a non-embedding Metal build ships next to its library. */
-    private static final String METAL_SOURCE_FILE = "ggml-metal.metal";
 
     /** Static utility holder; not instantiable. */
     private LlamaLoader() {}
@@ -464,11 +475,176 @@ public class LlamaLoader {
      * @param keep the extraction directory names this classpath's backends use
      */
     private static void cleanup(Set<String> keep) {
-        Instant now = Instant.now();
-        try (Stream<Path> dirList = Files.list(getTempDir().toPath())) {
-            dirList.filter(path -> isStaleExtraction(path, keep, now)).forEach(LlamaLoader::cleanPath);
+        sweep(getTempDir().toPath(), keep, Instant.now());
+    }
+
+    /**
+     * The file in an extraction directory that every JVM using the directory holds a shared lock on, from
+     * before its first file to its end; {@link #sweep} deletes a directory only when it can lock this file
+     * exclusively (TODO Ld6). The age alone let a sweep that had read an old time delete the files of a JVM
+     * that started right after it, touched the directory and extracted into it. A directory without the
+     * file -- one of a JVM before 6.1.0 -- is decided by its age, as before.
+     */
+    static final String IN_USE_LOCK = "jllama-in-use.lock";
+
+    /** How often {@link #holdInUse} tries while a sweep holds or removes the lock file, 20 ms apart. */
+    private static final int IN_USE_ATTEMPTS = 50;
+
+    /** The lock files this JVM holds, open for its life (their locks go with the JVM). */
+    private static final Map<Path, FileChannel> IN_USE = new ConcurrentHashMap<>();
+
+    /**
+     * Holds {@code dir} in use for the rest of this JVM: a shared lock on its {@link #IN_USE_LOCK}. Waits
+     * while a sweep holds the file, and takes a new one when the sweep removed the file it waited for. A sweep
+     * that removed the whole directory before the hold (it was stale when this start prepared it) is answered
+     * by making the directory again ({@link #prepareExtractionDirectory}). Best-effort: without the lock the
+     * directory's age keeps a sweep away for {@link #STALE_EXTRACTION_AGE}, as before.
+     *
+     * @param dir an extraction directory of this user
+     * @return {@code null} when {@code dir} is there to extract into, else why it is not used (made again by
+     *     another user, say)
+     */
+    static @Nullable String holdInUse(Path dir) {
+        Path key = dir.toAbsolutePath().normalize();
+        if (IN_USE.containsKey(key)) {
+            return null;
+        }
+        Path lockFile = key.resolve(IN_USE_LOCK);
+        for (int attempt = 0; attempt < IN_USE_ATTEMPTS; attempt++) {
+            FileChannel channel = null;
+            try {
+                channel = FileChannel.open(
+                        lockFile,
+                        StandardOpenOption.CREATE,
+                        StandardOpenOption.READ,
+                        StandardOpenOption.WRITE,
+                        LinkOption.NOFOLLOW_LINKS);
+                // shared: every JVM of the build holds it at once; blocks while a sweep holds it exclusively
+                channel.lock(0, Long.MAX_VALUE, true);
+                if (Files.exists(lockFile, LinkOption.NOFOLLOW_LINKS)) {
+                    IN_USE.put(key, channel);
+                    return null;
+                }
+                // a sweep removed the file while this JVM waited for its lock, which then guards nothing
+            } catch (IOException | RuntimeException e) {
+                // a sweep is removing it (Windows refuses to open a file that waits for its deletion)
+            }
+            closeQuietly(channel);
+            if (!Files.exists(key, LinkOption.NOFOLLOW_LINKS)) {
+                // the sweep removed the directory too: made again, it is young, and no sweep takes it
+                String unusable = prepareExtractionDirectory(key);
+                if (unusable != null) {
+                    return unusable;
+                }
+                continue;
+            }
+            try {
+                // spaces the attempts; a latch that is never counted down is the project's Thread.sleep-free
+                // pause (LlamaArchitectureTest#noThreadSleep)
+                if (new CountDownLatch(1).await(20, TimeUnit.MILLISECONDS)) {
+                    return null; // unreachable: nothing counts the latch down
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return null;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Whether this JVM holds {@code dir} in use ({@link #holdInUse}).
+     *
+     * @param dir the directory
+     * @return whether it does
+     */
+    static boolean isHeldInUse(Path dir) {
+        return IN_USE.containsKey(dir.toAbsolutePath().normalize());
+    }
+
+    /**
+     * Lets go of a directory {@link #holdInUse} took, for a test that deletes it afterwards.
+     *
+     * @param dir the directory
+     */
+    static void releaseInUseForTesting(Path dir) {
+        closeQuietly(IN_USE.remove(dir.toAbsolutePath().normalize()));
+    }
+
+    private static void releaseQuietly(FileLock lock) {
+        try {
+            lock.release();
+        } catch (IOException e) {
+            // closing the channel releases it as well
+        }
+    }
+
+    private static void closeQuietly(@Nullable FileChannel channel) {
+        if (channel != null) {
+            try {
+                channel.close();
+            } catch (IOException e) {
+                // nothing to do
+            }
+        }
+    }
+
+    /**
+     * The sweep of {@link #cleanup(Set)} over {@code tempDir}.
+     *
+     * @param tempDir the temp directory
+     * @param keep    the extraction directory names this classpath's backends use
+     * @param now     the current time
+     */
+    static void sweep(Path tempDir, Set<String> keep, Instant now) {
+        try (Stream<Path> dirList = Files.list(tempDir)) {
+            dirList.filter(path -> isStaleExtraction(path, keep, now)).forEach(LlamaLoader::cleanUnlessInUse);
         } catch (IOException e) {
             System.err.println("Failed to open directory: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Deletes a stale entry of the temp directory, an extraction directory only when no JVM holds it in
+     * use: with its {@link #IN_USE_LOCK} locked exclusively, its entries first, the lock file last.
+     *
+     * @param path an entry {@link #isStaleExtraction} chose
+     */
+    private static void cleanUnlessInUse(Path path) {
+        Path lockFile = path.resolve(IN_USE_LOCK);
+        if (!Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS) || !Files.exists(lockFile, LinkOption.NOFOLLOW_LINKS)) {
+            cleanPath(path);
+            return;
+        }
+        try {
+            if (!isOwnedByThisUser(path)) {
+                return;
+            }
+            withoutWriteRightsOfOthers(path);
+            try (FileChannel channel = FileChannel.open(
+                    lockFile, StandardOpenOption.READ, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
+                FileLock lock;
+                try {
+                    lock = channel.tryLock(0, Long.MAX_VALUE, false);
+                } catch (OverlappingFileLockException e) {
+                    return; // this JVM holds it
+                }
+                if (lock == null) {
+                    return; // another JVM holds it
+                }
+                try {
+                    try (Stream<Path> entries = Files.list(path)) {
+                        entries.filter(entry -> !lockFile.equals(entry)).forEach(LlamaLoader::cleanPath);
+                    }
+                    // POSIX: gone now; Windows: once this channel is closed
+                    Files.deleteIfExists(lockFile);
+                } finally {
+                    releaseQuietly(lock);
+                }
+            }
+            Files.delete(path);
+        } catch (IOException | RuntimeException e) {
+            System.err.println("Failed to delete old native lib: " + e.getMessage());
         }
     }
 
@@ -682,8 +858,8 @@ public class LlamaLoader {
             return false;
         }
         String fileName = fileNamePath.toString();
-        // "ggml" covers the ggml-metal.metal file that initialize() extracts on macOS — it was
-        // never matched here, so a stale extracted copy accumulated in the temp dir forever.
+        // "ggml" covers the ggml-metal.metal file the flat layout extracted on macOS up to 5.1.0 -- it
+        // was never matched here, so a stale extracted copy accumulated in the temp dir forever.
         return fileName.startsWith("jllama") || fileName.startsWith("llama") || fileName.startsWith("ggml");
     }
 
@@ -838,6 +1014,7 @@ public class LlamaLoader {
                 return "another user owns it";
             }
             if (!withoutWriteRightsOfOthers(dir)) {
+                removeStaleTempCopies(dir);
                 return null;
             }
             List<Path> left = new ArrayList<>();
@@ -855,6 +1032,38 @@ public class LlamaLoader {
                     : "others could write to it, and what they left there cannot be removed: " + left;
         } catch (IOException | RuntimeException e) {
             return "it cannot be created: " + e;
+        }
+    }
+
+    /**
+     * Removes the {@code <name>.<digits>.tmp} copies a JVM that died while it extracted left in a kept
+     * extraction directory, once they are {@link #STALE_EXTRACTION_AGE} old (a younger one may be the copy
+     * another JVM of this build is writing). The directory is reused by every start of its build and no
+     * sweep reaches it, so they piled up (TODO Ld10). Best-effort.
+     *
+     * @param dir the extraction directory
+     */
+    private static void removeStaleTempCopies(Path dir) {
+        Instant now = Instant.now();
+        try (Stream<Path> entries = Files.list(dir)) {
+            entries.filter(entry -> {
+                        Path name = entry.getFileName();
+                        return name != null
+                                && FLAT_LAYOUT_TEMP_COPY
+                                        .matcher(name.toString())
+                                        .find()
+                                && Files.isRegularFile(entry, LinkOption.NOFOLLOW_LINKS)
+                                && isOlderThanTheStaleAge(entry, now);
+                    })
+                    .forEach(entry -> {
+                        try {
+                            Files.deleteIfExists(entry);
+                        } catch (IOException e) {
+                            // best-effort: a copy that cannot be removed is left for the next start
+                        }
+                    });
+        } catch (IOException | RuntimeException e) {
+            // best-effort, like the cleanup of the temp directory
         }
     }
 
@@ -900,7 +1109,8 @@ public class LlamaLoader {
             }
         }
 
-        if (OSInfo.isAndroid()) {
+        final boolean android = OSInfo.isAndroid();
+        if (android) {
             try {
                 // loadLibrary can load directly from packed apk file automatically
                 // if java-llama.cpp is added as code source
@@ -934,6 +1144,18 @@ public class LlamaLoader {
             } else {
                 triedPaths.add(ldPath);
             }
+        }
+
+        if (android) {
+            // The cpu-android-* natives jars cannot be loaded from the classpath: their libjllama carries no
+            // run path (bionic resolves its siblings and JNI_OnLoad the CPU modules by soname, through the
+            // app's native-library directory), so an extracted copy finds neither (TODO Ld9).
+            throw new UnsatisfiedLinkError(String.format(
+                    "No native library found on Android for os.arch=%s, paths=[%s] -- add the llama-android AAR"
+                            + " (net.ladenthin:llama-android), whose jni/<abi>/ the app installs into its"
+                            + " native-library directory; the cpu-android-* natives jars are its input and cannot"
+                            + " be loaded from the classpath",
+                    OSInfo.getArchName(), String.join(File.pathSeparator, triedPaths)));
         }
 
         // The natives jars: one directory per backend below <os>/<arch>/. The library comes from
@@ -1130,6 +1352,9 @@ public class LlamaLoader {
             return true;
         } catch (UnsatisfiedLinkError e) {
             String hint = unencodablePathHint(absolutePath, System.getProperty("sun.jnu.encoding"));
+            if (hint == null) {
+                hint = otherClassLoaderHint(e.getMessage());
+            }
             String message = hint == null ? e.getMessage() : e.getMessage() + " -- " + hint;
             lastLoadFailure = message;
             System.err.println(message);
@@ -1137,6 +1362,24 @@ public class LlamaLoader {
                     + OSInfo.getNativeLibFolderPathForCurrentOS());
             return false;
         }
+    }
+
+    /**
+     * Explains the JVM's refusal to load a library another class loader of the same JVM has loaded:
+     * a JVM gives a native library to one class loader only, so a second web application of a servlet
+     * container, or a plugin with a class loader of its own, cannot load jllama next to the first.
+     *
+     * @param message the message of the {@link UnsatisfiedLinkError} {@code System.load} threw, or null
+     * @return the explanation, or {@code null} when the message is about something else
+     */
+    static @Nullable String otherClassLoaderHint(@Nullable String message) {
+        if (message == null || !message.contains("already loaded in another classloader")) {
+            return null;
+        }
+        return "a JVM gives a native library to one class loader only, and another class loader of this JVM"
+                + " has loaded jllama: load net.ladenthin:llama from a class loader they share (a parent of the"
+                + " application or plugin class loaders, e.g. a servlet container's own lib directory), not once"
+                + " per web application or plugin";
     }
 
     /**
@@ -1217,7 +1460,18 @@ public class LlamaLoader {
                     System.err.println(String.format("Failed to write a native library file at %s", extractedFilePath));
                     return null;
                 }
-                moveIntoPlace(tempFile, extractedFilePath);
+                try {
+                    fileMover.move(tempFile, extractedFilePath);
+                } catch (IOException moveFailed) {
+                    // another JVM of this build moved the same bytes in first and, on Windows, loaded
+                    // them, which locks the file: that copy is the result (TODO Ld5)
+                    if (!Files.isRegularFile(extractedFilePath)
+                            || !resourceMatchesFile(nativeLibraryFilePath, extractedFilePath)) {
+                        throw moveFailed;
+                    }
+                    permissionSetter.apply(extractedFile);
+                    return extractedFilePath;
+                }
             } finally {
                 // Best-effort cleanup: a no-op once moveIntoPlace consumed it, otherwise it removes the
                 // temp file left behind if any step above bailed out. The delete must never throw out of
@@ -1240,6 +1494,22 @@ public class LlamaLoader {
             return null;
         }
     }
+
+    /** Moves a verified temporary file onto its target; a seam for a move another JVM wins. */
+    @FunctionalInterface
+    interface FileMover {
+        /**
+         * Moves {@code source} onto {@code target}.
+         *
+         * @param source the verified temporary file
+         * @param target the file it replaces
+         * @throws IOException when the move fails
+         */
+        void move(Path source, Path target) throws IOException;
+    }
+
+    /** The move {@link #extractFile} uses; package-private so a test can stand in for another JVM. */
+    static volatile FileMover fileMover = LlamaLoader::moveIntoPlace;
 
     /**
      * Atomically replace {@code target} with {@code source}, falling back to a plain move when the
@@ -1406,6 +1676,11 @@ public class LlamaLoader {
         final Path tempDir = getTempDir().toPath();
         Path targetDirPath = tempDir.resolve(directoryName);
         String unusable = prepareExtractionDirectory(targetDirPath);
+        if (unusable == null) {
+            // Held for the life of this JVM: the sweep of a JVM running another build deletes no directory a
+            // JVM holds (TODO Ld6). Best-effort; the time set below keeps such a sweep away for a while too.
+            unusable = holdInUse(targetDirPath);
+        }
         if (unusable != null) {
             Path ownDirectory;
             try {
@@ -1422,6 +1697,7 @@ public class LlamaLoader {
             System.err.println("[jllama] not using the natives extraction directory " + targetDirPath + ": " + unusable
                     + "; extracting into " + ownDirectory + " instead, which a later start does not reuse");
             targetDirPath = ownDirectory;
+            holdInUse(targetDirPath);
         }
         try {
             // Mark the directory as in use before the first file is touched: cleanup() of a JVM
@@ -1460,11 +1736,6 @@ public class LlamaLoader {
                 placed++;
             }
         }
-        // Only a Metal build that does not embed its shader source ships ggml-metal.metal
-        // (every CI build embeds it); ggml looks for it next to the library.
-        if (resource(libraryDir.resourcePath + "/" + METAL_SOURCE_FILE) != null) {
-            extractFile(libraryDir.resourcePath, METAL_SOURCE_FILE, targetFolder);
-        }
         if (!extractAndLoadLibraryFile(libraryDir.resourcePath, libraryFileName, targetFolder)) {
             return false;
         }
@@ -1500,29 +1771,42 @@ public class LlamaLoader {
 
     /**
      * Refuses to put a module next to a library of another build. The ggml ABI between {@code
-     * libggml-base} and a backend module is that of one llama.cpp commit, so the two must record the
-     * same {@link #BUILD_KEY_LLAMA_CPP} tag in their {@link #BACKEND_BUILD_FILE}; a module without the
-     * file is refused too. Maven makes this hold by itself when every natives jar is taken at one
-     * version of {@code net.ladenthin:llama}; this is the backstop for a classpath assembled by hand.
+     * libggml-base} and a backend module is that of one llama.cpp commit with one set of {@code
+     * llama/patches}, so the two must record the same {@link #BUILD_KEY_LLAMA_CPP} tag in their
+     * {@link #BACKEND_BUILD_FILE}, and -- where the library records them -- the same {@link
+     * #BUILD_KEY_JLLAMA_VERSION} and {@link #BUILD_KEY_PATCHES_SHA256}; a module without the file is
+     * refused too. Maven makes this hold by itself when every natives jar is taken at one version of
+     * {@code net.ladenthin:llama}; this is the backstop for a classpath assembled by hand.
      *
      * @param library      the library backend
      * @param libraryBuild its build file, parsed
      * @param module       the module backend
      * @param moduleBuild  its build file, parsed
-     * @throws UnsatisfiedLinkError when the tags differ or one is missing
+     * @throws UnsatisfiedLinkError when the builds differ or the tag is missing
      */
     static void requireSameBuild(
             String library, Map<String, String> libraryBuild, String module, Map<String, String> moduleBuild) {
         String want = libraryBuild.get(BUILD_KEY_LLAMA_CPP);
         String have = moduleBuild.get(BUILD_KEY_LLAMA_CPP);
-        if (want != null && want.equals(have)) {
-            return;
+        if (want == null || !want.equals(have)) {
+            throw new UnsatisfiedLinkError(String.format(
+                    "The natives jar of the GPU backend '%s' was built from llama.cpp %s, the library of backend"
+                            + " '%s' from llama.cpp %s: a backend module runs only next to the library of the same"
+                            + " build -- use one version of net.ladenthin:llama for every natives jar on the classpath",
+                    module, describeBuild(have), library, describeBuild(want)));
         }
-        throw new UnsatisfiedLinkError(String.format(
-                "The natives jar of the GPU backend '%s' was built from llama.cpp %s, the library of backend '%s'"
-                        + " from llama.cpp %s: a backend module runs only next to the library of the same build --"
-                        + " use one version of net.ladenthin:llama for every natives jar on the classpath",
-                module, describeBuild(have), library, describeBuild(want)));
+        // the same tag from another java-llama.cpp version or patch set is another ggml (patches change it)
+        for (String key : SAME_BUILD_KEYS) {
+            String libraryValue = libraryBuild.get(key);
+            String moduleValue = moduleBuild.get(key);
+            if (libraryValue != null && !libraryValue.equals(moduleValue)) {
+                throw new UnsatisfiedLinkError(String.format(
+                        "The natives jar of the GPU backend '%s' records %s=%s, the library of backend '%s' %s=%s:"
+                                + " a backend module runs only next to the library of the same build -- use one"
+                                + " version of net.ladenthin:llama for every natives jar on the classpath",
+                        module, key, moduleValue == null ? "nothing" : moduleValue, library, key, libraryValue));
+            }
+        }
     }
 
     private static String describeBuild(@Nullable String tag) {
@@ -1548,6 +1832,27 @@ public class LlamaLoader {
             }
         }
         return build;
+    }
+
+    /**
+     * Parses the record the library compiled in ({@code jllama_build_record()}): the lines of a
+     * {@link #BACKEND_BUILD_FILE}, read as {@link #parseBuild(BufferedReader)} reads the file.
+     *
+     * @param record the record's text
+     * @return the keys and values, in record order, unmodifiable
+     */
+    public static Map<String, String> parseBuildRecord(String record) {
+        Map<String, String> build = new LinkedHashMap<>();
+        for (String line : record.split("\r?\n", -1)) {
+            String trimmed = line.trim();
+            int separator = trimmed.indexOf('=');
+            if (separator > 0 && !trimmed.startsWith("#")) {
+                build.put(
+                        trimmed.substring(0, separator).trim(),
+                        trimmed.substring(separator + 1).trim());
+            }
+        }
+        return Collections.unmodifiableMap(build);
     }
 
     /**
@@ -1620,7 +1925,9 @@ public class LlamaLoader {
     /**
      * A short key that changes whenever the build of a library resource changes, without reading
      * the library: for a resource inside a jar on disk its CRC-32 and size from the jar's central
-     * directory, for a plain file its modification time and size, otherwise a hash of the URL.
+     * directory, followed by the CRC-32 of the {@link #BACKEND_BUILD_FILE} next to it when the jar has
+     * one (a build that changed only ggml leaves the library's bytes as they were), for a plain file its
+     * modification time and size, otherwise a hash of the URL.
      *
      * <p>Not a security measure -- {@link #extractFile} still compares every extracted file with
      * the resource byte for byte -- only what keeps two builds in two directories.
@@ -1645,7 +1952,15 @@ public class LlamaLoader {
                         try (JarFile jar = new JarFile(new File(jarUrl.toURI()))) {
                             ZipEntry entry = jar.getEntry(entryName);
                             if (entry != null && entry.getCrc() >= 0 && entry.getSize() >= 0) {
-                                return Long.toHexString(entry.getCrc()) + "-" + Long.toHexString(entry.getSize());
+                                // the directory's build file too: a build that changed only ggml (a patch,
+                                // a module) leaves the library's bytes as they were
+                                int slash = entryName.lastIndexOf('/');
+                                ZipEntry build = jar.getEntry(
+                                        (slash < 0 ? "" : entryName.substring(0, slash + 1)) + BACKEND_BUILD_FILE);
+                                return Long.toHexString(entry.getCrc()) + "-" + Long.toHexString(entry.getSize())
+                                        + (build != null && build.getCrc() >= 0
+                                                ? "-b" + Long.toHexString(build.getCrc())
+                                                : "");
                             }
                         }
                     }

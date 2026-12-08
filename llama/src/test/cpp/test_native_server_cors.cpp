@@ -18,57 +18,75 @@
 // The real llama_server() in router mode over an empty models directory: no model, a loopback port.
 
 #include "native_server_bridge.h"
+#include "test_temp_dir.hpp"
 
 #include <cpp-httplib/httplib.h>
 #include <gtest/gtest.h>
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
 namespace {
 
-// A port nothing listens on: bound by a throw-away server, which is stopped again.
-int free_loopback_port() {
-    httplib::Server probe;
-    const int port = probe.bind_to_any_port("127.0.0.1");
-    std::thread listener([&probe]() { probe.listen_after_bind(); });
-    probe.wait_until_ready();
-    probe.stop();
-    listener.join();
-    return port;
-}
+// What the server thread uses, owned with it: a thread the destructor has to leave running (the test failed
+// already) keeps it alive instead of writing into a destroyed fixture.
+struct router_state {
+    std::vector<std::string> args;
+    std::vector<char *> argv;
+    std::atomic<bool> finished{false};
+    std::atomic<int> port{0};
+    int exit_code = -1;
+};
 
 class cors_router {
   public:
+    // --port 0: the server binds a port of its own and reports it through the listening callback
+    // (patches/0075), so no other process can take a port between a probe and the bind
     explicit cors_router(const std::vector<std::string> &extra)
-        : dir_(std::filesystem::temp_directory_path() /
+        : dir_(jllama_test::test_temp_directory() /
                ("jllama-cors-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))),
-          port_(free_loopback_port()) {
+          state_(std::make_shared<router_state>()) {
         std::filesystem::create_directories(dir_);
-        args_ = {"llama-server", "--host", "127.0.0.1", "--port", std::to_string(port_), "--models-dir", dir_.string()};
-        args_.insert(args_.end(), extra.begin(), extra.end());
-        for (auto &arg : args_) {
-            argv_.push_back(arg.data());
+        state_->args = {"llama-server", "--host", "127.0.0.1", "--port", "0", "--models-dir", dir_.string()};
+        state_->args.insert(state_->args.end(), extra.begin(), extra.end());
+        for (auto &arg : state_->args) {
+            state_->argv.push_back(arg.data());
         }
-        argv_.push_back(nullptr);
-        llama_server_set_embedded(true);
-        thread_ = std::thread([this]() {
-            exit_code_ = llama_server(static_cast<int>(args_.size()), argv_.data());
-            finished_.store(true);
+        state_->argv.push_back(nullptr);
+        std::shared_ptr<router_state> state = state_;
+        llama_server_set_listening_callback([state](const std::vector<std::string> &addresses) {
+            for (const std::string &address : addresses) {
+                const size_t colon = address.rfind(':');
+                if (colon != std::string::npos) {
+                    state->port.store(std::atoi(address.c_str() + colon + 1));
+                }
+            }
         });
+        llama_server_set_embedded(true);
+        thread_ = std::thread([state]() {
+            state->exit_code = llama_server(static_cast<int>(state->args.size()), state->argv.data());
+            state->finished.store(true);
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (state_->port.load() == 0 && !state_->finished.load() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
     }
 
     ~cors_router() {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-        while (!finished_.load() && std::chrono::steady_clock::now() < deadline) {
+        while (!state_->finished.load() && std::chrono::steady_clock::now() < deadline) {
             llama_server_request_shutdown();
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
-        if (finished_.load()) {
+        llama_server_set_listening_callback(nullptr);
+        if (state_->finished.load()) {
             thread_.join();
         } else {
             thread_.detach(); // the test has failed already; do not hang the binary on top of it
@@ -77,11 +95,11 @@ class cors_router {
         std::filesystem::remove_all(dir_, ignored);
     }
 
-    int port() const { return port_; }
+    int port() const { return state_->port.load(); }
 
     // GET /health with the given headers; a Host among them replaces the client's own.
     httplib::Result get(const httplib::Headers &headers) const {
-        httplib::Client client("127.0.0.1", port_);
+        httplib::Client client("127.0.0.1", port());
         client.set_connection_timeout(5);
         client.set_read_timeout(10);
         return client.Get("/health", headers);
@@ -89,7 +107,7 @@ class cors_router {
 
     // GET of another path, no extra headers.
     httplib::Result get_path(const std::string &path) const {
-        httplib::Client client("127.0.0.1", port_);
+        httplib::Client client("127.0.0.1", port());
         client.set_connection_timeout(5);
         client.set_read_timeout(10);
         return client.Get(path);
@@ -98,7 +116,7 @@ class cors_router {
     // The server answers once it listens; until then the connection is refused.
     bool wait_until_listening() const {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-        while (std::chrono::steady_clock::now() < deadline && !finished_.load()) {
+        while (std::chrono::steady_clock::now() < deadline && !state_->finished.load()) {
             const httplib::Result res = get({});
             if (res && res->status == 200) {
                 return true;
@@ -110,12 +128,8 @@ class cors_router {
 
   private:
     std::filesystem::path dir_;
-    int port_;
-    std::vector<std::string> args_;
-    std::vector<char *> argv_;
+    std::shared_ptr<router_state> state_;
     std::thread thread_;
-    std::atomic<bool> finished_{false};
-    int exit_code_ = -1;
 };
 
 int status_of(const httplib::Result &res) { return res ? res->status : -1; }

@@ -1,0 +1,117 @@
+ggml-rpc : the client's handshake has a deadline
+
+rpc_dispatcher::start() connects to a server and waits for the answer to its HELLO with a blocking
+recv() and no deadline, and get_dispatcher() calls it under its static lock, as
+ggml_backend_rpc_add_server() calls get_dispatcher() under its own: a server that accepts the
+connection and never answers (a hung rpc-server, or another program listening on the port) held
+the registering thread for ever, and with it every later registration and every dispatcher lookup
+of the process -- every RPC command of every model. The client now bounds the handshake with a
+receive timeout on the socket (GGML_RPC_HELLO_TIMEOUT_MS, default 10000, 0 for no bound), lifted
+again before the first command, whose answer may take as long as the server computes; a handshake
+that times out fails the start as an unreachable server does. The connect itself is not bounded
+(an address that drops the SYN waits for the kernel's connect timeout).
+
+Guard in java-llama.cpp's src/test/cpp/: CApiRpc.AnRpcServerThatNeverAnswersFailsTheLoadInTimeAndHoldsNoOtherLoad
+(test_c_api.cpp, POSIX: a listener that accepts and stays silent; the load with --rpc to it fails
+after the deadline, naming the endpoint, while another load of the process completes; without the
+patch the load never returned), with GGML_RPC_HELLO_TIMEOUT_MS 6000.
+
+Drop-check on every bump: read rpc_dispatcher::start() -- once the HELLO exchange has a deadline of
+its own, drop the patch (and the deadline this project documents).
+
+diff --git a/ggml/src/ggml-rpc/transport.h b/ggml/src/ggml-rpc/transport.h
+--- a/ggml/src/ggml-rpc/transport.h
++++ b/ggml/src/ggml-rpc/transport.h
+@@ -29,6 +29,11 @@
+     // an embedding host can stop a server that is waiting for or serving a client.
+     void shutdown();
+ 
++    // Bounds every following blocking recv on this TCP socket, 0 for none. The client bounds its
++    // handshake with it: a server that accepts and never answers HELLO held the connecting thread, and
++    // every caller waiting behind get_dispatcher()'s lock, for ever.
++    bool set_recv_timeout(int timeout_ms);
++
+     void get_caps(uint8_t * local_caps);
+     void update_caps(const uint8_t * remote_caps);
+     const char * transport_name() const;
+diff --git a/ggml/src/ggml-rpc/transport.cpp b/ggml/src/ggml-rpc/transport.cpp
+--- a/ggml/src/ggml-rpc/transport.cpp
++++ b/ggml/src/ggml-rpc/transport.cpp
+@@ -975,6 +975,20 @@
+     return pimpl->recv_data(data, size);
+ }
+ 
++bool socket_t::set_recv_timeout(int timeout_ms) {
++#ifdef _WIN32
++    const DWORD value = timeout_ms > 0 ? (DWORD) timeout_ms : 0;
++    return setsockopt(pimpl->fd, SOL_SOCKET, SO_RCVTIMEO, (const char *) &value, sizeof(value)) == 0;
++#else
++    struct timeval value = {};
++    if (timeout_ms > 0) {
++        value.tv_sec = timeout_ms / 1000;
++        value.tv_usec = (timeout_ms % 1000) * 1000;
++    }
++    return setsockopt(pimpl->fd, SOL_SOCKET, SO_RCVTIMEO, &value, sizeof(value)) == 0;
++#endif
++}
++
+ bool socket_t::flush() {
+     return pimpl->flush();
+ }
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -25,6 +25,7 @@
+ #include <filesystem>
+ #include <algorithm>
+ #include <atomic>
++#include <cstdlib>
+ 
+ namespace fs = std::filesystem;
+ 
+@@ -807,6 +808,22 @@
+     GGML_ASSERT(previous > 0);
+ }
+ 
++// How long the client waits for the answer to its HELLO (GGML_RPC_HELLO_TIMEOUT_MS, 0 for no bound).
++static int rpc_hello_timeout_ms() {
++    constexpr int default_ms = 10000;
++    const char * value = std::getenv("GGML_RPC_HELLO_TIMEOUT_MS");
++    if (value == nullptr || *value == '\0') {
++        return default_ms;
++    }
++    char * end = nullptr;
++    const long ms = std::strtol(value, &end, 10);
++    if (end == value || *end != '\0' || ms < 0 || ms > 86400000L) {
++        LOG_WARN("ignoring GGML_RPC_HELLO_TIMEOUT_MS=%s (milliseconds, 0 for no bound)\n", value);
++        return default_ms;
++    }
++    return (int) ms;
++}
++
+ bool rpc_dispatcher::start(const std::string & endpoint) {
+     std::string host;
+     int port;
+@@ -824,8 +841,21 @@
+         LOG_ERROR("Failed to connect to %s\n", endpoint.c_str());
+         return false;
+     }
++    // A server that accepts and never answers held this thread, and every caller of get_dispatcher()
++    // behind its lock, for ever: the handshake has a deadline, lifted again before the first command
++    // (a command may wait as long as the server computes).
++    const int hello_timeout_ms = rpc_hello_timeout_ms();
++    if (hello_timeout_ms > 0 && !sock->set_recv_timeout(hello_timeout_ms)) {
++        LOG_ERROR("Failed to bound the RPC handshake with %s\n", endpoint.c_str());
++        return false;
++    }
+     if (!negotiate_hello(sock, flags)) {
+-        LOG_ERROR("RPC handshake failed for %s\n", endpoint.c_str());
++        LOG_ERROR("RPC handshake failed for %s%s\n", endpoint.c_str(),
++                  hello_timeout_ms > 0 ? " (no answer within GGML_RPC_HELLO_TIMEOUT_MS?)" : "");
++        return false;
++    }
++    if (hello_timeout_ms > 0 && !sock->set_recv_timeout(0)) {
++        LOG_ERROR("Failed to lift the RPC handshake deadline for %s\n", endpoint.c_str());
+         return false;
+     }
+     LOG_DBG("[%s] connected to %s\n", __func__, endpoint.c_str());

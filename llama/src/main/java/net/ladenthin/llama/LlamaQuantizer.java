@@ -129,6 +129,37 @@ public final class LlamaQuantizer {
             int threads,
             boolean allowRequantize,
             @Nullable String importanceMatrixPath) {
+        quantize(inputPath, outputPath, type, threads, allowRequantize, importanceMatrixPath, null);
+    }
+
+    /**
+     * Quantize a GGUF model file with an importance matrix, reporting progress: the callback is called
+     * on the calling thread first with {@code 0}, then at least every 100 ms with the fraction of the
+     * input's tensors the quantizer has started, and with {@code 1} once the file is complete, before it
+     * replaces the output. Returning {@code false} cancels the run, which then throws, writes nothing
+     * and keeps the output that was there. An exception the callback throws cancels it too and is
+     * rethrown unchanged. The quantization itself runs on a native thread of its own meanwhile.
+     *
+     * @param inputPath path to the source GGUF file
+     * @param outputPath path the quantized GGUF file is written to
+     * @param type the target quantization scheme
+     * @param threads number of threads to use; {@code <= 0} lets llama.cpp pick
+     * @param allowRequantize whether to permit quantizing an already-quantized input
+     * @param importanceMatrixPath path of the importance matrix, or {@code null} for none
+     * @param progress the report, or {@code null}
+     * @throws IllegalArgumentException if {@code type} requires an importance matrix and none is
+     *     given, or if {@code importanceMatrixPath} is blank
+     * @throws net.ladenthin.llama.exception.LlamaException if quantization fails or the callback
+     *     cancelled it
+     */
+    public static void quantize(
+            String inputPath,
+            String outputPath,
+            QuantizationType type,
+            int threads,
+            boolean allowRequantize,
+            @Nullable String importanceMatrixPath,
+            @Nullable LoadProgressCallback progress) {
         Objects.requireNonNull(inputPath, "inputPath");
         Objects.requireNonNull(outputPath, OUTPUT_PATH);
         Objects.requireNonNull(type, "type");
@@ -138,7 +169,8 @@ public final class LlamaQuantizer {
         if (importanceMatrixPath == null && type.requiresImportanceMatrix()) {
             throw new IllegalArgumentException(type + " cannot be quantized to without an importance matrix");
         }
-        quantizeNative(inputPath, outputPath, type.getFtypeValue(), threads, allowRequantize, importanceMatrixPath);
+        quantizeNative(
+                inputPath, outputPath, type.getFtypeValue(), threads, allowRequantize, importanceMatrixPath, progress);
     }
 
     /** The largest average bits per weight a target may ask for, as {@code llama-quantize} allows. */
@@ -192,6 +224,38 @@ public final class LlamaQuantizer {
             String importanceMatrixPath,
             int threads,
             boolean allowRequantize) {
+        quantizeToBitsPerWeight(
+                inputPath, outputPath, bitsPerWeight, importanceMatrixPath, threads, allowRequantize, null);
+    }
+
+    /**
+     * Quantize a GGUF model file to an average number of bits per weight, reporting progress as
+     * {@link #quantize(String, String, QuantizationType, int, boolean, String, LoadProgressCallback)}
+     * does. While llama.cpp searches the types of the tensors, which takes most of the run, the
+     * fraction stays at {@code 0} and the callback is still called every 100 ms, so the search can be
+     * cancelled too.
+     *
+     * @param inputPath path to the source GGUF file
+     * @param outputPath path the quantized GGUF file is written to
+     * @param bitsPerWeight the average bits per weight, above 0 and at most
+     *     {@value #MAX_TARGET_BITS_PER_WEIGHT}
+     * @param importanceMatrixPath path of the importance matrix of this model; required
+     * @param threads number of threads to use; {@code <= 0} lets llama.cpp pick
+     * @param allowRequantize whether to permit quantizing an already-quantized input
+     * @param progress the report, or {@code null}
+     * @throws IllegalArgumentException if {@code bitsPerWeight} is out of range or
+     *     {@code importanceMatrixPath} is blank
+     * @throws net.ladenthin.llama.exception.LlamaException if quantization fails or the callback
+     *     cancelled it
+     */
+    public static void quantizeToBitsPerWeight(
+            String inputPath,
+            String outputPath,
+            double bitsPerWeight,
+            String importanceMatrixPath,
+            int threads,
+            boolean allowRequantize,
+            @Nullable LoadProgressCallback progress) {
         Objects.requireNonNull(inputPath, "inputPath");
         Objects.requireNonNull(outputPath, OUTPUT_PATH);
         requireNonBlankImportanceMatrixPath(Objects.requireNonNull(importanceMatrixPath, IMPORTANCE_MATRIX_PATH));
@@ -199,7 +263,8 @@ public final class LlamaQuantizer {
             throw new IllegalArgumentException("bitsPerWeight must be above 0 and at most " + MAX_TARGET_BITS_PER_WEIGHT
                     + ", not " + bitsPerWeight);
         }
-        quantizeTargetNative(inputPath, outputPath, threads, allowRequantize, importanceMatrixPath, bitsPerWeight, -1L);
+        quantizeTargetNative(
+                inputPath, outputPath, threads, allowRequantize, importanceMatrixPath, bitsPerWeight, -1L, progress);
     }
 
     /**
@@ -245,13 +310,42 @@ public final class LlamaQuantizer {
             String importanceMatrixPath,
             int threads,
             boolean allowRequantize) {
+        quantizeToSize(inputPath, outputPath, sizeBytes, importanceMatrixPath, threads, allowRequantize, null);
+    }
+
+    /**
+     * Quantize a GGUF model file to a file size, reporting progress as
+     * {@link #quantizeToBitsPerWeight(String, String, double, String, int, boolean, LoadProgressCallback)}
+     * does.
+     *
+     * @param inputPath path to the source GGUF file
+     * @param outputPath path the quantized GGUF file is written to
+     * @param sizeBytes the file size in bytes, above 0
+     * @param importanceMatrixPath path of the importance matrix of this model; required
+     * @param threads number of threads to use; {@code <= 0} lets llama.cpp pick
+     * @param allowRequantize whether to permit quantizing an already-quantized input
+     * @param progress the report, or {@code null}
+     * @throws IllegalArgumentException if {@code sizeBytes} is not above 0 or
+     *     {@code importanceMatrixPath} is blank
+     * @throws net.ladenthin.llama.exception.LlamaException if quantization fails or the callback
+     *     cancelled it
+     */
+    public static void quantizeToSize(
+            String inputPath,
+            String outputPath,
+            long sizeBytes,
+            String importanceMatrixPath,
+            int threads,
+            boolean allowRequantize,
+            @Nullable LoadProgressCallback progress) {
         Objects.requireNonNull(inputPath, "inputPath");
         Objects.requireNonNull(outputPath, OUTPUT_PATH);
         requireNonBlankImportanceMatrixPath(Objects.requireNonNull(importanceMatrixPath, IMPORTANCE_MATRIX_PATH));
         if (sizeBytes <= 0) {
             throw new IllegalArgumentException("sizeBytes must be above 0, not " + sizeBytes);
         }
-        quantizeTargetNative(inputPath, outputPath, threads, allowRequantize, importanceMatrixPath, -1.0, sizeBytes);
+        quantizeTargetNative(
+                inputPath, outputPath, threads, allowRequantize, importanceMatrixPath, -1.0, sizeBytes, progress);
     }
 
     /**
@@ -286,7 +380,8 @@ public final class LlamaQuantizer {
      * @param outputPath path the importance matrix is written to (GGUF)
      * @param chunkSize tokens per chunk, at least 16; {@code 0} for 512
      * @param maxChunks the most chunks to evaluate; {@code 0} for every whole chunk of the text
-     * @param threads number of threads; {@code <= 0} lets llama.cpp pick
+     * @param threads number of threads; {@code <= 0} for the physical cores, as {@code llama-imatrix}
+     *     takes them
      * @param gpuLayers layers to offload to a GPU; {@code 0} for none
      * @return the number of chunks the matrix was computed over
      * @throws net.ladenthin.llama.exception.LlamaException if the model or the text cannot be read,
@@ -314,7 +409,8 @@ public final class LlamaQuantizer {
      * @param outputPath path the importance matrix is written to (GGUF)
      * @param chunkSize tokens per chunk, at least 16; {@code 0} for 512
      * @param maxChunks the most chunks to evaluate; {@code 0} for every whole chunk of the text
-     * @param threads number of threads; {@code <= 0} lets llama.cpp pick
+     * @param threads number of threads; {@code <= 0} for the physical cores, as {@code llama-imatrix}
+     *     takes them
      * @param gpuLayers layers to offload to a GPU; {@code 0} for none
      * @param progress called after every chunk, or {@code null}
      * @return the number of chunks the matrix was computed over
@@ -397,7 +493,8 @@ public final class LlamaQuantizer {
             int ftype,
             int threads,
             boolean allowRequantize,
-            @Nullable String importanceMatrixPath);
+            @Nullable String importanceMatrixPath,
+            @Nullable LoadProgressCallback progress);
 
     private static native void quantizeTargetNative(
             String inputPath,
@@ -406,5 +503,6 @@ public final class LlamaQuantizer {
             boolean allowRequantize,
             String importanceMatrixPath,
             double targetBitsPerWeight,
-            long targetSizeBytes);
+            long targetSizeBytes,
+            @Nullable LoadProgressCallback progress);
 }

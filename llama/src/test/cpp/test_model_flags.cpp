@@ -54,8 +54,8 @@
 namespace {
 
 // A name the Java layer emits on purpose that llama.cpp is NOT expected to know declares itself
-// as PROJECT_PSEUDO on its own enum constant. Today that is `--vocab-only`: `jllama.cpp`'s
-// `loadModel` calls `strip_flag_from_argv(argv, argc, "--vocab-only", &vocab_only)` and removes it
+// as PROJECT_PSEUDO on its own enum constant. Today that is `--vocab-only`: the engine's load
+// (`take_vocab_only_flag` in jllama_engine.cpp) removes it by position
 // *before* `common_params_parse` ever sees the argv, using it to select the vocab-only path that
 // owns its model directly and never starts a server_context. Marking a constant PROJECT_PSEUDO is
 // a deliberate statement that some project code removes it from argv -- never a way to silence
@@ -299,5 +299,36 @@ TEST(ScaledFiles, AScaleThatIsNoFiniteNumberIsRefused) {
         }
         common_params ok;
         EXPECT_TRUE(server_parser_accepts(option, "a.gguf:1e-3", ok)) << option;
+    }
+}
+
+// patches/0064: --dry-sequence-breaker clears llama.cpp's default breakers at its first occurrence, which
+// upstream remembers in a static of the handler -- so only the first parse of the process cleared them: a
+// second model loaded with breakers of its own kept the defaults in front of them (TODO Jc2).
+TEST(DrySequenceBreakers, EveryParseReplacesTheDefaultsWithTheBreakersItNames) {
+    const auto breakers = [](const std::vector<std::string> &values) {
+        std::vector<std::string> args = {"jllama"};
+        for (const auto &value : values) {
+            args.push_back("--dry-sequence-breaker");
+            args.push_back(value);
+        }
+        std::vector<char *> argv;
+        for (auto &arg : args) {
+            argv.push_back(arg.data());
+        }
+        common_params params;
+        EXPECT_TRUE(common_params_parse(static_cast<int>(argv.size()), argv.data(), params, LLAMA_EXAMPLE_SERVER));
+        return params.sampling.dry_sequence_breakers;
+    };
+    const std::vector<std::string> defaults = common_params().sampling.dry_sequence_breakers;
+    ASSERT_FALSE(defaults.empty());
+    for (int load = 0; load < 3; ++load) {
+        SCOPED_TRACE(load);
+        EXPECT_EQ(breakers({"x"}), std::vector<std::string>({"x"}));
+        EXPECT_EQ(breakers({"a", "b c"}), std::vector<std::string>({"a", "b c"}));
+        EXPECT_TRUE(breakers({"a", "none"}).empty());
+        EXPECT_EQ(breakers({"none", "z"}), std::vector<std::string>({"z"}));
+        // a parse without the option keeps the defaults
+        EXPECT_EQ(breakers({}), defaults);
     }
 }

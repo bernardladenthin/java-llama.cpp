@@ -14,6 +14,7 @@ import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -24,7 +25,8 @@ import org.jspecify.annotations.Nullable;
 
 /**
  * Typed client for the upstream <em>router mode</em> model-management endpoints
- * ({@code GET /models}, {@code POST /models/load}, {@code POST /models/unload}) — the API a
+ * ({@code GET /models}, {@code POST /models/load}, {@code POST /models/unload}, {@code POST /models} to
+ * download, {@code DELETE /models}, the event stream {@code GET /models/sse}) — the API a
  * {@link NativeServer} exposes when started with {@code --models-dir} instead of a model
  * (see the README "Router mode" section and {@code patches/0008}).
  *
@@ -107,6 +109,8 @@ public final class RouterClient {
      * @param port the router's HTTP port
      * @param apiKey the key to send as {@code Authorization: Bearer <key>}; {@code null} or empty
      *     sends no header, which is only correct for a router started without {@code --api-key}
+     * @throws IllegalArgumentException if the key holds a control character other than a tab, which an HTTP
+     *     header value cannot carry
      */
     public RouterClient(int port, @Nullable String apiKey) {
         this(DEFAULT_HOST, port, apiKey);
@@ -119,11 +123,30 @@ public final class RouterClient {
      * @param port the router's HTTP port
      * @param apiKey the key to send as {@code Authorization: Bearer <key>}; {@code null} or empty
      *     sends no header, which is only correct for a router started without {@code --api-key}
+     * @throws IllegalArgumentException if the key holds a control character other than a tab, which an HTTP
+     *     header value cannot carry
      */
     public RouterClient(String host, int port, @Nullable String apiKey) {
         this.host = host;
         this.port = port;
-        this.apiKey = apiKey == null || apiKey.isEmpty() ? null : apiKey;
+        this.apiKey = apiKey == null || apiKey.isEmpty() ? null : requireHeaderValue(apiKey);
+    }
+
+    /**
+     * Refuses a key that would end or break its header line: {@link #openModelEvents()} writes the request's
+     * headers itself, and a line break in the key started a header of the key's choosing there. A tab is allowed
+     * inside a header value (RFC 9110), so it stays.
+     */
+    private static String requireHeaderValue(String apiKey) {
+        for (int i = 0; i < apiKey.length(); i++) {
+            char c = apiKey.charAt(i);
+            if ((c < 0x20 && c != '\t') || c == 0x7f) {
+                throw new IllegalArgumentException("the API key holds a control character (U+"
+                        + String.format(Locale.ROOT, "%04X", (int) c) + " at " + i
+                        + "), which an HTTP header value cannot carry (only a tab can)");
+            }
+        }
+        return apiKey;
     }
 
     /**
@@ -175,6 +198,75 @@ public final class RouterClient {
      */
     public void unloadModel(String modelId) throws IOException {
         request("POST", "/models/unload", modelBody(modelId));
+    }
+
+    /**
+     * Ask the router to download a model from Hugging Face ({@code POST /models}): a repository, with an
+     * optional {@code :tag} for the quantization ({@code ggml-org/gemma-3-1b-it-GGUF:Q4_K_M}). The router
+     * checks that the repository resolves a file, answers, and downloads in a worker of its own; the model
+     * then appears in {@link #listModels()} (its status shows the download) and loads like any other.
+     *
+     * @param hfRepo the Hugging Face repository, with an optional {@code :tag}
+     * @throws IOException if the request fails or the router refuses it (no such repository, nothing to
+     *     download) — the router's error body is included in the message
+     */
+    public void downloadModel(String hfRepo) throws IOException {
+        request("POST", "/models", modelBody(hfRepo));
+    }
+
+    /**
+     * Ask the router to remove a model it manages ({@code DELETE /models?model=...}): a running worker is
+     * stopped and the model's files go from the cache; for a download an earlier run left unfinished, its
+     * partial files go.
+     *
+     * @param modelId the model identifier
+     * @throws IOException if the request fails or the router refuses it — the router's error body is
+     *     included in the message
+     */
+    public void deleteModel(String modelId) throws IOException {
+        request("DELETE", "/models?model=" + queryValue(modelId), null);
+    }
+
+    /**
+     * Opens the server's event stream of its models ({@code GET /models/sse}): every change of a model's state,
+     * every download's progress, as the server reports them. A router reports its workers; a single-model
+     * server (llama.cpp b12637) its own download and load, and it sends its last event first to a client that
+     * connects later.
+     *
+     * <p>Close the stream when done; {@link RouterModelEvents#close()} also ends a {@link
+     * RouterModelEvents#next()} that waits on another thread. The stream goes over a socket of its own, so
+     * through no HTTP proxy.
+     *
+     * @return the open stream
+     * @throws IOException if the connection fails or the server answers anything but 2xx (its status and body
+     *     are in the message)
+     */
+    public RouterModelEvents openModelEvents() throws IOException {
+        return RouterModelEvents.open(host, port, apiKey, REQUEST_TIMEOUT_MILLIS);
+    }
+
+    /**
+     * {@code value} as a query parameter: its UTF-8 bytes, every one but the unreserved characters of RFC 3986
+     * percent-encoded (URLEncoder writes a space as {@code +}, and its Charset overload is Java 10).
+     */
+    static String queryValue(String value) {
+        StringBuilder encoded = new StringBuilder();
+        for (byte b : value.getBytes(StandardCharsets.UTF_8)) {
+            int c = b & 0xFF;
+            if ((c >= 'A' && c <= 'Z')
+                    || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9')
+                    || c == '-'
+                    || c == '.'
+                    || c == '_'
+                    || c == '~') {
+                encoded.append((char) c);
+            } else {
+                encoded.append('%').append(Character.toUpperCase(Character.forDigit(c >> 4, 16)));
+                encoded.append(Character.toUpperCase(Character.forDigit(c & 0xF, 16)));
+            }
+        }
+        return encoded.toString();
     }
 
     /**

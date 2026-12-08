@@ -82,6 +82,7 @@ import java.util.HashMap;
 import java.util.Locale;
 import java.util.stream.Stream;
 import org.codehaus.mojo.animal_sniffer.IgnoreJRERequirement;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -243,18 +244,41 @@ public class OSInfo {
      * @return {@code true} if running on Termux/Android
      */
     public static boolean isAndroidTermux() {
+        // the answer cannot change while the JVM runs: one `uname -o` per process runner (TODO Ld13)
+        final ProcessRunner runner = processRunner;
+        final TermuxProbe probe = termuxProbe;
+        if (probe != null && probe.runner.equals(runner)) {
+            return probe.termux;
+        }
         try {
-            return processRunner
-                    .runAndWaitFor("uname -o")
-                    .toLowerCase(Locale.ROOT)
-                    .contains("android");
+            final boolean termux =
+                    runner.runAndWaitFor("uname -o").toLowerCase(Locale.ROOT).contains("android");
+            termuxProbe = new TermuxProbe(runner, termux);
+            return termux;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return false;
+            return false; // asked again later: an interrupted wait says nothing about uname
         } catch (Exception ignored) {
+            // a uname that cannot be started (Windows) or did not answer in time: no Termux, and asking again
+            // would start the process, or wait the whole timeout, on every isAndroid() call
+            termuxProbe = new TermuxProbe(runner, false);
             return false;
         }
     }
+
+    /** The answer of {@code uname -o} for the process runner that gave it. */
+    private static final class TermuxProbe {
+        private final ProcessRunner runner;
+        private final boolean termux;
+
+        TermuxProbe(ProcessRunner runner, boolean termux) {
+            this.runner = runner;
+            this.termux = termux;
+        }
+    }
+
+    /** The last answer of {@link #isAndroidTermux()}, {@code null} before the first. */
+    private static volatile @Nullable TermuxProbe termuxProbe;
 
     /**
      * Returns {@code true} when the current system is using the musl C library
@@ -267,14 +291,32 @@ public class OSInfo {
     public static boolean isMusl() {
         Path mapFilesDir = Paths.get("/proc/self/map_files");
         try (Stream<Path> dirStream = Files.list(mapFilesDir)) {
-            return dirStream
-                    .map(OSInfo::toRealPathOrEmpty)
-                    .anyMatch(s -> s.toLowerCase(Locale.ROOT).contains("musl"));
+            return mapsMuslLibrary(dirStream.map(OSInfo::toRealPathOrEmpty));
         } catch (Exception ignored) {
             // fall back to checking for alpine linux in the event we're using an older kernel which
             // may not fail the above check
             return isAlpineLinux();
         }
+    }
+
+    /**
+     * Whether one of the process's mapped files is musl's C library.
+     *
+     * @param mappedFiles the real paths of the files the process maps
+     * @return {@code true} if musl's library is among them
+     */
+    static boolean mapsMuslLibrary(Stream<String> mappedFiles) {
+        // musl's C library is its dynamic loader, ld-musl-<arch>.so.1 (Alpine also links libc.musl-<arch>.so.1
+        // to it); a directory with "musl" in its name says nothing about the C library
+        return mappedFiles.map(OSInfo::fileName).anyMatch(name -> {
+            String lower = name.toLowerCase(Locale.ROOT);
+            return lower.startsWith("ld-musl-") || lower.startsWith("libc.musl-");
+        });
+    }
+
+    private static String fileName(String path) {
+        int slash = path.lastIndexOf('/');
+        return slash < 0 ? path : path.substring(slash + 1);
     }
 
     // Should not reach this code path on Android.

@@ -15,7 +15,9 @@ import org.jspecify.annotations.Nullable;
 /**
  * Text-to-speech synthesis over llama.cpp's upstream Qwen3-TTS audio-generation pipeline. Loads a
  * backbone text model plus an mmproj GGUF (speaker encoder + code predictor + code2wav decoder,
- * all bundled in one file) and turns text into a 24&nbsp;kHz mono 16-bit WAV byte stream.
+ * all bundled in one file) and turns text into a 16-bit WAV byte stream at the pipeline's sample rate
+ * and channel count (24&nbsp;kHz mono for Qwen3-TTS and most others; 44.1 or 48&nbsp;kHz, and stereo,
+ * for some, see {@link #synthesize(String, SpeechParameters)}).
  *
  * <p>This is a separate native type from {@link LlamaModel} because TTS uses its own model pair
  * and does not go through the chat/completion server path. Native memory is not GC-managed: use
@@ -187,7 +189,7 @@ public final class TextToSpeech implements AutoCloseable {
      * to 512 audio frames).
      *
      * @param text the text to speak
-     * @return a 24&nbsp;kHz mono 16-bit WAV byte stream
+     * @return a 16-bit WAV byte stream at the pipeline's sample rate and channel count
      */
     public byte[] synthesize(String text) {
         return synthesize(text, SpeechParameters.defaults());
@@ -198,9 +200,10 @@ public final class TextToSpeech implements AutoCloseable {
      *
      * @param text the text to speak
      * @param maxFrames cap on generated audio frames (longer = longer audio)
-     * @param topK top-k sampling cutoff for the semantic (backbone) token stream
+     * @param topK top-k cutoff of the backbone's token sampling and of the pipeline's own code sampling (the Qwen3-TTS
+     *     code predictor)
      * @param seed sampler seed
-     * @return a 24&nbsp;kHz mono 16-bit WAV byte stream
+     * @return a 16-bit WAV byte stream at the pipeline's sample rate and channel count
      */
     public byte[] synthesize(String text, int maxFrames, int topK, int seed) {
         return synthesize(text, null, null, maxFrames, topK, seed);
@@ -263,9 +266,10 @@ public final class TextToSpeech implements AutoCloseable {
      *     {@code "chinese"} — see the model's own documentation for the supported set), or
      *     {@code null}/empty for the model's default
      * @param maxFrames cap on generated audio frames (longer = longer audio)
-     * @param topK top-k sampling cutoff for the semantic (backbone) token stream
+     * @param topK top-k cutoff of the backbone's token sampling and of the pipeline's own code sampling (the Qwen3-TTS
+     *     code predictor)
      * @param seed sampler seed
-     * @return a 24&nbsp;kHz mono 16-bit WAV byte stream
+     * @return a 16-bit WAV byte stream at the pipeline's sample rate and channel count
      */
     public byte[] synthesize(
             String text,
@@ -296,15 +300,17 @@ public final class TextToSpeech implements AutoCloseable {
      *     {@code null}/empty for the model's default voice; refused by a model pair that cannot clone
      *     a voice ({@link #supportsSpeakerReference()} is {@code false}, e.g. LFM3-Audio)
      * @param language the model's language: Qwen3-TTS takes names ({@code "english"}, {@code
-     *     "chinese"}, ...; {@code null}/empty is {@code "english"}), LFM3-Audio codes ({@code "en"},
-     *     {@code "de"}, ...; {@code null}/empty is its template's default, {@code "en"})
+     *     "chinese"}, ...; for {@code null}/empty llama.cpp takes {@code "english"}), LFM3-Audio codes
+     *     ({@code "en"}, {@code "de"}, ...; {@code null}/empty is its template's default, {@code "en"}),
+     *     Chatterbox Multilingual codes ({@code "fr"}, ...; {@code null}/empty for no language tag)
      * @param voice a model-dependent voice preset, e.g. {@code "female"} (the default) or {@code
      *     "male"} for LFM3-Audio, or {@code null}/empty for the model's default
      * @param maxFrames cap on generated audio frames (longer = longer audio)
-     * @param topK top-k sampling cutoff for the semantic (backbone) token stream; LFM3-Audio samples
+     * @param topK top-k cutoff of the backbone's token sampling and of the pipeline's own code sampling (the Qwen3-TTS
+     *     code predictor); LFM3-Audio samples
      *     its frames with the settings of its model card instead
      * @param seed sampler seed
-     * @return a mono 16-bit WAV byte stream at the pipeline's sample rate
+     * @return a 16-bit WAV byte stream at the pipeline's sample rate and channel count
      */
     public byte[] synthesize(
             String text,
@@ -331,11 +337,13 @@ public final class TextToSpeech implements AutoCloseable {
      * @param language the model's language, or {@code null}/empty for its default
      * @param voice a model-dependent voice preset, or {@code null}/empty for the model's default
      * @param maxFrames cap on generated audio frames (longer = longer audio)
-     * @param topK top-k sampling cutoff for the semantic (backbone) token stream
+     * @param topK top-k cutoff of the backbone's token sampling and of the pipeline's own code sampling (the Qwen3-TTS
+     *     code predictor)
      * @param seed sampler seed
-     * @param temperature the audio frame temperature: {@code 0} is greedy, a negative value
-     *     ({@link #MODEL_DEFAULT_TEMPERATURE}) the model's default
-     * @return a mono 16-bit WAV byte stream at the pipeline's sample rate
+     * @param temperature the temperature of the audio frames (for a model that samples them) and of the
+     *     backbone's tokens: {@code 0} is greedy, a negative value ({@link #MODEL_DEFAULT_TEMPERATURE}) the
+     *     model's default
+     * @return a 16-bit WAV byte stream at the pipeline's sample rate and channel count
      */
     public byte[] synthesize(
             String text,
@@ -362,18 +370,22 @@ public final class TextToSpeech implements AutoCloseable {
     /**
      * Synthesize speech with every option llama.cpp's own {@code /tts} route reads: the voice, the
      * sampling ({@code topK}, {@code topP}, {@code repeatPenalty}, {@code seed}, {@code temperature})
-     * and the delivery ({@code speed}, {@code loudness}; llama.cpp b12431, Zonos3). The other
-     * overloads are this one with their arguments and the defaults of {@link SpeechParameters}.
+     * and the delivery ({@code speed}, {@code loudness}; llama.cpp b12431). The other overloads are
+     * this one with their arguments and the defaults of {@link SpeechParameters}. The WAV is 16-bit at
+     * the pipeline's sample rate and channel count: 24&nbsp;kHz mono for most pipelines, 44.1&nbsp;kHz
+     * for ZONOS3 and MiniMax Music 3, 48&nbsp;kHz for YuE2 and VoxCPM2, and stereo for YuE2 and MiniMax
+     * Music 3. A pipeline that samples its audio frames reads the temperature (Pocket TTS, LFM3-Audio,
+     * ZONOS3, YuE2, MiniMax Music 3, VoxCPM2).
      *
      * <p>Refused as an {@link net.ladenthin.llama.exception.InvalidRequestException}: a speed other
-     * than {@code 1} or a loudness other than {@code 0} for a model without delivery control (every
-     * one but Zonos3), values out of range (a top-p outside {@code [0, 1]}, a repetition penalty or
+     * than {@code 1} for a model that does not take one (all but ZONOS3, Kokoro and tiny-voca), a
+     * loudness other than {@code 0} for one but ZONOS3, values out of range (a top-p outside {@code [0, 1]}, a repetition penalty or
      * speed {@code <= 0}, a loudness {@code > 0}), and the voice and speaker-reference cases the
      * other overloads describe.</p>
      *
      * @param text the text to speak
      * @param parameters the options of this synthesis
-     * @return a mono 16-bit WAV byte stream at the pipeline's sample rate
+     * @return a 16-bit WAV byte stream at the pipeline's sample rate and channel count
      * @throws IllegalStateException if this instance is closed
      */
     public byte[] synthesize(String text, SpeechParameters parameters) {

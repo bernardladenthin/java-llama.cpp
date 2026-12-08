@@ -64,9 +64,9 @@ grep -q "serving \[CPU\]" rpc-server.log || fail "RpcServer --device CPU did not
 # The backend is chosen once. RpcServer is the one entry point that reaches the loader before
 # LlamaModel, and JNI_OnLoad initializes LlamaModel, whose static block re-entered the loader and
 # ran a second complete load over the library being loaded (LlamaLoader.runOnceOnThisThread).
-# A manifest-less jar prints the line zero times.
-[ "$(grep -c '\[jllama\] native backend' rpc-server.log)" -le 1 ] \
-    || fail "the native library was loaded more than once: $(grep -c '\[jllama\] native backend' rpc-server.log) loader lines"
+# Every successful load prints the line, so exactly one: none means no load was reported at all.
+[ "$(grep -c '\[jllama\] native backend' rpc-server.log)" -eq 1 ] \
+    || fail "expected exactly one loader line, found $(grep -c '\[jllama\] native backend' rpc-server.log)"
 echo "RPC server up: $(grep 'RpcServer listening' rpc-server.log)"
 
 # --- JVM B: the model, offloaded over RPC --------------------------------------------------------

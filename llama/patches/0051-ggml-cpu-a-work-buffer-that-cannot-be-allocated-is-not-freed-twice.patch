@@ -5,32 +5,57 @@ ggml_backend_cpu_graph_compute (ggml/src/ggml-cpu/ggml-cpu.cpp) grows its work b
 not return NULL, it throws std::bad_alloc, so the check is dead and the throw left work_data pointing at the buffer
 just deleted: the next compute on the backend wrote into it, and ggml_backend_cpu_free deleted it a second time
 (glibc: "double free or corruption", the process ends). A caller that catches the exception reaches both --
-java-llama.cpp's trainer does, and unwinding out of it frees the context and with it the backend. The pointer and
-the size are reset before the allocation, so a failed one leaves an empty buffer, which the next compute grows
-again.
+java-llama.cpp's trainer does, and unwinding out of it frees the context and with it the backend.
+
+The buffer is allocated with a nothrow new[], the pointer and the size are reset from its result, and the
+std::bad_alloc callers catch is thrown afterwards, so a failed allocation leaves an empty buffer, which the next
+compute grows again. The first form of this patch stored nullptr and 0 before a plain new[]; GCC 15 drops those
+stores (-fassume-sane-operators-new-delete, on by default since GCC 15, lets it assume the operator reads no memory,
+and it then treats the stores as dead although the exception path observes them), so the defect stayed in every
+build with GCC 15 -- measured in Ubuntu 26.04 (GCC 15.2.0): the stores are gone from the object code, and the
+sequence below ends with "double free or corruption (!prev)"; with -fno-assume-sane-operators-new-delete they are
+there. The nothrow form needs no store before a call that can throw. Throwing keeps the behaviour callers had
+(the compute status of a training step is dropped by ggml_opt_eval, so a returned GGML_STATUS_ALLOC_FAILED would
+let a run go on with a step that was not computed).
 
 Rare for a training graph of F32 weights, whose work buffers are small; a graph that converts large activations
 (a quantized weight times F32 activations, which it quantizes there) needs one of their size.
 
 Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiTrainer.ACpuWorkBufferThatCannotBeAllocatedIsNotFreedTwice
 (Linux: a Q8_0 matmul whose work buffer does not fit under an address-space limit, the std::bad_alloc caught, a
-small graph computed and the backend freed; a SIGABRT of the child without the patch; skipped where the limit does
-not take).
+small graph computed and the backend freed; a SIGABRT of the child without the patch, and with its first form
+under GCC 15; skipped where the limit does not take).
 
 Drop-check on every bump: read ggml_backend_cpu_graph_compute in ggml/src/ggml-cpu/ggml-cpu.cpp -- once a failed
-allocation of the work buffer no longer leaves work_data pointing at the deleted one, drop the patch.
+allocation of the work buffer no longer leaves work_data pointing at the deleted one (with GCC 15 too), drop the
+patch.
 
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
 --- a/ggml/src/ggml-cpu/ggml-cpu.cpp
 +++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
-@@ -174,6 +174,10 @@
+@@ -7,6 +7,7 @@
+ #include "amx/amx.h"
+ 
+ #include <cctype>
++#include <new>
+ #include <string>
+ #include <vector>
+ 
+@@ -174,10 +175,15 @@ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, s
  
      if (cpu_ctx->work_size < cplan.work_size) {
          delete[] cpu_ctx->work_data;
-+        // jllama: the new[] below throws std::bad_alloc instead of returning NULL, which left work_data pointing at
-+        // the buffer just deleted: the next compute wrote into it and ggml_backend_cpu_free deleted it again
-+        cpu_ctx->work_data = nullptr;
-+        cpu_ctx->work_size = 0;
-         cpu_ctx->work_data = new uint8_t[cplan.work_size];
+-        cpu_ctx->work_data = new uint8_t[cplan.work_size];
++        // jllama: a plain new[] throws std::bad_alloc instead of returning NULL, which left work_data pointing at
++        // the buffer just deleted: the next compute wrote into it and ggml_backend_cpu_free deleted it again.
++        // Resetting the pointer before a throwing new[] is not enough: GCC 15 drops those stores (its default
++        // -fassume-sane-operators-new-delete), so the pointer is set from a nothrow new[] and the exception that
++        // callers catch is thrown after it
++        cpu_ctx->work_data = new (std::nothrow) uint8_t[cplan.work_size];
          if (cpu_ctx->work_data == NULL) {
              cpu_ctx->work_size = 0;
+-            return GGML_STATUS_ALLOC_FAILED;
++            throw std::bad_alloc();
+         }
+         cpu_ctx->work_size = cplan.work_size;
+     }

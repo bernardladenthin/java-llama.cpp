@@ -227,7 +227,8 @@ public final class InferenceParameters extends JsonParameters {
     }
 
     /**
-     * Returns a new request with top-p sampling replaced (default: 0.9, 1.0 = disabled).
+     * Returns a new request with top-p sampling replaced (default: the model's, 0.95 unless set
+     * at load; 1.0 = disabled).
      *
      * @param topP the top-p value (1.0 = disabled)
      * @return a new instance; this instance is unchanged
@@ -237,7 +238,8 @@ public final class InferenceParameters extends JsonParameters {
     }
 
     /**
-     * Returns a new request with min-p sampling replaced (default: 0.1, 0.0 = disabled).
+     * Returns a new request with min-p sampling replaced (default: the model's, 0.05 unless set
+     * at load; 0.0 = disabled).
      *
      * @param minP the min-p value (0.0 = disabled)
      * @return a new instance; this instance is unchanged
@@ -381,7 +383,9 @@ public final class InferenceParameters extends JsonParameters {
     }
 
     /**
-     * Returns a new request with the RNG seed replaced (default: -1, use random seed for &lt; 0).
+     * Returns a new request with the RNG seed replaced (default: the model's seed, -1 unless {@code
+     * --seed} set one). Only -1 means a random seed; any other value, a negative one included, is a
+     * fixed seed read as a 32-bit unsigned number (-2 is 4294967294).
      *
      * @param seed the RNG seed
      * @return a new instance; this instance is unchanged
@@ -1057,13 +1061,28 @@ public final class InferenceParameters extends JsonParameters {
     }
 
     /**
+     * Returns a new request whose chat prompt ends (or does not end) with the template's generation
+     * prompt, the opening of the assistant's turn. llama.cpp adds it unless a request turns it off; a
+     * request that continues the final message must not have it, which
+     * {@link #withContinueFinalMessage(boolean)} sees to.
+     *
+     * @param addGenerationPrompt {@code false} to end the prompt after the last message
+     * @return a new instance; this instance is unchanged
+     */
+    public InferenceParameters withAddGenerationPrompt(boolean addGenerationPrompt) {
+        return withScalar(RequestField.ADD_GENERATION_PROMPT, addGenerationPrompt);
+    }
+
+    /**
      * Returns a new request with the boolean continue-final-message flag replaced.
      *
      * @param continueFinalMessage {@code true} to continue the last assistant message
      * @return a new instance; this instance is unchanged
      */
     public InferenceParameters withContinueFinalMessage(boolean continueFinalMessage) {
-        return withScalar(RequestField.CONTINUE_FINAL_MESSAGE, continueFinalMessage);
+        InferenceParameters next = withScalar(RequestField.CONTINUE_FINAL_MESSAGE, continueFinalMessage);
+        // llama.cpp refuses a continuation next to a generation prompt, which is on by default
+        return continueFinalMessage ? next.withAddGenerationPrompt(false) : next;
     }
 
     /**
@@ -1073,7 +1092,8 @@ public final class InferenceParameters extends JsonParameters {
      * @return a new instance; this instance is unchanged
      */
     public InferenceParameters withContinueFinalMessage(ContinuationMode mode) {
-        return withRaw(RequestField.CONTINUE_FINAL_MESSAGE, toJsonString(mode.getValue()));
+        return this.<InferenceParameters>withRaw(RequestField.CONTINUE_FINAL_MESSAGE, toJsonString(mode.getValue()))
+                .withAddGenerationPrompt(false);
     }
 
     /**

@@ -689,6 +689,28 @@ public class ModelParametersExtendedTest {
                 new ModelParameters().enableEscape().disableEscape().enableEscape(), "--escape", "--no-escape");
         assertLaterCallWins(
                 new ModelParameters().disableEscape().enableEscape().disableEscape(), "--no-escape", "--escape");
+        assertLaterCallWins(
+                new ModelParameters().enableLogPrefix().disableLogPrefix().enableLogPrefix(),
+                "--log-prefix",
+                "--no-log-prefix");
+        assertLaterCallWins(
+                new ModelParameters().disableLogPrefix().enableLogPrefix().disableLogPrefix(),
+                "--no-log-prefix",
+                "--log-prefix");
+        assertLaterCallWins(
+                new ModelParameters()
+                        .enableLogTimestamps()
+                        .disableLogTimestamps()
+                        .enableLogTimestamps(),
+                "--log-timestamps",
+                "--no-log-timestamps");
+        assertLaterCallWins(
+                new ModelParameters()
+                        .disableLogTimestamps()
+                        .enableLogTimestamps()
+                        .disableLogTimestamps(),
+                "--no-log-timestamps",
+                "--log-timestamps");
     }
 
     private static void assertLaterCallWins(ModelParameters p, String kept, String replaced) {
@@ -1009,6 +1031,55 @@ public class ModelParametersExtendedTest {
     public void testSetOverrideKv() {
         ModelParameters p = new ModelParameters().setOverrideKv("tokenizer.ggml.pre=spm");
         assertThat(p.parameters.get("--override-kv"), is("tokenizer.ggml.pre=spm"));
+    }
+
+    /** The values that follow each occurrence of {@code option} in the argv, in order. */
+    private static java.util.List<String> valuesOf(ModelParameters p, String option) {
+        String[] argv = p.toArray();
+        java.util.List<String> values = new java.util.ArrayList<>();
+        for (int i = 0; i + 1 < argv.length; i++) {
+            if (argv[i].equals(option)) {
+                values.add(argv[i + 1]);
+            }
+        }
+        return values;
+    }
+
+    @Test
+    public void everyOverrideKvIsKeptAndAStringValueWithACommaStaysOneOverride() {
+        // llama.cpp reads --override-kv as a CSV list (parse_csv_row); each call replaced the previous one, and a
+        // str value with a comma was cut into two overrides at it (TODO Jc3)
+        ModelParameters p = new ModelParameters()
+                .setOverrideKv("tokenizer.ggml.add_bos_token=bool:false")
+                .setOverrideKv("general.name=str:a, b")
+                .setOverrideKv("x.int=int:7");
+        assertThat(
+                valuesOf(p, "--override-kv"),
+                is(java.util.Collections.singletonList(
+                        "tokenizer.ggml.add_bos_token=bool:false,\"general.name=str:a, b\",x.int=int:7")));
+    }
+
+    @Test
+    public void everyLogitBiasIsAnOptionOfItsOwn() {
+        // llama.cpp reads one bias per --logit-bias and adds every occurrence; each call replaced the previous one
+        ModelParameters p = new ModelParameters().setLogitBias("15043+1").setLogitBias("2-0.5");
+        assertThat(valuesOf(p, "--logit-bias"), is(java.util.Arrays.asList("15043+1", "2-0.5")));
+    }
+
+    @Test
+    public void everyDrySequenceBreakerIsAnOptionOfItsOwn() {
+        // llama.cpp adds one breaker per --dry-sequence-breaker (the first clears its defaults); each call
+        // replaced the previous one, so only the last breaker was in force
+        ModelParameters p = new ModelParameters()
+                .setDrySequenceBreaker("\n")
+                .setDrySequenceBreaker(":")
+                .setDrySequenceBreaker("a b");
+        assertThat(valuesOf(p, "--dry-sequence-breaker"), is(java.util.Arrays.asList("\n", ":", "a b")));
+        // another option set in between keeps its place and the repeated ones stay together
+        assertThat(
+                p.toString(),
+                org.hamcrest.Matchers.containsString(
+                        "--dry-sequence-breaker \n --dry-sequence-breaker : --dry-sequence-breaker a b"));
     }
 
     // -------------------------------------------------------------------------

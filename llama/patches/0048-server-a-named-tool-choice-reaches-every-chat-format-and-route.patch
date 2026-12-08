@@ -5,18 +5,22 @@ allowed_tools since b12731 (#31564), but only the automatic parser restricts its
 they name (common_chat_foreach_tool). The specialized parsers -- Qwen3-Coder, the Harmony formats,
 DeepSeek, Kimi, Gemma 4, Inkling and others in common/parsers/ -- build their grammar over every tool
 they are given, so a model could call a tool the request did not allow (measured with the Qwen3-Coder
-format: naming "set" called "get"). oaicompat_chat_params_parse() now offers only the allowed tools,
-which restricts the call for every format; the chat template then renders only those tools, as a
-model may not call the others anyway.
+format: naming "set" called "get"). common_chat_templates_apply() (common/chat.cpp) takes the grammar,
+the triggers and the parser from the allowed tools now, which restricts the call for every format, and
+the prompt from a render with every tool, as the automatic parser has it. Until 2026-12-07 the server
+offered the template only the allowed tools, so the prompt changed with every choice and a conversation
+whose turns name different tools lost its cached prefix from the tool list on (TODO M4).
 
 Two routes named the tool in another shape and lost it:
 - /v1/responses passed the Responses shape on unchanged ({"type":"function","name":...},
   {"type":"allowed_tools","mode":...,"tools":[{"type":"function","name":...}]}), which the chat parser
   refuses (it reads "function" / "allowed_tools"): a named choice there was a 400. It is converted to
   the chat shape now.
-- /v1/messages turned Anthropic's {"type":"tool","name":...} into "required", so the model could call
-  any tool, and dropped {"type":"none"}, so it could call one. They become the named function and
-  "none".
+- /v1/messages dropped Anthropic's {"type":"none"}, so the model could call a tool; it becomes "none".
+  And it dropped tool_choice.disable_parallel_tool_use, Anthropic's way of asking for one call: it
+  becomes parallel_tool_calls false (found by the review of 2026-11-29, TODO M5). Until b13039 it also
+  turned {"type":"tool","name":...} into "required", so the model could call any tool; upstream converts
+  it to the named function itself since b13040 (#33931), and the patch's half of it went.
 
 Since b12999 (#33701) Qwen3-Coder's parser restricts its grammar itself; the others still do not
 (`grep -ln foreach_function common/parsers/*.cpp` names them).
@@ -24,39 +28,63 @@ Since b12999 (#33701) Qwen3-Coder's parser restricts its grammar itself; the oth
 The guards are in src/test/cpp/test_c_api.cpp: CApiChatTokens.ANamedToolChoiceHoldsForASpecializedParser
 (MiniCPM5's template, naming either of two tools; the Qwen3-Coder-style template until b12998), and the
 attached server's /v1/responses
-and /v1/messages with a named tool (CApiChatTokens.TheServerRoutesHonourANamedToolChoice); each red
-without the patch.
+and /v1/messages with a named tool (CApiChatTokens.TheServerRoutesHonourANamedToolChoice), and
+/v1/messages with disable_parallel_tool_use (CApiChatTokens.TheMessagesRouteMakesOneCallWhenParallelToolUseIsOff);
+each red without the patch; and the prompt that keeps every tool, so that the next turn takes its prefix from
+the cache (CApiChatTokens.ANamedToolChoiceKeepsEveryToolInThePromptAndTheCachedPrefix, red with the
+server's filter).
 
-Drop-check on every bump: read oaicompat_chat_params_parse() in tools/server/server-common.cpp and the
+Drop-check on every bump: read common_chat_templates_apply() in common/chat.cpp and the
 tool_choice handling of server_chat_convert_responses_to_chatcmpl() and server_chat_convert_anthropic_to_oai()
 in tools/server/server-chat.cpp -- once every parser honours the allowed tools and both routes convert their
 named shapes, drop the patch.
 
-diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
---- a/tools/server/server-common.cpp
-+++ b/tools/server/server-common.cpp
-@@ -1586,6 +1586,17 @@
-     inputs.messages               = common_chat_msgs_parse_oaicompat(messages);
-     inputs.tools                  = common_chat_tools_parse_oaicompat(tools);
-     inputs.tool_choice            = common_chat_tool_choice_parse_oaicompat(tool_choice, inputs.tools);
-+    if (!inputs.tool_choice.allowed.empty()) {
-+        // [jllama] a named function or allowed_tools: only the tools it names are offered. The automatic parser's
-+        // grammar admits only those (common_chat_foreach_tool), but the specialized parsers (Qwen3-Coder,
-+        // the Harmony formats, ...) build theirs over every tool they are given, so a model could call one
-+        // the request did not allow.
-+        inputs.tools.erase(std::remove_if(inputs.tools.begin(), inputs.tools.end(),
-+                                          [&](const common_chat_tool & tool) {
-+                                              return !inputs.tool_choice.allows(tool.name);
-+                                          }),
-+                           inputs.tools.end());
+diff --git a/common/chat.cpp b/common/chat.cpp
+index a315a5260..9c2074729 100644
+--- a/common/chat.cpp
++++ b/common/chat.cpp
+@@ -1893,8 +1893,34 @@ static common_chat_params common_chat_templates_apply_legacy(const struct common
+ common_chat_params common_chat_templates_apply(const struct common_chat_templates *        tmpls,
+                                                const struct common_chat_templates_inputs & inputs) {
+     GGML_ASSERT(tmpls != nullptr);
+-    return inputs.use_jinja ? common_chat_templates_apply_jinja(tmpls, inputs) :
+-                              common_chat_templates_apply_legacy(tmpls, inputs);
++    const auto apply = [&](const common_chat_templates_inputs & in) {
++        return in.use_jinja ? common_chat_templates_apply_jinja(tmpls, in) : common_chat_templates_apply_legacy(tmpls, in);
++    };
++    // [jllama] a named function or allowed_tools: the automatic parser's grammar admits only the tools they name
++    // (common_chat_foreach_tool), but the specialized parsers (the Harmony formats, Gemma 4, MiniCPM5, ...) build
++    // theirs over every tool they are given, so a model could call one the request did not allow. The grammar,
++    // the triggers and the parser come from the allowed tools; the prompt still renders every tool, as for the
++    // automatic parser -- a prompt of the allowed tools changed with every choice, so a conversation whose turns
++    // name different tools lost its cached prefix from the tool list on.
++    const auto & choice = inputs.tool_choice;
++    if (!choice.allowed.empty() &&
++        std::any_of(inputs.tools.begin(), inputs.tools.end(),
++                    [&](const common_chat_tool & tool) { return !choice.allows(tool.name); })) {
++        common_chat_templates_inputs allowed = inputs;
++        allowed.tools.erase(std::remove_if(allowed.tools.begin(), allowed.tools.end(),
++                                           [&](const common_chat_tool & tool) { return !choice.allows(tool.name); }),
++                            allowed.tools.end());
++        common_chat_params out  = apply(allowed);
++        common_chat_params full = apply(inputs);
++        // the parser reads the answer from the generation prompt on, which the tools do not change; a template
++        // that renders it otherwise keeps the prompt of the allowed tools
++        if (full.generation_prompt == out.generation_prompt) {
++            out.prompt             = std::move(full.prompt);
++            out.message_delimiters = std::move(full.message_delimiters);
++        }
++        return out;
 +    }
-     inputs.json_schema            = json_schema.is_null() ? "" : json_schema.dump();
-     inputs.grammar                = grammar;
-     inputs.use_jinja              = opt.use_jinja;
++    return apply(inputs);
+ }
+ 
+ std::string common_chat_prompt::str() const {
 diff --git a/tools/server/server-chat.cpp b/tools/server/server-chat.cpp
+index e258cffa7..42c7d949d 100644
 --- a/tools/server/server-chat.cpp
 +++ b/tools/server/server-chat.cpp
-@@ -297,6 +297,34 @@
+@@ -297,6 +297,34 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
          }
      }
  
@@ -91,21 +119,16 @@ diff --git a/tools/server/server-chat.cpp b/tools/server/server-chat.cpp
      if (response_body.contains("max_output_tokens")) {
          chatcmpl_body.erase("max_output_tokens");
          chatcmpl_body["max_tokens"] = response_body["max_output_tokens"];
-@@ -624,8 +652,16 @@
-             std::string type = json_value(tc, "type", std::string());
-             if (type == "auto") {
-                 oai_body["tool_choice"] = "auto";
--            } else if (type == "any" || type == "tool") {
-+            } else if (type == "any") {
+@@ -631,6 +659,12 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
+                 };
+             } else if (type == "any") {
                  oai_body["tool_choice"] = "required";
-+            } else if (type == "tool") {
-+                // [jllama] the named tool, as OpenAI's named function; "required" let the model call any tool
-+                oai_body["tool_choice"] = {
-+                    {"type",     "function"},
-+                    {"function", {{"name", json_value(tc, "name", std::string())}}},
-+                };
 +            } else if (type == "none") {
 +                oai_body["tool_choice"] = "none";
++            }
++            // [jllama] Anthropic's "no parallel tool use" is OpenAI's parallel_tool_calls false
++            if (json_value(tc, "disable_parallel_tool_use", false)) {
++                oai_body["parallel_tool_calls"] = false;
              }
          }
      }

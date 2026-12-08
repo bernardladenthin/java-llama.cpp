@@ -28,7 +28,8 @@ tokens start in a shared buffer. Every such group is gathered from src1 and quan
 with ggml_quantize_mat_t() -- the quantizer forward_mul_mat() uses for its gemm rows -- once, the
 groups split statically over the threads, then a barrier (both skipped when no expert got four
 tokens, as in token generation). The work is then (expert, column chunk) units, about 16 per
-thread, taken through ggml_threadpool_chunk_add(); a unit multiplies up to 16 of the expert's
+thread, taken through ggml_threadpool_chunk_add() (on a NUMA system statically, thread ith every nth unit, as forward_mul_mat()
+disables its chunking there; TODO G10); a unit multiplies up to 16 of the expert's
 shared rows at a time with gemm() into a per-thread tile and scatters them back to the token rows,
 and fewer than four leftover tokens take the gemv path from the rows quantized before.
 work_size() reserves the per-op state, the shared rows (one per routed token slot; 6.3 MB for
@@ -62,12 +63,19 @@ The switch is this project's addition, for A/B measurements on a user's own mach
 (LlamaModel.setCpuMoeBatched, jllama_set_cpu_moe_batched, the environment variable); an upstream
 submission would offer the batched path alone.
 
-The guard is src/test/cpp/test_moe_repack.cpp: MUL_MAT_ID over repacked weights of five types (Q8_0,
-repacked on ARM only, among them), with both settings of the switch and 1, 3 and 4 threads, against the
-generic path over the same weights in a plain buffer, for routings that give an expert 0, 1, 3, 4, 15
-and 17 tokens, a slot of -1, one token alone, duplicate expert ids in one token (b12557, #32505) and one
-input row per slot; and the switch is resolved through the CPU backend's
-get_proc_address, so a bump that drops the patch reds the test at once.
+The row map of an expert holds n_ids*ne12 rows, not ne12 (upstream's count, kept by the first form of this
+patch): since b12557 (#32505) a token may name one expert in several of its slots, so an expert can get more
+rows than there are tokens, and the rows past the ne12-th landed on the next expert's -- for the last
+expert past the map, where this patch keeps its state word and upstream's work buffer ends (a heap
+overflow there). work_size() reserves the larger map.
+
+The guard is src/test/cpp/test_moe_repack.cpp: MUL_MAT_ID over repacked weights of eight types (Q8_0, Q5_K
+and Q6_K repacked on ARM only, Q2_K with AVX-512 only), with both settings of the switch and 1, 3 and 4
+threads, against the generic path over the same weights in a plain buffer, for routings that give an
+expert 0, 1, 3, 4, 15 and 17 tokens, a slot of -1, one token alone, duplicate expert ids in one token
+(b12557, #32505), more rows for an expert than there are tokens next to an expert with rows and for the
+last expert (red with the map of ne12 rows per expert), and one input row per slot; and the switch is
+resolved through the CPU backend's get_proc_address, so a bump that drops the patch reds the test at once.
 
 Drop-check on every bump: read forward_mul_mat_id() in ggml/src/ggml-cpu/repack.cpp at the new tag
 -- once upstream calls gemm for an expert's batched rows and hands the work out through
@@ -110,7 +118,6 @@ index 81ff5d7..05738c6 100644
      // threadpool - TODO:  move to ggml-base
      if (strcmp(name, "ggml_threadpool_new") == 0) {
 diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
-index f515c577c..0a5a37c2c 100644
 --- a/ggml/src/ggml-cpu/repack.cpp
 +++ b/ggml/src/ggml-cpu/repack.cpp
 @@ -15,9 +15,45 @@
@@ -182,31 +189,66 @@ index f515c577c..0a5a37c2c 100644
          // not realy a GGML_TYPE_Q8_0 but same size.
          switch (op->op) {
              case GGML_OP_MUL_MAT:
-@@ -4574,6 +4624,12 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4569,10 +4619,20 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
  
-                     size += sizeof_mmid_row_mapping*ne02*(ne12 + 1);
+                     const int64_t ne02 = op->src[0]->ne[2]; // n_as, n_expert
+                     const int64_t ne12 = op->src[1]->ne[2]; // n_tokens
++                    const int64_t n_ids = op->src[2]->ne[0]; // n_expert_used
  
+                     const size_t sizeof_mmid_row_mapping = sizeof(int64_t);
+ 
+-                    size += sizeof_mmid_row_mapping*ne02*(ne12 + 1);
++                    // jllama: a token may name one expert in several of its slots (supported since #32505), so
++                    // an expert gets up to n_ids*ne12 rows, not ne12 -- the count before spilled into the next
++                    // expert's rows and, for the last expert, past the map
++                    size += sizeof_mmid_row_mapping*ne02*(n_ids*ne12 + 1);
++
 +                    // the path chosen for the op, the active-expert list and the batched path's scratch;
 +                    // reserved whatever the switch says now, since it may flip before the graph runs
 +                    size += sizeof(int64_t)*(2*ne02 + 3) + 64;
 +                    size += mmid_shared_rows(op->src[1]->ne[0], op->src[2]->ne[0]*ne12);
 +                    size += (size_t) n_threads * mmid_thread_scratch(op->src[1]->ne[0], op->src[0]->ne[1]);
-+
+ 
                      return true;
                  }
-             default:
-@@ -4845,6 +4901,10 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4822,17 +4882,20 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+             int32_t i2;
+         };
  
- #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id) * ne12 + (i1)]
++        // jllama: up to n_ids*ne12 rows per expert, since a token may name one expert in several slots
++        const int64_t rows_per_as = (int64_t) n_ids*ne12;
++
+         GGML_ASSERT(params->wsize >=
+                 (GGML_PAD(nbw3, sizeof(int64_t)) +
+-                 n_as*(ne12 + 1)*sizeof(mmid_row_mapping))
++                 n_as*(rows_per_as + 1)*sizeof(mmid_row_mapping))
+                 );
  
+         auto * wdata          = (char *)params->wdata;
+         auto * wdata_src1_end = (char *)wdata + GGML_PAD(nbw3, sizeof(int64_t));
+ 
+-        // total of [n_as][ne12 + 1] elements of type mmid_row_mapping (2*int32_t = int64_t)
++        // total of [n_as][rows_per_as + 1] elements of type mmid_row_mapping (2*int32_t = int64_t)
+         auto * matrix_row_counts = (int64_t *) (wdata_src1_end);                                        // [n_as]
+-        struct mmid_row_mapping * matrix_rows = (struct mmid_row_mapping *) (matrix_row_counts + n_as); // [n_as][ne12]
++        struct mmid_row_mapping * matrix_rows = (struct mmid_row_mapping *) (matrix_row_counts + n_as); // [n_as][rows_per_as]
+ 
+         // src1: float32 => param type
+         for (int64_t i12 = 0; i12 < ne12; ++i12) {
+@@ -4843,7 +4906,11 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+             }
+         }
+ 
+-#define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id) * ne12 + (i1)]
++#define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id) * rows_per_as + (i1)]
++
 +        // [0] the path thread 0 chose for this op, [1] the number of experts that got rows, [2..2+n_as) those
 +        // experts, [2+n_as..2+2*n_as) where each one's gemm rows start in the shared rows, [2+2*n_as] their total
-+        int64_t * mmid_state = (int64_t *) (matrix_rows + n_as*ne12);
-+
++        int64_t * mmid_state = (int64_t *) (matrix_rows + n_as*rows_per_as);
+ 
          if (ith == 0) {
              // initialize matrix_row_counts
-             memset(matrix_row_counts, 0, n_as * sizeof(int64_t));
-@@ -4866,10 +4926,112 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4866,10 +4933,115 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                      matrix_row_counts[i02] += 1;
                  }
              }
@@ -279,7 +321,10 @@ index f515c577c..0a5a37c2c 100644
 +                ggml_barrier(params->threadpool);
 +            }
 +
-+            for (int64_t unit = ith; unit < n_units; unit = ggml_threadpool_chunk_add(params->threadpool, 1)) {
++            // static under NUMA, as forward_mul_mat chunks (each thread keeps the columns of its node)
++            const bool numa = ggml_is_numa();
++            for (int64_t unit = ith; unit < n_units;
++                 unit = numa ? unit + nth : ggml_threadpool_chunk_add(params->threadpool, 1)) {
 +                const int64_t k     = unit / nck;
 +                const int64_t cur_a = active[k];
 +                const int64_t c0    = (unit % nck) * cols_per;

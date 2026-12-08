@@ -1,0 +1,38 @@
+llama : a ubatch too small for a draft's rollback fails the context, not the process
+
+A model that rolls its recurrent state back for a rejected draft (llm_arch_supports_rs_rollback: Qwen3.5 and
+its MoE, Inkling 2, Kimi, ...; speculative decoding with MTP, EAGLE-3 or the DFlash family, which ask for
+n_rs_seq = the draft length) keeps the last n_rs_seq + 1 tokens of a sequence in one ubatch, and the
+memory's split_equal() asserts n_ubatch > n_rs_seq + 1 (src/llama-batch.cpp). A ubatch of 4 with the
+default draft of three tokens, a batch of 4, a draft of 8 with a ubatch of 8, or a long draft in a small
+context (the batch is capped at the context) therefore ended the process at the first decode. The
+llama_context constructor refuses such a context now, after it has the ubatch: llama_init_from_model()
+logs "failed to initialize the context: n_ubatch (4) must be larger than the draft length + 1 (4) ..." and
+the load fails.
+
+Guard in java-llama.cpp's src/test/cpp/: CApiQwen35.AUbatchTooSmallForTheDraftsRollbackFailsTheLoadAndTheProcessGoesOn
+(test_c_api.cpp: the generator's Qwen3.5 with its MTP block loaded with four such sizes, each refused naming
+n_ubatch, then -ub 8 loads and drafts), an abort of the test process without the patch.
+
+Drop-check on every bump: read the n_ubatch lines of llama_context's constructor and split_equal() -- once a
+ubatch that cannot hold the rollback is refused or split another way, drop the patch.
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -321,6 +321,15 @@
+ 
+     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+ 
++    // a model that rolls its recurrent state back for a rejected draft keeps the last n_rs_seq + 1 tokens of a
++    // sequence in one ubatch, which split_equal() asserts: refuse a ubatch too small for it here, where it is an
++    // error the caller sees, not an abort at the first decode (llama/patches/0069)
++    if (cparams.n_rs_seq > 0 && cparams.n_ubatch <= cparams.n_rs_seq + 1) {
++        throw std::runtime_error(format("n_ubatch (%u) must be larger than the draft length + 1 (%u): the model "
++                                        "rolls its recurrent state back for a rejected draft",
++                                        cparams.n_ubatch, cparams.n_rs_seq + 1));
++    }
++
+     // without causal attention every token of a call sees every other, so a call is one ubatch
+     // (decode() refuses a larger call): the batch is no larger, and a caller that splits its input by
+     // llama_n_batch() -- the server, the warmup -- evaluates it a ubatch at a time

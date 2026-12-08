@@ -28,6 +28,8 @@ public class OpenAiServerConfigTest {
         assertThat(config.getMaxInputTokens(), is(OpenAiServerConfig.DEFAULT_MAX_INPUT_TOKENS));
         assertThat(config.getMaxOutputTokens(), is(OpenAiServerConfig.DEFAULT_MAX_OUTPUT_TOKENS));
         assertThat(config.getHeartbeatMillis(), is(OpenAiServerConfig.DEFAULT_HEARTBEAT_MILLIS));
+        assertThat(config.getWriteTimeoutMillis(), is(OpenAiServerConfig.DEFAULT_WRITE_TIMEOUT_MILLIS));
+        assertThat(config.getReadTimeoutMillis(), is(OpenAiServerConfig.DEFAULT_READ_TIMEOUT_MILLIS));
         assertThat(config.getCorsAllowOrigin(), is(OpenAiServerConfig.DEFAULT_CORS_ALLOW_ORIGIN));
         assertThat(config.isSupportsVision(), is(false));
         assertThat(config.getModelFtype(), is(""));
@@ -99,6 +101,25 @@ public class OpenAiServerConfigTest {
      * made every streaming request fail with an {@code invalid_request_error} naming
      * {@code IllegalArgumentException} and no {@code [DONE]}, which blames the client for a server setting.
      */
+    @Test
+    public void writeTimeoutIsKeptAndANonPositiveOneIsRejected() {
+        assertThat(OpenAiServerConfig.builder().writeTimeoutMillis(1L).build().getWriteTimeoutMillis(), is(1L));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> OpenAiServerConfig.builder().writeTimeoutMillis(0L));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> OpenAiServerConfig.builder().writeTimeoutMillis(-5L));
+    }
+
+    @Test
+    public void readTimeoutIsKeptAndANonPositiveOneIsRejected() {
+        assertThat(OpenAiServerConfig.builder().readTimeoutMillis(1L).build().getReadTimeoutMillis(), is(1L));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> OpenAiServerConfig.builder().readTimeoutMillis(0L));
+    }
+
     @Test
     public void heartbeatIntervalOfZeroIsRejected() {
         assertThrows(

@@ -29,7 +29,7 @@ import org.junit.jupiter.api.io.TempDir;
  * resolver.
  *
  * <p>It exists because of a defect that stayed invisible for months: Surefire's working directory is
- * the module basedir while CI restores the GGUF cache to the reactor root, so a bare
+ * the module basedir while CI put the models at the reactor root, so a bare
  * {@code models/<name>} resolved to nothing, every model-gated class aborted in its
  * {@code Assumptions.assumeTrue(exists)}, and the job stayed green with the tests reported as
  * <em>skipped</em>. The resolver fixes that; until now nothing proved the resolver itself works, and

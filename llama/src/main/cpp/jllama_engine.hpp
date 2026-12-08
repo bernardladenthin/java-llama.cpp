@@ -26,7 +26,9 @@
 #include "log.h"
 
 #include <cstddef>
+#include <array>
 #include <cstdint>
+#include <functional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -112,8 +114,7 @@ void wake_server(jllama_context *jctx);
 /** Tokenises the prompt of `data` and fills task.tokens and task.params. May throw (the schema). */
 void populate_completion_task(server_task &task, jllama_context *jctx,
                               const std::vector<llama_logit_bias> &logit_bias_eog, const json &data, bool has_mtmd,
-                              std::vector<raw_buffer> files = {},
-                              std::shared_ptr<const common_chat_session> session = nullptr);
+                              std::vector<raw_buffer> files = {}, const common_chat_session *session = nullptr);
 
 /** Wakes the queue, then posts (see the comment in the .cpp for why the wake is not optional). */
 void wake_and_post(jllama_context *jctx, server_response_reader &rd, server_task &&task, bool front = false);
@@ -129,8 +130,8 @@ void wake_and_post(jllama_context *jctx, server_response_reader &rd, std::vector
 struct raw_chat_sampling {
     std::string generation_prompt;
     std::set<llama_token> preserved_tokens;
-    // the session the prompt was rendered by, when the messages carry media: the worker takes the media
-    // from its marked parts (patches/0062)
+    // the session the prompt was rendered by, when the messages carry media: the media are its marked
+    // parts (process_mtmd_chat_prompt)
     std::shared_ptr<const common_chat_session> session;
 };
 
@@ -175,6 +176,21 @@ void task_release(jllama_context *jctx, int id_task);
 [[nodiscard]] std::string chat_completions_stream_receive(jllama_context *jctx, int id_task, bool &stop);
 
 /**
+ * A transcription of `audio` (upstream's /v1/audio/transcriptions without HTTP, TODO AB8): the chat request of the
+ * template's ASR preset, answered as upstream's transcript object ({"type": "transcript.text.done", "text", "usage"}).
+ * `body` is the route's form fields as a JSON object (prompt, language, response_format, temperature, max_tokens, and
+ * any chat field); numbers and booleans may be JSON values or the strings a form sends.
+ */
+[[nodiscard]] std::string transcriptions(jllama_context *jctx, const unsigned char *audio, size_t audio_len,
+                                         const std::string &body);
+
+// The same request streamed (TODO AB8): the task's results are upstream's transcript.text.delta events (an array
+// per result, empty when it carries no content) and transcript.text.done last; receive them with
+// chat_completions_stream_receive.
+int transcriptions_stream_request(jllama_context *jctx, const unsigned char *audio, size_t audio_len,
+                                  const std::string &body_text);
+
+/**
  * Installs (or, with null, removes) the log sink of common_log (patches/0014), the sink
  * LlamaModel.setLogger and jllama_set_log_callback share. Swaps are serialised with every other
  * change of common_log this layer makes (the --log-file a load opens or a free closes, a parse with
@@ -184,7 +200,7 @@ void task_release(jllama_context *jctx, int id_task);
  * thread doing so waits for the worker the callback runs on. Removing the sink first
  * drains every queued entry to the previous callback, which is what makes "set null" a
  * synchronous flush. With a sink installed, llama/ggml lines are routed into common_log as well,
- * so they reach it before the first model load runs common_init().
+ * so they reach it before the first model load installs the engine's llama logger.
  */
 void set_log_sink(common_log_callback callback, void *user_data);
 
@@ -251,24 +267,115 @@ void set_cpu_moe_batched(bool batched);
 [[nodiscard]] std::string batch_refusal(const common_params &params);
 
 /**
+ * Why llama.cpp would abort the process at the first generated token, or empty: a decoder that drafts
+ * (a draft model, an MTP head, an EAGLE-3 or DFlash family draft) with --spec-draft-n-max 0.
+ * `infers_a_draft_type`: the caller uses a draft model without --spec-type as a draft (the model load).
+ */
+[[nodiscard]] std::string draft_length_refusal(const common_params &params, bool infers_a_draft_type);
+
+/**
+ * Test seam: called by a model's worker thread after it reported ready and before the task loop starts,
+ * the window in which a free()'s terminate() used to be lost. nullptr (the default) for none. Not
+ * exported; only the C++ tests set it.
+ */
+void set_worker_start_hook_for_testing(void (*hook)());
+
+/**
+ * Test seam: called by a stream request after its task is posted and before its reader is kept, the
+ * window in which an interrupt used to leave the reader of a stream nobody would receive. nullptr (the
+ * default) for none. Not exported; only the C++ tests set it.
+ */
+void set_stream_keep_hook_for_testing(void (*hook)());
+
+/**
+ * Test seam: called by a stream receive after it claimed its task and before it waits for the next
+ * result. nullptr (the default) for none. Not exported; only the C++ tests set it.
+ */
+void set_stream_receive_hook_for_testing(void (*hook)());
+
+/**
+ * Test seam: called by set_log_sink() before it swaps the sink; a hook that throws stands for a swap that
+ * fails (a log worker that cannot start, an allocation). nullptr (the default) for none. Not exported; only
+ * the C++ tests set it.
+ */
+void set_log_sink_hook_for_testing(void (*hook)());
+
+/**
+ * The parts of the process-wide common_log a model load or an embedded server's start sets, put back when the load
+ * or start fails -- the parse, a refusal after it, a model that does not load, a server that does not listen, an
+ * exception -- unless the start hands it over (hand_over()). The log options of an argv act on the process-wide log
+ * while it is read (--log-disable, --log-jsonl, --log-colors, --log-prefix, --log-timestamps, -v, -lv), and a failed
+ * start left every later line of the process disabled or JSONL. A part is put back only while it is still this
+ * start's: set by it last and changed by nobody since; a part another start set later goes to that start, together
+ * with what this one found there (inherit_locked), and one setLogger changed is the host's. The log file is not one
+ * of the parts (see release_log_file_of_server).
+ */
+class log_start_scope {
+  public:
+    static constexpr int PARTS = 6;
+
+    /** `turn_on_prefix_and_timestamps`: what llama_server()'s common_init() does before its parse (a load and a
+     * classic server start; not an attached server, whose model's load did it). */
+    explicit log_start_scope(bool turn_on_prefix_and_timestamps) noexcept : init_(turn_on_prefix_and_timestamps) {}
+    ~log_start_scope();
+    log_start_scope(const log_start_scope &) = delete;
+    log_start_scope &operator=(const log_start_scope &) = delete;
+    /** The load or start succeeded: what it set on the log stays. */
+    void hand_over() noexcept { handed_ = true; }
+    /** Reads the log and turns the prefix and timestamps on; the caller holds the engine's log lock, right before
+     * the parse. */
+    void begin_locked();
+    /** Parts the start sets whatever they held (its argv names them, a bit per part of the engine's order); set
+     * before end_locked(). */
+    void name_parts(unsigned mask) noexcept { named_ |= mask; }
+    /** Records the parts the start set; the caller holds the engine's log lock, right after the parse. */
+    void end_locked();
+    /** Another start that set `part` before this one failed: this one puts back what that one found. */
+    void inherit_locked(int part, std::uint64_t from, int before, std::uint64_t previous_writer);
+
+  private:
+    bool init_;
+    bool begun_ = false;
+    bool ended_ = false;
+    bool handed_ = false;
+    unsigned named_ = 0;
+    std::uint64_t token_ = 0;
+    std::array<int, PARTS> before_{};
+    std::array<int, PARTS> mine_{};
+    std::array<std::uint64_t, PARTS> previous_writer_{};
+    std::array<bool, PARTS> claimed_{};
+};
+
+/**
  * Parses an embedded server's argv into `params` before its worker starts -- the only parse: the
  * worker runs llama_server_parsed() / llama_server_attach_parsed() (patches/0006, 0007) on them, so a
  * file option is read once. A refused argv or batch (batch_refusal) throws std::runtime_error with
- * the reason, synchronously and before the argv's log file is opened (a file LLAMA_ARG_LOG_FILE
- * opened is closed again). Then the server's half of the --log-file ownership: takes "--log-file
- * <path>" out of `argv` and opens the file after the variable's, as upstream orders them, and
- * returns the owner id (0: no log file). The release closes the file unless a model's load or
- * another server has taken it over since. `attached`: the server serves a loaded model, whose load ran
- * common_init() already -- running it again turned the log prefix and timestamps of the model's
- * --no-log-prefix / --no-log-timestamps back on, process-wide.
+ * the reason, synchronously and before any log file is opened. Then the server's half of the log-file
+ * holding: takes "--log-file <path>" out of `argv` (else takes LLAMA_ARG_LOG_FILE, which the parse leaves
+ * alone, patches/0109), opens the file, and returns the holder id (0: no log file). The release gives up the
+ * hold; the last holder of the file closes it. `log_scope`, made by the caller before this call
+ * (log_start_scope(!attached): an attached server serves a loaded model, whose load set common_log's prefix
+ * and timestamps already -- setting them again turned those of the model's --no-log-prefix /
+ * --no-log-timestamps back on, process-wide), records what the parse set on the log; the caller hands it over
+ * once the server listens.
  */
-[[nodiscard]] std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params &params, bool attached);
+[[nodiscard]] std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params &params, bool attached,
+                                                log_start_scope &log_scope);
 void release_log_file_of_server(std::uint64_t owner);
+/** The server started (it listens, or runs a role that never does): what its log file took over stays taken; a
+ * release before this gives the file back to the holders it took it from. */
+void confirm_log_file_of_server(std::uint64_t owner);
 
 /** Tokenisation: the ids, or the /tokenize response (optionally with pieces). */
 [[nodiscard]] std::vector<llama_token> tokenize(jllama_context *jctx, const std::string &text, bool add_special);
 [[nodiscard]] std::string tokenize_json(jllama_context *jctx, const std::string &text, bool add_special,
                                         bool with_pieces);
+/**
+ * The body of upstream's POST /tokenize (content: a string or an array of strings and token ids;
+ * add_special, parse_special, with_pieces) to its response. A body that is no JSON object, or content
+ * of another shape, is jllama_invalid_request; no content is no tokens, upstream's answer.
+ */
+[[nodiscard]] std::string tokenize_request(jllama_context *jctx, const std::string &request);
 
 /** Detokenisation: the UTF-8 bytes (may hold any byte), or the /detokenize response. */
 [[nodiscard]] std::string detokenize(jllama_context *jctx, const std::vector<llama_token> &tokens);
@@ -303,8 +410,21 @@ void configure(jllama_context *jctx, const std::string &config_json);
  * non-empty `imatrix_path` names an importance matrix (llama-imatrix's output), which the IQ1, IQ2,
  * IQ3_XS, IQ3_XXS and Q2_K_S file types need and every other type below Q8 gains from.
  */
+/**
+ * The report of a quantization (jllama_quantize_watched()): called on the calling thread, first with
+ * 0, then at least every 100 ms with the fraction of the input's tensors the quantizer has started,
+ * and with 1 once the file is complete and before it replaces the output. False stops the run, which
+ * then throws jllama_interrupted and leaves the output as it was. Null `fn`: no report, and the
+ * quantization runs on the calling thread.
+ */
+struct quantize_progress {
+    bool (*fn)(float fraction, void *user_data) = nullptr;
+    void *user_data = nullptr;
+};
+
 void quantize(const std::string &input_path, const std::string &output_path, int ftype, int nthread,
-              bool allow_requantize, const std::string &imatrix_path = std::string());
+              bool allow_requantize, const std::string &imatrix_path = std::string(),
+              const quantize_progress &progress = {});
 
 /**
  * What quantize_to_target() aims at (b12669, llama_model_quantize_params::target_bpw / target_size):
@@ -338,7 +458,8 @@ struct quantize_target {
  * quantize_target_refusal() refuses, std::runtime_error when the quantization fails.
  */
 void quantize_to_target(const std::string &input_path, const std::string &output_path, int nthread,
-                        bool allow_requantize, const std::string &imatrix_path, const quantize_target &target);
+                        bool allow_requantize, const std::string &imatrix_path, const quantize_target &target,
+                        const quantize_progress &progress = {});
 
 } // namespace jllama::engine
 
@@ -350,16 +471,20 @@ void quantize_to_target(const std::string &input_path, const std::string &output
 // ---------------------------------------------------------------------------
 // configure_multimodal_task_impl
 //
-// Upstream keeps mtmd_context private inside server_context. Its CLI task
-// path exists specifically for callers that have a formatted prompt plus raw
-// media but cannot access that context directly. Attach those inputs to the
-// task so server_context::tokenize_cli_input() invokes process_mtmd_prompt()
-// on the worker thread. Returns false for a text-only request so callers can
-// retain their normal eager-tokenization path.
+// Upstream keeps mtmd_context private inside server_context; patches/0094 gives it
+// tokenize_media_prompt(), which tokenizes a prompt with media on the calling thread as the HTTP
+// routes do, so the inference thread never decodes media (TODO MM3) and a chat task's message spans
+// are computed from its tokens (CT2). This checks the prompt and hands it to `tokenize` (the server's
+// function, or a test's), which sets the task's tokens. Returns false for a text-only request so
+// callers can retain their normal tokenization path.
 // ---------------------------------------------------------------------------
+using media_tokenizer = std::function<server_tokens(const std::string &prompt, const std::vector<raw_buffer> &files,
+                                                    const common_chat_session *session)>;
+
 [[nodiscard]] inline bool configure_multimodal_task_impl(server_task &task, bool has_mtmd, const json &data,
-                                                         std::vector<raw_buffer> files,
-                                                         std::shared_ptr<const common_chat_session> session = nullptr) {
+                                                         const std::vector<raw_buffer> &files,
+                                                         const common_chat_session *session,
+                                                         const media_tokenizer &tokenize) {
     if (files.empty()) {
         return false;
     }
@@ -373,22 +498,19 @@ void quantize_to_target(const std::string &input_path, const std::string &output
     // A prompt that ends with its media leaves the slot no text token to take the logits from, and the server
     // ends the process on it (GGML_ASSERT(batch.size() > 0) in update_slots): a template without text after
     // the last message (a base model's, a user's own) rendered one from a chat whose last part is an image.
-    // Every path that hands media to the worker comes through here.
-    // A prompt rendered from a chat marks its media with a marker of the request's own (b13000), which the
-    // worker finds in the session's media parts (patches/0062); a raw prompt carries the process-wide one.
+    // Every path that tokenizes media comes through here.
+    // A prompt rendered from a chat marks its media with a marker of the request's own (b13000), which
+    // process_mtmd_chat_prompt finds in the session's media parts; a raw prompt carries the process-wide one.
     if (session != nullptr && !session->has_template()) {
         session = nullptr;
     }
     const std::string marker = session != nullptr ? session->media_marker() : get_media_marker();
-    std::string rendered = prompt.get<std::string>();
+    const std::string rendered = prompt.get<std::string>();
     if (string_ends_with(rendered, marker)) {
         throw std::invalid_argument("a multimodal prompt must have text after its last media marker (the chat "
                                     "template renders none after the last message)");
     }
-    task.cli = true;
-    task.cli_prompt = std::move(rendered);
-    task.cli_files = std::move(files);
-    task.cli_session = std::move(session);
+    task.tokens = tokenize(rendered, files, session);
     return true;
 }
 

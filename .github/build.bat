@@ -47,11 +47,16 @@ if /I "%USE_CACHE%"=="true" (
     )
 )
 
-REM NOTE: nvcc is NOT wrapped with sccache on Windows. Unlike build.sh (Linux) -- where
-REM sccache caches the per-arch .cu device passes -- sccache on Windows cannot parse the
-REM nvcc command line (it dies with `sccache: error: Could not parse shell line` and
-REM fails every .cu compile). So CUDA device code is built by nvcc directly (uncached)
-REM here; the cl.exe C/C++ TUs still cache via the C/CXX launcher set above.
+REM nvcc goes through sccache too in a CUDA build (since 2026-12-08), as in build.sh:
+REM the per-arch .cu device passes are nearly all of the Windows CUDA job (96 min uncached
+REM in run 40217818548). sccache once failed every .cu compile here (`sccache: error:
+REM Could not parse shell line`, mozilla/sccache#2470, fixed by #2811 in 0.18.0; the
+REM pinned version is 0.20.0); should a .cu compile fail through it again, the retry
+REM below builds once more without any launcher. SCCACHE_WRAP_NVCC=false opts out.
+set "WRAP_NVCC="
+if defined LAUNCH if /I not "%SCCACHE_WRAP_NVCC%"=="false" echo %* | findstr /I /C:"-DGGML_CUDA=ON" >nul && set "WRAP_NVCC=1"
+if defined WRAP_NVCC set "LAUNCH=!LAUNCH! -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache"
+if defined WRAP_NVCC echo build.bat: sccache will also wrap nvcc ^(CUDA build; SCCACHE_WRAP_NVCC=false opts out^).
 
 REM The probe above only proves sccache can wrap cl.exe. Several jobs compile with a
 REM different compiler (clang-cl on arm64, ROCm's clang, Intel icx), which sccache may
@@ -129,11 +134,21 @@ if not "!BUILD_RC!"=="0" (
 )
 
 REM The plain-C test of a modular build (ctest `c_abi`, see build.sh for what it proves); a no-op
-REM for every build that registers no such test (--no-tests=ignore).
-if exist build\CTestTestfile.cmake (
-    ctest --test-dir build -C Release --no-tests=ignore -R "^c_abi(_implicit)?$" --output-on-failure -V
+REM for every build that registers no such test (--no-tests=ignore). A library jar (modular and not
+REM module-only) must have registered it: there a lost registration fails the job.
+set "C_ABI_NO_TESTS=ignore"
+echo %* | findstr /C:"-DJLLAMA_BACKEND_DL=ON" >nul
+if not errorlevel 1 (
+    echo %* | findstr /C:"-DJLLAMA_MODULE_ONLY=ON" /C:"-DJLLAMA_C_ABI_TEST=OFF" >nul
+    if errorlevel 1 set "C_ABI_NO_TESTS=error"
+)
+set "RUN_C_ABI="
+if exist build\CTestTestfile.cmake set "RUN_C_ABI=1"
+if "!C_ABI_NO_TESTS!"=="error" set "RUN_C_ABI=1"
+if defined RUN_C_ABI (
+    ctest --test-dir build -C Release --no-tests=!C_ABI_NO_TESTS! -R "^c_abi(_implicit)?$" --output-on-failure -V
     if errorlevel 1 (
-        echo build.bat: the c_abi test failed.
+        echo build.bat: the c_abi test failed or was not registered.
         exit /b 1
     )
 )

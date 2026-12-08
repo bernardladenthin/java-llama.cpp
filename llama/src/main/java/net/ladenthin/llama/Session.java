@@ -238,7 +238,9 @@ public final class Session implements AutoCloseable {
      * A/B-answering the same conversation, speculative side-branches, etc.
      * <p>
      * {@code newSlotId} must be a different slot served by the same model — load the model
-     * with {@link net.ladenthin.llama.parameters.ModelParameters#setParallel(int)} &ge; 2 to have one available. The
+     * with {@link net.ladenthin.llama.parameters.ModelParameters#setParallel(int)} &ge; 2 to have one available,
+     * and keep the id below the slot count: llama.cpp takes a slot id modulo the count, so
+     * {@code slotId + parallel} is this session's own slot again, and the fork would overwrite it. The
      * checkpoint file's lifecycle is caller-managed and may be deleted once the fork returns.
      * </p>
      *

@@ -7,6 +7,10 @@ package net.ladenthin.llama.server;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
@@ -44,6 +48,9 @@ public final class OpenAiServerCli {
     /** Default TCP port. */
     public static final int DEFAULT_PORT = OpenAiServerConfig.DEFAULT_PORT;
 
+    /** The environment variable llama-server reads the key of {@code --api-key} from. */
+    static final String API_KEY_VARIABLE = "LLAMA_API_KEY";
+
     private OpenAiServerCli() {}
 
     /**
@@ -70,11 +77,24 @@ public final class OpenAiServerCli {
      *                                  or the required {@code --model} is absent
      */
     public static Options parse(String... args) {
+        return parse(System.getenv(), args);
+    }
+
+    /**
+     * Parse the command-line arguments with the environment the key of {@code LLAMA_API_KEY} comes from
+     * when no option names one (llama-server's variable for {@code --api-key}).
+     *
+     * @param environment the environment variables
+     * @param args the raw command-line arguments
+     * @return the parsed options
+     */
+    static Options parse(Map<String, String> environment, String... args) {
         String host = DEFAULT_HOST;
         int port = DEFAULT_PORT;
         @Nullable String modelPath = null;
         @Nullable String modelId = null;
         @Nullable String apiKey = null;
+        @Nullable String apiKeyFile = null;
         @Nullable String corsOrigins = null;
         @Nullable String mmproj = null;
         @Nullable String mmprojDevice = null;
@@ -161,6 +181,9 @@ public final class OpenAiServerCli {
                 case "--api-key":
                     apiKey = nextValue(args, ++i, arg);
                     break;
+                case "--api-key-file":
+                    apiKeyFile = nextValue(args, ++i, arg);
+                    break;
                 case "--cors-origins":
                     corsOrigins = nextValue(args, ++i, arg);
                     break;
@@ -205,6 +228,15 @@ public final class OpenAiServerCli {
 
         if (modelPath == null) {
             throw error("Missing required argument: -m/--model <path-to-gguf>");
+        }
+        if (apiKey != null && apiKeyFile != null) {
+            throw error("--api-key and --api-key-file name the key twice: give one");
+        }
+        if (apiKeyFile != null) {
+            apiKey = readApiKeyFile(apiKeyFile);
+        } else if (apiKey == null) {
+            String fromEnvironment = environment.get(API_KEY_VARIABLE);
+            apiKey = fromEnvironment == null || fromEnvironment.isEmpty() ? null : fromEnvironment;
         }
         if ((ttsModel == null) != (ttsMmproj == null)) {
             throw error("--tts-model and --tts-mmproj name the two files of one speech model: give both");
@@ -276,6 +308,9 @@ public final class OpenAiServerCli {
                 "  --parallel <n>             Parallel inference slots (default: llama.cpp default)",
                 "  --model-id <name>          Model id reported by /v1/models (default: file name; no comma)",
                 "  --api-key <key>            Require an 'Authorization: Bearer <key>' header",
+                "  --api-key-file <path>      The same, the key read from a file (not visible in the",
+                "                             process list); without either, LLAMA_API_KEY from the",
+                "                             environment, as llama-server reads it",
                 "  --cors-origins <list>      Origins browser pages may call from: '*' (default), 'localhost'",
                 "                             (the server's own origin only) or a comma-separated list;",
                 "                             anything but '*' refuses a foreign Origin or Host with 403",
@@ -301,6 +336,29 @@ public final class OpenAiServerCli {
                 "  POST /tts                  (requires --tts-model)",
                 "  GET  /v1/models",
                 "  GET  /health");
+    }
+
+    /**
+     * Reads the key of {@code --api-key-file}: the file holds one key, surrounding white space (a final
+     * line break) is not part of it.
+     *
+     * @param path the file
+     * @return the key
+     */
+    private static String readApiKeyFile(String path) {
+        final String content;
+        try {
+            content = new String(Files.readAllBytes(Paths.get(path)), StandardCharsets.UTF_8).trim();
+        } catch (IOException | InvalidPathException e) {
+            throw error("--api-key-file " + path + " cannot be read: " + e);
+        }
+        if (content.isEmpty()) {
+            throw error("--api-key-file " + path + " holds no key");
+        }
+        if (content.indexOf('\n') >= 0 || content.indexOf('\r') >= 0) {
+            throw error("--api-key-file " + path + " holds more than one line: give one key");
+        }
+        return content;
     }
 
     private static String nextValue(String[] args, int valueIndex, String flag) {

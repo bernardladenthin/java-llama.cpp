@@ -76,6 +76,47 @@ class NativeLibraryLoadSmokeTest {
     }
 
     /**
+     * A JVM gives a native library to one class loader: a second class loader of the same JVM that
+     * loads this library (a second web application of a servlet container, a plugin) gets the JVM's
+     * "already loaded in another classloader", which says nothing about what to do. The loader's error
+     * names the cause and the fix (TODO Ld4).
+     */
+    @Test
+    void aSecondClassLoaderIsToldTheLibraryBelongsToTheFirst() throws Exception {
+        assumeTrue(NativeLibraryPresence.onClasspath(), "libjllama not on classpath — skipping");
+        Class.forName("net.ladenthin.llama.LlamaModel"); // the library belongs to this class loader now
+        List<URL> roots = new ArrayList<>();
+        roots.add(LlamaLoader.class.getProtectionDomain().getCodeSource().getLocation());
+        ClassLoader loader = NativeLibraryLoadSmokeTest.class.getClassLoader();
+        for (String backend : LlamaLoader.LIBRARY_BACKENDS) {
+            String resource = "net/ladenthin/llama/" + OSInfo.getNativeLibFolderPathForCurrentOS() + "/" + backend + "/"
+                    + System.mapLibraryName("jllama");
+            URL found = loader.getResource(resource);
+            if (found != null) {
+                String url = found.toString();
+                String root = url.substring(0, url.length() - resource.length());
+                if (root.startsWith("jar:") && root.endsWith("!/")) {
+                    root = root.substring("jar:".length(), root.length() - "!/".length());
+                }
+                roots.add(new URL(root));
+            }
+        }
+        try (java.net.URLClassLoader second =
+                new java.net.URLClassLoader(roots.toArray(new URL[0]), ClassLoader.getPlatformClassLoader())) {
+            Class<?> otherLoader = Class.forName(LlamaLoader.class.getName(), true, second);
+            assertTrue(otherLoader != LlamaLoader.class, "the class must come from the second class loader");
+            java.lang.reflect.InvocationTargetException thrown = assertThrows(
+                    java.lang.reflect.InvocationTargetException.class,
+                    () -> otherLoader.getMethod("initialize").invoke(null));
+            Throwable cause = thrown.getCause();
+            assertTrue(cause instanceof UnsatisfiedLinkError, String.valueOf(cause));
+            String message = String.valueOf(cause.getMessage());
+            assertTrue(message.contains("one class loader"), message);
+            assertTrue(message.contains("a class loader they share"), message);
+        }
+    }
+
+    /**
      * The native build-info getter must resolve (proving the {@code nativeLlamaCppBuildInfo} JNI
      * symbol has C linkage and is reachable) and its value must agree with the compile-time
      * {@link LlamaCppVersion#LLAMA_CPP_VERSION} pin — catching the exact drift the "Upgrading
@@ -112,6 +153,17 @@ class NativeLibraryLoadSmokeTest {
     }
 
     /**
+     * The library reports the {@code net.ladenthin:llama} version it was built as ({@code jllama_api_version}),
+     * which the loader compares with the version of these classes -- the one version source on Android, where no
+     * {@code jllama-build.txt} ships (TODO AB9). A build of this checkout gives both the same version.
+     */
+    @Test
+    void theLibrarysVersionIsTheVersionOfTheseClasses() {
+        assumeTrue(NativeLibraryPresence.onClasspath(), "libjllama not on classpath — skipping native version check");
+        assertEquals(ForeignBuildCheck.classesVersion(), LlamaModel.getJllamaApiVersion());
+    }
+
+    /**
      * The provenance the build writes next to the library reaches Java: after a load from a natives
      * directory of this build, {@link LlamaModel#getJllamaBuildInfo()} names the pinned llama.cpp tag,
      * the carried patches and the rest of the keys {@code jllama-build.txt} carries. The tag is checked
@@ -133,6 +185,27 @@ class NativeLibraryLoadSmokeTest {
                 "jllama.version of " + build);
         for (String key : new String[] {"jllama.commit", "classifier", "compiler", "toolkit", "signed", "kind"}) {
             assertNotNull(build.get(key), key + " of " + build);
+        }
+    }
+
+    /**
+     * The record does not depend on the directory (TODO A12): a library loaded without one -- Android loads it
+     * by soname from the APK, a natives directory a host put together may lack {@code jllama-build.txt} --
+     * answers from the record compiled into it, which carries every key of the file but {@code signed}.
+     */
+    @Test
+    void jllamaBuildInfoComesFromTheLibraryWhenItsDirectoryHasNoBuildFile() throws ClassNotFoundException {
+        assumeTrue(NativeLibraryPresence.onClasspath(), "libjllama not on classpath — skipping build-record check");
+        Class.forName("net.ladenthin.llama.LlamaModel");
+        Map<String, String> fromDirectory = LlamaLoader.getBuildInfo();
+        assumeTrue(!fromDirectory.isEmpty(), "the library's directory carries no jllama-build.txt to compare with");
+        Map<String, String> expected = new java.util.LinkedHashMap<>(fromDirectory);
+        expected.remove("signed");
+        LlamaLoader.restoreBuildInfo(java.util.Collections.<String, String>emptyMap());
+        try {
+            assertEquals(expected, LlamaModel.getJllamaBuildInfo());
+        } finally {
+            LlamaLoader.restoreBuildInfo(fromDirectory);
         }
     }
 
@@ -172,6 +245,8 @@ class NativeLibraryLoadSmokeTest {
         assertTrue(output.contains("native backend '") && output.contains("' loaded from " + dir), output);
         assertTrue(output.contains("named by " + LlamaSystemProperties.PREFIX + ".lib.path"), output);
         assertTrue(output.contains("child build llama.cpp=" + LlamaCppVersion.LLAMA_CPP_VERSION), output);
+        // only the file has "signed": the record compiled into the library, which answers without it, has not
+        assertTrue(output.contains(" signed=") && !output.contains(" signed=null"), output);
     }
 
     /** What the lib.path child runs: load the library through {@link LlamaModel}, print the build facts. */
@@ -181,8 +256,8 @@ class NativeLibraryLoadSmokeTest {
         public static void main(String[] args) throws ClassNotFoundException {
             Class.forName("net.ladenthin.llama.LlamaModel");
             Map<String, String> build = LlamaModel.getJllamaBuildInfo();
-            System.out.println(
-                    "child build llama.cpp=" + build.get("llama.cpp") + " linked=" + LlamaModel.getLlamaCppBuildInfo());
+            System.out.println("child build llama.cpp=" + build.get("llama.cpp") + " signed=" + build.get("signed")
+                    + " linked=" + LlamaModel.getLlamaCppBuildInfo());
         }
     }
 

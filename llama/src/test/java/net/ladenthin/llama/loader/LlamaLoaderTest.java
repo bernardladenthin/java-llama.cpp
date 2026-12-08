@@ -15,6 +15,7 @@ import java.io.InputStream;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.attribute.FileTime;
@@ -289,6 +290,41 @@ public class LlamaLoaderTest {
                         "cpu", java.util.Collections.<String, String>emptyMap(), "vulkan", b1));
     }
 
+    /**
+     * The tag alone let a module of another java-llama.cpp version or another patch set join the
+     * library: the patches change ggml's code (ggml-opt, ggml-cpu), and both builds name the same
+     * llama.cpp tag (TODO Ld8). A library that records the version and the patch hash refuses a
+     * module that records others or none; a library of the time before those keys compares the tag.
+     */
+    @Test
+    public void requireSameBuildComparesTheVersionAndThePatchesWhereTheLibraryRecordsThem() {
+        java.util.Map<String, String> library = new java.util.HashMap<>();
+        library.put(LlamaLoader.BUILD_KEY_LLAMA_CPP, "b13019");
+        library.put(LlamaLoader.BUILD_KEY_JLLAMA_VERSION, "6.1.0");
+        library.put(LlamaLoader.BUILD_KEY_PATCHES_SHA256, "aaaa");
+        LlamaLoader.requireSameBuild("cpu", library, "cuda13", new java.util.HashMap<>(library));
+
+        java.util.Map<String, String> otherPatches = new java.util.HashMap<>(library);
+        otherPatches.put(LlamaLoader.BUILD_KEY_PATCHES_SHA256, "bbbb");
+        UnsatisfiedLinkError patches = assertThrows(
+                UnsatisfiedLinkError.class, () -> LlamaLoader.requireSameBuild("cpu", library, "cuda13", otherPatches));
+        assertTrue(patches.getMessage().contains(LlamaLoader.BUILD_KEY_PATCHES_SHA256), patches.getMessage());
+        assertTrue(patches.getMessage().contains("bbbb"), patches.getMessage());
+
+        java.util.Map<String, String> otherVersion = new java.util.HashMap<>(library);
+        otherVersion.put(LlamaLoader.BUILD_KEY_JLLAMA_VERSION, "6.0.0");
+        UnsatisfiedLinkError version = assertThrows(
+                UnsatisfiedLinkError.class, () -> LlamaLoader.requireSameBuild("cpu", library, "vulkan", otherVersion));
+        assertTrue(version.getMessage().contains("6.0.0"), version.getMessage());
+        assertTrue(version.getMessage().contains("6.1.0"), version.getMessage());
+
+        java.util.Map<String, String> tagOnly =
+                java.util.Collections.singletonMap(LlamaLoader.BUILD_KEY_LLAMA_CPP, "b13019");
+        assertThrows(UnsatisfiedLinkError.class, () -> LlamaLoader.requireSameBuild("cpu", library, "rocm", tagOnly));
+        // a library that records the tag only cannot vouch for more: the tag decides
+        LlamaLoader.requireSameBuild("cpu", tagOnly, "rocm", library);
+    }
+
     @Test
     public void getBuildInfoIsNeverNullAndCannotBeEdited() {
         java.util.Map<String, String> build = LlamaLoader.getBuildInfo();
@@ -335,6 +371,41 @@ public class LlamaLoaderTest {
         // the jar is not left open: it can be deleted (this fails on Windows while it is cached)
         Files.delete(jar);
         Files.delete(copy);
+    }
+
+    /**
+     * The key named the library's bytes only, and a build that changed only ggml (a patch to
+     * ggml-base, a module) left {@code libjllama} as it was: two such builds shared one extraction
+     * directory, and the second wrote its files over those a running JVM of the first had loaded
+     * (TODO Ld7). The directory's {@code jllama-build.txt} records the build (commit, patch hash),
+     * so its CRC is part of the key.
+     */
+    @Test
+    public void testExtractionKeyOfAJarEntryFollowsTheBuildFileNextToIt(@TempDir Path dir) throws IOException {
+        String library = "net/ladenthin/llama/Linux/x86_64/cpu/libjllama.so";
+        String buildFile = "net/ladenthin/llama/Linux/x86_64/cpu/" + LlamaLoader.BACKEND_BUILD_FILE;
+        byte[] content = "the same library".getBytes(StandardCharsets.UTF_8);
+        Path[] jars = new Path[3];
+        String[] builds = {"jllama.commit=aaaa\n", "jllama.commit=bbbb\n", "jllama.commit=aaaa\n"};
+        for (int i = 0; i < jars.length; ++i) {
+            jars[i] = dir.resolve("natives-" + i + ".jar");
+            try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(jars[i]))) {
+                out.putNextEntry(new ZipEntry(library));
+                out.write(content);
+                out.closeEntry();
+                out.putNextEntry(new ZipEntry(buildFile));
+                out.write(builds[i].getBytes(StandardCharsets.UTF_8));
+                out.closeEntry();
+            }
+        }
+        String first = LlamaLoader.extractionKey(new URL("jar:" + jars[0].toUri() + "!/" + library));
+        String other = LlamaLoader.extractionKey(new URL("jar:" + jars[1].toUri() + "!/" + library));
+        String same = LlamaLoader.extractionKey(new URL("jar:" + jars[2].toUri() + "!/" + library));
+        assertNotEquals(first, other, "two builds with the same library share a directory");
+        assertEquals(first, same, "the same build in another jar must reuse its directory");
+        for (Path jar : jars) {
+            Files.delete(jar); // not left open
+        }
     }
 
     @Test
@@ -653,6 +724,47 @@ public class LlamaLoaderTest {
         assertArrayEquals(testResourceBytes(), Files.readAllBytes(target));
     }
 
+    @Test
+    public void otherClassLoaderHintExplainsOnlyTheJvmsClassLoaderRefusal() {
+        String hint = LlamaLoader.otherClassLoaderHint(
+                "Native Library /tmp/x/libjllama.so already loaded in another classloader");
+        assertNotNull(hint);
+        assertTrue(hint.contains("one class loader only"), hint);
+        assertNull(LlamaLoader.otherClassLoaderHint("libjllama.so: cannot open shared object file"));
+        assertNull(LlamaLoader.otherClassLoaderHint(null));
+    }
+
+    @Test
+    public void extractFileTakesTheCopyAnotherJvmMovedInWhenItsOwnMoveFails() throws IOException {
+        // Two JVMs of one build starting on an empty extraction directory both extract and both move;
+        // on Windows the second move fails once the first JVM has loaded the library (it is locked), and
+        // the second start failed with it. The file in place is the same bytes, so it is the result
+        // (TODO Ld5). The seam stands in for the other JVM: it puts the resource in place and fails.
+        Path target = extractDir.resolve("test-image.jpg");
+        byte[] resourceBytes = testResourceBytes();
+        LlamaLoader.FileMover previous = LlamaLoader.fileMover;
+        LlamaLoader.fileMover = (source, destination) -> {
+            Files.write(destination, resourceBytes);
+            throw new java.nio.file.AccessDeniedException(destination.toString());
+        };
+        try {
+            assertEquals(target, LlamaLoader.extractFile("images", "test-image.jpg", extractDir.toString()));
+            assertArrayEquals(resourceBytes, Files.readAllBytes(target));
+            // a failed move that leaves other bytes in place is still a failure
+            Files.delete(target);
+            LlamaLoader.fileMover = (source, destination) -> {
+                Files.write(destination, "another build".getBytes(StandardCharsets.UTF_8));
+                throw new java.nio.file.AccessDeniedException(destination.toString());
+            };
+            assertNull(LlamaLoader.extractFile("images", "test-image.jpg", extractDir.toString()));
+        } finally {
+            LlamaLoader.fileMover = previous;
+        }
+        try (java.util.stream.Stream<Path> entries = Files.list(extractDir)) {
+            assertEquals(1L, entries.count(), "no temporary file is left behind");
+        }
+    }
+
     // The nested call is what JNI_OnLoad makes: GetFieldID on LlamaModel initializes it, and its
     // static block calls initialize() again on the loading thread. It must not run a second load
     // (with a multi-backend jar that deleted and re-extracted the library still being loaded).
@@ -838,6 +950,77 @@ public class LlamaLoaderTest {
         Files.setPosixFilePermissions(stale, java.nio.file.attribute.PosixFilePermissions.fromString("rwxrwxrwx"));
         LlamaLoader.cleanPath(stale);
         assertFalse(Files.exists(stale), "the stale directory stayed");
+    }
+
+    /**
+     * A stale directory of another build that a JVM holds in use is not swept (TODO Ld6). The sweep decides
+     * by the directory's age, and a JVM of that build that starts right after the age was read touches the
+     * directory and extracts into it -- the sweep deleted its files under it. A JVM holds a shared lock on
+     * the directory's {@link LlamaLoader#IN_USE_LOCK} from before its first file, and the sweep deletes only
+     * what it can lock exclusively. Held here by this JVM, which the sweep's lock attempt sees as well.
+     */
+    @Test
+    public void aStaleDirectoryAJvmHoldsInUseIsNotSwept(@TempDir Path dir) throws IOException {
+        Path stale = Files.createDirectory(dir.resolve(LlamaLoader.BACKEND_TEMP_DIR_PREFIX + "cpu-ffff-0004"));
+        Files.write(stale.resolve("libjllama.so"), new byte[] {1});
+        Instant now = Instant.now();
+        try (java.nio.channels.FileChannel held = java.nio.channels.FileChannel.open(
+                        stale.resolve(LlamaLoader.IN_USE_LOCK),
+                        java.nio.file.StandardOpenOption.CREATE,
+                        java.nio.file.StandardOpenOption.READ,
+                        java.nio.file.StandardOpenOption.WRITE);
+                java.nio.channels.FileLock lock = held.lock(0, Long.MAX_VALUE, true)) {
+            Files.setLastModifiedTime(
+                    stale,
+                    FileTime.from(now.minus(LlamaLoader.STALE_EXTRACTION_AGE).minusSeconds(1)));
+            assertTrue(lock.isValid());
+            LlamaLoader.sweep(dir, Collections.<String>emptySet(), now);
+            assertTrue(Files.exists(stale.resolve("libjllama.so")), "the sweep deleted a directory in use");
+        }
+        // released: nothing holds it, so it goes, its lock file with it
+        LlamaLoader.sweep(dir, Collections.<String>emptySet(), now);
+        assertFalse(Files.exists(stale), "the stale directory stayed after it was released");
+    }
+
+    @Test
+    public void holdingADirectoryInUseLocksItForThisJvm(@TempDir Path dir) throws IOException {
+        Path own = Files.createDirectory(dir.resolve(LlamaLoader.BACKEND_TEMP_DIR_PREFIX + "cpu-ffff-0005"));
+        try {
+            LlamaLoader.holdInUse(own);
+            assertTrue(LlamaLoader.isHeldInUse(own), "the lock was not taken");
+            LlamaLoader.holdInUse(own); // a second hold of the same directory is the first one
+            assertTrue(LlamaLoader.isHeldInUse(own));
+            Files.setLastModifiedTime(
+                    own,
+                    FileTime.from(Instant.now()
+                            .minus(LlamaLoader.STALE_EXTRACTION_AGE)
+                            .minusSeconds(1)));
+            LlamaLoader.sweep(dir, Collections.<String>emptySet(), Instant.now());
+            assertTrue(Files.isDirectory(own), "the sweep deleted the directory this JVM holds");
+            assertTrue(Files.exists(own.resolve(LlamaLoader.IN_USE_LOCK)));
+        } finally {
+            LlamaLoader.releaseInUseForTesting(own);
+        }
+    }
+
+    /**
+     * A sweep of a JVM running another build may remove a stale directory between the start that prepared it
+     * and the start's hold: the hold then found no directory to put its lock file into, gave up, and the start
+     * failed setting the directory's time ("Failed to create the natives extraction directory"). The hold makes
+     * the directory again and holds it.
+     */
+    @Test
+    public void aDirectoryASweepRemovedBeforeTheHoldIsMadeAgainAndHeld(@TempDir Path dir) throws IOException {
+        Path gone = Files.createDirectory(dir.resolve(LlamaLoader.BACKEND_TEMP_DIR_PREFIX + "cpu-ffff-0006"));
+        Files.delete(gone);
+        try {
+            assertNull(LlamaLoader.holdInUse(gone));
+            assertTrue(LlamaLoader.isHeldInUse(gone), "the hold gave up on the removed directory");
+            assertTrue(Files.isDirectory(gone, LinkOption.NOFOLLOW_LINKS));
+            assertTrue(Files.exists(gone.resolve(LlamaLoader.IN_USE_LOCK)));
+        } finally {
+            LlamaLoader.releaseInUseForTesting(gone);
+        }
     }
 
     @Test

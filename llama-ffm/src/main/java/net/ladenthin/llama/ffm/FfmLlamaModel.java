@@ -5,6 +5,7 @@ package net.ladenthin.llama.ffm;
 
 import static java.lang.foreign.ValueLayout.ADDRESS;
 import static java.lang.foreign.ValueLayout.JAVA_BOOLEAN;
+import static java.lang.foreign.ValueLayout.JAVA_BYTE;
 import static java.lang.foreign.ValueLayout.JAVA_INT;
 import static net.ladenthin.llama.ffm.JllamaNative.cString;
 import static net.ladenthin.llama.ffm.JllamaNative.cStrings;
@@ -111,8 +112,8 @@ public final class FfmLlamaModel implements AutoCloseable {
     /**
      * Loads a model whose requests read their videos through {@code decoder}, as
      * {@code new LlamaModel(parameters, progress, decoder)} does: a video in a request is handed to the
-     * decoder instead of the {@code ffmpeg} program. The decoder is called on a thread of the library,
-     * not on the caller's.
+     * decoder instead of the {@code ffmpeg} program. The decoder is called on the thread that makes the
+     * request, before the model's inference thread gets it.
      *
      * @param parameters the model parameters (a vision {@code --mmproj} for the video to be seen)
      * @param progress the progress callback, or {@code null}
@@ -198,7 +199,9 @@ public final class FfmLlamaModel implements AutoCloseable {
     /**
      * Frees the model: cancels its streaming tasks, waits for the calls in flight, stops its inference
      * loop and releases the weights. A second call frees nothing and returns once the first has: after
-     * any {@code close()} returns, the weights are released.
+     * any {@code close()} returns, the weights are released. A call made while the close waits is
+     * refused with an {@link IllegalStateException} at once. The close waits for a server attached to
+     * the model ({@link FfmNativeServer#startAttached}) until that server stops: stop it first.
      */
     @Override
     public void close() {
@@ -211,16 +214,20 @@ public final class FfmLlamaModel implements AutoCloseable {
         // -- a blocking completion returns within about a second instead of finishing its generation --
         // and the write lock then waits only for them to unwind. Only this close frees the handle, so
         // the interrupt needs no lock of its own.
-        invoke(JllamaNative.MODEL_INTERRUPT, handle);
-        lifecycle.writeLock().lock();
+        // An interrupt that throws still frees the handle and releases a second close's wait.
         try {
-            invoke(JllamaNative.MODEL_FREE, handle);
-            if (video != null) {
-                video.close();
-            }
+            invoke(JllamaNative.MODEL_INTERRUPT, handle);
         } finally {
-            lifecycle.writeLock().unlock();
-            freed.countDown();
+            lifecycle.writeLock().lock();
+            try {
+                invoke(JllamaNative.MODEL_FREE, handle);
+                if (video != null) {
+                    video.close();
+                }
+            } finally {
+                lifecycle.writeLock().unlock();
+                freed.countDown();
+            }
         }
     }
 
@@ -251,9 +258,17 @@ public final class FfmLlamaModel implements AutoCloseable {
         }
     }
 
-    /** The read lock of one native call on the handle, released by try-with-resources. */
+    /**
+     * The read lock of one native call on the handle, released by try-with-resources. A closed model
+     * refuses the call before the lock: a close waiting for the calls in flight queues ahead of new
+     * readers, and a new call then waited for the close (for ever while an attached server holds a
+     * call) instead of being refused.
+     */
     private final class InUse implements AutoCloseable {
         InUse() {
+            if (closed.get()) {
+                throw new IllegalStateException("the model is closed");
+            }
             lifecycle.readLock().lock();
         }
 
@@ -282,6 +297,54 @@ public final class FfmLlamaModel implements AutoCloseable {
      */
     public String chatCompletions(String requestJson) {
         return stringOut(JllamaNative.CHAT_COMPLETIONS, requireNonNull(requestJson, "requestJson"));
+    }
+
+    /**
+     * A transcription of an audio clip, as {@code LlamaModel.handleTranscriptions}: upstream's
+     * {@code /v1/audio/transcriptions} without HTTP, over the template's ASR preset.
+     *
+     * @param audio the clip's bytes (WAV, MP3 or FLAC)
+     * @param requestJson the route's form fields as a JSON object, or {@code null}
+     * @return upstream's transcript object, {@code {"type": "transcript.text.done", "text": ..., "usage": ...}}
+     * @throws InvalidRequestException if the route refuses the request, or the audio is empty
+     * @throws LlamaException if the model has no audio input
+     */
+    public String transcriptions(byte[] audio, String requestJson) {
+        requireNonNull(audio, "audio");
+        try (InUse _ = new InUse();
+                Arena arena = Arena.ofConfined()) {
+            MemorySegment out = pointerSlot(arena);
+            MemorySegment clip = audio.length == 0 ? arena.allocate(JAVA_BYTE) : arena.allocateFrom(JAVA_BYTE, audio);
+            JllamaNative.call(JllamaNative.TRANSCRIPTIONS, handle(), clip, (long) audio.length,
+                    requestJson == null ? MemorySegment.NULL : cString(arena, requestJson), out);
+            return takeString(out);
+        }
+    }
+
+    /**
+     * The same transcription streamed, as upstream's route streams it with {@code "stream": true}: each
+     * {@link FfmTaskStream#next()} is one {@code {"data": ..., "stop": <bool>}} envelope whose {@code data} is an
+     * array of {@code transcript.text.delta} events or, last, the {@code transcript.text.done} object
+     * {@link #transcriptions(byte[], String)} answers.
+     *
+     * @param audio the clip's bytes (WAV, MP3 or FLAC)
+     * @param requestJson the route's form fields as a JSON object, or {@code null}
+     * @return the stream; close it to release the task early
+     * @throws InvalidRequestException if the route refuses the request, or the audio is empty
+     * @throws LlamaException if the model has no audio input
+     */
+    public FfmTaskStream transcriptionsStream(byte[] audio, String requestJson) {
+        requireNonNull(audio, "audio");
+        final int task;
+        try (InUse _ = new InUse();
+                Arena arena = Arena.ofConfined()) {
+            MemorySegment id = arena.allocate(JAVA_INT);
+            MemorySegment clip = audio.length == 0 ? arena.allocate(JAVA_BYTE) : arena.allocateFrom(JAVA_BYTE, audio);
+            JllamaNative.call(JllamaNative.TRANSCRIPTIONS_STREAM_REQUEST, handle(), clip, (long) audio.length,
+                    requestJson == null ? MemorySegment.NULL : cString(arena, requestJson), id);
+            task = id.get(JAVA_INT, 0);
+        }
+        return new FfmTaskStream(this, task, JllamaNative.CHAT_COMPLETIONS_STREAM_RECEIVE);
     }
 
     /**
@@ -470,6 +533,21 @@ public final class FfmLlamaModel implements AutoCloseable {
     }
 
     /**
+     * Tokenises with the body of llama-server's {@code POST /tokenize}: {@code content} (a string, or an
+     * array of strings and token ids), {@code add_special}, {@code parse_special} (default {@code true}: the
+     * text of a control token is that token; {@code false} tokenizes untrusted text as text) and
+     * {@code with_pieces} ({@code jllama_tokenize_request}).
+     *
+     * @param requestJson the request body
+     * @return the response object
+     * @throws net.ladenthin.llama.exception.InvalidRequestException if the body is no JSON object or the
+     *     content has another shape
+     */
+    public String tokenizeRequest(String requestJson) {
+        return stringOut(JllamaNative.TOKENIZE_REQUEST, requireNonNull(requestJson, "requestJson"));
+    }
+
+    /**
      * Turns tokens back into text.
      *
      * @param tokens the token ids
@@ -596,7 +674,17 @@ public final class FfmLlamaModel implements AutoCloseable {
 
     /** Cancels or releases a streaming task; an unknown id is ignored. */
     void releaseTask(int taskId) {
-        try (InUse _ = new InUse()) {
+        // the close releases every task with the model; waiting for it would hang a stream closed in a finally
+        if (closed.get()) {
+            return;
+        }
+        InUse use;
+        try {
+            use = new InUse();
+        } catch (IllegalStateException e) {
+            return; // closed between the check and the lock
+        }
+        try (use) {
             if (!closed.get()) {
                 JllamaNative.call(JllamaNative.TASK_RELEASE, handle, taskId);
             }

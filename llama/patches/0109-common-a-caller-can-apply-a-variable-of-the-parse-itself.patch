@@ -1,0 +1,80 @@
+common: a caller can apply a variable of the parse itself
+
+common_params_parse applies the environment before the argv, and LLAMA_ARG_LOG_FILE is applied by opening
+the file for writing, which empties it -- before the caller knows whether the parse accepts the argv. An
+embedding host that loads models into one process (one common_log for all of them) and has the variable set
+therefore emptied the file another model writes with every load, a refused one included, and could not keep a
+file the log writes already: the parse had opened it again. The host takes the option out of the argv and
+opens the file itself after the parse accepted the rest (see the engine's take_log_file_option); this lets it
+take the variable out of the parse as well.
+
+common_params_set_skipped_env(names) names the variables a parse on this thread leaves alone, as if they were
+not set (also for the warning that an argument overrides a variable); nullptr, the default, reads every one.
+
+Guard: CApiLogFile.TheFileOfLlamaArgLogFileIsOpenedAfterTheParseAndSharedByItsHolders (a model logging into the file of
+the variable, then a load refused for its argv: the file was emptied and closed, the model's lines went
+nowhere; a second load with the variable and one whose --log-file replaces it do not empty it; freeing the
+second, a load that fails after its parse and a router that fails while it is created leave the file to the first,
+which the engine's holders of the log file decide; a variable naming a file that cannot be opened refuses the load
+by its name).
+
+Drop-check on every bump: goes when the engine no longer parses in the process of the models it loads, or
+upstream applies LLAMA_ARG_LOG_FILE only after a successful parse.
+
+diff --git a/common/arg.h b/common/arg.h
+--- a/common/arg.h
++++ b/common/arg.h
+@@ -138,6 +138,12 @@
+ // default) opens every file. The map must outlive the parses.
+ void common_params_set_read_files(const std::map<std::string, std::string> * files);
+ 
++// the environment variables a parse on this thread leaves alone, as if they were not set: a caller that
++// applies one itself (LLAMA_ARG_LOG_FILE, whose file the parse would open and empty before the caller
++// knows whether the parse succeeds) names it here. nullptr (the default) reads every variable. The list
++// must outlive the parses.
++void common_params_set_skipped_env(const std::vector<std::string> * names);
++
+ // load all backends and print the list of available (non-CPU) devices to stdout
+ void common_print_available_devices();
+ 
+diff --git a/common/arg.cpp b/common/arg.cpp
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -48,6 +48,18 @@
+     g_common_params_read_files = files;
+ }
+ 
++static thread_local const std::vector<std::string> * g_common_params_skipped_env = nullptr;
++
++void common_params_set_skipped_env(const std::vector<std::string> * names) {
++    g_common_params_skipped_env = names;
++}
++
++static bool common_params_env_skipped(const char * name) {
++    return g_common_params_skipped_env != nullptr &&
++           std::find(g_common_params_skipped_env->begin(), g_common_params_skipped_env->end(), name) !=
++               g_common_params_skipped_env->end();
++}
++
+ static std::string read_file(const std::string & fname) {
+     if (g_common_params_read_files != nullptr) {
+         const auto it = g_common_params_read_files->find(fname);
+@@ -139,7 +151,7 @@
+ }
+ 
+ bool common_arg::get_value_from_env(std::string & output) const {
+-    if (env == nullptr) return false;
++    if (env == nullptr || common_params_env_skipped(env)) return false;
+     if (!args_neg.empty()) {
+         // for compatibility, we need to check LLAMA_ARG_NO_ env as well
+         std::string neg_env = env;
+@@ -154,6 +166,9 @@
+ }
+ 
+ bool common_arg::has_value_from_env() const {
++    if (env != nullptr && common_params_env_skipped(env)) {
++        return false;
++    }
+     if (env != nullptr && !args_neg.empty()) {
+         // for compatibility, we need to check LLAMA_ARG_NO_ env as well
+         std::string neg_env = env;

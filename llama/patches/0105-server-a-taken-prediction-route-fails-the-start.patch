@@ -1,0 +1,182 @@
+server: a taken prediction route fails the start and not the process
+
+With AIP_MODE=PREDICTION (Vertex AI's custom containers) the server registers its prediction route at
+AIP_PREDICT_ROUTE (default /predict) after the route table, and a route that is already one of llama-server's
+(/health, /v1/chat/completions, ...) ended the process with exit(1) in server_http_context::register_gcp_compat --
+the JVM of an embedded server, at the start of a classic or an attached NativeServer, from an environment
+variable the host may not know about. And gcp_params read AIP_HTTP_PORT with std::stoi at every server start,
+whatever AIP_MODE said, so a value that is no number threw on the server's thread (std::terminate).
+
+register_gcp_compat throws std::runtime_error naming the route instead; a route cpp-httplib cannot compile as a
+regular expression (AIP_PREDICT_ROUTE=/predict(, AIP_HEALTH_ROUTE=/health() is named with its variable instead
+of std::regex_error's bare text; the port is read only with AIP_MODE=PREDICTION, and a value that is no port (0 to
+65535) throws by name. An exception that leaves the router, the instance or the attach is the start's failure (the
+engine's run_catching names it). The attach gives the caller's routes their /props handler back (patches/0084)
+and stops the stream session GC on that way too: the wrapper it installs reads the attach's parameters, which a
+failed start frees, and a route the HTTP library cannot compile threw past the restore before. The router's
+models manager stops the children it started when it goes (its destructor, and its constructor when
+load_models() throws after it started them): the measurement workers of --models-memory-margin outlived a start
+that failed before the router's clean-up existed -- a route the HTTP server cannot register, a --ui-config that
+is no JSON (parsed after the manager was made), more models to load on startup than --models-max allows.
+
+Guards: CApiServer.APredictionRouteThatIsTakenFailsTheServerStart (a death-test child: without AIP_MODE an
+AIP_HTTP_PORT that is no number is not read and every start starts; with AIP_MODE=PREDICTION a taken route, a
+route the library cannot compile and a port that is no number each fail the attached, router and instance starts
+by name and the model answers; with a free route every start starts and the attached server's /props carries the
+model's settings, not a failed attach's -- the child ended with exit code 1 at the first start before, and an
+earlier form of this patch, which returned false instead of throwing, left the /props wrapper of the failed
+attach behind) and CApiServer.AFailedRouterStartLeavesNoMeasureWorkerBehind (POSIX, a death-test child: a router
+with --models-memory-margin over a models directory and a taken or uncompilable prediction route fails by name and
+leaves no child process; waitpid found the measurement worker before) and
+CApiServer.ARouterThatFailsWhileItIsCreatedLeavesNoMeasureWorkerBehind (the same for a --ui-config that is no
+JSON and for two models to load on startup with --models-max 1, which fail inside the creation of the router's
+routes).
+
+Drop-check on every bump: read register_gcp_compat and gcp_params in tools/server/server-http.cpp -- once a
+conflict no longer calls exit() and AIP_HTTP_PORT is read only in the mode without throwing past the role
+function, drop the patch (keep the attach's restore of /props while the route table can throw, and both halves
+of server_models' cleanup -- the destructor and the constructor's catch around load_models(), which no destructor
+covers -- until upstream stops the children in both cases itself).
+
+diff --git a/tools/server/server-http.cpp b/tools/server/server-http.cpp
+--- a/tools/server/server-http.cpp
++++ b/tools/server/server-http.cpp
+@@ -15,6 +15,8 @@
+ #include <string>
+ #include <thread>
+ #include <mutex>
++#include <regex>
++#include <stdexcept>
+ 
+ //
+ // HTTP implementation using cpp-httplib
+@@ -179,7 +181,23 @@
+         enabled = getenv("AIP_MODE", "") == "PREDICTION";
+         path_health = getenv("AIP_HEALTH_ROUTE", "", true); // default: using the route defined in server.cpp
+         path_predict = getenv("AIP_PREDICT_ROUTE", "/predict", true);
+-        port = std::stoi(getenv("AIP_HTTP_PORT", "8080"));
++        // [jllama] the port matters only in the mode, and a value that is no port fails the start by name: std::stoi
++        // read it at every start, whatever AIP_MODE said, and threw on the server's thread (std::terminate)
++        port = 8080;
++        if (enabled) {
++            const std::string value = getenv("AIP_HTTP_PORT", "8080");
++            size_t end = 0;
++            int parsed = -1;
++            try {
++                parsed = std::stoi(value, &end);
++            } catch (const std::exception &) {
++                end = 0;
++            }
++            if (end != value.size() || parsed < 0 || parsed > 65535) {
++                throw std::runtime_error("AIP_HTTP_PORT='" + value + "' is no port number (AIP_MODE=PREDICTION)");
++            }
++            port = parsed;
++        }
+     }
+ 
+     static std::string getenv(const char * name, const std::string & default_value, bool ensure_leading_slash = false) {
+@@ -1004,8 +1022,8 @@
+     }
+ 
+     if (handlers.count(gcp.path_predict)) {
+-        SRV_ERR("AIP_PREDICT_ROUTE=%s conflicts with an existing llama-server route\n", gcp.path_predict.c_str());
+-        exit(1);
++        // [jllama] the caller's start fails with the reason: exit(1) ended the process of an embedding host
++        throw std::runtime_error("AIP_PREDICT_ROUTE=" + gcp.path_predict + " conflicts with an existing llama-server route");
+     }
+ 
+     // camelCase alias -> canonical path (first registration wins on collision)
+@@ -1018,10 +1036,17 @@
+     if (!gcp.path_health.empty()) {
+         const auto health_handler = handlers.find("/health");
+         GGML_ASSERT(health_handler != handlers.end());
+-        get(gcp.path_health, health_handler->second);
++        // [jllama] cpp-httplib compiles a route with a metacharacter as a regular expression, and a
++        // std::regex_error named neither the variable nor the route
++        try {
++            get(gcp.path_health, health_handler->second);
++        } catch (const std::regex_error & e) {
++            throw std::runtime_error("AIP_HEALTH_ROUTE=" + gcp.path_health
++                + " is no route the HTTP server can register: " + e.what());
++        }
+     }
+ 
+-    post(gcp.path_predict, [this, alias_to_path = std::move(alias_to_path)](const server_http_req & req) -> server_http_res_ptr {
++    auto predict_handler = [this, alias_to_path = std::move(alias_to_path)](const server_http_req & req) -> server_http_res_ptr {
+         static const auto build_error = [](const std::string & message, error_type type) -> json {
+             return json {{"error", format_error_response(message, type)}};
+         };
+@@ -1120,5 +1145,11 @@
+         auto res = std::make_unique<server_http_res>();
+         res->data = safe_json_to_str({{"predictions", predictions}});
+         return res;
+-    });
++    };
++    try {
++        post(gcp.path_predict, predict_handler);
++    } catch (const std::regex_error & e) {
++        throw std::runtime_error("AIP_PREDICT_ROUTE=" + gcp.path_predict
++            + " is no route the HTTP server can register: " + e.what());
++    }
+ }
+diff --git a/tools/server/server.cpp b/tools/server/server.cpp
+--- a/tools/server/server.cpp
++++ b/tools/server/server.cpp
+@@ -1228,7 +1228,15 @@
+         res->data = safe_json_to_str(props);
+         return res;
+     };
+-    server_register_routes(ctx_http, routes);
++    // [jllama] on every way out: the wrapper reads the attach's parameters, which a failed start frees (a route
++    // the Vertex AI compat cannot register throws)
++    try {
++        server_register_routes(ctx_http, routes);
++    } catch (...) {
++        routes.get_props = model_props;
++        server_stream_session_manager_stop();
++        throw;
++    }
+     routes.get_props = model_props;
+     server_register_stream_routes(ctx_http,
+         server_stream_make_get_handler(),
+diff --git a/tools/server/server-models.cpp b/tools/server/server-models.cpp
+--- a/tools/server/server-models.cpp
++++ b/tools/server/server-models.cpp
+@@ -478,11 +478,35 @@
+     }
+ 
+     unfinished_downloads.load();
+-    load_models();
++    // [jllama] load_models() starts the measurement workers of --models-memory-margin and can throw after that
++    // (more models to load on startup than --models-max): no destructor of this object runs then, so the
++    // workers are stopped here, as unload_all() stops them
++    try {
++        load_models();
++    } catch (...) {
++        try {
++            unload_all();
++        } catch (...) {
++            // the exception of load_models() is the one to report
++        }
++        throw;
++    }
+     debug_fake_timing = !common_get_env("LLAMA_SERVER_DEBUG_FAKE_TIMING").empty();
+ }
+ 
+-server_models::~server_models() = default;
++// [jllama] the children are stopped before the monitor and the scheduler go, as clean_up stops them: a start that
++// fails after this object was made (a UI config that is no JSON, a route the HTTP server cannot register) returns
++// without the router's clean_up, and the measurement workers outlived it as children of the host. unload_all()
++// waits for the measurement and instance workers to exit; a download worker that reported its result is told to
++// exit and is not waited for (unload_all() waits only while a download runs). After clean_up this finds nothing
++// left to stop.
++server_models::~server_models() {
++    try {
++        unload_all();
++    } catch (...) {
++        // a teardown: the children stay as they are
++    }
++}
+ 
+ void server_models::instance_t::request_exit() const {
+     request_child_exit(*subproc);

@@ -10,6 +10,131 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **A generated Qwen (v1) for the C++ tests** (`tiny_model_spec::qwen1()`, `CApiQwen1`): its file with the RMS
+  norm's epsilon under the LayerNorm key loads and answers as the one with the RMS key (llama.cpp b12990), the half of
+  that change no test reached; every tensor read (`CApiEveryTensor`), its weight scales applied.
+- **A generated GroveMoE for the C++ tests** (`tiny_model_spec::grovemoe()`, `CApiGroveMoe`): its adjugate experts,
+  whose input, routing weights and views llama.cpp b13067 fixed, are held by an equivalence with a model of plain
+  experts, with two and with three experts per token, red against each of the fix's three changes (with three experts
+  the old views read past the expert outputs); a group size that does not divide the expert count is refused by name.
+- **A generated DeepSeek-V2 for the C++ tests** (`tiny_model_spec::deepseek2()`, `CApiDeepseek2`): the latent attention
+  and the expert layout of DeepSeek V3, Kimi K2 and GLM 4.7 Flash, which no CI model covers -- slot save and restore,
+  `-ub 1`, flash attention on and off, two slots at once, every tensor read, the weight scales, the trainer's refusal,
+  and DeepSeek-V2's YaRN magnitude (the cos/sin magnitude 1, the softmax scale times mscale_all_dim's mscale squared),
+  which no test reached since llama.cpp b12865 moved it into the model. `test_deepseek2.cpp` holds every
+  logit of the model, plain and with DeepSeek-V2's YaRN, to a double-precision reference written from DeepSeek's own
+  implementation (about 1e-6 apart, with a router selection bias that changes the chosen experts and norm weights away
+  from one), so a magnitude or a scale both sides of an equivalence share is seen too; the latent attention's sizes
+  differ from each other except the nope and value head widths, which DeepSeek-V2/V3 share as well (128).
+- **The build record is compiled into the library** (TODO A12): `jllama_build_record()` returns the lines of the
+  `jllama-build.txt` every natives directory carries (without `signed`, which the signing after the build
+  decides), and `LlamaModel.getJllamaBuildInfo()` answers from it for a library loaded without that file -- on
+  Android, which loads the library by soname, it was empty; `Jllama.buildRecord()` in `llama-ffm`. A commit reconfigures
+  the build (the files git writes on one are configure dependencies), so the record and `jllama-build.txt` name
+  the commit the library was built from, where they kept the commit of the last configure.
+- **`RouterClient.downloadModel` and `deleteModel`** (TODO AB7): a router downloads a Hugging Face
+  repository (`POST /models`, with an optional `:tag`) in a worker of its own, and removes a model with its
+  files (`DELETE /models?model=...`); both were reachable over raw HTTP only.
+- **Transcription without HTTP** (TODO AB8): `LlamaModel.handleTranscriptions(audio, requestJson)`, the C API's
+  `jllama_transcriptions` and `FfmLlamaModel.transcriptions` run llama.cpp's `/v1/audio/transcriptions`: the
+  template's ASR preset builds the chat request (`convert_transcriptions_to_chatcmpl`), the answer is upstream's
+  transcript object. Form fields may be JSON numbers or strings; a model without audio input is a `LlamaException`
+  (`JLLAMA_STATUS_ERROR`), what the route refuses an `InvalidRequestException`. It was reachable through the
+  embedded server only. `OpenAiCompatServer` serves it as `POST /v1/audio/transcriptions` (a `multipart/form-data`
+  body with the clip as `file`, read by the new `MultipartFormData`, which refuses a boundary longer than the 70
+  characters RFC 2046 allows: the delimiter search costs its length at every byte of the body; a model that does
+  not hear is answered `501`, as llama.cpp's route answers it). Streamed as upstream streams it
+  (`"stream": true`): `LlamaModel.streamTranscriptions`, the C API's `jllama_transcriptions_stream_request`
+  (received with `jllama_chat_completions_stream_receive`), `FfmLlamaModel.transcriptionsStream`, and the route
+  answers server-sent `transcript.text.delta` events, `transcript.text.done` and `data: [DONE]`.
+- **`RouterClient.openModelEvents()`** (TODO AB7): the server's `GET /models/sse` stream as
+  `RouterModelEvent`s (model, event, status, exit code, data), read one at a time from a
+  `RouterModelEvents` whose `close()` ends a waiting `next()` from another thread. A router reports its
+  workers' states and downloads -- since llama.cpp b13085 also the files an instance fetches while it loads (a
+  model of a preset that is not in the cache) --, a single-model server its own download and load (llama.cpp b12637). The
+  stream goes over a socket of its own (HTTP/1.1, chunked, length-delimited or close-delimited bodies),
+  since `HttpURLConnection.disconnect()` does not reliably end a read in progress on another thread.
+  Since it writes its headers itself, a `RouterClient` refuses an API key with a control character other
+  than a tab (`IllegalArgumentException`): a line break in the key started a header of its own there.
+- **An RPC server on port 0, which names the port the system picked** (TODO X1-13): `RpcServer.startLocal(0)`
+  / `startOnNetwork(host, 0, ...)` serve on a free port and `getEndpoint()` names it; the C API's
+  `jllama_rpc_server_serve` takes port 0 and `jllama_rpc_server_port()` reports the port (from
+  `ggml_backend_rpc_server_port()`, `patches/0015`), and so does `FfmRpcServer.port()`. Before, port 0 was
+  refused, and a host had to probe for a free port, which another program could take before the server
+  bound it. Every RPC server of the tests starts on port 0 now.
+- **Tensor placement, the fit, the draft context, reverse prompts and the lookup caches in `ModelParameters`** (TODO AB5): `addTensorOverride(pattern, bufferType)` / `addDraftTensorOverride` (`--override-tensor`, `--spec-draft-override-tensor`; one rule per call, a comma in either part or an `=` in the pattern refused, since llama.cpp splits the value there), `enableCpuMoe()` / `enableDraftCpuMoe()` / `setDraftCpuMoeLayers(int)` (`--cpu-moe`, `--spec-draft-cpu-moe`, `--spec-draft-n-cpu-moe`), `setFitTarget(int...)` / `setFitContext(int)` (`--fit-target`, `--fit-ctx`), `disableHostBuffer()`, `setRepack(boolean)`, `setOpOffload(boolean)`, `enableBackendSampling()`, `setDraftCacheTypeK/V(CacheType)`, `setDraftThreads(int)`, `setDraftThreadsBatch(int)`, `setDraftUbatchSize(int)`, `addReversePrompt(String)` (one stop per call) and `setLookupCacheStatic/Dynamic(String)`. The C++ contract checks that the server's parser takes every name and the draft cache types, and `CApiDraft.TheModelOptionsOfTheJavaApiLoadTheModelAndItAnswers` loads a model with each.
+- **`ModelParameters.setUiConfig(String)` and `setUiConfigFile(String)`** (`--ui-config`, `--ui-config-file`; TODO AB4): the WebUI's default settings of a model, which `GET /props` reports as `ui_settings` -- an attached `NativeServer` reports the model's unless its own argv names others (`patches/0084`). The two replace each other, like `setChatTemplate` and `setChatTemplateFile`.
+- **`LlamaModel.getJllamaApiVersion()`, and a warning for natives of another version** (TODO AB9): the
+  `net.ladenthin:llama` version the loaded native library was built as, from the library itself
+  (`jllama_api_version`), so it answers on Android, where no `jllama-build.txt` ships. The loader compared
+  only the llama.cpp tag with the classes, so natives of another version on the same tag mixed silently; it
+  warns on stderr now when the library's version (`jllama.version` of the build file, else its own) differs
+  from the version of the classes, which the build writes into a resource next to `loader.ForeignBuildCheck`.
+  The library is asked only when its build file does not name the version, and a library older than
+  `jllama_api_version` counts as unknown: it made `LlamaModel` fail to initialize (`UnsatisfiedLinkError`).
+- **Chat options of llama-server as `ModelParameters` setters** (TODO AB4): `setReasoning(Reasoning)`
+  (`--reasoning on|off|auto`: `enable_thinking` for every chat), `setReasoningPreserve(boolean)`
+  (`--[no-]reasoning-preserve`), `enableSkipChatParsing()` (`--skip-chat-parsing`), `disablePrefillAssistant()`
+  (`--no-prefill-assistant`), `setChatTemplateFile(String)` (`--chat-template-file`, replacing an earlier
+  `setChatTemplate` and the other way round) and `setLogPromptsDir(String)` (`--log-prompts-dir`). The model
+  reads them at load, so an attached `NativeServer` serves them too; `test_model_flags.cpp` holds every name
+  and the `Reasoning` values to llama.cpp's server parser.
+- **Embeddings of typed and multimodal content** (TODO AB2): `jllama_embeddings()`, `LlamaModel.handleEmbeddings`
+  and `FfmLlamaModel.embeddings` take the inputs llama-server's `/embeddings` takes since #29556 -- typed
+  content (`{"content": [{"type": "text" | "image_url" | "input_audio" | "input_video", ...}]}`) and the raw
+  multimodal prompt object -- which they refused as no prompt or as if the model had no projector. Text is
+  tokenized as before, media reach the projector on the worker as on the completion paths; `patches/0085`
+  declares upstream's `oaicompat_content_load_media` for that
+  (`CApiVisionEmbeddings.TypedContentAndMultimodalPromptsAreEmbeddedAsUpstreamDoes`, red before).
+- **Tokenization without control tokens:** `jllama_tokenize_request()` (C API),
+  `LlamaModel.handleTokenizeRequest(String)` and `FfmLlamaModel.tokenizeRequest(String)` take the body of
+  llama-server's `POST /tokenize` -- `content` (a string, or an array of strings and token ids),
+  `add_special`, `parse_special`, `with_pieces`. With `"parse_special": false` the text of a control token
+  stays text; every other tokenizer call reads it as the token, so a host could not tokenize untrusted text
+  without them (TODO AB13). `CApiTokenizeRequest.ParseSpecialDecidesWhetherTheTextOfAControlTokenIsThatToken`,
+  `TokenizeRequestTest`, `FfmLlamaModelIntegrationTest#aTokenizeRequestReadsParseSpecialAsUpstreamsRouteDoes`.
+- **Where an embedded server listens:** `jllama_server_listening_addresses()` (C API),
+  `NativeServer.getListeningAddresses()` and `FfmNativeServer.getListeningAddresses()` list the addresses
+  as llama-server prints them (`http://127.0.0.1:43289`, `https://...` behind TLS, `unix://<path>`), with
+  the port the system picked for `--port 0`. A caller had to probe for a free port first, which another
+  program can take before the server binds it (TODO N4; `patches/0075` hands the addresses over). The C++
+  tests' attached servers start on port 0 now. `CApiServer.AServerNamesTheAddressesItListensOn`,
+  `NativeServerTakenPortTest#aServerStartedOnPortZeroNamesTheAddressItListensOn`,
+  `FfmLlamaModelIntegrationTest#anAttachedServerOnPortZeroNamesTheAddressItListensOn`.
+- **`ModelParameters.setMediaPath(String)`** (upstream `--media-path`): a `file://` URL in an image,
+  audio or video part names a file below that directory. `ContentPart.videoUrl` promised such URLs,
+  and Java could not set the directory (TODO AB3). `MediaPathIntegrationTest` holds it with CI's vision
+  pair: `file://picture.jpg` gives the prompt tokens of the same picture sent as a file, a name with
+  `..` and a missing file are invalid requests.
+- **The configure-time checks of `llama/cmake/` have tests of their own** (the ctest `configure_checks`,
+  `src/test/cmake/test-configure-checks.cmake`: each check over trees it writes, with the outcome it must
+  have), and three of them refuse more (TODO CM5, CM6, CM7): the prefetch check refuses a tree without
+  `quants.c`, one whose x86 kernels hold other than four `_mm_prefetch` calls and a call spelled
+  `_mm_prefetch (` or in another source of the kernels -- each passed before; the aligned-free check refuses
+  a plain `free(buffer->context)` in a file that allocates with `ggml_aligned_malloc`, also when it calls
+  `ggml_aligned_free` elsewhere; and the backward-ops check pins the SHA-256 of the assertions of
+  `ggml_compute_backward` and `ggml_build_backward_expand`, so an assertion upstream adds inside a case
+  `patches/0044`'s walk accepts fails the configure with the statements to review.
+- **A chat message carries a name** (`ChatMessage.withName(String)` / `getName()`, sent as the message's
+  `name`): the tool a tool result answers for, the speaker of a user turn. llama.cpp hands it to the chat template.
+  langchain4j's `ToolExecutionResultMessage.toolName()` and `UserMessage.name()` reach the request through it
+  (TODO K12; they were dropped).
+- **`ModelParameters.setEmbeddingNormalisation(int)`** (`--embd-normalize`): how a pooled embedding is
+  normalised (-1 none, 0 int16, 1 taxicab, 2 Euclidean -- the default --, p-norm above); a request's
+  `embd_normalize` overrides it (`EmbeddingNormalisationIntegrationTest`).
+- **A quantization reports its progress and can be cancelled**: `jllama_quantize_watched()` and
+  `jllama_quantize_target_watched()`, `LlamaQuantizer.quantize` / `quantizeToBitsPerWeight` /
+  `quantizeToSize` with a `LoadProgressCallback`, and the same in `llama-ffm`'s `Jllama`. The callback
+  is called on the calling thread with 0, at least every 100 ms with the fraction of the tensors
+  started (0 during a target's search) and with 1 before the file replaces the output; `false`
+  cancels the run -- llama.cpp checks before every tensor and throughout the search -- which then
+  writes nothing and keeps the old output.
+- **`ModelParameters.disableLogPrefix()` / `disableLogTimestamps()`** (`--no-log-prefix` /
+  `--no-log-timestamps`): both are on by default, and the builder could only turn them on. Each replaces
+  its opposite, like the other enable/disable pairs. The Javadoc of `ModelParameters` and
+  `InferenceParameters` names the defaults llama.cpp b13019 has (ubatch 512, keep 0, special tokens off,
+  continuous batching on, the sampling defaults of the model file first, only -1 a random seed, `-ngl`
+  -1 auto and -2 all).
 - **The image token budget of a vision projector**: `ModelParameters.setImageMinTokens(int)`,
   `setImageMaxTokens(int)` (`--image-min-tokens`, `--image-max-tokens`) and `setMtmdBatchMaxTokens(int)`
   (`--mtmd-batch-max-tokens`), each refusing a value below 1. Since llama.cpp b13013 a projector with a
@@ -235,6 +360,45 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   Tests now feed every enum value to llama.cpp's parser and run it against a model.
 
 ### Changed
+- **`OSInfo.isAndroid()` starts `uname -o` once** (TODO Ld13): whether this is Termux cannot change while the
+  JVM runs, and every call -- the loader, every `NativeServer`, the natives folder lookup -- spawned the
+  process again; the answer is kept per process runner -- also the answer of a `uname` that could not be started
+  (Windows) or did not answer in time, which started the process, or waited the whole timeout, on every call.
+- **The C++ suite runs under AddressSanitizer and LeakSanitizer in CI** (TODO ME4): the new job
+  `test-cpp-linux-x86_64-asan` builds the static test build, llama.cpp included, with `-fsanitize=address`
+  and runs `ctest` with leak detection; a memory error or a leak fails it. ggml-rpc's two process-lifetime
+  caches are suppressed (`.github/lsan-suppressions.txt`), the five address-space-limit cases of the trainer
+  and one template case with a known reference cycle of llama.cpp's jinja closures are left out. The router
+  test's worker processes report into files the test reads, so a leak in a worker fails it too.
+- **An edited patch rebuilds an existing build directory** (TODO CM2): `llama/patches/*` is a configure
+  dependency, and the applier puts a llama.cpp tree it patched back to its commit and applies the current
+  set when the patch set changed -- only when the tree's fingerprint proves it holds exactly the stamped
+  modifications; a hand edit still stops the configure. Before, the build went on with the old tree and the
+  next reconfigure failed with "configure into a FRESH build directory".
+- **A Metal build always embeds its shaders** (TODO CM11): `llama/CMakeLists.txt` forces
+  `GGML_METAL_EMBED_LIBRARY` ON on Apple. A build without it looks for a compiled `default.metallib` or the
+  `kernels/*.metal` sources at run time, which no natives jar ships; the configure copied a
+  `ggml-metal.metal` that upstream no longer has (behind the deprecated `LLAMA_METAL`), and `LlamaLoader`
+  extracted that file when a jar carried it. Both are gone, and the macOS CI jobs no longer pass the
+  deprecated `-DLLAMA_METAL_EMBED_LIBRARY=ON`.
+- **`jllama_finetune` reports a refused configuration as `JLLAMA_STATUS_INVALID_ARGUMENT`** (TODO T7), as
+  the quantizer's target does: a configuration that does not parse or names a value out of its range (every
+  refusal of `TrainingParameters`, and a missing `model_path` or `output_path`). What the file system refuses
+  (a model or corpus that cannot be read, an output that cannot be written) stays `JLLAMA_STATUS_ERROR`.
+  FFM's `Jllama.finetune` throws `IllegalArgumentException` for it, as `TrainingParameters` does before a
+  JNI run.
+- **`jllama_video_decoder` starts with `size_t struct_size`** (TODO C13), which a caller sets to
+  `sizeof(jllama_video_decoder)`: a field appended to the struct later is read only from a caller whose
+  struct covers it, so the struct can grow without a new load function. `jllama_model_load_video` refuses a
+  size below this version's fields with `JLLAMA_STATUS_INVALID_ARGUMENT` and calls none of the decoder's
+  callbacks, `release` included. **A C caller of 6.0 has to set the field**; the JNI and FFM paths do it
+  themselves.
+- **`JllamaEmbeddingModel` (llama-langchain4j) embeds a request in one call** (TODO K11). It made one
+  native call per segment; it implements langchain4j's `doEmbed(EmbeddingRequest)` now and hands all
+  inputs to `LlamaModel.embed(Collection)`, which the server spreads over its slots. Listeners added with
+  `addListener` see every path as before. A model loaded with pooling `none` is refused by name (it has one
+  vector per token, not per text), where the adapter returned each text's first token row
+  (`JllamaEmbeddingModelTest`).
 - **`chatWithTools` forces a call in its first round only.** A tool choice that forces a call --
   `required`, or a named function -- holds for the first round; the rounds after it run with `auto`.
   Forced in every round, the model could never answer the tool results, and the loop ran to its cap with
@@ -453,6 +617,30 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13085** (from b13068, 17 upstream commits; pinned by commit). A router's instance that downloads
+  its model while it loads reports the download to its router, which passes `download_progress`,
+  `download_finished` and a failed download on over `/models/sse` (b13084, #33835; `patches/0046`, `0075` and
+  `0079` were refreshed around the changed block, their `+` lines unchanged). Jinja writes a float as
+  Python's `str()` does (b13072, #33820: `5e-07` and `40.6892494`, where it wrote `0.0` and `40.689249`). The
+  scheduler places an in-place op on a backend that can write its tensor (b13074, #33716), an asynchronous RPC
+  read of no bytes sends no command (b13079, #33709: the process ended at the next command), and the graph
+  allocator computes an op over a reshaped parent in the parent's place (b13083, #34030). Each has a test that
+  is red with the change reverted.
+- **llama.cpp b13068** (from b13041, 27 upstream commits; pinned by commit). No source change of this project.
+  An object's properties next to a `oneOf` / `anyOf` of required keys stay in the grammar (b13043, #33927),
+  Qwen3-Coder's parser no longer lets an empty string argument swallow the next one (b13044, #33772),
+  cpp-httplib 0.70.0 reads response header lines longer than 8 KB (b13055), a prompt whose text exceeds an
+  `int32` is refused by name instead of answered with NUL bytes (b13059, #33802), a Cohere2 GGUF with its own
+  `output.weight` loads and takes it as the head (b13065, #33896), and Jinja's `eq` / `ne` / `selectattr` /
+  `unique` compare none, undefined, arrays and objects (b13066, #33884); each has a test that is red with the
+  change reverted. GroveMoE's adjugate experts (b13067) and the MoE cache's pinned experts are recorded in
+  `TODO.md` as untested.
+- **llama.cpp b13041** (from b13019, 22 upstream commits; pinned by commit). Upstream converts Anthropic's named
+  tool to the named function itself (b13040, #33931), so `patches/0048` keeps only `{"type":"none"}` and
+  `disable_parallel_tool_use` of the Messages route. The server looks for a request's media marker in the
+  whole rendered prompt (b13041, #33933): a template whose `replace()`, `join()` or `split()` over the content
+  drops the media mark keeps its image, on the chat and the raw path (refused before, "number of media markers
+  in the prompt (0) does not match number of media files (1)"); `patches/0054`'s header hunk was refreshed.
 - **llama.cpp b13019** (from b13016, three upstream commits; pinned by commit). Q5_K's repacked gemv has
   an SVE kernel for a 256-bit vector length with i8mm (b13018, #31736: a Graviton3, i.e. a Neoverse V1),
   which the `armv8.6_1` CPU module of the Linux aarch64 library jar compiles and other vector lengths
@@ -967,7 +1155,7 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `COL2IM_1D` (#32673). b12590 gives Drama-3 voice cloning through Fish Audio S2's codec encoder
   (#32586): `TextToSpeech.supportsSpeakerReference()` is true for a Drama-3 pair whose projector
   carries the encoder, as for the other six pipelines that encode a clip
-  (`TtsParams.TheSevenPipelinesThatEncodeAClipCloneAVoice`). b12591 marks ggml's version for the next
+  (`TtsSpeakerReference.TheSevenPipelinesThatEncodeAClipCloneAVoice`). b12591 marks ggml's version for the next
   major bump and deprecates `ggml_ftype` (#32647; nothing here uses it). b12592 refuses spoken
   decision instructions on every model but lfm3-d1-omni with audio input (#32578): on another decision
   model they are an invalid request with that reason, where they failed as a server error ("Failed to
@@ -1490,6 +1678,845 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+
+- **A live transcription on a model with a small batch no longer ends the process** (`patches/0108`): a step of
+  the audio stream put its rows (twelve and the markers around them for LFM3) into the server's batch at once, and
+  a batch smaller than that (`-b 8`) failed llama.cpp's assertion at the first step of a
+  `/v1/realtime?intent=transcription` session. The rows go in over several steps now.
+- **A `--reasoning-budget-message` the vocabulary cannot spell fails the load**, naming the option: the chat
+  paths put the load's message into every request with a thinking template, so each such request failed as the
+  caller's fault (`InvalidRequestException`, 400).
+- **A failed model load or server start leaves the log of the process as it was** (`patches/0107`): the log
+  options act on the process-wide log while the argv is read, so a load, server start or attach refused for another
+  parameter -- or one that failed after the parse: a missing model file, a server whose port is taken, a router that
+  fails while it is created -- left every later line of the process disabled (`--log-disable`), JSONL
+  (`--log-jsonl`), at another verbosity, or with the prefix and timestamps a load turns on. Only the parts the failed
+  start set last are put back: what another load set after it, even the same value, or `setLogger` changed stays,
+  and a part a later load set goes back with that load if it fails too. And
+  `--log-colors` turned a log that `--log-disable` had paused back on; it no longer does. A load that succeeds still
+  sets the threshold, to 3 without `-lv`. The log file is the next entry's.
+- **`LLAMA_ARG_LOG_FILE` no longer empties or closes the log of another model** (`patches/0109`): llama.cpp's
+  parse opened the variable's file for writing -- which empties it -- before it read the argv, so a load refused for
+  its argv emptied the file another model of the process writes and closed it, and that model logged nowhere from
+  then on; every later load emptied it again. The variable is applied like `--log-file` now: after the parse
+  accepted the rest, the argv's `--log-file` first, a file the log writes already kept open, and a file that cannot
+  be opened refuses the load by its name. Every load naming a log file holds it and the last one to go closes it,
+  so a load or server start that fails after its parse (a missing model, a taken port) leaves the file open for the
+  models still writing it; one that named another file, or none, and failed gives the old file back, reopened for
+  appending -- also when a second pending load named the same new file and failed after it, and to holders that
+  hold it again (freeing them closes it). A load or server start that succeeded keeps what it took over -- a server
+  once it listens, also when its model then does not load. A load naming the file a pending load took over reopens
+  it for appending instead of emptying it, gives the log back to the pending load's file when it fails, and its old
+  holders hold it again when it succeeds, also when the pending load succeeded first. A log file that was rotated
+  (renamed or removed while it is open) is no longer taken for the file at its path: a load naming the path opens
+  the new file (and leaves the log there when it fails, since the rotated file cannot be reopened); and the open
+  file under another name -- a hard link, `/dev/stdout`, a FIFO -- is the same file, no longer emptied as a new one. Naming the log file that is already open turns the log on as opening it does
+  (llama.cpp's `--log-file` resumes the log), so a failed load's `--log-disable` no longer stays after a load that
+  joined its file succeeded, and a failed load that opened the file no longer pauses the log of a load that joined
+  it; `LLAMA_ARG_NO_LOG_JSONL`, `LLAMA_ARG_NO_LOG_PREFIX` and `LLAMA_ARG_NO_LOG_TIMESTAMPS` count like their
+  positive spellings.
+- **A server start that fails no longer leaves a second start waiting for ever**: the listening callback is one slot,
+  and a start whose server ended without listening cleared it after the server had given the server slot up -- a
+  start another thread had begun meanwhile then never learnt that its server listens (the C API and FFM, which
+  start servers from any thread). The server's thread clears it now, before it gives the slot up.
+- **`--help`, `--version`, `--list-devices`, `--cache-list` and `--completion-bash` in an argv no longer end the JVM**: llama.cpp's
+  parse prints and calls `exit(0)` for them, so one of them in the raw argv of `jllama_model_load`,
+  `FfmLlamaModel.load(String[])` or a `NativeServer` (classic or attached) ended the host with status 0. The load and
+  both server starts refuse them by name before anything is parsed, connected or opened. `NativeServer.main` and
+  `ServerLauncher` are llama-server's command line and still answer them (`java -cp ... NativeServer --version` prints
+  the version and ends with 0): `main` passes `--jllama-command-line` as the first argument, which the C API's
+  `jllama_server_start` takes out before the parse.
+- **A llama.cpp config file no longer ends the process with a request of the command line** (`patches/0104`): every
+  parse applies the system's and the user's `llama.cpp/config.ini` before the argv, and a key there such as
+  `list-devices` or `help` printed and called `exit(0)` at the next model load or server start. Such keys are left
+  out with a warning; every other key applies as before.
+- **`jllama_configure` no longer races with the inference thread** (`patches/0106`): it set the context's thread
+  counts (`llama_set_n_threads`) and the slot similarity on the caller's thread while the inference thread read
+  them in its decode and slot selection, formally undefined. The inference thread applies them now, between two of
+  its steps, and the call (`LlamaModel.configureParallelInference`, `FfmLlamaModel.configure`) returns once it has.
+- **Vertex AI's environment no longer ends the process at a server start** (`patches/0105`): with `AIP_MODE=PREDICTION`
+  an `AIP_PREDICT_ROUTE` that names a route of llama-server (`/health`, ...) called `exit(1)` while the routes were
+  registered, and llama-server read `AIP_HTTP_PORT` with `std::stoi` at every start, with `AIP_MODE` or without
+  it, so a value that is no number threw on the server's thread (`std::terminate`). The classic, router and
+  attached starts fail instead (`JLLAMA_STATUS_ERROR`, a `LlamaException`) naming the route or the port, the port is
+  read only with `AIP_MODE=PREDICTION`, and the model goes on. An exception that escapes llama-server on its thread
+  ends the server with exit code 1 and is logged; before the server listens, the start fails naming it. A route the
+  HTTP library cannot compile (`/predict(`) also left an attached server's `/props` handler over the parameters of
+  the failed start behind, which the next attach to the model served; such a route is named with its variable
+  (`AIP_PREDICT_ROUTE` or `AIP_HEALTH_ROUTE`) now. A router started with `--models-memory-margin` whose start failed
+  this way -- or failed while it was created, for a `--ui-config` that is no JSON or more models to load on startup
+  than `--models-max` allows -- left the measurement workers it had spawned running; it stops them before it
+  returns.
+- **Fine-tuning trains the latent of a multi-head latent attention** (`patches/0103`): llama.cpp's attention over the
+  K-only cache (DeepSeek-V2/V3, Kimi K2, GLM 4.7 Flash) read the latent from the cache in training too, through which
+  no gradient flows, so a run never trained the latent's projection (`attn_kv_a_mqa`) and its norm while everything
+  else of the attention trained, silently. It reads the current latent in training now, as the K/V attention does
+  since llama.cpp #28520. Reachable for a model without routed experts; one with experts is refused for `MUL_MAT_ID`.
+- **Exceptions llama.cpp throws through its C API are caught where they are called on the MSVC front ends**: CMake's
+  `/EHsc` lets cl.exe and clang-cl assume that a function with C linkage never throws, and `llama_opt_init` or a CPU
+  graph compute does throw (a training graph that cannot be reserved, a work buffer that cannot be allocated). The
+  handler around such a call was dropped: in the Windows arm64 build (clang-cl, the shipped `cpu-windows-aarch64` jar)
+  a fine-tuning run whose graph did not fit in memory reported llama.cpp's raw "failed to allocate compute pp buffers"
+  instead of the trainer's message, and the frames between may have skipped their cleanup. Everything builds with
+  `/EHs` there now (llama.cpp and ggml included); the Linux, macOS, Android and plain-clang Windows x86-64 builds
+  were not affected. Found by the first Windows run of the trainer's memory-limit tests.
+- **`jllama_apply_template` names an image with the model's marker also behind a template that rewrites the
+  content**: since b13000 the media of a request carry a marker of the request's own, which the engine swapped
+  for the model's `media_marker` in the parts still marked as media. A template that runs `replace()` or
+  `join()` over the content drops that mark (b13041 looks for the marker in the whole text since), and the
+  rendered prompt carried the request's marker, which no later request knows.
+
+- **A value that reads like an option is a value to the engine's argv scans too**: the engine takes
+  `--vocab-only`, `--log-file` and the `--rpc` servers out of the argv before the parse, checks it for
+  `--log-disable` and reads the files of the file options before the parse's locks, and found them by name --
+  `--alias --log-file -n 8` opened a log file named `-n` and named the model `8`, `--alias --vocab-only -n 8`
+  loaded a vocab-only model and failed the parse, `--alias --rpc -n 8` refused the load for the server `-n`,
+  and `--alias --grammar-file <pipe>` waited for the pipe's writer. The scans walk the argv by the parse's own
+  option table now, as the parse does.
+
+- **A second load of an RPC server that went away fails by the server's name** (`patches/0102`): a load with
+  `--rpc` to a server that was gone while an earlier model of it was still open ended the process, because
+  ggml-rpc asked the device count over that model's broken connection and asserted on the failed send. The
+  count reports the failure now and connects again, so a server restarted on the same port is asked anew; a
+  model that uses a server lost mid-inference still ends the process (upstream has no error path).
+
+- **Windows: an RPC server of `LLAMA_ARG_RPC` outside ASCII is the server the variable names**: the engine
+  registers the variable's servers before the parse and read it in the active code page, while the parse reads
+  it as UTF-8 (`patches/0030`), so a host name outside ASCII was registered and refused under another name. Both
+  read it as UTF-8 now (`env_utf8.hpp`).
+
+- **A request's text the vocabulary cannot spell is named in every field**: a logit bias by text, the reasoning
+  budget's tags and message, a preserved token and a grammar trigger's word with a character a vocabulary without
+  byte tokens has no token for answered "Field '<name>': unordered_map::at"; they name the cause now, as the
+  prompt does. A logit bias the schema skips (a value that is neither a number nor `false`) is not checked, as
+  llama.cpp does not tokenize it.
+- **The log worker leaves the JVM in ordinary code** (TODO WN7): the JNI log sink attaches common_log's worker
+  thread to the JVM and detached it in a thread-local destructor, which on Windows runs under the loader lock,
+  where `DetachCurrentThread` runs Java code -- a deadlock waiting for anything else in the JVM that needs that
+  lock. Every pause ends the worker (`--log-disable`, `--log-colors`, a flush). It now calls a hook
+  right before it ends (`patches/0100`, `common_log_set_worker_exit`), and the binding detaches there. The
+  thread a video decoder attaches (`jllama-video`, a request's own thread since `patches/0094`) is detached when
+  the stream it was attached for is closed, instead of when the thread ends; a thread that was a Java thread
+  already stays attached. `VideoDecoderIntegrationTest` checks that no `jllama-video` thread is left.
+- **The generated test models are the same on every platform**: the C++ suite's model generator drew its
+  weights through `std::normal_distribution` and `std::uniform_*_distribution` and named things through
+  `std::hash`, which the standard leaves to the implementation, so libstdc++, libc++ and the MSVC STL built three
+  different random models, and a result on Windows could not be reproduced on Linux (ZAYA1's last router
+  saturated on the Windows model only). It draws them with exact arithmetic over `std::mt19937`'s raw output now.
+  The new model found two defects of the generator itself -- a negative constant given to its tensor writer was
+  read as the size of random noise (Pocket TTS's end-of-speech bias), and the named tool choice's model ended
+  with its end-of-generation byte in the answer, which the chat parser refuses -- and two test bounds that held by
+  luck (the 8-bit KV cache scales, a chat answer held to a schema).
+- **Three kinds of undefined behaviour UndefinedBehaviorSanitizer found** (TODO ME4): the IQ3_S dot product of the
+  x86 CPU backend shifted a 16-bit sign word with its top bit set by 16 as an `int` (`patches/0098`), and a
+  grammar trigger of an unknown type was cast into the trigger enum before it was refused (`patches/0099`; the
+  request is still an invalid request), and the n-gram lookup draft multiplied the counts of its cache in `int`,
+  which overflowed for a saturated count and, upstream too, for large static caches (`patches/0073`; both of its
+  overloads, the one over the static cache alone at 30 million, and the product of a saturated count with a static
+  count of 43 million compared in 128 bits, past 2^63 -- the wrapped products drafted no token). The sanitizer
+  job builds with UndefinedBehaviorSanitizer too since.
+- **A slot file's LoRA adapter is matched under another spelling of its path** (`patches/0021`): the section
+  names each adapter by the path the server was given, and a restore compared that string, so the same file
+  loaded as `dir/./a.gguf`, or relative where it was saved absolute, was refused as an adapter the server has not
+  loaded. Another spelling of the same path is the same adapter now (compared as strings: the path comes from the
+  file the request names, so the file system is not asked, and a symbolic link stays another adapter).
+- **The n-gram lookup draft reads no token before its input** (`patches/0101`): with `--spec-type ngram-cache`
+  a prompt of one or two tokens made llama.cpp build the longer n-grams from a start before the input, and read
+  before the draft's heap memory (AddressSanitizer: heap-buffer-overflow in `common_ngram_cache_draft`). An n-gram
+  longer than the tokens there are is left out.
+- **A router's download worker ends its download when its host stops it** (TODO N11, `patches/0079`): the worker
+  -- a process of its own in the download role, a JVM worker's `NativeServer` -- installed no shutdown handler, so
+  `NativeServer.close()` on SIGTERM or `jllama_server_stop` waited for the whole file; only the router's exit command
+  cancelled it. A stop cancels the download now, the worker reports it as failed, and the router's answer ends it.
+- **A video is not decoded beyond what the context can hold** (TODO MM7, `patches/0097`): mtmd keeps every frame
+  until the prompt is tokenized, and the server compares the prompt with the context only then, so a video of
+  an hour was decoded through ffmpeg and held whole -- 14400 frames at four a second -- before the refusal. A
+  video ends after twice the slot context and two frames now, for ffmpeg as for an application's decoder. The
+  bound is a property of the mtmd context (`mtmd_set_video_max_frames`), so `mtmd_helper_video_init_params`, which
+  crosses libmtmd by value, keeps upstream's layout.
+- **An image larger than the ubatch of a non-causal projector is refused by its cause** (TODO B8,
+  `patches/0096`): Gemma 3 and 4, SenseNova and DeepSeek-V4 have the model attend to every embedding of an image
+  at once, all of them in one ubatch, and a projector with a fixed count per image (Gemma 3: 256) does not follow
+  the load's `--image-max-tokens` cap. With `-ub` below that count every image request failed as "failed to process
+  mtmd chunk"; it names the image's tokens and the batch size now ("increase the physical batch size").
+- **Android tells why a backend module was not taken** (TODO A3): an app's stdout and stderr go nowhere and no
+  Java logger can be set before `JNI_OnLoad` loads the modules by soname, so the registry line ("N backend(s)
+  registered ... device(s): ...") reached no one, and dlopen's reason for a module it could not open was dropped
+  altogether. Both go to logcat now (tag `jllama`; a module of this build that cannot be opened as a warning, a GPU
+  module of another AAR that is not there as information) and to the common log as before; the library links
+  `liblog`, a system library the allowlist already named. Held on the emulator by
+  `OnDeviceInferenceTest#theModuleLoadingIsInLogcat`.
+- **A router's download and measure workers start over the C API** (TODO AB7): `jllama_server_start` and
+  `NativeServer.start()` returned once the server listened and refused a server that returned without
+  listening -- which a worker a router spawns to download a model or to measure the memory one needs always
+  does (`LLAMA_SERVER_CHILD_ROLE`): the role did its work, and the start then failed with "the server could
+  not listen on ...", so `NativeServer.main` ended every such worker with an exception and a C host could not
+  tell a done role from a failed one. Such a worker's start returns once it runs, and its exit code is the
+  role's result.
+- **The Windows arm64 CPU module uses the dot-product and FP16 kernels** (TODO WN1): it was built without an
+  ARM architecture, so clang-cl enabled NEON only and the module ran ARMv8.0 kernels (on Graviton the ARMv8.0
+  module is less than half as fast in prompt processing as the ARMv8.2 one). It targets
+  `armv8.2-a+dotprod+fp16` now, which every Snapdragon Windows 11 supports has; an ARMv8.0 Windows on ARM
+  device (Snapdragon 835) no longer runs it.
+
+- **A video decoder that calls the library keeps the request's model awake** (review of 2026-12-07): since a
+  request decodes its media on its own thread (`patches/0094`), a host's decoder runs inside that request's call,
+  and a call it makes into the library -- the model's meta, another model's tokenization -- gave back the request's
+  hold on the model when it returned. With `--sleep-idle-seconds` the model could then fall asleep and free its
+  projector while the request still decoded and tokenized (a crash of the JVM). The hold belongs to each call now.
+- **A model load on Windows leaves the console's code pages as they were** (TODO WN3): the first load called
+  llama.cpp's `common_init()`, which sets the console's output and input code pages to UTF-8
+  (`SetConsoleOutputCP`, `SetConsoleCP`) -- a property of the console, which outlived the JVM in the terminal it
+  ran in, while Java went on writing in the code page it started with. The engine does what `common_init()` does
+  for common_log itself and no longer calls it (`CApiConsole.ALoadLeavesTheConsoleCodePagesAsTheyWere`, Windows).
+  The local coding agent's `.mvn/jvm.config`, which pinned the `mvn` JVM's stdout and stderr to UTF-8 to match the
+  switched console, is gone: the JVM's default, the console's code page, is the one that matches now (with
+  `--base-url`, where nothing switched the console, the pin had written UTF-8 into a console of another code page).
+  The other side of it: llama.cpp's own log lines are UTF-8, and written straight to a console of another code
+  page (no `LlamaModel.setLogger`, no `--log-file`) a character outside ASCII in them shows wrongly; a logger, a
+  log file or a UTF-8 console (`chcp 65001`) shows them right.
+- **A request refused for its grammar leaks no sampler chain** (TODO ME4, `patches/0095`): llama.cpp's
+  `common_sampler_init()` made the chain before it parsed the grammar, and a grammar that does not parse, a
+  trigger of an unknown type or a prefill the grammar refuses left it allocated, once per refused request (found
+  by LeakSanitizer). The prefill's refusal also leaked the grammar sampler and, on Linux and macOS, failed the
+  request with "Failed to initialize samplers: std::exception" (the MSVC STL keeps the message of the sliced
+  copy); it names the grammar's reason now.
+- **A quantization, text to speech, the trainer and the importance matrix no longer allocate a logger target per
+  call** (TODO ME4): each wrapped the llama logger it found in a new target that is never freed, also when the
+  current one already forwarded to that logger, so a process that quantized after every load grew by one per
+  call (found by a LeakSanitizer run of the C++ suite). The targets are kept in a registry and reused.
+- **The natives extraction directory of a starting JVM is not swept from under it** (TODO Ld6): a start
+  removes the extraction directories of other builds once they are ten minutes old, and a JVM of such a
+  build that started right after the age was read touched the directory and extracted into it while the
+  sweep deleted its files. A JVM holds a shared lock on `jllama-in-use.lock` in its directory for its life
+  now, and the sweep deletes only a directory it can lock exclusively. A start whose directory a sweep
+  removed between preparing and holding it makes the directory again; it failed with "Failed to create the
+  natives extraction directory". `InUseLockAcrossProcessesTest` holds the lock across two JVMs (within one,
+  any second lock on the file fails, shared or not).
+- **A video longer than the context is not decoded to its end** (TODO MM7): mtmd keeps every frame a
+  video decoder of the application hands over until the prompt is tokenized, and only then is the prompt
+  compared with the context, so an hour of video was decoded and held before it was refused. The stream
+  of a decoder passed to `jllama_model_load_video` / `LlamaModel(parameters, progress, decoder)` /
+  `FfmLlamaModel.load` ends after twice the slot context plus two frames, which keeps the refusal
+  (`CApiVideoDecoder.AVideoLongerThanTheContextIsNotReadToItsEnd`: 255 frames read before, 130 after).
+  Videos llama.cpp decodes through ffmpeg are not covered yet.
+- **A router or an attached `NativeServer` answers the first request after its start** (`patches/0075`): the
+  start returns once the server reports that it listens, and the two reported it before they marked themselves
+  ready, so a request right after `start` could be answered `503 Loading model` (seen once under load). They are
+  ready before they report now.
+- **A request's media no longer stop the other slots while they are decoded** (`patches/0094`, TODO MM3, CT2): the
+  engine handed a prompt with an image, a clip or a video to the server's one inference thread, which decoded it
+  there, so every other request stood still for the length of the decode, a `VideoDecoder` of the application
+  ran on a thread of the library, and a multimodal chat on a model that keeps context checkpoints got none at the
+  start of its last user message (its message spans were computed while the task had no tokens yet), so editing
+  that message evaluated the whole conversation again. The media are read on the thread that makes the request
+  now, as llama-server's own routes read them. **Behaviour change:** a `VideoDecoder` (JNI, FFM and the C API's
+  `jllama_video_decoder`) is called on the requesting thread for a `LlamaModel` / `FfmLlamaModel` / C API call;
+  an attached `NativeServer` calls it on the thread of its HTTP route (`jllama-video`) as before. `patches/0062`
+  and `0086` went with it.
+- **A named tool choice no longer changes the prompt** (`patches/0048`, TODO M4): to restrict the specialized chat parsers to the tools a `tool_choice` names, the server offered the chat template only those tools, so the rendered prompt changed with every choice -- a conversation whose turns name different tools evaluated its prompt again from the tool list on, and a count of its tokens counted the named tools only. The prompt renders every tool again, as llama.cpp's automatic parser has it, and the grammar and the parser come from the named tools. Held by `CApiChatTokens.ANamedToolChoiceKeepsEveryToolInThePromptAndTheCachedPrefix` (the second turn takes everything but its last prompt token from the cache) next to `ANamedToolChoiceHoldsForASpecializedParser`.
+- **A file option that waits for its writer no longer holds every other load** (`patches/0093`, TODO CC1): the engine parses an argv under the RPC registry's and the log's locks, and llama.cpp's parse read the files of `--api-key-file`, `--json-schema-file`, `--grammar-file`, `--chat-template-file` and `--ui-config-file` (and of `LLAMA_ARG_API_KEY_FILE`, `LLAMA_ARG_CHAT_TEMPLATE_FILE`, `LLAMA_ARG_UI_CONFIG_FILE`) itself, so a pipe, an open standard input or a file on a slow mount held every other model load, server start and `setLogger` of the process until its writer was done. The engine reads these files before it takes the locks and hands the parse their contents; a file it cannot open is still named by the parse. Held by `CApiParseFiles.AFileOptionThatWaitsForItsWriterHoldsNoLoggerSwap` (a FIFO written only after a logger swap returned). It reads the variables as UTF-8, as the parse does (`patches/0030`): on Windows `std::getenv()` answers in the active code page, and a name outside ASCII threw in `std::filesystem::u8path` and failed the load (`CApiNonAsciiPaths.AFileOptionFromTheEnvironmentIsReadAsUtf8BeforeTheParse`, red on Windows only).
+- **RWKV7 with heads of another width than 64 is computed right and no longer corrupts the heap** (`patches/0092`, TODO UP8): the SIMD path of the CPU kernel of RWKV7's WKV stepped through a head in blocks of `GGML_F32_STEP` floats (32 with AVX2, 64 with AVX-512, 16 with NEON) without a rest, so a GGUF whose `wkv.head_size` is no multiple of the block computed other heads' values into each head and wrote past the op's output -- measured with valgrind at a head of 8, a crash once a prompt spans several ubatches. Every real RWKV7 has heads of 64 and is computed as before. Found by the generator's first RWKV7 model; held by `Widths/Wkv7.TheOpComputesTheRuleForEveryWidthOfAHead` (heads of 8, 24, 40 and 64 against the rule computed in double).
+- **A JSON schema's tuple honours minItems and maxItems** (`patches/0091`, TODO M9): the converter wrote a
+  tuple (`prefixItems`, or an array of `items`) at its length whatever the counts said, so a `maxItems` below
+  the length let the model write more items than the schema allows. It keeps the first items now; a
+  `minItems` above the length is refused as unsupported, and `minItems` above `maxItems` as admitting no
+  value.
+- **A MinGW build exports the C API** (TODO WN9): `jllama_api.h` marked `jllama_*` with a visibility
+  attribute under MinGW, which a PE DLL ignores; GNU ld exports every symbol only while none is marked, and
+  the JNI entry points are (`JNIEXPORT`), so such a `jllama.dll` exported `Java_*` alone. MinGW takes
+  `dllexport` / `dllimport` now like the other Windows toolchains (measured with `x86_64-w64-mingw32-gcc`:
+  the export table had no `jllama_*` before and has it now). The PowerShell smoke quotes its path
+  arguments, which `Start-Process` passes on unquoted.
+- **s390x: wire audio and base64 embeddings are little-endian** (`patches/0090`, TODO X2-2): llama.cpp's
+  server wrote base64 embeddings, PCM16 (realtime audio, `/tts` `pcm16`), `/tts` float32 `pcm` and mtmd's WAV
+  output (header and samples) in host order and read realtime PCM16 input the same way, so the s390x jar
+  sent and read all of them byte-swapped. They are little-endian on every host now; nothing changes on the
+  other platforms.
+- **Out-of-memory paths of the C API release what they hold** (TODO ME5): `jllama_tts_voices` and
+  `jllama_rpc_server_devices` freed nothing when a name could not be copied part way; a load with a video
+  decoder owed the host's `release` and lost it when its wrapper could not be allocated; a stream the
+  host's `open` returned stayed open when its wrapper could not be; and `jllama_rpc_server_serve` let a
+  `std::bad_alloc` of its bookkeeping out of the C function. No test: the paths need a failing allocator.
+- **A quantization racing the first load no longer sends llama's lines past common_log** (TODO DL10): the
+  logger install of a quantization (and since DL2 of text to speech, the trainer and imatrix) read the
+  logger that was set and stored it as its target under a lock of its own; a first load on another thread
+  between the two was overwritten by the stderr default it had read, so llama's and ggml's lines bypassed
+  `common_log` (and a Java logger) until the next `setLogger`. Both installs take one lock now. No
+  deterministic test: the window is two statements wide.
+- **Text to speech, the trainer and the importance matrix name the loader's reason** (TODO DL2): only
+  `jllama_model_load` appended what llama.cpp's loader logged for a model that does not load; the other three
+  named the file and nothing else. The scope that keeps the reason is a header of its own now
+  (`load_error_scope.hpp`), used by every engine that loads a model
+  (`CApiLoadErrors.EveryEngineNamesTheLoadersReason`, red before for all three). The three install the
+  callback that keeps the reason before their load, so the fit's log scope of a first TTS or training load
+  saves that callback, not llama's default: a first `LlamaModel` load on another thread during that fit
+  kept its reasons and its lines in `common_log` afterwards, where the scope's end put the default back
+  (TODO CC3; no deterministic test, a race between two first loads).
+- **A continued message with media is refused by its cause** (`patches/0088`, TODO MM10): a final
+  assistant message is continued (prefilled) with its text only, so an image, clip or video in it was
+  refused later as "number of media markers in the prompt (0) does not match number of media files (1)" --
+  and a stream request was accepted and failed only at its first receive. Such a request is refused when it
+  is parsed now ("Cannot continue a message that contains media"), on every path and over HTTP;
+  media in an earlier message is unchanged (`CApiVisionTemplate.AContinuedMessageWithMediaIsRefusedByItsCause`).
+- **NativeServer's `/tts` takes only audio as the speaker reference** (`patches/0087`, TODO MM11):
+  upstream's route handed `speaker_ref` / `speaker_ref_b64` to mtmd's helper as it came, which reads what is
+  no WAV, MP3 or FLAC as an image and then as a video -- bytes an HTTP client chose started `ffmpeg` and
+  `ffprobe` on the server's machine, and a video left its decoder running (a ffmpeg child, pipes and a
+  thread per request) while the request failed with a 500. Such a reference is refused with 400 before the
+  helper reads it (`CApiQwen3TtsCloneServer`, both red before).
+- **The proc-address lookups of the RPC and CPU backends hold the registry lock** (TODO CC2):
+  `rpc_proc<>` (the RPC server's serve, stop and listening check, every `--rpc` registration) and the MoE
+  switch's `cpu_proc<>` read ggml's list of backend regs, which an RPC registration on another thread
+  extends under `registry_mutex`, without it. No deterministic test: a data race a thread sanitizer would
+  report.
+- **llama-ffm: a video frame buffer is valid for its call only** (TODO F8): `FfmVideoDecoder` handed a
+  `VideoStream` llama.cpp's frame memory as a direct buffer that stayed usable after `readFrame` returned,
+  so a stream that kept it wrote into memory llama.cpp had reused or freed. The buffer is bound to an arena
+  closed when the call returns; an access afterwards throws `IllegalStateException`
+  (`FfmVideoDecoderTest.theFrameBufferCannotBeUsedAfterTheCall`, red before).
+- **A request with media that waits for a slot keeps its prompt** (`patches/0086`): a request whose image,
+  audio or video the worker tokenizes was tokenized again from cleared fields when it had been deferred for
+  want of a free slot, and answered as an empty prompt -- no text, nothing evaluated. Reached by every
+  multimodal completion and chat request of the C API, JNI and FFM when the slots were busy
+  (`CApiVisionDeferred.AMultimodalRequestThatWaitsForTheSlotIsEvaluatedWhole`, 0 tokens evaluated before).
+- **A client that leaves before the first chunk ends its generation** (TODO O3): `OpenAiCompatServer`
+  swallowed a failed heartbeat, so a stream whose client went away while its request waited for a slot or
+  its prompt was evaluated generated on until its first chunk failed to write. A failed heartbeat cancels
+  the stream sink's token now (`ChunkSink.cancellation()`, a default method: a token nobody cancels), and
+  `LlamaModelBackend` ends the generation on it. Below it: `jllama_task_release()` on another thread ends a
+  receive in flight at its next poll (about a second) with `JLLAMA_STATUS_INTERRUPTED` -- before, the
+  receive held its own reference and waited for the task's next result; `CancellationToken.onCancel()`
+  runs an action on the cancelling thread, through which `LlamaModel.complete(params, token)` and the new
+  `streamChatCompletion(params, sink, token)` / `streamCompletionsOai(json, sink, token)` release their
+  task, so a cancel no longer waits for the first token (`CApiReceive.AReleaseFromAnotherThreadEndsAReceiveThatWaitsForTheTask`,
+  `LlamaModelTest#aCancelEndsACallThatWaitsForASlot` and `#aCancelEndsAStreamThatWaitsForASlot` with one
+  slot held by an endless completion, `OpenAiCompatServerHttpTest#aClientThatLeavesBeforeTheFirstChunkCancelsTheGeneration`
+  on four routes; each red before). A `LlamaIterator.next()` that waits when `cancel()` comes from another
+  thread ends with `NoSuchElementException` (the receive it waited in ends now;
+  `LlamaIteratorCancelTest.cancel_whileNextWaits_endsThatNextWithNoSuchElement`). Not covered: a blocking
+  request (the JDK's HTTP server reports no closed connection) and the Ollama NDJSON stream (no heartbeat a
+  client would accept).
+- **A model that does not chat refuses completions** as llama-server does (501 there): a backbone loaded
+  with a projector that generates speech and nothing else (mtmd's capability `chat` false, e.g. a ZONOS3
+  pair through `--mmproj`) generated through every completion, chat and infill path of the C API, JNI and
+  FFM, from whatever the backbone handed the sampler. Those paths are `JLLAMA_STATUS_ERROR` /
+  `LlamaException` now ("does not support chat/completions"); the meta and tokenization still answer
+  (TODO CT1). `CApiZonos3.AModelLoadedWithItsSpeechProjectorRefusesCompletionsAsUpstreamDoes`.
+- **The `/props` of an attached `NativeServer`** (`patches/0084`) describe its own frontend:
+  `cors_proxy_enabled` is false (attach mode answers `/cors-proxy` with 403; it reported the model's
+  `--ui-mcp-proxy`), and `--no-ui`, `--ui-agent` and `--ui-config` of the attach argv reach `ui`,
+  `ui_agent` and `ui_settings` (they were dropped; the model's own `--ui-agent` / `--ui-config` stay
+  where the argv names none). A `--ui-config` that is no JSON fails the start (TODO UP3).
+  `CApiServer.TheAttachedServersPropsDescribeItsOwnFrontend`.
+- **A boolean JSON schema on the chat path** (`patches/0083`): `"json_schema": true` and a
+  `response_format` whose schema is `true` hold the chat answer to an object, as `{}` does there, and
+  `false` is an invalid request (the converter's "false schema is not supported"). Both were passed on
+  to chat parsers that read only an object schema, so the answer was unconstrained -- `false`
+  included. `OpenAiCompatServer` forwards a boolean `json_schema` instead of dropping it (TODO UP1).
+  `CApiStructured.ABooleanSchemaIsAnyObjectOrTheCallersFaultOnTheChatPath`,
+  `OpenAiRequestMapperTest#aBooleanJsonSchemaReachesTheMappedRequest`.
+- **Windows: `--log-prompts-dir` outside ASCII.** The option created its directory and the embedded
+  server's HTTP routes wrote each prompt into it through narrow strings, which MSVC reads in the active
+  code page inside `java.exe`, and the message of a failed write turned the path back into the code page
+  (TODO DC8). `patches/0039` covers both now. `CApiNonAsciiPaths.PromptsAreLoggedUnderANonAsciiDirectory`
+  (a Windows job can turn it red; not measured on Windows).
+- **A slot file whose LoRA section names an adapter this server has not loaded is refused by the adapter's
+  file name.** The refusal quoted the path from the file as it stood -- a file the request names, so a
+  crafted one put any bytes into the error a client receives and into the log: the whole path, control
+  characters and all, as long as the file. It names the file name only, control characters replaced, at
+  most 80 bytes (TODO SEC7, `patches/0021`). `LoraCacheFiles.ARefusalNamesTheAdapterByAShortPrintableFileName`
+  (a 5 KB path with an escape sequence and a line break; red before).
+- **A raw completion with `messages` reads `logprobs` as the chat path does and refuses the output-parsing
+  fields.** `"logprobs": true` reached the completion schema as the alias of `n_probs`, so a token came
+  with 1 candidate where the chat path gives 20 (or `top_logprobs`, which the raw path refuses); it gives
+  20 now, and an `n_probs` of the request's own still decides. `reasoning_format` and `echo: true`, which
+  only the chat path's output parser reads, were dropped without a word and are refused like the other chat
+  fields (TODO CT5). `CApi.ARawCompletionWithMessagesTakesLogprobsAsTheChatPathDoesAndRefusesTheOutputParsingFields`
+  (red before).
+- **A speaker reference too short for the speaker encoder is the request's fault.** A WAV of two or three
+  samples passes mtmd's reader and fails the pipeline's input (`Unable to preprocess audio`), which the
+  engine answered as `JLLAMA_STATUS_ERROR`, a `500` on the speech routes, as upstream's `/tts` does. A
+  failed input that is taken without the request's reference is now `JLLAMA_STATUS_INVALID_REQUEST`
+  naming the reference (TODO MM12). `CApiQwen3TtsClone.AReferenceClipTooShortForTheSpeakerEncoderIsTheCallersMistake`
+  (red before).
+- **A C API chat stream request streams whatever the body says about `"stream"`.**
+  `jllama_chat_completions_stream_request` and `jllama_chat_completions_request` took the body's flag as it
+  was, and the server streams only when it is true: a body without it gave one envelope holding the whole
+  answer -- a `chat.completion` object where every other envelope holds an array of chunks (TODO CT6). They
+  stream now, as `jllama_completions_oai_stream_request` always did; the header and `docs/c-api.md` say that
+  a chat envelope's `data` is an array of chunks, which may be empty. The raw
+  `jllama_completions_stream_request` keeps reading the body's flag: with `false` it is a task posted now
+  and received later as one whole result, which `LlamaModel.complete`, `completeWithStats` and the batch
+  forms are built on (forced for a few hours on 2026-12-06, which handed them the answer's first chunk;
+  `CompleteIntegrationTest`, red then). `CApi.AStreamRequestStreamsWhateverTheBodySaysAboutStream`.
+- **A raw multimodal prompt in an array of one is that prompt** (TODO MM5): `"prompt": [{"prompt_string":
+  ..., "multimodal_data": [...]}]` was tokenized without the projector and refused as if the model had
+  none. It is the object's prompt now, and an array of several prompts is refused naming the count, as
+  every request of several prompts is (`CApiVision.AMultimodalPromptInAnArrayOfOneIsTheSamePrompt`, red
+  before).
+- **`NativeServer.start()` on Android says why it cannot run** (TODO A11): the Android library is built
+  without llama.cpp's server, and a start failed with a raw `UnsatisfiedLinkError`. It throws a
+  `LlamaException` naming Android before the library is touched (`NativeServerLifecycleTest`, red
+  before), and its documentation no longer points Android at `OpenAiCompatServer`, which needs
+  `com.sun.net.httpserver`.
+- **The AAR checks require `libllama.so` and `libmtmd.so`** (TODO A13): `libjllama` links the shared
+  llama and mtmd libraries on Android as on every modular platform, and neither `validate-aar.sh` nor the
+  consumer APK check named them, so an AAR without them would have passed and failed at
+  `System.loadLibrary` (`test_validateaar.py`, red before).
+- **A router worker started through the host's command gets no `serve` argument** (TODO DC7, patch
+  `0008`): llama.cpp's unified binary sets `LLAMA_APP_CMD`, and the router put it after the binary path
+  of every worker's command line, so with `NativeServer.setWorkerCommand` the host's program got it as
+  its first argument. It goes with the binary path now
+  (`CApiServer.AWorkerCommandOfTheHostGetsNoSubcommandOfLlamasUnifiedBinary`, red before).
+- **An EAGLE-3 or DFlash draft built for a larger target no longer ends the process** (TODO DC5, patch
+  `0082`): such a draft names target layers the model does not have, and llama.cpp aborted when it set
+  up speculative decoding. The draft is refused with the layer in the log and the model runs without
+  speculative decoding, as with any draft that cannot run (`CApiEagle3` and `CApiInkling2`, an abort
+  before).
+- **A failed model download names its URL without its credentials** (TODO SEC3): the load's error put
+  the downloader's message in as it came, and that message names the URL with the password of its user
+  part and the signature or token of its query. Every URL in the error keeps its scheme, host, port and
+  path now, the rest reads `***` (`CApiDownload.AFailedDownloadNamesItsUrlWithoutItsCredentialsOrQuery`,
+  red before).
+- **`OpenAiCompatServer`'s command line takes the API key from a file or the environment** (TODO SEC6):
+  `--api-key` puts the key into the process list, which every user of the machine can read.
+  `--api-key-file <path>` reads one key from a file (a final line break is not part of it; an empty
+  file, a file of several lines and a file that cannot be read are refused by name), and without
+  either option `LLAMA_API_KEY` from the environment is the key, as llama-server reads it
+  (`OpenAiServerCliTest`, red before).
+- **`ContentPart.imageBytes` refuses a MIME type llama.cpp cannot read** (TODO MM8): llama.cpp's server
+  reads a data URI only of an image, video or audio type, and another type (`application/octet-stream`,
+  `text/plain`, a bare `image`) was built into the request and refused there, far from the call that
+  named it. The call throws `IllegalArgumentException` now (`ContentPartTest`, red before); the LLM
+  Service app refuses such an attachment when it is picked (requirements R12.3).
+- **The coding agent's web front end takes `127.<anything>` for a host name** (TODO SEC4). The Host check
+  against DNS rebinding counted every name starting with `127.` as loopback, so
+  `127.attacker.example` passed it. Only a dotted-quad address in 127.0.0.0/8 counts now
+  (`WebServerTest#aForeignHostNameIsTurnedAwayOnLoopback`, red before).
+- **A swap of the logger loses no line** (TODO Lg2, patch `0081`). `LlamaModel.setLogger`,
+  `jllama_set_log_callback` and the FFM `Jllama.setLogCallback` paused llama.cpp's log worker up to four
+  times per call, and the worker discards every line logged while it is paused: with a thread logging
+  20000 lines while another swapped, 166 arrived, and between the swaps lines went to the console. The
+  worker takes the new logger from its queue now, so a swap returns once every line queued before it
+  reached the previous logger and keeps every line logged meanwhile. Opening or closing a `--log-file`
+  (a load and its free) did the same and goes through the queue too. Red before: 19834 of 20000 lines
+  lost (`CommonLogCallback.ASwapWhileAnotherThreadLogsLosesNoLine`), every line lost around file changes,
+  12778 lines on the console through the C API, 25 of 60 load lines through `setLogger`
+  (`LlamaLoggerTest#aSwapOfTheLoggerLosesNoLineAnotherThreadLogs`).
+- **The OpenCL AAR declares the device's `libOpenCL.so`** (TODO A1). Android 12 and newer give an app
+  targeting API 31 or above a vendor library only when its manifest names it (`<uses-native-library>`), so
+  `libggml-opencl.so` could not open the ICD in such an app and the model ran on the CPU. The AAR's manifest
+  names it, not required (a device without OpenCL still installs the app); `validate-aar.sh` requires the
+  declaration (red before on a synthetic AAR, and a locally built OpenCL AAR passes with it).
+- **The CPU AAR's `classes.jar` carries no Gradle state** (TODO A2): the jar took every output of the
+  task that compiles the AAR's own classes, Gradle's `previous-compilation-data.bin` (24515 bytes) among
+  them. It takes the class directory now, and `validate-aar.sh` refuses a `classes.jar` entry that is no
+  class, directory or `META-INF/` file (red before on a synthetic AAR; the payload built with a stub
+  `android.jar` held the file before the fix and none after, from a clean build).
+- **A GPU module compiled by `cl.exe` reads its sources as UTF-8** (TODO CM13). llama.cpp's root sets
+  `/utf-8` and `/bigobj` for every directory below it, ggml only for its CPU targets; the modular and the
+  module-only builds add ggml before the root, so `ggml-cuda`, `ggml-vulkan`, `ggml-opencl` & co. under
+  MSVC were compiled in the code page (the em dash in `ggml-opencl.cpp`'s log strings as 0x97). The
+  configure sets both before ggml. Read, not measured: there is no Windows here.
+- **A Linux configure without `-DOS_NAME` builds without OpenMP, as the shipped libraries do** (TODO
+  CM1). The configure computes `OS_NAME` from `OSInfo` after the point that turns OpenMP off on Linux, so
+  the local recipe (`cmake -B build`) and a consumer's source build linked `libgomp` (measured: a fresh
+  configure found OpenMP and cached `GGML_OPENMP=ON`, and `OFF` with the fix). Every CI job passes
+  `-DOS_NAME` and was not affected.
+- **The patch applier patches a source tree that is no git checkout of its own below another work
+  tree, and a git setting no longer makes a patched tree look modified** (TODO CM3, CM4). A tree handed in
+  with `FETCHCONTENT_SOURCE_DIR_LLAMA.CPP` below an ignored directory of another repository was answered for
+  by that repository: `git apply` skipped every path and the stamp said applied, so the build compiled the
+  tree unpatched. Git looks no higher than the source tree now. And the stamp's tree fingerprint depended on
+  the git configuration (`diff.noprefix`, `core.abbrev`, `diff.algorithm`, `diff.context`,
+  `status.showUntrackedFiles`), so a setting changed between two configures failed the second as "local
+  modifications that do not match"; the commands pin those settings and leave the abbreviated blob hashes
+  out. A build directory an earlier applier stamped is reconfigured as before: a stamp whose fingerprint
+  is in the earlier form is rewritten in the new one.
+- **The build info of a modular library names its compiler** (TODO CM8): `common_init()` logs
+  `build ... with <compiler> for <target>`, and every modular jar said `with   for` -- the configure took
+  the C compiler's id in a directory where C is not enabled. It takes the C++ compiler's now, and the
+  configure fails when the generated `build-info.cpp` names none (red before the fix: `LLAMA_COMPILER = " "`).
+- **An edit of `jllama_api.h` reaches the natives directory with the next build** (TODO CM12); it was
+  copied once at the first configure.
+- **On Android the loader names the `llama-android` AAR instead of extracting a natives jar** (TODO Ld9). When
+  `System.loadLibrary` found no library, it tried the natives jars, whose `libjllama` carries no run path (bionic
+  resolves its siblings and the CPU modules by soname in the app's native-library directory), and its error told
+  the app to add the natives jar of the platform. It refuses that branch now and names the AAR; the README no
+  longer offers the `cpu-android-*` jars for "other Android JVM setups".
+- **An RPC server restarted with fewer devices ends no process** (TODO R7). ggml-rpc numbers an endpoint's
+  devices once, when it first registers it, and ggml cannot unregister one: a server restarted on the same
+  port with fewer devices kept them all registered, and the first command for an index it no longer has ended
+  the process (`RPC_STATUS_ASSERT`). The registration of a load with `--rpc` refuses it by name now (the
+  devices it serves and the number registered); a server with more devices than before is accepted.
+- **The C API's and FFM's RPC serve refuse a host that is no IPv4 literal** (TODO R9). ggml-rpc binds with
+  `inet_addr`, so `localhost` returned at once as a server that never listened (`JLLAMA_STATUS_ERROR`, a
+  `LlamaException`); it is `JLLAMA_STATUS_INVALID_ARGUMENT` naming the host, an `IllegalArgumentException`
+  in FFM, as `RpcServer` refuses it. `FfmRpcServer.serve` takes `threads` 0 as the default again (half the
+  hardware threads), which it promised and the C API refused since it requires at least one thread.
+- **Fine-tuning a graph that subtracts or divides by a broadcast learned row or column** (TODO Tp4,
+  `patches/0080`, `patches/0044`): ggml gave the smaller source a gradient of the result's shape and ended the
+  process; it sums it back now, as for ADD and MUL. A GET_ROWS of a tensor with more than two dimensions, which
+  ggml cannot differentiate, is refused by name instead of ending the process.
+- **An evaluation-only training epoch of a model ggml cannot differentiate fails, not the process** (TODO Tp3,
+  `patches/0044`). `llama_opt_epoch` with `idata_split` 0 -- upstream's C API, which the library jars ship --
+  builds the backward graph for its evaluation steps too, and a mixture of experts ended the process there;
+  `llama_opt_error()` names the op now, as for a training step.
+- **Stopping a `NativeServer` while it downloads its model ends the download** (TODO N3, `patches/0079`). A server
+  started with `--model-url` or `-hf` downloads after it listens and installed its shutdown handler only after the
+  load, so `stop()` (and `jllama_server_stop`) waited for the whole file. The download is cancelled at its next
+  progress report now, `/models/sse` reports it failed, and no model file is written.
+- **A logger set while a model loads stays the logger** (TODO Lg9, `patches/0041`). The fit a load starts with
+  demotes llama's lines through a logger of its own and put back the one it started from at its end, also
+  when `LlamaModel.setLogger` (or `jllama_set_log_callback`) had set another one on a thread in between: in a
+  process that had not loaded a model before, llama's and ggml's lines then went to stderr past the Java logger
+  until the next load.
+- **A JSON schema's `allOf` over strings, arrays, booleans, enums or consts is held to the schema** (TODO M2,
+  `patches/0078`). The grammar converter merged an `allOf` only when every part was a number and fell back to
+  the grammar of an empty object otherwise: `{"allOf":[{"type":"string","minLength":2},{"type":"string","maxLength":5}]}`
+  held the model to `{}`, and so did a string that is also an integer or two enums without a common value. The
+  parts of one type are merged now (lengths, item counts, the values every enum admits), and an `allOf` no value
+  satisfies is refused by name -- an invalid request (`400`, `InvalidRequestException`) on the request paths;
+  two patterns, two formats or two items schemas are refused as unsupported.
+- **An RPC server's tensor cache holds whole tensors** (TODO W1, `patches/0077`). A server with a cache
+  directory set a tensor from its cache file without checking the file: one a full disk or a stop cut
+  short set only the first part, and the model answered with weights that were not its own. A file that is
+  not its tensor's hash is a miss now and is removed, a tensor is cached through a file renamed after a
+  checked write, and the cache directory is read as UTF-8 on Windows, where one outside ASCII cached nothing
+  (`CApiRpc.ACachedTensorWhoseFileWasCutIsSentAgain`).
+- **A speaker reference that is no audio starts no decoder** (TODO S11). mtmd's helper reads a file that
+  is no WAV, MP3 or FLAC as an image and then as a video, which starts ffmpeg on bytes the caller chose
+  (an HTTP client through `/tts`'s `speaker_ref_b64` or `/v1/audio/speech`); the engine refused such a
+  reference only afterwards. It checks the first bytes before the helper sees them now
+  (`CApiQwen3TtsClone.AReferenceThatIsNoAudioIsRefusedWithoutStartingADecoder`).
+- **A context llama.cpp refuses names its reason** (TODO B5). `llama_init_from_model()` refuses some
+  settings before it builds a context and logs them under its own name -- a quantized V cache without
+  flash attention, a ubatch of no tokens for an embedding context, cache types the model does not take --,
+  which the load reported as "could not load model from given file path" alone. The load appends the
+  reason now, as it did for a context whose constructor threw
+  (`CApiLoadErrors.AContextLlamaCppRefusesNamesItsReason`).
+- **Block drafts fit the draft batch** (TODO B3, `patches/0076`). DFlash, DFlash2, DSpark and LiliCorr
+  drafts put one block of the drafter's length per drafting slot into one decode of the draft context,
+  ignoring the slot's share of the batch: two slots on `-b 5` ended the process ("failed to add token"),
+  and a draft ubatch smaller than a block drafted nothing. Each block is cut to its slot's limit and to
+  the room of one decode, and a block that does not fit waits its turn
+  (`CApiInkling2.TwoSlotsDraftingBlocksIntoASmallBatchAnswerAsEachAlone`,
+  `ADraftWhoseUbatchIsSmallerThanABlockDraftsWhatFits`).
+- **`--embd-normalize` and a request's `embd_normalize` take effect** (found with TODO K11). Both engine
+  paths -- `LlamaModel.embed(String)` / `jllama_embed` and `handleEmbeddings` / `jllama_embeddings`, which
+  `embed(Collection)` and the servers' embedding routes use -- built their tasks with the default
+  normalisation (2, Euclidean), whatever the load or the request named; upstream's handler reads both. They
+  take the load's normalisation now, the request's overriding it, and an `embd_normalize` that is no
+  integer is an invalid request (`CApiBert.TheNormalisationOfTheLoadReachesEverySingleEmbedding`, which
+  also holds a text of a batch to the vector of the single call; `LlamaEmbeddingsTest`).
+- **A `NativeServer` whose port is taken fails its `start()`** (TODO N4, `patches/0075`). The start returned
+  before the server had bound its port; a port another program held gave a server that ended a moment
+  later, and the next start in the process was refused as "another NativeServer is already running". The
+  start (`jllama_server_start`, `jllama_server_start_attached`, `NativeServer.start()`,
+  `FfmNativeServer`) waits until the server listens now -- before its model loads -- and fails with a
+  `LlamaException` / `JLLAMA_STATUS_ERROR` naming the address otherwise
+  (`CApiServer.AServerThatCannotListenFailsItsStartAndTheNextOneStarts`, `NativeServerTakenPortTest`).
+- **What `configure()` set holds after a wake that an HTTP request made** (TODO P5). A model with an
+  idle timeout builds its context again from the load-time parameters when it wakes; the engine applied
+  the configured threads and slot similarity again only at its next own call, and from the caller's
+  thread while the inference thread could be decoding, so an attached `NativeServer` that a request woke
+  ran on the load's values. A sleep callback registered before the server's routes applies them on the
+  inference thread, after the reload, at every wake (`EngineTuning.WhatConfigureSetHoldsAfterTheIdleSleep`,
+  its queue-woken half red before).
+- **An empty log file name closes the log file and owns that** (TODO B6). llama.cpp's parse applies
+  `LLAMA_ARG_LOG_FILE` set to an empty value, and `--log-file ""`, by closing the log's file; the engine
+  took the variable for unset and dropped the option, so the model that had opened the file still owned
+  it, and a later load naming the same file found it open, kept it closed and logged nothing into it.
+  Both are a load without a log file now, owning that, and `--log-file ""` closes the file as llama.cpp
+  does (`CApiLogFile.AnEmptyLogFileNameClosesTheFileForEveryHolder`, red before; the variable's
+  half on POSIX only, since Windows' C runtime removes a variable set to an empty value).
+- **The loader takes a process for a musl one only when it maps musl's C library** (TODO Ld13).
+  `OSInfo.isMusl` looked for "musl" anywhere in the paths of the mapped files, so an application under
+  a directory such as `~/muslim-notes/` made the loader look for natives under `Linux-Musl/`, which no
+  natives jar has, and the load failed. Only a file named `ld-musl-*` or `libc.musl-*` counts now
+  (`OSInfoTest.onlyMuslsOwnLibraryMarksAMuslProcess`, red before).
+- **`JllamaStreamingChatModel` publishes its events as a `Flow.Publisher`** (TODO K4).
+  `chat(ChatRequest)` returned langchain4j's default publisher, which fails with
+  `AsyncNotSupportedException`, and `StreamingChatModelHelper.chatAsync`, which subscribes to it, failed
+  with it. The publisher is cold (a generation per subscriber, on a daemon thread), hands out events as
+  far as they are requested, ends with `CompleteResponse` and `onComplete` or `onError`, stops the
+  generation on a cancel and treats a subscriber whose `onNext` throws as cancelled
+  (`JllamaStreamingChatModelPublisherTest`, every case red before). The blocking adapter's
+  `chatAsync` keeps langchain4j's default (README).
+- **`jllama_rpc_server_serve` refuses a thread count below 1** with `JLLAMA_STATUS_INVALID_ARGUMENT`
+  (TODO C13), as `RpcServer` and upstream's `rpc-server` do. ggml-rpc takes the count as a `size_t`, so
+  0 and -1 served the CPU device with 0 and `SIZE_MAX` threads (`CApiRpc.AThreadCountBelowOneIsRefused`,
+  red before). `FfmRpcServer.serve` goes through the same check.
+- **The Anthropic and Responses routes of `OpenAiCompatServer` keep deferred tools and tool
+  references** (TODO O5). A tool with `defer_loading` lost the flag in both translators, so the model
+  was offered it like any other tool, and a `tool_reference` block of an Anthropic `tool_result` (a
+  tool search naming a deferred tool) was dropped with the rest of the parts. The flag goes next to
+  `type` (Anthropic) or into the function (Responses), and the block becomes a `tool_reference` part
+  naming the tool, as upstream's converters write them since b11940
+  (`AnthropicApiSupportTest.deferredToolsAndToolReferencesAreKept`,
+  `ResponsesApiSupportTest.aDeferredFunctionToolKeepsDeferLoading`, both red before).
+- **`OpenAiCompatServer` forwards the llama.cpp fields of a chat request** that upstream's chat
+  parser copies into the request (mirostat, the DRY fields, `samplers`, adaptive-p,
+  `t_max_predict_ms`, `reasoning_format`, `continue_final_message`, `add_generation_prompt`,
+  `preserved_tokens`, `lora`, `post_sampling_probs`, `return_tokens`, `timings_per_token`,
+  `n_discard`, `n_indent`, `sse_ping_interval`, `backend_sampling`); they were dropped, so a request
+  sampled differently than on llama-server. The Anthropic and Responses routes, whose `extra_params`
+  go through the same mapper, get them too. A value upstream refuses is a `400`, as are the samplers
+  string form and a sampler name without a constant.
+- **Kotlin: `completeSuspend` cancels the generation whatever thread the caller runs on.** The token
+  was cancelled only when the cancelled `await()` resumed, which needs the caller's dispatcher: a
+  single-threaded one whose thread was busy never ran it, and the generation went on. It is
+  cancelled from the thread that cancels the caller now, and a `Job` in the given context no longer
+  takes the generation out of the call (the call returned while it still ran).
+- **langchain4j streaming: the context overloads and `streamingHandle().cancel()`.** The partial
+  events went to the old overloads only, so a handler overriding `onPartialResponse(PartialResponse,
+  PartialResponseContext)` (and the thinking and tool-call counterparts) got nothing, and
+  `cancel()` threw `UnsupportedFeatureException`; it stops the native generation now. A streamed
+  answer without text and tool calls has the text `""`, as the blocking adapter gives it (was
+  `null`), and an `AiMessage`'s `thinking()` goes back into the history.
+- **A router's worker command takes tokens with spaces** (`NativeServer.setWorkerCommand`, the new
+  `jllama_server_set_worker_argv` and `FfmNativeServer.setWorkerCommand(List)`): a JDK under
+  `C:\Program Files` or a classpath entry with spaces was refused (Java) or cut in two (the C API's
+  whitespace-split command). The library keeps the command itself instead of setting
+  `LLAMA_SERVER_WORKER_CMD`, whose `setenv` raced with the environment reads of a load on another
+  thread.
+- **`OpenAiCompatServer`'s error bodies are llama.cpp's**: the HTTP status as the integer `code`
+  (was `null`), `authentication_error` for a missing or wrong API key (was `invalid_request_error`),
+  and a prompt larger than the context is `exceed_context_size_error` with `n_prompt_tokens` and
+  `n_ctx`, so a client can shorten its history by them.
+- **The typed chat API keeps the assistant's reasoning.** A `ChatMessage` parsed from a response
+  carries its `reasoning_content` (`getReasoningContent()`, `withReasoningContent(String)`), and the
+  history sends it back, so a template that renders the thought of an earlier turn (Qwen3 after a
+  tool call) renders the prompt the model saw; before, the next round's prompt lost it.
+- **`OpenAiCompatServer`: `POST /infill` with `"stream": true` is refused with `400`** instead of
+  being answered as one JSON object where the client reads a stream (llama.cpp's own server streams
+  it; this server answers an infill whole). `"stream": false` is answered as before.
+- **langchain4j: a tool result with an image or several parts no longer fails the request**
+  (`ToolExecutionResultMessage.text()` throws for those; the contents are mapped as parts), both
+  adapters report `RESPONSE_FORMAT_JSON_SCHEMA`, so `AiServices` sends a structured output's schema
+  instead of describing it in the prompt only, and `llama-langchain4j` no longer brings the core's
+  `slf4j-simple` binding to the application's classpath.
+- **An RPC server of the C API or `llama-ffm` caches tensors again in a directory that did not exist**:
+  ggml-rpc creates nothing and cached nothing there; `jllama_rpc_server_serve` creates the directory
+  and refuses one it cannot create (the Java `RpcServer` created it already).
+- **An importance matrix of a weight multiplied whole and by its experts counts every expert**: the
+  run wrote past the end of the weight's one count when an expert product followed a whole one; an
+  input that is not contiguous float rows fails the run by the weight's name instead of being read
+  as floats.
+- **A speech to speech projector (Moshi, Hibiki) is refused when `TextToSpeech` loads it**, naming it;
+  it loaded and every synthesis was refused as an invalid request (400). A pipeline that refuses its
+  input for no option the request set is a server error now, not the request's fault.
+- **A speech synthesis's temperature reaches the backbone's token sampler** too, as llama.cpp's `/tts`
+  applies it; it reached only the pipelines that sample audio frames. Without a temperature nothing
+  changes.
+- **An integer schema's bounds are read whole**: `exclusiveMinimum` next to `minimum` (and the maxima)
+  was ignored, a bound beyond 64 bits (`1e30`) was undefined behaviour that admitted every integer on
+  x86, and an exclusive bound at the end of the range overflowed (`patches/0042`).
+- **A speech backend that answers no WAV file is a server error**: the speech routes of
+  `OpenAiCompatServer` answered it as the request's fault (400) when raw samples were asked for.
+- **`OpenAiCompatServer`'s `/tts` and `/v1/audio/speech` read their fields as llama.cpp's `/tts` does**:
+  `temperature`, `top_p` and `top_k` out of range are clamped instead of refused, `n_predict` below -1
+  is refused, a seed up to 4294967295 is taken, and an integer sent as a string is read.
+- **A second class loader that loads jllama is told why it fails**: the JVM gives a native library to
+  one class loader, and its "already loaded in another classloader" now comes with the fix (load the
+  jars through a class loader both share).
+- **Two JVMs of one build starting at the same time on Windows**: the second one's move of a natives file
+  onto the copy the first had just loaded (and locked) failed its start; the loader now takes the copy in
+  place when it is the same bytes.
+- **A fine-tuned model keeps its context length**: llama.cpp wrote the training window into the model,
+  and the trainer's output claimed it as its `context_length` (256 for a model of 128 positions, the
+  window for a long-context model). `patches/0074` keeps the window in the training context.
+- **`/v1/messages` honours `tool_choice.disable_parallel_tool_use`** of the embedded server: it becomes
+  `parallel_tool_calls` false (`patches/0048`), as `OpenAiCompatServer` already did.
+- **A slot file without a LoRA section is kept by a server whose adapters are all at scale 0**: it was
+  labelled with no adapters, which the next task (one adapter at scale 0) did not take as equal and
+  cleared (`patches/0021`).
+- **A JSON schema with a part no value satisfies is refused only when every value needs that part**:
+  a nullable integer whose range is empty, an optional property, an alternative of an `anyOf` or a type
+  list, and the items of an array that may be empty are cut out of the grammar instead of refusing the
+  schema (the first form of `patches/0042` refused all of them).
+- **Chatterbox Multilingual without a language speaks without a language tag**: the library passed
+  "english" to every pipeline without a `tts` template, which Chatterbox Multilingual put in front of
+  the text as "[english]", no language code it knows. An empty language now reaches the pipeline empty;
+  llama.cpp still takes "english" for Qwen3-TTS.
+- **A lookup cache whose counts reach the limit is saved again** (`--spec-type ngram-cache` with
+  `-lcd`): a count at `INT32_MAX` wrapped when the run's counts were added at the model's free, and the
+  save asserted on the negative count, ending the process. `patches/0073` saturates the counts.
+- **A second model naming the same `--log-file` goes on in it instead of emptying it**, and a log file
+  that cannot be opened for writing fails the load naming it (it was ignored, and the model ran without
+  the log asked for).
+- **`embed()` and `rerank()` on a model without that capability refuse before waking it** from its idle
+  sleep (`--sleep-idle-seconds`): they loaded the whole model again only to refuse.
+- **The natives loader tells builds apart by more than the llama.cpp tag**: a GPU module jar must record
+  the same `jllama.version` and `patches.sha256` as the library jar it joins (the patches change ggml),
+  and the extraction directory is keyed by the build file next to the library too, so two builds that
+  differ only in ggml no longer share one directory. A start also removes the interrupted copies
+  (`*.<digits>.tmp`) a killed JVM left in its kept directory once they are ten minutes old.
+- **An importance matrix and a quantized model name the calibration texts by their file names only**:
+  a merge passed the datasets of a matrix another tool wrote through, paths included, and a file name
+  with a backslash was cut there on Linux and macOS.
+- **A batch of many inputs is answered and interrupted in time in proportion to its size**
+  (embeddings, rerank, and every request the embedded server cancels): llama.cpp's result queue looked
+  for each result's task by walking every waiting task, and cancelling a batch removed each task with a
+  pass over the whole task queue -- 8192 pending inputs took 9.9 s to cancel, holding the lock the
+  server loop waits for; an interrupted batch of 4096 inputs returned 2-4 s after the interrupt on
+  Windows. `patches/0072` makes both linear.
+- **An importance matrix carries the activation sums the quantizer's target search reads**
+  (`jllama_imatrix`, `LlamaQuantizer.computeImportanceMatrix`): the file has the column sums of the
+  activations (`.in_sum`) next to their squares, as `llama-imatrix` writes them, and a merge adds them up
+  instead of dropping them (a legacy input, which has none, drops them, as upstream does). A run without a
+  thread count takes the physical cores, as `llama-imatrix` does, instead of a context's default of 4.
+- **A second RPC server in one process is refused instead of taking over the first**
+  (`jllama_rpc_server_serve`, `RpcServer`, `FfmRpcServer`): ggml keeps one server per process in globals,
+  and a second serve while one ran took over its client slot and cleared the stop flag, after which the
+  stop waited 30 s and failed. A serve while another runs that no stop is for is now
+  `JLLAMA_STATUS_ERROR` ("an RPC server already runs in this process"); a serve that starts while a stop
+  ends the running one (a restart on the same port) waits until that one has returned and then serves,
+  where it bound too early and failed before.
+- **`parallel_tool_calls: false` holds for a JSON call between per-call tags** (Hermes, Qwen2.5 and every
+  template of that shape, which llama.cpp's automatic parser reads): its grammar admitted any number of
+  calls, and CI's Qwen2.5-1.5B answered `tool_choice` `required` over two tools with a call to each.
+  `patches/0065` admits one call unless parallel calls are on (the template's default when the request does
+  not say).
+- **`FfmLlamaModel`: a call made while `close()` waits for the calls in flight is refused at once**
+  instead of waiting for the close (for ever while an attached server runs), and a stream closed then
+  returns; a close whose interrupt fails still frees the model and releases a second close.
+- **`--spec-draft-n-max 0` next to a decoder that drafts is refused at load** (and at an embedded
+  server's start) instead of ending the process at the first generated token: the server sizes its outputs
+  for one token per slot, and the draft pushes a token before it reads the limit.
+- **A slot file may not be named after a Windows device** (`NUL.bin`, `con`, `COM1`, ...): on Windows the
+  save opened the device and reported success without a file. `patches/0066` refuses such a name on every
+  platform, as llama.cpp already refuses a trailing dot or space.
+- **Freeing a model right after its load no longer can hang**: `start_loop()` sets its running flag
+  without looking at it, so a stop that landed between the worker's ready signal and the loop was lost and
+  `jllama_model_free` (`LlamaModel.close()`) waited for ever. The free now stops the loop until the worker
+  reports that it returned.
+- **An output name of up to 255 bytes is written**: the quantizer, the imatrix and the trainer write next
+  to the target under its name plus about 30 bytes, which a file system refused for a name of more than
+  ~220 bytes (the trainer after its whole run). The temporary name keeps as much of the target's name as
+  fits, and on Windows stays shorter than MAX_PATH wherever the target is.
+- **YuE2 and MiniMax Music 3 get their training context**: the TTS engine gave every backbone 8192
+  positions, so a real YuE2 (trained on 24576) failed every synthesis ("yue2 needs a context of 24576
+  positions per sequence") and a song of Music 3 was cut at 8192. Their pipelines (read from the mmproj's
+  projector type before the backbone loads) now get the context the backbone was trained with; the others
+  keep 8192 -- also Chatterbox, whose backbone declares classifier-free guidance with 131072 positions.
+- **A log callback that sets the logger or loads a model is refused instead of hanging or ending the
+  process**: the callback runs on the logger's own thread, which a swap of the callback stops and every
+  log line passes through. `LlamaModel.setLogger`, `Jllama.setLogCallback` and the C API's log, load,
+  server and file-writing functions throw `LlamaException` (`JLLAMA_STATUS_ERROR`) from a callback; a
+  model closed from a callback is freed on a thread of its own. Before, the JVM hung, or ended at the next
+  swap of the logger (`std::terminate`).
+- **A model whose hyperparameters are out of range fails its load instead of ending the process**: a
+  block count of 0 or above 512, more MTP layers than blocks, experts without a used count, too many
+  experts or an unknown classifier activation -- in the file or through `--override-kv` -- reached a
+  `GGML_ASSERT` of llama.cpp's loader. `patches/0067` turns those checks into a load error naming the key.
+- **A slot save that fails part way keeps the file that was there**: the save emptied a slot file of that
+  name first and left a cut one on a full disk -- cut after its state, it read as a whole file without its
+  checkpoints and its LoRA section. `patches/0068` writes the slot file under a name of its own and renames
+  it over the target once it is whole.
+- **`OpenAiCompatServer` ends the stream of a client that stopped reading**: its next write waited for
+  room in the socket's buffers for ever, holding the stream's lock, and the stream's heartbeats waited for
+  that lock on the shared heartbeat pool, so enough stalled clients stopped the heartbeats of every
+  stream. A write that waits longer than `OpenAiServerConfig.Builder.writeTimeoutMillis` (one minute) ends
+  the stream, and the generation stops as for a client that went away; a heartbeat no longer waits for a
+  write in progress.
+- **`OpenAiCompatServer` closes a request whose body does not arrive and refuses a body of too many JSON
+  values**: a client that sent its headers and then stopped held a request thread for as long as it kept
+  the connection open (the pool is unbounded), and 15 MB of empty objects became a Jackson tree of about
+  500 MB. A body read that takes longer than `readTimeoutMillis` (one minute) ends the connection, and a
+  body of more than two million JSON tokens is answered with 413.
+- **An RPC server that accepts the connection and never answers no longer hangs the process's loads**:
+  the load that names it fails after 10 seconds (`GGML_RPC_HELLO_TIMEOUT_MS`, `patches/0070`), and other
+  loads no longer wait for it (the registration connects outside the RPC registry's lock).
+- **An HTTP request that cannot wake a sleeping model ends with a server error instead of the process**:
+  with `--sleep-idle-seconds`, a model file moved while the model slept ended the JVM at the next request
+  to an attached or classic `NativeServer` (`patches/0071`); the server stays asleep, answers 500, and
+  the next request tries again.
+- **An interrupted model is not woken from its idle sleep**, and a stream request that an interrupt
+  meets before it returns is refused (`JLLAMA_STATUS_INTERRUPTED`) instead of answering a task nobody
+  would receive.
+- **`jllama_rpc_server_stop()` without a serve is a no-op in a C host of a modular build** also as its
+  first call; it failed resolving the RPC module's entry point before the modules were loaded.
+- **A streamed task is received on one thread at a time**: a second receive of the same task while
+  another thread waits for its next result is `JLLAMA_STATUS_ERROR` (a `LlamaException` in Java); two
+  receives called the same reader concurrently before.
+- **An interrupt or close ends a batch of embeddings or rerank results that keep coming**: such a batch
+  ran to its end after `jllama_model_interrupt` / `LlamaModel.close()` and answered OK; it is cut at the
+  next result now.
+- **A ubatch too small for a draft's recurrent-state rollback fails the load instead of the process**:
+  Qwen3.5, Inkling 2 and the other models that roll their state back for a rejected MTP, EAGLE-3 or DFlash
+  draft keep the draft length + 1 tokens of a sequence in one ubatch, and llama.cpp asserted that at the
+  first decode (`-ub 4` with the default draft of three tokens, `-b 4`, a long draft in a small context).
+  `patches/0069` refuses such a context; the load fails naming `n_ubatch`.
+- **ggml's graph allocator re-plans a graph whose leafs of the same size swapped places**:
+  `patches/0020` compared each leaf slot by size only, so two such leafs each took the slot planned for the
+  other, and a leaf could share its memory with a node computed before the leaf was read. The slot now
+  records which leaf it was planned for.
+- **A refused speech delivery names what the request asked for**: Kokoro and tiny-voca take a speed and
+  no loudness, which only ZONOS3 takes; the refusal said "does not support speed or loudness" whatever
+  was set. The TTS documentation names the pipelines that read the speed, the loudness and the audio
+  frame temperature, and the sample rate and channels a pipeline writes (not always 24 kHz mono).
+- **`OpenAiCompatServer`'s `/v1/responses` refuses a content part it cannot read** with 400 and
+  upstream's message: a part of another type, `input_text` without `text`, an assistant `output_text`
+  without `text` or a `refusal` without `refusal` was dropped, and the model answered the rest.
+- **`LlamaModel.completeAsync(parameters, token)`: a future cancelled before its call started leaves
+  the token usable.** Nothing reset it, so the next call with that token returned "" at once; the call
+  is now skipped and the token left as it was, and a cancel that arrives after the call's own reset is
+  reset when the call ends.
+- **`InferenceParameters.withContinueFinalMessage` works**: llama.cpp refuses a continuation next to a
+  generation prompt, which is on by default, so every chat request with it failed. The continuation setters
+  now also write `add_generation_prompt: false`; `withAddGenerationPrompt(boolean)` sets it on its own.
+- **A quantization while another thread loads a model no longer loops llama's logger.** The quantizer makes
+  the engine's logger llama's logger, forwarding to the logger it finds; inside a load's fit scope that is
+  the fit's (patches/0041), which forwards back to the engine's, and the next log line went round for good
+  -- the process hung (tail calls) or overflowed its stack, also after the load. A line that comes back to
+  the engine's logger on the same thread now goes on to the logger before it.
+- **An lfm2-d1-omni decision with an image or a clip** is answered again: patches/0054 refused the media the
+  decision code tokenizes alone before it appends the text ("a multimodal prompt must have text after its
+  last media marker"); those two calls skip the check now.
+- **A sleeping model that cannot be woken is no request error on the chat paths**: its file gone, a chat
+  completion, a chat stream, `applyTemplate` and a raw completion with `messages` answered
+  `JLLAMA_STATUS_INVALID_REQUEST` (`InvalidRequestException`, HTTP 400) where a completion answers an error.
+- **`OpenAiCompatServer`**: a rerank answer names the server's model when the request names none, as
+  llama.cpp's does; the completed response of a Responses stream lists its items in the order of their
+  `output_index` (the reasoning item came first even when the text did).
+- **The C++ test build fetches GoogleTest as its release archive** (v1.18.0, pinned by SHA-256, the same tree
+  as the commit it was cloned at) instead of cloning it: on the macOS runners the clone failed in two runs in
+  a row ("could not read Username for 'https://github.com'") while llama.cpp cloned in the same configure.
+- **A CPU work buffer that cannot be allocated is not freed twice in a GCC 15 build either
+  (`patches/0051`).** The patch reset the work buffer's pointer and size before a plain `new[]`, so that a
+  `std::bad_alloc` the trainer catches did not leave the pointer at the deleted buffer. GCC 15 drops those
+  stores (`-fassume-sane-operators-new-delete`, its default), and in a build with it the next compute wrote
+  into the freed buffer and freeing the backend ended the process with "double free or corruption" -- found
+  by the first CI run on GitHub's Ubuntu 26.04 runner image (GCC 15.2), where
+  `CApiTrainer.ACpuWorkBufferThatCannotBeAllocatedIsNotFreedTwice` failed, and reproduced in an Ubuntu 26.04
+  container. The buffer now comes from a nothrow `new[]`, the pointer is set from its result and the
+  exception is thrown afterwards. The shipped Linux natives are built with GCC 14 (manylinux_2_28), the other
+  platforms with clang or MSVC, so no published library carried it; a build from source with GCC 15 did.
+- **Repeated model options keep every value**: `ModelParameters.setLogitBias` and `setDrySequenceBreaker` add an
+  option per call, and `setOverrideKv` appends to the CSV list llama.cpp reads (a `str` value with a comma stays
+  one override). Each call replaced the previous one, so only the last bias, breaker or override reached
+  llama.cpp, although the Javadoc of `setOverrideKv` promised it could be given several times.
+- **Every model load replaces the default DRY sequence breakers** (`patches/0064`): llama.cpp remembered in a
+  `static` that `--dry-sequence-breaker` had cleared its defaults, so only the first load of the process cleared
+  them and every later one kept them in front of the breakers it named.
+- **A MoE model whose tokens name one expert in several slots computes right over repacked CPU weights**
+  (`patches/0022`): an expert's row map held one row per token, and the rows past it landed on the next
+  expert's -- for the last expert past the map (a heap overflow in upstream's form). Since llama.cpp b12557 a
+  token may name an expert more than once.
+- **The trainer reads its configuration as typed values** (`jllama_finetune`, `LlamaTrainer`, the FFM
+  `Jllama.finetune`): an integer key takes a JSON integer of int's range and a float key a number a float
+  holds, and any other value is refused by its key. Before, an `n_ctx` of 4294967552 wrapped to 256 and
+  trained, 2.5 epochs were 2 and `true` 1, a float beyond a float's range was cast (undefined), and a value
+  of another type was refused without naming its key.
+- **The trainer's "too few tokens" names a corpus that trains**: the minimum counts the windows a
+  validation split needs to leave one to train on -- two under the default `val_split` 0.05, i.e. 513
+  tokens for a context of 256 where 385 was named, and a corpus of 385 tokens was then refused again for
+  its split.
+- **The C++ tests compile on Windows again**: three tests named a variable `small` or `OUT`, which the
+  Windows headers define as macros (`rpcndr.h`, `minwindef.h`); both Windows C++ jobs failed to compile
+  `test_c_api.cpp`.
 - **A build from a shallow llama.cpp clone names the pinned number in its build info, and is held to the
   pinned commit.** A shallow clone's commit count is its depth: built with
   `-DFETCHCONTENT_SOURCE_DIR_LLAMA.CPP=<git clone --depth 1>` (patched with
@@ -1612,10 +2639,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   one that is the model it trains or its training file -- both overwrote the file they read, and a
   trained model written over its base model reported success. A save the file system cut short (a
   full disk, a file size limit) reported success: llama.cpp's model saver drops `gguf_write_to_file`'s
-  result and llama-quant does not check its stream, the partial file passed the trainer's check for an
-  empty one, and the old file had been removed before the save; the written file is now checked to hold
-  every tensor its header names before it is renamed over the output (`gguf_file_check.hpp`,
-  `output_file.hpp`). A failed quantization names llama-quant's reason ("requantizing from type q8_0 is
+  result, the partial file passed the trainer's check for an empty one, and the old file had been
+  removed before the save; the written file is now checked to hold every tensor its header names before
+  it is renamed over the output (`gguf_file_check.hpp`, `output_file.hpp`). The quantizer's stream
+  throws on such a write, and the run said only "basic_ios::clear: iostream error"; it names the output
+  and the likely cause now ("could not write '<out>' (a full disk or a file size limit?)"). A failed quantization names llama-quant's reason ("requantizing from type q8_0 is
   disabled") instead of "failed with code 1", and `quantize.imatrix.chunks_count` is written only when
   the matrix says how many chunks it has, as upstream does. Guards:
   `CApi.TheQuantizerRefusesToWriteOverItsInput` and `QuantizingOverTheFileOfALoadedModelLeavesThatModelAnswering`
@@ -1824,7 +2852,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   GGUF, which also means that llama.cpp's memory fit no longer lowers an automatic context) and makes it
   the batch and the micro-batch a caller leaves unset -- what upstream's own example runs (`-c 512 -b 512
   -ub 512`). That needs memory in proportion to the context squared; a smaller `nUbatch` needs less and
-  leaves the two projections as they were. The token embedding is still not trained: llama.cpp leaves
+  leaves the two projections as they were. **An `nCtx` of 0 on a model trained for a long context is one
+  step of the whole context** -- 32768 tokens for a model of 32768 positions, where 6.0.0 trained in windows
+  of 512 --; the trainer names such a run in a warning before it loads the model, above 4096 tokens (TODO
+  DL8, `CApiTrainer.AnAutomaticContextOfManyTokensIsNamedInAWarning`, red before). Name an `nCtx` to train
+  in windows of that size. The token embedding is still not trained: llama.cpp leaves
   it out on purpose (TODO.md; the disabled `CApi.DISABLED_FinetuneTrainsEveryWeightIncludingTheTokenEmbedding`
   checks it on demand).
 - **A fine-tuning batch that does not divide the context is refused instead of ending the process.**
@@ -2165,7 +3197,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   file reader does not fail a read past the end of a file on POSIX (it stops short and counts the
   whole length), so `llama_state_seq_load_file` read a truncated slot file -- an interrupted save, a
   full disk -- as a state larger than the file and asserted. The restore is an invalid slot file now and the slot is left empty
-  (`CApiSlotFiles.ASlotFileCutInsideItsStateIsRefusedAndTheModelGoesOn`, an abort without the patch).
+  (`CApiSlotFiles.ASlotFileCutInsideItsStateIsRefusedAndTheModelGoesOn`, an abort without the patch). Since
+  2026-12-07 every read of the file is checked against the bytes left before it is made: the first form
+  checked the size after the state was read, and the values the short reads left behind (a token count, a
+  cell count, positions; valgrind: uninitialised values) steered the restore until then. The refusal names
+  the end of the file now.
 - **RPC servers are registered before the parse, never under the log lock.** The engine parses an
   argv under the lock of the process-wide log, and llama.cpp's `--rpc` handler registers -- connects
   to -- every server it sees: `patches/0015` re-checked a cached registration inside

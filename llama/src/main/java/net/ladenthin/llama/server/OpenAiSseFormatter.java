@@ -54,25 +54,49 @@ final class OpenAiSseFormatter {
     }
 
     /**
-     * Build an OpenAI error envelope: {@code {"error":{"message":…,"type":…,"code":…}}}.
+     * The two messages llama.cpp's server refuses a prompt larger than the context with
+     * ({@code server-context.cpp}, {@code ERROR_TYPE_EXCEED_CONTEXT_SIZE}): the request's tokens, then
+     * the slot's context.
+     */
+    private static final java.util.regex.Pattern EXCEEDS_CONTEXT = java.util.regex.Pattern.compile(
+            "(?:request|input) \\((\\d+) tokens\\) (?:exceeds the available context size|is larger than the max context size)"
+                    + " \\((\\d+) tokens\\)");
+
+    /** Upstream's type of a refused request. */
+    private static final String TYPE_INVALID_REQUEST = "invalid_request_error";
+
+    /**
+     * Build the error envelope llama.cpp's server answers with ({@code format_error_response}):
+     * {@code {"error":{"code":…,"message":…,"type":…}}}, the HTTP status as the integer {@code code}. A
+     * request refused for a prompt larger than the context is upstream's
+     * {@code exceed_context_size_error} with {@code n_prompt_tokens} and {@code n_ctx}, read from the
+     * message the native layer passes on.
      *
      * @param message human-readable error message
-     * @param type OpenAI error type (e.g. {@code "invalid_request_error"}, {@code "server_error"})
-     * @param code optional machine-readable code; {@code null} renders as JSON {@code null}
+     * @param type error type (e.g. {@code "invalid_request_error"}, {@code "server_error"})
+     * @param code the HTTP status of the answer
      * @return the error envelope serialized as JSON
      */
-    static String errorJson(String message, String type, @Nullable String code) {
+    static String errorJson(String message, String type, int code) {
         ObjectNode error = OBJECT_MAPPER.createObjectNode();
+        error.put("code", code);
         error.put("message", message);
-        error.put("type", type);
-        if (code != null) {
-            error.put("code", code);
+        java.util.regex.Matcher exceeds = EXCEEDS_CONTEXT.matcher(message);
+        if (TYPE_INVALID_REQUEST.equals(type) && exceeds.find()) {
+            error.put("type", "exceed_context_size_error");
+            error.put("n_prompt_tokens", number(exceeds.group(1)));
+            error.put("n_ctx", number(exceeds.group(2)));
         } else {
-            error.putNull("code");
+            error.put("type", type);
         }
         ObjectNode root = OBJECT_MAPPER.createObjectNode();
         root.set("error", error);
         return root.toString();
+    }
+
+    /** A number group of {@link #EXCEEDS_CONTEXT}, which always matches digits. */
+    private static long number(@Nullable String digits) {
+        return digits != null ? Long.parseLong(digits) : 0L;
     }
 
     /**

@@ -34,20 +34,56 @@ public class OpenAiSseFormatterTest {
         assertThat(hb.endsWith("\n\n"), is(true));
     }
 
+    /**
+     * The error object is upstream's ({@code format_error_response}): the HTTP status as an integer
+     * {@code code}, the message and the type (TODO O7: the code was {@code null}).
+     */
     @Test
-    public void errorJsonHasOpenAiEnvelopeShape() throws IOException {
-        JsonNode error = MAPPER.readTree(OpenAiSseFormatter.errorJson("boom", "server_error", null))
+    public void errorJsonHasUpstreamsEnvelopeShape() throws IOException {
+        JsonNode error = MAPPER.readTree(OpenAiSseFormatter.errorJson("boom", "server_error", 500))
                 .path("error");
         assertThat(error.path("message").asText(), is("boom"));
         assertThat(error.path("type").asText(), is("server_error"));
-        assertThat(error.path("code").isNull(), is(true));
+        assertThat(error.path("code").isInt(), is(true));
+        assertThat(error.path("code").asInt(), is(500));
     }
 
+    /**
+     * A prompt larger than the context is upstream's {@code exceed_context_size_error} with the two
+     * numbers (TODO O7), for both of upstream's messages; another refusal keeps its type, and a server
+     * error with the same words is not turned into a request error.
+     */
     @Test
-    public void errorJsonIncludesCodeWhenProvided() throws IOException {
-        JsonNode error = MAPPER.readTree(OpenAiSseFormatter.errorJson("bad", "invalid_request_error", "E42"))
+    public void errorJsonCarriesTheNumbersOfAPromptLargerThanTheContext() throws IOException {
+        JsonNode error = MAPPER.readTree(OpenAiSseFormatter.errorJson(
+                        "request (200 tokens) exceeds the available context size (64 tokens), try increasing it",
+                        "invalid_request_error",
+                        400))
                 .path("error");
-        assertThat(error.path("code").asText(), is("E42"));
+        assertThat(error.path("type").asText(), is("exceed_context_size_error"));
+        assertThat(error.path("code").asInt(), is(400));
+        assertThat(error.path("n_prompt_tokens").asInt(), is(200));
+        assertThat(error.path("n_ctx").asInt(), is(64));
+
+        JsonNode input = MAPPER.readTree(OpenAiSseFormatter.errorJson(
+                        "input (90 tokens) is larger than the max context size (32 tokens). skipping",
+                        "invalid_request_error",
+                        400))
+                .path("error");
+        assertThat(input.path("type").asText(), is("exceed_context_size_error"));
+        assertThat(input.path("n_prompt_tokens").asInt(), is(90));
+        assertThat(input.path("n_ctx").asInt(), is(32));
+
+        JsonNode other = MAPPER.readTree(OpenAiSseFormatter.errorJson("bad", "invalid_request_error", 400))
+                .path("error");
+        assertThat(other.path("type").asText(), is("invalid_request_error"));
+        assertThat(other.has("n_ctx"), is(false));
+
+        JsonNode server = MAPPER.readTree(OpenAiSseFormatter.errorJson(
+                        "request (200 tokens) exceeds the available context size (64 tokens)", "server_error", 500))
+                .path("error");
+        assertThat(server.path("type").asText(), is("server_error"));
+        assertThat(server.has("n_ctx"), is(false));
     }
 
     @Test

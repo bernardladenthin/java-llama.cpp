@@ -142,9 +142,12 @@ public class BackendLoadTest {
                 "loadable dummy backend libraries are built for x86-64 only");
     }
 
+    /** What the loader extracted into {@code dir}: its entries without the lock file of the JVM using it. */
     private static Set<String> names(Path dir) throws IOException {
         try (Stream<Path> entries = Files.list(dir)) {
-            return entries.map(p -> p.getFileName().toString()).collect(Collectors.toSet());
+            return entries.map(p -> p.getFileName().toString())
+                    .filter(name -> !LlamaLoader.IN_USE_LOCK.equals(name))
+                    .collect(Collectors.toSet());
         }
     }
 
@@ -435,6 +438,33 @@ public class BackendLoadTest {
         assertFalse(permissions.contains(PosixFilePermission.GROUP_WRITE), permissions.toString());
         assertFalse(permissions.contains(PosixFilePermission.OTHERS_WRITE), permissions.toString());
         assertEquals(planted, theDirectoryThatHoldsTheLibrary());
+    }
+
+    /**
+     * A JVM that died while it copied a file left {@code <name>.<digits>.tmp} in its build's directory, which
+     * the next start reuses and no sweep reaches: the copies piled up (TODO Ld10). One older than the stale
+     * age goes when the directory is prepared; a younger one may be the copy another JVM is writing, and stays.
+     */
+    @Test
+    @Order(1)
+    public void aStaleInterruptedCopyInTheExtractionDirectoryGoesAndAYoungOneStays() throws IOException {
+        assumeLinuxFixtureTree();
+        assumeX86_64();
+        System.setProperty(ARCH_PROP, "backendtest-ok");
+        System.setProperty(BACKEND_PROP, "cpu");
+        Path dir = Files.createDirectory(tempDir.resolve(cpuOnlyExtractionName()));
+        Files.setPosixFilePermissions(dir, PosixFilePermissions.fromString("rwx------"));
+        Path stale = Files.write(dir.resolve("libjllama.so.1234567890.tmp"), new byte[] {1});
+        Files.setLastModifiedTime(
+                stale,
+                java.nio.file.attribute.FileTime.from(java.time.Instant.now()
+                        .minus(LlamaLoader.STALE_EXTRACTION_AGE)
+                        .minus(java.time.Duration.ofMinutes(1))));
+        Path young = Files.write(dir.resolve("libggml.so.987654321.tmp"), new byte[] {2});
+        LlamaLoader.initialize();
+        assertFalse(Files.exists(stale), "an interrupted copy older than the stale age stayed");
+        assertTrue(Files.exists(young), "a copy that may be in progress was removed");
+        assertEquals(dir, theDirectoryThatHoldsTheLibrary());
     }
 
     /**

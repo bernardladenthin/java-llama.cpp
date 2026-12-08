@@ -10,6 +10,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.startsWith;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import java.io.BufferedReader;
@@ -18,9 +19,11 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import net.ladenthin.llama.exception.InvalidRequestException;
@@ -30,6 +33,8 @@ import net.ladenthin.llama.json.ChatStreamAssembler;
 import net.ladenthin.llama.value.ChatResponse;
 import nl.altindag.log.LogCaptor;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 /**
  * End-to-end HTTP tests for {@link OpenAiCompatServer} driven over a real socket with a
@@ -139,6 +144,153 @@ public class OpenAiCompatServerHttpTest extends OpenAiServerTestSupport {
             assertThat(response.body, containsString("data: [DONE]"));
             // the heartbeats are comments, which a client skips
             assertThat(ChatStreamAssembler.parseStream(response.body).getFirstContent(), is("done"));
+        }
+    }
+
+    /**
+     * A client that stops reading fills the socket's buffers, and the next write of its stream blocked for
+     * ever: the request thread stayed in it, holding the stream's lock, and every heartbeat of that stream
+     * waited for the lock on a thread of the shared heartbeat pool (enough such clients stopped the
+     * heartbeats of every stream). A write that does not finish within the write timeout ends the stream,
+     * and the generation stops as for a client that went away.
+     */
+    @Test
+    public void aClientThatStopsReadingEndsItsStreamAfterTheWriteTimeout() throws Exception {
+        OpenAiServerConfig cfg = OpenAiServerConfig.builder()
+                .host("127.0.0.1")
+                .port(0)
+                .heartbeatMillis(50L)
+                .writeTimeoutMillis(500L)
+                .build();
+        char[] text = new char[64 * 1024];
+        Arrays.fill(text, 'x');
+        String chunk = "{\"object\":\"text_completion\",\"choices\":[{\"text\":\"" + new String(text)
+                + "\",\"finish_reason\":null}]}";
+        CountDownLatch ended = new CountDownLatch(1);
+        FakeBackend backend = new FakeBackend() {
+            @Override
+            public void streamCompletions(JsonNode request, ChunkSink sink) throws IOException {
+                try {
+                    while (true) {
+                        sink.accept(chunk);
+                    }
+                } finally {
+                    ended.countDown();
+                }
+            }
+        };
+        try (OpenAiCompatServer server = new OpenAiCompatServer(backend, cfg).start();
+                Socket client = new Socket()) {
+            client.setReceiveBufferSize(4096);
+            client.connect(new InetSocketAddress("127.0.0.1", server.getPort()));
+            byte[] body = "{\"stream\":true,\"prompt\":\"hi\"}".getBytes(StandardCharsets.UTF_8);
+            String head = "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                    + "Content-Length: " + body.length + "\r\n\r\n";
+            OutputStream out = client.getOutputStream();
+            out.write(head.getBytes(StandardCharsets.US_ASCII));
+            out.write(body);
+            out.flush();
+            // nothing is read: the socket stays open, its buffers full
+            assertTrue(ended.await(30, TimeUnit.SECONDS), "the stream of a client that stopped reading never ended");
+        }
+    }
+
+    /**
+     * A client that goes away while its stream has nothing to write yet -- a request queued for a slot, a
+     * long prompt being evaluated -- was noticed only at the first chunk: a heartbeat that failed was
+     * swallowed, and the generation went on (TODO O3). A failed heartbeat cancels the sink's token now,
+     * which ends the backend's generation. One case per streaming route that writes heartbeats.
+     */
+    @ParameterizedTest
+    @CsvSource(
+            delimiter = '|',
+            value = {
+                "/v1/chat/completions|{\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                "/v1/completions|{\"stream\":true,\"prompt\":\"hi\"}",
+                "/v1/messages|{\"model\":\"m\",\"stream\":true,\"max_tokens\":16,"
+                        + "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                "/v1/responses|{\"model\":\"m\",\"stream\":true,\"input\":\"hi\"}"
+            })
+    public void aClientThatLeavesBeforeTheFirstChunkCancelsTheGeneration(String path, String json) throws Exception {
+        OpenAiServerConfig cfg = OpenAiServerConfig.builder()
+                .host("127.0.0.1")
+                .port(0)
+                .heartbeatMillis(50L)
+                .build();
+        WaitingForCancelBackend backend = new WaitingForCancelBackend();
+        try (OpenAiCompatServer server = new OpenAiCompatServer(backend, cfg).start()) {
+            try (Socket client = new Socket()) {
+                client.connect(new InetSocketAddress("127.0.0.1", server.getPort()));
+                client.setSoTimeout((int) TimeUnit.SECONDS.toMillis(BACKEND_RELEASE_TIMEOUT_SECONDS));
+                byte[] body = json.getBytes(StandardCharsets.UTF_8);
+                String head = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                        + "Content-Length: " + body.length + "\r\n\r\n";
+                OutputStream out = client.getOutputStream();
+                out.write(head.getBytes(StandardCharsets.US_ASCII));
+                out.write(body);
+                out.flush();
+                // the stream started and a heartbeat arrived: the backend is waiting, nothing written yet
+                BufferedReader reader =
+                        new BufferedReader(new InputStreamReader(client.getInputStream(), StandardCharsets.UTF_8));
+                String line;
+                do {
+                    line = reader.readLine();
+                } while (line != null && !line.startsWith(": ping"));
+                assertTrue(line != null, "the stream ended before a heartbeat");
+            }
+            assertTrue(
+                    backend.ended.await(BACKEND_RELEASE_TIMEOUT_SECONDS, TimeUnit.SECONDS),
+                    "the backend's generation never ended");
+            assertTrue(backend.cancelled, "the generation ran on after the client left");
+        }
+    }
+
+    /**
+     * The body of a request was read without a time limit: a client that sent its headers and part of its
+     * body and then nothing held a request thread for ever (the pool is unbounded, so 300 such clients
+     * were 300 threads). A body read that does not finish within the read timeout ends the connection.
+     */
+    @Test
+    public void aClientThatStopsSendingItsBodyIsDisconnectedAfterTheReadTimeout() throws Exception {
+        OpenAiServerConfig cfg = OpenAiServerConfig.builder()
+                .host("127.0.0.1")
+                .port(0)
+                .readTimeoutMillis(500L)
+                .build();
+        try (OpenAiCompatServer server = new OpenAiCompatServer(new FakeBackend(), cfg).start();
+                Socket client = new Socket("127.0.0.1", server.getPort())) {
+            client.setSoTimeout((int) TimeUnit.SECONDS.toMillis(20));
+            String head = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                    + "Content-Length: 100\r\n\r\n{\"messages\":";
+            OutputStream out = client.getOutputStream();
+            out.write(head.getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            // the rest of the body never comes: the server closes the connection, with or without an answer
+            InputStream in = client.getInputStream();
+            byte[] buffer = new byte[4096];
+            long start = System.nanoTime();
+            while (in.read(buffer) != -1) {
+                // an answer, if any, is read to its end
+            }
+            assertTrue(System.nanoTime() - start < TimeUnit.SECONDS.toNanos(15), "the connection stayed open");
+        }
+    }
+
+    /**
+     * A body of 15 MB of empty objects is a Jackson tree of about 500 MB: the size limit counts bytes, not
+     * values. A body of more JSON tokens than the server reads is refused with 413 before its tree is built.
+     */
+    @Test
+    public void aBodyOfTooManyJsonValuesIsRefusedBeforeItsTreeIsBuilt() throws IOException {
+        StringBuilder body = new StringBuilder("{\"messages\":[");
+        for (int i = 0; i < 1_100_000; i++) {
+            body.append("{},");
+        }
+        body.append("{}]}");
+        try (OpenAiCompatServer server = new OpenAiCompatServer(new FakeBackend(), config()).start()) {
+            Response response = post(server.getPort(), "/v1/chat/completions", body.toString(), "");
+            assertThat(response.code, is(413));
+            assertThat(response.body, containsString("JSON tokens"));
         }
     }
 
@@ -280,6 +432,34 @@ public class OpenAiCompatServerHttpTest extends OpenAiServerTestSupport {
         }
     }
 
+    /**
+     * llama.cpp's own {@code /infill} streams with {@code stream: true}; this server answers an infill
+     * whole, so such a request is refused rather than answered as one object the client does not expect
+     * (TODO O6). {@code stream: false} is still answered.
+     */
+    @Test
+    public void aStreamedInfillIsRefusedAndNotAnsweredWhole() throws IOException {
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        FakeBackend backend = new FakeBackend() {
+            @Override
+            public String infill(JsonNode request) {
+                calls.incrementAndGet();
+                return super.infill(request);
+            }
+        };
+        try (OpenAiCompatServer server = new OpenAiCompatServer(backend, config()).start()) {
+            Response streamed = post(
+                    server.getPort(), "/infill", "{\"input_prefix\":\"a\",\"input_suffix\":\"\",\"stream\":true}", "");
+            assertThat(streamed.code, is(400));
+            assertThat(streamed.body, containsString("stream"));
+            assertThat(calls.get(), is(0));
+            Response whole = post(
+                    server.getPort(), "/infill", "{\"input_prefix\":\"a\",\"input_suffix\":\"\",\"stream\":false}", "");
+            assertThat(whole.code, is(200));
+            assertThat(calls.get(), is(1));
+        }
+    }
+
     @Test
     public void getOnInfillReturns405() throws IOException {
         try (OpenAiCompatServer server = new OpenAiCompatServer(new FakeBackend(), config()).start()) {
@@ -307,6 +487,33 @@ public class OpenAiCompatServerHttpTest extends OpenAiServerTestSupport {
             Response response = post(server.getPort(), "/v1/rerank", body, "");
             assertThat(response.code, is(200));
             assertThat(response.body, containsString("relevance_score"));
+        }
+    }
+
+    /**
+     * llama.cpp's rerank answer names the request's model, else the server's
+     * ({@code json_value(request, "model", model_name)} in {@code format_response_rerank}); a request
+     * without one was answered without a {@code model} key.
+     */
+    @Test
+    public void aRerankRequestWithoutAModelIsAnsweredWithTheServersModel() throws IOException {
+        RecordingBackend backend = new RecordingBackend();
+        try (OpenAiCompatServer server = new OpenAiCompatServer(backend, config()).start()) {
+            assertThat(
+                    post(server.getPort(), "/v1/rerank", "{\"query\":\"q\",\"documents\":[\"a\"]}", "").code, is(200));
+            assertThat(backend.called, is("rerank"));
+            assertThat(backend.request.path("model").asText(), is("test-model"));
+            assertThat(
+                    post(server.getPort(), "/v1/rerank", "{\"model\":\"x\",\"query\":\"q\",\"documents\":[\"a\"]}", "")
+                            .code,
+                    is(200));
+            assertThat(backend.request.path("model").asText(), is("x"));
+            // a model that is no string is the server's, as upstream's json_value falls back on a wrong type
+            assertThat(
+                    post(server.getPort(), "/v1/rerank", "{\"model\":5,\"query\":\"q\",\"documents\":[\"a\"]}", "")
+                            .code,
+                    is(200));
+            assertThat(backend.request.path("model").asText(), is("test-model"));
         }
     }
 
@@ -1532,6 +1739,36 @@ public class OpenAiCompatServerHttpTest extends OpenAiServerTestSupport {
             assertThat(post(port, "/v1/chat/completions", CHAT_BODY, "").code, is(401));
             assertThat(post(port, "/v1/chat/completions", CHAT_BODY, "Bearer wrong").code, is(401));
             assertThat(post(port, "/v1/chat/completions", CHAT_BODY, "Bearer secret").code, is(200));
+            // upstream's error object: authentication_error with the status as its code (TODO O7)
+            JsonNode error = READER.readTree(post(port, "/v1/chat/completions", CHAT_BODY, "").body)
+                    .path("error");
+            assertThat(error.path("type").asText(), is("authentication_error"));
+            assertThat(error.path("code").asInt(), is(401));
+        }
+    }
+
+    /**
+     * A prompt the native layer finds larger than the context is answered with upstream's
+     * {@code exceed_context_size_error} and its two numbers, so a client can shorten the history by
+     * them (TODO O7).
+     */
+    @Test
+    public void aPromptLargerThanTheContextIsAnsweredWithTheNumbers() throws IOException {
+        FakeBackend backend = new FakeBackend() {
+            @Override
+            public String complete(JsonNode request) {
+                throw new InvalidRequestException(
+                        "request (200 tokens) exceeds the available context size (64 tokens), try increasing it");
+            }
+        };
+        try (OpenAiCompatServer server = new OpenAiCompatServer(backend, config()).start()) {
+            Response response = post(server.getPort(), "/v1/chat/completions", CHAT_BODY, "");
+            assertThat(response.code, is(400));
+            JsonNode error = READER.readTree(response.body).path("error");
+            assertThat(error.path("type").asText(), is("exceed_context_size_error"));
+            assertThat(error.path("code").asInt(), is(400));
+            assertThat(error.path("n_prompt_tokens").asInt(), is(200));
+            assertThat(error.path("n_ctx").asInt(), is(64));
         }
     }
 
@@ -1690,6 +1927,13 @@ public class OpenAiCompatServerHttpTest extends OpenAiServerTestSupport {
             this.called = "stream";
             this.request = request;
             super.stream(request, sink);
+        }
+
+        @Override
+        public String rerank(JsonNode request) {
+            this.called = "rerank";
+            this.request = request;
+            return super.rerank(request);
         }
     }
 
@@ -1930,6 +2174,39 @@ public class OpenAiCompatServerHttpTest extends OpenAiServerTestSupport {
 
         private void pause() {
             awaitRelease(release);
+        }
+    }
+
+    /**
+     * Backend whose streams write nothing and wait until the sink's token is cancelled, for at most
+     * {@link #BACKEND_RELEASE_TIMEOUT_SECONDS}: a generation that has no chunk yet.
+     */
+    static final class WaitingForCancelBackend extends FakeBackend {
+        final CountDownLatch ended = new CountDownLatch(1);
+        volatile boolean cancelled;
+
+        @Override
+        public void stream(JsonNode request, ChunkSink sink) {
+            waitForCancel(sink);
+        }
+
+        @Override
+        public void streamCompletions(JsonNode request, ChunkSink sink) {
+            waitForCancel(sink);
+        }
+
+        private void waitForCancel(ChunkSink sink) {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(BACKEND_RELEASE_TIMEOUT_SECONDS);
+            try {
+                while (!sink.cancellation().isCancelled() && System.nanoTime() < deadline) {
+                    Thread.sleep(10L);
+                }
+                cancelled = sink.cancellation().isCancelled();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                ended.countDown();
+            }
         }
     }
 

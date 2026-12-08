@@ -5,8 +5,12 @@
 package net.ladenthin.llama.kotlin
 
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
@@ -70,5 +74,75 @@ class WithCancellationTokenTest {
         assertThat(blockFinished.await(5, TimeUnit.SECONDS), `is`(true))
         assertThat(seenToken.get().isCancelled, `is`(true))
         assertThat(job.isCancelled, `is`(true))
+    }
+
+    /**
+     * The token is cancelled on the thread that cancels the caller, not when the cancelled await()
+     * resumes: that resumption needs the caller's dispatcher, and a single-threaded one whose thread is
+     * busy (here: blocked until the token is cancelled) never runs it (TODO K6: the token was never
+     * cancelled, the block spun on).
+     */
+    @Test
+    fun theTokenIsCancelledWhileTheCallersThreadIsBusy() {
+        val executor = Executors.newSingleThreadExecutor()
+        val single = executor.asCoroutineDispatcher()
+        try {
+            runBlocking {
+                val blockEntered = CountDownLatch(1)
+                val tokenCancelled = CountDownLatch(1)
+                val job = launch(single) {
+                    withCancellationToken(Dispatchers.IO) { token ->
+                        blockEntered.countDown()
+                        while (!token.isCancelled) {
+                            Thread.sleep(5)
+                        }
+                        tokenCancelled.countDown()
+                        "partial"
+                    }
+                }
+                assertThat(blockEntered.await(5, TimeUnit.SECONDS), `is`(true))
+                // the caller's only thread is busy until the token is cancelled (or 10 s pass)
+                val busy = CountDownLatch(1)
+                executor.execute {
+                    busy.countDown()
+                    tokenCancelled.await(10, TimeUnit.SECONDS)
+                }
+                assertThat(busy.await(5, TimeUnit.SECONDS), `is`(true))
+                job.cancel()
+                assertThat(tokenCancelled.await(5, TimeUnit.SECONDS), `is`(true))
+                withTimeout(5_000) { job.join() }
+            }
+        } finally {
+            single.close()
+        }
+    }
+
+    /**
+     * A Job in the given context does not take the block out of the call: the call still waits for
+     * the block to return after a cancellation (TODO K6: the block became a child of that Job, and
+     * the call returned while it still ran).
+     */
+    @Test
+    fun aJobInTheContextDoesNotTakeTheBlockOutOfTheCall() = runBlocking {
+        val foreign = Job()
+        val blockEntered = CountDownLatch(1)
+        val blockFinished = AtomicBoolean(false)
+        val job = launch(Dispatchers.Default) {
+            withCancellationToken(Dispatchers.IO + foreign) { token ->
+                blockEntered.countDown()
+                while (!token.isCancelled) {
+                    Thread.sleep(5)
+                }
+                // still busy for a while after the cancel: the call must wait for it
+                Thread.sleep(300)
+                blockFinished.set(true)
+                "partial"
+            }
+        }
+        assertThat(blockEntered.await(5, TimeUnit.SECONDS), `is`(true))
+        withTimeout(5_000) { job.cancelAndJoin() }
+        assertThat(blockFinished.get(), `is`(true))
+        assertThat(foreign.isActive, `is`(true))
+        foreign.cancel()
     }
 }

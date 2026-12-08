@@ -19,7 +19,7 @@ pull langchain4j (or its Java 17 floor) transitively.
 |-------|-----------------------|---------------------|
 | `JllamaChatModel` | `ChatModel` | `LlamaModel.chat(...)` |
 | `JllamaStreamingChatModel` | `StreamingChatModel` | `LlamaModel.streamChatCompletion(...)` (OAI chunk streaming: text, thinking, tool calls) |
-| `JllamaEmbeddingModel` | `EmbeddingModel` | `LlamaModel.embed(...)` |
+| `JllamaEmbeddingModel` | `EmbeddingModel` | `LlamaModel.embed(Collection)`: one call per request, spread over the server's slots |
 | `JllamaScoringModel` | `ScoringModel` (re-ranking) | `LlamaModel.handleRerank(...)` |
 
 ## Lifecycle: the model is *borrowed*
@@ -48,8 +48,8 @@ chat.chat("Tell me a story.", new StreamingChatResponseHandler() {
 });
 ```
 
-Embeddings (model loaded with `enableEmbedding()`) and re-ranking
-(`enableReranking()`) plug straight into langchain4j RAG:
+Embeddings (model loaded with `enableEmbedding()` and a pooling type other than `none`, which has a
+vector per token) and re-ranking (`enableReranking()`) plug straight into langchain4j RAG:
 
 ```java
 EmbeddingModel embeddings = new JllamaEmbeddingModel(embeddingLlama);
@@ -103,10 +103,10 @@ mvn test -Dnet.ladenthin.llama.langchain4j.rerank.model=/abs/path/to/reranker.gg
 mvn test -Dnet.ladenthin.llama.langchain4j.tool.model=/abs/path/to/instruct.gguf
 ```
 
-In CI these reuse the project's existing shared GGUF cache (the chat, nomic-embedding and
-jina-reranker models the core test jobs already download) — the
-`test-java-llama-langchain4j-integration` job restores that cache and the
-`Linux-x86_64` native library artifact, so no extra model is downloaded.
+In CI the `test-java-llama-langchain4j-integration` job fetches the four models of the project's
+model list it needs (the reasoning chat model, nomic-embedding, jina-reranker and the tool model;
+`fetch-models` with the features `reasoning embedding rerank tools`) and points the tests at the
+Linux x86-64 natives artifact.
 
 ## Mapped features
 
@@ -119,7 +119,11 @@ jina-reranker models the core test jobs already download) — the
   by this module.
 - **`response_format` (JSON mode).** `ResponseFormat.JSON` maps to the native
   `response_format={"type":"json_object"}`; a `ResponseFormat` carrying a `JsonSchema` maps to the
-  native `json_schema` grammar constraint (structured output). Works on both adapters.
+  native `json_schema` grammar constraint (structured output). Works on both adapters, and both report
+  `Capability.RESPONSE_FORMAT_JSON_SCHEMA`, so `AiServices` sends the schema of a structured output
+  instead of describing it in the prompt only.
+- **Tool results with media.** A `ToolExecutionResultMessage` whose contents are an image or several
+  parts maps to a tool message with content parts (a single text stays the plain tool message).
 - **Multimodal user input.** `ImageContent` (base64 or URL), `VideoContent` (base64 with its MIME type, or
   a URL; decoded by the machine's `ffmpeg`, see the core README) and `AudioContent` (inline wav/mp3) map to
   the OAI array-form `content` parts routed through the compiled-in mtmd pipeline — the model must be
@@ -136,10 +140,32 @@ jina-reranker models the core test jobs already download) — the
   land on the final response as
   `AiMessage.toolExecutionRequests()` (finish reason `TOOL_EXECUTION`); reasoning deltas surface
   as `onPartialThinking` and as `AiMessage.thinking()`; both the blocking and the streamed
-  final response carry the model's real finish reason and token usage.
+  final response carry the model's real finish reason and token usage. The partial events go to the
+  overloads with a context, whose `streamingHandle().cancel()` stops the generation (the native task
+  is cancelled, and the handler gets no further event, not even `onCompleteResponse`); an answer
+  without text and without tool calls has the text `""` on both paths.
+- **The `Flow.Publisher` form.** `JllamaStreamingChatModel.chat(ChatRequest)` returns a cold publisher:
+  every subscriber starts a generation of its own on a daemon thread, gets the events
+  (`PartialThinking`, `PartialResponse`, `PartialToolCall`, `CompleteToolCall`, `CompleteResponse`) as
+  far as it requested them, and stops the generation with a cancel. langchain4j's
+  `StreamingChatModelHelper.chatAsync(streamingModel, request)` subscribes to it and gives a
+  `CompletableFuture<ChatResponse>`.
+- **Thinking in the history.** An `AiMessage` with `thinking()` sends it back as
+  `reasoning_content`, so a template that renders the thought of an earlier turn (Qwen3 after a
+  tool call) renders the prompt the model saw.
 
 ## Not mapped yet
 
 - **`modelName()`** is ignored since one model is bound per adapter.
+- **`ChatModel.chatAsync` / `doChatAsync`** of the blocking `JllamaChatModel` keep langchain4j's
+  default, which fails with `AsyncNotSupportedException`; for a future, use the streaming adapter with
+  `StreamingChatModelHelper.chatAsync` (above).
 
-Requires Java 17+ (langchain4j 1.x baseline). Targets `langchain4j-core` 1.18.0.
+Requires Java 17+ (langchain4j 1.x baseline). Built against `langchain4j-core` 1.24 (the
+`langchain4j.version` of this module's pom).
+
+## Logging
+
+The core logs through SLF4J and ships `slf4j-simple` as its runtime binding; this module excludes
+it, since a langchain4j application brings its own SLF4J binding (two on one classpath and SLF4J
+picks one). Add a binding of your choice, or `slf4j-simple`, to see the library's log lines.

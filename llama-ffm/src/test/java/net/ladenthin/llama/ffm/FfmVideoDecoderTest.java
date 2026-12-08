@@ -8,10 +8,12 @@ import static java.lang.foreign.ValueLayout.JAVA_BOOLEAN;
 import static java.lang.foreign.ValueLayout.JAVA_BYTE;
 import static java.lang.foreign.ValueLayout.JAVA_FLOAT;
 import static java.lang.foreign.ValueLayout.JAVA_INT;
+import static java.lang.foreign.ValueLayout.JAVA_LONG;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -113,14 +115,14 @@ class FfmVideoDecoderTest {
     @Test
     void theStructHasTheLayoutOfTheCDeclarationAndOffersNoSoundtrack() {
         assertEquals(20, FfmVideoDecoder.VIDEO_INFO.byteSize(), "jllama_video_info: 5 four-byte fields");
-        assertEquals(7 * ADDRESS.byteSize(), FfmVideoDecoder.DECODER.byteSize(), "six functions and user_data");
+        assertEquals(8 * ADDRESS.byteSize(), FfmVideoDecoder.DECODER.byteSize(), "its size, six functions, user_data");
         // the order of the C declarations in jllama_api.h, field by field: a layout built in another
         // order has the same size and would hand llama.cpp the wrong function
         String[] info = {"width", "height", "fps", "n_frames", "duration"};
         for (int i = 0; i < info.length; i++) {
             assertEquals(4L * i, offset(info[i]), info[i]);
         }
-        String[] decoder = {"open", "start", "read_frame", "read_audio", "close", "release", "user_data"};
+        String[] decoder = {"struct_size", "open", "start", "read_frame", "read_audio", "close", "release", "user_data"};
         for (int i = 0; i < decoder.length; i++) {
             assertEquals(
                     i * ADDRESS.byteSize(),
@@ -130,6 +132,7 @@ class FfmVideoDecoderTest {
         try (FfmVideoDecoder video = new FfmVideoDecoder(data -> null)) {
             MemorySegment struct = video.struct();
             assertEquals(struct, video.struct(), "built once");
+            assertEquals(FfmVideoDecoder.DECODER.byteSize(), struct.get(JAVA_LONG, 0), "struct_size");
             for (String function : new String[] {"open", "start", "read_frame", "close", "release"}) {
                 long at = FfmVideoDecoder.DECODER.byteOffset(MemoryLayout.PathElement.groupElement(function));
                 assertNotEquals(MemorySegment.NULL, struct.get(ADDRESS, at), function);
@@ -180,6 +183,35 @@ class FfmVideoDecoderTest {
             assertEquals(0, video.openStreams());
             assertFalse(video.onReadFrame(state, rgb, 4, 2), "a closed state is unknown");
             assertFalse(video.onStart(state, 4, 2, 2.0f, picked));
+        }
+    }
+
+    /**
+     * The buffer a stream gets is llama.cpp's frame memory, which is reused or freed once the call returns:
+     * a stream that kept the buffer wrote into memory it no longer owned (TODO F8). The buffer is bound to
+     * the call now, and an access afterwards throws instead.
+     */
+    @Test
+    void theFrameBufferCannotBeUsedAfterTheCall() {
+        ByteBuffer[] kept = new ByteBuffer[1];
+        Stream keeping = new Stream(1) {
+            @Override
+            public boolean readFrame(ByteBuffer rgb, int width, int height) {
+                kept[0] = rgb;
+                return super.readFrame(rgb, width, height);
+            }
+        };
+        try (Arena arena = Arena.ofConfined();
+                FfmVideoDecoder video = new FfmVideoDecoder(data -> keeping)) {
+            MemorySegment info = arena.allocate(FfmVideoDecoder.VIDEO_INFO);
+            MemorySegment state = video.onOpen(bytes(arena, (byte) 1), 1, info);
+            MemorySegment rgb = arena.allocate(4 * 2 * 3);
+            assertTrue(video.onReadFrame(state, rgb, 4, 2));
+            assertEquals(10, rgb.get(JAVA_BYTE, 0), "the frame was written during the call");
+            assertThrows(IllegalStateException.class, () -> kept[0].get(0));
+            assertThrows(IllegalStateException.class, () -> kept[0].put(0, (byte) 1));
+            assertEquals(10, rgb.get(JAVA_BYTE, 0));
+            video.onClose(state);
         }
     }
 

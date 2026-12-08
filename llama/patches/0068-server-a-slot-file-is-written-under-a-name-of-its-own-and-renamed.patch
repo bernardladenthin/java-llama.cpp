@@ -1,0 +1,99 @@
+server : a slot file is written under a name of its own and renamed over the target
+
+SLOT_SAVE (tools/server/server-context.cpp) wrote the state with llama_state_seq_save_file ("wb") and then
+appended the context checkpoints, the draft state and (llama/patches/0021) the LoRA section to the file of
+the requested name. "wb" emptied a good file of that name first, and a save that failed part way -- a full
+disk, a file size limit -- left a cut file behind. One cut after its state reads as a whole slot file of
+upstream's format: no checkpoints, and no LoRA section, which 0021 reads as "computed under no adapters",
+so a server without the adapter reused a state computed at scale 1. The sections are written to
+".slot-save-<stamp>-<n>.part" in the same directory, which is removed when a section fails and renamed
+over the target once every section is there; the target is as it was until then.
+
+Guard in java-llama.cpp's src/test/cpp/: CApiSlotFiles.ASlotSaveTheFileSystemCutsShortKeepsTheFileThatWasThere
+(test_c_api.cpp, POSIX: the generator's sliding-window model, whose slot file carries checkpoints after its
+state, saved under RLIMIT_FSIZE just below the file's size and at half of it; the old file kept and no
+other file left), red without the patch.
+
+Drop-check on every bump: read SLOT_SAVE -- once it writes to a temporary file and renames it, drop the
+patch.
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -26,6 +26,7 @@
+ #include "base64.hpp"
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cstddef>
+ #include <cinttypes>
+ #include <deque>
+@@ -3349,33 +3350,60 @@
+                         break;
+                     }
+ 
++                    // Written under a name of its own next to the file and renamed over it once every section
++                    // is there: "wb" emptied a good file of that name first, and a save that failed part way (a
++                    // full disk) left a cut file -- one cut after its state reads as a whole file without
++                    // checkpoints and without a LoRA section, i.e. computed under no adapters.
++                    static std::atomic<unsigned long long> n_slot_saves{0};
++                    const std::filesystem::path target_path = std::filesystem::u8path(filepath);
++                    const std::filesystem::path staged_path =
++                        target_path.parent_path() /
++                        (".slot-save-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
++                         "-" + std::to_string(++n_slot_saves) + ".part");
++                    const auto staged_u8 = staged_path.u8string();
++                    const std::string staged(staged_u8.begin(), staged_u8.end());
++                    const auto fail_save = [&](const char * message) {
++                        std::error_code ec;
++                        std::filesystem::remove(staged_path, ec);
++                        send_error(task, message, ERROR_TYPE_SERVER);
++                    };
++
+                     GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
+                     const size_t nwrite = llama_state_seq_save_file(
+-                        ctx_tgt, filepath.c_str(), slot->id,
++                        ctx_tgt, staged.c_str(), slot->id,
+                         reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
+                     if (nwrite == 0) {
+-                        send_error(task, "Unable to save slot", ERROR_TYPE_SERVER);
++                        fail_save("Unable to save slot");
+                         break;
+                     }
+ 
+                     size_t nwrite_ckpt = 0;
+-                    if (!save_slot_checkpoints(filepath, *slot, nwrite_ckpt)) {
+-                        send_error(task, "Unable to save slot: incomplete context checkpoints", ERROR_TYPE_SERVER);
++                    if (!save_slot_checkpoints(staged, *slot, nwrite_ckpt)) {
++                        fail_save("Unable to save slot: incomplete context checkpoints");
+                         break;
+                     }
+ 
+                     size_t nwrite_dft = 0;
+-                    if (!save_slot_draft(filepath, *slot, nwrite_dft)) {
+-                        send_error(task, "Unable to save slot: incomplete draft state", ERROR_TYPE_SERVER);
++                    if (!save_slot_draft(staged, *slot, nwrite_dft)) {
++                        fail_save("Unable to save slot: incomplete draft state");
+                         break;
+                     }
+ 
+                     size_t nwrite_lora = 0;
+-                    if (!save_slot_lora(filepath, *slot, nwrite_lora)) {
+-                        send_error(task, "Unable to save slot: incomplete LoRA config", ERROR_TYPE_SERVER);
++                    if (!save_slot_lora(staged, *slot, nwrite_lora)) {
++                        fail_save("Unable to save slot: incomplete LoRA config");
+                         break;
+                     }
+ 
++                    {
++                        std::error_code ec;
++                        std::filesystem::rename(staged_path, target_path, ec);
++                        if (ec) {
++                            fail_save("Unable to save slot: the file could not be replaced");
++                            break;
++                        }
++                    }
++
+                     const int64_t t_end = ggml_time_us();
+                     const double t_save_ms = (t_end - t_start) / 1000.0;
+ 

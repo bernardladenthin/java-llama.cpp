@@ -15,7 +15,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.ToString;
 import net.ladenthin.llama.LlamaModel;
 import net.ladenthin.llama.args.SecretArguments;
+import net.ladenthin.llama.exception.LlamaException;
 import net.ladenthin.llama.loader.LlamaLoader;
+import net.ladenthin.llama.loader.OSInfo;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -76,8 +78,10 @@ import org.jspecify.annotations.Nullable;
  * }</pre>
  *
  * <p><strong>Platform note.</strong> The native methods are compiled into {@code libjllama} on all
- * platforms except Android (the upstream server pulls in {@code posix_spawn_*}, unavailable there);
- * on Android use {@link OpenAiCompatServer}. HTTPS is served with {@code --ssl-key-file} and
+ * platforms except Android (the upstream server pulls in {@code posix_spawn_*}, unavailable there), where
+ * {@link #start()} throws a {@link net.ladenthin.llama.exception.LlamaException} saying so. Neither is
+ * {@link OpenAiCompatServer} an option there: it needs {@code com.sun.net.httpserver}, which Android's
+ * runtime does not have. HTTPS is served with {@code --ssl-key-file} and
  * {@code --ssl-cert-file} (BoringSSL is linked statically on every desktop platform); without them
  * the server is plain HTTP.</p>
  */
@@ -101,6 +105,15 @@ public final class NativeServer implements AutoCloseable {
      * default, 9931 since b11521 (upstream #30159; 8080 before), in classic and attach mode alike.
      */
     private static final int DEFAULT_PORT = 9931;
+
+    /**
+     * The first argument with which {@link #main(String[])} tells the native server that it runs as
+     * llama-server's command line: its requests ({@code --help}, {@code --version},
+     * {@code --list-devices}, ...) then print their answer and end the process with status 0, as
+     * {@code llama-server --version} does. Without it the native server refuses them, since they would
+     * end the JVM of the program that started the server. The native side takes it out before the parse.
+     */
+    static final String COMMAND_LINE_MARKER = "--jllama-command-line";
 
     /**
      * The native calls behind {@link NativeServer}'s lifecycle. The JNI methods themselves stay in
@@ -149,12 +162,35 @@ public final class NativeServer implements AutoCloseable {
         default int exitCode(long handle) {
             return -1;
         }
+
+        /**
+         * Where the server listens, as llama-server prints it.
+         *
+         * @param handle a handle returned by a start method
+         * @return the addresses, {@code http://<host>:<port>} or {@code unix://<path>}
+         */
+        default List<String> listeningAddresses(long handle) {
+            return Collections.emptyList();
+        }
+    }
+
+    /**
+     * Refuses a start on Android by name: the native server is not compiled into the Android library
+     * (the upstream server spawns processes), and the native call failed with an {@link UnsatisfiedLinkError}
+     * that did not say why.
+     */
+    private static void refuseOnAndroid() {
+        if (OSInfo.isAndroid()) {
+            throw new LlamaException("NativeServer is not available on Android: the Android library is built"
+                    + " without llama.cpp's server, which starts processes. Use LlamaModel's calls in the app.");
+        }
     }
 
     /** The real backend: loads libjllama lazily, then calls the JNI methods of this class. */
     private static final Backend NATIVE_BACKEND = new Backend() {
         @Override
         public long start(String[] args) {
+            refuseOnAndroid();
             // Load libjllama lazily here (not in a static initializer) so construction, argument
             // parsing and close() stay usable — and unit-testable — without the native library.
             LlamaLoader.initialize();
@@ -163,6 +199,7 @@ public final class NativeServer implements AutoCloseable {
 
         @Override
         public long startAttached(LlamaModel model, String[] args) {
+            refuseOnAndroid();
             LlamaLoader.initialize();
             return startAttachedNativeServer(model, args);
         }
@@ -180,6 +217,12 @@ public final class NativeServer implements AutoCloseable {
         @Override
         public int exitCode(long handle) {
             return exitCodeNative(handle);
+        }
+
+        @Override
+        public List<String> listeningAddresses(long handle) {
+            final String[] addresses = listeningAddressesNative(handle);
+            return Collections.unmodifiableList(Arrays.asList(addresses));
         }
     };
 
@@ -255,7 +298,10 @@ public final class NativeServer implements AutoCloseable {
      * ({@link net.ladenthin.llama.parameters.ModelParameters#enableMetricsEndpoint()},
      * {@code enablePropsEndpoint()}, {@code enableSlotsEndpoint()} / {@code disableSlotsEndpoint()}),
      * {@code --slot-save-path}, the slot count and the sampling defaults; such a flag in the attach
-     * arguments is parsed and ignored. Because the model is already loaded, the server reports
+     * arguments is parsed and ignored. What {@code /props} tells the WebUI is this frontend's:
+     * {@code --no-ui}, {@code --ui-agent} and {@code --ui-config} of the attach arguments (the model's
+     * {@code --ui-agent} and {@code --ui-config} where they name none), and no CORS proxy, which attach
+     * mode does not serve. Because the model is already loaded, the server reports
      * ready on {@code GET /health} as soon as the socket is up.</p>
      *
      * <p><strong>Lifecycle contract:</strong> the caller keeps full ownership of {@code model}.
@@ -282,13 +328,17 @@ public final class NativeServer implements AutoCloseable {
     }
 
     /**
-     * Starts the native HTTP server (and its embedded WebUI) on a background thread and returns
-     * immediately. The server binds and begins serving {@code GET /health} before the model finishes
-     * loading; poll {@code /health} for readiness.
+     * Starts the native HTTP server (and its embedded WebUI) on a background thread and returns once it
+     * listens. The server binds and begins serving {@code GET /health} before the model finishes loading;
+     * poll {@code /health} for readiness. A worker a router started in a role that never listens (it
+     * downloads a model, or measures the memory one needs) returns once it runs; {@link #isRunning()} is
+     * {@code true} until the role is done.
      *
      * @return this server instance (for fluent / try-with-resources use)
      * @throws IllegalStateException if this instance was already started, or another
      *                               {@code NativeServer} is already running in this process
+     * @throws net.ladenthin.llama.exception.LlamaException if the server could not listen (a port another
+     *     program holds; the message names the address), or its arguments are refused
      */
     public NativeServer start() {
         synchronized (lifecycleLock) {
@@ -312,8 +362,8 @@ public final class NativeServer implements AutoCloseable {
     /**
      * Reports whether the native server worker is currently running.
      *
-     * <p>Note: this becomes {@code true} as soon as the worker thread starts, which is before the
-     * socket is necessarily accepting connections — use {@code GET /health} to detect readiness.</p>
+     * <p>Note: this is {@code true} from the moment {@link #start()} returns, when the server listens, which
+     * is before its model has loaded -- use {@code GET /health} to detect readiness.</p>
      *
      * @return {@code true} if the server has been started and its worker has not yet exited
      */
@@ -336,6 +386,22 @@ public final class NativeServer implements AutoCloseable {
         synchronized (lifecycleLock) {
             final long h = handle;
             return h == 0 ? -1 : backend.exitCode(h);
+        }
+    }
+
+    /**
+     * Where the running server listens, as llama-server prints it: {@code http://<host>:<port>}
+     * ({@code https://} behind TLS) or {@code unix://<path>}, one per address of {@code --host}. Unlike
+     * {@link #getPort()}, which reads the arguments, this is the port the server bound -- the one the
+     * system picked for {@code --port 0}, so a caller need not probe for a free port first, which another
+     * program could take before the server binds it.
+     *
+     * @return the addresses, empty before {@link #start()} and after {@link #close()}
+     */
+    public List<String> getListeningAddresses() {
+        synchronized (lifecycleLock) {
+            final long h = handle;
+            return h == 0 ? Collections.<String>emptyList() : backend.listeningAddresses(h);
         }
     }
 
@@ -478,7 +544,9 @@ public final class NativeServer implements AutoCloseable {
      * runs by default): starts the full native llama.cpp
      * server — WebUI included — forwarding every argument to it verbatim, and blocks until the
      * server exits or the JVM is asked to shut down (Ctrl-C / SIGTERM), stopping the server cleanly
-     * on the way out.
+     * on the way out. On Windows, Ctrl+Break is the JVM's: it prints a thread dump and the server
+     * keeps running, where a standalone llama-server shuts down on it (llama.cpp #32080); stop it
+     * with Ctrl+C.
      *
      * <p>This is the default runnable server. The Java-transport {@link OpenAiCompatServer} remains
      * available via its own {@code main} — run it explicitly with
@@ -497,7 +565,10 @@ public final class NativeServer implements AutoCloseable {
         // idempotent and serialized on lifecycleLock (see close()), so the finally block and the
         // shutdown hook may fire concurrently -- shutdown hooks run on their own thread -- and the
         // native server is stopped exactly once.
-        final NativeServer server = new NativeServer(args);
+        final String[] commandLine = new String[args.length + 1];
+        commandLine[0] = COMMAND_LINE_MARKER;
+        System.arraycopy(args, 0, commandLine, 1, args.length);
+        final NativeServer server = new NativeServer(commandLine);
         try {
             // Signalled by the shutdown hook so the main thread wakes immediately on Ctrl-C / SIGTERM
             // rather than waiting out a poll tick — and so the wait uses a bounded latch await instead
@@ -546,34 +617,30 @@ public final class NativeServer implements AutoCloseable {
      *         "net.ladenthin.llama.server.NativeServer");
      * }</pre>
      *
-     * <p>The tokens are stored in the process environment ({@code LLAMA_SERVER_WORKER_CMD},
-     * whitespace-joined) and read by the native router when it spawns a worker; the router's
-     * computed worker arguments ({@code --host}, {@code --port}, alias, model flags) are appended
-     * after them. Because the variable is whitespace-split natively, <strong>no token may contain
-     * whitespace</strong> (e.g. a classpath with spaces is unsupported).</p>
+     * <p>The tokens are kept by the native library, each as it is -- a JDK under
+     * {@code C:\Program Files} or a classpath entry with spaces included -- and read by the native
+     * router when it spawns a worker; the router's computed worker arguments ({@code --host},
+     * {@code --port}, alias, model flags) are appended after them. They are not put into the process
+     * environment (before 6.1.0 they were, whitespace-joined, which cut such a token in two and raced
+     * with the environment reads of a concurrent load). A router that is already running uses the
+     * new command for the workers it spawns afterwards.</p>
      *
      * <p>Calling with no tokens clears the override (workers re-exec the process binary again,
      * the upstream default).</p>
      *
      * @param command the worker command tokens, e.g. {@code "java", "-cp", "app.jar",
      *                "net.ladenthin.llama.server.NativeServer"}; empty clears the override
-     * @throws IllegalArgumentException if a token is null, empty, or contains whitespace
+     * @throws IllegalArgumentException if a token is null or empty
      */
     public static void setWorkerCommand(String... command) {
         Objects.requireNonNull(command, "command");
-        StringBuilder joined = new StringBuilder();
         for (final String token : command) {
-            if (token == null || token.isEmpty() || token.matches(".*\\s.*")) {
-                throw new IllegalArgumentException(
-                        "worker command tokens must be non-empty and must not contain whitespace, got: " + token);
+            if (token == null || token.isEmpty()) {
+                throw new IllegalArgumentException("worker command tokens must be non-empty, got: " + token);
             }
-            if (joined.length() > 0) {
-                joined.append(' ');
-            }
-            joined.append(token);
         }
         LlamaLoader.initialize();
-        setWorkerCommandNative(joined.length() == 0 ? null : joined.toString());
+        setWorkerCommandNative(command.clone());
     }
 
     /**
@@ -589,8 +656,8 @@ public final class NativeServer implements AutoCloseable {
      */
     private static native long startAttachedNativeServer(LlamaModel model, String[] args);
 
-    /** Sets/clears the {@code LLAMA_SERVER_WORKER_CMD} process environment variable. */
-    private static native void setWorkerCommandNative(@Nullable String command);
+    /** Sets the router's worker command, each token as it is; no tokens clears it (patches/0008). */
+    private static native void setWorkerCommandNative(String[] command);
 
     /** Signals shutdown, joins the worker thread, and frees the handle. */
     private static native void stopNativeServer(long handle);
@@ -600,4 +667,7 @@ public final class NativeServer implements AutoCloseable {
 
     /** What the worker of the given handle returned, {@code -1} while it runs. */
     private static native int exitCodeNative(long handle);
+
+    /** Where the server of the given handle listens (jllama_server_listening_addresses). */
+    private static native String[] listeningAddressesNative(long handle);
 }

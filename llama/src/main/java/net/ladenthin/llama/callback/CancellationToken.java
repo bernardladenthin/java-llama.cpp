@@ -4,6 +4,8 @@
 
 package net.ladenthin.llama.callback;
 
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import lombok.ToString;
 import net.ladenthin.llama.parameters.InferenceParameters;
 
@@ -12,23 +14,21 @@ import net.ladenthin.llama.parameters.InferenceParameters;
  * {@link net.ladenthin.llama.LlamaModel#complete(InferenceParameters, CancellationToken)} and invoke
  * {@link #cancel()} from another thread to abort the inference loop.
  * <p>
- * Cancellation is cooperative: {@link #cancel()} only sets a flag, and the inference
- * loop checks that flag between generated tokens. Effective latency is therefore one
- * token interval (typically tens to a few hundred ms). The native task is <em>not</em>
- * unblocked mid-token because the underlying JNI reader cannot be safely freed while
- * another thread is blocked inside it.
+ * {@link #cancel()} sets a flag, which the inference loop checks between generated tokens,
+ * and runs the actions registered with {@link #onCancel(Runnable)} on the cancelling thread.
+ * A call of the model registers the release of its native task there, which ends a wait
+ * without a token boundary as well -- a request queued for a slot, a long prompt being
+ * evaluated -- at the next poll of the result queue (about a second). Before, such a wait
+ * lasted until the task's first result.
  * </p>
  * <p>
- * <b>Implementation note on sub-token cancel.</b> An earlier follow-up tried to make
- * {@link #cancel()} post a {@code SERVER_TASK_TYPE_CANCEL} message to the upstream
- * server queue from the cancelling thread (the "queueCancel" path). That approach
- * was reverted because the upstream {@code server_slot::release()} called when the
- * worker processes a CANCEL does <em>not</em> emit a stop result on
- * {@code queue_results}, so the inference thread blocked inside
- * {@code server_response_reader::next()} would poll forever and the JVM would hang
- * (observed as a Linux CI lockup in {@code LlamaModelTest}). The cooperative path
- * shipped here already achieves one-token-interval latency, which matches the
- * sub-token goal in practice, so no further sub-token machinery is wired.
+ * <b>Implementation note.</b> An earlier follow-up posted a {@code SERVER_TASK_TYPE_CANCEL}
+ * message to the upstream server queue from the cancelling thread (the "queueCancel" path).
+ * That was reverted because the upstream {@code server_slot::release()} called when the
+ * worker processes a CANCEL does <em>not</em> emit a stop result on {@code queue_results},
+ * so the inference thread blocked inside {@code server_response_reader::next()} polled
+ * forever and the JVM hung. The release used now does not wait for a result: the
+ * receiving thread's wait asks, at every poll, whether its task was released, and stops.
  * </p>
  * <p>
  * A token may be reused across calls. {@link #cancel()} and {@link #isCancelled()} are
@@ -44,6 +44,9 @@ import net.ladenthin.llama.parameters.InferenceParameters;
 public final class CancellationToken {
 
     private volatile boolean cancelled;
+
+    @ToString.Exclude
+    private final CopyOnWriteArrayList<Registration> actions = new CopyOnWriteArrayList<>();
 
     /** Construct a fresh, not-cancelled token. */
     public CancellationToken() {
@@ -64,10 +67,56 @@ public final class CancellationToken {
      */
     public void cancel() {
         cancelled = true;
+        for (Registration action : actions) {
+            action.run();
+        }
     }
 
-    /** Clear the cancelled flag so the token can be reused. Package-private. */
+    /**
+     * Runs {@code action} when {@link #cancel()} is called, on the cancelling thread, or at once on this
+     * thread when the token is cancelled already. A registered action runs at most once, however often
+     * the token is cancelled. An exception of the action propagates out of
+     * the call that ran it.
+     *
+     * @param action what a cancel does besides setting the flag
+     * @return the registration; {@link Registration#close()} removes the action
+     */
+    public Registration onCancel(Runnable action) {
+        Registration registration = new Registration(this, action);
+        actions.add(registration);
+        if (cancelled) {
+            registration.run();
+        }
+        return registration;
+    }
+
+    /** Clear the cancelled flag so the token can be reused for another call. */
     public void reset() {
         cancelled = false;
+    }
+
+    /** An action registered with {@link #onCancel(Runnable)}. */
+    public static final class Registration implements AutoCloseable {
+
+        private final CancellationToken token;
+        private final Runnable action;
+        private final AtomicBoolean ran = new AtomicBoolean();
+
+        private Registration(CancellationToken token, Runnable action) {
+            this.token = token;
+            this.action = action;
+        }
+
+        private void run() {
+            if (ran.compareAndSet(false, true)) {
+                action.run();
+            }
+        }
+
+        /** Removes the action; a cancel after this does not run it. Idempotent. */
+        @Override
+        public void close() {
+            token.actions.remove(this);
+        }
     }
 }

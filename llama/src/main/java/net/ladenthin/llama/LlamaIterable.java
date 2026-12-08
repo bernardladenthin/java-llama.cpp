@@ -24,8 +24,12 @@ import net.ladenthin.llama.value.LlamaOutput;
  * }
  * }</pre>
  *
- * <p>A plain for-each loop without try-with-resources continues to work; the {@link #close()}
- * method just will not be called on early exit in that case.
+ * <p>The generation starts when {@code generate} returns, not at the first {@link
+ * java.util.Iterator#next()}: the model computes the tokens whether or not anyone reads them.
+ * An iterable that is neither read to its end nor closed therefore keeps its slot generating until
+ * the request's own stop condition (its token limit, a stop string, the end of the context) and
+ * holds the slot meanwhile. A plain for-each loop without try-with-resources works as long as it
+ * runs to the end; one that may exit early must close the iterable.
  */
 @ToString
 public final class LlamaIterable implements Iterable<LlamaOutput>, AutoCloseable {

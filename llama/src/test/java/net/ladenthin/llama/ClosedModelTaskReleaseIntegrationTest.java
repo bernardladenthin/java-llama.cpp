@@ -15,6 +15,7 @@ import net.ladenthin.llama.parameters.InferenceParameters;
 import net.ladenthin.llama.parameters.ModelParameters;
 import net.ladenthin.llama.value.Pair;
 import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -25,8 +26,15 @@ import org.junit.jupiter.api.Test;
  */
 class ClosedModelTaskReleaseIntegrationTest {
 
-    private static ModelParameters parameters() {
+    // In a @BeforeAll and not in parameters(): `new LlamaModel(parameters())` initializes LlamaModel, which loads
+    // the native library, before it evaluates its argument, so an assumption there came too late for a build
+    // without the native library (the SonarCloud analysis), which failed instead of skipping
+    @BeforeAll
+    static void requireTheModel() {
         Assumptions.assumeTrue(new File(TestConstants.DRAFT_MODEL_PATH).exists(), "Draft model not found");
+    }
+
+    private static ModelParameters parameters() {
         return new ModelParameters()
                 .setModel(TestConstants.DRAFT_MODEL_PATH)
                 .setCtxSize(256)

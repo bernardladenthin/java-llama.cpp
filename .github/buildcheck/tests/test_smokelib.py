@@ -26,6 +26,59 @@ def write_jar(path, directory, files):
             jar.writestr("net/ladenthin/llama/%s/%s" % (directory, name), text)
 
 
+CURL = shutil.which("curl")
+
+
+@unittest.skipUnless(BASH and CURL, "needs bash and curl")
+class WebuiTest(unittest.TestCase):
+    """smoke_assert_webui: GET / answers the app shell, which the empty-asset stub does not."""
+
+    def serve(self, status, content_type, body):
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                payload = body.encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return "http://127.0.0.1:%d" % server.server_address[1]
+
+    def check(self, base):
+        script = 'source "$1" && smoke_assert_webui "$2"'
+        return subprocess.run([BASH, "-c", script, "bash", SMOKE_LIB, base], capture_output=True, text=True)
+
+    def test_the_app_shell_passes(self):
+        result = self.check(self.serve(200, "text/html; charset=utf-8", "<!doctype html><script src=a.js></script>"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_the_stubs_404_fails(self):
+        result = self.check(self.serve(404, "text/plain", "Not Found"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not embedded", result.stderr)
+
+    def test_a_page_that_is_no_app_shell_fails(self):
+        result = self.check(self.serve(200, "text/html", "<html>hello</html>"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no app shell", result.stderr)
+
+    def test_json_fails(self):
+        result = self.check(self.serve(200, "application/json", "{}"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not text/html", result.stderr)
+
+
 @unittest.skipUnless(BASH and UNZIP, "needs bash and unzip")
 class NativesDirectoryTest(unittest.TestCase):
     """smoke_natives_directory: the natives jars of a smoke set unpacked into one directory."""

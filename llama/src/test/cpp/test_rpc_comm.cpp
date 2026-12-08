@@ -247,15 +247,20 @@ class watchdog {
 
 class running_server {
   public:
-    explicit running_server(int port, const char *host = "127.0.0.1")
-        : worker_([this, port, host]() {
+    // Port 0 (the default): the system picks a free one, which port() names once the server listens (TODO
+    // X1-13: a port found free can be taken by another program before the server binds it).
+    explicit running_server(const char *host = "127.0.0.1", int port = 0)
+        : worker_([this, host, port]() {
               status_ = jllama_rpc_server_serve(host, port, 1, nullptr, "CPU");
               done_ = true;
           }) {
         require(eventually([this]() { return jllama_rpc_server_listening() || done_.load(); }),
                 "server startup timed out");
         require(jllama_rpc_server_listening(), "server failed to bind");
+        port_ = jllama_rpc_server_port();
+        require(port_ > 0, "the listening server names no port");
     }
+    int port() const { return port_; }
     ~running_server() { stop(); }
     void stop(std::chrono::milliseconds budget = 5s) {
         if (!worker_.joinable()) {
@@ -278,6 +283,7 @@ class running_server {
   private:
     std::atomic<bool> done_{false};
     jllama_status status_ = JLLAMA_STATUS_ERROR;
+    int port_ = 0;
     std::thread worker_;
 };
 
@@ -309,11 +315,13 @@ void run_scenario(scenario mode) {
     setenv("GGML_RPC_DEBUG", "2", 1);
 #endif
     watchdog deadline;
-    const int main_port = free_port();
-    running_server server(main_port, mode == scenario::bind_network ? "0.0.0.0" : "127.0.0.1");
+    running_server server(mode == scenario::bind_network ? "0.0.0.0" : "127.0.0.1");
+    const int main_port = server.port();
     socket_owner client(try_connect("127.0.0.1", main_port));
     require(client.fd != invalid_fd, "main connection failed");
     hello(client.fd);
+    // probed: the client names the port the server opens its peer listener on, and ggml-rpc has no way to
+    // ask for one the system picks (the race of TODO X1-13 is left here)
     const int peer_port = free_port();
     trace_state trace;
     trace.peer_endpoint = ":" + std::to_string(peer_port) + "\n";
@@ -419,7 +427,7 @@ void run_scenario(scenario mode) {
         if (mode == scenario::rank_one_handshake && port == peer_port) {
             continue; // this listener belongs to the test, not the RPC server
         }
-        running_server restarted(port);
+        running_server restarted("127.0.0.1", port);
         socket_owner next(try_connect("127.0.0.1", port));
         require(next.fd != invalid_fd, "restart could not reuse the old port");
         hello(next.fd);
@@ -500,8 +508,8 @@ enum class bad_request {
 void run_bad_request(bad_request kind) {
     init_sockets();
     watchdog deadline;
-    const int port = free_port();
-    running_server server(port);
+    running_server server;
+    const int port = server.port();
     {
         socket_owner client(try_connect("127.0.0.1", port));
         require(client.fd != invalid_fd, "main connection failed");

@@ -208,6 +208,15 @@ Concretely:
    rm -rf build && cmake -B build       # fail-loud: aborts here if any patch no longer applies
    ```
    If a patch no longer applies, refresh its diff against the new source and recommit it.
+
+   The same configure runs the checks of `llama/cmake/check-*.cmake` over the patched tree, and some of
+   them fail on purpose when upstream touched what a patch depends on: `check-prefetch-byte-offset` wants
+   exactly the four `_mm_prefetch` calls of `patches/0017` in the x86 kernels, `check-backward-ops` the
+   case labels of `ggml_compute_backward` in `patches/0044`'s lists **and** the SHA-256 of the assertions of
+   `ggml_compute_backward` and `ggml_build_backward_expand` it pins (`JLLAMA_BACKWARD_ASSERTS_SHA256`; the
+   failure prints the assertions and the new hash). Such a failure is a review step, not a defect: read
+   what moved against the patch, change the patch where it has to, then the pinned value. The ctest
+   `configure_checks` holds the checks themselves to fixture trees.
 3. **Check the server contract mechanically when the chunk touches `tools/server/`.** A header diff
    only shows signature changes; it cannot see a *contract* change behind a stable signature. Two
    breaks of that class already shipped — `getMetrics()`'s payload shape (b10408/b10519) and the

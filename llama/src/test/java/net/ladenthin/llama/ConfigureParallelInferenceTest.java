@@ -23,6 +23,10 @@ import org.junit.jupiter.api.Test;
  *   <li>Valid slot_prompt_similarity with n_threads</li>
  *   <li>Empty config (no-op)</li>
  * </ul>
+ *
+ * <p>These tests hold that the values are accepted over JNI. That they reach the inference context, also
+ * after the idle sleep, is held by {@code test_engine_tuning.cpp}, which reads the context's thread
+ * counts and the scheduler's similarity; nothing of either is visible through the Java API.</p>
  */
 @ClaudeGenerated(
         purpose = "Verify configureParallelInference for n_threads, n_threads_batch, combined configs, "

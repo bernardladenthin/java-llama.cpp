@@ -33,6 +33,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -444,7 +445,10 @@ TEST_P(ScaledWeights, AnExpertMatmulWithAWeightScaleIsTheScaledProductOfEachToke
                     shape == ScaleShape::TENSOR ? std::vector<bool>{false, true} : std::vector<bool>{false};
                 for (bool with_activation_scale : activation_scales) {
                     for (int n_threads : {1, 3, 5}) {
-                        ggml_init_params ip = {8u * 1024 * 1024, nullptr, false};
+                        // over memory filled with NaN: the row of the slot of -1 shows unless a kernel zeroes it
+                        std::vector<float> arena(8u * 1024 * 1024 / sizeof(float),
+                                                 std::numeric_limits<float>::quiet_NaN());
+                        ggml_init_params ip = {arena.size() * sizeof(float), arena.data(), false};
                         ggml_context *ctx = ggml_init(ip);
                         ggml_tensor *weight = ggml_new_tensor_3d(ctx, type, K, N, N_EXPERT);
                         std::memcpy(weight->data, w.bytes.data(), w.bytes.size());

@@ -1,0 +1,45 @@
+common : a tuple honours minItems and maxItems
+
+The JSON schema parser (common/json-schema.cpp) builds a tuple (prefixItems, or an array of items) at its
+length and returned before reading minItems or maxItems, so the converter wrote every item whatever the
+counts said: {"prefixItems": [integer, string, boolean], "maxItems": 2} let the model write three items,
+which the schema refuses. A maxItems below the length keeps the first items now (a shorter tuple is
+valid); a minItems above it needs items after the tuple, which the converter does not write, and is
+refused as unsupported; minItems above maxItems admits no value (refused, or cut out where the values can
+avoid the tuple, as patches/0042 does for an array).
+
+Guard: CApiStatic.ATuplesItemCountsAreHeld (red without the patch: the third item written, nothing
+refused).
+
+Drop-check: read the tuple branch of build_array in common/json-schema.cpp -- once it reads minItems and
+maxItems, drop the patch.
+
+diff --git a/common/json-schema.cpp b/common/json-schema.cpp
+index a818c965c..4012cdd38 100644
+--- a/common/json-schema.cpp
++++ b/common/json-schema.cpp
+@@ -368,8 +368,24 @@ class common_chat_schema_builder {
+             const common_json & items = schema.at(key);
+             if (items.is_array()) {
+                 auto tuple = std::make_unique<common_chat_schema_tuple>();
++                // [jllama] a tuple is written at its length, so its item counts are read here: maxItems below
++                // the length keeps the first items (a shorter tuple is valid), minItems above it needs items
++                // after the tuple, which are not written, and minItems above maxItems admits no value
++                const int min_items = get_count(schema, "minItems", path, 0);
++                const int max_items = get_count(schema, "maxItems", path, -1);
++                if (max_items >= 0 && min_items > max_items) {
++                    mark_empty(tuple.get(), path, "minItems must not be greater than maxItems");
++                    return tuple;
++                }
++                if (static_cast<size_t>(min_items) > items.size()) {
++                    fail(path, "minItems above the number of tuple items (" + std::to_string(items.size()) +
++                                   ") is not supported");
++                }
+                 size_t i = 0;
+                 for (const auto & item : items) {
++                    if (max_items >= 0 && i == static_cast<size_t>(max_items)) {
++                        break;
++                    }
+                     tuple->items.push_back(build_node(item, path + "/" + key + "/" + std::to_string(i++)));
+                 }
+                 return tuple;
