@@ -697,11 +697,12 @@ namespace {
 
 // A Java VideoDecoder behind jllama_video_decoder. The callbacks run on the Java thread that made the
 // request (the engine reads a request's media there, patches/0094), or for an attached server on the
-// thread of its HTTP route, which is attached to the JVM on its first call and detached when it exits
-// (get_jni_env_attaching; a thread the JVM owns is used as it is). Every call runs in a local frame of its own, and a
-// Java exception is described on stderr, cleared and turned into the failure value: nothing may unwind into llama.cpp.
-// The classes are looked up when the model is loaded, on the Java thread, because FindClass on an attached native
-// thread only sees the system class loader.
+// thread of its HTTP route, which the open attaches to the JVM and the close of its last stream detaches again
+// (t_video_streams_attached; a thread the JVM owns, or one attached before, is used as it is, and the thread-local
+// guard of get_jni_env_attaching detaches only a thread left attached otherwise). Every call runs in a local frame of
+// its own, and a Java exception is described on stderr, cleared and turned into the failure value: nothing may unwind
+// into llama.cpp. The classes are looked up when the model is loaded, on the Java thread, because FindClass on an
+// attached native thread only sees the system class loader.
 struct jni_video_decoder {
     jobject decoder = nullptr; // global
     jmethodID m_open = nullptr;
@@ -764,9 +765,19 @@ void *jni_video_open(void *user_data, const char * /*path*/, const unsigned char
     if (detaches) {
         ++t_video_streams_attached;
     }
+    // every return without a stream gives the attachment back: a frame that could not be pushed kept it, and the
+    // thread stayed attached until it ended (the review of 2026-12-08)
+    struct attachment_of_the_open {
+        bool detaches;
+        bool kept = false;
+        ~attachment_of_the_open() {
+            if (!kept) {
+                jni_video_release_attachment(detaches);
+            }
+        }
+    } attachment{detaches};
     // a Java array holds at most 2^31 - 1 bytes
     if (env == nullptr || data == nullptr || size > static_cast<size_t>(INT32_MAX)) {
-        jni_video_release_attachment(detaches);
         return nullptr;
     }
     if (env->PushLocalFrame(8) != JNI_OK) {
@@ -820,9 +831,7 @@ void *jni_video_open(void *user_data, const char * /*path*/, const unsigned char
     }
     jni_video_failed(env); // an allocation that failed
     env->PopLocalFrame(nullptr);
-    if (result == nullptr) {
-        jni_video_release_attachment(detaches);
-    }
+    attachment.kept = result != nullptr; // the stream holds it now, and its close gives it back
     return result;
 }
 
