@@ -28,6 +28,15 @@
 #include "server-chat.h"
 #include "utils.hpp"
 
+#ifdef _WIN32
+#ifndef NOMINMAX // or windows.h's min/max macros break std::min / std::max below
+#define NOMINMAX
+#endif
+#include <windows.h> // QueryThreadCycleTime, the thread's CPU time of the timing tests
+#else
+#include <time.h> // clock_gettime(CLOCK_THREAD_CPUTIME_ID), the thread's CPU time of the timing tests
+#endif
+
 // ============================================================
 // server_slot_stats::to_json
 //   b10408 (upstream #26920) replaced result_timings — which carried
@@ -2500,23 +2509,35 @@ TEST(CmplPartialAnthropicStream, WithToolCallDiff_EmitsToolUseBlockStart) {
 
 // ---------------------------------------------------------------------------
 // patches/0072: a batch of tasks is answered and cancelled in time in proportion to its size.
-// Measured as the ratio of the times of two sizes, each the shortest of five runs, against a bound
+// Measured as the ratio of the CPU times of two sizes, each the shortest of five runs, against a bound
 // between what a linear and a quadratic operation take, whatever the machine's speed.
 // ---------------------------------------------------------------------------
 
 namespace {
 
-template <class Run> long long shortest_microseconds(Run &&run) {
-    long long shortest = -1;
-    for (int i = 0; i < 5; ++i) {
-        const long long us = run();
-        shortest = shortest < 0 || us < shortest ? us : shortest;
-    }
-    return shortest < 1 ? 1 : shortest;
+// The CPU time the calling thread has used, in the clock's own unit (nanoseconds on POSIX, cycles on
+// Windows): the tests compare only ratios of two readings. Wall time counted every preemption of the
+// thread, and under ctest -j4 the shortest of five runs of 8192 cancels took 41.9 times the 1024 ones,
+// past the bound, with nothing quadratic left (measured).
+unsigned long long thread_cpu_ticks() {
+#ifdef _WIN32
+    ULONG64 cycles = 0;
+    QueryThreadCycleTime(GetCurrentThread(), &cycles);
+    return cycles;
+#else
+    timespec now{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now);
+    return static_cast<unsigned long long>(now.tv_sec) * 1000000000ULL + static_cast<unsigned long long>(now.tv_nsec);
+#endif
 }
 
-long long microseconds_since(std::chrono::steady_clock::time_point start) {
-    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+template <class Run> unsigned long long shortest_thread_time(Run &&run) {
+    unsigned long long shortest = 0;
+    for (int i = 0; i < 5; ++i) {
+        const unsigned long long ticks = run();
+        shortest = i == 0 || ticks < shortest ? ticks : shortest;
+    }
+    return shortest < 1 ? 1 : shortest;
 }
 
 } // namespace
@@ -2527,7 +2548,7 @@ long long microseconds_since(std::chrono::steady_clock::time_point start) {
 // 9.9 s, holding the queue's mutex, which the server loop waits for.
 TEST(ServerQueue, CancellingABatchTakesTimeInProportionToItsSize) {
     const auto cancel = [](int n) {
-        return shortest_microseconds([n]() {
+        return shortest_thread_time([n]() {
             server_queue queue;
             std::vector<server_task> tasks;
             for (int i = 0; i < n; ++i) {
@@ -2542,24 +2563,25 @@ TEST(ServerQueue, CancellingABatchTakesTimeInProportionToItsSize) {
                 task.id_target = i;
                 cancels.push_back(std::move(task));
             }
-            const auto start = std::chrono::steady_clock::now();
+            const unsigned long long start = thread_cpu_ticks();
             queue.post(std::move(cancels), true);
-            return microseconds_since(start);
+            return thread_cpu_ticks() - start;
         });
     };
-    // eight times the size: 15 to 24 times the time when linear (a large queue leaves the caches; measured),
-    // about 67 when quadratic
-    const long long time_1024 = cancel(1024);
-    const long long time_8192 = cancel(8192);
-    EXPECT_LT(time_8192, 40 * time_1024) << "1024 cancels took " << time_1024 << " us, 8192 took " << time_8192
-                                         << " us";
+    // sixteen times the size: 16 to 43 times the CPU time when linear (a large queue leaves the caches;
+    // measured on 4 cores, quiet and with four busy loops next to six copies of the test), about 256 when
+    // quadratic
+    const unsigned long long time_1024 = cancel(1024);
+    const unsigned long long time_16384 = cancel(16384);
+    EXPECT_LT(time_16384, 100 * time_1024)
+        << "1024 cancels took " << time_1024 << " ticks of thread time, 16384 took " << time_16384;
 }
 
 // Every result looked for its task by walking the whole set of waiting tasks (server_response::send),
 // so the results of a batch of n inputs cost n * n steps.
 TEST(ServerResponse, SendingTheResultsOfABatchTakesTimeInProportionToItsSize) {
     const auto send = [](int n) {
-        return shortest_microseconds([n]() {
+        return shortest_thread_time([n]() {
             server_response response;
             std::unordered_set<int> ids;
             std::vector<server_task_result_ptr> results;
@@ -2570,18 +2592,18 @@ TEST(ServerResponse, SendingTheResultsOfABatchTakesTimeInProportionToItsSize) {
                 results.push_back(std::move(result));
             }
             response.add_waiting_task_ids(ids);
-            const auto start = std::chrono::steady_clock::now();
+            const unsigned long long start = thread_cpu_ticks();
             for (auto &result : results) {
                 response.send(std::move(result));
             }
-            return microseconds_since(start);
+            return thread_cpu_ticks() - start;
         });
     };
-    // eight times the size: about 8 times the time when linear (measured), 64 when quadratic
-    const long long time_4096 = send(4096);
-    const long long time_32768 = send(32768);
+    // eight times the size: 8 to 11 times the CPU time when linear (measured as above), 64 when quadratic
+    const unsigned long long time_4096 = send(4096);
+    const unsigned long long time_32768 = send(32768);
     EXPECT_LT(time_32768, 32 * time_4096)
-        << "4096 results took " << time_4096 << " us, 32768 took " << time_32768 << " us";
+        << "4096 results took " << time_4096 << " ticks of thread time, 32768 took " << time_32768;
 }
 
 // stop() leaves the waiting list in one call now, and that call drops the results that already arrived
