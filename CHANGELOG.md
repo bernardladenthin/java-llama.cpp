@@ -17,7 +17,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   and the expert layout of DeepSeek V3, Kimi K2 and GLM 4.7 Flash, which no CI model covers -- slot save and restore,
   `-ub 1`, flash attention on and off, two slots at once, every tensor read, the weight scales, the trainer's refusal,
   and DeepSeek-V2's YaRN magnitude (the cos/sin magnitude 1, the softmax scale times mscale_all_dim's mscale squared),
-  which no test reached since llama.cpp b12865 moved it into the model (TODO.md).
+  which no test reached since llama.cpp b12865 moved it into the model (TODO.md). `test_deepseek2.cpp` holds every
+  logit of the model, plain and with DeepSeek-V2's YaRN, to a double-precision reference written from DeepSeek's own
+  implementation (8e-7 apart), so a magnitude or a scale both sides of an equivalence share is seen too; the latent
+  attention's sizes are pairwise distinct, as in the real models.
 - **The build record is compiled into the library** (TODO A12): `jllama_build_record()` returns the lines of the
   `jllama-build.txt` every natives directory carries (without `signed`, which the signing after the build
   decides), and `LlamaModel.getJllamaBuildInfo()` answers from it for a library loaded without that file -- on
@@ -1671,6 +1674,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 
 ### Fixed
 
+- **Fine-tuning trains the latent of a multi-head latent attention** (`patches/0103`): llama.cpp's attention over the
+  K-only cache (DeepSeek-V2/V3, Kimi K2, GLM 4.7 Flash) read the latent from the cache in training too, through which
+  no gradient flows, so a run never trained the latent's projection (`attn_kv_a_mqa`) and its norm while everything
+  else of the attention trained, silently. It reads the current latent in training now, as the K/V attention does
+  since llama.cpp #28520. Reachable for a model without routed experts; one with experts is refused for `MUL_MAT_ID`.
 - **Exceptions llama.cpp throws through its C API are caught where they are called on the MSVC front ends**: CMake's
   `/EHsc` lets cl.exe and clang-cl assume that a function with C linkage never throws, and `llama_opt_init` or a CPU
   graph compute does throw (a training graph that cannot be reserved, a work buffer that cannot be allocated). The

@@ -9929,7 +9929,7 @@ TEST(CApiDeepseek2, TwoSlotsAtOnceAnswerAsEachAlone) {
     std::filesystem::remove(path, ignored);
 }
 
-TEST(CApiDeepseek2, YarnScalesTheSoftmaxByTheSquareOfMscaleAllDimAndLeavesTheRopeMagnitudeAtOne) {
+TEST(CApiDeepseek2, YarnWithAnyMscaleAllDimIsTheGeneralPathWithTheQueryScaledByTheRatioOfTheSquares) {
     // TODO.md, the b12849-b12874 bumps: DeepSeek-V2's YaRN magnitude (b12865, #33314 moved it into its model).
     // DeepSeek's configs have mscale == mscale_all_dim, so the magnitude YaRN gives cos and sin cancels out to 1
     // and the softmax scale is multiplied by mscale^2, where mscale = 1 + 0.1 * mscale_all_dim * ln(factor)
@@ -9938,6 +9938,9 @@ TEST(CApiDeepseek2, YarnScalesTheSoftmaxByTheSquareOfMscaleAllDimAndLeavesTheRop
     // same model as one with mscale_all_dim 1 -- which takes llama.cpp's general path, magnitude 1 and the
     // square of 1 + 0.1 ln(factor) -- whose attn_q_b is multiplied by the ratio of the two squares: every logit
     // is linear in the query. The same file without that factor answers otherwise, so the multiplier is read.
+    // That is a relation: a factor both paths share (the cancel of llama_context, the softmax scale's square root)
+    // changes both files alike. The absolute numbers -- magnitude 1, the scale's denominator -- are held by
+    // test_deepseek2.cpp against DeepSeek's own implementation.
     const float factor = 4.0f;
     const float m_all = 0.707f;
     const float scale_all = 1.0f + 0.1f * m_all * std::log(factor);
@@ -26869,6 +26872,42 @@ TEST(CApiTrainer, TheGeneratorsArchitecturesGgmlCanDifferentiateStillTrain) {
     }
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
+}
+
+TEST(CApiTrainer, ADeepseek2WithoutRoutedExpertsTrainsItsLatentAttention) {
+    // the latent attention of DeepSeek-V2 has a backward pass (coverage): the generated deepseek2 is refused only
+    // for its experts (MUL_MAT_ID, the row of the refusal test, whose walk stops at the last layer's experts and
+    // never reaches an attention op). With every block dense -- the layout the converter writes for a model
+    // without routed experts -- it trains, and every weight of the attention changes: the query's two low-rank
+    // projections and its norm, the latent and its shared rope key (attn_kv_a_mqa) and the latent's norm, the
+    // split decompression into the nope keys and the values, and the output. patches/0103: the attention of the
+    // K-only cache read the latent from the cache in training too, so attn_kv_a_mqa and its norm stayed as they
+    // were (red without the patch).
+    tiny_model_spec spec = tiny_model_spec::deepseek2("jllama-c-api-train-deepseek2-dense");
+    spec.n_dense_lead = spec.n_layer;
+    const std::string model = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(model.empty());
+    const auto input = gguf_tensor_bytes(model);
+    ASSERT_EQ(input.count("blk.1.ffn_gate_exps.weight"), 0u);
+    ASSERT_EQ(input.count("blk.1.ffn_gate.weight"), 1u);
+    const std::filesystem::path out = std::filesystem::path(model + ".trained.gguf");
+    const json cfg = {{"model_path", model},         {"training_text", training_corpus(24)},
+                      {"output_path", out.string()}, {"epochs", 1},
+                      {"learning_rate", 1e-3},       {"n_ctx", 64},
+                      {"n_gpu_layers", 0},           {"val_split", 0.0}};
+    ASSERT_EQ(jllama_finetune(cfg.dump().c_str()), JLLAMA_STATUS_OK) << jllama_last_error();
+    const auto output = gguf_tensor_bytes(out.string());
+    for (int il = 0; il < spec.n_layer; ++il) {
+        for (const char *weight : {"attn_q_a", "attn_q_a_norm", "attn_q_b", "attn_kv_a_mqa", "attn_kv_a_norm",
+                                   "attn_k_b", "attn_v_b", "attn_output", "ffn_down"}) {
+            const std::string name = "blk." + std::to_string(il) + "." + weight + ".weight";
+            ASSERT_EQ(output.count(name), 1u) << name;
+            EXPECT_NE(output.at(name), input.at(name)) << name << " was not trained";
+        }
+    }
+    std::error_code ec;
+    std::filesystem::remove(model, ec);
+    std::filesystem::remove(out, ec);
 }
 
 TEST(CApiTrainer, AModelWithAFusedQkvWeightTrainsItsProjections) {

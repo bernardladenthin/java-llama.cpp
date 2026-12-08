@@ -748,7 +748,9 @@ item leaves this section once the round is committed. Duplicates across agents p
   --gtest_filter='CApi.DISABLED_FinetuneTrainsEveryWeight*'` (on a bump: once it passes, upstream has
   changed it -- drop the prefix and this entry). Upstream's behaviour, documented in `LlamaTrainer`'s
   Javadoc; whether to report it is open -- not before the release (policy). (The key and value
-  projections were not trained either until 2026-11-28; that half was this project's, see CHANGELOG.)
+  projections were not trained either until 2026-11-28; that half was this project's, see CHANGELOG. Nor was
+  the latent of a multi-head latent attention, `attn_kv_a_mqa` and its norm, until 2026-12-08: upstream's
+  attention over the K-only cache read it from the cache in training, `patches/0103`.)
 
 - **Fine-tuning: two failures `patches/0050` does not report** (read, not measured, 2026-11-28):
   `ggml_opt_eval` drops the status of `ggml_backend_sched_graph_compute`, and on Linux the kernel may

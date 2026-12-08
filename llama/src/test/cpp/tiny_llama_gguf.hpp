@@ -343,6 +343,9 @@ struct tiny_model_spec {
     // deepseek2: every weight of attn_q_b multiplied by this factor after its draw, which multiplies every
     // attention logit by it (the query's nope and rope parts both come out of attn_q_b, and RoPE is linear)
     float query_factor = 1.0f;
+    // deepseek2: the leading dense blocks (leading_dense_block_count); the rest are experts. n_layer makes every
+    // block dense, the layout the converter writes for a DeepSeek-V2 without routed experts.
+    int n_dense_lead = 1;
     // grovemoe: the experts in groups of experts_per_group, each group with one adjugate expert (ffn_*_chexps)
     // whose output, weighted by the routing weights of the chosen experts of its group, is added times
     // expert_group_scale. With grove_mirror every expert of a group is a copy of the group's first and the
@@ -634,8 +637,11 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     const bool deepseek2 = spec.arch == "deepseek2";
     const bool grovemoe = spec.arch == "grovemoe";
     // deepseek2's latent attention: the query's and the latent's low ranks, the nope part of a head's key and
-    // its value width; the rope part is head_dim (rope.dimension_count)
-    constexpr int DS_Q_LORA = 16, DS_KV_LORA = 16, DS_NOPE = 8, DS_V = 8;
+    // its value width; the rope part is head_dim (rope.dimension_count, 8). Pairwise distinct, with nope == v as
+    // in the real models (DeepSeek-V3: 1536, 512, 128, 64, 128), so that a size taken for another one fails the
+    // load or the reference of test_deepseek2.cpp: the query's rank against the latent's, the nope part against
+    // the rope part, kq_scale's 1/sqrt(nope + rope) against 1/sqrt(kv_lora + rope), and n_head * v against n_embd.
+    constexpr int DS_Q_LORA = 24, DS_KV_LORA = 16, DS_NOPE = 12, DS_V = 12;
     constexpr int SSM_CONV = 4, SSM_STATE = 8, SSM_DT_RANK = 4;
     constexpr int ZAYA_CONV = 2;         // the only kernel llama.cpp's CCA takes
     const int ZAYA_ROUTER = spec.n_embd; // the router's hidden width, as upstream's own arch test has it
@@ -722,7 +728,7 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         gguf_set_val_bool(g, (a + ".expert_weights_norm").c_str(), true);
     }
     if (deepseek2) {
-        gguf_set_val_u32(g, (a + ".leading_dense_block_count").c_str(), 1);
+        gguf_set_val_u32(g, (a + ".leading_dense_block_count").c_str(), static_cast<uint32_t>(spec.n_dense_lead));
         gguf_set_val_u32(g, (a + ".attention.q_lora_rank").c_str(), DS_Q_LORA);
         gguf_set_val_u32(g, (a + ".attention.kv_lora_rank").c_str(), DS_KV_LORA);
         // the KV cache keeps the latent and the rope part as one head; the heads after decompression are wider
@@ -1319,7 +1325,7 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
             matrix(to, p + "attn_v_b.weight", {DS_KV_LORA, DS_V, spec.n_head});
             matrix(to, p + "attn_output.weight", {spec.n_head * DS_V, spec.n_embd});
             add_random_tensor(to, ctx, rng, p + "ffn_norm.weight", {spec.n_embd}, 1.0f);
-            if (il == 0) { // the leading dense block
+            if (il < spec.n_dense_lead) { // the leading dense blocks
                 matrix(to, p + "ffn_gate.weight", {spec.n_embd, spec.n_ff});
                 matrix(to, p + "ffn_up.weight", {spec.n_embd, spec.n_ff});
                 matrix(to, p + "ffn_down.weight", {spec.n_ff, spec.n_embd});

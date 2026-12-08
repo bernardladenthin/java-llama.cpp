@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**88 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**89 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -110,6 +110,7 @@ match a binary to this page.
 | 0100 | [`0100-common-the-log-worker-tells-the-host-when-it-ends.patch`](#0100-common-the-log-worker-tells-the-host-when-it-endspatch) | common : the log worker tells the host when it ends | 2 | 6 |
 | 0101 | [`0101-common-a-lookup-draft-reads-no-token-before-its-input.patch`](#0101-common-a-lookup-draft-reads-no-token-before-its-inputpatch) | common : a lookup draft reads no token before its input | 1 | 1 |
 | 0102 | [`0102-ggml-rpc-a-device-count-of-a-server-that-went-away-is-0.patch`](#0102-ggml-rpc-a-device-count-of-a-server-that-went-away-is-0patch) | ggml-rpc: a device count of a server that went away is 0, not the end of the process | 1 | 7 |
+| 0103 | [`0103-llama-fine-tuning-trains-the-latent-of-a-latent-attention.patch`](#0103-llama-fine-tuning-trains-the-latent-of-a-latent-attentionpatch) | llama: fine-tuning trains the latent of a latent attention | 1 | 3 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -3725,4 +3726,32 @@ RPC_STATUS_ASSERT without the patch).
 Drop-check on every bump: read ggml_backend_rpc_get_device_count() and the dispatcher's work loop in
 ggml/src/ggml-rpc/ggml-rpc.cpp -- once a failed device count is reported instead of asserted, drop the
 patch.
+```
+
+## 0103-llama-fine-tuning-trains-the-latent-of-a-latent-attention.patch
+
+**Files (1):** `src/llama-graph.cpp`
+
+The patch's own header, verbatim:
+
+```text
+llama: fine-tuning trains the latent of a latent attention
+
+Since #28520 a training context is one ubatch over the whole sequence, and the attention reads the current
+keys and values themselves instead of the KV cache, through which no gradient flows -- that is how the K and
+V projections are trained. The build_attn of the K-only cache (llm_graph_input_attn_k, the multi-head latent
+attention of DeepSeek-V2/V3, Kimi K2, GLM 4.7 Flash and the others that keep one latent row per token) has no
+such branch: it stores the latent and reads it back from the cache, so a fine-tuning run never trained the
+latent's projection (attn_kv_a_mqa, with its norm) while the query, attn_k_b, attn_v_b and the output were
+trained -- silently.
+
+In training the attention reads k_cur itself, and the values are its latent part, as the cache view has them;
+the index input of the cache, left unallocated then, is not set (as the K/V variant's set_input does).
+
+Guard: CApiTrainer.ADeepseek2WithoutRoutedExpertsTrainsItsLatentAttention (the generated DeepSeek-V2 with
+every block dense: every matrix of the attention changes; attn_kv_a_mqa of every layer stayed as it was
+without the patch). A model with experts is refused anyway (MUL_MAT_ID, patches/0044).
+
+Drop-check on every bump: read the build_attn of llm_graph_input_attn_k in src/llama-graph.cpp -- once it
+reads k_cur in training (cparams.training), drop the patch.
 ```
