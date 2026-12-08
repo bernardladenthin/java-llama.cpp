@@ -37,6 +37,8 @@
 #include "ggml-backend.h"
 #include "ggml-rpc.h"
 
+#include "env_utf8.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
@@ -446,7 +448,9 @@ inline void register_server(const std::string &endpoint) {
 // and router mode handed it on to its workers, whose RPC devices are numbered by their own process
 // (TODO R4, R5) -- the device list is set in the parsed params instead (pin_devices).
 [[nodiscard]] inline std::vector<std::string> register_requested_servers(const std::vector<std::string> &argv) {
-    const auto requested = requested_endpoints(argv, std::getenv("LLAMA_ARG_RPC"));
+    // as UTF-8, as the parse reads the variable (patches/0030): the active code page on Windows named another host
+    const std::optional<std::string> env = env_utf8("LLAMA_ARG_RPC");
+    const auto requested = requested_endpoints(argv, env ? env->c_str() : nullptr);
     std::vector<std::string> registered;
     for (const auto &endpoint : requested) {
         bool done = false;

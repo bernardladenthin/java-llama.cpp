@@ -1639,6 +1639,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 
 ### Fixed
 
+- **Windows: an RPC server of `LLAMA_ARG_RPC` outside ASCII is the server the variable names**: the engine
+  registers the variable's servers before the parse and read it in the active code page, while the parse reads
+  it as UTF-8 (`patches/0030`), so a host name outside ASCII was registered and refused under another name. Both
+  read it as UTF-8 now (`env_utf8.hpp`).
+
 - **A request's text the vocabulary cannot spell is named in every field**: a logit bias by text, the reasoning
   budget's tags and message, a preserved token and a grammar trigger's word with a character a vocabulary without
   byte tokens has no token for answered "Field '<name>': unordered_map::at"; they name the cause now, as the

@@ -24452,6 +24452,25 @@ TEST(CApiNonAsciiPaths, AnOptionFromTheEnvironmentIsReadAsUtf8) {
     std::filesystem::remove(model, ec);
 }
 
+TEST(CApiNonAsciiPaths, AnRpcServerOfTheEnvironmentIsNamedAsUtf8) {
+    // The engine registers the servers of LLAMA_ARG_RPC before the parse (rpc_support.hpp) and took the
+    // variable from std::getenv(), the active code page on Windows, while the parse reads it as UTF-8
+    // (patches/0030): a host name outside ASCII was registered -- and refused -- under another name than the
+    // one the variable holds. Only a Windows job can be red here.
+    const std::string model = write_tiny_llama_gguf("jllama-c-api-utf8-env-rpc");
+    ASSERT_FALSE(model.empty());
+    const std::string endpoint = "jllama-h\xC3\xB6st.invalid:1";
+    set_env_utf8("LLAMA_ARG_RPC", endpoint.c_str());
+    jllama_model *loaded = load_tiny(model, {});
+    const std::string error = loaded == nullptr ? jllama_last_error() : "";
+    set_env_utf8("LLAMA_ARG_RPC", nullptr);
+    EXPECT_EQ(loaded, nullptr) << "a load with an unreachable RPC server of the environment";
+    jllama_model_free(loaded);
+    EXPECT_NE(error.find("cannot reach RPC server " + endpoint), std::string::npos) << error;
+    std::error_code ec;
+    std::filesystem::remove(model, ec);
+}
+
 TEST(CApiNonAsciiPaths, AFileOptionFromTheEnvironmentIsReadAsUtf8BeforeTheParse) {
     // The engine reads the files of the parse before it takes the parse's locks (patches/0093), the files of
     // LLAMA_ARG_CHAT_TEMPLATE_FILE and LLAMA_ARG_API_KEY_FILE among them. It took their names from

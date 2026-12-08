@@ -920,8 +920,6 @@ the log lock)
   `ggml_backend_rpc_get_device_count`, with which `register_server` re-checks a known endpoint,
   reuses the dispatcher the open model keeps alive, and a failed send there is upstream's
   `RPC_STATUS_ASSERT` -- the same class as a server lost mid-inference (upstream has no error path).
-- **`LLAMA_ARG_RPC` is read with `std::getenv` by `prepare_argv`**, ANSI on Windows, while the parse
-  reads it as UTF-8 (`patches/0030`); only a non-ASCII host name would read differently.
 - **`patches/0033`'s share assumes one row per slot that does not draft**: a slot that streams audio
   (a realtime transcription) adds its embedding rows, so on a very small batch the others' drafts
   can still overflow it.

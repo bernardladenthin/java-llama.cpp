@@ -22,6 +22,7 @@
 #include "jllama_engine.hpp"
 #include "json_helpers.hpp"
 #include "rpc_support.hpp"
+#include "env_utf8.hpp"
 #include "numeric_locale.hpp"
 #include "output_file.hpp"
 #include "load_error_scope.hpp"
@@ -760,27 +761,6 @@ void read_parse_file(const std::string &path, std::map<std::string, std::string>
     }
 }
 
-// The value of an environment variable as UTF-8, as the parse reads it (patches/0030): on Windows std::getenv()
-// answers in the active code page, and a file named there in other characters was looked up under another name
-// than the parse's -- or threw in u8path and failed the load.
-std::optional<std::string> env_utf8(const char *name) {
-#if defined(_WIN32)
-    const std::wstring wide_name(name, name + std::strlen(name)); // the variables are ASCII
-    const wchar_t *wide = _wgetenv(wide_name.c_str());
-    if (wide == nullptr) {
-        return std::nullopt;
-    }
-    const auto u8 = std::filesystem::path(wide).u8string();
-    return std::string(u8.begin(), u8.end());
-#else
-    const char *value = std::getenv(name);
-    if (value == nullptr) {
-        return std::nullopt;
-    }
-    return std::string(value);
-#endif
-}
-
 std::map<std::string, std::string> read_parse_files(const std::vector<std::string> &argv) {
     std::map<std::string, std::string> files;
     for (const char *name : PARSE_FILE_VARIABLES) {
@@ -1051,7 +1031,9 @@ std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params 
     const std::optional<std::string> path = take_log_file_option(argv);
     // the `--rpc` servers are registered (rpc::register_requested_servers, before this): the parse under
     // the log lock connects to none of them
-    const std::vector<std::string> requested_rpc = jllama::rpc::requested_endpoints(argv, std::getenv("LLAMA_ARG_RPC"));
+    const std::optional<std::string> rpc_env = env_utf8("LLAMA_ARG_RPC");
+    const std::vector<std::string> requested_rpc =
+        jllama::rpc::requested_endpoints(argv, rpc_env ? rpc_env->c_str() : nullptr);
     std::vector<std::string> parse_args = jllama::rpc::without_rpc_options(argv);
     std::vector<char *> parse_argv;
     parse_argv.reserve(parse_args.size());
