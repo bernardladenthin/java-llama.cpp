@@ -26,6 +26,7 @@
 #include "log.h"
 
 #include <cstddef>
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <set>
@@ -300,40 +301,49 @@ void set_stream_receive_hook_for_testing(void (*hook)());
 void set_log_sink_hook_for_testing(void (*hook)());
 
 /**
- * The process-wide common_log at the start of a model load or an embedded server's start, put back when the
- * load or start fails -- the parse, a refusal after it, a model that does not load, a server that does not
- * listen, an exception -- unless the start hands it over (hand_over()). The log options of an argv act on the
- * process-wide log while it is read (--log-disable, --log-jsonl, --log-colors, --log-prefix, --log-timestamps,
- * -v, -lv), and a failed start left every later line of the process disabled or JSONL. Only what still is as the
- * start left it is put back: another thread may change the log while a load downloads or loads. The log file is
- * not part of it (see release_log_file_of_server).
+ * The parts of the process-wide common_log a model load or an embedded server's start sets, put back when the load
+ * or start fails -- the parse, a refusal after it, a model that does not load, a server that does not listen, an
+ * exception -- unless the start hands it over (hand_over()). The log options of an argv act on the process-wide log
+ * while it is read (--log-disable, --log-jsonl, --log-colors, --log-prefix, --log-timestamps, -v, -lv), and a failed
+ * start left every later line of the process disabled or JSONL. A part is put back only while it is still this
+ * start's: set by it last and changed by nobody since; a part another start set later goes to that start, together
+ * with what this one found there (inherit_locked), and one setLogger changed is the host's. The log file is not one
+ * of the parts (see release_log_file_of_server).
  */
 class log_start_scope {
   public:
-    /** Reads the log; `turn_on_prefix_and_timestamps`: what llama_server()'s common_init() does before its parse
-     * (a load and a classic server start; not an attached server, whose model's load did it). */
-    explicit log_start_scope(bool turn_on_prefix_and_timestamps);
+    static constexpr int PARTS = 6;
+
+    /** `turn_on_prefix_and_timestamps`: what llama_server()'s common_init() does before its parse (a load and a
+     * classic server start; not an attached server, whose model's load did it). */
+    explicit log_start_scope(bool turn_on_prefix_and_timestamps) noexcept : init_(turn_on_prefix_and_timestamps) {}
     ~log_start_scope();
     log_start_scope(const log_start_scope &) = delete;
     log_start_scope &operator=(const log_start_scope &) = delete;
     /** The load or start succeeded: what it set on the log stays. */
     void hand_over() noexcept { handed_ = true; }
-    /** Records what the start has set on the log so far; the caller holds the engine's log lock. */
-    void record_locked();
-
-    struct state {
-        bool running;
-        bool colors;
-        bool prefix;
-        bool timestamps;
-        bool jsonl;
-        int verbosity;
-    };
+    /** Reads the log and turns the prefix and timestamps on; the caller holds the engine's log lock, right before
+     * the parse. */
+    void begin_locked();
+    /** Parts the start sets whatever they held (its argv names them, a bit per part of the engine's order); set
+     * before end_locked(). */
+    void name_parts(unsigned mask) noexcept { named_ |= mask; }
+    /** Records the parts the start set; the caller holds the engine's log lock, right after the parse. */
+    void end_locked();
+    /** Another start that set `part` before this one failed: this one puts back what that one found. */
+    void inherit_locked(int part, std::uint64_t from, int before, std::uint64_t previous_writer);
 
   private:
-    state before_{};
-    state mine_{};
+    bool init_;
+    bool begun_ = false;
+    bool ended_ = false;
     bool handed_ = false;
+    unsigned named_ = 0;
+    std::uint64_t token_ = 0;
+    std::array<int, PARTS> before_{};
+    std::array<int, PARTS> mine_{};
+    std::array<std::uint64_t, PARTS> previous_writer_{};
+    std::array<bool, PARTS> claimed_{};
 };
 
 /**
@@ -352,6 +362,9 @@ class log_start_scope {
 [[nodiscard]] std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params &params, bool attached,
                                                 log_start_scope &log_scope);
 void release_log_file_of_server(std::uint64_t owner);
+/** The server started (it listens, or runs a role that never does): what its log file took over stays taken; a
+ * release before this gives the file back to the holders it took it from. */
+void confirm_log_file_of_server(std::uint64_t owner);
 
 /** Tokenisation: the ids, or the /tokenize response (optionally with pieces). */
 [[nodiscard]] std::vector<llama_token> tokenize(jllama_context *jctx, const std::string &text, bool add_special);

@@ -25385,7 +25385,11 @@ TEST(CApiSources, NoSourceDeclaresANameWindowsDefinesAsAMacro) {
     // macros: a variable of that name compiles on Linux and macOS and fails every Windows job (`const int small`
     // in this file, run 48126108480). A translation unit without windows.h compiles either way, so every source of
     // the library and the tests is held to it.
-    const std::regex declaration(R"(\b[A-Za-z_][A-Za-z0-9_:<>]*[&*]?\s+(small|hyper|near|far)\s*[=;({\[,)])");
+    // the name after a type (`int small`, `const char *small`, `std::string &near`), after a comma (`int a, small`)
+    // or a bracket (`auto [small, large]`), before what ends a declarator (`=`, `;`, `,`, `:` of a range-for, ...)
+    const std::regex declaration(
+        R"((?:\b[A-Za-z_][A-Za-z0-9_:<>]*\s*[&*]*\s+[&*]*\s*|,\s*[&*]*\s*|\[\s*)(small|hyper|near|far)\s*(?:[=;({\[,):\]]|$))");
+    const std::regex string_literal(R"("(?:[^"\\]|\\.)*")");
     std::vector<std::string> offenders;
     for (const char *dir : {"test/cpp", "test/c", "main/cpp"}) {
         const std::filesystem::path root =
@@ -25402,7 +25406,8 @@ TEST(CApiSources, NoSourceDeclaresANameWindowsDefinesAsAMacro) {
                     line.compare(start, 2, "/*") == 0 || line[start] == '*') {
                     continue; // a comment
                 }
-                if (std::regex_search(line, declaration)) {
+                // a string's words are no declaration ("deltas so far: ")
+                if (std::regex_search(std::regex_replace(line, string_literal, "\"\""), declaration)) {
                     offenders.push_back(entry.path().filename().string() + ":" + std::to_string(number) + ": " + line);
                 }
             }
@@ -26236,7 +26241,7 @@ TEST(CApiLogFile, TheFileOfLlamaArgLogFileIsOwnedLikeTheOption) {
     std::filesystem::remove(model, ec);
 }
 
-TEST(CApiLogFile, TheFileOfLlamaArgLogFileIsOpenedOnlyByALoadThatSucceeds) {
+TEST(CApiLogFile, TheFileOfLlamaArgLogFileIsOpenedAfterTheParseAndSharedByItsHolders) {
     // llama.cpp's parse applies LLAMA_ARG_LOG_FILE before it reads the argv, by opening the file for writing --
     // which empties it. So a load refused for its argv emptied the file another model of the process writes,
     // and the refusal closed it (the claim of the file its parse opened): that model's lines went nowhere for
@@ -26273,15 +26278,17 @@ TEST(CApiLogFile, TheFileOfLlamaArgLogFileIsOpenedOnlyByALoadThatSucceeds) {
     EXPECT_GE(drained_size(log), answered) << "a second load of the same variable emptied the file";
     // every load of the file holds it: freeing one leaves it to the other, and a load that fails after its parse --
     // a model file that does not load -- gives back only its own hold
+    // (each size is read after the step, so that the step's own lines do not count as the first model's)
     jllama_model_free(second);
-    EXPECT_FALSE(greedy_answer(owner).empty());
     const auto after_free = drained_size(log);
-    EXPECT_GT(after_free, answered) << "freeing a second holder of the file closed it for the first";
+    EXPECT_FALSE(greedy_answer(owner).empty());
+    EXPECT_GT(drained_size(log), after_free) << "freeing a second holder of the file closed it for the first";
     const std::string missing_model = (jllama_test::test_temp_directory() / "jllama-no-such-model.gguf").string();
     EXPECT_EQ(load_tiny(missing_model, {}), nullptr);
-    EXPECT_FALSE(greedy_answer(owner).empty());
     const auto after_failure = drained_size(log);
-    EXPECT_GT(after_failure, after_free) << "a load that failed after its parse closed the file another model writes";
+    EXPECT_FALSE(greedy_answer(owner).empty());
+    EXPECT_GT(drained_size(log), after_failure)
+        << "a load that failed after its parse closed the file another model writes";
 #ifdef JLLAMA_HAS_NATIVE_SERVER
     {
         // a router that fails while it is created, after its parse
@@ -26290,8 +26297,9 @@ TEST(CApiLogFile, TheFileOfLlamaArgLogFileIsOpenedOnlyByALoadThatSucceeds) {
             "jllama", "--models-dir", models_dir.c_str(), "--ui-config", "{", "--host", "127.0.0.1", "--port", "0"};
         jllama_server *server = nullptr;
         EXPECT_EQ(jllama_server_start(9, argv, &server), JLLAMA_STATUS_ERROR);
+        const auto after_start = drained_size(log);
         EXPECT_FALSE(greedy_answer(owner).empty());
-        EXPECT_GT(drained_size(log), after_failure)
+        EXPECT_GT(drained_size(log), after_start)
             << "a server start that failed after its parse closed the file another model writes";
     }
 #endif
@@ -26319,7 +26327,67 @@ TEST(CApiLogFile, TheFileOfLlamaArgLogFileIsOpenedOnlyByALoadThatSucceeds) {
     std::filesystem::remove(model, ec);
 }
 
-TEST(CApiLogFile, AnEmptyLogFileNameClosesTheFileAndTakesItsOwnershipOver) {
+TEST(CApiLogFile, AFailedLoadThatNamedAnotherLogFileGivesTheFileBack) {
+    // A load whose --log-file names another file takes the log over from every holder of the current one (common_log
+    // writes one file), so a load that then failed -- a model file that does not load, a server that does not
+    // listen, --log-file "" -- closed its own file and left the models writing the old one without a file for good
+    // (the review of 50dd3f41). A failed load gives the old file back, reopened for appending (patches/0107). And a
+    // load that succeeds keeps the file it took over: freeing it closes it, the old holders' hold went with the
+    // takeover.
+    const std::string model = write_tiny_llama_gguf("jllama-c-api-log-give-back");
+    ASSERT_FALSE(model.empty());
+    const auto a = log_file_path("jllama-c-api-log-give-back-a");
+    const auto b = log_file_path("jllama-c-api-log-give-back-b");
+    std::error_code ec;
+    std::filesystem::remove(a, ec);
+    std::filesystem::remove(b, ec);
+    jllama_model *owner = load_tiny(model, {"--log-file", a.string()});
+    ASSERT_NE(owner, nullptr) << jllama_last_error();
+    EXPECT_FALSE(greedy_answer(owner).empty());
+    const auto written = drained_size(a);
+    ASSERT_GT(written, 0u);
+    const std::string missing = (jllama_test::test_temp_directory() / "jllama-no-such-model.gguf").string();
+    const auto still_writes_a = [&](const char *what) {
+        const auto before = drained_size(a);
+        EXPECT_GE(before, written) << what << ": the file was emptied";
+        const auto b_before = drained_size(b);
+        EXPECT_FALSE(greedy_answer(owner).empty());
+        EXPECT_GT(drained_size(a), before) << what << ": the model's file was not given back";
+        EXPECT_EQ(drained_size(b), b_before) << what << ": the failed load's file stayed open";
+    };
+    EXPECT_EQ(load_tiny(missing, {"--log-file", b.string()}), nullptr);
+    EXPECT_GT(drained_size(b), 0u) << "the failed load's own lines did not reach its file";
+    still_writes_a("a failed load that named another file");
+    EXPECT_EQ(load_tiny(missing, {"--log-file", std::string()}), nullptr);
+    still_writes_a("a failed load that named no file");
+#ifdef JLLAMA_HAS_NATIVE_SERVER
+    {
+        const std::string models_dir = jllama_test::test_temp_directory().string();
+        const std::string b_name = b.string();
+        const char *argv[] = {"jllama",       "--models-dir", models_dir.c_str(), "--ui-config", "{", "--log-file",
+                              b_name.c_str(), "--host",       "127.0.0.1",        "--port",      "0"};
+        jllama_server *server = nullptr;
+        EXPECT_EQ(jllama_server_start(11, argv, &server), JLLAMA_STATUS_ERROR);
+        still_writes_a("a server start that failed after its parse and named another file");
+    }
+#endif
+    // a load that succeeds keeps what it took over, and its free closes the file
+    jllama_model *taker = load_tiny(model, {"--log-file", b.string()});
+    ASSERT_NE(taker, nullptr) << jllama_last_error();
+    jllama_model_free(taker);
+    const auto b_closed = drained_size(b);
+    jllama_model *plain = load_tiny(model, {});
+    ASSERT_NE(plain, nullptr) << jllama_last_error();
+    EXPECT_FALSE(greedy_answer(plain).empty());
+    jllama_model_free(plain);
+    EXPECT_EQ(drained_size(b), b_closed) << "the file a freed model took over stayed open for the old holders";
+    jllama_model_free(owner);
+    std::filesystem::remove(a, ec);
+    std::filesystem::remove(b, ec);
+    std::filesystem::remove(model, ec);
+}
+
+TEST(CApiLogFile, AnEmptyLogFileNameClosesTheFileForEveryHolder) {
     // llama.cpp's parse applies a LLAMA_ARG_LOG_FILE that is set but empty, and --log-file "", by closing
     // the log's file (common_log_set_file with ""). The engine took the variable for unset and dropped the
     // option, so the model that opened the file still owned it: a later load naming the same file found it
@@ -30426,6 +30494,137 @@ TEST(CApiLogFile, AFailedLoadOrStartLeavesTheLogAsItWasAndColorsKeepItDisabled) 
     // paused back on (patches/0040 has the same for the log file and the callback). In a process of its own: it
     // changes the log of the process.
     in_a_process_of_its_own(&a_refused_parse_leaves_the_log_as_it_was);
+}
+
+namespace {
+
+// Holds a load in its progress callback -- on the loading thread, after the parse -- until it is released, and then
+// fails it: what another start does meanwhile happens while the held one has written the log and not yet failed.
+struct held_load {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool parsed = false;
+    bool released = false;
+    bool called = false;
+    jllama_status status = JLLAMA_STATUS_OK;
+    jllama_model *model = nullptr;
+    std::thread thread;
+
+    static bool hold(float, void *self) {
+        auto *load = static_cast<held_load *>(self);
+        std::unique_lock<std::mutex> lock(load->mutex);
+        if (!load->called) {
+            load->called = true;
+            load->parsed = true;
+            load->cv.notify_all();
+            load->cv.wait(lock, [load] { return load->released; });
+        }
+        return false;
+    }
+    void start(const std::string &path, const std::vector<std::string> &options) {
+        std::vector<std::string> args = {"jllama", "-m", path, "-c", "64", "--no-warmup", "-t", "1"};
+        args.insert(args.end(), options.begin(), options.end());
+        thread = std::thread([this, args]() {
+            std::vector<const char *> argv;
+            for (const auto &a : args) {
+                argv.push_back(a.c_str());
+            }
+            status = jllama_model_load(static_cast<int>(argv.size()), argv.data(), &held_load::hold, this, &model);
+        });
+    }
+    void wait_parsed() {
+        std::unique_lock<std::mutex> lock(mutex);
+        cv.wait(lock, [this] { return parsed; });
+    }
+    void fail() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            released = true;
+        }
+        cv.notify_all();
+        thread.join();
+        EXPECT_EQ(status, JLLAMA_STATUS_ERROR);
+        EXPECT_EQ(model, nullptr);
+    }
+};
+
+void a_failed_load_undoes_only_what_it_set_and_nobody_set_since() {
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-log-concurrent");
+    ASSERT_FALSE(path.empty());
+    common_log *log = common_log_main();
+    const int verbosity = common_log_get_verbosity_thold();
+    ASSERT_TRUE(common_log_get_running(log));
+    // a load that succeeds while a failing one is held sets the same values: the failing one may not undo them
+    {
+        held_load failing;
+        failing.start(path, {"-lv", "1", "--log-disable"});
+        failing.wait_parsed();
+        jllama_model *later = load_tiny(path, {"-lv", "1", "--log-disable"});
+        ASSERT_NE(later, nullptr) << jllama_last_error();
+        failing.fail();
+        EXPECT_EQ(common_log_get_verbosity_thold(), 1) << "a failed load undid a later load's threshold";
+        EXPECT_FALSE(common_log_get_running(log)) << "a failed load undid a later load's --log-disable";
+        jllama_model_free(later);
+        common_log_resume(log);
+        common_log_set_verbosity_thold(verbosity);
+    }
+    // two failing loads, the first fails first: the second puts back what was there before the first
+    {
+        held_load first;
+        first.start(path, {"-lv", "1"});
+        first.wait_parsed();
+        held_load second;
+        second.start(path, {"-lv", "2"});
+        second.wait_parsed();
+        first.fail();
+        second.fail();
+        EXPECT_EQ(common_log_get_verbosity_thold(), verbosity) << "two failed loads left the threshold one of them set";
+        common_log_set_verbosity_thold(verbosity);
+    }
+    // a change made after a load began and before its parse (the load waits for a file option here) is not the
+    // load's: a load that fails afterwards leaves it
+    {
+        const std::filesystem::path fifo =
+            jllama_test::test_temp_directory() / ("jllama-log-concurrent-" + std::to_string(std::random_device{}()));
+        ASSERT_EQ(mkfifo(fifo.c_str(), 0600), 0) << std::strerror(errno);
+        jllama_status status = JLLAMA_STATUS_OK;
+        std::thread waiting([&]() {
+            const std::vector<std::string> args = {"jllama",         "-m",          path,
+                                                   "--grammar-file", fifo.string(), "--no-such-option"};
+            std::vector<const char *> argv;
+            for (const auto &a : args) {
+                argv.push_back(a.c_str());
+            }
+            jllama_model *model = nullptr;
+            status = jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(300)); // the load waits for the FIFO's writer
+        jllama_model *quiet = load_tiny(path, {"--log-disable"});
+        ASSERT_NE(quiet, nullptr) << jllama_last_error();
+        {
+            std::ofstream writer(fifo);
+            writer << "root ::= \"a\"\n";
+        }
+        waiting.join();
+        EXPECT_EQ(status, JLLAMA_STATUS_ERROR);
+        EXPECT_FALSE(common_log_get_running(log)) << "a failed load undid a --log-disable made before its parse";
+        jllama_model_free(quiet);
+        common_log_resume(log);
+        std::error_code ec;
+        std::filesystem::remove(fifo, ec);
+    }
+    std::remove(path.c_str());
+}
+
+} // namespace
+
+TEST(CApiLogFile, AFailedLoadUndoesOnlyWhatItSetAndNobodySetSince) {
+    // A failed load puts back the log options it applied (patches/0107), and only those: another load or setLogger
+    // may change the log while it downloads or loads. Put back by value, a failed load undid a later load that set
+    // the same value (both --log-disable, both -lv 1), two failed loads left one's value behind, and a change made
+    // before the failed load's parse counted as its own (the review of 50dd3f41). In a process of its own: it
+    // changes the log of the process.
+    in_a_process_of_its_own(&a_failed_load_undoes_only_what_it_set_and_nobody_set_since);
 }
 #endif
 

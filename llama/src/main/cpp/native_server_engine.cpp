@@ -200,8 +200,9 @@ native_server *start(const std::vector<std::string> &argv_in) {
     owned->args = argv;
     // The argv is parsed here, once, and the worker runs on these params (llama_server_parsed): a
     // refused argv, or a batch llama.cpp would abort the process on, fails this call -- before the
-    // argv's log file is opened. A --log-file is opened here too; the server owns the file until it
-    // returns, then the file is closed (unless a model or another server took it).
+    // argv's log file is opened. A --log-file is opened here too; the server holds the file until it
+    // returns, then gives up its hold (the last holder closes the file; a start that fails gives a file it took
+    // over back to its holders).
     owned->params = std::make_shared<common_params>();
     // puts the log back when the start fails, also after the parse: a server that does not listen
     jllama::engine::log_start_scope log_scope(true);
@@ -238,6 +239,7 @@ native_server *start(const std::vector<std::string> &argv_in) {
         await_listening(srv, *wait); // a server that did not listen has returned: `owned` deletes it
     }
     log_scope.hand_over();
+    jllama::engine::confirm_log_file_of_server(log_file);
     return owned.release();
 }
 
@@ -311,6 +313,7 @@ native_server *start_attached(jllama_context *jctx, const std::vector<std::strin
     claim.hand_to_worker();
     await_listening(srv, *wait);
     log_scope.hand_over();
+    jllama::engine::confirm_log_file_of_server(log_file);
     return owned.release();
 }
 

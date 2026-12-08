@@ -1754,12 +1754,13 @@ public final class ModelParameters extends CliParameters {
      * <p>The file is written <em>in addition to</em> the console (or the
      * {@link net.ladenthin.llama.LlamaModel#setLogger} callback), not instead of it.
      *
-     * <p>llama.cpp keeps one log file per process: the model whose load opened it writes every
-     * line of the process into it, those of other models included, until it is closed, and closing
-     * it closes the file. A later model with a log file of its own takes that over; a load that
-     * fails closes the file it opened. Opening a file empties it, except the one the log writes
-     * already: a later model naming it goes on in it. A file that cannot be opened for writing fails
-     * the load.
+     * <p>llama.cpp keeps one log file per process: every line of the process goes into it, those of
+     * other models included. Every model whose parameters name the file holds it, and closing the
+     * last of them closes the file. A later model naming another file takes the log over from all of
+     * them; a load that fails gives back what it took over (the old file, opened again for
+     * appending) and closes a file it opened. Opening a file empties it, except the one the log
+     * writes already: a later model naming it goes on in it. A file that cannot be opened for
+     * writing fails the load.
      *
      * @param logFile the path to the log file
      * @return this builder

@@ -10,7 +10,9 @@ argv: the log options act on the process-wide common_log while the argv is read 
 --log-jsonl, --log-colors, --log-prefix, --log-timestamps, -v and -lv set it), so a refused load or server start
 of an embedding host left every later line of the process disabled or JSONL. Colors, JSONL and the verbosity
 threshold have getters upstream; common_log_get_running, common_log_get_prefix and common_log_get_timestamps
-add the rest.
+add the rest. And common_log_set_file_append, common_log_set_file without emptying the file (the worker's file
+swap carries the mode): a host whose failed load took the log file over gives the file back to the models still
+writing it, which common_log_set_file would empty.
 
 Guard: CApiLogFile.AFailedLoadOrStartLeavesTheLogAsItWasAndColorsKeepItDisabled (POSIX, a death-test child,
 stdout and stderr captured: a load with --log-disable --log-colors off prints nothing afterwards -- the log
@@ -24,7 +26,7 @@ and common_log has getters for its running state, prefix and timestamps, drop th
 diff --git a/common/log.h b/common/log.h
 --- a/common/log.h
 +++ b/common/log.h
-@@ -95,6 +95,10 @@
+@@ -95,6 +95,12 @@
  void common_log_set_stdo      (struct common_log * log, bool enabled);      // whether to output to stdout/stderr
  void common_log_set_colors    (struct common_log * log, log_colors colors); // not thread-safe
  bool common_log_get_colors    (struct common_log * log);                    // whether colors are enabled
@@ -32,13 +34,58 @@ diff --git a/common/log.h b/common/log.h
 +bool common_log_get_running   (struct common_log * log);                    // whether the worker runs (not paused)
 +bool common_log_get_prefix    (struct common_log * log);                    // whether a prefix is printed
 +bool common_log_get_timestamps(struct common_log * log);                    // whether timestamps are printed
++// [jllama] common_log_set_file without emptying the file: a host gives a file back to the models still logging into it
++void common_log_set_file_append(struct common_log * log, const char * file);
  void common_log_set_prefix    (struct common_log * log, bool prefix);       // whether to output prefix to each log
  void common_log_set_timestamps(struct common_log * log, bool timestamps);   // whether to output timestamps in the prefix
  void common_log_flush         (struct common_log * log);                    // flush all pending log messages
 diff --git a/common/log.cpp b/common/log.cpp
 --- a/common/log.cpp
 +++ b/common/log.cpp
-@@ -551,7 +551,25 @@
+@@ -86,6 +86,7 @@
+     // a change the worker makes when it reaches the entry, so that every entry before it goes to the old
+     // sink or file and every later one to the new: the sink below, or the file named in msg ("" = none)
+     enum swap_kind { SWAP_NONE, SWAP_SINK, SWAP_FILE } swap { SWAP_NONE };
++    bool swap_append { false }; // [jllama] SWAP_FILE: the file is opened for appending, not emptied
+ 
+     common_log_callback swap_callback  { nullptr };
+     void *              swap_user_data { nullptr };
+@@ -261,7 +262,7 @@
+                 if (file) {
+                     fclose(file);
+                 }
+-                file = e.msg[0] != '\0' ? ggml_fopen(e.msg.data(), "w") : nullptr;
++                file = e.msg[0] != '\0' ? ggml_fopen(e.msg.data(), e.swap_append ? "a" : "w") : nullptr;
+                 ++out_swaps;
+             } else {
+                 stop = print_entry(e);
+@@ -452,13 +453,14 @@
+         return running;
+     }
+ 
+-    void set_file(const char * path) {
++    void set_file(const char * path, bool append = false) {
+         std::unique_lock<std::mutex> lock(mtx);
+ 
+         // a running worker closes the old file and opens the new one when it reaches the entry, so every
+         // entry before it is written to the old file and every later one to the new (see queue_swap)
+-        if (queue_swap(lock, [path](common_log_entry & entry) {
++        if (queue_swap(lock, [path, append](common_log_entry & entry) {
+                 entry.swap = common_log_entry::SWAP_FILE;
++                entry.swap_append = append;
+                 const size_t n = path ? strlen(path) : 0;
+                 if (entry.msg.size() < n + 1) {
+                     entry.msg.resize(n + 1);
+@@ -473,7 +475,7 @@
+         }
+ 
+         if (path) {
+-            file = ggml_fopen(path, "w");
++            file = ggml_fopen(path, append ? "a" : "w");
+         } else {
+             file = nullptr;
+         }
+@@ -551,7 +553,25 @@
          return colors;
      }
  
@@ -64,7 +111,7 @@ diff --git a/common/log.cpp b/common/log.cpp
          pause();
  
          this->colors = colors && tty_enable_ansi();
-@@ -572,7 +590,9 @@
+@@ -572,7 +592,9 @@
              }
          }
  
@@ -75,7 +122,18 @@ diff --git a/common/log.cpp b/common/log.cpp
      }
  
      void set_prefix(bool prefix) {
-@@ -675,6 +695,18 @@
+@@ -644,6 +666,10 @@
+     log->set_file(file);
+ }
+ 
++void common_log_set_file_append(struct common_log * log, const char * file) {
++    log->set_file(file, true);
++}
++
+ void common_log_set_stdo(struct common_log * log, bool enabled) {
+     log->set_stdo(enabled);
+ }
+@@ -675,6 +701,18 @@
      return log->get_colors();
  }
  

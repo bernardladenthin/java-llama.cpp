@@ -114,7 +114,7 @@ match a binary to this page.
 | 0104 | [`0104-common-a-config-file-asks-for-no-command-line-request.patch`](#0104-common-a-config-file-asks-for-no-command-line-requestpatch) | common: a config file asks for no request of a command line | 1 | 2 |
 | 0105 | [`0105-server-a-taken-prediction-route-fails-the-start.patch`](#0105-server-a-taken-prediction-route-fails-the-startpatch) | server: a taken prediction route fails the start and not the process | 3 | 7 |
 | 0106 | [`0106-server-runtime-tuning-is-applied-by-the-loop.patch`](#0106-server-runtime-tuning-is-applied-by-the-looppatch) | server: runtime tuning is applied by the loop | 2 | 6 |
-| 0107 | [`0107-common-a-color-change-leaves-a-paused-log-paused.patch`](#0107-common-a-color-change-leaves-a-paused-log-pausedpatch) | common: a color change leaves a paused log paused, and a host can read the log's state | 2 | 4 |
+| 0107 | [`0107-common-a-color-change-leaves-a-paused-log-paused.patch`](#0107-common-a-color-change-leaves-a-paused-log-pausedpatch) | common: a color change leaves a paused log paused, and a host can read the log's state | 2 | 9 |
 | 0108 | [`0108-server-an-audio-streams-rows-go-into-the-batch-a-share-at-a-time.patch`](#0108-server-an-audio-streams-rows-go-into-the-batch-a-share-at-a-timepatch) | server: an audio stream's rows go into the batch a slot's share at a time | 1 | 3 |
 | 0109 | [`0109-common-a-caller-can-apply-a-variable-of-the-parse-itself.patch`](#0109-common-a-caller-can-apply-a-variable-of-the-parse-itselfpatch) | common: a caller can apply a variable of the parse itself | 2 | 4 |
 
@@ -3893,7 +3893,9 @@ argv: the log options act on the process-wide common_log while the argv is read 
 --log-jsonl, --log-colors, --log-prefix, --log-timestamps, -v and -lv set it), so a refused load or server start
 of an embedding host left every later line of the process disabled or JSONL. Colors, JSONL and the verbosity
 threshold have getters upstream; common_log_get_running, common_log_get_prefix and common_log_get_timestamps
-add the rest.
+add the rest. And common_log_set_file_append, common_log_set_file without emptying the file (the worker's file
+swap carries the mode): a host whose failed load took the log file over gives the file back to the models still
+writing it, which common_log_set_file would empty.
 
 Guard: CApiLogFile.AFailedLoadOrStartLeavesTheLogAsItWasAndColorsKeepItDisabled (POSIX, a death-test child,
 stdout and stderr captured: a load with --log-disable --log-colors off prints nothing afterwards -- the log
@@ -3954,7 +3956,7 @@ take the variable out of the parse as well.
 common_params_set_skipped_env(names) names the variables a parse on this thread leaves alone, as if they were
 not set (also for the warning that an argument overrides a variable); nullptr, the default, reads every one.
 
-Guard: CApiLogFile.TheFileOfLlamaArgLogFileIsOpenedOnlyByALoadThatSucceeds (a model logging into the file of
+Guard: CApiLogFile.TheFileOfLlamaArgLogFileIsOpenedAfterTheParseAndSharedByItsHolders (a model logging into the file of
 the variable, then a load refused for its argv: the file was emptied and closed, the model's lines went
 nowhere; a second load with the variable and one whose --log-file replaces it do not empty it; freeing the
 second, a load that fails after its parse and a router that fails while it is created leave the file to the first,

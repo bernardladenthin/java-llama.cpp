@@ -11,7 +11,7 @@ take the variable out of the parse as well.
 common_params_set_skipped_env(names) names the variables a parse on this thread leaves alone, as if they were
 not set (also for the warning that an argument overrides a variable); nullptr, the default, reads every one.
 
-Guard: CApiLogFile.TheFileOfLlamaArgLogFileIsOpenedOnlyByALoadThatSucceeds (a model logging into the file of
+Guard: CApiLogFile.TheFileOfLlamaArgLogFileIsOpenedAfterTheParseAndSharedByItsHolders (a model logging into the file of
 the variable, then a load refused for its argv: the file was emptied and closed, the model's lines went
 nowhere; a second load with the variable and one whose --log-file replaces it do not empty it; freeing the
 second, a load that fails after its parse and a router that fails while it is created leave the file to the first,

@@ -1690,8 +1690,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   options act on the process-wide log while the argv is read, so a load, server start or attach refused for another
   parameter -- or one that failed after the parse: a missing model file, a server whose port is taken, a router that
   fails while it is created -- left every later line of the process disabled (`--log-disable`), JSONL
-  (`--log-jsonl`), at another verbosity, or with the prefix and timestamps a load turns on. Only what is still as
-  the failed start left it is put back, so what another load or `setLogger` changed meanwhile stays. And
+  (`--log-jsonl`), at another verbosity, or with the prefix and timestamps a load turns on. Only the parts the failed
+  start set last are put back: what another load set after it, even the same value, or `setLogger` changed stays,
+  and a part a later load set goes back with that load if it fails too. And
   `--log-colors` turned a log that `--log-disable` had paused back on; it no longer does. A load that succeeds still
   sets the threshold, to 3 without `-lv`. The log file is the next entry's.
 - **`LLAMA_ARG_LOG_FILE` no longer empties or closes the log of another model** (`patches/0109`): llama.cpp's
@@ -1701,7 +1702,8 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   accepted the rest, the argv's `--log-file` first, a file the log writes already kept open, and a file that cannot
   be opened refuses the load by its name. Every load naming a log file holds it and the last one to go closes it,
   so a load or server start that fails after its parse (a missing model, a taken port) leaves the file open for the
-  models still writing it.
+  models still writing it; one that named another file, or none, and failed gives the old file back, reopened for
+  appending.
 - **`--help`, `--version`, `--list-devices`, `--cache-list` and `--completion-bash` in an argv no longer end the JVM**: llama.cpp's
   parse prints and calls `exit(0)` for them, so one of them in the raw argv of `jllama_model_load`,
   `FfmLlamaModel.load(String[])` or a `NativeServer` (classic or attached) ended the host with status 0. The load and
@@ -2212,7 +2214,7 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   took the variable for unset and dropped the option, so the model that had opened the file still owned
   it, and a later load naming the same file found it open, kept it closed and logged nothing into it.
   Both are a load without a log file now, owning that, and `--log-file ""` closes the file as llama.cpp
-  does (`CApiLogFile.AnEmptyLogFileNameClosesTheFileAndTakesItsOwnershipOver`, red before; the variable's
+  does (`CApiLogFile.AnEmptyLogFileNameClosesTheFileForEveryHolder`, red before; the variable's
   half on POSIX only, since Windows' C runtime removes a variable set to an empty value).
 - **The loader takes a process for a musl one only when it maps musl's C library** (TODO Ld13).
   `OSInfo.isMusl` looked for "musl" anywhere in the paths of the mapped files, so an application under
