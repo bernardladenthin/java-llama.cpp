@@ -1702,7 +1702,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   read only with `AIP_MODE=PREDICTION`, and the model goes on. An exception that escapes llama-server on its thread
   ends the server with exit code 1 and is logged; before the server listens, the start fails naming it. A route the
   HTTP library cannot compile (`/predict(`) also left an attached server's `/props` handler over the parameters of
-  the failed start behind, which the next attach to the model served.
+  the failed start behind, which the next attach to the model served; such a route is named with its variable
+  (`AIP_PREDICT_ROUTE` or `AIP_HEALTH_ROUTE`) now. A router started with `--models-memory-margin` whose start failed
+  this way left the measurement workers it had spawned running; it stops them before it returns.
 - **Fine-tuning trains the latent of a multi-head latent attention** (`patches/0103`): llama.cpp's attention over the
   K-only cache (DeepSeek-V2/V3, Kimi K2, GLM 4.7 Flash) read the latent from the cache in training too, through which
   no gradient flows, so a run never trained the latent's projection (`attn_kv_a_mqa`) and its norm while everything

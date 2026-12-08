@@ -112,7 +112,7 @@ match a binary to this page.
 | 0102 | [`0102-ggml-rpc-a-device-count-of-a-server-that-went-away-is-0.patch`](#0102-ggml-rpc-a-device-count-of-a-server-that-went-away-is-0patch) | ggml-rpc: a device count of a server that went away is 0, not the end of the process | 1 | 7 |
 | 0103 | [`0103-llama-fine-tuning-trains-the-latent-of-a-latent-attention.patch`](#0103-llama-fine-tuning-trains-the-latent-of-a-latent-attentionpatch) | llama: fine-tuning trains the latent of a latent attention | 1 | 3 |
 | 0104 | [`0104-common-a-config-file-asks-for-no-command-line-request.patch`](#0104-common-a-config-file-asks-for-no-command-line-requestpatch) | common: a config file asks for no request of a command line | 1 | 2 |
-| 0105 | [`0105-server-a-taken-prediction-route-fails-the-start.patch`](#0105-server-a-taken-prediction-route-fails-the-startpatch) | server: a taken prediction route fails the start and not the process | 2 | 4 |
+| 0105 | [`0105-server-a-taken-prediction-route-fails-the-start.patch`](#0105-server-a-taken-prediction-route-fails-the-startpatch) | server: a taken prediction route fails the start and not the process | 2 | 8 |
 | 0106 | [`0106-server-runtime-tuning-is-applied-by-the-loop.patch`](#0106-server-runtime-tuning-is-applied-by-the-looppatch) | server: runtime tuning is applied by the loop | 2 | 6 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
@@ -3811,24 +3811,30 @@ the JVM of an embedded server, at the start of a classic or an attached NativeSe
 variable the host may not know about. And gcp_params read AIP_HTTP_PORT with std::stoi at every server start,
 whatever AIP_MODE said, so a value that is no number threw on the server's thread (std::terminate).
 
-register_gcp_compat throws std::runtime_error naming the route instead; the port is read only with
-AIP_MODE=PREDICTION, and a value that is no port (0 to 65535) throws by name. An exception that leaves the
-router, the instance or the attach is the start's failure (the engine's run_catching names it). The attach gives
-the caller's routes their /props handler back (patches/0084) and stops the stream session GC on that way too: the
-wrapper it installs reads the attach's parameters, which a failed start frees, and a route the HTTP library
-cannot compile (AIP_PREDICT_ROUTE=/predict(, std::regex_error) threw past the restore before.
+register_gcp_compat throws std::runtime_error naming the route instead; a route cpp-httplib cannot compile as a
+regular expression (AIP_PREDICT_ROUTE=/predict(, AIP_HEALTH_ROUTE=/health() is named with its variable instead
+of std::regex_error's bare text; the port is read only with AIP_MODE=PREDICTION, and a value that is no port (0 to
+65535) throws by name. An exception that leaves the router, the instance or the attach is the start's failure (the
+engine's run_catching names it). The attach gives the caller's routes their /props handler back (patches/0084)
+and stops the stream session GC on that way too: the wrapper it installs reads the attach's parameters, which a
+failed start frees, and a route the HTTP library cannot compile threw past the restore before. The router stops
+the children its models manager started when it ends before its clean-up exists (a guard after the manager,
+dismissed once clean_up is defined): the measurement workers of --models-memory-margin outlived such a start.
 
-Guard: CApiServer.APredictionRouteThatIsTakenFailsTheServerStart (a death-test child: without AIP_MODE an
+Guards: CApiServer.APredictionRouteThatIsTakenFailsTheServerStart (a death-test child: without AIP_MODE an
 AIP_HTTP_PORT that is no number is not read and every start starts; with AIP_MODE=PREDICTION a taken route, a
 route the library cannot compile and a port that is no number each fail the attached, router and instance starts
 by name and the model answers; with a free route every start starts and the attached server's /props carries the
 model's settings, not a failed attach's -- the child ended with exit code 1 at the first start before, and an
 earlier form of this patch, which returned false instead of throwing, left the /props wrapper of the failed
-attach behind).
+attach behind) and CApiServer.AFailedRouterStartLeavesNoMeasureWorkerBehind (POSIX, a death-test child: a router
+with --models-memory-margin over a models directory and a taken or uncompilable prediction route fails by name and
+leaves no child process; waitpid found the measurement worker before).
 
 Drop-check on every bump: read register_gcp_compat and gcp_params in tools/server/server-http.cpp -- once a
 conflict no longer calls exit() and AIP_HTTP_PORT is read only in the mode without throwing past the role
-function, drop the patch (keep the attach's restore of /props if the route table can still throw).
+function, drop the patch (keep the attach's restore of /props and the router's guard if the route table can still
+throw).
 ```
 
 ## 0106-server-runtime-tuning-is-applied-by-the-loop.patch

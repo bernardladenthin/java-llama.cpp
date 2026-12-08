@@ -789,9 +789,10 @@ item leaves this section once the round is committed. Duplicates across agents p
   contract -- divided out before quantizing, multiplied back after, so the product is unchanged -- with a
   scale of 4 and per-expert scales; a backend that reads it (CUDA's FP8 path) runs in no job here.
 
-- **A smaller finding of the patch review of 2026-11-19, not fixed:** the engine sets the slot-prompt
-  similarity (`patches/0003`'s accessor) from the caller's thread, which the accessor's comment rules
-  out -- a formal data race with the worker's slot selection over one float, benign in practice. (The
+- **Done 2026-12-08 (`patches/0106`): a smaller finding of the patch review of 2026-11-19:** the engine set the
+  slot-prompt similarity (`patches/0003`'s accessor) and the thread counts from the caller's thread, which the
+  accessor's comment rules out -- a formal data race with the worker's slot selection and `llama_decode()`; the
+  inference thread applies them now (`EngineTuning.ConfigureIsAppliedByTheInferenceThread`). (The
   other two of that review are fixed: `LLAMA_APP_CMD`'s subcommand goes with the replaced path since
   2026-12-06, `patches/0008`, TODO DC7; `--log-prompts-dir` opens its files by their UTF-8 names since
   2026-12-07, `patches/0039`, TODO DC8.)

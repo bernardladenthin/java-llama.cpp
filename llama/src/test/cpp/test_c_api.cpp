@@ -13071,8 +13071,11 @@ void a_prediction_route_that_is_taken_fails_the_server_start() {
     set_variable("AIP_PREDICT_ROUTE", "/health");
     every_start_fails("AIP_PREDICT_ROUTE=/health conflicts with an existing llama-server route");
     set_variable("AIP_PREDICT_ROUTE", "/predict(");
-    every_start_fails("the server could not start: "); // std::regex_error's text differs by standard library
+    every_start_fails("AIP_PREDICT_ROUTE=/predict( is no route the HTTP server can register");
     set_variable("AIP_PREDICT_ROUTE", "/predict");
+    set_variable("AIP_HEALTH_ROUTE", "/health(");
+    every_start_fails("AIP_HEALTH_ROUTE=/health( is no route the HTTP server can register");
+    set_variable("AIP_HEALTH_ROUTE", "");
     set_variable("AIP_HTTP_PORT", "no-port");
     every_start_fails("AIP_HTTP_PORT='no-port' is no port number");
     set_variable("AIP_HTTP_PORT", "0");
@@ -29566,6 +29569,54 @@ TEST(CApiServer, ARouterDownloadsAModelWithAWorkerOverTheCApiAndServesIt) {
     // Face API for one repository of the tiny model; the router finds the model in its cache afterwards,
     // loads it and answers a chat request through it, and DELETE /models removes the file again.
     in_a_process_of_its_own(&router_downloads_a_model_with_a_worker_over_the_c_api);
+}
+
+// The body of the test below, in a process of its own: its environment says AIP_MODE=PREDICTION, and the check is
+// that this process has no child left.
+static void a_failed_router_start_leaves_no_measure_worker_behind() {
+    const std::string tiny = write_tiny_llama_gguf("jllama-c-api-router-measure");
+    ASSERT_FALSE(tiny.empty());
+    const std::filesystem::path models =
+        jllama_test::test_temp_directory() / ("jllama-router-measure-" + std::to_string(std::random_device{}()));
+    ASSERT_TRUE(std::filesystem::create_directories(models));
+    std::filesystem::copy_file(tiny, models / "tiny.gguf");
+    const char *worker[] = {JLLAMA_SERVER_MAIN};
+    ASSERT_EQ(jllama_server_set_worker_argv(1, worker), JLLAMA_STATUS_OK) << jllama_last_error();
+    set_variable("AIP_MODE", "PREDICTION");
+    set_variable("AIP_HTTP_PORT", "0");
+    const std::string models_dir = models.string();
+    for (const char *route : {"/health", "/predict("}) {
+        SCOPED_TRACE(route);
+        set_variable("AIP_PREDICT_ROUTE", route);
+        // a memory margin makes the router measure every model it knows, in a worker it starts while it is created
+        const char *argv[] = {"jllama", "--models-dir", models_dir.c_str(), "--models-memory-margin",
+                              "1",      "--host",       "127.0.0.1",        "--port",
+                              "0"};
+        jllama_server *server = nullptr;
+        EXPECT_EQ(jllama_server_start(9, argv, &server), JLLAMA_STATUS_ERROR);
+        EXPECT_NE(std::string(jllama_last_error()).find(std::string("AIP_PREDICT_ROUTE=") + route), std::string::npos)
+            << jllama_last_error();
+        if (server != nullptr) {
+            jllama_server_stop(server);
+        }
+        // the failed start stopped and reaped the measure worker: this process has no child
+        errno = 0;
+        const pid_t left = waitpid(-1, nullptr, WNOHANG);
+        EXPECT_EQ(left, -1) << "a child of the failed router start is left behind (waitpid answered " << left << ")";
+        EXPECT_EQ(errno, ECHILD);
+    }
+    jllama_server_set_worker_argv(0, nullptr);
+    std::error_code ignored;
+    std::filesystem::remove_all(models, ignored);
+    std::filesystem::remove(tiny, ignored);
+}
+
+TEST(CApiServer, AFailedRouterStartLeavesNoMeasureWorkerBehind) {
+    // A router with a memory margin measures the models it knows in a worker it starts while it is created, before
+    // it registers its routes. A Vertex AI route that fails the start (patches/0105) skipped the router's clean-up,
+    // which stops that worker: the worker outlived the failed start, unwatched, and stayed a child of the host --
+    // before 0105 exit(1) took the process with it. Red before: waitpid found the worker.
+    in_a_process_of_its_own(&a_failed_router_start_leaves_no_measure_worker_behind);
 }
 #endif
 #endif // JLLAMA_HAS_NATIVE_SERVER
