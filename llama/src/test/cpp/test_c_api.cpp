@@ -4884,9 +4884,31 @@ struct sweep_case {
 std::string sweep_case_name(const ::testing::TestParamInfo<sweep_case> &info) { return info.param.name; }
 void PrintTo(const sweep_case &c, std::ostream *os) { *os << c.name; }
 
+// A sweep loads a model some hundred times, and every load logs a few thousand lines (a vocabulary of 168059
+// tokens one per control token). The Windows x86-64 runner took a test's output at a few thousand lines a second:
+// YuE2's ordinary test, 4.4 MB of log, took 37 s there and 1 s on Linux, tiny-voca's sweep, 20 MB, 513 s, and the
+// sweeps of MiniMax Music 3 and YuE2 ran past ctest's 1800 s (run 47939087389). While a sweep runs, only the
+// errors are written; the callback is cleared, and the console logging back, when the sweep ends.
+class sweep_logs_errors_only {
+  public:
+    sweep_logs_errors_only() {
+        jllama_set_log_callback(
+            [](int level, const char *text, void *) {
+                if (level == GGML_LOG_LEVEL_ERROR) {
+                    std::fputs(text, stderr);
+                }
+            },
+            nullptr);
+    }
+    ~sweep_logs_errors_only() { jllama_set_log_callback(nullptr, nullptr); }
+    sweep_logs_errors_only(const sweep_logs_errors_only &) = delete;
+    sweep_logs_errors_only &operator=(const sweep_logs_errors_only &) = delete;
+};
+
 class CApiEveryTensor : public ::testing::TestWithParam<sweep_case> {};
 
 TEST_P(CApiEveryTensor, ChangesTheAnswerWhenItChanges) {
+    const sweep_logs_errors_only quiet;
     const std::string param = GetParam().name;
     // TODO GN1, the other tensors and architectures: a tensor llama.cpp loads and a graph never reads -- a norm
     // weight of ones, a bias of zeros, a weight the generator wrote but the graph replaced with another -- is
@@ -5054,6 +5076,7 @@ std::vector<generated_projector> generated_projectors() {
 class CApiEveryProjectorTensor : public ::testing::TestWithParam<sweep_case> {};
 
 TEST_P(CApiEveryProjectorTensor, ChangesTheAnswerToItsMediaWhenItChanges) {
+    const sweep_logs_errors_only quiet;
     const std::string param = GetParam().name;
     // The projector half of CApiEveryTensor: every tensor of a generated projector (mtmd's clip graphs, which may
     // load a tensor and never read it as llama.cpp's text graphs may) is perturbed on its own, as perturb_tensor
@@ -30662,6 +30685,7 @@ std::vector<generated_speech_pipeline> generated_speech_pipelines() {
 class CApiEverySpeechTensor : public ::testing::TestWithParam<sweep_case> {};
 
 TEST_P(CApiEverySpeechTensor, ChangesTheAudioWhenItChanges) {
+    const sweep_logs_errors_only quiet;
     const std::string param = GetParam().name;
     // The speech half of CApiEveryTensor: every tensor of a generated speech projector -- codebook heads, codecs,
     // vocoders, flow and depth decoders -- is perturbed on its own, as perturb_tensor does, and the WAV of one seeded
@@ -30699,11 +30723,9 @@ TEST_P(CApiEverySpeechTensor, ChangesTheAudioWhenItChanges) {
     }
     const auto audio = [&](const std::string &projector) {
         jllama_tts_model *tts = nullptr;
-        // one thread: a sweep synthesizes once per tensor, and with two threads the Windows x86-64 runners took 20
-        // to 100 times as long as the Windows arm64 ones (Pocket TTS 40 s against 1.8 s, tiny-voca 528 s against
-        // 4.6 s, MiniMax Music 3 and YuE2 past ctest's 1800 s against 69 s and 74 s; an AVX2 build, run
-        // 47910034581) -- presumably the barriers of the thread pool on a busy runner, as a graph this small is
-        // nothing but barriers; one thread has none
+        // one thread: a graph this small is little but the barriers of a thread pool. Not what made the Windows
+        // x86-64 runner 20 to 300 times slower than the others (run 47910034581, and with one thread run
+        // 47939087389 alike): that was the log, see sweep_logs_errors_only
         if (jllama_tts_load(backbone.c_str(), projector.c_str(), 0, 1, &tts) != JLLAMA_STATUS_OK) {
             return std::string("refused at load: ") + jllama_last_error();
         }
