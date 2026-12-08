@@ -16154,9 +16154,11 @@ TEST_P(CApiFishCodec, AnUntaggedTextIsSpeakerZero) {
     EXPECT_NE(untagged, other);
 }
 
-TEST_P(CApiFishCodec, TheCodecDecodesSixtyFourFramesAtATimeAndKeepsItsState) {
-    // the decoder takes at most 64 frames a graph and is causal with a state between the pieces: the first 64
-    // frames of a 70-frame synthesis are bitwise those of a 64-frame one (the generation is the same up to there)
+TEST_P(CApiFishCodec, TheCodecDecodesSixtyFourFramesAtATime) {
+    // the decoder takes at most 64 frames a graph and is causal: the first 64 frames of a 70-frame synthesis are
+    // bitwise those of a 64-frame one (the generation is the same up to there), and the frames after the boundary
+    // are spoken. Whether the second piece starts from the first one's state is not seen here (TODO.md, "The Fish
+    // DAC's state between its 64-frame pieces is untested")
     FishPair pair(GetParam());
     ASSERT_NE(pair.tts, nullptr);
     std::vector<unsigned char> short_wav, long_wav;

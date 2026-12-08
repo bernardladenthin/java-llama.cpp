@@ -1382,6 +1382,13 @@ CLAUDE.md, "Linux s390x".
   (LFM3-Omni's soundtrack through `jllama_video_decoder.read_audio`, the LFM3 and Qwen3-VL video
   templates; needs their vision towers). The PIT gate leaves
   the `server` package and the `json` stream parsers out (`llama/pom.xml`).
+- **The Fish DAC's state between its 64-frame pieces is untested** (the review of 2026-12-08, finding 10):
+  `CApiFishCodec.TheCodecDecodesSixtyFourFramesAtATime` holds that the first 64 frames of a 70-frame synthesis
+  are those of a 64-frame one and that the generation goes on after the boundary; a decoder that started the
+  second piece from a fresh state (`list_c2w_state_slots`, `tools/mtmd/models/drama3-gen.cpp`) passes both. A
+  guard needs the codes decoded twice -- as the pipeline does, and with the state slots zeroed before the second
+  piece -- through `mtmd_helper::gen_audio` directly, as `CApiVoxCpm2Clone` drives its pipeline, and the frames
+  after the boundary must differ between the two and the stateful ones equal what the C API returns.
 
 ## Open — cross-cutting (slice for this repo)
 
