@@ -694,8 +694,8 @@ Two workflows outside the pipeline were red on this branch, neither a required c
   and `llama-ffm`'s `toolchain-jdk22` profile finds no JDK 22 toolchain. The repository's own `dependency-submission.yml`
   (bernardladenthin/actions) is green. Either turn the automatic submission off in the repository settings (Code
   security, Dependency graph) or keep the profile from failing without a toolchain.
-- [ ] **"Claude Code Review"** ends with `is_error: true` on every push of this branch since 0691abf (14 s, no
-  permission denial): most likely the size of PR #642. Read the action's output when it reviews a small pull request.
+- [ ] **"Claude Code Review"** ends with `is_error: true` (after 14 s, no permission denial) on most pushes of this
+  branch since 2026-12-12 (af2018d, 0691abf to 212a8d3; d20aca7 passed): most likely the size of PR #642. Read the action's output when it reviews a small pull request.
 
 ## Open — jllama-specific
 
