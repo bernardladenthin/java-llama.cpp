@@ -1712,9 +1712,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   the new file; and the open file under another name -- a hard link, `/dev/stdout`, a FIFO -- is the same file, no
   longer emptied as a new one. The file is recognised by its identity also in the record of a pending load's
   takeover, which keeps the file pinned (POSIX), so no new file gets its identity once it was deleted: a load naming a
-  rotated file by a name it still has appends to it, and a failed takeover gives back the file itself under whatever
-  name it has now, instead of creating a new file at the path it was opened under (by that path only once the file
-  was deleted). A FIFO as the log file no longer holds the process: the check that the file can be opened closed it
+  rotated file by a name it still has appends to it, and a failed takeover gives back the file itself -- by its path
+  while that names it, else under whatever name it has now, instead of creating a new file at the path it was opened
+  under (by that path only once the file was deleted, also when an NFS client keeps it under a hidden `.nfs` name). A FIFO as the log file no longer holds the process: the check that the file can be opened closed it
   again, which ended a reader that stops at the FIFO's end (`cat`), and the log's own open then waited for a reader
   for ever under the lock every load waits for; the check keeps the file open until the log has opened it, a FIFO
   nobody reads is refused by name, and a FIFO whose reader ended while another load took the log over is given back

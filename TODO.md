@@ -620,6 +620,28 @@ refuted.
   reader leaves between the probe and that open. Kept as a known limit of LF23 (the window is the time between two
   `open` calls under the lock; the probe cannot hand its descriptor to common_log).
 
+Round 7 reviewed the pins (ef7e6fd: a descriptor-and-platform finder and a semantics finder, every finding checked by
+two verifiers): seven confirmed (four problems), all fixed with a test red against ef7e6fd's behaviour; four refuted
+(an F_GETPATH name opened with O_CREAT; the lease test's timing, the inode test on a file system that does not reuse
+inodes, a long temp path for the socket test -- each green or skipped there, not wrong).
+
+- [x] **LF35** (round 7, two findings) regression of ef7e6fd: a give-back reopened every pinned file through
+  `/proc/self/fd`, which a chroot or a sandbox without `/proc`, or a host whose main thread ended, cannot open; the log
+  went back without a file and the next start naming the file emptied it. Fixed: the record's path is reopened while it
+  names the pinned file, `/proc` (or `F_GETPATH`) only for a file that left its path, and the path last.
+  `AGiveBackReopensTheRecordsPathWhileItNamesTheFileWithoutProc` (seam `set_proc_self_fd_for_testing`; red only with the
+  preference and the fallback both undone).
+- [x] **LF36** (round 7, two findings, not measured on NFS) the pin turned a record's file deleted on NFS into a silly
+  rename (`.nfsXXXX`, link count 1), and the give-back reopened the hidden file, which the client removes with the last
+  descriptor. Fixed: a file under such a name counts as deleted and is given back by the record's path.
+  `AFileAnNfsClientRenamedOnDeleteIsGivenBackByItsPath` (the rename played locally). Open: the pin keeps such a file,
+  and so its directory, busy while the takeover is pending (`rm -rf` of the log directory fails meanwhile).
+- [x] **LF37** (round 7, two findings) the give-back of a `--log-file ""` record warned that the log file '' could not
+  be opened. Fixed: no file is given back without a probe. `GivingBackNoFileWarnsOfNothing`.
+- [x] **LF38** (round 7) regression of ef7e6fd: the join's rewrite of the recorded path (0691abf) decided, with the path
+  half of `same_recorded_file`, which path the holders follow -- a name they never named. Fixed: the rewrite only
+  without a pin. `HoldersFollowThePathTheyNamedNotAJoinersName` (both cases).
+
 ## Open — jllama-specific
 
 ### Deferred API features from the b11800–b11827 range

@@ -281,6 +281,13 @@ void set_cpu_moe_batched(bool batched);
 void set_worker_start_hook_for_testing(void (*hook)());
 
 /**
+ * Test seam: the directory a give-back reopens a pinned log file through on Linux ("/proc/self/fd/", the default
+ * with nullptr) -- a directory that does not exist plays a process without /proc. Not exported; only the C++ tests
+ * set it.
+ */
+void set_proc_self_fd_for_testing(const char *prefix);
+
+/**
  * Test seam: called by a stream request after its task is posted and before its reader is kept, the
  * window in which an interrupt used to leave the reader of a stream nobody would receive. nullptr (the
  * default) for none. Not exported; only the C++ tests set it.
