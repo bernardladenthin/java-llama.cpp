@@ -31326,35 +31326,44 @@ struct hang_watchdog {
     hang_watchdog &operator=(const hang_watchdog &) = delete;
 };
 
-// A reader of a FIFO that stops at its end, as cat does: open (here without blocking, so that it reads before any
-// writer came, which a FIFO counts as a reader), then everything until the last writer closed it.
+// A reader of a FIFO that stops at its end, as cat does: its blocking open waits for the first writer, and it reads
+// until every writer has closed the FIFO. A descriptor opened without blocking makes it a reader at once (a FIFO
+// counts one there), so that a writer opening the FIFO without blocking before the thread is in its open finds one;
+// it is closed once the blocking open returned. The end is read, never polled: macOS's poll() reports a FIFO readable
+// only while it holds bytes, not at its end (XNU, filt_vnode_common), and the reader waited there for ever (run
+// 49096171215).
 struct fifo_reader {
     std::atomic<bool> ended{false};
+    std::atomic<bool> opened{false};
     std::atomic<std::size_t> bytes{0};
+    std::filesystem::path path;
     std::thread thread;
-    explicit fifo_reader(const std::filesystem::path &fifo) {
-        const int fd = ::open(fifo.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-        EXPECT_GE(fd, 0) << std::strerror(errno);
-        thread = std::thread([this, fd]() {
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-            while (fd >= 0 && std::chrono::steady_clock::now() < deadline) {
-                pollfd p{fd, POLLIN, 0};
-                if (::poll(&p, 1, 100) <= 0) {
-                    continue;
-                }
-                char buffer[4096];
-                const ssize_t n = ::read(fd, buffer, sizeof(buffer));
-                if (n > 0) {
-                    bytes += static_cast<std::size_t>(n);
-                } else if (n == 0) {
-                    break; // every writer is gone: the end of the FIFO
-                }
+    explicit fifo_reader(const std::filesystem::path &fifo) : path(fifo) {
+        const int early = ::open(fifo.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        EXPECT_GE(early, 0) << std::strerror(errno);
+        thread = std::thread([this, early]() {
+            const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC); // returns once a writer has opened it
+            opened.store(true);
+            if (early >= 0) {
+                ::close(early);
             }
             if (fd >= 0) {
+                char buffer[4096];
+                for (;;) {
+                    const ssize_t n = ::read(fd, buffer, sizeof(buffer));
+                    if (n > 0) {
+                        bytes += static_cast<std::size_t>(n);
+                    } else if (n == 0 || errno != EINTR) {
+                        break; // every writer is gone: the end of the FIFO
+                    }
+                }
                 ::close(fd);
             }
             ended.store(true);
         });
+        // in its blocking open by then: a writer that opened and closed the FIFO before it was there would not end it,
+        // as it ends cat, and a check of that would pass
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
     // true when the reader saw the end of the FIFO within `seconds`
     bool wait_ended(int seconds) {
@@ -31365,6 +31374,13 @@ struct fifo_reader {
         return ended.load();
     }
     ~fifo_reader() {
+        // a reader no writer came to: a writer of its own lets its open return, and it reads the end at once
+        if (!opened.load()) {
+            const int writer = ::open(path.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+            if (writer >= 0) {
+                ::close(writer);
+            }
+        }
         if (thread.joinable()) {
             thread.join();
         }

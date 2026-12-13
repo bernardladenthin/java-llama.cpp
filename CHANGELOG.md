@@ -1718,7 +1718,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   again, which ended a reader that stops at the FIFO's end (`cat`), and the log's own open then waited for a reader
   for ever under the lock every load waits for; the check keeps the file open until the log has opened it, a FIFO
   nobody reads is refused by name, and a FIFO whose reader ended while another load took the log over is given back
-  without a file (a later load naming it opens it again). The check waits for the lease of a regular file to be
+  without a file (a later load naming it opens it again); a give-back creates a file at a path only where a regular
+  file was, so a FIFO renamed while a takeover was pending (on macOS, where it cannot be found under its new name) is
+  not replaced by a regular file. The check waits for the lease of a regular file to be
   broken (an NFS delegation), as before, and names the system's reason when it refuses a file. Naming the log file that is already open turns the log on as opening it does
   (llama.cpp's `--log-file` resumes the log), so a failed load's `--log-disable` no longer stays after a load that
   joined its file succeeded, and a failed load that opened the file no longer pauses the log of a load that joined

@@ -677,6 +677,16 @@ need `std::bad_alloc` or a failed `std::thread` in a teardown, and main left a f
   `make_shared` throws. Hardening: take the descriptor into RAII before `make_shared`, and allocate the holder's
   `g_log_file_named` entry before the open.
 
+CI run 49096171215 (on 212a8d3), the three macOS jobs:
+
+- [x] **LF45** the two FIFO tests hung on macOS: their reader waited for the FIFO's end in `poll()`, which macOS reports
+  for a FIFO only while it holds bytes (XNU, `filt_vnode_common`), never at its end. The reader opens and reads as `cat`
+  does now (a blocking open, reads until EOF). Behind it a defect of the engine on macOS, where only regular files are
+  pinned: a renamed FIFO is found by no name, and the give-back created a regular file at its old path. Fixed: a file
+  is created at a record's path only where a regular file was. Checked in a build without `O_PATH` (the macOS branch
+  of the pin): `ARenamedFifoWhoseReaderEndedIsGivenBackAsNoFile` red without the rule, every `CApiLogFile` test green
+  with it; `AFifoAsTheLogFileNeverHoldsTheProcess` with the new reader still red when the probe closes the file at once.
+
 ## Open — jllama-specific
 
 ### Deferred API features from the b11800–b11827 range
