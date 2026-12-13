@@ -51,7 +51,10 @@
 #include <set>
 #include <optional>
 #ifndef _WIN32
+#include <cerrno>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 #include <thread>
 
@@ -699,11 +702,12 @@ std::string g_log_file_path;
 // The file the log writes as the file system named it when it was opened (device and inode; POSIX only): a log
 // rotation renames or removes the open file, and its path then names another file or none -- compared by path, a
 // start naming it joined the rotated file, and the new file at the path stayed empty (the review of 264d9c88).
-std::optional<std::pair<unsigned long long, unsigned long long>> g_log_file_identity;
+using log_file_id = std::optional<std::pair<unsigned long long, unsigned long long>>;
+log_file_id g_log_file_identity;
 
 // The identity of the file at `path` now; none on Windows (an open file cannot be renamed or removed there, the path
 // names it) and when nothing is at the path.
-std::optional<std::pair<unsigned long long, unsigned long long>> log_file_identity(const std::string &path) {
+log_file_id log_file_identity(const std::string &path) {
 #ifdef _WIN32
     (void)path;
     return std::nullopt;
@@ -731,6 +735,23 @@ bool same_log_file(const std::string &a, const std::string &b) {
     }
 #endif
     return jllama::same_file(a, b);
+}
+
+// Whether two files the log wrote or writes -- each a path and the identity the file had when the log opened it --
+// are the same: by those identities where both are known (POSIX), since a rotation renames or removes a file and its
+// path then names another one or none, which compared by path made a record of the file "another file" and a start
+// naming it by a name it still has empty it (the review of 2ced1d2f, LF24); by the paths otherwise.
+bool same_recorded_file(const std::string &path_a, const log_file_id &id_a, const std::string &path_b,
+                        const log_file_id &id_b) {
+    if (path_a.empty() || path_b.empty()) {
+        return false;
+    }
+#ifndef _WIN32
+    if (id_a.has_value() && id_b.has_value()) {
+        return *id_a == *id_b;
+    }
+#endif
+    return same_log_file(path_a, path_b);
 }
 
 // Whether `path` names the file the log writes (caller holds g_common_log_mutex): on POSIX the file at the path must
@@ -1086,6 +1107,7 @@ unsigned log_parts_named(const std::vector<std::string> &argv) {
 // its takeover stand, and with it every one before it.
 struct taken_log_file {
     std::string path;
+    log_file_id identity; // what the file was when the log opened it (same_recorded_file)
     std::set<std::uint64_t> holders;
     // holders of this file whose own record a takeover that succeeded dropped while the start holding this one was
     // pending: they hold the file again when such a start succeeds (and lose it when every one of them failed)
@@ -1138,14 +1160,25 @@ std::uint64_t open_log_file_locked(const std::optional<std::string> &option, boo
         if (is_current_log_file(path)) {
             // the file the log writes already: kept open, not emptied, one holder more
             g_log_file_holders.insert(holder);
+#ifndef _WIN32
+            if (log_file_identity(g_log_file_path) != g_log_file_identity) {
+                // its recorded path names it no more (a rotation renamed or removed it): the name this start used
+                // does, and a give-back reopens the file by it -- by the dead path, it created a new file there (the
+                // review of 2ced1d2f, LF24)
+                g_log_file_path = path;
+            }
+#endif
             common_log_resume(log);
         } else {
-            const bool replaced = !path.empty() && std::any_of(g_log_files_taken.begin(), g_log_files_taken.end(),
-                                                               [&path](const taken_log_file &taken) {
-                                                                   return same_log_file(path, taken.path);
-                                                               });
+            const log_file_id named = log_file_identity(path);
+            const bool replaced =
+                !path.empty() && std::any_of(g_log_files_taken.begin(), g_log_files_taken.end(),
+                                             [&path, &named](const taken_log_file &taken) {
+                                                 return same_recorded_file(path, named, taken.path, taken.identity);
+                                             });
             if (!g_log_file_holders.empty()) {
-                g_log_files_taken.push_back({g_log_file_path, g_log_file_holders, g_log_file_deferred});
+                g_log_files_taken.push_back(
+                    {g_log_file_path, g_log_file_identity, g_log_file_holders, g_log_file_deferred});
             }
             g_log_file_holders = {holder};
             g_log_file_deferred.clear();
@@ -1200,6 +1233,9 @@ void confirm_log_file(std::uint64_t holder) noexcept {
         const auto path_of = [current](size_t at) -> const std::string & {
             return at == current ? g_log_file_path : g_log_files_taken[at].path;
         };
+        const auto identity_of = [current](size_t at) -> const log_file_id & {
+            return at == current ? g_log_file_identity : g_log_files_taken[at].identity;
+        };
         const auto holders_of = [current](size_t at) -> std::set<std::uint64_t> & {
             return at == current ? g_log_file_holders : g_log_files_taken[at].holders;
         };
@@ -1212,13 +1248,13 @@ void confirm_log_file(std::uint64_t holder) noexcept {
         deferred.clear();
         for (size_t below = 0; below < level; below++) {
             const taken_log_file &taken = g_log_files_taken[below];
-            if (same_log_file(path_of(level), taken.path)) {
+            if (same_recorded_file(path_of(level), identity_of(level), taken.path, taken.identity)) {
                 holders.insert(taken.holders.begin(), taken.holders.end());
                 holders.insert(taken.deferred.begin(), taken.deferred.end());
                 continue;
             }
             for (size_t above = level + 1; above <= current; above++) {
-                if (same_log_file(path_of(above), taken.path)) {
+                if (same_recorded_file(path_of(above), identity_of(above), taken.path, taken.identity)) {
                     deferred_of(above).insert(taken.holders.begin(), taken.holders.end());
                     deferred_of(above).insert(taken.deferred.begin(), taken.deferred.end());
                 }
@@ -1230,20 +1266,65 @@ void confirm_log_file(std::uint64_t holder) noexcept {
     }
 }
 
-// Why the log file `path` asks for cannot be used, empty when it can (or none is asked for). common_log
-// opens it without a word when that fails, and the model ran without the log asked for (TODO Lg3). The
-// file the log writes already needs no second open. Caller holds g_common_log_mutex.
-std::string log_file_refusal(const std::optional<std::string> &option) {
+// A log file opened before the log opens it, to know that it can be (common_log opens it without a word when that
+// fails, and the model ran without the log asked for, TODO Lg3), and held open until the log has: closed at once, it
+// ended a reader of a FIFO that stops at the FIFO's end (cat), and the log's own open then waited for a reader for
+// ever -- under g_common_log_mutex, which every load, server start and logger swap waits for (the review of 2ced1d2f,
+// LF23). On POSIX it opens without waiting, so a FIFO nobody reads is refused instead of waited for. One per start
+// (or give-back), declared before the open it guards. Caller holds g_common_log_mutex.
+class log_file_probe {
+  public:
+    log_file_probe() = default;
+    log_file_probe(const log_file_probe &) = delete;
+    log_file_probe &operator=(const log_file_probe &) = delete;
+    ~log_file_probe() {
+#ifdef _WIN32
+        if (file != nullptr) {
+            fclose(file);
+        }
+#else
+        if (fd >= 0) {
+            ::close(fd);
+        }
+#endif
+    }
+    // Opens `path` for appending (appends nothing; the log's open empties it unless it appends): why it cannot be
+    // used, empty when it can.
+    std::string open(const std::string &path) {
+#ifdef _WIN32
+        file = ggml_fopen(path.c_str(), "a");
+        if (file == nullptr) {
+            return "cannot open the log file '" + path + "' for writing";
+        }
+#else
+        fd = ::open(path.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK | O_CLOEXEC, 0666);
+        if (fd < 0) {
+            if (errno == ENXIO) {
+                return "the log file '" + path + "' is a FIFO no process reads: the log would wait for one for ever";
+            }
+            return "cannot open the log file '" + path + "' for writing";
+        }
+#endif
+        return std::string();
+    }
+
+  private:
+#ifdef _WIN32
+    FILE *file = nullptr;
+#else
+    int fd = -1;
+#endif
+};
+
+// Why the log file `option` asks for cannot be used, empty when it can (or none is asked for); `probe` holds it open
+// until the log has opened it. The file the log writes already needs no second open. Caller holds
+// g_common_log_mutex.
+std::string log_file_refusal(const std::optional<std::string> &option, log_file_probe &probe) {
     const std::string path = option.value_or(std::string());
     if (path.empty() || is_current_log_file(path)) {
         return std::string();
     }
-    FILE *probe = ggml_fopen(path.c_str(), "a"); // appends nothing: the open below empties it anyway
-    if (probe == nullptr) {
-        return "cannot open the log file '" + path + "' for writing";
-    }
-    fclose(probe);
-    return std::string();
+    return probe.open(path);
 }
 
 // Gives up the hold `owner` has on the log file; the last holder closes it -- or, when the file was a takeover by
@@ -1279,7 +1360,15 @@ void release_log_file(std::uint64_t owner) noexcept {
             g_log_file_deferred = taken.deferred;
             g_log_file_path = taken.path;
             const bool running = common_log_get_running(log);
-            open_log_file_path(log, taken.path, true);
+            log_file_probe probe;
+            if (probe.open(taken.path).empty()) {
+                open_log_file_path(log, taken.path, true);
+            } else {
+                // it cannot be reopened -- a FIFO whose reader ended when the takeover closed it, which the open
+                // waited for for ever (the review of 2ced1d2f, LF23): given back without a file, and a later start
+                // naming it opens it again
+                open_log_file_path(log, std::string(), false);
+            }
             if (!running) {
                 common_log_pause(log);
             }
@@ -1514,8 +1603,9 @@ std::uint64_t prepare_server_argv(std::vector<std::string> &argv, common_params 
         if (refusal.empty()) {
             refusal = draft_length_refusal(params, false);
         }
+        log_file_probe probe;
         if (refusal.empty()) {
-            refusal = log_file_refusal(path);
+            refusal = log_file_refusal(path, probe);
         }
         log_file.owner = open_log_file_locked(refusal.empty() ? path : std::nullopt,
                                               has_long_option(argv, "--log-disable"), log_scope);
@@ -1613,8 +1703,9 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
                 refusal = draft_length_refusal(params, true);
             }
         }
+        log_file_probe probe;
         if (refusal.empty()) {
-            refusal = log_file_refusal(log_file_path);
+            refusal = log_file_refusal(log_file_path, probe);
         }
         log_file.owner = open_log_file_locked(refusal.empty() ? log_file_path : std::nullopt,
                                               has_long_option(rpc_argv, "--log-disable"), log_scope);

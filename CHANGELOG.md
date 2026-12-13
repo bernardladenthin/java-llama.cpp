@@ -1710,7 +1710,14 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   holders hold it again when it succeeds, also when the pending load succeeded first. A log file that was rotated
   (renamed or removed while it is open) is no longer taken for the file at its path: a load naming the path opens
   the new file (and leaves the log there when it fails, since the rotated file cannot be reopened); and the open
-  file under another name -- a hard link, `/dev/stdout`, a FIFO -- is the same file, no longer emptied as a new one. Naming the log file that is already open turns the log on as opening it does
+  file under another name -- a hard link, `/dev/stdout`, a FIFO -- is the same file, no longer emptied as a new one;
+  the file is recognised by its identity also in the record of a pending load's takeover, so a load naming a rotated
+  file by a name it still has appends to it, and a failed takeover gives it back under that name instead of creating
+  a new file at the path it was opened under. A FIFO as the log file no longer holds the process: the check that the
+  file can be opened closed it again, which ended a reader that stops at the FIFO's end (`cat`), and the log's own
+  open then waited for a reader for ever under the lock every load waits for; the check keeps the file open until
+  the log has opened it, a FIFO nobody reads is refused by name, and a FIFO whose reader ended while another load
+  took the log over is given back without a file (a later load naming it opens it again). Naming the log file that is already open turns the log on as opening it does
   (llama.cpp's `--log-file` resumes the log), so a failed load's `--log-disable` no longer stays after a load that
   joined its file succeeded, and a failed load that opened the file no longer pauses the log of a load that joined
   it; `LLAMA_ARG_NO_LOG_JSONL`, `LLAMA_ARG_NO_LOG_PREFIX` and `LLAMA_ARG_NO_LOG_TIMESTAMPS` count like their

@@ -31295,6 +31295,296 @@ TEST(CApiLogFile, AFailedTakeoverWhoseFileAnotherLoadJoinedGivesTheFileBack) {
     std::filesystem::remove(b, ec);
     std::filesystem::remove(model, ec);
 }
+
+namespace {
+
+// Ends the process when a step of a death-test child hangs: a test that blocks for ever is a failure, not a CI
+// timeout. Disarmed when it goes out of scope.
+struct hang_watchdog {
+    std::atomic<bool> done{false};
+    std::thread thread;
+    hang_watchdog(int seconds, const char *what) {
+        thread = std::thread([this, seconds, what]() {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+            while (!done.load() && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            if (!done.load()) {
+                std::fprintf(stderr, "%s\n", what);
+                std::fflush(stderr);
+                std::_Exit(3);
+            }
+        });
+    }
+    ~hang_watchdog() {
+        done.store(true);
+        thread.join();
+    }
+    hang_watchdog(const hang_watchdog &) = delete;
+    hang_watchdog &operator=(const hang_watchdog &) = delete;
+};
+
+// A reader of a FIFO that stops at its end, as cat does: open (here without blocking, so that it reads before any
+// writer came, which a FIFO counts as a reader), then everything until the last writer closed it.
+struct fifo_reader {
+    std::atomic<bool> ended{false};
+    std::atomic<std::size_t> bytes{0};
+    std::thread thread;
+    explicit fifo_reader(const std::filesystem::path &fifo) {
+        const int fd = ::open(fifo.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        EXPECT_GE(fd, 0) << std::strerror(errno);
+        thread = std::thread([this, fd]() {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+            while (fd >= 0 && std::chrono::steady_clock::now() < deadline) {
+                pollfd p{fd, POLLIN, 0};
+                if (::poll(&p, 1, 100) <= 0) {
+                    continue;
+                }
+                char buffer[4096];
+                const ssize_t n = ::read(fd, buffer, sizeof(buffer));
+                if (n > 0) {
+                    bytes += static_cast<std::size_t>(n);
+                } else if (n == 0) {
+                    break; // every writer is gone: the end of the FIFO
+                }
+            }
+            if (fd >= 0) {
+                ::close(fd);
+            }
+            ended.store(true);
+        });
+    }
+    // true when the reader saw the end of the FIFO within `seconds`
+    bool wait_ended(int seconds) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+        while (!ended.load() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return ended.load();
+    }
+    ~fifo_reader() {
+        if (thread.joinable()) {
+            thread.join();
+        }
+    }
+};
+
+void a_fifo_as_the_log_file_never_holds_the_process() {
+    ::signal(SIGPIPE, SIG_IGN); // as the JVM: a write to a FIFO whose reader left is an error, not the end
+    const hang_watchdog watchdog(40, "a FIFO as the log file held the process");
+    const std::string model = write_tiny_llama_gguf("jllama-c-api-log-fifo");
+    ASSERT_FALSE(model.empty());
+    const auto fifo = jllama_test::test_temp_directory() / "jllama-c-api-log-fifo";
+    const auto other = log_file_path("jllama-c-api-log-fifo-other");
+    std::error_code ec;
+    std::filesystem::remove(fifo, ec);
+    std::filesystem::remove(other, ec);
+    ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0) << std::strerror(errno);
+    // a FIFO nobody reads: the open would wait for a reader for ever, under the lock every load waits for
+    {
+        jllama_model *refused = load_tiny(model, {"--log-file", fifo.string()});
+        EXPECT_EQ(refused, nullptr) << "a load opened a FIFO nobody reads";
+        EXPECT_NE(std::string(jllama_last_error()).find(fifo.string()), std::string::npos) << jllama_last_error();
+        if (refused != nullptr) {
+            jllama_model_free(refused);
+        }
+    }
+    // a FIFO with a reader that stops at its end: the probe of the file closed it, the reader ended, and the log's
+    // own open waited for a reader for ever
+    jllama_model *owner = nullptr;
+    {
+        fifo_reader reader(fifo);
+        owner = load_tiny(model, {"--log-file", fifo.string()});
+        ASSERT_NE(owner, nullptr) << jllama_last_error();
+        EXPECT_FALSE(reader.ended.load()) << "the reader ended while the model writes the FIFO";
+        EXPECT_FALSE(greedy_answer(owner).empty());
+        // another load takes the log over: the FIFO is closed, and its reader ends
+        held_load taker;
+        taker.start(model, {"--log-file", other.string()});
+        ASSERT_TRUE(taker.wait_parsed()) << taker.error();
+        ASSERT_TRUE(reader.wait_ended(20)) << "the takeover left the FIFO open";
+        EXPECT_GT(reader.bytes.load(), 0u) << "nothing of the model's log reached the FIFO";
+        // it fails: the FIFO is given back to the model, and no process reads it any more -- reopened, the give-back
+        // waited for a reader for ever (in a teardown, under the lock)
+        taker.fail();
+    }
+    EXPECT_FALSE(greedy_answer(owner).empty());
+    // a reader again, and a load naming the FIFO: it is opened again, for both models
+    {
+        fifo_reader reader(fifo);
+        jllama_model *later = load_tiny(model, {"--log-file", fifo.string()});
+        ASSERT_NE(later, nullptr) << jllama_last_error();
+        EXPECT_FALSE(greedy_answer(later).empty());
+        jllama_model_free(later);
+        EXPECT_FALSE(greedy_answer(owner).empty());
+        jllama_model_free(owner);
+        owner = nullptr;
+        EXPECT_TRUE(reader.wait_ended(20)) << "the FIFO stayed open after every model that wrote it was freed";
+        EXPECT_GT(reader.bytes.load(), 0u);
+    }
+    std::filesystem::remove(fifo, ec);
+    std::filesystem::remove(other, ec);
+    std::filesystem::remove(model, ec);
+}
+
+} // namespace
+
+TEST(CApiLogFile, AFifoAsTheLogFileNeverHoldsTheProcess) {
+    // A FIFO as the log file (the review of 2ced1d2f, LF23): the check that the file can be opened opened it and
+    // closed it again, which ended a reader that stops at the end of the FIFO (cat), and the log's own open then
+    // waited for a reader for ever -- under g_common_log_mutex, so every later load, server start and logger swap
+    // waited too. A FIFO nobody reads did the same in the check itself, and a FIFO a failed takeover gave back after
+    // its reader had ended in the give-back, in a model's free. In a process of its own, with a watchdog: a failure
+    // hangs.
+    in_a_process_of_its_own(&a_fifo_as_the_log_file_never_holds_the_process);
+}
+
+TEST(CApiLogFile, ARotatedLogFileIsFoundByItsLiveNameWhileATakeoverIsPending) {
+    // After a rotation the takeover records kept the path the file was opened under, which no longer names it, and
+    // compared paths (the review of 2ced1d2f, LF24): a load naming the rotated file by a name it still has, while
+    // another load's takeover was pending, was no file of the records and opened it for writing -- which emptied the
+    // lines of the models writing it. The records compare the file's identity.
+    const std::string model = write_tiny_llama_gguf("jllama-c-api-log-rotated-record");
+    ASSERT_FALSE(model.empty());
+    const auto a = log_file_path("jllama-c-api-log-rotated-record-a");
+    const auto linked = log_file_path("jllama-c-api-log-rotated-record-h");
+    const auto moved = log_file_path("jllama-c-api-log-rotated-record-a-1");
+    const auto other = log_file_path("jllama-c-api-log-rotated-record-x");
+    std::error_code ec;
+    for (const auto &file : {a, linked, moved, other}) {
+        std::filesystem::remove(file, ec);
+    }
+    jllama_model *owner = load_tiny(model, {"--log-file", a.string()});
+    ASSERT_NE(owner, nullptr) << jllama_last_error();
+    EXPECT_FALSE(greedy_answer(owner).empty());
+    std::filesystem::create_hard_link(a, linked, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    std::filesystem::rename(a, moved, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    jllama_model *joiner = load_tiny(model, {"--log-file", linked.string()});
+    ASSERT_NE(joiner, nullptr) << jllama_last_error();
+    const auto written = drained_size(moved);
+    ASSERT_GT(written, 0u);
+    {
+        held_load taker;
+        taker.start(model, {"--log-file", other.string()});
+        ASSERT_TRUE(taker.wait_parsed()) << taker.error();
+        for (const auto &name : {moved, linked}) {
+            SCOPED_TRACE(name.filename().string());
+            jllama_model *later = load_tiny(model, {"--log-file", name.string()});
+            ASSERT_NE(later, nullptr) << jllama_last_error();
+            EXPECT_GE(drained_size(moved), written) << "the rotated file was emptied under a name it still has";
+            jllama_model_free(later);
+        }
+        taker.fail();
+    }
+    const auto before = drained_size(moved);
+    EXPECT_FALSE(greedy_answer(owner).empty());
+    EXPECT_GT(drained_size(moved), before) << "the models' file was not given back";
+    jllama_model_free(joiner);
+    jllama_model_free(owner);
+    for (const auto &file : {a, linked, moved, other}) {
+        std::filesystem::remove(file, ec);
+    }
+    std::filesystem::remove(model, ec);
+}
+
+TEST(CApiLogFile, ARotatedLogFileIsGivenBackUnderTheNameItStillHas) {
+    // The log file is removed (a rotation that deletes it) while a hard link keeps it, and a load joins it through
+    // that link. A takeover that failed gave the file back by the path it was opened under, which names nothing any
+    // more: a new, empty file was created there, and the models' lines went into it (the review of 2ced1d2f, LF24). A
+    // start that joins by the file's identity while its path is gone records the name it used.
+    const std::string model = write_tiny_llama_gguf("jllama-c-api-log-given-back-live");
+    ASSERT_FALSE(model.empty());
+    const auto a = log_file_path("jllama-c-api-log-given-back-live-a");
+    const auto linked = log_file_path("jllama-c-api-log-given-back-live-h");
+    const auto other = log_file_path("jllama-c-api-log-given-back-live-x");
+    std::error_code ec;
+    for (const auto &file : {a, linked, other}) {
+        std::filesystem::remove(file, ec);
+    }
+    jllama_model *owner = load_tiny(model, {"--log-file", a.string()});
+    ASSERT_NE(owner, nullptr) << jllama_last_error();
+    std::filesystem::create_hard_link(a, linked, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    std::filesystem::remove(a, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    jllama_model *joiner = load_tiny(model, {"--log-file", linked.string()});
+    ASSERT_NE(joiner, nullptr) << jllama_last_error();
+    {
+        held_load taker;
+        taker.start(model, {"--log-file", other.string()});
+        ASSERT_TRUE(taker.wait_parsed()) << taker.error();
+        taker.fail();
+    }
+    const auto before = drained_size(linked);
+    EXPECT_FALSE(greedy_answer(owner).empty());
+    EXPECT_GT(drained_size(linked), before) << "the file was not given back under the name it still has";
+    EXPECT_FALSE(std::filesystem::exists(a, ec)) << "the give-back created a new file at the removed path";
+    jllama_model_free(joiner);
+    jllama_model_free(owner);
+    for (const auto &file : {a, linked, other}) {
+        std::filesystem::remove(file, ec);
+    }
+    std::filesystem::remove(model, ec);
+}
+
+TEST(CApiLogFile, TheHoldersOfARenamedFileHoldItAgainWhenAStartNamesItsNewName) {
+    // A takeover is pending when the file it replaced is renamed (a rotation), and another start names the new name:
+    // the same file, which a record compared by its old path did not see -- the start emptied it, and when it
+    // succeeded the old holders were dropped, so freeing it closed the file the first model still writes (the review
+    // of 2ced1d2f, LF24). Both orders of the starts' successes: the record is merged into the level that names its
+    // file, or deferred to it.
+    const std::string model = write_tiny_llama_gguf("jllama-c-api-log-renamed-record");
+    ASSERT_FALSE(model.empty());
+    const auto a = log_file_path("jllama-c-api-log-renamed-record-a");
+    const auto moved = log_file_path("jllama-c-api-log-renamed-record-a-1");
+    const auto other = log_file_path("jllama-c-api-log-renamed-record-b");
+    for (const bool renamed_start_first : {true, false}) {
+        SCOPED_TRACE(renamed_start_first ? "the start naming the new name succeeds first"
+                                         : "the takeover succeeds first");
+        std::error_code ec;
+        for (const auto &file : {a, moved, other}) {
+            std::filesystem::remove(file, ec);
+        }
+        jllama_model *owner = load_tiny(model, {"--log-file", a.string()});
+        ASSERT_NE(owner, nullptr) << jllama_last_error();
+        EXPECT_FALSE(greedy_answer(owner).empty());
+        held_load taker;
+        taker.start(model, {"--log-file", other.string()});
+        ASSERT_TRUE(taker.wait_parsed()) << taker.error();
+        std::filesystem::rename(a, moved, ec);
+        ASSERT_FALSE(ec) << ec.message();
+        const auto written = drained_size(moved);
+        ASSERT_GT(written, 0u);
+        held_load renamed;
+        renamed.start(model, {"--log-file", moved.string()});
+        ASSERT_TRUE(renamed.wait_parsed()) << renamed.error();
+        EXPECT_GE(drained_size(moved), written) << "the start naming the new name emptied the file";
+        jllama_model *first = nullptr;
+        jllama_model *second = nullptr;
+        if (renamed_start_first) {
+            second = renamed.succeed();
+            first = taker.succeed();
+        } else {
+            first = taker.succeed();
+            second = renamed.succeed();
+        }
+        ASSERT_NE(first, nullptr);
+        ASSERT_NE(second, nullptr);
+        jllama_model_free(first);
+        jllama_model_free(second);
+        const auto before = drained_size(moved);
+        EXPECT_FALSE(greedy_answer(owner).empty());
+        EXPECT_GT(drained_size(moved), before) << "the first model lost the file it writes";
+        jllama_model_free(owner);
+        for (const auto &file : {a, moved, other}) {
+            std::filesystem::remove(file, ec);
+        }
+    }
+    std::error_code ec;
+    std::filesystem::remove(model, ec);
+}
 #endif
 
 // ---------------------------------------------------------------------------------------------------
@@ -33989,7 +34279,9 @@ std::vector<generated_speech_pipeline> generated_speech_pipelines() {
         // Qwen3-TTS's ICL mode (b12491): the speech tokenizer's encoder turns the clip into frames of codes that
         // join the prompt after its transcript; greedy over 30 frames, as
         // CApiQwen3TtsClone.ATranscriptContinuesTheReferenceSpeechWithTheTokenizersEncoder speaks, which passed with
-        // every weight of this encoder zero (the review of 2026-12-08): the rows above write no such encoder
+        // every weight of this encoder zero (the review of 2026-12-08): the rows above write no such encoder. Three
+        // rows of 14, 14 and 17 tensors, since one row of all 45 took 3587 s and then more than the hour ctest gives
+        // a test on s390x under qemu (run 48187754661)
         {"qwen3tts_icl",
          []() { return write_tiny_qwen3tts_gguf("jllama-c-api-every-speech-tensor-qwen3tts-icl"); },
          []() {
@@ -34003,7 +34295,37 @@ std::vector<generated_speech_pipeline> generated_speech_pipelines() {
          24000,
          "a low tone",
          1,
-         {"a.seanet.", "a.gen.enc.", "a.downsample."}},
+         {"a.seanet.conv_in.", "a.seanet.blk.0.", "a.seanet.blk.1."}},
+        {"qwen3tts_icl_seanet",
+         []() { return write_tiny_qwen3tts_gguf("jllama-c-api-every-speech-tensor-qwen3tts-icl-seanet"); },
+         []() {
+             return write_tiny_qwen3tts_mmproj_gguf("jllama-c-api-every-speech-tensor-qwen3tts-icl-seanet-mmproj", true,
+                                                    true);
+         },
+         "hello world",
+         30,
+         std::string(),
+         0,
+         220,
+         24000,
+         "a low tone",
+         1,
+         {"a.seanet.blk.2.", "a.seanet.blk.3.", "a.seanet.conv_out."}},
+        {"qwen3tts_icl_enc",
+         []() { return write_tiny_qwen3tts_gguf("jllama-c-api-every-speech-tensor-qwen3tts-icl-enc"); },
+         []() {
+             return write_tiny_qwen3tts_mmproj_gguf("jllama-c-api-every-speech-tensor-qwen3tts-icl-enc-mmproj", true,
+                                                    true);
+         },
+         "hello world",
+         30,
+         std::string(),
+         0,
+         220,
+         24000,
+         "a low tone",
+         1,
+         {"a.gen.enc.", "a.downsample."}},
     };
 }
 } // namespace
@@ -34138,5 +34460,6 @@ INSTANTIATE_TEST_SUITE_P(SpeechPipelines, CApiEverySpeechTensor,
                                            sweep_case{"tinyvoca"}, sweep_case{"yue2"}, sweep_case{"yue2_vae0"},
                                            sweep_case{"yue2_vae1"}, sweep_case{"yue2_vae2"}, sweep_case{"drama3"},
                                            sweep_case{"fish_s2"}, sweep_case{"fish_s2_clone"},
-                                           sweep_case{"fish_s2_clone_blk"}, sweep_case{"qwen3tts_icl"}),
+                                           sweep_case{"fish_s2_clone_blk"}, sweep_case{"qwen3tts_icl"},
+                                           sweep_case{"qwen3tts_icl_seanet"}, sweep_case{"qwen3tts_icl_enc"}),
                          sweep_case_name);
