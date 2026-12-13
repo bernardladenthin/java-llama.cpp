@@ -663,6 +663,20 @@ seam left set when an ASSERT of its test fails, which a later test sets again).
   recorded path per file, so a later start naming the opener's path took both to a new file there. Fixed: each holder
   follows the path it named (`follows_to`). `AJoinerDoesNotFollowTheOpenersPathToANewFile`.
 
+Round 9 (on 30e6065) looked for severe defects only -- hangs, crashes, growing leaks, lost lines of a file holders still
+write, regressions against main's plain cases (one model, two on one file, a failed load, `LLAMA_ARG_LOG_FILE`,
+`--log-file ""`, a `NativeServer` with `--log-file`): none. Two hardening notes, refuted as defects of this round (both
+need `std::bad_alloc` or a failed `std::thread` in a teardown, and main left a file open with no owner the same way):
+
+- [ ] **LF43** (round 9, low) `release_log_file` pops the record before it copies it into the current state
+  (`taken` is const): a `std::bad_alloc` in those copies leaves the failed start's file open with no holder, and no
+  later release closes it. Hardening: compute the give-back (names, holders, path) into locals while the record is
+  still on the stack and commit with noexcept moves.
+- [ ] **LF44** (round 9, low) `open_log_file_locked`'s rollback restores the records but not common_log's file (the
+  takeover's open already switched it, and emptied a "w" file), and `pin_log_file` leaks its descriptor when
+  `make_shared` throws. Hardening: take the descriptor into RAII before `make_shared`, and allocate the holder's
+  `g_log_file_named` entry before the open.
+
 ## Open — jllama-specific
 
 ### Deferred API features from the b11800–b11827 range
