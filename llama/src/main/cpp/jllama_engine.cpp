@@ -695,6 +695,10 @@ struct video_decoder_host {
 // file takes the file over from all of them, as it takes it in common_log, which writes one file. Guarded by
 // g_common_log_mutex.
 std::set<std::uint64_t> g_log_file_holders; // empty: no file of this layer's open
+// The path each holder named (open_log_file_locked): a holder follows the path it named, not a name another holder
+// used for the same file (follows_to), and a give-back can reopen a file by any name a holder gave it
+// (live_names_of_record_file). Guarded by g_common_log_mutex.
+std::map<std::uint64_t, std::string> g_log_file_named;
 std::uint64_t g_next_log_file_owner = 1;
 // The path of the file the holders hold (empty with none): a later load naming the same file keeps it
 // open, since common_log opens a file for writing, which empties it -- the lines of the model still
@@ -741,23 +745,30 @@ bool same_log_file(const std::string &a, const std::string &b) {
     return jllama::same_file(a, b);
 }
 
-// Whether a file the log writes or a start names and a file a record holds -- each a path and the identity the file
-// had when the log opened it (the record's is pinned, log_file_pin) -- are the file of the same holders: the same
-// file, by those identities where both are known (POSIX), since a rotation renames or removes a file and its path
-// then names another one or none, which compared by path made a record of the file "another file" and a start naming
-// it by a name it still has empty it (the review of 2ced1d2f, LF24); or a file at the same path, since holders follow
-// the path they named to the new file a rotation leaves there (ALoadNamingARotatedLogFileOpensTheNewFileAtThePath).
-bool same_recorded_file(const std::string &path_a, const log_file_id &id_a, const std::string &path_b,
-                        const log_file_id &id_b) {
-    if (path_a.empty() || path_b.empty()) {
+// The path `member` named (open_log_file_locked); `fallback` (its record's path) when it is not known.
+const std::string &named_path(std::uint64_t member, const std::string &fallback) {
+    const auto found = g_log_file_named.find(member);
+    return found != g_log_file_named.end() ? found->second : fallback;
+}
+
+// Whether `member`, a holder of a record's file (`record_path`, `record_id`: the record's path and its identity, which
+// a pin keeps the file's own), is a holder of the file at `path` (`id`, its identity): the record's own file, by
+// identity (POSIX) -- a rotation renames or removes a file and its path then names another one or none, which
+// compared by path made a record of the file "another file" and a start naming it by a name it still has empty it
+// (the review of 2ced1d2f, LF24) --, or a file at the path the member itself named: holders follow the path they
+// named to the new file a rotation leaves there (ALoadNamingARotatedLogFileOpensTheNewFileAtThePath), and only that
+// path -- one path per file made them follow a name another holder used (the reviews of ef7e6fd and 5c96100).
+bool follows_to(std::uint64_t member, const std::string &record_path, const log_file_id &record_id,
+                const std::string &path, const log_file_id &id) {
+    if (path.empty()) {
         return false;
     }
 #ifndef _WIN32
-    if (id_a.has_value() && id_b.has_value() && *id_a == *id_b) {
+    if (id.has_value() && record_id.has_value() && *id == *record_id) {
         return true;
     }
 #endif
-    return same_log_file(path_a, path_b);
+    return same_log_file(named_path(member, record_path), path);
 }
 
 // Whether `path` names the file the log writes (caller holds g_common_log_mutex): on POSIX the file at the path must
@@ -1111,8 +1122,8 @@ unsigned log_parts_named(const std::vector<std::string> &argv) {
 // (POSIX): the identity a record compares is then the file's own. A record's file is closed (the takeover closed it),
 // and once it was deleted ext4 gave its inode to the next file created -- a new log file a start named was taken for
 // the record's and the record's holders were merged into it (the review of 0691abf). It also reopens the file for a
-// give-back under whatever name it has now (log_file_reopen_paths). Linux: O_PATH, which neither reads nor writes (a
-// FIFO's reader counts no reader in it); elsewhere a regular file only, read-only -- a FIFO opened for reading would
+// give-back under whatever name it has now (live_names_of_record_file). Linux: O_PATH, which neither reads nor writes
+// (a FIFO's reader counts no reader in it); elsewhere a regular file only, read-only -- a FIFO opened for reading would
 // make the process a reader of its own log. None on Windows, where a path names an open file.
 struct log_file_pin {
     explicit log_file_pin(int descriptor) : fd(descriptor) {}
@@ -1183,48 +1194,13 @@ bool nfs_silly_renamed(const std::string &name) {
     return name.compare(slash == std::string::npos ? 0 : slash + 1, 4, ".nfs") == 0;
 }
 
-// The names a give-back tries to reopen a record's file by, first to last (caller holds g_common_log_mutex): the
-// record's path while it names the file (the usual case: nothing renamed it; no /proc needed -- reopened only
-// through /proc, a process without one gave the log back without a file, and the next start emptied the file, the
-// review of ef7e6fd); else the file itself while it has a name another way (a rotation renamed it, or the name it was
-// opened under is gone and another link is left): through /proc/self/fd on Linux, by the name the system gives it on
-// macOS; and the record's path last (no pin; the file was deleted -- writing it would be lost, also when an NFS client
-// keeps it under a hidden .nfs name, which it removes with the last descriptor; or the file cannot be reached).
-std::vector<std::string> log_file_reopen_paths(const log_file_pin_ptr &pin, const std::string &path) {
-    std::vector<std::string> names;
-#ifndef _WIN32
-    struct stat status{};
-    if (pin != nullptr && !path.empty() && ::fstat(pin->fd, &status) == 0 && status.st_nlink > 0 &&
-        log_file_identity(path) != pinned_identity(*pin)) {
-#if defined(__linux__)
-        const char *prefix = g_proc_self_fd.load();
-        const std::string link = std::string(prefix != nullptr ? prefix : "/proc/self/fd/") + std::to_string(pin->fd);
-        char target[PATH_MAX];
-        const ssize_t length = ::readlink(link.c_str(), target, sizeof(target) - 1);
-        if (length > 0 && !nfs_silly_renamed(std::string(target, static_cast<size_t>(length)))) {
-            names.push_back(link);
-        }
-#elif defined(__APPLE__)
-        char name[PATH_MAX];
-        if (::fcntl(pin->fd, F_GETPATH, name) != -1 && !nfs_silly_renamed(name)) {
-            names.push_back(name);
-        }
-#endif
-    }
-#else
-    (void)pin;
-#endif
-    names.push_back(path);
-    return names;
-}
-
 // The files the log wrote before the starts that are still pending took it over, oldest first, each with the
 // holders it had then: what is given back when every holder of the file that replaced it is gone without a start
 // that succeeded (release_log_file). Guarded by g_common_log_mutex. A start that succeeds (confirm_log_file) makes
 // its takeover stand, and with it every one before it.
 struct taken_log_file {
     std::string path;
-    log_file_id identity; // what the file was when the log opened it (same_recorded_file); none without a pin
+    log_file_id identity; // what the file was when the log opened it (follows_to); none without a pin
     log_file_pin_ptr pin; // keeps the identity the file's own, and reopens it (log_file_pin)
     std::set<std::uint64_t> holders;
     // holders of this file whose own record a takeover that succeeded dropped while the start holding this one was
@@ -1234,6 +1210,56 @@ struct taken_log_file {
 std::vector<taken_log_file> g_log_files_taken;
 // the deferred holders of the current file (see taken_log_file)
 std::set<std::uint64_t> g_log_file_deferred;
+
+// The names a give-back can reopen a record's file itself by, each naming the pinned file now (caller holds
+// g_common_log_mutex): the record's path and the paths its holders named -- no /proc needed (reopened only through
+// /proc, a process without one, a chroot or a sandbox, lost the file and the next start emptied it, the review of
+// ef7e6fd; a joiner's name is how a file that left the opener's path is found there, the review of 5c96100) --, else
+// the file under the name it has now: through /proc/self/fd on Linux, by the name the system gives it on macOS. None
+// without a pin, for a deleted file (writing it would be lost, also when an NFS client keeps it under a hidden .nfs
+// name, which it removes with the last descriptor), and for a file no name reaches.
+std::vector<std::string> live_names_of_record_file(const taken_log_file &taken) {
+    std::vector<std::string> names;
+#ifndef _WIN32
+    struct stat status{};
+    if (taken.pin == nullptr || ::fstat(taken.pin->fd, &status) != 0 || status.st_nlink == 0) {
+        return names;
+    }
+    const log_file_id pinned = pinned_identity(*taken.pin);
+    std::vector<std::string> candidates = {taken.path};
+    for (const auto *members : {&taken.holders, &taken.deferred}) {
+        for (const std::uint64_t member : *members) {
+            candidates.push_back(named_path(member, taken.path));
+        }
+    }
+    for (const std::string &candidate : candidates) {
+        if (!candidate.empty() && log_file_identity(candidate) == pinned &&
+            std::find(names.begin(), names.end(), candidate) == names.end()) {
+            names.push_back(candidate);
+        }
+    }
+    if (!names.empty()) {
+        return names;
+    }
+#if defined(__linux__)
+    const char *prefix = g_proc_self_fd.load();
+    const std::string link = std::string(prefix != nullptr ? prefix : "/proc/self/fd/") + std::to_string(taken.pin->fd);
+    char target[PATH_MAX];
+    const ssize_t length = ::readlink(link.c_str(), target, sizeof(target) - 1);
+    if (length > 0 && !nfs_silly_renamed(std::string(target, static_cast<size_t>(length)))) {
+        names.push_back(link);
+    }
+#elif defined(__APPLE__)
+    char name[PATH_MAX];
+    if (::fcntl(taken.pin->fd, F_GETPATH, name) != -1 && !nfs_silly_renamed(name)) {
+        names.push_back(name);
+    }
+#endif
+#else
+    (void)taken;
+#endif
+    return names;
+}
 
 // Opens `path` for the log -- appending when `append` -- and records what it is (caller holds g_common_log_mutex):
 // pinned (`pin` when the caller has the file's pin already, as a give-back does), its identity read from the pin.
@@ -1261,9 +1287,9 @@ void open_log_file_path(common_log *log, const std::string &path, bool append, l
 // and get it back when the takeover fails), and its holders hold it again once the start that names it succeeds
 // (confirm_log_file) -- merged at once, a failure of that start left the log on it (the review of 264d9c88). The path
 // of a log file that was rotated (renamed or removed while open) names a new file: a start naming it takes the log
-// over to that file, and gives back the rotated file itself when it fails (log_file_reopen_paths; by the path only once
-// the file was deleted, or without a pin). A common_log call that throws (std::system_error from std::thread) leaves
-// the records as they were.
+// over to that file, and gives back the rotated file itself when it fails (live_names_of_record_file; by the path only
+// once the file was deleted, or without a pin). A common_log call that throws (std::system_error from std::thread)
+// leaves the records as they were.
 std::uint64_t open_log_file_locked(const std::optional<std::string> &option, bool disabled, log_start_scope &scope) {
     if (!option.has_value()) {
         return 0;
@@ -1277,6 +1303,7 @@ std::uint64_t open_log_file_locked(const std::optional<std::string> &option, boo
     const std::string path_before = g_log_file_path;
     const auto identity_before = g_log_file_identity;
     const log_file_pin_ptr pin_before = g_log_file_pin;
+    const std::map<std::uint64_t, std::string> named_before = g_log_file_named;
     try {
         if (is_current_log_file(path)) {
             // the file the log writes already: kept open, not emptied, one holder more
@@ -1292,11 +1319,14 @@ std::uint64_t open_log_file_locked(const std::optional<std::string> &option, boo
             common_log_resume(log);
         } else {
             const log_file_id named = log_file_identity(path);
-            const bool replaced =
-                !path.empty() && std::any_of(g_log_files_taken.begin(), g_log_files_taken.end(),
-                                             [&path, &named](const taken_log_file &taken) {
-                                                 return same_recorded_file(path, named, taken.path, taken.identity);
-                                             });
+            bool replaced = false;
+            for (const taken_log_file &taken : g_log_files_taken) {
+                for (const auto *members : {&taken.holders, &taken.deferred}) {
+                    for (const std::uint64_t member : *members) {
+                        replaced = replaced || follows_to(member, taken.path, taken.identity, path, named);
+                    }
+                }
+            }
             if (!g_log_file_holders.empty()) {
                 g_log_files_taken.push_back({g_log_file_path,
                                              g_log_file_pin != nullptr ? g_log_file_identity : std::nullopt,
@@ -1309,6 +1339,7 @@ std::uint64_t open_log_file_locked(const std::optional<std::string> &option, boo
             // later load naming the file opens it again, TODO B6)
             open_log_file_path(log, path, replaced);
         }
+        g_log_file_named[holder] = path;
         if (disabled) {
             common_log_pause(log);
         }
@@ -1319,6 +1350,7 @@ std::uint64_t open_log_file_locked(const std::optional<std::string> &option, boo
         g_log_file_path = path_before;
         g_log_file_identity = identity_before;
         g_log_file_pin = pin_before;
+        g_log_file_named = named_before;
         throw;
     }
     if (!path.empty()) {
@@ -1371,15 +1403,17 @@ void confirm_log_file(std::uint64_t holder) noexcept {
         deferred.clear();
         for (size_t below = 0; below < level; below++) {
             const taken_log_file &taken = g_log_files_taken[below];
-            if (same_recorded_file(path_of(level), identity_of(level), taken.path, taken.identity)) {
-                holders.insert(taken.holders.begin(), taken.holders.end());
-                holders.insert(taken.deferred.begin(), taken.deferred.end());
-                continue;
-            }
-            for (size_t above = level + 1; above <= current; above++) {
-                if (same_recorded_file(path_of(above), identity_of(above), taken.path, taken.identity)) {
-                    deferred_of(above).insert(taken.holders.begin(), taken.holders.end());
-                    deferred_of(above).insert(taken.deferred.begin(), taken.deferred.end());
+            for (const auto *members : {&taken.holders, &taken.deferred}) {
+                for (const std::uint64_t member : *members) {
+                    if (follows_to(member, taken.path, taken.identity, path_of(level), identity_of(level))) {
+                        holders.insert(member);
+                        continue;
+                    }
+                    for (size_t above = level + 1; above <= current; above++) {
+                        if (follows_to(member, taken.path, taken.identity, path_of(above), identity_of(above))) {
+                            deferred_of(above).insert(member);
+                        }
+                    }
                 }
             }
         }
@@ -1476,6 +1510,7 @@ void release_log_file(std::uint64_t owner) noexcept {
             taken.deferred.erase(owner);
         }
         g_log_file_deferred.erase(owner);
+        g_log_file_named.erase(owner);
         g_log_files_taken.erase(std::remove_if(g_log_files_taken.begin(), g_log_files_taken.end(),
                                                [](const taken_log_file &taken) { return taken.holders.empty(); }),
                                 g_log_files_taken.end());
@@ -1494,17 +1529,19 @@ void release_log_file(std::uint64_t owner) noexcept {
             bool reopened = taken.path.empty(); // "no file" (--log-file "") is given back as no file
             if (reopened) {
                 open_log_file_path(log, std::string(), false);
-            }
-            for (const std::string &name :
-                 reopened ? std::vector<std::string>() : log_file_reopen_paths(taken.pin, taken.path)) {
-                log_file_probe probe;
-                refusal = probe.open(name);
-                if (refusal.empty()) {
-                    const bool same_file =
-                        taken.pin != nullptr && log_file_identity(name) == pinned_identity(*taken.pin);
-                    open_log_file_path(log, name, true, same_file ? taken.pin : nullptr);
-                    reopened = true;
-                    break;
+            } else {
+                const std::vector<std::string> names = live_names_of_record_file(taken);
+                // the file itself while a name reaches it: one that refuses the open (a FIFO whose reader ended, a
+                // file made read-only) is given back as no file -- falling through to the record's path made a new
+                // regular file of a renamed FIFO (the review of 5c96100); else the record's path, a new file there
+                for (const std::string &name : names.empty() ? std::vector<std::string>{taken.path} : names) {
+                    log_file_probe probe;
+                    refusal = probe.open(name);
+                    if (refusal.empty()) {
+                        open_log_file_path(log, name, true, names.empty() ? nullptr : taken.pin);
+                        reopened = true;
+                        break;
+                    }
                 }
             }
             if (!reopened) {

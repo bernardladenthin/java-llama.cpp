@@ -31494,40 +31494,47 @@ TEST(CApiLogFile, ARotatedLogFileIsFoundByItsLiveNameWhileATakeoverIsPending) {
 TEST(CApiLogFile, ARotatedLogFileIsGivenBackUnderTheNameItStillHas) {
     // The log file is removed (a rotation that deletes it) while a hard link keeps it, and a load joins it through
     // that link. A takeover that failed gave the file back by the path it was opened under, which names nothing any
-    // more: a new, empty file was created there, and the models' lines went into it (the review of 2ced1d2f, LF24). A
-    // start that joins by the file's identity while its path is gone records the name it used.
+    // more: a new, empty file was created there, and the models' lines went into it (the review of 2ced1d2f, LF24).
+    // The file is reopened by a name a holder gave it -- also without /proc, which the reopen of a file that left its
+    // path otherwise goes through (the review of 5c96100; the seam points it at a directory that does not exist).
     const std::string model = write_tiny_llama_gguf("jllama-c-api-log-given-back-live");
     ASSERT_FALSE(model.empty());
     const auto a = log_file_path("jllama-c-api-log-given-back-live-a");
     const auto linked = log_file_path("jllama-c-api-log-given-back-live-h");
     const auto other = log_file_path("jllama-c-api-log-given-back-live-x");
+    for (const bool without_proc : {false, true}) {
+        SCOPED_TRACE(without_proc ? "without /proc" : "with /proc");
+        std::error_code ec;
+        for (const auto &file : {a, linked, other}) {
+            std::filesystem::remove(file, ec);
+        }
+        jllama::engine::set_proc_self_fd_for_testing(without_proc ? "/nonexistent-proc/self/fd/" : nullptr);
+        jllama_model *owner = load_tiny(model, {"--log-file", a.string()});
+        ASSERT_NE(owner, nullptr) << jllama_last_error();
+        std::filesystem::create_hard_link(a, linked, ec);
+        ASSERT_FALSE(ec) << ec.message();
+        std::filesystem::remove(a, ec);
+        ASSERT_FALSE(ec) << ec.message();
+        jllama_model *joiner = load_tiny(model, {"--log-file", linked.string()});
+        ASSERT_NE(joiner, nullptr) << jllama_last_error();
+        {
+            held_load taker;
+            taker.start(model, {"--log-file", other.string()});
+            ASSERT_TRUE(taker.wait_parsed()) << taker.error();
+            taker.fail();
+        }
+        const auto before = drained_size(linked);
+        EXPECT_FALSE(greedy_answer(owner).empty());
+        EXPECT_GT(drained_size(linked), before) << "the file was not given back under the name it still has";
+        EXPECT_FALSE(std::filesystem::exists(a, ec)) << "the give-back created a new file at the removed path";
+        jllama_model_free(joiner);
+        jllama_model_free(owner);
+        jllama::engine::set_proc_self_fd_for_testing(nullptr);
+        for (const auto &file : {a, linked, other}) {
+            std::filesystem::remove(file, ec);
+        }
+    }
     std::error_code ec;
-    for (const auto &file : {a, linked, other}) {
-        std::filesystem::remove(file, ec);
-    }
-    jllama_model *owner = load_tiny(model, {"--log-file", a.string()});
-    ASSERT_NE(owner, nullptr) << jllama_last_error();
-    std::filesystem::create_hard_link(a, linked, ec);
-    ASSERT_FALSE(ec) << ec.message();
-    std::filesystem::remove(a, ec);
-    ASSERT_FALSE(ec) << ec.message();
-    jllama_model *joiner = load_tiny(model, {"--log-file", linked.string()});
-    ASSERT_NE(joiner, nullptr) << jllama_last_error();
-    {
-        held_load taker;
-        taker.start(model, {"--log-file", other.string()});
-        ASSERT_TRUE(taker.wait_parsed()) << taker.error();
-        taker.fail();
-    }
-    const auto before = drained_size(linked);
-    EXPECT_FALSE(greedy_answer(owner).empty());
-    EXPECT_GT(drained_size(linked), before) << "the file was not given back under the name it still has";
-    EXPECT_FALSE(std::filesystem::exists(a, ec)) << "the give-back created a new file at the removed path";
-    jllama_model_free(joiner);
-    jllama_model_free(owner);
-    for (const auto &file : {a, linked, other}) {
-        std::filesystem::remove(file, ec);
-    }
     std::filesystem::remove(model, ec);
 }
 
@@ -31773,6 +31780,7 @@ TEST(CApiLogFile, GivingBackNoFileWarnsOfNothing) {
         taker.start(model, {"--log-file", other.string()});
         ASSERT_TRUE(taker.wait_parsed()) << taker.error();
         taker.fail();
+        capture.drain(); // a warning still queued on common_log's worker would not be counted yet
         EXPECT_EQ(capture.count("given back without a file"), 0) << capture.text();
     }
     jllama_model_free(owner);
@@ -31825,6 +31833,93 @@ TEST(CApiLogFile, HoldersFollowThePathTheyNamedNotAJoinersName) {
     }
     std::error_code ec;
     std::filesystem::remove(model, ec);
+}
+
+TEST(CApiLogFile, AJoinerDoesNotFollowTheOpenersPathToANewFile) {
+    // Holders follow the path they named to the new file a rotation leaves there. With one recorded path per file, a
+    // start that had joined the renamed file under its new name followed the opener's path too: a later load naming
+    // the opener's path took the log to a new file there, and the joiner held that file after everyone who named it
+    // was freed (the review of 5c96100). Each holder follows the path it named.
+    const std::string model = write_tiny_llama_gguf("jllama-c-api-log-joiner-stays");
+    ASSERT_FALSE(model.empty());
+    const auto a = log_file_path("jllama-c-api-log-joiner-stays-a");
+    const auto moved = log_file_path("jllama-c-api-log-joiner-stays-a-1");
+    std::error_code ec;
+    std::filesystem::remove(a, ec);
+    std::filesystem::remove(moved, ec);
+    jllama_model *owner = load_tiny(model, {"--log-file", a.string()});
+    ASSERT_NE(owner, nullptr) << jllama_last_error();
+    std::filesystem::rename(a, moved, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    jllama_model *joiner = load_tiny(model, {"--log-file", moved.string()});
+    ASSERT_NE(joiner, nullptr) << jllama_last_error();
+    jllama_model *later = load_tiny(model, {"--log-file", a.string()});
+    ASSERT_NE(later, nullptr) << jllama_last_error();
+    jllama_model_free(later);
+    // the owner named a and follows it; the joiner named the renamed file, which the takeover took
+    auto before = drained_size(a);
+    EXPECT_FALSE(greedy_answer(owner).empty());
+    EXPECT_GT(drained_size(a), before) << "the opener did not follow its path to the new file";
+    jllama_model_free(owner);
+    before = drained_size(a);
+    EXPECT_FALSE(greedy_answer(joiner).empty());
+    EXPECT_EQ(drained_size(a), before) << "the new file stayed open for a joiner that never named it";
+    jllama_model_free(joiner);
+    std::filesystem::remove(a, ec);
+    std::filesystem::remove(moved, ec);
+    std::filesystem::remove(model, ec);
+}
+
+namespace {
+void a_renamed_fifo_whose_reader_ended_is_given_back_as_no_file() {
+    ::signal(SIGPIPE, SIG_IGN);
+    const hang_watchdog watchdog(40, "a renamed FIFO as the log file held the process");
+    const std::string model = write_tiny_llama_gguf("jllama-c-api-log-renamed-fifo");
+    ASSERT_FALSE(model.empty());
+    const auto fifo = jllama_test::test_temp_directory() / "jllama-c-api-log-renamed-fifo";
+    const auto moved = jllama_test::test_temp_directory() / "jllama-c-api-log-renamed-fifo-1";
+    const auto other = log_file_path("jllama-c-api-log-renamed-fifo-other");
+    std::error_code ec;
+    for (const auto &file : {fifo, moved, other}) {
+        std::filesystem::remove(file, ec);
+    }
+    ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0) << std::strerror(errno);
+    jllama_model *owner = nullptr;
+    {
+        fifo_reader reader(fifo);
+        owner = load_tiny(model, {"--log-file", fifo.string()});
+        ASSERT_NE(owner, nullptr) << jllama_last_error();
+        held_load taker;
+        taker.start(model, {"--log-file", other.string()});
+        ASSERT_TRUE(taker.wait_parsed()) << taker.error();
+        ASSERT_TRUE(reader.wait_ended(20)) << "the takeover left the FIFO open";
+        std::filesystem::rename(fifo, moved, ec);
+        ASSERT_FALSE(ec) << ec.message();
+        LogCapture capture;
+        taker.fail();
+        capture.drain();
+        EXPECT_EQ(capture.count("given back without a file"), 1) << capture.text();
+    }
+    EXPECT_FALSE(std::filesystem::exists(fifo, ec)) << "the give-back made a regular file of the renamed FIFO's path";
+    struct stat status{};
+    EXPECT_EQ(::stat(moved.c_str(), &status), 0);
+    EXPECT_TRUE(S_ISFIFO(status.st_mode));
+    EXPECT_FALSE(greedy_answer(owner).empty());
+    jllama_model_free(owner);
+    for (const auto &file : {fifo, moved, other}) {
+        std::filesystem::remove(file, ec);
+    }
+    std::filesystem::remove(model, ec);
+}
+} // namespace
+
+TEST(CApiLogFile, ARenamedFifoWhoseReaderEndedIsGivenBackAsNoFile) {
+    // A FIFO as the log file, renamed while another load's takeover is pending -- which closed it, so its reader
+    // ended. The give-back found the FIFO under its new name and its open refused (no reader), and then fell through
+    // to the record's path: a regular file was created where the FIFO had been, and the models wrote a file nobody
+    // reads, without a warning (the review of 5c96100). A file that a name reaches and that refuses the open is given
+    // back as no file, with the warning. In a process of its own, with a watchdog.
+    in_a_process_of_its_own(&a_renamed_fifo_whose_reader_ended_is_given_back_as_no_file);
 }
 
 TEST(CApiLogFile, ASocketAsTheLogFileIsRefusedWithoutBeingCalledAFifo) {

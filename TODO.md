@@ -642,6 +642,27 @@ inodes, a long temp path for the socket test -- each green or skipped there, not
   half of `same_recorded_file`, which path the holders follow -- a name they never named. Fixed: the rewrite only
   without a pin. `HoldersFollowThePathTheyNamedNotAJoinersName` (both cases).
 
+Round 8 reviewed the answer to round 7 (5c96100: a give-back finder and a test finder, every finding checked by two
+verifiers): four confirmed, all fixed with a test red against 5c96100 and red with only its part undone; two refuted
+(a give-back without /proc creating a file at the dead path -- the same as LF39's first form, answered there -- and the
+seam left set when an ASSERT of its test fails, which a later test sets again).
+
+- [x] **LF39** (round 8, one verifier confirmed, one called it documented) without /proc a file that left its path was
+  given back by the dead path: the joiner's live name was no longer recorded (LF38), and only /proc found the file.
+  Fixed together with LF42: every holder's named path is kept (`g_log_file_named`), and a give-back tries the record's
+  path and the holders' paths that name the pinned file before /proc. `ARotatedLogFileIsGivenBackUnderTheNameItStillHas`
+  now runs with and without /proc (red without the holders' names as candidates).
+- [x] **LF40** (round 8) a renamed FIFO whose reader ended (the takeover closed it) was found through /proc, refused the
+  open, and the give-back fell through to the record's path: a regular file where the FIFO had been, written by nobody,
+  without a warning. Fixed: a file a name reaches and that refuses the open is given back as no file, with the
+  warning; the record's path only when no name reaches the file or it was deleted.
+  `ARenamedFifoWhoseReaderEndedIsGivenBackAsNoFile` (a death-test child with a watchdog).
+- [x] **LF41** (round 8) test: `GivingBackNoFileWarnsOfNothing` counted the capture without draining common_log's queue,
+  so its red check could pass against the defect. Drains now.
+- [x] **LF42** (round 8) LF38 moved "follows a name it never named" from the opener to a joiner that is still alive: one
+  recorded path per file, so a later start naming the opener's path took both to a new file there. Fixed: each holder
+  follows the path it named (`follows_to`). `AJoinerDoesNotFollowTheOpenersPathToANewFile`.
+
 ## Open — jllama-specific
 
 ### Deferred API features from the b11800–b11827 range
