@@ -687,6 +687,23 @@ CI run 49096171215 (on 212a8d3), the three macOS jobs:
   of the pin): `ARenamedFifoWhoseReaderEndedIsGivenBackAsNoFile` red without the rule, every `CApiLogFile` test green
   with it; `AFifoAsTheLogFileNeverHoldsTheProcess` with the new reader still red when the probe closes the file at once.
 
+Round 10 reviewed d2a35c6 (an engine finder and a test finder, each finding checked by a verifier): three
+confirmed, all reproduced.
+
+- [x] **LF46** (round 10, medium) a FIFO given back without a file left `g_log_file_regular` at the "no file" value
+  (true) while `g_log_file_path` still named the FIFO; a second takeover recorded it as a regular file, and its failed
+  start created a regular file at the FIFO's path -- the defect LF45 fixes, one takeover later (Linux and macOS).
+  Fixed: the give-back without a file keeps the record's flag. `ARenamedFifoWhoseReaderEndedIsGivenBackAsNoFile` runs a
+  second failed takeover (red without the line, also without `O_PATH`).
+- [x] **LF47** (round 10, low) test: the FIFO reader's destructor joined its thread without a bound, so a takeover that
+  left the FIFO open ended in the watchdog's "held the process" and the assertion that had found it was never reported.
+  The thread's state is shared now, and the destructor leaves it behind after 5 s: checked with a probe that never
+  closes its descriptor, the test reports "the takeover left the FIFO open".
+- [ ] **LF48** (round 10, low, known limit) the LF23 red check depends on timing: the reader sees the FIFO's end only
+  when it reads between the probe's close and the log's open, as `cat` does. Measured with the real engine and the
+  defect planted: red in 294 of 300 runs under load, the two chances per run each masked about 11 %. A deterministic
+  check would need a test seam at the probe's close (or inotify, whose open events do not say for which access mode).
+
 Two workflows outside the pipeline were red on this branch, neither a required check:
 
 - [ ] **GitHub's "Automatic Dependency Submission (Maven)"** (`dynamic/dependency-graph/auto-submission`, a repository

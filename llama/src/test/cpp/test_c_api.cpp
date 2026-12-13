@@ -31331,19 +31331,26 @@ struct hang_watchdog {
 // counts one there), so that a writer opening the FIFO without blocking before the thread is in its open finds one;
 // it is closed once the blocking open returned. The end is read, never polled: macOS's poll() reports a FIFO readable
 // only while it holds bytes, not at its end (XNU, filt_vnode_common), and the reader waited there for ever (run
-// 49096171215).
+// 49096171215). Its state is shared with the thread, which the destructor leaves behind when a writer the engine
+// left open still holds it: joined, it waited for that writer until the watchdog ended the process, and the assertion
+// that had found the open writer was never reported (the review of d2a35c6).
 struct fifo_reader {
-    std::atomic<bool> ended{false};
-    std::atomic<bool> opened{false};
-    std::atomic<std::size_t> bytes{0};
+    struct state {
+        std::atomic<bool> ended{false};
+        std::atomic<bool> opened{false};
+        std::atomic<std::size_t> bytes{0};
+    };
+    std::shared_ptr<state> shared = std::make_shared<state>();
+    std::atomic<bool> &ended = shared->ended;
+    std::atomic<std::size_t> &bytes = shared->bytes;
     std::filesystem::path path;
     std::thread thread;
     explicit fifo_reader(const std::filesystem::path &fifo) : path(fifo) {
         const int early = ::open(fifo.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         EXPECT_GE(early, 0) << std::strerror(errno);
-        thread = std::thread([this, early]() {
-            const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC); // returns once a writer has opened it
-            opened.store(true);
+        thread = std::thread([shared = shared, fifo, early]() {
+            const int fd = ::open(fifo.c_str(), O_RDONLY | O_CLOEXEC); // returns once a writer has opened it
+            shared->opened.store(true);
             if (early >= 0) {
                 ::close(early);
             }
@@ -31352,14 +31359,14 @@ struct fifo_reader {
                 for (;;) {
                     const ssize_t n = ::read(fd, buffer, sizeof(buffer));
                     if (n > 0) {
-                        bytes += static_cast<std::size_t>(n);
+                        shared->bytes += static_cast<std::size_t>(n);
                     } else if (n == 0 || errno != EINTR) {
                         break; // every writer is gone: the end of the FIFO
                     }
                 }
                 ::close(fd);
             }
-            ended.store(true);
+            shared->ended.store(true);
         });
         // in its blocking open by then: a writer that opened and closed the FIFO before it was there would not end it,
         // as it ends cat, and a check of that would pass
@@ -31375,16 +31382,20 @@ struct fifo_reader {
     }
     ~fifo_reader() {
         // a reader no writer came to: a writer of its own lets its open return, and it reads the end at once
-        if (!opened.load()) {
+        if (!shared->opened.load()) {
             const int writer = ::open(path.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
             if (writer >= 0) {
                 ::close(writer);
             }
         }
-        if (thread.joinable()) {
+        if (wait_ended(5)) {
             thread.join();
+        } else {
+            thread.detach(); // a writer still holds the FIFO: the test has failed, and says why when it ends
         }
     }
+    fifo_reader(const fifo_reader &) = delete;
+    fifo_reader &operator=(const fifo_reader &) = delete;
 };
 
 void a_fifo_as_the_log_file_never_holds_the_process() {
@@ -31895,8 +31906,9 @@ void a_renamed_fifo_whose_reader_ended_is_given_back_as_no_file() {
     const auto fifo = jllama_test::test_temp_directory() / "jllama-c-api-log-renamed-fifo";
     const auto moved = jllama_test::test_temp_directory() / "jllama-c-api-log-renamed-fifo-1";
     const auto other = log_file_path("jllama-c-api-log-renamed-fifo-other");
+    const auto other_again = log_file_path("jllama-c-api-log-renamed-fifo-other-again");
     std::error_code ec;
-    for (const auto &file : {fifo, moved, other}) {
+    for (const auto &file : {fifo, moved, other, other_again}) {
         std::filesystem::remove(file, ec);
     }
     ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0) << std::strerror(errno);
@@ -31917,12 +31929,26 @@ void a_renamed_fifo_whose_reader_ended_is_given_back_as_no_file() {
         EXPECT_EQ(capture.count("given back without a file"), 1) << capture.text();
     }
     EXPECT_FALSE(std::filesystem::exists(fifo, ec)) << "the give-back made a regular file of the renamed FIFO's path";
+    // the log writes no file, and its path still names the FIFO, which a second takeover records again: it was no
+    // regular file, and the second give-back creates none either (the review of d2a35c6: open_log_file_path's "no
+    // file" was recorded as a regular one)
+    {
+        held_load taker;
+        taker.start(model, {"--log-file", other_again.string()});
+        ASSERT_TRUE(taker.wait_parsed()) << taker.error();
+        LogCapture capture;
+        taker.fail();
+        capture.drain();
+        EXPECT_EQ(capture.count("given back without a file"), 1) << capture.text();
+    }
+    EXPECT_FALSE(std::filesystem::exists(fifo, ec))
+        << "a second failed takeover made a regular file of the FIFO's path";
     struct stat status{};
     EXPECT_EQ(::stat(moved.c_str(), &status), 0);
     EXPECT_TRUE(S_ISFIFO(status.st_mode));
     EXPECT_FALSE(greedy_answer(owner).empty());
     jllama_model_free(owner);
-    for (const auto &file : {fifo, moved, other}) {
+    for (const auto &file : {fifo, moved, other, other_again}) {
         std::filesystem::remove(file, ec);
     }
     std::filesystem::remove(model, ec);

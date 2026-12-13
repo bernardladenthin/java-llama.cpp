@@ -1575,6 +1575,10 @@ void release_log_file(std::uint64_t owner) noexcept {
                 // waited for for ever (the review of 2ced1d2f, LF23): given back without a file, and a later start
                 // naming it opens it again
                 open_log_file_path(log, std::string(), false);
+                // the path still names the record's file, which a later takeover records again: what it was goes with
+                // it (open_log_file_path described "no file", a regular one, and a second failed takeover created a
+                // regular file at a FIFO's path, the review of d2a35c6)
+                g_log_file_regular = taken.regular;
                 LOG_WRN("the log file '%s' is given back without a file: %s\n", taken.path.c_str(), refusal.c_str());
             }
             if (!running) {
