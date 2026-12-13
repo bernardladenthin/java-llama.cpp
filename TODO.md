@@ -714,15 +714,21 @@ Three checks outside the pipeline were red on this branch, none of them a requir
 - [ ] **"Claude Code Review"** ends with `is_error: true` (after 14 s, no permission denial) on most pushes of this
   branch since 2026-12-12 (af2018d, 0691abf to 212a8d3; d20aca7 passed): most likely the size of PR #642. Read the action's output when it reviews a small pull request.
 - [x] **SonarCloud's quality gate** ("SonarCloud Code Analysis", the SonarCloud app's check, not the `SonarQube`
-  workflow, which stays green) was red from 8a9a160 (2026-12-06) on, with "B Reliability Rating on New Code": rule
-  S3077 ("adding volatile is not enough") on the test seam `LlamaLoader.fileMover`, a `static volatile` field of an
-  interface type. It is a `static final AtomicReference` now (`FILE_MOVER`), as `LOADED_BUILD` is; the test still goes
-  through it (red with `extractFile` calling `moveIntoPlace` directly). Found through the check run's annotations
-  (`gh api repos/.../check-runs/<id>/annotations`): sonarcloud.io itself is not reachable from the session, and the
-  annotations are capped at 50, so issues past those are not seen here. Of the other 49, the test without an assertion
-  (`NativeServerWorkerCommandTest.tokensWithWhitespaceAreAccepted`, S2699) uses `assertDoesNotThrow` now; the rest are
-  maintainability findings (TODO comments, cognitive complexity, repeated literals, lambdas with several calls that may
-  throw) the gate does not fail on.
+  workflow, which stays green) was red from 8a9a160 (2026-12-06) on, with "B Reliability Rating on New Code". The PR's
+  reliability findings (SonarCloud's API, `api/issues/search?pullRequest=642&impactSoftwareQualities=RELIABILITY`,
+  sonarcloud.io allowed in the session's environment for it on 2026-12-13): rule S3077 ("adding volatile is not
+  enough") on two `static volatile` fields of a mutable-looking type, the test seam `LlamaLoader.fileMover` and
+  `OSInfo.termuxProbe`, both `static final AtomicReference`s now (`FILE_MOVER`, `TERMUX_PROBE`), as `LOADED_BUILD` is;
+  and S8786 (super-linear backtracking) on `JniHeaderTest`'s pattern, whose `\s*\n\s*` is `[ \t]*\r?\n[ \t]*` now.
+  Red-checked: the loader test with `extractFile` calling `moveIntoPlace` directly, the Termux probe test with the
+  probe not stored, the header test with one signature in `jllama.h` changed. The check
+  run's annotations (`gh api repos/.../check-runs/<id>/annotations`) are a sample of 50 that changes per analysis, which
+  is why fixing the first S3077 alone (19d5db6) left the gate at B. The other 226 open findings of the PR are
+  maintainability (89 TODO comments, 48 lambdas with several calls that may throw, 21 public test methods, 20 repeated
+  literals, cognitive complexity, ...), none security, no hotspots; the four "use try-with-resources" sites are
+  try/finally blocks that restore a property, join a thread or close an object used after the block, so they stay.
+  `NativeServerWorkerCommandTest.tokensWithWhitespaceAreAccepted`, which asserted only by not throwing (S2699), uses
+  `assertDoesNotThrow` now.
 
 ## Open — jllama-specific
 

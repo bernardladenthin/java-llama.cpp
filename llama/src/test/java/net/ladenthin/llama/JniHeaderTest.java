@@ -36,7 +36,10 @@ public class JniHeaderTest {
     private static final Path HEADER = Paths.get("src", "main", "cpp", "jllama.h");
 
     private static final Pattern BLOCK = Pattern.compile(
-            "\\* Class:\\s+net_ladenthin_llama_LlamaModel\\s*\\n\\s*\\* Method:\\s+(\\w+)\\s*\\n\\s*\\* Signature:\\s+(\\S+)");
+            // horizontal whitespace only around each line break: \s* on both sides of \n backtracks over the same
+            // characters (SonarCloud S8786)
+            "\\* Class:[ \\t]+net_ladenthin_llama_LlamaModel[ \\t]*\\r?\\n[ \\t]*\\* Method:[ \\t]+(\\w+)[ \\t]*\\r?\\n"
+                    + "[ \\t]*\\* Signature:[ \\t]+(\\S+)");
 
     private static final Pattern DECLARATION =
             Pattern.compile("JNIEXPORT\\s+\\S+\\s+JNICALL\\s+Java_net_ladenthin_llama_LlamaModel_(\\w+)\\(");

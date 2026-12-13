@@ -80,6 +80,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.HashMap;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 import org.codehaus.mojo.animal_sniffer.IgnoreJRERequirement;
 import org.jspecify.annotations.Nullable;
@@ -246,14 +247,14 @@ public class OSInfo {
     public static boolean isAndroidTermux() {
         // the answer cannot change while the JVM runs: one `uname -o` per process runner (TODO Ld13)
         final ProcessRunner runner = processRunner;
-        final TermuxProbe probe = termuxProbe;
+        final TermuxProbe probe = TERMUX_PROBE.get();
         if (probe != null && probe.runner.equals(runner)) {
             return probe.termux;
         }
         try {
             final boolean termux =
                     runner.runAndWaitFor("uname -o").toLowerCase(Locale.ROOT).contains("android");
-            termuxProbe = new TermuxProbe(runner, termux);
+            TERMUX_PROBE.set(new TermuxProbe(runner, termux));
             return termux;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -261,7 +262,7 @@ public class OSInfo {
         } catch (Exception ignored) {
             // a uname that cannot be started (Windows) or did not answer in time: no Termux, and asking again
             // would start the process, or wait the whole timeout, on every isAndroid() call
-            termuxProbe = new TermuxProbe(runner, false);
+            TERMUX_PROBE.set(new TermuxProbe(runner, false));
             return false;
         }
     }
@@ -277,8 +278,11 @@ public class OSInfo {
         }
     }
 
-    /** The last answer of {@link #isAndroidTermux()}, {@code null} before the first. */
-    private static volatile @Nullable TermuxProbe termuxProbe;
+    /**
+     * The last answer of {@link #isAndroidTermux()}, {@code null} before the first; an {@link AtomicReference}
+     * rather than a {@code volatile} field (SonarCloud S3077), the same visibility for an immutable probe.
+     */
+    private static final AtomicReference<@Nullable TermuxProbe> TERMUX_PROBE = new AtomicReference<>();
 
     /**
      * Returns {@code true} when the current system is using the musl C library
