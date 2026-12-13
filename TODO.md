@@ -687,6 +687,16 @@ CI run 49096171215 (on 212a8d3), the three macOS jobs:
   of the pin): `ARenamedFifoWhoseReaderEndedIsGivenBackAsNoFile` red without the rule, every `CApiLogFile` test green
   with it; `AFifoAsTheLogFileNeverHoldsTheProcess` with the new reader still red when the probe closes the file at once.
 
+Two workflows outside the pipeline were red on this branch, neither a required check:
+
+- [ ] **GitHub's "Automatic Dependency Submission (Maven)"** (`dynamic/dependency-graph/auto-submission`, a repository
+  setting) fails on `main` as well (both runs there, 2026-12-13): it runs Maven at the reactor root with a JDK below 22,
+  and `llama-ffm`'s `toolchain-jdk22` profile finds no JDK 22 toolchain. The repository's own `dependency-submission.yml`
+  (bernardladenthin/actions) is green. Either turn the automatic submission off in the repository settings (Code
+  security, Dependency graph) or keep the profile from failing without a toolchain.
+- [ ] **"Claude Code Review"** ends with `is_error: true` on every push of this branch since 0691abf (14 s, no
+  permission denial): most likely the size of PR #642. Read the action's output when it reviews a small pull request.
+
 ## Open — jllama-specific
 
 ### Deferred API features from the b11800–b11827 range
