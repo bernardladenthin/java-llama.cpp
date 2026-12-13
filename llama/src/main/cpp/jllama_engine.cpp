@@ -52,6 +52,7 @@
 #include <optional>
 #ifndef _WIN32
 #include <cerrno>
+#include <climits>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -704,6 +705,9 @@ std::string g_log_file_path;
 // start naming it joined the rotated file, and the new file at the path stayed empty (the review of 264d9c88).
 using log_file_id = std::optional<std::pair<unsigned long long, unsigned long long>>;
 log_file_id g_log_file_identity;
+struct log_file_pin;
+using log_file_pin_ptr = std::shared_ptr<const log_file_pin>;
+log_file_pin_ptr g_log_file_pin; // the file the log writes, pinned (log_file_pin); none without a file
 
 // The identity of the file at `path` now; none on Windows (an open file cannot be renamed or removed there, the path
 // names it) and when nothing is at the path.
@@ -737,18 +741,20 @@ bool same_log_file(const std::string &a, const std::string &b) {
     return jllama::same_file(a, b);
 }
 
-// Whether two files the log wrote or writes -- each a path and the identity the file had when the log opened it --
-// are the same: by those identities where both are known (POSIX), since a rotation renames or removes a file and its
-// path then names another one or none, which compared by path made a record of the file "another file" and a start
-// naming it by a name it still has empty it (the review of 2ced1d2f, LF24); by the paths otherwise.
+// Whether a file the log writes or a start names and a file a record holds -- each a path and the identity the file
+// had when the log opened it (the record's is pinned, log_file_pin) -- are the file of the same holders: the same
+// file, by those identities where both are known (POSIX), since a rotation renames or removes a file and its path
+// then names another one or none, which compared by path made a record of the file "another file" and a start naming
+// it by a name it still has empty it (the review of 2ced1d2f, LF24); or a file at the same path, since holders follow
+// the path they named to the new file a rotation leaves there (ALoadNamingARotatedLogFileOpensTheNewFileAtThePath).
 bool same_recorded_file(const std::string &path_a, const log_file_id &id_a, const std::string &path_b,
                         const log_file_id &id_b) {
     if (path_a.empty() || path_b.empty()) {
         return false;
     }
 #ifndef _WIN32
-    if (id_a.has_value() && id_b.has_value()) {
-        return *id_a == *id_b;
+    if (id_a.has_value() && id_b.has_value() && *id_a == *id_b) {
+        return true;
     }
 #endif
     return same_log_file(path_a, path_b);
@@ -1101,13 +1107,103 @@ unsigned log_parts_named(const std::vector<std::string> &argv) {
     return mask;
 }
 
+// A descriptor that keeps the inode of a file the log opened allocated while the log or a takeover record names it
+// (POSIX): the identity a record compares is then the file's own. A record's file is closed (the takeover closed it),
+// and once it was deleted ext4 gave its inode to the next file created -- a new log file a start named was taken for
+// the record's and the record's holders were merged into it (the review of 0691abf). It also reopens the file for a
+// give-back under whatever name it has now (log_file_reopen_path). Linux: O_PATH, which neither reads nor writes (a
+// FIFO's reader counts no reader in it); elsewhere a regular file only, read-only -- a FIFO opened for reading would
+// make the process a reader of its own log. None on Windows, where a path names an open file.
+struct log_file_pin {
+    explicit log_file_pin(int descriptor) : fd(descriptor) {}
+    ~log_file_pin() {
+#ifndef _WIN32
+        if (fd >= 0) {
+            ::close(fd);
+        }
+#endif
+    }
+    log_file_pin(const log_file_pin &) = delete;
+    log_file_pin &operator=(const log_file_pin &) = delete;
+    int fd;
+};
+
+log_file_pin_ptr pin_log_file(const std::string &path) {
+#ifdef _WIN32
+    (void)path;
+    return nullptr;
+#else
+    if (path.empty()) {
+        return nullptr;
+    }
+#ifdef O_PATH
+    const int fd = ::open(path.c_str(), O_PATH | O_CLOEXEC);
+#else
+    struct stat status{};
+    if (::stat(path.c_str(), &status) != 0 || !S_ISREG(status.st_mode)) {
+        return nullptr;
+    }
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+#endif
+    if (fd < 0) {
+        return nullptr;
+    }
+    auto pin = std::make_shared<const log_file_pin>(fd);
+#ifndef O_PATH
+    struct stat opened{};
+    if (::fstat(fd, &opened) != 0 || !S_ISREG(opened.st_mode)) {
+        return nullptr;
+    }
+#endif
+    return pin;
+#endif
+}
+
+log_file_id pinned_identity(const log_file_pin &pin) {
+#ifdef _WIN32
+    (void)pin;
+    return std::nullopt;
+#else
+    struct stat status{};
+    if (::fstat(pin.fd, &status) != 0) {
+        return std::nullopt;
+    }
+    return std::make_pair(static_cast<unsigned long long>(status.st_dev),
+                          static_cast<unsigned long long>(status.st_ino));
+#endif
+}
+
+// The name a give-back reopens a record's file by: the file itself while it has a name (a rotation renamed it, or the
+// name it was opened under is gone and another link is left) -- through /proc/self/fd on Linux, by the name the
+// system gives it on macOS --, and the record's path otherwise (no pin, or the file was deleted: its holders then
+// get a file at the path they named, as a reopen after a rotation gives them; writing a deleted file is lost).
+std::string log_file_reopen_path(const log_file_pin_ptr &pin, const std::string &path) {
+#ifndef _WIN32
+    struct stat status{};
+    if (pin != nullptr && ::fstat(pin->fd, &status) == 0 && status.st_nlink > 0) {
+#if defined(__linux__)
+        return "/proc/self/fd/" + std::to_string(pin->fd);
+#elif defined(__APPLE__)
+        char name[PATH_MAX];
+        if (::fcntl(pin->fd, F_GETPATH, name) != -1) {
+            return name;
+        }
+#endif
+    }
+#else
+    (void)pin;
+#endif
+    return path;
+}
+
 // The files the log wrote before the starts that are still pending took it over, oldest first, each with the
 // holders it had then: what is given back when every holder of the file that replaced it is gone without a start
 // that succeeded (release_log_file). Guarded by g_common_log_mutex. A start that succeeds (confirm_log_file) makes
 // its takeover stand, and with it every one before it.
 struct taken_log_file {
     std::string path;
-    log_file_id identity; // what the file was when the log opened it (same_recorded_file)
+    log_file_id identity; // what the file was when the log opened it (same_recorded_file); none without a pin
+    log_file_pin_ptr pin; // keeps the identity the file's own, and reopens it (log_file_pin)
     std::set<std::uint64_t> holders;
     // holders of this file whose own record a takeover that succeeded dropped while the start holding this one was
     // pending: they hold the file again when such a start succeeds (and lose it when every one of them failed)
@@ -1117,8 +1213,9 @@ std::vector<taken_log_file> g_log_files_taken;
 // the deferred holders of the current file (see taken_log_file)
 std::set<std::uint64_t> g_log_file_deferred;
 
-// Opens `path` for the log -- appending when `append` -- and records what it is (caller holds g_common_log_mutex).
-void open_log_file_path(common_log *log, const std::string &path, bool append) {
+// Opens `path` for the log -- appending when `append` -- and records what it is (caller holds g_common_log_mutex):
+// pinned (`pin` when the caller has the file's pin already, as a give-back does), its identity read from the pin.
+void open_log_file_path(common_log *log, const std::string &path, bool append, log_file_pin_ptr pin = nullptr) {
     if (path.empty()) {
         common_log_set_file(log, nullptr);
     } else if (append) {
@@ -1126,7 +1223,8 @@ void open_log_file_path(common_log *log, const std::string &path, bool append) {
     } else {
         common_log_set_file(log, path.c_str());
     }
-    g_log_file_identity = log_file_identity(path);
+    g_log_file_pin = path.empty() ? nullptr : (pin != nullptr ? std::move(pin) : pin_log_file(path));
+    g_log_file_identity = g_log_file_pin != nullptr ? pinned_identity(*g_log_file_pin) : log_file_identity(path);
 }
 
 // Opens `path` as the log file (if any) and makes a new holder of it; 0 when the start names none. Caller holds
@@ -1141,9 +1239,9 @@ void open_log_file_path(common_log *log, const std::string &path, bool append) {
 // and get it back when the takeover fails), and its holders hold it again once the start that names it succeeds
 // (confirm_log_file) -- merged at once, a failure of that start left the log on it (the review of 264d9c88). The path
 // of a log file that was rotated (renamed or removed while open) names a new file: a start naming it takes the log
-// over to that file, and gives it back by its path when it fails -- the new file again, since the rotated one cannot
-// be reopened by any path, which leaves the log where a log reopen after a rotation puts it. A common_log call that
-// throws (std::system_error from std::thread) leaves the records as they were.
+// over to that file, and gives back the rotated file itself when it fails (log_file_reopen_path; by the path only once
+// the file was deleted, or without a pin). A common_log call that throws (std::system_error from std::thread) leaves
+// the records as they were.
 std::uint64_t open_log_file_locked(const std::optional<std::string> &option, bool disabled, log_start_scope &scope) {
     if (!option.has_value()) {
         return 0;
@@ -1156,6 +1254,7 @@ std::uint64_t open_log_file_locked(const std::optional<std::string> &option, boo
     const std::set<std::uint64_t> deferred_before = g_log_file_deferred;
     const std::string path_before = g_log_file_path;
     const auto identity_before = g_log_file_identity;
+    const log_file_pin_ptr pin_before = g_log_file_pin;
     try {
         if (is_current_log_file(path)) {
             // the file the log writes already: kept open, not emptied, one holder more
@@ -1177,8 +1276,9 @@ std::uint64_t open_log_file_locked(const std::optional<std::string> &option, boo
                                                  return same_recorded_file(path, named, taken.path, taken.identity);
                                              });
             if (!g_log_file_holders.empty()) {
-                g_log_files_taken.push_back(
-                    {g_log_file_path, g_log_file_identity, g_log_file_holders, g_log_file_deferred});
+                g_log_files_taken.push_back({g_log_file_path,
+                                             g_log_file_pin != nullptr ? g_log_file_identity : std::nullopt,
+                                             g_log_file_pin, g_log_file_holders, g_log_file_deferred});
             }
             g_log_file_holders = {holder};
             g_log_file_deferred.clear();
@@ -1196,6 +1296,7 @@ std::uint64_t open_log_file_locked(const std::optional<std::string> &option, boo
         g_log_file_deferred = deferred_before;
         g_log_file_path = path_before;
         g_log_file_identity = identity_before;
+        g_log_file_pin = pin_before;
         throw;
     }
     if (!path.empty()) {
@@ -1298,11 +1399,18 @@ class log_file_probe {
         }
 #else
         fd = ::open(path.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK | O_CLOEXEC, 0666);
+        if (fd < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            // a regular file under a lease (an NFS delegation, F_SETLEASE): without waiting the open is refused,
+            // waiting it breaks the lease and succeeds, as fopen's did (the review of 0691abf); a FIFO never says so
+            fd = ::open(path.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0666);
+        }
         if (fd < 0) {
-            if (errno == ENXIO) {
+            const int error = errno;
+            struct stat status{};
+            if (error == ENXIO && ::stat(path.c_str(), &status) == 0 && S_ISFIFO(status.st_mode)) {
                 return "the log file '" + path + "' is a FIFO no process reads: the log would wait for one for ever";
             }
-            return "cannot open the log file '" + path + "' for writing";
+            return "cannot open the log file '" + path + "' for writing: " + std::strerror(error);
         }
 #endif
         return std::string();
@@ -1360,14 +1468,17 @@ void release_log_file(std::uint64_t owner) noexcept {
             g_log_file_deferred = taken.deferred;
             g_log_file_path = taken.path;
             const bool running = common_log_get_running(log);
+            const std::string reopen = log_file_reopen_path(taken.pin, taken.path);
             log_file_probe probe;
-            if (probe.open(taken.path).empty()) {
-                open_log_file_path(log, taken.path, true);
+            const std::string refusal = probe.open(reopen);
+            if (refusal.empty()) {
+                open_log_file_path(log, reopen, true, reopen != taken.path ? taken.pin : nullptr);
             } else {
                 // it cannot be reopened -- a FIFO whose reader ended when the takeover closed it, which the open
                 // waited for for ever (the review of 2ced1d2f, LF23): given back without a file, and a later start
                 // naming it opens it again
                 open_log_file_path(log, std::string(), false);
+                LOG_WRN("the log file '%s' is given back without a file: %s\n", taken.path.c_str(), refusal.c_str());
             }
             if (!running) {
                 common_log_pause(log);

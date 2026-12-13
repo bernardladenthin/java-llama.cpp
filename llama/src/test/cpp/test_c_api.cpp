@@ -96,6 +96,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -31585,6 +31586,177 @@ TEST(CApiLogFile, TheHoldersOfARenamedFileHoldItAgainWhenAStartNamesItsNewName) 
     std::error_code ec;
     std::filesystem::remove(model, ec);
 }
+
+TEST(CApiLogFile, ADeletedFileOfATakeoverRecordGivesItsIdentityToNoNewLogFile) {
+    // A takeover record keeps the identity of the file it replaced, and that file is closed: the takeover closed it.
+    // Deleted while the takeover was pending, its inode was free, and ext4 gave it to the next file created -- a log
+    // file another start named was taken for the record's, opened for appending, and the record's holders were merged
+    // into it: it stayed open and took their lines after the only model that named it was freed (the review of
+    // 0691abf). A record pins its file, so no new file can get its identity.
+    const std::string model = write_tiny_llama_gguf("jllama-c-api-log-reused-inode");
+    ASSERT_FALSE(model.empty());
+    const auto a = log_file_path("jllama-c-api-log-reused-inode-a");
+    const auto b = log_file_path("jllama-c-api-log-reused-inode-b");
+    const auto c = log_file_path("jllama-c-api-log-reused-inode-c");
+    std::error_code ec;
+    for (const auto &file : {a, b, c}) {
+        std::filesystem::remove(file, ec);
+    }
+    jllama_model *owner = load_tiny(model, {"--log-file", a.string()});
+    ASSERT_NE(owner, nullptr) << jllama_last_error();
+    struct stat status{};
+    ASSERT_EQ(::stat(a.c_str(), &status), 0);
+    const auto deleted = status.st_ino;
+    {
+        held_load taker;
+        taker.start(model, {"--log-file", b.string()});
+        ASSERT_TRUE(taker.wait_parsed()) << taker.error();
+        std::filesystem::remove(a, ec);
+        ASSERT_FALSE(ec) << ec.message();
+        jllama_model *later = load_tiny(model, {"--log-file", c.string()});
+        ASSERT_NE(later, nullptr) << jllama_last_error();
+        ASSERT_EQ(::stat(c.c_str(), &status), 0);
+        EXPECT_NE(status.st_ino, deleted) << "a new log file got the identity of a file a takeover record holds";
+        jllama_model_free(later);
+        taker.fail();
+    }
+    const auto before = drained_size(c);
+    EXPECT_FALSE(greedy_answer(owner).empty());
+    EXPECT_EQ(drained_size(c), before) << "the file of a freed model stayed open for a model that never named it";
+    jllama_model_free(owner);
+    for (const auto &file : {a, b, c}) {
+        std::filesystem::remove(file, ec);
+    }
+    std::filesystem::remove(model, ec);
+}
+
+TEST(CApiLogFile, AFailedTakeoverGivesBackTheFileItselfUnderWhateverNameItHasNow) {
+    // A failed start leaves the log as it was: the file it took over is given back. That file was reopened by the path
+    // its record kept, which a rotation (renamed while the takeover was pending) or a rename back (after a start had
+    // joined it under another name, which the record kept) no longer names: a new, empty file was created there and
+    // the models wrote into it (the reviews of 2ced1d2f and 0691abf). The record pins the file and reopens it under
+    // whatever name it has now.
+    const std::string model = write_tiny_llama_gguf("jllama-c-api-log-given-back-itself");
+    ASSERT_FALSE(model.empty());
+    const auto a = log_file_path("jllama-c-api-log-given-back-itself-a");
+    const auto moved = log_file_path("jllama-c-api-log-given-back-itself-a-1");
+    const auto other = log_file_path("jllama-c-api-log-given-back-itself-b");
+    for (const bool renamed_back : {false, true}) {
+        SCOPED_TRACE(renamed_back ? "joined under its new name, then renamed back" : "renamed while pending");
+        std::error_code ec;
+        for (const auto &file : {a, moved, other}) {
+            std::filesystem::remove(file, ec);
+        }
+        jllama_model *owner = load_tiny(model, {"--log-file", a.string()});
+        ASSERT_NE(owner, nullptr) << jllama_last_error();
+        if (renamed_back) {
+            std::filesystem::rename(a, moved, ec);
+            ASSERT_FALSE(ec) << ec.message();
+            jllama_model *joiner = load_tiny(model, {"--log-file", moved.string()});
+            ASSERT_NE(joiner, nullptr) << jllama_last_error();
+            jllama_model_free(joiner);
+            std::filesystem::rename(moved, a, ec);
+            ASSERT_FALSE(ec) << ec.message();
+        }
+        const auto live = renamed_back ? a : moved;
+        const auto dead = renamed_back ? moved : a;
+        {
+            held_load taker;
+            taker.start(model, {"--log-file", other.string()});
+            ASSERT_TRUE(taker.wait_parsed()) << taker.error();
+            if (!renamed_back) {
+                std::filesystem::rename(a, moved, ec);
+                ASSERT_FALSE(ec) << ec.message();
+            }
+            taker.fail();
+        }
+        const auto before = drained_size(live);
+        EXPECT_FALSE(greedy_answer(owner).empty());
+        EXPECT_GT(drained_size(live), before) << "the file the model wrote was not given back";
+        EXPECT_FALSE(std::filesystem::exists(dead, ec)) << "the give-back created a new file at a name the file left";
+        jllama_model_free(owner);
+        for (const auto &file : {a, moved, other}) {
+            std::filesystem::remove(file, ec);
+        }
+    }
+    std::error_code ec;
+    std::filesystem::remove(model, ec);
+}
+
+TEST(CApiLogFile, ASocketAsTheLogFileIsRefusedWithoutBeingCalledAFifo) {
+    // open() answers ENXIO for a FIFO nobody reads, and also for a UNIX socket -- /dev/stdout of a service whose output
+    // goes to journald is one. Both were refused; the socket was called "a FIFO no process reads", which sends the
+    // user after the wrong cause (the review of 0691abf). The refusal names the system's reason.
+    const std::string model = write_tiny_llama_gguf("jllama-c-api-log-socket");
+    ASSERT_FALSE(model.empty());
+    const auto socket_path = jllama_test::test_temp_directory() / "jllama-log-socket";
+    std::error_code ec;
+    std::filesystem::remove(socket_path, ec);
+    const int listener = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    ASSERT_GE(listener, 0);
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    ASSERT_LT(socket_path.string().size(), sizeof(address.sun_path));
+    std::strncpy(address.sun_path, socket_path.c_str(), sizeof(address.sun_path) - 1);
+    ASSERT_EQ(::bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)), 0) << std::strerror(errno);
+    ASSERT_EQ(::listen(listener, 1), 0);
+    jllama_model *refused = load_tiny(model, {"--log-file", socket_path.string()});
+    EXPECT_EQ(refused, nullptr);
+    const std::string error = jllama_last_error();
+    EXPECT_NE(error.find(socket_path.string()), std::string::npos) << error;
+    EXPECT_EQ(error.find("FIFO"), std::string::npos) << "a socket was called a FIFO: " << error;
+    if (refused != nullptr) {
+        jllama_model_free(refused);
+    }
+    ::close(listener);
+    std::filesystem::remove(socket_path, ec);
+    std::filesystem::remove(model, ec);
+}
+
+#ifdef F_SETLEASE
+namespace {
+void a_log_file_under_a_lease_is_opened_once_the_lease_is_broken() {
+    ::signal(SIGIO, SIG_IGN); // the lease holder is told by SIGIO, whose default ends the process
+    const hang_watchdog watchdog(40, "a log file under a lease held the process");
+    const std::string model = write_tiny_llama_gguf("jllama-c-api-log-lease");
+    ASSERT_FALSE(model.empty());
+    const auto leased = log_file_path("jllama-c-api-log-lease");
+    std::error_code ec;
+    std::filesystem::remove(leased, ec);
+    std::ofstream(leased) << "before\n";
+    const int holder = ::open(leased.c_str(), O_RDONLY | O_CLOEXEC);
+    ASSERT_GE(holder, 0);
+    if (::fcntl(holder, F_SETLEASE, F_RDLCK) != 0) {
+        // leases off (fs.leases-enable) or not granted here: nothing to check
+        std::fprintf(stderr, "no read lease: %s\n", std::strerror(errno));
+        ::close(holder);
+        return;
+    }
+    // the holder gives the lease up a moment after the open asked for it, as an NFS client returns a delegation
+    std::thread breaker([holder]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        ::fcntl(holder, F_SETLEASE, F_UNLCK);
+    });
+    jllama_model *loaded = load_tiny(model, {"--log-file", leased.string()});
+    breaker.join();
+    EXPECT_NE(loaded, nullptr) << "a log file under a lease was refused: " << jllama_last_error();
+    if (loaded != nullptr) {
+        jllama_model_free(loaded);
+    }
+    ::close(holder);
+    std::filesystem::remove(leased, ec);
+    std::filesystem::remove(model, ec);
+}
+} // namespace
+
+TEST(CApiLogFile, ALogFileUnderALeaseIsOpenedOnceTheLeaseIsBroken) {
+    // The check that a log file can be opened opens it without waiting (a FIFO nobody reads would wait for ever),
+    // which a regular file under a lease -- an NFS delegation, Samba's oplocks, F_SETLEASE -- refuses at once with
+    // EAGAIN, where fopen's open waited for the lease break and succeeded: the load was refused (the review of
+    // 0691abf). It waits for the break of a regular file's lease again. In a process of its own (SIGIO).
+    in_a_process_of_its_own(&a_log_file_under_a_lease_is_opened_once_the_lease_is_broken);
+}
+#endif
 #endif
 
 // ---------------------------------------------------------------------------------------------------

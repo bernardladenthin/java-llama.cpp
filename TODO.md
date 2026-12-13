@@ -464,7 +464,7 @@ Five adversarial review rounds over the log-file and log-part logic of `jllama_e
 (commits dc101fb4, 5db82e2b, 264d9c88, 78754625, 2ced1d2f). Every confirmed finding of rounds 1-4 is fixed with a test
 that was red before (or a mutation guard where the code was right but untested); what is left open is marked `[ ]`.
 Round 5 (on 2ced1d2f: a POSIX finder and an exhaustive model of the record bookkeeping, every finding checked by two
-verifiers) confirmed LF23, LF24 and LF26-LF28 and refuted LF25; LF23 and LF24 are fixed (0691abf).
+verifiers) confirmed LF23, LF24 and LF26-LF28 and refuted LF25; LF23 and LF24 are fixed (0691abf, reworked after round 6).
 
 - [x] **LF1** (round 1) bug: a load that only joined the log file already open claimed the running state, so a failed
   load's `--log-disable` stayed. Fixed: naming a log file resumes the worker as `--log-file` does, also the file already
@@ -511,10 +511,11 @@ verifiers) confirmed LF23, LF24 and LF26-LF28 and refuted LF25; LF23 and LF24 ar
   identity first (`TheOpenLogFileUnderAnotherNameIsTheFileTheLogWrites`).
 - [x] **LF19** (round 4) doc: patch 0075's comment on who clears the listening callback; the second start's error read
   on the wrong thread; `wait_parsed` did not end when the load returned. Fixed.
-- [ ] **LF20** (round 4) by design, documented: a start naming the path of a rotated log file takes the log to the new
-  file there and, when it fails, gives it back by its path -- the new file, since the rotated one cannot be reopened.
-  "A failed start leaves the log as it was" does not hold here. A fix would need the old file's descriptor kept
-  (e.g. reopened through `/proc/self/fd`), which `common_log` cannot take.
+- [x] **LF20** (round 4) a start naming the path of a rotated log file takes the log to the new file there, and a
+  failed one gave it back by the record's path -- the new file, since the rotated one could not be reopened. Fixed with
+  LF29: a record pins its file, and a give-back reopens the file itself while it has a name (`/proc/self/fd` on Linux,
+  `F_GETPATH` on macOS); by the record's path only once the file was deleted (writing a deleted file is lost) or
+  without a pin (Windows, a FIFO on macOS). `AFailedTakeoverGivesBackTheFileItselfUnderWhateverNameItHasNow`.
 - [ ] **LF21** (round 4) test limit: `AFailedStartLeavesTheListeningCallbackOfTheNextStart` and
   `AWorkerRoleThatNeverListensKeeps...` see a clear / confirm on the starting thread only when it is placed after the
   started hook; one placed before it (where the code before the fixes had it) wins its race almost always and stays
@@ -534,15 +535,16 @@ verifiers) confirmed LF23, LF24 and LF26-LF28 and refuted LF25; LF23 and LF24 ar
   takeover closes the FIFO, which still ends a reader that stops at the end (common_log writes one file), and a
   reader that leaves between the probe and the log's open still makes that open wait.
 - [x] **LF24** (round 5) bug: after a rotation the takeover records kept the dead path and compared paths. Fixed:
-  `taken_log_file` carries the identity the file had when the log opened it, and the reopen for appending
-  (`replaced`) and the merge and deferral of `confirm_log_file` compare identities (`same_recorded_file`, by path when
-  one is unknown, and on Windows); a start that joins by identity while the recorded path no longer names the file
-  records the name it used, which a give-back reopens. `ARotatedLogFileIsFoundByItsLiveNameWhileATakeoverIsPending`
-  (red against the old engine only: the join's new path and the identity in `replaced` each make it pass alone),
-  `ARotatedLogFileIsGivenBackUnderTheNameItStillHas` (red without the join's new path),
-  `TheHoldersOfARenamedFileHoldItAgainWhenAStartNamesItsNewName` (both orders; red with `replaced`, the merge or the
-  deferral comparing paths). Left as LF20 documents: a record whose file was renamed after the push and named by no
-  start again is still given back by its dead path.
+  `taken_log_file` carries the identity the file had when the log opened it, pinned (LF29), and a record and a file are
+  the same holders' when their identities are equal or their paths name the same file now (`same_recorded_file`) --
+  in the reopen for appending (`replaced`) and the merge and deferral of `confirm_log_file`; a start that joins by
+  identity while the recorded path no longer names the file records the name it used (for the case without a pin).
+  `ARotatedLogFileIsFoundByItsLiveNameWhileATakeoverIsPending` (red against the old engine only: the join's new path
+  and the identity in `replaced` each make it pass alone), `ARotatedLogFileIsGivenBackUnderTheNameItStillHas` (red
+  without the join's new path before LF29's reopen), `TheHoldersOfARenamedFileHoldItAgainWhenAStartNamesItsNewName`
+  (both orders; red with `replaced`, the merge or the deferral comparing paths alone, and without the pins). The first
+  form compared identities alone, which turned `ALoadNamingARotatedLogFileOpensTheNewFileAtThePath` red (holders follow
+  the path they named to the new file a rotation leaves there) -- the full suite found it, round 6 below the rest.
 - [x] **LF25** (round 5, refuted by both verifiers) claim: `g_log_file_identity` stays stale when the give-back's
   `resume()` throws, so a later start joins the wrong file. Not so: the load's claim is released before its log scope
   pauses the worker, so the give-back takes `set_file`'s queue branch, which constructs no thread; and where `resume()`
@@ -585,6 +587,38 @@ them from this description before fixing, and keep `TheHoldersOfAReplacedFileHol
   Four-start variant: s1 opens B, s2 opens A, s3 opens B, s1 and s2 succeed, s4 joins s3's B, s3 fails, s4 succeeds:
   B {s1, s4}, expected {s4}. Either restrict the promotion to the members that named the file while the takeover was
   pending, or change the contract (and the struct comment, which allows the code's reading) to "any later holder".
+
+Round 6 reviewed the fix of LF23 and LF24 (0691abf: a POSIX finder and a records finder, every finding checked by two
+verifiers): six confirmed, all fixed with a test that was red against 0691abf and red with only its part undone; one
+refuted.
+
+- [x] **LF29** (round 6, two findings, four verifiers, reproduced against the built library) regression of 0691abf:
+  a record's identity was compared after its file had been deleted, whose inode ext4 gives to the next file created
+  (measured 5 of 5 here); a new log file a start named was taken for the record's file, opened for appending, and the
+  record's holders were merged into it, so it stayed open after the only model that named it was freed. Fixed: a
+  record pins its file (`log_file_pin`: `O_PATH` on Linux and Android, a read-only descriptor of a regular file on
+  macOS, which would be a reader of a FIFO; none on Windows), and a record's identity counts only with a pin.
+  `ADeletedFileOfATakeoverRecordGivesItsIdentityToNoNewLogFile`.
+- [x] **LF30** (round 6) regression of 0691abf: the probe opened every file with `O_NONBLOCK`, which a regular file
+  under a lease (an NFS delegation, Samba's oplocks, F_SETLEASE) refuses at once with `EAGAIN` -- the load was refused
+  where `fopen` had waited for the lease break, and a give-back left the models without a file, without a word.
+  Fixed: on `EAGAIN` the probe opens again, waiting; a give-back without a file logs a warning.
+  `ALogFileUnderALeaseIsOpenedOnceTheLeaseIsBroken` (Linux, a death-test child; a lease the test takes itself, broken
+  by its holder after 300 ms).
+- [x] **LF31** (round 6) message: every `ENXIO` was called "a FIFO no process reads", also for a UNIX socket
+  (`/dev/stdout` of a service whose output goes to journald) and `/dev/tty` without a terminal. Fixed: the FIFO's
+  words only for a FIFO, the system's reason otherwise. `ASocketAsTheLogFileIsRefusedWithoutBeingCalledAFifo`.
+- [x] **LF32** (round 6, one verifier confirmed, one called it the documented residual) a failed takeover gave the log
+  back to the record's dead path although the engine knew a live name of the file (a start named it through
+  `replaced`, or joined it after the record was pushed). Fixed by LF29's reopen of the file itself.
+- [x] **LF33** (round 6, the same split) regression of 0691abf: the join made a joiner's name the recorded path, and a
+  give-back reopened it without checking it -- a file renamed back went to a new file at the joiner's name, a
+  repointed symlink sent the models' lines into another program's file. Fixed by LF29's reopen of the file itself
+  (the recorded path is only the fallback without a pin). `AFailedTakeoverGivesBackTheFileItselfUnderWhateverNameItHasNow`
+  (the case "renamed back").
+- [x] **LF34** (round 6, refuted by both verifiers) claim: the log's own open of a FIFO still waits for ever when the
+  reader leaves between the probe and that open. Kept as a known limit of LF23 (the window is the time between two
+  `open` calls under the lock; the probe cannot hand its descriptor to common_log).
 
 ## Open — jllama-specific
 
