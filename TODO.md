@@ -704,7 +704,7 @@ confirmed, all reproduced.
   defect planted: red in 294 of 300 runs under load, the two chances per run each masked about 11 %. A deterministic
   check would need a test seam at the probe's close (or inotify, whose open events do not say for which access mode).
 
-Two workflows outside the pipeline were red on this branch, neither a required check:
+Three checks outside the pipeline were red on this branch, none of them a required check:
 
 - [ ] **GitHub's "Automatic Dependency Submission (Maven)"** (`dynamic/dependency-graph/auto-submission`, a repository
   setting) fails on `main` as well (both runs there, 2026-12-13): it runs Maven at the reactor root with a JDK below 22,
@@ -713,6 +713,16 @@ Two workflows outside the pipeline were red on this branch, neither a required c
   security, Dependency graph) or keep the profile from failing without a toolchain.
 - [ ] **"Claude Code Review"** ends with `is_error: true` (after 14 s, no permission denial) on most pushes of this
   branch since 2026-12-12 (af2018d, 0691abf to 212a8d3; d20aca7 passed): most likely the size of PR #642. Read the action's output when it reviews a small pull request.
+- [x] **SonarCloud's quality gate** ("SonarCloud Code Analysis", the SonarCloud app's check, not the `SonarQube`
+  workflow, which stays green) was red from 8a9a160 (2026-12-06) on, with "B Reliability Rating on New Code": rule
+  S3077 ("adding volatile is not enough") on the test seam `LlamaLoader.fileMover`, a `static volatile` field of an
+  interface type. It is a `static final AtomicReference` now (`FILE_MOVER`), as `LOADED_BUILD` is; the test still goes
+  through it (red with `extractFile` calling `moveIntoPlace` directly). Found through the check run's annotations
+  (`gh api repos/.../check-runs/<id>/annotations`): sonarcloud.io itself is not reachable from the session, and the
+  annotations are capped at 50, so issues past those are not seen here. Of the other 49, the test without an assertion
+  (`NativeServerWorkerCommandTest.tokensWithWhitespaceAreAccepted`, S2699) uses `assertDoesNotThrow` now; the rest are
+  maintainability findings (TODO comments, cognitive complexity, repeated literals, lambdas with several calls that may
+  throw) the gate does not fail on.
 
 ## Open — jllama-specific
 

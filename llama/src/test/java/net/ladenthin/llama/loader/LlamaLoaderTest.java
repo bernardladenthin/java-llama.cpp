@@ -742,23 +742,23 @@ public class LlamaLoaderTest {
         // (TODO Ld5). The seam stands in for the other JVM: it puts the resource in place and fails.
         Path target = extractDir.resolve("test-image.jpg");
         byte[] resourceBytes = testResourceBytes();
-        LlamaLoader.FileMover previous = LlamaLoader.fileMover;
-        LlamaLoader.fileMover = (source, destination) -> {
+        LlamaLoader.FileMover previous = LlamaLoader.FILE_MOVER.get();
+        LlamaLoader.FILE_MOVER.set((source, destination) -> {
             Files.write(destination, resourceBytes);
             throw new java.nio.file.AccessDeniedException(destination.toString());
-        };
+        });
         try {
             assertEquals(target, LlamaLoader.extractFile("images", "test-image.jpg", extractDir.toString()));
             assertArrayEquals(resourceBytes, Files.readAllBytes(target));
             // a failed move that leaves other bytes in place is still a failure
             Files.delete(target);
-            LlamaLoader.fileMover = (source, destination) -> {
+            LlamaLoader.FILE_MOVER.set((source, destination) -> {
                 Files.write(destination, "another build".getBytes(StandardCharsets.UTF_8));
                 throw new java.nio.file.AccessDeniedException(destination.toString());
-            };
+            });
             assertNull(LlamaLoader.extractFile("images", "test-image.jpg", extractDir.toString()));
         } finally {
-            LlamaLoader.fileMover = previous;
+            LlamaLoader.FILE_MOVER.set(previous);
         }
         try (java.util.stream.Stream<Path> entries = Files.list(extractDir)) {
             assertEquals(1L, entries.count(), "no temporary file is left behind");

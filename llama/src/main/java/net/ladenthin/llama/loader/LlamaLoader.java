@@ -1461,7 +1461,7 @@ public class LlamaLoader {
                     return null;
                 }
                 try {
-                    fileMover.move(tempFile, extractedFilePath);
+                    FILE_MOVER.get().move(tempFile, extractedFilePath);
                 } catch (IOException moveFailed) {
                     // another JVM of this build moved the same bytes in first and, on Windows, loaded
                     // them, which locks the file: that copy is the result (TODO Ld5)
@@ -1508,8 +1508,12 @@ public class LlamaLoader {
         void move(Path source, Path target) throws IOException;
     }
 
-    /** The move {@link #extractFile} uses; package-private so a test can stand in for another JVM. */
-    static volatile FileMover fileMover = LlamaLoader::moveIntoPlace;
+    /**
+     * The move {@link #extractFile} uses; package-private so a test can stand in for another JVM. An
+     * {@link AtomicReference}, as {@link #LOADED_BUILD}, so a seam set on one thread is the one another
+     * thread's extraction reads.
+     */
+    static final AtomicReference<FileMover> FILE_MOVER = new AtomicReference<>(LlamaLoader::moveIntoPlace);
 
     /**
      * Atomically replace {@code target} with {@code source}, falling back to a plain move when the

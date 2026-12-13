@@ -4,6 +4,7 @@
 
 package net.ladenthin.llama.server;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -32,7 +33,8 @@ public class NativeServerWorkerCommandTest {
     public void tokensWithWhitespaceAreAccepted() {
         assumeTrue(NativeLibraryPresence.onClasspath(), "libjllama not on classpath -- skipping");
         try {
-            NativeServer.setWorkerCommand("C:\\Program Files\\Java\\bin\\java.exe", "-cp", "a b.jar", "x\ty");
+            assertDoesNotThrow(() ->
+                    NativeServer.setWorkerCommand("C:\\Program Files\\Java\\bin\\java.exe", "-cp", "a b.jar", "x\ty"));
         } finally {
             NativeServer.setWorkerCommand();
         }
