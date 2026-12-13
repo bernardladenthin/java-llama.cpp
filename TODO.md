@@ -464,7 +464,7 @@ Five adversarial review rounds over the log-file and log-part logic of `jllama_e
 (commits dc101fb4, 5db82e2b, 264d9c88, 78754625, 2ced1d2f). Every confirmed finding of rounds 1-4 is fixed with a test
 that was red before (or a mutation guard where the code was right but untested); what is left open is marked `[ ]`.
 Round 5 (on 2ced1d2f: a POSIX finder and an exhaustive model of the record bookkeeping, every finding checked by two
-verifiers) confirmed LF23, LF24 and LF26-LF28 and refuted LF25; none of them is fixed yet.
+verifiers) confirmed LF23, LF24 and LF26-LF28 and refuted LF25; LF23 and LF24 are fixed (0691abf).
 
 - [x] **LF1** (round 1) bug: a load that only joined the log file already open claimed the running state, so a failed
   load's `--log-disable` stayed. Fixed: naming a log file resumes the worker as `--log-file` does, also the file already
@@ -522,28 +522,27 @@ verifiers) confirmed LF23, LF24 and LF26-LF28 and refuted LF25; none of them is 
 - [ ] **LF22** (round 4) Windows: the file the log writes is compared by path there (`std::filesystem::equivalent`);
   an open file cannot be renamed or removed with the C runtime's share mode, so a rotation cannot happen -- unverified
   on a Windows machine.
-- [ ] **LF23** (round 5, confirmed by two verifiers, 8/8 and 6/6 runs of a reduction) bug: a FIFO named as the log
-  file hangs the process. `log_file_refusal()` opens the path with "a" and closes it again; for a FIFO that close
-  removes the only writer, so a reader such as `cat fifo` reads EOF and exits, and the `fopen("w")` of
-  `common_log_set_file` that follows blocks for ever -- while the engine holds `g_common_log_mutex` and the RPC registry
-  mutex, so every later load, server start and `setLogger` waits behind it. A takeover closes the FIFO too, and the
-  give-back in `release_log_file` (inside the noexcept `jllama_model_free`) then blocks the same way. The probe is from
-  82a5fbf3; the CHANGELOG entry of 2ced1d2f now names a FIFO as a log file that is "no longer emptied". Fix: skip the
-  probe for anything that is not a regular file (`S_ISREG`), or probe with `open(O_WRONLY|O_NONBLOCK)`, and either keep
-  a FIFO open across a takeover or document FIFOs as unsupported (and drop the CHANGELOG sentence).
-- [ ] **LF24** (round 5, confirmed by two verifiers, one reproduced against the built library with a small
-  C++ driver) bug: after a rotation the records keep the dead path. A start that joins by identity (LF18)
-  leaves `g_log_file_path` at the renamed-away path, the takeover record stores that path, and every later comparison of
-  a record (`replaced`, the merge and deferral of `confirm_log_file`, the give-back) goes through `same_log_file` on it,
-  which falls back to `same_file` (false for a missing path). So: a start naming the rotated file by a live name (the
-  hard link or the rotated name) while another start's takeover is pending is not `replaced` and opens it with "w",
-  emptying the holders' lines (measured: 2528 -> 1264 bytes); a failed takeover gives the log back to a new empty file
-  at the dead path although a live name of the file exists (the CHANGELOG's "the rotated file cannot be reopened" is
-  wrong there); and `confirm_log_file` cannot match the record, so the old holders are dropped. A symlink pointed at
-  another target behaves the same. Fix: store the identity in `taken_log_file` at the push and compare a path's
-  identity with the record's identity in `replaced`, `confirm_log_file` and the give-back (a live path of the identity
-  reopened for appending), the path only as a fallback; and when a start joins by identity while the file at
-  `g_log_file_path` no longer has `g_log_file_identity`, take the joiner's path.
+- [x] **LF23** (round 5) bug: a FIFO named as the log file hung the process -- the probe of `log_file_refusal()`
+  opened the path with "a" and closed it again, which ended a reader that stops at the FIFO's end (`cat`), and the
+  `fopen("w")` of `common_log_set_file` then waited for a reader for ever under `g_common_log_mutex`; a FIFO nobody
+  read hung in the probe itself, and a FIFO whose reader ended during a takeover hung the give-back of
+  `release_log_file` (in a model's free). Fixed: `log_file_probe` opens without waiting (`O_NONBLOCK`) and keeps the
+  descriptor until the log has opened the file; a FIFO nobody reads is refused by name (`ENXIO`), and a give-back that
+  cannot reopen its file gives the log back without one (a later start naming it opens it again).
+  `CApiLogFile.AFifoAsTheLogFileNeverHoldsTheProcess` (a death-test child with a watchdog): red against the old engine,
+  and red with the descriptor closed at once and with the give-back reopening unconditionally. Left as it is: a
+  takeover closes the FIFO, which still ends a reader that stops at the end (common_log writes one file), and a
+  reader that leaves between the probe and the log's open still makes that open wait.
+- [x] **LF24** (round 5) bug: after a rotation the takeover records kept the dead path and compared paths. Fixed:
+  `taken_log_file` carries the identity the file had when the log opened it, and the reopen for appending
+  (`replaced`) and the merge and deferral of `confirm_log_file` compare identities (`same_recorded_file`, by path when
+  one is unknown, and on Windows); a start that joins by identity while the recorded path no longer names the file
+  records the name it used, which a give-back reopens. `ARotatedLogFileIsFoundByItsLiveNameWhileATakeoverIsPending`
+  (red against the old engine only: the join's new path and the identity in `replaced` each make it pass alone),
+  `ARotatedLogFileIsGivenBackUnderTheNameItStillHas` (red without the join's new path),
+  `TheHoldersOfARenamedFileHoldItAgainWhenAStartNamesItsNewName` (both orders; red with `replaced`, the merge or the
+  deferral comparing paths). Left as LF20 documents: a record whose file was renamed after the push and named by no
+  start again is still given back by its dead path.
 - [x] **LF25** (round 5, refuted by both verifiers) claim: `g_log_file_identity` stays stale when the give-back's
   `resume()` throws, so a later start joins the wrong file. Not so: the load's claim is released before its log scope
   pauses the worker, so the give-back takes `set_file`'s queue branch, which constructs no thread; and where `resume()`
