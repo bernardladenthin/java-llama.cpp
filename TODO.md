@@ -1739,11 +1739,26 @@ measurements and is not evidence that GPU testing is currently blocked.
   names status 429 or 5xx, "Too Many Requests", "Could not transfer artifact" or "Non-resolvable import POM"),
   after 30, 60 and 120 s and with `-U` from the second attempt on, so a missing artifact the resolver recorded is
   asked for again; any other failure fails at once (checked with a stand-in `mvn` in each case: success, a compile
-  error, a 429 that stays, a 429 once, a 404 twice). Still open: the `mvn` calls outside `build-core` (most test
-  jobs call Maven themselves) have no such retry, and none of them has failed this way so far; more attempts and a
-  longer backoff of Maven's resolver (`-Daether.connector.http.retryHandler.count` / `.interval` / `.intervalMax`;
-  the log does not show whether the resolver retried at all); or a shared Maven cache for those jobs, weighed
-  against the cache quota the model files ran out of.
+  error, a 429 that stays, a 429 once, a 404 twice). **It is not enough**: in run 49234492031 (935940e) the retry
+  fired in the LLM Service app job and all four builds (07:32 to 07:37) got 429, and `Java Tests Ubuntu Latest
+  x86_64` failed in its own first `mvn` call in all three attempts of that run (the third run of it with a 429 on
+  the same BOM). What was measured on 2026-12-14: Central is served by Cloudflare now (`server: cloudflare`), and
+  from this sandbox a quarter to two fifths of plain `curl` requests for any path (the BOM, slf4j-api, junit-bom)
+  were answered 429, while Maven 3.9.11 resolved the same BOMs into an empty local repository twelve times without
+  one; Maven's resolver (1.9.24) already retries a 429 three times (`aether.connector.http.retryHandler.serviceUnavailable`
+  is `429,503` by default, interval 5 s), so on a runner whose address is throttled for minutes more resolver
+  attempts do not help either. Every failing job ran on `ubuntu-latest` (the ubuntu-26.04 image), which most jobs
+  use, so that tells nothing. Still open, and a decision of the owner: a Maven repository cache for the jobs
+  (`setup-java` `cache: maven`, not on a `v*` tag, so that no release build takes an artifact from the cache, as
+  for sccache) -- with the hazard that a cached "not found" (`*.lastUpdated`, the 404 above) makes every job that
+  restores it fail until the update interval passes, so the cache would have to be saved without those files or
+  the builds run with `-U`; or a mirror of Central for CI (Google's), which changes where the build's artifacts
+  come from and is a supply-chain decision. Until then a rerun of the failed jobs passes.
+- **macOS jobs cancelled without a runner.** In run 49234492031 (2026-12-14) the macOS 26 and macOS 15 build jobs,
+  and on the rerun one macOS build and one macOS Java test job, were cancelled exactly 15 minutes after they were
+  queued, with no runner assigned (`runner_name` empty, no step run); a later rerun of the same job got one. Nothing
+  in the workflow sets a 15-minute limit on waiting; it reads like GitHub's macOS capacity, as in the runs of
+  2026-10-28 named above. Open: whether the runner pool or a policy of the account cancels them.
 - **SonarCloud's findings on `main`** (read through its API on 2026-12-14; its last analysis of `main` is b177dfa
   of 2026-12-05): no security finding and no security hotspot, 744 maintainability findings and 7 reliability
   findings. The five S8786 (super-linear backtracking) are fixed on the branch of PR 642: the whitespace check of
