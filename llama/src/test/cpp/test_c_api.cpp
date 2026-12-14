@@ -8061,17 +8061,30 @@ std::pair<long long, long long> decode_counts(jllama_model *model) {
 
 // Runs the requests at once, one thread each, until a run had two of them in one decode -- more busy
 // slots than decodes -- or `attempts` runs did not. The "at once" tests compared the answers with those
-// alone, which holds just as well for requests the server took one after the other (TODO X1-5).
+// alone, which holds just as well for requests the server took one after the other (TODO X1-5). The threads
+// wait for each other before they call: started one after the other, the first request of the tiny model
+// was answered before the second thread ran, in all five runs on a loaded macOS runner (Publish run
+// 49217360726, CApiErgo).
 bool run_at_once(jllama_model *model, const std::vector<std::string> &requests, std::vector<Owned> &responses,
-                 std::vector<jllama_status> &status, int attempts = 5) {
+                 std::vector<jllama_status> &status, int attempts = 20) {
     for (int attempt = 0; attempt < attempts; ++attempt) {
         responses = std::vector<Owned>(requests.size());
         status.assign(requests.size(), JLLAMA_STATUS_ERROR);
         const auto before = decode_counts(model);
+        std::mutex start_mutex;
+        std::condition_variable start_changed;
+        size_t started = 0;
         std::vector<std::thread> threads;
         for (size_t i = 0; i < requests.size(); ++i) {
-            threads.emplace_back(
-                [&, i]() { status[i] = jllama_completions(model, requests[i].c_str(), &responses[i].s); });
+            threads.emplace_back([&, i]() {
+                {
+                    std::unique_lock<std::mutex> lock(start_mutex);
+                    ++started;
+                    start_changed.notify_all();
+                    start_changed.wait(lock, [&]() { return started == requests.size(); });
+                }
+                status[i] = jllama_completions(model, requests[i].c_str(), &responses[i].s);
+            });
         }
         for (auto &thread : threads) {
             thread.join();
