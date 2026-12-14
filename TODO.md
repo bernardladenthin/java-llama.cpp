@@ -1727,6 +1727,16 @@ measurements and is not evidence that GPU testing is currently blocked.
   `install`, `deploy`, `compiler`, `jar`) are pinned in this reactor. Still open across the four
   repositories: an explicit `site` version where that lifecycle is used and an enforcer
   `requirePluginVersions` rule, initially warnings-only while aligning the repositories.
+- **Maven Central answers 429 to the jobs that build the core.** In Publish run 49175423371 (e9f46ec, 2026-12-14)
+  three jobs (llama-kotlin, both llama-atmosphere-agent jobs) failed in the `build-core` step resolving
+  `com.fasterxml.jackson:jackson-bom:pom:2.23.0` (HTTP 429), and passed on the rerun; ad057fa had already removed
+  three needless `mvn compile` steps for the same reason. Every job but one starts with an empty local repository
+  (only one `setup-java` step has `cache: maven`), so a run of some 80 jobs resolves the build's plugins and
+  dependencies from Central dozens of times. Options: a retry of the `build-core` call that fires only on
+  "status code: 429" (the action is local, so the siblings' `.mvn/` templates stay as they are); more attempts and a
+  longer backoff of Maven's resolver (`-Daether.connector.http.retryHandler.count` / `.interval` /
+  `.intervalMax`; the log does not show whether the resolver retried at all); or a shared Maven cache for those
+  jobs, weighed against the cache quota the model files ran out of.
 - **SonarCloud's findings on `main`** (read through its API on 2026-12-14; its last analysis of `main` is b177dfa
   of 2026-12-05): no security finding and no security hotspot, 744 maintainability findings and 7 reliability
   findings. The five S8786 (super-linear backtracking) are fixed on the branch of PR 642: the whitespace check of
