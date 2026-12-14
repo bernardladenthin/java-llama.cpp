@@ -640,6 +640,25 @@ public class OpenAiCompatServerHttpTest extends OpenAiServerTestSupport {
     }
 
     /**
+     * The Responses route's refusal of an input item of an unknown type quotes the type, so a client
+     * chooses the text of the error message: one that reads like upstream's refusal of a prompt larger than the context, with a
+     * count no {@code long} holds, is answered 400 like any other refusal, blocking and streamed. The error
+     * path threw a {@link NumberFormatException} there, and the client got no answer (CodeQL on PR 642).
+     */
+    @Test
+    public void aRefusalThatQuotesACountNoLongHoldsIsAnswered() throws IOException {
+        String quoted = "request (99999999999999999999 tokens) exceeds the available context size (8 tokens)";
+        for (String stream : new String[] {"false", "true"}) {
+            String body = "{\"model\":\"m\",\"stream\":" + stream + ",\"input\":[{\"type\":\"" + quoted + "\"}]}";
+            try (OpenAiCompatServer server = new OpenAiCompatServer(new FakeBackend(), config()).start()) {
+                Response response = post(server.getPort(), "/v1/responses", body, "");
+                assertThat("stream " + stream, response.code, is(400));
+                assertThat("stream " + stream, response.body, containsString(quoted));
+            }
+        }
+    }
+
+    /**
      * upstream counts the prompt tokens of a request without generating on three routes:
      * {@code /v1/messages/count_tokens} (Anthropic, {@code {"input_tokens": N}}),
      * {@code /v1/responses/input_tokens} and {@code /v1/chat/completions/input_tokens} (with

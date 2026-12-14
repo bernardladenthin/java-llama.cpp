@@ -729,6 +729,23 @@ Three checks outside the pipeline were red on this branch, none of them a requir
   try/finally blocks that restore a property, join a thread or close an object used after the block, so they stay.
   `NativeServerWorkerCommandTest.tokensWithWhitespaceAreAccepted`, which asserted only by not throwing (S2699), uses
   `assertDoesNotThrow` now.
+- [x] **CodeQL** (green, but its check run on e9f46ec listed 14 "new" alerts, one of them a medium security
+  vulnerability, with the note that a change this large can show old alerts as new). The code-scanning API refuses
+  this session, so CodeQL 2.27.6 ran here, buildless, with `java-security-and-quality` over `llama/src/main/java` of
+  the branch and of `main` (2026-12-14): 12 of the 14 are on `main` too, among them the security one,
+  `java/local-temp-file-or-directory-information-disclosure`, whose source is `getTempDir()` and whose sink is
+  `Files.createDirectories(parent)` in `prepareExtractionDirectory` -- the temp directory itself, created only when
+  a configured `net.ladenthin.llama.tmpdir` does not exist; the extraction directory below it is `rwx------` and
+  holds copies of public jars. Creating that root `rwx------` would lock other users out of a temp directory they
+  share, so it stays. New were two: `java/input-resource-leak` in `RouterModelEvents.open` (a false positive: the
+  socket is closed on every failure, and on success the stream belongs to the returned object, whose `close()`
+  closes the socket), and `java/uncaught-number-format-exception` in `OpenAiSseFormatter.errorJson`, a real defect,
+  fixed: a refusal that quotes the request (an unknown Responses input item's type) let a client write
+  `request (99999999999999999999 tokens) exceeds the available context size (8 tokens)` into the message, and the
+  error envelope threw instead of answering -- the client got no answer at all. The counts are read as at most 18
+  digits now, without a parse (`OpenAiCompatServerHttpTest.aRefusalThatQuotesACountNoLongHoldsIsAnswered`, blocking
+  and streamed: "Unexpected end of file from server" before; `OpenAiSseFormatterTest`); CodeQL rerun on the fix:
+  only the temp-directory alert of `main` remains.
 
 ## Open — jllama-specific
 
@@ -1710,14 +1727,15 @@ measurements and is not evidence that GPU testing is currently blocked.
   `install`, `deploy`, `compiler`, `jar`) are pinned in this reactor. Still open across the four
   repositories: an explicit `site` version where that lifecycle is used and an enforcer
   `requirePluginVersions` rule, initially warnings-only while aligning the repositories.
-- **Unread SonarCloud finding:** inspect the "1 new issue" reported on #486. The quality gate
-  subsequently passed, but that does not identify or explain the finding; the sandbox proxy
-  previously blocked access to sonarcloud.io.
-- **SonarCloud quality gate red: Reliability E on new code** (not a release gate). Checked and false
-  positives: S2095 `BatchDispatch.java:126` and S2142 `BatchDispatch.java:146`; S3077 (`LlamaLoader`'s
-  volatile map of the loaded build) is fixed with an `AtomicReference`. Not yet looked at: the two
-  S8786 findings (sonarcloud.io is blocked from the sandbox). Fix them or mark them in SonarCloud
-  with the reason.
+- **SonarCloud's findings on `main`** (read through its API on 2026-12-14; its last analysis of `main` is b177dfa
+  of 2026-12-05): no security finding and no security hotspot, 744 maintainability findings and 7 reliability
+  findings. The five S8786 (super-linear backtracking) are fixed on the branch of PR 642: the whitespace check of
+  `NativeServer.setWorkerCommand` went with N8, and `TestConstantsTest` and the two router tests no longer match
+  with overlapping quantifiers (the router tests' skip for a classpath with spaces went too, since the worker
+  command carries one since N8). S2095 `BatchDispatch.java:126` and S2142 `BatchDispatch.java:146` are false
+  positives -- the executor is shut down in `finally`, and the interrupt is restored once every result is in --
+  and stay open in SonarCloud until someone with a login marks them. The "1 new issue" reported on #486 cannot be
+  identified any more: SonarCloud keeps the analyses of the newest pull requests only (#617 is the oldest).
 - **REUSE attribution review:** check the remaining Java/documentation attribution to the original
   fork author with `git blame`, file by file. Attribution is not removed without an explicit owner
   decision. The generated dockcross wrappers already carry dockcross's own copyright attribution.

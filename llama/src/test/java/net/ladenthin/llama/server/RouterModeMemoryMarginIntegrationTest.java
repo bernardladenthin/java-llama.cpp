@@ -61,9 +61,8 @@ public class RouterModeMemoryMarginIntegrationTest extends OpenAiServerTestSuppo
         File reasoningModel = new File(TestConstants.REASONING_MODEL_PATH);
         Assumptions.assumeTrue(reasoningModel.exists(), "Reasoning model not found, skipping router test");
         String classpath = RouterModeIntegrationTest.workerClasspath();
-        Assumptions.assumeTrue(
-                !classpath.isEmpty() && !classpath.matches(".*\\s.*"),
-                "Classpath contains whitespace; worker command cannot carry it");
+        // a classpath with spaces is one argument of the worker command (TODO N8), so only an empty one skips
+        Assumptions.assumeTrue(!classpath.isEmpty(), "No classpath for the worker JVM");
 
         Files.createSymbolicLink(
                 modelsDir.resolve(reasoningModel.getName()),

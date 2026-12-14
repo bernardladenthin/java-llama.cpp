@@ -1679,6 +1679,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 
 ### Fixed
 
+- **`OpenAiCompatServer` answers a refusal whose message reads like a context overflow with a huge count**: a
+  refusal that quotes the request (an unknown `/v1/responses` input item's type) let a client put
+  `request (99999999999999999999 tokens) exceeds the available context size (8 tokens)` into the message, and the
+  error envelope, which reads those counts for `exceed_context_size_error`, threw a `NumberFormatException`; the
+  client got no answer at all. Such a message keeps its type now.
 - **A live transcription on a model with a small batch no longer ends the process** (`patches/0108`): a step of
   the audio stream put its rows (twelve and the markers around them for LFM3) into the server's batch at once, and
   a batch smaller than that (`-b 8`) failed llama.cpp's assertion at the first step of a

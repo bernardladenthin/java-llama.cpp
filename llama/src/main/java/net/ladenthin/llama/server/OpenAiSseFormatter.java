@@ -56,11 +56,13 @@ final class OpenAiSseFormatter {
     /**
      * The two messages llama.cpp's server refuses a prompt larger than the context with
      * ({@code server-context.cpp}, {@code ERROR_TYPE_EXCEED_CONTEXT_SIZE}): the request's tokens, then
-     * the slot's context.
+     * the slot's context. A count has at most 18 digits, which every {@code long} holds: llama.cpp's counts
+     * are 32-bit, and a refusal that quotes the request (an unknown input item's type) lets a client write
+     * any number into the message, whose envelope must not fail on it.
      */
     private static final java.util.regex.Pattern EXCEEDS_CONTEXT = java.util.regex.Pattern.compile(
-            "(?:request|input) \\((\\d+) tokens\\) (?:exceeds the available context size|is larger than the max context size)"
-                    + " \\((\\d+) tokens\\)");
+            "(?:request|input) \\((\\d{1,18}) tokens\\) (?:exceeds the available context size|is larger than the max"
+                    + " context size) \\((\\d{1,18}) tokens\\)");
 
     /** Upstream's type of a refused request. */
     private static final String TYPE_INVALID_REQUEST = "invalid_request_error";
@@ -94,9 +96,18 @@ final class OpenAiSseFormatter {
         return root.toString();
     }
 
-    /** A number group of {@link #EXCEEDS_CONTEXT}, which always matches digits. */
+    /**
+     * A number group of {@link #EXCEEDS_CONTEXT}: at most 18 digits, so the sum never leaves a {@code long}
+     * and there is no parse that could throw.
+     */
     private static long number(@Nullable String digits) {
-        return digits != null ? Long.parseLong(digits) : 0L;
+        long value = 0L;
+        if (digits != null) {
+            for (int i = 0; i < digits.length(); i++) {
+                value = value * 10 + Character.digit(digits.charAt(i), 10);
+            }
+        }
+        return value;
     }
 
     /**

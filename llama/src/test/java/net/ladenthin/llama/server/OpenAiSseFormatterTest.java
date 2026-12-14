@@ -86,6 +86,31 @@ public class OpenAiSseFormatterTest {
         assertThat(server.has("n_ctx"), is(false));
     }
 
+    /**
+     * A refusal whose message quotes the request can read like upstream's refusal of a prompt larger than
+     * the context with a count no {@code long} holds; llama.cpp's own counts are 32-bit, so such a message
+     * keeps its type and is still answered (a {@link NumberFormatException} before, CodeQL on PR 642).
+     */
+    @Test
+    public void errorJsonKeepsTheTypeOfAMessageWhoseCountNoLongHolds() throws IOException {
+        String message = "'tool_choice' must be an object (got \"request (99999999999999999999 tokens) exceeds the"
+                + " available context size (8 tokens)\")";
+        JsonNode error = MAPPER.readTree(OpenAiSseFormatter.errorJson(message, "invalid_request_error", 400))
+                .path("error");
+        assertThat(error.path("type").asText(), is("invalid_request_error"));
+        assertThat(error.path("message").asText(), is(message));
+        assertThat(error.has("n_prompt_tokens"), is(false));
+        assertThat(error.has("n_ctx"), is(false));
+
+        JsonNode ctx = MAPPER.readTree(OpenAiSseFormatter.errorJson(
+                        "request (8 tokens) exceeds the available context size (99999999999999999999 tokens)",
+                        "invalid_request_error",
+                        400))
+                .path("error");
+        assertThat(ctx.path("type").asText(), is("invalid_request_error"));
+        assertThat(ctx.has("n_ctx"), is(false));
+    }
+
     @Test
     public void ensureUsageCachedTokens_injectsWhenDetailsMissing() throws IOException {
         String chunk = "{\"object\":\"chat.completion.chunk\",\"choices\":[],"

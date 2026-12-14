@@ -70,9 +70,8 @@ public class RouterModeIntegrationTest extends OpenAiServerTestSupport {
         File reasoningModel = new File(TestConstants.REASONING_MODEL_PATH);
         Assumptions.assumeTrue(reasoningModel.exists(), "Reasoning model not found, skipping router test");
         String classpath = workerClasspath();
-        Assumptions.assumeTrue(
-                !classpath.isEmpty() && !classpath.matches(".*\\s.*"),
-                "Classpath contains whitespace; worker command cannot carry it");
+        // a classpath with spaces is one argument of the worker command (TODO N8), so only an empty one skips
+        Assumptions.assumeTrue(!classpath.isEmpty(), "No classpath for the worker JVM");
 
         // The models dir must contain ONLY the model under test (the CI models/ dir also holds
         // mmproj/vocoder files the router would list); a symlink avoids copying ~400 MB.
