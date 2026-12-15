@@ -1212,6 +1212,18 @@ bool nfs_silly_renamed(const std::string &name) {
     return name.compare(slash == std::string::npos ? 0 : slash + 1, 4, ".nfs") == 0;
 }
 
+// A holder whose hold on a file waits for starts (confirm_log_file): it holds the file once, from each of its
+// groups, one start succeeded, and loses the hold when every start of one group is gone without succeeding. A group
+// is the starts that named the file while a takeover of the holder's file was pending -- only they bring the
+// holder back (a start that named the file after that takeover stood does not, TODO LF28) -- and a holder deferred
+// twice (its file replaced again before it was back) waits for one start of each group (LF27); merged into the
+// file's own holders, it keeps waiting (LF26: the merge made it a holder at once).
+struct deferred_log_file_holder {
+    std::uint64_t holder = 0;
+    std::vector<std::set<std::uint64_t>> groups;
+};
+using deferred_log_file_holders = std::vector<deferred_log_file_holder>;
+
 // The files the log wrote before the starts that are still pending took it over, oldest first, each with the
 // holders it had then: what is given back when every holder of the file that replaced it is gone without a start
 // that succeeded (release_log_file). Guarded by g_common_log_mutex. A start that succeeds (confirm_log_file) makes
@@ -1221,14 +1233,24 @@ struct taken_log_file {
     log_file_id identity; // what the file was when the log opened it (follows_to); none without a pin
     log_file_pin_ptr pin; // keeps the identity the file's own, and reopens it (log_file_pin)
     std::set<std::uint64_t> holders;
-    // holders of this file whose own record a takeover that succeeded dropped while the start holding this one was
-    // pending: they hold the file again when such a start succeeds (and lose it when every one of them failed)
-    std::set<std::uint64_t> deferred;
+    // holders of this file whose own record a takeover that succeeded dropped while a start holding this one was
+    // pending: they hold the file again when the starts they wait for succeed
+    deferred_log_file_holders deferred;
     bool regular = true; // the file was a regular file (g_log_file_regular): only then is one created at its path
 };
 std::vector<taken_log_file> g_log_files_taken;
 // the deferred holders of the current file (see taken_log_file)
-std::set<std::uint64_t> g_log_file_deferred;
+deferred_log_file_holders g_log_file_deferred;
+
+// The holders of a record's file and the holders deferred to it (live_names_of_record_file, the scan of
+// open_log_file_locked).
+std::vector<std::uint64_t> members_of(const taken_log_file &taken) {
+    std::vector<std::uint64_t> members(taken.holders.begin(), taken.holders.end());
+    for (const deferred_log_file_holder &deferred : taken.deferred) {
+        members.push_back(deferred.holder);
+    }
+    return members;
+}
 
 // The names a give-back can reopen a record's file itself by, each naming the pinned file now (caller holds
 // g_common_log_mutex): the record's path and the paths its holders named -- no /proc needed (reopened only through
@@ -1246,10 +1268,8 @@ std::vector<std::string> live_names_of_record_file(const taken_log_file &taken) 
     }
     const log_file_id pinned = pinned_identity(*taken.pin);
     std::vector<std::string> candidates = {taken.path};
-    for (const auto *members : {&taken.holders, &taken.deferred}) {
-        for (const std::uint64_t member : *members) {
-            candidates.push_back(named_path(member, taken.path));
-        }
+    for (const std::uint64_t member : members_of(taken)) {
+        candidates.push_back(named_path(member, taken.path));
     }
     for (const std::string &candidate : candidates) {
         if (!candidate.empty() && log_file_identity(candidate) == pinned &&
@@ -1319,7 +1339,7 @@ std::uint64_t open_log_file_locked(const std::optional<std::string> &option, boo
     const std::uint64_t holder = g_next_log_file_owner++;
     const std::vector<taken_log_file> taken_before = g_log_files_taken;
     const std::set<std::uint64_t> holders_before = g_log_file_holders;
-    const std::set<std::uint64_t> deferred_before = g_log_file_deferred;
+    const deferred_log_file_holders deferred_before = g_log_file_deferred;
     const std::string path_before = g_log_file_path;
     const auto identity_before = g_log_file_identity;
     const log_file_pin_ptr pin_before = g_log_file_pin;
@@ -1342,10 +1362,8 @@ std::uint64_t open_log_file_locked(const std::optional<std::string> &option, boo
             const log_file_id named = log_file_identity(path);
             bool replaced = false;
             for (const taken_log_file &taken : g_log_files_taken) {
-                for (const auto *members : {&taken.holders, &taken.deferred}) {
-                    for (const std::uint64_t member : *members) {
-                        replaced = replaced || follows_to(member, taken.path, taken.identity, path, named);
-                    }
+                for (const std::uint64_t member : members_of(taken)) {
+                    replaced = replaced || follows_to(member, taken.path, taken.identity, path, named);
                 }
             }
             if (!g_log_file_holders.empty()) {
@@ -1382,11 +1400,15 @@ std::uint64_t open_log_file_locked(const std::optional<std::string> &option, boo
 }
 
 // The start of `holder` succeeded: its takeover stands, and so does every one before it -- the files those took over
-// are not given back any more. Their holders that write the file it holds (a file named again while a takeover of it
-// was pending) hold it again, and so do the deferred holders of its file; the holders of a file a pending start
-// above names again are deferred to that start (they hold the file again when it succeeds: dropped here, they lost
-// it when the takeover succeeded before that start, and kept it in the other order -- the review of the record
-// stack, round four); the others lose their file, which the takeover took.
+// are not given back any more. A deferred holder counts it in every group that names it, and holds its file once
+// every group has a start that succeeded. The holders of the files below that write the file it holds (a file named
+// again while a takeover of it was pending) hold it again, and their deferred holders keep waiting for their starts
+// -- merged at once, they held the file without them (TODO LF26); the holders of a file a pending start above names
+// again are deferred to the holders of that level, the starts that named it while this takeover was pending (they
+// hold the file again when one of them succeeds: dropped here, they lost it when the takeover succeeded before that
+// start, and kept it in the other order -- the review of the record stack, round four; a start that names the file
+// later brings nobody back, LF28), a deferred holder to them as well as to its own starts (LF27); the others lose
+// their file, which the takeover took.
 void confirm_log_file(std::uint64_t holder) noexcept {
     if (holder == 0) {
         return;
@@ -1394,6 +1416,34 @@ void confirm_log_file(std::uint64_t holder) noexcept {
     try {
         std::lock_guard<std::mutex> lk(g_common_log_mutex);
         const size_t current = g_log_files_taken.size();
+        const auto holders_of = [current](size_t at) -> std::set<std::uint64_t> & {
+            return at == current ? g_log_file_holders : g_log_files_taken[at].holders;
+        };
+        const auto deferred_of = [current](size_t at) -> deferred_log_file_holders & {
+            return at == current ? g_log_file_deferred : g_log_files_taken[at].deferred;
+        };
+        // every group that names the start is met first (moves only, nothing that allocates), and the holds with no
+        // group left are promoted after: a std::bad_alloc in a promotion leaves an entry without groups, which the next
+        // confirm promotes, not entries still waiting for a start that succeeded and never confirms again
+        for (size_t at = 0; at <= current; at++) {
+            for (deferred_log_file_holder &entry : deferred_of(at)) {
+                entry.groups.erase(
+                    std::remove_if(entry.groups.begin(), entry.groups.end(),
+                                   [holder](const std::set<std::uint64_t> &group) { return group.count(holder) != 0; }),
+                    entry.groups.end());
+            }
+        }
+        for (size_t at = 0; at <= current; at++) {
+            deferred_log_file_holders &deferred = deferred_of(at);
+            for (auto entry = deferred.begin(); entry != deferred.end();) {
+                if (entry->groups.empty()) {
+                    holders_of(at).insert(entry->holder);
+                    entry = deferred.erase(entry);
+                } else {
+                    ++entry;
+                }
+            }
+        }
         size_t level = current;
         if (g_log_file_holders.count(holder) == 0) {
             level = current + 1;
@@ -1413,30 +1463,31 @@ void confirm_log_file(std::uint64_t holder) noexcept {
         const auto identity_of = [current](size_t at) -> const log_file_id & {
             return at == current ? g_log_file_identity : g_log_files_taken[at].identity;
         };
-        const auto holders_of = [current](size_t at) -> std::set<std::uint64_t> & {
-            return at == current ? g_log_file_holders : g_log_files_taken[at].holders;
-        };
-        const auto deferred_of = [current](size_t at) -> std::set<std::uint64_t> & {
-            return at == current ? g_log_file_deferred : g_log_files_taken[at].deferred;
-        };
-        std::set<std::uint64_t> &holders = holders_of(level);
-        std::set<std::uint64_t> &deferred = deferred_of(level);
-        holders.insert(deferred.begin(), deferred.end());
-        deferred.clear();
         for (size_t below = 0; below < level; below++) {
             const taken_log_file &taken = g_log_files_taken[below];
-            for (const auto *members : {&taken.holders, &taken.deferred}) {
-                for (const std::uint64_t member : *members) {
-                    if (follows_to(member, taken.path, taken.identity, path_of(level), identity_of(level))) {
-                        holders.insert(member);
-                        continue;
+            const auto carry = [&](std::uint64_t member, const std::vector<std::set<std::uint64_t>> &groups) {
+                if (follows_to(member, taken.path, taken.identity, path_of(level), identity_of(level))) {
+                    if (groups.empty()) {
+                        holders_of(level).insert(member);
+                    } else {
+                        deferred_of(level).push_back({member, groups});
                     }
-                    for (size_t above = level + 1; above <= current; above++) {
-                        if (follows_to(member, taken.path, taken.identity, path_of(above), identity_of(above))) {
-                            deferred_of(above).insert(member);
-                        }
+                    return;
+                }
+                for (size_t above = level + 1; above <= current; above++) {
+                    if (!holders_of(above).empty() &&
+                        follows_to(member, taken.path, taken.identity, path_of(above), identity_of(above))) {
+                        deferred_log_file_holder deferred{member, groups};
+                        deferred.groups.push_back(holders_of(above));
+                        deferred_of(above).push_back(std::move(deferred));
                     }
                 }
+            };
+            for (const std::uint64_t member : taken.holders) {
+                carry(member, {});
+            }
+            for (const deferred_log_file_holder &deferred : taken.deferred) {
+                carry(deferred.holder, deferred.groups);
             }
         }
         g_log_files_taken.erase(g_log_files_taken.begin(), g_log_files_taken.begin() + level);
@@ -1515,6 +1566,19 @@ std::string log_file_refusal(const std::optional<std::string> &option, log_file_
     return probe.open(path);
 }
 
+// `owner` is gone: its deferred holds go with it, and so does every hold that waited for a group of which it was the
+// last start that could still succeed (a start that succeeded left every group that named it, confirm_log_file).
+void drop_deferred_log_file_holder(deferred_log_file_holders &deferred, std::uint64_t owner) {
+    for (auto entry = deferred.begin(); entry != deferred.end();) {
+        bool unreachable = entry->holder == owner;
+        for (std::set<std::uint64_t> &group : entry->groups) {
+            group.erase(owner);
+            unreachable = unreachable || group.empty();
+        }
+        entry = unreachable ? deferred.erase(entry) : entry + 1;
+    }
+}
+
 // Gives up the hold `owner` has on the log file; the last holder closes it -- or, when the file was a takeover by
 // starts that did not succeed (confirm_log_file), gives the file it replaced back to the holders it had: reopened
 // for appending (patches/0107), the worker paused as it was. A load or start that named another file, or none, and
@@ -1531,9 +1595,9 @@ void release_log_file(std::uint64_t owner) noexcept {
         std::lock_guard<std::mutex> lk(g_common_log_mutex);
         for (auto &taken : g_log_files_taken) {
             taken.holders.erase(owner);
-            taken.deferred.erase(owner);
+            drop_deferred_log_file_holder(taken.deferred, owner);
         }
-        g_log_file_deferred.erase(owner);
+        drop_deferred_log_file_holder(g_log_file_deferred, owner);
         g_log_file_named.erase(owner);
         g_log_files_taken.erase(std::remove_if(g_log_files_taken.begin(), g_log_files_taken.end(),
                                                [](const taken_log_file &taken) { return taken.holders.empty(); }),

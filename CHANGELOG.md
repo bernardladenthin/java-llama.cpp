@@ -1712,7 +1712,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   hold it again (freeing them closes it). A load or server start that succeeded keeps what it took over -- a server
   once it listens, also when its model then does not load. A load naming the file a pending load took over reopens
   it for appending instead of emptying it, gives the log back to the pending load's file when it fails, and its old
-  holders hold it again when it succeeds, also when the pending load succeeded first. A log file that was rotated
+  holders hold it again when it succeeds, also when the pending load succeeded first -- only a load that named the file
+  while the pending load was pending, and only when that load succeeds: a load that named the file after the takeover
+  stood, or one that succeeded while the load the old holders waited for failed, no longer keeps the file open for
+  them in one order of events and not in the other. A log file that was rotated
   (renamed or removed while it is open) is no longer taken for the file at its path: a load naming the path opens
   the new file; and the open file under another name -- a hard link, `/dev/stdout`, a FIFO -- is the same file, no
   longer emptied as a new one. The file is recognised by its identity also in the record of a pending load's

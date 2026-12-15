@@ -31198,6 +31198,342 @@ TEST(CApiLogFile, TheHoldersOfAReplacedFileHoldItAgainWhicheverStartSucceedsFirs
     std::filesystem::remove(model, ec);
 }
 
+namespace {
+
+// Whether `speaker`'s answer goes into `file`: the file is open for the log and the log writes it.
+bool answer_goes_into(jllama_model *speaker, const std::filesystem::path &file) {
+    const auto before = drained_size(file);
+    EXPECT_FALSE(greedy_answer(speaker).empty());
+    return drained_size(file) > before;
+}
+
+// A model of a record test, freed when it goes. Declared before the held loads, so that an ASSERT that leaves a test
+// early fails the pending loads first and frees the models after them -- left loaded, they kept their holds on the
+// log files and the records of the takeovers for every later test of the process.
+using owned_model = std::unique_ptr<jllama_model, void (*)(jllama_model *)>;
+owned_model no_model() { return owned_model(nullptr, &jllama_model_free); }
+
+// The three log files (A, B, C) of the record tests below: removed before every variant and at the end.
+struct record_test_files {
+    std::filesystem::path a, b, c;
+    explicit record_test_files(const std::string &name)
+        : a(log_file_path(name + "-a")), b(log_file_path(name + "-b")), c(log_file_path(name + "-c")) {
+        clear();
+    }
+    record_test_files(const record_test_files &) = delete;
+    record_test_files &operator=(const record_test_files &) = delete;
+    void clear() const {
+        std::error_code ec;
+        for (const auto &file : {a, b, c}) {
+            std::filesystem::remove(file, ec);
+        }
+    }
+    ~record_test_files() { clear(); }
+};
+
+} // namespace
+
+TEST(CApiLogFile, AMergedTakeoverRecordKeepsItsDeferredHolderWaitingForItsStart) {
+    // TODO.md LF26: h0 holds A; s1 takes the log over to B, s2 names A again (h0 gets A back only through s2, which
+    // named A while s1's takeover was pending), s3 takes it to C, s1 succeeds, s4 names A. When s4 succeeded, the
+    // record of s2's A was merged into s4's holders together with its deferred holder h0, which then held A
+    // unconditionally: with s2 failing after that, A stayed open for h0 after s4 was freed -- while with s2 failing
+    // first it closed. h0 gets A back only through s2, in either order.
+    const std::string model = write_tiny_llama_gguf("jllama-c-api-log-merged-deferred");
+    ASSERT_FALSE(model.empty());
+    const record_test_files files("jllama-c-api-log-merged-deferred");
+    enum class end { s2_fails_last, s2_fails_first, s2_succeeds };
+    for (const end order : {end::s2_fails_last, end::s2_fails_first, end::s2_succeeds}) {
+        SCOPED_TRACE(order == end::s2_fails_last    ? "s2 fails after s4 succeeded"
+                     : order == end::s2_fails_first ? "s2 fails first"
+                                                    : "s2 succeeds");
+        files.clear();
+        owned_model owner = no_model(), m1 = no_model(), m2 = no_model(), m4 = no_model();
+        owner.reset(load_tiny(model, {"--log-file", files.a.string()}));
+        ASSERT_NE(owner, nullptr) << jllama_last_error();
+        held_load s1, s2, s3, s4;
+        s1.start(model, {"--log-file", files.b.string()});
+        ASSERT_TRUE(s1.wait_parsed()) << s1.error();
+        s2.start(model, {"--log-file", files.a.string()});
+        ASSERT_TRUE(s2.wait_parsed()) << s2.error();
+        s3.start(model, {"--log-file", files.c.string()});
+        ASSERT_TRUE(s3.wait_parsed()) << s3.error();
+        m1.reset(s1.succeed());
+        ASSERT_NE(m1, nullptr);
+        s4.start(model, {"--log-file", files.a.string()});
+        ASSERT_TRUE(s4.wait_parsed()) << s4.error();
+        if (order == end::s2_fails_first) {
+            s2.fail();
+        }
+        s3.fail();
+        m4.reset(s4.succeed());
+        ASSERT_NE(m4, nullptr);
+        if (order == end::s2_fails_last) {
+            s2.fail();
+        } else if (order == end::s2_succeeds) {
+            m2.reset(s2.succeed());
+            ASSERT_NE(m2, nullptr);
+        }
+        EXPECT_TRUE(answer_goes_into(m4.get(), files.a)) << "s4 succeeded on A";
+        m4.reset();
+        if (m2 != nullptr) {
+            m2.reset();
+            EXPECT_TRUE(answer_goes_into(owner.get(), files.a)) << "h0 lost A although s2, which named it, succeeded";
+        } else {
+            EXPECT_FALSE(answer_goes_into(owner.get(), files.a))
+                << "h0 held A again although s2, the only start that could bring it back, failed";
+        }
+    }
+    std::error_code ec;
+    std::filesystem::remove(model, ec);
+}
+
+TEST(CApiLogFile, ADeferralToAPendingStartKeepsTheStartItWaitsFor) {
+    // TODO.md LF27: the same opens as LF26 (h0 on A; s1 B, s2 A, s3 C, s1 succeeds, s4 A). When s3 succeeded, the
+    // deferred holder h0 of s2's A was deferred again to s4's A as a holder of its own, waiting for s4 instead of
+    // s2: with s2 failing after s3 succeeded, s4's success gave A back to h0 -- with s2 failing before, it did not.
+    // h0 waits for s2 and s4 now; and when s4 fails the log goes back to s3's C, whoever else succeeded.
+    const std::string model = write_tiny_llama_gguf("jllama-c-api-log-deferral-keeps");
+    ASSERT_FALSE(model.empty());
+    const record_test_files files("jllama-c-api-log-deferral-keeps");
+    enum class end { s2_fails_after_s3, s2_fails_before_s3, s2_succeeds, s2_succeeds_and_s4_fails };
+    for (const end order :
+         {end::s2_fails_after_s3, end::s2_fails_before_s3, end::s2_succeeds, end::s2_succeeds_and_s4_fails}) {
+        SCOPED_TRACE(order == end::s2_fails_after_s3    ? "s2 fails after s3 succeeded"
+                     : order == end::s2_fails_before_s3 ? "s2 fails before s3 succeeds"
+                     : order == end::s2_succeeds        ? "s2 succeeds"
+                                                        : "s2 succeeds and s4 fails");
+        files.clear();
+        owned_model owner = no_model(), m1 = no_model(), m2 = no_model(), m3 = no_model(), m4 = no_model();
+        owner.reset(load_tiny(model, {"--log-file", files.a.string()}));
+        ASSERT_NE(owner, nullptr) << jllama_last_error();
+        held_load s1, s2, s3, s4;
+        s1.start(model, {"--log-file", files.b.string()});
+        ASSERT_TRUE(s1.wait_parsed()) << s1.error();
+        s2.start(model, {"--log-file", files.a.string()});
+        ASSERT_TRUE(s2.wait_parsed()) << s2.error();
+        s3.start(model, {"--log-file", files.c.string()});
+        ASSERT_TRUE(s3.wait_parsed()) << s3.error();
+        m1.reset(s1.succeed());
+        ASSERT_NE(m1, nullptr);
+        s4.start(model, {"--log-file", files.a.string()});
+        ASSERT_TRUE(s4.wait_parsed()) << s4.error();
+        if (order == end::s2_fails_before_s3) {
+            s2.fail();
+        }
+        m3.reset(s3.succeed());
+        ASSERT_NE(m3, nullptr);
+        if (order == end::s2_fails_after_s3) {
+            s2.fail();
+        } else if (order == end::s2_succeeds || order == end::s2_succeeds_and_s4_fails) {
+            m2.reset(s2.succeed());
+            ASSERT_NE(m2, nullptr);
+        }
+        if (order == end::s2_succeeds_and_s4_fails) {
+            s4.fail();
+            EXPECT_TRUE(answer_goes_into(m3.get(), files.c)) << "s4 failed: the log is s3's C again";
+            EXPECT_FALSE(answer_goes_into(owner.get(), files.a)) << "s4 failed: A is not open";
+            continue;
+        }
+        m4.reset(s4.succeed());
+        ASSERT_NE(m4, nullptr);
+        EXPECT_TRUE(answer_goes_into(m4.get(), files.a)) << "s4 succeeded on A";
+        m4.reset();
+        if (m2 != nullptr) {
+            m2.reset();
+            EXPECT_TRUE(answer_goes_into(owner.get(), files.a)) << "h0 lost A although s2, which named it, succeeded";
+        } else {
+            EXPECT_FALSE(answer_goes_into(owner.get(), files.a))
+                << "h0 held A again although s2, the only start that could bring it back, failed";
+        }
+    }
+    std::error_code ec;
+    std::filesystem::remove(model, ec);
+}
+
+TEST(CApiLogFile, AStartThatNamedTheFileAfterTheTakeoverStoodBringsNoOldHolderBack) {
+    // TODO.md LF28: the old holders of a file a pending takeover replaced hold it again when a start that named the
+    // file WHILE that takeover was pending succeeds (CHANGELOG, patches/0109). Any start that joined the file later
+    // brought them back too: h0 on A; s1 B, s2 A, s1 succeeds (h0 lost A unless s2 succeeds), s3 joins s2's A, s2
+    // fails, s3 succeeds -- A was h0's again, while with s2 failing before s3 named A it was not.
+    const std::string model = write_tiny_llama_gguf("jllama-c-api-log-late-joiner");
+    ASSERT_FALSE(model.empty());
+    const record_test_files files("jllama-c-api-log-late-joiner");
+    enum class end { s2_fails_after_s3_joined, s2_fails_before_s3_names_a, s2_succeeds };
+    for (const end order : {end::s2_fails_after_s3_joined, end::s2_fails_before_s3_names_a, end::s2_succeeds}) {
+        SCOPED_TRACE(order == end::s2_fails_after_s3_joined     ? "s2 fails after s3 joined A"
+                     : order == end::s2_fails_before_s3_names_a ? "s2 fails before s3 names A"
+                                                                : "s2 succeeds");
+        files.clear();
+        owned_model owner = no_model(), m1 = no_model(), m2 = no_model(), m3 = no_model();
+        owner.reset(load_tiny(model, {"--log-file", files.a.string()}));
+        ASSERT_NE(owner, nullptr) << jllama_last_error();
+        held_load s1, s2, s3;
+        s1.start(model, {"--log-file", files.b.string()});
+        ASSERT_TRUE(s1.wait_parsed()) << s1.error();
+        s2.start(model, {"--log-file", files.a.string()});
+        ASSERT_TRUE(s2.wait_parsed()) << s2.error();
+        m1.reset(s1.succeed());
+        ASSERT_NE(m1, nullptr);
+        if (order == end::s2_fails_before_s3_names_a) {
+            s2.fail();
+        }
+        s3.start(model, {"--log-file", files.a.string()});
+        ASSERT_TRUE(s3.wait_parsed()) << s3.error();
+        if (order == end::s2_fails_after_s3_joined) {
+            s2.fail();
+        } else if (order == end::s2_succeeds) {
+            m2.reset(s2.succeed());
+            ASSERT_NE(m2, nullptr);
+        }
+        m3.reset(s3.succeed());
+        ASSERT_NE(m3, nullptr);
+        EXPECT_TRUE(answer_goes_into(m3.get(), files.a)) << "s3 succeeded on A";
+        m3.reset();
+        if (m2 != nullptr) {
+            m2.reset();
+            EXPECT_TRUE(answer_goes_into(owner.get(), files.a)) << "h0 lost A although s2, which named it, succeeded";
+        } else {
+            EXPECT_FALSE(answer_goes_into(owner.get(), files.a))
+                << "h0 held A again through s3, which named A after s1's takeover stood";
+        }
+    }
+    std::error_code ec;
+    std::filesystem::remove(model, ec);
+}
+
+TEST(CApiLogFile, AStartThatJoinedTheFileWhileTheTakeoverWasPendingBringsTheOldHolderBack) {
+    // The counterpart of the LF28 test (coverage: green before the fix too; a mutation guard of the deferral's group):
+    // h0 on A; s1 B, s2 A, s3 joins s2's A before s1 succeeds -- both named A while s1's takeover was pending, so the
+    // success of either brings h0 back, also after the other one failed. A hold that went when any start of its group
+    // failed, or that needed every one of them, passed the other tests.
+    const std::string model = write_tiny_llama_gguf("jllama-c-api-log-timely-joiner");
+    ASSERT_FALSE(model.empty());
+    const record_test_files files("jllama-c-api-log-timely-joiner");
+    for (const bool s2_succeeds : {false, true}) {
+        SCOPED_TRACE(s2_succeeds ? "s2 succeeds, s3 fails" : "s2 fails, s3 succeeds");
+        files.clear();
+        owned_model owner = no_model(), m1 = no_model(), named_a = no_model();
+        owner.reset(load_tiny(model, {"--log-file", files.a.string()}));
+        ASSERT_NE(owner, nullptr) << jllama_last_error();
+        held_load s1, s2, s3;
+        s1.start(model, {"--log-file", files.b.string()});
+        ASSERT_TRUE(s1.wait_parsed()) << s1.error();
+        s2.start(model, {"--log-file", files.a.string()});
+        ASSERT_TRUE(s2.wait_parsed()) << s2.error();
+        s3.start(model, {"--log-file", files.a.string()});
+        ASSERT_TRUE(s3.wait_parsed()) << s3.error();
+        m1.reset(s1.succeed());
+        ASSERT_NE(m1, nullptr);
+        if (s2_succeeds) {
+            named_a.reset(s2.succeed());
+            ASSERT_NE(named_a, nullptr);
+            s3.fail();
+        } else {
+            s2.fail();
+            named_a.reset(s3.succeed());
+            ASSERT_NE(named_a, nullptr);
+        }
+        EXPECT_TRUE(answer_goes_into(named_a.get(), files.a)) << "the start that succeeded holds A";
+        named_a.reset();
+        EXPECT_TRUE(answer_goes_into(owner.get(), files.a))
+            << "h0 lost A although a start that named it while the takeover was pending succeeded";
+    }
+    std::error_code ec;
+    std::filesystem::remove(model, ec);
+}
+
+TEST(CApiLogFile, ADeferredHolderComesBackWhereItWaitsAndNotOnceItIsGone) {
+    // Coverage (green before the fix too; mutation guards of the promotion and of the release): h0 on A; s1 B, s2 A,
+    // s3 B, s1 succeeds -- h0 waits for s2 in the record of s2's A, below the pending s3. When s2 succeeds, h0 holds
+    // that record's A (promoted there, not only in the current file's list), and when s3 fails, A is given back to s2
+    // and h0. When h0 was freed while it waited, s2's success brings back nobody: a freed model holding A kept it open
+    // for ever.
+    const std::string model = write_tiny_llama_gguf("jllama-c-api-log-promoted-below");
+    ASSERT_FALSE(model.empty());
+    const record_test_files files("jllama-c-api-log-promoted-below");
+    for (const bool h0_freed : {false, true}) {
+        SCOPED_TRACE(h0_freed ? "h0 is freed while it waits" : "h0 waits");
+        files.clear();
+        owned_model owner = no_model(), m1 = no_model(), m2 = no_model();
+        owner.reset(load_tiny(model, {"--log-file", files.a.string()}));
+        ASSERT_NE(owner, nullptr) << jllama_last_error();
+        held_load s1, s2, s3;
+        s1.start(model, {"--log-file", files.b.string()});
+        ASSERT_TRUE(s1.wait_parsed()) << s1.error();
+        s2.start(model, {"--log-file", files.a.string()});
+        ASSERT_TRUE(s2.wait_parsed()) << s2.error();
+        s3.start(model, {"--log-file", files.b.string()});
+        ASSERT_TRUE(s3.wait_parsed()) << s3.error();
+        m1.reset(s1.succeed());
+        ASSERT_NE(m1, nullptr);
+        if (h0_freed) {
+            owner.reset();
+        }
+        m2.reset(s2.succeed());
+        ASSERT_NE(m2, nullptr);
+        s3.fail();
+        EXPECT_TRUE(answer_goes_into(m2.get(), files.a)) << "s3 failed: A is given back to s2";
+        m2.reset();
+        if (h0_freed) {
+            EXPECT_FALSE(answer_goes_into(m1.get(), files.a)) << "A stayed open for h0, which was freed";
+        } else {
+            EXPECT_TRUE(answer_goes_into(owner.get(), files.a)) << "h0 lost A although s2, which named it, succeeded";
+        }
+    }
+    std::error_code ec;
+    std::filesystem::remove(model, ec);
+}
+
+TEST(CApiLogFile, AJoinerOfATakeoverBringsBackOnlyWhatWasPendingWhenItJoined) {
+    // TODO.md LF28, four starts: h0 on A; s1 B, s2 A, s3 B (s1 gets B back through s3, which named B while s2's
+    // takeover was pending), s1 and s2 succeed, s4 joins s3's B, s3 fails, s4 succeeds -- B was s1's again, though s4
+    // named B only after s2's takeover stood. s1 holds B again only when s3 succeeds.
+    const std::string model = write_tiny_llama_gguf("jllama-c-api-log-late-joiner-4");
+    ASSERT_FALSE(model.empty());
+    const record_test_files files("jllama-c-api-log-late-joiner-4");
+    for (const bool s3_succeeds : {false, true}) {
+        SCOPED_TRACE(s3_succeeds ? "s3 succeeds" : "s3 fails");
+        files.clear();
+        owned_model owner = no_model(), m1 = no_model(), m2 = no_model(), m3 = no_model(), m4 = no_model();
+        owner.reset(load_tiny(model, {"--log-file", files.a.string()}));
+        ASSERT_NE(owner, nullptr) << jllama_last_error();
+        held_load s1, s2, s3, s4;
+        s1.start(model, {"--log-file", files.b.string()});
+        ASSERT_TRUE(s1.wait_parsed()) << s1.error();
+        s2.start(model, {"--log-file", files.a.string()});
+        ASSERT_TRUE(s2.wait_parsed()) << s2.error();
+        s3.start(model, {"--log-file", files.b.string()});
+        ASSERT_TRUE(s3.wait_parsed()) << s3.error();
+        m1.reset(s1.succeed());
+        ASSERT_NE(m1, nullptr);
+        m2.reset(s2.succeed());
+        ASSERT_NE(m2, nullptr);
+        s4.start(model, {"--log-file", files.b.string()});
+        ASSERT_TRUE(s4.wait_parsed()) << s4.error();
+        if (s3_succeeds) {
+            m3.reset(s3.succeed());
+            ASSERT_NE(m3, nullptr);
+        } else {
+            s3.fail();
+        }
+        m4.reset(s4.succeed());
+        ASSERT_NE(m4, nullptr);
+        EXPECT_TRUE(answer_goes_into(m4.get(), files.b)) << "s4 succeeded on B";
+        m4.reset();
+        if (m3 != nullptr) {
+            m3.reset();
+            EXPECT_TRUE(answer_goes_into(m1.get(), files.b)) << "s1 lost B although s3, which named it, succeeded";
+        } else {
+            EXPECT_FALSE(answer_goes_into(m1.get(), files.b))
+                << "s1 held B again through s4, which named B after s2's takeover stood";
+        }
+        EXPECT_FALSE(answer_goes_into(m2.get(), files.a)) << "the takeover of A by B stood, A is not open";
+    }
+    std::error_code ec;
+    std::filesystem::remove(model, ec);
+}
+
 TEST(CApiLogFile, TheOpenLogFileUnderAnotherNameIsTheFileTheLogWrites) {
     // The file the log writes was taken for "another file" whenever its recorded path no longer named it: a hard link
     // to it, with the recorded name renamed away, was opened as a new file -- for writing, which emptied the file the
