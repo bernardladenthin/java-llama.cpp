@@ -157,7 +157,7 @@ Currently the `LlamaSystemProperties` setters (`net.ladenthin.llama.lib.path`, `
 Recurring "don't port" themes across all 6 sources:
 
 - **Pure-Java tensor kernels / GGUF parser / quantization classes** — redundant with llama.cpp; the entire raison d'être of this project is to *delegate* these to the upstream C++.
-- **GraalVM Native Image AOT model preloading** — already captured as its own design-investigation TODO in `CLAUDE.md`; not duplicated here.
+- **GraalVM Native Image AOT model preloading** — evaluated in [`graalvm-native-image-evaluation.md`](graalvm-native-image-evaluation.md) (not worth doing before a consumer asks for it); not duplicated here.
 - **Reimplementations of samplers** (`ToppSampler`, `CategoricalSampler`) — llama.cpp's sampler chain already covers TOP_P, TYP_P, MIN_P, XTC, DRY, etc.
 - **Single-file `jbang` distribution of the whole library** — wrong shape for a JNI library that ships per-OS classifier JARs. *(A single-file `jbang` *example* per §2.7 is fine; the library itself stays multi-module.)*
 - **Hard-coded per-model chat-template token strings** (e.g. Gemma's `<|turn>` / `<|think|>`) — llama.cpp's chat-template engine handles these generically.
@@ -193,13 +193,27 @@ Items 1–5 are the recommended first batch — none requires JNI changes and ea
 
 ---
 
-## 6. Recommended next action
+## 6. Status (2026-12-18)
 
-Implement items 1, 3, 4, 5 in one focused "operator-facing ergonomics" commit:
+The recommendation of this survey is settled; what became of each item of §5:
 
-- UTF-8 boundary-safe streaming decoder (genuine correctness fix)
-- Per-run timing line (cheap operator signal)
-- One `jbang`-runnable example file
-- README system-properties table
-
-Estimated total: ~1–2 days of work, zero JNI changes, all backed by Java-only tests. Items 2 and 6–8 are good follow-ups once a real user asks.
+| # | Item | Status |
+|---|------|--------|
+| 1 | UTF-8 boundary-safe decoder | not needed: llama.cpp's server holds back an incomplete UTF-8 sequence instead of streaming it |
+| 2 | Thinking-channel router | covered by llama.cpp's `reasoning_format`: the chat paths return `reasoning_content` apart from `content` (`ChatStreamAssembler` keeps both); no Java helper |
+| 3 | Per-run timing line | shipped: `json.TimingsLogger`, one line per run on the SLF4J logger `net.ladenthin.llama.timings` |
+| 4 | `jbang` example | shipped: [`examples/jbang/Chat.java`](../examples/jbang/Chat.java) |
+| 5 | System-properties table | shipped: README, "System Properties Reference" |
+| 6 | Thinking off for Qwen | covered: `InferenceParameters.withReasoningEffort("none")` or `--reasoning off` turns thinking off through the template |
+| 7 | Slot save/load | shipped: `LlamaModel.saveSlot` / `restoreSlot` |
+| 8 | LoRA hot-apply | shipped: `LlamaModel.setLoraAdapters` |
+| 9 | Chat REPL | in the coding agent (`llama-atmosphere-agent`: `/exit`, `/quit` and other slash commands); no library example |
+| 10 | Harmony channel decoder | covered by llama.cpp's gpt-oss chat parser |
+| 11 | `Reasoning: X` injection | shipped: `withReasoningEffort("low")` (or `"medium"`, `"high"`), which the gpt-oss template renders |
+| 12 | ANSI colour detection | in the coding agent (`Ansi`: `NO_COLOR`, `TERM=dumb`, `CLICOLOR=0`); no library example prints colour |
+| 13 | `Timer.log()` idiom | not done; on demand |
+| 14 | `llama_print_system_info()` wrapper | not done; `Diagnose` reports the platform and the library load |
+| 15 | Quantization from Java | shipped: `LlamaQuantizer` |
+| 16 | README note on `llama-quantize --pure` | not done; on demand |
+| 17 | `--echo` knob | not done; on demand |
+| 18 | ISA knob | not done: `net.ladenthin.llama.backend` selects GPU modules only; a choice of the CPU module is upstream issue 1 in [`../TODO.md`](../TODO.md) |

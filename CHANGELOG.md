@@ -10,6 +10,20 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **`-DJLLAMA_NATIVES_DIR=<dir>`: a second build tree of one checkout writes into a natives root of its own**
+  (`llama/cmake/jllama-natives-dir.cmake`). Every configure wrote its `jllama-build.txt` and `jllama-sbom.json`, and
+  every build its libraries, into the checkout's `src/main/natives/`, so a counter-check build with one patch moved
+  out rewrote the main tree's provenance (it then named the counter-check's patch set) until the main tree was
+  configured again. Empty, the default, keeps `src/main/natives/`; the ctest `configure_checks` holds both.
+- **Tests for four gaps of the C++ suite**: sliding-window KV cells that two sequences share after
+  `llama_memory_seq_cp` are reused once the window has passed them for both (`test_kv_swa_cells.cpp`, llama.cpp b12891;
+  red with that branch of `find_slot` removed, the copied prefix's cells were never given up); a freed model's teardown
+  lines reach its log file (`CApiLogFile.AFreedModelsTeardownLinesReachItsLogFile`, red with the file released
+  first); the check of a log file's FIFO reader no longer depends on timing (a test seam where the probe closes its
+  descriptor, LF48: red 3 of 3 with the early close planted); and the source check for names `windows.h` defines as
+  macros knows more of them (`IN`, `OUT`, `OPTIONAL`, `ERROR`, ... read from mingw-w64's headers) and an enumerator
+  too (`enum class side { IN, OUT };`) -- `OUT`, the second name of run 47566190992's Windows failure (renamed in
+  ad057fa), passed it.
 - **A generated Qwen (v1) for the C++ tests** (`tiny_model_spec::qwen1()`, `CApiQwen1`): its file with the RMS
   norm's epsilon under the LayerNorm key loads and answers as the one with the RMS key (llama.cpp b12990), the half of
   that change no test reached; every tensor read (`CApiEveryTensor`), its weight scales applied.
@@ -633,8 +647,8 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `int32` is refused by name instead of answered with NUL bytes (b13059, #33802), a Cohere2 GGUF with its own
   `output.weight` loads and takes it as the head (b13065, #33896), and Jinja's `eq` / `ne` / `selectattr` /
   `unique` compare none, undefined, arrays and objects (b13066, #33884); each has a test that is red with the
-  change reverted. GroveMoE's adjugate experts (b13067) and the MoE cache's pinned experts are recorded in
-  `TODO.md` as untested.
+  change reverted. GroveMoE's adjugate experts (b13067) are held by `CApiGroveMoe`; the MoE cache's pinned
+  experts are recorded in `TODO.md` as untested.
 - **llama.cpp b13041** (from b13019, 22 upstream commits; pinned by commit). Upstream converts Anthropic's named
   tool to the named function itself (b13040, #33931), so `patches/0048` keeps only `{"type":"none"}` and
   `disable_parallel_tool_use` of the Messages route. The server looks for a request's media marker in the
@@ -779,7 +793,8 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   (#33355) refuses a GGUF whose key or tensor name holds a NUL byte, which llama.cpp read as a shorter
   name (a key could shadow another for llama.cpp alone). b12865 (#33314) moves the YaRN attention factor
   into the model classes (DeepSeek-V2's special case unchanged; OLMo 2 takes a legacy
-  `rope.scaling.attn_factor` as the final magnitude, untested here, TODO.md). b12860, b12866 and
+  `rope.scaling.attn_factor` as the final magnitude, held by
+  `CApiYarn.AnOlmo2ModelTakesALegacyAttnFactorAsTheFinalYarnMagnitude`). b12860, b12866 and
   b12868-b12871 change the Metal, WebGPU, Vulkan (CONV_2D/3D, ADD_ID over more tokens than one
   workgroup dimension holds), SYCL and Hexagon backends, b12874 the WebUI; upstream's `test-backend-ops`
   from the b12874 tree passed CONV_2D (2004 cases), CONV_3D (310) and ADD_ID (73) on Mesa's lavapipe. Tests, each red before its
@@ -1386,7 +1401,7 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   determinism, and an image refused by the audio-only projector. Comparing the real pair with the C++
   suite's generated projector found an upstream defect: llama.cpp drops the last 80 ms of every 30 s
   chunk of Ultravox v0.5, and aborts the process for an Ultravox projector whose stack stride is a
-  power of two (TODO.md); the C++ suite pins both. The speech contract's delivery case speaks a longer
+  power of two (fixed since by `patches/0063`); the C++ suite pins both. The speech contract's delivery case speaks a longer
   sentence: ZONOS3 ends "Hello." within its codebook delay at a faster speed, which gave silence.
 - **llama.cpp b12490** (from b12480, 10 upstream commits; pinned by commit, upstream has not tagged
   the number yet). A grammar or JSON schema next to `ignore_eos` is refused now (#32377): a request
@@ -1918,7 +1933,8 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   of a decoder passed to `jllama_model_load_video` / `LlamaModel(parameters, progress, decoder)` /
   `FfmLlamaModel.load` ends after twice the slot context plus two frames, which keeps the refusal
   (`CApiVideoDecoder.AVideoLongerThanTheContextIsNotReadToItsEnd`: 255 frames read before, 130 after).
-  Videos llama.cpp decodes through ffmpeg are not covered yet.
+  Videos llama.cpp decodes through ffmpeg end there too since `patches/0097`
+  (`CApiVideo.AVideoLongerThanTheContextIsNotDecodedToItsEnd`).
 - **A router or an attached `NativeServer` answers the first request after its start** (`patches/0075`): the
   start returns once the server reports that it listens, and the two reported it before they marked themselves
   ready, so a request right after `start` could be answered `503 Loading model` (seen once under load). They are

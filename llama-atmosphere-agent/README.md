@@ -909,12 +909,13 @@ starter are the *deployment* layer on top of the same runtime — not needed for
 - `/loop` cannot be interrupted in the middle of a step — Ctrl-C ends the process; the loop file
   survives, so restarting the same `/loop` continues where it left off.
 - An engine error after the stream started ends the turn silently (see the table).
-- **One in-process agent per machine at a time.** The core extracts its native library to a fixed
-  name (`jllama.dll` / `libjllama.so` in the temp directory); on Windows a second JVM cannot replace
-  the file while the first one has it loaded, so a second `--model` agent fails at startup with
-  `Failed to delete old native lib` followed by `No native library found`. Two in-process models
-  also share the GPU's memory — a second 4B model on an 8 GB card can stall instead of failing.
-  To run several agents, start one server (mode A) and point each agent at it with `--base-url`.
+- **Two in-process agents share the GPU's memory**: a second 4B model on an 8 GB card can stall
+  instead of failing. To run several agents, start one server (mode A) and point each agent at it
+  with `--base-url`. (The native library is no longer a limit: since 6.0.0 the core extracts it into
+  one directory per build, which the JVMs of that build share, and a second JVM loads the copies
+  already there without writing them; two JVMs of one build loaded it at once on Windows
+  ([`../docs/benchmarks/native-loading.md`](../docs/benchmarks/native-loading.md)), not measured
+  with two agents.)
 - `--web` serves one conversation: every browser tab with the token shares it (and sees a turn another
   tab started). A second, separate conversation needs a second agent on another port.
 - `--acp` offers neither `session/load` nor MCP servers from the editor; images and audio attached in

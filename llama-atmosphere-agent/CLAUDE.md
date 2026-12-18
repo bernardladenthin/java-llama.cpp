@@ -393,10 +393,12 @@ are decisions, not details:
    reported as a separate problem. The fix is `synchronized` on `Status`'s nine public entry points.
    **And it is why the screen harness could not reproduce the reports it was built for**:
    `ScreenTerminalOutputStream.write` is synchronized, so it serialises the byte stream, while the
-   unprotected state is JLine's own list — no stream lock reaches it. Two cases carry
-   `@Disabled` as the record of a defect that is still open — a narrower drag loses the edit line, and a
-   *three*-row block ends a wide drag with the rule three columns short, the state row shifted one
-   column and the prompt on two rows, while a two-row block comes out clean.
+   unprotected state is JLine's own list — no stream lock reaches it. Two cases carried
+   `@Disabled` as the record of a defect open then — a narrower drag lost the edit line, and a
+   *three*-row block ended a wide drag with the rule three columns short, the state row shifted one
+   column and the prompt on two rows, while a two-row block came out clean. Both pass now and run again
+   (`draggingNarrowerKeepsTheEditLine`, `draggingWiderWithAThreeRowBlock`); the `@Disabled` cases left
+   are the three double-width-glyph ones (a JLine limit) and the shrinking window below.
 
    **`JLineTerminalTest` is how any of this is checkable**: `JLineTerminal.over(Terminal, …)` takes a
    terminal built over two streams, which renders exactly like a TTY, so the screen can be asserted on

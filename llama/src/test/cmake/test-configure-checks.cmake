@@ -385,6 +385,27 @@ else()
     endif()
 endif()
 
+# --- jllama-natives-dir.cmake: a second build tree of the checkout writes into a natives root of its own; on the
+# source tree's src/main/natives its configure rewrote the main tree's jllama-build.txt and jllama-sbom.json, and
+# its build the main tree's libraries.
+include("${CHECKS}/jllama-natives-dir.cmake")
+set(JLLAMA_NATIVES_DIR "")
+jllama_natives_dir(default_dir "/checkout/llama" "Linux" "x86_64" "cpu")
+set(JLLAMA_NATIVES_DIR "${WORK}/natives-of-another-tree")
+jllama_natives_dir(own_dir "/checkout/llama" "Windows" "aarch64" "vulkan")
+# a relative root is the build directory's (the cache entry is a STRING, so CMake leaves it relative)
+set(JLLAMA_NATIVES_DIR "natives-relative")
+jllama_natives_dir(relative_dir "/checkout/llama" "Linux" "s390x" "cpu")
+unset(JLLAMA_NATIVES_DIR)
+if(default_dir STREQUAL "/checkout/llama/src/main/natives/net/ladenthin/llama/Linux/x86_64/cpu"
+   AND own_dir STREQUAL "${WORK}/natives-of-another-tree/net/ladenthin/llama/Windows/aarch64/vulkan"
+   AND relative_dir STREQUAL "${CMAKE_BINARY_DIR}/natives-relative/net/ladenthin/llama/Linux/s390x/cpu")
+    message(STATUS "ok   natives_dir_of_another_tree")
+else()
+    message(STATUS "FAIL natives_dir_of_another_tree: default ${default_dir}, own root ${own_dir}, relative ${relative_dir}")
+    math(EXPR failures "${failures} + 1")
+endif()
+
 # --- jllama-build-info.cmake: a commit after the configure reconfigures the build. The commit it reads (and the
 # record compiled into the library, TODO A12) was read once at configure time, so a `git commit` and a
 # `cmake --build` kept the commit before it (review of 2026-12-07).

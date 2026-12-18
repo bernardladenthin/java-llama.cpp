@@ -955,7 +955,13 @@ if(NOT DEFINED JLLAMA_BACKEND)
         set(JLLAMA_BACKEND cpu)
     endif()
 endif()
-set(JLLAMA_DIR ${CMAKE_SOURCE_DIR}/src/main/natives/net/ladenthin/llama/${OS_NAME}/${OS_ARCH}/${JLLAMA_BACKEND})
+# The root of that tree: a second build tree of this checkout names one of its own (cmake/jllama-natives-dir.cmake).
+# A STRING, not a PATH: CMake makes an untyped relative -D value of a PATH entry absolute against the directory cmake
+# runs in, while the module takes a relative root from the build directory.
+set(JLLAMA_NATIVES_DIR "" CACHE STRING
+    "Root of the natives tree, empty for src/main/natives; a second build tree of this checkout names its own (relative: from the build directory)")
+include(cmake/jllama-natives-dir.cmake)
+jllama_natives_dir(JLLAMA_DIR "${CMAKE_SOURCE_DIR}" "${OS_NAME}" "${OS_ARCH}" "${JLLAMA_BACKEND}")
 message(STATUS "Backend '${JLLAMA_BACKEND}' - installing files to ${JLLAMA_DIR}")
 
 # jllama-build.txt: the build every natives directory came from, read by LlamaLoader before it puts
@@ -1128,8 +1134,8 @@ endif()
 # mcp_mgr lifecycle) and server-tools.cpp (tools.setup(..., mcp_mgr) / server_mcp::call_tool) now
 # reference server_mcp, so it MUST be compiled in or the link fails with undefined server_mcp
 # symbols. This is latent on Linux (a shared lib tolerates undefined symbols) but a hard link error
-# on macOS/ld64 and Windows. It is not compiled into jllama_test (that target links neither
-# server.cpp nor server-tools.cpp, so it never references server_mcp).
+# on macOS/ld64 and Windows. jllama_test compiles it as well, with server.cpp and server-tools.cpp
+# (its shutdown and CORS tests drive the real llama_server(); see the BUILD_TESTING block).
 if(NOT ANDROID_ABI AND NOT OS_NAME MATCHES "Android")
     target_sources(jllama PRIVATE
         ${llama.cpp_SOURCE_DIR}/tools/server/server-mcp.cpp
@@ -1163,9 +1169,8 @@ endif()
 # cpp-httplib backend directly into jllama, so the OpenAI-compatible server can be
 # driven natively from JNI — shipped inside libjllama, with no separate
 # llama-server executable (a JNI .so/.dll/.dylib loads everywhere a JVM runs,
-# unlike a standalone binary).  Only server.cpp (the standalone main() + route
-# wiring) stays excluded for now; this first step just makes the HTTP layer build
-# and link.
+# unlike a standalone binary). server.cpp itself is compiled in too (non-Android, the
+# block above; patches/0006 makes llama_server embeddable).
 #
 # server-http.cpp does `#include "ui.h"` — the WebUI asset table that ui/apps/chat
 # normally GENERATES.  The WebUI is built once in CI (the build-webui job) and
@@ -1622,6 +1627,7 @@ if(BUILD_TESTING)
         src/test/cpp/test_prefetch.cpp
         src/test/cpp/test_kolibri1.cpp
         src/test/cpp/test_gemma4.cpp
+        src/test/cpp/test_kv_swa_cells.cpp
         src/test/cpp/test_deepseek2.cpp
         src/test/cpp/test_model_flags.cpp
         src/test/cpp/test_wire_contracts.cpp

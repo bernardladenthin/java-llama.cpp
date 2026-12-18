@@ -2121,9 +2121,7 @@ The sources need the core's compile dependencies in the app's `dependencies { }`
 
 ## TODO
 
-Open work items live in [`TODO.md`](TODO.md).
-
-- **Expand PIT mutation-testing scope.** PIT is wired in `llama/pom.xml` and runs on every CI build (in the `test-java-linux-x86_64` job) with `<mutationThreshold>100</mutationThreshold>`. `<targetClasses>` currently covers `net.ladenthin.llama.value.*`, `exception.*`, `args.*`, four `json` classes (`TimingsLogger`, `RerankResponseParser`, `ChatResponseParser`, `CompletionResponseParser`) and `parameters.JsonParameters` (100% killed, hermetic — no model or fixture needed); widen it incrementally as additional classes reach mutation-test parity. The rest of the `parameters` package (one-line builder setters) is deliberately kept off the gate.
+Open work items live in [`TODO.md`](TODO.md), among them widening the PIT mutation-testing gate.
 
 ## Feature Ideas
 

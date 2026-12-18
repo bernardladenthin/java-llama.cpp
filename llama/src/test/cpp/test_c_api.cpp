@@ -11122,11 +11122,12 @@ bool running(const native_server *srv);                                 // nativ
 } // namespace jllama::server_engine
 
 namespace jllama::engine {
-void set_worker_start_hook_for_testing(void (*hook)());   // jllama_engine.hpp, not exported
-void set_stream_keep_hook_for_testing(void (*hook)());    // jllama_engine.hpp, not exported
-void set_stream_receive_hook_for_testing(void (*hook)()); // jllama_engine.hpp, not exported
-void set_log_sink_hook_for_testing(void (*hook)());       // jllama_engine.hpp, not exported
-void set_proc_self_fd_for_testing(const char *prefix);    // jllama_engine.hpp, not exported
+void set_worker_start_hook_for_testing(void (*hook)());    // jllama_engine.hpp, not exported
+void set_stream_keep_hook_for_testing(void (*hook)());     // jllama_engine.hpp, not exported
+void set_stream_receive_hook_for_testing(void (*hook)());  // jllama_engine.hpp, not exported
+void set_log_sink_hook_for_testing(void (*hook)());        // jllama_engine.hpp, not exported
+void set_proc_self_fd_for_testing(const char *prefix);     // jllama_engine.hpp, not exported
+void set_log_probe_close_hook_for_testing(void (*hook)()); // jllama_engine.hpp, not exported
 } // namespace jllama::engine
 
 namespace {
@@ -25400,14 +25401,25 @@ TEST(CApiNonAsciiPaths, NoTestTakesItsDirectoryFromTheEnvironment) {
 }
 
 TEST(CApiSources, NoSourceDeclaresANameWindowsDefinesAsAMacro) {
-    // windows.h pulls in rpcndr.h, which defines `small` (char) and `hyper`, and minwindef.h `near` and `far`, as
-    // macros: a variable of that name compiles on Linux and macOS and fails every Windows job (`const int small`
-    // in this file, run 48126108480). A translation unit without windows.h compiles either way, so every source of
-    // the library and the tests is held to it.
-    // the name after a type (`int small`, `const char *small`, `std::string &near`), after a comma (`int a, small`)
-    // or a bracket (`auto [small, large]`), before what ends a declarator (`=`, `;`, `,`, `:` of a range-for, ...)
+    // windows.h pulls in rpcndr.h, which defines `small` (char) and `hyper`, and minwindef.h `near`, `far`, `IN`,
+    // `OUT` and `OPTIONAL`, as macros: a variable of that name compiles on Linux and macOS and fails every Windows
+    // job (`const int small` in this file, run 48126108480; `constexpr int OUT`, run 47566190992, renamed in
+    // ad057fa). A translation unit without windows.h compiles either way, so every source of the library and the
+    // tests is held to it. The names are object-like macros of windows.h (read from mingw-w64's headers) that read
+    // like a variable or an enumerator and are likely names here: the lowercase ones (rpcndr.h, minwindef.h and the
+    // `interface` of combaseapi.h), and a selection of the short capitalised words of minwindef.h, winnt.h, winbase.h
+    // and wingdi.h. Not `TRUE`, `FALSE`, `VOID` or `NULL`, which Windows-only code passes as arguments
+    // (`SetConsoleCtrlHandler(handler, TRUE)`), nor winsock.h's `s_addr` and its kin, which are member names.
+    // the name after a type (`int small`, `const char *small`, `std::string &near`), after a comma (`int a, small`),
+    // a bracket (`auto [small, large]`) or a brace, or at the start of a line (an enumerator: `enum class side { IN,
+    // OUT };`, a line `    ERROR,`), before what ends a declarator or an enumerator (`=`, `;`, `,`, `}`, `:` of a
+    // range-for, ...)
     const std::regex declaration(
-        R"((?:\b[A-Za-z_][A-Za-z0-9_:<>]*\s*[&*]*\s+[&*]*\s*|,\s*[&*]*\s*|\[\s*)(small|hyper|near|far)\s*(?:[=;({\[,):\]]|$))");
+        R"((?:\b[A-Za-z_][A-Za-z0-9_:<>]*\s*[&*]*\s+[&*]*\s*|,\s*[&*]*\s*|\[\s*|\{\s*|^\s*))"
+        R"((small|hyper|near|far|interface|pascal|cdecl|IN|OUT|OPTIONAL|ERROR|DELETE|IGNORE|INFINITE|NEAR|FAR|CONST|)"
+        R"(PASCAL|CALLBACK|OPAQUE|TRANSPARENT|RELATIVE|ABSOLUTE|STRICT|SYNCHRONIZE|ALTERNATE|WINDING|PLANES|)"
+        R"(PASSTHROUGH|MINCHAR|MAXCHAR|MINSHORT|MAXSHORT|MINLONG|MAXLONG|MAXBYTE|MAXWORD|MAXDWORD))"
+        R"(\s*(?:[=;({\[,):\]}]|$))");
     const std::regex string_literal(R"("(?:[^"\\]|\\.)*")");
     std::vector<std::string> offenders;
     for (const char *dir : {"test/cpp", "test/c", "main/cpp"}) {
@@ -25867,6 +25879,46 @@ TEST(CApiLogFile, AFreedModelClosesTheLogFileItsLoadOpened) {
     EXPECT_EQ(drained_size(log), written) << "a model without --log-file wrote into the file of a freed one";
     EXPECT_TRUE(std::filesystem::remove(log, ec)) << ec.message();
     std::filesystem::remove(model, ec);
+}
+
+namespace {
+// How often `needle` occurs in a drained log file.
+size_t occurrences_in_log(const std::filesystem::path &file, const std::string &needle) {
+    drained_size(file);
+    std::ifstream in(file);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    size_t count = 0;
+    for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + needle.size())) {
+        count++;
+    }
+    return count;
+}
+
+void a_freed_models_teardown_lines_reach_its_log_file() {
+    const std::string model = write_tiny_llama_gguf("jllama-c-api-log-teardown");
+    ASSERT_FALSE(model.empty());
+    const auto log = log_file_path("jllama-c-api-log-teardown");
+    std::error_code ec;
+    std::filesystem::remove(log, ec);
+    // -lv 5: llama_context's destructor logs its compute buffer sizes at DEBUG; --fit off: the fit's probe contexts,
+    // destroyed during the load, would log the same line before the free
+    jllama_model *loaded = load_tiny(model, {"--log-file", log.string(), "-lv", "5", "--fit", "off"});
+    ASSERT_NE(loaded, nullptr) << jllama_last_error();
+    EXPECT_FALSE(greedy_answer(loaded).empty());
+    const std::string teardown = "~llama_context:";
+    const size_t before = occurrences_in_log(log, teardown);
+    jllama_model_free(loaded);
+    EXPECT_GT(occurrences_in_log(log, teardown), before) << "the context's teardown lines did not reach its log file";
+    std::filesystem::remove(log, ec);
+    std::filesystem::remove(model, ec);
+}
+} // namespace
+
+TEST(CApiLogFile, AFreedModelsTeardownLinesReachItsLogFile) {
+    // free() releases the model's log file only after the context is destroyed, so that the lines of the teardown --
+    // the compute buffers, the MoE cache's hit rate -- still reach the file; nothing held that order. In a process of
+    // its own: -lv 5 sets the process-wide verbosity threshold.
+    in_a_process_of_its_own(&a_freed_models_teardown_lines_reach_its_log_file);
 }
 
 namespace {
@@ -31747,6 +31799,18 @@ struct fifo_reader {
     fifo_reader &operator=(const fifo_reader &) = delete;
 };
 
+// The reader of the load below, while the probe-close seam waits for it (LF48).
+std::atomic<fifo_reader *> g_probe_close_reader{nullptr};
+
+// The probe-close seam: a probe is closed once the log has opened the FIFO, so its reader goes on; a probe closed
+// before the log's open (the defect of LF23) lets its reader see the FIFO's end here, every time, and the log's own
+// open then waits for a reader for ever. Without the wait, a red check needed the reader scheduled between the two.
+void wait_for_the_fifo_reader_after_a_probe_closed() {
+    if (fifo_reader *reader = g_probe_close_reader.load()) {
+        reader->wait_ended(2);
+    }
+}
+
 void a_fifo_as_the_log_file_never_holds_the_process() {
     ::signal(SIGPIPE, SIG_IGN); // as the JVM: a write to a FIFO whose reader left is an error, not the end
     const hang_watchdog watchdog(40, "a FIFO as the log file held the process");
@@ -31772,7 +31836,11 @@ void a_fifo_as_the_log_file_never_holds_the_process() {
     jllama_model *owner = nullptr;
     {
         fifo_reader reader(fifo);
+        g_probe_close_reader.store(&reader);
+        jllama::engine::set_log_probe_close_hook_for_testing(&wait_for_the_fifo_reader_after_a_probe_closed);
         owner = load_tiny(model, {"--log-file", fifo.string()});
+        jllama::engine::set_log_probe_close_hook_for_testing(nullptr);
+        g_probe_close_reader.store(nullptr);
         ASSERT_NE(owner, nullptr) << jllama_last_error();
         EXPECT_FALSE(reader.ended.load()) << "the reader ended while the model writes the FIFO";
         EXPECT_FALSE(greedy_answer(owner).empty());

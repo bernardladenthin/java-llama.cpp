@@ -7,7 +7,9 @@ SPDX-License-Identifier: MIT
 # JLine: resizing with a pinned `Status` redraws the edit line once per size event
 
 **Status:** root cause found, fixed and verified against JLine 4.4.6 with a one-line change; not yet
-filed upstream.
+filed upstream (`TODO.md`, "Atmosphere coding agent": the JLine fixes the console needs). JLine
+4.7.0, which the agent's pom pins, still has no `Status.repaint()` and no synchronized `Status`
+methods (read from its jar on 2026-12-18).
 **Affects:** JLine 4.4.5 and 4.4.6, every terminal type. On types without `cursor_up` — `windows-vtp`,
 i.e. Windows Terminal and PowerShell — the copies land side by side on one logical line, which is the
 shape it was reported as.

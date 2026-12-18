@@ -308,6 +308,15 @@ void set_stream_receive_hook_for_testing(void (*hook)());
 void set_log_sink_hook_for_testing(void (*hook)());
 
 /**
+ * Test seam: called right after a log-file probe closed its descriptor -- after the log has opened the file, since a
+ * probe is held until then (LF23). A hook that waits there makes a probe closed too early visible at once: a reader
+ * of a FIFO sees its end in the wait, and the log's own open then waits for a reader for ever (LF48: without it the
+ * red check depended on the reader being scheduled between the two). nullptr (the default) for none. Not exported;
+ * only the C++ tests set it.
+ */
+void set_log_probe_close_hook_for_testing(void (*hook)());
+
+/**
  * The parts of the process-wide common_log a model load or an embedded server's start sets, put back when the load
  * or start fails -- the parse, a refusal after it, a model that does not load, a server that does not listen, an
  * exception -- unless the start hands it over (hand_over()). The log options of an argv act on the process-wide log

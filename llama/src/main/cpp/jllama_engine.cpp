@@ -1502,6 +1502,9 @@ void confirm_log_file(std::uint64_t holder) noexcept {
 // ever -- under g_common_log_mutex, which every load, server start and logger swap waits for (the review of 2ced1d2f,
 // LF23). On POSIX it opens without waiting, so a FIFO nobody reads is refused instead of waited for. One per start
 // (or give-back), declared before the open it guards. Caller holds g_common_log_mutex.
+// set_log_probe_close_hook_for_testing(): run right after a probe closed its descriptor.
+std::atomic<void (*)()> g_log_probe_close_hook{nullptr};
+
 class log_file_probe {
   public:
     log_file_probe() = default;
@@ -1509,14 +1512,19 @@ class log_file_probe {
     log_file_probe &operator=(const log_file_probe &) = delete;
     ~log_file_probe() {
 #ifdef _WIN32
-        if (file != nullptr) {
-            fclose(file);
+        if (file == nullptr) {
+            return;
         }
+        fclose(file);
 #else
-        if (fd >= 0) {
-            ::close(fd);
+        if (fd < 0) {
+            return;
         }
+        ::close(fd);
 #endif
+        if (void (*hook)() = g_log_probe_close_hook.load()) {
+            hook();
+        }
     }
     // Opens `path` for appending (appends nothing; the log's open empties it unless it appends), creating it when
     // `create`: why it cannot be used, empty when it can.
@@ -2812,6 +2820,8 @@ std::atomic<void (*)()> g_log_sink_hook{nullptr};
 } // namespace
 
 void set_log_sink_hook_for_testing(void (*hook)()) { g_log_sink_hook.store(hook); }
+
+void set_log_probe_close_hook_for_testing(void (*hook)()) { g_log_probe_close_hook.store(hook); }
 
 void set_log_sink(common_log_callback callback, void *user_data) {
     std::lock_guard<std::mutex> swap_lock(g_common_log_mutex);

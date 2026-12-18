@@ -163,6 +163,5 @@ by hand only (no automated test); `build` = enforced at build/resource-compile t
 - No unit tests for the ViewModel/session/settings/log logic (R11.3). Candidates: `SessionStore` round-trip
   (JSON save→load), `flagForActiveTags` mapping, `GenerationSettings` defaults/reset, `regenerate`
   history-trimming, log capping at `MAX_LOG_LINES`.
-- Per-message copy (any bubble, not just the last reply) is a possible follow-up (see `TODO.md` §3).
 - Roadmap items (model manager, server screen, download manager, multimodal, theming, onboarding)
   live in [`TODO.md`](TODO.md) — not part of the current requirements above.

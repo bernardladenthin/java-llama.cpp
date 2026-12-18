@@ -203,7 +203,7 @@ if (jllama_chat_completions_stream_request(model, request, &task) == JLLAMA_STAT
   and the model still answering after the server stopped, the RPC server serving the CPU over
   loopback and stopped, text to speech refusing missing models, and a fine-tuning run over the
   random F32 model that writes a GGUF.
-- `src/test/cpp/test_rpc_comm.cpp`: protocol-v10 TCP clients drive the C API with CPU only,
+- `src/test/cpp/test_rpc_comm.cpp`: protocol-v11 TCP clients drive the C API with CPU only,
   without a model. Ten subprocess scenarios hold loopback/network binding, stop with no peer,
   both incomplete peer capability handshakes, successful setup and reuse of the released ports,
   three ranks connecting in reverse order, a stop during the wait for a second peer, and the
