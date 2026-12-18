@@ -25413,13 +25413,38 @@ TEST(CApiSources, NoSourceDeclaresANameWindowsDefinesAsAMacro) {
     // the name after a type (`int small`, `const char *small`, `std::string &near`), after a comma (`int a, small`),
     // a bracket (`auto [small, large]`) or a brace, or at the start of a line (an enumerator: `enum class side { IN,
     // OUT };`, a line `    ERROR,`), before what ends a declarator or an enumerator (`=`, `;`, `,`, `}`, `:` of a
-    // range-for, ...)
+    // range-for, ...). The separator after a type is one class run (`[&*]*\s[&*\s]*`, at least one space), never
+    // `\s*[&*]*\s+[&*]*\s*`, which splits a run of spaces in cubically many ways: libc++ refuses a match whose
+    // backtracking outgrows the line (`error_complexity`) -- the macOS job of run 50285113276 failed on the 29 spaces
+    // of alignment in argv_options.hpp -- and libstdc++ took 4 s for 400 spaces.
     const std::regex declaration(
-        R"((?:\b[A-Za-z_][A-Za-z0-9_:<>]*\s*[&*]*\s+[&*]*\s*|,\s*[&*]*\s*|\[\s*|\{\s*|^\s*))"
+        R"((?:\b[A-Za-z_][A-Za-z0-9_:<>]*[&*]*\s[&*\s]*|,[&*\s]*|\[\s*|\{\s*|^\s*))"
         R"((small|hyper|near|far|interface|pascal|cdecl|IN|OUT|OPTIONAL|ERROR|DELETE|IGNORE|INFINITE|NEAR|FAR|CONST|)"
         R"(PASCAL|CALLBACK|OPAQUE|TRANSPARENT|RELATIVE|ABSOLUTE|STRICT|SYNCHRONIZE|ALTERNATE|WINDING|PLANES|)"
         R"(PASSTHROUGH|MINCHAR|MAXCHAR|MINSHORT|MAXSHORT|MINLONG|MAXLONG|MAXBYTE|MAXWORD|MAXDWORD))"
         R"(\s*(?:[=;({\[,):\]}]|$))");
+    const struct {
+        std::string line;
+        bool declares;
+    } samples[] = {
+        {"int small = 1;", true},
+        {"const char *near;", true},
+        {"std::string &far = s;", true},
+        {"int a, small;", true},
+        {"auto [small, large] = pair;", true},
+        {"enum class side { IN, OUT };", true},
+        {"    ERROR,", true},
+        {"for (auto OUT : list) {", true},
+        {"constexpr long MAXLONG = 1;", true},
+        {"y" + std::string(400, ' ') + "OUT;", true},
+        {"SetConsoleCtrlHandler(handler, TRUE);", false},
+        {"int smaller = 1;", false},
+        {"x = small_value;", false},
+        {"y" + std::string(400, ' ') + "nullptr", false},
+    };
+    for (const auto &sample : samples) {
+        EXPECT_EQ(std::regex_search(sample.line, declaration), sample.declares) << sample.line.substr(0, 60);
+    }
     const std::regex string_literal(R"("(?:[^"\\]|\\.)*")");
     std::vector<std::string> offenders;
     for (const char *dir : {"test/cpp", "test/c", "main/cpp"}) {
