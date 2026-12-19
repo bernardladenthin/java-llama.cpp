@@ -396,8 +396,8 @@ endif()
 # hash, every other consumer keeps the number, and the pin check after FetchContent_MakeAvailable
 # asserts that the fetched commit's count IS the number. Clear it once the tag exists;
 # `llama-next-version.sh` says when, and `llama-next-version.sh --resolve b<nnnn>` prints the hash.
-set(JLLAMA_GIT_TAG    b13176)
-set(JLLAMA_GIT_COMMIT "9aeaa889c6f6b1bb8073a4788c76b139de9229eb")   # the commit the number b13176 names (the commit stays the pin)
+set(JLLAMA_GIT_TAG    b13178)
+set(JLLAMA_GIT_COMMIT "42db93ea2bf0b25015d3daa2013a007dd565610b")   # the commit the number b13178 names (the commit stays the pin)
 if(NOT JLLAMA_GIT_TAG MATCHES "^b[0-9]+$")
     message(FATAL_ERROR "JLLAMA_GIT_TAG must be a llama.cpp release number b<nnnn>, got '${JLLAMA_GIT_TAG}'")
 endif()
@@ -1147,6 +1147,10 @@ if(NOT ANDROID_ABI AND NOT OS_NAME MATCHES "Android")
         # a message; a build without subprocess support (Android, where server.cpp is not compiled
         # anyway) answers "subprocess support disabled".
         ${llama.cpp_SOURCE_DIR}/tools/server/server-connect.cpp
+        # server-service.cpp (b13177, #31489): a router started with --service-sock also listens on a UNIX
+        # socket for upstream's 'llama service' client; server.cpp references the class unconditionally, so
+        # the unit is a link requirement of server.cpp.
+        ${llama.cpp_SOURCE_DIR}/tools/server/server-service.cpp
         ${CMAKE_SOURCE_DIR}/src/main/cpp/native_server_engine.cpp
         ${CMAKE_SOURCE_DIR}/src/main/cpp/native_server.cpp
     )
@@ -1688,6 +1692,7 @@ if(BUILD_TESTING)
             src/main/cpp/native_server_engine.cpp
             ${llama.cpp_SOURCE_DIR}/tools/server/server.cpp
             ${llama.cpp_SOURCE_DIR}/tools/server/server-connect.cpp
+            ${llama.cpp_SOURCE_DIR}/tools/server/server-service.cpp
             ${llama.cpp_SOURCE_DIR}/tools/server/server-tools.cpp
             ${llama.cpp_SOURCE_DIR}/tools/server/server-mcp.cpp
             ${llama.cpp_SOURCE_DIR}/tools/server/server-http.cpp

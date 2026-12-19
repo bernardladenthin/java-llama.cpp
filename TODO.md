@@ -360,6 +360,15 @@ Two checks outside the pipeline were red on this branch, none of them a required
     missing experts on the device (`LLAMA_MOE_CACHE_IN_GRAPH=0` turns it off). The cache needs a GPU backend
     (`CApiMoeCache` holds only the refusal without one), so nothing here runs it; upstream's
     `test-moe-cache-ops` covers the ops on a GPU. Part of "Not measured on a GPU or accelerator".
+  - **The router's service socket in a `NativeServer`** (b13177, #31489): `--service-sock <path>.sock` makes an
+    embedded router the user's llama.cpp service -- `service.json` and `service.lock` in the config directory
+    (`$XDG_CONFIG_HOME/llama.cpp`, `%APPDATA%\llama.cpp`), the router API without the API key on the socket,
+    `/service/spawn` (models started through the router's worker command, `setWorkerCommand`) and
+    `/service/logs`. `CApiServer.AnEmbeddedRouterServesItsServiceSocketAndStopsThroughIt` covers start, status
+    and stop; `/service/spawn` and `/service/logs`, Windows (AF_UNIX there) and whether `ModelParameters` / the
+    README should name the option are open. Upstream's `llama service` client is not shipped.
+  - **DSpark Spark2.5 drafts** (b13178, #34316): `src/models/dflash.cpp` reads the Spark2.5 variant; the generator
+    writes no such draft.
 - **From the b12849-b12874 bumps (2026-11-30)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **T5's dense KQ bias** (b12859, #33178, moved into the mask of the path without flash attention) is

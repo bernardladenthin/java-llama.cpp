@@ -23205,6 +23205,72 @@ TEST(CApiServer, TheExitCodeIsMinusOneWhileTheServerRunsAndForNull) {
     std::filesystem::remove_all(dir, ec);
 }
 
+#ifndef _WIN32
+namespace {
+
+// b13177 (#31489): a router started with --service-sock also serves its API without the API key on a UNIX socket,
+// for upstream's 'llama service' client, and writes service.json into the user's config directory
+// ($XDG_CONFIG_HOME/llama.cpp), holding the service.lock there while it runs. A process of its own, since the
+// config directory comes from the environment.
+void an_embedded_router_serves_its_service_socket_and_stops_through_it() {
+    const std::filesystem::path dir =
+        jllama_test::test_temp_directory() / ("jllama-svc-" + std::to_string(std::random_device{}() % 100000));
+    std::filesystem::create_directories(dir / "models");
+    std::filesystem::create_directories(dir / "config");
+    ASSERT_EQ(::setenv("XDG_CONFIG_HOME", (dir / "config").c_str(), 1), 0);
+    const std::string sock = (dir / "s.sock").string();
+    ASSERT_LT(sock.size(), sizeof(sockaddr_un::sun_path)) << sock;
+    const std::string models_dir = (dir / "models").string();
+    const std::filesystem::path lock_file = dir / "config" / "llama.cpp" / "service.json";
+    const char *argv[] = {"llama-server", "--host",           "127.0.0.1",      "--port",    "0",
+                          "--models-dir", models_dir.c_str(), "--service-sock", sock.c_str()};
+    // twice in one process: the service gives its socket, its lock file and its mutex back when it stops
+    for (int round = 0; round < 2; ++round) {
+        SCOPED_TRACE(round == 0 ? "first start" : "second start in the same process");
+        jllama_server *server = nullptr;
+        ASSERT_EQ(jllama_server_start(9, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
+        httplib::Client client(sock);
+        client.set_address_family(AF_UNIX);
+        client.set_read_timeout(std::chrono::seconds(10));
+        const auto models = client.Get("/models");
+        ASSERT_TRUE(models) << httplib::to_string(models.error());
+        EXPECT_EQ(models->status, 200) << models->body;
+        const auto status = client.Get("/service/status");
+        ASSERT_TRUE(status) << httplib::to_string(status.error());
+        EXPECT_EQ(status->status, 200) << status->body;
+        EXPECT_EQ(json::parse(status->body).at("pid").get<int>(), static_cast<int>(::getpid())) << status->body;
+        // the lock file is written once the HTTP server listens
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!std::filesystem::exists(lock_file) && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_TRUE(std::filesystem::exists(lock_file));
+        if (round == 0) {
+            const auto stop = client.Post("/service/stop", "", "application/json");
+            ASSERT_TRUE(stop) << httplib::to_string(stop.error());
+            EXPECT_EQ(stop->status, 200) << stop->body;
+            const auto stopped = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+            while (jllama_server_is_running(server) && std::chrono::steady_clock::now() < stopped) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            EXPECT_FALSE(jllama_server_is_running(server)) << "/service/stop did not stop the embedded router";
+            EXPECT_EQ(jllama_server_exit_code(server), 0);
+        }
+        EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK) << jllama_last_error();
+        EXPECT_FALSE(std::filesystem::exists(sock)) << "the socket file is left";
+        EXPECT_FALSE(std::filesystem::exists(lock_file)) << "service.json is left";
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+} // namespace
+
+TEST(CApiServer, AnEmbeddedRouterServesItsServiceSocketAndStopsThroughIt) {
+    in_a_process_of_its_own(&an_embedded_router_serves_its_service_socket_and_stops_through_it);
+}
+#endif
+
 namespace {
 
 // A streamed completion with an X-Conversation-Id -- a resumable stream, which the WebUI asks for -- whose

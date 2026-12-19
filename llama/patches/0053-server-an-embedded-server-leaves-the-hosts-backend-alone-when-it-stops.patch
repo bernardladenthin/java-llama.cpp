@@ -20,11 +20,11 @@ Drop-check on every bump: the two clean_up lambdas of server_run_router and serv
 longer free the backend (or upstream leaves that to the caller), drop the patch; it is jllama's own otherwise.
 
 diff --git a/tools/server/server.cpp b/tools/server/server.cpp
-index c57b3ccc8..2f7e620b5 100644
+index 28eb8eb16..4561053fc 100644
 --- a/tools/server/server.cpp
 +++ b/tools/server/server.cpp
-@@ -687,7 +687,12 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
-             models_routes->models.unload_all();
+@@ -708,7 +708,12 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
+             service->shutdown();
          }
          mcp_mgr.shutdown();
 -        llama_backend_free();
@@ -37,7 +37,7 @@ index c57b3ccc8..2f7e620b5 100644
      };
  
      if (!ctx_http.start()) {
-@@ -804,7 +809,10 @@ static int server_run_instance(common_params & params, server_role & role, commo
+@@ -845,7 +850,10 @@ static int server_run_instance(common_params & params, server_role & role, commo
          ctx_http.stop();
          ctx_server.terminate();
          mcp_mgr.shutdown();

@@ -27,10 +27,10 @@ routes over a server_context the caller loaded -- once upstream has one, port th
 and drop the patch.
 
 diff --git a/tools/server/server.cpp b/tools/server/server.cpp
-index 97ad17901..b7a5b84d1 100644
+index 3023bd28e..e85d3c06f 100644
 --- a/tools/server/server.cpp
 +++ b/tools/server/server.cpp
-@@ -100,6 +100,9 @@ int llama_server_parsed(common_params & params, int argc, char ** argv);
+@@ -112,6 +112,9 @@ int llama_server_parsed(common_params & params, int argc, char ** argv);
  
  // to be used via CLI (argc / argv are used by router mode only)
  int llama_server(common_params & params, int argc, char ** argv);
@@ -39,8 +39,8 @@ index 97ad17901..b7a5b84d1 100644
 +int llama_server_attach_parsed(common_params & params, server_context & ctx_server, server_routes & routes);
  void llama_server_terminate();
  void llama_server_terminate() {
-     if (shutdown_handler) {
-@@ -933,3 +936,107 @@ int llama_server(common_params & params, int argc, char ** argv) {
+     // [jllama] under the handler's mutex like every other use of it: the service's /service/stop calls this
+@@ -1115,3 +1118,107 @@ int llama_server(common_params & params, int argc, char ** argv) {
      server_role role;
      return server_run(params, argc, argv, role, opts);
  }

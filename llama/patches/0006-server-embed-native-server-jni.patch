@@ -44,7 +44,12 @@ Refreshed at b12637: #32398 serves /models/sse on a single-model server too, so
 server_run_instance's shutdown handler also stops the SSE clients (sse_stopping, a local declared
 before ctx_http like the others it captures); the hunk that guards it moved with it. Refreshed at
 b13091: #33901 installs that handler before the download and the load; it goes through
-llama_server_set_shutdown_handler there.
+llama_server_set_shutdown_handler there. Changed at b13178: #31489 (b13177) gives the router a service
+socket (--service-sock), whose std::optional<server_service> the router's shutdown handler stops; upstream
+declares it after the reset object, so the patch declares it before the reset and emplaces it where
+upstream did (declared after the reset, it was destroyed first, and a stop in that window ran the handler
+over it); and llama_server_terminate(), which the service's /service/stop calls from a thread of its own
+200 ms after its answer, takes g_shutdown_handler_mutex like every other use of the handler.
 
 Drop-check on every bump: upstream has an embedded mode by now (install_signal_handlers off,
 llama_server_terminate(), llama_server(common_params &)), checked and not enough: its shutdown_handler
@@ -54,10 +59,10 @@ destroyed (or a terminate is serialised against the teardown), and a caller-pars
 -hf models, port native_server.cpp to it and drop the patch.
 
 diff --git a/tools/server/server.cpp b/tools/server/server.cpp
-index 4adb45bd5..4bcbb6021 100644
+index cb71ec82c..3023bd28e 100644
 --- a/tools/server/server.cpp
 +++ b/tools/server/server.cpp
-@@ -29,6 +29,53 @@
+@@ -30,6 +30,53 @@
  static std::function<void(int)> shutdown_handler;
  static std::atomic_flag is_terminating = ATOMIC_FLAG_INIT;
  
@@ -111,7 +116,7 @@ index 4adb45bd5..4bcbb6021 100644
  #if !defined (_WIN32)
  // shutdown_handler locks mutexes, so it cannot run inside a signal handler
  // the signal handler wakes up server_signal_handlers, which calls shutdown_handler
-@@ -59,6 +106,8 @@ struct server_run_opts {
+@@ -60,11 +107,16 @@ struct server_run_opts {
  
  // satisfies -Wmissing-declarations (used by llama command)
  int llama_server(int argc, char ** argv);
@@ -120,17 +125,36 @@ index 4adb45bd5..4bcbb6021 100644
  
  // to be used via CLI (argc / argv are used by router mode only)
  int llama_server(common_params & params, int argc, char ** argv);
-@@ -566,6 +615,9 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
+ void llama_server_terminate();
+ void llama_server_terminate() {
++    // [jllama] under the handler's mutex like every other use of it: the service's /service/stop calls this
++    // from a thread of its own 200 ms after its answer, when the server may be returning already
++    std::lock_guard<std::mutex> lock(g_shutdown_handler_mutex);
+     if (shutdown_handler) {
+         shutdown_handler(0);
+     }
+@@ -572,6 +624,12 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
  
      // setup server instances manager
      std::optional<server_models_routes> models_routes;
-+    // [jllama] declared after every local the shutdown handler captures (models_routes, ctx_http,
++    // [jllama] the service socket (--service-sock), emplaced below; declared here, before the reset, because
++    // the shutdown handler captures it
++    std::optional<server_service> service;
++    // [jllama] declared after every local the shutdown handler captures (models_routes, service, ctx_http,
 +    // mcp_mgr), so it clears the handler before any of them is destroyed
 +    llama_server_shutdown_handler_reset shutdown_handler_reset;
      try {
          models_routes.emplace(params, argc, argv);
      } catch (const std::exception & e) {
-@@ -642,14 +694,14 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
+@@ -633,7 +691,6 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
+     }
+ 
+     // the service socket: the router API without an API key, plus the service routes
+-    std::optional<server_service> service;
+     if (!params.service_sock.empty()) {
+         service.emplace();
+         if (!service->init(params, *models_routes, register_router_routes, ex_wrapper, []() { llama_server_terminate(); })) {
+@@ -668,7 +725,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
      }
      ctx_http.is_ready.store(true);
  
@@ -139,15 +163,16 @@ index 4adb45bd5..4bcbb6021 100644
          if (models_routes.has_value()) {
              // important to disconnect any SSE clients
              models_routes->stopping.store(true);
+@@ -678,7 +735,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
+             service->stop();
          }
-         mcp_mgr.shutdown();
          ctx_http.stop();
 -    };
 +    });
  
      try {
          models_routes->models.load_startup_models();
-@@ -717,6 +769,9 @@ static int server_run_instance(common_params & params, server_role & role, commo
+@@ -758,6 +815,9 @@ static int server_run_instance(common_params & params, server_role & role, commo
      server_tools   tools;
  
      server_http_context ctx_http;
@@ -157,7 +182,7 @@ index 4adb45bd5..4bcbb6021 100644
      if (!ctx_http.init(params)) {
          SRV_ERR("%s", "failed to initialize HTTP server\n");
          return 1;
-@@ -750,12 +805,12 @@ static int server_run_instance(common_params & params, server_role & role, commo
+@@ -791,12 +851,12 @@ static int server_run_instance(common_params & params, server_role & role, commo
      };
  
      // set before the model loads: a stop request during loading makes start_loop() return at once
@@ -172,7 +197,7 @@ index 4adb45bd5..4bcbb6021 100644
  
      // start the HTTP server before downloading and loading the model to be able to serve /health and /models/sse requests
      if (!ctx_http.start()) {
-@@ -959,8 +1014,49 @@ int llama_server(int argc, char ** argv) {
+@@ -1000,8 +1060,49 @@ int llama_server(int argc, char ** argv) {
      llama_backend_init();
      llama_numa_init(params.numa);
  
