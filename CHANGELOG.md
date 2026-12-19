@@ -631,6 +631,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13144** (from b13133, 11 upstream commits; pinned by commit). The scheduler copies a host weight
+  read by several splits on another backend into each split and frees the copy after it (b13141, #33256), so a
+  looped layer's compute buffer does not grow with its passes. DeepSeek-V4's hyper-connection ops take BF16
+  (b13144, #34062). The WebUI starts with MCP off in a fresh browser profile unless the server offers MCP
+  tools (b13135, #34188).
 - **llama.cpp b13133** (from b13129, four upstream commits; pinned by commit). BoringSSL 0.20261208.0 is linked
   into the desktop library jars (b13130, #34162). A chat template's `|int` reads a string as jinja2 does
   (b13133, #33880): 64-bit numbers, float strings ("1e3" is 1000), the 0x/0o/0b prefixes in base 0, and the

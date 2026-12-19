@@ -31,7 +31,9 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <functional>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -446,6 +448,136 @@ TEST(RpcLoopback, AGraphCachedBeforeABufferWasFreedIsSentAgain) {
     }
     ggml_backend_buffer_free(buffer);
     ggml_free(ctx);
+    ggml_backend_free(rpc);
+}
+
+namespace {
+struct copy_count {
+    int calls = 0;
+    std::set<std::string> names;
+};
+
+bool count_copies(ggml_backend_t, const ggml_tensor *, ggml_tensor *dst, ggml_cgraph *, void *user_data) {
+    auto *state = static_cast<copy_count *>(user_data);
+    ++state->calls;
+    state->names.insert(dst->name);
+    return false; // the scheduler copies itself
+}
+} // namespace
+
+// b13141 (upstream #33256): a host weight that splits on another backend read -- the weights of a looped layer --
+// got one copy shared by every split of that backend, alive for the whole graph. Each split gets a copy of its own
+// now (one copy callback per split, the copy freed after its split), and a view of a host weight starts a split and
+// gets a copy on each reader. The RPC device cannot read the CPU's buffer, as a GPU cannot: upstream's
+// test-backend-sched case over the RPC backend.
+TEST(RpcLoopback, AHostWeightReadBySeveralSplitsIsCopiedInEachSplit) {
+    loopback_server server;
+    ASSERT_TRUE(server.listening()) << "no free port found for the loopback RPC server";
+    ggml_backend_t rpc = ggml_backend_rpc_init(server.endpoint().c_str(), 0);
+    ASSERT_NE(rpc, nullptr);
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    ASSERT_NE(cpu, nullptr);
+    const int64_t n = 32;
+    std::vector<ggml_backend_t> backends = {rpc, cpu};
+    ggml_init_params static_params = {2 * ggml_tensor_overhead(), nullptr, true};
+    ggml_context *cpu_ctx = ggml_init(static_params);
+    ggml_tensor *wa = ggml_new_tensor_1d(cpu_ctx, GGML_TYPE_F32, n);
+    ggml_set_name(wa, "blk.12.ffn_gate_up_exps.weight_long_name_for_truncation_test_01"); // 63 characters
+    ggml_tensor *wb = ggml_new_tensor_1d(cpu_ctx, GGML_TYPE_F32, n);
+    ggml_set_name(wb, "wb");
+    ggml_backend_buffer_t cpu_buf = ggml_backend_alloc_ctx_tensors(cpu_ctx, cpu);
+    ASSERT_NE(cpu_buf, nullptr);
+    ggml_backend_buffer_set_usage(cpu_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ASSERT_FALSE(ggml_backend_supports_buft(rpc, ggml_backend_buffer_get_type(cpu_buf)));
+    ggml_context *rpc_ctx = ggml_init(static_params);
+    ggml_tensor *zero = ggml_new_tensor_1d(rpc_ctx, GGML_TYPE_F32, n);
+    ggml_backend_buffer_t rpc_buf = ggml_backend_alloc_ctx_tensors(rpc_ctx, rpc);
+    ASSERT_NE(rpc_buf, nullptr);
+    std::vector<float> data(n, 0.0f);
+    ggml_backend_tensor_set(zero, data.data(), 0, ggml_nbytes(zero));
+    std::fill(data.begin(), data.end(), 1.0f);
+    ggml_backend_tensor_set(wa, data.data(), 0, ggml_nbytes(wa));
+    std::fill(data.begin(), data.end(), 2.0f);
+    ggml_backend_tensor_set(wb, data.data(), 0, ggml_nbytes(wb));
+
+    const size_t graph_size = 64;
+    const auto run = [&](const std::function<ggml_tensor *(ggml_context *, std::vector<ggml_tensor *> &)> &build,
+                         copy_count &copies, int *n_splits) {
+        ggml_backend_sched_t sched = ggml_backend_sched_new(backends.data(), nullptr, static_cast<int>(backends.size()),
+                                                            graph_size, false, true);
+        ggml_backend_sched_set_copy_callback(sched, count_copies, &copies);
+        ggml_init_params params = {
+            (graph_size + 8) * ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false), nullptr, true};
+        ggml_context *ctx = ggml_init(params);
+        ggml_cgraph *graph = ggml_new_graph_custom(ctx, graph_size, false);
+        std::vector<ggml_tensor *> nodes;
+        ggml_tensor *out = build(ctx, nodes);
+        ggml_set_output(out);
+        ggml_build_forward_expand(graph, out);
+        for (ggml_tensor *node : nodes) {
+            ggml_backend_sched_set_tensor_backend(sched, node, rpc);
+        }
+        EXPECT_TRUE(ggml_backend_sched_alloc_graph(sched, graph));
+        EXPECT_EQ(ggml_backend_sched_graph_compute(sched, graph), GGML_STATUS_SUCCESS);
+        *n_splits = ggml_backend_sched_get_n_splits(sched);
+        std::vector<float> result(n);
+        ggml_backend_tensor_get(out, result.data(), 0, ggml_nbytes(out));
+        ggml_free(ctx);
+        ggml_backend_sched_free(sched);
+        return result;
+    };
+
+    for (int passes : {1, 3}) {
+        copy_count copies;
+        int n_splits = 0;
+        const std::vector<float> out = run(
+            [&](ggml_context *ctx, std::vector<ggml_tensor *> &nodes) {
+                ggml_tensor *cur = ggml_add(ctx, zero, zero);
+                nodes.push_back(cur);
+                for (int p = 0; p < passes; ++p) {
+                    ggml_tensor *waa = ggml_add(ctx, wa, wa); // two reads of one weight in a split: one copy
+                    nodes.push_back(waa);
+                    cur = ggml_add(ctx, cur, waa);
+                    nodes.push_back(cur);
+                    cur = ggml_add(ctx, cur, wb);
+                    nodes.push_back(cur);
+                }
+                return cur;
+            },
+            copies, &n_splits);
+        for (int64_t i = 0; i < n; ++i) {
+            ASSERT_EQ(out[i], 4.0f * passes) << passes << " passes, at " << i;
+        }
+        EXPECT_EQ(copies.calls, 2 * passes) << passes << " passes";
+        EXPECT_EQ(static_cast<int>(copies.names.size()), 2 * passes) << passes << " passes";
+    }
+
+    copy_count copies;
+    int n_splits = 0;
+    const std::vector<float> out = run(
+        [&](ggml_context *ctx, std::vector<ggml_tensor *> &nodes) {
+            ggml_tensor *view = ggml_view_1d(ctx, wa, n, 0);
+            ggml_tensor *cur = ggml_add(ctx, zero, zero);
+            nodes.push_back(cur);
+            cur = ggml_add(ctx, cur, view); // each read of the view starts a split with its own copy
+            nodes.push_back(cur);
+            cur = ggml_add(ctx, cur, view);
+            nodes.push_back(cur);
+            return cur;
+        },
+        copies, &n_splits);
+    for (int64_t i = 0; i < n; ++i) {
+        ASSERT_EQ(out[i], 2.0f) << "the view, at " << i;
+    }
+    EXPECT_EQ(n_splits, 3);
+    EXPECT_EQ(copies.calls, 2);
+    EXPECT_EQ(static_cast<int>(copies.names.size()), 2);
+
+    ggml_backend_buffer_free(rpc_buf);
+    ggml_backend_buffer_free(cpu_buf);
+    ggml_free(rpc_ctx);
+    ggml_free(cpu_ctx);
+    ggml_backend_free(cpu);
     ggml_backend_free(rpc);
 }
 
