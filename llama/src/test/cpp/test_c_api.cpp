@@ -33494,9 +33494,10 @@ TEST(CApiLogCallback, ASwapThatFailsKeepsTheCallbackInForce) {
 
 TEST(CApiLifecycle, AFreeRightAfterTheLoadStopsALoopThatHasNotStartedYet) {
     // The load returns once the worker reported ready, before the worker has entered the task loop, and
-    // start_loop() sets its running flag without looking at it: a free() whose terminate() landed in that
-    // window was lost, the loop ran for ever and the free hung in the join (TODO E4). Two terminate()
-    // calls a millisecond apart only made it unlikely; the seam holds the worker in the window.
+    // until b13090 start_loop() set its running flag without looking at it: a free() whose terminate()
+    // landed in that window was lost, the loop ran for ever and the free hung in the join (TODO E4). Two
+    // terminate() calls a millisecond apart only made it unlikely; the seam holds the worker in the window.
+    // Since b13091 (#33901) upstream keeps such a terminate (ServerQueue.ATerminateBeforeTheLoopStarts...).
     const std::string path = write_tiny_llama_gguf("jllama-c-api-free-before-the-loop");
     ASSERT_FALSE(path.empty());
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";

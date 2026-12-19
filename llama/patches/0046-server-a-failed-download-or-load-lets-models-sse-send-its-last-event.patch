@@ -21,6 +21,7 @@ patch and green with it.
 
 Refreshed at the b13085 bump (upstream #33835: a router child reports a failed download to its router
 first, server_notify_download_result): the drain follows that report; the + lines are unchanged.
+Refreshed at b13091 (#33901 moved the shutdown handler before the drain's lambda); only context moved.
 
 Drop-check on every bump: read the two failure paths of server_run_instance() in tools/server/server.cpp
 -- once the HTTP server is stopped only after the SSE clients have their last event, drop the patch.
@@ -94,12 +95,12 @@ index 2082248ba..4023de268 100644
  
  struct server_models_routes;
 diff --git a/tools/server/server.cpp b/tools/server/server.cpp
-index 119e73b6f..d978c3f52 100644
+index 6d68bfdca..c57b3ccc8 100644
 --- a/tools/server/server.cpp
 +++ b/tools/server/server.cpp
-@@ -807,6 +807,17 @@ static int server_run_instance(common_params & params, server_role & role, commo
-         llama_backend_free();
-     };
+@@ -815,6 +815,17 @@ static int server_run_instance(common_params & params, server_role & role, commo
+         ctx_server.terminate();
+     });
  
 +    // [jllama] before a failed download or load stops the HTTP server: let the SSE clients send the
 +    // events notified so far (the last is the model unloaded) and end. clean_up() stops the server
@@ -115,7 +116,7 @@ index 119e73b6f..d978c3f52 100644
      // start the HTTP server before downloading and loading the model to be able to serve /health and /models/sse requests
      if (!ctx_http.start()) {
          clean_up();
-@@ -850,6 +861,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
+@@ -858,6 +869,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
              }
              notify("download_failed");
              notify_status(SERVER_MODEL_STATUS_UNLOADED, {{"exit_code", 1}});
@@ -123,7 +124,7 @@ index 119e73b6f..d978c3f52 100644
              clean_up();
              ctx_http.join();
              return 1;
-@@ -874,6 +886,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
+@@ -882,6 +894,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
  
      if (!ctx_server.load_model(params)) {
          notify_status(SERVER_MODEL_STATUS_UNLOADED, {{"exit_code", 1}});

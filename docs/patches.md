@@ -87,7 +87,7 @@ match a binary to this page.
 | 0076 | [`0076-common-block-drafts-fit-the-draft-batch.patch`](#0076-common-block-drafts-fit-the-draft-batchpatch) | common : block drafts fit the draft batch | 1 | 8 |
 | 0077 | [`0077-ggml-rpc-a-cached-tensor-is-read-by-its-hash-and-its-utf8-path.patch`](#0077-ggml-rpc-a-cached-tensor-is-read-by-its-hash-and-its-utf8-pathpatch) | ggml-rpc : a cached tensor is read by its hash and its UTF-8 path | 1 | 3 |
 | 0078 | [`0078-common-an-allof-merges-its-strings-and-arrays-and-refuses-a-contradiction.patch`](#0078-common-an-allof-merges-its-strings-and-arrays-and-refuses-a-contradictionpatch) | common : an allOf merges its strings and arrays and refuses a contradiction | 1 | 3 |
-| 0079 | [`0079-server-a-stop-during-the-models-download-ends-the-download.patch`](#0079-server-a-stop-during-the-models-download-ends-the-downloadpatch) | server : a stop during the model's download ends the download | 1 | 5 |
+| 0079 | [`0079-server-a-stop-during-the-models-download-ends-the-download.patch`](#0079-server-a-stop-during-the-models-download-ends-the-downloadpatch) | server : a stop during the model's download ends the download | 1 | 6 |
 | 0080 | [`0080-ggml-the-gradient-of-a-broadcast-second-source-of-sub-and-div-is-summed-back.patch`](#0080-ggml-the-gradient-of-a-broadcast-second-source-of-sub-and-div-is-summed-backpatch) | ggml : the gradient of a broadcast second source of SUB and DIV is summed back to its shape | 1 | 2 |
 | 0081 | [`0081-common-a-log-sink-swap-loses-no-line.patch`](#0081-common-a-log-sink-swap-loses-no-linepatch) | common : a log sink swap loses no line | 2 | 13 |
 | 0082 | [`0082-common-a-draft-for-another-target-is-refused-and-not-aborted-on.patch`](#0082-common-a-draft-for-another-target-is-refused-and-not-aborted-onpatch) | common : a draft for another target is refused and not aborted on | 1 | 2 |
@@ -227,7 +227,9 @@ common_init() at all since 2026-12-07 (it set the Windows console's code pages f
 
 Refreshed at b12637: #32398 serves /models/sse on a single-model server too, so
 server_run_instance's shutdown handler also stops the SSE clients (sse_stopping, a local declared
-before ctx_http like the others it captures); the hunk that guards it moved with it.
+before ctx_http like the others it captures); the hunk that guards it moved with it. Refreshed at
+b13091: #33901 installs that handler before the download and the load; it goes through
+llama_server_set_shutdown_handler there.
 
 Drop-check on every bump: upstream has an embedded mode by now (install_signal_handlers off,
 llama_server_terminate(), llama_server(common_params &)), checked and not enough: its shutdown_handler
@@ -1702,6 +1704,7 @@ patch and green with it.
 
 Refreshed at the b13085 bump (upstream #33835: a router child reports a failed download to its router
 first, server_notify_download_result): the drain follows that report; the + lines are unchanged.
+Refreshed at b13091 (#33901 moved the shutdown handler before the drain's lambda); only context moved.
 
 Drop-check on every bump: read the two failure paths of server_run_instance() in tools/server/server.cpp
 -- once the HTTP server is stopped only after the SSE clients have their last event, drop the patch.
@@ -1958,6 +1961,8 @@ Applies after 0006 (g_llama_server_embedded) and 0046 (the clean_up context of t
 Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp:
 CApiServer.StoppingAnEmbeddedServerLeavesAQuantizationOnAnotherThreadRunning (a router server started and stopped
 while another thread quantizes to IQ2_XXS in a loop; a SIGSEGV of the test process without the patch).
+
+Refreshed at b13091 (#33901 moved the instance's shutdown handler after its clean_up); only context moved.
 
 Drop-check on every bump: the two clean_up lambdas of server_run_router and server_run_instance -- once they no
 longer free the backend (or upstream leaves that to the caller), drop the patch; it is jllama's own otherwise.
@@ -2714,13 +2719,12 @@ The patch's own header, verbatim:
 server : a stop during the model's download ends the download
 
 A single-model server listens before it downloads (--model-url, -hf) and loads its model (b12637,
-#32398), and installs its shutdown handler after the load. An embedding host's stop
+#32398), and installed its shutdown handler after the load until b13091. An embedding host's stop
 (llama_server_request_shutdown, which NativeServer.stop() and jllama_server_stop() repeat until the server
 ends) therefore waited for the whole download, however long it took -- a stop of a NativeServer fetching a
 model of several gigabytes waited for all of it (TODO N3). upstream's downloader asks its progress callback
 whether to go on (common_download_callback::is_cancelled), and server_download_progress has a should_stop
-for it, which the instance did not set. It sets it now, and installs a shutdown handler for the length of the
-download that sets it: the download ends at its next progress report, the server reports the download as
+for it, which the instance did not set. It sets it now, and the shutdown handler sets the flag it reads: the download ends at its next progress report, the server reports the download as
 failed over /models/sse and ends, and the model file is not written (the download goes to a temporary file).
 A stop that comes as the download finishes skips the load. A stop during the load still waits for it.
 
@@ -2739,10 +2743,13 @@ CApiServer.AStopOfADownloadWorkerEndsTheDownload (POSIX, a process of its own th
 thread playing its router over the stdin and stdout pipes; red without the download role's hunk the same way).
 
 Refreshed at the b13085 bump (upstream #33835: an instance managed by a router downloads too and relays
-its progress, and the block's comment changed); the + lines are unchanged.
+its progress, and the block's comment changed); the + lines are unchanged. Changed at the b13091 bump
+(#33901 installs the instance's shutdown handler before the download and the load, so a stop during the load
+is kept): the patch no longer installs a handler of its own for the download, which stayed installed through
+the load and never terminated the server, but adds the flag to upstream's handler.
 
 Drop-check on every bump: read the download block of server_run_instance() in tools/server/server.cpp -- once
-a stop during the download ends it (should_stop set and a handler installed before the download), and
+a stop during the download ends it (should_stop set and read by upstream's handler), and
 server_run_download() installs a handler that sets its cancelled flag, drop the patch.
 ```
 

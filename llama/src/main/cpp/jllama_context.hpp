@@ -42,8 +42,8 @@ struct jllama_context {
     std::thread worker;
     bool vocab_only = false;
     std::atomic<bool> worker_ready{false};
-    // set by the worker once start_loop() has returned: free() terminates the loop until then, since a
-    // terminate() before start_loop() set its running flag is lost (start_loop sets it unconditionally)
+    // set by the worker once start_loop() has returned: free() terminates the loop until then (until
+    // b13090 a terminate() before start_loop() set its running flag was lost; #33901 keeps it since b13091)
     std::atomic<bool> worker_done{false};
 
     // Cached after load_model() and set again by every wake (a sleep replaced the model it came from).

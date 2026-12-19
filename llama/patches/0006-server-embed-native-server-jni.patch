@@ -42,7 +42,9 @@ common_init() at all since 2026-12-07 (it set the Windows console's code pages f
 
 Refreshed at b12637: #32398 serves /models/sse on a single-model server too, so
 server_run_instance's shutdown handler also stops the SSE clients (sse_stopping, a local declared
-before ctx_http like the others it captures); the hunk that guards it moved with it.
+before ctx_http like the others it captures); the hunk that guards it moved with it. Refreshed at
+b13091: #33901 installs that handler before the download and the load; it goes through
+llama_server_set_shutdown_handler there.
 
 Drop-check on every bump: upstream has an embedded mode by now (install_signal_handlers off,
 llama_server_terminate(), llama_server(common_params &)), checked and not enough: its shutdown_handler
@@ -52,7 +54,7 @@ destroyed (or a terminate is serialised against the teardown), and a caller-pars
 -hf models, port native_server.cpp to it and drop the patch.
 
 diff --git a/tools/server/server.cpp b/tools/server/server.cpp
-index 1d1774ab5..ccc38a382 100644
+index 4adb45bd5..4bcbb6021 100644
 --- a/tools/server/server.cpp
 +++ b/tools/server/server.cpp
 @@ -29,6 +29,53 @@
@@ -118,7 +120,7 @@ index 1d1774ab5..ccc38a382 100644
  
  // to be used via CLI (argc / argv are used by router mode only)
  int llama_server(common_params & params, int argc, char ** argv);
-@@ -556,6 +605,9 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
+@@ -566,6 +615,9 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
  
      // setup server instances manager
      std::optional<server_models_routes> models_routes;
@@ -128,7 +130,7 @@ index 1d1774ab5..ccc38a382 100644
      try {
          models_routes.emplace(params, argc, argv);
      } catch (const std::exception & e) {
-@@ -632,14 +684,14 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
+@@ -642,14 +694,14 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
      }
      ctx_http.is_ready.store(true);
  
@@ -145,7 +147,7 @@ index 1d1774ab5..ccc38a382 100644
  
      try {
          models_routes->models.load_startup_models();
-@@ -707,6 +759,9 @@ static int server_run_instance(common_params & params, server_role & role, commo
+@@ -717,6 +769,9 @@ static int server_run_instance(common_params & params, server_role & role, commo
      server_tools   tools;
  
      server_http_context ctx_http;
@@ -155,10 +157,10 @@ index 1d1774ab5..ccc38a382 100644
      if (!ctx_http.init(params)) {
          SRV_ERR("%s", "failed to initialize HTTP server\n");
          return 1;
-@@ -818,12 +873,12 @@ static int server_run_instance(common_params & params, server_role & role, commo
-         notify_status(SERVER_MODEL_STATUS_LOADED, data);
-     }
+@@ -750,12 +805,12 @@ static int server_run_instance(common_params & params, server_role & role, commo
+     };
  
+     // set before the model loads: a stop request during loading makes start_loop() return at once
 -    shutdown_handler = [&](int) {
 +    llama_server_set_shutdown_handler([&](int) {
          sse_stopping.store(true);
@@ -168,9 +170,9 @@ index 1d1774ab5..ccc38a382 100644
 -    };
 +    });
  
-     server_signal_handlers sig_handlers;
-     if (opts.install_signal_handlers) {
-@@ -935,8 +990,49 @@ int llama_server(int argc, char ** argv) {
+     // start the HTTP server before downloading and loading the model to be able to serve /health and /models/sse requests
+     if (!ctx_http.start()) {
+@@ -959,8 +1014,49 @@ int llama_server(int argc, char ** argv) {
      llama_backend_init();
      llama_numa_init(params.numa);
  

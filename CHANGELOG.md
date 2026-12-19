@@ -631,6 +631,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13091** (from b13085, six upstream commits; pinned by commit). A stop of a server that runs its own
+  model, made while the model loads, is kept and ends the server right after the load (b13091, #33901: the queue
+  keeps a terminate made before its loop, and the shutdown handler is installed before the download and the load).
+  `patches/0079`, which ends a download on a stop, adds its flag to that handler now; its own handler for the
+  download would otherwise have stayed installed for the server's life and no stop would have ended it.
+  `patches/0006`, `0046` and `0053` were refreshed around the moved handler. On the aarch64 CPU modules with i8mm
+  a matmul's chunks are padded to the two rows its kernel takes (b13090, #33541).
 - **llama.cpp b13085** (from b13068, 17 upstream commits; pinned by commit). A router's instance that downloads
   its model while it loads reports the download to its router, which passes `download_progress`,
   `download_finished` and a failed download on over `/models/sse` (b13084, #33835; `patches/0046`, `0075` and

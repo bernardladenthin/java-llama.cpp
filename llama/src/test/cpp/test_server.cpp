@@ -28,6 +28,11 @@
 #include "server-chat.h"
 #include "utils.hpp"
 
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
 #ifdef _WIN32
 #ifndef NOMINMAX // or windows.h's min/max macros break std::min / std::max below
 #define NOMINMAX
@@ -2541,6 +2546,36 @@ template <class Run> unsigned long long shortest_thread_time(Run &&run) {
 }
 
 } // namespace
+
+// A stop that comes before the task loop runs -- an embedded server stopped while its model loads -- is
+// kept: the queue's running flag starts true and start_loop() no longer sets it (#33901, b13091; before,
+// start_loop() overwrote the terminate and the loop waited for ever).
+TEST(ServerQueue, ATerminateBeforeTheLoopStartsEndsTheLoopAtOnce) {
+    server_queue queue;
+    queue.on_new_task([](server_task &&, bool) { return true; });
+    queue.on_update_slots([]() {});
+    queue.terminate();
+    std::thread loop([&queue]() { queue.start_loop(-1); });
+    std::mutex m;
+    std::condition_variable cv;
+    bool ended = false;
+    std::thread watcher([&]() {
+        loop.join();
+        std::lock_guard<std::mutex> lock(m);
+        ended = true;
+        cv.notify_all();
+    });
+    bool ended_in_time = false;
+    {
+        std::unique_lock<std::mutex> lock(m);
+        ended_in_time = cv.wait_for(lock, std::chrono::seconds(5), [&]() { return ended; });
+    }
+    if (!ended_in_time) {
+        queue.terminate(); // a terminate while the loop runs ends it, so the test fails instead of hanging
+    }
+    watcher.join();
+    EXPECT_TRUE(ended_in_time);
+}
 
 // A reader that stops before its batch is done (an interrupt, a client that left) posts one cancel task
 // per task, and each searched the whole task queue and moved what followed the task it removed

@@ -2256,10 +2256,11 @@ void free(jllama_context *jctx) {
         while (!jctx->worker_ready.load()) {
             std::this_thread::yield();
         }
-        // Stop the task loop. start_loop() sets its running flag without looking at it, so a terminate()
-        // that lands between worker_ready and that store is lost and the loop runs for ever -- two calls
-        // a millisecond apart only made it unlikely, and free() then hung in the join. Terminate until
-        // the worker reports that start_loop() returned.
+        // Stop the task loop. Until b13090 start_loop() set its running flag without looking at it, so a
+        // terminate() that landed between worker_ready and that store was lost and the loop ran for ever
+        // (free() then hung in the join). Since b13091 (#33901) the flag starts true and a terminate()
+        // before the loop is kept; terminating until the worker reports that start_loop() returned stays
+        // as the guard that does not depend on it.
         while (!jctx->worker_done.load()) {
             jctx->server.terminate();
             std::this_thread::sleep_for(std::chrono::milliseconds(1));

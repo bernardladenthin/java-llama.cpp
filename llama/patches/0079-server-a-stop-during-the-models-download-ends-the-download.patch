@@ -1,13 +1,12 @@
 server : a stop during the model's download ends the download
 
 A single-model server listens before it downloads (--model-url, -hf) and loads its model (b12637,
-#32398), and installs its shutdown handler after the load. An embedding host's stop
+#32398), and installed its shutdown handler after the load until b13091. An embedding host's stop
 (llama_server_request_shutdown, which NativeServer.stop() and jllama_server_stop() repeat until the server
 ends) therefore waited for the whole download, however long it took -- a stop of a NativeServer fetching a
 model of several gigabytes waited for all of it (TODO N3). upstream's downloader asks its progress callback
 whether to go on (common_download_callback::is_cancelled), and server_download_progress has a should_stop
-for it, which the instance did not set. It sets it now, and installs a shutdown handler for the length of the
-download that sets it: the download ends at its next progress report, the server reports the download as
+for it, which the instance did not set. It sets it now, and the shutdown handler sets the flag it reads: the download ends at its next progress report, the server reports the download as
 failed over /models/sse and ends, and the model file is not written (the download goes to a temporary file).
 A stop that comes as the download finishes skips the load. A stop during the load still waits for it.
 
@@ -26,14 +25,17 @@ CApiServer.AStopOfADownloadWorkerEndsTheDownload (POSIX, a process of its own th
 thread playing its router over the stdin and stdout pipes; red without the download role's hunk the same way).
 
 Refreshed at the b13085 bump (upstream #33835: an instance managed by a router downloads too and relays
-its progress, and the block's comment changed); the + lines are unchanged.
+its progress, and the block's comment changed); the + lines are unchanged. Changed at the b13091 bump
+(#33901 installs the instance's shutdown handler before the download and the load, so a stop during the load
+is kept): the patch no longer installs a handler of its own for the download, which stayed installed through
+the load and never terminated the server, but adds the flag to upstream's handler.
 
 Drop-check on every bump: read the download block of server_run_instance() in tools/server/server.cpp -- once
-a stop during the download ends it (should_stop set and a handler installed before the download), and
+a stop during the download ends it (should_stop set and read by upstream's handler), and
 server_run_download() installs a handler that sets its cancelled flag, drop the patch.
 
 diff --git a/tools/server/server.cpp b/tools/server/server.cpp
-index c4c0d6c75..5b09d2ac7 100644
+index 4368a43e6..c2f2addd8 100644
 --- a/tools/server/server.cpp
 +++ b/tools/server/server.cpp
 @@ -546,6 +546,13 @@ static void server_notify_download_result(server_role & role, bool ok) {
@@ -68,21 +70,25 @@ index c4c0d6c75..5b09d2ac7 100644
      llama_server_shutdown_handler_reset shutdown_handler_reset;
      if (!ctx_http.init(params)) {
          SRV_ERR("%s", "failed to initialize HTTP server\n");
-@@ -864,6 +873,13 @@ static int server_run_instance(common_params & params, server_role & role, commo
+@@ -843,6 +852,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
+ 
+     // set before the model loads: a stop request during loading makes start_loop() return at once
+     llama_server_set_shutdown_handler([&](int) {
++        download_stopping.store(true); // [jllama] and a stop during the download ends it
+         sse_stopping.store(true);
+         mcp_mgr.shutdown();
+         // this will unblock start_loop()
+@@ -872,6 +882,9 @@ static int server_run_instance(common_params & params, server_role & role, commo
      if (opts.resolve_model) {
          json progress = json::object(); // url -> {done, total}, empty when nothing was downloaded
          server_download_progress dl;
-+        // [jllama] a stop during the download ends it (the handler of the loaded server is installed
-+        // after the load, and an embedding host's stop waited for the whole file until then)
++        // [jllama] a stop during the download ends it (the shutdown handler sets download_stopping; an
++        // embedding host's stop waited for the whole file before)
 +        dl.should_stop = [&download_stopping]() { return download_stopping.load(); };
-+        llama_server_set_shutdown_handler([&download_stopping, &sse_stopping](int) {
-+            download_stopping.store(true);
-+            sse_stopping.store(true);
-+        });
          dl.on_progress = [&](const common_download_progress & p) {
              if (p.total == 0) {
                  return; // not started yet, or found in the cache
-@@ -901,6 +917,14 @@ static int server_run_instance(common_params & params, server_role & role, commo
+@@ -909,6 +922,14 @@ static int server_run_instance(common_params & params, server_role & role, commo
              ctx_http.join();
              return 1;
          }
