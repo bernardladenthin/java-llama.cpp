@@ -631,6 +631,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13093** (from b13091, two upstream commits; pinned by commit). The SYCL modules take every weight
+  format in their grouped XMX expert matmuls and keep BF16 weights out of FP16 operands (b13092, #32730; not
+  measured on a GPU). No other change of what this project ships.
 - **llama.cpp b13091** (from b13085, six upstream commits; pinned by commit). A stop of a server that runs its own
   model, made while the model loads, is kept and ends the server right after the load (b13091, #33901: the queue
   keeps a terminate made before its loop, and the shutdown handler is installed before the download and the load).
