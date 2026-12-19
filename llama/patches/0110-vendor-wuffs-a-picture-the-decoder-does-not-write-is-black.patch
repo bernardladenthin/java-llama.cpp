@@ -1,0 +1,34 @@
+vendor : a picture Wuffs does not write is black, not the heap's content
+
+Since b13206 (#34268) mtmd decodes images with Wuffs through its stb_image drop-in
+(wuffs_drop_in__stb__load1 in vendor/wuffs/wuffs-v0.4.c), which allocates the pixel buffer with malloc
+and hands it to the decoder. Wuffs' JPEG decoder accepts a file of SOI, a frame header and EOI -- a
+frame without a scan -- and returns success without writing a pixel, so the picture was whatever the
+heap held at that address: under glibc the pixels of the image decoded before it, of another request or
+another client, which then went to the vision projector. stb_image refused such a file since 2.33
+(b12861); valgrind reports the uninitialised bytes. The buffer is allocated zeroed: such a picture is
+black, the same picture every time.
+
+Guard: MtmdImages.AJpegWithoutAScanIsABlackPictureAndNoHeapContent decodes a white 8x8 picture, frees it
+and decodes an 8x8 JPEG without a scan through mtmd_helper_bitmap_init_from_buf: 185 of its 192 bytes
+were the white picture's without the patch (glibc), every byte 0 with it.
+
+Drop-check: read wuffs_drop_in__stb__load1 in vendor/wuffs/wuffs-v0.4.c -- once the pixel buffer is
+zeroed (or the JPEG decoder refuses a frame without a scan, or mtmd's wuffs-image.c refuses it), drop
+the patch.
+
+diff --git a/vendor/wuffs/wuffs-v0.4.c b/vendor/wuffs/wuffs-v0.4.c
+index b5a9beb23..db46fcbc2 100644
+--- a/vendor/wuffs/wuffs-v0.4.c
++++ b/vendor/wuffs/wuffs-v0.4.c
+@@ -50901,7 +50901,9 @@ wuffs_drop_in__stb__load1(           //
+     return NULL;
+   }
+ #endif
+-  void* pixbuf_ptr = malloc((size_t)pixbuf_len);
++  // jllama: zeroed -- the JPEG decoder writes no pixel of a frame without a scan, and the picture was
++  // whatever the heap held (stb_image refused such a file since 2.33)
++  void* pixbuf_ptr = calloc(1, (size_t)pixbuf_len);
+   if (!pixbuf_ptr) {
+     wuffs_drop_in__stb__g_failure_reason = "out of memory";
+     return NULL;

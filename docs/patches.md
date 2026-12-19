@@ -70,7 +70,6 @@ match a binary to this page.
 | 0058 | [`0058-cpp-httplib-the-read-of-a-request-ends-when-the-server-stops.patch`](#0058-cpp-httplib-the-read-of-a-request-ends-when-the-server-stopspatch) | cpp-httplib : the read of a request ends when the server stops | 1 | 2 |
 | 0059 | [`0059-common-the-grammar-keeps-the-first-character-of-a-generation-prompt.patch`](#0059-common-the-grammar-keeps-the-first-character-of-a-generation-promptpatch) | common : the grammar keeps the first character of a generation prompt the vocabulary joins with its space prefix | 1 | 1 |
 | 0060 | [`0060-cpp-httplib-a-request-in-flight-sees-its-connection-closed-when-the-server-stops.patch`](#0060-cpp-httplib-a-request-in-flight-sees-its-connection-closed-when-the-server-stopspatch) | cpp-httplib : a request in flight sees its connection closed when the server stops | 1 | 1 |
-| 0061 | [`0061-vendor-stb-image-a-top-down-bmp-is-read-again.patch`](#0061-vendor-stb-image-a-top-down-bmp-is-read-againpatch) | vendor : stb_image reads a top-down BMP again | 1 | 1 |
 | 0063 | [`0063-mtmd-the-stacked-audio-frames-are-padded-by-division.patch`](#0063-mtmd-the-stacked-audio-frames-are-padded-by-divisionpatch) | mtmd : the stacked audio frames are padded by division, not by bit mask | 1 | 1 |
 | 0064 | [`0064-common-every-parse-replaces-the-default-dry-sequence-breakers.patch`](#0064-common-every-parse-replaces-the-default-dry-sequence-breakerspatch) | common : every parse replaces the default DRY sequence breakers | 2 | 2 |
 | 0065 | [`0065-common-a-json-call-format-makes-one-call-without-parallel-tool-calls.patch`](#0065-common-a-json-call-format-makes-one-call-without-parallel-tool-callspatch) | common : a JSON call format makes one call without parallel_tool_calls | 1 | 1 |
@@ -117,6 +116,7 @@ match a binary to this page.
 | 0107 | [`0107-common-a-color-change-leaves-a-paused-log-paused.patch`](#0107-common-a-color-change-leaves-a-paused-log-pausedpatch) | common: a color change leaves a paused log paused, and a host can read the log's state | 2 | 9 |
 | 0108 | [`0108-server-an-audio-streams-rows-go-into-the-batch-a-share-at-a-time.patch`](#0108-server-an-audio-streams-rows-go-into-the-batch-a-share-at-a-timepatch) | server: an audio stream's rows go into the batch a slot's share at a time | 1 | 3 |
 | 0109 | [`0109-common-a-caller-can-apply-a-variable-of-the-parse-itself.patch`](#0109-common-a-caller-can-apply-a-variable-of-the-parse-itselfpatch) | common: a caller can apply a variable of the parse itself | 2 | 4 |
+| 0110 | [`0110-vendor-wuffs-a-picture-the-decoder-does-not-write-is-black.patch`](#0110-vendor-wuffs-a-picture-the-decoder-does-not-write-is-blackpatch) | vendor : a picture Wuffs does not write is black, not the heap's content | 1 | 1 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -2207,33 +2207,6 @@ Drop-check on every bump: read the `is_connection_closed` lambda of Server::proc
 vendor/cpp-httplib/httplib.cpp -- once it observes the server's stop, drop the patch.
 ```
 
-## 0061-vendor-stb-image-a-top-down-bmp-is-read-again.patch
-
-**Files (1):** `vendor/stb/stb_image.h`
-
-The patch's own header, verbatim:
-
-```text
-vendor : stb_image reads a top-down BMP again
-
-A BMP whose height is negative stores its rows from the top (a top-down DIB, what Windows' clipboard and
-several screenshot tools write). stb_image 2.34 (vendored at b12861, upstream #33337) replaced the two
-"too large" checks of stbi__bmp_load() with one size check, which compares the height against
-STBI_MAX_DIMENSIONS while it is still the unsigned stbi__uint32 the header gave: a negative height is a
-number above 2^31 there, so every top-down BMP was refused as "bad size" -- an image llama.cpp read
-until b12860 (measured with the same file against both headers). stb's own master carries the same line.
-
-The height is compared as the signed number the header holds, as the second half of the same condition
-already does; a height of 0, or one beyond STBI_MAX_DIMENSIONS in either direction, is still refused.
-
-Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiVision.ATopDownBmpIsTheSamePictureAsABottomUpOne
-(red over blue stored top-down gives the model the probabilities of the same picture stored bottom-up, and a
-flipped picture others; refused without this patch).
-
-Drop-check on every bump: read the size check at the start of stbi__bmp_load() in vendor/stb/stb_image.h --
-once the height is compared signed, drop the patch.
-```
-
 ## 0063-mtmd-the-stacked-audio-frames-are-padded-by-division.patch
 
 **Files (1):** `tools/mtmd/mtmd-graph.cpp`
@@ -3987,4 +3960,31 @@ by its name).
 
 Drop-check on every bump: goes when the engine no longer parses in the process of the models it loads, or
 upstream applies LLAMA_ARG_LOG_FILE only after a successful parse.
+```
+
+## 0110-vendor-wuffs-a-picture-the-decoder-does-not-write-is-black.patch
+
+**Files (1):** `vendor/wuffs/wuffs-v0.4.c`
+
+The patch's own header, verbatim:
+
+```text
+vendor : a picture Wuffs does not write is black, not the heap's content
+
+Since b13206 (#34268) mtmd decodes images with Wuffs through its stb_image drop-in
+(wuffs_drop_in__stb__load1 in vendor/wuffs/wuffs-v0.4.c), which allocates the pixel buffer with malloc
+and hands it to the decoder. Wuffs' JPEG decoder accepts a file of SOI, a frame header and EOI -- a
+frame without a scan -- and returns success without writing a pixel, so the picture was whatever the
+heap held at that address: under glibc the pixels of the image decoded before it, of another request or
+another client, which then went to the vision projector. stb_image refused such a file since 2.33
+(b12861); valgrind reports the uninitialised bytes. The buffer is allocated zeroed: such a picture is
+black, the same picture every time.
+
+Guard: MtmdImages.AJpegWithoutAScanIsABlackPictureAndNoHeapContent decodes a white 8x8 picture, frees it
+and decodes an 8x8 JPEG without a scan through mtmd_helper_bitmap_init_from_buf: 185 of its 192 bytes
+were the white picture's without the patch (glibc), every byte 0 with it.
+
+Drop-check: read wuffs_drop_in__stb__load1 in vendor/wuffs/wuffs-v0.4.c -- once the pixel buffer is
+zeroed (or the JPEG decoder refuses a frame without a scan, or mtmd's wuffs-image.c refuses it), drop
+the patch.
 ```

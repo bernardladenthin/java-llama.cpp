@@ -631,6 +631,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13206** (from b13205, one upstream commit; pinned by commit, a number upstream has not tagged).
+  mtmd decodes images with Wuffs instead of stb_image (#34268): BMP, GIF, JPEG and PNG (WebP through the video
+  decoder as before; TGA, PNM, PSD, HDR and PIC no longer at this number). `patches/0061` is gone with stb_image
+  (Wuffs reads a top-down BMP), and `patches/0110` keeps a JPEG frame without a scan from becoming a picture of
+  heap content: Wuffs left its pixels unwritten, so a request's picture could be the previous request's image; it
+  is black now. The natives carry Wuffs' license instead of stb_image's.
 - **llama.cpp b13205** (from b13197, eight upstream commits; pinned by commit, a number upstream has not tagged).
   A model with rank pooling gives no embedding: upstream's `/embeddings` routes refuse it (b13200, #30068), and so do
   `LlamaModel.embed` / `jllama_embed` and `jllama_embeddings` now (`InvalidRequestException` /

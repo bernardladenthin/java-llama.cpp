@@ -32,7 +32,7 @@ texts are not needed here.
 | sha256.c (jb55) | 5e637272c13f200872d55ff579f7e2ab6c3f252f | library jars (mtmd) | MIT (file header also says public domain / Igor Pavlov) | `sha256-jb55` | https://github.com/ggml-org/llama.cpp/blob/fa3645feb5f47cbb30df5e6d031c22543d43d240/vendor/hash/sha256/LICENSE |
 | rotate-bits.h | 27e784942f67db44abf2115c6638e735b579acd1 | library jars (mtmd) | MIT | `rotate-bits` | https://github.com/ggml-org/llama.cpp/blob/fa3645feb5f47cbb30df5e6d031c22543d43d240/vendor/hash/rotate-bits/LICENSE.md |
 | sha1.c (Steve Reid / clibs) | e1e2536fcf6a8f9703be8c85d58724b408552287 | library jars (mtmd) | LicenseRef-public-domain | `sha1-clibs` | vendor/hash/sha1/sha1.c lines 1-4 |
-| stb_image | 2.30 | library jars (mtmd) | MIT OR Unlicense | `stb_image` | vendor/stb/stb_image.h lines 7948-7988 |
+| Wuffs (image decoders: BMP, GIF, JPEG, PNG, with their DEFLATE/ZLIB/LZW/CRC32/Adler-32 modules) | 0.4.0-alpha.12+4048.20261020 (wuffs-mirror-release-c c55c7ceba7ef6560f7f6154be7db1c3a181e1321, trimmed by scripts/sync_vendor.py) | library jars (mtmd) | Apache-2.0 OR MIT | `wuffs` | https://github.com/ggml-org/llama.cpp/blob/442cadfdc8172caac4c84efef515c4bccd912d40/vendor/wuffs/LICENSE |
 | miniaudio (incl. dr_wav/dr_mp3/dr_flac) | 0.11.26 (877ea4a7c2601c7b0f2a44e83dfac42e6470fea6) | library jars (mtmd) | Unlicense OR MIT-0 | `miniaudio` | vendor/miniaudio/miniaudio.h lines 96901-96949 |
 | sheredom/subprocess.h | 0dccaa9aa176dd6d7ef8afeca3c18d6e80a32795 | library jars (mtmd-helper + common; server.cpp/-models/-tools/-mcp on non-Android) | Unlicense | `sheredom-subprocess` | vendor/sheredom/subprocess.h lines 1-31 |
 | common/base64.hpp | in tree | library jars (llama-common) | Unlicense | `base64-hpp` | common/base64.hpp lines 1-26 |

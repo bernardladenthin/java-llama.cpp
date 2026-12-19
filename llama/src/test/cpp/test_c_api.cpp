@@ -7061,15 +7061,16 @@ TEST(CApiAudio, AClipOfThirtySecondsIsOneChunkAndOneSampleMoreIsTwo) {
     std::filesystem::remove(mmproj, ignored);
 }
 
-TEST_F(CApiVision, AGifOfAnLzwCodeSizeAboveEightAndAJpegWithoutAScanAreRefused) {
-    // stb_image 2.33 (b12861, #33337) refuses a GIF whose LZW minimum code size is outside 2..8, which the
-    // GIF89a specification allows (literals of up to 8 bits; 1-bit images signal 2), and a JPEG that ends
-    // before its first scan; before, every code size up to 12 was decoded, and a JPEG of a frame header
-    // alone was an image of whatever the decoder's buffer held. The image is the caller's: a refusal is an
-    // invalid request, and the model answers the next one. A 1x1 GIF of one pixel, its raster the clear
-    // code, the pixel and the end code; a 1x1 JPEG of SOI, a baseline frame header and EOI.
-    // What stb refuses, mtmd hands to its video decoder, and ffmpeg reads that GIF: the model is loaded
-    // with an ffmpeg directory that holds no ffmpeg, so that the refusal is stb's on every machine.
+TEST_F(CApiVision, AGifOfAnLzwCodeSizeAboveEightIsRefusedAndAJpegWithoutAScanIsAnswered) {
+    // A GIF whose LZW minimum code size is outside 2..8, which the GIF89a specification allows (literals of
+    // up to 8 bits; 1-bit images signal 2), is refused: by stb_image since 2.33 (b12861, #33337) and by Wuffs,
+    // which decodes images since b13206 (#34268); before 2.33 every code size up to 12 was decoded. The image
+    // is the caller's: a refusal is an invalid request, and the model answers the next one. A 1x1 GIF of one
+    // pixel, its raster the clear code, the pixel and the end code. A 1x1 JPEG of SOI, a baseline frame header
+    // and EOI, which stb refused since 2.33, Wuffs decodes to a picture of no data -- black since
+    // patches/0110 (MtmdImages.AJpegWithoutAScanIsABlackPictureAndNoHeapContent) -- and the request is answered.
+    // What the decoder refuses, mtmd hands to its video decoder, and ffmpeg reads that GIF: the model is loaded
+    // with an ffmpeg directory that holds no ffmpeg, so that the refusal is the image decoder's on every machine.
     const std::filesystem::path no_ffmpeg =
         jllama_test::test_temp_directory() / ("jllama-c-api-no-ffmpeg-" + std::to_string(std::random_device{}()));
     std::filesystem::create_directories(no_ffmpeg);
@@ -7108,7 +7109,7 @@ TEST_F(CApiVision, AGifOfAnLzwCodeSizeAboveEightAndAJpegWithoutAScanAreRefused) 
     Owned refused;
     EXPECT_EQ(chat(nine, "image/gif", &refused), JLLAMA_STATUS_INVALID_REQUEST) << refused.str();
     Owned jpeg;
-    EXPECT_EQ(chat(no_scan, "image/jpeg", &jpeg), JLLAMA_STATUS_INVALID_REQUEST) << jpeg.str();
+    EXPECT_EQ(chat(no_scan, "image/jpeg", &jpeg), JLLAMA_STATUS_OK) << jllama_last_error();
     Owned again;
     EXPECT_EQ(chat(two, "image/gif", &again), JLLAMA_STATUS_OK) << jllama_last_error();
     jllama_model_free(model);
@@ -7181,14 +7182,48 @@ std::vector<uint8_t> bmp_solid(int32_t width, int32_t height, const std::array<u
 
 } // namespace
 
+TEST(MtmdImages, AJpegWithoutAScanIsABlackPictureAndNoHeapContent) {
+    // Wuffs, which decodes mtmd's images since b13206 (#34268), decodes a JPEG of a frame header without a scan
+    // to a picture whose pixels it never writes, and its stb drop-in allocated the pixel buffer with malloc: the
+    // picture was whatever the heap held there -- the pixels of the image decoded before it, of another
+    // request -- which stb_image had refused since 2.33. patches/0110 allocates the buffer zeroed, so such a
+    // picture is black. A white 8x8 picture is decoded and freed first, so the freed buffer of the same size
+    // holds 255s (all but the first bytes, which the allocator keeps its list in): red without the patch.
+    const std::vector<uint8_t> white = bmp_solid(8, 8, {255, 255, 255});
+    // SOI, a baseline frame header of 8x8 with one component, EOI
+    const std::vector<uint8_t> no_scan = {0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08,
+                                          0x00, 0x08, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xD9};
+    for (int round = 0; round < 3; ++round) {
+        SCOPED_TRACE(round);
+        mtmd_helper_bitmap_wrapper w = mtmd_helper_bitmap_init_from_buf(nullptr, white.data(), white.size(), false,
+                                                                        mtmd_helper_init_opt_default());
+        ASSERT_NE(w.bitmap, nullptr);
+        EXPECT_EQ(mtmd_bitmap_get_data(w.bitmap)[0], 255);
+        mtmd_bitmap_free(w.bitmap);
+        mtmd_helper_bitmap_wrapper j = mtmd_helper_bitmap_init_from_buf(nullptr, no_scan.data(), no_scan.size(), false,
+                                                                        mtmd_helper_init_opt_default());
+        ASSERT_NE(j.bitmap, nullptr);
+        ASSERT_EQ(mtmd_bitmap_get_nx(j.bitmap), 8u);
+        ASSERT_EQ(mtmd_bitmap_get_ny(j.bitmap), 8u);
+        const unsigned char *data = mtmd_bitmap_get_data(j.bitmap);
+        size_t non_zero = 0;
+        for (size_t i = 0; i < 8 * 8 * 3; ++i) {
+            non_zero += data[i] != 0 ? 1 : 0;
+        }
+        EXPECT_EQ(non_zero, 0u);
+        mtmd_bitmap_free(j.bitmap);
+    }
+}
+
 TEST_F(CApiVision, ATopDownBmpIsTheSamePictureAsABottomUpOne) {
-    // A BMP whose height is negative stores its rows from the top. stb_image 2.34 (b12861, #33337) compares
-    // the height unsigned against its maximum and refused every such file as "bad size" (patches/0061);
-    // before that update, and with the patch, it is the picture its rows say. Three 1x2 BMPs, red over blue
+    // A BMP whose height is negative stores its rows from the top. stb_image 2.34 (b12861, #33337) compared
+    // the height unsigned against its maximum and refused every such file as "bad size" (patches/0061, dropped
+    // at b13206, where Wuffs replaced stb_image, #34268); before that update, with the patch and with Wuffs, it
+    // is the picture its rows say. Three 1x2 BMPs, red over blue
     // stored bottom-up, red over blue stored top-down, and blue over red: the first two give the model the
     // same probabilities, the third others, so the picture reaches the model. What stb refuses, mtmd hands
     // to its video decoder, which reads a BMP: the model is loaded with an ffmpeg directory that holds no
-    // ffmpeg, so that a refusal is stb's on every machine.
+    // ffmpeg, so that a refusal is the image decoder's on every machine.
     const std::filesystem::path no_ffmpeg =
         jllama_test::test_temp_directory() / ("jllama-c-api-bmp-no-ffmpeg-" + std::to_string(std::random_device{}()));
     std::filesystem::create_directories(no_ffmpeg);

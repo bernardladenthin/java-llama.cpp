@@ -11,6 +11,13 @@ themselves. Moved here from `CLAUDE.md`, which lists only the patches still carr
 records why the patch went and what guard, if any, stays behind -- read the matching note before
 reintroducing a patch for the same defect.
 
+**`0061` was dropped at the b13206 bump.** llama.cpp replaced stb_image with Wuffs for mtmd's images
+([#34268](https://github.com/ggml-org/llama.cpp/pull/34268)) and deleted `vendor/stb/stb_image.h`, the file the
+patch changed (the unsigned height check of stb_image 2.34 that refused every top-down BMP). Wuffs' BMP decoder
+reads a negative height as rows stored from the top: `CApiVision.ATopDownBmpIsTheSamePictureAsABottomUpOne`, the
+patch's guard, passes unchanged without it. The same bump brought `0110`: Wuffs leaves the pixels of a JPEG frame
+without a scan unwritten, which stb_image had refused.
+
 **`0062` and `0086` were dropped on 2026-12-07, replaced by `0094`.** Both changed the server's CLI task
 path, `tokenize_cli_input()`, through which the engine handed a request's media to the inference thread:
 `0062` carried the chat session in the task (`cli_session`), so that the worker tokenized a chat prompt

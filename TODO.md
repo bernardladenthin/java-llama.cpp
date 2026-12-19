@@ -571,8 +571,9 @@ Two checks outside the pipeline were red on this branch, none of them a required
     only.
   - **The OpenCL backend split** (#29354, one file per operation, 81 files) is meant to change nothing; the
     three OpenCL module jobs build it, and no CI job runs an OpenCL module on a device (as before).
-  - **`patches/0061` is a fix of stb_image itself** (nothings/stb master carries the unsigned height check
-    too): worth an issue there with the two-line reproducer, not before the release (policy).
+  - **`patches/0061` was a fix of stb_image itself** (nothings/stb master carries the unsigned height check
+    too): worth an issue there with the two-line reproducer, not before the release (policy). llama.cpp no
+    longer uses stb_image since b13206 (Wuffs), so the patch is gone; the issue would be stb's alone.
 
 - **Fine-tuning does not train the token embedding** (measured at b12838, 2026-11-28): llama.cpp
   leaves `token_embd.weight` out of the trained parameters on purpose -- `llama_set_param` in
