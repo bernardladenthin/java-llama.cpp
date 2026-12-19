@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Java bindings for [llama.cpp](https://github.com/ggerganov/llama.cpp) via JNI, providing a high-level API for LLM inference in Java. The Java layer communicates with a native C++ library through JNI.
 
-Current llama.cpp pinned version: **b13146**
+Current llama.cpp pinned version: **b13154**
 
 ## Natives jars: library jars and GPU module jars (`.github/natives.csv`)
 
@@ -1408,7 +1408,7 @@ cache lives in **Depot Cache** over sccache's **WebDAV** backend:
 - `SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}` — a Depot **organization** token, stored
   as the repo secret **`DEPOT_TOKEN`**.
 
-Because `sccache` is **content-addressed** and llama.cpp is pinned (`JLLAMA_GIT_TAG b13146`), the
+Because `sccache` is **content-addressed** and llama.cpp is pinned (`JLLAMA_GIT_TAG b13154`), the
 ~280 upstream object files are byte-identical every run, so a warm cache recompiles only the
 *changed* files. Depot's cache is **shared across all branches** (unlike GitHub's
 per-branch `actions/cache`), so every branch builds incrementally; a `b<nnnn>` version bump
@@ -3304,9 +3304,10 @@ ctest --test-dir build --output-on-failure -R "ResultsToJson"
 | `src/test/cpp/test_wkv7.cpp` | 1 | **The runnable guard for `patches/0092`.** RWKV7's WKV op (`ggml_rwkv_wkv7`) against the rule it computes -- per sequence, token and head, `sa = a . state[i]`, `state[i][j] = state[i][j] w_j + k_j v_i + sa b_j`, `out_i = state[i] . r` -- in double, and the last state of every sequence after the output; heads of 8, 24, 40 and 64, one sequence and two (6 instances), and a guard tensor after the output that nothing may write. 8, 24 and 40 red without the patch on an AVX2 host (the SIMD path had no rest), 64 green either way. |
 | `src/test/cpp/test_flash_attn.cpp` | 1 | **The CPU's flash attention accumulates V in F32** (b12309, upstream #29810). Every key scores the same, so sixteen F16 values of 40000 enter the sum with weight 1 -- 640000, beyond F16's 65504 -- and the output must be their mean; one query row over 16 keys (the kernel that walks the keys), one over 512 keys (`use_split_kv_path`: the keys split between the threads and the partial sums combined) and 64 rows (the tiled kernel), each on 1 and 4 threads: 6 instances. Coverage: the F16 accumulator is gone at this tag; with the accumulator rounded through F16 after every key they are red (inf), the 512-key ones also with the combined partial sums rounded through F16 (a one-row case over 16 keys never reached that path). |
 | `src/test/cpp/test_dsv4_hc.cpp` | 1 | **DeepSeek-V4's hyper-connection ops on the CPU, F32 and BF16** (b13144, upstream #34062): `hc_pre`, `hc_pre_gated` and `hc_post` with and without `comb`, on 1 and 4 threads (8 instances): the F32 result against the rule of `ggml.h` in double, the BF16 result over the same values (all representable in BF16) equal to the F32 result rounded to BF16, of type BF16. Until b13143 a BF16 input was a `GGML_ASSERT` at graph construction (red with the change reverted). ZONOS3's routed residuals reach the F32 `hc_pre` through a model; the gated `hc_pre` and `hc_post` have no other caller here. |
+| `src/test/cpp/test_conv_2d_dw.cpp` | 1 | **The direct depthwise 2D convolution on the CPU over F16 and BF16 kernels** (b13154, upstream #34164: Qwen4 Exp's per-layer-embedding conv takes it with a BF16 kernel). `ggml_conv_2d_dw_direct` with a 4x1 kernel, dilation 3 and one-row images -- the PLE conv's shape --, in the WHCN layout and with the channels innermost (CWHN, the kernel laid out the same way, as the CPU's kernel requires): every kernel value is representable in all three types, so the F16 and BF16 results must equal the F32 one, which is held to the rule in double (4 instances). Until b13153 the CPU device did not claim the op for a BF16 kernel and the compute asserted (red with the change reverted: "the CPU claims the op for a bf16 kernel"). No generator writes qwen4exp. |
 
-**Current total: 1434 tests** (`TEST`/`TEST_F`/`TEST_P` definitions; ctest counts 1620 cases on Linux -- `configure_checks` (the checks of `llama/cmake/` over fixture trees,
-`src/test/cmake/test-configure-checks.cmake`) among them --, because the parameterized `CApiVocabOnly` case expands to 24 instances, `CApiEveryTensor` to 21, `CApiEveryProjectorTensor` to 6, `CApiEverySpeechTensor` to 18, `CApiFishCodec` to 12, `MoeRepack` to 96, `Wkv7` to 6, `FlashAttnAccumulation` to 6, `Dsv4Hc` to 8 and the three of
+**Current total: 1435 tests** (`TEST`/`TEST_F`/`TEST_P` definitions; ctest counts 1624 cases on Linux -- `configure_checks` (the checks of `llama/cmake/` over fixture trees,
+`src/test/cmake/test-configure-checks.cmake`) among them --, because the parameterized `CApiVocabOnly` case expands to 24 instances, `CApiEveryTensor` to 21, `CApiEveryProjectorTensor` to 6, `CApiEverySpeechTensor` to 18, `CApiFishCodec` to 12, `MoeRepack` to 96, `Wkv7` to 6, `FlashAttnAccumulation` to 6, `Dsv4Hc` to 8, `Conv2dDw` to 4 and the three of
 `ScaledWeights` to two each; one of them is disabled on purpose,
 `CApi.DISABLED_FinetuneTrainsEveryWeightIncludingTheTokenEmbedding`, which ctest lists as "Not Run
 (Disabled)", and the five address-space-limit cases of `CApiTrainer` --
@@ -3321,7 +3322,7 @@ Job Object's limit on the committed memory of the death-test child here, since 2
 
 #### Upstream source location (in CMake build tree)
 
-llama.cpp is fetched via CMake FetchContent, pinned to `JLLAMA_GIT_TAG b13146`.
+llama.cpp is fetched via CMake FetchContent, pinned to `JLLAMA_GIT_TAG b13154`.
 
 **GoogleTest** is a separate `BUILD_TESTING`-only FetchContent (the v1.18.0 release archive, `URL` +
 `URL_HASH`; a git clone of it failed on the macOS runners in two runs in a row on 2026-12-05), used solely

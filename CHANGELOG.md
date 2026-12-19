@@ -631,6 +631,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13154** (from b13146, eight upstream commits; pinned by commit). The CPU computes the direct
+  depthwise convolution over a BF16 kernel, which Qwen4 Exp's per-layer-embedding conv uses now (b13154, #34164).
+  On Android phones with slow and fast cores, the OpenCL module keeps the GPU driver's submission threads on the
+  fast ones (b13147, #26437; upstream measured 3.8 -> 15.2 tokens per second on an Adreno 850,
+  `GGML_OPENCL_PIN_DRIVER_CORES=0` turns it off).
 - **llama.cpp b13146** (from b13145, one upstream commit; pinned by commit). With the CUDA module, the MoE cache
   looks up and copies the missing experts within the graph for batches of up to 8 tokens when the host experts
   are in pinned memory (b13146, #33963).
