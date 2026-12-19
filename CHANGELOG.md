@@ -631,6 +631,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13197** (from b13196, one upstream commit; pinned by commit, a number upstream has not tagged).
+  The OpenVINO module jars build against OpenVINO 2026.5.1, as upstream's release does (b13197, #34374), with
+  upstream's GPU and NPU improvements and an MXFP4 matmul pass.
 - **llama.cpp b13196** (from b13190, six upstream commits; pinned by commit, a number upstream has not tagged).
   A chat template may write empty and trailing-comma tuple literals (b13194, #34382). The `bilge` pre-tokenizer
   (b13192, #34408) keeps Turkish suffixes after an apostrophe whole. Chatterbox's projector no longer overwrites
