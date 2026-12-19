@@ -210,3 +210,45 @@ TEST(KvSwaCells, TwoSequencesSharingAPrefixGoOnPastTheWindowAsEachAlone) {
     EXPECT_GT(max_abs_diff(got[0].back(), got[1].back()), 1e-2);
     std::printf("[kv-swa-cells] largest difference %.3g\n", worst);
 }
+
+namespace {
+
+// llama_model_n_layer_swa (b13145, upstream #33578): the number of a model's sliding-window layers, which
+// DeepSeek-V4.1's DSpark draft is checked by. A new function of upstream's C API, which the library jars ship (layer
+// A).
+int n_layer_swa_of(const jllama_test::tiny_model_spec &spec, int *n_layer) {
+    const std::string path = jllama_test::write_tiny_llama_gguf(spec);
+    if (path.empty()) {
+        return -1;
+    }
+    llama_backend_init();
+    llama_log_set(quiet_log, nullptr);
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    static ggml_backend_dev_t no_devices[] = {nullptr};
+    mp.devices = no_devices;
+    llama_model *model = llama_model_load_from_file(path.c_str(), mp);
+    llama_log_set(nullptr, nullptr);
+    int n = -1;
+    if (model != nullptr) {
+        n = llama_model_n_layer_swa(model);
+        *n_layer = llama_model_n_layer(model);
+        llama_model_free(model);
+    }
+    std::remove(path.c_str());
+    return n;
+}
+
+} // namespace
+
+TEST(LlamaApi, NLayerSwaCountsTheSlidingWindowLayers) {
+    jllama_test::tiny_model_spec plain;
+    plain.prefix = "jllama-n-layer-swa-plain";
+    int n_layer = 0;
+    EXPECT_EQ(n_layer_swa_of(plain, &n_layer), 0);
+    EXPECT_EQ(n_layer, plain.n_layer);
+    EXPECT_EQ(n_layer_swa_of(jllama_test::tiny_model_spec::swa(4, "jllama-n-layer-swa-swa"), &n_layer), 1);
+    EXPECT_EQ(n_layer, 2);
+    EXPECT_EQ(n_layer_swa_of(jllama_test::tiny_model_spec::domyn_edge(8, "jllama-n-layer-swa-domyn"), &n_layer), 2);
+    EXPECT_EQ(n_layer, 3);
+}

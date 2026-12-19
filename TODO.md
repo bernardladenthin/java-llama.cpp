@@ -341,6 +341,16 @@ Two checks outside the pipeline were red on this branch, none of them a required
     partial offload; the CPU computes the same values. A guard would record the node order through
     `llama_context_params.cb_eval` over the generated Inkling 2 and require each layer's bias before its
     `SET_ROWS` into `cache_k_l<il>` -- an upstream layout detail without an effect on the CPU, so not written.
+  - **A DFlash draft with hyper-connections and a full-attention layer ends the process** (b13145, #33578):
+    the DFlash init of `common/speculative.cpp` asserts `llama_model_n_layer == llama_model_n_layer_swa` for a
+    draft whose `n_swa` is above 1 and that carries `dflash.hyper_connection.count` (DeepSeek-V4.1's DSpark).
+    A GGUF that has the key and a full-attention layer is a `GGML_ASSERT` at the server's speculative set-up,
+    the JVM with it -- the shape `patches/0082` turned into a refusal for the target-layer ids. Still there at
+    b13501. A patch would throw instead, which the server answers by running without the draft; the guard
+    needs `write_tiny_inkling2_dspark_gguf` to write the key and a sliding window.
+  - **DeepSeek-V4.1 (`deepseek41`) has no generator** (b13145, #33578: its prompt processing, a multi-ubatch
+    SWA mask, the rollback margin and the DSpark draft's stale KV). A generator of its hyper-connections,
+    compressed KV cache and indexer is large; until then nothing here runs the architecture.
 - **From the b12849-b12874 bumps (2026-11-30)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **T5's dense KQ bias** (b12859, #33178, moved into the mask of the path without flash attention) is
