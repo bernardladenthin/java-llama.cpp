@@ -631,6 +631,8 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13159** (from b13154, five upstream commits; pinned by commit). Qwen4 Exp attends to its QSA
+  selection through lists of K/V rows instead of a mask over the whole cache (b13159, #33007).
 - **llama.cpp b13154** (from b13146, eight upstream commits; pinned by commit). The CPU computes the direct
   depthwise convolution over a BF16 kernel, which Qwen4 Exp's per-layer-embedding conv uses now (b13154, #34164).
   On Android phones with slow and fast cores, the OpenCL module keeps the GPU driver's submission threads on the

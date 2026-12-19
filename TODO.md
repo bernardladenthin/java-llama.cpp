@@ -326,7 +326,11 @@ Two checks outside the pipeline were red on this branch, none of them a required
   - **Qwen4 Exp with a fused `attn_qkv`** (b13111, #33853): the full-attention layers build Q, gate, K and V
     through `build_qkv` now, so a GGUF with a fused QKV weight runs (it crashed on null weights before) and
     separate Q/K/V files read optional biases. No generator writes `qwen4exp` (hyper-connections, the QSA indexer,
-    a gated delta net, experts); a test would compare a fused file with the separate one.
+    a gated delta net, experts); a test would compare a fused file with the separate one. Later bumps changed the
+    architecture further with nothing here to reach it: the PLE conv as a direct depthwise conv (b13152, only the
+    op is held, `test_conv_2d_dw.cpp`) and the QSA selection read through K/V row lists with the internal op
+    `ggml_internal_top_k_rows` (b13159, #33007) -- a generator would compare a prompt in one batch, with `-ub 1` and
+    with `LLAMA_KV_ROWS_DISABLE` set.
   - **Metal's NORM fusion with a reused intermediate** (b13103, #34108): the shipped Metal library no longer fuses
     NORM(+MUL(+ADD)) when another node reads an intermediate. A ggml-level test (`n = norm(x); m = mul(n, n)` on
     the GPU device against the CPU, skipped without one) could run on the Metal build's ctest job; the runner's
