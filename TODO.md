@@ -308,7 +308,8 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
-- **From the b13085-b13099 bumps (2026-12-19)** -- what the bumps' tests could not reach:
+- **From the b13085-b13115 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
+  left to decide:
   - **RPC graph uids across two models on one endpoint** (b13095, #34054): `RpcLoopback.AGraphCachedBeforeABufferWasFreedIsSentAgain`
     holds the client half with ggml calls. In this project the defect is reached when two models share one
     `--rpc` endpoint: model A generates (graph reuse sends cached uids) while model B on the same endpoint is
@@ -316,6 +317,20 @@ Two checks outside the pipeline were red on this branch, none of them a required
     next reused step. A projector on the RPC device does not reach it (the scheduler gives every split a new
     uid after a free). An end-to-end test needs a deterministic interleaving (a hook between two generation
     steps of A), so it is not written.
+  - **`enableUiAgent()` / `ModelFlag.UI_AGENT` write a no-op** (b13110, #34107): upstream keeps `--ui-agent`
+    as a deprecated option that only logs a warning, and `/props` has no `ui_agent` any more. By rule 2 of the
+    wire-name registries a name with no effect is deleted, never deprecated -- a public API removal
+    (`ModelParameters.enableUiAgent()`, `ModelFlag.UI_AGENT`, their rows in `ModelParametersExtendedTest` and
+    `ModelFlagTest`), to decide at the consolidation, once later bumps show whether upstream drops the option.
+    The Javadoc says it has no effect since b13110. `--agent` (`enableAgent()`) is what offers a server's tools.
+  - **Qwen4 Exp with a fused `attn_qkv`** (b13111, #33853): the full-attention layers build Q, gate, K and V
+    through `build_qkv` now, so a GGUF with a fused QKV weight runs (it crashed on null weights before) and
+    separate Q/K/V files read optional biases. No generator writes `qwen4exp` (hyper-connections, the QSA indexer,
+    a gated delta net, experts); a test would compare a fused file with the separate one.
+  - **Metal's NORM fusion with a reused intermediate** (b13103, #34108): the shipped Metal library no longer fuses
+    NORM(+MUL(+ADD)) when another node reads an intermediate. A ggml-level test (`n = norm(x); m = mul(n, n)` on
+    the GPU device against the CPU, skipped without one) could run on the Metal build's ctest job; the runner's
+    paravirtual GPU is not guaranteed to take the op, so it is not written.
 - **From the b12849-b12874 bumps (2026-11-30)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **T5's dense KQ bias** (b12859, #33178, moved into the mask of the path without flash attention) is

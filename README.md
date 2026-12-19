@@ -12,7 +12,7 @@
 **Build:**  
 ![Java 8+](https://img.shields.io/badge/Java-8%2B-informational)  
 ![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Android-lightgrey)  
-[![llama.cpp b13101](https://img.shields.io/badge/llama.cpp-%23b13101-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b13101)  
+[![llama.cpp b13115](https://img.shields.io/badge/llama.cpp-%23b13115-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b13115)  
 [![JPMS](https://img.shields.io/badge/JPMS-modular%20JAR-25A162)](https://openjdk.org/projects/jigsaw/)  
 ![JUnit](https://img.shields.io/badge/tested%20with-JUnit6-25A162)  
 [![JSpecify](https://img.shields.io/badge/JSpecify-1.0.1%20%40NullMarked-25A162)](https://jspecify.dev)  
@@ -1506,7 +1506,7 @@ In attach mode the arguments carry only the HTTP-side flags (`--host`, `--port`,
 endpoint toggles `--metrics` / `--props` / `--slots`, `--slot-save-path`, the slot count — are set on
 the model's `ModelParameters` (`enableMetricsEndpoint()`, `enablePropsEndpoint()`,
 `enableSlotsEndpoint()` / `disableSlotsEndpoint()`), not in the attach arguments. What `/props` tells
-the WebUI follows the attach arguments (`--no-ui`, `--ui-agent`, `--ui-config`, the model's where they
+the WebUI follows the attach arguments (`--no-ui`, `--ui-config`, the model's where they
 name none), and it reports no CORS proxy, which attach mode does not serve. The server reports
 healthy immediately (the model is already loaded; `/models/sse`, a report of the download and load,
 is not served there), and the **caller keeps ownership of the model** —

@@ -6450,6 +6450,38 @@ TEST(CApiExaone, AnEpsilonUnderTheLayerNormKeyIsTheRmsNormsEpsilon) {
     std::filesystem::remove(layer_norm_key, ignored);
 }
 
+TEST(CApiQwen2Vl, TheRmsNormEpsilonOfTheFileIsRead) {
+    // b13114 (#34008): Qwen2-VL read no RMS norm epsilon since it stopped sharing Qwen2's hyperparameters, so
+    // every norm ran with 0 and a token whose embedding row is all zero normalized to NaN. It reads
+    // attention.layer_norm_rms_epsilon now: the same file answers otherwise with the epsilon set to 1.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::qwen2vl("jllama-qwen2vl-eps"));
+    ASSERT_FALSE(path.empty());
+    const auto first_probs = [](jllama_model *model) {
+        Owned completion;
+        const json request = {{"prompt", "Hello there"}, {"n_predict", 1}, {"n_probs", 8}, {"temperature", 0}};
+        if (jllama_completions(model, request.dump().c_str(), &completion.s) != JLLAMA_STATUS_OK) {
+            ADD_FAILURE() << jllama_last_error();
+            return json();
+        }
+        return json::parse(completion.str()).at("completion_probabilities").at(0).at("top_logprobs");
+    };
+    jllama_model *plain = load_tiny(path, {});
+    ASSERT_NE(plain, nullptr) << jllama_last_error();
+    Owned meta;
+    ASSERT_EQ(jllama_model_meta(plain, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(json::parse(meta.str()).at("architecture").get<std::string>(), "qwen2vl") << meta.str();
+    const json probs = first_probs(plain);
+    jllama_model_free(plain);
+    jllama_model *wide = load_tiny(path, {"--override-kv", "qwen2vl.attention.layer_norm_rms_epsilon=float:1"});
+    ASSERT_NE(wide, nullptr) << jllama_last_error();
+    const json wide_probs = first_probs(wide);
+    jllama_model_free(wide);
+    ASSERT_FALSE(probs.empty());
+    EXPECT_NE(wide_probs, probs) << "the epsilon of the file changes nothing: it is not read";
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiQwen1, AnEpsilonUnderTheLayerNormKeyIsTheRmsNormsEpsilon) {
     // b12990 (#33693), the Qwen (v1) half of the EXAONE case above: a converted Qwen file with the RMS norm's
     // epsilon under attention.layer_norm_epsilon did not load (the RMS key was required); llama.cpp reads it from
@@ -12757,9 +12789,11 @@ struct AttachedServer {
 // (CApiVisionTemplate); the server's own routes, which an attached or classic NativeServer serves,
 // tokenized it and then asserted on the empty batch (GGML_ASSERT(batch.size() > 0)) -- the process
 // ended at the request of any HTTP client. patches/0054 refuses it in process_mtmd_prompt.
-TEST(CApiServer, ARouterReportsItsUiAgentModeAndUiConfig) {
-    // The router answers GET /props itself (server-models.cpp): role, ui_agent (b12724) and ui_settings from
-    // its own argv. Coverage (TODO UP8): the attached server's case is TheAttachedServersPropsDescribeItsOwnFrontend.
+TEST(CApiServer, ARouterAcceptsTheDeprecatedUiAgentAndReportsItsUiConfig) {
+    // The router answers GET /props itself (server-models.cpp): role and ui_settings from its own argv. Since
+    // b13110 (#34107) --ui-agent is a deprecated no-op and /props has no ui_agent any more (b12724 to b13109 it
+    // had); a launch script that passes it still starts. The attached server's case is
+    // TheAttachedServersPropsDescribeItsOwnFrontend.
     const std::filesystem::path dir =
         jllama_test::test_temp_directory() / ("jllama-c-api-router-props-" + std::to_string(std::random_device{}()));
     std::filesystem::create_directories(dir);
@@ -12794,9 +12828,10 @@ TEST(CApiServer, ARouterReportsItsUiAgentModeAndUiConfig) {
     };
     const json plain = props({});
     EXPECT_EQ(plain.value("role", ""), "router") << plain.dump();
-    EXPECT_EQ(plain.at("ui_agent").dump(), "false") << plain.dump();
+    EXPECT_FALSE(plain.contains("ui_agent")) << plain.dump();
     const json agent = props({"--ui-agent", "--ui-config", R"({"from":"router"})"});
-    EXPECT_EQ(agent.at("ui_agent").dump(), "true") << agent.dump();
+    EXPECT_EQ(agent.value("role", ""), "router") << agent.dump();
+    EXPECT_FALSE(agent.contains("ui_agent")) << agent.dump();
     EXPECT_EQ(agent.at("ui_settings").dump(), R"({"from":"router"})") << agent.dump();
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
@@ -12814,8 +12849,8 @@ TEST(CApiServer, ARouterAndAnAttachedServerAreReadyWhenTheirStartReturns) {
     // patches/0075 reports that a server listens, which ends the wait of jllama_server_start*. A router and an
     // attached server set their ready flag only after the report, so a request right after the start could be
     // answered 503 ("Loading model") -- seen once in a full ctest run under load, where
-    // CApiServer.ARouterReportsItsUiAgentModeAndUiConfig got no /props. The hook holds the server's thread right
-    // after the report, the window the load opened by chance.
+    // CApiServer.ARouterAcceptsTheDeprecatedUiAgentAndReportsItsUiConfig got no /props. The hook holds the server's
+    // thread right after the report, the window the load opened by chance.
     struct hook_scope {
         hook_scope() {
             jllama::server_engine::set_listened_hook_for_testing(
@@ -13043,10 +13078,11 @@ TEST(CApiServer, TheEndpointTogglesOfTheAttachedServerAreTheModelsParameters) {
     std::filesystem::remove(path, ignored);
 }
 
-TEST(CApiServer, TheAttachedServerReportsTheUiAgentModeOfTheModel) {
-    // --ui-agent (b12724) turns the WebUI's agent mode on with nothing enabled on the server: the
-    // browser's own tools and the MCP servers the browser reaches itself. GET /props reports it as
-    // ui_agent; the attached frontend reads the model's parameters, like the endpoint toggles.
+TEST(CApiServer, AModelLoadedWithTheDeprecatedUiAgentIsAttachedWithoutIt) {
+    // --ui-agent (b12724) turned the WebUI's agent mode on with nothing enabled on the server, and GET /props
+    // reported it as ui_agent. Since b13110 (#34107) every chat offers the browser's tools, --ui-agent is a
+    // deprecated no-op that still parses, and /props has no ui_agent: a model loaded with it loads, and the
+    // frontend attached to it reports none.
     const std::string path = write_tiny_llama_gguf("jllama-c-api-attach-ui-agent");
     ASSERT_FALSE(path.empty());
     const auto ui_agent = [](jllama_model *model) {
@@ -13063,12 +13099,12 @@ TEST(CApiServer, TheAttachedServerReportsTheUiAgentModeOfTheModel) {
     };
     jllama_model *plain = load_tiny(path, {});
     ASSERT_NE(plain, nullptr) << jllama_last_error();
-    EXPECT_EQ(ui_agent(plain), "false");
+    EXPECT_EQ(ui_agent(plain), "missing");
     jllama_model_free(plain);
 
     jllama_model *agent = load_tiny(path, {"--ui-agent"});
     ASSERT_NE(agent, nullptr) << jllama_last_error();
-    EXPECT_EQ(ui_agent(agent), "true");
+    EXPECT_EQ(ui_agent(agent), "missing");
     jllama_model_free(agent);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
@@ -13199,9 +13235,9 @@ TEST(CApiServer, APredictionRouteThatIsTakenFailsTheServerStart) {
 TEST(CApiServer, TheAttachedServersPropsDescribeItsOwnFrontend) {
     // GET /props tells the WebUI what the server it talks to offers. The attached frontend took every
     // field from the model's parameters: cors_proxy_enabled was the model's --ui-mcp-proxy while
-    // attach mode answers /cors-proxy with 403, and --no-ui, --ui-agent and --ui-config of the attach
-    // argv were dropped (TODO UP3). The UI fields are the attach argv's now, the model's --ui-agent and
-    // --ui-config where the argv names none; the proxy is off.
+    // attach mode answers /cors-proxy with 403, and --no-ui and --ui-config of the attach argv were dropped
+    // (TODO UP3). The UI fields are the attach argv's now, the model's --ui-config where the argv names none;
+    // the proxy is off. --ui-agent is accepted and reported nowhere since b13110 (#34107).
     const std::string path = write_tiny_llama_gguf("jllama-c-api-attach-props");
     ASSERT_FALSE(path.empty());
     jllama_model *model = load_tiny(path, {"--ui-mcp-proxy", "--ui-config", R"({"from":"model"})"});
@@ -13217,13 +13253,13 @@ TEST(CApiServer, TheAttachedServersPropsDescribeItsOwnFrontend) {
     const json plain = props({});
     EXPECT_EQ(plain.at("ui").dump(), "true") << plain.dump();
     EXPECT_EQ(plain.at("cors_proxy_enabled").dump(), "false") << plain.dump();
-    EXPECT_EQ(plain.at("ui_agent").dump(), "false") << plain.dump();
+    EXPECT_FALSE(plain.contains("ui_agent")) << plain.dump();
     EXPECT_EQ(plain.at("ui_settings").dump(), R"({"from":"model"})") << plain.dump();
 
     const json own = props({"--no-ui", "--ui-agent", "--ui-config", R"({"from":"attach"})"});
     EXPECT_EQ(own.at("ui").dump(), "false") << own.dump();
     EXPECT_EQ(own.at("cors_proxy_enabled").dump(), "false") << own.dump();
-    EXPECT_EQ(own.at("ui_agent").dump(), "true") << own.dump();
+    EXPECT_FALSE(own.contains("ui_agent")) << own.dump();
     EXPECT_EQ(own.at("ui_settings").dump(), R"({"from":"attach"})") << own.dump();
 
     // a --ui-config that is no JSON fails the attach, as it fails a load

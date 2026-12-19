@@ -166,9 +166,9 @@ public enum ModelFlag {
     ALLOW_UNAUTHENTICATED_TOOLS("--allow-unauthenticated-tools"),
 
     /**
-     * Agent mode in the WebUI with nothing enabled on the server: the tools that run in the browser and
-     * the MCP servers the browser reaches itself, no server tools and no MCP proxy (llama.cpp b12724).
-     * {@code GET /props} reports it as {@code ui_agent}.
+     * Agent mode in the WebUI with nothing enabled on the server (llama.cpp b12724). Since b13110 the
+     * option is accepted and has no effect: every chat offers the tools that run in the browser, and
+     * {@code GET /props} has no {@code ui_agent} any more.
      */
     UI_AGENT("--ui-agent"),
 

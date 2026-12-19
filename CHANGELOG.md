@@ -631,6 +631,14 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13115** (from b13101, 14 upstream commits; pinned by commit). `--ui-agent` has no effect any more
+  and `GET /props` reports no `ui_agent` (b13110, #34107): every chat of the WebUI offers the tools that run in
+  the browser, a server's own tools come with `--agent`; `ModelParameters.enableUiAgent()` still passes the
+  option, which llama.cpp accepts and ignores. An attached server's `/props` (`patches/0084`) follows. An
+  Anthropic message of one text block is rendered as its plain text, so the cached prompt prefix holds between
+  requests that add `cache_control` (b13112, #33948). Qwen2-VL reads its RMS norm epsilon again (b13114,
+  #34008; it normalized with 0). Qwen4 Exp takes a fused QKV weight (b13111, #33853), and Metal no longer fuses a
+  norm whose intermediate another node reads (b13103, #34108; not measured on a GPU).
 - **llama.cpp b13101** (from b13099, two upstream commits; pinned by commit). A slot thins its context
   checkpoints by `--checkpoint-min-step` on every new one (b13101, #34101): before the last span it keeps the
   newest checkpoint of each span, the oldest and the current request's, and a full list now keeps its newest

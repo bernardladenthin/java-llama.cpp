@@ -316,6 +316,15 @@ struct tiny_model_spec {
         return spec;
     }
 
+    // Qwen2-VL's text decoder (arch "qwen2vl"): the llama decoder with M-RoPE over rope.dimension_sections,
+    // without the query and key norms of Qwen3-VL.
+    static tiny_model_spec qwen2vl(const std::string &prefix = "jllama-qwen2vl") {
+        tiny_model_spec spec;
+        spec.prefix = prefix;
+        spec.arch = "qwen2vl";
+        return spec;
+    }
+
     // Apertus: the llama decoder with a norm on the query and key heads and a feed-forward without a
     // gate, whose activation is xIELU with its four parameters per layer (written as arrays). With
     // vocab_out above 0 the output layer covers the first vocab_out tokens only, as Apertus v1.5's.
@@ -630,6 +639,7 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     const std::string a = spec.arch;
     const bool hy_v3 = spec.arch == "hy_v3";
     const bool qwen3vl = spec.arch == "qwen3vl";
+    const bool qwen2vl = spec.arch == "qwen2vl";
     const bool cohere2 = spec.arch == "cohere2";
     const bool mamba = spec.arch == "mamba";
     const bool rwkv7 = spec.arch == "rwkv7";
@@ -695,7 +705,7 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     if (spec.n_deepstack > 0) {
         gguf_set_val_u32(g, (a + ".n_deepstack_layers").c_str(), static_cast<uint32_t>(spec.n_deepstack));
     }
-    if (qwen3vl || qwen35) {
+    if (qwen3vl || qwen2vl || qwen35) {
         // half the head in four sections, as the real 24/20/20/0 of a head of 128
         const int32_t sections[4] = {spec.head_dim / 4, spec.head_dim / 8, spec.head_dim / 8, 0};
         gguf_set_arr_data(g, (a + ".rope.dimension_sections").c_str(), GGUF_TYPE_INT32, sections, 4);

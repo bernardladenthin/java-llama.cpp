@@ -3152,8 +3152,9 @@ cors_proxy_enabled was the model's --ui-mcp-proxy while attach mode answers /cor
 that serves no UI, and the WebUI offered a CORS proxy that refused every request.
 
 llama_server_attach_parsed() registers a /props that takes the model's answer and sets ui from the
-attach argv, cors_proxy_enabled to false, and ui_agent and ui_settings from the attach argv where it
-names them (the model's stay otherwise). The wrapper is put into the caller's routes only while the
+attach argv, cors_proxy_enabled to false, and ui_settings from the attach argv where it names them
+(the model's stays otherwise; until b13114 also ui_agent, which upstream removed from /props at b13110,
+#34107 -- --ui-agent is a deprecated no-op there). The wrapper is put into the caller's routes only while the
 route table is registered, which takes the handlers by value, so a later attach wraps the model's
 handler again. A --ui-config that is no JSON fails the attach, as it fails a load. Applies after
 0007, 0057 and 0075 (same function).

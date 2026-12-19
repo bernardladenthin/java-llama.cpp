@@ -2547,6 +2547,28 @@ template <class Run> unsigned long long shortest_thread_time(Run &&run) {
 
 } // namespace
 
+// b13112 (upstream #33948): a message of one text block is the plain string content, and a text block keeps
+// only its type and text. A one-element typed array with cache_control (Claude Code marks the latest turns
+// with it) rendered the same turn differently from the string a template gets otherwise, and the cached
+// prompt prefix broke between two requests.
+TEST(ServerChatAnthropic, ASingleTextBlockIsTheStringContent) {
+    const auto converted = [](const json &content) {
+        const json body = {
+            {"model", "m"}, {"max_tokens", 8}, {"messages", json::array({{{"role", "user"}, {"content", content}}})}};
+        return server_chat_convert_anthropic_to_oai(body).at("messages");
+    };
+    const json block = {{"type", "text"}, {"text", "hello there"}, {"cache_control", {{"type", "ephemeral"}}}};
+    EXPECT_EQ(converted(json::array({block})).dump(), converted("hello there").dump());
+    const json empty = {{"type", "text"}, {"text", ""}};
+    EXPECT_EQ(converted(json::array({empty})).dump(), converted("").dump());
+    // two blocks stay an array, each without cache_control
+    const json two = converted(json::array({block, {{"type", "text"}, {"text", "again"}}}));
+    ASSERT_TRUE(two.at(0).at("content").is_array()) << two.dump();
+    const json expected =
+        json::array({{{"type", "text"}, {"text", "hello there"}}, {{"type", "text"}, {"text", "again"}}});
+    EXPECT_EQ(two.at(0).at("content").dump(), expected.dump());
+}
+
 // A stop that comes before the task loop runs -- an embedded server stopped while its model loads -- is
 // kept: the queue's running flag starts true and start_loop() no longer sets it (#33901, b13091; before,
 // start_loop() overwrote the terminate and the loop waited for ever).

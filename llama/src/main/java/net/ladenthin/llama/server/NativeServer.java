@@ -299,8 +299,8 @@ public final class NativeServer implements AutoCloseable {
      * {@code enablePropsEndpoint()}, {@code enableSlotsEndpoint()} / {@code disableSlotsEndpoint()}),
      * {@code --slot-save-path}, the slot count and the sampling defaults; such a flag in the attach
      * arguments is parsed and ignored. What {@code /props} tells the WebUI is this frontend's:
-     * {@code --no-ui}, {@code --ui-agent} and {@code --ui-config} of the attach arguments (the model's
-     * {@code --ui-agent} and {@code --ui-config} where they name none), and no CORS proxy, which attach
+     * {@code --no-ui} and {@code --ui-config} of the attach arguments (the model's {@code --ui-config}
+     * where they name none), and no CORS proxy, which attach
      * mode does not serve. Because the model is already loaded, the server reports
      * ready on {@code GET /health} as soon as the socket is up.</p>
      *

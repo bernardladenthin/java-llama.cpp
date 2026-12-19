@@ -7,8 +7,9 @@ cors_proxy_enabled was the model's --ui-mcp-proxy while attach mode answers /cor
 that serves no UI, and the WebUI offered a CORS proxy that refused every request.
 
 llama_server_attach_parsed() registers a /props that takes the model's answer and sets ui from the
-attach argv, cors_proxy_enabled to false, and ui_agent and ui_settings from the attach argv where it
-names them (the model's stay otherwise). The wrapper is put into the caller's routes only while the
+attach argv, cors_proxy_enabled to false, and ui_settings from the attach argv where it names them
+(the model's stays otherwise; until b13114 also ui_agent, which upstream removed from /props at b13110,
+#34107 -- --ui-agent is a deprecated no-op there). The wrapper is put into the caller's routes only while the
 route table is registered, which takes the handlers by value, so a later attach wraps the model's
 handler again. A --ui-config that is no JSON fails the attach, as it fails a load. Applies after
 0007, 0057 and 0075 (same function).
@@ -19,17 +20,16 @@ Drop-check: goes with 0007; once upstream has an attach of its own, read how its
 frontend's options.
 
 diff --git a/tools/server/server.cpp b/tools/server/server.cpp
-index 809de5bc1..7df33cd82 100644
+index c2f2addd8..a92a960b9 100644
 --- a/tools/server/server.cpp
 +++ b/tools/server/server.cpp
-@@ -1143,6 +1143,20 @@ int llama_server_attach(int argc, char ** argv, server_context & ctx_server, ser
+@@ -1178,6 +1178,19 @@ int llama_server_attach(int argc, char ** argv, server_context & ctx_server, ser
  int llama_server_attach_parsed(common_params & params, server_context & ctx_server, server_routes & routes) {
      std::setlocale(LC_NUMERIC, "C");
  
 +    // [jllama] GET /props describes this frontend, not the model's: the attach argv decides whether the
-+    // UI is served (--no-ui) and what the WebUI is told (--ui-agent, --ui-config), the model's --ui-agent
-+    // and --ui-config stay where the argv names none, and the CORS proxy is the 403 stub below whatever the
-+    // model's --ui-mcp-proxy says. A --ui-config that is no JSON fails the attach, as it fails a load.
++    // UI is served (--no-ui) and what the WebUI is told (--ui-config), the model's --ui-config stays where
++    // the argv names none, and the CORS proxy is the 403 stub below whatever the model's --ui-mcp-proxy says. A --ui-config that is no JSON fails the attach, as it fails a load.
 +    json attach_ui_settings; // null: the argv names no --ui-config
 +    if (!params.ui_config_json.empty()) {
 +        try {
@@ -43,7 +43,7 @@ index 809de5bc1..7df33cd82 100644
      // stream session GC: lifecycle is symmetric with the HTTP frontend (same as llama_server)
      server_stream_session_manager_start();
  
-@@ -1156,8 +1170,29 @@ int llama_server_attach_parsed(common_params & params, server_context & ctx_serv
+@@ -1191,8 +1204,26 @@ int llama_server_attach_parsed(common_params & params, server_context & ctx_serv
      }
  
      // the same route table, GCP compat shim and instance (non-router) streaming handlers as
@@ -60,9 +60,6 @@ index 809de5bc1..7df33cd82 100644
 +        json props = json::parse(res->data);
 +        props["ui"] = params.ui;
 +        props["cors_proxy_enabled"] = false;
-+        if (params.ui_agent) {
-+            props["ui_agent"] = true;
-+        }
 +        if (!attach_ui_settings.is_null()) {
 +            props["ui_settings"] = attach_ui_settings;
 +        }
