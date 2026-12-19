@@ -10,7 +10,8 @@ llama/legal/natives/webui-npm/, generated from the pinned ui/apps/chat:
 - `closure()` -- a static upper bound of the packages the bundle can contain: the bare imports
   of ui/apps/chat/src and, since b12480, of the Llama UI sources it compiles from ui/lib/ui/src/lib
   and, since b12587, of Llama Voice's from ui/lib/voice/src, since b12688 of Llama Harness's from
-  ui/lib/harness/src and since b12811 of Llama Hugging Face's from ui/lib/huggingface/src (tests,
+  ui/lib/harness/src, since b12811 of Llama Hugging Face's from ui/lib/huggingface/src and since
+  b13100 of Llama MCP's from ui/lib/mcp/src (tests,
   stories and type-only imports left out), closed over the runtime
   dependencies package-lock.json records. Upper bound on purpose: shipping a text for a package
   that tree-shaking dropped is harmless, missing one is not.
@@ -93,12 +94,14 @@ def source_dirs(ui):
     @ggml-org/llama-harness, through one vite alias; no dependencies of its own), and since b12811
     (#32608) Llama Hugging Face (ui/lib/huggingface/src, @ggml-org/llama-huggingface, through a vite
     alias; a build without sharing to Hugging Face, which build-webui is, swaps its Svelte entry for a
-    stub of the app, but the package's other modules are still compiled). Before each, its folder does
-    not exist and is left out.
+    stub of the app, but the package's other modules are still compiled), and since b13100 (#34091)
+    Llama MCP (ui/lib/mcp/src, @ggml-org/llama-mcp, the MCP client, through a vite alias; it imports
+    the MCP SDK, @modelcontextprotocol/client, which resolves from the app's install). Before each, its
+    folder does not exist and is left out.
     """
     lib = Path(ui).parent.parent / "lib"
     libraries = [lib / "ui" / "src" / "lib", lib / "voice" / "src", lib / "harness" / "src",
-                 lib / "huggingface" / "src"]
+                 lib / "huggingface" / "src", lib / "mcp" / "src"]
     return [Path(ui) / "src"] + [folder for folder in libraries if folder.is_dir()]
 
 

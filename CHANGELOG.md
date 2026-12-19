@@ -631,6 +631,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13101** (from b13099, two upstream commits; pinned by commit). A slot thins its context
+  checkpoints by `--checkpoint-min-step` on every new one (b13101, #34101): before the last span it keeps the
+  newest checkpoint of each span, the oldest and the current request's, and a full list now keeps its newest
+  checkpoints instead of the oldest and the current request's -- on a sliding-window, recurrent or hybrid model
+  an edit near the start of a long conversation is evaluated from the start. The WebUI's MCP client moved into
+  a package of its own (b13100, #34091), which `build-webui` checks out; its SDK changed, so the npm license
+  texts were regenerated (205 packages, was 281; the MCP SDK is Apache-2.0 now).
 - **llama.cpp b13099** (from b13093, six upstream commits; pinned by commit). An RPC client forgets its cached
   graphs when it frees a buffer, as its server does (b13095, #34054): two models on one `--rpc` endpoint, one
   generating while the other is freed or falls asleep, ended the process before. Argmax on Metal gives an index

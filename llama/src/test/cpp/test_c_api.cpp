@@ -12263,6 +12263,66 @@ TEST(CApiSystemOne, SpokenInstructionsAreRefusedByEveryModelButLfm3D1OmniWithAud
     std::filesystem::remove(path, ignored);
 }
 
+// b13101 (upstream #34101): before the last min-step tokens a slot keeps only the newest context checkpoint of every
+// min-step span, also while its list is not full. Until b13100 the spacing applied only once a slot held
+// --ctx-checkpoints checkpoints, so every request of a growing conversation kept one: on a hybrid model a long agent
+// conversation held twenty and more recurrent states, and few conversations fitted the prompt cache. A conversation
+// of eight requests, each 6 tokens longer than the one before, keeps every checkpoint without a minimum spacing
+// (16, two a request), and 6 with one of 12 tokens (16 until b13100); the count is read from the slot save. A full
+// list loses its oldest checkpoints now: with room for 4 and the default spacing of 8192 tokens, the slot keeps
+// the newest 4, where it kept the oldest and the last request's two (3) until b13100.
+TEST(CApiSlotFiles, OldContextCheckpointsAreThinnedToTheMinimumSpacingBeforeTheListIsFull) {
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::swa(16, "jllama-c-api-checkpoint-spacing"));
+    ASSERT_FALSE(path.empty());
+    const std::filesystem::path dir =
+        jllama_test::test_temp_directory() / ("jllama-slots-spacing-" + std::to_string(std::random_device{}()));
+    ASSERT_TRUE(std::filesystem::create_directories(dir));
+    const int requests = 8;
+    const auto checkpoints_kept = [&](const char *room, const char *min_step) {
+        jllama_model *model =
+            load_tiny(path, {"--slot-save-path", dir.string(), "--cache-ram", "0", "--ctx-checkpoints", room,
+                             "--checkpoint-min-step", min_step, "-np", "1"});
+        EXPECT_NE(model, nullptr) << jllama_last_error();
+        if (model == nullptr) {
+            return -1;
+        }
+        std::string prompt = "The start of a conversation that is longer than the window.";
+        for (int k = 0; k < requests; ++k) {
+            prompt += " turn" + std::to_string(k); // 6 more tokens of the byte vocabulary
+            const json request = {{"prompt", prompt}, {"temperature", 0}, {"n_predict", 1}};
+            Owned completion;
+            EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &completion.s), JLLAMA_STATUS_OK)
+                << jllama_last_error();
+        }
+        LogCapture lines;
+        Owned saved;
+        EXPECT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "spacing.bin", &saved.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        lines.stop();
+        jllama_model_free(model);
+        const std::string text = lines.text();
+        std::smatch match;
+        if (!std::regex_search(text, match, std::regex("appended ([0-9]+) context checkpoint"))) {
+            ADD_FAILURE() << "the save appended no checkpoints: " << text;
+            return -1;
+        }
+        return std::stoi(match[1].str());
+    };
+    const int unspaced = checkpoints_kept("32", "0");
+    const int spaced = checkpoints_kept("32", "12");
+    const int full = checkpoints_kept("4", "8192");
+    RecordProperty("checkpoints_unspaced", unspaced);
+    RecordProperty("checkpoints_spaced", spaced);
+    RecordProperty("checkpoints_full", full);
+    EXPECT_GE(unspaced, requests) << "at least one checkpoint a request without a minimum spacing";
+    EXPECT_GE(spaced, 2) << "the oldest and the newest are kept";
+    EXPECT_LT(spaced, unspaced) << "a spacing of 12 tokens thins the checkpoints of requests 6 tokens apart";
+    EXPECT_EQ(full, 4) << "a full list keeps the newest checkpoints, as many as it has room for";
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove_all(dir, ignored);
+}
+
 TEST(CApiSlotFiles, ASlidingWindowModelsSlotFileCarriesItsContextCheckpoints) {
     // The checkpoint half of the slot file's appendix (patches/0025 shares its two sites with the
     // draft half). The server keeps context checkpoints only for a model that cannot roll its memory

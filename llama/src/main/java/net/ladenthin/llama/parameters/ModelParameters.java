@@ -1719,6 +1719,10 @@ public final class ModelParameters extends CliParameters {
      * (e.g. Granite-4), whose state can only be rolled back to a checkpoint — with sparse
      * checkpoints a follow-up request may have to re-process most of the conversation.</p>
      *
+     * <p>The same spacing thins the checkpoints of earlier requests (since llama.cpp b13101): before
+     * the last {@code checkpointMinStep} tokens a slot keeps only the newest checkpoint of every
+     * such span, plus its oldest one and those of the current request.</p>
+     *
      * @param checkpointMinStep the minimum number of tokens between two checkpoints (must not be negative)
      * @return this builder
      */
