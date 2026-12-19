@@ -631,6 +631,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13190** (from b13186, four upstream commits; pinned by commit). A router's
+  `POST /models/unload?wait=1` answers once the model's process has ended, so a load right after it does not meet
+  `--models-max` (b13188, #34351). Cohere Transcribe 2.0 is supported (b13189, #34034).
 - **llama.cpp b13186** (from b13178, eight upstream commits; pinned by commit). An lfm3-d1 decision model prepares
   images, video frames and audio as its reference implementation does (b13184, #33985), MiniCPM-V 4.7 puts its
   image separators where the model expects them (b13182, #32995), and a router's service mode respects

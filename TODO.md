@@ -374,6 +374,9 @@ Two checks outside the pipeline were red on this branch, none of them a required
     `clip.vision.image_input_max_pixels` downscaled first. The generator writes lfm3-d1 decision models and the
     LFM3 projectors, but no test sends a d1 decision media; a guard would hold a clip at another rate than 16 kHz
     answering otherwise than the chat path's linear resampling, and an anamorphic video's frame count.
+  - **Cohere Transcribe 2.0** (b13189, #34034): a speech recognition pair (`cohere-asr-v2`, a llama model and an
+    mtmd audio projector with a mel front end of its own); the generator writes neither, so nothing here hears
+    through it. A transcription test would mirror `CApiQwen3Asr`.
 - **From the b12849-b12874 bumps (2026-11-30)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **T5's dense KQ bias** (b12859, #33178, moved into the mask of the path without flash attention) is

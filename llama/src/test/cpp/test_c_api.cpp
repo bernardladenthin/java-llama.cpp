@@ -30508,6 +30508,86 @@ TEST(CApiServer, ARouterDownloadsAModelWithAWorkerOverTheCApiAndServesIt) {
     in_a_process_of_its_own(&router_downloads_a_model_with_a_worker_over_the_c_api);
 }
 
+TEST(CApiServer, ARouterUnloadThatWaitsAnswersOnceTheWorkerEnded) {
+    // b13188 (#34351): POST /models/unload?wait=1 answers once the model's worker has ended, so a load right after
+    // it does not meet --models-max; without the parameter the answer comes when the worker is asked to stop. The
+    // worker is jllama_server_main, the router runs with one model at most, and the listing right after the answer
+    // says unloaded, after which the other model loads.
+    const std::string tiny = write_tiny_llama_gguf("jllama-c-api-router-unload-wait");
+    ASSERT_FALSE(tiny.empty());
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-router-unload-wait");
+    const std::filesystem::path preset = dir / "models.ini";
+    {
+        std::ofstream out(preset, std::ios::binary);
+        out << "[first]\nmodel = " << tiny << "\n\n[second]\nmodel = " << tiny << "\n";
+    }
+    const char *worker[] = {JLLAMA_SERVER_MAIN};
+    ASSERT_EQ(jllama_server_set_worker_argv(1, worker), JLLAMA_STATUS_OK) << jllama_last_error();
+    struct ResetWorker {
+        const std::filesystem::path &dir;
+        const std::string &tiny;
+        ~ResetWorker() {
+            jllama_server_set_worker_argv(0, nullptr);
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+            std::filesystem::remove(tiny, ec);
+        }
+    } reset_worker{dir, tiny};
+    const std::string preset_path = preset.string();
+    const char *argv[] = {"llama-server",      "--host", "127.0.0.1", "--port", "0", "--models-preset",
+                          preset_path.c_str(), "-c",     "64",        "-ngl",   "0", "--no-warmup",
+                          "--models-max",      "1"};
+    jllama_server *server = nullptr;
+    ASSERT_EQ(jllama_server_start(14, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
+    struct StopOnExit {
+        jllama_server *&server;
+        ~StopOnExit() { jllama_server_stop(server); }
+    } stop_on_exit{server};
+    const int port = bound_port(server);
+    ASSERT_GT(port, 0);
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(std::chrono::seconds(60));
+    const auto status_of = [&client](const std::string &model) {
+        const auto res = client.Get("/models");
+        if (!res || res->status != 200) {
+            return std::string();
+        }
+        const json listed = json::parse(res->body);
+        for (const auto &m : listed.at("data")) {
+            if (m.value("id", std::string()) == model) {
+                const json &status = m.at("status");
+                return status.is_object() ? status.value("value", std::string()) : status.get<std::string>();
+            }
+        }
+        return std::string();
+    };
+    const auto wait_for = [&status_of](const std::string &model, const std::string &wanted) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+        std::string status;
+        while (std::chrono::steady_clock::now() < deadline) {
+            status = status_of(model);
+            if (status == wanted) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        return status;
+    };
+
+    const auto loaded = client.Post("/models/load", R"({"model":"first"})", "application/json");
+    ASSERT_TRUE(loaded);
+    ASSERT_EQ(loaded->status, 200) << loaded->body;
+    ASSERT_EQ(wait_for("first", "loaded"), "loaded");
+    const auto unloaded = client.Post("/models/unload?wait=1", R"({"model":"first"})", "application/json");
+    ASSERT_TRUE(unloaded);
+    ASSERT_EQ(unloaded->status, 200) << unloaded->body;
+    EXPECT_EQ(status_of("first"), "unloaded") << "the answer came before the worker ended";
+    const auto second = client.Post("/models/load", R"({"model":"second"})", "application/json");
+    ASSERT_TRUE(second);
+    EXPECT_EQ(second->status, 200) << second->body;
+    EXPECT_EQ(wait_for("second", "loaded"), "loaded");
+}
+
 // The body of the test below, in a process of its own: its environment says AIP_MODE=PREDICTION, and the check is
 // that this process has no child left.
 static void a_failed_router_start_leaves_no_measure_worker_behind() {
