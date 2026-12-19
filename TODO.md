@@ -308,7 +308,7 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
-- **From the b13085-b13115 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
+- **From the b13085-b13197 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **RPC graph uids across two models on one endpoint** (b13095, #34054): `RpcLoopback.AGraphCachedBeforeABufferWasFreedIsSentAgain`
     holds the client half with ggml calls. In this project the defect is reached when two models share one
@@ -367,6 +367,9 @@ Two checks outside the pipeline were red on this branch, none of them a required
     `/service/logs`. `CApiServer.AnEmbeddedRouterServesItsServiceSocketAndStopsThroughIt` covers start, status
     and stop; `/service/spawn` and `/service/logs`, Windows (AF_UNIX there) and whether `ModelParameters` / the
     README should name the option are open. Upstream's `llama service` client is not shipped.
+    And `/service/stop` stops the server from a detached thread 200 ms after its answer (upstream's one-shot): a
+    host that stops the server itself within those 200 ms and starts a new one at once has the new one stopped.
+    Not reachable by the test; a fix would hand the thread the server it was asked to stop.
   - **DSpark Spark2.5 drafts** (b13178, #34316): `src/models/dflash.cpp` reads the Spark2.5 variant; the generator
     writes no such draft.
   - **An lfm3-d1 decision prepares its media as the reference does** (b13184, #33985): frames at their stored size
