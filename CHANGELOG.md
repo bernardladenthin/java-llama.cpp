@@ -631,6 +631,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13099** (from b13093, six upstream commits; pinned by commit). An RPC client forgets its cached
+  graphs when it frees a buffer, as its server does (b13095, #34054): two models on one `--rpc` endpoint, one
+  generating while the other is freed or falls asleep, ended the process before. Argmax on Metal gives an index
+  for a row of only -inf (b13099, #33974; not measured on a GPU), and the WebUI chains the tool results of one
+  agentic turn (b13094, #33750).
 - **llama.cpp b13093** (from b13091, two upstream commits; pinned by commit). The SYCL modules take every weight
   format in their grouped XMX expert matmuls and keep BF16 weights out of FP16 operands (b13092, #32730; not
   measured on a GPU). No other change of what this project ships.

@@ -308,6 +308,14 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13085-b13099 bumps (2026-12-19)** -- what the bumps' tests could not reach:
+  - **RPC graph uids across two models on one endpoint** (b13095, #34054): `RpcLoopback.AGraphCachedBeforeABufferWasFreedIsSentAgain`
+    holds the client half with ggml calls. In this project the defect is reached when two models share one
+    `--rpc` endpoint: model A generates (graph reuse sends cached uids) while model B on the same endpoint is
+    freed or falls asleep (`--sleep-idle-seconds` frees its buffers) -- before b13095 the JVM aborted at A's
+    next reused step. A projector on the RPC device does not reach it (the scheduler gives every split a new
+    uid after a free). An end-to-end test needs a deterministic interleaving (a hook between two generation
+    steps of A), so it is not written.
 - **From the b12849-b12874 bumps (2026-11-30)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **T5's dense KQ bias** (b12859, #33178, moved into the mask of the path without flash attention) is

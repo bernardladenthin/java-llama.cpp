@@ -19,6 +19,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "ggml-impl.h" // ggml_cgraph::uid, which makes the RPC client cache a graph
 #include "ggml-rpc.h"
 #include "ggml.h"
 #include "llama.h"
@@ -394,6 +395,54 @@ TEST(RpcLoopback, AnAsynchronousReadOfNoBytesLeavesNoAnswerOnTheConnection) {
     ggml_backend_tensor_get(src, result, 0, sizeof(result));
     for (int i = 0; i < 4; ++i) {
         EXPECT_FLOAT_EQ(result[i], data[i]) << "at " << i;
+    }
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    ggml_backend_free(rpc);
+}
+
+// b13095 (upstream #34054): a server forgets every graph it cached when a buffer is freed, and the client kept the
+// uids of its cached graphs, so the next compute of such a graph asked the server to recompute a graph it no longer
+// had; the server closed the connection and the client ended the process ("Remote RPC server crashed or returned
+// malformed response"). A model with a projector on an RPC device reaches it: the projector's load frees a buffer
+// between two decodes. The client forgets its uids with the free now and sends the graph again.
+TEST(RpcLoopback, AGraphCachedBeforeABufferWasFreedIsSentAgain) {
+    loopback_server server;
+    ASSERT_TRUE(server.listening()) << "no free port found for the loopback RPC server";
+    ggml_backend_t rpc = ggml_backend_rpc_init(server.endpoint().c_str(), 0);
+    ASSERT_NE(rpc, nullptr);
+    ggml_init_params params = {4 * ggml_tensor_overhead() + ggml_graph_overhead_custom(4, false), nullptr, true};
+    ggml_context *ctx = ggml_init(params);
+    ggml_tensor *a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4);
+    ggml_tensor *b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4);
+    ggml_tensor *c = ggml_add(ctx, a, b);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, rpc);
+    ASSERT_NE(buffer, nullptr);
+    const float data_a[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    const float data_b[4] = {10.0f, 20.0f, 30.0f, 40.0f};
+    ggml_backend_tensor_set(a, data_a, 0, sizeof(data_a));
+    ggml_backend_tensor_set(b, data_b, 0, sizeof(data_b));
+    ggml_cgraph *graph = ggml_new_graph_custom(ctx, 4, false);
+    ggml_build_forward_expand(graph, c);
+    graph->uid = 0x7e57; // a graph with a uid is cached by the client and the server
+    ASSERT_EQ(ggml_backend_graph_compute(rpc, graph), GGML_STATUS_SUCCESS);
+    ASSERT_EQ(ggml_backend_graph_compute(rpc, graph), GGML_STATUS_SUCCESS); // recomputed from the server's cache
+
+    ggml_init_params tmp_params = {ggml_tensor_overhead(), nullptr, true};
+    ggml_context *tmp_ctx = ggml_init(tmp_params);
+    ggml_new_tensor_1d(tmp_ctx, GGML_TYPE_F32, 4);
+    ggml_backend_buffer_t tmp = ggml_backend_alloc_ctx_tensors(tmp_ctx, rpc);
+    ASSERT_NE(tmp, nullptr);
+    ggml_backend_buffer_free(tmp); // another buffer: the server drops its cached graphs
+    ggml_free(tmp_ctx);
+
+    const float data_b2[4] = {100.0f, 200.0f, 300.0f, 400.0f};
+    ggml_backend_tensor_set(b, data_b2, 0, sizeof(data_b2));
+    ASSERT_EQ(ggml_backend_graph_compute(rpc, graph), GGML_STATUS_SUCCESS);
+    float result[4] = {};
+    ggml_backend_tensor_get(c, result, 0, sizeof(result));
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_FLOAT_EQ(result[i], data_a[i] + data_b2[i]) << "at " << i;
     }
     ggml_backend_buffer_free(buffer);
     ggml_free(ctx);
