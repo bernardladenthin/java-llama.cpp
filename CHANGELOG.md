@@ -631,6 +631,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13129** (from b13119, ten upstream commits; pinned by commit). Upstream's WebUI has sharing
+  conversations to Hugging Face in every build unless it is turned off (b13125, #34178); the embedded WebUI
+  keeps it off, as before (`build-webui` sets `VITE_PUBLIC_HUGGING_FACE=false`). The WebUI attaches the files
+  picked with @ mentions (b13123, #33146), and CUDA fuses Inkling 2's relative-position bias and the
+  hyper-connection weights (b13129, #33726; b13124, #34052; not measured on a GPU).
 - **llama.cpp b13119** (from b13115, four upstream commits; pinned by commit). The OpenVINO module fuses the
   paged gated delta net on GPUs and replaces `GGML_OPENVINO_COMPILE_MEM_SPILL` with
   `GGML_OPENVINO_COMPILE_MEM_SPILL_DIR` (b13119, #34158), and the SYCL module decodes NVFP4's scales faster

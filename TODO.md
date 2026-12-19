@@ -331,6 +331,16 @@ Two checks outside the pipeline were red on this branch, none of them a required
     NORM(+MUL(+ADD)) when another node reads an intermediate. A ggml-level test (`n = norm(x); m = mul(n, n)` on
     the GPU device against the CPU, skipped without one) could run on the Metal build's ctest job; the runner's
     paravirtual GPU is not guaranteed to take the op, so it is not written.
+  - **Hugging Face sharing in the shipped WebUI** (b13125, #34178): upstream builds the WebUI with sharing
+    conversations to Hugging Face datasets and its OAuth sign-in unless `VITE_PUBLIC_HUGGING_FACE=false`. It
+    was off in every jar so far, and `build-webui` sets the variable to `false` to keep it so (measured at
+    b13129: the default build carries "Share to Hugging Face" and `oauth/authorize`, the build with `false`
+    neither). To decide: offer it (drop the variable; data leaves only when a user shares) or keep it off.
+  - **Inkling 2's node order** (b13129, #33726): the relative-position bias and the sinks are expanded before the
+    layer's KV stores, so CUDA can fuse PAD, MUL_MAT and SUB and the attention stays with its KV cache under
+    partial offload; the CPU computes the same values. A guard would record the node order through
+    `llama_context_params.cb_eval` over the generated Inkling 2 and require each layer's bias before its
+    `SET_ROWS` into `cache_k_l<il>` -- an upstream layout detail without an effect on the CPU, so not written.
 - **From the b12849-b12874 bumps (2026-11-30)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **T5's dense KQ bias** (b12859, #33178, moved into the mask of the path without flash attention) is

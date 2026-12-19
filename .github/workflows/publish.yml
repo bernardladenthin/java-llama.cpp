@@ -636,6 +636,10 @@ jobs:
         env:
           HF_UI_VERSION: ${{ steps.tag.outputs.tag }}
           LLAMA_BUILD_NUMBER: ${{ steps.tag.outputs.tag }}
+          # Sharing conversations to Hugging Face (and its OAuth sign-in) is in every build since b13125
+          # (#34178) unless turned off; it was off before, and whether the shipped WebUI offers it is still
+          # to be decided (TODO.md), so it stays off.
+          VITE_PUBLIC_HUGGING_FACE: 'false'
         run: |
           npm ci --ignore-scripts
           npm run build
