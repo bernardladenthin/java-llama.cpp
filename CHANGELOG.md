@@ -631,6 +631,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13119** (from b13115, four upstream commits; pinned by commit). The OpenVINO module fuses the
+  paged gated delta net on GPUs and replaces `GGML_OPENVINO_COMPILE_MEM_SPILL` with
+  `GGML_OPENVINO_COMPILE_MEM_SPILL_DIR` (b13119, #34158), and the SYCL module decodes NVFP4's scales faster
+  (b13117, #32981); neither measured on a GPU.
 - **llama.cpp b13115** (from b13101, 14 upstream commits; pinned by commit). `--ui-agent` has no effect any more
   and `GET /props` reports no `ui_agent` (b13110, #34107): every chat of the WebUI offers the tools that run in
   the browser, a server's own tools come with `--agent`; `ModelParameters.enableUiAgent()` still passes the
