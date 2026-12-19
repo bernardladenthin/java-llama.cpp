@@ -2604,6 +2604,40 @@ TEST(CApiTemplate, AFloatIsWrittenAsPythonsStrWrites) {
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiTemplate, TheIntFilterParsesAStringAsJinja2Does) {
+    // Jinja of b13133 (#33880): |int read a string with std::stoi, so a number beyond 32 bits was the default 0,
+    // "1e3" was 1, "12abc" was 12 and "0o17" in base 0 was 0. It reads the whole string now, as jinja2 does: 64
+    // bits, a float string through int(float(...)), the 0x/0o/0b prefixes in base 0, and the default for a
+    // string that is no number. The strings come from chat_template_kwargs (absent when the load checks the
+    // template, hence the condition).
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-jinja-int");
+    ASSERT_FALSE(path.empty());
+    const std::string tmpl = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}"
+                             "{%- if a is defined -%}"
+                             "|{{ a|int }} {{ b|int }} {{ c|int }} {{ d|int(7) }} {{ e|int(base=0) }} {{ f|int }}"
+                             "{%- endif -%}";
+    const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
+                                           tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
+    std::vector<const char *> argv;
+    for (const auto &a : args) {
+        argv.push_back(a.c_str());
+    }
+    jllama_model *model = nullptr;
+    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    Owned rendered;
+    EXPECT_EQ(jllama_apply_template(model,
+                                    R"({"messages":[{"role":"user","content":"x"}],"chat_template_kwargs":)"
+                                    R"({"a":"3000000000","b":" 42 ","c":"1e3","d":"12abc","e":"0o17","f":"-42.9"}})",
+                                    &rendered.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(rendered.str(), "x|3000000000 42 1000 7 15 -42");
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiTemplate, AReasoningEffortTheTemplateRejectsIsTheCallersFaultAndNamesTheLevels) {
     // Since b12431 (upstream #32332) the template probe keeps the reasoning_effort levels a template
     // raises on, and the chat parser refuses such a level with an invalid_argument naming the levels

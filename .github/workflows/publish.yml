@@ -644,6 +644,11 @@ jobs:
           npm ci --ignore-scripts
           npm run build
           test -f dist/index.html
+          # the variable above reached the build: a bundle with sharing carries its button's text
+          if grep -rqF 'Share to Hugging Face' dist; then
+            echo "::error::the WebUI bundle has sharing to Hugging Face, which VITE_PUBLIC_HUGGING_FACE=false turns off"
+            exit 1
+          fi
       - name: Embed assets into ui.cpp / ui.h (upstream scripts/ui-assets.cmake)
         shell: bash
         run: |

@@ -631,6 +631,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13133** (from b13129, four upstream commits; pinned by commit). BoringSSL 0.20261208.0 is linked
+  into the desktop library jars (b13130, #34162). A chat template's `|int` reads a string as jinja2 does
+  (b13133, #33880): 64-bit numbers, float strings ("1e3" is 1000), the 0x/0o/0b prefixes in base 0, and the
+  default for a string with trailing garbage. `build-webui` fails when the bundle carries the Hugging Face
+  sharing it turns off.
 - **llama.cpp b13129** (from b13119, ten upstream commits; pinned by commit). Upstream's WebUI has sharing
   conversations to Hugging Face in every build unless it is turned off (b13125, #34178); the embedded WebUI
   keeps it off, as before (`build-webui` sets `VITE_PUBLIC_HUGGING_FACE=false`). The WebUI attaches the files
