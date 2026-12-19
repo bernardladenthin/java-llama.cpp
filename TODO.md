@@ -369,6 +369,11 @@ Two checks outside the pipeline were red on this branch, none of them a required
     README should name the option are open. Upstream's `llama service` client is not shipped.
   - **DSpark Spark2.5 drafts** (b13178, #34316): `src/models/dflash.cpp` reads the Spark2.5 variant; the generator
     writes no such draft.
+  - **An lfm3-d1 decision prepares its media as the reference does** (b13184, #33985): frames at their stored size
+    (`no_pixel_aspect`), audio resampled with a windowed sinc (`audio_resample_sinc`), pictures above
+    `clip.vision.image_input_max_pixels` downscaled first. The generator writes lfm3-d1 decision models and the
+    LFM3 projectors, but no test sends a d1 decision media; a guard would hold a clip at another rate than 16 kHz
+    answering otherwise than the chat path's linear resampling, and an anamorphic video's frame count.
 - **From the b12849-b12874 bumps (2026-11-30)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **T5's dense KQ bias** (b12859, #33178, moved into the mask of the path without flash attention) is

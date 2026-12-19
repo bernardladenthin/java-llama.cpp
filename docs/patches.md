@@ -1940,6 +1940,9 @@ Guards in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiAudio.AClipOfOneSamp
 CApiQwen3TtsClone.AReferenceClipOfOneSampleIsTheCallersMistakeAndTheModelGoesOn (the same clip as a TTS speaker
 reference).
 
+Refreshed at b13186: #33985 resamples audio with a windowed sinc for an lfm3-d1 decision and marks the bitmap id
+of such a clip next to this check; only context moved.
+
 Drop-check on every bump: read the audio branch of mtmd_helper_bitmap_init_impl and the assertion in mtmd_tokenize --
 once a clip of one sample is refused there or tokenized without the assertion, drop the patch.
 ```

@@ -13,13 +13,17 @@ Guards in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiAudio.AClipOfOneSamp
 CApiQwen3TtsClone.AReferenceClipOfOneSampleIsTheCallersMistakeAndTheModelGoesOn (the same clip as a TTS speaker
 reference).
 
+Refreshed at b13186: #33985 resamples audio with a windowed sinc for an lfm3-d1 decision and marks the bitmap id
+of such a clip next to this check; only context moved.
+
 Drop-check on every bump: read the audio branch of mtmd_helper_bitmap_init_impl and the assertion in mtmd_tokenize --
 once a clip of one sample is refused there or tokenized without the assertion, drop the patch.
 
 diff --git a/tools/mtmd/mtmd-helper.cpp b/tools/mtmd/mtmd-helper.cpp
+index 0361b9138..d522f3eec 100644
 --- a/tools/mtmd/mtmd-helper.cpp
 +++ b/tools/mtmd/mtmd-helper.cpp
-@@ -453,6 +453,12 @@
+@@ -530,6 +530,12 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
              LOG_ERR("Unable to read WAV audio file from buffer\n");
              return {nullptr, nullptr};
          }
@@ -29,6 +33,6 @@ diff --git a/tools/mtmd/mtmd-helper.cpp b/tools/mtmd/mtmd-helper.cpp
 +            LOG_ERR("The audio holds fewer than two samples\n");
 +            return {nullptr, nullptr};
 +        }
-         result = mtmd_bitmap_init_from_audio(pcmf32.size(), placeholder ? nullptr : pcmf32.data());
-         mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());
-         return {result, nullptr};
+         // the same file gives other samples with the other resampler
+         if (opt.audio_resample_sinc && !id.empty()) {
+             id += "-sinc";

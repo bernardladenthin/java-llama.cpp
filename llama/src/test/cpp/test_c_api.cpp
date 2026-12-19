@@ -19621,14 +19621,18 @@ TEST_F(CApiVideo, TheFrameRateOptionDecidesHowManyFramesAreTaken) {
 // libmtmd is layer A, the drop-in surface with upstream's symbols, and mtmd_helper_video_init_params and
 // mtmd_helper_init_opt cross it by value: the _default() functions return them, the bitmap and video initialisers take
 // them. A member a patch appended made a program built against upstream's header read and write past its copy
-// (patches/0097 appended the frame bound; the review of 2026-12-08). decoder is b13019's last member; when an upstream
-// bump appends one, name that one here.
+// (patches/0097 appended the frame bound; the review of 2026-12-08). The last members are upstream's: no_pixel_aspect
+// and audio_resample_sinc since b13184 (#33985; decoder and video_params before); when an upstream bump appends one,
+// name that one here.
 TEST(CApiMtmdAbi, UpstreamsVideoParametersKeepTheirLayout) {
     using params = mtmd_helper_video_init_params;
-    const size_t end = offsetof(params, decoder) + sizeof(params::decoder);
+    const size_t end = offsetof(params, no_pixel_aspect) + sizeof(params::no_pixel_aspect);
     const size_t align = alignof(params);
-    EXPECT_EQ(sizeof(params), (end + align - 1) / align * align) << "a member after decoder";
-    EXPECT_EQ(sizeof(mtmd_helper_init_opt), sizeof(params));
+    EXPECT_EQ(sizeof(params), (end + align - 1) / align * align) << "a member after no_pixel_aspect";
+    using opt = mtmd_helper_init_opt;
+    const size_t opt_end = offsetof(opt, audio_resample_sinc) + sizeof(opt::audio_resample_sinc);
+    const size_t opt_align = alignof(opt);
+    EXPECT_EQ(sizeof(opt), (opt_end + opt_align - 1) / opt_align * opt_align) << "a member after audio_resample_sinc";
 }
 
 TEST_F(CApiVideo, AVideoLongerThanTheContextIsNotDecodedToItsEnd) {
