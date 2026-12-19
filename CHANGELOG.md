@@ -631,6 +631,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13176** (from b13170, six upstream commits; pinned by commit). Kolibri-1 is called Bienenelfe-1
+  upstream (b13172, #34301): GGUFs of the architecture `bienenelfe1` load, and those of `kolibri1` load as before.
+  A DFlash draft may carry attention biases (b13174, #34254), which failed its load before.
 - **llama.cpp b13170** (from b13159, eleven upstream commits; pinned by commit). An RPC server no longer runs a
   custom op, whose parameters are pointers of the client (b13170, #34302): the client keeps such an op on another
   backend, and the server refuses it. The Vulkan module balances sliding-window attention over its workgroups and

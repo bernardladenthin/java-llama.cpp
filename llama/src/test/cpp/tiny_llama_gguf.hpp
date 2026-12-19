@@ -1703,7 +1703,8 @@ inline std::string write_tiny_inkling2_dspark_gguf(const std::string &prefix = "
                                                    bool stale_markov_norm = false, bool dflash2 = false,
                                                    bool softcap_post = false, int32_t last_target_layer = 3,
                                                    float final_softcap = 30.0f, bool tok_norm = true,
-                                                   float selector_scale = 0.1f) {
+                                                   float selector_scale = 0.1f, float attn_bias = 0.0f,
+                                                   float attn_output_bias = 0.0f) {
     constexpr int N_HEAD_D = 4, N_HEAD_KV_D = 2, HEAD = 8, FF_D = 32, N_LAYER_D = 2, BLOCK = 4, RANK = 8;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
@@ -1711,6 +1712,7 @@ inline std::string write_tiny_inkling2_dspark_gguf(const std::string &prefix = "
                               (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
                                  .string();
     std::mt19937 rng(31);
+    std::mt19937 bias_rng(47);
     gguf_context *g = gguf_init_empty();
     const std::string a = "dflash";
     const bool swa[N_LAYER_D] = {true, false};
@@ -1799,6 +1801,16 @@ inline std::string write_tiny_inkling2_dspark_gguf(const std::string &prefix = "
         add_random_tensor(g, ctx, rng, p + "attn_output.weight", {HEAD * N_HEAD_D, embd}, 0.1f);
         add_random_tensor(g, ctx, rng, p + "attn_q_norm.weight", {HEAD}, 1.0f);
         add_random_tensor(g, ctx, rng, p + "attn_k_norm.weight", {HEAD}, 1.0f);
+        // the optional attention biases of a DFlash draft (b13174, #34254: gpt-oss drafters), from a generator
+        // of their own, so that every other tensor is the one of the file without them
+        if (attn_bias != 0.0f) {
+            add_random_tensor(g, ctx, bias_rng, p + "attn_q.bias", {HEAD * N_HEAD_D}, attn_bias);
+            add_random_tensor(g, ctx, bias_rng, p + "attn_k.bias", {HEAD * N_HEAD_KV_D}, attn_bias);
+            add_random_tensor(g, ctx, bias_rng, p + "attn_v.bias", {HEAD * N_HEAD_KV_D}, attn_bias);
+        }
+        if (attn_output_bias != 0.0f) {
+            add_random_tensor(g, ctx, bias_rng, p + "attn_output.bias", {embd}, attn_output_bias);
+        }
         add_random_tensor(g, ctx, rng, p + "ffn_norm.weight", {embd}, 1.0f);
         add_random_tensor(g, ctx, rng, p + "ffn_gate.weight", {embd, FF_D}, 0.1f);
         add_random_tensor(g, ctx, rng, p + "ffn_up.weight", {embd, FF_D}, 0.1f);

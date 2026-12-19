@@ -314,6 +314,7 @@ struct Dialect {
     bool write_weights_norm;
     bool renorm;
     bool tied_output;
+    const char *arch = "kolibri1"; // the name until b13171; upstream calls the model Bienenelfe-1 since b13172
 };
 
 // The 256 printable code points GPT-2's byte-level BPE maps the bytes to, as UTF-8.
@@ -381,7 +382,7 @@ std::string write_gguf(const Weights &w, const Dialect &d) {
                                  .string();
 
     gguf_context *g = gguf_init_empty();
-    const std::string a = "kolibri1";
+    const std::string a = d.arch;
     gguf_set_val_str(g, "general.architecture", a.c_str());
     gguf_set_val_u32(g, (a + ".context_length").c_str(), N_CTX_TRAIN);
     gguf_set_val_u32(g, (a + ".embedding_length").c_str(), N_EMBD);
@@ -612,6 +613,12 @@ TEST(Kolibri1, UpstreamConverterFormatMatchesTheReference) {
 
 // norm_topk_prob = true renormalizes the selected sigmoid weights (Kolibri-1 itself ships it off).
 TEST(Kolibri1, RenormalizedRoutingMatchesTheReference) { expect_matches_reference({2, "qwen2", true, true, false}, 3); }
+
+// b13172 (#34301) renamed the model to Bienenelfe-1: the converter writes "bienenelfe1" and its keys, and a GGUF of
+// the old name ("kolibri1", the cases above) still loads as the same model.
+TEST(Kolibri1, TheNewArchitectureNameBienenelfe1MatchesTheReference) {
+    expect_matches_reference({2, "qwen2", true, false, false, "bienenelfe1"}, 1);
+}
 
 // Keeps the comparisons above honest: with these biases DeepSeek-V3's router (top-k on
 // sigmoid(logits) + bias) gives a different model, so a graph that used it would fail them.

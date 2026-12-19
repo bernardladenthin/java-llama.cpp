@@ -12,7 +12,7 @@
 **Build:**  
 ![Java 8+](https://img.shields.io/badge/Java-8%2B-informational)  
 ![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Android-lightgrey)  
-[![llama.cpp b13170](https://img.shields.io/badge/llama.cpp-%23b13170-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b13170)  
+[![llama.cpp b13176](https://img.shields.io/badge/llama.cpp-%23b13176-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b13176)  
 [![JPMS](https://img.shields.io/badge/JPMS-modular%20JAR-25A162)](https://openjdk.org/projects/jigsaw/)  
 ![JUnit](https://img.shields.io/badge/tested%20with-JUnit6-25A162)  
 [![JSpecify](https://img.shields.io/badge/JSpecify-1.0.1%20%40NullMarked-25A162)](https://jspecify.dev)  
@@ -937,7 +937,9 @@ pre-tokenizer name upstream does not know (`kolibri1`) and a tied output, both r
 gating-function value is not checked there; on its own it would abort the process when the context is
 created); [Eliasfpv28/Kolibri-1-Q3_K_S-GGUF](https://huggingface.co/Eliasfpv28/Kolibri-1-Q3_K_S-GGUF) uses
 upstream's gating value and pre-tokenizer and loads only if it carries every key upstream requires (not
-verified here). The embedded chat template handles reasoning and
+verified here). Since b13172 ([ggml-org/llama.cpp#34301](https://github.com/ggml-org/llama.cpp/pull/34301))
+upstream calls the model Bienenelfe-1: its converter writes the architecture `bienenelfe1`, and GGUFs of the old
+name `kolibri1` load as before. The embedded chat template handles reasoning and
 Hermes-style tool calls; for a split GGUF, point the model path at the first part.
 
 ```java

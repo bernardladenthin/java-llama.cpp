@@ -9176,6 +9176,48 @@ TEST(CApiInkling2, ADFlash2DraftNormalisesTheEmbeddingsOfItsBlock) {
     std::filesystem::remove(path, ec);
 }
 
+TEST(CApiInkling2, ADFlashDraftWithAttentionBiasesLoadsAndAppliesThem) {
+    // b13174 (#34254): a DFlash draft may carry biases of its attention projections (gpt-oss drafters with
+    // attention_bias); llama.cpp loaded none, so such a file failed the load ("wrong number of tensors") and
+    // the server ran without the draft. The same draft without biases, with the query, key and value biases
+    // and with the output bias -- every other tensor the same -- drafts in each case, and the sampled answers
+    // of four seeds differ from the draft without biases, since the target's rejection sampling reads the
+    // draft's distribution of every proposal (as for token_embd_norm above). The output bias reached the
+    // attention before (build_attn takes wo_b) once loaded; the query, key and value biases are added by #34254.
+    const std::string path = write_tiny_inkling2_gguf("jllama-c-api-inkling2-attn-bias-target", 8, 160);
+    ASSERT_FALSE(path.empty());
+    const std::vector<std::pair<std::string, std::pair<float, float>>> drafts = {
+        {"none", {0.0f, 0.0f}}, {"q, k and v", {2.0f, 0.0f}}, {"output", {0.0f, 2.0f}}};
+    std::map<std::string, std::vector<std::string>> answers;
+    for (const auto &d : drafts) {
+        SCOPED_TRACE("attention biases: " + d.first);
+        const std::string draft =
+            write_tiny_inkling2_dspark_gguf("jllama-c-api-inkling2-attn-bias", 160, 8, false, false, true, false, 3,
+                                            30.0f, true, 0.1f, d.second.first, d.second.second);
+        ASSERT_FALSE(draft.empty());
+        jllama_model *model = load_tiny(path, {"--spec-draft-model", draft, "--spec-draft-ngl", "0", "--spec-type",
+                                               "draft-dflash2", "--spec-draft-sampling", "probabilistic"});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        for (int seed = 1; seed <= 4; ++seed) {
+            const json request = without_prompt_cache(
+                json{{"prompt", "Hello there"}, {"temperature", 0.8}, {"seed", seed}, {"n_predict", 32}});
+            Owned completion;
+            EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &completion.s), JLLAMA_STATUS_OK)
+                << jllama_last_error();
+            answers[d.first].push_back(
+                completion.s != nullptr ? json::parse(completion.str()).at("content").get<std::string>() : "");
+        }
+        EXPECT_GT(drafted_tokens(model), 0) << "the DFlash draft drafted nothing";
+        jllama_model_free(model);
+        std::error_code ec;
+        std::filesystem::remove(draft, ec);
+    }
+    EXPECT_NE(answers["q, k and v"], answers["none"]) << "the query, key and value biases are not applied";
+    EXPECT_NE(answers["output"], answers["none"]) << "the output bias is not applied";
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
 TEST(CApiInkling2, TwoSlotsDraftingWithDSparkAtOnceAnswerAsEachAlone) {
     // Two drafting slots put their blocks into one draft batch (the Markov head reads every block's
     // anchor and state rows as strided views of it, each block its own context state), and the target
