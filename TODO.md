@@ -351,6 +351,11 @@ Two checks outside the pipeline were red on this branch, none of them a required
   - **DeepSeek-V4.1 (`deepseek41`) has no generator** (b13145, #33578: its prompt processing, a multi-ubatch
     SWA mask, the rollback margin and the DSpark draft's stale KV). A generator of its hyper-connections,
     compressed KV cache and indexer is large; until then nothing here runs the architecture.
+  - **The MoE cache's lookup within the CUDA graph** (b13146, #33963): with host experts in pinned memory
+    (`-lm none|mlock|dio`) and batches of up to 8 tokens, the CUDA module looks up the cache and copies the
+    missing experts on the device (`LLAMA_MOE_CACHE_IN_GRAPH=0` turns it off). The cache needs a GPU backend
+    (`CApiMoeCache` holds only the refusal without one), so nothing here runs it; upstream's
+    `test-moe-cache-ops` covers the ops on a GPU. Part of "Not measured on a GPU or accelerator".
 - **From the b12849-b12874 bumps (2026-11-30)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **T5's dense KQ bias** (b12859, #33178, moved into the mask of the path without flash attention) is

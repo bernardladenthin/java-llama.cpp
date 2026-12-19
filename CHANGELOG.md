@@ -631,6 +631,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13146** (from b13145, one upstream commit; pinned by commit). With the CUDA module, the MoE cache
+  looks up and copies the missing experts within the graph for batches of up to 8 tokens when the host experts
+  are in pinned memory (b13146, #33963).
 - **llama.cpp b13145** (from b13144, one upstream commit; pinned by commit). DeepSeek-V4.1 evaluates prompts
   faster, masks its sliding window right across ubatches and runs its DSpark draft without stale KV (b13145,
   #33578); `llama.h` gains `llama_model_n_layer_swa()`, the count of a model's sliding-window layers.
