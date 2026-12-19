@@ -11,6 +11,21 @@ themselves. Moved here from `CLAUDE.md`, which lists only the patches still carr
 records why the patch went and what guard, if any, stays behind -- read the matching note before
 reintroducing a patch for the same defect.
 
+**`0062` and `0086` were dropped on 2026-12-07, replaced by `0094`.** Both changed the server's CLI task
+path, `tokenize_cli_input()`, through which the engine handed a request's media to the inference thread:
+`0062` carried the chat session in the task (`cli_session`), so that the worker tokenized a chat prompt
+with media through `process_mtmd_chat_prompt()` and the request's own media marker (b13000, #33555), and
+`0086` cleared `task.cli` with the fields, so that a task deferred for want of a slot was not tokenized
+again into an empty prompt. `0094` gives `server_context` the method `tokenize_media_prompt()`, which the
+engine calls on the requesting thread, as llama-server's routes tokenize media -- the worker no longer
+decodes media (TODO MM3) and a chat task's message spans are found in its tokens (CT2). The engine posts no
+CLI task any more, so neither patch has anything left to change. Their guards stay and pass through the new
+path: `CApiVision.TheMarkerTypedIntoAChatMessageIsText`, `CApiVision.ARawCompletionWhoseMessagesCarryAnImageEvaluatesItsPatches`,
+`CApiVisionTemplate.AChatPromptThatEndsWithItsMediaIsRefusedAndTheModelGoesOn`, the chat cases with media of
+`CApiAudio`, and `CApiVisionDeferred.AMultimodalRequestThatWaitsForTheSlotIsEvaluatedWhole` (the deferred
+task carries its tokens from the start). Reintroduce neither for an engine that sends media through the
+CLI fields again -- send them through `tokenize_media_prompt()` instead.
+
 **`0043` was dropped at the b12818 bump.** llama.cpp loads the weight scales of every architecture in
 one generic pass (`<matrix>.scale`, `<matrix>.input_scale`), and until b12818 it loaded one only next to a
 weight it had. Without `--spec-type draft-mtp` the weights of an MTP block are created with `TENSOR_SKIP`

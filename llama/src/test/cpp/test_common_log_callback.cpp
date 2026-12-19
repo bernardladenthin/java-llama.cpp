@@ -11,12 +11,17 @@
 #include <gtest/gtest.h>
 
 #include "log.h"
+#include "test_temp_dir.hpp"
 
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
+#include <algorithm>
+#include <atomic>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -44,14 +49,16 @@ entries snapshot(recorder &rec) {
 }
 
 std::string read_file(const std::string &path) {
-    std::ifstream in(path);
+    std::ifstream in(std::filesystem::u8path(path));
     std::stringstream ss;
     ss << in.rdbuf();
     return ss.str();
 }
 
 std::string temp_log_path(const char *tag) {
-    return (std::string(testing::TempDir()) + "jllama-common-log-" + tag + ".log");
+    // below the tests' directory, not googletest's TempDir(): that is %TEMP% in the code page on Windows, and
+    // common_log opens the file through ggml_fopen, which reads the name as UTF-8 (TODO WN6)
+    return (jllama_test::test_temp_directory() / (std::string("jllama-common-log-") + tag + ".log")).string();
 }
 
 } // namespace
@@ -76,7 +83,7 @@ TEST(CommonLogCallback, CallbackReceivesFormattedMessageAndLevel) {
 }
 
 TEST(CommonLogCallback, TextCarriesNoPrefixOrTimestampEvenWhenEnabled) {
-    // common_init() turns both on for every model load; the sink must still get the bare message,
+    // every model load turns both on (as common_init() does); the sink must still get the bare message,
     // because the Java side formats (or JSON-wraps) it itself.
     recorder rec;
     common_log *log = common_log_init();
@@ -188,5 +195,175 @@ TEST(CommonLogCallback, SinkTakesPrecedenceOverTheStdoSwitch) {
     EXPECT_EQ(got[0].first, GGML_LOG_LEVEL_WARN);
     EXPECT_EQ(got[0].second, "still delivered\n");
 
+    common_log_free(log);
+}
+
+TEST(CommonLogCallback, ASwapWhileAnotherThreadLogsLosesNoLine) {
+    // TODO Lg2: set_callback() paused the worker, and add() discards an entry while the worker is
+    // paused, so every swap dropped the lines another thread logged meanwhile (1557 of 10166 delivered
+    // under a tight swap loop). A swap now waits for the worker to pass a mark in the queue instead.
+    recorder first;
+    recorder second;
+    common_log *log = common_log_init();
+    common_log_set_stdo(log, false);
+    common_log_set_callback(log, record, &first);
+
+    constexpr int LINES = 20000;
+    std::atomic<bool> logging{true};
+    std::thread logger([&] {
+        for (int i = 0; i < LINES; ++i) {
+            common_log_add(log, GGML_LOG_LEVEL_INFO, "line %d\n", i);
+        }
+        logging = false;
+    });
+    int swaps = 0;
+    while (logging) {
+        common_log_set_callback(log, record, (swaps++ % 2 == 0) ? &second : &first);
+    }
+    logger.join();
+    common_log_flush(log);
+
+    // every line reached exactly one sink, and each sink saw its lines in the order they were logged
+    std::vector<int> seen(LINES, 0);
+    for (recorder *rec : {&first, &second}) {
+        int previous = -1;
+        for (const auto &entry : snapshot(*rec)) {
+            const int n = std::stoi(entry.second.substr(5));
+            ASSERT_GT(n, previous);
+            previous = n;
+            ++seen[static_cast<size_t>(n)];
+        }
+    }
+    int lost = 0;
+    int twice = 0;
+    for (int count : seen) {
+        lost += count == 0 ? 1 : 0;
+        twice += count > 1 ? 1 : 0;
+    }
+    EXPECT_EQ(lost, 0) << "of " << LINES << " lines, " << swaps << " swaps";
+    EXPECT_EQ(twice, 0);
+    EXPECT_GT(swaps, 1);
+
+    common_log_free(log);
+}
+
+TEST(CommonLogCallback, ALineLoggedBeforeASwapReturnsReachesTheOldSinkAndNoneAfterIt) {
+    // The swap is synchronous: when common_log_set_callback() returns, every line queued before the
+    // call has reached the previous sink, and that sink is called no more -- so a host may free what
+    // the old user data points to once the call returned.
+    recorder first;
+    recorder second;
+    common_log *log = common_log_init();
+    common_log_set_callback(log, record, &first);
+    for (int round = 0; round < 200; ++round) {
+        recorder &from = round % 2 == 0 ? first : second;
+        recorder &to = round % 2 == 0 ? second : first;
+        const size_t before = snapshot(from).size();
+        common_log_add(log, GGML_LOG_LEVEL_INFO, "queued %d\n", round);
+        common_log_set_callback(log, record, &to);
+        const entries got = snapshot(from);
+        ASSERT_EQ(got.size(), before + 1) << "round " << round;
+        EXPECT_EQ(got.back().second, "queued " + std::to_string(round) + "\n");
+        common_log_add(log, GGML_LOG_LEVEL_INFO, "later %d\n", round);
+        common_log_flush(log);
+        EXPECT_EQ(snapshot(from).size(), before + 1) << "round " << round;
+    }
+    common_log_free(log);
+}
+
+TEST(CommonLogCallback, ALogFileOpenedOrClosedWhileAnotherThreadLogsLosesNoLine) {
+    // A load with --log-file opens the file and its free closes it, each through common_log_set_file(),
+    // which paused the worker as the sink swap did (TODO Lg2): a line another thread logged meanwhile was
+    // lost for the sink and the file alike. The file changes through the same mark in the queue now
+    // (patches/0081), in the worker, so every line before it goes to the old file and every later one to
+    // the new file.
+    const std::string path = temp_log_path("file-swap");
+    recorder rec;
+    common_log *log = common_log_init();
+    common_log_set_stdo(log, false);
+    common_log_set_callback(log, record, &rec);
+
+    constexpr int LINES = 20000;
+    std::atomic<bool> logging{true};
+    std::thread logger([&] {
+        for (int i = 0; i < LINES; ++i) {
+            common_log_add(log, GGML_LOG_LEVEL_INFO, "line %d\n", i);
+        }
+        logging = false;
+    });
+    int changes = 0;
+    while (logging) {
+        common_log_set_file(log, (changes++ % 2 == 0) ? path.c_str() : nullptr);
+    }
+    logger.join();
+    common_log_set_file(log, path.c_str());
+    common_log_add(log, GGML_LOG_LEVEL_INFO, "last\n");
+    common_log_free(log); // joins the worker and closes the file
+
+    std::vector<int> seen(LINES, 0);
+    int previous = -1;
+    for (const auto &entry : snapshot(rec)) {
+        if (entry.second == "last\n") {
+            continue;
+        }
+        const int n = std::stoi(entry.second.substr(5));
+        ASSERT_GT(n, previous);
+        previous = n;
+        ++seen[static_cast<size_t>(n)];
+    }
+    EXPECT_EQ(std::count(seen.begin(), seen.end(), 0), 0) << "of " << LINES << " lines, " << changes << " changes";
+    EXPECT_GT(changes, 1);
+    // the file opened last holds what was logged after it, and nothing else
+    EXPECT_EQ(read_file(path), "last\n");
+    std::remove(path.c_str());
+}
+
+// patches/0100: the worker calls the host's hook on its own thread right before it ends -- after the last
+// entry it delivered, and before the pause that ends it returns -- so the JNI sink can detach the thread from
+// the JVM in ordinary code; a thread-local destructor runs under the loader lock on Windows (TODO WN7). A
+// flush pauses and resumes the worker, so it ends one worker; a removed hook is called no more.
+TEST(CommonLogCallback, TheWorkerExitHookRunsOnTheWorkerAfterItsLastEntryAndBeforeThePauseReturns) {
+    struct event_record {
+        std::mutex mtx;
+        std::vector<std::pair<std::string, std::thread::id>> events;
+        void add(std::string what) {
+            std::lock_guard<std::mutex> lk(mtx);
+            events.emplace_back(std::move(what), std::this_thread::get_id());
+        }
+        std::vector<std::pair<std::string, std::thread::id>> get() {
+            std::lock_guard<std::mutex> lk(mtx);
+            return events;
+        }
+    } rec;
+    common_log *log = common_log_init();
+    common_log_set_callback(
+        log, [](ggml_log_level, const char *text, void *ud) { static_cast<event_record *>(ud)->add(text); }, &rec);
+    common_log_set_worker_exit(log, [](void *ud) { static_cast<event_record *>(ud)->add("exit"); }, &rec);
+
+    common_log_add(log, GGML_LOG_LEVEL_INFO, "first\n");
+    common_log_flush(log);
+    std::vector<std::pair<std::string, std::thread::id>> got = rec.get();
+    ASSERT_EQ(got.size(), 2u);
+    EXPECT_EQ(got[0].first, "first\n");
+    EXPECT_EQ(got[1].first, "exit");
+    EXPECT_EQ(got[1].second, got[0].second) << "the hook ran on another thread than the worker";
+    EXPECT_NE(got[1].second, std::this_thread::get_id());
+
+    common_log_add(log, GGML_LOG_LEVEL_INFO, "second\n");
+    common_log_pause(log);
+    got = rec.get();
+    ASSERT_EQ(got.size(), 4u);
+    EXPECT_EQ(got[2].first, "second\n");
+    EXPECT_EQ(got[3].first, "exit");
+    EXPECT_EQ(got[3].second, got[2].second);
+
+    common_log_set_worker_exit(log, nullptr, nullptr);
+    common_log_resume(log);
+    common_log_add(log, GGML_LOG_LEVEL_INFO, "third\n");
+    common_log_pause(log);
+    got = rec.get();
+    ASSERT_EQ(got.size(), 5u);
+    EXPECT_EQ(got[4].first, "third\n");
+    common_log_set_callback(log, nullptr, nullptr);
     common_log_free(log);
 }

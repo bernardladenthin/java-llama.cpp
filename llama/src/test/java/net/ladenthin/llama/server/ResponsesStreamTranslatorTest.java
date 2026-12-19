@@ -107,6 +107,49 @@ public class ResponsesStreamTranslatorTest {
         assertThat(completed, containsString("\"type\":\"reasoning_text\",\"text\":\"6 times 7\""));
     }
 
+    /**
+     * A chat stream may bring its text before its thought (a preamble before an analysis channel): the
+     * message is then item 0 and the reasoning item 1, and the completed response lists them at those
+     * places -- it listed the reasoning first whatever its index, which a client that places the items by
+     * {@code output_index} and reconciles them with the completed response read swapped.
+     */
+    @Test
+    public void theCompletedResponseListsTheItemsByTheirOutputIndexWhenTheTextComesFirst() throws IOException {
+        ResponsesStreamTranslator translator = new ResponsesStreamTranslator("m", "resp_1");
+        List<JsonNode> events = events(translator.begin()
+                + translator.onChunk("{\"choices\":[{\"delta\":{\"content\":\"a\"}}]}")
+                + translator.onChunk("{\"choices\":[{\"delta\":{\"reasoning_content\":\"r\"}}]}")
+                + translator.onChunk("{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}")
+                + translator.end());
+
+        assertThat(
+                eventAt(events, "response.output_item.added", 0)
+                        .path("item")
+                        .path("type")
+                        .asText(),
+                is("message"));
+        assertThat(
+                eventAt(events, "response.output_item.added", 1)
+                        .path("item")
+                        .path("type")
+                        .asText(),
+                is("reasoning"));
+        JsonNode completed = events.get(events.size() - 1);
+        assertThat(completed.path("type").asText(), is("response.completed"));
+        JsonNode output = completed.path("response").path("output");
+        assertThat(output.size(), is(2));
+        assertThat(output.path(0).path("type").asText(), is("message"));
+        assertThat(output.path(1).path("type").asText(), is("reasoning"));
+        // and the done events come in the same order
+        List<String> done = new ArrayList<>();
+        for (JsonNode event : events) {
+            if (event.path("type").asText().equals("response.output_item.done")) {
+                done.add(event.path("item").path("type").asText());
+            }
+        }
+        assertThat(done, contains("message", "reasoning"));
+    }
+
     @Test
     public void reasoningTextAndToolCallGetConsecutiveOutputIndicesAndSequenceNumbers() throws IOException {
         // Responses clients key the items by output_index (the OpenAI SDK raises on a duplicate) and

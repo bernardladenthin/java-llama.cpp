@@ -351,4 +351,30 @@ public class ChatResponseParserTest {
             assertEquals(1, captor.getInfoLogs().size(), "exactly one timing line must be emitted");
         }
     }
+
+    /**
+     * The assistant's reasoning of a response is part of its message: a caller that appends the message
+     * to the history sends it back, and a template that renders the thought of an earlier turn (Qwen3
+     * after a tool call) renders the same prompt the model saw (TODO Jc4). Without reasoning the message
+     * carries none.
+     */
+    @Test
+    public void testParseResponse_keepsTheReasoningOfTheMessage() {
+        String json = "{\"id\":\"x\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
+                + "\"content\":\"\",\"reasoning_content\":\"I should look it up.\","
+                + "\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\","
+                + "\"function\":{\"name\":\"get\",\"arguments\":\"{}\"}}]},"
+                + "\"finish_reason\":\"tool_calls\"},"
+                + "{\"index\":1,\"message\":{\"role\":\"assistant\",\"content\":\"ok\",\"reasoning_content\":\"short\"}},"
+                + "{\"index\":2,\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}";
+        ChatResponse r = parser.parseResponse(json);
+        assertEquals(
+                "I should look it up.",
+                r.getChoices().get(0).getMessage().getReasoningContent().orElse(null));
+        assertEquals(1, r.getChoices().get(0).getMessage().getToolCalls().size());
+        assertEquals(
+                "short",
+                r.getChoices().get(1).getMessage().getReasoningContent().orElse(null));
+        assertFalse(r.getChoices().get(2).getMessage().getReasoningContent().isPresent());
+    }
 }

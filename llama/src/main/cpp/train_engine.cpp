@@ -8,9 +8,11 @@
 #include "ggml-opt.h"
 #include "gguf.h"
 #include "llama.h"
+#include "log.h"
 #include "gguf_file_check.hpp"
 #include "output_file.hpp"
 #include "rpc_support.hpp"
+#include "load_error_scope.hpp"
 #include "train_params.hpp"
 #include "jllama_api.h"
 #include "jni_utf8.hpp"
@@ -20,12 +22,15 @@
 #include <jni.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -92,6 +97,71 @@ struct result_deleter {
 using dataset_ptr = std::unique_ptr<std::remove_pointer_t<ggml_opt_dataset_t>, dataset_deleter>;
 using result_ptr = std::unique_ptr<std::remove_pointer_t<ggml_opt_result_t>, result_deleter>;
 
+// The configuration's values read as their types. nlohmann's value() converts silently -- an n_ctx of
+// 4294967552 wrapped to 256, 2.5 epochs were 2 and `true` 1, a double beyond a float's range was cast
+// (undefined) -- and refused a value of another type without naming its key. An absent key or null is the
+// default; an integer is a JSON integer in int's range, a float any JSON number a float holds.
+[[nodiscard]] const json *config_value(const json &j, const char *key) {
+    const auto it = j.find(key);
+    return it == j.end() || it->is_null() ? nullptr : &*it;
+}
+
+[[nodiscard]] int config_int(const json &j, const char *key, int fallback) {
+    const json *v = config_value(j, key);
+    if (v == nullptr) {
+        return fallback;
+    }
+    if (v->is_number_unsigned()) {
+        const auto n = v->get<std::uint64_t>();
+        if (n <= static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
+            return static_cast<int>(n);
+        }
+    } else if (v->is_number_integer()) {
+        const auto n = v->get<std::int64_t>();
+        if (n >= std::numeric_limits<int>::min() && n <= std::numeric_limits<int>::max()) {
+            return static_cast<int>(n);
+        }
+    }
+    throw std::invalid_argument(std::string(key) + " must be an integer in [" +
+                                std::to_string(std::numeric_limits<int>::min()) + ", " +
+                                std::to_string(std::numeric_limits<int>::max()) + "], was " + v->dump());
+}
+
+[[nodiscard]] float config_float(const json &j, const char *key, float fallback) {
+    const json *v = config_value(j, key);
+    if (v == nullptr) {
+        return fallback;
+    }
+    if (v->is_number()) {
+        const double d = v->get<double>();
+        if (std::isfinite(d) && std::fabs(d) <= static_cast<double>(std::numeric_limits<float>::max())) {
+            return static_cast<float>(d);
+        }
+    }
+    throw std::invalid_argument(std::string(key) + " must be a number a float holds, was " + v->dump());
+}
+
+[[nodiscard]] std::string config_string(const json &j, const char *key) {
+    const json *v = config_value(j, key);
+    if (v == nullptr) {
+        return std::string();
+    }
+    if (!v->is_string()) {
+        throw std::invalid_argument(std::string(key) + " must be a string, was " + v->dump());
+    }
+    return v->get<std::string>();
+}
+
+// The fewest windows of the dataset with which a validation split leaves one to train on, computed as
+// opt_epoch splits them (the count times 1 - val_split, cut to an integer).
+[[nodiscard]] int64_t windows_for_split(float val_split) {
+    int64_t windows = 1;
+    while (static_cast<int64_t>(windows * (1.0f - val_split)) < 1 && windows < (int64_t{1} << 40)) {
+        ++windows;
+    }
+    return windows;
+}
+
 } // namespace
 
 bool finetune(const finetune_config &cfg, std::string &err) {
@@ -112,6 +182,14 @@ bool finetune(const finetune_config &cfg, std::string &err) {
         return false;
     }
     common_params params = build_train_params(cfg, cfg.n_ctx > 0 ? 0 : gguf_context_length(cfg.model_path));
+    // n_ctx 0 is the model's trained context, and the whole context is one micro-batch (K and V are trained
+    // only then): a model trained on 32768 positions is one step of 32768 tokens, with memory in proportion
+    // to its square, where 6.0.0 trained in windows of 512. Said before anything is loaded (TODO DL8).
+    if (cfg.n_ctx <= 0 && params.n_ctx > AUTOMATIC_CONTEXT_WARNING_TOKENS) {
+        LOG_WRN("fine-tuning with n_ctx 0 trains in one step of %d tokens, the model's trained context: memory grows "
+                "with its square; a smaller n_ctx trains in windows of that many tokens\n",
+                params.n_ctx);
+    }
 
     // The corpus is either read from a file or supplied inline.
     if (!cfg.training_file.empty()) { // training_config_refusal: one of the two, not both
@@ -144,10 +222,6 @@ bool finetune(const finetune_config &cfg, std::string &err) {
     // gguf_write_to_file's bool): a run into a directory that does not exist reported success and left
     // no file. The output is tried after the inputs and before the training, which takes long, and
     // checked after the save.
-    if (cfg.output_path.empty()) {
-        err = "output_path is required";
-        return false;
-    }
     // the trained model written over the model it was trained from, or over the corpus, would destroy what
     // the run reads (the model is mapped: its truncation was a SIGBUS)
     if (jllama::same_file(cfg.output_path, cfg.model_path)) {
@@ -179,11 +253,19 @@ bool finetune(const finetune_config &cfg, std::string &err) {
     // training loads no multimodal projector, so the mmproj half of the answer does not apply.
     (void)jllama::rpc::exclude_stale_devices(params.devices);
 
-    common_init_result_ptr llama_init = common_init_from_params(params);
+    // the loader's reason follows the message (load_error_scope.hpp)
+    jllama::engine::keep_llama_log_errors();
+    common_init_result_ptr llama_init;
+    std::string load_reason;
+    {
+        jllama::engine::load_error_scope load_error;
+        llama_init = common_init_from_params(params);
+        load_reason = load_error.suffix();
+    }
     llama_model *model = llama_init->model();
     llama_context *ctx = llama_init->context();
     if (model == nullptr) {
-        err = "failed to load model for training: " + cfg.model_path;
+        err = "failed to load model for training: " + cfg.model_path + load_reason;
         return false;
     }
     if (ctx == nullptr) {
@@ -207,13 +289,19 @@ bool finetune(const finetune_config &cfg, std::string &err) {
     // shorter than one window wrapped to a huge count, and one shorter than a window and a stride gave
     // none -- ggml asserts on either, which ended the process (the JVM). The context is the padded one
     // llama.cpp made (a multiple of 256), not the n_ctx asked for.
+    // A validation split holds windows out, so the minimum also has as many windows as the split needs to
+    // leave one to train on (two under the default 0.05): naming the one window of a split of 0 named a
+    // corpus that was then refused again, for its split.
     const int64_t n_ctx = llama_n_ctx(ctx);
     const int64_t stride = std::max<int64_t>(1, n_ctx / 2);
-    const int64_t minimum = n_ctx + 1 + stride;
+    const int64_t windows = windows_for_split(params.val_split);
+    const int64_t minimum = n_ctx + 1 + windows * stride;
     if (static_cast<int64_t>(tokens.size()) < minimum) {
         err = "training corpus produced too few tokens: " + std::to_string(tokens.size()) + ", need at least " +
-              std::to_string(minimum) + " (one window of n_ctx + 1 = " + std::to_string(n_ctx + 1) +
-              " tokens and a stride of " + std::to_string(stride) + ")";
+              std::to_string(minimum) + " (windows of n_ctx + 1 = " + std::to_string(n_ctx + 1) +
+              " tokens, one every " + std::to_string(stride) + " tokens, and " + std::to_string(windows) +
+              (windows == 1 ? " window" : " windows") + " so that val_split " + number_text(params.val_split) +
+              " leaves one to train on)";
         return false;
     }
 
@@ -295,37 +383,44 @@ bool finetune(const finetune_config &cfg, std::string &err) {
     return true;
 }
 
-bool finetune_json(const std::string &config_json, std::string &err) {
+finetune_outcome finetune_json(const std::string &config_json, std::string &err) {
     finetune_config cfg;
     try {
         const json j = json::parse(config_json);
-        cfg.model_path = j.value(keys::MODEL_PATH, std::string());
-        cfg.training_text = j.value(keys::TRAINING_TEXT, std::string());
-        cfg.training_file = j.value(keys::TRAINING_FILE, std::string());
-        cfg.output_path = j.value(keys::OUTPUT_PATH, std::string());
-        cfg.epochs = j.value(keys::EPOCHS, 2);
-        cfg.learning_rate = j.value(keys::LEARNING_RATE, 1e-5f);
-        cfg.lr_min = j.value(keys::LR_MIN, -1.0f);
-        cfg.decay_epochs = j.value(keys::DECAY_EPOCHS, -1.0f);
-        cfg.weight_decay = j.value(keys::WEIGHT_DECAY, 0.0f);
-        cfg.optimizer = j.value(keys::OPTIMIZER, 0);
-        cfg.n_ctx = j.value(keys::N_CTX, 0);
-        cfg.n_gpu_layers = j.value(keys::N_GPU_LAYERS, -1);
-        cfg.val_split = j.value(keys::VAL_SPLIT, 0.05f);
-        cfg.n_batch = j.value(keys::N_BATCH, 0);
-        cfg.n_ubatch = j.value(keys::N_UBATCH, 0);
+        if (!j.is_object()) {
+            throw std::invalid_argument("the configuration must be a JSON object");
+        }
+        cfg.model_path = config_string(j, keys::MODEL_PATH);
+        cfg.training_text = config_string(j, keys::TRAINING_TEXT);
+        cfg.training_file = config_string(j, keys::TRAINING_FILE);
+        cfg.output_path = config_string(j, keys::OUTPUT_PATH);
+        cfg.epochs = config_int(j, keys::EPOCHS, 2);
+        cfg.learning_rate = config_float(j, keys::LEARNING_RATE, 1e-5f);
+        cfg.lr_min = config_float(j, keys::LR_MIN, -1.0f);
+        cfg.decay_epochs = config_float(j, keys::DECAY_EPOCHS, -1.0f);
+        cfg.weight_decay = config_float(j, keys::WEIGHT_DECAY, 0.0f);
+        cfg.optimizer = config_int(j, keys::OPTIMIZER, 0);
+        cfg.n_ctx = config_int(j, keys::N_CTX, 0);
+        cfg.n_gpu_layers = config_int(j, keys::N_GPU_LAYERS, -1);
+        cfg.val_split = config_float(j, keys::VAL_SPLIT, 0.05f);
+        cfg.n_batch = config_int(j, keys::N_BATCH, 0);
+        cfg.n_ubatch = config_int(j, keys::N_UBATCH, 0);
     } catch (const std::exception &e) {
         err = std::string("invalid training config: ") + e.what();
-        return false;
+        return finetune_outcome::refused;
+    }
+    if (std::string refusal = training_config_refusal(cfg); !refusal.empty()) {
+        err = std::move(refusal);
+        return finetune_outcome::refused;
     }
     try {
-        return finetune(cfg, err);
+        return finetune(cfg, err) ? finetune_outcome::done : finetune_outcome::failed;
     } catch (const std::exception &e) {
         err = e.what();
     } catch (...) {
         err = "unknown C++ exception during fine-tuning";
     }
-    return false;
+    return finetune_outcome::failed;
 }
 
 } // namespace jllama_train

@@ -287,4 +287,23 @@ public class NativeServerLifecycleTest {
         assertThat(rendered, containsString("m.gguf"));
         assertThat(rendered, containsString("9931"));
     }
+
+    @Test
+    public void onAndroidStartRefusesTheServerByName() {
+        // TODO A11: the native server is not compiled into the Android library (the upstream server
+        // spawns processes), and a start there failed with a raw UnsatisfiedLinkError, or a loader error,
+        // that did not say why. It is refused by name before the library is touched.
+        final String previous = System.getProperty("java.runtime.name");
+        System.setProperty("java.runtime.name", "Android Runtime");
+        try {
+            LlamaException e = assertThrows(LlamaException.class, () -> new NativeServer("-m", "model.gguf").start());
+            assertThat(e.getMessage(), containsString("Android"));
+        } finally {
+            if (previous == null) {
+                System.clearProperty("java.runtime.name");
+            } else {
+                System.setProperty("java.runtime.name", previous);
+            }
+        }
+    }
 }

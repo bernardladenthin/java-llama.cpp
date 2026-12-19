@@ -6,7 +6,6 @@ package net.ladenthin.llama.ffm;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -173,6 +172,7 @@ class FfmVideoDecoderIntegrationTest {
         int opened = OPENED.get();
         int read = READ.get();
         int closed = CLOSED.get();
+        THREADS.clear();
         int textOnly = promptTokens(null);
         // eight frames at four per second, the rate the model samples at: every frame is read
         int withVideo = promptTokens(fakeVideo(8, 4));
@@ -180,8 +180,9 @@ class FfmVideoDecoderIntegrationTest {
         assertEquals(read + 8, READ.get());
         assertEquals(closed + 1, CLOSED.get());
         assertThat(withVideo, greaterThanOrEqualTo(textOnly + 8));
-        // the decoder runs on a thread of the library, not on this one
-        assertFalse(THREADS.contains(Thread.currentThread().getName()), THREADS.toString());
+        // the decoder runs on the thread that made the request, as llama-server's routes read media
+        // (patches/0094; it ran on a thread of the library before)
+        assertEquals(Set.of(Thread.currentThread().getName()), THREADS);
     }
 
     @Test

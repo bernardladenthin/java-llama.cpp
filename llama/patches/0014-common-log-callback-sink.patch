@@ -21,6 +21,9 @@ new tag. On upstream without this patch the grep returns nothing (common/log.h n
 common_log_default_callback, which a plain `grep callback` finds either way); a hit is upstream's
 own sink -- port setLogger to it and drop the patch.
 
+Later patches change the functions this one adds or touches: 0027 and 0081 set_file(), 0040 and 0081
+set_callback(); refresh them together.
+
 diff --git a/common/log.cpp b/common/log.cpp
 index 25f12684e..1e0b89f1e 100644
 --- a/common/log.cpp

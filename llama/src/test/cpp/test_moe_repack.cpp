@@ -44,6 +44,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -90,6 +91,7 @@ struct Routing {
     const char *name;
     int n_used;
     std::vector<std::vector<int32_t>> ids;
+    int64_t k = K; // the row length of the weights
 };
 
 // 20 tokens, 2 experts each: e3 gets 17 tokens, e5 15, e2 4, e1 3, e0 1, e4 none
@@ -108,6 +110,19 @@ Routing spread(bool with_empty_slot) {
 
 Routing single_token() { return Routing{"single_token", 4, {{5, 0, 3, 2}}}; }
 
+// 40 tokens, 2 slots, rows of three super-blocks (TODO G4): e0 gets exactly 16 rows (one full gemm group),
+// e1 20 (a full group and a group of four), e2 36 (two full groups and a group of four), e3 8 (two groups of
+// four). spread() gives no expert more than 17 rows, and K = 256 is a single Q4_K/Q8_K super-block.
+Routing large_groups() {
+    Routing r{"large_groups", 2, {}, 3 * K};
+    for (int t = 0; t < 40; ++t) {
+        const int32_t first = t < 16 ? 0 : t < 36 ? 1 : 3;
+        const int32_t second = t < 36 ? 2 : 3;
+        r.ids.push_back({first, second});
+    }
+    return r;
+}
+
 // 10 tokens, 3 slots, an expert named twice or three times by one token: e3 gets 12 rows from 6 tokens
 // (three gemm groups of four, each token in it twice), e0 6, e1 3 rows from a single token, e2 6 from 3
 // tokens, e5 3
@@ -125,16 +140,35 @@ Routing duplicates() {
     return r;
 }
 
+// 10 tokens, 3 slots, more rows for one expert than there are tokens: e3 gets 12 rows from 6 tokens next to
+// e4's 6, and e5, the last expert, 12 rows from 4 tokens. The repack path kept ne12 rows (one per token) per
+// expert in its row map, so e3's rows past the tenth landed on e4's and e5's past the end of the map -- where
+// 0022 keeps its state word, and upstream's buffer ends (TODO G1). duplicates() never gives an expert more
+// rows than tokens next to one that has rows, which is why it passed.
+Routing duplicates_beyond_one_row_per_token() {
+    Routing r{"duplicates_beyond_one_row_per_token", 3, {}};
+    for (int t = 0; t < 10; ++t) {
+        r.ids.push_back(t < 6 ? std::vector<int32_t>{3, 3, 4} : std::vector<int32_t>{5, 5, 5});
+    }
+    return r;
+}
+
 struct Case {
     ggml_type type;
     Routing routing;
     bool row_per_slot; // src1 has one row per slot (down projection) instead of one per token
 };
 
-std::string case_name(const testing::TestParamInfo<Case> &info) {
-    return std::string(ggml_type_name(info.param.type)) + "_" + info.param.routing.name +
-           (info.param.row_per_slot ? "_row_per_slot" : "_row_per_token");
+std::string case_label(const Case &c) {
+    return std::string(ggml_type_name(c.type)) + "_" + c.routing.name +
+           (c.row_per_slot ? "_row_per_slot" : "_row_per_token");
 }
+
+std::string case_name(const testing::TestParamInfo<Case> &info) { return case_label(info.param); }
+
+// gtest prints a parameter it has no printer for byte by byte, the struct's padding included, which valgrind
+// reports as a read of uninitialised memory
+void PrintTo(const Case &c, std::ostream *os) { *os << case_label(c); }
 
 class MoeRepack : public testing::TestWithParam<Case> {
   protected:
@@ -149,9 +183,12 @@ class MoeRepack : public testing::TestWithParam<Case> {
 std::vector<float> run(ggml_tensor *w, const std::vector<float> &x_data, const Routing &routing, int64_t ne11,
                        int n_threads) {
     const int64_t n_tokens = (int64_t)routing.ids.size();
-    ggml_init_params ip = {64u * 1024 * 1024, nullptr, false};
+    // a context over memory filled with NaN: an output row no kernel writes shows as NaN, where the zeroed
+    // pages of a fresh context would pass for the zero a slot of -1 must have
+    std::vector<float> arena(64u * 1024 * 1024 / sizeof(float), std::numeric_limits<float>::quiet_NaN());
+    ggml_init_params ip = {arena.size() * sizeof(float), arena.data(), false};
     ggml_context *ctx = ggml_init(ip);
-    ggml_tensor *x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, ne11, n_tokens);
+    ggml_tensor *x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, w->ne[0], ne11, n_tokens);
     std::memcpy(x->data, x_data.data(), ggml_nbytes(x));
     ggml_tensor *ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, routing.n_used, n_tokens);
     for (int64_t t = 0; t < n_tokens; ++t) {
@@ -178,23 +215,24 @@ TEST_P(MoeRepack, BothPathsComputeWhatTheGenericPathComputes) {
     // random weights, quantized to the type, the same bytes in both buffers
     std::mt19937 rng(22);
     std::normal_distribution<float> dist(0.0f, 1.0f);
-    std::vector<float> w_f32(K * N * N_EXPERT);
+    const int64_t k = c.routing.k;
+    std::vector<float> w_f32(k * N * N_EXPERT);
     for (float &v : w_f32) {
         v = 0.1f * dist(rng);
     }
-    std::vector<uint8_t> w_q(ggml_row_size(c.type, K) * N * N_EXPERT);
-    ggml_quantize_chunk(c.type, w_f32.data(), w_q.data(), 0, N * N_EXPERT, K, nullptr);
+    std::vector<uint8_t> w_q(ggml_row_size(c.type, k) * N * N_EXPERT);
+    ggml_quantize_chunk(c.type, w_f32.data(), w_q.data(), 0, N * N_EXPERT, k, nullptr);
 
     // the reference: the weights in plain memory, ggml's generic MUL_MAT_ID
     ggml_init_params plain_ip = {w_q.size() + 4096, nullptr, false};
     ggml_context *plain_ctx = ggml_init(plain_ip);
-    ggml_tensor *w_plain = ggml_new_tensor_3d(plain_ctx, c.type, K, N, N_EXPERT);
+    ggml_tensor *w_plain = ggml_new_tensor_3d(plain_ctx, c.type, k, N, N_EXPERT);
     std::memcpy(w_plain->data, w_q.data(), w_q.size());
 
     // the subject: the same weights repacked
     ggml_init_params repack_ip = {ggml_tensor_overhead() * 2, nullptr, true};
     ggml_context *repack_ctx = ggml_init(repack_ip);
-    ggml_tensor *w_repack = ggml_new_tensor_3d(repack_ctx, c.type, K, N, N_EXPERT);
+    ggml_tensor *w_repack = ggml_new_tensor_3d(repack_ctx, c.type, k, N, N_EXPERT);
     ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors_from_buft(repack_ctx, repack);
     ASSERT_NE(buffer, nullptr);
     if (w_repack->extra == nullptr) {
@@ -206,7 +244,7 @@ TEST_P(MoeRepack, BothPathsComputeWhatTheGenericPathComputes) {
     ggml_backend_tensor_set(w_repack, w_q.data(), 0, w_q.size());
 
     const int64_t ne11 = c.row_per_slot ? c.routing.n_used : 1;
-    std::vector<float> x(K * ne11 * c.routing.ids.size());
+    std::vector<float> x(k * ne11 * c.routing.ids.size());
     for (float &v : x) {
         v = dist(rng);
     }
@@ -277,7 +315,8 @@ std::vector<Case> cases() {
     std::vector<Case> out;
     for (ggml_type type : {GGML_TYPE_MXFP4, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0,
                            GGML_TYPE_Q2_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
-        for (const Routing &routing : {spread(false), spread(true), single_token(), duplicates()}) {
+        for (const Routing &routing : {spread(false), spread(true), single_token(), duplicates(),
+                                       duplicates_beyond_one_row_per_token(), large_groups()}) {
             for (bool row_per_slot : {false, true}) {
                 out.push_back({type, routing, row_per_slot});
             }

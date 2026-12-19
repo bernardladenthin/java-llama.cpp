@@ -11,7 +11,6 @@ import static org.junit.jupiter.api.Assertions.fail;
 
 import java.io.File;
 import java.io.IOException;
-import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -71,9 +70,8 @@ public class RouterModeIntegrationTest extends OpenAiServerTestSupport {
         File reasoningModel = new File(TestConstants.REASONING_MODEL_PATH);
         Assumptions.assumeTrue(reasoningModel.exists(), "Reasoning model not found, skipping router test");
         String classpath = workerClasspath();
-        Assumptions.assumeTrue(
-                !classpath.isEmpty() && !classpath.matches(".*\\s.*"),
-                "Classpath contains whitespace; worker command cannot carry it");
+        // a classpath with spaces is one argument of the worker command (TODO N8), so only an empty one skips
+        Assumptions.assumeTrue(!classpath.isEmpty(), "No classpath for the worker JVM");
 
         // The models dir must contain ONLY the model under test (the CI models/ dir also holds
         // mmproj/vocoder files the router would list); a symlink avoids copying ~400 MB.
@@ -88,13 +86,12 @@ public class RouterModeIntegrationTest extends OpenAiServerTestSupport {
         workerCommandSet = true;
 
         int gpuLayers = Integer.getInteger(TestConstants.PROP_TEST_NGL, TestConstants.DEFAULT_TEST_NGL);
-        port = findFreePort();
         // The router forwards its own base arguments (context size, GPU layers) to each worker.
         server = new NativeServer(
                         "--host",
                         "127.0.0.1",
                         "--port",
-                        Integer.toString(port),
+                        "0",
                         "--models-dir",
                         modelsDir.toString(),
                         "--models-max",
@@ -104,6 +101,7 @@ public class RouterModeIntegrationTest extends OpenAiServerTestSupport {
                         "-ngl",
                         Integer.toString(gpuLayers))
                 .start();
+        port = BoundPort.of(server);
         awaitHttp("/health", 30_000L);
 
         // Model discovery + load + readiness go through the typed RouterClient, so this
@@ -156,12 +154,6 @@ public class RouterModeIntegrationTest extends OpenAiServerTestSupport {
             return inherited;
         }
         return mainClasses + File.pathSeparator + inherited;
-    }
-
-    static int findFreePort() throws IOException {
-        try (ServerSocket socket = new ServerSocket(0)) {
-            return socket.getLocalPort();
-        }
     }
 
     private static void awaitHttp(String path, long timeoutMillis) throws Exception {

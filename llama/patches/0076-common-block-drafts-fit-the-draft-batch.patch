@@ -1,0 +1,202 @@
+common : block drafts fit the draft batch
+
+DFlash, DFlash2, DSpark and LiliCorr put one block per drafting sequence into one decode of the draft
+context: the drafter's length + 1 tokens each (LiliCorr: its trained block), whatever the sequence's own
+limit (common_speculative_draft_params::n_max, which the server lowers to each slot's share of its batch,
+patches/0033) or the room of the draft batch, llama_n_batch(ctx_dft). The limit is applied to the result
+afterwards, and the blocks overflowed the batch first: -np 2 -b 5 -ub 5 with two requests ended the
+process ("failed to add token", common_batch::get_sub_batch). Without causal attention a decode takes one
+ubatch, and more was refused by llama_decode (since b12982), which dropped every sequence's draft.
+
+Each block is cut to its sequence's limit and to the room of one decode -- the draft batch, and without
+causal attention its ubatch --, a block that does not fit next to the ones before it waits for the next
+round, and the sequence that goes first rotates, so that each drafts in turn. LiliCorr's scorer reads a
+whole block, which is never cut, only deferred.
+
+The guards are in src/test/cpp/test_c_api.cpp: CApiInkling2.TwoSlotsDraftingBlocksIntoASmallBatchAnswerAsEachAlone
+(two slots drafting with the generated Inkling 2 DSpark and DFlash2 drafts on -np 2 -b 5 -ub 5 answer what
+the target answers alone, and the drafts run; an abort without the patch) and
+CApiInkling2.ADraftWhoseUbatchIsSmallerThanABlockDraftsWhatFits (--spec-draft-n-ubatch 2 drafts; nothing
+without the patch, every decode refused).
+
+Drop-check on every bump: read the draft() methods of the DFlash family in common/speculative.cpp --
+once a block honours dp.n_max and the room of the draft batch, drop the patch.
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1144,6 +1144,35 @@
+     // called after the injection of a chunk, while h_nextn still holds the context features of batch_inject
+     virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/) {}
+ 
++    // the blocks of all drafting sequences share one decode of the draft context, which takes llama_n_batch
++    // tokens, and without causal attention one ubatch (llama_decode refuses more): a block is cut to that
++    // room and to its sequence's own limit, and a block that does not fit next to the others waits; the
++    // sequence that goes first rotates, so that each sequence drafts in turn (jllama patch 0076)
++    llama_seq_id first_seq = 0;
++
++    int32_t block_room() const {
++        auto * ctx_dft = this->params.ctx_dft;
++        const int32_t n_batch = (int32_t) llama_n_batch(ctx_dft);
++        return causal_attn ? n_batch : std::min(n_batch, (int32_t) llama_n_ubatch(ctx_dft));
++    }
++
++    // the draft length of a block that holds n_extra tokens besides its draft
++    int32_t block_draft_len(const common_speculative_draft_params & dp, int32_t n_extra) const {
++        int32_t n = this->params.n_max;
++        if (dp.n_max >= 0) {
++            n = std::min(n, dp.n_max);
++        }
++        return std::min(n, block_room() - n_extra);
++    }
++
++    llama_seq_id seq_in_turn(uint32_t k) const {
++        return (llama_seq_id) (((uint32_t) first_seq + k) % n_seq);
++    }
++
++    void next_turn() {
++        first_seq = (llama_seq_id) (((uint32_t) first_seq + 1) % n_seq);
++    }
++
+ public:
+     ~common_speculative_impl_draft_dflash() override {
+         auto * ctx_dft = this->params.ctx_dft;
+@@ -1293,24 +1322,31 @@
+         std::vector<int32_t> i_block_beg(n_seq, -1);
+         std::vector<int32_t> n_block    (n_seq,  0);
+ 
+-        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++        const int32_t room = block_room();
++        for (uint32_t k = 0; k < n_seq; ++k) {
++            const llama_seq_id seq_id = seq_in_turn(k);
+             auto & dp = dparams[seq_id];
+             if (!dp.drafting) {
+                 continue;
+             }
+ 
++            const int32_t n_draft = block_draft_len(dp, 1);
++            const int32_t n_block_tokens = n_draft + 1;
++            if (n_draft <= 0 || batch.size() + n_block_tokens > room) {
++                continue;
++            }
++
+             common_sampler_reset(smpls[seq_id].get());
+ 
+             const int32_t n = (int32_t) dp.pos0;
+ 
+-            const int32_t n_draft = params.n_max;
+-            const int32_t n_block_tokens = n_draft + 1;
+             i_block_beg[seq_id] = batch.size();
+             n_block    [seq_id] = n_block_tokens;
+             for (int32_t i = 0; i < n_block_tokens; ++i) {
+                 batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, true);
+             }
+         }
++        next_turn();
+ 
+         if (batch.size() == 0) {
+             return;
+@@ -1488,12 +1524,20 @@
+ 
+         block_state.clear();
+ 
+-        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++        const int32_t room = block_room();
++        for (uint32_t k = 0; k < n_seq; ++k) {
++            const llama_seq_id seq_id = seq_in_turn(k);
+             auto & dp = dparams[seq_id];
+             if (!dp.drafting) {
+                 continue;
+             }
+ 
++            const int32_t n_draft = block_draft_len(dp, sample_from_anchor ? 0 : 1);
++            const int32_t n_block_tokens = n_draft + (sample_from_anchor ? 0 : 1);
++            if (n_draft <= 0 || batch.size() + n_block_tokens > room) {
++                continue;
++            }
++
+             // the Markov head reads the context state of the token before the block, no draft without it
+             const float * state = has_markov_context ? get_context_state(seq_id, dp.pos0 - 1) : nullptr;
+             if (has_markov_context && !state) {
+@@ -1512,9 +1556,6 @@
+ 
+             const int32_t n = (int32_t) dp.pos0;
+ 
+-            const int32_t n_draft = params.n_max;
+-            const int32_t n_block_tokens = n_draft + (sample_from_anchor ? 0 : 1);
+-
+             // all blocks share one decode: a block that does not fit in the draft context fails every sequence's draft
+             if ((uint64_t) dp.pos0 + n_block_tokens > llama_n_ctx_seq(ctx_dft)) {
+                 continue;
+@@ -1543,6 +1584,7 @@
+                 }
+             }
+         }
++        next_turn();
+ 
+         if (batch.size() == 0) {
+             return;
+@@ -1670,24 +1712,31 @@
+         std::vector<int32_t> i_block_beg(n_seq, -1);
+         std::vector<int32_t> n_block    (n_seq,  0);
+ 
+-        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++        const int32_t room = block_room();
++        for (uint32_t k = 0; k < n_seq; ++k) {
++            const llama_seq_id seq_id = seq_in_turn(k);
+             auto & dp = dparams[seq_id];
+             if (!dp.drafting) {
+                 continue;
+             }
+ 
++            const int32_t n_draft = block_draft_len(dp, 1);
++            const int32_t n_block_tokens = n_draft + 1;
++            if (n_draft <= 0 || batch.size() + n_block_tokens > room) {
++                continue;
++            }
++
+             common_sampler_reset(smpls[seq_id].get());
+ 
+             const int32_t n = (int32_t) dp.pos0;
+ 
+-            const int32_t n_draft = params.n_max;
+-            const int32_t n_block_tokens = n_draft + 1;
+             i_block_beg[seq_id] = batch.size();
+             n_block    [seq_id] = n_block_tokens;
+             for (int32_t i = 0; i < n_block_tokens; ++i) {
+                 batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, false);
+             }
+         }
++        next_turn();
+ 
+         if (batch.size() == 0) {
+             return;
+@@ -1849,12 +1898,19 @@
+         // record where each block starts, all blocks have the same size
+         std::vector<int32_t> i_block_beg(n_seq, -1);
+ 
+-        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++        const int32_t room = block_room();
++        for (uint32_t k = 0; k < n_seq; ++k) {
++            const llama_seq_id seq_id = seq_in_turn(k);
+             auto & dp = dparams[seq_id];
+             if (!dp.drafting) {
+                 continue;
+             }
+ 
++            // the scorer reads a full block: one that does not fit waits
++            if (batch.size() + block_size > room) {
++                continue;
++            }
++
+             common_sampler_reset(smpls[seq_id].get());
+ 
+             const int32_t n = (int32_t) dp.pos0;
+@@ -1869,6 +1925,7 @@
+                 batch.set_embd_state(idx, { lilicorr_embd.data() + slot * (size_t) n_embd_dec, 1, (size_t) n_embd_dec });
+             }
+         }
++        next_turn();
+ 
+         if (batch.size() == 0) {
+             return;

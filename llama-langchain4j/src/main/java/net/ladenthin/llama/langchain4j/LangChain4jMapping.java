@@ -15,12 +15,13 @@ import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.data.message.Content;
 import dev.langchain4j.data.message.ContentType;
 import dev.langchain4j.data.message.ImageContent;
-import dev.langchain4j.data.message.VideoContent;
-import dev.langchain4j.data.video.Video;
 import dev.langchain4j.data.message.SystemMessage;
 import dev.langchain4j.data.message.TextContent;
 import dev.langchain4j.data.message.ToolExecutionResultMessage;
 import dev.langchain4j.data.message.UserMessage;
+import dev.langchain4j.data.message.VideoContent;
+import dev.langchain4j.data.video.Video;
+import dev.langchain4j.model.chat.Capability;
 import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.request.ResponseFormat;
 import dev.langchain4j.model.chat.request.ResponseFormatType;
@@ -31,8 +32,11 @@ import dev.langchain4j.model.output.TokenUsage;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collections;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.StringJoiner;
 import net.ladenthin.llama.json.RerankResponseParser;
 import net.ladenthin.llama.parameters.InferenceParameters;
@@ -48,6 +52,11 @@ import net.ladenthin.llama.value.ToolDefinition;
  * live-model calls; this class only reshapes their inputs and outputs.
  */
 final class LangChain4jMapping {
+
+    /** What both adapters support: a JSON schema as the response format (llama.cpp's {@code json_schema}). */
+    static final Set<Capability> SUPPORTED_CAPABILITIES =
+            Collections.unmodifiableSet(EnumSet.of(Capability.RESPONSE_FORMAT_JSON_SCHEMA));
+
 
     /**
      * Parameter schema used when a {@link ToolSpecification} declares no parameters: a
@@ -272,8 +281,7 @@ final class LangChain4jMapping {
             case AI:
                 return toJllamaAssistantMessage((AiMessage) message);
             case TOOL_EXECUTION_RESULT:
-                ToolExecutionResultMessage tool = (ToolExecutionResultMessage) message;
-                return net.ladenthin.llama.value.ChatMessage.toolResult(tool.id(), tool.text());
+                return toJllamaToolResult((ToolExecutionResultMessage) message);
             default:
                 // CUSTOM and any future type: no faithful chat-role mapping exists.
                 throw new IllegalArgumentException("Unsupported message type: " + message.type());
@@ -283,7 +291,9 @@ final class LangChain4jMapping {
     private static net.ladenthin.llama.value.ChatMessage toJllamaAssistantMessage(AiMessage message) {
         String text = message.text();
         if (!message.hasToolExecutionRequests()) {
-            return new net.ladenthin.llama.value.ChatMessage("assistant", text == null ? "" : text);
+            // the thought goes back with the turn (reasoning_content), which a template may render
+            return new net.ladenthin.llama.value.ChatMessage("assistant", text == null ? "" : text)
+                    .withReasoningContent(message.thinking());
         }
         List<ToolCall> calls = new ArrayList<>(message.toolExecutionRequests().size());
         for (ToolExecutionRequest request : message.toolExecutionRequests()) {
@@ -292,10 +302,33 @@ final class LangChain4jMapping {
                     request.name(),
                     request.arguments() == null ? "{}" : request.arguments()));
         }
-        return net.ladenthin.llama.value.ChatMessage.assistantToolCalls(text == null ? "" : text, calls);
+        return net.ladenthin.llama.value.ChatMessage.assistantToolCalls(text == null ? "" : text, calls)
+                .withReasoningContent(message.thinking());
     }
 
+    /**
+     * A tool result: one text as the plain tool message, anything else (an image a tool returns, its
+     * text in several parts) as content parts -- {@code text()} throws for those.
+     */
+    private static net.ladenthin.llama.value.ChatMessage toJllamaToolResult(ToolExecutionResultMessage tool) {
+        if (tool.hasSingleText()) {
+            return net.ladenthin.llama.value.ChatMessage.toolResult(tool.id(), tool.text())
+                    .withName(tool.toolName());
+        }
+        List<ContentPart> parts = new ArrayList<>(tool.contents().size());
+        for (Content content : tool.contents()) {
+            parts.add(toContentPart(content));
+        }
+        return net.ladenthin.llama.value.ChatMessage.toolResult(tool.id(), parts.toArray(new ContentPart[0]))
+                .withName(tool.toolName());
+    }
+
+    /** A user turn, with its speaker's name ({@code UserMessage.name()}) when it has one. */
     private static net.ladenthin.llama.value.ChatMessage toJllamaUserMessage(UserMessage message) {
+        return toJllamaUserContent(message).withName(message.name());
+    }
+
+    private static net.ladenthin.llama.value.ChatMessage toJllamaUserContent(UserMessage message) {
         if (message.hasSingleText()) {
             return new net.ladenthin.llama.value.ChatMessage("user", message.singleText());
         }

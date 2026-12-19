@@ -12,11 +12,17 @@ wake from the idle sleep, text to speech, the trainer.
 The scopes share one logger now, installed by the first and removed by the last under a mutex, and
 each thread demotes only its own lines, by the level of its innermost scope (a thread_local). A line
 of another thread passes unchanged, where it was demoted by whichever scope was installed. Found by the
-test-gap review of 2026-11-19.
+test-gap review of 2026-11-19. The last scope puts back the logger the first one started from only while
+its own is still installed: a logger set in between (a host's, on another thread) stays, where it was
+replaced by the one before it -- llama's own stderr logger, in a process that set its logger while a
+model loaded, until the next load (TODO Lg9; the rest of that fit's lines are not demoted).
+The shared state is never destroyed: as a static object it was destroyed at exit while another thread
+could still log through the shared logger (a nit of the review of 2026-12-06, no test: an exit race).
 
 The guard is CApiConcurrency.TwoModelsLoadedAtOnceOnTwoThreadsAnswerAsEachAlone in
 src/test/cpp/test_c_api.cpp (two loads at once on two threads, each model answering what it answers
-alone; a crash of the test process without the patch).
+alone; a crash of the test process without the patch) and CApiLogCallback.ALoggerSetDuringAFitIsTheLoggerAfterIt
+(a logger set from a line of the fit is the logger after it).
 
 Drop-check on every bump: read common_fit_log_scope in common/fit.cpp -- once it no longer installs a
 logger whose user data is the scope, or serialises the scopes itself, drop the patch.
@@ -32,7 +38,7 @@ diff --git a/common/fit.cpp b/common/fit.cpp
  #include <set>
  #include <string>
  #include <vector>
-@@ -30,31 +31,73 @@
+@@ -30,31 +31,81 @@
  };
  
  // RAII: send llama logs below min_level to the debug log
@@ -67,7 +73,14 @@ diff --git a/common/fit.cpp b/common/fit.cpp
 +        t_min_level = prev_level;
 +        t_depth     = prev_depth;
 +        if (--state().active == 0) {
-+            llama_log_set(state().callback, state().user_data);
++            // a logger set while a scope was open (another thread's host) stays: putting back the one the
++            // first scope started from would replace it
++            ggml_log_callback current = nullptr;
++            void *            current_user_data = nullptr;
++            llama_log_get(&current, &current_user_data);
++            if (current == forward) {
++                llama_log_set(state().callback, state().user_data);
++            }
 +        }
      }
  
@@ -84,8 +97,9 @@ diff --git a/common/fit.cpp b/common/fit.cpp
 +    };
 +
 +    static shared_state & state() {
-+        static shared_state s;
-+        return s;
++        // never destroyed: another thread may still log through forward() while the process exits
++        static shared_state * s = new shared_state();
++        return *s;
 +    }
 +
 +    static void forward(ggml_log_level level, const char * text, void * /*user_data*/) {

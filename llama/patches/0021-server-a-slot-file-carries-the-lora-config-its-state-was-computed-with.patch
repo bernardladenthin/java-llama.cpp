@@ -11,14 +11,21 @@ restored state kept that slot's label.
 
 The patch appends the config to the slot file, after the checkpoints and the draft state, as a
 section of its own ("SLRA", version 1: per adapter its path and its scale), and a restore labels the
-state with it on the adapters loaded at that time, matched by path; an adapter the section does not
-name has scale 0. A state computed under no adapters writes no section, and a file without one --
+state with it on the adapters loaded at that time, matched by path -- as written, or as another
+spelling of the same path (relative against absolute, a "." component), compared as strings without
+asking the file system, since the path read comes from the file the request names (until 2026-12-08
+only as written, so an adapter loaded as dir/./a.gguf was another adapter to a file saved with dir/a.gguf);
+an adapter the section does not name has scale 0. A state computed under no adapters writes no section, and a file without one --
 upstream's format, or one saved by a server without adapters -- counts as computed under none, which
-is what upstream assumes for a never-used slot: the first task with adapters clears it. A section
+is what upstream assumes for a never-used slot: the first task with adapters clears it. It is labelled
+with the loaded adapters at scale 0, as a section of none would be: a server whose adapters are all at
+scale 0 computes under none too and keeps the state (labelled with no adapters at all, the next task
+compared one adapter with none and cleared it -- TODO L2). A section
 that cannot be read, data after the state that no section reads (a checkpoint or draft section that
 could not be read -- cut, or of another version -- behind which the config may lie), or a section
 that names an adapter at a scale other than 0 which this server has not loaded, refuses the restore
-(invalid request) and leaves the slot empty: no task of this server computes under that config, and
+(invalid request, naming the adapter by its file name -- printable, at most 80 bytes: the path is the
+file's, and the request names the file) and leaves the slot empty: no task of this server computes under that config, and
 "none" for an unknown config would reuse a state computed with adapters on a server without any.
 Upstream's reader ignores what follows its sections, so upstream reads these files as before. Not
 reset by a refused restore: the speculative state a draft section set, as upstream's SLOT_ERASE
@@ -40,8 +47,9 @@ The guard is src/test/cpp/test_lora_cache.cpp: its LoraCacheFreshSlot fixture re
 saved state into the never-used slot 1, which must reuse it; restores a state saved under other
 scales, which may not be reused, and a copy of a file under another name, which may; and refuses a
 truncated section. LoraCacheFiles restores a file into a model loaded again, which must reuse it,
-refuses it in a model without the adapter, restores a file saved without adapters, which the first
-task clears, and refuses a file whose draft section was cut (the section behind it lost);
+refuses it in a model without the adapter, keeps a state saved with the adapter under another spelling
+of its path, restores a file saved without adapters, which the first task clears, keeps such a file on a server whose adapter is at scale 0, and refuses a file whose
+draft section was cut (the section behind it lost);
 LoraCacheSleep restores a state after the model slept, which must be reused. The other cases hold
 upstream's half.
 
@@ -53,7 +61,7 @@ written by this patch is still read by upstream (it ignores the trailing section
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -2963,6 +2963,103 @@ private:
+@@ -2963,6 +2963,144 @@ private:
          return n_read;
      }
  
@@ -94,6 +102,37 @@ diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
 +        return true;
 +    }
 +
++    // an adapter path read from a slot file, for an error message: the request names the file, so the
++    // path is the file's -- its file name only, control characters replaced, at most 80 bytes (cut at a
++    // character)
++    static std::string shown_adapter(const std::string & path) {
++        const size_t slash = path.find_last_of("/\\");
++        std::string shown;
++        for (const unsigned char c : slash == std::string::npos ? path : path.substr(slash + 1)) {
++            shown += c < 0x20 || c == 0x7f ? '?' : (char) c;
++        }
++        if (shown.size() > 80) {
++            size_t cut = 80;
++            while (cut > 0 && ((unsigned char) shown[cut] & 0xC0) == 0x80) {
++                --cut;
++            }
++            shown = shown.substr(0, cut) + "...";
++        }
++        return shown;
++    }
++
++    // whether two adapter paths are one path: another spelling (relative against absolute, a "." or ".."
++    // component, other separators) of the path the server was given is the same adapter. Compared as
++    // strings, without asking the file system: the path read comes from the file, which the request
++    // names (a symbolic link to the adapter stays another adapter)
++    static bool same_adapter_path(const std::string & a, const std::string & b) {
++        std::error_code ec_a;
++        std::error_code ec_b;
++        const std::filesystem::path pa = std::filesystem::absolute(std::filesystem::u8path(a), ec_a);
++        const std::filesystem::path pb = std::filesystem::absolute(std::filesystem::u8path(b), ec_b);
++        return !ec_a && !ec_b && pa.lexically_normal() == pb.lexically_normal();
++    }
++
 +    // sets the restored state's config on the adapters loaded now, by path (a wake from the idle sleep
 +    // loads them again, under new pointers; an adapter the file does not name has scale 0) and returns
 +    // the bytes consumed. A file without the section counts as computed under no adapters, as upstream
@@ -101,7 +140,14 @@ diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
 +    // the other sections, or names an adapter at a scale other than 0 that this server has not loaded:
 +    // no task here computes under that config.
 +    size_t load_slot_lora(const std::string & filepath, size_t offset, server_slot & slot) const {
-+        slot.prompt.lora.clear();
++        // the server's adapters at scale 0 is what its tasks carry when they compute under none: a
++        // file without a section gets that label, since a list of no adapters would not equal theirs
++        // and the next task would clear the state
++        std::vector<common_adapter_lora_info> lora = params_base.lora_adapters;
++        for (auto & adapter : lora) {
++            adapter.scale = 0.0f;
++        }
++        slot.prompt.lora = lora;
 +        std::ifstream ifs(std::filesystem::u8path(filepath), std::ios::binary | std::ios::ate);
 +        const size_t file_size = ifs ? (size_t) ifs.tellg() : 0;
 +        if (!ifs || file_size < offset || !ifs.seekg(offset)) {
@@ -125,10 +171,6 @@ diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
 +            !ckpt_read(ifs, &count,   sizeof(count),   n_read)) {
 +            throw std::runtime_error("invalid LoRA config in the slot save file");
 +        }
-+        std::vector<common_adapter_lora_info> lora = params_base.lora_adapters;
-+        for (auto & adapter : lora) {
-+            adapter.scale = 0.0f;
-+        }
 +        std::vector<bool> named(lora.size(), false);
 +        for (uint32_t i = 0; i < count; ++i) {
 +            std::string path;
@@ -141,9 +183,16 @@ diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
 +                ++j;
 +            }
 +            if (j == lora.size()) {
++                j = 0;
++                while (j < lora.size() && (named[j] || !same_adapter_path(lora[j].path, path))) {
++                    ++j;
++                }
++            }
++            if (j == lora.size()) {
 +                if (scale != 0.0f) {
-+                    throw std::runtime_error("the state was computed with the LoRA adapter '" + path + "' at scale " +
-+                                             std::to_string(scale) + ", which this server has not loaded");
++                    throw std::runtime_error("the state was computed with the LoRA adapter '" + shown_adapter(path) +
++                                             "' at scale " + std::to_string(scale) +
++                                             ", which this server has not loaded");
 +                }
 +                continue;
 +            }
@@ -157,7 +206,7 @@ diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
      // returns false to decline the task, it is offered again after the decode is done
      bool process_single_task(server_task && task, bool is_yielding) {
          // while yielding, an encode / decode is running and only reading the server state is safe
-@@ -3237,6 +3334,12 @@ private:
+@@ -3237,6 +3354,12 @@ private:
                          break;
                      }
  
@@ -170,7 +219,7 @@ diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
                      const int64_t t_end = ggml_time_us();
                      const double t_save_ms = (t_end - t_start) / 1000.0;
  
-@@ -3246,7 +3349,7 @@ private:
+@@ -3246,7 +3369,7 @@ private:
                      res->filename = filename;
                      res->is_save  = true;
                      res->n_tokens = slot->prompt.tokens.size();
@@ -179,7 +228,7 @@ diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
                      res->t_ms     = t_save_ms;
                      queue_results.send(std::move(res));
                  } break;
-@@ -3306,6 +3409,15 @@ private:
+@@ -3306,6 +3429,15 @@ private:
                      const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
                      const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
  
@@ -195,7 +244,7 @@ diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
                      const int64_t t_end = ggml_time_us();
                      const double t_restore_ms = (t_end - t_start) / 1000.0;
  
-@@ -3315,7 +3427,7 @@ private:
+@@ -3315,7 +3447,7 @@ private:
                      res->filename = filename;
                      res->is_save  = false;
                      res->n_tokens = slot->prompt.tokens.size();

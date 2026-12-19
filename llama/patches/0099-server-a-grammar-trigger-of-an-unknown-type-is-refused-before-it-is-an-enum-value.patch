@@ -1,0 +1,36 @@
+server : a grammar trigger of an unknown type is refused before it is an enum value
+
+server_grammar_trigger's constructor (tools/server/server-common.h) cast the request's "type" to
+common_grammar_trigger_type unchecked, so a type no enumerator names (99, -1) became an enum value -- which
+is undefined behaviour to load, and was loaded several times (copied into the task's parameters and read in
+common_sampler_init(), whose switch refuses it since b12408). UndefinedBehaviorSanitizer reports each load
+("load of value 99, which is not a valid value for type 'common_grammar_trigger_type'"). The constructor
+refuses such a type now, with std::invalid_argument ("unknown grammar trigger type: 99"), which the request
+paths answer as an invalid request, as they answered the sampler's refusal.
+
+Guard: CApi.AGrammarTriggerOfAnUnknownTypeIsTheCallersFault in src/test/cpp/test_c_api.cpp (the request is
+JLLAMA_STATUS_INVALID_REQUEST naming the grammar trigger type, with and without the patch), which
+UndefinedBehaviorSanitizer reported five loads of in test-cpp-linux-x86_64-asan without the patch
+(measured, in recover mode); the job's -fno-sanitize-recover=undefined turns a report into an abort.
+
+Drop-check: read the json constructor of server_grammar_trigger -- once it checks the type before the cast,
+drop the patch.
+
+diff --git a/tools/server/server-common.h b/tools/server/server-common.h
+--- a/tools/server/server-common.h
++++ b/tools/server/server-common.h
+@@ -76,7 +76,13 @@
+     server_grammar_trigger() = default;
+     server_grammar_trigger(const common_grammar_trigger & value) : value(value) {}
+     server_grammar_trigger(const json & in) {
+-        value.type = (common_grammar_trigger_type) in.at("type").get<int>();
++        // [jllama] a number outside the enum is refused before it is one: an enum value no enumerator names is
++        // undefined behaviour to load, and common_sampler_init() refused it only after it had been copied around
++        const int type = in.at("type").get<int>();
++        if (type < COMMON_GRAMMAR_TRIGGER_TYPE_TOKEN || type > COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN_FULL) {
++            throw std::invalid_argument("unknown grammar trigger type: " + std::to_string(type));
++        }
++        value.type = (common_grammar_trigger_type) type;
+         value.value = in.at("value").get<std::string>();
+         if (value.type == COMMON_GRAMMAR_TRIGGER_TYPE_TOKEN) {
+             value.token = (llama_token) in.at("token").get<int>();

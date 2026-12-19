@@ -15,8 +15,12 @@ import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.model.chat.response.CompleteToolCall;
+import dev.langchain4j.model.chat.response.PartialResponse;
+import dev.langchain4j.model.chat.response.PartialResponseContext;
 import dev.langchain4j.model.chat.response.PartialThinking;
+import dev.langchain4j.model.chat.response.PartialThinkingContext;
 import dev.langchain4j.model.chat.response.PartialToolCall;
+import dev.langchain4j.model.chat.response.PartialToolCallContext;
 import dev.langchain4j.model.chat.response.StreamingChatResponseHandler;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -186,5 +190,123 @@ class JllamaStreamingChatModelTest {
         streaming(content("Hi"), finish("stop")).chat(REQUEST, handler);
         assertThat(handler.errors, is(empty()));
         assertThat(handler.events, contains("text:Hi", "done"));
+    }
+
+    /**
+     * A handler that overrides only the overloads with a context -- langchain4j's own providers call
+     * those, and the old ones are their defaults -- gets every partial event, and each context carries
+     * the stream's handle (TODO K1: the adapter called the old overloads only, so such a handler got
+     * nothing).
+     */
+    @Test
+    void aHandlerOfTheContextOverloadsGetsEveryPartialEvent() {
+        List<String> events = new ArrayList<>();
+        StreamingChatResponseHandler handler = new StreamingChatResponseHandler() {
+            @Override
+            public void onPartialResponse(PartialResponse partialResponse, PartialResponseContext context) {
+                events.add("text:" + partialResponse.text() + ":" + (context.streamingHandle() != null));
+            }
+
+            @Override
+            public void onPartialThinking(PartialThinking partialThinking, PartialThinkingContext context) {
+                events.add("thinking:" + partialThinking.text() + ":" + (context.streamingHandle() != null));
+            }
+
+            @Override
+            public void onPartialToolCall(PartialToolCall partialToolCall, PartialToolCallContext context) {
+                events.add("partial:" + partialToolCall.index() + ":" + (context.streamingHandle() != null));
+            }
+
+            @Override
+            public void onCompleteResponse(ChatResponse completeResponse) {
+                events.add("done");
+            }
+
+            @Override
+            public void onError(Throwable error) {
+                events.add("error:" + error);
+            }
+        };
+        streaming(thinking("hm"), content("Hello"), toolCall(0, "get", "{}"), finish("tool_calls"))
+                .chat(REQUEST, handler);
+        assertThat(events, contains("thinking:hm:true", "text:Hello:true", "partial:0:true", "done"));
+    }
+
+    /**
+     * {@code streamingHandle().cancel()} stops the stream: the native stream is left (its sink throws),
+     * no further event reaches the handler -- neither a partial, nor the final response, nor an error --
+     * and the handle says it is cancelled (TODO K1: cancel() threw UnsupportedFeatureException).
+     */
+    @Test
+    void cancellingTheStreamingHandleStopsTheStreamWithoutAnotherEvent() {
+        List<String> events = new ArrayList<>();
+        List<String> delivered = new ArrayList<>();
+        List<Boolean> cancelled = new ArrayList<>();
+        StreamingChatResponseHandler handler = new StreamingChatResponseHandler() {
+            @Override
+            public void onPartialResponse(PartialResponse partialResponse, PartialResponseContext context) {
+                events.add("text:" + partialResponse.text());
+                if (partialResponse.text().equals("two")) {
+                    context.streamingHandle().cancel();
+                    cancelled.add(context.streamingHandle().isCancelled());
+                }
+            }
+
+            @Override
+            public void onCompleteResponse(ChatResponse completeResponse) {
+                events.add("done");
+            }
+
+            @Override
+            public void onError(Throwable error) {
+                events.add("error:" + error);
+            }
+        };
+        boolean[] leftEarly = {true};
+        new JllamaStreamingChatModel((parameters, sink) -> {
+                    for (String chunk : Arrays.asList(content("one"), content("two"), content("three"), finish("stop"))) {
+                        sink.accept(chunk);
+                        delivered.add(chunk);
+                    }
+                    leftEarly[0] = false;
+                })
+                .chat(REQUEST, handler);
+        assertThat(events, contains("text:one", "text:two"));
+        assertThat(cancelled, contains(true));
+        assertThat("the sink must throw to leave the native stream", leftEarly[0], is(true));
+        assertThat(delivered.size(), is(1));
+    }
+
+    /** A cancel in the onCompleteToolCall of the stream's end sends no final response either. */
+    @Test
+    void cancellingInTheLastCompleteToolCallSendsNoFinalResponse() {
+        List<String> events = new ArrayList<>();
+        StreamingChatResponseHandler handler = new StreamingChatResponseHandler() {
+            @Override
+            public void onPartialToolCall(PartialToolCall partialToolCall, PartialToolCallContext context) {
+                events.add("partial");
+                handles.add(context.streamingHandle());
+            }
+
+            @Override
+            public void onCompleteToolCall(CompleteToolCall completeToolCall) {
+                events.add("complete");
+                handles.get(0).cancel();
+            }
+
+            @Override
+            public void onCompleteResponse(ChatResponse completeResponse) {
+                events.add("done");
+            }
+
+            @Override
+            public void onError(Throwable error) {
+                events.add("error:" + error);
+            }
+
+            private final List<dev.langchain4j.model.chat.response.StreamingHandle> handles = new ArrayList<>();
+        };
+        streaming(toolCall(0, "get", "{}"), finish("tool_calls")).chat(REQUEST, handler);
+        assertThat(events, contains("partial", "complete"));
     }
 }

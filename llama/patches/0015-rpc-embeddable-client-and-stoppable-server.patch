@@ -10,11 +10,11 @@ JVM) cannot use ggml-rpc as it is:
    server.
 
    A server that vanishes mid-run stays fatal: the paths after registration (buffer, graph and
-   tensor calls) abort through RPC_STATUS_ASSERT when a send fails. That includes
-   ggml_backend_rpc_get_device_count() for an endpoint whose dispatcher a still-open model keeps
-   alive (get_dispatcher() reuses it): a second load of a server that died while the first model on
-   it is still open ends the process in the host's re-check below. It needs a real error path
-   through the backend interface.
+   tensor calls) abort through RPC_STATUS_ASSERT when a send fails. They need a real error path
+   through the backend interface. ggml_backend_rpc_get_device_count() for an endpoint whose
+   dispatcher a still-open model keeps alive is not among them any more: patches/0102 answers it
+   with 0 (and asks a server restarted on the same port over a new connection), so the host's
+   re-check below refuses a second load of a server that went away by its name.
 
 2. add_server() returns a cached registration without checking that the server is still
    there, so re-using an endpoint whose server had stopped passed registration and aborted
@@ -106,6 +106,11 @@ server's constructor creates that context after the vectors it sizes, the traili
 the hunk that adds the bind address to the constructor. Only context moved; the + and - lines
 are unchanged, and so is the wire format.
 
+Since 2026-12-07 ggml_backend_rpc_server_port() tells the port the server listens on, also the one
+the system picked for an endpoint with port 0 (socket_t::local_port(), getsockname), so a host can
+start a server without probing for a free port first, which another program can take before the
+server binds it (TODO X1-13).
+
 diff --git a/common/arg.cpp b/common/arg.cpp
 index 7b9db4263..6e64a1d2d 100644
 --- a/common/arg.cpp
@@ -123,10 +128,10 @@ index 7b9db4263..6e64a1d2d 100644
      }
  }
 diff --git a/ggml/include/ggml-rpc.h b/ggml/include/ggml-rpc.h
-index 998cdfe32..d4a9968c2 100644
+index 998cdfe32..f962e2b4b 100644
 --- a/ggml/include/ggml-rpc.h
 +++ b/ggml/include/ggml-rpc.h
-@@ -31,6 +31,11 @@ GGML_BACKEND_API void ggml_backend_rpc_start_server(
+@@ -31,6 +31,14 @@ GGML_BACKEND_API void ggml_backend_rpc_start_server(
          size_t n_threads,
          size_t n_devices,
          ggml_backend_dev_t * devices);
@@ -135,11 +140,14 @@ index 998cdfe32..d4a9968c2 100644
 +GGML_BACKEND_API void ggml_backend_rpc_stop_server(void);
 +// true while ggml_backend_rpc_start_server() is accepting connections
 +GGML_BACKEND_API bool ggml_backend_rpc_server_listening(void);
++// the port ggml_backend_rpc_start_server() listens on -- the one the system picked for an endpoint with port 0 --,
++// 0 while it does not listen
++GGML_BACKEND_API int ggml_backend_rpc_server_port(void);
  
  GGML_BACKEND_API ggml_backend_reg_t ggml_backend_rpc_reg(void);
  GGML_BACKEND_API ggml_backend_reg_t ggml_backend_rpc_add_server(const char * endpoint);
 diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
-index fe1a60268..200b56276 100644
+index fe1a60268..1be40fb92 100644
 --- a/ggml/src/ggml-rpc/ggml-rpc.cpp
 +++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
 @@ -1450,6 +1450,10 @@ ggml_backend_t ggml_backend_rpc_init(const char * endpoint, uint32_t device) {
@@ -153,7 +161,7 @@ index fe1a60268..200b56276 100644
      LOG_DBG("[%s] %s\n", __func__, dev_name.c_str());
      ggml_backend_t backend = new ggml_backend {
          /* .guid    = */ ggml_backend_rpc_guid(),
-@@ -1478,6 +1482,31 @@ void ggml_backend_rpc_get_device_memory(const char * endpoint, uint32_t device,
+@@ -1478,6 +1482,32 @@ void ggml_backend_rpc_get_device_memory(const char * endpoint, uint32_t device,
      *total = response.total_mem;
  }
  
@@ -162,6 +170,7 @@ index fe1a60268..200b56276 100644
 +static std::mutex                         g_rpc_server_mutex;
 +static std::atomic<bool>                  g_rpc_server_stop{false};
 +static std::atomic<bool>                  g_rpc_server_listening{false};
++static std::atomic<int>                   g_rpc_server_port{0};
 +static socket_ptr                         g_rpc_server_client;
 +static std::vector<std::weak_ptr<socket_t>> g_rpc_server_peers;
 +
@@ -185,7 +194,7 @@ index fe1a60268..200b56276 100644
  // RPC server-side implementation
  
  // ggml_nbytes on the wire values, false if it overflows
-@@ -1568,8 +1597,8 @@ static bool rpc_check_node(const ggml_tensor * node) {
+@@ -1568,8 +1598,8 @@ static bool rpc_check_node(const ggml_tensor * node) {
  
  class rpc_server {
  public:
@@ -196,7 +205,7 @@ index fe1a60268..200b56276 100644
          stored_graphs.resize(backends.size());
          comm_states.resize(backends.size());
          ggml_init_params params {
-@@ -1656,6 +1685,7 @@ private:
+@@ -1656,6 +1686,7 @@ private:
  
      std::vector<ggml_backend_t> backends;
      const char * cache_dir;
@@ -204,7 +213,7 @@ index fe1a60268..200b56276 100644
      std::unordered_set<ggml_backend_buffer_t> buffers;
      // computed graphs cached per backend, keyed by uid
      std::vector<std::unordered_map<uint64_t, stored_graph>> stored_graphs;
-@@ -2338,7 +2368,8 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
+@@ -2338,7 +2369,8 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
  
      // Rank 0 listens and accepts world-1 peers; every other rank connects back to it.
      if (request.rank == 0) {
@@ -214,7 +223,7 @@ index fe1a60268..200b56276 100644
          if (srv == nullptr) {
              LOG_ERROR("[%s] failed to listen on comm port %u\n", __func__, request.port);
              return true;
-@@ -2347,9 +2378,10 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
+@@ -2347,9 +2379,10 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
          // Each peer sends its rank because peers may connect in any order.
          state.peers.resize(request.world - 1);
          for (uint32_t i = 1; i < request.world; i++) {
@@ -227,7 +236,7 @@ index fe1a60268..200b56276 100644
                  !peer->recv_data(&peer_rank, sizeof(peer_rank)) ||
                  peer_rank == 0 || peer_rank >= request.world || state.peers[peer_rank - 1] != nullptr) {
                  LOG_ERROR("[%s] bad peer connection (rank %u)\n", __func__, peer_rank);
-@@ -2362,9 +2394,9 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
+@@ -2362,9 +2395,9 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
          const std::string host(request.host, strnlen(request.host, sizeof(request.host)));
          socket_ptr peer;
          // rank 0 may not be listening yet, retry for a few seconds
@@ -240,7 +249,7 @@ index fe1a60268..200b56276 100644
                  std::this_thread::sleep_for(std::chrono::milliseconds(50));
              }
          }
-@@ -2372,7 +2404,7 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
+@@ -2372,7 +2405,7 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
              LOG_ERROR("[%s] failed to connect to peer %s:%u\n", __func__, host.c_str(), request.port);
              return true;
          }
@@ -249,7 +258,7 @@ index fe1a60268..200b56276 100644
              !peer->send_data(&request.rank, sizeof(request.rank)) || !peer->flush()) {
              return true;
          }
-@@ -2666,8 +2698,8 @@ static bool rpc_serve(const socket_ptr & sock, rpc_server & server, handler_t ha
+@@ -2666,8 +2699,8 @@ static bool rpc_serve(const socket_ptr & sock, rpc_server & server, handler_t ha
  }
  
  static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const char * cache_dir,
@@ -260,7 +269,7 @@ index fe1a60268..200b56276 100644
      uint8_t cmd;
      if (!sock->recv_data(&cmd, 1)) {
          return;
-@@ -2771,6 +2803,25 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
+@@ -2771,6 +2804,29 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
      }
  }
  
@@ -283,10 +292,14 @@ index fe1a60268..200b56276 100644
 +    return g_rpc_server_listening;
 +}
 +
++int ggml_backend_rpc_server_port(void) {
++    return g_rpc_server_port;
++}
++
  void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir,
                                     size_t n_threads, size_t n_devices, ggml_backend_dev_t * devices) {
      if (n_devices == 0 || devices == nullptr) {
-@@ -2778,6 +2829,12 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
+@@ -2778,6 +2834,12 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
          return;
      }
      std::vector<ggml_backend_t> backends;
@@ -299,7 +312,7 @@ index fe1a60268..200b56276 100644
      LOG_INFO("Starting RPC server v%d.%d.%d\n",
          RPC_PROTO_MAJOR_VERSION,
          RPC_PROTO_MINOR_VERSION,
-@@ -2794,6 +2851,7 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
+@@ -2794,6 +2856,7 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
          auto backend = ggml_backend_dev_init(dev, nullptr);
          if (!backend) {
              LOG_ERROR("Failed to create backend for device %s\n", dev->iface.get_name(dev));
@@ -307,7 +320,7 @@ index fe1a60268..200b56276 100644
              return;
          }
          backends.push_back(backend);
-@@ -2809,6 +2867,7 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
+@@ -2809,6 +2872,7 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
      std::string host;
      int port;
      if (!parse_endpoint(endpoint, host, port)) {
@@ -315,7 +328,7 @@ index fe1a60268..200b56276 100644
          return;
      }
  
-@@ -2819,27 +2878,54 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
+@@ -2819,27 +2883,56 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
  #endif // GGML_RPC_RDMA
      if (!rpc_transport_init()) {
          LOG_ERROR("Failed to initialize RPC transport\n");
@@ -334,6 +347,7 @@ index fe1a60268..200b56276 100644
 +        std::lock_guard<std::mutex> lock(g_rpc_server_mutex);
 +        g_rpc_server_stop = false;
 +    }
++    g_rpc_server_port = server_socket->local_port();
 +    g_rpc_server_listening = true;
 +    while (!g_rpc_server_stop) {
 +        auto client_socket = server_socket->accept(&g_rpc_server_stop);
@@ -370,6 +384,7 @@ index fe1a60268..200b56276 100644
 +        g_rpc_server_peers.clear();
      }
 +    g_rpc_server_listening = false;
++    g_rpc_server_port = 0;
 +    server_socket = nullptr;
 +    // Deliberately no rpc_transport_shutdown(): the transport (Winsock) is shared with every RPC
 +    // client dispatcher in this process, and WSACleanup() would invalidate their sockets. The
@@ -378,7 +393,7 @@ index fe1a60268..200b56276 100644
  }
  
  static const char * ggml_backend_rpc_device_get_name(ggml_backend_dev_t dev) {
-@@ -3172,6 +3258,8 @@ static bool ggml_backend_rpc_comm_allreduce_tensor(void * comm_ctx_v, ggml_tenso
+@@ -3172,6 +3265,8 @@ static bool ggml_backend_rpc_comm_allreduce_tensor(void * comm_ctx_v, ggml_tenso
      return true;
  }
  
@@ -387,7 +402,7 @@ index fe1a60268..200b56276 100644
  static void * ggml_backend_rpc_get_proc_address(ggml_backend_reg_t reg, const char * name) {
      if (std::strcmp(name, "ggml_backend_rpc_add_server") == 0) {
          return (void *)ggml_backend_rpc_add_server;
-@@ -3191,6 +3279,18 @@ static void * ggml_backend_rpc_get_proc_address(ggml_backend_reg_t reg, const ch
+@@ -3191,6 +3286,21 @@ static void * ggml_backend_rpc_get_proc_address(ggml_backend_reg_t reg, const ch
      if (std::strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
          return (void *)ggml_backend_rpc_comm_allreduce_tensor;
      }
@@ -396,6 +411,9 @@ index fe1a60268..200b56276 100644
 +    }
 +    if (std::strcmp(name, "ggml_backend_rpc_server_listening") == 0) {
 +        return (void *)ggml_backend_rpc_server_listening;
++    }
++    if (std::strcmp(name, "ggml_backend_rpc_server_port") == 0) {
++        return (void *)ggml_backend_rpc_server_port;
 +    }
 +    // asks the server how many devices it has, 0 when it cannot be reached: add_server() answers an
 +    // endpoint it registered before from its cache, without contacting the server, so a host that
@@ -407,7 +425,7 @@ index fe1a60268..200b56276 100644
  
      GGML_UNUSED(reg);
 diff --git a/ggml/src/ggml-rpc/transport.cpp b/ggml/src/ggml-rpc/transport.cpp
-index 1fb17482e..568507405 100644
+index 1fb17482e..4a966de79 100644
 --- a/ggml/src/ggml-rpc/transport.cpp
 +++ b/ggml/src/ggml-rpc/transport.cpp
 @@ -16,11 +16,14 @@
@@ -438,7 +456,7 @@ index 1fb17482e..568507405 100644
          if (n < 0) {
              LOG_ERROR("send failed (bytes_sent=%zu, size_to_send=%zu)\n",
                             bytes_sent, size_to_send);
-@@ -998,21 +1006,121 @@ static bool set_no_delay(sockfd_t sockfd) {
+@@ -998,21 +1006,134 @@ static bool set_no_delay(sockfd_t sockfd) {
      return ret == 0;
  }
  
@@ -470,6 +488,19 @@ index 1fb17482e..568507405 100644
 +#else
 +    ::shutdown(pimpl->fd, SHUT_RDWR);
 +#endif
++}
++
++int socket_t::local_port() const {
++    sockaddr_in addr = {};
++#ifdef _WIN32
++    int len = sizeof(addr);
++#else
++    socklen_t len = sizeof(addr);
++#endif
++    if (getsockname(pimpl->fd, reinterpret_cast<sockaddr *>(&addr), &len) != 0 || addr.sin_family != AF_INET) {
++        return 0;
++    }
++    return ntohs(addr.sin_port);
 +}
 +
  static bool set_reuse_addr(sockfd_t sockfd) {
@@ -562,7 +593,7 @@ index 1fb17482e..568507405 100644
      LOG_DBG("[%s] accepted client connection\n", __func__);
      return socket_ptr(new socket_t(std::make_unique<impl>(client_socket_fd, true)));
  }
-@@ -1024,10 +1132,12 @@ socket_ptr socket_t::create_server(const char * host, int port) {
+@@ -1024,10 +1145,12 @@ socket_ptr socket_t::create_server(const char * host, int port) {
      }
      if (!set_reuse_addr(sockfd)) {
          LOG_ERROR("Failed to set SO_REUSEADDR\n");
@@ -575,7 +606,7 @@ index 1fb17482e..568507405 100644
          return nullptr;
      }
      struct sockaddr_in serv_addr;
-@@ -1036,34 +1146,60 @@ socket_ptr socket_t::create_server(const char * host, int port) {
+@@ -1036,34 +1159,60 @@ socket_ptr socket_t::create_server(const char * host, int port) {
      serv_addr.sin_port = htons(port);
  
      if (bind(sockfd, (struct sockaddr *) &serv_addr, sizeof(serv_addr)) < 0) {
@@ -638,7 +669,7 @@ index 1fb17482e..568507405 100644
      }
      LOG_DBG("[%s] connected to %s:%d\n", __func__, host, port);
 diff --git a/ggml/src/ggml-rpc/transport.h b/ggml/src/ggml-rpc/transport.h
-index 59b8845c0..d24dd7531 100644
+index 59b8845c0..6f99974ec 100644
 --- a/ggml/src/ggml-rpc/transport.h
 +++ b/ggml/src/ggml-rpc/transport.h
 @@ -3,6 +3,7 @@
@@ -649,7 +680,7 @@ index 59b8845c0..d24dd7531 100644
  
  struct socket_t;
  typedef std::shared_ptr<socket_t> socket_ptr;
-@@ -20,14 +21,20 @@ struct socket_t {
+@@ -20,14 +21,23 @@ struct socket_t {
      // here. No-op on TCP.
      bool flush();
  
@@ -669,6 +700,9 @@ index 59b8845c0..d24dd7531 100644
      static socket_ptr create_server(const char * host, int port);
 -    static socket_ptr connect(const char * host, int port);
 +    static socket_ptr connect(const char * host, int port, const std::atomic<bool> * stop = nullptr);
++
++    // The TCP port the socket is bound to -- the one the system picked for port 0 --, 0 when unknown.
++    int local_port() const;
  
  private:
      struct impl;

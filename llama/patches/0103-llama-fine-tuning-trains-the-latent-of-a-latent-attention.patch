@@ -1,0 +1,70 @@
+llama: fine-tuning trains the latent of a latent attention
+
+Since #28520 a training context is one ubatch over the whole sequence, and the attention reads the current
+keys and values themselves instead of the KV cache, through which no gradient flows -- that is how the K and
+V projections are trained. The build_attn of the K-only cache (llm_graph_input_attn_k, the multi-head latent
+attention of DeepSeek-V2/V3, Kimi K2, GLM 4.7 Flash and the others that keep one latent row per token) has no
+such branch: it stores the latent and reads it back from the cache, so a fine-tuning run never trained the
+latent's projection (attn_kv_a_mqa, with its norm) while the query, attn_k_b, attn_v_b and the output were
+trained -- silently.
+
+In training the attention reads k_cur itself, and the values are its latent part, as the cache view has them;
+the index input of the cache, left unallocated then, is not set (as the K/V variant's set_input does).
+
+Scope: the patched build_attn is the one every llm_graph_input_attn_k reaches, the hybrid models' (through
+llm_graph_input_mem_hybrid_k) and the sliding half of DSA's iSWA cache (llm_graph_input_attn_k_dsa_iswa)
+included. Not covered: the K-only iSWA input (llm_graph_input_attn_k_iswa, the overload after the K/V iSWA one:
+DeepSeek-V4's MTP graph and the DSpark drafts), which still stores k_cur and reads the cache; the sparse
+attention of DSA (llm_graph_input_attn_k_dsa: DeepSeek-V3.2, GLM-DSA), which selects its keys from the cache
+through its own indexer; and llm_graph_input_mem_hybrid_k::set_input, which still sets the index input
+unguarded. None is reachable from the trainer: it refuses those models for their experts or their recurrent
+layers (patches/0044), and it trains no draft.
+
+Guard: CApiTrainer.ADeepseek2WithoutRoutedExpertsTrainsItsLatentAttention (the generated DeepSeek-V2 with
+every block dense: every matrix of the attention changes; attn_kv_a_mqa of every layer stayed as it was
+without the patch). A model with experts is refused anyway (MUL_MAT_ID, patches/0044).
+
+Drop-check on every bump: read the build_attn of llm_graph_input_attn_k in src/llama-graph.cpp -- once it
+reads k_cur in training (cparams.training), drop the patch.
+
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -773,7 +773,10 @@
+ }
+ 
+ void llm_graph_input_attn_k::set_input(const llama_ubatch * ubatch) {
+-    mctx->set_input_k_idxs(self_k_idxs, ubatch);
++    // [jllama] the idxs are left unallocated when the cache is bypassed during training
++    if (self_k_idxs && self_k_idxs->buffer) {
++        mctx->set_input_k_idxs(self_k_idxs, ubatch);
++    }
+ 
+     mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+ }
+@@ -3637,8 +3640,14 @@
+ 
+     const auto * mctx_cur = inp->mctx;
+ 
+-    // store to KV cache
+-    {
++    // [jllama] in training the whole sequence is one ubatch: the attention reads k_cur itself, as the K/V
++    // variant above does, so the gradient reaches the latent and its projection (attn_kv_a_mqa); read from the
++    // cache, through which no gradient flows, they were never trained
++    const bool use_k_cur = cparams.training;
++    if (use_k_cur) {
++        GGML_ASSERT(mctx_cur->get_n_kv() == n_tokens);
++    } else {
++        // store to KV cache
+         const auto & k_idxs = inp->get_k_idxs();
+ 
+         ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+@@ -3648,7 +3657,7 @@
+     const auto & kv_rows = inp->self_attn_mask.rows;
+ 
+     ggml_tensor * q = q_cur;
+-    ggml_tensor * k = mctx_cur->get_k(ctx0, il);
++    ggml_tensor * k = use_k_cur ? k_cur : mctx_cur->get_k(ctx0, il);
+     ggml_tensor * v = ggml_view_4d(ctx0, k, v_cur->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
+ 
+     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il);

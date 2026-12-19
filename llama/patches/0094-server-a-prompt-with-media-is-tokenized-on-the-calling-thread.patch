@@ -1,0 +1,64 @@
+server : a prompt with media is tokenized on the calling thread
+
+An embedding host cannot reach the server's mtmd context, and handed a request's media to the inference
+thread through a task's CLI fields: tokenize_cli_input() decoded them there, so every other slot stood
+still for the length of the decode (measured: the first chunk of another slot after 1707 ms instead of
+1 ms), a video decoder the host hands in ran on a thread of the library, a Java decoder that called the
+model waited for itself, and the task's message spans were computed from no tokens, so a multimodal chat
+got no checkpoint at the start of a user message (TODO MM3, CT2).
+
+server_context::tokenize_media_prompt() tokenizes a prompt with media on the calling thread, as the HTTP
+routes do: with a session that has a template through process_mtmd_chat_prompt() (only the session's
+marked media parts are media), else through process_mtmd_prompt(). The engine calls it while it holds the
+server awake and posts the tokens. Its CLI path (patches 0062 and 0086, which carried a session in the task
+and kept a deferred task's prompt) is not used any more and went with this patch.
+
+Guard: CApiVideoDecoder.AVideoIsDecodedOnTheCallersThreadWhileTheOtherSlotsGoOn (the first frame held at a
+gate: another slot answers meanwhile, and every call of the decoder is on the requesting thread; the other
+slot waited for the gate and the decoder ran on the worker without the patch) and the thread check of
+CApiVideoDecoder.AModelLoadedWithADecoderTakesVideoThroughIt (raw, chat and stream requests).
+
+Drop-check: none upstream -- llama-server's routes reach the context themselves. The patch goes when the
+engine can reach the mtmd context otherwise.
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 5702bf69e..db94bffbc 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -5488,6 +5488,18 @@ void server_context::set_video_decoder(const mtmd_helper_video_decoder * decoder
+     impl->init_opt.video_params.decoder = decoder;
+ }
+ 
++// jllama
++server_tokens server_context::tokenize_media_prompt(const std::string & prompt, const std::vector<raw_buffer> & files,
++                                                    const common_chat_session * session) const {
++    if (impl->mctx == nullptr) {
++        throw std::invalid_argument("Multimodal data provided, but model does not support multimodal requests.");
++    }
++    if (session != nullptr && session->has_template()) {
++        return process_mtmd_chat_prompt(impl->mctx, *session, files, impl->init_opt);
++    }
++    return process_mtmd_prompt(impl->mctx, prompt, files, impl->init_opt);
++}
++
+ //
+ // server_routes
+ //
+diff --git a/tools/server/server-context.h b/tools/server/server-context.h
+index b80a3dfe5..2f0f1c9fa 100644
+--- a/tools/server/server-context.h
++++ b/tools/server/server-context.h
+@@ -100,6 +100,13 @@ struct server_context {
+     // decode video with a custom decoder instead of ffmpeg, the decoder must outlive the server
+     // note: must be set before load_model() is called
+     void set_video_decoder(const mtmd_helper_video_decoder * decoder);
++
++    // jllama: tokenize a prompt with media on the calling thread, as the HTTP routes do, so that the
++    // inference thread never decodes media; with a session that has a template, only its marked media
++    // parts are media, as on the chat route. The model must have a projector and be awake for the whole
++    // call (the caller holds a wait_until_no_sleep()). Throws std::exception on a prompt the projector refuses.
++    server_tokens tokenize_media_prompt(const std::string & prompt, const std::vector<raw_buffer> & files,
++                                        const common_chat_session * session) const;
+ };
+ 
+ 

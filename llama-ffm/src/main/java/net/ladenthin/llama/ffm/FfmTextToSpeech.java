@@ -23,8 +23,9 @@ import net.ladenthin.llama.exception.LlamaException;
 import net.ladenthin.llama.parameters.SpeechParameters;
 
 /**
- * Qwen3-TTS speech synthesis ({@code TextToSpeech}): a backbone GGUF plus an mmproj GGUF, text in, a
- * 24 kHz mono 16-bit WAV out. One synthesis at a time per instance.
+ * Speech synthesis ({@code TextToSpeech}): a backbone GGUF plus an mmproj GGUF, text in, a 16-bit WAV
+ * out at the pipeline's sample rate and channel count (24 kHz mono for most pipelines). Syntheses on
+ * one instance run one after another.
  */
 public final class FfmTextToSpeech implements AutoCloseable {
 
@@ -242,7 +243,8 @@ public final class FfmTextToSpeech implements AutoCloseable {
     /**
      * Synthesises text with a voice preset and the temperature the audio frames are sampled at (the
      * C API's {@code jllama_tts_synthesize_temperature}). Only a pipeline that samples its audio
-     * frames reads the temperature (Pocket TTS, llama.cpp b12233).
+     * frames reads the temperature (llama.cpp b12233: Pocket TTS, LFM3-Audio, ZONOS3, YuE2, MiniMax
+     * Music 3, VoxCPM2).
      *
      * @param text the text to speak
      * @param speakerReferencePath a WAV to clone the voice from, or {@code null}
@@ -251,8 +253,8 @@ public final class FfmTextToSpeech implements AutoCloseable {
      * @param maxFrames the bound on the generated frames
      * @param topK the sampling top-k
      * @param seed the sampling seed
-     * @param temperature the audio frame temperature: {@code 0} is greedy, a negative value the
-     *     model's default
+     * @param temperature the temperature of the audio frames (for a model that samples them) and of the
+     *     backbone's tokens: {@code 0} is greedy, a negative value the model's default
      * @return the WAV bytes
      * @throws LlamaException when the synthesis fails
      */
@@ -273,8 +275,8 @@ public final class FfmTextToSpeech implements AutoCloseable {
      * Synthesises text with every option of llama.cpp's {@code /tts} route (the C API's
      * {@code jllama_tts_synthesize_options}): the sampling ({@code topK}, {@code topP},
      * {@code repeatPenalty}, {@code seed}, {@code temperature}) and the delivery ({@code speed},
-     * {@code loudness}; llama.cpp b12431, Zonos3). A model without delivery control, and values out of
-     * range, are refused with an {@link net.ladenthin.llama.exception.InvalidRequestException}; see
+     * {@code loudness}; llama.cpp b12431: a speed for ZONOS3, Kokoro and tiny-voca, a loudness for
+     * ZONOS3). A model that does not take one, and values out of range, are refused with an {@link net.ladenthin.llama.exception.InvalidRequestException}; see
      * {@link TextToSpeech#synthesize(String, SpeechParameters)}.
      *
      * @param text the text to speak

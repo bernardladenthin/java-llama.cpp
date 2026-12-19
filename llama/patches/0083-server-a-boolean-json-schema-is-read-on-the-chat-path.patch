@@ -1,0 +1,39 @@
+server : a boolean JSON schema is read on the chat path
+
+A JSON schema may be a boolean (JSON Schema 2020-12): true admits every value, false none. The grammar
+converter reads both since b12729 (#32908), so the raw path (json_schema of /completion) takes true as
+any value and refuses false. The chat path did not: oaicompat_chat_params_parse() passed a boolean on
+as the request's schema, which the chat parsers read only when it is an object, so json_schema true or
+false, and a response_format whose schema is a boolean, left the answer unconstrained -- false
+included, which no answer satisfies.
+
+true is now the empty schema, which the next lines turn into any object (upstream's reading of an
+absent or empty schema on this path), and false is refused with the converter's own message, which the
+request paths answer as an invalid request.
+
+Guard: CApiStructured.ABooleanSchemaIsAnyObjectOrTheCallersFaultOnTheChatPath (true, in json_schema and
+in three shapes of response_format, starts an object; false in three is refused; red without the patch).
+
+Drop-check: read the json_schema block of oaicompat_chat_params_parse() in
+tools/server/server-common.cpp -- once a boolean schema is read there, drop the patch.
+
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+index e8c379fb8..3ea80d824 100644
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -1657,6 +1657,15 @@ json oaicompat_chat_params_parse(
+         json_schema = json::parse(opt.json_schema);
+     }
+ 
++    // a boolean schema (JSON Schema 2020-12): true is the empty schema, false admits no value, which the
++    // grammar converter refuses for the raw path; the chat parsers read a schema only when it is an object
++    if (json_schema.is_boolean()) {
++        if (!json_schema.get<bool>()) {
++            throw std::invalid_argument("JSON schema error at #: false schema is not supported");
++        }
++        json_schema = json::object();
++    }
++
+     // an absent or empty schema means any object
+     if (json_schema.is_object() && json_schema.empty()) {
+         json_schema["type"] = "object";

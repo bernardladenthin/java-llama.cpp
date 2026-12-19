@@ -675,8 +675,9 @@ TEST(ServerMetricsToJson, DefaultConstructedHalvesProduceZeroesAndAnEmptySlotArr
 }
 
 TEST(ServerMetricsToJson, CountersAreNumbersNotBooleans) {
-    // common_json binds an unscoped enum — and anything else that is not std::is_integral —
-    // to its bool constructor.  Every counter here must arrive as a number.
+    // Until b11080 common_json bound an unscoped enum to its bool constructor (upstream #28518 added an
+    // enum constructor); a counter of a type that is neither integral nor an enum still would. Every
+    // counter here must arrive as a number.
     const json j = server_metrics_to_json(make_metrics_half(), make_slots_half());
     for (const char *key : {"idle", "processing", "deferred", "t_start", "n_decode_total", "n_busy_slots_total",
                             "n_prompt_tokens_cached_total"}) {

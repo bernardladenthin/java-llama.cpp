@@ -8,6 +8,9 @@
 # Available versions can be found at:
 # https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/
 
+# A failed install must fail the job, not leave build.sh to find no nvcc
+set -e
+
 sudo dnf install -y kernel-devel kernel-headers
 sudo dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-8.noarch.rpm
 sudo dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
@@ -16,9 +19,9 @@ sudo dnf install -y cuda-toolkit-13-5
 
 # CUDA target architectures — LOCAL-dev build-speed knob.
 #
-# Default (CUDA_FAST_BUILD unset): we do NOT pass CMAKE_CUDA_ARCHITECTURES, so ggml/llama.cpp
-# compiles its full default arch set — exactly what release artifacts must ship (every supported
-# GPU generation). On a cold cache this is the slow part (nvcc recompiles each .cu kernel once per
+# Default (CUDA_FAST_BUILD unset): the explicit release list below (CUDA_ARCH_RELEASE), which every
+# release artifact must carry -- every supported GPU generation as real code, see why below. On a
+# cold cache this is the slow part (nvcc recompiles each .cu kernel once per
 # architecture), but build.sh now wraps nvcc with sccache (-DCMAKE_CUDA_COMPILER_LAUNCHER=sccache),
 # so on a warm Depot cache the per-arch .cu device passes are served from cache (verified: 100%
 # CUDA hit rate, ~51 min cold -> ~15 min warm). CI therefore always builds the full set and relies

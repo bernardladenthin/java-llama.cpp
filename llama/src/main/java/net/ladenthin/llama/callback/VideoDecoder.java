@@ -21,11 +21,14 @@ import org.jspecify.annotations.Nullable;
  * that is there anyway: on Android the platform's own ({@code MediaRetrieverVideoDecoder} of the
  * {@code llama-android} artifact), elsewhere whatever the application ships.
  *
- * <p><strong>Threads.</strong> The calls do not arrive on the thread that made the request:
- * llama.cpp reads the media of a request on a thread of its own, which is attached to the JVM as a
- * daemon thread named {@code jllama-video}. An implementation must not rely on thread-locals or on
- * the context class loader of the caller. One stream is used by one thread; {@code open} may be
- * called while another stream is still open. The decoder is used until the model is closed.
+ * <p><strong>Threads.</strong> A request made through the model ({@code LlamaModel}, the C API,
+ * {@code FfmLlamaModel}) reads its media on the thread that made it, before it is handed to the
+ * model's inference thread, as llama-server's own routes read them. A request to an attached
+ * {@code NativeServer} reads them on the thread of its HTTP route, a thread of the library, which is
+ * attached to the JVM as a daemon thread named {@code jllama-video}; an implementation must
+ * therefore not rely on thread-locals or on the context class loader of the caller. One stream is
+ * used by one thread; {@code open} may be called while another stream is still open, also from
+ * another thread. The decoder is used until the model is closed.
  */
 @FunctionalInterface
 public interface VideoDecoder {

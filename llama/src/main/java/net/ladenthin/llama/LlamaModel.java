@@ -8,6 +8,7 @@ import java.lang.annotation.Native;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BiConsumer;
@@ -24,6 +25,7 @@ import net.ladenthin.llama.json.ChatResponseParser;
 import net.ladenthin.llama.json.ChatStreamChunkParser;
 import net.ladenthin.llama.json.CompletionResponseParser;
 import net.ladenthin.llama.json.RerankResponseParser;
+import net.ladenthin.llama.loader.ForeignBuildCheck;
 import net.ladenthin.llama.loader.LlamaLoader;
 import net.ladenthin.llama.loader.OfflineModelGuard;
 import net.ladenthin.llama.parameters.ChatRequest;
@@ -90,11 +92,13 @@ public class LlamaModel implements AutoCloseable {
      * exact match where it must hold.
      */
     private static void warnOnForeignBuild() {
-        String tag = LlamaLoader.getBuildInfo().get("llama.cpp");
-        if (tag != null && !LlamaCppVersion.LLAMA_CPP_VERSION.equals(tag)) {
-            System.err.println("[jllama] the loaded natives were built from llama.cpp " + tag + ", this jar pins "
-                    + LlamaCppVersion.LLAMA_CPP_VERSION
-                    + " -- use the natives of the same net.ladenthin:llama version");
+        Map<String, String> build = LlamaLoader.getBuildInfo();
+        for (String warning : ForeignBuildCheck.warnings(
+                LlamaCppVersion.LLAMA_CPP_VERSION,
+                ForeignBuildCheck.classesVersion(),
+                build,
+                ForeignBuildCheck.nativeApiVersion(build, LlamaModel::nativeJllamaApiVersion))) {
+            System.err.println("[jllama] " + warning);
         }
     }
 
@@ -286,21 +290,9 @@ public class LlamaModel implements AutoCloseable {
      * @param token cancellation handle bound to the underlying inference loop
      * @return a future completed with whatever text was generated up to the point of stop or cancellation
      */
-    // The whenComplete return value is deliberately discarded: it is a
-    // fire-and-forget cancellation callback attached to `future`, and `future`
-    // (not the chained stage) is what the caller observes. The suppression sits
-    // on the method instead of on a local variable because the local-variable
-    // form triggered fb-contrib DLS_DEAD_LOCAL_STORE — see workspace/crossrepostatus.md
-    // "FireAndForget DLS reckoning" row for the cross-repo policy.
-    @SuppressWarnings("FutureReturnValueIgnored")
     public CompletableFuture<String> completeAsync(InferenceParameters parameters, CancellationToken token) {
-        CompletableFuture<String> future = CompletableFuture.supplyAsync(() -> complete(parameters, token));
-        future.whenComplete((result, ex) -> {
-            if (ex instanceof java.util.concurrent.CancellationException) {
-                token.cancel();
-            }
-        });
-        return future;
+        // a future cancelled before its call started skips the call and leaves the token as it was
+        return CancellableAsync.supply(() -> complete(parameters, token), token);
     }
 
     /**
@@ -325,12 +317,13 @@ public class LlamaModel implements AutoCloseable {
 
     /**
      * Cancellable variant of {@link #complete(InferenceParameters)}. Runs in streaming mode
-     * internally so the inference loop can observe a {@link net.ladenthin.llama.callback.CancellationToken#cancel()} call
-     * from another thread between token boundaries and return early with whatever text was
-     * accumulated so far.
+     * internally and returns early, with whatever text was accumulated so far, once
+     * {@link net.ladenthin.llama.callback.CancellationToken#cancel()} is called from another thread: the
+     * cancel releases the native task, which also ends a wait for the first token (a request queued for
+     * a slot, a long prompt being evaluated) within about a second.
      *
      * @param parameters the inference configuration (its {@code stream} flag is set to {@code true})
-     * @param token cancellation handle observed at each token boundary
+     * @param token cancellation handle, reset when the call returns
      * @return the text generated up to the point of stop or cancellation
      */
     public String complete(InferenceParameters parameters, CancellationToken token) {
@@ -341,16 +334,25 @@ public class LlamaModel implements AutoCloseable {
         InferenceParameters streaming = parameters.withStream(true);
         int taskId = requestCompletion(streaming.toJson());
         StringBuilder sb = new StringBuilder();
+        // a cancel releases the task from the cancelling thread: a receive waiting for it ends
+        CancellationToken.Registration release = token.onCancel(() -> releaseFromAnotherThread(taskId));
         try {
             while (true) {
                 if (token.isCancelled()) {
-                    // Best-effort native release. Safe to call here because we are not
-                    // concurrently inside receiveCompletionJson — the cooperative cancel
-                    // flag stopped the loop at a token boundary.
+                    // released by the cancel already; the release of an unknown task is ignored
                     cancelCompletion(taskId);
                     break;
                 }
-                String json = receiveCompletionJson(taskId);
+                String json;
+                try {
+                    json = receiveCompletionJson(taskId);
+                } catch (LlamaException e) {
+                    if (token.isCancelled()) {
+                        // the cancel released the task while it was received, or before
+                        break;
+                    }
+                    throw e;
+                }
                 LlamaOutput out = completionParser.parse(json);
                 sb.append(out.text);
                 if (out.stop) {
@@ -358,9 +360,24 @@ public class LlamaModel implements AutoCloseable {
                 }
             }
         } finally {
+            release.close();
             token.reset();
         }
         return sb.toString();
+    }
+
+    /**
+     * Releases a task from a thread other than the one receiving it, as a cancel does: the receive
+     * ends at its next poll. A model closed meanwhile has no task left to release.
+     *
+     * @param taskId the task
+     */
+    private void releaseFromAnotherThread(int taskId) {
+        try {
+            cancelCompletion(taskId);
+        } catch (LlamaException closed) {
+            // the receive ends with the close as well: nothing is left to release
+        }
     }
 
     /**
@@ -474,18 +491,25 @@ public class LlamaModel implements AutoCloseable {
      *
      * <p>{@link LogFormat#TEXT} passes the message as is (no prefix, no timestamp);
      * {@link LogFormat#JSON} wraps it into one JSON object per call ({@code level}, {@code message},
-     * {@code timestamp}). The format only matters together with a callback: passing {@code null}
+     * {@code timestamp}: the seconds since the epoch when the log worker hands the line over, not when it
+     * was logged -- the worker delivers asynchronously, so under load the two can differ). The format only
+     * matters together with a callback: passing {@code null}
      * as the callback restores the console output, which is always llama.cpp's own text format.
      *
      * <p>Messages are delivered asynchronously from llama.cpp's log worker thread, never from the
      * thread that logged. Replacing or removing the logger first flushes every queued message to the
      * previous callback and blocks until that is done, so {@code setLogger(format, null)} is a
-     * synchronous drain. Two rules follow from that: do not call it from inside a log callback, and
-     * do not call it while holding a lock the <em>previous</em> callback may need (a
+     * synchronous drain; a message another thread logs meanwhile is not lost, it reaches the new
+     * callback. Two rules follow from that: it is refused from inside a log callback (a
+     * {@link LlamaException}, as is loading a model there; closing a model from a callback frees it on
+     * a thread of its own), and do not call it while holding a lock the <em>previous</em> callback may need (a
      * {@code synchronized} logger, a bounded queue the calling thread drains): the queued messages
      * are delivered on the log worker thread while the caller waits, so such a lock deadlocks.
-     * Concurrent calls from different threads are serialized natively. A callback that does nothing
-     * silences the log entirely.
+     * The same holds for every call that stops the log worker for a moment: loading a model with log
+     * options ({@code --log-file}, {@code --log-disable}, ...), closing a model that opened a log file,
+     * and starting or stopping a {@code NativeServer} -- each waits for the queued lines, and each is
+     * refused from a log callback. Concurrent calls from different threads are serialized natively. A
+     * callback that does nothing silences the log entirely.
      *
      * @param format how a message reaches the callback: as plain text or as a JSON object
      * @param callback receives level and message of every log line, or {@code null} for the console
@@ -553,14 +577,37 @@ public class LlamaModel implements AutoCloseable {
      * <p>{@link #getLlamaCppBuildInfo()} answers "which llama.cpp" from the binary itself; this answers
      * "which llama.cpp <em>plus what</em>": a binary of this project is never upstream-identical, and a
      * bug report or a consumer's audit needs the patch list to know what it is looking at. It is read
-     * from the directory the library was loaded from, so it needs {@code libjllama} to be loaded, and it
-     * is empty for a library loaded through {@code net.ladenthin.llama.lib.path} from a directory that
-     * carries no {@code jllama-build.txt}.</p>
+     * from the directory the library was loaded from, so it needs {@code libjllama} to be loaded. A library
+     * loaded without that file -- on Android, which loads it by soname from the APK, or from a natives
+     * directory a host put together without it -- answers from the same record compiled into it
+     * ({@code jllama_build_record}), which carries every key but {@code signed}, decided by the signing
+     * after the build.</p>
      *
-     * @return the build facts as {@code key -> value}, unmodifiable, in file order; empty when unknown
+     * @return the build facts as {@code key -> value}, unmodifiable, in file order; empty when unknown (a
+     *     library of a build before the compiled record, without its file)
      */
     public static Map<String, String> getJllamaBuildInfo() {
-        return LlamaLoader.getBuildInfo();
+        final Map<String, String> fromDirectory = LlamaLoader.getBuildInfo();
+        if (!fromDirectory.isEmpty()) {
+            return fromDirectory;
+        }
+        try {
+            return LlamaLoader.parseBuildRecord(nativeJllamaBuildRecord());
+        } catch (UnsatisfiedLinkError e) {
+            return fromDirectory; // a library of a build before the compiled record
+        }
+    }
+
+    /**
+     * The {@code net.ladenthin:llama} version the loaded native library was built as ({@code x.y.z} or
+     * {@code x.y.z-SNAPSHOT}), from the library itself ({@code jllama_api_version}). Unlike
+     * {@link #getJllamaBuildInfo()} it needs no {@code jllama-build.txt} next to the library, so it answers on
+     * Android too. The loader warns on stderr when it differs from the version of these classes.
+     *
+     * @return the version the native library reports
+     */
+    public static String getJllamaApiVersion() {
+        return nativeJllamaApiVersion();
     }
 
     @Override
@@ -614,9 +661,16 @@ public class LlamaModel implements AutoCloseable {
 
     private static native String nativeLlamaCppBuildInfo();
 
+    private static native String nativeJllamaApiVersion();
+
+    /** The record of {@code jllama-build.txt} compiled into the library ({@code jllama_build_record}). */
+    private static native String nativeJllamaBuildRecord();
+
     /**
      * Translates a JSON schema into the GBNF grammar that constrains generation to it, as
-     * {@link net.ladenthin.llama.parameters.InferenceParameters#withJsonSchema(String)} does internally.
+     * {@link net.ladenthin.llama.parameters.InferenceParameters#withJsonSchema(String)} does internally on
+     * the raw completion path: {@code {}} and {@code true} admit any JSON value, {@code false} is refused. A
+     * chat request reads an empty schema and {@code true} as any object instead (upstream's reading there).
      *
      * @param schema the JSON schema
      * @return the grammar, for {@link net.ladenthin.llama.parameters.InferenceParameters#withGrammar(String)}
@@ -868,18 +922,58 @@ public class LlamaModel implements AutoCloseable {
      *     malformed stream envelope
      */
     public void streamChatCompletion(InferenceParameters parameters, Consumer<String> chunkSink) {
+        streamChatCompletion(parameters, chunkSink, new CancellationToken());
+    }
+
+    /**
+     * {@link #streamChatCompletion(InferenceParameters, Consumer)} that ends early, without an exception,
+     * once {@code token} is cancelled from another thread: the cancel releases the native task, which
+     * also ends a wait for the first chunk (a request queued for a slot, a long prompt being evaluated)
+     * within about a second. The token is left as it is.
+     *
+     * @param parameters the inference parameters including messages (and optional tools)
+     * @param chunkSink receiver for each {@code chat.completion.chunk} JSON string, in order
+     * @param token cancellation handle; already cancelled, the call returns at once
+     * @throws net.ladenthin.llama.exception.InvalidRequestException as for the variant without a token
+     * @throws net.ladenthin.llama.exception.LlamaException as for the variant without a token
+     */
+    public void streamChatCompletion(
+            InferenceParameters parameters, Consumer<String> chunkSink, CancellationToken token) {
         InferenceParameters streaming = parameters.withStream(true);
-        int taskId = requestChatCompletionStream(streaming.toJson());
+        streamChunks(requestChatCompletionStream(streaming.toJson()), chunkSink, token);
+    }
+
+    /**
+     * Receives the chunks of a streaming task until it stops or {@code token} is cancelled.
+     *
+     * @param taskId the task
+     * @param chunkSink receiver for each chunk
+     * @param token cancellation handle
+     */
+    private void streamChunks(int taskId, Consumer<String> chunkSink, CancellationToken token) {
         boolean stopped = false;
+        // a cancel releases the task from the cancelling thread: a receive waiting for it ends
+        CancellationToken.Registration release = token.onCancel(() -> releaseFromAnotherThread(taskId));
         try {
-            while (!stopped) {
-                stopped = StreamEnvelope.feed(chatStreamParser, receiveChatCompletionChunk(taskId), chunkSink);
+            while (!stopped && !token.isCancelled()) {
+                String envelope;
+                try {
+                    envelope = receiveChatCompletionChunk(taskId);
+                } catch (LlamaException e) {
+                    if (token.isCancelled()) {
+                        // the cancel released the task while it was received, or before
+                        return;
+                    }
+                    throw e;
+                }
+                stopped = StreamEnvelope.feed(chatStreamParser, envelope, chunkSink);
             }
         } finally {
+            release.close();
             // On a clean stop the native reader was already released when the final chunk was
-            // delivered; this best-effort cancel covers an early exit (e.g. chunkSink threw) so the
-            // native task/slot is not leaked. Safe here because we are not concurrently inside
-            // receiveChatCompletionChunk, and cancelling an already-finished task is a no-op.
+            // delivered; this best-effort cancel covers an early exit (e.g. chunkSink threw, or the
+            // token was cancelled) so the native task/slot is not leaked. Cancelling an
+            // already-finished or already-released task is a no-op.
             if (!stopped) {
                 cancelCompletion(taskId);
             }
@@ -907,18 +1001,22 @@ public class LlamaModel implements AutoCloseable {
      *     malformed stream envelope
      */
     public void streamCompletionsOai(String requestJson, Consumer<String> chunkSink) {
-        int taskId = requestCompletionOaiStream(requestJson);
-        boolean stopped = false;
-        try {
-            while (!stopped) {
-                stopped = StreamEnvelope.feed(chatStreamParser, receiveChatCompletionChunk(taskId), chunkSink);
-            }
-        } finally {
-            // as in streamChatCompletion: an early exit (chunkSink threw) releases the native task
-            if (!stopped) {
-                cancelCompletion(taskId);
-            }
-        }
+        streamCompletionsOai(requestJson, chunkSink, new CancellationToken());
+    }
+
+    /**
+     * {@link #streamCompletionsOai(String, Consumer)} that ends early, without an exception, once
+     * {@code token} is cancelled from another thread, as
+     * {@link #streamChatCompletion(InferenceParameters, Consumer, CancellationToken)} does.
+     *
+     * @param requestJson the OpenAI completion body ({@code {"prompt": ..., "max_tokens": ..., ...}})
+     * @param chunkSink receiver for each {@code text_completion} chunk JSON string, in order
+     * @param token cancellation handle; already cancelled, the call returns at once
+     * @throws net.ladenthin.llama.exception.InvalidRequestException as for the variant without a token
+     * @throws net.ladenthin.llama.exception.LlamaException as for the variant without a token
+     */
+    public void streamCompletionsOai(String requestJson, Consumer<String> chunkSink, CancellationToken token) {
+        streamChunks(requestCompletionOaiStream(requestJson), chunkSink, token);
     }
 
     /**
@@ -950,7 +1048,10 @@ public class LlamaModel implements AutoCloseable {
      * @throws net.ladenthin.llama.exception.InvalidRequestException if the request is rejected: not valid JSON, no
      *     {@code "prompt"}, a parameter outside its limits, a prompt over the context size, several prompts in
      *     one request (an array of strings or of token arrays) or {@code "n"} greater than 1 -- one prompt and
-     *     one completion per request, unlike upstream's server; send separate requests
+     *     one completion per request, unlike upstream's server; send separate requests -- or OpenAI's
+     *     {@code "suffix"}, {@code "best_of"} other than 1 or {@code "echo": true}, which llama.cpp's parser of
+     *     this shape refuses (its own {@code /v1/completions} route, and a {@code NativeServer}'s, ignores them
+     *     since b7090)
      * @throws net.ladenthin.llama.exception.LlamaException if inference fails
      */
     public native String handleCompletionsOai(String paramsJson);
@@ -970,14 +1071,16 @@ public class LlamaModel implements AutoCloseable {
 
     /**
      * Generate embeddings for the given input. The request JSON should contain
-     * an "input" (OAI-compat) or "content" field.
+     * an "input" (OAI-compat) or "content" field. An input is a string, token ids, a raw multimodal
+     * prompt object or typed content ({@code {"content": [{"type": "text"}, {"type": "image_url"}, ...]}}),
+     * as for llama-server's {@code /embeddings}; images, audio and video need the model's projector.
      *
      * @param paramsJson JSON string with embedding request
      * @param oaiCompat whether to format the response in OAI-compatible format
      * @return JSON response with embedding vectors
      * @throws net.ladenthin.llama.exception.InvalidRequestException if the request is rejected: not valid JSON, neither
-     *     {@code "input"} nor {@code "content"}, an empty input, an unknown {@code "encoding_format"}, or
-     *     (with {@code oaiCompat}) a model whose pooling type is {@code none}
+     *     {@code "input"} nor {@code "content"}, an empty input, an unknown {@code "encoding_format"}, media the
+     *     model takes no projector for, or (with {@code oaiCompat}) a model whose pooling type is {@code none}
      * @throws net.ladenthin.llama.exception.LlamaException if the model was not loaded for embeddings or inference fails
      */
     public native String handleEmbeddings(String paramsJson, boolean oaiCompat);
@@ -991,6 +1094,21 @@ public class LlamaModel implements AutoCloseable {
      * @return JSON response with token data
      */
     public native String handleTokenize(String content, boolean addSpecial, boolean withPieces);
+
+    /**
+     * Tokenize with the body of llama-server's {@code POST /tokenize}: {@code content} (a string, or an
+     * array of strings and token ids), {@code add_special} (default {@code false}), {@code parse_special}
+     * (default {@code true}) and {@code with_pieces} (default {@code false}). With {@code parse_special}
+     * {@code true} the text of a control token in the content is that token, as {@link #encode(String)} and
+     * {@link #handleTokenize(String, boolean, boolean)} read it; {@code false} tokenizes untrusted text as
+     * text, so a user cannot write a control token into a prompt this way. No {@code content} is no tokens.
+     *
+     * @param requestJson the request body
+     * @return JSON response with token data, as {@link #handleTokenize(String, boolean, boolean)} returns it
+     * @throws net.ladenthin.llama.exception.InvalidRequestException if the body is no JSON object or the
+     *     content is no string or array of strings and token ids
+     */
+    public native String handleTokenizeRequest(String requestJson);
 
     /**
      * Detokenize an array of token IDs back to text.
@@ -1162,6 +1280,11 @@ public class LlamaModel implements AutoCloseable {
     /**
      * Erase the KV cache for a specific slot.
      *
+     * <p>A slot id is taken modulo the model's slot count ({@code --parallel}), as llama.cpp's slots
+     * route takes it: an id at or above the count names a slot below it. A negative id throws an
+     * {@link net.ladenthin.llama.exception.InvalidRequestException}. The same holds for
+     * {@link #saveSlot(int, String)} and {@link #restoreSlot(int, String)}.</p>
+     *
      * @param slotId the slot ID to erase
      * @return JSON with erase result
      */
@@ -1188,8 +1311,9 @@ public class LlamaModel implements AutoCloseable {
      * that constant 2&nbsp;&rarr;&nbsp;3 and b11411 3&nbsp;&rarr;&nbsp;4, each time invalidating every file
      * written by an earlier release. Treat
      * these files as a cache to regenerate on upgrade, never as durable storage. A rejected file
-     * surfaces as a {@link net.ladenthin.llama.exception.LlamaException} whose message is upstream's
-     * wrapped form, {@code "Unable to restore slot: No available space in KV cache or invalid slot
+     * surfaces as an {@link net.ladenthin.llama.exception.InvalidRequestException} (a
+     * {@link net.ladenthin.llama.exception.LlamaException}) and leaves the slot empty; its message is
+     * upstream's wrapped form, {@code "Unable to restore slot: No available space in KV cache or invalid slot
      * save file"} — it does not name the version mismatch as the cause.</p>
      *
      * @param slotId the slot ID to save
@@ -1212,11 +1336,19 @@ public class LlamaModel implements AutoCloseable {
      * loads — see {@link #saveSlot(int, String)} for what that means in practice and how a mismatch
      * surfaces.</p>
      *
+     * <p>A slot file names no model. One of a model of another shape, vocabulary or a longer context is
+     * refused, but one of another model of the same shape is restored, and its state is then wrong for
+     * this model: keep a slot directory per model.</p>
+     *
      * @param slotId the slot ID to restore
      * @param filename the name of the file inside the slot directory
      * @return JSON with restore result
-     * @throws net.ladenthin.llama.exception.InvalidRequestException if {@code filename} is not a plain
-     *     file name or contains a NUL character
+     * @throws net.ladenthin.llama.exception.InvalidRequestException if {@code slotId} is negative, if
+     *     {@code filename} is not a plain file name or contains a NUL character, if the file is not a slot
+     *     file of this model (another llama.cpp state version, cut,
+     *     or its LoRA section cannot be read), or if its state was computed under a LoRA adapter at a
+     *     scale other than 0 that this model has not loaded ({@code patches/0021}; the message names
+     *     the adapter's path)
      * @throws net.ladenthin.llama.exception.LlamaException if the model has no slot directory or the
      *     restore fails
      */
@@ -1271,10 +1403,11 @@ public class LlamaModel implements AutoCloseable {
      * answer mixes the old and the new adapters (the rule upstream applies to adapters named per
      * request, and to the server's since llama.cpp b12416). The host-memory prompt cache
      * ({@code --cache-ram}, on by default) records the adapters of every state and loads only the
-     * states of the adapters a request runs with (llama.cpp b12498). A slot file does not record
-     * them; the server remembers the scales of every file it saves, and a restored slot counts as
-     * computed under those -- a file it did not save (one of an earlier process) under none, which
-     * the first request with adapters clears ({@code patches/0021}).
+     * states of the adapters a request runs with (llama.cpp b12498). A slot file records the
+     * adapters and scales its state was computed under ({@code patches/0021}, matched by path), so a
+     * restored slot keeps them -- also in another process or after the model was loaded again; a
+     * file without them (written without adapters, or by llama.cpp's own server) counts as computed
+     * under none, which the first request with adapters clears.
      *
      * @param scales adapter id (see {@link net.ladenthin.llama.value.LoraAdapter#getId()}) to
      *        new scale; an empty map disables every adapter
@@ -1345,6 +1478,74 @@ public class LlamaModel implements AutoCloseable {
      * @throws net.ladenthin.llama.exception.LlamaException if the model was loaded in embedding mode or inference fails
      */
     public native String handleChatCompletions(String params);
+
+    /**
+     * Transcribes an audio clip (mirrors the {@code /v1/audio/transcriptions} endpoint of llama.cpp's server,
+     * without HTTP): the model's chat template decides the prompt (its ASR preset, e.g. LFM3's "Perform ASR in
+     * German." or Qwen3-ASR's context turn), and the answer is upstream's transcript object, {@code {"type":
+     * "transcript.text.done", "text": ..., "usage": {...}}}. Needs a model loaded with an audio projector
+     * ({@link #supportsAudio()}).
+     *
+     * @param audio the clip's bytes (WAV, MP3 or FLAC)
+     * @param requestJson the route's form fields as a JSON object, {@code null} for none: {@code language},
+     *     {@code prompt} (context such as names or hotwords), {@code response_format} (only {@code "json"}),
+     *     {@code temperature}, {@code max_tokens}, and any chat-completion field; numbers may be JSON numbers or
+     *     strings
+     * @return the transcript object as JSON
+     * @throws NullPointerException if {@code audio} is null
+     * @throws net.ladenthin.llama.exception.InvalidRequestException if the request is refused: empty audio, a
+     *     body that is no JSON object, another {@code response_format} than {@code "json"}, a field that is no
+     *     number
+     * @throws net.ladenthin.llama.exception.LlamaException if the model has no audio input or inference fails
+     */
+    public String handleTranscriptions(byte[] audio, @Nullable String requestJson) {
+        return transcriptionsNative(Objects.requireNonNull(audio, "audio"), requestJson);
+    }
+
+    private native String transcriptionsNative(byte[] audio, @Nullable String requestJson);
+
+    /**
+     * {@link #handleTranscriptions(byte[], String)} streamed, as llama.cpp's route streams it with
+     * {@code "stream": true}: each event's JSON string goes to {@code eventSink} as it is produced --
+     * {@code {"type": "transcript.text.delta", "delta": ...}} events, whose deltas add up to the text, and last
+     * the {@code transcript.text.done} object {@link #handleTranscriptions(byte[], String)} answers. Forward each
+     * event as one {@code data:} line and emit {@code data: [DONE]} after this method returns. If
+     * {@code eventSink} throws, the native task is cancelled and the exception propagates to the caller.
+     *
+     * @param audio the clip's bytes (WAV, MP3 or FLAC)
+     * @param requestJson the route's form fields as a JSON object, {@code null} for none, as for
+     *     {@link #handleTranscriptions(byte[], String)}; the stream is streamed whatever it says about
+     *     {@code stream}
+     * @param eventSink receiver for each event's JSON string, in order
+     * @throws NullPointerException if {@code audio} is null
+     * @throws net.ladenthin.llama.exception.InvalidRequestException as for
+     *     {@link #handleTranscriptions(byte[], String)}
+     * @throws net.ladenthin.llama.exception.LlamaException as for {@link #handleTranscriptions(byte[], String)},
+     *     or if the native layer delivers a malformed stream envelope
+     */
+    public void streamTranscriptions(byte[] audio, @Nullable String requestJson, Consumer<String> eventSink) {
+        streamTranscriptions(audio, requestJson, eventSink, new CancellationToken());
+    }
+
+    /**
+     * {@link #streamTranscriptions(byte[], String, Consumer)} that ends early, without an exception, once
+     * {@code token} is cancelled from another thread.
+     *
+     * @param audio the clip's bytes (WAV, MP3 or FLAC)
+     * @param requestJson the route's form fields as a JSON object, {@code null} for none
+     * @param eventSink receiver for each event's JSON string, in order
+     * @param token cancellation handle; already cancelled, the call returns at once
+     * @throws NullPointerException if {@code audio} is null
+     * @throws net.ladenthin.llama.exception.InvalidRequestException as for the variant without a token
+     * @throws net.ladenthin.llama.exception.LlamaException as for the variant without a token
+     */
+    public void streamTranscriptions(
+            byte[] audio, @Nullable String requestJson, Consumer<String> eventSink, CancellationToken token) {
+        streamChunks(
+                requestTranscriptionsStream(Objects.requireNonNull(audio, "audio"), requestJson), eventSink, token);
+    }
+
+    native int requestTranscriptionsStream(byte[] audio, @Nullable String requestJson);
 
     native int requestChatCompletion(String params);
 

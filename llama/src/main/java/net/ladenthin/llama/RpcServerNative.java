@@ -39,6 +39,11 @@ final class RpcServerNative implements RpcServer.Backend {
     }
 
     @Override
+    public int port() {
+        return serverPortNative();
+    }
+
+    @Override
     public String @Nullable [] devices(String devices) {
         return serverDevicesNative(devices);
     }
@@ -49,6 +54,8 @@ final class RpcServerNative implements RpcServer.Backend {
     private static native void stopNative();
 
     private static native boolean serverListeningNative();
+
+    private static native int serverPortNative();
 
     private static native String @Nullable [] serverDevicesNative(String devices);
 }

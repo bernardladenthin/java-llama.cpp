@@ -68,6 +68,9 @@ public class OpenAiCompatServerSpeechTest {
             if ("broken".equals(text)) {
                 throw new IllegalStateException("the engine failed");
             }
+            if ("no wav".equals(text)) {
+                return "not a RIFF file at all, but long enough to be read as one".getBytes(StandardCharsets.US_ASCII);
+            }
             return wav(24000, samples);
         }
 
@@ -296,9 +299,9 @@ public class OpenAiCompatServerSpeechTest {
                 "{\"input\":\"Hi\",\"speaker_ref_b64\":\"not base64!\"}",
                 "{\"input\":\"Hi\",\"top_k\":\"many\"}",
                 "{\"input\":\"Hi\",\"n_predict\":1.5}",
-                "{\"input\":\"Hi\",\"temperature\":-1}",
-                "{\"input\":\"Hi\",\"top_p\":1.5}",
-                "{\"input\":\"Hi\",\"top_p\":-0.1}",
+                "{\"input\":\"Hi\",\"n_predict\":-2}",
+                "{\"input\":\"Hi\",\"seed\":4294967296}",
+                "{\"input\":\"Hi\",\"seed\":-2}",
                 "{\"input\":\"Hi\",\"speed\":\"fast\"}",
                 "{\"input\":\"Hi\",\"loudness\":true}",
                 "{\"input\":\"Hi\",\"cfg_scale\":\"strong\"}",
@@ -313,6 +316,23 @@ public class OpenAiCompatServerSpeechTest {
         }
         try (OpenAiCompatServer server = server(null)) {
             assertThat(send(server.getPort(), "POST", "/tts", "{\"input\":\"Hi\"}").code, is(501));
+        }
+    }
+
+    @Test
+    public void aBackendThatAnswersNoWavFileIsAServerErrorNotTheRequestsFault() throws IOException {
+        // a custom SpeechBackend whose bytes are no WAV file failed the conversion to raw samples with
+        // an IllegalArgumentException, which the route answered as the request's fault (TODO S12)
+        FakeSpeech speech = new FakeSpeech();
+        try (OpenAiCompatServer server = server(speech)) {
+            for (String[] route : new String[][] {
+                {"/tts", "{\"input\":\"no wav\",\"response_format\":\"pcm16\"}"},
+                {"/tts", "{\"input\":\"no wav\",\"response_format\":\"pcm\"}"},
+                {"/v1/audio/speech", "{\"input\":\"no wav\",\"response_format\":\"pcm\"}"}
+            }) {
+                Answer answer = send(server.getPort(), "POST", route[0], route[1]);
+                assertThat(route[0] + " " + route[1] + " -> " + answer.text(), answer.code, is(500));
+            }
         }
     }
 
@@ -385,7 +405,7 @@ public class OpenAiCompatServerSpeechTest {
                 {"{\"input\":\"Hi\",\"response_format\":\"mp3\"}", "response_format"},
                 {"{\"input\":\"Hi\",\"stream_format\":\"sse\"}", "stream_format"},
                 {"{\"input\":\"Hi\",\"speed\":\"fast\"}", "'speed'"},
-                {"{\"input\":\"Hi\",\"top_p\":2}", "'top_p'"},
+                {"{\"input\":\"Hi\",\"top_p\":\"high\"}", "'top_p'"},
             };
             for (String[] row : refused) {
                 Answer answer = send(server.getPort(), "POST", "/v1/audio/speech", row[0]);
@@ -471,6 +491,43 @@ public class OpenAiCompatServerSpeechTest {
                         .pcm(),
                 is(false));
         assertThat(parse("{\"input\":\"Hi\",\"response_format\":\"wav\"}").pcm(), is(false));
+    }
+
+    @Test
+    public void theTtsFieldsAreReadAsUpstreamsSchemaReadsThem() throws IOException {
+        // upstream's make_tts_schema clamps temperature, top_p and top_k into their range (set_limits)
+        // and refuses an n_predict below -1 (set_hard_limits); its seed is a uint32_t, 4294967295 the
+        // random seed; and a multipart form sends every field as a string (TODO S9)
+        SpeechOptions clamped = SpeechApiSupport.parseTts(MAPPER.readTree(
+                        "{\"input\":\"Hi\",\"temperature\":-1,\"top_p\":1.5,\"top_k\":-3,\"n_predict\":-1}"))
+                .options();
+        assertThat(clamped.getTemperature(), is(0.0f));
+        assertThat(clamped.getTopP(), is(1.0f));
+        assertThat(clamped.getTopK(), is(0));
+        assertThat(clamped.getMaxFrames(), is(-1));
+        assertThat(
+                SpeechApiSupport.parseTts(MAPPER.readTree("{\"input\":\"Hi\",\"top_p\":-0.5}"))
+                        .options()
+                        .getTopP(),
+                is(0.0f));
+        assertThat(
+                SpeechApiSupport.parseTts(MAPPER.readTree("{\"input\":\"Hi\",\"seed\":4294967295}"))
+                        .options()
+                        .getSeed(),
+                is(-1));
+        SpeechOptions strings = SpeechApiSupport.parseTts(MAPPER.readTree(
+                        "{\"input\":\"Hi\",\"top_k\":\"5\",\"n_predict\":\"64\",\"seed\":\"7\",\"flow_steps\":\"4\"}"))
+                .options();
+        assertThat(strings.getTopK(), is(5));
+        assertThat(strings.getMaxFrames(), is(64));
+        assertThat(strings.getSeed(), is(7));
+        assertThat(strings.getFlowSteps(), is(4));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> SpeechApiSupport.parseTts(MAPPER.readTree("{\"input\":\"Hi\",\"n_predict\":-2}")));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> SpeechApiSupport.parseTts(MAPPER.readTree("{\"input\":\"Hi\",\"top_k\":\"5x\"}")));
     }
 
     @Test

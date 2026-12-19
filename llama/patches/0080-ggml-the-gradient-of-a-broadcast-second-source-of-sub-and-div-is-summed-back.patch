@@ -1,0 +1,48 @@
+ggml : the gradient of a broadcast second source of SUB and DIV is summed back to its shape
+
+ggml_compute_backward (ggml/src/ggml.c) hands the second source of ADD and MUL, when the source is
+broadcast over the first (a row or a column added to a matrix), the gradient summed back to the source's
+shape (ggml_repeat_back), and did not for SUB and DIV: their second source got a gradient of the result's
+shape, and the backward graph ended the process at the assertion that a gradient has its tensor's shape
+(GGML_ASSERT in ggml_build_backward_expand) -- a model that subtracts or divides by a learned row or column
+could not be trained (TODO Tp4). SUB and DIV sum it back as ADD and MUL do; nothing changes for operands of
+the same shape.
+
+Guard: CApiTrainer.ABroadcastSecondSourceOfASubOrADivGetsItsGradientSummedBack in src/test/cpp/test_c_api.cpp
+(a SUB and a DIV by a row and by a column of a parameter, one with a second consumer; every gradient held to
+a finite difference of the loss; the process ended without the patch).
+
+Drop-check on every bump: read the SUB and DIV cases of ggml_compute_backward in ggml/src/ggml.c -- once their
+second source's gradient goes through ggml_repeat_back when the shapes differ, drop the patch.
+
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -7073,7 +7073,12 @@
+                 ggml_add_or_set(ctx, cgraph, isrc0, grad);
+             }
+             if (src1_needs_grads) {
+-                ggml_sub_or_set(ctx, cgraph, isrc1, grad);
++                // jllama: a broadcast second source gets its gradient summed back to its shape, as ADD's
++                struct ggml_tensor * tmp = grad;
++                if (!ggml_are_same_shape(src0, src1)) {
++                    tmp = ggml_repeat_back(ctx, tmp, src1);
++                }
++                ggml_sub_or_set(ctx, cgraph, isrc1, tmp);
+             }
+         } break;
+         case GGML_OP_MUL: {
+@@ -7093,7 +7098,12 @@
+                 ggml_add_or_set(ctx, cgraph, isrc0, ggml_div(ctx, grad, src1));
+             }
+             if (src1_needs_grads) {
+-                ggml_sub_or_set(ctx, cgraph, isrc1, ggml_mul(ctx, grad, ggml_div(ctx, tensor, src1)));
++                // jllama: a broadcast second source gets its gradient summed back to its shape, as MUL's
++                struct ggml_tensor * tmp = ggml_mul(ctx, grad, ggml_div(ctx, tensor, src1));
++                if (!ggml_are_same_shape(src0, src1)) {
++                    tmp = ggml_repeat_back(ctx, tmp, src1);
++                }
++                ggml_sub_or_set(ctx, cgraph, isrc1, tmp);
+             }
+         } break;
+         case GGML_OP_SQR: {

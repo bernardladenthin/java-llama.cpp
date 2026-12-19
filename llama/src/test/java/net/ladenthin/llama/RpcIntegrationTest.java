@@ -50,8 +50,7 @@ public class RpcIntegrationTest {
         // CPU, not the default choice: ggml-rpc's client treats every operation as supported, so a
         // GPU that cannot run one (the paravirtual Metal device of the macOS CI runners has no
         // MUL_MAT) would abort this JVM. Which device serves is not what this test is about.
-        try (RpcServer server =
-                RpcServer.startLocal(RpcServerTest.freePort(), 2, null, Collections.singletonList("CPU"))) {
+        try (RpcServer server = RpcServer.startLocal(0, 2, null, Collections.singletonList("CPU"))) {
             endpoint = server.getEndpoint().toString();
             LlamaModel.setLogger(LogFormat.TEXT, (level, text) -> log.add(text));
             try (LlamaModel model = new LlamaModel(new ModelParameters()
@@ -74,7 +73,7 @@ public class RpcIntegrationTest {
                 is(true));
 
         // The server is gone now, but its device is still in ggml's registry. A load that does not
-        // ask for it must not touch it -- not even at -lv 4, where common_init() queries the memory
+        // ask for it must not touch it -- not even at -lv 4, where common_params_print_info() queries the memory
         // of every registered device (patches/0015 makes that query report 0/0 for a gone server).
         try (LlamaModel local = new LlamaModel(new ModelParameters()
                 .setModel(TestConstants.DRAFT_MODEL_PATH)

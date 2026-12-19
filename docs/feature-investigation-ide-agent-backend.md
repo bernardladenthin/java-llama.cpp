@@ -12,10 +12,10 @@ SPDX-License-Identifier: MIT
 > (structured outputs), CORS/`OPTIONS` preflight, bare-path (`/v1`-less) aliases, a `cache_prompt=true`
 > default, and `--mmproj`/`--embedding`/`--reranking` CLI flags. Agentic tool-calling is the primary
 > target and is verified wire-correct by a C++ guard pinning `tool_calls.function.arguments` as a JSON
-> string (llama.cpp #20198). Open items that need a product decision (Ollama native-API emulation,
-> Anthropic `POST /v1/messages` + OpenAI `POST /v1/responses` shims, Continue's native `/completion`,
-> a per-model FIM template registry, `/props` capability reporting) are tracked in
-> [`../TODO.md`](../TODO.md). The verbatim deep-research report follows.
+> string (llama.cpp #20198). The Ollama native API (`/api/*`), Anthropic `POST /v1/messages`, OpenAI
+> `POST /v1/responses` and `GET /props` are implemented now (CLAUDE.md, "Alternative protocol
+> surfaces"). Continue's native `/completion` and a per-model FIM template registry are the items
+> left, tracked in [`../TODO.md`](../TODO.md). The verbatim deep-research report follows.
 
 ---
 

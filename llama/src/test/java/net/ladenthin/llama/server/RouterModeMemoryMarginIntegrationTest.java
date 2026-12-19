@@ -61,9 +61,8 @@ public class RouterModeMemoryMarginIntegrationTest extends OpenAiServerTestSuppo
         File reasoningModel = new File(TestConstants.REASONING_MODEL_PATH);
         Assumptions.assumeTrue(reasoningModel.exists(), "Reasoning model not found, skipping router test");
         String classpath = RouterModeIntegrationTest.workerClasspath();
-        Assumptions.assumeTrue(
-                !classpath.isEmpty() && !classpath.matches(".*\\s.*"),
-                "Classpath contains whitespace; worker command cannot carry it");
+        // a classpath with spaces is one argument of the worker command (TODO N8), so only an empty one skips
+        Assumptions.assumeTrue(!classpath.isEmpty(), "No classpath for the worker JVM");
 
         Files.createSymbolicLink(
                 modelsDir.resolve(reasoningModel.getName()),
@@ -74,12 +73,11 @@ public class RouterModeMemoryMarginIntegrationTest extends OpenAiServerTestSuppo
         workerCommandSet = true;
 
         int gpuLayers = Integer.getInteger(TestConstants.PROP_TEST_NGL, TestConstants.DEFAULT_TEST_NGL);
-        port = RouterModeIntegrationTest.findFreePort();
         server = new NativeServer(
                         "--host",
                         "127.0.0.1",
                         "--port",
-                        Integer.toString(port),
+                        "0",
                         "--models-dir",
                         modelsDir.toString(),
                         "--models-max",
@@ -91,6 +89,7 @@ public class RouterModeMemoryMarginIntegrationTest extends OpenAiServerTestSuppo
                         "-ngl",
                         Integer.toString(gpuLayers))
                 .start();
+        port = BoundPort.of(server);
 
         RouterClient client = new RouterClient(port);
         long deadline = System.currentTimeMillis() + 30_000L;

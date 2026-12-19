@@ -18,6 +18,8 @@ Drop-check on every bump: read the n_outputs_max lines of llama_context's constr
 src/llama-context.cpp -- once the cap is at least n_seq_max, or output_reserve() no longer keeps a
 row per sequence, drop the patch.
 
+0036 applies after it (the same lines of llama_context's constructor).
+
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp

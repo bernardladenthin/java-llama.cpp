@@ -24,6 +24,7 @@
 #include <condition_variable>
 #include <ctime>
 #include <functional>
+#include <memory>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -53,13 +54,6 @@ JavaVM *g_vm = nullptr;
 // classes
 jclass c_standard_charsets = nullptr;
 jclass c_string = nullptr;
-jclass c_hash_map = nullptr;
-jclass c_map = nullptr;
-jclass c_set = nullptr;
-jclass c_entry = nullptr;
-jclass c_iterator = nullptr;
-jclass c_integer = nullptr;
-jclass c_float = nullptr;
 jclass c_biconsumer = nullptr;
 jclass c_llama_error = nullptr;
 jclass c_llama_invalid_request = nullptr;
@@ -68,9 +62,6 @@ jclass c_log_format = nullptr;
 jclass c_error_oom = nullptr;
 
 // constructors
-jmethodID cc_hash_map = nullptr;
-jmethodID cc_integer = nullptr;
-jmethodID cc_float = nullptr;
 // String(byte[], String charsetName) — the standard-UTF-8-safe way to build a
 // Java String from native bytes (NewStringUTF expects Modified UTF-8 and is
 // spec-invalid for supplementary-plane characters such as 4-byte emoji).
@@ -78,15 +69,6 @@ jmethodID cc_string_bytes_charset = nullptr;
 
 // methods
 jmethodID m_get_bytes = nullptr;
-jmethodID m_entry_set = nullptr;
-jmethodID m_set_iterator = nullptr;
-jmethodID m_iterator_has_next = nullptr;
-jmethodID m_iterator_next = nullptr;
-jmethodID m_entry_key = nullptr;
-jmethodID m_entry_value = nullptr;
-jmethodID m_map_put = nullptr;
-jmethodID m_int_value = nullptr;
-jmethodID m_float_value = nullptr;
 jmethodID m_biconsumer_accept = nullptr;
 
 // fields
@@ -112,7 +94,6 @@ jobject o_log_level_warn = nullptr;
 jobject o_log_level_error = nullptr;
 jobject o_log_format_json = nullptr;
 jobject o_log_format_text = nullptr;
-jobject o_log_callback = nullptr;
 
 // ---------------------------------------------------------------------------
 // JNI global-ref lifecycle tables
@@ -122,20 +103,7 @@ jobject o_log_callback = nullptr;
 // within each table only matters for the human reader.
 // ---------------------------------------------------------------------------
 static jclass *const g_global_class_refs[] = {
-    &c_string,
-    &c_hash_map,
-    &c_map,
-    &c_set,
-    &c_entry,
-    &c_iterator,
-    &c_integer,
-    &c_float,
-    &c_biconsumer,
-    &c_llama_error,
-    &c_llama_invalid_request,
-    &c_log_level,
-    &c_log_format,
-    &c_error_oom,
+    &c_string, &c_biconsumer, &c_llama_error, &c_llama_invalid_request, &c_log_level, &c_log_format, &c_error_oom,
 };
 
 static jobject *const g_global_object_refs[] = {
@@ -280,6 +248,11 @@ char **parse_string_array(JNIEnv *env, const jobjectArray string_array, const js
         } else {
             const jsize blen = env->GetArrayLength(bytes);
             jbyte *bytesElems = env->GetByteArrayElements(bytes, nullptr);
+            if (bytesElems == nullptr) {
+                // its OutOfMemoryError is pending: cleared, as the failed getBytes above, so the next element's
+                // GetObjectArrayElement is no JNI call with an exception pending (TODO J6)
+                env->ExceptionClear();
+            }
             if (bytesElems != nullptr) {
                 result[i] = static_cast<char *>(malloc(static_cast<size_t>(blen) + 1));
                 if (result[i] != nullptr) {
@@ -374,15 +347,17 @@ JNIEnv *get_jni_env_or_null() noexcept {
  * attached and detached per log line -- leak-free, but every attach creates a java.lang.Thread
  * object and fires the JVMTI thread events (measured: 13 lines of a failed load, 13 Thread objects),
  * which is noticeable at --verbose volumes. Now the attach lasts for the life of the thread: a
- * thread_local guard records it, and its destructor detaches when the thread exits.
- * common_log::pause() joins the worker, a normal exit on which C++ TLS destructors run (glibc,
- * macOS, MSVC -- also for a dlopen'd library, whose registered TLS destructors keep it mapped until
- * those threads are gone, and JNI_OnUnload joins the worker through common_log_set_callback(nullptr)
- * before anything else). Attached as a daemon, so DestroyJavaVM never waits for the singleton
- * logger's worker; should the worker outlive the VM (the static common_log is destroyed at process
- * exit, after DestroyJavaVM), HotSpot's DetachCurrentThread returns as soon as it sees the VM has
- * exited. A thread the JVM already owns (GetEnv == JNI_OK) is used as it is and never detached.
- * Returns nullptr (nothing to log through) when the JVM is gone or refuses the attach.
+ * thread_local guard records it, and common_log's worker detaches right before it ends, through the
+ * hook of patches/0100 (jni_detach_log_worker) -- in ordinary code, since a thread-local destructor runs
+ * under the loader lock on Windows, where DetachCurrentThread runs Java code (TODO WN7). Every pause ends
+ * the worker (--log-disable, --log-colors, a flush). The guard's destructor stays the fallback for a
+ * thread the hook does not reach (a video decoder's, "jllama-video").
+ * Attached as a daemon, so DestroyJavaVM never waits for the singleton
+ * logger's worker; should the worker outlive the VM (llama.cpp leaks the common_log singleton on
+ * purpose, common_log_main(), so its worker runs until the process ends, after DestroyJavaVM),
+ * HotSpot's DetachCurrentThread returns as soon as it sees the VM has exited. A thread the JVM already owns (GetEnv ==
+ * JNI_OK) is used as it is and never detached. Returns nullptr (nothing to log through) when the JVM is gone or refuses
+ * the attach.
  */
 namespace {
 struct jni_thread_attachment {
@@ -417,71 +392,77 @@ JNIEnv *get_jni_env_attaching(const char *thread_name = "jllama-log-worker") noe
     return env;
 }
 
-bool log_json;
-std::function<void(ggml_log_level, const char *, void *)> log_callback;
-// Guards the logger globals so concurrent setLogger calls (and the trampoline
-// reading them from arbitrary worker threads) cannot race.
-static std::mutex g_log_mutex;
-// Number of trampolines currently invoking a copied callback OUTSIDE the lock.
-// setLogger drains this to 0 before DeleteGlobalRef-ing the old callback ref —
-// without the drain, a trampoline that copied the old std::function could still
-// call into a just-deleted global ref (a use-after-free on the JNI ref).
-static int g_log_active = 0;
-static std::condition_variable g_log_cv;
-// Serializes setLogger callers against each other. It is NOT g_log_mutex: the swap pauses and
-// resumes common_log's worker (a join + a fresh std::thread), and two unserialized swaps race on
-// that std::thread -- one caller joins it while the other assigns a new thread over the still
-// joinable object, which is std::terminate. The trampoline never takes this mutex, so holding it
-// across the join cannot deadlock.
-static std::mutex g_set_logger_mutex;
-
-/**
- * Invoke the log callback if there is any. When JSON mode is enabled,
- * the message is formatted as a JSON object before forwarding.
- */
-void log_callback_trampoline(ggml_log_level level, const char *text, void *user_data) {
-    // Copy the (small) callback state under the lock so we don't hold it across the
-    // user-provided callback, which may itself do arbitrary work. While the copy is
-    // in use, g_log_active keeps setLogger from deleting the captured global ref.
-    std::function<void(ggml_log_level, const char *, void *)> cb;
-    bool json_mode;
-    {
-        std::lock_guard<std::mutex> lk(g_log_mutex);
-        cb = log_callback;
-        json_mode = log_json;
-        if (cb != nullptr) {
-            ++g_log_active;
-        }
+// common_log's worker calls this on its own thread right before it ends (patches/0100), after the last line
+// it delivered: the thread leaves the JVM here, in ordinary code, and the guard's destructor has nothing
+// left to do.
+void jni_detach_this_thread() noexcept {
+    if (t_jni_attachment.attached && g_vm != nullptr) {
+        g_vm->DetachCurrentThread();
     }
-    if (cb != nullptr) {
-        // runs on common_log's worker thread, where an exception ends the process (std::terminate): nothing
-        // leaves this function, and the active count is given back whatever the callback did
-        struct active_release {
-            ~active_release() {
-                {
-                    std::lock_guard<std::mutex> lk(g_log_mutex);
-                    --g_log_active;
-                }
-                g_log_cv.notify_all();
-            }
-        } release;
-        try {
-            if (json_mode) {
-                std::string json_text = format_log_as_json(level, text, std::time(nullptr));
-                cb(level, json_text.c_str(), user_data);
-            } else {
-                cb(level, text, user_data);
-            }
-        } catch (...) {
-            // the line is lost, the process goes on
-        }
-    }
+    t_jni_attachment.attached = false;
 }
 
-// The C API's log callback shape over the JNI trampoline above (jllama_set_log_callback takes an
-// int level; the values are ggml_log_level's).
-void jni_log_sink(int level, const char *text, void *user_data) {
-    log_callback_trampoline(static_cast<ggml_log_level>(level), text, user_data);
+void jni_detach_log_worker(void * /*user_data*/) noexcept { jni_detach_this_thread(); }
+
+// The Java logger in force: the BiConsumer's global reference and the format, handed to the C API as
+// the log callback's user data. common_log's swap (patches/0081) gives a line queued before setLogger to
+// the previous state and every later line to the new one, and returns once the previous state is called
+// no more, so setLogger releases it right after the swap -- no lock, no count of callbacks in flight.
+struct java_logger {
+    jobject callback; // a global reference
+    bool json;
+};
+java_logger *g_java_logger = nullptr;
+// Serializes setLogger callers against each other: each releases the state the swap replaced.
+static std::mutex g_set_logger_mutex;
+
+// Whether this thread is running the Java logger (jni_log_sink): setLogger from there would wait for the
+// log worker it runs on, so it is refused.
+thread_local bool t_in_java_logger = false;
+
+// The C API's log callback over the Java logger (jllama_set_log_callback takes an int level; the values
+// are ggml_log_level's). It runs on common_log's worker thread, where an exception ends the process
+// (std::terminate): nothing leaves this function.
+void jni_log_sink(int level_value, const char *text, void *user_data) {
+    const auto *logger = static_cast<const java_logger *>(user_data);
+    if (logger == nullptr || text == nullptr) {
+        return;
+    }
+    const auto level = static_cast<ggml_log_level>(level_value);
+    struct logger_scope {
+        logger_scope() { t_in_java_logger = true; }
+        ~logger_scope() { t_in_java_logger = false; }
+    } scope;
+    try {
+        // common_log delivers from its own worker thread, which is not attached to the JVM; it is
+        // attached once per worker thread and detached when that thread exits (see get_jni_env_attaching).
+        JNIEnv *env = get_jni_env_attaching();
+        if (env == nullptr) {
+            return;
+        }
+        // The thread stays attached and has no Java frame, so local references would accumulate until it
+        // exits: scope every call's references to a local frame.
+        if (env->PushLocalFrame(4) != JNI_OK) {
+            env->ExceptionClear(); // out of memory; drop this log line
+            return;
+        }
+        // Log lines can embed payload text (prompts, model metadata), so the message must cross as
+        // standard UTF-8, not Modified UTF-8.
+        const std::string json_text = logger->json ? format_log_as_json(level, text, std::time(nullptr)) : "";
+        jstring message = utf8_to_jstring(env, logger->json ? json_text.c_str() : text);
+        if (message == nullptr) {
+            env->ExceptionClear(); // allocation failed; drop this log line
+        } else {
+            jobject log_level = log_level_to_jobject(level);
+            env->CallVoidMethod(logger->callback, m_biconsumer_accept, log_level, message);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear(); // a throwing logger must not poison the worker
+            }
+        }
+        env->PopLocalFrame(nullptr);
+    } catch (...) {
+        // the line is lost, the process goes on
+    }
 }
 } // namespace
 
@@ -514,6 +495,13 @@ std::string parse_jstring(JNIEnv *env, jstring java_string) {
 
     auto length = (size_t)env->GetArrayLength(string_bytes);
     jbyte *byte_elements = env->GetByteArrayElements(string_bytes, nullptr);
+    if (byte_elements == nullptr) {
+        // the JVM could not hand out the bytes (its OutOfMemoryError is pending): a string built from the null
+        // pointer was undefined behaviour (TODO J6); handled like the failed getBytes above
+        env->ExceptionClear();
+        env->DeleteLocalRef(string_bytes);
+        return std::string();
+    }
 
     std::string string = std::string((char *)byte_elements, length);
 
@@ -557,13 +545,6 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) try {
     // find classes
     c_standard_charsets = env->FindClass("java/nio/charset/StandardCharsets");
     c_string = env->FindClass("java/lang/String");
-    c_hash_map = env->FindClass("java/util/HashMap");
-    c_map = env->FindClass("java/util/Map");
-    c_set = env->FindClass("java/util/Set");
-    c_entry = env->FindClass("java/util/Map$Entry");
-    c_iterator = env->FindClass("java/util/Iterator");
-    c_integer = env->FindClass("java/lang/Integer");
-    c_float = env->FindClass("java/lang/Float");
     c_biconsumer = env->FindClass("java/util/function/BiConsumer");
     c_llama_error = env->FindClass("net/ladenthin/llama/exception/LlamaException");
     c_llama_invalid_request = env->FindClass("net/ladenthin/llama/exception/InvalidRequestException");
@@ -571,9 +552,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) try {
     c_log_format = env->FindClass("net/ladenthin/llama/args/LogFormat");
     c_error_oom = env->FindClass("java/lang/OutOfMemoryError");
 
-    if (!(c_standard_charsets && c_string && c_hash_map && c_map && c_set && c_entry && c_iterator && c_integer &&
-          c_float && c_biconsumer && c_llama_error && c_llama_invalid_request && c_log_level && c_log_format &&
-          c_error_oom)) {
+    if (!(c_standard_charsets && c_string && c_biconsumer && c_llama_error && c_llama_invalid_request && c_log_level &&
+          c_log_format && c_error_oom)) {
         goto error;
     }
 
@@ -585,30 +565,17 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) try {
     }
 
     // find constructors
-    cc_hash_map = env->GetMethodID(c_hash_map, "<init>", "()V");
-    cc_integer = env->GetMethodID(c_integer, "<init>", "(I)V");
-    cc_float = env->GetMethodID(c_float, "<init>", "(F)V");
     cc_string_bytes_charset = env->GetMethodID(c_string, "<init>", "([BLjava/lang/String;)V");
 
-    if (!(cc_hash_map && cc_integer && cc_float && cc_string_bytes_charset)) {
+    if (!cc_string_bytes_charset) {
         goto error;
     }
 
     // find methods
     m_get_bytes = env->GetMethodID(c_string, "getBytes", "(Ljava/lang/String;)[B");
-    m_entry_set = env->GetMethodID(c_map, "entrySet", "()Ljava/util/Set;");
-    m_set_iterator = env->GetMethodID(c_set, "iterator", "()Ljava/util/Iterator;");
-    m_iterator_has_next = env->GetMethodID(c_iterator, "hasNext", "()Z");
-    m_iterator_next = env->GetMethodID(c_iterator, "next", "()Ljava/lang/Object;");
-    m_entry_key = env->GetMethodID(c_entry, "getKey", "()Ljava/lang/Object;");
-    m_entry_value = env->GetMethodID(c_entry, "getValue", "()Ljava/lang/Object;");
-    m_map_put = env->GetMethodID(c_map, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;");
-    m_int_value = env->GetMethodID(c_integer, "intValue", "()I");
-    m_float_value = env->GetMethodID(c_float, "floatValue", "()F");
     m_biconsumer_accept = env->GetMethodID(c_biconsumer, "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V");
 
-    if (!(m_get_bytes && m_entry_set && m_set_iterator && m_iterator_has_next && m_iterator_next && m_entry_key &&
-          m_entry_value && m_map_put && m_int_value && m_float_value && m_biconsumer_accept)) {
+    if (!(m_get_bytes && m_biconsumer_accept)) {
         goto error;
     }
 
@@ -646,6 +613,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) try {
     }
 
     llama_backend_init();
+    // the log worker leaves the JVM before it ends, not in a thread-local destructor (TODO WN7)
+    common_log_set_worker_exit(common_log_main(), jni_detach_log_worker, nullptr);
 
     goto success;
 
@@ -677,17 +646,23 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) try {
         return;
     }
 
+    // Detach the sink first: this drains the queue through it, and the trampoline calls into Java with
+    // the cached classes and the logger's reference, which are released only after it (until 2026-12-06
+    // the classes went first, TODO J5). Every reference is nulled, so nothing can use a freed one.
+    jllama_set_log_callback(nullptr, nullptr);
+    common_log_set_worker_exit(common_log_main(), nullptr, nullptr);
+    if (g_java_logger != nullptr) {
+        env->DeleteGlobalRef(g_java_logger->callback);
+        delete g_java_logger;
+        g_java_logger = nullptr;
+    }
     for (jclass *p : g_global_class_refs) {
         env->DeleteGlobalRef(*p);
+        *p = nullptr;
     }
     for (jobject *p : g_global_object_refs) {
         env->DeleteGlobalRef(*p);
-    }
-
-    // Detach the sink first (this drains the queue through it), then drop the ref it calls into.
-    jllama_set_log_callback(nullptr, nullptr);
-    if (o_log_callback != nullptr) {
-        env->DeleteGlobalRef(o_log_callback);
+        *p = nullptr;
     }
 
     llama_backend_free();
@@ -720,13 +695,14 @@ bool jni_load_progress_trampoline(float progress, void *user_data) {
 
 namespace {
 
-// A Java VideoDecoder behind jllama_video_decoder. The callbacks run on a thread of the library,
-// not on the Java thread that made the request (measured: the server reads a request's media on its
-// own thread, also for a LlamaModel call); it is attached to the JVM on its first call and detached
-// when it exits (get_jni_env_attaching). Every call runs in a local frame of its own, and a Java exception
-// is described on stderr, cleared and turned into the failure value: nothing may unwind into
-// llama.cpp. The classes are looked up when the model is loaded, on the Java thread, because
-// FindClass on an attached native thread only sees the system class loader.
+// A Java VideoDecoder behind jllama_video_decoder. The callbacks run on the Java thread that made the
+// request (the engine reads a request's media there, patches/0094), or for an attached server on the
+// thread of its HTTP route, which the open attaches to the JVM and the close of its last stream detaches again
+// (t_video_streams_attached; a thread the JVM owns, or one attached before, is used as it is, and the thread-local
+// guard of get_jni_env_attaching detaches only a thread left attached otherwise). Every call runs in a local frame of
+// its own, and a Java exception is described on stderr, cleared and turned into the failure value: nothing may unwind
+// into llama.cpp. The classes are looked up when the model is loaded, on the Java thread, because FindClass on an
+// attached native thread only sees the system class loader.
 struct jni_video_decoder {
     jobject decoder = nullptr; // global
     jmethodID m_open = nullptr;
@@ -742,8 +718,16 @@ struct jni_video_decoder {
 
 struct jni_video_stream {
     const jni_video_decoder *owner;
-    jobject stream; // global
+    jobject stream;        // global
+    bool detaches = false; // holds the attachment of the thread that opened it (opener)
+    std::thread::id opener;
 };
+
+// The streams open on this thread that hold the attachment their open made (jni_video_open). The last one closed on
+// it detaches the thread, in ordinary code: a thread of the library (an attached server's HTTP route) stayed attached
+// until it ended and left the JVM in a thread-local destructor, which on Windows runs under the loader lock (TODO
+// WN7). A thread the JVM owns, or one attached before, is never detached here.
+thread_local int t_video_streams_attached = 0;
 
 // True when a Java exception was pending; it is printed and cleared.
 bool jni_video_failed(JNIEnv *env) {
@@ -763,10 +747,35 @@ void jni_video_close_stream(JNIEnv *env, jni_video_stream *stream) {
     delete stream;
 }
 
+// Leaves the JVM when this thread's last stream that holds an attachment is gone.
+void jni_video_release_attachment(bool detaches) {
+    if (detaches && --t_video_streams_attached == 0) {
+        jni_detach_this_thread();
+    }
+}
+
 void *jni_video_open(void *user_data, const char * /*path*/, const unsigned char *data, size_t size,
                      jllama_video_info *info) {
     const auto *owner = static_cast<const jni_video_decoder *>(user_data);
+    const bool was_attached = t_jni_attachment.attached;
     JNIEnv *env = get_jni_env_attaching("jllama-video");
+    // the open attached this thread, or a stream open on it holds the attachment: the stream holds it too
+    const bool detaches =
+        env != nullptr && t_jni_attachment.attached && (!was_attached || t_video_streams_attached > 0);
+    if (detaches) {
+        ++t_video_streams_attached;
+    }
+    // every return without a stream gives the attachment back: a frame that could not be pushed kept it, and the
+    // thread stayed attached until it ended (the review of 2026-12-08)
+    struct attachment_of_the_open {
+        bool detaches;
+        bool kept = false;
+        ~attachment_of_the_open() {
+            if (!kept) {
+                jni_video_release_attachment(detaches);
+            }
+        }
+    } attachment{detaches};
     // a Java array holds at most 2^31 - 1 bytes
     if (env == nullptr || data == nullptr || size > static_cast<size_t>(INT32_MAX)) {
         return nullptr;
@@ -783,7 +792,7 @@ void *jni_video_open(void *user_data, const char * /*path*/, const unsigned char
         if (!jni_video_failed(env) && stream != nullptr) {
             jobject global = env->NewGlobalRef(stream);
             if (global != nullptr) {
-                result = new jni_video_stream{owner, global};
+                result = new jni_video_stream{owner, global, detaches, std::this_thread::get_id()};
                 // one getter at a time: a JNI call with an exception pending is undefined (CheckJNI,
                 // Android's included, aborts on it), so a getter that threw ends the questions
                 jint width = 0;
@@ -822,6 +831,7 @@ void *jni_video_open(void *user_data, const char * /*path*/, const unsigned char
     }
     jni_video_failed(env); // an allocation that failed
     env->PopLocalFrame(nullptr);
+    attachment.kept = result != nullptr; // the stream holds it now, and its close gives it back
     return result;
 }
 
@@ -868,20 +878,27 @@ bool jni_video_read_frame(void *state, unsigned char *rgb, unsigned int width, u
 
 void jni_video_close(void *state) {
     auto *stream = static_cast<jni_video_stream *>(state);
+    // a close on another thread than the open's leaves both threads as they are
+    const bool detaches = stream->detaches && stream->opener == std::this_thread::get_id();
     JNIEnv *env = get_jni_env_attaching("jllama-video");
     if (env == nullptr) {
         delete stream; // no JVM to release the reference in
         return;
     }
     jni_video_close_stream(env, stream);
+    jni_video_release_attachment(detaches);
 }
 
 // Called once by the C API when the model no longer uses the decoder (jllama_video_decoder::release).
 void jni_video_release(void *user_data) {
     auto *owner = static_cast<jni_video_decoder *>(user_data);
+    const bool was_attached = t_jni_attachment.attached;
     JNIEnv *env = get_jni_env_attaching("jllama-video");
     if (env != nullptr) {
         env->DeleteGlobalRef(owner->decoder);
+        if (!was_attached && t_video_streams_attached == 0) {
+            jni_detach_this_thread(); // attached for this call only
+        }
     }
     delete owner;
 }
@@ -913,6 +930,7 @@ bool make_jni_video_decoder(JNIEnv *env, jobject decoder, jllama_video_decoder *
         return false;
     }
     *out = {};
+    out->struct_size = sizeof(jllama_video_decoder);
     out->open = jni_video_open;
     out->start = jni_video_start;
     out->read_frame = jni_video_read_frame;
@@ -1159,6 +1177,68 @@ JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_handleChatCompleti
     });
 }
 
+namespace {
+// The clip of a transcription as bytes; false with the JVM's exception pending. The Java side refuses a null
+// clip before it calls in.
+bool copy_audio(JNIEnv *env, jbyteArray jaudio, std::vector<unsigned char> &audio) {
+    const jsize length = env->GetArrayLength(jaudio);
+    audio.resize(static_cast<size_t>(length));
+    if (length > 0) {
+        env->GetByteArrayRegion(jaudio, 0, length, reinterpret_cast<jbyte *>(audio.data()));
+        if (env->ExceptionCheck()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// an empty clip still needs a pointer the C API accepts; it refuses the empty clip itself
+const unsigned char *audio_pointer(const std::vector<unsigned char> &audio) {
+    static const unsigned char no_audio = 0;
+    return audio.empty() ? &no_audio : audio.data();
+}
+} // namespace
+
+JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_transcriptionsNative(JNIEnv *env, jobject obj,
+                                                                                   jbyteArray jaudio,
+                                                                                   jstring jrequest) {
+    return jni_guard_impl(env, c_llama_error, [&]() -> jstring {
+        REQUIRE_SERVER_CONTEXT(nullptr);
+        std::vector<unsigned char> audio;
+        if (!copy_audio(env, jaudio, audio)) {
+            return nullptr;
+        }
+        const std::string request = jrequest == nullptr ? std::string("{}") : parse_jstring(env, jrequest);
+        char *response = nullptr;
+        const jllama_status status = jllama_transcriptions(reinterpret_cast<jllama_model *>(jctx), audio_pointer(audio),
+                                                           audio.size(), request.c_str(), &response);
+        if (status != JLLAMA_STATUS_OK) {
+            throw_api_status(env, status);
+            return nullptr;
+        }
+        jstring result = utf8_to_jstring(env, response);
+        jllama_string_free(response);
+        return result;
+    });
+}
+
+JNIEXPORT jint JNICALL Java_net_ladenthin_llama_LlamaModel_requestTranscriptionsStream(JNIEnv *env, jobject obj,
+                                                                                       jbyteArray jaudio,
+                                                                                       jstring jrequest) {
+    return jni_guard_impl(env, c_llama_error, [&]() -> jint {
+        REQUIRE_SERVER_CONTEXT(0);
+        std::vector<unsigned char> audio;
+        if (!copy_audio(env, jaudio, audio)) {
+            return 0;
+        }
+        const std::string request = jrequest == nullptr ? std::string("{}") : parse_jstring(env, jrequest);
+        int task_id = 0;
+        const jllama_status status = jllama_transcriptions_stream_request(api(jctx), audio_pointer(audio), audio.size(),
+                                                                          request.c_str(), &task_id);
+        return api_task(env, status, task_id);
+    });
+}
+
 JNIEXPORT jint JNICALL Java_net_ladenthin_llama_LlamaModel_requestChatCompletion(JNIEnv *env, jobject obj,
                                                                                  jstring jparams) {
     return jni_guard_impl(env, c_llama_error, [&]() -> jint {
@@ -1277,80 +1357,41 @@ JNIEXPORT void JNICALL Java_net_ladenthin_llama_LlamaModel_cancelCompletion(JNIE
 JNIEXPORT void JNICALL Java_net_ladenthin_llama_LlamaModel_setLogger(JNIEnv *env, jclass clazz, jobject log_format,
                                                                      jobject jcallback) {
     return jni_guard_impl(env, c_llama_error, [&]() -> void {
-        // One swap at a time (see g_set_logger_mutex); the trampoline never takes this lock.
+        if (t_in_java_logger) {
+            throw std::runtime_error("setLogger cannot be called from a log callback: the callback runs on the "
+                                     "logger's own thread, which this call would have to stop or wait for");
+        }
+        // One swap at a time: each releases the state its swap replaced.
         std::lock_guard<std::mutex> swap_lock(g_set_logger_mutex);
 
         // The Java logger is a sink on common_log (patches/0014), not a llama_log_set() callback.
         // Every line reaches common_log -- the server's SRV_*/SLT_* macros write into it directly
-        // and llama/ggml lines arrive through common_log_default_callback -- and common_init(),
-        // which every model load runs, re-points llama_log_set() at that same default callback
-        // without touching the sink. So the logger survives the load whichever order the caller
-        // chose, and it sees the slot/srv lines llama_log_set() never carried.
+        // and llama/ggml lines arrive through the engine's llama logger, which forwards to
+        // common_log_default_callback and which a model load installs without touching the sink. So the logger survives
+        // the load whichever order the caller chose, and it sees the slot/srv lines llama_log_set() never carried.
         //
-        // Step 1, outside the logger mutex: detach the current sink (jllama_set_log_callback(null)
-        // -> the engine's set_log_sink). This pauses common_log's worker, which first drains every
-        // queued entry through the OLD callback (so a caller that sets null gets a synchronous
-        // flush) and then joins. The worker needs g_log_mutex to read the callback, so holding it
-        // here would deadlock the join.
-        jllama_set_log_callback(nullptr, nullptr);
-
-        {
-            // Step 2: swap the Java-side state. No new trampoline can start now (the sink is off);
-            // still DRAIN any trampoline that copied the old std::function before that (g_log_active)
-            // so the old global ref is never used after it is deleted.
-            std::unique_lock<std::mutex> lk(g_log_mutex);
-            log_callback = nullptr;
-            g_log_cv.wait(lk, [] { return g_log_active == 0; });
-            if (o_log_callback != nullptr) {
-                env->DeleteGlobalRef(o_log_callback);
-                o_log_callback = nullptr;
-            }
-
-            log_json = env->IsSameObject(log_format, o_log_format_json);
-
-            if (jcallback != nullptr) {
-                o_log_callback = env->NewGlobalRef(jcallback);
-                // Capture copies of the global ref and method id so the callback never dereferences
-                // the logger globals at call time (those may be swapped by a concurrent setLogger).
-                jobject cb_ref = o_log_callback;
-                log_callback = [cb_ref](enum ggml_log_level level, const char *text, void *user_data) noexcept {
-                    // common_log delivers from its own worker thread, which is not attached to the
-                    // JVM; it is attached once per worker thread and detached when that thread exits
-                    // (see get_jni_env_attaching).
-                    JNIEnv *env = get_jni_env_attaching();
-                    if (env == nullptr || text == nullptr) {
-                        return;
-                    }
-                    // The thread stays attached and has no Java frame, so local references would
-                    // accumulate until it exits: scope every call's references to a local frame.
-                    if (env->PushLocalFrame(4) != JNI_OK) {
-                        env->ExceptionClear(); // out of memory; drop this log line
-                        return;
-                    }
-                    // Log lines can embed payload text (prompts, model metadata), so the
-                    // message must cross as standard UTF-8, not Modified UTF-8.
-                    jstring message = utf8_to_jstring(env, text);
-                    if (message == nullptr) {
-                        env->ExceptionClear(); // allocation failed; drop this log line
-                    } else {
-                        jobject log_level = log_level_to_jobject(level);
-                        env->CallVoidMethod(cb_ref, m_biconsumer_accept, log_level, message);
-                        if (env->ExceptionCheck()) {
-                            env->ExceptionClear(); // a throwing logger must not poison the worker
-                        }
-                    }
-                    env->PopLocalFrame(nullptr);
-                };
-            }
-        }
-
-        // Step 3: install the sink through the C API (the JNI trampoline handles JSON formatting
-        // internally; the engine routes llama/ggml lines into common_log even before the first model
-        // load runs common_init()). A null callback leaves the sink detached: common_log prints to
-        // the console again.
+        // One swap through the C API (patches/0081): every line queued before it reaches the previous
+        // logger before jllama_set_log_callback returns -- a synchronous flush for the caller that sets
+        // null --, every later one the new logger, and none logged meanwhile is lost. A null logger leaves
+        // the sink detached: common_log prints to the console again.
+        std::unique_ptr<java_logger> next;
         if (jcallback != nullptr) {
-            jllama_set_log_callback(jni_log_sink, nullptr);
+            next.reset(new java_logger{env->NewGlobalRef(jcallback),
+                                       env->IsSameObject(log_format, o_log_format_json) == JNI_TRUE});
         }
+        const jllama_status status = jllama_set_log_callback(next != nullptr ? jni_log_sink : nullptr, next.get());
+        if (status != JLLAMA_STATUS_OK) {
+            if (next != nullptr) {
+                env->DeleteGlobalRef(next->callback);
+            }
+            throw_api_status(env, status);
+            return;
+        }
+        if (g_java_logger != nullptr) {
+            env->DeleteGlobalRef(g_java_logger->callback);
+            delete g_java_logger;
+        }
+        g_java_logger = next.release();
     });
 }
 
@@ -1401,6 +1442,16 @@ JNIEXPORT jbyteArray JNICALL Java_net_ladenthin_llama_LlamaModel_jsonSchemaToGra
 // model-generated payload text).
 JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_nativeLlamaCppBuildInfo(JNIEnv *env, jclass clazz) {
     return jni_guard_impl(env, c_llama_error, [&]() -> jstring { return env->NewStringUTF(jllama_build_info()); });
+}
+
+// The net.ladenthin:llama version this library was built as (jllama_api_version): ASCII, like the build info.
+JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_nativeJllamaApiVersion(JNIEnv *env, jclass clazz) {
+    return jni_guard_impl(env, c_llama_error, [&]() -> jstring { return env->NewStringUTF(jllama_api_version()); });
+}
+
+JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_nativeJllamaBuildRecord(JNIEnv *env, jclass clazz) {
+    // the compiler and toolkit lines are the build machine's text: standard UTF-8, not Modified UTF-8
+    return jni_guard_impl(env, c_llama_error, [&]() -> jstring { return utf8_to_jstring(env, jllama_build_record()); });
 }
 
 JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_handleCompletions(JNIEnv *env, jobject obj,
@@ -1459,6 +1510,17 @@ JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_handleTokenize(JNI
     });
 }
 
+JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_handleTokenizeRequest(JNIEnv *env, jobject obj,
+                                                                                    jstring jrequest) {
+    return jni_guard_impl(env, c_llama_error, [&]() -> jstring {
+        REQUIRE_SERVER_CONTEXT(nullptr);
+        const std::string request = parse_jstring(env, jrequest);
+        char *response = nullptr;
+        const jllama_status status = jllama_tokenize_request(api(jctx), request.c_str(), &response);
+        return api_string(env, status, response);
+    });
+}
+
 JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_handleDetokenize(JNIEnv *env, jobject obj,
                                                                                jintArray jtokens) {
     return jni_guard_impl(env, c_llama_error, [&]() -> jstring {
@@ -1508,21 +1570,38 @@ JNIEXPORT jstring JNICALL Java_net_ladenthin_llama_LlamaModel_setLoraAdaptersJso
     });
 }
 
-// LlamaQuantizer is not part of the javac-generated jllama.h (that header only covers LlamaModel),
+// LlamaQuantizer is not part of the hand-maintained jllama.h (that header only covers LlamaModel),
 // so nothing else gives this definition C linkage and it would be exported under its C++-mangled
 // name -- which the JVM cannot resolve, failing every call with UnsatisfiedLinkError on every
 // platform. Same reason train_engine.cpp marks LlamaTrainer_finetuneNative and native_server.cpp
 // wraps the NativeServer entry points in an extern "C" block.
-extern "C" JNIEXPORT void JNICALL
-Java_net_ladenthin_llama_LlamaQuantizer_quantizeNative(JNIEnv *env, jclass, jstring jinput, jstring joutput, jint ftype,
-                                                       jint nthread, jboolean allowRequantize, jstring jimatrix) {
+// The report of a quantization (jllama_quantize_watched()): the C API calls it on this thread, so the
+// load-progress trampoline fits. False when the callback object has no onProgress (NoSuchMethodError pending).
+static bool quantize_progress_ud(JNIEnv *env, jobject progress, load_progress_ud &ud) {
+    ud.env = env;
+    ud.callback = progress;
+    ud.on_progress = env->GetMethodID(env->GetObjectClass(progress), "onProgress", "(F)Z");
+    return ud.on_progress != nullptr;
+}
+
+extern "C" JNIEXPORT void JNICALL Java_net_ladenthin_llama_LlamaQuantizer_quantizeNative(
+    JNIEnv *env, jclass, jstring jinput, jstring joutput, jint ftype, jint nthread, jboolean allowRequantize,
+    jstring jimatrix, jobject progress) {
     return jni_guard_impl(env, c_llama_error, [&]() -> void {
         const std::string input_path = parse_jstring(env, jinput);
         const std::string output_path = parse_jstring(env, joutput);
         const std::string imatrix_path = jimatrix != nullptr ? parse_jstring(env, jimatrix) : std::string();
-        const jllama_status status =
-            jllama_quantize_imatrix(input_path.c_str(), output_path.c_str(), static_cast<int>(ftype),
-                                    static_cast<int>(nthread), allowRequantize == JNI_TRUE, imatrix_path.c_str());
+        load_progress_ud progress_ud{};
+        if (progress != nullptr && !quantize_progress_ud(env, progress, progress_ud)) {
+            return;
+        }
+        const jllama_status status = jllama_quantize_watched(
+            input_path.c_str(), output_path.c_str(), static_cast<int>(ftype), static_cast<int>(nthread),
+            allowRequantize == JNI_TRUE, imatrix_path.c_str(),
+            progress != nullptr ? jni_load_progress_trampoline : nullptr, progress != nullptr ? &progress_ud : nullptr);
+        if (env->ExceptionCheck()) {
+            return; // what the callback threw is the error
+        }
         if (status != JLLAMA_STATUS_OK) {
             throw_api_status(env, status);
         }
@@ -1532,14 +1611,22 @@ Java_net_ladenthin_llama_LlamaQuantizer_quantizeNative(JNIEnv *env, jclass, jstr
 // Like quantizeNative above: LlamaQuantizer is not in jllama.h, so the C linkage is said here.
 extern "C" JNIEXPORT void JNICALL Java_net_ladenthin_llama_LlamaQuantizer_quantizeTargetNative(
     JNIEnv *env, jclass, jstring jinput, jstring joutput, jint nthread, jboolean allowRequantize, jstring jimatrix,
-    jdouble targetBpw, jlong targetSize) {
+    jdouble targetBpw, jlong targetSize, jobject progress) {
     return jni_guard_impl(env, c_llama_error, [&]() -> void {
         const std::string input_path = parse_jstring(env, jinput);
         const std::string output_path = parse_jstring(env, joutput);
         const std::string imatrix_path = parse_jstring(env, jimatrix);
-        const jllama_status status = jllama_quantize_target(
+        load_progress_ud progress_ud{};
+        if (progress != nullptr && !quantize_progress_ud(env, progress, progress_ud)) {
+            return;
+        }
+        const jllama_status status = jllama_quantize_target_watched(
             input_path.c_str(), output_path.c_str(), static_cast<int>(nthread), allowRequantize == JNI_TRUE,
-            imatrix_path.c_str(), static_cast<double>(targetBpw), static_cast<int64_t>(targetSize));
+            imatrix_path.c_str(), static_cast<double>(targetBpw), static_cast<int64_t>(targetSize),
+            progress != nullptr ? jni_load_progress_trampoline : nullptr, progress != nullptr ? &progress_ud : nullptr);
+        if (env->ExceptionCheck()) {
+            return; // what the callback threw is the error
+        }
         if (status != JLLAMA_STATUS_OK) {
             throw_api_status(env, status);
         }
@@ -1689,7 +1776,10 @@ JNIEXPORT jbyteArray JNICALL Java_net_ladenthin_llama_TextToSpeech_synthesizeNat
         jbyteArray out = env->NewByteArray(static_cast<jsize>(length));
         if (out == nullptr) {
             jllama_bytes_free(wav);
-            env->ThrowNew(c_error_oom, "could not allocate WAV byte array");
+            // the JVM's OutOfMemoryError is pending already; no JNI call over it (TODO J6)
+            if (!env->ExceptionCheck()) {
+                env->ThrowNew(c_error_oom, "could not allocate WAV byte array");
+            }
             return nullptr;
         }
         env->SetByteArrayRegion(out, 0, static_cast<jsize>(length), reinterpret_cast<const jbyte *>(wav));
@@ -1733,6 +1823,12 @@ JNIEXPORT jobjectArray JNICALL Java_net_ladenthin_llama_TextToSpeech_voicesNativ
             for (size_t i = 0; i < count; ++i) {
                 // a voice name comes out of the GGUF, so it crosses as UTF-8 bytes, not Modified UTF-8
                 jstring name = utf8_to_jstring(env, names[i]);
+                if (name == nullptr || env->ExceptionCheck()) {
+                    // the string could not be made (its exception is pending): no further JNI call over it
+                    // (TODO J6)
+                    jllama_strings_free(names, count);
+                    return nullptr;
+                }
                 env->SetObjectArrayElement(out, static_cast<jsize>(i), name);
                 env->DeleteLocalRef(name);
             }

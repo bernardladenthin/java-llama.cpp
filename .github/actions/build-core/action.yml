@@ -26,7 +26,28 @@ runs:
       env:
         MODULES: ${{ inputs.modules }}
         GOAL: ${{ inputs.goal }}
-      run: >
-        mvn -B --no-transfer-progress -pl "$MODULES" -am -DskipTests -Denforcer.skip=true
-        -Dspotless.check.skip=true -Dspotbugs.skip=true
-        -Dmaven.javadoc.skip=true -Dmaven.source.skip=true -Dgpg.skip=true "$GOAL"
+      # Maven Central answers 429 (and now and then 404) to the first import POM when the jobs of a run
+      # start together (TODO.md). The resolver's own retries span seconds, so a build that failed on a
+      # transfer is run again after a pause, with -U, which makes Maven ask Central again for what it
+      # recorded as missing. A build that failed for any other reason fails at once.
+      run: |
+        args=(-B --no-transfer-progress -pl "$MODULES" -am -DskipTests -Denforcer.skip=true
+          -Dspotless.check.skip=true -Dspotbugs.skip=true
+          -Dmaven.javadoc.skip=true -Dmaven.source.skip=true -Dgpg.skip=true)
+        log="$RUNNER_TEMP/build-core-mvn.log"
+        for pause in 0 30 60 120; do
+          if [ "$pause" -gt 0 ]; then
+            echo "::warning::Maven could not resolve its artifacts from Central; building again in $pause s"
+            sleep "$pause"
+            if [ "$pause" -eq 30 ]; then
+              args+=(-U)
+            fi
+          fi
+          if mvn "${args[@]}" "$GOAL" 2>&1 | tee "$log"; then
+            exit 0
+          fi
+          if ! grep -qE 'status code: (429|5[0-9][0-9])|Too Many Requests|Could not transfer artifact|Non-resolvable import POM' "$log"; then
+            exit 1
+          fi
+        done
+        exit 1

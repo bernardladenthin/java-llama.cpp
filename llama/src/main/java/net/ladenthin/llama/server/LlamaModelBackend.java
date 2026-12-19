@@ -27,7 +27,10 @@ import org.jspecify.annotations.Nullable;
  * <p>The streaming sink may fail with {@link IOException} (client disconnect); because the underlying
  * model API takes a {@link java.util.function.Consumer} (no checked exceptions), that failure is
  * relayed across the boundary via {@link UncheckedIOException} and unwrapped here so the
- * in-flight native task is cancelled ({@link #relay}).
+ * in-flight native task is cancelled ({@link #relay}). A client that goes away before the first chunk --
+ * the request queued for a slot, a long prompt being evaluated -- is noticed by the server's heartbeat,
+ * which cancels the sink's {@link ChunkSink#cancellation()}; the model call releases its task on that
+ * cancel and returns.
  *
  * <p>A request the native layer rejects -- a body that is not valid JSON, a missing field, an empty
  * embedding input, a prompt over the context size -- arrives as
@@ -66,7 +69,7 @@ final class LlamaModelBackend implements OpenAiBackend {
     @Override
     public void stream(JsonNode request, ChunkSink sink) throws IOException {
         InferenceParameters params = mapper.toInferenceParameters(request);
-        relay(chunkConsumer -> model.streamChatCompletion(params, chunkConsumer), sink);
+        relay(chunkConsumer -> model.streamChatCompletion(params, chunkConsumer, sink.cancellation()), sink);
     }
 
     @Override
@@ -80,7 +83,7 @@ final class LlamaModelBackend implements OpenAiBackend {
         // The native handler parses the OpenAI body itself, as for the blocking request; forward it.
         ObjectNode body = request.deepCopy();
         body.put("stream", true);
-        relay(chunkConsumer -> model.streamCompletionsOai(body.toString(), chunkConsumer), sink);
+        relay(chunkConsumer -> model.streamCompletionsOai(body.toString(), chunkConsumer, sink.cancellation()), sink);
     }
 
     /**
@@ -161,6 +164,31 @@ final class LlamaModelBackend implements OpenAiBackend {
     @Override
     public String mediaMarker() {
         return model.getModelMeta().getMediaMarker();
+    }
+
+    @Override
+    public String transcriptions(byte[] audio, JsonNode request) {
+        requireAudioInput();
+        return model.handleTranscriptions(audio, request.toString());
+    }
+
+    @Override
+    public void streamTranscriptions(byte[] audio, JsonNode request, ChunkSink sink) throws IOException {
+        requireAudioInput();
+        relay(
+                eventConsumer ->
+                        model.streamTranscriptions(audio, request.toString(), eventConsumer, sink.cancellation()),
+                sink);
+    }
+
+    /**
+     * Refuses a transcription on a model that does not hear, as llama.cpp's route does: a capability the server
+     * lacks ({@code 501}), not a failure of the request or of the server.
+     */
+    private void requireAudioInput() {
+        if (!model.getModelMeta().supportsAudio()) {
+            throw new UnsupportedOperationException("The current model does not support audio input.");
+        }
     }
 
     @Override

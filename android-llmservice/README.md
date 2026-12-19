@@ -78,7 +78,7 @@ at the SDK via `local.properties` (`sdk.dir=/path/to/Android/sdk`) or the
 
 ```bash
 # The app resolves the AAR + Kotlin façade from mavenLocal, so publish them first
-# (or depend on a released version from Maven Central and skip these two lines).
+# (a released version from Maven Central works once a release carries the API the app uses).
 mvn -q -pl llama,llama-kotlin -am -DskipTests -Dgpg.skip=true install
 #   ...plus stage the Android natives + `gradle -p llama-android publishToMavenLocal`
 #   (CI does this automatically — see .github/workflows/publish.yml build-android-llmservice).
@@ -93,7 +93,8 @@ gradle -p android-llmservice bundleRelease -PjllamaVersion="$VERSION"
 ```
 
 `-PjllamaVersion` selects which `llama-android`/`llama-kotlin` version to consume; omit it
-to use the default pinned in `app/build.gradle.kts`. Opening the `android-llmservice/`
+to use the version of this repository's root `pom.xml` (the app needs API no release has yet, so
+publish the two to mavenLocal first, as above). Opening the `android-llmservice/`
 folder in Android Studio works too — it's a normal Gradle project.
 
 ## Signing & Google Play

@@ -163,15 +163,19 @@ public class TtsIntegrationTest {
     @DisplayName("a speed or loudness is refused as the request's fault: Qwen3-TTS has no delivery control")
     @Timeout(value = 300_000, unit = TimeUnit.MILLISECONDS)
     public void refusesSpeedAndLoudnessAsTheRequestsFault() {
-        // llama.cpp b12431 (#32020): set_input answers 2 for a pipeline without delivery control
-        for (SpeechParameters parameters : new SpeechParameters[] {
-            SpeechParameters.builder().maxFrames(MAX_FRAMES).speed(1.5f).build(),
-            SpeechParameters.builder().maxFrames(MAX_FRAMES).loudness(-20.0f).build()
-        }) {
-            InvalidRequestException refused =
-                    assertThrows(InvalidRequestException.class, () -> tts().synthesize("hello", parameters));
-            assertTrue(refused.getMessage().contains("does not support speed or loudness"), refused.getMessage());
-        }
+        // llama.cpp b12431 (#32020): set_input answers 2 for a pipeline without delivery control; the
+        // refusal names what the request set
+        SpeechParameters speed =
+                SpeechParameters.builder().maxFrames(MAX_FRAMES).speed(1.5f).build();
+        SpeechParameters loudness = SpeechParameters.builder()
+                .maxFrames(MAX_FRAMES)
+                .loudness(-20.0f)
+                .build();
+        InvalidRequestException refused =
+                assertThrows(InvalidRequestException.class, () -> tts().synthesize("hello", speed));
+        assertTrue(refused.getMessage().startsWith("the model does not support speed"), refused.getMessage());
+        refused = assertThrows(InvalidRequestException.class, () -> tts().synthesize("hello", loudness));
+        assertTrue(refused.getMessage().startsWith("the model does not support loudness"), refused.getMessage());
         // the defaults of every field go through, top-p and the penalty with them
         assertWellFormedWav(
                 tts().synthesize(

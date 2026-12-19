@@ -79,7 +79,7 @@ platform at once. Every option below works the same way; only
 
 **1. Get this folder.** To build it yourself instead, clone the repository (or download it
 as a ZIP from GitHub) and work in `llama-atmosphere-agent/`. The folder is self-contained — you can
-copy it anywhere, `.mvn/jvm.config` included:
+copy it anywhere:
 
 ```bash
 git clone --depth 1 https://github.com/bernardladenthin/java-llama.cpp.git
@@ -216,11 +216,12 @@ loads the in-process model with `--log-verbosity 2` (warnings and errors only); 
 brings the INFO lines back and `--verbose` logs everything. With `--base-url` the server is a separate
 process and keeps its own log settings (`-lv` on `llama-server` / `NativeServer`). Two things stay
 true whatever the threshold: the agent's own status lines (`Loading …`, `Endpoint …`) also go to
-stderr, and `2> llama.log` therefore hides both. On Windows, loading a model switches the console to
-UTF-8 (llama.cpp calls `SetConsoleOutputCP(CP_UTF8)`), while the JVM keeps encoding stdout in the
-code page it saw at startup, so umlauts and emoji in the answer would turn into `�` / `?`; the
-project's `.mvn/jvm.config` pins `-Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8` for the `mvn`
-JVM so both sides agree.
+stderr, and `2> llama.log` therefore hides both. On Windows the console keeps its code page: the JVM
+encodes stdout and stderr in the code page it finds at startup, and a model load does not change it
+(up to 6.0.x it switched the console to UTF-8, and this project pinned the `mvn` JVM to UTF-8 to
+match). A character the code page lacks -- an emoji on code page 437 or 850 -- prints as `?`; for every
+character, start the agent from a UTF-8 console (`chcp 65001`, or Windows' "Use Unicode UTF-8 for
+worldwide language support"), which the JVM then picks up by itself.
 
 ### Two consoles: the full one, and `--plain`
 
@@ -290,7 +291,11 @@ address carries a random token; opening it exchanges the token for an `HttpOnly`
 cookie and redirects, so the token leaves the address bar at once. Without the cookie (or
 `Authorization: Bearer <token>`) every request is `401`. Requests whose `Host` is not loopback while
 bound to loopback, and cross-origin requests, are refused, which is what stops DNS rebinding and other
-sites from reaching it. There is no TLS.
+sites from reaching it. There is no TLS. **A cookie is not scoped to a port**: the browser sends it to
+every web server on `127.0.0.1` it visits, so another local web server you open in the same browser
+receives it and, with it, the agent. Use `--web` while you trust the other servers on that machine, or
+close the tab and restart the agent (a new random token each start) afterwards; scripts can send
+`Authorization: Bearer <token>` and need no cookie at all.
 
 **From another machine, tunnel — do not bind to the network.** On a server you reach with SSH:
 
@@ -904,12 +909,13 @@ starter are the *deployment* layer on top of the same runtime — not needed for
 - `/loop` cannot be interrupted in the middle of a step — Ctrl-C ends the process; the loop file
   survives, so restarting the same `/loop` continues where it left off.
 - An engine error after the stream started ends the turn silently (see the table).
-- **One in-process agent per machine at a time.** The core extracts its native library to a fixed
-  name (`jllama.dll` / `libjllama.so` in the temp directory); on Windows a second JVM cannot replace
-  the file while the first one has it loaded, so a second `--model` agent fails at startup with
-  `Failed to delete old native lib` followed by `No native library found`. Two in-process models
-  also share the GPU's memory — a second 4B model on an 8 GB card can stall instead of failing.
-  To run several agents, start one server (mode A) and point each agent at it with `--base-url`.
+- **Two in-process agents share the GPU's memory**: a second 4B model on an 8 GB card can stall
+  instead of failing. To run several agents, start one server (mode A) and point each agent at it
+  with `--base-url`. (The native library is no longer a limit: since 6.0.0 the core extracts it into
+  one directory per build, which the JVMs of that build share, and a second JVM loads the copies
+  already there without writing them; two JVMs of one build loaded it at once on Windows
+  ([`../docs/benchmarks/native-loading.md`](../docs/benchmarks/native-loading.md)), not measured
+  with two agents.)
 - `--web` serves one conversation: every browser tab with the token shares it (and sees a turn another
   tab started). A second, separate conversation needs a second agent on another port.
 - `--acp` offers neither `session/load` nor MCP servers from the editor; images and audio attached in

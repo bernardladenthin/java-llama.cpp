@@ -1,0 +1,67 @@
+common: a config file asks for no request of a command line
+
+Every parse applies llama.cpp's config files before the argv (common_params_apply_system_config: the system's
+/etc/llama.cpp/config.ini, %PROGRAMDATA% on Windows, and the user's ${XDG_CONFIG_HOME:-~/.config}/llama.cpp/
+config.ini, %APPDATA% on Windows), and a key there is any option of the program's parser without its dashes.
+The requests of a command line -- help, h, usage, completion-bash, list-devices, cache-list, cl -- print and
+call exit(0): a file with one of them ended every program that parses at its next parse, a library's host too (a
+JVM, at its next model load or server start), where the engine refuses the same options in an argv. (version
+cannot come from a file: the preset reader skips that key.)
+
+They are left out of the file's options with a warning; every other key applies as before.
+
+Guard: CApiParseErrors.AConfigFileThatAsksForACommandLineRequestDoesNotEndTheProcess (a death-test child with the
+user's config directory pointed at a file of one such key per load: each load answers, and a key that is no
+request, alias, still applies; the child printed and ended with status 0 at its first load without the patch).
+
+Drop-check on every bump: read common_params_apply_system_config in common/arg.cpp -- once a config file cannot
+ask for a request that ends the process, drop the patch.
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -774,6 +774,32 @@
+ // CLI argument parsing functions
+ //
+ 
++// [jllama] the requests of a command line: they print something and end the process (exit(0))
++static bool common_arg_ends_the_process(const common_arg & opt) {
++    for (const char * name : opt.args) {
++        const std::string arg = name;
++        if (arg == "--help" || arg == "--usage" || arg == "--completion-bash" || arg == "--version" ||
++            arg == "--list-devices" || arg == "--cache-list") {
++            return true;
++        }
++    }
++    return false;
++}
++
++// [jllama] a config file asks for no request of a command line: read from one, it ended every program that parses
++// at its next parse -- a library's host too, at its next model load. Left out with a warning.
++static void common_preset_drop_process_requests(common_preset & preset, const std::filesystem::path & path) {
++    for (auto it = preset.options.begin(); it != preset.options.end();) {
++        if (common_arg_ends_the_process(it->first)) {
++            LOG_WRN("%s: ignoring '%s' of %s: it prints and ends the process\n", __func__,
++                    it->first.args.empty() ? "?" : it->first.args.back(), path.string().c_str());
++            it = preset.options.erase(it);
++        } else {
++            ++it;
++        }
++    }
++}
++
+ // apply config files (if present), a later file overrides an earlier one:
+ // 1. system-wide: /etc/llama.cpp/config.ini (%PROGRAMDATA%\llama.cpp\config.ini on windows)
+ // 2. user-level: ${XDG_CONFIG_HOME:-~/.config}/llama.cpp/config.ini (%APPDATA%\llama.cpp\config.ini on windows)
+@@ -812,9 +838,11 @@
+         LOG_INF("using config file: %s\n", path.string().c_str());
+         common_preset global;
+         common_presets presets = ctx.load_from_ini(path, global);
++        common_preset_drop_process_requests(global, path);
+         global.apply_to_params(params);
+         auto it = presets.find(COMMON_PRESET_DEFAULT_NAME);
+         if (it != presets.end()) {
++            common_preset_drop_process_requests(it->second, path);
+             it->second.apply_to_params(params);
+         }
+     }

@@ -117,9 +117,10 @@ public final class ContentPart {
     }
 
     /**
-     * Build an image part from a pre-formed URL or data URI. Pass either an
-     * HTTP(S) URL (if the server is configured to fetch it) or a complete
-     * {@code data:image/...;base64,...} string.
+     * Build an image part from a pre-formed URL or data URI. Pass an
+     * HTTP(S) URL (if the server is configured to fetch it), a {@code file://} URL naming a file
+     * below {@link net.ladenthin.llama.parameters.ModelParameters#setMediaPath(String)}, or a
+     * complete {@code data:image/...;base64,...} string.
      *
      * @param url image URL or data URI (must not be {@code null})
      * @return an IMAGE_URL part wrapping {@code url}
@@ -134,17 +135,30 @@ public final class ContentPart {
      * are base64-encoded and wrapped in a {@code data:} URI.
      *
      * @param bytes raw image bytes (must not be {@code null})
-     * @param mimeType MIME type, e.g. {@code "image/png"} (must not be {@code null} or empty)
+     * @param mimeType MIME type, e.g. {@code "image/png"}: an image, video or audio type, the data URIs
+     *     llama.cpp's server reads (must not be {@code null})
      * @return an IMAGE_URL part carrying the data URI
+     * @throws IllegalArgumentException if {@code mimeType} is no {@code image/}, {@code video/} or
+     *     {@code audio/} type
      */
     public static ContentPart imageBytes(byte[] bytes, String mimeType) {
         Objects.requireNonNull(bytes, "bytes");
         Objects.requireNonNull(mimeType, "mimeType");
-        if (mimeType.isEmpty()) {
-            throw new IllegalArgumentException("mimeType must not be empty (bytes.length=" + bytes.length + ")");
+        if (!isMediaType(mimeType)) {
+            throw new IllegalArgumentException("mimeType must be an image, video or audio type such as 'image/png'"
+                    + " (llama.cpp reads no other data URI), was: '" + mimeType + "'");
         }
         String encoded = Base64.getEncoder().encodeToString(bytes);
         return new ContentPart(Type.IMAGE_URL, null, "data:" + mimeType + ";base64," + encoded, null, null);
+    }
+
+    /** Whether a MIME type is one llama.cpp reads from a data URI: image, video or audio, with a subtype. */
+    private static boolean isMediaType(String mimeType) {
+        return hasSubtype(mimeType, "image/") || hasSubtype(mimeType, "video/") || hasSubtype(mimeType, "audio/");
+    }
+
+    private static boolean hasSubtype(String mimeType, String prefix) {
+        return mimeType.startsWith(prefix) && mimeType.length() > prefix.length();
     }
 
     /**
@@ -153,6 +167,11 @@ public final class ContentPart {
      * {@code .jpg}, {@code .jpeg}, {@code .webp}, {@code .gif}. Anything else
      * throws {@link IllegalArgumentException}; use {@link #imageBytes(byte[], String)}
      * to force a MIME type explicitly.
+     *
+     * <p>llama.cpp decodes PNG, JPEG and GIF itself; a WebP image goes to its video decoder as a picture
+     * of one frame, so it needs the {@code ffmpeg} and {@code ffprobe} programs on a desktop (or a
+     * {@link net.ladenthin.llama.callback.VideoDecoder} the model was loaded with that reads WebP) and is
+     * refused as unreadable without them.
      *
      * @param imagePath path to the image file (must not be {@code null})
      * @return an IMAGE_URL part carrying the data URI
@@ -207,7 +226,8 @@ public final class ContentPart {
      * Build a video part from a pre-formed URL or data URI: an HTTP(S) URL the server fetches (a
      * public address, unless
      * {@link net.ladenthin.llama.parameters.ModelParameters#allowPrivateMediaUrls()} was set), a
-     * {@code file://} URL below the model's {@code --media-path}, or a complete
+     * {@code file://} URL naming a file below the model's
+     * {@link net.ladenthin.llama.parameters.ModelParameters#setMediaPath(String)}, or a complete
      * {@code data:video/...;base64,...} string. Sent as
      * {@code {"type":"video_url","video_url":{"url":...}}}, the OpenAI-style part llama.cpp reads
      * like its own {@code input_video}.

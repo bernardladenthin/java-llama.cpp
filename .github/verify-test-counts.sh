@@ -28,8 +28,13 @@
 #      any model passed it.
 #   3. A floor on the total (--min-total), the backstop for a whole class file going missing from
 #      the run rather than reporting zero. Implied by check 2 when both are given.
+#   4. A class skipped whole (every test skipped) that the file of --skipped-classes does not name for
+#      this runner's OS (RUNNER_OS, else uname). The floor of check 2 has room for a class of a few
+#      tests to go quiet -- a model a single class needs, a library it loads -- and surefire 3 reports
+#      a class whose @BeforeAll assumption failed this way (TODO JT2).
 #
 # Usage: .github/verify-test-counts.sh <surefire-reports-dir> [--min-total N] [--min-executed N]
+#        [--skipped-classes FILE]
 # Exit codes: 0 all good, 1 a check failed, 2 nothing to scan.
 
 set -euo pipefail
@@ -37,11 +42,13 @@ set -euo pipefail
 REPORT_DIR="${1:-}"
 MIN_TOTAL=0
 MIN_EXECUTED=0
+SKIPPED_CLASSES=""
 shift || true
 while [ $# -gt 0 ]; do
     case "$1" in
         --min-total) MIN_TOTAL="$2"; shift 2 ;;
         --min-executed) MIN_EXECUTED="$2"; shift 2 ;;
+        --skipped-classes) SKIPPED_CLASSES="$2"; shift 2 ;;
         *) echo "unknown argument: $1" >&2; exit 1 ;;
     esac
 done
@@ -68,15 +75,53 @@ suite_attr() {
     echo "${n:-0}"
 }
 
+# The runner's OS as GitHub names it (RUNNER_OS), the names --skipped-classes uses.
+runner_os() {
+    if [ -n "${RUNNER_OS:-}" ]; then
+        echo "$RUNNER_OS"
+        return
+    fi
+    case "$(uname -s)" in
+        Linux) echo Linux ;;
+        Darwin) echo macOS ;;
+        MINGW* | MSYS* | CYGWIN*) echo Windows ;;
+        *) uname -s ;;
+    esac
+}
+
+# Whether the file of --skipped-classes names the class for this OS.
+skip_allowed() {
+    local class="$1" os="$2" name oses
+    [ -n "$SKIPPED_CLASSES" ] || return 1
+    while read -r name oses _; do
+        case "$name" in '' | '#'*) continue ;; esac
+        [ "$name" = "$class" ] || continue
+        [ "$oses" = "*" ] && return 0
+        case "|$oses|" in *"|$os|"*) return 0 ;; esac
+    done < "$SKIPPED_CLASSES"
+    return 1
+}
+
+if [ -n "$SKIPPED_CLASSES" ] && [ ! -f "$SKIPPED_CLASSES" ]; then
+    echo "ERROR: no such file: $SKIPPED_CLASSES" >&2
+    exit 1
+fi
+os="$(runner_os)"
 total=0
 skipped=0
 empty_suites=()
+skipped_whole=()
 for f in "${reports[@]}"; do
     n="$(suite_attr "$f" tests)"
+    s="$(suite_attr "$f" skipped)"
     total=$((total + n))
-    skipped=$((skipped + $(suite_attr "$f" skipped)))
+    skipped=$((skipped + s))
     if [ "$n" -eq 0 ]; then
         empty_suites+=("$(basename "$f")")
+    elif [ "$s" -eq "$n" ] && [ -n "$SKIPPED_CLASSES" ]; then
+        class="$(basename "$f" .xml)"
+        class="${class#TEST-}"
+        skip_allowed "$class" "$os" || skipped_whole+=("$class")
     fi
 done
 executed=$((total - skipped))
@@ -103,6 +148,14 @@ if [ "$executed" -lt "$MIN_EXECUTED" ]; then
     echo "  missing or resolves to the wrong directory (TestConstants.resolveModelPath), or a native" >&2
     echo "  library failed to load. If the suite legitimately shrank, lower --min-executed in the" >&2
     echo "  workflow deliberately." >&2
+    status=1
+fi
+
+if [ "${#skipped_whole[@]}" -gt 0 ]; then
+    echo "ERROR: ${#skipped_whole[@]} test class(es) skipped every test, which $SKIPPED_CLASSES does not allow on $os:" >&2
+    printf '  %s\n' "${skipped_whole[@]}" >&2
+    echo "  A model, a library or a fixture the class needs was not found; the class's own skip message says" >&2
+    echo "  which. If the skip is a platform condition, add the class with its OSes and the reason." >&2
     status=1
 fi
 

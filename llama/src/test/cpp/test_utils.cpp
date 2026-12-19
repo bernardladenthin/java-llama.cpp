@@ -27,6 +27,7 @@
 
 // Pull in all utils.hpp definitions.  No JNI headers needed.
 #include "utils.hpp"
+#include "base64.hpp"
 
 #include "k2_horizon_template.hpp"
 
@@ -951,6 +952,24 @@ TEST(FormatEmbeddingsResponse, Base64Format_EncodingFormatField) {
     EXPECT_TRUE(elem.at("embedding").is_string());
 }
 
+// The bytes of a base64 embedding are OpenAI's: little-endian float32, on every host (TODO X2-2: a memcpy
+// sent big-endian floats from the s390x jar). 1.0f is 0x3F800000, -2.0f 0xC0000000.
+TEST(FormatEmbeddingsResponse, Base64Format_IsLittleEndianFloat32OnEveryHost) {
+    const json embeddings = json::array({make_embedding_elem({1.0f, -2.0f})});
+    const json res = format_embeddings_response_oaicompat(json::object(), "m", embeddings, /*use_base64=*/true);
+    const std::string bytes = base64::decode(res.at("data")[0].at("embedding").get<std::string>());
+    const std::string expected("\x00\x00\x80\x3F\x00\x00\x00\xC0", 8);
+    EXPECT_EQ(bytes, expected);
+}
+
+// PCM16 on the wire (realtime audio, /tts pcm16) is little-endian on every host (TODO X2-2).
+TEST(PcmF32ToS16, IsLittleEndianOnEveryHost) {
+    const float samples[] = {0.5f, -0.5f, 1.0f, -2.0f};
+    // 0.5 -> 16384 = 0x4000, -0.5 -> -16384 = 0xC000, 1 -> 32767 = 0x7FFF, -2 clamped -> -32767 = 0x8001
+    const std::string expected("\x00\x40\x00\xC0\xFF\x7F\x01\x80", 8);
+    EXPECT_EQ(pcm_f32_to_s16(samples, 4), expected);
+}
+
 // ============================================================
 // format_tokenizer_response / format_detokenized_response
 //   Tiny response formatters — pure data wrappers.
@@ -1205,121 +1224,6 @@ TEST(ParseLoraRequest, DuplicateId_LastWins) {
     const auto result = parse_lora_request(body);
     ASSERT_EQ(result.size(), 1u);
     EXPECT_FLOAT_EQ(result.at(0), 0.9f);
-}
-
-// ============================================================
-// StripFlagFromArgv
-//   Helper used by loadModel to remove --vocab-only from argv
-//   before passing to common_params_parse, which does not know
-//   about this flag.
-// ============================================================
-
-// Build a mutable char* array from string literals for use as argv.
-// Lifetime is tied to the vector of strings passed in.
-static std::vector<char *> make_argv(std::vector<std::string> &strings) {
-    std::vector<char *> ptrs;
-    ptrs.reserve(strings.size());
-    for (auto &s : strings) {
-        ptrs.push_back(s.data());
-    }
-    return ptrs;
-}
-
-TEST(StripFlagFromArgv, FlagAbsent_NothingRemoved) {
-    std::vector<std::string> s = {"prog", "--model", "foo.gguf"};
-    auto argv = make_argv(s);
-    bool found = true; // pre-set to true so we verify it gets cleared
-    auto out = strip_flag_from_argv(argv.data(), static_cast<int>(argv.size()), "--vocab-only", &found);
-    EXPECT_FALSE(found);
-    ASSERT_EQ(out.size(), 3u);
-    EXPECT_STREQ(out[0], "prog");
-    EXPECT_STREQ(out[1], "--model");
-    EXPECT_STREQ(out[2], "foo.gguf");
-}
-
-TEST(StripFlagFromArgv, FlagAtStart_Removed) {
-    std::vector<std::string> s = {"--vocab-only", "--model", "foo.gguf"};
-    auto argv = make_argv(s);
-    bool found = false;
-    auto out = strip_flag_from_argv(argv.data(), static_cast<int>(argv.size()), "--vocab-only", &found);
-    EXPECT_TRUE(found);
-    ASSERT_EQ(out.size(), 2u);
-    EXPECT_STREQ(out[0], "--model");
-    EXPECT_STREQ(out[1], "foo.gguf");
-}
-
-TEST(StripFlagFromArgv, FlagAtEnd_Removed) {
-    std::vector<std::string> s = {"prog", "--model", "foo.gguf", "--vocab-only"};
-    auto argv = make_argv(s);
-    bool found = false;
-    auto out = strip_flag_from_argv(argv.data(), static_cast<int>(argv.size()), "--vocab-only", &found);
-    EXPECT_TRUE(found);
-    ASSERT_EQ(out.size(), 3u);
-    EXPECT_STREQ(out[2], "foo.gguf");
-}
-
-TEST(StripFlagFromArgv, FlagInMiddle_OrderPreserved) {
-    std::vector<std::string> s = {"prog", "--ctx-size", "128", "--vocab-only", "--model", "m.gguf"};
-    auto argv = make_argv(s);
-    bool found = false;
-    auto out = strip_flag_from_argv(argv.data(), static_cast<int>(argv.size()), "--vocab-only", &found);
-    EXPECT_TRUE(found);
-    ASSERT_EQ(out.size(), 5u);
-    EXPECT_STREQ(out[0], "prog");
-    EXPECT_STREQ(out[1], "--ctx-size");
-    EXPECT_STREQ(out[2], "128");
-    EXPECT_STREQ(out[3], "--model");
-    EXPECT_STREQ(out[4], "m.gguf");
-}
-
-TEST(StripFlagFromArgv, FlagAppearsMultipleTimes_AllRemoved) {
-    std::vector<std::string> s = {"--vocab-only", "--model", "m.gguf", "--vocab-only"};
-    auto argv = make_argv(s);
-    bool found = false;
-    auto out = strip_flag_from_argv(argv.data(), static_cast<int>(argv.size()), "--vocab-only", &found);
-    EXPECT_TRUE(found);
-    ASSERT_EQ(out.size(), 2u);
-    EXPECT_STREQ(out[0], "--model");
-    EXPECT_STREQ(out[1], "m.gguf");
-}
-
-TEST(StripFlagFromArgv, FlagOnly_ResultEmpty) {
-    std::vector<std::string> s = {"--vocab-only"};
-    auto argv = make_argv(s);
-    bool found = false;
-    auto out = strip_flag_from_argv(argv.data(), static_cast<int>(argv.size()), "--vocab-only", &found);
-    EXPECT_TRUE(found);
-    EXPECT_TRUE(out.empty());
-}
-
-TEST(StripFlagFromArgv, EmptyArgv_NoCrash) {
-    bool found = true;
-    auto out = strip_flag_from_argv(nullptr, 0, "--vocab-only", &found);
-    EXPECT_FALSE(found);
-    EXPECT_TRUE(out.empty());
-}
-
-TEST(StripFlagFromArgv, PartialMatchNotStripped) {
-    // "--vocab-onlyX" must not be treated as "--vocab-only"
-    std::vector<std::string> s = {"prog", "--vocab-onlyX"};
-    auto argv = make_argv(s);
-    bool found = false;
-    auto out = strip_flag_from_argv(argv.data(), static_cast<int>(argv.size()), "--vocab-only", &found);
-    EXPECT_FALSE(found);
-    ASSERT_EQ(out.size(), 2u);
-    EXPECT_STREQ(out[1], "--vocab-onlyX");
-}
-
-TEST(StripFlagFromArgv, OtherFlagsUnchanged) {
-    std::vector<std::string> s = {"prog", "--embedding", "--vocab-only", "--jinja"};
-    auto argv = make_argv(s);
-    bool found = false;
-    auto out = strip_flag_from_argv(argv.data(), static_cast<int>(argv.size()), "--vocab-only", &found);
-    EXPECT_TRUE(found);
-    ASSERT_EQ(out.size(), 3u);
-    EXPECT_STREQ(out[0], "prog");
-    EXPECT_STREQ(out[1], "--embedding");
-    EXPECT_STREQ(out[2], "--jinja");
 }
 
 // ============================================================
@@ -2264,6 +2168,56 @@ TEST(OlalaToolCalls, ParallelCallsOverSeveralLinesAndToolMarkupInTheAnswerIsText
 }
 
 // ============================================================
+// Qwen3-Coder: an empty string argument (b13044, #33772)
+//
+//   Qwen3-Coder writes a string argument as `<parameter=NAME>\nVALUE\n</parameter>\n`, and an empty one as
+//   `<parameter=NAME>\n</parameter>\n`. Until b13043 the parameter's opener took the newline, so the value
+//   ran to the next "\n</parameter>\n" -- the closer and the whole next parameter became the empty
+//   argument's value, and the next argument was lost. Upstream's case, over its own template read from the
+//   fetched llama.cpp tree (models/templates/Qwen3-Coder.jinja), with thinking off.
+// ============================================================
+
+TEST(Qwen3CoderToolCalls, AnEmptyStringArgumentDoesNotSwallowTheNextOne) {
+    std::ifstream in(std::string(JLLAMA_LLAMA_CPP_SOURCE_DIR) + "/models/templates/Qwen3-Coder.jinja",
+                     std::ios::binary);
+    std::stringstream text;
+    text << in.rdbuf();
+    ASSERT_FALSE(text.str().empty()) << "the Qwen3-Coder template is not in the fetched llama.cpp tree";
+    common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, text.str(), "");
+    common_chat_tool edit;
+    edit.name = "edit";
+    edit.description = "Edit file";
+    edit.parameters = R"({"type":"object","properties":{"filename":{"type":"string"},"oldString":{"type":"string"},)"
+                      R"("newString":{"type":"string"}},"required":["filename","oldString","newString"]})";
+    common_chat_msg user;
+    user.role = "user";
+    user.content = "Hey";
+    common_chat_templates_inputs inputs;
+    inputs.messages = {user};
+    inputs.tools = {edit};
+    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+    inputs.enable_thinking = false;
+    inputs.add_generation_prompt = true;
+    inputs.use_jinja = true;
+    const common_chat_params params = common_chat_templates_apply(tmpls.get(), inputs);
+    for (const std::string empty : {"\n", "\n\n"}) {
+        const common_chat_msg msg = parse_answer(params, "<tool_call>\n<function=edit>\n"
+                                                         "<parameter=filename>\nfoo.cpp\n</parameter>\n"
+                                                         "<parameter=newString>" +
+                                                             empty +
+                                                             "</parameter>\n"
+                                                             "<parameter=oldString>\nfoo\n</parameter>\n"
+                                                             "</function>\n</tool_call>");
+        ASSERT_EQ(msg.tool_calls.size(), 1u) << "content: " << msg.content;
+        EXPECT_EQ(msg.tool_calls[0].name, "edit");
+        EXPECT_EQ(json::parse(msg.tool_calls[0].arguments),
+                  json::parse(R"({"filename": "foo.cpp", "newString": "", "oldString": "foo"})"))
+            << msg.tool_calls[0].arguments;
+    }
+}
+
+// ============================================================
 // Qwen4: Qwen3-Coder tool calls with a compact thought (b12969, #33626)
 //
 //   Qwen4 writes `<think>` + reasoning + `</think>` + content with no separators, where Qwen3.5 writes
@@ -2462,4 +2416,116 @@ TEST(K2HorizonToolCalls, AThoughtClosedByAnyOfItsEndTagsIsReasoningAndTheTextAft
             }
         }
     }
+}
+
+// ============================================================
+// fs_validate_filename: patches/0066
+// ============================================================
+
+TEST(FsValidateFilename, AWindowsDeviceNameIsRefusedOnEveryPlatform) {
+    // A slot file "NUL.bin" opened the null device on Windows (the save reported success and wrote no
+    // file), "CON" the console. The function already refuses on every platform what Windows changes in
+    // a name (a trailing dot or space), so that a name means the same file everywhere; a device name joins.
+    for (const char *name : {"NUL", "nul.bin", "CON", "con .txt", "Aux", "PRN.x.y", "COM1", "com0", "lpt9.log",
+                             "COM\xC2\xB9", "lpt\xC2\xB3.bin", "CONIN$", "conout$.txt"}) {
+        EXPECT_FALSE(fs_validate_filename(name)) << name;
+    }
+    // every component of a path with subdirectories
+    for (const char *name : {"dir/NUL", "dir\\con.txt", "nul/file.bin"}) {
+        EXPECT_FALSE(fs_validate_filename(name, true)) << name;
+    }
+    // a name that only begins with one, or a longer device number, is a file
+    for (const char *name : {"CONSOLE", "nul1", "COM10", "COMX", "mynul.bin", "lpt", "auxiliary.txt", "slot0.bin"}) {
+        EXPECT_TRUE(fs_validate_filename(name)) << name;
+    }
+    EXPECT_TRUE(fs_validate_filename("dir/nulx.bin", true));
+}
+
+// ============================================================
+// A named tool choice over every upstream template (TODO M10)
+//
+//   llama.cpp's automatic parser restricts its grammar to the tools a named tool_choice or allowed_tools
+//   names; the specialized parsers (common/parsers/: the Harmony formats, Gemma 4, Kimi, DeepSeek, MiniMax,
+//   Inkling, ...) build theirs over every tool they are given. patches/0048 hands every format the allowed
+//   tools for its grammar and parser, and the prompt of a render with every tool (TODO M4). Over every
+//   template of the fetched tree that writes a tool grammar: with `required` the grammar names both tools
+//   (which shows the names reach it at all), with the second one named it names only that one, and the
+//   prompt keeps every tool the template renders.
+// ============================================================
+
+TEST(NamedToolChoiceEveryTemplate, TheGrammarNamesOnlyTheNamedToolAndThePromptKeepsEveryTool) {
+    const std::filesystem::path dir = std::filesystem::path(JLLAMA_LLAMA_CPP_SOURCE_DIR) / "models" / "templates";
+    ASSERT_TRUE(std::filesystem::is_directory(dir)) << dir;
+    std::vector<std::filesystem::path> files;
+    for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+        if (entry.path().extension() == ".jinja") {
+            files.push_back(entry.path());
+        }
+    }
+    std::sort(files.begin(), files.end());
+    const std::vector<common_chat_tool> tools = {tool_with_one_argument("jllama_set_flag", "flag", "boolean"),
+                                                 tool_with_one_argument("jllama_get_flag", "flag", "boolean")};
+    const json named = {{"type", "function"}, {"function", {{"name", "jllama_get_flag"}}}};
+    int restricted = 0;
+    std::vector<std::string> unapplied;
+    for (const auto &file : files) {
+        SCOPED_TRACE(file.filename().string());
+        std::ifstream in(file, std::ios::binary);
+        std::stringstream text;
+        text << in.rdbuf();
+        common_chat_params required;
+        common_chat_params only_get;
+        common_chat_params automatic;
+        try {
+            required = params_with_tools(text.str().c_str(), "", tools, COMMON_CHAT_TOOL_CHOICE_REQUIRED);
+            only_get =
+                params_with_tools(text.str().c_str(), "", tools,
+                                  common_chat_tool_choice_parse_oaicompat(common_json::parse(named.dump()), tools));
+            automatic = params_with_tools(text.str().c_str(), "", tools, COMMON_CHAT_TOOL_CHOICE_AUTO);
+        } catch (const std::exception &e) {
+            unapplied.push_back(file.filename().string() + ": " + e.what());
+            continue;
+        }
+        const bool names_both = required.grammar.find("jllama_set_flag") != std::string::npos &&
+                                required.grammar.find("jllama_get_flag") != std::string::npos;
+        if (names_both) {
+            restricted++;
+            EXPECT_EQ(only_get.grammar.find("jllama_set_flag"), std::string::npos)
+                << "the grammar of a choice naming jllama_get_flag admits jllama_set_flag";
+            EXPECT_NE(only_get.grammar.find("jllama_get_flag"), std::string::npos);
+        }
+        if (automatic.prompt.str().find("jllama_set_flag") != std::string::npos &&
+            automatic.generation_prompt == only_get.generation_prompt) {
+            EXPECT_NE(only_get.prompt.str().find("jllama_set_flag"), std::string::npos)
+                << "the prompt of a named choice lost the tool it does not name";
+        }
+    }
+    // every specialized format of common/parsers/ and the automatic parser's templates: far more than ten
+    EXPECT_GE(restricted, 30) << "templates whose grammar names the tools";
+    for (const auto &reason : unapplied) {
+        std::printf("not applied: %s\n", reason.c_str());
+    }
+    std::printf("%d of %zu templates name the tools in their grammar\n", restricted, files.size());
+}
+
+extern "C" void jllama_test_throw_with_c_linkage(const char *what); // test_log_helpers.cpp
+
+namespace {
+// A try that holds only the call with C linkage: the handler /EHsc lets an MSVC front end drop.
+bool caught_where_called() {
+    try {
+        jllama_test_throw_with_c_linkage("thrown through C linkage");
+    } catch (const std::runtime_error &e) {
+        return std::string(e.what()) == "thrown through C linkage";
+    }
+    return false;
+}
+} // namespace
+
+TEST(BuildFlags, AnExceptionThroughAFunctionWithCLinkageIsCaughtWhereItIsCalled) {
+    // llama.cpp and ggml throw through their C API (llama_opt_init, a CPU graph compute's std::bad_alloc), and the
+    // library catches there. CMake's /EHsc for cl.exe and clang-cl lets the compiler assume that a function with C
+    // linkage never throws and drop such a catch (clang-cl: -fexternc-nounwind); llama/CMakeLists.txt builds with
+    // /EHs instead. Without it the exception passes this handler (the Windows arm64 job, run 48060342205).
+    EXPECT_TRUE(caught_where_called()) << "the exception was not caught where the function with C linkage was called";
 }

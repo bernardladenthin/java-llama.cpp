@@ -6,7 +6,10 @@ address through one new static inline helper, ggml/src/ggml-cpu/arch/x86/prefetc
 sites change from a raw expression to ggml_prefetch_at(&x[ib], sizeof(block_q4_0)) and nothing
 else moves. The helper is header-only and included relatively, so no CMake change is needed.
 
-1. Type -- this breaks the build on a current clang. MSVC declares the intrinsic as
+1. Type -- this broke the build on a current clang until b12525, when upstream cast the four calls
+   to `const char *` itself (#32548); the cast is around the whole expression, so it compiles and
+   keeps the address of defect 2, which is why the patch stays. What follows is the history of that
+   half. MSVC declares the intrinsic as
    `void _mm_prefetch(char const *, int)`. Clang's own xmmintrin.h defines a macro that casts to
    `const void *`, but it sits behind `#ifndef _MSC_VER`: on a *-windows-msvc target clang leaves
    the declaration to Microsoft. Passing `const block_q4_0 *` is then
@@ -24,8 +27,8 @@ else moves. The helper is header-only and included relatively, so no CMake chang
      clang 23.1.3   unpatched -> 4 errors,   no object file         patched -> 0 errors, 0 warnings
 
    (20.1.8 and 23.1.3 locally with MSVC 14.44.35207 headers; 20.1.8 and 22.1.3 on a
-   windows-2025-vs2026 runner, which carries both.) The practical consequence is that
-   -DGGML_CPU_ALL_VARIANTS=ON cannot be built
+   windows-2025-vs2026 runner, which carries both.) The practical consequence until b12525 was that
+   -DGGML_CPU_ALL_VARIANTS=ON could not be built
    with a current plain clang on Windows, because the `sse42` variant compiles this branch: ggml
    passes it -msse4.2 (its `/arch:` branch is behind `if (MSVC)`, false for plain clang), which
    defines __SSSE3__ without __AVX__ and so selects `#elif defined(__SSSE3__)`. It is the only

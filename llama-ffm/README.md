@@ -36,8 +36,10 @@ Not for Android, which has no FFM API.
 
 Requests and responses are JSON text, the bodies llama.cpp's own HTTP server reads and writes;
 `ModelParameters` renders the argv and `InferenceParameters.toJson()` a request body, as for the core.
-A request llama.cpp rejects throws the core's `InvalidRequestException`, any other failure its
-`LlamaException`.
+A request llama.cpp rejects throws the core's `InvalidRequestException`, an argument the call cannot
+take whatever the model (a null handle, an RPC port outside 1..65535, a quantization target out of
+range, ...) `IllegalArgumentException`, any other failure -- a model stopped under the call included
+-- its `LlamaException`.
 
 ```java
 import net.ladenthin.llama.ffm.*;
@@ -74,7 +76,7 @@ String grammar = Jllama.jsonSchemaToGrammar("{\"type\": \"object\"}");
 | `FfmNativeServer` | `jllama_server_*` (classic, attached, the router's worker command) |
 | `FfmRpcServer` | `jllama_rpc_server_*` |
 | `FfmTextToSpeech` | `jllama_tts_*` |
-| `Jllama` | `jllama_api_version`, `jllama_build_info`, `jllama_set_log_callback`, `jllama_json_schema_to_grammar`, `jllama_quantize_imatrix`, `jllama_quantize_target`, `jllama_imatrix`, `jllama_imatrix_merge`, `jllama_finetune` |
+| `Jllama` | `jllama_api_version`, `jllama_build_info`, `jllama_set_log_callback`, `jllama_json_schema_to_grammar`, `jllama_quantize_watched`, `jllama_quantize_target_watched`, `jllama_imatrix`, `jllama_imatrix_merge`, `jllama_finetune`, `jllama_set_cpu_moe_batched`, `jllama_get_cpu_moe_batched` |
 
 ## Build
 

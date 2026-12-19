@@ -39,6 +39,18 @@ public final class OpenAiServerConfig {
     public static final long DEFAULT_HEARTBEAT_MILLIS = 15_000L;
 
     /**
+     * Default time one write of a streamed response may take, in milliseconds (one minute): a client that
+     * stops reading fills the socket's buffers, and its stream ends once a write has waited this long.
+     */
+    public static final long DEFAULT_WRITE_TIMEOUT_MILLIS = 60_000L;
+
+    /**
+     * Default time the body of a request may take to arrive, in milliseconds (one minute): a client that
+     * stops sending it is disconnected once this has passed.
+     */
+    public static final long DEFAULT_READ_TIMEOUT_MILLIS = 60_000L;
+
+    /**
      * Default {@code Access-Control-Allow-Origin} value: {@code "*"}. Browser- and webview-based clients
      * send a CORS preflight and require this header; {@code "*"} is the pragmatic default for a server
      * that binds loopback and authenticates with a bearer token (not cookies).
@@ -55,6 +67,8 @@ public final class OpenAiServerConfig {
     private final int maxInputTokens;
     private final int maxOutputTokens;
     private final long heartbeatMillis;
+    private final long writeTimeoutMillis;
+    private final long readTimeoutMillis;
     private final String corsAllowOrigin;
     private final boolean supportsVision;
     private final boolean supportsVideo;
@@ -72,6 +86,8 @@ public final class OpenAiServerConfig {
         this.maxInputTokens = builder.maxInputTokens;
         this.maxOutputTokens = builder.maxOutputTokens;
         this.heartbeatMillis = builder.heartbeatMillis;
+        this.writeTimeoutMillis = builder.writeTimeoutMillis;
+        this.readTimeoutMillis = builder.readTimeoutMillis;
         this.corsAllowOrigin = builder.corsAllowOrigin;
         this.supportsVision = builder.supportsVision;
         this.supportsVideo = builder.supportsVideo;
@@ -160,6 +176,25 @@ public final class OpenAiServerConfig {
      */
     public long getHeartbeatMillis() {
         return heartbeatMillis;
+    }
+
+    /**
+     * How long one write of a streamed response may take before the stream ends: a client that stopped
+     * reading leaves the write waiting for room in the socket's buffers.
+     *
+     * @return the write timeout in milliseconds
+     */
+    public long getWriteTimeoutMillis() {
+        return writeTimeoutMillis;
+    }
+
+    /**
+     * How long the body of a request may take to arrive before the connection is closed.
+     *
+     * @return the read timeout in milliseconds
+     */
+    public long getReadTimeoutMillis() {
+        return readTimeoutMillis;
     }
 
     /**
@@ -275,6 +310,10 @@ public final class OpenAiServerConfig {
                 + maxOutputTokens
                 + ", heartbeatMillis="
                 + heartbeatMillis
+                + ", writeTimeoutMillis="
+                + writeTimeoutMillis
+                + ", readTimeoutMillis="
+                + readTimeoutMillis
                 + ", corsAllowOrigin="
                 + corsAllowOrigin
                 + '}';
@@ -290,6 +329,8 @@ public final class OpenAiServerConfig {
         private int maxInputTokens = DEFAULT_MAX_INPUT_TOKENS;
         private int maxOutputTokens = DEFAULT_MAX_OUTPUT_TOKENS;
         private long heartbeatMillis = DEFAULT_HEARTBEAT_MILLIS;
+        private long writeTimeoutMillis = DEFAULT_WRITE_TIMEOUT_MILLIS;
+        private long readTimeoutMillis = DEFAULT_READ_TIMEOUT_MILLIS;
         private String corsAllowOrigin = DEFAULT_CORS_ALLOW_ORIGIN;
         private boolean supportsVision;
         private boolean supportsVideo;
@@ -381,6 +422,40 @@ public final class OpenAiServerConfig {
                 throw new IllegalArgumentException("heartbeatMillis must be positive, was " + heartbeatMillis);
             }
             this.heartbeatMillis = heartbeatMillis;
+            return this;
+        }
+
+        /**
+         * Sets how long one write of a streamed response may take before the stream ends. A client that
+         * stops reading -- a stalled connection, a reader that went to sleep -- leaves the write waiting
+         * for room in the socket's buffers; the generation then stops as for a client that went away.
+         *
+         * @param writeTimeoutMillis the write timeout in milliseconds; must be positive
+         * @return this builder
+         * @throws IllegalArgumentException if {@code writeTimeoutMillis} is not positive
+         */
+        public Builder writeTimeoutMillis(long writeTimeoutMillis) {
+            if (writeTimeoutMillis <= 0L) {
+                throw new IllegalArgumentException("writeTimeoutMillis must be positive, was " + writeTimeoutMillis);
+            }
+            this.writeTimeoutMillis = writeTimeoutMillis;
+            return this;
+        }
+
+        /**
+         * Sets how long the body of a request may take to arrive. A client that sends its headers and then
+         * stops -- slowly or for good -- held a request thread for as long as it kept the connection open;
+         * the connection is closed once this has passed.
+         *
+         * @param readTimeoutMillis the read timeout in milliseconds; must be positive
+         * @return this builder
+         * @throws IllegalArgumentException if {@code readTimeoutMillis} is not positive
+         */
+        public Builder readTimeoutMillis(long readTimeoutMillis) {
+            if (readTimeoutMillis <= 0L) {
+                throw new IllegalArgumentException("readTimeoutMillis must be positive, was " + readTimeoutMillis);
+            }
+            this.readTimeoutMillis = readTimeoutMillis;
             return this;
         }
 

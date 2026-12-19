@@ -583,6 +583,52 @@ public class InferenceParametersTest {
     public void testSetContinueFinalMessageFalse() {
         InferenceParameters params = new InferenceParameters("").withContinueFinalMessage(false);
         assertThat(params.parameters.get("continue_final_message"), is("false"));
+        // nothing to continue: the generation prompt stays the server's default
+        assertThat(params.parameters, not(hasKey("add_generation_prompt")));
+    }
+
+    /**
+     * llama.cpp refuses a request that continues the final message and adds a generation prompt
+     * ("Cannot set both add_generation_prompt and continue_final_message to true."), and the generation
+     * prompt is on unless the request turns it off: a continuation set through this API failed every
+     * chat request until it turned the prompt off too.
+     */
+    @Test
+    public void continuingTheFinalMessageTurnsTheGenerationPromptOff() {
+        assertThat(
+                new InferenceParameters("")
+                        .withContinueFinalMessage(true)
+                        .parameters
+                        .get("add_generation_prompt"),
+                is("false"));
+        assertThat(
+                new InferenceParameters("")
+                        .withContinueFinalMessage(ContinuationMode.CONTENT)
+                        .parameters
+                        .get("add_generation_prompt"),
+                is("false"));
+        assertThat(
+                new InferenceParameters("")
+                        .withContinueFinalMessage(ContinuationMode.REASONING_CONTENT)
+                        .parameters
+                        .get("add_generation_prompt"),
+                is("false"));
+    }
+
+    @Test
+    public void theGenerationPromptCanBeSetOnItsOwn() {
+        assertThat(
+                new InferenceParameters("")
+                        .withAddGenerationPrompt(false)
+                        .parameters
+                        .get("add_generation_prompt"),
+                is("false"));
+        assertThat(
+                new InferenceParameters("")
+                        .withAddGenerationPrompt(true)
+                        .parameters
+                        .get("add_generation_prompt"),
+                is("true"));
     }
 
     @Test

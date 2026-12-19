@@ -75,21 +75,29 @@ public class IdleSleepWakeIntegrationTest {
     @Test
     @Timeout(value = 120, unit = TimeUnit.SECONDS)
     public void requestAfterTheIdleWindowIsStillServiced() throws InterruptedException {
-        // First request while certainly awake -- establishes that the fixture works at all, so a
-        // failure after the sleep cannot be blamed on the model or the parameters.
-        String before = model.complete(new InferenceParameters("Say hi.").withNPredict(4));
-        assertNotNull(before, "baseline completion returned null");
+        try (SleepWatcher watcher = new SleepWatcher()) {
+            // First request while certainly awake -- establishes that the fixture works at all, so a
+            // failure after the sleep cannot be blamed on the model or the parameters.
+            String before = model.complete(new InferenceParameters("Say hi.").withNPredict(4));
+            assertNotNull(before, "baseline completion returned null");
 
-        // Let the server cross its idle threshold and actually go to sleep.
-        Thread.sleep(IDLE_WAIT_MILLIS);
+            // Let the server cross its idle threshold and actually go to sleep -- seen in its log, not
+            // assumed from the time waited.
+            int sleepsBefore = watcher.sleeps();
+            assertTrue(
+                    watcher.awaitSleeps(sleepsBefore + 1, IDLE_WAIT_MILLIS * 5),
+                    "the model never went to sleep after its idle window");
+            int wakesBefore = watcher.wakes();
 
-        // The regression: this used to queue a task the sleeping loop never picked up.
-        String after = model.complete(new InferenceParameters("Say hi again.").withNPredict(4));
-        assertNotNull(after, "completion after the idle window returned null");
+            // The regression: this used to queue a task the sleeping loop never picked up.
+            String after = model.complete(new InferenceParameters("Say hi again.").withNPredict(4));
+            assertNotNull(after, "completion after the idle window returned null");
+            assertTrue(watcher.wakes() > wakesBefore, "the request did not wake the sleeping model");
 
-        // And the model must remain usable -- the defect was permanent, not a one-request hiccup.
-        String third = model.complete(new InferenceParameters("And once more.").withNPredict(4));
-        assertNotNull(third, "completion after waking returned null");
-        assertTrue(model.getMetrics() != null, "getMetrics() must still be serviced after waking");
+            // And the model must remain usable -- the defect was permanent, not a one-request hiccup.
+            String third = model.complete(new InferenceParameters("And once more.").withNPredict(4));
+            assertNotNull(third, "completion after waking returned null");
+            assertTrue(model.getMetrics() != null, "getMetrics() must still be serviced after waking");
+        }
     }
 }

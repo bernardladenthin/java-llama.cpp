@@ -25,6 +25,9 @@ enum RequestField {
     /** Request key {@code adaptive_target} (the adaptive-p sampler's target probability). */
     ADAPTIVE_TARGET("adaptive_target"),
 
+    /** Request key {@code add_generation_prompt}, read by the OAI chat layer (default true). */
+    ADD_GENERATION_PROMPT("add_generation_prompt", RequestContract.OAI_LAYER),
+
     /** Request key {@code backend_sampling}. */
     BACKEND_SAMPLING("backend_sampling"),
 

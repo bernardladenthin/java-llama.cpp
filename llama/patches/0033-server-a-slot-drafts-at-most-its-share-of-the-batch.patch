@@ -14,6 +14,9 @@ batch of one token per slot the slot does not draft and generates without the dr
 is the model's own proposal either way, so a shorter one changes how many tokens a step accepts,
 not the answer.
 
+The limit reaches the drafter as common_speculative_draft_params::n_max. The block drafters (DFlash,
+DFlash2, DSpark) built their blocks at their own length until patches/0076 cut each block to it.
+
 The guard is CApiBatchSize in src/test/cpp/test_c_api.cpp: a model with a draft model and -b 3
 drafts and answers what the model answers without one, and with -b 1 it does not draft (an abort of
 the test process at -b 3 before; two slots drafting into a batch of four reach the abort only when

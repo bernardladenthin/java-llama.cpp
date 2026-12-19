@@ -6,6 +6,7 @@ package net.ladenthin.llama.loader;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.util.stream.Stream;
 import net.ladenthin.llama.ClaudeGenerated;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -217,5 +218,88 @@ public class OSInfoTest {
         System.clearProperty(ARCH_OVERRIDE_PROP);
         System.setProperty(OS_ARCH_PROP, "s390x");
         assertEquals("s390x", OSInfo.getArchName());
+    }
+
+    /**
+     * Only musl's own library counts, by its file name: a mapped file whose path merely contains "musl"
+     * (an application under {@code ~/muslim-notes/}) made the loader look for natives under
+     * {@code Linux-Musl/}, which no natives jar has, and the load failed (TODO Ld13).
+     */
+    @Test
+    void onlyMuslsOwnLibraryMarksAMuslProcess() {
+        assertTrue(OSInfo.mapsMuslLibrary(Stream.of("/lib/ld-musl-x86_64.so.1")));
+        assertTrue(OSInfo.mapsMuslLibrary(Stream.of("/usr/lib/libc.musl-aarch64.so.1")));
+        assertTrue(OSInfo.mapsMuslLibrary(Stream.of("/lib/LD-MUSL-S390X.SO.1")));
+        assertFalse(OSInfo.mapsMuslLibrary(Stream.of(
+                "/home/u/muslim-notes/app.jar",
+                "/opt/musl-tools/bin/helper",
+                "/usr/lib/x86_64-linux-gnu/libc.so.6",
+                "")));
+    }
+
+    /**
+     * Whether this is Termux cannot change while the JVM runs, and every {@link OSInfo#isAndroid()} call
+     * started {@code uname -o} again -- the loader, every {@code NativeServer} and the folder lookup each
+     * spawned a process (TODO Ld13). The answer is kept per process runner.
+     */
+    @Test
+    void theTermuxProbeRunsUnameOnceForAProcessRunner() {
+        ProcessRunner original = OSInfo.processRunner;
+        java.util.concurrent.atomic.AtomicInteger unameO = new java.util.concurrent.atomic.AtomicInteger();
+        try {
+            OSInfo.processRunner = new ProcessRunner() {
+                @Override
+                String runAndWaitFor(String command) {
+                    if ("uname -o".equals(command)) {
+                        unameO.incrementAndGet();
+                        return "Android\n";
+                    }
+                    return "x86_64\n";
+                }
+            };
+            assertTrue(OSInfo.isAndroidTermux());
+            assertTrue(OSInfo.isAndroidTermux());
+            assertTrue(OSInfo.isAndroidTermux());
+            assertEquals(1, unameO.get());
+            OSInfo.processRunner = new ProcessRunner() {
+                @Override
+                String runAndWaitFor(String command) {
+                    unameO.incrementAndGet();
+                    return "GNU/Linux\n";
+                }
+            };
+            assertFalse(OSInfo.isAndroidTermux(), "another process runner asks again");
+            assertEquals(2, unameO.get());
+        } finally {
+            OSInfo.processRunner = original;
+        }
+    }
+
+    /**
+     * A {@code uname} that cannot be started (Windows without it on the path) or does not answer in time is
+     * no Termux either, and it gave that answer by failing on every call -- a process start, or the whole
+     * timeout, per {@link OSInfo#isAndroid()} call (review of TODO Ld13).
+     */
+    @Test
+    void theTermuxProbeKeepsTheAnswerOfAUnameThatFailed() {
+        ProcessRunner original = OSInfo.processRunner;
+        java.util.concurrent.atomic.AtomicInteger unameO = new java.util.concurrent.atomic.AtomicInteger();
+        try {
+            OSInfo.processRunner = new ProcessRunner() {
+                @Override
+                String runAndWaitFor(String command) throws java.io.IOException {
+                    if ("uname -o".equals(command)) {
+                        unameO.incrementAndGet();
+                    }
+                    throw new java.io.IOException("Cannot run program \"uname\"");
+                }
+            };
+            assertFalse(OSInfo.isAndroidTermux());
+            assertFalse(OSInfo.isAndroidTermux());
+            assertFalse(OSInfo.isAndroidTermux());
+            assertEquals(1, unameO.get());
+        } finally {
+            OSInfo.processRunner = original;
+        }
     }
 }

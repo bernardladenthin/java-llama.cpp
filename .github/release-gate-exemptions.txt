@@ -13,7 +13,7 @@ check-snapshot: publish-snapshot's own precondition (the version is a SNAPSHOT)
 check-tag: publish-release's own precondition (the version matches the tag)
 github-snapshot: runs after publishing; attaches the signed Maven artifacts to the rolling snapshot release
 github-release: runs after publishing; attaches the signed Maven artifacts to the tag release
-test-java-llama-langchain4j-integration: validation only; a cold model cache degrades it to self-skips (CLAUDE.md, LangChain4j integration)
+test-java-llama-langchain4j-integration: validation only; it downloads four models (~2.5 GB) from Hugging Face, whose outage must not block a release, and fails when a test skipped itself (CLAUDE.md, LangChain4j integration)
 build-android-llmservice: an app, not a library release; a Compose/AGP pin must not block a release (CLAUDE.md, Android app "LLM Service")
 test-android-llmservice: the emulator UI test of that app, optional for the same reason
 central-snapshot: Independent post-preflight Central transfer; must not gate the GitHub publication path.

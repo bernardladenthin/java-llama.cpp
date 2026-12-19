@@ -118,6 +118,26 @@ public class ContentPartTest {
     }
 
     @Test
+    public void imageBytesRejectsAMimeTypeLlamaCppRefuses() {
+        // llama.cpp's server reads a data URI only of an image, video or audio type (TODO MM8): another
+        // type was built into the request and refused there, far from the call that named it
+        for (String mimeType :
+                new String[] {"application/octet-stream", "text/plain", "image", "image/", "imagex/png"}) {
+            assertThrows(
+                    IllegalArgumentException.class, () -> ContentPart.imageBytes(new byte[] {0}, mimeType), mimeType);
+        }
+    }
+
+    @Test
+    public void imageBytesTakesTheMediaTypesLlamaCppReads() {
+        for (String mimeType : new String[] {"image/png", "image/webp", "video/mp4", "audio/wav"}) {
+            assertThat(
+                    ContentPart.imageBytes(new byte[] {0}, mimeType).getImageUrl(),
+                    startsWith("data:" + mimeType + ";base64,"));
+        }
+    }
+
+    @Test
     public void imageFileDetectsPngMime() throws IOException {
         Path file = tmp.resolve("logo.PNG");
         Files.write(file, new byte[] {(byte) 0x89, 0x50, 0x4E, 0x47});

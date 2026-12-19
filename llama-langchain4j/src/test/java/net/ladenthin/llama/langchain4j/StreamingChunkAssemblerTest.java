@@ -329,13 +329,12 @@ class StreamingChunkAssemblerTest {
     }
 
     @Test
-    void thinkingOnlyStreamLeavesTextNullAndDeliversNoContentFragments() {
+    void thinkingOnlyStreamHasTheEmptyTextOfTheBlockingAdapterAndDeliversNoContentFragments() {
         // A reasoning model that spends its whole output budget inside <think> streams only
-        // reasoning_content. complete() then never calls message.text(...), so AiMessage.text()
-        // is null rather than "" -- which is exactly what made
+        // reasoning_content. Its AiMessage.text() is "", as the blocking adapter answers the same
+        // response (TODO K10); until 2026-12-06 it was null streamed, which made
         // JllamaChatModelIntegrationTest#streamingDeliversTokensThenCompletes fail with
-        // "expected \"\" but was null" the first time it actually ran against Qwen3-0.6B.
-        // Pinned here, model-free, so the null is a known contract and not a surprise.
+        // "expected \"\" but was null" the first time it ran against Qwen3-0.6B.
         RecordingHandler handler = new RecordingHandler();
         StreamingChunkAssembler assembler = new StreamingChunkAssembler(handler);
 
@@ -346,7 +345,7 @@ class StreamingChunkAssemblerTest {
         assembler.accept("{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}");
         ChatResponse response = assembler.complete();
 
-        assertThat(response.aiMessage().text(), is(nullValue()));
+        assertThat(response.aiMessage().text(), is(""));
         assertThat(response.aiMessage().thinking(), is("still thinking"));
         assertThat(handler.partials, is(empty()));
         assertThat(handler.thinking, contains("still ", "thinking"));
@@ -400,5 +399,22 @@ class StreamingChunkAssemblerTest {
         StreamingChunkAssembler assembler = new StreamingChunkAssembler(new RecordingHandler());
 
         assertThrows(UncheckedIOException.class, () -> assembler.accept("not json"));
+    }
+
+    /**
+     * A streamed answer without text and without tool calls has the text the blocking adapter gives it,
+     * {@code ""} (TODO K10: {@code null} streamed); one with tool calls only keeps {@code null}, as the
+     * blocking adapter does too.
+     */
+    @Test
+    void anEmptyAnswerHasTheEmptyTextOfTheBlockingAdapter() {
+        StreamingChunkAssembler empty = new StreamingChunkAssembler(new RecordingHandler());
+        empty.accept("{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}");
+        assertThat(empty.complete().aiMessage().text(), is(""));
+
+        StreamingChunkAssembler calls = new StreamingChunkAssembler(new RecordingHandler());
+        calls.accept("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\","
+                + "\"function\":{\"name\":\"get\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}");
+        assertThat(calls.complete().aiMessage().text(), is((String) null));
     }
 }

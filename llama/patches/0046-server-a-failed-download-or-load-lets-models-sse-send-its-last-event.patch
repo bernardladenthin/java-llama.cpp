@@ -19,10 +19,49 @@ CApiServer.ASingleModelServerWhoseDownloadFailsSaysSoOverModelsSseAndEnds in src
 (the last event is the model unloaded with exit code 1); with the 30 ms pause both are red without the
 patch and green with it.
 
+Refreshed at the b13085 bump (upstream #33835: a router child reports a failed download to its router
+first, server_notify_download_result): the drain follows that report; the + lines are unchanged.
+
 Drop-check on every bump: read the two failure paths of server_run_instance() in tools/server/server.cpp
 -- once the HTTP server is stopped only after the SSE clients have their last event, drop the patch.
 
+diff --git a/tools/server/server-models.cpp b/tools/server/server-models.cpp
+index fb3ab17fb..b62d04759 100644
+--- a/tools/server/server-models.cpp
++++ b/tools/server/server-models.cpp
+@@ -2063,7 +2063,17 @@ server_http_context::handler_t server_models_sse::make_handler(std::function<boo
+                 pending = "data: " + safe_json_to_str(last_event) + "\n\n";
+             }
+         }
+-        res->next = [should_stop, sse_client, pending = std::move(pending), &req](std::string & output) mutable -> bool {
++        // [jllama] counted until the stream is done with it (wait_for_clients)
++        {
++            std::lock_guard<std::mutex> lk(clients_mutex);
++            ++n_clients;
++        }
++        std::shared_ptr<void> counted(nullptr, [this](void *) {
++            std::lock_guard<std::mutex> lk(clients_mutex);
++            --n_clients;
++            clients_cv.notify_all();
++        });
++        res->next = [should_stop, sse_client, counted, pending = std::move(pending), &req](std::string & output) mutable -> bool {
+             if (!pending.empty()) {
+                 output = std::move(pending);
+                 pending.clear();
+@@ -2082,6 +2092,11 @@ server_http_context::handler_t server_models_sse::make_handler(std::function<boo
+     };
+ }
+ 
++bool server_models_sse::wait_for_clients(std::chrono::milliseconds timeout) {
++    std::unique_lock<std::mutex> lk(clients_mutex);
++    return clients_cv.wait_for(lk, timeout, [this] { return n_clients == 0; });
++}
++
+ //
+ // server_models_routes
+ //
 diff --git a/tools/server/server-models.h b/tools/server/server-models.h
+index 2082248ba..4023de268 100644
 --- a/tools/server/server-models.h
 +++ b/tools/server/server-models.h
 @@ -9,6 +9,7 @@
@@ -33,7 +72,7 @@ diff --git a/tools/server/server-models.h b/tools/server/server-models.h
  #include <deque>
  #include <mutex>
  #include <condition_variable>
-@@ -170,10 +171,20 @@
+@@ -170,10 +171,20 @@ struct server_models_sse {
      // handler for GET /models/sse, a client is disconnected once should_stop() returns true
      server_http_context::handler_t make_handler(std::function<bool()> should_stop);
  
@@ -54,44 +93,11 @@ diff --git a/tools/server/server-models.h b/tools/server/server-models.h
  };
  
  struct server_models_routes;
-diff --git a/tools/server/server-models.cpp b/tools/server/server-models.cpp
---- a/tools/server/server-models.cpp
-+++ b/tools/server/server-models.cpp
-@@ -2016,7 +2016,17 @@
-                 pending = "data: " + safe_json_to_str(last_event) + "\n\n";
-             }
-         }
--        res->next = [should_stop, sse_client, pending = std::move(pending), &req](std::string & output) mutable -> bool {
-+        // [jllama] counted until the stream is done with it (wait_for_clients)
-+        {
-+            std::lock_guard<std::mutex> lk(clients_mutex);
-+            ++n_clients;
-+        }
-+        std::shared_ptr<void> counted(nullptr, [this](void *) {
-+            std::lock_guard<std::mutex> lk(clients_mutex);
-+            --n_clients;
-+            clients_cv.notify_all();
-+        });
-+        res->next = [should_stop, sse_client, counted, pending = std::move(pending), &req](std::string & output) mutable -> bool {
-             if (!pending.empty()) {
-                 output = std::move(pending);
-                 pending.clear();
-@@ -2035,6 +2045,11 @@
-     };
- }
- 
-+bool server_models_sse::wait_for_clients(std::chrono::milliseconds timeout) {
-+    std::unique_lock<std::mutex> lk(clients_mutex);
-+    return clients_cv.wait_for(lk, timeout, [this] { return n_clients == 0; });
-+}
-+
- //
- // server_models_routes
- //
 diff --git a/tools/server/server.cpp b/tools/server/server.cpp
+index 119e73b6f..d978c3f52 100644
 --- a/tools/server/server.cpp
 +++ b/tools/server/server.cpp
-@@ -748,6 +748,17 @@
+@@ -807,6 +807,17 @@ static int server_run_instance(common_params & params, server_role & role, commo
          llama_backend_free();
      };
  
@@ -109,15 +115,15 @@ diff --git a/tools/server/server.cpp b/tools/server/server.cpp
      // start the HTTP server before downloading and loading the model to be able to serve /health and /models/sse requests
      if (!ctx_http.start()) {
          clean_up();
-@@ -778,6 +789,7 @@
-             SRV_ERR("failed to download model: %s\n", e.what());
+@@ -850,6 +861,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
+             }
              notify("download_failed");
              notify_status(SERVER_MODEL_STATUS_UNLOADED, {{"exit_code", 1}});
 +            drain_sse();
              clean_up();
              ctx_http.join();
              return 1;
-@@ -802,6 +814,7 @@
+@@ -874,6 +886,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
  
      if (!ctx_server.load_model(params)) {
          notify_status(SERVER_MODEL_STATUS_UNLOADED, {{"exit_code", 1}});

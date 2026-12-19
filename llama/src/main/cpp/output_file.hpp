@@ -22,6 +22,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -57,8 +58,8 @@ class staged_output {
         // with that file's, so that a temporary file a crashed process left behind is found next to it
         static std::atomic<unsigned long long> counter{0};
         const auto stamp = static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count());
-        write_path_ = final_path_;
-        write_path_ += ".jllama-part-" + std::to_string(stamp) + "-" + std::to_string(++counter);
+        const std::string suffix = ".jllama-part-" + std::to_string(stamp) + "-" + std::to_string(++counter);
+        write_path_ = final_path_.parent_path() / std::filesystem::u8path(staged_name(final_path_, suffix));
     }
     staged_output(const staged_output &) = delete;
     staged_output &operator=(const staged_output &) = delete;
@@ -102,6 +103,58 @@ class staged_output {
     }
 
   private:
+    // The longest start of the UTF-8 text s of at most max_bytes bytes that ends at a character boundary.
+    static std::string utf8_prefix(const std::string &s, std::size_t max_bytes) {
+        if (s.size() <= max_bytes) {
+            return s;
+        }
+        std::size_t keep = max_bytes;
+        while (keep > 0 && (static_cast<unsigned char>(s[keep]) & 0xC0) == 0x80) {
+            --keep; // s[keep] continues the character before it: cut in front of that character
+        }
+        return s.substr(0, keep);
+    }
+
+    // The number of UTF-16 code units the UTF-8 text s takes: what Windows counts in a name and a path.
+    static std::size_t utf16_units(const std::string &s) {
+        std::size_t units = 0;
+        for (const char c : s) {
+            const auto byte = static_cast<unsigned char>(c);
+            if ((byte & 0xC0) != 0x80) {
+                units += byte >= 0xF0 ? 2 : 1; // a four-byte sequence is a surrogate pair
+            }
+        }
+        return units;
+    }
+
+    // The staged file's name: the start of the target's name and the suffix. A file system takes names of
+    // 255 bytes (ext4, XFS, APFS; NTFS 255 UTF-16 code units, which 255 bytes of UTF-8 never exceed), and
+    // Windows opens a path of 260 UTF-16 code units or more only where long paths are enabled for the
+    // process. A target's name of that length plus the suffix (about 30 bytes) was a name or a path the
+    // target's own was not, and every write of a legal output name of more than ~220 bytes failed. The
+    // target's name is cut, at a character, until the staged name fits both; a target whose own path is that
+    // long already gets no shorter staged path than the suffix alone.
+    static std::string staged_name(const std::filesystem::path &target, const std::string &suffix) {
+        static constexpr std::size_t max_name_bytes = 255;
+        static constexpr std::size_t max_path_units = 259; // MAX_PATH (260) holds the terminating NUL
+        const auto name_u8 = target.filename().u8string(); // std::u8string from C++20 on
+        const std::string name(name_u8.begin(), name_u8.end());
+        std::string kept = utf8_prefix(name, max_name_bytes > suffix.size() ? max_name_bytes - suffix.size() : 0);
+        std::error_code ec;
+        const std::filesystem::path absolute = std::filesystem::absolute(target, ec);
+        if (!ec) {
+            const auto whole_u8 = absolute.u8string();
+            const std::size_t target_units = utf16_units(std::string(whole_u8.begin(), whole_u8.end()));
+            if (target_units <= max_path_units) {
+                const std::size_t directory_units = target_units - utf16_units(name);
+                while (!kept.empty() && directory_units + utf16_units(kept) + suffix.size() > max_path_units) {
+                    kept = utf8_prefix(kept, kept.size() - 1);
+                }
+            }
+        }
+        return kept + suffix;
+    }
+
     // The file a path names once its symbolic links are followed, link by link, so that a link to a file
     // that does not exist yet resolves too (std::filesystem::canonical requires the file to exist). A loop
     // of links stops after 40 steps and replaces the last one reached, which the rename then reports.

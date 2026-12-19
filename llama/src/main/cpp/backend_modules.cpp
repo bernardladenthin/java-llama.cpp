@@ -13,6 +13,7 @@
 // instead (load_backends_by_soname, JLLAMA_MODULES_BY_SONAME), through dlopen/dlsym.
 #ifdef JLLAMA_MODULES_BY_SONAME
 #include "jllama_modules.h"
+#include <android/log.h>
 #endif
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -34,6 +35,12 @@
 namespace {
 
 #ifdef GGML_BACKEND_DL
+#ifdef JLLAMA_MODULES_BY_SONAME
+// An Android app's stdout and stderr go nowhere, and no Java logger can be set before the library is
+// loaded, so what the module loading decides goes to logcat as well (tag "jllama"), where adb sees it.
+static void to_logcat(int priority, const std::string &line) { __android_log_write(priority, "jllama", line.c_str()); }
+#endif
+
 // What the process ended up with after the modules were loaded: a module whose runtime is missing
 // fails silently (ggml logs it at GGML_LOG_DEBUG only, and on Windows SEM_FAILCRITICALERRORS
 // suppresses the dialog), so say which backends ggml registered and which devices they report.
@@ -55,6 +62,11 @@ static void log_backend_registry(const char *where, const std::string &from) {
     }
     LOG_INF("%s: %zu backend(s) registered from %s [%s], %zu device(s): %s\n", where, ggml_backend_reg_count(),
             from.c_str(), backends.c_str(), ggml_backend_dev_count(), devices.c_str());
+#ifdef JLLAMA_MODULES_BY_SONAME
+    to_logcat(ANDROID_LOG_INFO, std::string(where) + ": " + std::to_string(ggml_backend_reg_count()) +
+                                    " backend(s) registered from " + from + " [" + backends + "], " +
+                                    std::to_string(ggml_backend_dev_count()) + " device(s): " + devices);
+#endif
 }
 
 #ifdef JLLAMA_MODULES_BY_SONAME
@@ -65,10 +77,13 @@ static void log_backend_registry(const char *where, const std::string &from) {
 // variants of this build (generated into jllama_modules.h at configure time) are scored the way
 // ggml_backend_load_best() scores them and the best one is registered, every other module of the
 // build (ggml-rpc) and every GPU module another AAR may add next to this one (the fixed list below)
-// is registered when it is there. A missing one is silent, as a missing module is on the desktop.
-static int score_module_by_soname(const char *soname) {
+// is registered when it is there. Why a module was not taken -- dlopen's reason, a score of 0 -- goes to
+// common_log and to logcat (TODO A3: the reason was dropped, and the registry line reached no one).
+static int score_module_by_soname(const char *soname, std::string &error) {
     void *handle = dlopen(soname, RTLD_NOW | RTLD_LOCAL);
     if (handle == nullptr) {
+        const char *reason = dlerror();
+        error = reason != nullptr ? reason : "dlopen failed";
         return -1;
     }
     int score = 1; // ggml treats a module without a score function as always usable
@@ -80,6 +95,30 @@ static int score_module_by_soname(const char *soname) {
     return score;
 }
 
+// A module of this build that cannot be opened is a warning; a GPU module of another AAR that is not
+// there is the normal case, and its reason is information.
+static void report_module(const char *where, const char *soname, bool expected, const std::string &reason) {
+    if (expected) {
+        LOG_WRN("%s: %s cannot be loaded: %s\n", where, soname, reason.c_str());
+    } else {
+        LOG_INF("%s: %s not loaded: %s\n", where, soname, reason.c_str());
+    }
+    to_logcat(expected ? ANDROID_LOG_WARN : ANDROID_LOG_INFO,
+              std::string(where) + ": " + soname + (expected ? " cannot be loaded: " : " not loaded: ") + reason);
+}
+
+static void load_module(const char *where, const char *soname, bool expected) {
+    std::string error;
+    const int score = score_module_by_soname(soname, error);
+    if (score < 0) {
+        report_module(where, soname, expected, error);
+    } else if (score == 0) {
+        report_module(where, soname, expected, "not usable on this device (score 0)");
+    } else if (ggml_backend_load(soname) == nullptr) {
+        report_module(where, soname, expected, "ggml_backend_load refused it");
+    }
+}
+
 static void load_backends_by_soname() {
     const std::vector<const char *> cpu_modules = JLLAMA_CPU_MODULE_SONAMES;
     const std::vector<const char *> other_modules = JLLAMA_OTHER_MODULE_SONAMES;
@@ -87,27 +126,29 @@ static void load_backends_by_soname() {
     const char *best = nullptr;
     int best_score = 0;
     for (const char *soname : cpu_modules) {
-        const int score = score_module_by_soname(soname);
+        std::string error;
+        const int score = score_module_by_soname(soname, error);
+        if (score < 0) {
+            report_module(__func__, soname, true, error);
+        }
         if (score > best_score) {
             best = soname;
             best_score = score;
         }
     }
-    if (best != nullptr) {
-        ggml_backend_load(best);
-    } else {
-        LOG_ERR("%s: none of the %zu CPU backend module(s) of this build is usable on this device\n", __func__,
-                cpu_modules.size());
+    if (best == nullptr) {
+        const std::string line = std::string(__func__) + ": none of the " + std::to_string(cpu_modules.size()) +
+                                 " CPU backend module(s) of this build is usable on this device";
+        LOG_ERR("%s\n", line.c_str());
+        to_logcat(ANDROID_LOG_ERROR, line);
+    } else if (ggml_backend_load(best) == nullptr) {
+        report_module(__func__, best, true, "ggml_backend_load refused it");
     }
     for (const char *soname : other_modules) {
-        if (score_module_by_soname(soname) > 0) {
-            ggml_backend_load(soname);
-        }
+        load_module(__func__, soname, true);
     }
     for (const char *soname : gpu_modules) {
-        if (score_module_by_soname(soname) > 0) {
-            ggml_backend_load(soname);
-        }
+        load_module(__func__, soname, false);
     }
     log_backend_registry(__func__, "the APK (by soname)");
 }

@@ -48,6 +48,14 @@ if(NOT GIT_EXECUTABLE)
     message(FATAL_ERROR "apply-llama-patches: 'git' not found on PATH (required to apply patches)")
 endif()
 
+# git looks for a repository in LLAMA_SRC and then in every directory above it. A tree that is no checkout of
+# its own -- an unpacked tree handed in with FETCHCONTENT_SOURCE_DIR_LLAMA.CPP below a project's ignored build
+# directory -- was answered for by the outer repository: `rev-parse HEAD` succeeded, the tree counted as clean,
+# `git apply` skipped every path outside the directory it ran in, and the stamp said applied (TODO CM3). Git
+# looks no higher than LLAMA_SRC now; its own .git (a directory or a worktree's file) is still found.
+get_filename_component(_jllama_src_parent "${LLAMA_SRC}/.." ABSOLUTE)
+set(ENV{GIT_CEILING_DIRECTORIES} "${_jllama_src_parent}")
+
 file(GLOB patch_files "${PATCH_DIR}/*.patch" "${PATCH_DIR}/*.diff")
 list(SORT patch_files)
 
@@ -165,7 +173,43 @@ endif()
 # patch added is not detected. Closing that would mean hashing every untracked file's contents;
 # the CI-side .github/verify-patches-applied.sh covers the case that actually matters.
 # ---------------------------------------------------------------------------
+# The commands pin every setting of git's configuration that changes what they print (TODO CM4: the
+# reconfigure of a tree failed as "not matching" once diff.noprefix, core.abbrev, diff.algorithm,
+# diff.context or status.showUntrackedFiles was set in it or globally); the blob hashes of the "index" lines,
+# abbreviated by core.abbrev, are left out -- the diff body carries the content.
 function(compute_tree_fingerprint out_var)
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" -c core.quotePath=true -C "${LLAMA_SRC}" status --porcelain
+                --untracked-files=normal
+        OUTPUT_VARIABLE fp_status
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET)
+    set(fp_status_filtered "")
+    if(NOT fp_status STREQUAL "")
+        string(REPLACE "\n" ";" fp_lines "${fp_status}")
+        foreach(fp_line IN LISTS fp_lines)
+            string(STRIP "${fp_line}" fp_line)
+            if(fp_line STREQUAL "" OR fp_line MATCHES "${STAMP_NAME}$")
+                continue()
+            endif()
+            string(APPEND fp_status_filtered "${fp_line}\n")
+        endforeach()
+    endif()
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" -c core.quotePath=true -C "${LLAMA_SRC}" diff --no-color --no-ext-diff
+                --no-textconv --no-relative --no-renames --src-prefix=a/ --dst-prefix=b/ --diff-algorithm=myers
+                --indent-heuristic -U3 --inter-hunk-context=0
+        OUTPUT_VARIABLE fp_diff
+        ERROR_QUIET)
+    string(REGEX REPLACE "(^|\n)index [^\n]*" "\\1" fp_diff "${fp_diff}")
+    string(SHA256 fp_hash "${fp_status_filtered}${fp_diff}")
+    set(${out_var} "${fp_hash}" PARENT_SCOPE)
+endfunction()
+
+# The fingerprint as appliers before 2026-12-06 computed it, from the commands as the git configuration
+# printed them. A build directory such an applier stamped is reconfigured without a change of its tree, so
+# a stamp that matches it is rewritten in the current form instead of failing the configure.
+function(compute_legacy_tree_fingerprint out_var)
     execute_process(
         COMMAND "${GIT_EXECUTABLE}" -C "${LLAMA_SRC}" status --porcelain
         OUTPUT_VARIABLE fp_status
@@ -251,6 +295,14 @@ if(EXISTS "${stamp_file}")
     file(READ "${stamp_file}" stamp_content)
     if(stamp_content STREQUAL expected_stamp)
         set(stamp_matches TRUE)
+    else()
+        compute_legacy_tree_fingerprint(legacy_fingerprint)
+        if(stamp_content STREQUAL "${manifest}tree ${legacy_fingerprint}\n")
+            file(WRITE "${stamp_file}" "${expected_stamp}")
+            message(STATUS "apply-llama-patches: the stamp's tree fingerprint was in the form before 2026-12-06; "
+                           "rewritten")
+            set(stamp_matches TRUE)
+        endif()
     endif()
 endif()
 
@@ -258,6 +310,40 @@ if(stamp_matches)
     list(LENGTH patch_files patch_count)
     message(STATUS "apply-llama-patches: ${patch_count} patch(es) already applied — skipping")
     return()
+endif()
+
+# ---------------------------------------------------------------------------
+# Another patch set over a tree this applier patched: a patch was edited, added or removed since (in a build
+# directory, a reconfigure; patches/ is a configure dependency of llama/CMakeLists.txt). The stamp names this
+# commit and the fingerprint of the tree as the applier left it, so a tree that still has that fingerprint holds
+# exactly the modifications of the stamped set and nothing of anyone else's: put it back to its commit -- the
+# tracked files, and the untracked ones the fingerprint covers -- and apply the current set. A tree edited by
+# hand since, or of another commit, has another fingerprint or head and stays the error below (TODO CM2).
+# ---------------------------------------------------------------------------
+if(EXISTS "${stamp_file}")
+    file(STRINGS "${stamp_file}" stamp_head_line REGEX "^head ")
+    file(STRINGS "${stamp_file}" stamp_tree_line REGEX "^tree ")
+    if(stamp_head_line STREQUAL "head ${llama_head}" AND stamp_tree_line STREQUAL "tree ${current_fingerprint}")
+        execute_process(
+            COMMAND "${GIT_EXECUTABLE}" -C "${LLAMA_SRC}" reset -q --hard HEAD
+            RESULT_VARIABLE reset_rc ERROR_VARIABLE reset_err)
+        if(reset_rc EQUAL 0)
+            execute_process(
+                COMMAND "${GIT_EXECUTABLE}" -C "${LLAMA_SRC}" clean -q -f -d
+                RESULT_VARIABLE reset_rc ERROR_VARIABLE reset_err)
+        endif()
+        if(NOT reset_rc EQUAL 0)
+            message(FATAL_ERROR "apply-llama-patches: could not put ${LLAMA_SRC} back to ${llama_head}: ${reset_err}")
+        endif()
+        message(STATUS "apply-llama-patches: the patch set changed since ${LLAMA_SRC} was patched; "
+                       "put back to ${llama_head} and applied again")
+        foreach(patch IN LISTS patch_files)
+            apply_one_patch("${patch}")
+        endforeach()
+        compute_tree_fingerprint(applied_fingerprint)
+        file(WRITE "${stamp_file}" "${manifest}tree ${applied_fingerprint}\n")
+        return()
+    endif()
 endif()
 
 message(FATAL_ERROR

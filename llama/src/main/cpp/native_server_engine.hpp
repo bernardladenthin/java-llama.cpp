@@ -37,6 +37,12 @@ struct native_server {
     std::thread worker;
     std::atomic<bool> finished{false};
     std::atomic<int> exit_code{-1}; // llama_server's return value, once it has returned
+    // where the HTTP server listens ("http://127.0.0.1:43289", "unix://<path>"), set before start returns
+    // and never changed after (patches/0075 hands them over; TODO N4)
+    std::vector<std::string> addresses;
+    // what an exception that escaped llama_server said ("" when none did); written by the worker before it ends,
+    // read after the join
+    std::string failure;
 };
 
 /**
@@ -64,9 +70,31 @@ void stop(native_server *srv);
 [[nodiscard]] bool running(const native_server *srv);
 
 /**
- * Sets (or, with an empty value, clears) LLAMA_SERVER_WORKER_CMD in the process environment, the
- * command router mode spawns its workers with (patches/0008).
+ * Where the server listens, as llama-server prints it: "http://<host>:<port>" (https behind TLS) or
+ * "unix://<path>" per address of --host, with the port the system picked for --port 0. Empty for null.
  */
-void set_worker_command(const std::string &value);
+[[nodiscard]] std::vector<std::string> listening_addresses(const native_server *srv);
+
+/**
+ * Sets (or, with no tokens, clears) the command router mode spawns its workers with (patches/0008):
+ * each token as it is, kept under the patch's lock -- not in the environment, where a setenv() raced
+ * with the getenv() of an argv parse on another thread.
+ */
+void set_worker_command(std::vector<std::string> tokens);
+
+/**
+ * Test seam: `hook` runs on the server's thread right after it reported that it listens (and the start's
+ * caller was released), before the role function goes on. Null removes it.
+ */
+void set_listened_hook_for_testing(void (*hook)());
+
+/**
+ * Test seam: `hook` runs on the starting thread once the server listens or ended (for a role that never listens,
+ * once its thread runs), before the start returns. Null removes it.
+ */
+void set_started_hook_for_testing(void (*hook)(const native_server *));
+
+/** Test seam: `hook` runs on the server's thread before its role function. Null removes it. */
+void set_worker_begin_hook_for_testing(void (*hook)());
 
 } // namespace jllama::server_engine

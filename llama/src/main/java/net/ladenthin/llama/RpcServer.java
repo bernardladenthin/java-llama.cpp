@@ -80,6 +80,9 @@ public final class RpcServer implements AutoCloseable {
      */
     private static final AtomicBoolean ACTIVE = new AtomicBoolean();
 
+    /** The largest TCP port. */
+    private static final int MAX_PORT = 65535;
+
     /**
      * The native server operations. A seam of its own so the lifecycle here -- single instance,
      * bind failure, start timeout, stop -- is testable without the native library; production code
@@ -97,6 +100,12 @@ public final class RpcServer implements AutoCloseable {
 
         /** Whether {@link #serve} is accepting connections. */
         boolean listening();
+
+        /**
+         * The port {@link #serve} listens on -- for port 0 the one the system picked --, 0 while it
+         * does not listen.
+         */
+        int port();
 
         /**
          * Names of the devices {@link #serve} would offer for the same {@code devices} argument;
@@ -131,9 +140,11 @@ public final class RpcServer implements AutoCloseable {
     /**
      * Starts a server on loopback with the default thread count and no tensor cache.
      *
-     * @param port the TCP port, e.g. {@link RpcEndpoint#DEFAULT_PORT}
+     * @param port the TCP port, e.g. {@link RpcEndpoint#DEFAULT_PORT}; 0 for a free one the system picks,
+     *     which {@link #getEndpoint()} names
      * @return the running server
      * @throws LlamaException when the port cannot be bound
+     * @throws IllegalArgumentException when the port is outside 0..65535
      * @throws IllegalStateException when a server is already running in this process
      */
     public static RpcServer startLocal(int port) {
@@ -143,12 +154,13 @@ public final class RpcServer implements AutoCloseable {
     /**
      * Starts a server on loopback.
      *
-     * @param port the TCP port
+     * @param port the TCP port; 0 for a free one the system picks, which {@link #getEndpoint()} names
      * @param threads CPU threads the served CPU device uses, at least 1
      * @param cacheDir a directory where the server caches large tensors a client uploads, so a
      *     repeated load of the same model sends them only once; {@code null} for no cache
      * @return the running server
      * @throws LlamaException when the port cannot be bound
+     * @throws IllegalArgumentException when the port is outside 0..65535 or the thread count below 1
      * @throws java.io.UncheckedIOException when the cache directory cannot be created
      * @throws IllegalStateException when a server is already running in this process
      */
@@ -159,24 +171,19 @@ public final class RpcServer implements AutoCloseable {
     /**
      * Starts a server on loopback that offers the named devices.
      *
-     * @param port the TCP port
+     * @param port the TCP port; 0 for a free one the system picks, which {@link #getEndpoint()} names
      * @param threads CPU threads the served CPU device uses, at least 1
      * @param cacheDir tensor cache directory, or {@code null}
      * @param devices device names as llama.cpp reports them, e.g. {@code [CPU]} or
      *     {@code [CUDA0, CUDA1]}; empty for the default choice
      * @return the running server
      * @throws LlamaException when the port cannot be bound or a device name is unknown
-     * @throws IllegalArgumentException when a device name is empty or contains a comma
+     * @throws IllegalArgumentException when the port is outside 0..65535, or a device name is empty or
+     *     contains a comma
      * @throws IllegalStateException when a server is already running in this process
      */
     public static RpcServer startLocal(int port, int threads, @Nullable Path cacheDir, List<String> devices) {
-        return start(
-                RpcEndpoint.of(LOOPBACK, port),
-                threads,
-                cacheDir,
-                devices,
-                RpcServerNative.INSTANCE,
-                START_TIMEOUT_MILLIS);
+        return start(LOOPBACK, port, threads, cacheDir, devices, RpcServerNative.INSTANCE, START_TIMEOUT_MILLIS);
     }
 
     /**
@@ -184,12 +191,13 @@ public final class RpcServer implements AutoCloseable {
      * this is the explicit opt-in: expose it only on a trusted network.
      *
      * @param bindAddress an IPv4 address of this machine, or {@code 0.0.0.0} for every interface
-     * @param port the TCP port
+     * @param port the TCP port; 0 for a free one the system picks, which {@link #getEndpoint()} names
      * @param threads CPU threads the served CPU device uses, at least 1
      * @param cacheDir tensor cache directory, or {@code null}
      * @return the running server
      * @throws LlamaException when the port cannot be bound
-     * @throws IllegalArgumentException when the address is not an IPv4 literal
+     * @throws IllegalArgumentException when the address is not an IPv4 literal or the port is outside
+     *     0..65535
      * @throws IllegalStateException when a server is already running in this process
      */
     public static RpcServer startOnNetwork(String bindAddress, int port, int threads, @Nullable Path cacheDir) {
@@ -201,14 +209,14 @@ public final class RpcServer implements AutoCloseable {
      * {@link #startOnNetwork(String, int, int, Path)} for the security caveat.
      *
      * @param bindAddress an IPv4 address of this machine, or {@code 0.0.0.0} for every interface
-     * @param port the TCP port
+     * @param port the TCP port; 0 for a free one the system picks, which {@link #getEndpoint()} names
      * @param threads CPU threads the served CPU device uses, at least 1
      * @param cacheDir tensor cache directory, or {@code null}
      * @param devices device names, e.g. {@code [CPU]}; empty for the default choice
      * @return the running server
      * @throws LlamaException when the port cannot be bound or a device name is unknown
-     * @throws IllegalArgumentException when the address is not an IPv4 literal, or a device name is
-     *     empty or contains a comma
+     * @throws IllegalArgumentException when the address is not an IPv4 literal, the port is outside
+     *     0..65535, or a device name is empty or contains a comma
      * @throws IllegalStateException when a server is already running in this process
      */
     public static RpcServer startOnNetwork(
@@ -221,13 +229,7 @@ public final class RpcServer implements AutoCloseable {
                     bindAddress,
                     port);
         }
-        return start(
-                RpcEndpoint.of(bindAddress, port),
-                threads,
-                cacheDir,
-                devices,
-                RpcServerNative.INSTANCE,
-                START_TIMEOUT_MILLIS);
+        return start(bindAddress, port, threads, cacheDir, devices, RpcServerNative.INSTANCE, START_TIMEOUT_MILLIS);
     }
 
     /** The lifecycle of {@link #startLocal}/{@link #startOnNetwork}, on an explicit backend and timeout. */
@@ -238,13 +240,18 @@ public final class RpcServer implements AutoCloseable {
             List<String> devices,
             Backend backend,
             long startTimeoutMillis) {
-        return start(endpoint, threads, cacheDir, devices, backend, startTimeoutMillis, STOP_TIMEOUT_MILLIS);
+        return start(
+                endpoint.getHost(),
+                endpoint.getPort(),
+                threads,
+                cacheDir,
+                devices,
+                backend,
+                startTimeoutMillis,
+                STOP_TIMEOUT_MILLIS);
     }
 
-    /**
-     * The lifecycle on an explicit backend, start timeout and stop timeout; the stop timeout bounds
-     * the wait of a failed start and of {@link #close()} for the server thread.
-     */
+    /** The same with an explicit stop timeout. */
     static RpcServer start(
             RpcEndpoint endpoint,
             int threads,
@@ -253,12 +260,54 @@ public final class RpcServer implements AutoCloseable {
             Backend backend,
             long startTimeoutMillis,
             long stopTimeoutMillis) {
+        return start(
+                endpoint.getHost(),
+                endpoint.getPort(),
+                threads,
+                cacheDir,
+                devices,
+                backend,
+                startTimeoutMillis,
+                stopTimeoutMillis);
+    }
+
+    /** The same on a host and a port, which may be 0 for one the system picks. */
+    static RpcServer start(
+            String host,
+            int port,
+            int threads,
+            @Nullable Path cacheDir,
+            List<String> devices,
+            Backend backend,
+            long startTimeoutMillis) {
+        return start(host, port, threads, cacheDir, devices, backend, startTimeoutMillis, STOP_TIMEOUT_MILLIS);
+    }
+
+    /**
+     * The lifecycle on an explicit backend, start timeout and stop timeout; the stop timeout bounds
+     * the wait of a failed start and of {@link #close()} for the server thread. Port 0 serves on a port
+     * the system picks, which the backend names once it listens (TODO X1-13: a port probed for and found
+     * free can be taken by another program before the server binds it).
+     */
+    static RpcServer start(
+            String host,
+            int port,
+            int threads,
+            @Nullable Path cacheDir,
+            List<String> devices,
+            Backend backend,
+            long startTimeoutMillis,
+            long stopTimeoutMillis) {
+        if (port < 0 || port > MAX_PORT) {
+            throw new IllegalArgumentException("port must be between 0 and " + MAX_PORT + ", was " + port);
+        }
         if (threads < 1) {
             throw new IllegalArgumentException("threads must be at least 1, was " + threads);
         }
+        String requested = host + ":" + port;
         String deviceList = joinDevices(devices);
         if (!ACTIVE.compareAndSet(false, true)) {
-            throw new IllegalStateException("cannot start an RPC server on " + endpoint
+            throw new IllegalStateException("cannot start an RPC server on " + requested
                     + ": an RpcServer is already running in this process; close it first");
         }
         // two holders of the slot once the thread runs: the thread itself and this start (later the
@@ -274,29 +323,43 @@ public final class RpcServer implements AutoCloseable {
             Thread thread = new Thread(
                     () -> {
                         try {
-                            backend.serve(endpoint.getHost(), endpoint.getPort(), threads, cache, deviceList);
+                            backend.serve(host, port, threads, cache, deviceList);
                         } catch (Throwable t) {
                             failure.set(t);
                         } finally {
                             releaseSlotShare(slotHolders);
                         }
                     },
-                    "jllama-rpc-server-" + endpoint.getPort());
+                    "jllama-rpc-server-" + port);
             thread.setDaemon(true);
             thread.start();
             threadStarted = true;
             if (!awaitListening(thread, backend, startTimeoutMillis)) {
                 if (!stopAndJoin(thread, backend, stopTimeoutMillis)) {
-                    String message = "RPC server on " + endpoint + " did not come up and its thread did not end"
+                    String message = "RPC server on " + requested + " did not come up and its thread did not end"
                             + " within " + stopTimeoutMillis + " ms after the stop; RPC servers stay unavailable"
                             + " in this process until it ends";
                     LOGGER.warn(message);
                     throw new LlamaException(message);
                 }
                 Throwable cause = failure.get();
-                throw new LlamaException("RPC server could not listen on " + endpoint
+                throw new LlamaException("RPC server could not listen on " + requested
                         + (cause == null ? " (is the port already in use?)" : ": " + cause.getMessage()));
             }
+            int bound = port != 0 ? port : backend.port();
+            if (bound < 1 || bound > MAX_PORT) {
+                // stopped like a server that did not come up; a client could not reach it anyway
+                if (!stopAndJoin(thread, backend, stopTimeoutMillis)) {
+                    LOGGER.warn(
+                            "RPC server on {} names no port and its thread did not end within {} ms after the"
+                                    + " stop; RPC servers stay unavailable in this process until it ends",
+                            requested,
+                            stopTimeoutMillis);
+                }
+                throw new LlamaException("RPC server on " + requested + " listens on a port it does not name");
+            }
+            RpcEndpoint endpoint = RpcEndpoint.of(host, bound);
+            thread.setName("jllama-rpc-server-" + bound);
             RpcServer server = new RpcServer(endpoint, thread, backend, served, stopTimeoutMillis, slotHolders);
             started = true;
             return server;

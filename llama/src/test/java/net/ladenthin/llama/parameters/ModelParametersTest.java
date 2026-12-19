@@ -26,6 +26,7 @@ import net.ladenthin.llama.args.ModelFlag;
 import net.ladenthin.llama.args.ModelOption;
 import net.ladenthin.llama.args.NumaStrategy;
 import net.ladenthin.llama.args.PoolingType;
+import net.ladenthin.llama.args.Reasoning;
 import net.ladenthin.llama.args.RopeScalingType;
 import net.ladenthin.llama.args.Sampler;
 import net.ladenthin.llama.args.SpecType;
@@ -619,6 +620,58 @@ public class ModelParametersTest {
         assertThat(p.parameters, not(hasKey("--mmproj-auto")));
     }
 
+    // TODO AB4: chat options llama-server reads at load that had no setter
+    @Test
+    public void theChatOptionsOfLlamaServerHaveSetters() {
+        ModelParameters p = new ModelParameters()
+                .setReasoning(Reasoning.OFF)
+                .enableSkipChatParsing()
+                .disablePrefillAssistant()
+                .setLogPromptsDir("/tmp/prompts");
+        assertThat(p.parameters.get("--reasoning"), is("off"));
+        assertThat(p.parameters, hasKey("--skip-chat-parsing"));
+        assertThat(p.parameters, hasKey("--no-prefill-assistant"));
+        assertThat(p.parameters.get("--log-prompts-dir"), is("/tmp/prompts"));
+        assertThat(new ModelParameters().setReasoning(Reasoning.AUTO).parameters.get("--reasoning"), is("auto"));
+        assertThat(new ModelParameters().setReasoning(Reasoning.ON).parameters.get("--reasoning"), is("on"));
+    }
+
+    @Test
+    public void reasoningPreserveIsOneOfTheTwoFlags() {
+        ModelParameters dropped =
+                new ModelParameters().setReasoningPreserve(true).setReasoningPreserve(false);
+        assertThat(dropped.parameters, hasKey("--no-reasoning-preserve"));
+        assertThat(dropped.parameters, not(hasKey("--reasoning-preserve")));
+        ModelParameters kept = new ModelParameters().setReasoningPreserve(false).setReasoningPreserve(true);
+        assertThat(kept.parameters, hasKey("--reasoning-preserve"));
+        assertThat(kept.parameters, not(hasKey("--no-reasoning-preserve")));
+    }
+
+    // TODO AB4: the WebUI's default settings of the model, which llama-server reads at load and an attached
+    // NativeServer reports in /props where its own argv names none (patches/0084)
+    @Test
+    public void aUiConfigAndAUiConfigFileReplaceEachOther() {
+        ModelParameters file = new ModelParameters().setUiConfig("{\"a\":1}").setUiConfigFile("/ui.json");
+        assertThat(file.parameters.get("--ui-config-file"), is("/ui.json"));
+        assertThat(file.parameters, not(hasKey("--ui-config")));
+        ModelParameters inline =
+                new ModelParameters().setUiConfigFile("/ui.json").setUiConfig("{\"a\":1}");
+        assertThat(inline.parameters.get("--ui-config"), is("{\"a\":1}"));
+        assertThat(inline.parameters, not(hasKey("--ui-config-file")));
+    }
+
+    @Test
+    public void aChatTemplateAndAChatTemplateFileReplaceEachOther() {
+        // both set the same template upstream; the later setter wins, whatever order the argv has
+        ModelParameters file = new ModelParameters().setChatTemplate("{{ x }}").setChatTemplateFile("/t.jinja");
+        assertThat(file.parameters.get("--chat-template-file"), is("/t.jinja"));
+        assertThat(file.parameters, not(hasKey("--chat-template")));
+        ModelParameters inline =
+                new ModelParameters().setChatTemplateFile("/t.jinja").setChatTemplate("{{ x }}");
+        assertThat(inline.parameters.get("--chat-template"), is("{{ x }}"));
+        assertThat(inline.parameters, not(hasKey("--chat-template-file")));
+    }
+
     @Test
     public void testSetAlias() {
         // the name every OpenAI answer and chunk carries in "model" (F185)
@@ -679,6 +732,13 @@ public class ModelParametersTest {
         assertThat(p.parameters.get("--video-fps"), is("2.5"));
         assertThat(p.parameters.get("--video-timestamp-interval"), is("1500"));
         assertThat(p.parameters.get("--video-ffmpeg-dir"), is("/opt/ffmpeg/bin"));
+    }
+
+    @Test
+    public void testMediaPathRendersTheUpstreamName() {
+        // TODO AB3: ContentPart's file:// URLs need the directory, which Java could not set
+        ModelParameters p = new ModelParameters().setMediaPath("/srv/media");
+        assertThat(p.parameters.get("--media-path"), is("/srv/media"));
     }
 
     @Test
@@ -1030,5 +1090,120 @@ public class ModelParametersTest {
         assertThat(p.toString(), containsString("--hf-token <redacted>"));
         assertThat(p.toString(), containsString("m.gguf"));
         assertThat(Arrays.asList(p.toArray()), hasItem("hf_secret_token"));
+    }
+
+    // -------------------------------------------------------------------------
+    // Server options exposed 2026-12-07 (TODO AB5): tensor placement, the fit, the draft's
+    // context, reverse prompts and the lookup caches.
+    // -------------------------------------------------------------------------
+
+    /** Every value {@code p.toArray()} renders after {@code option}, in order. */
+    private static List<String> valuesOf(ModelParameters p, String option) {
+        List<String> argv = Arrays.asList(p.toArray());
+        List<String> values = new java.util.ArrayList<>();
+        for (int i = 0; i < argv.size() - 1; i++) {
+            if (argv.get(i).equals(option)) {
+                values.add(argv.get(i + 1));
+            }
+        }
+        return values;
+    }
+
+    @Test
+    public void aTensorOverrideIsOneOptionPerCallForTheModelAndTheDraft() {
+        ModelParameters p = new ModelParameters()
+                .addTensorOverride("blk\\.[0-9]+\\.ffn_.*_exps", "CPU")
+                .addTensorOverride("token_embd", "CUDA0")
+                .addDraftTensorOverride("output", "CPU");
+        assertThat(
+                valuesOf(p, "--override-tensor"),
+                is(Arrays.asList("blk\\.[0-9]+\\.ffn_.*_exps=CPU", "token_embd=CUDA0")));
+        assertThat(valuesOf(p, "--spec-draft-override-tensor"), is(Arrays.asList("output=CPU")));
+    }
+
+    @Test
+    public void aTensorOverrideThatUpstreamWouldSplitOrReadWrongIsRefused() {
+        // llama.cpp splits the value at every comma and the pattern from the type at the first '='
+        for (String[] bad :
+                new String[][] {{"", "CPU"}, {"x", ""}, {"a{1,2}", "CPU"}, {"x", "CPU,CUDA0"}, {"a=b", "CPU"}}) {
+            IllegalArgumentException e = assertThrows(
+                    IllegalArgumentException.class, () -> new ModelParameters().addTensorOverride(bad[0], bad[1]));
+            assertThat(e.getMessage(), containsString("--override-tensor"));
+            assertThrows(
+                    IllegalArgumentException.class, () -> new ModelParameters().addDraftTensorOverride(bad[0], bad[1]));
+        }
+    }
+
+    @Test
+    public void theMoeWeightsOfTheModelAndTheDraftStayOnTheCpu() {
+        ModelParameters p =
+                new ModelParameters().enableCpuMoe().enableDraftCpuMoe().setDraftCpuMoeLayers(3);
+        assertThat(p.parameters, hasKey("--cpu-moe"));
+        assertThat(p.parameters, hasKey("--spec-draft-cpu-moe"));
+        assertThat(p.parameters.get("--spec-draft-n-cpu-moe"), is("3"));
+        assertThrows(IllegalArgumentException.class, () -> new ModelParameters().setDraftCpuMoeLayers(-1));
+    }
+
+    @Test
+    public void theFitTargetIsOneMarginPerDeviceAndTheFitContextAMinimum() {
+        assertThat(new ModelParameters().setFitTarget(1024).parameters.get("--fit-target"), is("1024"));
+        assertThat(new ModelParameters().setFitTarget(512, 0, 2048).parameters.get("--fit-target"), is("512,0,2048"));
+        assertThat(new ModelParameters().setFitContext(4096).parameters.get("--fit-ctx"), is("4096"));
+        assertThrows(IllegalArgumentException.class, () -> new ModelParameters().setFitTarget());
+        assertThrows(IllegalArgumentException.class, () -> new ModelParameters().setFitTarget(512, -1));
+        assertThrows(IllegalArgumentException.class, () -> new ModelParameters().setFitContext(-1));
+    }
+
+    @Test
+    public void theHostBufferRepackingAndOpOffloadAreSwitchedAndTheLastCallWins() {
+        ModelParameters p =
+                new ModelParameters().disableHostBuffer().setRepack(true).setOpOffload(false);
+        assertThat(p.parameters, hasKey("--no-host"));
+        assertThat(p.parameters, hasKey("--repack"));
+        assertThat(p.parameters, not(hasKey("--no-repack")));
+        assertThat(p.parameters, hasKey("--no-op-offload"));
+        assertThat(p.parameters, not(hasKey("--op-offload")));
+        p.setRepack(false).setOpOffload(true);
+        assertThat(p.parameters, hasKey("--no-repack"));
+        assertThat(p.parameters, not(hasKey("--repack")));
+        assertThat(p.parameters, hasKey("--op-offload"));
+        assertThat(p.parameters, not(hasKey("--no-op-offload")));
+    }
+
+    @Test
+    public void backendSamplingIsTheDefaultOfEveryRequest() {
+        assertThat(new ModelParameters().enableBackendSampling().parameters, hasKey("--backend-sampling"));
+    }
+
+    @Test
+    public void theDraftContextTakesItsOwnCacheTypesThreadsUbatchAndSplitProbability() {
+        ModelParameters p = new ModelParameters()
+                .setDraftCacheTypeK(CacheType.Q8_0)
+                .setDraftCacheTypeV(CacheType.Q4_0)
+                .setDraftThreads(2)
+                .setDraftThreadsBatch(4)
+                .setDraftUbatchSize(16);
+        assertThat(p.parameters.get("--spec-draft-type-k"), is("q8_0"));
+        assertThat(p.parameters.get("--spec-draft-type-v"), is("q4_0"));
+        assertThat(p.parameters.get("--spec-draft-threads"), is("2"));
+        assertThat(p.parameters.get("--spec-draft-threads-batch"), is("4"));
+        assertThat(p.parameters.get("--spec-draft-n-ubatch"), is("16"));
+        assertThrows(IllegalArgumentException.class, () -> new ModelParameters().setDraftUbatchSize(-1));
+    }
+
+    @Test
+    public void aReversePromptIsOneOptionPerCall() {
+        ModelParameters p = new ModelParameters().addReversePrompt("User:").addReversePrompt("a b");
+        assertThat(valuesOf(p, "--reverse-prompt"), is(Arrays.asList("User:", "a b")));
+        assertThrows(IllegalArgumentException.class, () -> new ModelParameters().addReversePrompt(""));
+    }
+
+    @Test
+    public void theLookupCachesAreFiles() {
+        ModelParameters p = new ModelParameters().setLookupCacheStatic("/s.bin").setLookupCacheDynamic("/d.bin");
+        assertThat(p.parameters.get("--lookup-cache-static"), is("/s.bin"));
+        assertThat(p.parameters.get("--lookup-cache-dynamic"), is("/d.bin"));
+        assertThrows(IllegalArgumentException.class, () -> new ModelParameters().setLookupCacheStatic(""));
+        assertThrows(IllegalArgumentException.class, () -> new ModelParameters().setLookupCacheDynamic(""));
     }
 }

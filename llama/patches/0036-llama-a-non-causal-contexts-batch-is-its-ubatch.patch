@@ -25,6 +25,9 @@ Drop-check on every bump: read the n_batch lines of llama_context's constructor 
 src/llama-context.cpp -- once a non-causal context's n_batch is no larger than its n_ubatch, or
 decode() splits a non-causal call itself, drop the patch.
 
+Applies after 0034, which changes the same lines of llama_context's constructor (measured: it does not
+apply without it).
+
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp

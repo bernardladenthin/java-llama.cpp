@@ -38,6 +38,29 @@ smoke_set_modules() {
 
 # Asserts the loader line in the given logs: the library loaded, and every GPU module jar of the set
 # named in it -- a module jar the loader skipped would otherwise pass as "runs on the CPU anyway".
+# The embedded WebUI answers GET / of the server at $1: 200, text/html, the app shell. A build without
+# the webui-generated artifact compiles the empty-asset stub instead, silently (llama/CMakeLists.txt,
+# "WebUI assets"), and the stub answers 404 -- so this is the check that a published natives jar carries
+# the UI. `-k`: round 2's self-signed certificate; --compressed: the assets are served gzip-encoded.
+smoke_assert_webui() {
+    local base="$1" headers body status
+    headers="$(mktemp)"
+    body="$(mktemp)"
+    if ! curl -sk --compressed -D "$headers" -o "$body" "$base/"; then
+        rm -f "$headers" "$body"
+        echo "::error::GET $base/ failed" >&2
+        return 1
+    fi
+    status="$(head -1 "$headers" | tr -d '\r')"
+    local failure=""
+    grep -q ' 200' <<< "$status" || failure="GET $base/ answered '$status': the WebUI is not embedded (the stub answers 404)"
+    [ -n "$failure" ] || grep -qi '^content-type: text/html' "$headers" || failure="GET $base/ is not text/html"
+    [ -n "$failure" ] || grep -qi '<script' "$body" || failure="GET $base/ is no app shell (no <script>)"
+    rm -f "$headers" "$body"
+    [ -z "$failure" ] || { echo "::error::$failure" >&2; return 1; }
+    echo "WebUI at $base/: OK"
+}
+
 smoke_assert_loader_line() {
     local set_dir="$1"
     shift

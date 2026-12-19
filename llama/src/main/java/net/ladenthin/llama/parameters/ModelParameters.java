@@ -57,6 +57,50 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
+     * Set the memory the fit leaves free on each device ({@code --fit-target}), in MiB: one value
+     * for every device, or one per device in the order llama.cpp lists them. Values past the last device
+     * are not used; more values than llama.cpp's maximum number of devices ({@code llama_max_devices()},
+     * 16) fail the load. It applies while the fit is on ({@link #setFit(boolean)}, the default).
+     *
+     * @param mibPerDevice the margin in MiB, one value or one per device
+     * @return this builder
+     * @throws IllegalArgumentException if no value is given or a value is negative
+     */
+    public ModelParameters setFitTarget(int... mibPerDevice) {
+        if (mibPerDevice.length == 0) {
+            throw new IllegalArgumentException(
+                    ModelOption.FIT_TARGET.getCliOption() + " needs at least one margin in MiB");
+        }
+        StringBuilder value = new StringBuilder();
+        for (int mib : mibPerDevice) {
+            if (mib < 0) {
+                throw new IllegalArgumentException("--fit-target needs margins of 0 MiB or more, got " + mib);
+            }
+            if (value.length() > 0) {
+                value.append(',');
+            }
+            value.append(mib);
+        }
+        putString(ModelOption.FIT_TARGET, value.toString());
+        return this;
+    }
+
+    /**
+     * Set the smallest context the fit may choose ({@code --fit-ctx}) when it lowers an unset context
+     * size to fit the model in device memory.
+     *
+     * @param minContext the smallest context size in tokens
+     * @return this builder
+     * @throws IllegalArgumentException if {@code minContext} is negative
+     */
+    public ModelParameters setFitContext(int minContext) {
+        if (minContext < 0) {
+            throw new IllegalArgumentException("--fit-ctx needs a context of 0 tokens or more, got " + minContext);
+        }
+        return putScalar(ModelOption.FIT_CTX, minContext);
+    }
+
+    /**
      * Set the number of threads to use during generation (default: -1).
      *
      * @param nThreads the number of threads to use during generation
@@ -233,7 +277,7 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set the physical maximum batch size (default: 0).
+     * Set the physical maximum batch size (default: 512).
      *
      * @param ubatchSize the physical maximum batch size
      * @return this builder
@@ -243,7 +287,8 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set the number of tokens to keep from the initial prompt (default: -1 = all).
+     * Set the number of tokens to keep from the initial prompt when the context shifts (default:
+     * 0; -1 = all).
      *
      * @param keep the number of tokens to keep from the initial prompt (-1 = all)
      * @return this builder
@@ -337,7 +382,7 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Enable special tokens output (default: true).
+     * Enable special tokens output (default: false).
      *
      * @return this builder
      */
@@ -387,6 +432,9 @@ public final class ModelParameters extends CliParameters {
     /**
      * Set RNG seed (default: -1, use random seed).
      *
+     * <p>Only -1 means a random seed. Any other value, a negative one included, is a fixed seed:
+     * llama.cpp reads it as a 32-bit unsigned number, so -2 is the seed 4294967294.</p>
+     *
      * @param seed the RNG seed (-1 = random)
      * @return this builder
      */
@@ -404,7 +452,8 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set temperature for sampling (default: 0.8).
+     * Set temperature for sampling (default: the model file's {@code general.sampling.temp}, else
+     * 0.8).
      *
      * @param temp the sampling temperature
      * @return this builder
@@ -414,7 +463,8 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set top-k sampling (default: 40, 0 = disabled).
+     * Set top-k sampling (default: the model file's {@code general.sampling.top_k}, else 40; 0 =
+     * disabled).
      *
      * @param topK the top-k value (0 = disabled)
      * @return this builder
@@ -424,7 +474,8 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set top-p sampling (default: 0.95, 1.0 = disabled).
+     * Set top-p sampling (default: the model file's {@code general.sampling.top_p}, else 0.95; 1.0
+     * = disabled).
      *
      * @param topP the top-p value (1.0 = disabled)
      * @return this builder
@@ -434,7 +485,8 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set min-p sampling (default: 0.05, 0.0 = disabled).
+     * Set min-p sampling (default: the model file's {@code general.sampling.min_p}, else 0.05; 0.0
+     * = disabled).
      *
      * @param minP the min-p value (0.0 = disabled)
      * @return this builder
@@ -574,14 +626,15 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Add sequence breaker for DRY sampling, clearing out default breakers (default: none).
+     * Add a sequence breaker for DRY sampling ({@code --dry-sequence-breaker}). Every call adds one; the
+     * first replaces llama.cpp's default breakers ({@code \n}, {@code :}, {@code "}, {@code *}), and
+     * {@code "none"} clears every breaker added before it.
      *
      * @param drySequenceBreaker the sequence breaker string for DRY sampling
      * @return this builder
      */
     public ModelParameters setDrySequenceBreaker(String drySequenceBreaker) {
-        putString(ModelOption.DRY_SEQUENCE_BREAKER, drySequenceBreaker);
-        return this;
+        return appendRepeated(ModelOption.DRY_SEQUENCE_BREAKER, drySequenceBreaker);
     }
 
     /**
@@ -605,7 +658,7 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Use Mirostat sampling (default: PLACEHOLDER, 0 = disabled, 1 = Mirostat, 2 = Mirostat 2.0).
+     * Use Mirostat sampling (default: disabled; 1 = Mirostat, 2 = Mirostat 2.0).
      *
      * @param mirostat the Mirostat sampling mode
      * @return this builder
@@ -635,14 +688,14 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Modify the likelihood of token appearing in the completion.
+     * Modify the likelihood of a token appearing in the completion ({@code --logit-bias}), as
+     * {@code TOKEN_ID+BIAS} or {@code TOKEN_ID-BIAS}, e.g. {@code "15043+1"}. Every call adds one bias.
      *
      * @param tokenIdAndBias token id and bias value as a formatted string
      * @return this builder
      */
     public ModelParameters setLogitBias(String tokenIdAndBias) {
-        putString(ModelOption.LOGIT_BIAS, tokenIdAndBias);
-        return this;
+        return appendRepeated(ModelOption.LOGIT_BIAS, tokenIdAndBias);
     }
 
     /**
@@ -679,6 +732,21 @@ public final class ModelParameters extends CliParameters {
     public ModelParameters setJsonSchema(String schema) {
         putString(ModelOption.JSON_SCHEMA, schema);
         return this;
+    }
+
+    /**
+     * Set how a pooled embedding is normalised (llama.cpp's {@code --embd-normalize}): {@code -1} not at all,
+     * {@code 0} to the largest absolute value of an int16, {@code 1} taxicab, {@code 2} Euclidean (the
+     * default without a call of this method), larger values the p-norm of that p. It applies to
+     * {@link net.ladenthin.llama.LlamaModel#embed(String)}, {@code embed(Collection)} and the embedding routes;
+     * a request's own {@code embd_normalize} overrides it. A model with pooling {@code none} answers its token
+     * rows unnormalised either way.
+     *
+     * @param normalisation the normalisation, as above
+     * @return this builder
+     */
+    public ModelParameters setEmbeddingNormalisation(int normalisation) {
+        return putScalar(ModelOption.EMBD_NORMALIZE, normalisation);
     }
 
     /**
@@ -735,7 +803,7 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set YaRN: original context size of model (default: model training context size).
+     * Set YaRN: original context size of model (default: 0, the model's training context size).
      *
      * @param yarnOrigCtx the original context size of the model
      * @return this builder
@@ -745,7 +813,8 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set YaRN: extrapolation mix factor (default: 0.0 = full interpolation).
+     * Set YaRN: extrapolation mix factor (default: -1, which takes the model's value, or 1.0 with
+     * YaRN rope scaling and 0.0 otherwise when the model has none; 0.0 = full interpolation).
      *
      * @param yarnExtFactor the YaRN extrapolation mix factor (0.0 = full interpolation)
      * @return this builder
@@ -755,7 +824,7 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set YaRN: scale sqrt(t) or attention magnitude (default: 1.0).
+     * Set YaRN: scale sqrt(t) or attention magnitude (default: -1, the model's value, else 1.0).
      *
      * @param yarnAttnFactor the YaRN attention scale factor
      * @return this builder
@@ -765,7 +834,7 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set YaRN: high correction dim or alpha (default: 1.0).
+     * Set YaRN: high correction dim or alpha (default: -1, the model's value, else 1.0).
      *
      * @param yarnBetaSlow the YaRN high correction dimension (alpha)
      * @return this builder
@@ -775,7 +844,7 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set YaRN: low correction dim or beta (default: 32.0).
+     * Set YaRN: low correction dim or beta (default: -1, the model's value, else 32.0).
      *
      * @param yarnBetaFast the YaRN low correction dimension (beta)
      * @return this builder
@@ -794,7 +863,103 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set KV cache data type for K (allowed values: F16).
+     * Bypass the host buffer ({@code --no-host}), so that extra buffer types -- the CPU's repacked
+     * weights -- can be used next to a GPU.
+     *
+     * @return this builder
+     */
+    public ModelParameters disableHostBuffer() {
+        return setFlag(ModelFlag.NO_HOST);
+    }
+
+    /**
+     * Repack the weights for the CPU's kernels or keep them as they are in the file
+     * ({@code --repack} / {@code --no-repack}; upstream repacks by default). The last call wins.
+     *
+     * @param enabled {@code true} to repack
+     * @return this builder
+     */
+    public ModelParameters setRepack(boolean enabled) {
+        setFlag(enabled ? ModelFlag.REPACK : ModelFlag.NO_REPACK);
+        return clearFlag(enabled ? ModelFlag.NO_REPACK : ModelFlag.REPACK);
+    }
+
+    /**
+     * Offload host tensor operations to the device or keep them on the host ({@code --op-offload} /
+     * {@code --no-op-offload}; upstream offloads by default). The last call wins.
+     *
+     * @param enabled {@code true} to offload
+     * @return this builder
+     */
+    public ModelParameters setOpOffload(boolean enabled) {
+        setFlag(enabled ? ModelFlag.OP_OFFLOAD : ModelFlag.NO_OP_OFFLOAD);
+        return clearFlag(enabled ? ModelFlag.NO_OP_OFFLOAD : ModelFlag.OP_OFFLOAD);
+    }
+
+    /**
+     * Sample on the backend by default ({@code --backend-sampling}, experimental upstream); a request
+     * sets it for itself with {@link InferenceParameters#withBackendSampling(boolean)}.
+     *
+     * @return this builder
+     */
+    public ModelParameters enableBackendSampling() {
+        return setFlag(ModelFlag.BACKEND_SAMPLING);
+    }
+
+    /**
+     * Add a reverse prompt ({@code --reverse-prompt}): a text that stops a generation, next to the
+     * stops the chat template names. Every call adds one. A request that names stops of its own
+     * ({@code stop}) replaces the reverse prompts for that request. llama.cpp processes escapes in the
+     * text ({@code \n} is a line break) unless {@link #disableEscape()} turns that off.
+     *
+     * @param prompt the text that stops a generation
+     * @return this builder
+     * @throws IllegalArgumentException if {@code prompt} is empty
+     */
+    public ModelParameters addReversePrompt(String prompt) {
+        if (prompt.isEmpty()) {
+            throw new IllegalArgumentException(ModelOption.REVERSE_PROMPT.getCliOption() + " needs a non-empty text");
+        }
+        return appendRepeated(ModelOption.REVERSE_PROMPT, prompt);
+    }
+
+    /**
+     * Set the static lookup cache of {@code --spec-type ngram-cache} ({@code --lookup-cache-static}):
+     * read at the load, never written.
+     *
+     * @param path the cache file
+     * @return this builder
+     * @throws IllegalArgumentException if {@code path} is empty
+     */
+    public ModelParameters setLookupCacheStatic(String path) {
+        if (path.isEmpty()) {
+            throw new IllegalArgumentException(
+                    ModelOption.LOOKUP_CACHE_STATIC.getCliOption() + " needs a non-empty file path");
+        }
+        putString(ModelOption.LOOKUP_CACHE_STATIC, path);
+        return this;
+    }
+
+    /**
+     * Set the dynamic lookup cache of {@code --spec-type ngram-cache} ({@code --lookup-cache-dynamic}):
+     * read at the load and written with what the generations added when the model is freed.
+     *
+     * @param path the cache file
+     * @return this builder
+     * @throws IllegalArgumentException if {@code path} is empty
+     */
+    public ModelParameters setLookupCacheDynamic(String path) {
+        if (path.isEmpty()) {
+            throw new IllegalArgumentException(
+                    ModelOption.LOOKUP_CACHE_DYNAMIC.getCliOption() + " needs a non-empty file path");
+        }
+        putString(ModelOption.LOOKUP_CACHE_DYNAMIC, path);
+        return this;
+    }
+
+    /**
+     * Set KV cache data type for K (default: {@link CacheType#F16}; every {@link CacheType} is
+     * allowed).
      *
      * @param type the KV cache data type for K
      * @return this builder
@@ -804,7 +969,9 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set KV cache data type for V (allowed values: F16).
+     * Set KV cache data type for V (default: {@link CacheType#F16}; every {@link CacheType} is
+     * allowed). A quantized V cache needs flash attention: the default {@link FlashAttn#AUTO} turns
+     * it on, {@link FlashAttn#OFF} fails the load.
      *
      * @param type the KV cache data type for V
      * @return this builder
@@ -824,7 +991,7 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Enable continuous batching (a.k.a dynamic batching) (default: disabled).
+     * Enable continuous batching (a.k.a dynamic batching) (default: enabled).
      *
      * <p>Replaces an earlier {@link #disableContBatching()}.</p>
      *
@@ -943,6 +1110,69 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
+     * Keep every Mixture-of-Experts weight of the model in host memory ({@code --cpu-moe}): the
+     * expert tensors stay on the CPU, the rest of every layer goes to the GPU. The same as
+     * {@link #setCpuMoeLayers(int)} with every layer.
+     *
+     * @return this builder
+     */
+    public ModelParameters enableCpuMoe() {
+        return setFlag(ModelFlag.CPU_MOE);
+    }
+
+    /**
+     * Put the tensors whose names match {@code tensorPattern} into the buffer type {@code bufferType}
+     * ({@code --override-tensor}). Every call adds one rule; llama.cpp applies the first that matches.
+     *
+     * <p>The pattern is a regular expression over tensor names ({@code blk\.[0-9]+\.ffn_.*_exps});
+     * the buffer type is one of the names ggml lists for the devices ({@code CPU}, {@code CUDA0},
+     * {@code CUDA_Host}, ...), and an unknown one fails the load with the list. Naming a rule makes the
+     * parse load every ggml backend module it finds, as {@code --device} does.</p>
+     *
+     * @param tensorPattern the regular expression over tensor names
+     * @param bufferType the buffer type the matching tensors go to
+     * @return this builder
+     * @throws IllegalArgumentException if either is empty or contains a comma, or the pattern an
+     *     {@code =} (llama.cpp splits the value at both)
+     */
+    public ModelParameters addTensorOverride(String tensorPattern, String bufferType) {
+        return appendRepeated(
+                ModelOption.OVERRIDE_TENSOR, tensorOverride(ModelOption.OVERRIDE_TENSOR, tensorPattern, bufferType));
+    }
+
+    /**
+     * {@link #addTensorOverride(String, String)} for the draft model
+     * ({@code --spec-draft-override-tensor}).
+     *
+     * @param tensorPattern the regular expression over tensor names
+     * @param bufferType the buffer type the matching tensors go to
+     * @return this builder
+     * @throws IllegalArgumentException as {@link #addTensorOverride(String, String)}
+     */
+    public ModelParameters addDraftTensorOverride(String tensorPattern, String bufferType) {
+        return appendRepeated(
+                ModelOption.SPEC_DRAFT_OVERRIDE_TENSOR,
+                tensorOverride(ModelOption.SPEC_DRAFT_OVERRIDE_TENSOR, tensorPattern, bufferType));
+    }
+
+    private static String tensorOverride(ModelOption option, String tensorPattern, String bufferType) {
+        final String key = option.getCliOption();
+        if (tensorPattern.isEmpty() || bufferType.isEmpty()) {
+            throw new IllegalArgumentException(key + " needs a tensor pattern and a buffer type");
+        }
+        if (tensorPattern.indexOf(',') >= 0 || bufferType.indexOf(',') >= 0) {
+            throw new IllegalArgumentException(key + " cannot take a comma (llama.cpp splits the value there): "
+                    + tensorPattern + "=" + bufferType);
+        }
+        if (tensorPattern.indexOf('=') >= 0) {
+            throw new IllegalArgumentException(
+                    key + " cannot take an '=' in the tensor pattern (llama.cpp splits pattern and type there): "
+                            + tensorPattern);
+        }
+        return tensorPattern + "=" + bufferType;
+    }
+
+    /**
      * Give the MoE expert weights kept in host memory a cache on the GPU of {@code mib} MiB.
      *
      * <p>Experts a {@link #setCpuMoeLayers(int)} / {@code --cpu-moe} setup leaves in RAM are
@@ -1013,9 +1243,13 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Set the number of layers to store in VRAM.
+     * Set the number of layers to store in VRAM (default: -1).
      *
-     * @param gpuLayers the number of model layers to store in VRAM
+     * <p>-1 is "auto": llama.cpp's fit ({@link #setFit}, on by default) offloads as many layers as
+     * the free device memory holds, and without it every layer goes to the GPU. -2 (or less) is
+     * "all", which the fit leaves as it is; 0 keeps every layer on the CPU.</p>
+     *
+     * @param gpuLayers the number of model layers to store in VRAM (-1 = auto, -2 = all)
      * @return this builder
      */
     public ModelParameters setGpuLayers(int gpuLayers) {
@@ -1063,14 +1297,17 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Override model metadata by key. This option can be specified multiple times.
+     * Override model metadata by key ({@code --override-kv}): one {@code KEY=TYPE:VALUE} per call, the type
+     * {@code int}, {@code float}, {@code bool} or {@code str}, e.g. {@code
+     * "tokenizer.ggml.add_bos_token=bool:false"}. Every call adds one override; a {@code str} value may hold
+     * commas.
      *
      * @param keyValue the key-value metadata override string
      * @return this builder
+     * @throws IllegalArgumentException if {@code keyValue} is empty
      */
     public ModelParameters setOverrideKv(String keyValue) {
-        putString(ModelOption.OVERRIDE_KV, keyValue);
-        return this;
+        return appendCsvField(ModelOption.OVERRIDE_KV, keyValue, "KEY=TYPE:VALUE");
     }
 
     /**
@@ -1353,8 +1590,71 @@ public final class ModelParameters extends CliParameters {
      * @return this builder
      */
     public ModelParameters setChatTemplate(String chatTemplate) {
+        removeOption(ModelOption.CHAT_TEMPLATE_FILE);
         putString(ModelOption.CHAT_TEMPLATE, chatTemplate);
         return this;
+    }
+
+    /**
+     * Read the chat template from a file ({@code --chat-template-file}), instead of the model's own.
+     * Replaces an earlier {@link #setChatTemplate(String)}: both set the same template. A file that
+     * cannot be read, or a template that does not parse, fails the load.
+     *
+     * @param chatTemplateFile the path of the Jinja template file
+     * @return this builder
+     */
+    public ModelParameters setChatTemplateFile(String chatTemplateFile) {
+        removeOption(ModelOption.CHAT_TEMPLATE);
+        putString(ModelOption.CHAT_TEMPLATE_FILE, chatTemplateFile);
+        return this;
+    }
+
+    /**
+     * Keep or drop the reasoning of the assistant messages before the last when the chat template renders
+     * the history ({@code --reasoning-preserve} / {@code --no-reasoning-preserve}; llama.cpp keeps it by
+     * default). Only templates that read {@code preserve_reasoning} are affected.
+     *
+     * @param preserve whether to keep the reasoning of every assistant message
+     * @return this builder
+     */
+    public ModelParameters setReasoningPreserve(boolean preserve) {
+        if (preserve) {
+            setFlag(ModelFlag.REASONING_PRESERVE);
+            return clearFlag(ModelFlag.NO_REASONING_PRESERVE);
+        }
+        setFlag(ModelFlag.NO_REASONING_PRESERVE);
+        return clearFlag(ModelFlag.REASONING_PRESERVE);
+    }
+
+    /**
+     * Parse every chat answer as pure content ({@code --skip-chat-parsing}): reasoning and tool calls stay
+     * in {@code content}, whatever the chat template's format.
+     *
+     * @return this builder
+     */
+    public ModelParameters enableSkipChatParsing() {
+        return setFlag(ModelFlag.SKIP_CHAT_PARSING);
+    }
+
+    /**
+     * Treat a last assistant message of a chat as a full message rather than the start of the answer
+     * ({@code --no-prefill-assistant}; llama.cpp prefills by default: the answer continues that message).
+     *
+     * @return this builder
+     */
+    public ModelParameters disablePrefillAssistant() {
+        return setFlag(ModelFlag.NO_PREFILL_ASSISTANT);
+    }
+
+    /**
+     * Log the prompt of every request into a directory ({@code --log-prompts-dir}), which is created when
+     * it does not exist; for debugging.
+     *
+     * @param directory the directory
+     * @return this builder
+     */
+    public ModelParameters setLogPromptsDir(String directory) {
+        return putString(ModelOption.LOG_PROMPTS_DIR, directory);
     }
 
     /**
@@ -1436,7 +1736,11 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Disable logging.
+     * Disable logging ({@code --log-disable}). Process-wide: it pauses llama.cpp's one logger for every
+     * model of the process, and the log stays off after this model is closed -- a later load does not
+     * turn it on again, a log file or a logger set later does. Unlike llama-server, where the order of
+     * the two options decides, it wins over a {@link #setLogFile(String)} named before or after it: the
+     * file is opened and stays silent.
      *
      * @return this builder
      */
@@ -1450,10 +1754,13 @@ public final class ModelParameters extends CliParameters {
      * <p>The file is written <em>in addition to</em> the console (or the
      * {@link net.ladenthin.llama.LlamaModel#setLogger} callback), not instead of it.
      *
-     * <p>llama.cpp keeps one log file per process: the model whose load opened it writes every
-     * line of the process into it, those of other models included, until it is closed, and closing
-     * it closes the file. A later model with a log file of its own takes that over; a load that
-     * fails closes the file it opened.
+     * <p>llama.cpp keeps one log file per process: every line of the process goes into it, those of
+     * other models included. Every model whose parameters name the file holds it, and closing the
+     * last of them closes the file. A later model naming another file takes the log over from all of
+     * them; a load that fails gives back what it took over (the old file, opened again for
+     * appending) and closes a file it opened. Opening a file empties it, except the one the log
+     * writes already: a later model naming it goes on in it. A file that cannot be opened for
+     * writing fails the load.
      *
      * @param logFile the path to the log file
      * @return this builder
@@ -1478,10 +1785,10 @@ public final class ModelParameters extends CliParameters {
      * <p>llama.cpp's {@code -lv} scale: {@code 0} tool output only, {@code 1} errors, {@code 2}
      * warnings, {@code 3} info (the default: the server's per-request {@code slot …} lines),
      * {@code 4} trace (also the llama/ggml model-loading lines), {@code 5} debug. The threshold is
-     * process-wide and set by <em>every</em> load when its parameters are parsed: to this value, or
-     * to llama.cpp's default ({@code 3}) when the method was not called, so the last model loaded
-     * wins either way. It applies before the {@link net.ladenthin.llama.LlamaModel#setLogger}
-     * callback is reached.
+     * process-wide and set by <em>every</em> load that succeeds: to this value, or to llama.cpp's
+     * default ({@code 3}) when the method was not called, so the last model loaded wins either way; a
+     * load that fails applies it to its own lines and then puts back the threshold it found. It
+     * applies before the {@link net.ladenthin.llama.LlamaModel#setLogger} callback is reached.
      *
      * @param verbosity the verbosity threshold level
      * @return this builder
@@ -1493,25 +1800,50 @@ public final class ModelParameters extends CliParameters {
     /**
      * Enable prefix in log messages.
      *
-     * <p>Effectively a no-op: llama.cpp's {@code common_init()} enables the prefix and the
-     * timestamps unconditionally on every model load, after this flag was parsed. Kept because it
-     * is a valid server flag.
+     * <p>The prefix is on by default (every load turns it on before the parse, as llama.cpp's
+     * {@code common_init()} does), so this only undoes an earlier {@link #disableLogPrefix()}, which it replaces. The
+     * setting is process-wide, like the rest of the log configuration.
      *
      * @return this builder
      */
     public ModelParameters enableLogPrefix() {
-        return setFlag(ModelFlag.LOG_PREFIX);
+        setFlag(ModelFlag.LOG_PREFIX);
+        return clearFlag(ModelFlag.NO_LOG_PREFIX);
+    }
+
+    /**
+     * Write log lines without the level prefix ({@code --no-log-prefix}). Replaces an earlier
+     * {@link #enableLogPrefix()}. Process-wide, like the rest of the log configuration.
+     *
+     * @return this builder
+     */
+    public ModelParameters disableLogPrefix() {
+        setFlag(ModelFlag.NO_LOG_PREFIX);
+        return clearFlag(ModelFlag.LOG_PREFIX);
     }
 
     /**
      * Enable timestamps in log messages.
      *
-     * <p>Effectively a no-op, for the same reason as {@link #enableLogPrefix()}.
+     * <p>On by default, for the same reason as the prefix ({@link #enableLogPrefix()}); this only
+     * undoes an earlier {@link #disableLogTimestamps()}, which it replaces.
      *
      * @return this builder
      */
     public ModelParameters enableLogTimestamps() {
-        return setFlag(ModelFlag.LOG_TIMESTAMPS);
+        setFlag(ModelFlag.LOG_TIMESTAMPS);
+        return clearFlag(ModelFlag.NO_LOG_TIMESTAMPS);
+    }
+
+    /**
+     * Write log lines without a timestamp ({@code --no-log-timestamps}). Replaces an earlier
+     * {@link #enableLogTimestamps()}. Process-wide, like the rest of the log configuration.
+     *
+     * @return this builder
+     */
+    public ModelParameters disableLogTimestamps() {
+        setFlag(ModelFlag.NO_LOG_TIMESTAMPS);
+        return clearFlag(ModelFlag.LOG_TIMESTAMPS);
     }
 
     /**
@@ -1542,6 +1874,91 @@ public final class ModelParameters extends CliParameters {
      */
     public ModelParameters setDraftPMin(float draftPMin) {
         return putScalar(ModelOption.SPEC_DRAFT_P_MIN, draftPMin);
+    }
+
+    /**
+     * Keep every Mixture-of-Experts weight of the draft model in host memory
+     * ({@code --spec-draft-cpu-moe}).
+     *
+     * @return this builder
+     */
+    public ModelParameters enableDraftCpuMoe() {
+        return setFlag(ModelFlag.SPEC_DRAFT_CPU_MOE);
+    }
+
+    /**
+     * Keep the Mixture-of-Experts weights of the draft model's first {@code layers} layers in host
+     * memory ({@code --spec-draft-n-cpu-moe}).
+     *
+     * @param layers the number of leading layers
+     * @return this builder
+     * @throws IllegalArgumentException if {@code layers} is negative
+     */
+    public ModelParameters setDraftCpuMoeLayers(int layers) {
+        if (layers < 0) {
+            throw new IllegalArgumentException("--spec-draft-n-cpu-moe needs 0 layers or more, got " + layers);
+        }
+        return putScalar(ModelOption.SPEC_DRAFT_N_CPU_MOE, layers);
+    }
+
+    /**
+     * Set the KV cache data type for K of the draft model ({@code --spec-draft-type-k}; default
+     * {@link CacheType#F16}).
+     *
+     * @param type the KV cache data type for K of the draft
+     * @return this builder
+     */
+    public ModelParameters setDraftCacheTypeK(CacheType type) {
+        return putEnum(ModelOption.SPEC_DRAFT_TYPE_K, type);
+    }
+
+    /**
+     * Set the KV cache data type for V of the draft model ({@code --spec-draft-type-v}; default
+     * {@link CacheType#F16}). A quantized V cache needs flash attention, as for the model.
+     *
+     * @param type the KV cache data type for V of the draft
+     * @return this builder
+     */
+    public ModelParameters setDraftCacheTypeV(CacheType type) {
+        return putEnum(ModelOption.SPEC_DRAFT_TYPE_V, type);
+    }
+
+    /**
+     * Set the number of threads the draft model generates with ({@code --spec-draft-threads};
+     * default: the model's). A value of 0 or less takes every hardware thread.
+     *
+     * @param nThreads the number of threads
+     * @return this builder
+     */
+    public ModelParameters setDraftThreads(int nThreads) {
+        return putScalar(ModelOption.SPEC_DRAFT_THREADS, nThreads);
+    }
+
+    /**
+     * Set the number of threads the draft model evaluates batches with
+     * ({@code --spec-draft-threads-batch}; default: its generation threads). A value of 0 or less
+     * takes every hardware thread.
+     *
+     * @param nThreads the number of threads
+     * @return this builder
+     */
+    public ModelParameters setDraftThreadsBatch(int nThreads) {
+        return putScalar(ModelOption.SPEC_DRAFT_THREADS_BATCH, nThreads);
+    }
+
+    /**
+     * Set the physical batch size of the draft context ({@code --spec-draft-n-ubatch}); a smaller one
+     * spares device memory. 0, the default, takes the model's ubatch size.
+     *
+     * @param ubatchSize the draft context's ubatch size
+     * @return this builder
+     * @throws IllegalArgumentException if {@code ubatchSize} is negative
+     */
+    public ModelParameters setDraftUbatchSize(int ubatchSize) {
+        if (ubatchSize < 0) {
+            throw new IllegalArgumentException("--spec-draft-n-ubatch needs 0 or more, got " + ubatchSize);
+        }
+        return putScalar(ModelOption.SPEC_DRAFT_N_UBATCH, ubatchSize);
     }
 
     /**
@@ -1718,8 +2135,9 @@ public final class ModelParameters extends CliParameters {
     public ModelParameters setMmprojDevice(String device) {
         putString(ModelOption.MMPROJ_DEVICE, device);
         // --mmproj-device and --{no-,}mmproj-offload both write common_params::mmproj_use_gpu, so a
-        // clash is resolved by argv order -- and ours is rendered from a HashMap, where that order is
-        // unspecified. Clear only the genuinely conflicting combinations:
+        // clash is resolved by argv order -- and ours is rendered from a LinkedHashMap in the order each
+        // option was first set, which a later call does not move. Clear only the genuinely conflicting
+        // combinations:
         //
         //   named device + --no-mmproj-offload -> (true,dev) vs (false,dev): ORDER MATTERS, clear.
         //   named device + --mmproj-offload    -> (true,dev) either way:       safe, keep both.
@@ -1860,6 +2278,22 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
+     * Directory a request may name media in by a {@code file://} URL (upstream {@code --media-path}):
+     * {@code file://picture.png} in an image, audio or video part reads {@code picture.png} from it.
+     * The name may have subdirectories; a name with {@code ..}, an absolute path or a file that is not
+     * there is refused as an invalid request. Without it, a {@code file://} URL is refused. The
+     * directory is the model's: a {@link net.ladenthin.llama.server.NativeServer} attached to the model
+     * reads it too. Every client that can send requests can read the files below it.
+     *
+     * @param directory the directory, which must exist
+     * @return this builder
+     */
+    public ModelParameters setMediaPath(String directory) {
+        putString(ModelOption.MEDIA_PATH, directory);
+        return this;
+    }
+
+    /**
      * Directory holding the {@code ffmpeg} and {@code ffprobe} binaries used to decode video
      * (upstream {@code --video-ffmpeg-dir}, llama.cpp b10647).
      *
@@ -1924,6 +2358,33 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
+     * The WebUI's default settings, as JSON ({@code --ui-config}): what {@code GET /props} reports as
+     * {@code ui_settings} and the WebUI starts from. An attached {@link net.ladenthin.llama.server.NativeServer}
+     * reports the model's settings unless its own argv names others. Replaces an earlier
+     * {@link #setUiConfigFile(String)}; a value that is no JSON fails the load.
+     *
+     * @param json the settings as a JSON object
+     * @return this builder
+     */
+    public ModelParameters setUiConfig(String json) {
+        removeOption(ModelOption.UI_CONFIG_FILE);
+        return putString(ModelOption.UI_CONFIG, json);
+    }
+
+    /**
+     * The WebUI's default settings, read from a JSON file ({@code --ui-config-file}); see
+     * {@link #setUiConfig(String)}, which it replaces. A file that cannot be read, or that holds no JSON,
+     * fails the load.
+     *
+     * @param path the path of the JSON file
+     * @return this builder
+     */
+    public ModelParameters setUiConfigFile(String path) {
+        removeOption(ModelOption.UI_CONFIG);
+        return putString(ModelOption.UI_CONFIG_FILE, path);
+    }
+
+    /**
      * Enable or disable GPU offload for the multimodal projector. This is independent of
      * {@link #setGpuLayers(int)} because upstream enables projector offload by default.
      *
@@ -1959,6 +2420,19 @@ public final class ModelParameters extends CliParameters {
      */
     public ModelParameters setReasoningFormat(net.ladenthin.llama.args.ReasoningFormat format) {
         return putEnum(ModelOption.REASONING_FORMAT, format);
+    }
+
+    /**
+     * Whether the chat thinks ({@code --reasoning}): {@link net.ladenthin.llama.args.Reasoning#ON} and
+     * {@link net.ladenthin.llama.args.Reasoning#OFF} render the chat template with {@code enable_thinking}
+     * true or false, {@link net.ladenthin.llama.args.Reasoning#AUTO} (llama.cpp's default) detects it from
+     * the template. A request's {@code chat_template_kwargs} still override it.
+     *
+     * @param reasoning the mode
+     * @return this builder
+     */
+    public ModelParameters setReasoning(net.ladenthin.llama.args.Reasoning reasoning) {
+        return putEnum(ModelOption.REASONING, reasoning);
     }
 
     /**

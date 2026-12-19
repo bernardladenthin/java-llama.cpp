@@ -370,7 +370,8 @@ that get 0, 1, 3, 4, 15 and 17 tokens, an empty slot and a single token.
 
 1. **Upstream.** The change applies to every repacked expert type, not only MXFP4, and is
    upstream-shaped without the switch. The release policy for upstream submissions ("nothing before
-   the release") no longer blocks it.
+   the release") waited for 6.0.0, which is out, so it no longer blocks it; `TODO.md` lists `0022`
+   among the patches to submit.
 2. **Measure on the Core Ultra 7 165U**, both paths through the switch, `-t 6/8/10`: that is where the
    static split meets real P-, E- and LP-E-cores, and the hybrid half of this report can only be
    settled there. The KV-cache table is worth repeating there too, at the context an agent session

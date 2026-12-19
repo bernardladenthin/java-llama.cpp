@@ -27,9 +27,9 @@ public enum CliContract {
     SERVER_PARSER,
 
     /**
-     * The name is this project's own and never reaches llama.cpp's parser: {@code jllama.cpp}
-     * removes it from argv (see {@code strip_flag_from_argv}) before {@code common_params_parse}
-     * runs. Today that is {@code --vocab-only} alone.
+     * The name is this project's own and never reaches llama.cpp's parser: the engine's load
+     * removes it from argv (see {@code take_vocab_only_flag} in {@code jllama_engine.cpp}) before
+     * {@code common_params_parse} runs. Today that is {@code --vocab-only} alone.
      */
     PROJECT_PSEUDO
 }

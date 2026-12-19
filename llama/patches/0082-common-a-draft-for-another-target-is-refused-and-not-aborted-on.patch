@@ -1,0 +1,62 @@
+common : a draft for another target is refused and not aborted on
+
+An EAGLE-3 or DFlash draft names the target layers whose inputs it reads (eagle3.target_layers,
+dflash.target_layers). A draft built for a target of more layers names layers this target does not
+have, and llama.cpp ended the process when the server set up speculative decoding: EAGLE-3's
+constructor aborts (GGML_ABORT "target layer id ... exceeds target n_layer"), DFlash's turns the
+extraction on through llama_set_embeddings_layer_inp(), which asserts lid <= n_layer. DFlash also
+asserted that the draft names any target layer.
+
+Both constructors check the ids before they set anything up and throw std::runtime_error, which the
+server catches as it does for any draft that cannot run (patches/0038): it logs "failed to initialize
+speculative decoding context: <reason>" and the model runs without speculative decoding. Applies after
+0038 and 0039 (common/speculative.cpp).
+
+Guards: CApiEagle3.ADraftForATargetOfMoreLayersIsRefusedAndTheModelAnswersWithoutIt and
+CApiInkling2.ADFlashDraftForATargetOfMoreLayersIsRefusedAndTheModelAnswersWithoutIt (death-test
+children: an abort without the patch; with it the model answers as alone, drafts nothing and the log
+names the layer).
+
+Drop-check: read the EAGLE-3 and DFlash constructors in common/speculative.cpp -- once a target layer
+id beyond the target is an error before set-up, drop the patch.
+
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -570,6 +570,16 @@
+         n_embd_enc = (int32_t) target_layer_ids_n * n_embd_tgt;
+         n_layer_tgt = llama_model_n_layer(model_tgt);
+ 
++        // a draft built for a larger target names layers this one does not have: refused before anything
++        // is set up, like any draft that cannot run (the loop below aborted on it)
++        for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
++            if (target_layer_ids[k] < 0 || target_layer_ids[k] > n_layer_tgt) {
++                throw std::runtime_error("EAGLE3: target layer id " + std::to_string(target_layer_ids[k]) +
++                                         " exceeds target n_layer " + std::to_string(n_layer_tgt) +
++                                         " (a draft for another target)");
++            }
++        }
++
+         batch     = common_batch(ctx_dft);
+         batch_enc = common_batch(ctx_dft);
+ 
+@@ -1045,7 +1055,19 @@
+ 
+         target_layer_ids   = llama_model_target_layer_ids  (model_dft);
+         target_layer_ids_n = llama_model_target_layer_ids_n(model_dft);
+-        GGML_ASSERT(target_layer_ids_n > 0 && "DFlash model has no target_layer_ids");
++        if (target_layer_ids_n == 0) {
++            throw std::runtime_error("DFlash model has no target_layer_ids");
++        }
++        // a draft built for a larger target names layers this one does not have: refused before anything
++        // is set up (llama_set_embeddings_layer_inp asserted on it)
++        const int32_t n_layer_target = llama_model_n_layer(model_tgt);
++        for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
++            if (target_layer_ids[k] < 0 || target_layer_ids[k] > n_layer_target) {
++                throw std::runtime_error("DFlash: target layer id " + std::to_string(target_layer_ids[k]) +
++                                         " exceeds target n_layer " + std::to_string(n_layer_target) +
++                                         " (a draft for another target)");
++            }
++        }
+ 
+         n_embd_tgt    = llama_model_n_embd(model_tgt);
+         n_embd_dec    = llama_model_n_embd(model_dft);

@@ -4,8 +4,12 @@
 
 #pragma once
 
+#include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
+
+struct ggml_tensor;
 
 // Computing an importance matrix: what upstream's llama-imatrix tool does, as a library function.
 // The model reads a calibration text chunk by chunk, and for every weight matrix of its layers the
@@ -17,13 +21,18 @@ namespace jllama::imatrix {
 struct options {
     int chunk_size = 512; // tokens per chunk, the context the model is run with; at least 16
     int max_chunks = 0;   // 0: every whole chunk of the text
-    int n_threads = 0;    // 0: llama.cpp's default
+    int n_threads = 0;    // <= 0: the physical cores, as llama.cpp's tools take them (thread_count)
     int n_gpu_layers = 0; // layers to offload
     // Called on the calling thread after every chunk with the fraction done; false stops the run,
     // which then throws and writes nothing. Null: no report.
     bool (*progress)(float fraction, void *user_data) = nullptr;
     void *progress_user_data = nullptr;
 };
+
+// The threads a run computes on: the requested count, or with none (<= 0) the physical cores, which
+// llama.cpp's own tools take (common_cpu_get_num_math through postprocess_cpu_params). A context's
+// default, which the run had before, is 4 threads whatever the machine.
+inline int thread_count(int requested, int physical_cores) { return requested > 0 ? requested : physical_cores; }
 
 // Writes the importance matrix of the model at model_path over the text in text_path to output_path
 // (GGUF, the format llama-imatrix writes and llama-quantize reads) and returns the number of chunks
@@ -46,5 +55,12 @@ int merge(const std::vector<std::string> &input_paths, const std::string &output
 // matrices made the merge write through a pointer the file chose. Every reader of an importance matrix asks
 // this first; a file that is no GGUF (the legacy format) is left to the loader.
 std::string file_refusal(const std::string &path);
+
+namespace testing {
+// The collection alone, for the tests: hands every node (MUL_MAT or MUL_MAT_ID, its sources in host
+// memory) to a collector in order, as the scheduler's callback does, writes the counts it kept per
+// weight name and returns its error, "" when there is none.
+std::string collect_nodes(const std::vector<ggml_tensor *> &nodes, std::map<std::string, std::vector<int64_t>> &counts);
+} // namespace testing
 
 } // namespace jllama::imatrix

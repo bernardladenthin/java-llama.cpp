@@ -12,6 +12,7 @@ import java.util.NoSuchElementException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import net.ladenthin.llama.exception.LlamaException;
 import net.ladenthin.llama.parameters.InferenceParameters;
 import org.junit.jupiter.api.Test;
 
@@ -36,6 +37,9 @@ public class LlamaIteratorCancelTest {
         final AtomicInteger releases = new AtomicInteger();
         final AtomicInteger cancels = new AtomicInteger();
         volatile boolean holdReceive;
+        /** Whether a held receive fails as the native one does when its task is released meanwhile. */
+        volatile boolean releasedReceiveFails;
+
         volatile String[] results = {CHUNK};
         private final AtomicInteger received = new AtomicInteger();
 
@@ -57,6 +61,10 @@ public class LlamaIteratorCancelTest {
                     releaseReceive.await(WAIT_SECONDS, TimeUnit.SECONDS);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
+                }
+                if (releasedReceiveFails && cancels.get() > 0) {
+                    throw new LlamaException(
+                            "task " + taskId + " was released by another thread while it was received");
                 }
             }
             String[] localResults = results;
@@ -90,6 +98,39 @@ public class LlamaIteratorCancelTest {
         assertThat("a result that arrived after cancel() revived the iterator", iterator.hasNext(), is(false));
         assertThrows(NoSuchElementException.class, iterator::next);
         assertThat(source.cancels.get(), is(1));
+    }
+
+    /**
+     * The native receive of a task another thread released ends with an exception now (it waited for the
+     * task's next result before, TODO O3): a next() that waited when cancel() came is at the end of the
+     * iterator, which Iterator says with NoSuchElementException -- not with the release's LlamaException.
+     */
+    @Test
+    public void cancel_whileNextWaits_endsThatNextWithNoSuchElement() throws Exception {
+        FakeSource source = new FakeSource();
+        source.holdReceive = true;
+        source.releasedReceiveFails = true;
+        LlamaIterator iterator = new LlamaIterator(source, new InferenceParameters("hello"), false);
+        java.util.concurrent.atomic.AtomicReference<Throwable> thrown =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        Thread consumer = new Thread(
+                () -> {
+                    try {
+                        iterator.next();
+                    } catch (Throwable e) {
+                        thrown.set(e);
+                    }
+                },
+                "consumer");
+        consumer.start();
+        assertThat(source.receiveEntered.await(WAIT_SECONDS, TimeUnit.SECONDS), is(true));
+
+        iterator.cancel();
+        source.releaseReceive.countDown();
+        consumer.join(TimeUnit.SECONDS.toMillis(WAIT_SECONDS));
+
+        assertThat(String.valueOf(thrown.get()), thrown.get() instanceof NoSuchElementException, is(true));
+        assertThat(iterator.hasNext(), is(false));
     }
 
     @Test

@@ -12,6 +12,7 @@
 // (hs_err retrieval, cross-platform frame comparison, disassembly) to identify.
 
 #include "cpu_params.hpp"
+#include "imatrix_engine.h"
 #include "train_params.hpp"
 #include "tts_params.hpp"
 
@@ -58,6 +59,26 @@ TEST(TtsParams, CarriesTheEngineSettings) {
     EXPECT_EQ(params.n_ctx, jllama_tts::TTS_N_CTX);
     // gen_audio hands the backbone's hidden state back between frames; without embd it is absent.
     EXPECT_TRUE(params.embedding);
+}
+
+// A backbone with classifier-free guidance (YuE2, MiniMax Music 3) gets the context it was trained with:
+// YuE2's driver refuses a shorter sequence, Music 3 sings until the context is full.
+TEST(TtsParams, ABackboneThatAsksForItsTrainingContextGetsIt) {
+    EXPECT_EQ(jllama_tts::build_tts_params("some/model.gguf", 0, 2, 512, true).n_ctx, 0);
+    EXPECT_EQ(jllama_tts::build_tts_params("some/model.gguf", 0, 2, 512, false).n_ctx, jllama_tts::TTS_N_CTX);
+}
+
+// Only the music pipelines take the training context: YuE2 refuses less, MiniMax Music 3 sings until it is
+// full. Chatterbox's backbone declares classifier-free guidance too, with 131072 positions, and the engine
+// gave it all of them for a few hours (from c47f1141): out of memory on a 16 GB machine, silence on the
+// Windows CI runner. The decision is the projector's, not the backbone's flag.
+TEST(TtsParams, OnlyTheMusicPipelinesTakeTheirTrainingContext) {
+    EXPECT_TRUE(jllama_tts::projector_needs_training_context("yue2_gen"));
+    EXPECT_TRUE(jllama_tts::projector_needs_training_context("minimax_music3_gen"));
+    for (const char *other :
+         {"chatterbox", "qwen3tts_gen", "pockettts_gen", "zonos3_gen", "voxcpm2_gen", "lfm3a_gen", "tiny_voca", ""}) {
+        EXPECT_FALSE(jllama_tts::projector_needs_training_context(other)) << other;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -137,8 +158,11 @@ TEST(TtsPipelineLang, AnExplicitLanguageIsPassedAsGiven) {
     EXPECT_EQ(jllama_tts::tts_pipeline_lang(true, "de"), "de");
 }
 
-TEST(TtsPipelineLang, WithoutATtsTemplateAnEmptyLanguageIsEnglish) {
-    EXPECT_EQ(jllama_tts::tts_pipeline_lang(false, ""), "english");
+// Without a template an empty language stays empty too: llama.cpp takes "english" for Qwen3-TTS itself
+// (mtmd-helper-gen.cpp), and Chatterbox Multilingual puts a language into its text only when one is
+// given -- this library's "english" became the prefix "[english]", which is no language code (TODO S2).
+TEST(TtsPipelineLang, WithoutATtsTemplateAnEmptyLanguageStaysEmptyForTheModelToChoose) {
+    EXPECT_EQ(jllama_tts::tts_pipeline_lang(false, ""), "");
 }
 
 TEST(TtsPipelineLang, WithATtsTemplateAnEmptyLanguageStaysEmpty) {
@@ -578,4 +602,77 @@ TEST(TtsSynthesisOptions, GuidanceAndSolverStepsAreTheModelsUntilSet) {
     EXPECT_EQ(jllama_tts::synthesis_penalty_window(0), 512);
     EXPECT_EQ(jllama_tts::synthesis_penalty_window(-1), 512);
     EXPECT_EQ(jllama_tts::synthesis_penalty_window(40), 40);
+}
+
+// An importance matrix computed without a thread count ran on a context's default of 4 threads on any
+// machine (TODO Q8); llama.cpp's own imatrix tool takes the physical cores.
+TEST(ImatrixThreads, WithoutACountTheRunTakesThePhysicalCores) {
+    EXPECT_EQ(jllama::imatrix::thread_count(0, 32), 32);
+    EXPECT_EQ(jllama::imatrix::thread_count(-1, 32), 32);
+    EXPECT_EQ(jllama::imatrix::thread_count(0, 1), 1);
+    EXPECT_EQ(jllama::imatrix::thread_count(3, 32), 3);
+    EXPECT_EQ(jllama::imatrix::thread_count(64, 8), 64);
+}
+
+// The backbone sampler takes the request's temperature, as upstream's /tts does since b12218
+// (`task.params.sampling.temp` when the request gives one): until 2026-12-06 the sampler had no
+// temperature step at all, and the temperature reached only the pipelines that sample audio frames
+// (TODO S3). Without a temperature the sampler is as before: top-k, and the penalty and top-p when asked.
+TEST(TtsSampling, TheBackboneTakesTheRequestsTemperature) {
+    jllama_tts::synthesis_options options;
+    options.temperature = 0.25f;
+    const common_params_sampling given = jllama_tts::build_tts_sampling(options, 7);
+    EXPECT_EQ(given.top_k, 7);
+    EXPECT_FLOAT_EQ(given.temp, 0.25f);
+    ASSERT_FALSE(given.samplers.empty());
+    EXPECT_EQ(given.samplers.back(), COMMON_SAMPLER_TYPE_TEMPERATURE);
+
+    options.temperature = -1.0f; // the model's default: no step of its own
+    const common_params_sampling fallback = jllama_tts::build_tts_sampling(options, 0);
+    EXPECT_EQ(fallback.top_k, 4);
+    ASSERT_EQ(fallback.samplers.size(), 1u);
+    EXPECT_EQ(fallback.samplers.front(), COMMON_SAMPLER_TYPE_TOP_K);
+}
+
+// A projector whose pipeline cannot speak a text is refused at load (TODO S4): the Moshi pipeline
+// (Moshi, Hibiki: speech to speech, b12880) answers an audio stream and refuses a prompt in set_input
+// with 2, so a pair of it loaded as text to speech and refused every synthesis as the caller's fault.
+// The other pipelines load, and so does a projector of a type this list does not know yet.
+TEST(TtsLoad, APipelineThatTakesNoTextIsRefusedAtLoad) {
+    const std::string none = jllama_tts::pipeline_load_refusal(MTMD_GEN_AUDIO_TYPE_NONE, "p.gguf");
+    EXPECT_NE(none.find("does not support audio generation"), std::string::npos) << none;
+    EXPECT_NE(none.find("p.gguf"), std::string::npos) << none;
+    const std::string moshi = jllama_tts::pipeline_load_refusal(MTMD_GEN_AUDIO_TYPE_MOSHI, "m.gguf");
+    EXPECT_NE(moshi.find("speech to speech"), std::string::npos) << moshi;
+    EXPECT_NE(moshi.find("m.gguf"), std::string::npos) << moshi;
+    for (const mtmd_gen_audio_type type :
+         {MTMD_GEN_AUDIO_TYPE_QWEN3TTS, MTMD_GEN_AUDIO_TYPE_POCKETTTS, MTMD_GEN_AUDIO_TYPE_SOPRANO,
+          MTMD_GEN_AUDIO_TYPE_LFM3A, MTMD_GEN_AUDIO_TYPE_CHATTERBOX, MTMD_GEN_AUDIO_TYPE_DRAMA3,
+          MTMD_GEN_AUDIO_TYPE_ZONOS3, MTMD_GEN_AUDIO_TYPE_YUE2, MTMD_GEN_AUDIO_TYPE_MINIMAX_MUSIC3,
+          MTMD_GEN_AUDIO_TYPE_FISH_S2, MTMD_GEN_AUDIO_TYPE_KOKORO, MTMD_GEN_AUDIO_TYPE_TINY_VOCA,
+          MTMD_GEN_AUDIO_TYPE_VOXCPM2}) {
+        EXPECT_EQ(jllama_tts::pipeline_load_refusal(type, "t.gguf"), "") << static_cast<int>(type);
+    }
+}
+
+// The signatures mtmd's helper reads as audio (is_audio_file), checked before a speaker reference reaches it
+// (TODO S11): WAV, MP3 with an ID3 tag or a frame sync, FLAC; a picture, a text, a container mtmd hands to
+// ffmpeg, and fewer than twelve bytes are no audio.
+TEST(TtsParams, ASpeakerReferenceStartsLikeAudioOnlyWithTheSignaturesMtmdDecodes) {
+    const auto starts = [](const std::string &bytes) {
+        return jllama_tts::starts_like_audio(reinterpret_cast<const unsigned char *>(bytes.data()), bytes.size());
+    };
+    EXPECT_TRUE(starts(std::string("RIFF\x24\x08\x00\x00WAVEfmt ", 16)));
+    EXPECT_TRUE(starts(std::string("ID3\x04\x00\x00\x00\x00\x00\x0f\x00\x00", 12)));
+    EXPECT_TRUE(starts(std::string("\xff\xfb\x90\x64\x00\x00\x00\x00\x00\x00\x00\x00", 12)));
+    EXPECT_TRUE(starts(std::string("fLaC\x00\x00\x00\x22\x10\x00\x10\x00", 12)));
+    EXPECT_FALSE(starts(std::string("RIFF\x24\x08\x00\x00AVI LIST", 16))) << "an AVI is a RIFF too";
+    EXPECT_FALSE(starts(std::string("\x89PNG\r\n\x1a\n\x00\x00\x00\x0d", 12)));
+    EXPECT_FALSE(starts(std::string("\x00\x00\x00\x20"
+                                    "ftypisom\x00\x00",
+                                    14)))
+        << "an MP4";
+    EXPECT_FALSE(starts("this is a text and no audio"));
+    EXPECT_FALSE(starts("RIFF"));
+    EXPECT_FALSE(jllama_tts::starts_like_audio(nullptr, 12));
 }

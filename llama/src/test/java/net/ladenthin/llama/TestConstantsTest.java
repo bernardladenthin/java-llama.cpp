@@ -28,6 +28,12 @@ import org.junit.jupiter.api.io.TempDir;
                 + "while the shared GGUF cache is restored to the reactor root.")
 public class TestConstantsTest {
 
+    /**
+     * A {@code DEFAULT_...} constant in a value; {@code find} instead of {@code matches(".*...*")}, whose two
+     * {@code .*} backtrack over the same characters (SonarCloud S8786).
+     */
+    private static final java.util.regex.Pattern DEFAULT_CONSTANT = java.util.regex.Pattern.compile("\\bDEFAULT_\\w");
+
     @Test
     public void nullAndEmptyPassThrough() {
         assertNull(TestConstants.resolveModelPath(null));
@@ -121,14 +127,14 @@ public class TestConstantsTest {
      */
     static List<String> constantsBypassingTheResolver(String source) {
         java.util.regex.Matcher declaration = java.util.regex.Pattern.compile(
-                        "public\\s+static\\s+final\\s+String\\s+(\\w+)\\s*=\\s*([^;]*);")
+                        "public\\s+static\\s+final\\s+String\\s+(\\w+)\\s*=([^;]*);")
                 .matcher(source);
         List<String> bypassing = new ArrayList<>();
         while (declaration.find()) {
             String value = declaration.group(2).trim();
             boolean namesAPath = value.contains("\"models/")
                     || value.contains("\"src/test/resources/")
-                    || value.matches(".*\\bDEFAULT_\\w+.*");
+                    || DEFAULT_CONSTANT.matcher(value).find();
             if (namesAPath && !value.startsWith("resolveModelPath(") && !value.startsWith("resolveModelProperty(")) {
                 bypassing.add(declaration.group(1));
             }

@@ -81,7 +81,9 @@ public final class TrainingParameters {
     // Context size in tokens, or 0 to use the model's trained context; rounded up to a multiple of
     // 256, the size llama.cpp makes of it and the length of every training window. With the default
     // batch sizes the whole context is one micro-batch, whose memory grows with the context squared:
-    // 0 on a model trained for a long context (llama.cpp does not shrink it to fit) needs a lot.
+    // 0 on a model trained for a long context (llama.cpp does not shrink it to fit) needs a lot: a model
+    // trained on 32768 positions trains in steps of 32768 tokens (6.0.0 used 512), and the native trainer
+    // says so in a warning above 4096.
     @Builder.Default
     private final int nCtx = 0;
 

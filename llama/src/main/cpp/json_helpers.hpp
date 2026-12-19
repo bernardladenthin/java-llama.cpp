@@ -226,8 +226,9 @@
 //   {"data": <payload>, "stop": <bool>}
 //
 // `payload` is whatever a streaming OAI chat result's to_json() produced — a
-// single chat.completion.chunk object for a partial token, or a JSON array of
-// chunk objects for the final result (final delta + optional usage chunk).
+// JSON array of chat.completion.chunk objects, for a partial token (possibly
+// empty: a token that adds nothing to the message yet) and for the final
+// result (final delta + optional usage chunk).
 // The Java consumer reads "stop" and emits each element of "data" as its own
 // SSE `data:` event.  Used by receiveChatCompletionChunk in jllama.cpp.
 // ---------------------------------------------------------------------------

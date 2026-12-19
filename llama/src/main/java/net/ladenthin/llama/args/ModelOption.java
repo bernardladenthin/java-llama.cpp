@@ -41,6 +41,9 @@ public enum ModelOption {
     /** CLI option {@code --chat-template}. */
     CHAT_TEMPLATE("--chat-template"),
 
+    /** CLI option {@code --chat-template-file}: the chat template read from a file. */
+    CHAT_TEMPLATE_FILE("--chat-template-file"),
+
     /** CLI option {@code --chat-template-kwargs}. */
     CHAT_TEMPLATE_KWARGS("--chat-template-kwargs"),
 
@@ -104,8 +107,17 @@ public enum ModelOption {
     /** CLI option {@code --dynatemp-range}. */
     DYNATEMP_RANGE("--dynatemp-range"),
 
+    /** CLI option {@code --embd-normalize}. */
+    EMBD_NORMALIZE("--embd-normalize"),
+
     /** CLI option {@code --fit}. */
     FIT("--fit"),
+
+    /** CLI option {@code --fit-ctx}. */
+    FIT_CTX("--fit-ctx"),
+
+    /** CLI option {@code --fit-target}. */
+    FIT_TARGET("--fit-target"),
 
     /** CLI option {@code --flash-attn}. */
     FLASH_ATTN("--flash-attn"),
@@ -155,11 +167,20 @@ public enum ModelOption {
     /** CLI option {@code --log-file}. */
     LOG_FILE("--log-file"),
 
+    /** CLI option {@code --log-prompts-dir}: a directory every prompt is logged into (debugging). */
+    LOG_PROMPTS_DIR("--log-prompts-dir"),
+
     /** CLI option {@code --log-verbosity}. */
     LOG_VERBOSITY("--log-verbosity"),
 
     /** CLI option {@code --logit-bias}. */
     LOGIT_BIAS("--logit-bias"),
+
+    /** CLI option {@code --lookup-cache-dynamic}. */
+    LOOKUP_CACHE_DYNAMIC("--lookup-cache-dynamic"),
+
+    /** CLI option {@code --lookup-cache-static}. */
+    LOOKUP_CACHE_STATIC("--lookup-cache-static"),
 
     /** CLI option {@code --lora}. */
     LORA("--lora"),
@@ -169,6 +190,9 @@ public enum ModelOption {
 
     /** CLI option {@code --main-gpu}. */
     MAIN_GPU("--main-gpu"),
+
+    /** CLI option {@code --media-path}. */
+    MEDIA_PATH("--media-path"),
 
     /** CLI option {@code --min-p}. */
     MIN_P("--min-p"),
@@ -218,6 +242,9 @@ public enum ModelOption {
     /** CLI option {@code --override-kv}. */
     OVERRIDE_KV("--override-kv"),
 
+    /** CLI option {@code --override-tensor}. */
+    OVERRIDE_TENSOR("--override-tensor"),
+
     /** CLI option {@code --parallel}. */
     PARALLEL("--parallel"),
 
@@ -242,6 +269,9 @@ public enum ModelOption {
     /** CLI option {@code --prio-batch}. */
     PRIO_BATCH("--prio-batch"),
 
+    /** CLI option {@code --reasoning}: whether the chat thinks ({@code on}, {@code off}, {@code auto}). */
+    REASONING("--reasoning"),
+
     /** CLI option {@code --reasoning-budget}. */
     REASONING_BUDGET("--reasoning-budget"),
 
@@ -253,6 +283,9 @@ public enum ModelOption {
 
     /** CLI option {@code --repeat-penalty}. */
     REPEAT_PENALTY("--repeat-penalty"),
+
+    /** CLI option {@code --reverse-prompt}. */
+    REVERSE_PROMPT("--reverse-prompt"),
 
     /** CLI option {@code --rope-freq-base}. */
     ROPE_FREQ_BASE("--rope-freq-base"),
@@ -299,11 +332,32 @@ public enum ModelOption {
     /** CLI option {@code --spec-draft-n-min}. */
     SPEC_DRAFT_N_MIN("--spec-draft-n-min"),
 
+    /** CLI option {@code --spec-draft-n-cpu-moe}. */
+    SPEC_DRAFT_N_CPU_MOE("--spec-draft-n-cpu-moe"),
+
+    /** CLI option {@code --spec-draft-n-ubatch}. */
+    SPEC_DRAFT_N_UBATCH("--spec-draft-n-ubatch"),
+
     /** CLI option {@code --spec-draft-ngl}. */
     SPEC_DRAFT_NGL("--spec-draft-ngl"),
 
     /** CLI option {@code --spec-draft-p-min}. */
     SPEC_DRAFT_P_MIN("--spec-draft-p-min"),
+
+    /** CLI option {@code --spec-draft-override-tensor}. */
+    SPEC_DRAFT_OVERRIDE_TENSOR("--spec-draft-override-tensor"),
+
+    /** CLI option {@code --spec-draft-threads}. */
+    SPEC_DRAFT_THREADS("--spec-draft-threads"),
+
+    /** CLI option {@code --spec-draft-threads-batch}. */
+    SPEC_DRAFT_THREADS_BATCH("--spec-draft-threads-batch"),
+
+    /** CLI option {@code --spec-draft-type-k}. */
+    SPEC_DRAFT_TYPE_K("--spec-draft-type-k"),
+
+    /** CLI option {@code --spec-draft-type-v}. */
+    SPEC_DRAFT_TYPE_V("--spec-draft-type-v"),
 
     /** CLI option {@code --spec-type}. */
     SPEC_TYPE("--spec-type"),
@@ -343,6 +397,12 @@ public enum ModelOption {
 
     /** CLI option {@code --ubatch-size}. */
     UBATCH_SIZE("--ubatch-size"),
+
+    /** CLI option {@code --ui-config}: the WebUI's default settings, as JSON. */
+    UI_CONFIG("--ui-config"),
+
+    /** CLI option {@code --ui-config-file}: the WebUI's default settings, read from a JSON file. */
+    UI_CONFIG_FILE("--ui-config-file"),
 
     /** CLI option {@code --video-ffmpeg-dir}. */
     VIDEO_FFMPEG_DIR("--video-ffmpeg-dir"),

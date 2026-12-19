@@ -37,6 +37,9 @@
 #include "ggml-backend.h"
 #include "ggml-rpc.h"
 
+#include "argv_options.hpp"
+#include "env_utf8.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
@@ -61,6 +64,35 @@ struct device_info {
     std::string device_id; // ggml_backend_dev_props::device_id, used to drop duplicates; may be empty
     std::string backend;   // ggml_backend_reg_name() of its backend, for the integrated-GPU rule
 };
+
+// Whether `host` is a dotted IPv4 literal of four decimal parts of 0-255 (RpcServer.requireIpv4Literal):
+// ggml-rpc binds with inet_addr, so a host name returned from its serve function at once, as a server
+// that never listened (TODO R9).
+[[nodiscard]] inline bool is_ipv4_literal(const std::string &host) {
+    int parts = 0;
+    size_t i = 0;
+    while (i <= host.size()) {
+        size_t digits = 0;
+        int value = 0;
+        while (i < host.size() && host[i] >= '0' && host[i] <= '9' && digits < 4) {
+            value = value * 10 + (host[i] - '0');
+            ++digits;
+            ++i;
+        }
+        if (digits == 0 || digits > 3 || value > 255) {
+            return false;
+        }
+        ++parts;
+        if (i == host.size()) {
+            return parts == 4;
+        }
+        if (host[i] != '.' || parts == 4) {
+            return false;
+        }
+        ++i;
+    }
+    return false;
+}
 
 // Splits a comma-separated list and keeps empty entries out, so "a:1,,b:2" is two entries
 // (RpcServer's device-name list, the `--device` value built below).
@@ -98,19 +130,18 @@ struct device_info {
 }
 
 // Every endpoint the argv asks for, in order, across repeated `--rpc` options (each one registers
-// its servers, so they accumulate in upstream too). argv[0] is treated like any other element. A
-// parse applies the environment before the argv, so LLAMA_ARG_RPC's endpoints (`env`, may be null
-// or empty: not set) come first. The argv is read by name, not by position: a value of another
-// option that is literally "--rpc" is taken for the option (as take_log_file_option does for
-// --log-file), which a parse would not do.
+// its servers, so they accumulate in upstream too). argv[0] is the program name. A parse applies the
+// environment before the argv, so LLAMA_ARG_RPC's endpoints (`env`, may be null or empty: not set)
+// come first. The argv is read by position, as the parse reads it (option_positions): a value of
+// another option that reads "--rpc" is that option's value.
 [[nodiscard]] inline std::vector<std::string> requested_endpoints(const std::vector<std::string> &argv,
                                                                   const char *env = nullptr) {
     std::vector<std::string> out;
     if (env != nullptr && *env != '\0') {
         out = split_rpc_value(env);
     }
-    for (size_t i = 0; i + 1 < argv.size(); ++i) {
-        if (argv[i] == "--rpc") {
+    for (const size_t i : option_positions(argv)) {
+        if (i + 1 < argv.size() && argv[i] == "--rpc") {
             for (auto &ep : split_rpc_value(argv[i + 1])) {
                 out.push_back(ep);
             }
@@ -121,17 +152,22 @@ struct device_info {
 
 // The argv without its `--rpc <servers>` pairs: the argv a parse sees once register_requested_servers() has
 // registered those servers, so that the parse -- whose `--rpc` handler only registers devices --
-// does no network I/O. A `--rpc` without a value is left for the parse to refuse. Read by name, like
+// does no network I/O. A `--rpc` without a value is left for the parse to refuse. Read by position, like
 // requested_endpoints().
 [[nodiscard]] inline std::vector<std::string> without_rpc_options(const std::vector<std::string> &argv) {
+    std::vector<bool> taken(argv.size(), false);
+    for (const size_t i : option_positions(argv)) {
+        if (i + 1 < argv.size() && argv[i] == "--rpc") {
+            taken[i] = true;
+            taken[i + 1] = true;
+        }
+    }
     std::vector<std::string> out;
     out.reserve(argv.size());
     for (size_t i = 0; i < argv.size(); ++i) {
-        if (argv[i] == "--rpc" && i + 1 < argv.size()) {
-            ++i;
-            continue;
+        if (!taken[i]) {
+            out.push_back(argv[i]);
         }
-        out.push_back(argv[i]);
     }
     return out;
 }
@@ -308,9 +344,15 @@ inline std::recursive_mutex &registry_mutex() {
 // as upstream's own common/arg.cpp does: with GGML_BACKEND_DL the RPC backend is a module loaded at
 // run time, and a direct call would not even link. Every name used here is exported there, the
 // two of patches/0015 included. Usage: rpc_proc<decltype(&ggml_backend_rpc_stop_server)>("...").
+// The lookup reads ggml's list of backend regs, which register_server() extends under registry_mutex
+// (ggml's registry has no lock of its own): it takes the mutex too, only for the lookup (TODO CC2).
 template <typename Fn> [[nodiscard]] Fn rpc_proc(const char *name) {
-    ggml_backend_reg_t reg = ggml_backend_reg_by_name("RPC");
-    void *fn = reg != nullptr ? ggml_backend_reg_get_proc_address(reg, name) : nullptr;
+    void *fn = nullptr;
+    {
+        std::lock_guard<std::recursive_mutex> lock(registry_mutex());
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name("RPC");
+        fn = reg != nullptr ? ggml_backend_reg_get_proc_address(reg, name) : nullptr;
+    }
     if (fn == nullptr) {
         throw std::runtime_error(std::string("the RPC backend does not provide ") + name);
     }
@@ -369,20 +411,37 @@ template <typename Fn> [[nodiscard]] Fn rpc_proc(const char *name) {
 // that with a nullptr since b12283). ggml-rpc answers an endpoint it registered before from its
 // cache, without contacting the server, so such an endpoint is asked for its device count
 // (patches/0015 puts that function into the proc-address table): a server that has gone away fails
-// the load now, instead of the first tensor upload aborting the process.
+// the load now, instead of the first tensor upload aborting the process, and so does one restarted
+// with fewer devices than were registered for it (TODO R7). The connect and the handshake
+// run outside registry_mutex, which every load takes to pin its devices: a server that accepts and
+// never answers held all of them until ggml-rpc gave up, which it did not before patches/0070 (TODO
+// R2). ggml-rpc serialises its own registrations; ggml_backend_register() ignores a reg it has.
 inline void register_server(const std::string &endpoint) {
     if (endpoint.empty()) {
         throw std::invalid_argument("an empty RPC server endpoint (a ',' too many in --rpc or LLAMA_ARG_RPC?)");
     }
-    std::lock_guard<std::recursive_mutex> lock(registry_mutex());
     const bool known = is_registered(endpoint);
     ggml_backend_reg_t reg =
         rpc_proc<decltype(&ggml_backend_rpc_add_server)>("ggml_backend_rpc_add_server")(endpoint.c_str());
-    if (reg == nullptr ||
-        (known && rpc_proc<uint32_t (*)(const char *)>("ggml_backend_rpc_get_device_count")(endpoint.c_str()) == 0)) {
+    const uint32_t served =
+        reg == nullptr || !known
+            ? 0
+            : rpc_proc<uint32_t (*)(const char *)>("ggml_backend_rpc_get_device_count")(endpoint.c_str());
+    if (reg == nullptr || (known && served == 0)) {
         throw std::invalid_argument("cannot reach RPC server " + endpoint +
-                                    " (is an rpc-server / RpcServer listening there?)");
+                                    " (is an rpc-server / RpcServer listening there, and does it answer?)");
     }
+    // ggml-rpc numbered the endpoint's devices when it first registered it, and ggml cannot unregister
+    // a device: a server restarted with fewer devices would be sent commands for an index it no longer
+    // has, which ends the process (RPC_STATUS_ASSERT, TODO R7). More devices leave the registered ones.
+    const size_t registered = known ? ggml_backend_reg_dev_count(reg) : 0;
+    if (known && served < registered) {
+        throw std::invalid_argument("RPC server " + endpoint + " serves " + std::to_string(served) +
+                                    " device(s), and " + std::to_string(registered) +
+                                    " were registered for it earlier in this process; ggml cannot unregister a "
+                                    "device, so start the server with its devices again or restart this process");
+    }
+    std::lock_guard<std::recursive_mutex> lock(registry_mutex());
     ggml_backend_register(reg);
 }
 
@@ -394,8 +453,9 @@ inline void register_server(const std::string &endpoint) {
 // and router mode handed it on to its workers, whose RPC devices are numbered by their own process
 // (TODO R4, R5) -- the device list is set in the parsed params instead (pin_devices).
 [[nodiscard]] inline std::vector<std::string> register_requested_servers(const std::vector<std::string> &argv) {
-    std::lock_guard<std::recursive_mutex> lock(registry_mutex());
-    const auto requested = requested_endpoints(argv, std::getenv("LLAMA_ARG_RPC"));
+    // as UTF-8, as the parse reads the variable (patches/0030): the active code page on Windows named another host
+    const std::optional<std::string> env = env_utf8("LLAMA_ARG_RPC");
+    const auto requested = requested_endpoints(argv, env ? env->c_str() : nullptr);
     std::vector<std::string> registered;
     for (const auto &endpoint : requested) {
         bool done = false;
@@ -508,11 +568,10 @@ inline std::optional<std::string> exclude_stale_devices(std::vector<ggml_backend
 }
 
 // Devices an in-process RPC server offers when the caller names them (upstream rpc-server's
-// `--device`); an empty list means the default above. Naming them matters because ggml-rpc's client
-// reports every operation as supported (upstream TODO in ggml_backend_rpc_device_supports_op), so a
-// served device that cannot run an operation aborts the server process on the first graph that
-// uses it -- e.g. the MUL_MAT-less paravirtual Metal GPU of a macOS VM. Serving the CPU instead is
-// then the only way to use such a machine.
+// `--device`); an empty list means the default above. Until b12931 ggml-rpc's client reported every
+// operation as supported, so a served device that could not run one aborted the server process on
+// the first graph that used it -- e.g. the MUL_MAT-less paravirtual Metal GPU of a macOS VM; since
+// then the client asks its server per op (#32532), and naming the devices picks what is served.
 [[nodiscard]] inline std::vector<ggml_backend_dev_t> server_devices(const std::vector<std::string> &names) {
     if (names.empty()) {
         return server_devices();
@@ -557,5 +616,10 @@ void set_serve_hook_for_testing(void (*hook)());
 // for the serves in progress and before it waits for them, so a test can start the next serve
 // right there. nullptr clears it. Not exported; the C++ tests reach it, nothing else does.
 void set_stop_hook_for_testing(void (*hook)());
+
+// Test seam of jllama_rpc_server_serve(): called on the serving thread after it found no stop for it and
+// right before ggml's server starts (and clears ggml's stop flag when it binds), so a test can land a stop
+// in the one window where only its repetition ends the serve (TODO R9). nullptr clears it. Not exported.
+void set_start_hook_for_testing(void (*hook)());
 
 } // namespace jllama::rpc

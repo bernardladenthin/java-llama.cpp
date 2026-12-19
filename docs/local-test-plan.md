@@ -188,61 +188,30 @@ reviewed set **0**).
 ## Part D -- the models a patch was written for
 
 **Why CI cannot answer it.** A patch that teaches the library a new architecture is guarded by a C++
-test over a **synthesized** GGUF: `test_kolibri1.cpp` writes tiny random models in both published
-dialects and compares every logit with an independent double-precision reference. That is the right
-guard -- it runs on every platform and fails the build if the patch is dropped -- but it deliberately
-proves the *arithmetic*, not the real file. `CLAUDE.md` says so outright for `patches/0016`:
-**"Not verified here: the real 78B model … and GPU backends"**, because the session that wrote it had
-no HuggingFace access and the smallest GGUF is 28.6 GB. CI has neither the disk nor the time, and
-HuggingFace is not a CI dependency anywhere in this repository.
+test over a **synthesized** GGUF. That is the right guard -- it runs on every platform and fails the
+build if the patch is dropped -- but it proves the *arithmetic*, not the real file. CI has neither the
+disk nor the time for a large real model, so the real-model check is local (or rented) by
+construction, and it is the only thing that can tell a correct implementation from one that merely
+agrees with its own reference.
 
-So the real-model check is local by construction, and it is the only thing that can tell a correct
-implementation from one that merely agrees with its own reference.
+**Kolibri-1, the case this part was written for, was answered on the CPU for the patch's
+implementation only.** `patches/0016` carried the architecture until upstream added it at b11709; the
+patch was dropped at the b11760 bump ([`history/dropped-llama-patches.md`](history/dropped-llama-patches.md)),
+and `test_kolibri1.cpp` now holds upstream's graph to Aleph Alpha's reference. The real 78B model ran on
+the CPU of a rented high-RAM instance in both community dialects while the patch was carried
+([`benchmarks/ec2-harness.md`](benchmarks/ec2-harness.md)). Upstream's loader refuses the Hob-forge
+dialect, and no real Kolibri-1 file has been loaded through upstream's implementation here (README,
+"Kolibri-1"). What is left: a GGUF converted by upstream's converter at b11709 or later, loaded through
+the current library, one short generation in German on the CPU, then a partial GPU offload (`-ngl` well
+below the layer count) -- listed in [`../TODO.md`](../TODO.md).
 
-**Not on the 5800H workstation, measured rather than assumed:** 63 GB of RAM against 59.8 GB of
-weights plus the context means mmap pages from disk for the whole run, so every number would
-describe the disk and not the model. This part is therefore **deferred to a machine with enough
-memory to hold the weights** -- roughly 80 GB for Q6_K, or a smaller quantisation on less. The
-metadata table below needed no load: it is read from the GGUF header, which is the one part of
-this section any machine can do.
-
-**Kolibri-1 (`patches/0016`).** The metadata of the copy on this workstation, read from the GGUF
-header alone (no load, no inference), already confirms the architecture the patch describes:
-
-| Key | Value | What it confirms |
-|---|---|---|
-| `general.architecture` | `kolibri1` | the architecture the patch registers |
-| `expert_gating_func` | **5** | the **second** of the two published dialects (the Qwen3-MoE-based port); the patch claims to load this one *and* gating 2 |
-| `tokenizer.ggml.pre` | `kolibri1` | the pre-tokenizer name the patch maps to Qwen2 |
-| `expert_weights_norm` | 0 | unnormalized routing |
-| `expert_count` / `expert_used_count` / `expert_shared_count` | 384 / 6 / **1** | routed MoE plus one ungated shared expert |
-| `attention.sliding_window` / `…_pattern` | 513 / a `0` at every fifth of 50 layers | sliding layers interleaved with full-attention (NoPE) layers |
-| `attention.head_count` / `…_kv` | 48 / 4 | GQA |
-| `context_length` | 262144 | |
-
-What to measure, in this order, because each step is cheap and the next is not:
-
-1. **Does it load?** Both shards (`Kolibri-1-Q6_K-0000{1,2}-of-00002.gguf`, 59.8 GB together). Report
-   the architecture line from the load log and whether the pre-tokenizer was accepted. Note the RAM
-   of the machine and the drive the file sits on: below the weight size the load time describes the
-   disk, not the model.
-2. **One short generation, in German** (it is a German/English reasoning model). Coherence is the
-   signal: the router selects on `logits + expert_bias` but weights by the *unbiased*
-   `sigmoid(logits)`, and a DeepSeek-V3-style router would pick other experts as soon as a bias is
-   non-zero -- which produces output that is fluent-looking but wrong. So judge the text, not just
-   the absence of a crash.
-3. **A GPU backend**, if one has the memory. The 8 GB RTX 3070 cannot hold this model, so a partial
-   offload (`-ngl` well below the layer count) is the realistic form; it still exercises the patch's
-   graph on a GPU, which is the second thing `CLAUDE.md` records as unverified.
-
-**If the real model disagrees with the synthesized reference, that is a finding about the
-implementation, not a test to adjust.** `CLAUDE.md`'s row for `test_kolibri1.cpp` already separates
-the two cases: a failing *numerical* comparison means the graph computes something other than Aleph
-Alpha's reference; a failing *format* row means upstream's converter chose another spelling. Only the
-second is a test to move.
+**If a real model disagrees with the synthesized reference, that is a finding about the
+implementation, not a test to adjust.** A failing *numerical* comparison means the graph computes
+something other than the reference; a failing *format* row means the converter chose another
+spelling. Only the second is a test to move.
 
 **The same question for any future patch** that adds an architecture: the guard proves the maths, a
-real file proves the loader, and only the second needs this machine.
+real file proves the loader, and only the second needs a machine with the memory for it.
 
 ## When to repeat this
 
@@ -254,6 +223,6 @@ real file proves the loader, and only the second needs this machine.
 | a JLine bump, or a change to the console / front ends | Part C |
 | a new GPU backend, or a vendor runtime bump | Part B |
 | a change to the variants path's CMake, or a llama.cpp bump touching ggml's option defaults | Part B's module question (the `GGML_CUDA_GRAPHS` class of defect) |
-| a patch that adds a model architecture (`0016` today), or a bump that changes one | Part D |
+| a patch that adds a model architecture, or a bump that changes one | Part D |
 
 **Not** per commit, and not per release: CI carries the parts that must hold every time.

@@ -291,6 +291,20 @@ class ChatRequestTest {
         }
 
         @Test
+        void buildMessagesJsonSendsTheNameOfAMessage() {
+            // upstream reads a message's "name" (common_chat_msgs_parse_oaicompat) and hands it to the
+            // template; a tool result names its tool, a user turn its speaker (TODO K12)
+            String json = ChatRequest.empty()
+                    .appendMessage(new ChatMessage("user", "hi").withName("alice"))
+                    .appendMessage(ChatMessage.toolResult("c0", "42").withName("add"))
+                    .buildMessagesJson();
+            assertThat(
+                    json,
+                    is("[{\"role\":\"user\",\"content\":\"hi\",\"name\":\"alice\"},"
+                            + "{\"role\":\"tool\",\"content\":\"42\",\"tool_call_id\":\"c0\",\"name\":\"add\"}]"));
+        }
+
+        @Test
         void buildMessagesJsonSendsAToolReferenceInAToolResult() {
             String json = ChatRequest.empty()
                     .appendMessage(ChatMessage.toolResult("c0", ContentPart.toolReference("buy")))

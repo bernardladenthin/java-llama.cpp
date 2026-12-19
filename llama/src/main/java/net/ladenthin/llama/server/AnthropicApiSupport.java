@@ -113,6 +113,10 @@ final class AnthropicApiSupport {
                 if (tool.path("input_schema").isObject()) {
                     function.set("parameters", tool.path("input_schema").deepCopy());
                 }
+                // a tool the model learns of only through a tool search; upstream keeps it next to "type"
+                if (tool.has("defer_loading")) {
+                    openAiTool.set("defer_loading", tool.get("defer_loading").deepCopy());
+                }
             }
             // Anthropic expresses "no parallel tool use" via tool_choice.disable_parallel_tool_use;
             // OpenAI's equivalent is parallel_tool_calls=false. Map it so the shared chat core honors
@@ -362,33 +366,52 @@ final class AnthropicApiSupport {
     }
 
     /**
-     * The content of the tool message for a {@code tool_result}: its text, or, when it carries an image,
-     * text and {@code image_url} parts in block order, as upstream's {@code convert_anthropic_to_oai}
-     * does. Flattening to text alone dropped an image a tool returned (a screenshot, an image file).
+     * The content of the tool message for a {@code tool_result}: its text, or, when it carries an image or
+     * a {@code tool_reference} (a tool search naming a deferred tool), text, {@code image_url} and
+     * {@code tool_reference} parts in block order, as upstream's {@code convert_anthropic_to_oai} does.
+     * Flattening to text alone dropped an image a tool returned (a screenshot, an image file) and the
+     * tools a search found.
      */
     private static JsonNode toolResultContent(JsonNode content) {
-        if (content.isArray()) {
-            ArrayNode parts = OBJECT_MAPPER.createArrayNode();
-            boolean hadImage = false;
-            for (JsonNode block : content) {
-                String type = block.path("type").asText("");
-                if ("text".equals(type)) {
-                    parts.addObject()
-                            .put("type", "text")
-                            .put("text", block.path("text").asText(""));
-                } else if ("image".equals(type)) {
-                    parts.addObject()
-                            .put("type", "image_url")
-                            .putObject("image_url")
-                            .put("url", imageUrl(block.path("source")));
-                    hadImage = true;
-                }
-            }
-            if (hadImage) {
-                return parts;
-            }
+        if (!content.isArray()) {
+            return new TextNode(toolResultText(content));
         }
-        return new TextNode(toolResultText(content));
+        ArrayNode parts = OBJECT_MAPPER.createArrayNode();
+        boolean keepParts = false;
+        for (JsonNode block : content) {
+            keepParts |= addToolResultPart(parts, block);
+        }
+        return keepParts ? parts : new TextNode(toolResultText(content));
+    }
+
+    /**
+     * Adds the part of one block of a {@code tool_result}: a {@code text}, an {@code image_url} or a
+     * {@code tool_reference} part; another block adds nothing.
+     *
+     * @param parts the parts so far
+     * @param block the block
+     * @return whether the block makes the content keep its parts (an image or a tool reference)
+     */
+    private static boolean addToolResultPart(ArrayNode parts, JsonNode block) {
+        String type = block.path("type").asText("");
+        if ("text".equals(type)) {
+            parts.addObject().put("type", "text").put("text", block.path("text").asText(""));
+            return false;
+        }
+        if ("image".equals(type)) {
+            parts.addObject()
+                    .put("type", "image_url")
+                    .putObject("image_url")
+                    .put("url", imageUrl(block.path("source")));
+            return true;
+        }
+        if ("tool_reference".equals(type)) {
+            parts.addObject()
+                    .put("type", "tool_reference")
+                    .put("name", block.path("tool_name").asText(""));
+            return true;
+        }
+        return false;
     }
 
     private static String toolResultText(JsonNode content) {

@@ -121,6 +121,39 @@ public interface OpenAiBackend {
     }
 
     /**
+     * Transcribe an audio clip ({@code POST /v1/audio/transcriptions}, llama.cpp's route): the model's chat template
+     * chooses the prompt (its ASR preset), and the answer is upstream's transcript object. The default throws
+     * {@link UnsupportedOperationException}, which the server answers {@code 501}; backends whose model hears
+     * override it.
+     *
+     * @param audio the clip's bytes, as the form's {@code file} part carried them
+     * @param request the form's text fields as a JSON object of strings ({@code language}, {@code prompt},
+     *     {@code response_format}, {@code temperature}, {@code max_tokens}, ...), as upstream passes them on
+     * @return the transcript object serialized as JSON
+     * @throws IOException if the transcription fails in a way the caller should surface as a server error
+     */
+    default String transcriptions(byte[] audio, JsonNode request) throws IOException {
+        throw new UnsupportedOperationException("transcription is not supported by this backend");
+    }
+
+    /**
+     * Transcribe an audio clip <em>streaming</em> ({@code POST /v1/audio/transcriptions} with {@code stream=true}),
+     * delivering upstream's events to {@code sink} in order: {@code transcript.text.delta} events and, last,
+     * {@code transcript.text.done}. Implementations must not emit the terminating {@code [DONE]} marker; the
+     * caller adds it. The default throws {@link UnsupportedOperationException}, which the server answers
+     * {@code 501}; backends whose model hears override it.
+     *
+     * @param audio the clip's bytes, as the form's {@code file} part carried them
+     * @param request the form's text fields as a JSON object of strings, as for
+     *     {@link #transcriptions(byte[], JsonNode)}
+     * @param sink receiver for each event's JSON
+     * @throws IOException if an event cannot be delivered or the transcription fails
+     */
+    default void streamTranscriptions(byte[] audio, JsonNode request, ChunkSink sink) throws IOException {
+        throw new UnsupportedOperationException("transcription is not supported by this backend");
+    }
+
+    /**
      * Generate embeddings ({@code POST /v1/embeddings}). Requires the model to have been loaded in
      * embedding mode; otherwise the native call fails and the caller surfaces a server error.
      *

@@ -112,13 +112,11 @@ lines: `AiConfig.configure` → `BuiltInAgentRuntime` → `AgentExecutionContext
 (`--base-url` = external server, `--model` = in-process `LlamaModel` + loopback `OpenAiCompatServer`
 with `enableJinja()` and `setLogVerbosity(2)` by default — llama.cpp logs to **stderr**, the console the
 streamed answer shares, so the per-request `slot …` INFO lines would interleave with it; `--log-verbosity <n>`
-/ `--verbose` override — one-shot `--prompt` or a `you>` REPL with `/clear` `/exit`). `.mvn/jvm.config`
-pins `-Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8` for the `mvn exec:java` JVM: on Windows,
-`common_init()` switches the console to UTF-8 (`SetConsoleOutputCP(CP_UTF8)`) after the JVM fixed its
-stdout encoding from the old code page, which turned umlauts/emoji in answers into `�`/`?`. It needs a
-sibling **`.mvn/jvm.config.license`** (the same two SPDX lines as the one next to the root `.mvn/jvm.config`):
-a `jvm.config` takes no comments, so REUSE can only read its metadata from that file, and without it the
-`REUSE Compliance Check` job fails on `main` — which is how it was found, the PR run having been cancelled.
+/ `--verbose` override — one-shot `--prompt` or a `you>` REPL with `/clear` `/exit`). The `mvn` JVM keeps the console's encoding: up to 6.0.x a model load switched the Windows console to UTF-8
+(`common_init()`), and a `.mvn/jvm.config` (with its `.mvn/jvm.config.license` sibling for REUSE) pinned
+`-Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8` to match; the library leaves the console alone now
+(TODO WN3 of the root project), so the pin would only write UTF-8 into a console of another code page,
+as it already did with `--base-url`. `LocalAgentTest.theMavenJvmKeepsTheConsolesEncoding` keeps it out.
 Spotless (palantir) is configured in its own pom; the model-free CI job runs `spotless:check`.
 
 **The REPL layer (commands, approval, status line, rendering).** Eight small classes and one dependency
@@ -395,10 +393,12 @@ are decisions, not details:
    reported as a separate problem. The fix is `synchronized` on `Status`'s nine public entry points.
    **And it is why the screen harness could not reproduce the reports it was built for**:
    `ScreenTerminalOutputStream.write` is synchronized, so it serialises the byte stream, while the
-   unprotected state is JLine's own list — no stream lock reaches it. Two cases carry
-   `@Disabled` as the record of a defect that is still open — a narrower drag loses the edit line, and a
-   *three*-row block ends a wide drag with the rule three columns short, the state row shifted one
-   column and the prompt on two rows, while a two-row block comes out clean.
+   unprotected state is JLine's own list — no stream lock reaches it. Two cases carried
+   `@Disabled` as the record of a defect open then — a narrower drag lost the edit line, and a
+   *three*-row block ended a wide drag with the rule three columns short, the state row shifted one
+   column and the prompt on two rows, while a two-row block came out clean. Both pass now and run again
+   (`draggingNarrowerKeepsTheEditLine`, `draggingWiderWithAThreeRowBlock`); the `@Disabled` cases left
+   are the three double-width-glyph ones (a JLine limit) and the shrinking window below.
 
    **`JLineTerminalTest` is how any of this is checkable**: `JLineTerminal.over(Terminal, …)` takes a
    terminal built over two streams, which renders exactly like a TTY, so the screen can be asserted on

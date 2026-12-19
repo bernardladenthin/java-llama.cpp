@@ -77,6 +77,10 @@ JNIEXPORT jboolean JNICALL Java_net_ladenthin_llama_RpcServerNative_serverListen
                           [&]() -> jboolean { return jllama_rpc_server_listening() ? JNI_TRUE : JNI_FALSE; });
 }
 
+JNIEXPORT jint JNICALL Java_net_ladenthin_llama_RpcServerNative_serverPortNative(JNIEnv *env, jclass) {
+    return jni_guard_impl(env, rpc_exception_class(env), [&]() -> jint { return jllama_rpc_server_port(); });
+}
+
 JNIEXPORT jobjectArray JNICALL Java_net_ladenthin_llama_RpcServerNative_serverDevicesNative(JNIEnv *env, jclass,
                                                                                             jstring jdevices) {
     return jni_guard_impl(env, rpc_exception_class(env), [&]() -> jobjectArray {

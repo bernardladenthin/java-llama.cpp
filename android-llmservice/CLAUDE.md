@@ -41,8 +41,9 @@ Structure (mirrors the consumer-test's plumbing):
   release(37) { minorApiLevel = 1 } }` block), `targetSdk 36` (Google Play's floor for app updates since
   2026-08-31), Jetpack Compose, `androidx.appcompat` (only for
   the per-app language API), ABIs `arm64-v8a` + `x86_64`. Depends on `net.ladenthin:llama-android` +
-  `net.ladenthin:llama-kotlin` at `-PjllamaVersion=<reactor version>` (defaults to the last release
-  when built by hand). The release `signingConfig` reads an **upload keystore** (env vars
+  `net.ladenthin:llama-kotlin` at `-PjllamaVersion=<reactor version>` (defaults to the reactor's own
+  version, read from the root `pom.xml`: the app needs API no release has yet, so a hand build needs both
+  in mavenLocal). The release `signingConfig` reads an **upload keystore** (env vars
   `JLLAMA_UPLOAD_STORE_FILE` / `_STORE_PASSWORD` / `_KEY_ALIAS` / `_KEY_PASSWORD`, or the matching `-P`
   props) and **falls back to debug signing** when none is set, so forks/PRs/local builds stay green.
 - **i18n:** every UI string is a resource; translations ship for **13 languages**

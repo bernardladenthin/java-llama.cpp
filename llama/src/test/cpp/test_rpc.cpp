@@ -11,6 +11,8 @@
 // server is an ordinary failure (nullptr / std::invalid_argument) rather than an abort of the
 // process, and a running server can be stopped from another thread.
 
+#include <cpp-httplib/httplib.h> // before the ggml headers, which may pull in <windows.h>
+
 #include "rpc_support.hpp"
 
 #include "ggml-alloc.h"
@@ -24,6 +26,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -72,6 +75,16 @@ device_info cpu() {
 
 // ---- pure rules ------------------------------------------------------------------------------
 
+TEST(RpcSupport, OnlyADottedIpv4LiteralIsAHostTheServerCanBind) {
+    for (const char *host : {"127.0.0.1", "0.0.0.0", "255.255.255.255", "10.0.0.255"}) {
+        EXPECT_TRUE(jllama::rpc::is_ipv4_literal(host)) << host;
+    }
+    for (const char *host : {"localhost", "", "1.2.3", "1.2.3.4.5", "256.1.1.1", "999.1.1.1", "1..2.3", "1.2.3.",
+                             ".1.2.3", "1.2.3.4 ", "0127.0.0.1", "1.2.3.-4", "::1", "127.1"}) {
+        EXPECT_FALSE(jllama::rpc::is_ipv4_literal(host)) << host;
+    }
+}
+
 TEST(RpcSupport, SplitEndpointsDropsEmptyEntries) {
     EXPECT_EQ(jllama::rpc::split_endpoints("a:1,,b:2,"), (std::vector<std::string>{"a:1", "b:2"}));
     EXPECT_TRUE(jllama::rpc::split_endpoints("").empty());
@@ -116,9 +129,20 @@ TEST(RpcSupport, TheParsedArgvHasNoRpcOptionLeft) {
     // a --rpc without a value stays, for the parse to refuse
     EXPECT_EQ(jllama::rpc::without_rpc_options({"llama", "-m", "x.gguf", "--rpc"}),
               (std::vector<std::string>{"llama", "-m", "x.gguf", "--rpc"}));
-    // read by name, not by position: a "--rpc" at the end stays even when it is another option's value
+    // a "--rpc" at the end that is another option's value stays too
     EXPECT_EQ(jllama::rpc::without_rpc_options({"llama", "--alias", "--rpc"}),
               (std::vector<std::string>{"llama", "--alias", "--rpc"}));
+}
+
+TEST(RpcSupport, AValueOfAnotherOptionThatReadsLikeRpcIsAValue) {
+    // The argv is read by position, as the parse reads it (the server's option table says how many values each
+    // option takes): a value of another option that reads "--rpc" is that option's value. Read by name, the token
+    // after it was taken for an endpoint and the pair cut out of the argv the parse sees.
+    const std::vector<std::string> argv = {"llama", "--alias", "--rpc", "a:1", "--rpc", "b:2"};
+    EXPECT_EQ(jllama::rpc::requested_endpoints(argv), (std::vector<std::string>{"b:2"}));
+    EXPECT_EQ(jllama::rpc::without_rpc_options(argv), (std::vector<std::string>{"llama", "--alias", "--rpc", "a:1"}));
+    // an option of two values (--control-vector-layer-range) consumes both
+    EXPECT_TRUE(jllama::rpc::requested_endpoints({"llama", "--control-vector-layer-range", "--rpc", "a:1"}).empty());
 }
 
 TEST(RpcSupport, NoRpcDeviceLeavesTheArgvAlone) {
@@ -206,8 +230,22 @@ TEST(RpcBuild, RpcBackendIsCompiledIn) { EXPECT_TRUE(llama_supports_rpc()); }
 
 namespace {
 
-// Runs ggml's blocking RPC server on a thread of its own, on the first free port of a small range
-// (a fixed port would collide with parallel jobs on one runner). stop() + the destructor end it.
+// Whether something accepts connections on 127.0.0.1:port. A second bind is no test of that on Windows,
+// where ggml-rpc's SO_REUSEADDR lets a socket bind a port another socket listens on. A connect that times
+// out is no server either: Windows retries a refused loopback connect for about two seconds, longer than
+// the probe waits, and counting the timeout as a server took every port of the range there (the RPC
+// loopback tests of the Windows C++ job, Publish run 47704224925).
+bool accepts_connections(int port) {
+    httplib::Client probe("127.0.0.1", port);
+    probe.set_connection_timeout(1, 0);
+    probe.set_read_timeout(1, 0);
+    const auto result = probe.Get("/");
+    return result ||
+           (result.error() != httplib::Error::Connection && result.error() != httplib::Error::ConnectionTimeout);
+}
+
+// Runs ggml's blocking RPC server on a thread of its own, on a port the system picks (port 0, TODO X1-13: a
+// port probed for and found free can be taken before the server binds it). stop() + the destructor end it.
 class loopback_server {
   public:
     // Serves the CPU: until b12931 ggml-rpc's client reported every operation as supported, so a served
@@ -217,26 +255,20 @@ class loopback_server {
     loopback_server() : loopback_server(jllama::rpc::server_devices({"CPU"})) {}
 
     explicit loopback_server(std::vector<ggml_backend_dev_t> devices) : devices_(std::move(devices)) {
-        for (int attempt = 0; attempt < 50 && !listening_; ++attempt) {
-            // Below every default ephemeral range (Linux from 32768, Windows and macOS from 49152).
-            port_ = 20000 +
-                    static_cast<int>(
-                        (std::chrono::steady_clock::now().time_since_epoch().count() / 1000 + attempt * 97) % 12000);
-            const std::string endpoint = "127.0.0.1:" + std::to_string(port_);
-            auto done = std::make_shared<std::atomic<bool>>(false);
-            thread_ = std::thread([this, endpoint, done]() {
-                ggml_backend_rpc_start_server(endpoint.c_str(), nullptr, 2, devices_.size(), devices_.data());
-                done->store(true);
-            });
-            // Listening, or returned because the port could not be bound.
-            for (int i = 0; i < 500 && !ggml_backend_rpc_server_listening() && !done->load(); ++i) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            }
-            if (ggml_backend_rpc_server_listening()) {
-                listening_ = true;
-            } else {
-                thread_.join();
-            }
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        thread_ = std::thread([this, done]() {
+            ggml_backend_rpc_start_server("127.0.0.1:0", nullptr, 2, devices_.size(), devices_.data());
+            done->store(true);
+        });
+        // Listening, or returned because no socket could be bound.
+        for (int i = 0; i < 500 && !ggml_backend_rpc_server_listening() && !done->load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (ggml_backend_rpc_server_listening()) {
+            port_ = ggml_backend_rpc_server_port();
+            listening_ = port_ > 0;
+        } else {
+            thread_.join();
         }
     }
 
@@ -250,6 +282,7 @@ class loopback_server {
     }
 
     bool listening() const { return listening_; }
+    int port() const { return port_; }
     std::string endpoint() const { return "127.0.0.1:" + std::to_string(port_); }
 
   private:
@@ -259,7 +292,7 @@ class loopback_server {
     int port_ = 0;
 };
 
-// A port the loop above never picks, with nothing listening on it.
+// A privileged port nothing listens on, and the system never picks for port 0.
 std::string closed_endpoint() { return "127.0.0.1:1"; }
 
 // y = W x with small integers, computed on the given backend.
@@ -338,6 +371,100 @@ TEST(RpcLoopback, ServerComputesTheSameResultAsTheLocalCpu) {
     for (size_t i = 0; i < expected.size(); ++i) {
         EXPECT_FLOAT_EQ(remote[i], expected[i]) << "row " << i;
     }
+}
+
+// b13079 (upstream #33709): an asynchronous read of zero bytes (a split input without rows, its destination
+// null) went to the server as a command without an answer, and the server answered it all the same: the next
+// command with an answer read that one's header and ended the process. A read of no bytes sends nothing now.
+TEST(RpcLoopback, AnAsynchronousReadOfNoBytesLeavesNoAnswerOnTheConnection) {
+    loopback_server server;
+    ASSERT_TRUE(server.listening()) << "no free port found for the loopback RPC server";
+    ggml_backend_t rpc = ggml_backend_rpc_init(server.endpoint().c_str(), 0);
+    ASSERT_NE(rpc, nullptr);
+    ggml_init_params params = {ggml_tensor_overhead() * 2, nullptr, true};
+    ggml_context *ctx = ggml_init(params);
+    ggml_tensor *src = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, rpc);
+    ASSERT_NE(buffer, nullptr);
+    const float data[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    ggml_backend_tensor_set(src, data, 0, sizeof(data));
+
+    ggml_backend_tensor_get_async(rpc, src, nullptr, 0, 0);
+    float result[4] = {};
+    ggml_backend_tensor_get(src, result, 0, sizeof(result));
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_FLOAT_EQ(result[i], data[i]) << "at " << i;
+    }
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    ggml_backend_free(rpc);
+}
+
+// b13074 (upstream #33716): the scheduler placed an in-place op by its sources, so an add into a tensor of the
+// CPU buffer whose other source lives on the RPC device ran on the RPC backend, which cannot write the CPU's
+// buffer -- the result never reached the tensor it was computed into. The op is placed on a backend that can
+// write its view source now.
+TEST(RpcLoopback, AnInPlaceOpRunsOnABackendThatCanWriteItsTensor) {
+    loopback_server server;
+    ASSERT_TRUE(server.listening()) << "no free port found for the loopback RPC server";
+    ggml_backend_t rpc = ggml_backend_rpc_init(server.endpoint().c_str(), 0);
+    ASSERT_NE(rpc, nullptr);
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    ASSERT_NE(cpu, nullptr);
+    const int64_t n = 32;
+    std::vector<ggml_backend_t> backends = {rpc, cpu}; // the CPU last, as the scheduler requires
+    std::vector<ggml_tensor *> zero, one;
+    std::vector<ggml_context *> input_ctxs;
+    std::vector<ggml_backend_buffer_t> input_bufs;
+    for (ggml_backend_t backend : backends) {
+        ggml_init_params params = {2 * ggml_tensor_overhead(), nullptr, true};
+        ggml_context *ctx = ggml_init(params);
+        ggml_tensor *z = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+        ggml_tensor *o = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        ASSERT_NE(buf, nullptr);
+        const std::vector<float> zeros(n, 0.0f), ones(n, 1.0f);
+        ggml_backend_tensor_set(z, zeros.data(), 0, ggml_nbytes(z));
+        ggml_backend_tensor_set(o, ones.data(), 0, ggml_nbytes(o));
+        zero.push_back(z);
+        one.push_back(o);
+        input_ctxs.push_back(ctx);
+        input_bufs.push_back(buf);
+    }
+    const size_t graph_size = 16;
+    ggml_backend_sched_t sched =
+        ggml_backend_sched_new(backends.data(), nullptr, static_cast<int>(backends.size()), graph_size, false, true);
+    ASSERT_NE(sched, nullptr);
+    ggml_init_params params = {ggml_graph_overhead_custom(graph_size, false) + graph_size * ggml_tensor_overhead(),
+                               nullptr, true};
+    ggml_context *ctx = ggml_init(params);
+    ggml_cgraph *graph = ggml_new_graph_custom(ctx, graph_size, false);
+    ggml_tensor *base = ggml_add(ctx, one[1], one[1]);  // 2, on the CPU
+    ggml_tensor *mask = ggml_add(ctx, zero[0], one[0]); // 1, on the RPC device
+    ggml_tensor *sum = ggml_add_inplace(ctx, base, mask);
+    ggml_build_forward_expand(graph, sum);
+    ggml_backend_sched_set_tensor_backend(sched, base, cpu);
+    ggml_backend_sched_set_tensor_backend(sched, mask, rpc);
+    ASSERT_TRUE(ggml_backend_sched_alloc_graph(sched, graph));
+    ggml_backend_t placed = ggml_backend_sched_get_tensor_backend(sched, sum);
+    ASSERT_NE(placed, nullptr);
+    EXPECT_TRUE(ggml_backend_supports_buft(placed, ggml_backend_buffer_get_type(sum->buffer)))
+        << ggml_backend_name(placed) << " cannot write the in-place result in "
+        << ggml_backend_buffer_name(sum->buffer);
+    ASSERT_EQ(ggml_backend_sched_graph_compute(sched, graph), GGML_STATUS_SUCCESS);
+    std::vector<float> data(n);
+    ggml_backend_tensor_get(base, data.data(), 0, ggml_nbytes(base));
+    for (int64_t i = 0; i < n; ++i) {
+        EXPECT_FLOAT_EQ(data[i], 3.0f) << "at " << i;
+    }
+    ggml_free(ctx);
+    ggml_backend_sched_free(sched);
+    for (size_t b = 0; b < backends.size(); ++b) {
+        ggml_backend_buffer_free(input_bufs[b]);
+        ggml_free(input_ctxs[b]);
+    }
+    ggml_backend_free(cpu);
+    ggml_backend_free(rpc);
 }
 
 // GGML_OP_SLEEP (b12550, protocol 10.0.1) busy-waits on the device that runs it and returns its input
@@ -475,23 +602,26 @@ TEST(RpcLoopback, TheAllocSizeOfAnOpIsAskedAgainForALargerSource) {
 
     ggml_init_params params = {ggml_tensor_overhead() * 8, nullptr, true};
     ggml_context *ctx = ggml_init(params);
-    ggml_tensor *small = ggml_top_k(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64), 4);
+    ggml_tensor *small_top_k = ggml_top_k(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64), 4);
     ggml_tensor *large = ggml_top_k(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4096), 4);
-    ASSERT_EQ(ggml_nbytes(small), ggml_nbytes(large));
-    EXPECT_EQ(ggml_backend_buft_get_alloc_size(rpc_buft, small), ggml_nbytes(small) + 64 * sizeof(float));
+    ASSERT_EQ(ggml_nbytes(small_top_k), ggml_nbytes(large));
+    EXPECT_EQ(ggml_backend_buft_get_alloc_size(rpc_buft, small_top_k), ggml_nbytes(small_top_k) + 64 * sizeof(float));
     EXPECT_EQ(ggml_backend_buft_get_alloc_size(rpc_buft, large), ggml_nbytes(large) + 4096 * sizeof(float))
         << "the size cached for the smaller source came back for the larger one";
     // the same layout again is answered from the cache, with the same size
-    EXPECT_EQ(ggml_backend_buft_get_alloc_size(rpc_buft, small), ggml_nbytes(small) + 64 * sizeof(float));
+    EXPECT_EQ(ggml_backend_buft_get_alloc_size(rpc_buft, small_top_k), ggml_nbytes(small_top_k) + 64 * sizeof(float));
     ggml_free(ctx);
 }
 
 TEST(RpcLoopback, StopEndsTheServerAndFreesThePort) {
     loopback_server server;
     ASSERT_TRUE(server.listening());
+    ASSERT_TRUE(accepts_connections(server.port())) << "the probe does not see a server that listens";
     server.stop();
     EXPECT_FALSE(ggml_backend_rpc_server_listening());
-    // the port is free again: a new server can bind the very same endpoint
+    // nothing listens on the port any more (a new server binding it proves nothing on Windows)
+    EXPECT_FALSE(accepts_connections(server.port())) << "a connection to the stopped server's port was accepted";
+    // and the port is free again: a new server can bind the very same endpoint
     const std::string endpoint = server.endpoint();
     auto devices = jllama::rpc::server_devices({"CPU"});
     std::thread again(
@@ -744,7 +874,7 @@ TEST(RpcClient, TheEnvironmentsServersAreRegisteredAndAnUnreachableOneIsRefused)
 }
 
 TEST(RpcClient, AGoneServersDeviceReportsNoMemoryInsteadOfAborting) {
-    // common_init() lists the memory of EVERY registered device at -lv 4, and --list-devices does
+    // common_params_print_info() lists the memory of EVERY registered device at -lv 4, and --list-devices does
     // too; a server that stopped after registering must not take the process down there.
     std::string endpoint;
     {
@@ -766,4 +896,187 @@ TEST(RpcClient, AGoneServersDeviceReportsNoMemoryInsteadOfAborting) {
         }
     }
     EXPECT_TRUE(found) << "the stopped server's device should still be in the registry";
+}
+
+namespace {
+
+#ifdef _WIN32
+using fake_fd = SOCKET;
+const fake_fd no_fd = INVALID_SOCKET;
+void close_fake_fd(fake_fd fd) { closesocket(fd); }
+#else
+using fake_fd = int;
+const fake_fd no_fd = -1;
+void close_fake_fd(fake_fd fd) { close(fd); }
+#endif
+
+bool recv_all(fake_fd fd, void *data, size_t size) {
+    auto *bytes = static_cast<char *>(data);
+    while (size != 0) {
+        const auto n = recv(fd, bytes, static_cast<int>(size), 0);
+        if (n <= 0) {
+            return false;
+        }
+        bytes += n;
+        size -= static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool send_all(fake_fd fd, const void *data, size_t size) {
+    const auto *bytes = static_cast<const char *>(data);
+    while (size != 0) {
+        const auto n = send(fd, bytes, static_cast<int>(size), 0);
+        if (n <= 0) {
+            return false;
+        }
+        bytes += n;
+        size -= static_cast<size_t>(n);
+    }
+    return true;
+}
+
+// A stand-in RPC server that answers the handshake and the device count, nothing else: what a
+// registration asks. A real server serves one device per backend it is given, and a CPU-only host has
+// one, so a server that serves fewer devices after a restart cannot be built from ggml's own here.
+// Protocol 11 (test_rpc_comm.cpp holds the layout): a command is its byte, a uint64 size and the
+// payload; an answer is a uint64 size and the payload, in native byte order.
+class device_count_server {
+  public:
+    // port 0: any free port
+    device_count_server(uint32_t devices, int port) : devices_(devices) {
+#ifdef _WIN32
+        WSADATA data;
+        WSAStartup(MAKEWORD(2, 2), &data);
+#endif
+        listener_ = socket(AF_INET, SOCK_STREAM, 0);
+#ifndef _WIN32
+        const int yes = 1;
+        setsockopt(listener_, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+#endif
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(static_cast<uint16_t>(port));
+        if (listener_ == no_fd || bind(listener_, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 ||
+            listen(listener_, 4) != 0) {
+            return;
+        }
+        socklen_t len = sizeof(addr);
+        getsockname(listener_, reinterpret_cast<sockaddr *>(&addr), &len);
+        port_ = ntohs(addr.sin_port);
+        thread_ = std::thread([this]() { serve(); });
+    }
+
+    ~device_count_server() {
+        stop_.store(true);
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+        if (listener_ != no_fd) {
+            close_fake_fd(listener_);
+        }
+    }
+
+    device_count_server(const device_count_server &) = delete;
+    device_count_server &operator=(const device_count_server &) = delete;
+
+    bool listening() const { return port_ != 0; }
+    int port() const { return port_; }
+    std::string endpoint() const { return "127.0.0.1:" + std::to_string(port_); }
+
+  private:
+    void serve() {
+        while (!stop_.load()) {
+            fd_set readable;
+            FD_ZERO(&readable);
+            FD_SET(listener_, &readable);
+            timeval wait{0, 50000};
+            if (select(static_cast<int>(listener_ + 1), &readable, nullptr, nullptr, &wait) <= 0) {
+                continue;
+            }
+            const fake_fd client = accept(listener_, nullptr, nullptr);
+            if (client != no_fd) {
+                answer(client);
+                close_fake_fd(client);
+            }
+        }
+    }
+
+    void answer(fake_fd client) const {
+        const uint8_t hello = 14;
+        const uint8_t device_count = 15;
+        uint8_t cmd = 0;
+        uint64_t size = 0;
+        std::vector<uint8_t> payload;
+        if (!recv_all(client, &cmd, 1) || cmd != hello || !recv_all(client, &size, sizeof(size)) || size != 24) {
+            return;
+        }
+        payload.resize(24);
+        std::array<uint8_t, 28> response{};
+        response[0] = RPC_PROTO_MAJOR_VERSION;
+        uint64_t response_size = response.size();
+        if (!recv_all(client, payload.data(), payload.size()) ||
+            !send_all(client, &response_size, sizeof(response_size)) ||
+            !send_all(client, response.data(), response.size())) {
+            return;
+        }
+        while (recv_all(client, &cmd, 1) && recv_all(client, &size, sizeof(size)) && size <= 1024) {
+            payload.resize(static_cast<size_t>(size));
+            if (!recv_all(client, payload.data(), payload.size()) || cmd != device_count) {
+                return;
+            }
+            response_size = sizeof(devices_);
+            if (!send_all(client, &response_size, sizeof(response_size)) ||
+                !send_all(client, &devices_, sizeof(devices_))) {
+                return;
+            }
+        }
+    }
+
+    uint32_t devices_;
+    fake_fd listener_ = no_fd;
+    int port_ = 0;
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
+};
+
+} // namespace
+
+TEST(RpcClient, AServerRestartedWithFewerDevicesIsRefusedOnTheNextRegistration) {
+    // ggml-rpc numbers an endpoint's devices once, when it first registers it, and ggml has no
+    // unregister: a server restarted on the same port with fewer devices kept them all registered,
+    // and the first command for a device index it no longer has aborted the process
+    // (RPC_STATUS_ASSERT). Fewer devices than were registered are refused now; more are fine, the
+    // registered ones are still there (TODO R7).
+    int port = 0;
+    std::string endpoint;
+    {
+        device_count_server server(2, 0);
+        ASSERT_TRUE(server.listening());
+        port = server.port();
+        endpoint = server.endpoint();
+        jllama::rpc::register_server(endpoint);
+        ggml_backend_reg_t reg = ggml_backend_rpc_add_server(endpoint.c_str()); // from ggml-rpc's cache
+        ASSERT_NE(reg, nullptr);
+        EXPECT_EQ(ggml_backend_reg_dev_count(reg), 2u);
+    }
+    {
+        device_count_server server(1, port);
+        ASSERT_TRUE(server.listening()) << "port " << port << " could not be bound again";
+        try {
+            jllama::rpc::register_server(endpoint);
+            FAIL() << "a server serving fewer devices than were registered was registered";
+        } catch (const std::invalid_argument &e) {
+            const std::string message = e.what();
+            EXPECT_NE(message.find(endpoint), std::string::npos) << message;
+            EXPECT_NE(message.find("1 device"), std::string::npos) << message;
+            EXPECT_NE(message.find("2 "), std::string::npos) << message;
+        }
+    }
+    {
+        device_count_server server(3, port);
+        ASSERT_TRUE(server.listening()) << "port " << port << " could not be bound again";
+        EXPECT_NO_THROW(jllama::rpc::register_server(endpoint));
+    }
 }

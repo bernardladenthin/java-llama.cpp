@@ -1,0 +1,111 @@
+llama : hyperparameters out of range fail the load instead of the process
+
+load_hparams() (src/llama-model.cpp) checked the block count (1 to LLAMA_MAX_LAYERS), the MTP layers
+(no more than the blocks), the classifier activation (a known one), the WavTokenizer layer counts and the
+expert counts (no more than LLAMA_MAX_EXPERTS, used experts between 1 and the experts, the groups) with
+GGML_ASSERT. A GGUF the caller names -- or one --override-kv away from it, llama.block_count=int:0 or
+llama.expert_count=int:4 for a dense model -- ended the process (the JVM, for LlamaModel). Each check
+throws std::runtime_error naming the key now, which llama_model_load() reports as "error loading model
+hyperparameters: ...".
+
+Guard in java-llama.cpp's src/test/cpp/: CApiLoadErrors.HyperparametersOutOfRangeFailTheLoadAndTheProcessGoesOn
+(test_c_api.cpp: six overrides of the generator's llama model, each refused by its key, then the model
+loads), an abort of the test process without the patch.
+
+Drop-check on every bump: read the block after LLM_KV_BLOCK_COUNT in load_hparams() -- once it throws
+instead of asserting, drop the patch.
+
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1636,13 +1636,22 @@
+     std::string act_cls;
+     if (ml.get_key(LLM_KV_CLASSIFIER_ACTIVATION, act_cls, false)) {
+         const auto it = LLM_CLS_ACT_TYPES_FROM_STRING.find(act_cls);
+-        GGML_ASSERT(it != LLM_CLS_ACT_TYPES_FROM_STRING.end() && "unsupported classifier activation");
++        if (it == LLM_CLS_ACT_TYPES_FROM_STRING.end()) {
++            throw std::runtime_error(format("%s: unsupported classifier activation '%s'",
++                                            ml.llm_kv(LLM_KV_CLASSIFIER_ACTIVATION).c_str(), act_cls.c_str()));
++        }
+         hparams.act_cls = it->second;
+     }
+     ml.get_key(LLM_KV_BLOCK_COUNT,             hparams.n_layer_all);
+-    GGML_ASSERT(hparams.n_layer_all > 0 && hparams.n_layer_all <= LLAMA_MAX_LAYERS);
++    if (hparams.n_layer_all == 0 || hparams.n_layer_all > LLAMA_MAX_LAYERS) {
++        throw std::runtime_error(format("%s: %u is not between 1 and %d", ml.llm_kv(LLM_KV_BLOCK_COUNT).c_str(),
++                                        hparams.n_layer_all, LLAMA_MAX_LAYERS));
++    }
+     ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS,    hparams.n_layer_nextn,   false);
+-    GGML_ASSERT(hparams.n_layer_nextn <= hparams.n_layer_all);
++    if (hparams.n_layer_nextn > hparams.n_layer_all) {
++        throw std::runtime_error(format("%s: %u exceeds the %u blocks", ml.llm_kv(LLM_KV_NEXTN_PREDICT_LAYERS).c_str(),
++                                        hparams.n_layer_nextn, hparams.n_layer_all));
++    }
+     ml.get_key(LLM_KV_EXPERT_COUNT,            hparams.n_expert,        false);
+     std::fill(hparams.n_expert_used_arr.begin(), hparams.n_expert_used_arr.end(), 0);
+     ml.get_key_or_arr(LLM_KV_EXPERT_USED_COUNT, hparams.n_expert_used_arr, hparams.n_layer_all, false);
+@@ -1666,26 +1675,51 @@
+         ml.get_key(LLM_KV_CONVNEXT_EMBEDDING_LENGTH, hparams.convnext.n_embd);
+         ml.get_key(LLM_KV_CONVNEXT_BLOCK_COUNT,      hparams.convnext.n_layer);
+ 
+-        GGML_ASSERT(hparams.posnet.n_layer   <= hparams.n_layer_all);
+-        GGML_ASSERT(hparams.convnext.n_layer <= hparams.n_layer_all);
++        if (hparams.posnet.n_layer > hparams.n_layer_all || hparams.convnext.n_layer > hparams.n_layer_all) {
++            throw std::runtime_error(format("%s / %s: more layers than the %u blocks",
++                                            ml.llm_kv(LLM_KV_POSNET_BLOCK_COUNT).c_str(),
++                                            ml.llm_kv(LLM_KV_CONVNEXT_BLOCK_COUNT).c_str(), hparams.n_layer_all));
++        }
+     }
+ 
+     // models may route a different number of experts per layer, so validate the maximum
+     uint32_t n_expert_used_max = hparams.n_expert_used_max();
+ 
+-    GGML_ASSERT(hparams.n_expert <= LLAMA_MAX_EXPERTS);
+-    GGML_ASSERT(n_expert_used_max <= hparams.n_expert);
++    // a file (or --override-kv) the caller names: an exception the load reports, no GGML_ASSERT that ends
++    // the process (llama/patches/0067)
++    const std::string kv_expert_count = ml.llm_kv(LLM_KV_EXPERT_COUNT);
++    const std::string kv_expert_used  = ml.llm_kv(LLM_KV_EXPERT_USED_COUNT);
++    const std::string kv_groups       = ml.llm_kv(LLM_KV_EXPERT_GROUP_COUNT);
++    const std::string kv_groups_used  = ml.llm_kv(LLM_KV_EXPERT_GROUP_USED_COUNT);
++    if (hparams.n_expert > LLAMA_MAX_EXPERTS) {
++        throw std::runtime_error(format("%s: %u exceeds the maximum of %d", kv_expert_count.c_str(), hparams.n_expert,
++                                        LLAMA_MAX_EXPERTS));
++    }
++    if (n_expert_used_max > hparams.n_expert) {
++        throw std::runtime_error(format("%s: %u exceeds %s (%u)", kv_expert_used.c_str(), n_expert_used_max,
++                                        kv_expert_count.c_str(), hparams.n_expert));
++    }
+     if (hparams.n_expert > 0) {
+-        GGML_ASSERT(n_expert_used_max > 0);
+-        GGML_ASSERT(hparams.n_expert_groups < hparams.n_expert);
++        if (n_expert_used_max == 0) {
++            throw std::runtime_error(format("%s: 0 for a model with %u experts", kv_expert_used.c_str(), hparams.n_expert));
++        }
++        if (hparams.n_expert_groups >= hparams.n_expert) {
++            throw std::runtime_error(format("%s: %u is not below %s (%u)", kv_groups.c_str(), hparams.n_expert_groups,
++                                            kv_expert_count.c_str(), hparams.n_expert));
++        }
+         if (hparams.n_expert_groups > 1) {
+-            GGML_ASSERT(hparams.n_expert % hparams.n_expert_groups == 0);
+-            GGML_ASSERT(hparams.n_group_used > 0);
+-            GGML_ASSERT(hparams.n_group_used < hparams.n_expert_groups);
+-        }
+-    } else {
+-        GGML_ASSERT(n_expert_used_max == 0);
+-        GGML_ASSERT(hparams.n_expert_groups == 0);
++            if (hparams.n_expert % hparams.n_expert_groups != 0) {
++                throw std::runtime_error(format("%s: %u does not divide %s (%u)", kv_groups.c_str(),
++                                                hparams.n_expert_groups, kv_expert_count.c_str(), hparams.n_expert));
++            }
++            if (hparams.n_group_used == 0 || hparams.n_group_used >= hparams.n_expert_groups) {
++                throw std::runtime_error(format("%s: %u is not between 1 and %s (%u) - 1", kv_groups_used.c_str(),
++                                                hparams.n_group_used, kv_groups.c_str(), hparams.n_expert_groups));
++            }
++        }
++    } else if (n_expert_used_max != 0 || hparams.n_expert_groups != 0) {
++        throw std::runtime_error(format("%s / %s: set for a model without experts", kv_expert_used.c_str(),
++                                        kv_groups.c_str()));
+     }
+ 
+     std::fill(hparams.n_head_arr.begin(),       hparams.n_head_arr.end(),       0);

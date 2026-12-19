@@ -13,8 +13,10 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>The model reads it in this order: the description ({@link #getWidth()} and the other getters),
  * {@link #start(int, int, float)} once, {@link #readFrame(ByteBuffer, int, int)} until it has the
- * frames it wants or the stream ends, {@link #close()}. All of it happens on one thread, which is
- * not the caller's (see {@link VideoDecoder}).
+ * frames it wants or the stream ends, {@link #close()}. All of it happens on one thread: for a request
+ * made through the model the thread that made the request, for a request to an attached
+ * {@code NativeServer} the library's {@code jllama-video} thread (see {@link VideoDecoder}). A call back
+ * into the library from there runs inside the request's call.
  */
 public interface VideoStream extends AutoCloseable {
 

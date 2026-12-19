@@ -1,0 +1,67 @@
+common : a Windows device name is no valid file name
+
+fs_validate_filename() (common/common.cpp) refuses on every platform what Windows changes in a name -- a
+leading or trailing space, a trailing dot -- so that a name means the same file everywhere, and let the
+names Windows reads as devices through: CON, PRN, AUX, NUL, COM0-9 and LPT0-9 (with the superscript
+digits too), CONIN$ and CONOUT$, with or without an extension. A slot file "NUL.bin" (the server's slots
+route, the C API's jllama_slot_action, LlamaModel.saveSlot) opened the null device on Windows: the save
+reported success and wrote no file, and "CON" wrote to the console. Such a component is refused now, as the
+other names are.
+
+Guard in java-llama.cpp's src/test/cpp/: FsValidateFilename.AWindowsDeviceNameIsRefusedOnEveryPlatform
+(test_utils.cpp) and the device names of CApiSlotFiles.ASlotFileIsNamedInsideTheSlotSaveDirectory
+(test_c_api.cpp), both red without the patch on every platform.
+
+Drop-check on every bump: read fs_validate_filename() -- once it refuses a device name, drop the patch.
+
+diff --git a/common/common.cpp b/common/common.cpp
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -15,6 +15,7 @@
+ #include "unicode.h"
+ 
+ #include <algorithm>
++#include <cctype>
+ #include <cinttypes>
+ #include <climits>
+ #include <cmath>
+@@ -892,6 +893,39 @@ bool fs_validate_filename(const std::string & filename, bool allow_subdirs) {
+         return false;
+     }
+ 
++    // jllama: reject a component Windows reads as a device (CON, PRN, AUX, NUL, COM0-9, LPT0-9 and their
++    // superscript digits, CONIN$, CONOUT$), also with an extension: "NUL.bin" opens the null device and a
++    // save "succeeds" without a file, "CON" writes to the console. Checked on every platform, as the
++    // characters above are, so that a name means the same file everywhere.
++    size_t start = 0;
++    while (start <= filename.size()) {
++        size_t end = filename.find_first_of(allow_subdirs ? "/\\" : "", start);
++        if (end == std::string::npos) {
++            end = filename.size();
++        }
++        std::string base = filename.substr(start, end - start);
++        base = base.substr(0, base.find('.'));
++        while (!base.empty() && base.back() == ' ') {
++            base.pop_back();
++        }
++        for (auto & ch : base) {
++            ch = (char) std::toupper((unsigned char) ch);
++        }
++        static const char * const devices[] = { "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$" };
++        for (const char * device : devices) {
++            if (base == device) {
++                return false;
++            }
++        }
++        if ((base.rfind("COM", 0) == 0 || base.rfind("LPT", 0) == 0) &&
++            ((base.size() == 4 && base[3] >= '0' && base[3] <= '9') ||
++             base == base.substr(0, 3) + "\xC2\xB9" || base == base.substr(0, 3) + "\xC2\xB2" ||
++             base == base.substr(0, 3) + "\xC2\xB3")) {
++            return false;
++        }
++        start = end + 1;
++    }
++
+     return true;
+ }
+ 

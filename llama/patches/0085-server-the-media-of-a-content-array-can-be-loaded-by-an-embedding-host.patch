@@ -1,0 +1,43 @@
+server : the media of a content array can be loaded by an embedding host
+
+An embedding input may be typed content ({"content": [{"type": "text" | "image_url" | "input_audio" |
+"input_video", ...}]}, #29556), which handle_embeddings_impl tokenizes with tokenize_oai_content_array
+and the projector. The engine of the C API cannot reach the projector: it hands media to the worker
+through a task's CLI fields, as the completion paths do, and needs the prompt with the media marker
+and the media's bytes -- what oaicompat_content_load_media produces, which was static. The patch
+declares it in server-common.h; the function is unchanged.
+
+Guard: CApiVisionEmbeddings.TypedContentAndMultimodalPromptsAreEmbeddedAsUpstreamDoes (does not
+compile without the patch).
+
+Drop-check: once server-common.h declares oaicompat_content_load_media, or the engine can reach the
+projector to call tokenize_oai_content_array with it, drop the patch.
+
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+index 3ea80d824..e039263b7 100644
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -1516,7 +1516,7 @@ void handle_media(
+     }
+ }
+ // load media files from an OAI content array, then replace each media part with a media marker text part
+-static void oaicompat_content_load_media(json & content, const server_chat_params & opt, std::vector<raw_buffer> & out_files, const std::string & marker, bool allow_media_marker_parts = false) {
++void oaicompat_content_load_media(json & content, const server_chat_params & opt, std::vector<raw_buffer> & out_files, const std::string & marker, bool allow_media_marker_parts) {
+     for (auto & p : content) {
+         std::string type = json_value(p, "type", std::string());
+         if (type == "media_marker" && allow_media_marker_parts) {
+diff --git a/tools/server/server-common.h b/tools/server/server-common.h
+index 9a06beb66..430c51532 100644
+--- a/tools/server/server-common.h
++++ b/tools/server/server-common.h
+@@ -420,6 +420,10 @@ json oaicompat_chat_params_parse(
+     common_chat_session & out_session,
+     bool allow_media_marker_parts = false); // only for messages built by the server, never from the request
+ 
++// jllama: replaces each media part of a content array with a text part holding `marker` and appends its
++// bytes to out_files, for a host that tokenizes the media on the server's worker (the engine of the C API)
++void oaicompat_content_load_media(json & content, const server_chat_params & opt, std::vector<raw_buffer> & out_files, const std::string & marker, bool allow_media_marker_parts = false);
++
+ // used by /embeddings endpoint, content has the same format as a chat message content array
+ server_tokens tokenize_oai_content_array(
+     const llama_vocab * vocab,

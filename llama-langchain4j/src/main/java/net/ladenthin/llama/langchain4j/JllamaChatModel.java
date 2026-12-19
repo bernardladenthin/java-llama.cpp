@@ -4,10 +4,13 @@
 
 package net.ladenthin.llama.langchain4j;
 
+import dev.langchain4j.model.chat.Capability;
 import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.request.ChatRequest;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import java.util.Objects;
+import java.util.Set;
+import java.util.function.Function;
 import net.ladenthin.llama.LlamaModel;
 
 /**
@@ -28,7 +31,7 @@ import net.ladenthin.llama.LlamaModel;
  */
 public final class JllamaChatModel implements ChatModel {
 
-    private final LlamaModel model;
+    private final Function<net.ladenthin.llama.parameters.ChatRequest, net.ladenthin.llama.value.ChatResponse> chat;
 
     /**
      * Creates a chat model over a borrowed {@link LlamaModel}.
@@ -36,13 +39,33 @@ public final class JllamaChatModel implements ChatModel {
      * @param model the loaded model to drive; not closed by this adapter
      */
     public JllamaChatModel(LlamaModel model) {
-        this.model = Objects.requireNonNull(model, "model");
+        this(Objects.requireNonNull(model, "model")::chat);
+    }
+
+    /**
+     * Creates a chat model over any chat call, which the tests use without a model.
+     *
+     * @param chat the call that answers a request
+     */
+    JllamaChatModel(Function<net.ladenthin.llama.parameters.ChatRequest, net.ladenthin.llama.value.ChatResponse> chat) {
+        this.chat = Objects.requireNonNull(chat, "chat");
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>A JSON schema as the response format, which llama.cpp holds the answer to through a grammar:
+     * without it langchain4j's AiServices put the schema of a structured output into the prompt only.
+     *
+     * @return {@link Capability#RESPONSE_FORMAT_JSON_SCHEMA}
+     */
+    @Override
+    public Set<Capability> supportedCapabilities() {
+        return LangChain4jMapping.SUPPORTED_CAPABILITIES;
     }
 
     @Override
     public ChatResponse doChat(ChatRequest chatRequest) {
-        net.ladenthin.llama.value.ChatResponse response =
-                model.chat(LangChain4jMapping.toJllamaRequest(chatRequest));
-        return LangChain4jMapping.toLangChainResponse(response);
+        return LangChain4jMapping.toLangChainResponse(chat.apply(LangChain4jMapping.toJllamaRequest(chatRequest)));
     }
 }

@@ -175,8 +175,8 @@ TEST(JavaRequestFieldContract, EveryOaiLayerKeyIsReadSomewhereUpstream) {
 
 // The trainer contract. Both ends are ours, which makes it easy to assume it cannot drift -- but
 // the parser reads with `j.value(key, default)`, so a rename on either side turns a configured
-// knob into its default with no error, and LlamaTrainerIntegrationTest is gated on a system
-// property no CI job sets. This is the only runnable check that the two agree.
+// knob into its default with no error. LlamaTrainerIntegrationTest runs a training over JNI on every
+// Java test job, but only with the keys it sets; this check covers every key.
 TEST(JavaTrainingFieldContract, JavaAndEngineAgreeOnEveryKey) {
     ASSERT_GT(JLLAMA_JAVA_TRAINING_COUNT, 10)
         << "the generated trainer-key list is empty or truncated -- the extractor is broken";

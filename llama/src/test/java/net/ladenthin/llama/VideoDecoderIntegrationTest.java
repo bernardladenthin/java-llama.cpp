@@ -286,10 +286,13 @@ public class VideoDecoderIntegrationTest {
         assertThat(
                 "a frame buffer that is not a direct buffer of width x height x 3", RECORDER.badBuffers.get(), is(0));
         assertThat(withVideo, greaterThanOrEqualTo(textOnly + 8));
-        // The decoder is not called on the thread that made the request: llama.cpp reads the media of
-        // a request on its own thread, which is attached to the JVM for that. An implementation must
-        // not rely on being on the caller's thread (no thread-locals, no caller's class loader).
-        assertThat(RECORDER.threads, is(Collections.singletonList("jllama-video")));
+        // The decoder is called on the thread that made the request: the media of a request are read
+        // where the request is made, as llama-server's routes read them, so the inference thread never
+        // waits for a decode (TODO MM3; before patches/0094 the server read them on its own thread,
+        // attached to the JVM as "jllama-video").
+        assertThat(
+                RECORDER.threads,
+                is(Collections.singletonList(Thread.currentThread().getName())));
 
         // twice the frames cost more
         int longer = promptTokens(model, question, ContentPart.videoBytes(fakeVideo(16, 4), "video/mp4"));
@@ -394,9 +397,20 @@ public class VideoDecoderIntegrationTest {
             assertThat(answer.path("usage").path("prompt_tokens").asInt(-1), greaterThanOrEqualTo(8));
             assertThat(RECORDER.framesRead.get(), is(8));
             assertThat(RECORDER.closed.get(), is(1));
-            // the library thread again, not one of the JVM
+            // an attached server reads the media on the thread of its HTTP route, a thread of the library,
+            // which is attached to the JVM for that
             assertThat(RECORDER.threads, is(Collections.singletonList("jllama-video")));
+            // and leaves the JVM again when the video is closed, in ordinary code: it stayed attached until the
+            // server stopped and left in a thread-local destructor, which on Windows runs under the loader lock
+            // (TODO WN7)
+            assertThat(liveThreadsNamed("jllama-video"), is(0L));
         }
+    }
+
+    private static long liveThreadsNamed(String name) {
+        return Thread.getAllStackTraces().keySet().stream()
+                .filter(t -> name.equals(t.getName()))
+                .count();
     }
 
     private static void awaitHealthy(String base) throws Exception {

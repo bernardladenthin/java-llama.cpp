@@ -2,20 +2,20 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Tests for jni_helpers.hpp.
-//
-// This file covers all functions in jni_helpers.hpp — both Layer A (JNI handle
-// management) and Layer B (JNI + server orchestration).
+// Tests for jni_helpers.hpp, jni_utf8.hpp and the parts of jllama_context.hpp the JNI side uses.
 //
 // Pure JSON transform tests live in test_json_helpers.cpp.
 //
-// Layer A tests:
-//   get_jllama_context_impl, require_json_field_impl, jint_array_to_tokens_impl
-//
-// Layer B tests (need upstream server headers + mock JNIEnv):
-//   configure_multimodal_task_impl, configure_task_slot_impl,
-//   utf8_to_jstring_impl, json_to_jstring_impl, results_to_jstring_impl,
-//   embedding_to_jfloat_array_impl, tokens_to_jint_array_impl
+// jllama_context.hpp: the context's defaults and readers, erase_reader, the user reference
+//   (release_jllama_context, jllama_context_guard).
+// jni_helpers.hpp, Layer A: get_jllama_context_impl, jint_array_to_tokens_impl, the JNI exception
+//   boundary (jni_guard_impl). acquire_jllama_context_impl is the Java-field half of the user
+//   reference; its lifecycle is held by the Java tests of LlamaModel.close().
+// jni_helpers.hpp, Layer B (upstream server headers + mock JNIEnv): utf8_to_jstring_impl,
+//   json_to_jstring_impl, embedding_to_jfloat_array_impl, tokens_to_jint_array_impl.
+// jllama_engine.hpp: configure_multimodal_task_impl, configure_task_slot_impl (shared with the
+//   C API, tested here because they predate the engine).
+// jni_utf8.hpp: throw_utf8_impl, new_string_utf8_impl.
 //
 // JNIEnv is mocked via a zero-filled JNINativeInterface_ table with only the
 // slots exercised by each test patched.
@@ -29,10 +29,6 @@
 #include "server-chat.h"
 #include "utils.hpp"
 #include "jni_helpers.hpp"
-// The require_json_field_impl tests below deliberately exercise the helper with a real
-// nlohmann::json as well as with the upstream `json` alias (common_json since b10585), so this
-// TU needs nlohmann explicitly — the project headers no longer pull it in.
-#include "nlohmann/json.hpp"
 #include <cstring>
 #include <memory>
 #include <string>
@@ -41,21 +37,7 @@
 // embedding_to_jfloat_array_impl and tokens_to_jint_array_impl are also tested
 // in this file (see bottom).
 
-// ============================================================
-// Shared fake result types
-// ============================================================
-
 namespace {
-
-struct fake_ok_result : server_task_result {
-    std::string msg;
-    explicit fake_ok_result(int id_, std::string m) : msg(std::move(m)) { id = id_; }
-    json to_json() override { return {{"content", msg}}; }
-};
-
-static server_task_result_ptr make_ok(int id_, const std::string &msg = "ok") {
-    return std::make_unique<fake_ok_result>(id_, msg);
-}
 
 // ============================================================
 // Mock JNI environment helpers
@@ -316,74 +298,6 @@ TEST_F(MockJniFixture, GetJllamaContext_ReturnsWrapperNotInnerServer) {
 }
 
 // ============================================================
-// require_embedding_support
-// ============================================================
-
-TEST_F(MockJniFixture, RequireEmbeddingSupport_Enabled_ReturnsTrueNoThrow) {
-    EXPECT_TRUE(require_embedding_support(env, true, dummy_class));
-    EXPECT_FALSE(g_throw_called);
-}
-
-TEST_F(MockJniFixture, RequireEmbeddingSupport_Disabled_ReturnsFalseAndThrows) {
-    EXPECT_FALSE(require_embedding_support(env, false, dummy_class));
-    EXPECT_TRUE(g_throw_called);
-    EXPECT_NE(g_throw_message.find("embedding support"), std::string::npos);
-    EXPECT_NE(g_throw_message.find("enableEmbedding()"), std::string::npos) << "the builder method that exists";
-}
-
-// ============================================================
-// require_json_field_impl
-// ============================================================
-
-TEST_F(MockJniFixture, RequireJsonField_PresentField_ReturnsTrueNoThrow) {
-    nlohmann::json data = {{"input_prefix", "hello"}};
-    EXPECT_TRUE(require_json_field_impl(env, data, "input_prefix", dummy_class));
-    EXPECT_FALSE(g_throw_called);
-}
-
-TEST_F(MockJniFixture, RequireJsonField_MissingField_ReturnsFalseAndThrows) {
-    nlohmann::json data = {{"other", 1}};
-    EXPECT_FALSE(require_json_field_impl(env, data, "input_prefix", dummy_class));
-    EXPECT_TRUE(g_throw_called);
-    EXPECT_EQ(g_throw_message, "\"input_prefix\" is required");
-}
-
-TEST_F(MockJniFixture, RequireJsonField_EmptyJson_ReturnsFalseAndThrows) {
-    EXPECT_FALSE(require_json_field_impl(env, nlohmann::json::object(), "input_suffix", dummy_class));
-    EXPECT_TRUE(g_throw_called);
-    EXPECT_EQ(g_throw_message, "\"input_suffix\" is required");
-}
-
-// Regression guard for llama.cpp b10585 (upstream #27511): the upstream `json` alias became
-// `common_json`.  require_json_field_impl must bind it directly — while the parameter was a plain
-// `const nlohmann::json &`, a common_json still compiled here but was converted through
-// common_json::operator std::string(), so the call threw json::type_error 302 ("type must be
-// string, but is object") instead of checking the key.  handleInfill calls this outside a
-// try/catch, so the throw escaped the JNI frame.
-TEST_F(MockJniFixture, RequireJsonField_CommonJsonPresentField_ReturnsTrueNoThrow) {
-    const json data = json::object({{"input_prefix", "hello"}});
-    EXPECT_TRUE(require_json_field_impl(env, data, "input_prefix", dummy_class));
-    EXPECT_FALSE(g_throw_called);
-}
-
-TEST_F(MockJniFixture, RequireJsonField_CommonJsonMissingField_ReturnsFalseAndThrows) {
-    const json data = json::object({{"other", 1}});
-    EXPECT_FALSE(require_json_field_impl(env, data, "input_prefix", dummy_class));
-    EXPECT_TRUE(g_throw_called);
-    EXPECT_EQ(g_throw_message, "\"input_prefix\" is required");
-}
-
-// nlohmann::json::contains() returns true for keys whose value is null.
-// require_json_field_impl uses contains(), so a null-valued field passes
-// the presence check and returns true without throwing.  Callers that
-// require a non-null value must perform their own type check afterwards.
-TEST_F(MockJniFixture, RequireJsonField_NullValue_ReturnsTrueNoThrow) {
-    nlohmann::json data = {{"input_prefix", nullptr}};
-    EXPECT_TRUE(require_json_field_impl(env, data, "input_prefix", dummy_class));
-    EXPECT_FALSE(g_throw_called);
-}
-
-// ============================================================
 // jint_array_to_tokens_impl
 // ============================================================
 
@@ -597,46 +511,6 @@ TEST_F(MockJniFixture, JsonToJstring_EmojiContent_KeptAsFourByteUtf8) {
 }
 
 // ============================================================
-// results_to_jstring_impl
-// ============================================================
-
-TEST_F(MockJniFixture, ResultsToJstring_SingleResult_ReturnsBareObject) {
-    std::vector<server_task_result_ptr> results;
-    results.push_back(make_ok(1, "hello"));
-
-    jstring js = results_to_jstring_impl(env, results, string_class, string_ctor, charset_name);
-
-    EXPECT_NE(js, nullptr);
-    json parsed = json::parse(g_string_bytes);
-    EXPECT_TRUE(parsed.is_object());
-    EXPECT_EQ(parsed.value("content", ""), "hello");
-}
-
-TEST_F(MockJniFixture, ResultsToJstring_MultipleResults_ReturnsArray) {
-    std::vector<server_task_result_ptr> results;
-    results.push_back(make_ok(2, "first"));
-    results.push_back(make_ok(3, "second"));
-
-    jstring js = results_to_jstring_impl(env, results, string_class, string_ctor, charset_name);
-
-    EXPECT_NE(js, nullptr);
-    json parsed = json::parse(g_string_bytes);
-    EXPECT_TRUE(parsed.is_array());
-    ASSERT_EQ(parsed.size(), 2u);
-    EXPECT_EQ(parsed[0].value("content", ""), "first");
-    EXPECT_EQ(parsed[1].value("content", ""), "second");
-}
-
-TEST_F(MockJniFixture, ResultsToJstring_EmptyVector_ReturnsEmptyArray) {
-    std::vector<server_task_result_ptr> results;
-    jstring js = results_to_jstring_impl(env, results, string_class, string_ctor, charset_name);
-    EXPECT_NE(js, nullptr);
-    json parsed = json::parse(g_string_bytes);
-    EXPECT_TRUE(parsed.is_array());
-    EXPECT_TRUE(parsed.empty());
-}
-
-// ============================================================
 // embedding_to_jfloat_array_impl
 // ============================================================
 
@@ -663,6 +537,7 @@ struct FloatArrayFixture : MockJniFixture {
         g_float_copied_size = -1;
         table.NewFloatArray = stub_NewFloatArray;
         table.SetFloatArrayRegion = stub_SetFloatArrayRegion;
+        table.ExceptionCheck = [](JNIEnv *) -> jboolean { return JNI_FALSE; };
     }
 };
 
@@ -702,6 +577,17 @@ TEST_F(FloatArrayFixture, EmbeddingToJfloatArray_AllocFails_ThrowsOomAndReturnsN
     EXPECT_EQ(g_throw_message, "could not allocate embedding");
 }
 
+// A JVM that cannot allocate the array returns null with its OutOfMemoryError pending: a ThrowNew over it is a
+// JNI call with an exception pending, which the spec forbids (TODO J6). The pending error is left in place.
+TEST_F(FloatArrayFixture, EmbeddingToJfloatArray_AllocFailsWithTheJvmsErrorPending_LeavesItInPlace) {
+    table.NewFloatArray = [](JNIEnv *, jsize) -> jfloatArray { return nullptr; };
+    table.ExceptionCheck = [](JNIEnv *) -> jboolean { return JNI_TRUE; };
+    std::vector<float> v = {1.0f};
+    auto *result = embedding_to_jfloat_array_impl(env, v, dummy_class);
+    EXPECT_EQ(result, nullptr);
+    EXPECT_FALSE(g_throw_called) << "ThrowNew over the pending OutOfMemoryError";
+}
+
 // ============================================================
 // tokens_to_jint_array_impl
 // ============================================================
@@ -727,6 +613,7 @@ struct IntArrayFixture : MockJniFixture {
         g_int_copied_size = -1;
         table.NewIntArray = stub_NewIntArray;
         table.SetIntArrayRegion = stub_SetIntArrayRegion;
+        table.ExceptionCheck = [](JNIEnv *) -> jboolean { return JNI_FALSE; };
     }
 };
 
@@ -770,33 +657,74 @@ TEST_F(IntArrayFixture, TokensToJintArray_AllocFails_ThrowsOomAndReturnsNull) {
 // configure_multimodal_task_impl
 // ============================================================
 
-TEST(ConfigureMultimodalTask, TextOnlyReturnsFalseAndLeavesCliDisabled) {
+namespace {
+// A tokenizer that records what it was handed and returns one token, as the server's would return the
+// prompt's tokens.
+struct RecordingTokenizer {
+    int calls = 0;
+    std::string prompt;
+    std::vector<raw_buffer> files;
+    const common_chat_session *session = nullptr;
+    media_tokenizer fn() {
+        return [this](const std::string &p, const std::vector<raw_buffer> &f, const common_chat_session *s) {
+            calls++;
+            prompt = p;
+            files = f;
+            session = s;
+            return server_tokens(llama_tokens{7}, false);
+        };
+    }
+};
+} // namespace
+
+TEST(ConfigureMultimodalTask, TextOnlyReturnsFalseAndTokenizesNothing) {
     server_task task(SERVER_TASK_TYPE_COMPLETION);
-    EXPECT_FALSE(configure_multimodal_task_impl(task, true, {{"prompt", "hello"}}, {}));
-    EXPECT_FALSE(task.cli);
-    EXPECT_TRUE(task.cli_files.empty());
+    RecordingTokenizer tokenizer;
+    EXPECT_FALSE(configure_multimodal_task_impl(task, true, {{"prompt", "hello"}}, {}, nullptr, tokenizer.fn()));
+    EXPECT_EQ(tokenizer.calls, 0);
+    EXPECT_TRUE(task.tokens.empty());
 }
 
-TEST(ConfigureMultimodalTask, MovesPromptAndMediaToCliTask) {
+TEST(ConfigureMultimodalTask, HandsThePromptAndTheMediaToTheTokenizer) {
     server_task task(SERVER_TASK_TYPE_COMPLETION);
     std::vector<raw_buffer> files = {{0x01, 0x02, 0x03}};
-    EXPECT_TRUE(configure_multimodal_task_impl(task, true, {{"prompt", "before <__media__> after"}}, files));
-    EXPECT_TRUE(task.cli);
-    EXPECT_EQ(task.cli_prompt, "before <__media__> after");
-    ASSERT_EQ(task.cli_files.size(), 1u);
-    EXPECT_EQ(task.cli_files[0], files[0]);
+    RecordingTokenizer tokenizer;
+    const std::string prompt = "before " + get_media_marker() + " after";
+    EXPECT_TRUE(configure_multimodal_task_impl(task, true, {{"prompt", prompt}}, files, nullptr, tokenizer.fn()));
+    EXPECT_EQ(tokenizer.calls, 1);
+    EXPECT_EQ(tokenizer.prompt, prompt);
+    ASSERT_EQ(tokenizer.files.size(), 1u);
+    EXPECT_EQ(tokenizer.files[0], files[0]);
+    EXPECT_EQ(tokenizer.session, nullptr);
+    EXPECT_EQ(task.tokens.get_tokens(), llama_tokens{7});
+    EXPECT_FALSE(task.cli);
 }
 
 TEST(ConfigureMultimodalTask, MediaWithoutProjectorThrows) {
     server_task task(SERVER_TASK_TYPE_COMPLETION);
-    EXPECT_THROW((void)configure_multimodal_task_impl(task, false, {{"prompt", "<__media__>"}}, {{0x01}}),
+    RecordingTokenizer tokenizer;
+    EXPECT_THROW((void)configure_multimodal_task_impl(task, false, {{"prompt", get_media_marker() + " x"}}, {{0x01}},
+                                                      nullptr, tokenizer.fn()),
                  std::invalid_argument);
+    EXPECT_EQ(tokenizer.calls, 0);
 }
 
 TEST(ConfigureMultimodalTask, NonStringPromptThrows) {
     server_task task(SERVER_TASK_TYPE_COMPLETION);
-    EXPECT_THROW((void)configure_multimodal_task_impl(task, true, {{"prompt", json::array({1, 2})}}, {{0x01}}),
+    RecordingTokenizer tokenizer;
+    EXPECT_THROW((void)configure_multimodal_task_impl(task, true, {{"prompt", json::array({1, 2})}}, {{0x01}}, nullptr,
+                                                      tokenizer.fn()),
                  std::invalid_argument);
+    EXPECT_EQ(tokenizer.calls, 0);
+}
+
+TEST(ConfigureMultimodalTask, APromptThatEndsWithItsMediaIsRefusedBeforeTheTokenizer) {
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    RecordingTokenizer tokenizer;
+    EXPECT_THROW((void)configure_multimodal_task_impl(task, true, {{"prompt", "look " + get_media_marker()}}, {{0x01}},
+                                                      nullptr, tokenizer.fn()),
+                 std::invalid_argument);
+    EXPECT_EQ(tokenizer.calls, 0);
 }
 
 TEST(ConfigureTaskSlot, MissingIdUsesAutomaticSelection) {

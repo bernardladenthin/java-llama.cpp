@@ -15,6 +15,11 @@ import net.ladenthin.llama.parameters.ModelParameters;
  * the constructor) with a value in {@code [0.0, 1.0]}.
  * </p>
  * <p>
+ * It reports the load of the model's weights only: a multimodal projector ({@code --mmproj}) and a
+ * draft model load afterwards without it (the server logs their progress), and a reload after the
+ * idle sleep ({@code --sleep-idle-seconds}) does not call it again.
+ * </p>
+ * <p>
  * Return {@code false} to abort the load. When {@code false} is returned, the constructor
  * throws {@link net.ladenthin.llama.exception.LlamaException} because the native loader aborts and reports failure.
  * </p>

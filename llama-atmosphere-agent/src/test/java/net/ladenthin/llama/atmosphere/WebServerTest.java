@@ -173,6 +173,14 @@ class WebServerTest {
         assertThat(WebAccessGuard.isLoopback(WebAccessGuard.hostName("localhost")), is(true));
         assertThat(WebAccessGuard.isLoopback(WebAccessGuard.hostName("[::1]:8787")), is(true));
         assertThat(WebAccessGuard.isLoopback(WebAccessGuard.hostName("rebind.example:8787")), is(false));
+        // a name that only starts like a loopback address is a name (TODO SEC4): its owner can point it anywhere
+        assertThat(WebAccessGuard.isLoopback(WebAccessGuard.hostName("127.attacker.example:8787")), is(false));
+        assertThat(WebAccessGuard.isLoopback(WebAccessGuard.hostName("127.0.0.1.attacker.example")), is(false));
+        assertThat(WebAccessGuard.isLoopback("127.0.0.256"), is(false));
+        assertThat(WebAccessGuard.isLoopback("127.0.0."), is(false));
+        assertThat(WebAccessGuard.isLoopback("127.0.0.0x1"), is(false));
+        assertThat(WebAccessGuard.isLoopback(WebAccessGuard.hostName("127.0.0.2:8787")), is(true));
+        assertThat(WebAccessGuard.isLoopback("127.255.255.254"), is(true));
         assertThat(WebAccessGuard.sameOrigin("http://127.0.0.1:8787", "127.0.0.1:8787"), is(true));
         assertThat(WebAccessGuard.sameOrigin("http://127.0.0.1:9999", "127.0.0.1:8787"), is(false));
         assertThat(WebAccessGuard.sameOrigin("null", "127.0.0.1:8787"), is(false));

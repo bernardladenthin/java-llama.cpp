@@ -44,10 +44,13 @@ any platform when a ggml source calls ggml_aligned_malloc() and never ggml_align
 run-time test cannot replace it -- without an AMX CPU there is nothing to observe, which is exactly
 how this shipped.
 
-Drop this patch when upstream frees the AMX buffer with ggml_aligned_free() or _aligned_free():
-grep "free(buffer->context)" ggml/src/ggml-cpu/amx/amx.cpp at the new tag. NOTE THE INVERSION --
-a hit means the bare free() is STILL THERE and this patch is still needed; it is droppable when the
-grep prints NOTHING. Measured at b11639 (a0e6dc738): one hit, line 46, so the defect stands.
+Drop this patch when upstream frees the AMX buffer with ggml_aligned_free() or _aligned_free(), and
+only on positive evidence: `grep -n "aligned_free(buffer->context" ggml/src/ggml-cpu/amx/amx.cpp` at
+the new tag must PRINT the upstream free -- an empty result of the reverse grep
+"free(buffer->context)" also comes from a file that moved or a free spelled another way, and proves
+nothing. A hit of the reverse grep means the bare free() is still there. Measured at b11639
+(a0e6dc738): the bare free() at line 46, so the defect stands; the configure check below fails the
+build either way while it does.
 
 diff --git a/ggml/src/ggml-cpu/amx/amx.cpp b/ggml/src/ggml-cpu/amx/amx.cpp
 index e90c279..a65ab88 100644

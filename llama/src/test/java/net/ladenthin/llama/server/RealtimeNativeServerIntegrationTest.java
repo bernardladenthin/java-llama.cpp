@@ -17,7 +17,6 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.File;
 import java.io.IOException;
-import java.net.ServerSocket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.WebSocket;
@@ -78,9 +77,6 @@ public class RealtimeNativeServerIntegrationTest extends OpenAiServerTestSupport
                 mmproj != null && new File(mmproj).exists(),
                 "its mmproj not set or missing (-D" + TestConstants.PROP_REALTIME_MMPROJ + "=...)");
         int gpuLayers = Integer.getInteger(TestConstants.PROP_TEST_NGL, TestConstants.DEFAULT_TEST_NGL);
-        try (ServerSocket socket = new ServerSocket(0)) {
-            port = socket.getLocalPort();
-        }
         server = new NativeServer(
                         "-m",
                         model,
@@ -89,12 +85,13 @@ public class RealtimeNativeServerIntegrationTest extends OpenAiServerTestSupport
                         "--host",
                         "127.0.0.1",
                         "--port",
-                        Integer.toString(port),
+                        "0",
                         "-c",
                         "4096",
                         "-ngl",
                         Integer.toString(gpuLayers))
                 .start();
+        port = BoundPort.of(server);
         long deadline = System.currentTimeMillis() + 240_000L;
         while (true) {
             try {

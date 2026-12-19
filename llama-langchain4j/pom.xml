@@ -66,12 +66,20 @@ SPDX-License-Identifier: MIT
 
 	<dependencies>
 		<!-- The JNI binding we adapt. Version is pinned to this module's own version via
-		     ${project.version}: the module always ships in lockstep with the core artifact
-		     (a CI guard fails the build if the two versions ever diverge). -->
+		     ${project.version}, the version every module of the reactor inherits from the parent, so
+		     the module ships in lockstep with the core artifact. The core's SLF4J binding
+		     (slf4j-simple, runtime) stays out: a langchain4j application brings its own logging, and a
+		     second binding on its classpath makes SLF4J pick one at random. -->
 		<dependency>
 			<groupId>net.ladenthin</groupId>
 			<artifactId>llama</artifactId>
 			<version>${project.version}</version>
+			<exclusions>
+				<exclusion>
+					<groupId>org.slf4j</groupId>
+					<artifactId>slf4j-simple</artifactId>
+				</exclusion>
+			</exclusions>
 		</dependency>
 
 		<!-- The interfaces we implement (ChatModel/StreamingChatModel/EmbeddingModel/ScoringModel). -->

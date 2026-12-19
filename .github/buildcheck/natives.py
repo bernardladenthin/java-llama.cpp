@@ -59,6 +59,9 @@ MATRIX_ROW = re.compile(r"^\s*-\s*\{\s*target:\s*([a-z0-9-]+)\s*[,}]")
 MATRIX_DOWNLOAD = SMOKE_ARTIFACT + "${{ matrix.target }}"
 
 
+CUDA_LINUX_SCRIPT = ".github/build_cuda_linux.sh"
+
+
 def rows(text):
     """The rows of natives.csv (comment lines and blank lines skipped)."""
     lines = [line for line in io.StringIO(text) if line.strip() and not line.startswith("#")]
@@ -549,6 +552,24 @@ def check_agent_license(root_license_text, agent_license_text):
     return ["llama-atmosphere-agent/LICENSE differs from LICENSE: copy the repository's LICENSE there"]
 
 
+def check_cuda_architectures(linux_script_text, workflow_text):
+    """The two CUDA module jars are built for the same GPUs: build_cuda_linux.sh's CUDA_ARCH_RELEASE and the
+    -DCMAKE_CUDA_ARCHITECTURES of publish.yml's Windows CUDA job (CLAUDE.md, "Upgrading CUDA Version"). A list
+    extended on one side only leaves a GPU on PTX on the other, which a driver too old to JIT it answers with
+    abort() in the JVM."""
+    linux = re.findall(r'^CUDA_ARCH_RELEASE="([^"]+)"', linux_script_text, re.MULTILINE)
+    windows = re.findall(r'-DCMAKE_CUDA_ARCHITECTURES="([^"]+)"', workflow_text)
+    if len(linux) != 1:
+        return [f"{CUDA_LINUX_SCRIPT} must set CUDA_ARCH_RELEASE exactly once, found {len(linux)}"]
+    if len(windows) != 1:
+        return [f"publish.yml must pass -DCMAKE_CUDA_ARCHITECTURES=\"...\" exactly once (the Windows CUDA job), "
+                f"found {len(windows)}"]
+    if linux[0] != windows[0]:
+        return [f"the CUDA architectures differ: {CUDA_LINUX_SCRIPT} builds {linux[0]}, the Windows CUDA job "
+                f"{windows[0]}: give both the same list"]
+    return []
+
+
 def read(root, path):
     with open(os.path.join(root, path), encoding="utf-8") as f:
         return f.read()
@@ -572,4 +593,5 @@ def check(root):
             + check_server_example(natives, read(root, SERVER_EXAMPLE), readme)
             + check_module_readmes(readme, {p: read(root, p) for p in MODULE_READMES})
             + check_agent_version(read(root, "pom.xml"), read(root, "llama-atmosphere-agent/pom.xml"))
-            + check_agent_license(read(root, "LICENSE"), read(root, "llama-atmosphere-agent/LICENSE")))
+            + check_agent_license(read(root, "LICENSE"), read(root, "llama-atmosphere-agent/LICENSE"))
+            + check_cuda_architectures(read(root, CUDA_LINUX_SCRIPT), read(root, ".github/workflows/publish.yml")))

@@ -1,0 +1,66 @@
+server: an audio stream's rows go into the batch a slot's share at a time
+
+A step of a live transcription (an audio stream, mtmd_audio_stream_step) hands the slot its rows -- twelve audio
+rows and the markers around them for LFM3's, the chunk the encoder makes -- and handle_last_sampled_token() put
+them into the server's one batch at once. A batch smaller than a step's rows (a model loaded with -b 8) failed
+its assertion ("batch must be large enough to hold the sampled and draft tokens") and ended the process, at the
+first step of a /v1/realtime?intent=transcription session of any client of a NativeServer.
+
+The rows go in at most a slot's share of the batch (n_tokens_alloc / n_parallel, the share patches/0033 gives a
+drafting slot) per step, without an output; the rest stays in inp_embd, which slot_audio_step() hands back
+without a new step, and the slot is sampled once its last row is in -- what it is sampled on is the same last row.
+A step's rows that fit go in as before.
+
+Guard: CApiLfm3AudioSmallBatch.ALiveTranscriptionOnABatchSmallerThanAStepsRowsGoesOn (a death-test child: the
+generated LFM3 pair with -b 8 transcribes two seconds of a tone over the attached server's realtime route and the
+model answers afterwards; the child ended at the assertion before).
+
+Drop-check on every bump: read the audio branch of handle_last_sampled_token() in
+tools/server/server-context.cpp -- once rows that do not fit the batch are fed over several steps (or the session
+is refused), drop the patch.
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -170,6 +170,7 @@
+     std::vector<token> tokens;
+     int32_t n_tokens_alloc = 0;
+     int32_t n_embd = 0;
++    int32_t n_parallel = 1; // [jllama] the slots that share the batch, for a slot's share of it
+ 
+     // track if given slot can be batched with slots already in the batch
+     server_slot * slot_batched = nullptr;
+@@ -642,6 +643,25 @@
+             if (!inp_embd.empty()) {
+                 const int32_t n_rows = (int32_t) inp_embd.size() / batch.n_embd;
+                 GGML_ASSERT((int32_t) inp_embd.size() == n_rows * batch.n_embd);
++                // [jllama] the rows of an audio stream's step (twelve and the markers around them for LFM3's live
++                // transcription) go in at most a slot's share of the batch at a time, the rest at the next steps:
++                // a batch smaller than a step's rows failed handle_last_sampled_token()'s assertion and ended the
++                // process. The slot is sampled once its last row is in.
++                if (audio_stream) {
++                    const int32_t n_share = std::max(1, batch.n_tokens_alloc / batch.n_parallel);
++                    if (n_rows > n_share) {
++                        for (int32_t i = 0; i < n_share; i++) {
++                            const llama_pos p = prompt.tokens.pos_next();
++                            const llama_pos pos[GGML_MROPE_SECTIONS] = { p, p, p, 0 };
++                            add_ok &= batch.add_embd(id, inp_embd.data() + (size_t) i * batch.n_embd, pos, false, false);
++                            prompt.tokens.push_back(tok_track);
++                        }
++                        GGML_ASSERT(add_ok && "batch must be large enough to hold a slot's share of its audio rows");
++                        inp_embd.erase(inp_embd.begin(), inp_embd.begin() + (size_t) n_share * batch.n_embd);
++                        i_batch = -1;
++                        return;
++                    }
++                }
+                 i_batch = batch.size() + n_rows - 1;
+                 for (int32_t i = 0; i < n_rows; i++) {
+                     // text embeddings broadcast the same position across the M-RoPE sections
+@@ -1678,6 +1698,7 @@
+             const int32_t n_batch = llama_n_batch(ctx_tgt);
+             const int32_t n_embd  = llama_model_n_embd_inp(model_tgt);
+             batch.init(ctx_tgt, std::max(n_batch, params_base.n_parallel), n_embd);
++            batch.n_parallel = std::max(1, params_base.n_parallel);
+         }
+ 
+         // decision requests rarely repeat a state, the prompt cache is opt-in for decision models

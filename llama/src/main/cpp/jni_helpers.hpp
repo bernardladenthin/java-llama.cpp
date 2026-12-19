@@ -11,10 +11,10 @@
 //   Layer A — JNI handle management:
 //     get_jllama_context_impl, acquire_jllama_context_impl (the Java-handle side of the
 //     user-reference protocol whose JNI-free half is jllama_context.hpp),
-//     require_json_field_impl, jint_array_to_tokens_impl
+//     jint_array_to_tokens_impl
 //
 //   Layer B — JNI + server orchestration:
-//     utf8_to_jstring_impl, json_to_jstring_impl, results_to_jstring_impl,
+//     utf8_to_jstring_impl, json_to_jstring_impl,
 //     embedding_to_jfloat_array_impl, tokens_to_jint_array_impl
 //
 // Pure JSON transforms (no JNI, no llama state) live in json_helpers.hpp,
@@ -42,21 +42,10 @@
 // Layer A — JNI handle management
 // ===========================================================================
 
-// Guard: throw and return false if the model was loaded without embedding
-// support enabled. Used by every JNI entry point that produces embeddings.
-[[nodiscard]] inline bool require_embedding_support(JNIEnv *env, bool embedding_enabled, jclass error_class) {
-    if (embedding_enabled) {
-        return true;
-    }
-    env->ThrowNew(error_class,
-                  "Model was not loaded with embedding support (--embedding, ModelParameters#enableEmbedding())");
-    return false;
-}
-
 // ---------------------------------------------------------------------------
 // get_jllama_context_impl
 //
-// Like get_server_context_impl but returns the jllama_context wrapper itself.
+// The jllama_context wrapper a Java field holds, read without a user reference.
 // Used ONLY by the delete path and methods that need jctx directly.
 //
 // Intentionally does NOT throw on null: a zero handle means the model was
@@ -97,30 +86,6 @@ extern std::mutex g_ctx_mutex;
     auto *jctx = reinterpret_cast<jllama_context *>(handle); // NOLINT(*-no-int-to-ptr)
     jctx->users.fetch_add(1, std::memory_order_relaxed);
     return jctx;
-}
-
-// ---------------------------------------------------------------------------
-// require_json_field_impl
-//
-// Checks that `data` contains the given key.  Returns true if present.
-// On missing key: throws "<field> is required" via JNI and returns false.
-//
-// Templated on the JSON type so the upstream `json` alias binds directly.  Since llama.cpp
-// b10585 (upstream #27511) that alias is `common_json`, not `nlohmann::ordered_json`, and a
-// non-template `const nlohmann::json &` parameter would still COMPILE for it — silently, via
-// common_json::operator std::string() feeding nlohmann's string-constructible converting
-// constructor — turning the presence check into a `json::type_error 302` thrown out of the JNI
-// frame.  Keep this a template.
-// ---------------------------------------------------------------------------
-template <typename JsonT>
-[[nodiscard]] inline bool require_json_field_impl(JNIEnv *env, const JsonT &data, const char *field,
-                                                  jclass error_class) {
-    if (data.contains(field)) {
-        return true;
-    }
-    const std::string msg = std::string("\"") + field + "\" is required";
-    env->ThrowNew(error_class, msg.c_str());
-    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -270,24 +235,12 @@ template <typename Fn> auto jni_guard_impl(JNIEnv *env, jclass exception_class, 
 }
 
 // ---------------------------------------------------------------------------
-// results_to_jstring_impl
-//
-// Serialises a vector of task results to a jstring by delegating JSON
-// construction to results_to_json (json_helpers.hpp) and serialisation to
-// json_to_jstring_impl.
-// ---------------------------------------------------------------------------
-[[nodiscard]] inline jstring results_to_jstring_impl(JNIEnv *env, const std::vector<server_task_result_ptr> &results,
-                                                     jclass string_class, jmethodID string_init_bytes_charset,
-                                                     jobject charset_name) {
-    return json_to_jstring_impl(env, results_to_json(results), string_class, string_init_bytes_charset, charset_name);
-}
-
-// ---------------------------------------------------------------------------
 // vec_to_jarray_impl
 //
 // Generic helper: converts a C++ vector to a JNI primitive array.
 // Parameterized on JNI array/element types and the alloc/copy member fns.
-// On allocation failure: throws via JNI with oom_class and returns nullptr.
+// On allocation failure: returns nullptr with the JVM's OutOfMemoryError pending, or throws oom_class
+// when none is.
 // ---------------------------------------------------------------------------
 template <typename JArray, typename JElem, typename CppElem>
 [[nodiscard]] inline JArray vec_to_jarray_impl(JNIEnv *env, const std::vector<CppElem> &values, jclass oom_class,
@@ -296,7 +249,11 @@ template <typename JArray, typename JElem, typename CppElem>
     const jsize len = static_cast<jsize>(values.size());
     JArray arr = (env->*alloc)(len);
     if (arr == nullptr) {
-        env->ThrowNew(oom_class, oom_msg);
+        // a JVM that cannot allocate the array has its OutOfMemoryError pending already, and a ThrowNew
+        // over it is a JNI call with an exception pending (TODO J6)
+        if (!env->ExceptionCheck()) {
+            env->ThrowNew(oom_class, oom_msg);
+        }
         return nullptr;
     }
     (env->*copy)(arr, 0, len, reinterpret_cast<const JElem *>(values.data()));

@@ -76,10 +76,15 @@ struct finetune_config {
 // full training run).
 bool finetune(const finetune_config &cfg, std::string &err);
 
+// How finetune_json() ended: `refused` when the configuration itself is refused (it does not parse,
+// or training_config_refusal names a value), which the C API reports as JLLAMA_STATUS_INVALID_ARGUMENT
+// like the quantizer's target (TODO T7); `failed` for everything else.
+enum class finetune_outcome { done, refused, failed };
+
 // The same job from its JSON configuration (the `keys` above; LlamaTrainer's TrainingParameters
 // body): parses, then finetune(). A configuration that does not parse is reported as
 // "invalid training config: ...". What the C API (jllama_finetune) and the JNI shell call.
-bool finetune_json(const std::string &config_json, std::string &err);
+finetune_outcome finetune_json(const std::string &config_json, std::string &err);
 
 } // namespace jllama_train
 

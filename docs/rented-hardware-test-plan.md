@@ -65,72 +65,36 @@ These are not style preferences; each one comes from a run that went wrong.
 Ordered by what each one unblocks, not by cost. Every row ends with *what counts as an answer*, so a
 run cannot end in "looked fine".
 
-### 1. The GPU module jars on a real GPU
+### 1. The GPU module jars on a real GPU -- answered, one figure open
 
-**The question.** Modular natives (6.0.0) made each GPU backend its own module jar, loaded next to
-the platform's CPU library. CI places them on a GPU-less runner, where `ggml` skips them — so the
-*successful* path has never run. Does a `cuda13` or `vulkan` module jar actually register its device,
-offload layers and compute, next to the CPU library it was built beside?
+The five-run probe this item described (automatic selection, the GPU backend forced with full and with
+zero offload, a second GPU backend, the CPU library alone) ran on a Tesla T4: `cuda13` registered the
+device, offloaded 29/29 layers and gave 20.6x the CPU's prompt processing once the module carried
+native `sm_75` code. The published 6.0.0 `cuda13` and `vulkan` modules ran on an RTX 3070: registration,
+offload and the `device_id` dedup ([`benchmarks/gpu-module-jars.md`](benchmarks/gpu-module-jars.md),
+sections 1 and 3). Still open: the CUDA module's tg128 against the static build's 265.6 t/s on the same
+model, which shows whether `GGML_CUDA_GRAPHS` reached the modular build ([`../TODO.md`](../TODO.md),
+"Modular natives -- follow-ups", item 1).
 
-**How.** The cheapest NVIDIA instance class, a small CPU-only-capable model, a driver-equipped image
-so no toolkit install is needed. Five runs in one boot: automatic backend selection, the GPU backend
-forced with full offload, the same forced with zero offload, a second GPU backend forced, and the
-CPU library alone as the baseline. Log verbosity high enough that the device enumeration and the
-`offloaded N/N layers` line appear.
+### 2-5. Answered
 
-**An answer looks like:** the loader line names the module, `ggml` reports the device, the offload
-line shows all layers, and generation is materially faster than the CPU baseline. A module that
-silently falls back to the CPU is a *finding*, not a pass.
+Items 2 to 5 have been measured; the results are the record now.
 
-**Also re-measures:** whether the CUDA module still carries `GGML_CUDA_GRAPHS` — a build that lost
-that default once cost two thirds of its token generation, and only a GPU can see it.
-
-### 2. Kolibri-1 against the real 78B model
-
-**The question.** `patches/0016` adds an architecture upstream does not support, and it is verified
-only against tiny synthesized GGUFs. Two community conversions exist whose GGUFs are mutually
-incompatible, and the patch claims to load **both**.
-
-**How.** One high-RAM instance, both dialects in a single boot, each GGUF fetched from its repository
-on the instance. Take a middle quant rather than the smallest: the question is whether the German
-answer is *coherent*, and a heavily quantized 78B MoE would make that ambiguous. Print the
-architecture, expert-count and gating lines from the load, then the generated **text** of a raw
-completion and of a chat turn through the model's own template.
-
-**An answer looks like:** both dialects load, and the German answer is coherent. Fluent-looking
-nonsense is the specific failure to watch for — the router selects on `logits + expert_bias` but
-weights by the *unbiased* sigmoid, and getting that wrong produces text that reads well and is wrong.
-
-### 3. The throughput gain of the top CPU modules
-
-**The question.** The CPU-variant work proved the *lower* bound (the baseline `x64` module is ~10×
-slower at prompt processing than `haswell`). The gain upwards — `zen4` with BF16, `sapphirerapids`
-with AMX — is unmeasured, which is why the default build ships every level.
-
-**How.** One instance per microarchitecture (Granite Rapids, EPYC Genoa, and an older generation as
-the `haswell` reference), identical model, identical thread count, each staging its own module plus
-`haswell` for a same-machine comparison.
-
-**An answer looks like:** a table of pp512 and tg128 per module per machine. **Beware the result
-already in hand:** on Graviton 4, `ggml`'s own choice was 37 % *slower* at prompt processing than a
-module it rejected, so measure every module the CPU accepts, not only the selected one.
-
-### 4. The OpenVINO module, with no GPU at all
-
-**The question.** `openvino-linux-x86-64` is build-only; nothing has ever loaded it. OpenVINO has a
-CPU plugin, so this needs no GPU and no quota — the cheapest open item in the matrix.
-
-**An answer looks like:** the module registers a device and computes, or it fails with a reason worth
-recording.
-
-### 5. Extraction reuse on Windows
-
-**The question.** The extraction directory is keyed by build and module set and reused across JVM
-starts. A second start of the same build must copy nothing, a running JVM's locked libraries must
-survive another build's cleanup, and a start must not block on them. This is Windows-specific
-(file locking) and needs two JVMs.
-
-**An answer looks like:** no extraction lines on the second start, and both JVMs healthy.
+- **Kolibri-1 against the real 78B model, for the patch's implementation.** Both community GGUF
+  dialects ran on the CPU of a high-RAM instance while `patches/0016` was carried (`r7i.4xlarge`, 123 GB
+  used; [`benchmarks/ec2-harness.md`](benchmarks/ec2-harness.md)). Upstream supports the architecture
+  since b11709 and the patch was dropped at the b11760 bump; upstream's loader refuses the Hob-forge
+  dialect, and no real Kolibri-1 file has run through upstream's implementation here (README,
+  "Kolibri-1"). That run, on the CPU and with a partial GPU offload, is open in [`../TODO.md`](../TODO.md).
+- **The throughput gain of the top CPU modules.** Granite Rapids, EPYC Genoa and Graviton 4, every
+  module the CPU accepts: [`benchmarks/cpu-backend-modules.md`](benchmarks/cpu-backend-modules.md)
+  (`sapphirerapids` +148 % prompt processing over `haswell`, `zen4` +35 %).
+- **The OpenVINO module with no GPU.** It loads on a CPU-only host, takes over from the CPU modules and
+  is far slower, and it needs an OpenCL ICD loader the OpenVINO archive does not ship
+  ([`benchmarks/gpu-module-jars.md`](benchmarks/gpu-module-jars.md), section 2); it is opt-in since.
+- **Extraction reuse on Windows.** The reuse saves about 0.8 s per start, two JVMs of one build run at
+  once, and a running JVM's files survive another JVM's sweep
+  ([`benchmarks/native-loading.md`](benchmarks/native-loading.md)).
 
 ### 6. The full Java suite on a rented platform
 

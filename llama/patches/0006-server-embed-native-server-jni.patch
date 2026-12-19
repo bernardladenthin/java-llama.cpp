@@ -34,9 +34,11 @@ same server over an argv the embedding host has parsed already. NativeServer's e
 argv once, under its log lock, to refuse a bad argv at the start and to own the log file; a second
 parse inside llama_server() read every file option again, and one from a pipe (--api-key-file
 /dev/stdin) the second time empty -- the server then ran without its API key. llama_server_parsed()
-does not call common_init(): the host calls it before its parse, as llama_server() does, since
-2026-11-19 -- called after the parse it turned common_log's prefix and timestamps on again, so
---no-log-prefix / --no-log-timestamps had no effect (CApiLogFile.TheLogPrefixAndTimestampOptionsOfTheArgvTakeEffect).
+does not call common_init(): the host sets common_log's prefix and timestamps before its parse, as
+llama_server() does through common_init(), since 2026-11-19 -- called after the parse it turned them on
+again, so --no-log-prefix / --no-log-timestamps had no effect
+(CApiLogFile.TheLogPrefixAndTimestampOptionsOfTheArgvTakeEffect). java-llama.cpp's host does not call
+common_init() at all since 2026-12-07 (it set the Windows console's code pages for good, TODO WN3).
 
 Refreshed at b12637: #32398 serves /models/sse on a single-model server too, so
 server_run_instance's shutdown handler also stops the SSE clients (sse_stopping, a local declared
@@ -202,8 +204,8 @@ index 1d1774ab5..ccc38a382 100644
 +    signal(SIGPIPE, SIG_IGN);
 +#endif
 +
-+    // the host called common_init() before its parse (prepare_server_argv), as llama_server() does: here
-+    // it would turn on again the log prefix and timestamps the argv turned off
++    // the host set common_log's prefix and timestamps before its parse (prepare_server_argv), as llama_server()
++    // does through common_init(): common_init() here would turn on again what the argv turned off
 +    server_stream_session_manager_start();
 +
 +    SRV_INF("%s", "initializing ...\n");

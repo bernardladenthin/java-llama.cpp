@@ -52,8 +52,9 @@ class LlamaTrainerIntegrationTest {
                 .trainingText(corpus.toString())
                 .outputPath(output)
                 // Pin nCtx rather than inheriting the model's n_ctx_train. The trainer rounds it up to
-                // 256 (the context llama.cpp makes) and needs one window of n_ctx + 1 tokens and a
-                // stride of n_ctx / 2, 385 tokens; a shorter corpus is refused (a LlamaException)
+                // 256 (the context llama.cpp makes) and needs windows of n_ctx + 1 tokens, one every
+                // n_ctx / 2 tokens, as many as the validation split needs to leave one to train on: two
+                // under the default 0.05, 513 tokens; a shorter corpus is refused (a LlamaException)
                 // rather than aborting in common_opt_dataset_init as it once did. The corpus above
                 // tokenizes to well over that, so the test does not depend on the fixture's metadata.
                 .nCtx(128)

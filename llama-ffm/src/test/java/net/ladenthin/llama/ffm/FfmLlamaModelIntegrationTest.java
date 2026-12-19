@@ -20,6 +20,7 @@ import java.net.ServerSocket;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.ladenthin.llama.exception.InvalidRequestException;
@@ -69,6 +70,28 @@ class FfmLlamaModelIntegrationTest {
     @Test
     void theProgressCallbackWasReported() {
         assertThat(PROGRESS_CALLS.get(), greaterThan(0));
+    }
+
+    /** TODO AB8: the transcription binding reaches the engine, which refuses a model that hears nothing. */
+    @Test
+    void aTranscriptionOnAModelWithoutAudioInputIsRefusedAndAnEmptyClipIsTheCallersFault() {
+        byte[] wav = {'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E'};
+        LlamaException noAudio = assertThrows(LlamaException.class, () -> model.transcriptions(wav, null));
+        assertFalse(noAudio instanceof InvalidRequestException, noAudio.toString());
+        assertTrue(noAudio.getMessage().contains("does not support audio input"), noAudio.getMessage());
+        assertThrows(InvalidRequestException.class, () -> model.transcriptions(new byte[0], "{}"));
+        assertThrows(NullPointerException.class, () -> model.transcriptions(null, null));
+    }
+
+    /** TODO AB8: the streamed transcription's binding reaches the engine and is refused the same way. */
+    @Test
+    void aStreamedTranscriptionOnAModelWithoutAudioInputIsRefusedAndAnEmptyClipIsTheCallersFault() {
+        byte[] wav = {'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E'};
+        LlamaException noAudio = assertThrows(LlamaException.class, () -> model.transcriptionsStream(wav, null));
+        assertFalse(noAudio instanceof InvalidRequestException, noAudio.toString());
+        assertTrue(noAudio.getMessage().contains("does not support audio input"), noAudio.getMessage());
+        assertThrows(InvalidRequestException.class, () -> model.transcriptionsStream(new byte[0], "{}"));
+        assertThrows(NullPointerException.class, () -> model.transcriptionsStream(null, null));
     }
 
     @Test
@@ -229,6 +252,17 @@ class FfmLlamaModelIntegrationTest {
     }
 
     @Test
+    void aTokenizeRequestReadsParseSpecialAsUpstreamsRouteDoes() throws Exception {
+        // the draft model's BOS, a control token: one token parsed, text without parse_special (TODO AB13)
+        JsonNode parsed = JSON.readTree(model.tokenizeRequest("{\"content\":\"<s>\"}")).path("tokens");
+        assertEquals(1, parsed.size(), parsed.toString());
+        JsonNode plain =
+                JSON.readTree(model.tokenizeRequest("{\"content\":\"<s>\",\"parse_special\":false}")).path("tokens");
+        assertTrue(plain.size() > 1, plain.toString());
+        assertThrows(InvalidRequestException.class, () -> model.tokenizeRequest("{\"content\":7}"));
+    }
+
+    @Test
     void applyTemplateRendersAPrompt() {
         String prompt = model.applyTemplate("{\"messages\": [{\"role\": \"user\", \"content\": \"Hi\"}]}");
         assertTrue(prompt.contains("Hi"));
@@ -316,6 +350,18 @@ class FfmLlamaModelIntegrationTest {
             assertEquals(200, awaitHealth(port));
         }
         assertEquals("chat.completion", JSON.readTree(model.chatCompletions(CHAT_REQUEST)).path("object").asText());
+    }
+
+    @Test
+    void anAttachedServerOnPortZeroNamesTheAddressItListensOn() throws Exception {
+        // TODO N4: the port the system picked for --port 0 was known nowhere
+        try (FfmNativeServer server = FfmNativeServer.startAttached(model, "--host", "127.0.0.1", "--port", "0")) {
+            List<String> addresses = server.getListeningAddresses();
+            assertEquals(1, addresses.size(), addresses.toString());
+            assertTrue(addresses.get(0).startsWith("http://127.0.0.1:"), addresses.get(0));
+            int port = Integer.parseInt(addresses.get(0).substring("http://127.0.0.1:".length()));
+            assertEquals(200, awaitHealth(port));
+        }
     }
 
     @Test
@@ -440,6 +486,66 @@ class FfmLlamaModelIntegrationTest {
 
     @Test
     @org.junit.jupiter.api.Timeout(value = 2, unit = java.util.concurrent.TimeUnit.MINUTES)
+    void aCallAndAStreamCloseDuringACloseDoNotWaitForIt() throws Exception {
+        // While a close waits for a call in flight (an attached server holds one for its whole life), a new
+        // call queued for the read lock behind the waiting writer and blocked until the close ended -- for
+        // ever with an attached server -- instead of being refused; a stream's close blocked the same way
+        // (TODO F2). Both return at once now: the call is refused, the stream has nothing left to release.
+        FfmLlamaModel other = FfmLlamaModel.load(new ModelParameters()
+                .setModel(FfmTestSupport.modelPath().toString())
+                .setCtxSize(64)
+                .setGpuLayers(0)
+                .setThreads(1));
+        FfmTaskStream stream = other.completionsOaiStream("{\"prompt\": \"Hello\", \"n_predict\": 2}");
+        java.util.concurrent.CountDownLatch inCall = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        FfmLlamaModel.afterCheckForTesting = () -> {
+            if (Thread.currentThread().getName().equals("ffm-held-call")) {
+                inCall.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        try {
+            Thread caller = new Thread(() -> other.tokenize("Hello there", true), "ffm-held-call");
+            caller.start();
+            assertTrue(inCall.await(30, java.util.concurrent.TimeUnit.SECONDS), "the call did not start");
+            Thread closer = new Thread(other::close, "ffm-closer");
+            closer.start();
+            closer.join(500);
+            assertTrue(closer.isAlive(), "the close did not wait for the call in flight");
+            Throwable[] refused = new Throwable[1];
+            Thread late = new Thread(() -> {
+                try {
+                    other.tokenize("late", true);
+                } catch (Throwable e) {
+                    refused[0] = e;
+                }
+            }, "ffm-late-call");
+            late.start();
+            late.join(5_000);
+            assertFalse(late.isAlive(), "a call during the close waited for it");
+            assertTrue(refused[0] instanceof IllegalStateException, String.valueOf(refused[0]));
+            Thread streamCloser = new Thread(stream::close, "ffm-stream-closer");
+            streamCloser.start();
+            streamCloser.join(5_000);
+            assertFalse(streamCloser.isAlive(), "a stream's close during the model's close waited for it");
+            release.countDown();
+            caller.join(60_000);
+            closer.join(60_000);
+            assertFalse(closer.isAlive());
+        } finally {
+            FfmLlamaModel.afterCheckForTesting = null;
+            release.countDown();
+            other.close();
+        }
+    }
+
+    @Test
+    @org.junit.jupiter.api.Timeout(value = 2, unit = java.util.concurrent.TimeUnit.MINUTES)
     void aCloseInterruptsABlockingCompletionInsteadOfWaitingForItsEnd() throws Exception {
         // The lifecycle lock makes close() wait for the calls in flight; without an interrupt first it
         // waited for the whole generation, and for one that never ends (context shift, no token limit,
@@ -467,6 +573,29 @@ class FfmLlamaModelIntegrationTest {
         assertThat(java.util.concurrent.TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - start) < 30, is(true));
         assertTrue(failure[0] instanceof LlamaException, String.valueOf(failure[0]));
         assertThrows(IllegalStateException.class, other::meta);
+    }
+
+    @Test
+    void aQuantizationReportsUpToOneAndACallbackThatSaysNoKeepsTheOutput(@TempDir Path dir) throws IOException {
+        // jllama_quantize_watched: the report starts at 0 and ends at 1; a false cancels the run and
+        // keeps the output that was there
+        Path out = dir.resolve("q8_0.gguf");
+        java.util.List<Float> fractions = new java.util.ArrayList<>();
+        Jllama.quantize(FfmTestSupport.modelPath().toString(), out.toString(), 7, 0, true, null, fraction -> {
+            fractions.add(fraction);
+            return true;
+        });
+        assertEquals(0.0f, fractions.get(0), "the first report");
+        assertEquals(1.0f, fractions.get(fractions.size() - 1), "the last report");
+        assertThat(Files.size(out), greaterThan(0L));
+        byte[] old = "the file that was there".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        Files.write(out, old);
+        LlamaException stopped = assertThrows(
+                LlamaException.class,
+                () -> Jllama.quantize(
+                        FfmTestSupport.modelPath().toString(), out.toString(), 7, 0, true, null, fraction -> false));
+        assertTrue(stopped.getMessage().contains("cancelled"), stopped.getMessage());
+        assertArrayEquals(old, Files.readAllBytes(out));
     }
 
     private static int awaitHealth(int port) throws Exception {

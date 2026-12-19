@@ -5,6 +5,7 @@
 package net.ladenthin.llama.server;
 
 import java.io.IOException;
+import net.ladenthin.llama.callback.CancellationToken;
 
 /**
  * Receiver for the individual {@code chat.completion.chunk} JSON strings produced while a streaming
@@ -24,4 +25,17 @@ public interface ChunkSink {
      * @throws IOException if the chunk cannot be delivered (e.g. the client closed the connection)
      */
     void accept(String chunkJson) throws IOException;
+
+    /**
+     * The token the receiver cancels once it can take no more chunks: the client of a stream went away,
+     * which a server notices from a failed heartbeat while the generation has nothing to write yet (a
+     * request queued for a slot, a long prompt being evaluated). A backend that can end its generation
+     * from another thread ends it on a cancel, as {@link LlamaModelBackend} does; the default is a token
+     * nobody cancels.
+     *
+     * @return the token, the same one on every call of a receiver that cancels
+     */
+    default CancellationToken cancellation() {
+        return new CancellationToken();
+    }
 }

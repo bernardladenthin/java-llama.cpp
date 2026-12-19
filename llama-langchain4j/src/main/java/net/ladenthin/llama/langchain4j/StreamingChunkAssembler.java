@@ -10,9 +10,14 @@ import dev.langchain4j.agent.tool.ToolExecutionRequest;
 import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.model.chat.response.CompleteToolCall;
+import dev.langchain4j.model.chat.response.PartialResponse;
+import dev.langchain4j.model.chat.response.PartialResponseContext;
 import dev.langchain4j.model.chat.response.PartialThinking;
+import dev.langchain4j.model.chat.response.PartialThinkingContext;
 import dev.langchain4j.model.chat.response.PartialToolCall;
+import dev.langchain4j.model.chat.response.PartialToolCallContext;
 import dev.langchain4j.model.chat.response.StreamingChatResponseHandler;
+import dev.langchain4j.model.chat.response.StreamingHandle;
 import dev.langchain4j.model.output.TokenUsage;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -20,6 +25,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -107,7 +113,36 @@ final class StreamingChunkAssembler {
         }
     }
 
+    /**
+     * Thrown by {@link #accept(String)} once the handler cancelled the stream through its
+     * {@link StreamingHandle}: the chunk sink throws, which leaves the native stream (it cancels its
+     * task), and the adapter tells the handler nothing more.
+     */
+    static final class Cancelled extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        Cancelled() {
+            super("the stream was cancelled through its StreamingHandle", null, false, false);
+        }
+    }
+
+    /** The handle every partial event's context carries; cancel() ends the stream at the next chunk. */
+    private static final class Handle implements StreamingHandle {
+        private final AtomicBoolean cancelled = new AtomicBoolean();
+
+        @Override
+        public void cancel() {
+            cancelled.set(true);
+        }
+
+        @Override
+        public boolean isCancelled() {
+            return cancelled.get();
+        }
+    }
+
     private final StreamingChatResponseHandler handler;
+    private final Handle handle = new Handle();
     private final StringBuilder text = new StringBuilder();
     private final StringBuilder thinking = new StringBuilder();
     private final Map<Integer, PartialTool> toolsByIndex = new TreeMap<>();
@@ -152,18 +187,37 @@ final class StreamingChunkAssembler {
         JsonNode content = delta.path("content");
         if (content.isTextual() && !content.asText().isEmpty()) {
             text.append(content.asText());
-            callHandler(handler, () -> handler.onPartialResponse(content.asText()));
+            callHandler(
+                    handler,
+                    () -> handler.onPartialResponse(
+                            new PartialResponse(content.asText()), new PartialResponseContext(handle)));
+            stopIfCancelled();
         }
         JsonNode reasoning = delta.path("reasoning_content");
         if (reasoning.isTextual() && !reasoning.asText().isEmpty()) {
             thinking.append(reasoning.asText());
-            callHandler(handler, () -> handler.onPartialThinking(new PartialThinking(reasoning.asText())));
+            callHandler(
+                    handler,
+                    () -> handler.onPartialThinking(
+                            new PartialThinking(reasoning.asText()), new PartialThinkingContext(handle)));
+            stopIfCancelled();
         }
         JsonNode toolCalls = delta.path("tool_calls");
         if (toolCalls.isArray()) {
             for (JsonNode fragment : toolCalls) {
                 acceptToolCallFragment(fragment);
             }
+        }
+    }
+
+    /** Whether the handler cancelled the stream through the handle of an event's context. */
+    boolean isCancelled() {
+        return handle.isCancelled();
+    }
+
+    private void stopIfCancelled() {
+        if (handle.isCancelled()) {
+            throw new Cancelled();
         }
     }
 
@@ -217,7 +271,8 @@ final class StreamingChunkAssembler {
                 .name(tool.name)
                 .partialArguments(unreported)
                 .build();
-        callHandler(handler, () -> handler.onPartialToolCall(partial));
+        callHandler(handler, () -> handler.onPartialToolCall(partial, new PartialToolCallContext(handle)));
+        stopIfCancelled();
     }
 
     /**
@@ -236,6 +291,7 @@ final class StreamingChunkAssembler {
                 tool.completed = true;
                 CompleteToolCall call = new CompleteToolCall(entry.getKey(), tool.toRequest());
                 callHandler(handler, () -> handler.onCompleteToolCall(call));
+                stopIfCancelled();
             }
         }
     }
@@ -251,7 +307,8 @@ final class StreamingChunkAssembler {
      */
     ChatResponse complete() {
         AiMessage.Builder message = AiMessage.builder();
-        if (text.length() > 0) {
+        if (text.length() > 0 || toolsByIndex.isEmpty()) {
+            // an answer without text and without calls has the blocking adapter's "", one with calls only null
             message.text(text.toString());
         }
         if (thinking.length() > 0) {

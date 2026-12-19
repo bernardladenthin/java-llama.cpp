@@ -1,0 +1,75 @@
+server : a /models/sse stream can pause after every chunk, for tests
+
+A test seam for patches/0046: llama_server_models_sse_set_pause_for_testing(ms) makes every
+/models/sse stream sleep that long after each chunk before cpp-httplib writes it, so the stream asks
+for its next chunk late. The race 0046 fixes -- the HTTP server stopped before a stream asked for
+the last event of a failed download or load, and cpp-httplib asks a chunked stream only while the
+server runs -- then loses every time instead of now and then (measured on the macOS CI runner once,
+run 45073054816). 0, the default, pauses nowhere; nothing in the library sets it.
+
+Guard: it is the seam of CApiServer.ASingleModelServerWhoseModelFailsToLoadSaysSoOverModelsSseAndEnds
+and CApiServer.ASingleModelServerWhoseDownloadFailsSaysSoOverModelsSseAndEnds, which set 30 ms and
+fail every run with 0046's wait removed.
+
+Drop-check: goes with 0046.
+
+diff --git a/tools/server/server-models.cpp b/tools/server/server-models.cpp
+index 2f6a4a046..d7db8b62f 100644
+--- a/tools/server/server-models.cpp
++++ b/tools/server/server-models.cpp
+@@ -2021,6 +2021,23 @@ void server_models_sse::notify(const std::string & event, const std::string & mo
+     queue.broadcast(std::move(result));
+ }
+ 
++// [jllama] a pause after every chunk of a /models/sse stream, for tests: the stream asks for its next chunk
++// that much later, which makes the race of patches/0046 (the HTTP server stopped before a stream asked for
++// its last event) deterministic. 0, the default, pauses nowhere.
++static std::atomic<int> sse_chunk_pause_ms_for_testing{0};
++
++void llama_server_models_sse_set_pause_for_testing(int milliseconds) {
++    sse_chunk_pause_ms_for_testing.store(milliseconds);
++}
++
++static bool sse_chunk_paused_for_testing() {
++    const int pause = sse_chunk_pause_ms_for_testing.load();
++    if (pause > 0) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(pause));
++    }
++    return true;
++}
++
+ server_http_context::handler_t server_models_sse::make_handler(std::function<bool()> should_stop) {
+     return [this, should_stop = std::move(should_stop)](const server_http_req & req) {
+         auto res = std::make_unique<server_http_res>();
+@@ -2049,7 +2066,7 @@ server_http_context::handler_t server_models_sse::make_handler(std::function<boo
+             if (!pending.empty()) {
+                 output = std::move(pending);
+                 pending.clear();
+-                return true;
++                return sse_chunk_paused_for_testing();
+             }
+             auto result = sse_client->next([&]() {
+                 return should_stop() || req.should_stop();
+@@ -2058,7 +2075,7 @@ server_http_context::handler_t server_models_sse::make_handler(std::function<boo
+                 return false; // client disconnected or should_stop
+             }
+             output = "data: " + safe_json_to_str(result->to_json()) + "\n\n";
+-            return true; // listen for the next event
++            return sse_chunk_paused_for_testing(); // listen for the next event
+         };
+         return res;
+     };
+diff --git a/tools/server/server-models.h b/tools/server/server-models.h
+index ee43579f9..48a2e16b2 100644
+--- a/tools/server/server-models.h
++++ b/tools/server/server-models.h
+@@ -158,6 +158,9 @@ private:
+     void delete_partials(const std::vector<common_download_partial> & parts);
+ };
+ 
++// [jllama] a pause after every chunk of a /models/sse stream, for tests (0: none, the default)
++void llama_server_models_sse_set_pause_for_testing(int milliseconds);
++
+ // broadcasts model events to the clients of GET /models/sse, used by both router and single-model mode
+ struct server_models_sse {
+     // send the last event to each new client, for single-model mode where GET /models is unavailable while loading

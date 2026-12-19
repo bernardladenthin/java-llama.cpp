@@ -4,11 +4,15 @@
 
 package net.ladenthin.llama.langchain4j;
 
+import dev.langchain4j.model.chat.Capability;
 import dev.langchain4j.model.chat.StreamingChatModel;
 import dev.langchain4j.model.chat.request.ChatRequest;
+import dev.langchain4j.model.chat.response.ChatModelStreamingEvent;
 import dev.langchain4j.model.chat.response.ChatResponse;
 import dev.langchain4j.model.chat.response.StreamingChatResponseHandler;
 import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.Flow;
 import java.util.function.Consumer;
 import net.ladenthin.llama.LlamaModel;
 import net.ladenthin.llama.parameters.InferenceParameters;
@@ -66,6 +70,36 @@ public final class JllamaStreamingChatModel implements StreamingChatModel {
         this.stream = Objects.requireNonNull(stream, "stream");
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * <p>A JSON schema as the response format, which llama.cpp holds the answer to through a grammar:
+     * without it langchain4j's AiServices put the schema of a structured output into the prompt only.
+     *
+     * @return {@link Capability#RESPONSE_FORMAT_JSON_SCHEMA}
+     */
+    @Override
+    public Set<Capability> supportedCapabilities() {
+        return LangChain4jMapping.SUPPORTED_CAPABILITIES;
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>The {@code Flow.Publisher} form, which {@code chat(ChatRequest)} and langchain4j's
+     * {@code StreamingChatModelHelper.chatAsync} subscribe to: every subscriber starts a generation of its
+     * own on a daemon thread, gets the events as far as it requested them and stops the generation with a
+     * cancel.
+     *
+     * @param chatRequest the request
+     * @return a cold publisher of the request's events
+     */
+    @Override
+    public Flow.Publisher<ChatModelStreamingEvent> doChat(ChatRequest chatRequest) {
+        Objects.requireNonNull(chatRequest, "chatRequest");
+        return new ChatEventPublisher(handler -> doChat(chatRequest, handler));
+    }
+
     @Override
     public void doChat(ChatRequest chatRequest, StreamingChatResponseHandler handler) {
         StreamingChunkAssembler assembler = new StreamingChunkAssembler(handler);
@@ -74,8 +108,17 @@ public final class JllamaStreamingChatModel implements StreamingChatModel {
             stream.stream(LangChain4jMapping.toStreamingParameters(chatRequest), assembler::accept);
             // assembling the final response can fail on a broken stream too, which goes to onError
             response = assembler.complete();
+        } catch (StreamingChunkAssembler.Cancelled e) {
+            // the handler cancelled the stream through its StreamingHandle: no event after that
+            return;
         } catch (Exception e) {
-            StreamingChunkAssembler.reportError(handler, e);
+            if (!assembler.isCancelled()) {
+                StreamingChunkAssembler.reportError(handler, e);
+            }
+            return;
+        }
+        if (assembler.isCancelled()) {
+            // cancelled in the onCompleteToolCall the final assembly sent
             return;
         }
         // as langchain4j's own providers: an exception of the handler goes to its onError, not to the caller

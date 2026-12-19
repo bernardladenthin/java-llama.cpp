@@ -100,6 +100,10 @@ class JllamaToolCallingIntegrationTest {
     void streamedRequiredToolCallComesBackAsToolExecutionRequest() throws Exception {
         JllamaStreamingChatModel streaming = new JllamaStreamingChatModel(model);
         java.util.concurrent.CompletableFuture<ChatResponse> done = new java.util.concurrent.CompletableFuture<>();
+        java.util.List<dev.langchain4j.model.chat.response.PartialToolCall> partials =
+                java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        java.util.List<dev.langchain4j.model.chat.response.CompleteToolCall> completes =
+                java.util.Collections.synchronizedList(new java.util.ArrayList<>());
 
         streaming.chat(
                 ChatRequest.builder()
@@ -121,6 +125,17 @@ class JllamaToolCallingIntegrationTest {
                     public void onPartialResponse(String partialResponse) {}
 
                     @Override
+                    public void onPartialToolCall(dev.langchain4j.model.chat.response.PartialToolCall partialToolCall) {
+                        partials.add(partialToolCall);
+                    }
+
+                    @Override
+                    public void onCompleteToolCall(
+                            dev.langchain4j.model.chat.response.CompleteToolCall completeToolCall) {
+                        completes.add(completeToolCall);
+                    }
+
+                    @Override
                     public void onCompleteResponse(ChatResponse completeResponse) {
                         done.complete(completeResponse);
                     }
@@ -138,6 +153,18 @@ class JllamaToolCallingIntegrationTest {
         assertThat(request.name(), is("test"));
         assertThat(MAPPER.readTree(request.arguments()).has("success"), is(true));
         assertThat(response.finishReason(), is(FinishReason.TOOL_EXECUTION));
+        // the call arrived as events too (TODO K8): pieces of its arguments, then the whole call once
+        assertThat(partials.isEmpty(), is(false));
+        StringBuilder joined = new StringBuilder();
+        for (dev.langchain4j.model.chat.response.PartialToolCall partial : partials) {
+            assertThat(partial.index(), is(0));
+            assertThat(partial.name(), is("test"));
+            joined.append(partial.partialArguments());
+        }
+        assertThat(MAPPER.readTree(joined.toString()), is(MAPPER.readTree(request.arguments())));
+        assertThat(completes.size(), is(1));
+        assertThat(completes.get(0).index(), is(0));
+        assertThat(completes.get(0).toolExecutionRequest(), is(request));
     }
 
     @Test

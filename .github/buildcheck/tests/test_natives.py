@@ -442,6 +442,33 @@ class ConsumerTest(unittest.TestCase):
                           "set both to the same version"])
 
 
+class CudaArchitecturesTest(unittest.TestCase):
+    """The Linux and the Windows CUDA module are built for the same GPUs."""
+
+    LIST = "75-real;80-real;121-virtual"
+
+    def script(self, *values):
+        return "#!/bin/sh\n" + "".join(f'CUDA_ARCH_RELEASE="{v}"\n' for v in values) + 'ARGS="${CUDA_ARCH_RELEASE}"\n'
+
+    def workflow(self, *values):
+        return "".join(f'  .github\\build.bat -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="{v}" -DOS_NAME=Windows\n'
+                       for v in values)
+
+    def test_the_same_list_on_both_sides_passes(self):
+        self.assertEqual(natives.check_cuda_architectures(self.script(self.LIST), self.workflow(self.LIST)), [])
+
+    def test_a_list_extended_on_one_side_fails(self):
+        failures = natives.check_cuda_architectures(self.script(self.LIST + ";130-real"), self.workflow(self.LIST))
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("the CUDA architectures differ", failures[0])
+
+    def test_a_list_that_is_not_found_once_fails(self):
+        self.assertIn("exactly once", natives.check_cuda_architectures(self.script(), self.workflow(self.LIST))[0])
+        self.assertIn("exactly once", natives.check_cuda_architectures(self.script(self.LIST, self.LIST),
+                                                                       self.workflow(self.LIST))[0])
+        self.assertIn("exactly once", natives.check_cuda_architectures(self.script(self.LIST), self.workflow())[0])
+
+
 class RepositoryTest(unittest.TestCase):
     """The checks over this repository: what code-style runs, so a red here is a red there."""
 

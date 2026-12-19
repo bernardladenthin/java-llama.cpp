@@ -1,0 +1,145 @@
+common : the counts of a lookup cache saturate instead of wrapping
+
+The n-gram lookup cache of --spec-type ngram-cache counts how often a token followed an n-gram in an
+int32_t. When a model is freed, the counts of its run are added to those of the dynamic cache (-lcd)
+and the cache is saved; a cache whose counts were at INT32_MAX -- one used for long enough, or a file
+written that way -- wrapped to a negative sum, and common_ngram_cache_save() asserts that every count is
+positive (GGML_ASSERT(count > 0)): the process ended when the model was freed. The sum in
+common_ngram_cache_merge() and the increment in common_ngram_cache_update() saturate at INT32_MAX.
+
+The draft (try_draft) then multiplied such a count in int: count * 100 * static count, 100 * the largest
+count and the percentage times the sum overflow -- undefined behaviour, which UndefinedBehaviorSanitizer
+reported for a count of INT32_MAX ("2147483647 * 100 cannot be represented in type 'int'"); upstream
+reaches it without saturated counts too, a primary count of 1000 next to a static count of 30000 is past
+2^31 already, and the overload that drafts from the static cache alone at a static count of 30 million.
+Both overloads compute the counts and the sum in int64_t, and the one over the primary caches compares
+count * 100 * static count in 128 bits (two 64-bit halves): a saturated count next to a static count of
+43 million is past 2^63. At -O3 the wrapped products drafted another token than the most frequent one, or
+none.
+
+Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiNgramCache.ADynamicCacheWhoseCountsAreAtTheLimitIsSavedAgain
+(a death-test child: a run saves its cache, every count is set to INT32_MAX, the same run again frees
+the model and saves; an abort without the patch, every count positive with it), which also drafts with the
+saturated counts: UndefinedBehaviorSanitizer in test-cpp-linux-x86_64-asan aborts it without the try_draft
+hunk (measured); and CApiNgramCache.TheDraftTakesTheMostFrequentContinuationAtAnyCount (static counts of 30
+million and up through either overload, a saturated dynamic count next to static counts of 43 million and
+INT32_MAX: the most frequent continuation is drafted; red with the int static overload and the 64-bit
+product, measured).
+
+Drop-check on every bump: read common_ngram_cache_merge() and common_ngram_cache_update() in
+common/ngram-cache.cpp -- once neither can wrap a count and both try_draft overloads compare their counts
+without an overflow (the primary one's products need more than 64 bits), drop the patch and keep the tests.
+
+diff --git a/common/ngram-cache.cpp b/common/ngram-cache.cpp
+--- a/common/ngram-cache.cpp
++++ b/common/ngram-cache.cpp
+@@ -34,7 +34,8 @@
+                 common_ngram_cache_part::iterator token_count_it = part_it->second.find(token);
+                 if (token_count_it == part_it->second.end()) {
+                     part_it->second.emplace(token, 1);
+-                } else {
++                } else if (token_count_it->second < INT32_MAX) {
++                    // saturates: a wrapped count is negative, and the save asserts on it
+                     token_count_it->second++;
+                 }
+             }
+@@ -71,13 +72,14 @@
+     }
+     const common_ngram_cache_part & part_static = part_static_it->second;
+ 
+-    int max_count_static  = 0;
+-    int sum_count_static  = 0;
++    // [jllama] 64 bits: a hundred times a count, and the sum of the counts, overflow an int (30 million already)
++    int64_t max_count_static  = 0;
++    int64_t sum_count_static  = 0;
+     llama_token max_token = LLAMA_TOKEN_NULL;
+ 
+     for (std::pair<llama_token, int> token_count_static : part_static) {
+         const llama_token token = token_count_static.first;
+-        const int32_t count_static  = token_count_static.second;
++        const int64_t count_static  = token_count_static.second;
+ 
+         if (count_static > max_count_static) {
+             max_token        = token;
+@@ -89,12 +91,29 @@
+     if (sum_count_static < draft_min_sample_size_lax[LLAMA_NGRAM_STATIC-1]) {
+         return LLAMA_TOKEN_NULL;
+     }
+-    if (100*max_count_static < draft_min_percent_lax[LLAMA_NGRAM_STATIC-1]*sum_count_static) {
++    if (100*max_count_static < (int64_t) draft_min_percent_lax[LLAMA_NGRAM_STATIC-1]*sum_count_static) {
+         return LLAMA_TOKEN_NULL;
+     }
+     return max_token;
+ }
+ 
++// [jllama] whether a*b > c*d, exactly: a count (below 2^31) times a hundred times a static count (below 2^38) does
++// not fit in 64 bits, so the products are compared as 128-bit numbers of two halves each
++static void ngram_mul_wide(const uint64_t a, const uint64_t b, uint64_t & hi, uint64_t & lo) {
++    const uint64_t a_lo = a & 0xffffffffu, a_hi = a >> 32, b_lo = b & 0xffffffffu, b_hi = b >> 32;
++    const uint64_t p0 = a_lo*b_lo, p1 = a_lo*b_hi, p2 = a_hi*b_lo, p3 = a_hi*b_hi;
++    const uint64_t mid = (p0 >> 32) + (p1 & 0xffffffffu) + (p2 & 0xffffffffu);
++    lo = (mid << 32) | (p0 & 0xffffffffu);
++    hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
++}
++
++static bool ngram_product_greater(const int64_t a, const int64_t b, const int64_t c, const int64_t d) {
++    uint64_t hi_ab, lo_ab, hi_cd, lo_cd;
++    ngram_mul_wide((uint64_t) a, (uint64_t) b, hi_ab, lo_ab);
++    ngram_mul_wide((uint64_t) c, (uint64_t) d, hi_cd, lo_cd);
++    return hi_ab != hi_cd ? hi_ab > hi_cd : lo_ab > lo_cd;
++}
++
+ // Try to draft a token from primary cache (context/dynamic), validate with static cache:
+ static llama_token try_draft(
+     common_ngram_cache & nc_primary, const std::vector<common_ngram> & ngrams_primary, const common_ngram_cache_part & part_static,
+@@ -111,9 +130,11 @@
+         }
+         const common_ngram_cache_part & part_primary = part_primary_it->second;
+ 
+-        int max_count_primary = 0;
+-        int max_count_static  = 0;
+-        int sum_count_primary = 0;
++        // [jllama] 64 bits: a hundred times a static count and the sum of the counts overflow an int long before a count
++        // does, and a count may be INT32_MAX (it saturates); their products are compared in 128 bits
++        int64_t max_count_primary = 0;
++        int64_t max_count_static  = 0;
++        int64_t sum_count_primary = 0;
+         llama_token max_token = LLAMA_TOKEN_NULL;
+ 
+         for (std::pair<llama_token, int> token_count_primary : part_primary) {
+@@ -121,10 +142,10 @@
+ 
+             common_ngram_cache_part::const_iterator token_count_static_it = part_static.find(token);
+ 
+-            const int32_t count_primary = token_count_primary.second;
+-            const int32_t count_static  = token_count_static_it != part_static.end() ? 100*token_count_static_it->second : 1;
++            const int64_t count_primary = token_count_primary.second;
++            const int64_t count_static  = token_count_static_it != part_static.end() ? 100*(int64_t) token_count_static_it->second : 1;
+ 
+-            if (count_primary*count_static > max_count_primary*max_count_static) {
++            if (ngram_product_greater(count_primary, count_static, max_count_primary, max_count_static)) {
+                 max_token         = token;
+                 max_count_primary = count_primary;
+                 max_count_static  = count_static;
+@@ -135,7 +156,7 @@
+         if (sum_count_primary < min_sample_size[i]) {
+             continue;
+         }
+-        if (100*max_count_primary < min_percent[i]*sum_count_primary) {
++        if (100*max_count_primary < (int64_t) min_percent[i]*sum_count_primary) {
+             continue;;
+         }
+         drafted_token = max_token;
+@@ -304,7 +325,11 @@
+                 continue;
+             }
+ 
+-            token_count_merged_it->second += count;
++            // saturates: counts loaded from a cache may be at the limit already, and a wrapped sum is
++            // negative, which the save asserts on (the process ended when the model was freed)
++            token_count_merged_it->second = token_count_merged_it->second > INT32_MAX - count
++                                                ? INT32_MAX
++                                                : token_count_merged_it->second + count;
+         }
+     }
+ }

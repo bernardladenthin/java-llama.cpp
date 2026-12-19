@@ -4,9 +4,12 @@
 
 package net.ladenthin.llama.callback;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.concurrent.atomic.AtomicInteger;
 import net.ladenthin.llama.ClaudeGenerated;
 import org.junit.jupiter.api.Test;
 
@@ -62,5 +65,63 @@ public class CancellationTokenTest {
         CancellationToken t = new CancellationToken();
         t.cancel();
         assertTrue(t.isCancelled());
+    }
+
+    @Test
+    public void anActionRunsOnTheCancellingThreadOnce() {
+        CancellationToken t = new CancellationToken();
+        AtomicInteger runs = new AtomicInteger();
+        CancellationToken.Registration r = t.onCancel(runs::incrementAndGet);
+        assertEquals(0, runs.get());
+        t.cancel();
+        t.cancel();
+        assertEquals(1, runs.get());
+        t.reset();
+        t.cancel();
+        assertEquals(1, runs.get(), "an action runs at most once");
+        r.close();
+    }
+
+    @Test
+    public void anActionRegisteredOnACancelledTokenRunsAtOnce() {
+        CancellationToken t = new CancellationToken();
+        t.cancel();
+        AtomicInteger runs = new AtomicInteger();
+        CancellationToken.Registration r = t.onCancel(runs::incrementAndGet);
+        assertEquals(1, runs.get());
+        t.cancel();
+        assertEquals(1, runs.get());
+        r.close();
+    }
+
+    @Test
+    public void aClosedRegistrationDoesNotRun() {
+        CancellationToken t = new CancellationToken();
+        AtomicInteger runs = new AtomicInteger();
+        CancellationToken.Registration r = t.onCancel(runs::incrementAndGet);
+        r.close();
+        r.close();
+        t.cancel();
+        assertEquals(0, runs.get());
+        assertTrue(t.isCancelled());
+    }
+
+    @Test
+    public void anExceptionOfAnActionReachesTheCanceller() {
+        CancellationToken t = new CancellationToken();
+        CancellationToken.Registration r = t.onCancel(() -> {
+            throw new IllegalStateException("action");
+        });
+        assertThrows(IllegalStateException.class, t::cancel);
+        assertTrue(t.isCancelled(), "the flag is set before the actions run");
+        r.close();
+    }
+
+    @Test
+    public void toStringShowsTheFlagOnly() {
+        CancellationToken t = new CancellationToken();
+        CancellationToken.Registration r = t.onCancel(() -> {});
+        assertEquals("CancellationToken(cancelled=false)", t.toString());
+        r.close();
     }
 }

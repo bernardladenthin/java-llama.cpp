@@ -15,9 +15,13 @@ ignored sources, its type and in-place assertions), which of them get one from t
 as parameters, and whether ggml_compute_backward has a case for each of those, in its order. The first
 node it would fail on stops the epoch before its first batch, with "cannot train this model: ggml has
 no backward pass for <op> (tensor '<name>')" in the log and in llama_opt_error(), a new function of
-llama.h, since llama_opt_epoch has no return value. The evaluation part of an epoch builds no backward
-graph and is not checked; the shape assertions of the supported cases are not mirrored, except
-MUL_MAT's broadcast over the fourth dimension.
+llama.h, since llama_opt_epoch has no return value. An evaluation step is checked too: ggml_opt_alloc
+builds the backward graph of a training context for it as well, and an epoch that only evaluates
+(llama_opt_epoch with idata_split 0) ended the process before (TODO Tp3,
+CApiTrainer.AnEvaluationOnlyEpochOfAModelWithoutABackwardPassIsRefusedByTheOp). The shape assertions of
+the supported cases are not mirrored, except MUL_MAT's broadcast over the fourth dimension and
+GET_ROWS of a tensor with more than two dimensions (ggml_get_rows_back asserts matrices; TODO Tp4,
+CApiTrainer.AGetRowsOfATensorOfThreeDimensionsIsRefused).
 
 A MUL_MAT that carries a weight or activation scale (src[2] / src[3], b12818 #28898, where the scale of a
 "<matrix>.scale" tensor moved into the matmul) is refused too: ggml_compute_backward differentiates
@@ -36,7 +40,7 @@ ggml_compute_backward at configure time: an op upstream gives a backward pass (b
 b12768 TANH's, b12832 CONCAT's) would otherwise be refused here although ggml could train it.
 
 The guards are in src/test/cpp/test_c_api.cpp:
-CApiTrainer.AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAndTheProcessGoesOn (eight
+CApiTrainer.AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAndTheProcessGoesOn (ten
 architectures refused by their op, then a llama model trains; an abort of the test process without the
 check), CApiTrainer.TheGeneratorsArchitecturesGgmlCanDifferentiateStillTrain (Domyn Edge, HY-V3 and
 Qwen3-VL's text model) and CApiTrainer.AModelWithWeightScalesIsRefusedBecauseTheBackwardPassIgnoresThem
@@ -50,6 +54,8 @@ llama_opt_epoch reports), drop the patch and read upstream's way of reporting it
 The scale half on its own: once the MUL_MAT case of ggml_compute_backward multiplies by src[2] / src[3],
 drop the scale check and let the test train the scaled model.
 
+0050 applies after it and sets the opt_error this patch adds.
+
 diff --git a/include/llama.h b/include/llama.h
 --- a/include/llama.h
 +++ b/include/llama.h
@@ -57,9 +63,9 @@ diff --git a/include/llama.h b/include/llama.h
              ggml_opt_epoch_callback   callback_train,
              ggml_opt_epoch_callback   callback_eval);
  
-+    // jllama: why the last llama_opt_epoch trained nothing, or NULL. Set when the model's graph needs a
-+    // gradient ggml cannot compute (an op without a backward pass, such as MUL_MAT_ID or SSM_SCAN); the
-+    // epoch then stops before its first batch instead of ending the process in ggml_build_backward_expand.
++    // jllama: why the last llama_opt_epoch stopped, or NULL: a gradient ggml cannot compute (an op without a backward pass,
++    // such as MUL_MAT_ID or SSM_SCAN; before its first batch), and with patches/0050 a training step or optimizer state that
++    // does not fit in memory and a model without a KV cache -- each instead of ending the process.
 +    LLAMA_API const char * llama_opt_error(const struct llama_context * lctx);
 +
  #ifdef __cplusplus
@@ -105,7 +111,7 @@ diff --git a/src/llama-context.cpp b/src/llama-context.cpp
  
  //
  // llama_context
-@@ -4259,6 +4260,210 @@
+@@ -4259,6 +4260,212 @@
      }
  }
  
@@ -289,6 +295,8 @@ diff --git a/src/llama-context.cpp b/src/llama-context.cpp
 +            }
 +            const bool asserted = (node->op == GGML_OP_SOFT_MAX && j == 1) || (node->op == GGML_OP_ROPE && j == 2) ||
 +                                  (node->op == GGML_OP_CROSS_ENTROPY_LOSS && j == 1) ||
++                                  (node->op == GGML_OP_GET_ROWS && j == 0 &&
++                                   (!ggml_is_matrix(node) || !ggml_is_vector(node->src[1]) || !ggml_is_matrix(src))) ||
 +                                  (node->op == GGML_OP_GLU && j == 0 && node->src[1] == nullptr) ||
 +                                  (node->op == GGML_OP_MUL_MAT && j == 0 &&
 +                                   (src->ne[2] != node->src[1]->ne[2] || src->ne[3] != node->src[1]->ne[3]) &&
@@ -316,12 +324,14 @@ diff --git a/src/llama-context.cpp b/src/llama-context.cpp
  void llama_context::opt_epoch_iter(
          ggml_opt_dataset_t               dataset,
          ggml_opt_result_t                result,
-@@ -4336,6 +4541,16 @@
+@@ -4336,6 +4541,18 @@
  
              auto * gf = model.build_graph(gparams);
  
-+            if (train) {
-+                // jllama: refuse a graph the backward pass cannot be built for, before ggml aborts on it
++            {
++                // jllama: refuse a graph the backward pass cannot be built for, before ggml aborts on it -- also
++                // before an evaluation step: ggml_opt_alloc builds the graph up to the context's build type,
++                // the optimizer, whatever the step is for (TODO Tp3)
 +                std::string reason;
 +                if (llama_opt_find_unsupported_backward(gf, res->get_logits(), reason) != nullptr) {
 +                    opt_error = "cannot train this model: " + reason;

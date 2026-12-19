@@ -31,25 +31,64 @@ leaf makes the allocator reserve again (one buffer) or report false, on which
 ggml_backend_sched reserves the graph itself. With it, greedy infill on the --embedding model
 returns the same tokens as on the model without, run after run.
 
+The leafs are checked by identity as well as by size (since 2026-12-06): two leafs of the same size that
+swap places passed the size check, and each took the slot planned for the other -- with the other's
+lifetime, so a leaf could share its memory with a node computed in a dead leaf's place before the leaf was
+read. The slot records the name of the leaf it was planned for (ggml names an unnamed leaf leaf_<n> when it
+first builds a graph with it), or the tensor itself without a name; a leaf the allocator places that is not
+the one its slot was planned for reserves the graph again.
+
 The guard is src/test/cpp/test_gallocr_leafs.cpp: two graphs with the same nodes in the same order
-and only the leafs moved (it dies with SIGSEGV without this patch), reserve with one, allocate the other.
+and only the leafs moved (it dies with SIGSEGV without this patch), reserve with one, allocate the other;
+and two inputs of the same size that swap places, where n1 = neg(a) is computed in a's place and b is read
+after it (6 instead of -24 with the size check alone).
 
 Drop-check on every bump: read ggml_gallocr_needs_realloc() in ggml/src/ggml-alloc.c at the new
 tag -- once it walks graph->leafs itself, drop this patch rather than refreshing it.
 
 diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
-index b0c067b49..35e4d2573 100644
 --- a/ggml/src/ggml-alloc.c
 +++ b/ggml/src/ggml-alloc.c
-@@ -1021,6 +1021,20 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
+@@ -470,6 +470,9 @@
+ 
+ struct leaf_alloc {
+     struct tensor_alloc leaf;
++    // which leaf the slot was planned for: its name, or the tensor itself when it has none
++    char name[GGML_MAX_NAME];
++    const struct ggml_tensor * tensor;
+ };
+ 
+ struct node_alloc {
+@@ -888,6 +891,8 @@
+     for (int i = 0; i < graph->n_leafs; i++) {
+         struct ggml_tensor * leaf = graph->leafs[i];
+         struct hash_node * hn = ggml_gallocr_hash_get(galloc, leaf);
++        memcpy(galloc->leaf_allocs[i].name, leaf->name, GGML_MAX_NAME);
++        galloc->leaf_allocs[i].tensor = leaf;
+         if (leaf->view_src || leaf->data) {
+             galloc->leaf_allocs[i].leaf.buffer_id = -1;
+             galloc->leaf_allocs[i].leaf.addr = GGML_BUFFER_ADDRESS_INVALID;
+@@ -1019,6 +1024,32 @@
          return true;
      }
  
 +    // the leafs are allocated by position too, so a graph whose leafs come in another order -- the same
-+    // count, e.g. outputs expanded in a different order -- must not reuse the previous assignments
++    // count, e.g. outputs expanded in a different order -- must not reuse the previous assignments: a
++    // leaf the allocator places must be the leaf its slot was planned for (two leafs of the same size
++    // that swap places pass the size check, and each takes the other's lifetime)
 +    for (int i = 0; i < graph->n_leafs; i++) {
 +        struct ggml_tensor * leaf = graph->leafs[i];
 +        struct leaf_alloc * leaf_alloc = &galloc->leaf_allocs[i];
++
++        if (!leaf->data && !leaf->view_src) {
++            const bool named = leaf->name[0] != '\0' || leaf_alloc->name[0] != '\0';
++            if (named ? strncmp(leaf->name, leaf_alloc->name, GGML_MAX_NAME) != 0 : leaf != leaf_alloc->tensor) {
++#ifndef NDEBUG
++                GGML_LOG_DEBUG("%s: leaf %s was planned for another leaf\n", __func__, leaf->name);
++#endif
++                return true;
++            }
++        }
 +
 +        if (!ggml_gallocr_node_needs_realloc(galloc, leaf, &leaf_alloc->leaf)) {
 +#ifndef NDEBUG

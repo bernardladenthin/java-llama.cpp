@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
 import org.junit.jupiter.api.Test;
 
@@ -836,5 +837,29 @@ public class AnthropicApiSupportTest {
                 is(read("[{\"role\":\"user\",\"content\":\"hi\"},"
                         + "{\"role\":\"assistant\",\"content\":\"\"},"
                         + "{\"role\":\"user\",\"content\":\"again\"}]")));
+    }
+
+    /**
+     * A tool with {@code defer_loading} keeps it, next to {@code type} as upstream's
+     * convert_anthropic_to_oai writes it, and a {@code tool_reference} block of a tool result becomes a
+     * {@code tool_reference} part naming the tool (b11940; TODO O5: both were dropped, so a deferred tool
+     * was offered as a normal one and the tool search's answer was lost).
+     */
+    @Test
+    void deferredToolsAndToolReferencesAreKept() throws IOException {
+        ObjectNode openAi = AnthropicApiSupport.toOpenAiChatRequest(read("{\"max_tokens\":16,"
+                + "\"tools\":[{\"name\":\"search\",\"input_schema\":{\"type\":\"object\"}},"
+                + "{\"name\":\"weather\",\"input_schema\":{\"type\":\"object\"},\"defer_loading\":true}],"
+                + "\"messages\":[{\"role\":\"user\",\"content\":\"find a tool\"},"
+                + "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"search\","
+                + "\"input\":{}}]},"
+                + "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\","
+                + "\"content\":[{\"type\":\"tool_reference\",\"tool_name\":\"weather\"}]}]}]}"));
+        assertThat(openAi.path("tools").path(0).has("defer_loading"), is(false));
+        assertThat(openAi.path("tools").path(1).path("defer_loading").asBoolean(false), is(true));
+        JsonNode toolMessage = openAi.path("messages").path(2);
+        assertThat(toolMessage.path("role").asText(), is("tool"));
+        assertThat(toolMessage.path("content").path(0).path("type").asText(), is("tool_reference"));
+        assertThat(toolMessage.path("content").path(0).path("name").asText(), is("weather"));
     }
 }

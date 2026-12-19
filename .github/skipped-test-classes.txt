@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: 2026 Bernard Ladenthin <bernard.ladenthin@gmail.com>
+#
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# Test classes of the llama module that a Java test job may skip whole -- every test of the class
+# skipped by an assumption -- with the runner OSes where that is expected and why. Any other class
+# skipped whole fails the job (verify-test-counts.sh, check 4): a missing model or library skips a
+# class as quietly as a platform condition does. Measured on run 47684446701 (2026-12-06), whose six
+# Java test jobs skipped exactly these.
+#
+# Format: <class> <OSes: Linux, macOS, Windows joined by '|', or '*'> <reason>
+net.ladenthin.llama.TtsPipelineIntegrationTest * needs a speech pair outside CI's model set (Drama-3 is 14.6 GB): -Dnet.ladenthin.llama.tts.pipeline.model / .mmproj
+net.ladenthin.llama.DecimalCommaLocaleIntegrationTest macOS|Windows only the Linux job installs the de_DE.UTF-8 locale it starts a JVM under
+net.ladenthin.llama.server.RouterModeIntegrationTest macOS|Windows the router's worker relaunch (a JVM per worker) is tested on Linux only
+net.ladenthin.llama.server.RouterModeMemoryMarginIntegrationTest macOS|Windows the router's worker relaunch (a JVM per worker) is tested on Linux only
+net.ladenthin.llama.loader.CpuModuleIsolationTest macOS|Windows needs the modular CPU natives: the macOS build is static, and so is the Windows MSVC job's
+net.ladenthin.llama.loader.NativesWithoutApiVersionTest Windows builds its stand-in libjllama with cc, which the Windows runners do not offer; the loader path it pins is the same on every OS

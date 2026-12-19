@@ -321,22 +321,21 @@ public class ErrorHandlingTest {
 
     @Test
     public void testConfigureParallelInferenceInvalidNThreads() {
-        try {
-            boolean result = model.configureParallelInference("{\"n_threads\":-1}");
-            fail("Expected exception for invalid n_threads");
-        } catch (LlamaException e) {
-            assertTrue(e.getMessage().contains("n_threads"), "Error should mention n_threads");
-        }
+        LlamaException e =
+                assertThrows(LlamaException.class, () -> model.configureParallelInference("{\"n_threads\":-1}"));
+        // the key itself, not n_threads_batch, which also contains "n_threads"
+        assertTrue(
+                e.getMessage().contains("n_threads must be a positive integer"),
+                "Error should name n_threads but was: " + e.getMessage());
     }
 
     @Test
     public void testConfigureParallelInferenceInvalidNThreadsBatch() {
-        try {
-            boolean result = model.configureParallelInference("{\"n_threads_batch\":-1}");
-            fail("Expected exception for invalid n_threads_batch");
-        } catch (LlamaException e) {
-            assertTrue(e.getMessage().contains("n_threads_batch"), "Error should mention n_threads_batch");
-        }
+        LlamaException e =
+                assertThrows(LlamaException.class, () -> model.configureParallelInference("{\"n_threads_batch\":-1}"));
+        assertTrue(
+                e.getMessage().contains("n_threads_batch must be a positive integer"),
+                "Error should name n_threads_batch but was: " + e.getMessage());
     }
 
     @Test

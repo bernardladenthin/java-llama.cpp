@@ -1,0 +1,113 @@
+ggml-rpc : a cached tensor is read by its hash and its UTF-8 path
+
+An RPC server with a tensor cache (rpc-server -c, jllama_rpc_server_serve's cache_dir, RpcServer's
+cacheDir) saves every weight above 10 MB a client sends into a file named by the tensor's FNV hash, and a
+later SET_TENSOR_HASH of that hash sets the tensor from the file. Three things were wrong with it:
+
+- the file's contents were not checked against the hash: a file a full disk or a stop cut short set the
+  first part of the tensor, left the rest as the buffer held it, and told the client the tensor was set --
+  the model then answered with weights that were not its own;
+- the file was written in place without checking the write, which is how such a file came about;
+- the path was built from the narrow cache_dir, which Windows reads in the active code page, while the C API
+  and the rpc-server's argv give UTF-8: a directory outside ASCII cached nothing, and a name that does not
+  convert could throw out of the server (TODO W1).
+
+A file whose contents are not its hash is a miss now (the client sends the data) and is removed; a tensor is
+written to a .part file of its own and renamed once the write succeeded; and both paths are built with
+std::filesystem::u8path(), the identity outside Windows.
+
+The guard is CApiRpc.ACachedTensorWhoseFileWasCutIsSentAgain in src/test/cpp/test_c_api.cpp: a model with
+three feed-forward matrices above 10 MB is loaded over RPC into a cache under a directory outside ASCII, the
+cached load answers as the first, and after every cache file was cut in half the next load still answers
+the same (it answered other probabilities without the patch).
+
+Drop-check on every bump: read rpc_server::get_cached_file() and the cache branch of rpc_server::set_tensor()
+in ggml/src/ggml-rpc/ggml-rpc.cpp -- once the file is checked against its hash and written whole, and the
+path is built from UTF-8, drop the patch.
+
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -375,6 +375,13 @@
+     return hash;
+ }
+ 
++// A file of the tensor cache. cache_dir is UTF-8, as the C API and the rpc-server's argv give it: a narrow
++// path is read in the active code page on Windows, where a directory outside ASCII was not found or ended the
++// server (jllama patch 0077, TODO W1).
++static fs::path rpc_cache_file(const char * cache_dir, const std::string & name) {
++    return fs::u8path(cache_dir) / fs::u8path(name);
++}
++
+ // full layout of the op and its sources, without ids, addresses, names and buffers
+ // used as the cache key for both supports_op and get_alloc_size
+ static uint64_t op_layout_key(const ggml_tensor * op) {
+@@ -2062,11 +2069,28 @@
+         uint64_t hash = fnv_hash(data.data(), size);
+         char hash_str[17];
+         snprintf(hash_str, sizeof(hash_str), "%016" PRIx64, hash);
+-        // save to cache_dir/hash_str
+-        fs::path cache_file = fs::path(cache_dir) / hash_str;
+-        std::ofstream ofs(cache_file, std::ios::binary);
+-        ofs.write((const char *)data.data(), size);
+-        LOG_INFO("[%s] saved to '%s'\n", __func__, cache_file.string().c_str());
++        // save to cache_dir/hash_str, through a file of its own that is renamed once it is whole: a write a
++        // full disk or a stop cut short must not leave a file of the tensor's name (jllama patch 0077)
++        const fs::path cache_file = rpc_cache_file(cache_dir, hash_str);
++        const fs::path part_file = rpc_cache_file(cache_dir, std::string(hash_str) + ".part");
++        bool saved = false;
++        {
++            std::ofstream ofs(part_file, std::ios::binary | std::ios::trunc);
++            ofs.write((const char *)data.data(), size);
++            ofs.close();
++            saved = !ofs.fail();
++        }
++        std::error_code ec;
++        if (saved) {
++            fs::rename(part_file, cache_file, ec);
++            saved = !ec;
++        }
++        if (saved) {
++            LOG_INFO("[%s] saved to '%s'\n", __func__, cache_file.u8string().c_str());
++        } else {
++            fs::remove(part_file, ec);
++            LOG_WARN("[%s] could not save '%s' to the cache\n", __func__, cache_file.u8string().c_str());
++        }
+         ggml_backend_tensor_set(tensor, data.data(), offset, size);
+         return true;
+     }
+@@ -2119,17 +2143,30 @@
+     }
+     char hash_str[17];
+     snprintf(hash_str, sizeof(hash_str), "%016" PRIx64, hash);
+-    fs::path cache_file = fs::path(cache_dir) / hash_str;
++    const fs::path cache_file = rpc_cache_file(cache_dir, hash_str);
+     std::error_code ec;
+     if (!fs::exists(cache_file, ec)) {
+         return false;
+     }
+     std::ifstream ifs(cache_file, std::ios::binary);
+     ifs.seekg(0, std::ios::end);
+-    size_t size = ifs.tellg();
++    const std::streamoff end = ifs.tellg();
+     ifs.seekg(0, std::ios::beg);
+-    data.resize(size);
+-    ifs.read((char *)data.data(), size);
++    if (!ifs || end < 0) {
++        return false;
++    }
++    data.resize((size_t) end);
++    ifs.read((char *)data.data(), (std::streamsize) data.size());
++    // the name says which tensor the file holds, not that it holds all of it: a file cut short (or changed)
++    // set the first part of the tensor and left the rest as it was, while the client was told the tensor was
++    // set (jllama patch 0077); a file whose contents are not the hash is a miss, and goes
++    if (!ifs || fnv_hash(data.data(), data.size()) != hash) {
++        LOG_WARN("[%s] '%s' does not hold the tensor of its hash, removed\n", __func__, cache_file.u8string().c_str());
++        ifs.close();
++        fs::remove(cache_file, ec);
++        data.clear();
++        return false;
++    }
+     return true;
+ }
+ 
