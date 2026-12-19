@@ -717,6 +717,47 @@ TEST(RpcLoopback, TheDeviceAnswersSupportsOpAsTheServedDeviceDoes) {
     ggml_free(ctx);
 }
 
+// b13170 (#34302): the op params of a custom op are pointers of the client (a function and its user data, or the id
+// string of an internal op such as qwen4exp's ggml_internal_top_k_rows), which the server dereferenced in its
+// supports_op and its compute. The RPC device refuses every custom op without asking its server, so the scheduler
+// runs it on another backend; the CPU it serves takes the same op.
+TEST(RpcLoopback, TheDeviceRefusesACustomOpWhoseParamsAreClientPointers) {
+    loopback_server server;
+    ASSERT_TRUE(server.listening()) << "no free port found for the loopback RPC server";
+    ggml_backend_reg_t reg = ggml_backend_rpc_add_server(server.endpoint().c_str());
+    ASSERT_NE(reg, nullptr);
+    ASSERT_GE(ggml_backend_reg_dev_count(reg), 1u);
+    ggml_backend_dev_t rpc = ggml_backend_reg_dev_get(reg, 0);
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ASSERT_NE(cpu, nullptr);
+
+    ggml_init_params params = {ggml_tensor_overhead() * 16, nullptr, true};
+    ggml_context *ctx = ggml_init(params);
+    ggml_tensor *a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
+    ggml_tensor *b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
+    ggml_custom1_op_t neg1 = [](ggml_tensor *dst, const ggml_tensor *src, int, int, void *) {
+        for (int64_t i = 0; i < ggml_nelements(dst); ++i) {
+            static_cast<float *>(dst->data)[i] = -static_cast<const float *>(src->data)[i];
+        }
+    };
+    ggml_custom2_op_t add2 = [](ggml_tensor *dst, const ggml_tensor *x, const ggml_tensor *y, int, int, void *) {
+        for (int64_t i = 0; i < ggml_nelements(dst); ++i) {
+            static_cast<float *>(dst->data)[i] =
+                static_cast<const float *>(x->data)[i] + static_cast<const float *>(y->data)[i];
+        }
+    };
+    ggml_tensor *custom1 = ggml_map_custom1(ctx, a, neg1, GGML_N_TASKS_MAX, nullptr);
+    ggml_tensor *custom2 = ggml_map_custom2(ctx, a, b, add2, GGML_N_TASKS_MAX, nullptr);
+    ggml_tensor *plain = ggml_add(ctx, a, b);
+
+    ASSERT_TRUE(ggml_backend_dev_supports_op(cpu, custom1));
+    ASSERT_TRUE(ggml_backend_dev_supports_op(cpu, custom2));
+    EXPECT_FALSE(ggml_backend_dev_supports_op(rpc, custom1)) << "the RPC device claims a custom op";
+    EXPECT_FALSE(ggml_backend_dev_supports_op(rpc, custom2)) << "the RPC device claims a custom op";
+    EXPECT_TRUE(ggml_backend_dev_supports_op(rpc, plain)) << "the RPC device refuses an ordinary op too";
+    ggml_free(ctx);
+}
+
 namespace {
 
 // A device for the RPC server that runs on the CPU and whose buffer type reports for TOP_K the output plus
