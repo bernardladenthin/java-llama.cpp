@@ -631,6 +631,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13196** (from b13190, six upstream commits; pinned by commit, a number upstream has not tagged).
+  A chat template may write empty and trailing-comma tuple literals (b13194, #34382). The `bilge` pre-tokenizer
+  (b13192, #34408) keeps Turkish suffixes after an apostrophe whole. Chatterbox's projector no longer overwrites
+  the heap while it reads tensors back (b13196, #33812), LFM3's audio generation indexes its code tables per
+  codebook (b13191, #34349), and an LFM2 model computes logits in embeddings mode (b13193, #34407).
 - **llama.cpp b13190** (from b13186, four upstream commits; pinned by commit). A router's
   `POST /models/unload?wait=1` answers once the model's process has ended, so a load right after it does not meet
   `--models-max` (b13188, #34351). Cohere Transcribe 2.0 is supported (b13189, #34034).

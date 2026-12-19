@@ -377,6 +377,10 @@ Two checks outside the pipeline were red on this branch, none of them a required
   - **Cohere Transcribe 2.0** (b13189, #34034): a speech recognition pair (`cohere-asr-v2`, a llama model and an
     mtmd audio projector with a mel front end of its own); the generator writes neither, so nothing here hears
     through it. A transcription test would mirror `CApiQwen3Asr`.
+  - **LFM2 embedding models keep their logits** (b13193, #34407): an LFM2 GGUF with dense output modules is an
+    embedding model whose outputs are the projected rows, and one without them computes its logits in embeddings
+    mode too now. The generator writes no LFM2 model (only LFM3 and its lfm2 pre-tokenizer); a guard would be
+    `CApiBert`'s dense case over LFM2.
 - **From the b12849-b12874 bumps (2026-11-30)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **T5's dense KQ bias** (b12859, #33178, moved into the mask of the path without flash attention) is

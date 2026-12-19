@@ -2604,6 +2604,33 @@ TEST(CApiTemplate, AFloatIsWrittenAsPythonsStrWrites) {
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiTemplate, TupleLiteralsMayBeEmptyOrEndWithAComma) {
+    // Jinja of b13194 (#34382): (), (1,) and (1, 2,) are tuple literals, as in jinja2; until b13193 the parser refused
+    // each of them, so a chat template with one failed to load. The cases are upstream's own (tests/test-jinja.cpp).
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-jinja-tuples");
+    ASSERT_FALSE(path.empty());
+    const std::string tmpl = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}"
+                             "|{{ ()|string }}|{{ ()|length }}|{{ 'a' in () }}|{{ (1,)|string }}"
+                             "|{{ 'medium' in ('medium',) }}|{{ (1, 2,)|string }}";
+    const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
+                                           tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
+    std::vector<const char *> argv;
+    for (const auto &a : args) {
+        argv.push_back(a.c_str());
+    }
+    jllama_model *model = nullptr;
+    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    Owned rendered;
+    EXPECT_EQ(jllama_apply_template(model, R"({"messages":[{"role":"user","content":"x"}]})", &rendered.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(rendered.str(), "x|()|0|False|(1,)|True|(1, 2)");
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiTemplate, TheIntFilterParsesAStringAsJinja2Does) {
     // Jinja of b13133 (#33880): |int read a string with std::stoi, so a number beyond 32 bits was the default 0,
     // "1e3" was 1, "12abc" was 12 and "0o17" in base 0 was 0. It reads the whole string now, as jinja2 does: 64
@@ -24798,6 +24825,41 @@ TEST(CApiTokenizers, AQwen4VocabularyTakesAWholeWordItHasAsOneTokenWithoutMerges
     std::error_code ec;
     std::filesystem::remove(qwen4_path, ec);
     std::filesystem::remove(qwen35_path, ec);
+}
+
+TEST(CApiTokenizers, ABilgeVocabularyKeepsATurkishSuffixAfterAnApostropheWhole) {
+    // b13192 (#34408): the pre-tokenizer "bilge" is llama3's regex without the English contractions, so "'dan" of
+    // "Ankara'dan" is one pre-token, where llama3 splits off "'d"; until b13191 the vocabulary did not load. The
+    // merges below build "'dan", which only a pre-token that holds it can use.
+    const auto write_with_pre = [](const char *pre, const char *prefix) {
+        tiny_model_spec spec;
+        spec.prefix = prefix;
+        spec.pre_tokenizer = pre;
+        spec.extra_merges = {"' d", "'d a", "'da n"};
+        return write_tiny_llama_gguf(spec);
+    };
+    const std::string bilge_path = write_with_pre("bilge", "jllama-bpe-bilge");
+    const std::string llama3_path = write_with_pre("llama-bpe", "jllama-bpe-bilge-llama3");
+    jllama_model *bilge = load_tiny(bilge_path, {});
+    ASSERT_NE(bilge, nullptr) << jllama_last_error();
+    jllama_model *llama3 = load_tiny(llama3_path, {});
+    ASSERT_NE(llama3, nullptr) << jllama_last_error();
+
+    const auto pieces = [](jllama_model *model, const std::string &text) {
+        std::vector<std::string> out;
+        for (int id : token_ids(model, text)) {
+            out.push_back(detokenized(model, {id}));
+        }
+        return out;
+    };
+    EXPECT_EQ(pieces(bilge, "x'dan"), (std::vector<std::string>{"x", "'dan"}));
+    EXPECT_EQ(pieces(llama3, "x'dan"), (std::vector<std::string>{"x", "'d", "a", "n"}));
+    EXPECT_EQ(detokenized(bilge, token_ids(bilge, "Ankara'dan geldi")), "Ankara'dan geldi");
+    jllama_model_free(bilge);
+    jllama_model_free(llama3);
+    std::error_code ec;
+    std::filesystem::remove(bilge_path, ec);
+    std::filesystem::remove(llama3_path, ec);
 }
 
 TEST(CApiTokenizers, ARaonVocabularyGroupsDigitsFromTheRightAndComposesAccents) {
