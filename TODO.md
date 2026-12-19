@@ -308,6 +308,13 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13197-b13534 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
+  left to decide:
+  - **Nemotron 3.5 Decision** (b13205, #33620): the decision type `nvidia-nemotron-decision` reads the option logits
+    at the mask token of a bidirectional pass over a template upstream renders itself (`fill_task_nemotron`),
+    labels from the GGUF, an optional state-end token, at most 512 questions and no media. No generator writes
+    such a model; a test would extend the decision generator (`tiny_model_spec::decision()`) with the type, a mask
+    token, labels and non-causal attention, and check a distribution per question and the request refusals.
 - **From the b13085-b13197 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **RPC graph uids across two models on one endpoint** (b13095, #34054): `RpcLoopback.AGraphCachedBeforeABufferWasFreedIsSentAgain`

@@ -27526,6 +27526,53 @@ TEST(CApiServerRoutes, TheAttachedServerAnswersItsEmbeddingAndRerankRoutes) {
     std::filesystem::remove(reranker, ec);
 }
 
+TEST(CApiServerRoutes, ARerankerAnswersNoEmbeddingsOnAnyPath) {
+    // Rank pooling scores documents, it gives no embedding: upstream's /embeddings and /v1/embeddings refuse it
+    // since b13200 (#30068, they answered the scores as an embedding before), and so do jllama_embed and
+    // jllama_embeddings, as the caller's fault with upstream's message.
+    const std::string reranker = write_tiny_bert_gguf(true, 4 /* LLAMA_POOLING_TYPE_RANK */, "jllama-bert-no-embd");
+    ASSERT_FALSE(reranker.empty());
+    jllama_model *model = load_tiny(reranker, {"--reranking"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const std::string message = "Pooling type 'rank' does not produce embeddings";
+    float *values = nullptr;
+    size_t count = 0;
+    EXPECT_EQ(jllama_embed(model, "hello there", &values, &count), JLLAMA_STATUS_INVALID_REQUEST);
+    EXPECT_NE(std::string(jllama_last_error()).find(message), std::string::npos) << jllama_last_error();
+    EXPECT_EQ(values, nullptr);
+    for (const bool oai : {false, true}) {
+        Owned refused;
+        EXPECT_EQ(jllama_embeddings(model, R"({"input":"hello there"})", oai, &refused.s),
+                  JLLAMA_STATUS_INVALID_REQUEST)
+            << oai;
+        EXPECT_NE(std::string(jllama_last_error()).find(message), std::string::npos) << jllama_last_error();
+    }
+    {
+        AttachedServer attached(model);
+        httplib::Client client = attached.client();
+        for (const char *route : {"/v1/embeddings", "/embeddings"}) {
+            SCOPED_TRACE(route);
+            const auto answer = client.Post(route, json{{"input", "hello there"}}.dump(), "application/json");
+            ASSERT_TRUE(answer);
+            EXPECT_EQ(answer->status, 400) << answer->body;
+            EXPECT_NE(answer->body.find(message), std::string::npos) << answer->body;
+        }
+        // the rerank routes still answer
+        const auto ranked =
+            client.Post("/v1/rerank", json{{"query", "the capital"}, {"documents", json::array({"berlin"})}}.dump(),
+                        "application/json");
+        ASSERT_TRUE(ranked);
+        EXPECT_EQ(ranked->status, 200) << ranked->body;
+    }
+    Owned ranked;
+    const std::vector<const char *> documents = {"berlin"};
+    EXPECT_EQ(jllama_rerank(model, "the capital", 1, documents.data(), &ranked.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    jllama_model_free(model);
+    std::error_code ec;
+    std::filesystem::remove(reranker, ec);
+}
+
 TEST(CApiServerRoutes, TheOaiCompletionRefusesTheFieldsTheServerRouteIgnores) {
     // TODO CT3, kept on purpose: jllama_completions_oai parses with llama.cpp's oaicompat_completion_params_parse,
     // which refuses OpenAI's suffix, best_of other than 1 and echo true; llama-server's /v1/completions stopped

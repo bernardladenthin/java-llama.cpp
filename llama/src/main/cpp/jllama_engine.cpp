@@ -3274,6 +3274,10 @@ int embedding_normalisation(const jllama_context *jctx, const json &body) {
     return norm;
 }
 
+// upstream's message of b13200 (#30068), which its /embeddings route answers with 400
+static const char *const RANK_POOLING_HAS_NO_EMBEDDINGS =
+    "Pooling type 'rank' does not produce embeddings. Please use the /rerank endpoint instead";
+
 std::vector<float> embed(jllama_context *jctx, const std::string &prompt) {
     // refused before the wake: a model without the capability was woken (a whole load) only to refuse
     if (!jctx->params.embedding) {
@@ -3281,7 +3285,9 @@ std::vector<float> embed(jllama_context *jctx, const std::string &prompt) {
             "Model was not loaded with embedding support (--embedding, ModelParameters#enableEmbedding())");
     }
     // Idle sleep frees the model and invalidates the cached vocab; wake and re-sync first.
-    wake_server(jctx);
+    if (wake_and_get_meta(jctx).pooling_type == LLAMA_POOLING_TYPE_RANK) {
+        throw jllama_invalid_request(RANK_POOLING_HAS_NO_EMBEDDINGS);
+    }
     // no text of the input in the log: the default verbosity passes INFO lines to every log sink
     SRV_DBG("Calling embedding (%zu bytes)\n", prompt.size());
     llama_tokens tokens;
@@ -3328,6 +3334,11 @@ std::string embeddings(jllama_context *jctx, const std::string &body_text, bool 
     auto meta = wake_and_get_meta(jctx);
     if (res_type != TASK_RESPONSE_TYPE_NONE && meta.pooling_type == LLAMA_POOLING_TYPE_NONE) {
         throw jllama_invalid_request("Pooling type 'none' is not OAI compatible. Please use a different pooling type");
+    }
+    // as upstream's handle_embeddings_impl since b13200 (#30068): rank pooling gives a score per document,
+    // no embedding; this call answered the scores as one before
+    if (meta.pooling_type == LLAMA_POOLING_TYPE_RANK) {
+        throw jllama_invalid_request(RANK_POOLING_HAS_NO_EMBEDDINGS);
     }
     model_name = meta.model_name;
     const json body = parse_json_body(body_text);

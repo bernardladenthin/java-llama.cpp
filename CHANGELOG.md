@@ -631,6 +631,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13205** (from b13197, eight upstream commits; pinned by commit, a number upstream has not tagged).
+  A model with rank pooling gives no embedding: upstream's `/embeddings` routes refuse it (b13200, #30068), and so do
+  `LlamaModel.embed` / `jllama_embed` and `jllama_embeddings` now (`InvalidRequestException` /
+  `JLLAMA_STATUS_INVALID_REQUEST`), which answered the reranker's scores as an embedding. The decision type
+  `nvidia-nemotron-decision` (b13205, #33620) is supported.
 - **llama.cpp b13197** (from b13196, one upstream commit; pinned by commit, a number upstream has not tagged).
   The OpenVINO module jars build against OpenVINO 2026.5.1, as upstream's release does (b13197, #34374), with
   upstream's GPU and NPU improvements and an MXFP4 matmul pass.
