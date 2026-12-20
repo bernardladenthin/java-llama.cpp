@@ -108,10 +108,29 @@ inline constexpr int TTS_DEFAULT_THREADS = 4;
     case MTMD_GEN_AUDIO_TYPE_ZONOS3:
     case MTMD_GEN_AUDIO_TYPE_VOXCPM2:
     case MTMD_GEN_AUDIO_TYPE_DRAMA3:
+    case MTMD_GEN_AUDIO_TYPE_REVERB: // b13289 (#34638): the clip and its transcript are the prompt's reference
         return true;
     default:
         return false;
     }
+}
+
+// Whether a pipeline needs the transcript of a reference clip: Reverb-TTS (b13289) prefixes the generation
+// with the clip's frames and the tokens of its text, and set_input refuses a clip without one -- a refusal
+// the engine reported as a server error (1 from set_input), where the request lacks a field.
+[[nodiscard]] inline bool pipeline_needs_reference_transcript(mtmd_gen_audio_type type) {
+    return type == MTMD_GEN_AUDIO_TYPE_REVERB;
+}
+
+// The refusal for a reference clip without its transcript on a pipeline that needs one, or "".
+[[nodiscard]] inline std::string reference_transcript_refusal(mtmd_gen_audio_type type, bool has_reference_clip,
+                                                              const std::string &transcript) {
+    if (!has_reference_clip || !pipeline_needs_reference_transcript(type) ||
+        transcript.find_first_not_of(" \t\r\n") != std::string::npos) {
+        return std::string();
+    }
+    return "this TTS model clones a voice from a clip together with its transcript: give the speaker reference "
+           "text (speaker_ref_text)";
 }
 
 // Whether the loaded pair takes a speaker reference: llama.cpp's capability or a pipeline above,

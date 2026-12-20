@@ -345,6 +345,14 @@ Two checks outside the pipeline were red on this branch, none of them a required
     module's size with Shaderc linked in is not measured either.
   - **Phonon's other keys** (b13241, #34439): `clip.gen.audio.eos_threshold`, `clip.gen.audio.flow.time_rms_norm`
     and the bias of the latent-to-backbone linear are read for a Phonon pack; the test covers the frame rule only.
+  - **Reverb-TTS and clef-2 without generators** (b13289, #34638; b13276, #34533): Reverb's masked diffusion over 8
+    codebooks with a non-causal Qwen3 backbone (preset voices, cloning from a clip with its transcript, speed and
+    flow steps) and clef-2's decision head over a qwen4exp trunk are reached only through upstream's code. The
+    engine's rules for Reverb (clones, needs the transcript) are unit-tested in `test_tts_params.cpp`; a synthesis
+    test needs a Reverb generator.
+  - **BF16 matmul results** (b13272, #33024): the CPU can write a BF16 MUL_MAT / MUL_MAT_ID result, which the
+    repack buffer refuses -- should a llama graph set that compute type, MoE matmuls leave `patches/0022`'s batched
+    path for ggml's generic one, and `patches/0044`'s walk meets BF16 results whose backward pass is unverified.
 - **From the b13085-b13197 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **RPC graph uids across two models on one endpoint** (b13095, #34054): `RpcLoopback.AGraphCachedBeforeABufferWasFreedIsSentAgain`

@@ -631,6 +631,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13293** (from b13269, 24 upstream commits; pinned by commit, a number upstream has not tagged).
+  `QuantizationType.PTQ1_0`, a ternary type at groups of 128 (b13279, #29672). Reverb-TTS is supported (b13289,
+  #34638); it clones a voice from a clip together with the clip's transcript, and a reference clip without one is
+  refused as the caller's mistake. A chat template that rewrites a user's text with `split`, `join` or `tojson`
+  keeps it the user's (b13270, #33388), so `disableChatInputSpecial()` holds for it too.
 - **llama.cpp b13269** (from b13232, 37 upstream commits). A speculative draft built for another target (an
   EAGLE-3 or DFlash draft naming layers the target does not have, or of another width) now fails the model load
   naming the layer (b13234, #29286); `patches/0082`, which let the model run without such a draft, is dropped. The

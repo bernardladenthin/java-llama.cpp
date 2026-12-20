@@ -82,6 +82,8 @@ struct tts_engine {
     std::vector<std::string> voices;
     // mtmd_gen_audio_info::n_channels (b12459): 1 for every model but YuE2, which is stereo.
     int channels = 1;
+    // The pipeline of the projector (mtmd_gen_audio_info::type), read once at load.
+    mtmd_gen_audio_type type = MTMD_GEN_AUDIO_TYPE_NONE;
     // The model's chat templates: a "tts" one (LFM3-Audio, b11941) renders the prompt to speak.
     common_chat_templates_ptr templates;
     // Serializes engine_synthesize: it drives llama_decode (via mtmd_helper::gen_audio) on the
@@ -159,6 +161,7 @@ tts_engine *engine_init(const std::string &model_path, const std::string &mmproj
         return nullptr;
     }
     engine->channels = info.n_channels > 0 ? info.n_channels : 1;
+    engine->type = info.type;
     // The pipeline clones a voice and the projector has the encoder for the clip (tts_params.hpp).
     engine->speaker_reference = jllama_tts::pair_takes_speaker_reference(
         mtmd_helper_get_capabilities(engine->model, engine->mctx.get()).audio_gen_spk_ref, info.type,
@@ -230,6 +233,11 @@ bool synthesize(tts_engine *engine, const std::string &text, const synthesis_opt
     const std::string refusal = speaker_reference_refusal(engine->speaker_reference, speaker_reference_path);
     if (!refusal.empty()) {
         return refuse(refusal);
+    }
+    const std::string transcript =
+        reference_transcript_refusal(engine->type, !speaker_reference_path.empty(), options.speaker_reference_text);
+    if (!transcript.empty()) {
+        return refuse(transcript);
     }
 
     const float top_p = synthesis_top_p(options);

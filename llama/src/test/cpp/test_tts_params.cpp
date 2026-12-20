@@ -123,14 +123,29 @@ TEST(TtsSpeakerReference, APairWithoutAVoiceEncoderRefusesTheReferenceByName) {
 // Which pipelines clone a voice from a clip (read from mtmd-helper-gen.cpp at b12541): the six that
 // call encode_speaker on a reference, and none of the others. llama.cpp's audio_gen_spk_ref names
 // only Qwen3-TTS and Pocket TTS, so the rule must not depend on it for the other four.
-TEST(TtsSpeakerReference, TheSevenPipelinesThatEncodeAClipCloneAVoice) {
-    // Drama-3 since b12590 (#32586)
+TEST(TtsSpeakerReference, TheEightPipelinesThatEncodeAClipCloneAVoice) {
+    // Drama-3 since b12590 (#32586), Reverb-TTS since b13289 (#34638: its reverb_spkenc encodes the clip)
     for (const mtmd_gen_audio_type type :
          {MTMD_GEN_AUDIO_TYPE_QWEN3TTS, MTMD_GEN_AUDIO_TYPE_POCKETTTS, MTMD_GEN_AUDIO_TYPE_CHATTERBOX,
           MTMD_GEN_AUDIO_TYPE_FISH_S2, MTMD_GEN_AUDIO_TYPE_ZONOS3, MTMD_GEN_AUDIO_TYPE_VOXCPM2,
-          MTMD_GEN_AUDIO_TYPE_DRAMA3}) {
+          MTMD_GEN_AUDIO_TYPE_DRAMA3, MTMD_GEN_AUDIO_TYPE_REVERB}) {
         EXPECT_TRUE(jllama_tts::pipeline_clones_voice_from_clip(type)) << type;
         EXPECT_TRUE(jllama_tts::pair_takes_speaker_reference(false, type, true)) << type;
+    }
+}
+
+// Reverb-TTS (b13289) clones from a clip together with its transcript, and its set_input refuses a clip
+// without one -- reported as a server error; the engine refuses it first, as the caller's mistake.
+TEST(TtsSpeakerReference, ReverbNeedsTheTranscriptOfItsReferenceClip) {
+    EXPECT_FALSE(jllama_tts::reference_transcript_refusal(MTMD_GEN_AUDIO_TYPE_REVERB, true, "").empty());
+    EXPECT_FALSE(jllama_tts::reference_transcript_refusal(MTMD_GEN_AUDIO_TYPE_REVERB, true, " \n").empty());
+    EXPECT_TRUE(jllama_tts::reference_transcript_refusal(MTMD_GEN_AUDIO_TYPE_REVERB, true, "hello").empty());
+    // a predefined voice has its own transcript, and no reference needs none
+    EXPECT_TRUE(jllama_tts::reference_transcript_refusal(MTMD_GEN_AUDIO_TYPE_REVERB, false, "").empty());
+    // the other pipelines take the transcript as an option, if at all
+    for (const mtmd_gen_audio_type type :
+         {MTMD_GEN_AUDIO_TYPE_QWEN3TTS, MTMD_GEN_AUDIO_TYPE_FISH_S2, MTMD_GEN_AUDIO_TYPE_DRAMA3}) {
+        EXPECT_TRUE(jllama_tts::reference_transcript_refusal(type, true, "").empty()) << type;
     }
 }
 

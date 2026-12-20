@@ -34466,6 +34466,43 @@ TEST(CApiChatTokens, NoChatInputSpecialTokenizesTheUsersSpecialTokensAsText) {
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiChatTokens, TheUsersTextStaysTextThroughSplitJoinAndTojson) {
+    // Jinja of b13270 (#33388): a template that rewrites the user's text with split, rsplit, join or tojson
+    // keeps the text marked as input, so with --no-chat-input-special a control token the user typed is still
+    // its bytes (b13229). Before, these filters dropped the mark and "<think>" was one token again.
+    const std::string path =
+        write_tiny_llama_gguf("jllama-c-api-chat-input-marks", false, 4, {"<think>", "</think>", "<|im_start|>"});
+    ASSERT_FALSE(path.empty());
+    const json request = {{"messages", json::array({json{{"role", "user"}, {"content", "<think> x"}}})},
+                          {"temperature", 0},
+                          {"max_tokens", 1}};
+    for (const char *content :
+         {"m.content.split(' ') | join(' ')", "m.content.rsplit('zz') | join('zz')", "m.content | tojson"}) {
+        SCOPED_TRACE(content);
+        const std::string tmpl = std::string("{%- for m in messages -%}{{- '<|im_start|>' + m.role + ' ' -}}{{- ") +
+                                 content +
+                                 " -}}{%- endfor -%}{%- if add_generation_prompt -%}{{- '<|im_start|>a ' -}}{%- endif "
+                                 "-%}";
+        std::map<bool, int> counts;
+        for (const bool special : {true, false}) {
+            std::vector<std::string> args = {"--chat-template", tmpl};
+            if (!special) {
+                args.push_back("--no-chat-input-special");
+            }
+            jllama_model *model = load_tiny(path, args);
+            ASSERT_NE(model, nullptr) << jllama_last_error();
+            Owned chat;
+            ASSERT_EQ(jllama_chat_completions(model, request.dump().c_str(), &chat.s), JLLAMA_STATUS_OK)
+                << jllama_last_error();
+            counts[special] = json::parse(chat.str()).at("usage").at("prompt_tokens").get<int>();
+            jllama_model_free(model);
+        }
+        EXPECT_EQ(counts[false], counts[true] + 6);
+    }
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiChatTokens, AQwen3CoderToolCallStartsAtItsTokenAndIsParsedIntoTheCall) {
     // The Qwen3-Coder format's tool calls since b12638 (#29307): the grammar opens a call at the token
     // <tool_call> and closes it at </tool_call> (token rules over the vocabulary's control tokens), the
