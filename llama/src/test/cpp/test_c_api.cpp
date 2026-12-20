@@ -5836,9 +5836,15 @@ TEST(CApiStatic, AGgufWithATypeIdOutsideItsEnumIsRefusedAndTheProcessGoesOn) {
         return path;
     };
 
-    // the tensor info: name, n_dims (u32 2), two u64 dims, then the type
+    // the tensor info: name, n_dims (a u32, 4 since b13341: gguf writes every dimension), the u64 dims, then the type
+    const std::string marker = gguf_string("token_embd.weight");
+    const size_t at = bytes.find(marker);
+    ASSERT_NE(at, std::string::npos);
+    uint32_t n_dims = 0;
+    std::memcpy(&n_dims, bytes.data() + at + marker.size(), sizeof(n_dims));
+    ASSERT_EQ(n_dims, 4u);
     const std::string tensor_type = copy("tensor-type");
-    ASSERT_TRUE(overwrite_after(tensor_type, gguf_string("token_embd.weight"), 4 + 2 * 8, 1000));
+    ASSERT_TRUE(overwrite_after(tensor_type, marker, 4 + n_dims * 8, 1000));
     // the key/value: key, then the value type
     const std::string kv_type = copy("kv-type");
     ASSERT_TRUE(overwrite_after(kv_type, gguf_string("general.architecture"), 0, 99));
@@ -5867,6 +5873,51 @@ TEST(CApiStatic, AGgufWithATypeIdOutsideItsEnumIsRefusedAndTheProcessGoesOn) {
     for (const std::string &path : {good, tensor_type, kv_type}) {
         std::filesystem::remove(path, ec);
     }
+}
+
+TEST(CApiStatic, AGgufKeepsEveryDimensionOfATensor) {
+    // b13341 (#31845): gguf writes all four dimensions of every tensor. Until b13340 it wrote ggml_n_dims(), which
+    // drops every dimension after the last one above 1, so a tensor with a dimension of 0 lost it: {4, 0} came back
+    // as {4, 1, 1, 1}.
+    const std::filesystem::path path = jllama_test::test_temp_directory() / "jllama-c-api-gguf-dims.gguf";
+    ggml_init_params ip = {16 * ggml_tensor_overhead(), nullptr, true};
+    ggml_context *ctx = ggml_init(ip);
+    ASSERT_NE(ctx, nullptr);
+    const struct {
+        const char *name;
+        int64_t ne[4];
+    } shapes[] = {
+        {"zero_last", {4, 0, 1, 1}}, {"zero_third", {3, 2, 0, 1}}, {"ones", {5, 1, 1, 1}}, {"full", {2, 3, 1, 2}}};
+    gguf_context *out = gguf_init_empty();
+    for (const auto &s : shapes) {
+        ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, s.ne);
+        ggml_set_name(t, s.name);
+        gguf_add_tensor(out, t);
+    }
+    // the header alone: a tensor of no elements has no data to write
+    ASSERT_TRUE(gguf_write_to_file(out, path.string().c_str(), true));
+    gguf_free(out);
+    ggml_free(ctx);
+
+    ggml_context *meta = nullptr;
+    gguf_init_params rp = {true, &meta};
+    gguf_context *in = gguf_init_from_file(path.string().c_str(), rp);
+    ASSERT_NE(in, nullptr);
+    ASSERT_NE(meta, nullptr);
+    for (const auto &s : shapes) {
+        const ggml_tensor *t = ggml_get_tensor(meta, s.name);
+        ASSERT_NE(t, nullptr) << s.name;
+        for (int d = 0; d < 4; ++d) {
+            EXPECT_EQ(t->ne[d], s.ne[d]) << s.name << " dimension " << d;
+        }
+        const int64_t id = gguf_find_tensor(in, s.name);
+        ASSERT_GE(id, 0) << s.name;
+        EXPECT_EQ(gguf_get_tensor_size(in, id), ggml_nbytes(t)) << s.name;
+    }
+    gguf_free(in);
+    ggml_free(meta);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
 }
 
 TEST(CApiStatic, AGgufWhoseKeyOrTensorNameHoldsANulByteIsRefusedAndTheProcessGoesOn) {

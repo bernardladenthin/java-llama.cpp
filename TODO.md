@@ -371,6 +371,15 @@ Two checks outside the pipeline were red on this branch, none of them a required
     `gelu_pytorch_tanh` have no generator; a DFlash case over the existing draft generator was too weak to be red
     (the two GELUs differ by about 1e-3 on its activations).
   - **s390x prefetches** (b13312, #34580): performance only, unmeasured; cfarm191 (z16) against b13293.
+  - **Draft contexts share their target's compute buffers** (b13338, #34202): a draft, MTP, EAGLE-3 or DFlash
+    context is a child of its target (`ctx_other`), and the target's destructor asserts that it has no children
+    left -- any engine code that frees a target before its draft ends the process (`server_context::destroy()` frees
+    the draft first). The memory a load reports for a draft (fit, `llama_get_memory_breakdown`) no longer counts the
+    shared buffer, and `LLAMA_SHARE_COMPUTE_BUFFERS=0` is an environment switch the README's list does not name yet.
+    No test reaches a graph reuse after the partner grew the buffers (a llama.h case with two contexts of one model,
+    the target decoding one token twice around a large draft batch, would).
+  - **The MoE cache borrows the prefill scratch** (b13353, #33473): GPU only (`--moe-cache-cpu-share` with a GPU
+    backend); `llama_test_get_moe_cache_borrow_info` is a new export of the shipped `libllama`.
 - **From the b13085-b13197 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **RPC graph uids across two models on one endpoint** (b13095, #34054): `RpcLoopback.AGraphCachedBeforeABufferWasFreedIsSentAgain`

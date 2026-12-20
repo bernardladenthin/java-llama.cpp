@@ -31,6 +31,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <set>
@@ -449,6 +450,76 @@ TEST(RpcLoopback, AGraphCachedBeforeABufferWasFreedIsSentAgain) {
     ggml_backend_buffer_free(buffer);
     ggml_free(ctx);
     ggml_backend_free(rpc);
+}
+
+namespace {
+// The body of the next test, in a process of its own: a server and a client that drift apart end the process.
+void a_graph_cached_after_a_free_survives_the_cache_limit() {
+    loopback_server server;
+    if (!server.listening()) {
+        std::exit(2);
+    }
+    ggml_backend_t rpc = ggml_backend_rpc_init(server.endpoint().c_str(), 0);
+    if (rpc == nullptr) {
+        std::exit(3);
+    }
+    ggml_init_params params = {4 * ggml_tensor_overhead() + ggml_graph_overhead_custom(4, false), nullptr, true};
+    ggml_context *ctx = ggml_init(params);
+    ggml_tensor *a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4);
+    ggml_tensor *b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4);
+    ggml_tensor *c = ggml_add(ctx, a, b);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, rpc);
+    const float data_a[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    const float data_b[4] = {10.0f, 20.0f, 30.0f, 40.0f};
+    ggml_backend_tensor_set(a, data_a, 0, sizeof(data_a));
+    ggml_backend_tensor_set(b, data_b, 0, sizeof(data_b));
+    ggml_cgraph *graph = ggml_new_graph_custom(ctx, 4, false);
+    ggml_build_forward_expand(graph, c);
+    const auto compute = [&](uint64_t uid) {
+        graph->uid = uid;
+        if (ggml_backend_graph_compute(rpc, graph) != GGML_STATUS_SUCCESS) {
+            std::exit(4);
+        }
+    };
+    for (uint64_t i = 0; i < 600; ++i) {
+        compute(0x10000 + i);
+    }
+    ggml_init_params tmp_params = {ggml_tensor_overhead(), nullptr, true};
+    ggml_context *tmp_ctx = ggml_init(tmp_params);
+    ggml_new_tensor_1d(tmp_ctx, GGML_TYPE_F32, 4);
+    ggml_backend_buffer_t tmp = ggml_backend_alloc_ctx_tensors(tmp_ctx, rpc);
+    ggml_backend_buffer_free(tmp); // both sides forget the 600 graphs
+    ggml_free(tmp_ctx);
+    const uint64_t uid_x = 0x20000;
+    compute(uid_x);
+    for (uint64_t i = 0; i < 500; ++i) {
+        compute(0x30000 + i); // 1101 graphs since the start, 501 since the free
+    }
+    const float data_b2[4] = {1000.0f, 2000.0f, 3000.0f, 4000.0f};
+    ggml_backend_tensor_set(b, data_b2, 0, sizeof(data_b2));
+    compute(uid_x); // the client still counts X as cached and asks the server to recompute it
+    float result[4] = {};
+    ggml_backend_tensor_get(c, result, 0, sizeof(result));
+    for (int i = 0; i < 4; ++i) {
+        if (result[i] != data_a[i] + data_b2[i]) {
+            std::exit(5);
+        }
+    }
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    ggml_backend_free(rpc);
+    std::exit(0);
+}
+} // namespace
+
+// b13350 (upstream #34669): after a buffer is freed the server erases its cached graphs, as the client forgets
+// their uids, so both caches reach GRAPH_CACHE_MAX (1024) together. Until b13349 the server kept the entries with
+// a null graph, reached the limit with the graphs from before the free and evicted every graph, among them one the
+// client still counted as cached; its recompute failed ("graph with uid N not found"), the server closed the
+// connection and the client ended the process. Upstream's test-rpc-multi-server case, in a process of its own.
+TEST(RpcLoopback, AGraphCachedAfterABufferWasFreedSurvivesTheCacheLimit) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    EXPECT_EXIT(a_graph_cached_after_a_free_survives_the_cache_limit(), ::testing::ExitedWithCode(0), "");
 }
 
 namespace {

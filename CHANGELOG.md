@@ -631,6 +631,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13355** (from b13330, 25 upstream commits). The RPC protocol is 12.0.0 (b13331, #34414): an
+  `RpcServer` of an older jar and a `--rpc` client of this one, or the reverse, refuse each other. A server no longer
+  ends its client after 1024 graphs once a buffer was freed (b13350, #34669). Every GGUF this library writes stores all
+  four dimensions of each tensor (b13341, #31845). On the CPU, quantized and asymmetric KV caches with flash attention
+  take the tiled kernel from 64 prompt tokens on (b13355, #33664), faster and closer to F32 than before; answers with
+  such caches can move slightly. A draft, MTP, EAGLE-3 or DFlash context shares its target's compute buffers
+  (b13338, #34202), so speculative decoding needs less memory; `LLAMA_SHARE_COMPUTE_BUFFERS=0` turns it off.
 - **llama.cpp b13330** (from b13293, 37 upstream commits; pinned by commit, a number upstream has not tagged).
   A realtime conversation takes a chat template that renders a past assistant turn without the think block its
   last turn has (Qwen3.5's shape; b13319, #34738), where the session was refused at its start. Circular padding

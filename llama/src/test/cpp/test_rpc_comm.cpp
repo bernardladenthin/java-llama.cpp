@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Real TCP protocol-v11 clients of the C API used by JNI/FFM. No models, GPU or external network.
+// Real TCP protocol-v12 clients of the C API used by JNI/FFM. No models, GPU or external network.
 // Each scenario runs in a fresh subprocess: a regression in stop must produce a bounded failure,
 // rather than hang the test runner or leave a server thread affecting the following cases.
 
@@ -184,12 +184,12 @@ void hello(fd_t fd) {
     command(fd, 14, caps.data(), caps.size());
     uint64_t size = 0;
     recv_bytes(fd, &size, sizeof(size));
-    require(size == 28, "HELLO response changed: update the protocol-v11 fixture");
+    require(size == 28, "HELLO response changed: update the protocol-v12 fixture");
     std::array<uint8_t, 28> response{};
     recv_bytes(fd, response.data(), response.size());
     // b12217 (#29413): the fourth byte, padding until then, carries server feature flags
     // b12931 (#32532): 11.0.0, RPC_CMD_SUPPORTS_OP appended after COMM_FREE; the commands used here kept their numbers
-    require(response[0] == 11, "expected RPC protocol v11");
+    require(response[0] == 12, "expected RPC protocol v12");
 }
 
 void comm_init(fd_t fd, int port, bool rank_one, uint32_t world = 2) {
@@ -476,7 +476,7 @@ struct get_tensor_request {
     uint64_t size;
 };
 #pragma pack(pop)
-static_assert(sizeof(wire_tensor) == 296, "rpc_tensor wire layout changed: update the protocol-v11 fixture");
+static_assert(sizeof(wire_tensor) == 296, "rpc_tensor wire layout changed: update the protocol-v12 fixture");
 
 constexpr uint8_t cmd_alloc_buffer = 0;
 constexpr uint8_t cmd_buffer_get_base = 3;
@@ -486,7 +486,7 @@ constexpr uint8_t cmd_get_tensor = 8;
 template <class T> T answer(fd_t fd) {
     uint64_t size = 0;
     recv_bytes(fd, &size, sizeof(size));
-    require(size == sizeof(T), "an answer of another size than its struct: update the protocol-v11 fixture");
+    require(size == sizeof(T), "an answer of another size than its struct: update the protocol-v12 fixture");
     T value{};
     recv_bytes(fd, &value, sizeof(value));
     return value;
