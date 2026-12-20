@@ -5238,6 +5238,7 @@ std::vector<generated_architecture> generated_architectures() {
         {"deepseek2", spec(tiny_model_spec::deepseek2("jllama-c-api-every-tensor-deepseek2"))},
         {"grovemoe", spec(tiny_model_spec::grovemoe("jllama-c-api-every-tensor-grovemoe"))},
         {"qwen1", spec(tiny_model_spec::qwen1("jllama-c-api-every-tensor-qwen1"))},
+        {"nemochonk", spec(tiny_model_spec::nemochonk("jllama-c-api-every-tensor-nemochonk", 1))},
     };
 }
 
@@ -5342,6 +5343,7 @@ TEST_P(CApiEveryTensor, ChangesTheAnswerWhenItChanges) {
     const std::map<std::string, std::vector<std::pair<std::string, std::string>>> by_design = {
         {"hy_v3", {{"blk.2.", mtp}}},
         {"qwen35", {{"blk.2.", mtp}}},
+        {"nemochonk", {{"blk.3.", mtp}}},
         {"rwkv7",
          {{"blk.0.time_mix_v0.weight", "the first layer's value is v_first itself; RWKV7 mixes it in from layer 1 on "
                                        "(llama.cpp loads layer 0's as 'actually not used')"},
@@ -5435,7 +5437,8 @@ INSTANTIATE_TEST_SUITE_P(Architectures, CApiEveryTensor,
                                            sweep_case{"rwkv6"}, sweep_case{"mamba"}, sweep_case{"qwen3next"},
                                            sweep_case{"qwen35"}, sweep_case{"zaya1"}, sweep_case{"minicpm5_moe"},
                                            sweep_case{"ergo"}, sweep_case{"olmo2"}, sweep_case{"inkling2"},
-                                           sweep_case{"deepseek2"}, sweep_case{"grovemoe"}, sweep_case{"qwen1"}),
+                                           sweep_case{"deepseek2"}, sweep_case{"grovemoe"}, sweep_case{"qwen1"},
+                                           sweep_case{"nemochonk"}),
                          sweep_case_name);
 
 std::string base64_of(const std::vector<uint8_t> &bytes); // defined with the audio tests below
@@ -5461,6 +5464,8 @@ std::string half_a_second_of_a_tone() {
     }
     return base64_of(jllama_tts::pcm_to_wav16_bytes(tone, 16000));
 }
+
+std::vector<uint8_t> bmp_solid(int32_t width, int32_t height, const std::array<uint8_t, 3> &rgb); // with the BMP tests
 
 std::vector<generated_projector> generated_projectors() {
     const auto model = [](const std::string &prefix, int n_ctx_train) {
@@ -5511,6 +5516,14 @@ std::vector<generated_projector> generated_projectors() {
          {"-c", "512"},
          half_a_second_of_a_tone,
          {{"grammar", "root ::= [a-z]+"}}},
+        // a picture of 64 x 64: four windows of 4 x 4 patches for the windowed layer, where the 2 x 2 PNG is one
+        {"muse_glimmer_1_5",
+         model("jllama-c-api-every-projector-tensor-muse-glimmer", 512),
+         []() {
+             return write_tiny_muse_glimmer_mmproj_gguf("jllama-c-api-every-projector-tensor-muse-glimmer-mmproj");
+         },
+         {"-c", "512"},
+         []() { return base64_of(bmp_solid(64, 64, {200, 40, 90})); }},
     };
 }
 } // namespace
@@ -5615,7 +5628,8 @@ TEST_P(CApiEveryProjectorTensor, ChangesTheAnswerToItsMediaWhenItChanges) {
 
 INSTANTIATE_TEST_SUITE_P(Projectors, CApiEveryProjectorTensor,
                          ::testing::Values(sweep_case{"llava"}, sweep_case{"gemma3"}, sweep_case{"ultravox"},
-                                           sweep_case{"qwen3a"}, sweep_case{"lfm3vl"}, sweep_case{"lfm3a"}),
+                                           sweep_case{"qwen3a"}, sweep_case{"lfm3vl"}, sweep_case{"lfm3a"},
+                                           sweep_case{"muse_glimmer_1_5"}),
                          sweep_case_name);
 
 TEST(CApiWeightScales, AScaleTensorIsTheSameModelAsTheScaledWeights) {
@@ -10557,6 +10571,387 @@ TEST(CApiGroveMoe, AGroupSizeThatDoesNotDivideTheExpertsIsRefusedAndTheProcessGo
     const std::string path = write_tiny_llama_gguf(tiny_model_spec::grovemoe("jllama-c-api-grovemoe-after"));
     jllama_model *model = load_tiny(path, {});
     ASSERT_NE(model, nullptr) << jllama_last_error();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+// NemoChonk (arch "nemochonk", tiny_model_spec::nemochonk): three residual streams joined by hyper-connections, a
+// gated delta product of three Householder updates per token, attention of one key head without positions behind
+// a lightning indexer that keeps the top_k best keys, a latent mixture of experts with a sigmoid router and a shared
+// expert, and an MTP block. No model of the CI set has the architecture.
+namespace {
+std::string nemochonk_request(const std::string &prompt, int n_predict) {
+    return json{{"prompt", prompt}, {"n_predict", n_predict}, {"temperature", 0},
+                {"n_probs", 3},     {"ignore_eos", true},     {"cache_prompt", false}}
+        .dump();
+}
+
+json nemochonk_answer(jllama_model *model, const std::string &prompt, int n_predict) {
+    Owned response;
+    EXPECT_EQ(jllama_completions(model, nemochonk_request(prompt, n_predict).c_str(), &response.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    return response.s != nullptr ? json::parse(response.str()) : json::object();
+}
+} // namespace
+
+TEST(CApiNemoChonk, ANemoChonkModelAnswersAndRestoresItsSlot) {
+    // It has to load -- every tensor in the layout upstream's converter writes --, answer, answer the same over the
+    // cached prompt, and the same from a slot saved, erased and restored, which holds the delta product's states,
+    // the KV rows and the indexer's keys.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::nemochonk("jllama-c-api-nemochonk"));
+    ASSERT_FALSE(path.empty());
+    const std::filesystem::path dir =
+        jllama_test::test_temp_directory() / ("jllama-slots-nemochonk-" + std::to_string(std::random_device{}()));
+    ASSERT_TRUE(std::filesystem::create_directories(dir));
+    jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string()});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+
+    Owned meta;
+    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(json::parse(meta.str()).at("architecture").get<std::string>(), "nemochonk") << meta.str();
+
+    const auto answer = [model]() {
+        Owned completion;
+        const std::string request = R"({"prompt":"Hello there","temperature":0,"n_predict":16})";
+        EXPECT_EQ(jllama_completions(model, request.c_str(), &completion.s), JLLAMA_STATUS_OK) << jllama_last_error();
+        return completion.s != nullptr ? json::parse(completion.str()) : json::object();
+    };
+    const auto timing = [](const json &response, const char *key) { return response.at("timings").at(key).get<int>(); };
+    const json first = answer();
+    EXPECT_FALSE(first.at("content").get<std::string>().empty());
+    const json second = answer();
+    const json third = answer();
+    EXPECT_GT(timing(second, "cache_n"), 0) << second.dump();
+    EXPECT_EQ(timing(third, "cache_n"), timing(second, "cache_n")) << third.dump();
+    EXPECT_EQ(second.at("content"), third.at("content")); // both over the cached prompt (F272)
+
+    Owned saved;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "nemochonk.bin", &saved.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const json saved_json = json::parse(saved.str());
+    EXPECT_GT(saved_json.at("n_written").get<size_t>(), 0u);
+    Owned erased;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 0, nullptr, &erased.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    Owned restored;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "nemochonk.bin", &restored.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(json::parse(restored.str()).at("n_read").get<size_t>(), saved_json.at("n_written").get<size_t>());
+    const json after_restore = answer();
+    EXPECT_EQ(timing(after_restore, "cache_n"), timing(third, "cache_n")) << after_restore.dump();
+    EXPECT_EQ(timing(after_restore, "prompt_n"), timing(third, "prompt_n")) << after_restore.dump();
+    EXPECT_EQ(after_restore.at("content"), third.at("content"));
+
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove_all(dir, ignored);
+}
+
+TEST(CApiNemoChonk, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
+    // The delta product carries its convolution window and its state from ubatch to ubatch, every token three
+    // updates of which the query reads the last; the indexer scores the keys cached so far. The prompt evaluated
+    // whole and one token at a time (-ub 1) give the same answer up to rounding, with flash attention and without
+    // -- and the two attention paths give the same answer too.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::nemochonk("jllama-c-api-nemochonk-ubatch"));
+    ASSERT_FALSE(path.empty());
+    std::vector<json> whole;
+    for (const char *fa : {"on", "off"}) {
+        SCOPED_TRACE(std::string("flash attention ") + fa);
+        std::vector<json> answers;
+        for (const std::vector<std::string> extra :
+             {std::vector<std::string>{"-fa", fa}, std::vector<std::string>{"-fa", fa, "-ub", "1"}}) {
+            jllama_model *model = load_tiny(path, extra);
+            ASSERT_NE(model, nullptr) << jllama_last_error();
+            answers.push_back(nemochonk_answer(model, "Yellow paint, how are you", 6));
+            jllama_model_free(model);
+        }
+        expect_same_greedy_answer(answers[0], answers[1]);
+        whole.push_back(answers[0]);
+    }
+    SCOPED_TRACE("flash attention on against off");
+    expect_same_greedy_answer(whole[0], whole[1]);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiNemoChonk, TwoSlotsAtOnceAnswerAsEachAlone) {
+    // Two requests on two slots are decoded in one batch: each sequence has its own delta product state, attends to
+    // its own keys and the indexer scores its own -- with a KV cache per sequence (the indexer over two streams) and
+    // with a unified one, for which llama.cpp leaves NemoChonk out of the fused KV rows (b13444).
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::nemochonk("jllama-c-api-nemochonk-slots"));
+    ASSERT_FALSE(path.empty());
+    const std::vector<std::string> prompts = {"Hello there, how are you", "Yellow paint, how are you"};
+    for (const std::vector<std::string> unified : {std::vector<std::string>{}, std::vector<std::string>{"-kvu"}}) {
+        SCOPED_TRACE(unified.empty() ? "a cache per sequence" : "a unified cache");
+        std::vector<json> alone;
+        {
+            std::vector<std::string> args = {"-c", "128"};
+            args.insert(args.end(), unified.begin(), unified.end());
+            jllama_model *model = load_tiny(path, args);
+            ASSERT_NE(model, nullptr) << jllama_last_error();
+            for (const std::string &prompt : prompts) {
+                alone.push_back(nemochonk_answer(model, prompt, 4));
+            }
+            jllama_model_free(model);
+        }
+        EXPECT_GT(max_difference(top_logprobs_of(alone[0]), top_logprobs_of(alone[1])), 1e-3)
+            << "the two prompts are answered with other probabilities";
+        std::vector<std::string> args = {"-c", "256", "-np", "2"};
+        args.insert(args.end(), unified.begin(), unified.end());
+        jllama_model *model = load_tiny(path, args);
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        std::vector<std::string> requests;
+        for (const std::string &prompt : prompts) {
+            requests.push_back(nemochonk_request(prompt, 4));
+        }
+        std::vector<Owned> together;
+        std::vector<jllama_status> status;
+        EXPECT_TRUE(run_at_once(model, requests, together, status)) << "the requests never shared a decode";
+        for (size_t p = 0; p < prompts.size(); ++p) {
+            ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p;
+            SCOPED_TRACE("prompt " + std::to_string(p));
+            expect_same_greedy_answer(alone[p], json::parse(together[p].str()));
+        }
+        jllama_model_free(model);
+    }
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiNemoChonk, TheIndexerKeepsTheTopKKeys) {
+    // The lightning indexer scores the cached keys for every query and lets the attention see the top_k best only
+    // (it engages where the context's cells outnumber top_k). Two files of the same weights, top_k 4 and one the
+    // indexer never engages for: a prompt of at most four tokens is answered the same -- the indexer keeps every key
+    // there --, a longer one otherwise.
+    tiny_model_spec kept = tiny_model_spec::nemochonk("jllama-c-api-nemochonk-top-k");
+    tiny_model_spec every = kept;
+    every.prefix = "jllama-c-api-nemochonk-every-key";
+    every.indexer_top_k = 1u << 20;
+    const std::string with_indexer = write_tiny_llama_gguf(kept);
+    const std::string without = write_tiny_llama_gguf(every);
+    ASSERT_FALSE(with_indexer.empty());
+    ASSERT_FALSE(without.empty());
+    const auto first_step = [](const std::string &path, const std::string &prompt) {
+        jllama_model *model = load_tiny(path, {});
+        EXPECT_NE(model, nullptr) << jllama_last_error();
+        if (model == nullptr) {
+            return std::vector<double>();
+        }
+        const json answer = nemochonk_answer(model, prompt, 1);
+        jllama_model_free(model);
+        return top_logprobs_of(answer);
+    };
+    {
+        SCOPED_TRACE("four tokens at most: every key is kept");
+        EXPECT_LT(max_difference(first_step(with_indexer, "ab"), first_step(without, "ab")), 1e-4);
+    }
+    {
+        SCOPED_TRACE("more tokens than top_k: the indexer drops keys");
+        EXPECT_GT(max_difference(first_step(with_indexer, "Hello there, how are you"),
+                                 first_step(without, "Hello there, how are you")),
+                  1e-3);
+    }
+    std::error_code ignored;
+    std::filesystem::remove(with_indexer, ignored);
+    std::filesystem::remove(without, ignored);
+}
+
+TEST(CApiNemoChonk, AFileWithItsMtpBlockAnswersAsTheTrunkAlone) {
+    // b13448 (#35052): the MTP block may sit in the model's own file, which then loads without drafting (the
+    // block is skipped) -- before it, such a file loaded only as a draft ("load the NemoChonk MTP head as a draft
+    // model"). The generator draws the MTP block last, so the two files share every weight of the trunk.
+    const std::string with_mtp = write_tiny_llama_gguf(tiny_model_spec::nemochonk("jllama-c-api-nemochonk-mtp", 1));
+    const std::string trunk = write_tiny_llama_gguf(tiny_model_spec::nemochonk("jllama-c-api-nemochonk-trunk"));
+    ASSERT_FALSE(with_mtp.empty());
+    ASSERT_FALSE(trunk.empty());
+    std::vector<json> answers;
+    for (const std::string &path : {with_mtp, trunk}) {
+        jllama_model *model = load_tiny(path, {});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        answers.push_back(greedy_completion(model, 16));
+        EXPECT_EQ(drafted_tokens(model), 0);
+        jllama_model_free(model);
+    }
+    EXPECT_FALSE(answers[0].at("content").get<std::string>().empty());
+    EXPECT_EQ(answers[0].at("completion_probabilities"), answers[1].at("completion_probabilities"));
+    std::error_code ignored;
+    std::filesystem::remove(with_mtp, ignored);
+    std::filesystem::remove(trunk, ignored);
+}
+
+TEST(CApiNemoChonk, ARejectedDraftLeavesTheGatedDeltaProductStateAsTheModelAloneHasIt) {
+    // b13518 (#35206): NemoChonk is a model llama.cpp rolls the recurrent state back for -- a draft of its MTP block
+    // keeps the inputs of the last ubatch and replays the kept tokens, three Householder updates each, when the target
+    // rejects drafts (n_rs_seq = the draft length, rs_replay; the load logs both). Before it, NemoChonk had no
+    // rollback: n_rs_seq was 0 and the server kept full checkpoints instead, with the same answer -- so the log is
+    // what tells. The random MTP block is rejected most of the time; greedily the answer must still be the model's
+    // alone, every token of it.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::nemochonk("jllama-c-api-nemochonk-rollback", 1));
+    ASSERT_FALSE(path.empty());
+    jllama_model *alone = load_tiny(path, {});
+    ASSERT_NE(alone, nullptr) << jllama_last_error();
+    const json expected = greedy_completion(alone, 48);
+    EXPECT_EQ(drafted_tokens(alone), 0);
+    jllama_model_free(alone);
+
+    struct Sink {
+        std::mutex m;
+        std::string text;
+    } sink;
+    ASSERT_EQ(jllama_set_log_callback(
+                  [](int, const char *text, void *ud) {
+                      auto *s = static_cast<Sink *>(ud);
+                      std::lock_guard<std::mutex> lk(s->m);
+                      s->text += text;
+                  },
+                  &sink),
+              JLLAMA_STATUS_OK);
+    jllama_model *drafted = load_tiny(path, {"--spec-type", "draft-mtp", "-lv", "4"});
+    ASSERT_EQ(jllama_set_log_callback(nullptr, nullptr), JLLAMA_STATUS_OK); // flushes
+    ASSERT_NE(drafted, nullptr) << jllama_last_error();
+    EXPECT_NE(sink.text.find("n_rs_seq              = 3"), std::string::npos)
+        << "the target context keeps no recurrent rollback for the draft";
+    EXPECT_NE(sink.text.find("rs_replay             = true"), std::string::npos)
+        << "the target context does not replay its delta product";
+    EXPECT_FALSE(expected.at("content").get<std::string>().empty());
+    expect_same_greedy_answer(expected, greedy_completion(drafted, 48));
+    Owned metrics;
+    ASSERT_EQ(jllama_metrics(drafted, &metrics.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    const json m = json::parse(metrics.str());
+    const int n_drafted = m.at("n_draft_tokens_total").get<int>();
+    const int n_accepted = m.at("n_draft_accepted_total").get<int>();
+    EXPECT_GT(n_drafted, 0);
+    EXPECT_LT(n_accepted, n_drafted) << "no draft token was rejected, so nothing was rolled back";
+    jllama_model_free(drafted);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiNemoChonk, AUbatchTooSmallForTheDraftsRollbackFailsTheLoadAndTheProcessGoesOn) {
+    // With the rollback of b13518 a NemoChonk draft keeps the last n_rs_seq + 1 tokens of a sequence in one ubatch,
+    // and llama/patches/0069 refuses a context whose ubatch cannot hold them (an assertion that ended the process
+    // where llama.cpp splits a batch) -- as for Qwen3.5 (CApiQwen35).
+    const std::string path =
+        write_tiny_llama_gguf(tiny_model_spec::nemochonk("jllama-c-api-nemochonk-ubatch-draft", 1));
+    ASSERT_FALSE(path.empty());
+    const std::vector<std::vector<std::string>> refused = {
+        {"--spec-type", "draft-mtp", "-ub", "4"},
+        {"--spec-type", "draft-mtp", "-b", "4"},
+        {"--spec-type", "draft-mtp", "-ub", "8", "--spec-draft-n-max", "8"},
+    };
+    for (const auto &args : refused) {
+        SCOPED_TRACE(json(args).dump());
+        jllama_model *model = load_tiny(path, args);
+        EXPECT_EQ(model, nullptr);
+        jllama_model_free(model);
+        const std::string error = jllama_last_error();
+        EXPECT_NE(error.find("n_ubatch"), std::string::npos) << error;
+    }
+    jllama_model *model = load_tiny(path, {"--spec-type", "draft-mtp", "-ub", "8"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    EXPECT_FALSE(greedy_answer(model, 16).empty());
+    EXPECT_GT(drafted_tokens(model), 0);
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiNemoChonk, AnMtpSidecarDrafts) {
+    // The MTP block alone (-md, --spec-type draft-mtp), the layout before b13448: the sidecar holds the block, the
+    // token embedding and the output, and no output norm or stream read of the trunk. The target answers greedily as
+    // it does alone, and the block drafts.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::nemochonk("jllama-c-api-nemochonk-target"));
+    tiny_model_spec sidecar = tiny_model_spec::nemochonk("jllama-c-api-nemochonk-sidecar", 1);
+    sidecar.mtp_only = true;
+    const std::string mtp = write_tiny_llama_gguf(sidecar);
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(mtp.empty());
+    jllama_model *alone = load_tiny(path, {});
+    ASSERT_NE(alone, nullptr) << jllama_last_error();
+    const json expected = greedy_completion(alone, 32);
+    jllama_model_free(alone);
+    jllama_model *drafted = load_tiny(path, {"-md", mtp, "--spec-type", "draft-mtp"});
+    ASSERT_NE(drafted, nullptr) << jllama_last_error();
+    expect_same_greedy_answer(expected, greedy_completion(drafted, 32));
+    EXPECT_GT(drafted_tokens(drafted), 0);
+    jllama_model_free(drafted);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(mtp, ignored);
+}
+
+TEST(CApiNemoChonk, TheRouterBiasSpaceIsRead) {
+    // b13444: NemoChonk's selection bias is added to the router's logits ("logit") or to its sigmoid scores
+    // ("score"), as router_bias_space says. With a bias of 0.9 on two of the four experts the two choose other
+    // experts: the scores lie in (0, 1), where 0.9 decides, the logits spread over several units.
+    tiny_model_spec on_logits = tiny_model_spec::nemochonk("jllama-c-api-nemochonk-bias-logit");
+    on_logits.expert_selection_bias = {0.0f, 0.9f, 0.0f, 0.9f};
+    tiny_model_spec on_scores = on_logits;
+    on_scores.prefix = "jllama-c-api-nemochonk-bias-score";
+    on_scores.router_bias_space = "score";
+    const std::string a = write_tiny_llama_gguf(on_logits);
+    const std::string b = write_tiny_llama_gguf(on_scores);
+    ASSERT_FALSE(a.empty());
+    ASSERT_FALSE(b.empty());
+    std::vector<json> answers;
+    for (const std::string &path : {a, b}) {
+        jllama_model *model = load_tiny(path, {});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        answers.push_back(greedy_completion(model, 8));
+        jllama_model_free(model);
+    }
+    EXPECT_GT(largest_logprob_difference(answers[0], answers[1]), 1e-3);
+    std::error_code ignored;
+    std::filesystem::remove(a, ignored);
+    std::filesystem::remove(b, ignored);
+}
+
+TEST(CApiNemoChonk, TheDecayBoundIsRead) {
+    // ssm.decay_min bounds the delta product's log decay below: with -0.01 the state keeps almost all of itself,
+    // and the answer is another one.
+    tiny_model_spec bounded = tiny_model_spec::nemochonk("jllama-c-api-nemochonk-decay");
+    bounded.ssm_decay_min = -0.01f;
+    const std::string a = write_tiny_llama_gguf(tiny_model_spec::nemochonk("jllama-c-api-nemochonk-no-decay-bound"));
+    const std::string b = write_tiny_llama_gguf(bounded);
+    ASSERT_FALSE(a.empty());
+    ASSERT_FALSE(b.empty());
+    std::vector<json> answers;
+    for (const std::string &path : {a, b}) {
+        jllama_model *model = load_tiny(path, {});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        answers.push_back(greedy_completion(model, 8, "Hello there, how are you"));
+        jllama_model_free(model);
+    }
+    EXPECT_GT(largest_logprob_difference(answers[0], answers[1]), 1e-3);
+    std::error_code ignored;
+    std::filesystem::remove(a, ignored);
+    std::filesystem::remove(b, ignored);
+}
+
+TEST(CApiNemoChonk, AConfigurationLlamaCppDoesNotRunIsRefusedAndTheProcessGoesOn) {
+    // The loader accepts one configuration of the delta product and the streams, and refuses another by name: an
+    // indexer that keeps no key, two streams, another state size, an unknown bias space. The process loads the
+    // model afterwards.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::nemochonk("jllama-c-api-nemochonk-refused"));
+    ASSERT_FALSE(path.empty());
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        {"nemochonk.attention.indexer.top_k=int:0", "unsupported NemoChonk configuration"},
+        {"nemochonk.hyper_connection.count=int:2", "unsupported NemoChonk configuration"},
+        {"nemochonk.ssm.state_size=int:64", "unsupported NemoChonk configuration"},
+        {"nemochonk.router_bias_space=str:prob", "unsupported NemoChonk router bias space"},
+    };
+    for (const auto &c : cases) {
+        SCOPED_TRACE(c.first);
+        jllama_model *model = load_tiny(path, {"--override-kv", c.first});
+        EXPECT_EQ(model, nullptr);
+        jllama_model_free(model);
+        EXPECT_NE(std::string(jllama_last_error()).find(c.second), std::string::npos) << jllama_last_error();
+    }
+    jllama_model *model = load_tiny(path, {});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    EXPECT_FALSE(greedy_answer(model, 8).empty());
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
@@ -20274,6 +20669,8 @@ struct FakeVideoDecoder {
     std::atomic<bool> fail_start{false};
     // With hides_frame_count, open reports no frame count (-1), only the duration and the frame rate.
     std::atomic<bool> hides_frame_count{false};
+    // >= 0: the colour of the first frame of every stream, instead of the colour of its index.
+    std::atomic<int> first_frame_colour{-1};
     std::atomic<float> fps_asked{-1.0f};
     // With hold_first_frame, the first frame of every stream waits until open_gate() (at most 30 s);
     // holding counts the frames waiting there.
@@ -20293,6 +20690,14 @@ struct FakeVideoDecoder {
     std::vector<float> soundtrack;
     std::atomic<int> soundtrack_reads{0};
     std::atomic<int> soundtrack_rate{0};
+    // The index in its stream of every frame read (not skipped), in the order read, across every stream.
+    std::mutex indices_mutex;
+    std::vector<int> read_indices;
+
+    std::vector<int> indices_read() {
+        std::lock_guard<std::mutex> lock(indices_mutex);
+        return read_indices;
+    }
 
     void record_thread() {
         std::lock_guard<std::mutex> lock(threads_mutex);
@@ -20370,8 +20775,13 @@ struct FakeVideoDecoder {
                 stream->owner->frames_skipped++;
             } else {
                 // a colour per frame, so no two frames are the same picture
-                std::memset(rgb, 40 + 20 * stream->next, static_cast<size_t>(width) * height * 3);
+                const int colour = stream->next == 0 && stream->owner->first_frame_colour.load() >= 0
+                                       ? stream->owner->first_frame_colour.load()
+                                       : 40 + 20 * stream->next;
+                std::memset(rgb, colour, static_cast<size_t>(width) * height * 3);
                 stream->owner->frames_read++;
+                std::lock_guard<std::mutex> lock(stream->owner->indices_mutex);
+                stream->owner->read_indices.push_back(stream->next);
             }
             stream->next++;
             return true;
@@ -21095,6 +21505,216 @@ TEST(CApiQwen3VlVideo, AVideoWithoutAFrameCountIsSampledByTheFramesItsDurationHo
     jllama_model_free(model);
     std::remove(text.c_str());
     std::remove(mmproj.c_str());
+}
+
+// Muse Glimmer vision (projector types "muse-glimmer" and, since b13489 #35153, "muse-glimmer-1.5"), on the projector
+// write_tiny_muse_glimmer_mmproj_gguf writes and the generator's llama model: a ViT whose patches are merged 2 x 2 by a
+// pixel shuffle, a temporal patch embedding of two frames, and its own video template -- the whole video between
+// <|vid_start|> and <|vid_end|>, the pairs of frames without image markers, each stamped "Time: X.Xs" with the time
+// of its first frame and every stamp after the first preceded by <|vid_frame_separator|>. The vocabulary is the
+// generator's byte tokens, so each of those strings is one token per byte.
+namespace {
+struct glimmer_files {
+    std::string text;
+    std::string mmproj;
+};
+
+glimmer_files write_glimmer(const std::string &name, bool version15 = true, int kernels = 2) {
+    tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-glimmer-" + name;
+    spec.n_ctx_train = 2048;
+    return {write_tiny_llama_gguf(spec),
+            write_tiny_muse_glimmer_mmproj_gguf("jllama-mmproj-glimmer-" + name, version15, kernels)};
+}
+
+jllama_model *load_glimmer(const glimmer_files &files, const jllama_video_decoder *decoder) {
+    const std::vector<std::string> args = {"jllama", "-m",   files.text, "--mmproj",    files.mmproj, "-c",
+                                           "2048",   "-ngl", "0",        "--no-warmup", "-t",         "2"};
+    std::vector<const char *> argv;
+    for (const auto &a : args) {
+        argv.push_back(a.c_str());
+    }
+    jllama_model *model = nullptr;
+    if (jllama_model_load_video(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, decoder, &model) !=
+        JLLAMA_STATUS_OK) {
+        return nullptr;
+    }
+    return model;
+}
+
+void remove_glimmer(const glimmer_files &files) {
+    std::error_code ignored;
+    std::filesystem::remove(files.text, ignored);
+    std::filesystem::remove(files.mmproj, ignored);
+}
+
+// The probabilities of the first token the model answers a media prompt with.
+json glimmer_first_step(jllama_model *model, const std::vector<uint8_t> &media) {
+    json request = json::parse(media_prompt_request(model, media));
+    request["n_probs"] = 4;
+    Owned completion;
+    EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &completion.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    return completion.s != nullptr ? json::parse(completion.str()).at("completion_probabilities").at(0)
+                                   : json::object();
+}
+
+double glimmer_difference(const json &a, const json &b) {
+    double d = a.at("top_logprobs").size() == b.at("top_logprobs").size() ? 0.0 : 1e9;
+    for (size_t i = 0; i < a.at("top_logprobs").size() && i < b.at("top_logprobs").size(); ++i) {
+        d = std::max(d, std::fabs(a.at("top_logprobs")[i].at("logprob").get<double>() -
+                                  b.at("top_logprobs")[i].at("logprob").get<double>()));
+    }
+    return d;
+}
+} // namespace
+
+TEST(CApiMuseGlimmer, AnImageIsItsPatchesMergedTwoByTwoBetweenItsMarkers) {
+    // An image is resized to a grid of 16-pixel cells (two patches of 8 each way) and every cell is one embedding
+    // after the shuffle: 64 x 64 pixels are 16 embeddings, 64 x 32 are 8, the 2 x 2 PNG one cell. The image markers
+    // around them are the same for every image.
+    const glimmer_files files = write_glimmer("image");
+    ASSERT_FALSE(files.text.empty());
+    ASSERT_FALSE(files.mmproj.empty());
+    jllama_model *model = load_glimmer(files, nullptr);
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const int png = tokens_evaluated(model, media_prompt_request(model, base64_bytes(TINY_PNG_BASE64)));
+    EXPECT_EQ(tokens_evaluated(model, media_prompt_request(model, bmp_solid(64, 64, {200, 40, 90}))) - png, 16 - 1);
+    EXPECT_EQ(tokens_evaluated(model, media_prompt_request(model, bmp_solid(64, 32, {200, 40, 90}))) - png, 8 - 1);
+    jllama_model_free(model);
+    remove_glimmer(files);
+}
+
+TEST(CApiMuseGlimmer, Version15And10ReadThePositionTableOfANonSquareGridOtherwise) {
+    // b13489: Glimmer 1.5 interpolates its position table to the patch grid as it is, 1.0 to the grid with its width
+    // and height swapped (and reads that row by row against the unswapped grid). The same weights as 1.0 and as 1.5
+    // see a square image the same, bit for bit, and a picture twice as wide as high otherwise. Which of the two reads
+    // the grid as it is, the test does not tell (TODO.md).
+    const glimmer_files v15 = write_glimmer("positions-15", true);
+    const glimmer_files v10 = write_glimmer("positions-10", false);
+    ASSERT_FALSE(v15.mmproj.empty());
+    ASSERT_FALSE(v10.mmproj.empty());
+    std::vector<json> square, wide;
+    for (const glimmer_files *files : {&v15, &v10}) {
+        jllama_model *model = load_glimmer(*files, nullptr);
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        square.push_back(glimmer_first_step(model, bmp_solid(64, 64, {200, 40, 90})));
+        wide.push_back(glimmer_first_step(model, bmp_solid(64, 32, {200, 40, 90})));
+        jllama_model_free(model);
+    }
+    EXPECT_EQ(square[0].dump(), square[1].dump());
+    EXPECT_GT(glimmer_difference(wide[0], wide[1]), 1e-3) << wide[0].dump() << "\n" << wide[1].dump();
+    remove_glimmer(v15);
+    remove_glimmer(v10);
+}
+
+TEST(CApiMuseGlimmer, TheTwoSlabsOfTheTemporalPatchEmbeddingAreAppliedAsTheConverterSplitsThem) {
+    // b13489: the converter writes the two slabs of the temporal Conv3d (v.patch_embd.weight and .weight.1). A
+    // still image goes through both, so it is seen as by a legacy file with the slabs summed, up to rounding, and
+    // otherwise than with the first slab alone; a pair of video frames goes each frame through its own slab, which a
+    // legacy file can only approximate by averaging the two frames -- the first frame through the first slab
+    // (v.patch_embd.weight), the second through the second: with the second slab all zeros a pair is seen by its
+    // first frame only, with the first all zeros by its second only.
+    const glimmer_files split = write_glimmer("slabs-split", true, 2);
+    const glimmer_files folded = write_glimmer("slabs-folded", true, 1);
+    const glimmer_files first = write_glimmer("slabs-first", true, 0);
+    ASSERT_FALSE(split.mmproj.empty());
+    ASSERT_FALSE(folded.mmproj.empty());
+    ASSERT_FALSE(first.mmproj.empty());
+    std::vector<json> image, video;
+    for (const glimmer_files *files : {&split, &folded, &first}) {
+        FakeVideoDecoder decoder;
+        const jllama_video_decoder c_decoder = decoder.c_decoder();
+        jllama_model *model = load_glimmer(*files, &c_decoder);
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        image.push_back(glimmer_first_step(model, bmp_solid(64, 64, {200, 40, 90})));
+        video.push_back(glimmer_first_step(model, fake_video(2, 64, 64, 4)));
+        jllama_model_free(model);
+    }
+    EXPECT_LT(glimmer_difference(image[0], image[1]), 1e-3) << "the two slabs and their sum see an image otherwise";
+    EXPECT_GT(glimmer_difference(image[0], image[2]), 1e-3) << "the second slab is not read for an image";
+    EXPECT_GT(glimmer_difference(video[0], video[1]), 1e-3) << "a pair of frames is averaged with the two slabs too";
+    for (const int zero_slab : {2, 1}) {
+        SCOPED_TRACE("slab " + std::to_string(zero_slab) + " all zeros");
+        const glimmer_files files =
+            write_glimmer("slabs-zero-" + std::to_string(zero_slab), true, zero_slab == 2 ? 3 : 4);
+        ASSERT_FALSE(files.mmproj.empty());
+        FakeVideoDecoder decoder;
+        const jllama_video_decoder c_decoder = decoder.c_decoder();
+        jllama_model *model = load_glimmer(files, &c_decoder);
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        const json as_drawn = glimmer_first_step(model, fake_video(2, 64, 64, 4));
+        decoder.first_frame_colour = 200;
+        const json other_first_frame = glimmer_first_step(model, fake_video(2, 64, 64, 4));
+        jllama_model_free(model);
+        if (zero_slab == 2) {
+            EXPECT_GT(glimmer_difference(as_drawn, other_first_frame), 1e-3) << "the first frame is not seen";
+        } else {
+            EXPECT_EQ(as_drawn.dump(), other_first_frame.dump()) << "the first frame went through the second slab";
+        }
+        remove_glimmer(files);
+    }
+    remove_glimmer(split);
+    remove_glimmer(folded);
+    remove_glimmer(first);
+}
+
+TEST(CApiMuseGlimmer, AVideoIsSampledAtTwoFramesASecondPooledAndStampedByItsFirstFrame) {
+    // b13489: Glimmer samples two frames a second, an even number of them, with torch.linspace(...).long()'s indices
+    // (truncated, not rounded as Qwen3-VL's: frames 0, 2, 4, 7 of two seconds at four frames a second); a pair of
+    // frames is one patch embedding, 1.5 pools it 2 x 2 (a 64 x 64 frame is 4 embeddings, with 1.0's weights 16). The
+    // whole video sits between <|vid_start|> and <|vid_end|>, each pair after "Time: X.Xs" of its first frame,
+    // every stamp after the first after <|vid_frame_separator|>.
+    const glimmer_files v15 = write_glimmer("video-15", true);
+    const glimmer_files v10 = write_glimmer("video-10", false);
+    ASSERT_FALSE(v15.mmproj.empty());
+    ASSERT_FALSE(v10.mmproj.empty());
+    const auto bytes = [](const std::string &text) { return static_cast<int>(text.size()); };
+    FakeVideoDecoder decoder;
+    const jllama_video_decoder c_decoder = decoder.c_decoder();
+    jllama_model *model = load_glimmer(v15, &c_decoder);
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const int two_seconds = tokens_evaluated(model, media_prompt_request(model, fake_video(8, 64, 64, 4)));
+    EXPECT_EQ(decoder.indices_read(), (std::vector<int>{0, 2, 4, 7}));
+    const int four_seconds = tokens_evaluated(model, media_prompt_request(model, fake_video(16, 64, 64, 4)));
+    EXPECT_EQ(decoder.indices_read(), (std::vector<int>{0, 2, 4, 7, 0, 2, 4, 6, 8, 10, 12, 15}));
+    // two pairs more: their embeddings and their stamps, at 2.0 s and 3.0 s
+    EXPECT_EQ(four_seconds - two_seconds,
+              2 * 4 + bytes("<|vid_frame_separator|>Time: 2.0s") + bytes("<|vid_frame_separator|>Time: 3.0s"));
+    // half a second, one pair: the video's markers and one stamp against an image's markers and its 16 embeddings
+    const int one_pair = tokens_evaluated(model, media_prompt_request(model, fake_video(2, 64, 64, 4)));
+    const int image = tokens_evaluated(model, media_prompt_request(model, bmp_solid(64, 64, {200, 40, 90})));
+    EXPECT_EQ(one_pair - image, bytes("<|vid_start|>") + bytes("Time: 0.0s") + 4 + bytes("<|vid_end|>") -
+                                    (bytes("<|image_start|>") + 16 + bytes("<|image_end|>")));
+    jllama_model_free(model);
+
+    FakeVideoDecoder decoder10;
+    const jllama_video_decoder c_decoder10 = decoder10.c_decoder();
+    jllama_model *model10 = load_glimmer(v10, &c_decoder10);
+    ASSERT_NE(model10, nullptr) << jllama_last_error();
+    EXPECT_EQ(tokens_evaluated(model10, media_prompt_request(model10, fake_video(8, 64, 64, 4))) - two_seconds,
+              2 * (16 - 4))
+        << "1.0 pools its video, or 1.5 does not";
+    jllama_model_free(model10);
+    remove_glimmer(v15);
+    remove_glimmer(v10);
+}
+
+TEST(CApiMuseGlimmer, TheFrameIndicesAreTorchLinspaceInFloat32) {
+    // b13509 (#35170): Glimmer's frame indices are torch.linspace(0, last, n).long() as PyTorch computes it in
+    // float32 -- the first half from the first index, the second half back from the last, the last index exact. 62
+    // frames at 13 a second are 8 frames, the last one 61; b13489's float64 truncation of 7 * (61 / 7) read 60.
+    const glimmer_files files = write_glimmer("indices");
+    ASSERT_FALSE(files.mmproj.empty());
+    FakeVideoDecoder decoder;
+    const jllama_video_decoder c_decoder = decoder.c_decoder();
+    jllama_model *model = load_glimmer(files, &c_decoder);
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    EXPECT_GT(tokens_evaluated(model, media_prompt_request(model, fake_video(62, 64, 64, 13))), 0);
+    EXPECT_EQ(decoder.indices_read(), (std::vector<int>{0, 8, 17, 26, 34, 43, 52, 61}));
+    EXPECT_EQ(decoder.frames_skipped.load(), 62 - 8);
+    jllama_model_free(model);
+    remove_glimmer(files);
 }
 
 TEST(CApiSleep, AModelWithAnIdleTimeoutSleepsAgainAfterEveryCall) {
@@ -28779,6 +29399,8 @@ TEST(CApiTrainer, AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAnd
         {"ergo", tiny_model_spec::ergo(8, "jllama-c-api-train-ergo"), "MUL_MAT_ID"},
         {"deepseek2", tiny_model_spec::deepseek2("jllama-c-api-train-deepseek2"), "MUL_MAT_ID"},
         {"grovemoe", tiny_model_spec::grovemoe("jllama-c-api-train-grovemoe"), "MUL_MAT_ID"},
+        // and it could not be saved either: llama.cpp asserts on saving an architecture it cannot write (TODO.md)
+        {"nemochonk", tiny_model_spec::nemochonk("jllama-c-api-train-nemochonk"), "GATED_DELTA_NET"},
         {"cohere2", tiny_model_spec::swa(16, "jllama-c-api-train-cohere2"), "NORM"},
     };
     const std::filesystem::path dir = fresh_dir("jllama-c-api-train-refused");

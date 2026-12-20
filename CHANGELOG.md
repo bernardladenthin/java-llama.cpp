@@ -24,6 +24,16 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   macros knows more of them (`IN`, `OUT`, `OPTIONAL`, `ERROR`, ... read from mingw-w64's headers) and an enumerator
   too (`enum class side { IN, OUT };`) -- `OUT`, the second name of run 47566190992's Windows failure (renamed in
   ad057fa), passed it.
+- **Generated NemoChonk and Muse Glimmer models for the C++ tests** (`tiny_model_spec::nemochonk()`, `CApiNemoChonk`;
+  `write_tiny_muse_glimmer_mmproj_gguf()`, `CApiMuseGlimmer`), the two architectures the b13197-b13548 bumps could not
+  reach. NemoChonk: slot restore, `-ub 1`, two slots with a cache per sequence and a unified one, the lightning
+  indexer's top-k, the MTP block in the model's file (b13448), the rollback of a rejected draft's gated delta product
+  (b13518: `n_rs_seq` and `rs_replay`, and red with the replay stride reverted), the router's bias space and the decay
+  bound; every tensor of the trunk read. Glimmer 1.5: the image cells, the position table of a non-square grid read
+  otherwise by 1.5 and 1.0,
+  the two slabs of the temporal patch embedding and which frame of a pair goes through which, the video template with its stamps and separators, the 2 x 2 video
+  pooling of 1.5, and the frame indices of b13489 and b13509; every projector tensor read. Each red against the
+  upstream change it holds.
 - **A generated Qwen (v1) for the C++ tests** (`tiny_model_spec::qwen1()`, `CApiQwen1`): its file with the RMS
   norm's epsilon under the LayerNorm key loads and answers as the one with the RMS key (llama.cpp b12990), the half of
   that change no test reached; every tensor read (`CApiEveryTensor`), its weight scales applied.

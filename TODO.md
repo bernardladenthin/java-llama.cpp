@@ -431,20 +431,32 @@ Two checks outside the pipeline were red on this branch, none of them a required
     `server_metrics_to_json` / `value.ServerMetrics`. Untested: a paused request that `jllama_slot_action` saves,
     erases or restores, one the caller interrupts or releases while paused, and `patches/0106`'s runtime tuning
     posted while a request is paused.
-  - **Glimmer 1.5** (b13489, #35153): the `muse-glimmer-1.5` projector (row-major position encoding, a temporal
-    patch embedding of two frames and average pooling for video, its own frame sampling and "Time: 0.0s" stamps)
-    has no generator; a test would extend `write_tiny_mmproj_gguf` with the projector type and check an image's and
-    a video's embedding counts against the converter's layout. The same commit estimates a video's frame count from
-    its duration when the container gives none (WebM), which `CApiQwen3VlVideo` holds.
-    b13509 (#35170) and b13514 (#35195) changed its frame sampling and its graph's accumulation, still without a
-    generator.
+  - **Glimmer 1.5, what `CApiMuseGlimmer` (2026-12-20) does not reach:** b13514 (#35195) sets BF16 accumulation on
+    the adapter's three matmuls, which the CPU backend never reads (no test can be red on the CPU); b13509's single
+    frame of a one-frame source (one bitmap instead of the pair {0, 0}) is the same embedding through the engine,
+    only a test through mtmd's helper with an `mtmd_helper_video_decoder` of its own would see it. And a possible
+    upstream defect to check against the real checkpoint: with `v.patch_embd.weight.1` present -- what the converter
+    writes since b13489 -- the graph takes `build_inp_temporal_merge`, which adds no `v.patch_embd.bias`, while the
+    legacy still-image path (`build_inp`) does (the legacy video pair does not either); if the HF patch embedding has a
+    bias, it is dropped since b13489 (the generator writes none, so the sweep cannot see it). And which of 1.0 and 1.5
+    swaps the grid's sides for the position table is not held: the test sees only that they differ for a non-square
+    picture, which a swap of the two rules would leave green -- a reference would need a position table with a known
+    orientation and a picture whose patches differ.
   - **`patches/0111` has no Windows guard** (b13517, #35218): the router's spawn route and the service socket are
     reached by `CApiServer.AnEmbeddedRouterServesItsServiceSocketAndStopsThroughIt` only, which runs on POSIX; a
     Windows port of that test, with a model under a non-ASCII name spawned through `/service/spawn`, would turn
     the patch red there.
-  - **Not reached by a generator:** NemoChonk's recurrent rollback (b13518, #35206); the KV cache re-created when
-    automatic flash attention resolves to disabled (b13516, #26460; the CPU resolves it enabled, a GPU without
-    flash attention reaches it).
+  - **NemoChonk, what `CApiNemoChonk` (2026-12-20) does not reach:** llama.cpp cannot save the architecture
+    (`llama_arch_supports_save` false, and `llama_model_save_to_file` asserts on it); the trainer refuses NemoChonk
+    today before its first step (`GATED_DELTA_NET` has no backward pass), but once ggml differentiates every op of its
+    graph the trainer would end the process at the save -- it should ask whether the architecture can be written
+    before it trains, which llama.h does not expose. No `CApiWeightScales` row: the generator draws the attention at
+    scales of its own, without the helper that writes a `<matrix>.scale`. The indexer's cache in a slot file is held
+    only by the restore answering as the cached prompt, not by a revert. The generator always writes the MTP block's
+    `ffn_pre_exp_norm`, which llama.cpp loads as optional for the draft (`routed = cur` without it): that path is not
+    reached.
+  - **Not reached by a generator:** the KV cache re-created when automatic flash attention resolves to disabled
+    (b13516, #26460; the CPU resolves it enabled, a GPU without flash attention reaches it).
 - **From the b13085-b13197 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **RPC graph uids across two models on one endpoint** (b13095, #34054): `RpcLoopback.AGraphCachedBeforeABufferWasFreedIsSentAgain`

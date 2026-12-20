@@ -366,6 +366,13 @@ struct tiny_model_spec {
     bool grove_mirror = false;
     float grove_experts_factor = 1.0f;
     float grove_chunk_factor = 1.0f;
+    // nemochonk: how many keys the lightning indexer keeps per query (attention.indexer.top_k); it engages only
+    // where the context's cells (128 here) outnumber them, so 1 << 20 is a model whose indexer never engages.
+    // router_bias_space is where the selection bias is added: to the router's logits ("logit") or to its sigmoid
+    // scores ("score"). ssm_decay_min < 0 bounds the gated delta product's log decay below (ssm.decay_min).
+    uint32_t indexer_top_k = 4;
+    std::string router_bias_space = "logit";
+    float ssm_decay_min = 0.0f;
 
     // Further metadata of the architecture, written as <arch>.<key>: a number (F32) or a string.
     std::vector<std::pair<std::string, float>> extra_f32 = {};
@@ -590,6 +597,28 @@ struct tiny_model_spec {
         return spec;
     }
 
+    // NemoChonk (arch "nemochonk", b13444 #35028; its MTP block in the same file since b13448 #35052; the recurrent
+    // rollback of a rejected draft since b13518 #35206), in the layout of upstream's converter (conversion/
+    // nemochonk.py) with small widths: three residual streams (hyper-connections: every sublayer reads a weighted
+    // sum of them and writes its output into them through a mixing matrix), a gated delta product (three
+    // Householder updates per token over a state of 128 x 128 per group, the only state size llama.cpp loads; two
+    // groups) in layers 0 and 2, and in layer 1 attention of one key head without positions behind a lightning
+    // indexer that keeps the indexer_top_k best keys, followed by a latent mixture of experts (the routed input
+    // projected to 16, four experts of which two answer, a sigmoid router with a selection bias, one shared
+    // expert); layer 0 has a dense ReLU^2 feed-forward, layer 2 none. With n_layer_nextn 1 an MTP block (attention
+    // and the latent experts) follows, drawn after the trunk, so a file with and without it share every trunk weight.
+    static tiny_model_spec nemochonk(const std::string &prefix = "jllama-nemochonk", int n_layer_nextn = 0) {
+        tiny_model_spec spec;
+        spec.prefix = prefix;
+        spec.arch = "nemochonk";
+        spec.n_layer = 3;
+        spec.n_head_kv = 1;
+        spec.n_expert = 4;
+        spec.n_expert_used = 2;
+        spec.n_layer_nextn = n_layer_nextn;
+        return spec;
+    }
+
     // A decision model of type "openjev" (see decision_type).
     static tiny_model_spec decision(const std::string &prefix = "jllama-decision") {
         tiny_model_spec spec;
@@ -659,6 +688,7 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     const bool deepseek2 = spec.arch == "deepseek2";
     const bool grovemoe = spec.arch == "grovemoe";
     const bool qwen1 = spec.arch == "qwen";
+    const bool nemochonk = spec.arch == "nemochonk";
     // deepseek2's latent attention: the query's and the latent's low ranks, the nope part of a head's key and
     // its value width; the rope part is head_dim (rope.dimension_count, 8). Apart from each other and from the
     // sizes made of them -- the cached key row kv_lora + rope (24), a head's query and key nope + rope (20) --,
@@ -675,6 +705,16 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     constexpr int GDN_K_HEADS = 2, GDN_V_HEADS = 4, GDN_HEAD_DIM = 8;
     constexpr int GDN_KEY = GDN_K_HEADS * GDN_HEAD_DIM, GDN_INNER = GDN_V_HEADS * GDN_HEAD_DIM;
     const int ssm_inner = 2 * spec.n_embd; // the only expansion factor llama.cpp loads
+    // nemochonk: the gated delta product's two groups of a 128-wide state and a 64-wide value each, three
+    // Householder updates per token (fixed in llama.cpp), a convolution of four taps over its q, k and v; three
+    // residual streams; the latent experts' width 16 and their (and the shared expert's) width 32; an indexer of
+    // two heads of 8. Layers 0 and 2 are the delta product, layer 1 and the MTP block attention; layer 0 has the
+    // dense feed-forward, layer 1 and the MTP block the experts.
+    constexpr int NC_GROUPS = 2, NC_STATE = 128, NC_VHEAD = 64, NC_UPDATES = 3, NC_CONV = 4, NC_STREAMS = 3;
+    constexpr int NC_LATENT = 16, NC_FF_EXP = 32, NC_IDX_HEADS = 2, NC_IDX_DIM = 8;
+    const auto nc_recurrent = [&](int il) { return il < spec.n_layer && il % 2 == 0; };
+    const auto nc_dense = [&](int il) { return il == 0; };
+    const auto nc_experts = [&](int il) { return il % 2 == 1; };
     const int n_layer_all = spec.n_layer + spec.n_layer_nextn;
     gguf_set_val_str(g, "general.architecture", a.c_str());
     if (hy_v3) {
@@ -747,6 +787,38 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         gguf_set_val_u32(g, (a + ".ssm.time_step_rank").c_str(), GDN_V_HEADS);
         gguf_set_val_u32(g, (a + ".ssm.group_count").c_str(), GDN_K_HEADS);
         gguf_set_val_u32(g, (a + ".full_attention_interval").c_str(), 2);
+    }
+    if (nemochonk) {
+        // per layer: no key head marks the delta product, a dense feed-forward width, an expert width
+        std::vector<uint32_t> kv, ff, ff_exp;
+        for (int il = 0; il < n_layer_all; ++il) {
+            kv.push_back(nc_recurrent(il) ? 0 : 1);
+            ff.push_back(nc_dense(il) ? static_cast<uint32_t>(spec.n_ff) : 0);
+            ff_exp.push_back(nc_experts(il) ? NC_FF_EXP : 0);
+        }
+        gguf_set_arr_data(g, (a + ".attention.head_count_kv").c_str(), GGUF_TYPE_UINT32, kv.data(), kv.size());
+        gguf_set_arr_data(g, (a + ".feed_forward_length").c_str(), GGUF_TYPE_UINT32, ff.data(), ff.size());
+        gguf_set_arr_data(g, (a + ".expert_feed_forward_length").c_str(), GGUF_TYPE_UINT32, ff_exp.data(),
+                          ff_exp.size());
+        gguf_set_val_f32(g, (a + ".attention.layer_norm_epsilon").c_str(), 1e-5f); // the indexer's LayerNorms
+        gguf_set_val_u32(g, (a + ".attention.indexer.head_count").c_str(), NC_IDX_HEADS);
+        gguf_set_val_u32(g, (a + ".attention.indexer.key_length").c_str(), NC_IDX_DIM);
+        gguf_set_val_u32(g, (a + ".attention.indexer.top_k").c_str(), spec.indexer_top_k);
+        gguf_set_val_u32(g, (a + ".ssm.conv_kernel").c_str(), NC_CONV);
+        gguf_set_val_u32(g, (a + ".ssm.state_size").c_str(), NC_STATE);
+        gguf_set_val_u32(g, (a + ".ssm.group_count").c_str(), NC_GROUPS);
+        gguf_set_val_u32(g, (a + ".ssm.time_step_rank").c_str(), NC_GROUPS);
+        gguf_set_val_u32(g, (a + ".ssm.inner_size").c_str(), NC_GROUPS * NC_VHEAD);
+        if (spec.ssm_decay_min < 0.0f) {
+            gguf_set_val_f32(g, (a + ".ssm.decay_min").c_str(), spec.ssm_decay_min);
+        }
+        gguf_set_val_u32(g, (a + ".hyper_connection.count").c_str(), NC_STREAMS);
+        gguf_set_val_u32(g, (a + ".moe_latent_size").c_str(), NC_LATENT);
+        gguf_set_val_u32(g, (a + ".expert_shared_count").c_str(), 1);
+        gguf_set_val_f32(g, (a + ".expert_weights_scale").c_str(), 2.0f);
+        gguf_set_val_bool(g, (a + ".expert_weights_norm").c_str(), true);
+        gguf_set_val_u32(g, (a + ".expert_gating_func").c_str(), 2); // sigmoid
+        gguf_set_val_str(g, (a + ".router_bias_space").c_str(), spec.router_bias_space.c_str());
     }
     if (minicpm5) {
         gguf_set_val_u32(g, (a + ".leading_dense_block_count").c_str(), 1);
@@ -1038,8 +1110,25 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         gguf_add_tensor(to, s);
         return t;
     };
+    // a tensor of fixed values, which draws nothing
+    const auto fixed = [&](gguf_context *to, const std::string &name, std::initializer_list<int64_t> ne,
+                           const std::vector<float> &values) {
+        const std::vector<int64_t> d(ne);
+        ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(d.size()), d.data());
+        GGML_ASSERT(static_cast<int64_t>(values.size()) == ggml_nelements(t));
+        std::copy(values.begin(), values.end(), static_cast<float *>(t->data));
+        ggml_set_name(t, name.c_str());
+        gguf_add_tensor(to, t);
+        return t;
+    };
+    // nemochonk: how much of each stream a sublayer reads, how much of its output each stream takes, and how each
+    // stream keeps itself (a diagonal retention, as the converter writes it: a random mix would erase the streams)
+    const std::vector<float> nc_read = {0.5f, 0.3f, 0.2f}, nc_write = {1.0f, 0.8f, 0.6f};
+    const std::vector<float> nc_mix = {0.9f, 0.0f, 0.0f, 0.0f, 0.8f, 0.0f, 0.0f, 0.0f, 0.7f};
     ggml_tensor *token_embd = add_random_tensor(g, ctx, rng, "token_embd.weight", {spec.n_embd, n_vocab}, 0.1f);
-    add_random_tensor(g, ctx, rng, "output_norm.weight", {spec.n_embd}, 1.0f);
+    if (!(nemochonk && spec.mtp_only)) { // an MTP sidecar has no output norm of the trunk
+        add_random_tensor(g, ctx, rng, "output_norm.weight", {spec.n_embd}, 1.0f);
+    }
     if (rwkv7 || rwkv6) {
         // LayerNorms with a bias: before the first layer (the token embedding's) and before the output
         add_random_tensor(g, ctx, rng, "output_norm.bias", {spec.n_embd}, 0.1f);
@@ -1085,6 +1174,9 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
             ggml_set_name(s, "output.scale");
             gguf_add_tensor(g, s);
         }
+    }
+    if (nemochonk && !spec.mtp_only) {
+        fixed(g, "hc_head_read.weight", {NC_STREAMS}, nc_read); // the streams the output norm reads
     }
     if (zaya1) {
         // the token embedding is shifted and scaled before the first layer
@@ -1169,6 +1261,79 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
             }
             add_random_tensor(to, ctx, rng, p + "ssm_d", {ssm_inner}, 1.0f);
             matrix(to, p + "ssm_out.weight", {ssm_inner, spec.n_embd});
+            continue;
+        }
+        if (nemochonk) {
+            const int n = spec.n_embd;
+            const bool trunk = il < spec.n_layer;
+            add_random_tensor(to, ctx, rng, p + "attn_norm.weight", {n}, 1.0f);
+            if (trunk) {
+                fixed(to, p + "hc_attn_read.weight", {NC_STREAMS}, nc_read);
+                fixed(to, p + "hc_attn_write.weight", {NC_STREAMS}, nc_write);
+                fixed(to, p + "hc_attn_mix.weight", {NC_STREAMS, NC_STREAMS}, nc_mix);
+            } else {
+                matrix(to, p + "nextn.eh_proj.weight", {2 * n, n});
+                add_random_tensor(to, ctx, rng, p + "nextn.enorm.weight", {n}, 1.0f);
+                add_random_tensor(to, ctx, rng, p + "nextn.hnorm.weight", {n}, 1.0f);
+                add_random_tensor(to, ctx, rng, p + "nextn.shared_head_norm.weight", {n}, 1.0f);
+            }
+            if (nc_recurrent(il)) {
+                const int d = NC_STATE * NC_GROUPS, v = NC_VHEAD * NC_GROUPS;
+                matrix(to, p + "attn_q.weight", {n, d});
+                matrix(to, p + "attn_k.weight", {n, d * NC_UPDATES});
+                matrix(to, p + "attn_v.weight", {n, v * NC_UPDATES});
+                matrix(to, p + "attn_output.weight", {v, n});
+                matrix(to, p + "attn_gate.weight", {n, v});
+                add_random_tensor(to, ctx, rng, p + "ssm_conv1d.weight", {NC_CONV, d + NC_UPDATES * (d + v)}, 0.1f);
+                add_random_tensor(to, ctx, rng, p + "ssm_alpha.weight", {n, NC_GROUPS}, 0.1f);
+                add_random_tensor(to, ctx, rng, p + "ssm_beta.weight", {n, NC_GROUPS * NC_UPDATES}, 0.1f);
+                // -A_log.exp(), a decay per group (a positive one would let the state grow), and a time-step bias
+                fixed(to, p + "ssm_a.weight", {NC_GROUPS}, {-0.3f, -0.5f});
+                fixed(to, p + "ssm_dt.bias", {NC_GROUPS}, {0.5f, 1.0f});
+                add_random_tensor(to, ctx, rng, p + "ssm_norm.weight", {v}, 1.0f);
+            } else {
+                // drawn larger than the other matrices, as for ZAYA1: attention without positions over random
+                // weights at 0.1 hardly depends on which keys it sees, and the indexer's choice would not show
+                add_random_tensor(to, ctx, rng, p + "attn_q.weight", {n, spec.n_head * spec.head_dim}, 0.5f);
+                add_random_tensor(to, ctx, rng, p + "attn_k.weight", {n, spec.head_dim}, 0.5f);
+                add_random_tensor(to, ctx, rng, p + "attn_v.weight", {n, spec.head_dim}, 1.0f);
+                add_random_tensor(to, ctx, rng, p + "attn_output.weight", {spec.n_head * spec.head_dim, n}, 1.0f);
+                add_random_tensor(to, ctx, rng, p + "indexer.q_norm.weight", {n}, 1.0f);
+                add_random_tensor(to, ctx, rng, p + "indexer.q_norm.bias", {n}, 1.0f);
+                add_random_tensor(to, ctx, rng, p + "indexer.k_norm.weight", {NC_IDX_DIM}, 1.0f);
+                add_random_tensor(to, ctx, rng, p + "indexer.k_norm.bias", {NC_IDX_DIM}, 1.0f);
+                add_random_tensor(to, ctx, rng, p + "indexer.attn_q_b.weight", {n, NC_IDX_DIM * NC_IDX_HEADS}, 0.5f);
+                add_random_tensor(to, ctx, rng, p + "indexer.attn_k.weight", {n, NC_IDX_DIM}, 0.5f);
+                add_random_tensor(to, ctx, rng, p + "indexer.proj.weight", {n, NC_IDX_HEADS}, 0.5f);
+            }
+            if (!nc_dense(il) && !nc_experts(il)) {
+                continue;
+            }
+            add_random_tensor(to, ctx, rng, p + "ffn_norm.weight", {n}, 1.0f);
+            if (trunk) {
+                fixed(to, p + "hc_ffn_read.weight", {NC_STREAMS}, nc_read);
+                fixed(to, p + "hc_ffn_write.weight", {NC_STREAMS}, nc_write);
+                fixed(to, p + "hc_ffn_mix.weight", {NC_STREAMS, NC_STREAMS}, nc_mix);
+            }
+            if (nc_dense(il)) {
+                matrix(to, p + "ffn_up.weight", {n, spec.n_ff});
+                matrix(to, p + "ffn_down.weight", {spec.n_ff, n});
+                continue;
+            }
+            if (trunk) {
+                fixed(to, p + "hc_moe_read.weight", {NC_STREAMS}, nc_read);
+            }
+            add_random_tensor(to, ctx, rng, p + "ffn_pre_exp_norm.weight", {n}, 1.0f);
+            add_random_tensor(to, ctx, rng, p + "ffn_gate_inp.weight", {n, spec.n_expert}, 1.0f);
+            set_expert_selection_bias(add_random_tensor(to, ctx, rng, p + "exp_probs_b.bias", {spec.n_expert}, 0.1f),
+                                      spec);
+            matrix(to, p + "ffn_latent_down.weight", {n, NC_LATENT});
+            matrix(to, p + "ffn_latent_up.weight", {NC_LATENT, n});
+            add_random_tensor(to, ctx, rng, p + "ffn_routed_norm.weight", {NC_LATENT}, 1.0f);
+            matrix(to, p + "ffn_up_exps.weight", {NC_LATENT, NC_FF_EXP, spec.n_expert});
+            matrix(to, p + "ffn_down_exps.weight", {NC_FF_EXP, NC_LATENT, spec.n_expert});
+            matrix(to, p + "ffn_up_shexp.weight", {n, NC_FF_EXP});
+            matrix(to, p + "ffn_down_shexp.weight", {NC_FF_EXP, n});
             continue;
         }
         if (zaya1) {
@@ -2258,6 +2423,117 @@ inline std::string write_tiny_mmproj_gguf(const std::string &prefix = "jllama-mm
         add("mm.2.weight", {PROJ, N_EMBD}, -1);
         add("mm.2.bias", {N_EMBD}, -1);
     }
+    const bool ok = write_gguf_whole(g, path);
+    gguf_free(g);
+    ggml_free(ctx);
+    return ok ? path : std::string();
+}
+
+// A random Muse Glimmer vision projector (tools/mtmd/models/muse-glimmer.cpp) for the model above, in the layout of
+// upstream's converter (conversion/muse_glimmer.py) with small widths: patches of 8 x 8, a ViT of two layers 16 wide
+// with 2D RoPE, layer 0 attending inside windows of 4 x 4 patches (the side of the position table) and layer 1 to
+// every patch, a 2 x 2 pixel shuffle and three adapter matrices into the model's N_EMBD. version15 writes
+// "muse-glimmer-1.5" (b13489, #35153: the position table interpolated row-major, a video pooled 2 x 2 before the
+// shuffle), otherwise "muse-glimmer" (1.0: the table's width and height swapped). kernels is the patch embedding of
+// the temporal Conv3d of two frames: 2 its two slabs, as the converter writes them since b13489 (v.patch_embd.weight
+// and .weight.1; a still image goes through both, a pair of video frames each through its own), 1 a legacy file with
+// the two slabs summed (a video pair averaged first), 0 the first slab alone, 3 the two slabs with the second all
+// zeros, 4 with the first all zeros (the first frame of a pair goes through v.patch_embd.weight, the second through
+// .weight.1, so a pair is then seen by one of its frames only). The random numbers are drawn the same way whatever the
+// flags, so files that differ in a flag hold the same weights. No patch bias and no adapter bias: the graph of a file
+// with two slabs reads none, and the adapter has none.
+inline std::string write_tiny_muse_glimmer_mmproj_gguf(const std::string &prefix = "jllama-mmproj-muse-glimmer",
+                                                       bool version15 = true, int kernels = 2) {
+    constexpr int PATCH = 8, V_EMBD = 16, V_HEAD = 2, V_FF = 32, V_LAYER = 2, SIDE = 4, MID = 32;
+    static std::atomic<int> counter{0};
+    static const unsigned run_id = std::random_device{}();
+    const std::string path = (jllama_test::test_temp_directory() /
+                              (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
+                                 .string();
+    std::mt19937 rng(11);
+    gguf_context *g = gguf_init_empty();
+    gguf_set_val_str(g, "general.architecture", "clip");
+    gguf_set_val_str(g, "clip.projector_type", version15 ? "muse-glimmer-1.5" : "muse-glimmer");
+    gguf_set_val_bool(g, "clip.has_vision_encoder", true);
+    gguf_set_val_u32(g, "clip.vision.image_size", SIDE * PATCH * 2); // the converter's pos side x patch x merge
+    gguf_set_val_u32(g, "clip.vision.patch_size", PATCH);
+    gguf_set_val_u32(g, "clip.vision.spatial_merge_size", 2);
+    gguf_set_val_u32(g, "clip.vision.embedding_length", V_EMBD);
+    gguf_set_val_u32(g, "clip.vision.feed_forward_length", V_FF);
+    gguf_set_val_u32(g, "clip.vision.block_count", V_LAYER);
+    gguf_set_val_u32(g, "clip.vision.projection_dim", N_EMBD);
+    gguf_set_val_u32(g, "clip.vision.attention.head_count", V_HEAD);
+    gguf_set_val_f32(g, "clip.vision.attention.layer_norm_epsilon", 1e-5f);
+    const float mean_std[] = {0.5f, 0.5f, 0.5f};
+    gguf_set_arr_data(g, "clip.vision.image_mean", GGUF_TYPE_FLOAT32, mean_std, 3);
+    gguf_set_arr_data(g, "clip.vision.image_std", GGUF_TYPE_FLOAT32, mean_std, 3);
+
+    ggml_init_params ip = {4u * 1024 * 1024, nullptr, false};
+    ggml_context *ctx = ggml_init(ip);
+    portable_normal dist(0.0f, 0.1f);
+    const auto draw = [&](int64_t n) {
+        std::vector<float> v(static_cast<size_t>(n));
+        for (float &x : v) {
+            x = dist(rng);
+        }
+        return v;
+    };
+    const auto add_values = [&](const std::string &name, std::vector<int64_t> ne, const std::vector<float> &values) {
+        ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(ne.size()), ne.data());
+        GGML_ASSERT(static_cast<int64_t>(values.size()) == ggml_nelements(t));
+        std::copy(values.begin(), values.end(), static_cast<float *>(t->data));
+        ggml_set_name(t, name.c_str());
+        gguf_add_tensor(g, t);
+    };
+    // value < 0: small noise (weights, biases); otherwise every element is value (norms)
+    const auto add = [&](const std::string &name, std::vector<int64_t> ne, float value) {
+        int64_t n = 1;
+        for (const int64_t d : ne) {
+            n *= d;
+        }
+        add_values(name, ne, value < 0 ? draw(n) : std::vector<float>(static_cast<size_t>(n), value));
+    };
+    // the two slabs first, whatever is written of them
+    const std::vector<float> slab0 = draw(PATCH * PATCH * 3 * V_EMBD), slab1 = draw(PATCH * PATCH * 3 * V_EMBD);
+    if (kernels == 2) {
+        add_values("v.patch_embd.weight", {PATCH, PATCH, 3, V_EMBD}, slab0);
+        add_values("v.patch_embd.weight.1", {PATCH, PATCH, 3, V_EMBD}, slab1);
+    } else if (kernels == 1) {
+        std::vector<float> folded(slab0.size());
+        for (size_t i = 0; i < folded.size(); ++i) {
+            folded[i] = slab0[i] + slab1[i];
+        }
+        add_values("v.patch_embd.weight", {PATCH, PATCH, 3, V_EMBD}, folded);
+    } else if (kernels == 3 || kernels == 4) {
+        const std::vector<float> zeros(slab0.size(), 0.0f);
+        add_values("v.patch_embd.weight", {PATCH, PATCH, 3, V_EMBD}, kernels == 3 ? slab0 : zeros);
+        add_values("v.patch_embd.weight.1", {PATCH, PATCH, 3, V_EMBD}, kernels == 3 ? zeros : slab1);
+    } else {
+        add_values("v.patch_embd.weight", {PATCH, PATCH, 3, V_EMBD}, slab0);
+    }
+    add("v.position_embd.weight", {V_EMBD, SIDE * SIDE}, -1);
+    add("v.pre_ln.weight", {V_EMBD}, 1.0f);
+    add("v.pre_ln.bias", {V_EMBD}, 0.0f);
+    for (int il = 0; il < V_LAYER; ++il) {
+        const std::string p = "v.blk." + std::to_string(il) + ".";
+        for (const char *n : {"attn_q", "attn_k", "attn_v", "attn_out"}) {
+            add(p + n + ".weight", {V_EMBD, V_EMBD}, -1);
+            add(p + n + ".bias", {V_EMBD}, -1);
+        }
+        for (const char *n : {"ln1", "ln2"}) {
+            add(p + n + ".weight", {V_EMBD}, 1.0f);
+            add(p + n + ".bias", {V_EMBD}, 0.0f);
+        }
+        add(p + "ffn_up.weight", {V_EMBD, V_FF}, -1);
+        add(p + "ffn_up.bias", {V_FF}, -1);
+        add(p + "ffn_down.weight", {V_FF, V_EMBD}, -1);
+        add(p + "ffn_down.bias", {V_EMBD}, -1);
+    }
+    add("v.post_ln.weight", {V_EMBD}, 1.0f);
+    add("v.post_ln.bias", {V_EMBD}, 0.0f);
+    add("mm.0.weight", {4 * V_EMBD, MID}, -1); // the 2 x 2 neighbours of the shuffle, channel-outer
+    add("mm.1.weight", {MID, MID}, -1);
+    add("mm.2.weight", {MID, N_EMBD}, -1);
     const bool ok = write_gguf_whole(g, path);
     gguf_free(g);
     ggml_free(ctx);
