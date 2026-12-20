@@ -34514,6 +34514,75 @@ TEST(CApiBatchSize, TwoSlotsThatDraftAtTheSameStepShareTheBatch) {
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiPromptSharing, ASecondSlotCopiesThePrefixItSharesWithABusySlot) {
+    // b13445 (#32358): with two slots or more, a unified KV cache, flash attention on the CPU (KV rows), no sliding
+    // window and no context shift -- the engine's default for a model without a sliding window --, a task whose
+    // prompt shares at least 256 more tokens with a slot that is busy evaluating it waits for that slot and copies
+    // the shared cells (seq_cp) instead of evaluating them again. Here two prompts of 400 shared characters and
+    // different tails are sent while the loop is held, so both start in its first step: the second copies the
+    // prefix and evaluates its tail alone, and each answers what it answers alone.
+    tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-share-prompt";
+    spec.n_ctx_train = 2048;
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    std::string shared;
+    for (int i = 0; i < 400; ++i) {
+        shared += static_cast<char>('a' + (i * 7) % 26);
+    }
+    const std::vector<std::string> prompts = {shared + " and the first request ends here",
+                                              shared + " but the second request ends elsewhere"};
+    std::vector<json> alone;
+    for (const std::string &prompt : prompts) {
+        jllama_model *model = load_tiny(path, {"-c", "2048", "-np", "1", "-fa", "on"});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        alone.push_back(greedy_completion(model, 8, prompt));
+        jllama_model_free(model);
+    }
+
+    set_the_loop_gate(false);
+    jllama::engine::set_worker_start_hook_for_testing(&hold_the_loop_until_the_gate_opens);
+    struct Release {
+        ~Release() {
+            set_the_loop_gate(true);
+            jllama::engine::set_worker_start_hook_for_testing(nullptr);
+        }
+    } release;
+    LogCapture log;
+    jllama_model *model = load_tiny(path, {"-c", "2048", "-np", "2", "-kvu", "-fa", "on"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    std::vector<json> answers(prompts.size());
+    std::vector<std::thread> callers;
+    for (size_t i = 0; i < prompts.size(); ++i) {
+        callers.emplace_back(
+            [&answers, &prompts, i, model]() { answers[i] = greedy_completion(model, 8, prompts[i]); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(150)); // the first request is queued first
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    set_the_loop_gate(true);
+    for (auto &caller : callers) {
+        caller.join();
+    }
+    log.drain();
+    const std::string text = log.text();
+    EXPECT_NE(text.find("prompt sharing between slots is enabled"), std::string::npos) << text;
+    EXPECT_NE(text.find("tokens of the prompt from slot"), std::string::npos) << text;
+    int copied = 0;
+    for (size_t i = 0; i < answers.size(); ++i) {
+        ASSERT_TRUE(answers[i].contains("timings")) << answers[i].dump();
+        const json &timings = answers[i].at("timings");
+        if (timings.value("cache_n", 0) >= 256) {
+            ++copied;
+            EXPECT_LT(timings.at("prompt_n").get<int>(), 100) << "the copied prefix was evaluated again";
+        }
+        expect_same_greedy_answer(alone[i], answers[i]);
+    }
+    EXPECT_EQ(copied, 1) << "one request copies the other's prefix";
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiKvUnified, APerSlotLimitIsTheContextOfEverySlotOfAUnifiedCache) {
     // --kv-unified-per-slot (llama.cpp's server option, LLAMA_EXAMPLE_SERVER only): with a unified KV
     // cache every slot may use the whole cache, and the option caps each slot's context

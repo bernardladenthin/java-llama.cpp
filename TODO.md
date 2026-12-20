@@ -404,6 +404,14 @@ Two checks outside the pipeline were red on this branch, none of them a required
     has (the trainer's chunked buffer type could take it).
   - **Thin images** (b13404, #34952): the resizers of Qwen2/2.5-VL, Pixtral, MiniCPM-V and LFM2 cap the long edge of
     a very thin image; no generator writes one of those projectors.
+  - **Prompt sharing across slots** (b13445, #32358): on by default for a model the engine loads with several
+    slots, a unified cache and flash attention; held by one C test (two requests, one copy). Untested: a slot that
+    waits for a donor (`SLOT_STATE_WAIT_OTHER`) while `jllama_slot_action` saves, restores or erases it, or while the
+    donor's task is cancelled or interrupted; the interplay with `patches/0021`'s LoRA labels beyond upstream's own
+    check (a donor of other adapters is skipped); the Java documentation of `ModelParameters` names neither the
+    feature nor how to turn it off (`-np 1`, `--no-kv-unified`, `-fa off`).
+  - **`--moe-cache-fit`** (b13435, #34318): a new option without a `ModelFlag`; it chooses the MoE cache arguments
+    for a GPU and does nothing on the CPU.
 - **From the b13085-b13197 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **RPC graph uids across two models on one endpoint** (b13095, #34054): `RpcLoopback.AGraphCachedBeforeABufferWasFreedIsSentAgain`

@@ -2343,6 +2343,10 @@ Guard in java-llama.cpp's src/test/cpp/: CApiLoadErrors.HyperparametersOutOfRang
 (test_c_api.cpp: six overrides of the generator's llama model, each refused by its key, then the model
 loads), an abort of the test process without the patch.
 
+Since b13444 (#35028) upstream throws for an invalid expert count itself ("invalid expert count: N experts,
+M used"); the patch keeps its refusal by key there and covers the expert groups, the block count, the MTP
+layers, the classifier activation and the WavTokenizer counts, which upstream still asserts.
+
 Drop-check on every bump: read the block after LLM_KV_BLOCK_COUNT in load_hparams() -- once it throws
 instead of asserting, drop the patch.
 ```

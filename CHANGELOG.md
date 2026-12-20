@@ -631,6 +631,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13445** (from b13431, 14 upstream commits). Concurrent requests that share a long prompt prefix
+  (256 tokens or more) on a model with several slots, a unified KV cache and flash attention on the CPU -- the default
+  for most models -- copy the prefix from the slot that is evaluating it instead of evaluating it again (b13445,
+  #32358); the second request waits for the first to get that far. Flash attention reads a sequence's KV cells in
+  the order of their positions, so its answers no longer depend on where in the cache its cells landed.
 - **llama.cpp b13431** (from b13418, 13 upstream commits; pinned by commit, a number upstream has not tagged).
   cpp-httplib 0.71.0. A Qwen3-TTS speaker reference too short for the speaker encoder is refused as the caller's
   mistake instead of ending the process (b13426, #34993); a LoRA adapter whose expert count differs from the model's
