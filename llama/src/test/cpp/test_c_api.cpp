@@ -20172,6 +20172,8 @@ struct FakeVideoDecoder {
     std::atomic<int> bad_frame_sizes{0};
     std::atomic<bool> picks_fps{false};
     std::atomic<bool> fail_start{false};
+    // With hides_frame_count, open reports no frame count (-1), only the duration and the frame rate.
+    std::atomic<bool> hides_frame_count{false};
     std::atomic<float> fps_asked{-1.0f};
     // With hold_first_frame, the first frame of every stream waits until open_gate() (at most 30 s);
     // holding counts the frames waiting there.
@@ -20231,7 +20233,7 @@ struct FakeVideoDecoder {
             info->width = data[5];
             info->height = data[6];
             info->fps = static_cast<float>(data[7]);
-            info->n_frames = data[4];
+            info->n_frames = self->hides_frame_count.load() ? -1 : data[4];
             info->duration = static_cast<float>(data[4]) / static_cast<float>(data[7]);
             return new Stream{self, data[4], 0, data[5], data[6]};
         };
@@ -20943,6 +20945,53 @@ TEST(CApiQwen3VlVideo, AVideoIsSampledAtTwoFramesASecondAndMergedInPairsWithoutI
     EXPECT_EQ(decoder.frames_read.load(), 4 + 8 + 5);
     EXPECT_GT(one_and_a_half, two_seconds);
     EXPECT_EQ(decoder.soundtrack_reads.load(), 0) << "a Qwen3-VL video's soundtrack was asked for";
+    jllama_model_free(model);
+    std::remove(text.c_str());
+    std::remove(mmproj.c_str());
+}
+
+TEST(CApiQwen3VlVideo, AVideoWithoutAFrameCountIsSampledByTheFramesItsDurationHolds) {
+    // b13489 (#35153): a decoder that reports no frame count but a duration and a frame rate -- a WebM, an MP4
+    // without nb_frames -- gets its frame count estimated (round(duration * fps)), so Qwen3-VL's template samples it
+    // by index (round(linspace(0, n - 1, k))) as a stream that reports its count; until b13488 such a video was
+    // sampled by the frame rate, other frames of the same clip. Two seconds at four frames a second: frames 0, 2, 5
+    // and 7 either way, the same picture and the same answer.
+    const std::string text = [] {
+        tiny_model_spec spec = tiny_model_spec::qwen3vl("jllama-c-api-qwen3vl-video-count");
+        spec.n_ctx_train = 2048;
+        spec.n_deepstack = 1;
+        return write_tiny_llama_gguf(spec);
+    }();
+    const std::string mmproj = write_tiny_qwen3a_mmproj_gguf("jllama-mmproj-qwen3vl-video-count", true);
+    ASSERT_FALSE(text.empty());
+    ASSERT_FALSE(mmproj.empty());
+    FakeVideoDecoder decoder;
+    const jllama_video_decoder c_decoder = decoder.c_decoder();
+    const std::vector<std::string> args = {"jllama", "-m",   text, "--mmproj",    mmproj, "-c",
+                                           "2048",   "-ngl", "0",  "--no-warmup", "-t",   "2"};
+    std::vector<const char *> argv;
+    for (const auto &a : args) {
+        argv.push_back(a.c_str());
+    }
+    jllama_model *model = nullptr;
+    ASSERT_EQ(jllama_model_load_video(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &c_decoder, &model),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const auto first_logprobs = [&]() {
+        json request = json::parse(media_prompt_request(model, fake_video(8, 32, 32, 4)));
+        request["n_probs"] = 4;
+        Owned completion;
+        EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &completion.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        return completion.s != nullptr ? json::parse(completion.str()).at("completion_probabilities").at(0)
+                                       : json::object();
+    };
+    const json counted = first_logprobs();
+    EXPECT_EQ(decoder.frames_read.load(), 4);
+    decoder.hides_frame_count = true;
+    const json estimated = first_logprobs();
+    EXPECT_EQ(decoder.frames_read.load(), 8);
+    EXPECT_EQ(estimated.dump(), counted.dump()) << "another sample of the clip's frames";
     jllama_model_free(model);
     std::remove(text.c_str());
     std::remove(mmproj.c_str());

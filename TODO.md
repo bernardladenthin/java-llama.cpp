@@ -423,14 +423,19 @@ Two checks outside the pipeline were red on this branch, none of them a required
     longer read out of bounds at warmup, and the model meta's `n_embd_out` is their embedding width now. No generator
     writes either.
   - **The ROCm `--offload-compress` line** (b13465, #35094): upstream compresses the HIP device code itself
-    (`GGML_HIP_OFFLOAD_COMPRESS`, default ON) and then reverted it at b13495 over a ccache issue of its Ubuntu ROCm
-    release; `llama/CMakeLists.txt` keeps its own line either way. Whether the issue concerns sccache over compressed
+    (`GGML_HIP_OFFLOAD_COMPRESS`, default ON) and then reverted it at b13487 (#35140) over a ccache issue of its Ubuntu
+    ROCm release; `llama/CMakeLists.txt` keeps its own line either way. Whether the issue concerns sccache over compressed
     bundles too is unread (#35094).
   - **KV preemption** (b13482, #33562): `--kv-unified-preempt` / `--no-kv-unified-preempt` have no `ModelFlag`,
     and the metrics' preemption counters (`kv_preemptions_total`, `kv_preempted_tokens_total`) do not reach
     `server_metrics_to_json` / `value.ServerMetrics`. Untested: a paused request that `jllama_slot_action` saves,
     erases or restores, one the caller interrupts or releases while paused, and `patches/0106`'s runtime tuning
     posted while a request is paused.
+  - **Glimmer 1.5** (b13489, #35153): the `muse-glimmer-1.5` projector (row-major position encoding, a temporal
+    patch embedding of two frames and average pooling for video, its own frame sampling and "Time: 0.0s" stamps)
+    has no generator; a test would extend `write_tiny_mmproj_gguf` with the projector type and check an image's and
+    a video's embedding counts against the converter's layout. The same commit estimates a video's frame count from
+    its duration when the container gives none (WebM), which `CApiQwen3VlVideo` holds.
 - **From the b13085-b13197 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **RPC graph uids across two models on one endpoint** (b13095, #34054): `RpcLoopback.AGraphCachedBeforeABufferWasFreedIsSentAgain`
