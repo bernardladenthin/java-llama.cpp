@@ -397,8 +397,8 @@ endif()
 # hash, every other consumer keeps the number, and the pin check after FetchContent_MakeAvailable
 # asserts that the fetched commit's count IS the number. Clear it once the tag exists;
 # `llama-next-version.sh` says when, and `llama-next-version.sh --resolve b<nnnn>` prints the hash.
-set(JLLAMA_GIT_TAG    b13462)
-set(JLLAMA_GIT_COMMIT "9f7ebbcb92adac5dda02cd4ed6d92e3d796f4567")   # the commit the number b13462 names (the commit stays the pin)
+set(JLLAMA_GIT_TAG    b13479)
+set(JLLAMA_GIT_COMMIT "e5d71b5898c758d9eb3f5a1ab464c41848afb9e7")   # the commit the number b13479 names (the commit stays the pin)
 if(NOT JLLAMA_GIT_TAG MATCHES "^b[0-9]+$")
     message(FATAL_ERROR "JLLAMA_GIT_TAG must be a llama.cpp release number b<nnnn>, got '${JLLAMA_GIT_TAG}'")
 endif()
@@ -797,7 +797,8 @@ endif()
 # when the module is loaded. Scoped to the ggml-hip target (the only one with device code):
 # its sources are LANGUAGE HIP on Linux and CXX on Windows (upstream compiles HIP as C++ there).
 # CI (.github/verify-hip-offload-compressed.py) fails the ROCm jobs if an uncompressed bundle
-# ever reappears.
+# ever reappears. Since b13465 (#35094) upstream compresses it too (GGML_HIP_OFFLOAD_COMPRESS, default
+# ON); this line stays until a ROCm run shows the module compressed without it (TODO.md).
 if(TARGET ggml-hip)
     target_compile_options(ggml-hip PRIVATE $<$<COMPILE_LANGUAGE:HIP,CXX>:--offload-compress>)
     # And silence one warning class on this target only, because on Windows it is not a warning but a

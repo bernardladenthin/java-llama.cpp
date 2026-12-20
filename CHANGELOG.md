@@ -631,6 +631,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13479** (from b13462, 17 upstream commits; pinned by commit, a number upstream has not tagged).
+  Chat templates: `x.1.0` indexes twice and `dictsort` gives (key, value) pairs, as in jinja2 (b13475, #35114;
+  b13468, #35099).
 - **llama.cpp b13462** (from b13445, 17 upstream commits; pinned by commit, a number upstream has not tagged).
   A Unigram (T5) vocabulary with byte pieces spells a character it has no piece for in bytes instead of `<unk>`
   (b13461, #34983). An embedded router's `service.json` names its URL instead of its host, and its

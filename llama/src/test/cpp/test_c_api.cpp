@@ -2661,6 +2661,37 @@ TEST(CApiTemplate, AnArrayInAnArrayIsMembership) {
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiTemplate, ANumberAfterADotIsAMemberAndDictsortGivesTuples) {
+    // Jinja of b13475 (#35114): x.1.0 indexes twice; until b13474 the lexer read "1.0" after the dot as a float, and
+    // the nested index by dot notation was undefined. And of b13468 (#35099): dict|dictsort is a list of (key, value)
+    // tuples, as in jinja2; until b13467 it was a sorted object, so (d|dictsort)[0][1] was undefined. Upstream's own
+    // cases; a plain float literal still reads as a float.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-jinja-member-numerics");
+    ASSERT_FALSE(path.empty());
+    const std::string tmpl = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}"
+                             "{%- set t = [['a', 'b'], ['c', 'd']] -%}|{{ t.1.0 }}|{{ 1.5 }}"
+                             "{%- set o = {'z': 2, 'a': 3, 'm': 1}|dictsort -%}|{{ o[0][0] }}{{ o.0[1] }}{{ o|length }}"
+                             "|{%- for p in o -%}{{ p[0] }}{%- endfor -%}"
+                             "|{%- for k, v in {'b': 1, 'a': 2}|dictsort(by='value') -%}{{ k }}{%- endfor -%}";
+    const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
+                                           tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
+    std::vector<const char *> argv;
+    for (const auto &a : args) {
+        argv.push_back(a.c_str());
+    }
+    jllama_model *model = nullptr;
+    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    Owned rendered;
+    EXPECT_EQ(jllama_apply_template(model, R"({"messages":[{"role":"user","content":"x"}]})", &rendered.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(rendered.str(), "x|c|1.5|a33|amz|ba");
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiTemplate, TheIntFilterParsesAStringAsJinja2Does) {
     // Jinja of b13133 (#33880): |int read a string with std::stoi, so a number beyond 32 bits was the default 0,
     // "1e3" was 1, "12abc" was 12 and "0o17" in base 0 was 0. It reads the whole string now, as jinja2 does: 64

@@ -422,6 +422,10 @@ Two checks outside the pipeline were red on this branch, none of them a required
   - **`llama_model_n_embd_nextn`** (b13459, #34462): new in llama.h; qwen4exp and deepseek4 with `--embedding` no
     longer read out of bounds at warmup, and the model meta's `n_embd_out` is their embedding width now. No generator
     writes either.
+  - **The ROCm `--offload-compress` line** (b13465, #35094): upstream compresses the HIP device code itself
+    (`GGML_HIP_OFFLOAD_COMPRESS`, default ON) and then reverted it at b13495 over a ccache issue of its Ubuntu ROCm
+    release; `llama/CMakeLists.txt` keeps its own line either way. Whether the issue concerns sccache over compressed
+    bundles too is unread (#35094).
 - **From the b13085-b13197 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **RPC graph uids across two models on one endpoint** (b13095, #34054): `RpcLoopback.AGraphCachedBeforeABufferWasFreedIsSentAgain`
