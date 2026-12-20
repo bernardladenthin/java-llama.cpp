@@ -308,7 +308,7 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
-- **From the b13197-b13546 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
+- **From the b13197-b13548 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **Nemotron 3.5 Decision** (b13205, #33620): the decision type `nvidia-nemotron-decision` reads the option logits
     at the mask token of a bidirectional pass over a template upstream renders itself (`fill_task_nemotron`),
@@ -938,7 +938,8 @@ stream-K tuning (b12496); the CUDA module's FP8 KV cache (#28413), flash-attenti
 (b12289) and its SM103 kernels, few-row MMQ and NVFP4 prefill (b12387; decided 2026-11-14 not to
 measure); the Vulkan flash attention for Intel; Vulkan with `VK_NV_cooperative_matrix2` (#31526); the
 OpenCL module's decomposed flash attention on an Adreno GPU (#32046) and the CUDA change #32067;
-the SYCL XMX (DPAS) code paths (b11980, #31125). Not benchmarked: the NEON 4x4 `sgemm` tile on
+the SYCL XMX (DPAS) code paths (b11980, #31125); the CUDA and HIP MMQ path re-quantizing IQ2_XS to
+Q8_0 on load (b13548, #35243) and the launch bounds of CUDA's RMS norm (b13547, #34667). Not benchmarked: the NEON 4x4 `sgemm` tile on
 aarch64 (CI builds and runs it).
 
 **Compatibility notes to carry into the release notes**
