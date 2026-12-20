@@ -631,6 +631,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13378** (from b13355, 23 upstream commits). lfm3-d1 decision models answer typed questions (number,
+  box, boxes, multiple choice) and take the request options `set_size`, `score_readout` and `abstain_below`, which
+  every other decision type refuses; a set of questions too large for the physical batch is split instead of failing,
+  and a single question too large is the caller's mistake (`InvalidRequestException`) (b13376, #33987). llama.cpp's
+  server can keep its prompt cache on disk (`--cache-disk`, b13372, #32303); `ModelParameters` has no setter for it
+  yet, the option goes through the argv.
 - **llama.cpp b13355** (from b13330, 25 upstream commits). The RPC protocol is 12.0.0 (b13331, #34414): an
   `RpcServer` of an older jar and a `--rpc` client of this one, or the reverse, refuse each other. A server no longer
   ends its client after 1024 graphs once a buffer was freed (b13350, #34669). Every GGUF this library writes stores all

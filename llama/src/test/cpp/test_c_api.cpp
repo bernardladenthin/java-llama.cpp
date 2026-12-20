@@ -12499,6 +12499,119 @@ TEST(CApiSystemOne, AnLfm3D1SetKeepsItsQuestionsApartInTheMask) {
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiSystemOne, AnLfm3D1SetLargerThanTheUbatchIsSplitAndAQuestionLargerThanItIsTheCallersFault) {
+    // b13376 (#33987): lfm3-d1 evaluates a packed set of questions in one ubatch (non-causal attention), and a set
+    // that does not fit is split into smaller sets; until b13375 the request failed ("input (N tokens) is too large
+    // to process", a server error). A single question that does not fit is the caller's fault now
+    // (JLLAMA_STATUS_INVALID_REQUEST; a server error before).
+    const std::string path = jllama_test::write_tiny_lfm3_gguf("jllama-c-api-lfm3-d1-split", /*tts_template=*/false,
+                                                               false, /*d1_decision=*/true);
+    ASSERT_FALSE(path.empty());
+    const json criteria = {{"yes", nullptr}, {"no", nullptr}};
+    const json first = {
+        {"type", "choice"}, {"instructions", "Does the customer want a refund?"}, {"criteria", criteria}};
+    const json second = {{"type", "choice"}, {"instructions", "Is the customer angry?"}, {"criteria", criteria}};
+    const auto ask = [](jllama_model *model, const json &questions, jllama_status expected) {
+        const json request = {{"state", "The order arrived broken and late."}, {"questions", questions}};
+        Owned response;
+        EXPECT_EQ(jllama_systemone(model, request.dump().c_str(), &response.s), expected) << jllama_last_error();
+        return response.s != nullptr ? json::parse(response.str()) : json();
+    };
+    jllama_model *model = load_tiny(path, {"-c", "1024"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const json alone_first = ask(model, {{"first", first}}, JLLAMA_STATUS_OK);
+    const json alone_second = ask(model, {{"second", second}}, JLLAMA_STATUS_OK);
+    const json packed = ask(model, {{"first", first}, {"second", second}}, JLLAMA_STATUS_OK);
+    jllama_model_free(model);
+    ASSERT_TRUE(alone_first.contains("usage") && alone_second.contains("usage") && packed.contains("usage"));
+    const int a = alone_first.at("usage").at("input_tokens").get<int>();
+    const int b = alone_second.at("usage").at("input_tokens").get<int>();
+    const int p = packed.at("usage").at("input_tokens").get<int>();
+    ASSERT_LT(std::max(a, b), p) << "the packed set has to be larger than each question alone";
+
+    // a ubatch that holds each question with the head and the state, not both
+    model = load_tiny(path, {"-c", "1024", "-ub", std::to_string(std::max(a, b))});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const json split = ask(model, {{"first", first}, {"second", second}}, JLLAMA_STATUS_OK);
+    ASSERT_TRUE(split.contains("answers")) << split.dump();
+    EXPECT_EQ(split.at("usage").at("input_tokens").get<int>(), a + b) << "two sets of one question each";
+    for (const auto &[name, alone] :
+         {std::make_pair(std::string("first"), alone_first), std::make_pair(std::string("second"), alone_second)}) {
+        for (const auto &option : alone.at("answers").at(name).at("probabilities").items()) {
+            EXPECT_NEAR(split.at("answers").at(name).at("probabilities").at(option.key()).get<double>(),
+                        option.value().get<double>(), 1e-3)
+                << name << ": " << split.dump();
+        }
+    }
+    jllama_model_free(model);
+
+    // a ubatch smaller than one question with the head and the state
+    model = load_tiny(path, {"-c", "1024", "-ub", std::to_string(std::min(a, b) - 8)});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    ask(model, {{"first", first}}, JLLAMA_STATUS_INVALID_REQUEST);
+    EXPECT_NE(std::string(jllama_last_error()).find("too large to process"), std::string::npos) << jllama_last_error();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiSystemOne, TheLfm3D1RequestOptionsAreReadAndRefusedByEveryOtherDecisionType) {
+    // b13376 (#33987): set_size, score_readout and abstain_below are request options of lfm3-d1 (and lfm3-d1-omni);
+    // another decision type refuses each by name, and lfm3-d1 refuses a value out of range. set_size 1 asks each
+    // question in a set of its own.
+    const json criteria = {{"yes", nullptr}, {"no", nullptr}};
+    const json first = {
+        {"type", "choice"}, {"instructions", "Does the customer want a refund?"}, {"criteria", criteria}};
+    const json second = {{"type", "choice"}, {"instructions", "Is the customer angry?"}, {"criteria", criteria}};
+    const auto request = [&](const json &options) {
+        json r = {{"state", "The order arrived broken and late."},
+                  {"questions", {{"first", first}, {"second", second}}}};
+        for (const auto &o : options.items()) {
+            r[o.key()] = o.value();
+        }
+        return r.dump();
+    };
+    const std::string d1 = jllama_test::write_tiny_lfm3_gguf("jllama-c-api-lfm3-d1-options", /*tts_template=*/false,
+                                                             false, /*d1_decision=*/true);
+    ASSERT_FALSE(d1.empty());
+    jllama_model *model = load_tiny(d1, {"-c", "1024"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    Owned packed, one_by_one;
+    ASSERT_EQ(jllama_systemone(model, request(json::object()).c_str(), &packed.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    ASSERT_EQ(jllama_systemone(model, request({{"set_size", 1}}).c_str(), &one_by_one.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_GT(json::parse(one_by_one.str()).at("usage").at("input_tokens").get<int>(),
+              json::parse(packed.str()).at("usage").at("input_tokens").get<int>())
+        << "set_size 1 evaluates the head and the state for each question";
+    for (const json &bad : {json{{"set_size", 0}}, json{{"set_size", "x"}}, json{{"set_size", 1.5}},
+                            json{{"score_readout", "foo"}}, json{{"abstain_below", 0}}, json{{"abstain_below", 2}}}) {
+        Owned refused;
+        EXPECT_EQ(jllama_systemone(model, request(bad).c_str(), &refused.s), JLLAMA_STATUS_INVALID_REQUEST)
+            << bad.dump() << ": " << jllama_last_error();
+    }
+    jllama_model_free(model);
+
+    const std::string openjev = write_tiny_llama_gguf(tiny_model_spec::decision("jllama-c-api-decision-options"));
+    ASSERT_FALSE(openjev.empty());
+    model = load_tiny(openjev, {"-c", "1024"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    for (const json &option : {json{{"set_size", 1}}, json{{"score_readout", "mean"}}, json{{"abstain_below", 0.5}}}) {
+        Owned refused;
+        EXPECT_EQ(jllama_systemone(model, request(option).c_str(), &refused.s), JLLAMA_STATUS_INVALID_REQUEST)
+            << option.dump() << ": " << jllama_last_error();
+        EXPECT_NE(std::string(jllama_last_error()).find(option.begin().key()), std::string::npos)
+            << jllama_last_error();
+    }
+    Owned answered;
+    EXPECT_EQ(jllama_systemone(model, request(json::object()).c_str(), &answered.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(d1, ignored);
+    std::filesystem::remove(openjev, ignored);
+}
+
 TEST(CApiSystemOne, SpokenInstructionsAreRefusedByEveryModelButLfm3D1OmniWithAudioInput) {
     // b12592 (#32578): a question whose instructions are an input_audio part is answered by an
     // lfm3-d1-omni model with audio input only. Every other decision model refuses it with that

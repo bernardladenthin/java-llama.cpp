@@ -380,6 +380,20 @@ Two checks outside the pipeline were red on this branch, none of them a required
     the target decoding one token twice around a large draft batch, would).
   - **The MoE cache borrows the prefill scratch** (b13353, #33473): GPU only (`--moe-cache-cpu-share` with a GPU
     backend); `llama_test_get_moe_cache_borrow_info` is a new export of the shipped `libllama`.
+  - **The prompt cache on disk** (b13372, #32303): `--cache-disk`, `--cache-disk-max-size` and
+    `--cache-disk-min-tokens` have no `ModelOption` constants yet (the argv carries them; `test_model_flags.cpp`
+    would hold them), and the disk statistics of the metrics task (saves, loads, evictions, skips by reason) do not
+    reach `server_metrics_to_json` / `value.ServerMetrics`. On Windows the cache directory is a narrow string
+    (`server_prompt_cache_disk` builds its `std::filesystem::path` from it, and `common_file_lock` converts its lock
+    path through the active code page) -- the same class as `patches/0024`-`0030`, but `common_file_lock` is shared
+    with the download cache, whose callers pass code-page strings; a patch needs both sides at once. The disk cache
+    stores only states computed with the load's LoRA config, so after `setLoraAdapters` every save is skipped
+    (visible only in `/metrics`). No test writes or reads the disk cache.
+  - **lfm3-d1's typed answers** (b13376, #33987): number, box, boxes and multiple-choice questions, the calibration
+    tables and `score_readout` / `abstain_below` beyond their refusal are reached by no test; a box needs the
+    LFM3-Omni vision encoder next to the d1 template, and a spoken lfm3-d1-omni question in a packed set
+    (`fill_task_set`, which calls `process_mtmd_prompt` without `patches/0054`'s `media_may_end`) an lfm3-d1-omni
+    generator. `LlamaModel.handleSystemOne`'s Javadoc does not name the new options and answer types.
 - **From the b13085-b13197 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **RPC graph uids across two models on one endpoint** (b13095, #34054): `RpcLoopback.AGraphCachedBeforeABufferWasFreedIsSentAgain`

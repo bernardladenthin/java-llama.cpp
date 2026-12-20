@@ -3792,17 +3792,28 @@ inline std::string write_tiny_lfm3_gguf(const std::string &prefix = "jllama-lfm3
         tokens.push_back(t);
         types.push_back(3);
     }
+    std::vector<const char *> merges = {"Ġ Ġ"};
+    if (d1_decision) {
+        // since b13376 (#33987) the decision context reads the labels of its yes/no questions at load and refuses a
+        // model whose "yes" or "no" is no single token
+        for (const char *t : {"ye", "yes", "no"}) {
+            tokens.push_back(t);
+            types.push_back(1);
+        }
+        for (const char *m : {"y e", "ye s", "n o"}) {
+            merges.push_back(m);
+        }
+    }
     const int n_vocab = static_cast<int>(tokens.size());
     std::vector<const char *> token_ptrs;
     for (const std::string &t : tokens) {
         token_ptrs.push_back(t.c_str());
     }
-    const char *merges[] = {"Ġ Ġ"};
     gguf_set_val_str(g, "tokenizer.ggml.model", "gpt2");
     gguf_set_val_str(g, "tokenizer.ggml.pre", "lfm2");
     gguf_set_arr_str(g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
     gguf_set_arr_data(g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
-    gguf_set_arr_str(g, "tokenizer.ggml.merges", merges, 1);
+    gguf_set_arr_str(g, "tokenizer.ggml.merges", merges.data(), merges.size());
     gguf_set_val_u32(g, "tokenizer.ggml.padding_token_id", static_cast<uint32_t>(first_control));
     gguf_set_val_u32(g, "tokenizer.ggml.bos_token_id", static_cast<uint32_t>(first_control + 1));
     gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", static_cast<uint32_t>(first_control + 4));
@@ -3816,7 +3827,9 @@ inline std::string write_tiny_lfm3_gguf(const std::string &prefix = "jllama-lfm3
                          "{% if state is not none %}{{ state }}\nQUESTION:\n{% endif %}"
                          "{{ instructions }}\n"
                          "{% for o in options %}{{ o.label }}: {{ o.key }}\n{% endfor %}"
-                         "<|im_end|>\n<|im_start|>assistant\n");
+                         // a newline as an expression: Jinja drops the one the template ends with, and the
+                         // decision context finds the assistant header with its newline at load (b13376)
+                         "<|im_end|>\n<|im_start|>assistant{{ '\\n' }}");
     }
     if (tts_template) {
         gguf_set_val_str(
