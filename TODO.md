@@ -353,6 +353,24 @@ Two checks outside the pipeline were red on this branch, none of them a required
   - **BF16 matmul results** (b13272, #33024): the CPU can write a BF16 MUL_MAT / MUL_MAT_ID result, which the
     repack buffer refuses -- should a llama graph set that compute type, MoE matmuls leave `patches/0022`'s batched
     path for ggml's generic one, and `patches/0044`'s walk meets BF16 results whose backward pass is unverified.
+  - **Fish Audio Realtime1** (b13319, #34738): the projector `fish_rt_a` (the Qwen3 audio stem, a streaming
+    windowed attention encoder, a log-mel with a fixed floor, `<|audio_end|><|audio_start|>` between blocks of 13
+    rows) and its realtime audio stream are reached by no generator. A variant of
+    `write_tiny_qwen3a_mmproj_gguf` with `attn_window_size`, `post_ln` and the K/V heads would reach the token count
+    and the stream.
+  - **M-RoPE audio positions in a realtime session** (b13319, #34738): `server_realtime_slot::decode` passes a
+    position per M-RoPE section for audio rows; before it read past one `llama_pos` on the stack. A test would pair
+    `tiny_model_spec::qwen3vl()` with the LFM3 audio encoder at its width and run a live transcription (red under
+    AddressSanitizer). The same single-position pattern stays upstream at `common/speculative.cpp` (an encoder
+    batch `add_embd(..., &pos, ...)`), harmless while that context has one position per token.
+  - **AVX-VNNI Q4_K repack kernel** (b13313, #33343): compiled only into the `alderlake` CPU module, which no CI
+    runner picks; `test_moe_repack`'s Q4_K cases and `c_abi`'s K-quant check never reach it. Run both on a Core
+    Ultra or under Intel SDE `-adl`.
+  - **qwen4exp, Spark 2.5 and DFlash's erf GELU** (b13323 #34647, b13322 #34431): Hadamard-folded qwen4exp weights,
+    Spark 2.5's erf GELU and a DFlash draft whose `dflash.hidden_activation` is `gelu` (erf) instead of
+    `gelu_pytorch_tanh` have no generator; a DFlash case over the existing draft generator was too weak to be red
+    (the two GELUs differ by about 1e-3 on its activations).
+  - **s390x prefetches** (b13312, #34580): performance only, unmeasured; cfarm191 (z16) against b13293.
 - **From the b13085-b13197 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **RPC graph uids across two models on one endpoint** (b13095, #34054): `RpcLoopback.AGraphCachedBeforeABufferWasFreedIsSentAgain`

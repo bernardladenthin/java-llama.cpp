@@ -631,6 +631,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13330** (from b13293, 37 upstream commits; pinned by commit, a number upstream has not tagged).
+  A realtime conversation takes a chat template that renders a past assistant turn without the think block its
+  last turn has (Qwen3.5's shape; b13319, #34738), where the session was refused at its start. Circular padding
+  (`ggml_pad_ext_circular`) wraps a padding wider than its dimension (b13314, #33624).
 - **llama.cpp b13293** (from b13269, 24 upstream commits; pinned by commit, a number upstream has not tagged).
   `QuantizationType.PTQ1_0`, a ternary type at groups of 128 (b13279, #29672). Reverb-TTS is supported (b13289,
   #34638); it clones a voice from a clip together with the clip's transcript, and a reference clip without one is

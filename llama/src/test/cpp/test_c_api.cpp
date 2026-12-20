@@ -16376,6 +16376,43 @@ TEST_F(CApiLfm3Audio, ARealtimeSessionReportsItsFormatsAndAnswersATextMessageInT
     EXPECT_FALSE(second.text.empty());
 }
 
+TEST_F(CApiLfm3Audio, ARealtimeConversationTakesATemplateWhoseGenerationPromptOpensAThinkBlock) {
+    // b13319 (#34738): a template that renders the think block of the last assistant turn and drops it from an
+    // assistant turn a user turn follows (Qwen3.5's shape) fits the realtime turn format: the next user header is
+    // taken after the reply. Until b13318 the session was refused at its start ("the chat template does not fit the
+    // realtime turn format"), since the render of the turn was no prefix of the render of the conversation after it.
+    const std::string tmpl = "{%- for m in messages -%}"
+                             "{{- '<|im_start|>' + m.role + '\\n' -}}"
+                             "{%- if m.role == 'assistant' and loop.last -%}{{- '<think>\\n\\n</think>\\n\\n' -}}"
+                             "{%- endif -%}"
+                             "{{- m.content + '<|im_end|>\\n' -}}"
+                             "{%- endfor -%}"
+                             "{%- if add_generation_prompt -%}"
+                             "{{- '<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n' -}}{%- endif -%}";
+    jllama_model *model = load_tiny(backbone(), {"--mmproj", mmproj(), "-c", "1024", "-b", "1024", "-ub", "1024",
+                                                 "--seed", "5", "--chat-template", tmpl});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    {
+        AttachedServer attached(model);
+        ASSERT_NE(attached.server, nullptr);
+        RealtimeSession session(attached.port);
+        ASSERT_TRUE(session.open());
+        const json created = session.await("session.created");
+        ASSERT_EQ(created.value("type", std::string()), "session.created") << created.dump();
+        session.user_text("hello there");
+        session.response_create("text", 6);
+        const auto r = session.collect();
+        ASSERT_EQ(r.done.value("type", std::string()), "response.done") << r.done.dump();
+        EXPECT_EQ(r.done.at("response").value("status", std::string()), "completed") << r.done.dump();
+        EXPECT_FALSE(r.text.empty());
+        session.user_text("and again");
+        session.response_create("text", 4);
+        const auto second = session.collect();
+        EXPECT_EQ(second.done.value("type", std::string()), "response.done") << second.done.dump();
+    }
+    jllama_model_free(model);
+}
+
 TEST_F(CApiLfm3Audio, ARealtimeAudioResponseStreamsPcm16) {
     AttachedServer attached(model());
     ASSERT_NE(attached.server, nullptr);
