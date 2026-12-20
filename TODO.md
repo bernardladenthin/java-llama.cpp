@@ -456,10 +456,12 @@ Two checks outside the pipeline were red on this branch, none of them a required
     `ffn_pre_exp_norm`, which llama.cpp loads as optional for the draft (`routed = cur` without it): that path is not
     reached.
   - **llama.cpp's saver drops `hidden_activation`** (b13549, #33441): GPT-NeoX and ModernBERT read their activation
-    from `<arch>.hidden_activation`, which `llama_model_save_to_file` does not write. A GPT-NeoX with tanh GELU
-    (`gelu_new`) fine-tuned by `jllama_finetune` comes back from its own output with exact GELU, slightly other
-    answers, without an error. Upstream's to fix (the saver would map `llm_ffn_op` back to a name); a test would
-    fine-tune the generated GPT-NeoX with `gelu_new` and compare the output's key.
+    from `<arch>.hidden_activation`, which `llama_model_save_to_file` does not write. Not reachable through this
+    library today: the trainer, the only caller of the saver here, refuses GPT-NeoX (its LayerNorm, `NORM`, has no
+    backward pass; `CApiTrainer.AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAndTheProcessGoesOn`) and
+    every encoder. Once ggml differentiates `NORM`, a GPT-NeoX with tanh GELU (`gelu_new`) fine-tuned by
+    `jllama_finetune` would come back from its own output with exact GELU, without an error. Upstream's to fix (the
+    saver would map `llm_ffn_op` back to a name).
   - **Not reached by a generator:** the KV cache re-created when automatic flash attention resolves to disabled
     (b13516, #26460; the CPU resolves it enabled, a GPU without flash attention reaches it).
 - **From the b13085-b13197 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
@@ -956,7 +958,9 @@ stream-K tuning (b12496); the CUDA module's FP8 KV cache (#28413), flash-attenti
 measure); the Vulkan flash attention for Intel; Vulkan with `VK_NV_cooperative_matrix2` (#31526); the
 OpenCL module's decomposed flash attention on an Adreno GPU (#32046) and the CUDA change #32067;
 the SYCL XMX (DPAS) code paths (b11980, #31125); the CUDA and HIP MMQ path re-quantizing IQ2_XS to
-Q8_0 on load (b13548, #35243) and the launch bounds of CUDA's RMS norm (b13547, #34667). Not benchmarked: the NEON 4x4 `sgemm` tile on
+Q8_0 on load (b13548, #35243; IQ2_S since b13551, #35307), the simplified MMVQ launches (b13550, #35142), the OpenCL
+Adreno kernels of b13554-b13556 (a residual add fused into the following RMS norm, #30184; Adreno 850 with an
+unparsed compiler version, #30555; the 32-bit transpose when restoring Q4_0 weights, #35298) and the launch bounds of CUDA's RMS norm (b13547, #34667). Not benchmarked: the NEON 4x4 `sgemm` tile on
 aarch64 (CI builds and runs it).
 
 **Compatibility notes to carry into the release notes**

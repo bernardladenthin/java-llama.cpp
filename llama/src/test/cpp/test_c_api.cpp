@@ -29434,6 +29434,8 @@ TEST(CApiTrainer, AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAnd
         // and it could not be saved either: llama.cpp asserts on saving an architecture it cannot write (TODO.md)
         {"nemochonk", tiny_model_spec::nemochonk("jllama-c-api-train-nemochonk"), "GATED_DELTA_NET"},
         {"cohere2", tiny_model_spec::swa(16, "jllama-c-api-train-cohere2"), "NORM"},
+        // the LayerNorm of GPT-NeoX: llama.cpp's saver would also drop its hidden_activation key (TODO.md)
+        {"gptneox", tiny_model_spec::gptneox("jllama-c-api-train-gptneox"), "NORM"},
     };
     const std::filesystem::path dir = fresh_dir("jllama-c-api-train-refused");
     for (const auto &row : rows) {

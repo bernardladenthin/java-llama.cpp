@@ -641,6 +641,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13556** (from b13549, 7 upstream commits; upstream master of 2026-12-20). CUDA (simplified MMVQ
+  launches, IQ2_S re-quantized to Q8_0 on load in MMQ), OpenCL (a residual add fused into the following RMS norm,
+  Adreno 850 detection, Q4_0 bin-kernel weights restored with a 32-bit transpose) and Hexagon only; nothing changes
+  in the CPU build or the C API. Not measured on a GPU.
 - **llama.cpp b13549** (from b13548, 1 upstream commit; upstream master of 2026-12-20). GPT-NeoX reads its activation from
   the file and runs exact GELU without one (#33441); until b13548 every GPT-NeoX ran tanh GELU, so a Pythia answers
   slightly differently now.
