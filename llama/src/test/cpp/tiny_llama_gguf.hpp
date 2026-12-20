@@ -1698,13 +1698,12 @@ inline std::string write_tiny_inkling2_gguf(const std::string &prefix = "jllama-
 // the target's embeddings of the block with it; DSpark, whose block is its mask embeddings, does not).
 // selector_scale is the spread of DFlash2's three selector matrices: at 0.1 a transition score is a few
 // hundredths, at 1 a few units.
-inline std::string write_tiny_inkling2_dspark_gguf(const std::string &prefix = "jllama-inkling2-dspark", int embd = 160,
-                                                   int n_swa = 8, bool markov_context = true,
-                                                   bool stale_markov_norm = false, bool dflash2 = false,
-                                                   bool softcap_post = false, int32_t last_target_layer = 3,
-                                                   float final_softcap = 30.0f, bool tok_norm = true,
-                                                   float selector_scale = 0.1f, float attn_bias = 0.0f,
-                                                   float attn_output_bias = 0.0f) {
+inline std::string
+write_tiny_inkling2_dspark_gguf(const std::string &prefix = "jllama-inkling2-dspark", int embd = 160, int n_swa = 8,
+                                bool markov_context = true, bool stale_markov_norm = false, bool dflash2 = false,
+                                bool softcap_post = false, int32_t last_target_layer = 3, float final_softcap = 30.0f,
+                                bool tok_norm = true, float selector_scale = 0.1f, float attn_bias = 0.0f,
+                                float attn_output_bias = 0.0f, const char *target_feature_tap = nullptr) {
     constexpr int N_HEAD_D = 4, N_HEAD_KV_D = 2, HEAD = 8, FF_D = 32, N_LAYER_D = 2, BLOCK = 4, RANK = 8;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
@@ -1735,6 +1734,10 @@ inline std::string write_tiny_inkling2_dspark_gguf(const std::string &prefix = "
     gguf_set_val_f32(g, (a + ".final_logit_softcapping").c_str(), final_softcap);
     gguf_set_val_u32(g, (a + ".block_size").c_str(), BLOCK);
     gguf_set_arr_data(g, (a + ".target_layers").c_str(), GGUF_TYPE_INT32, target_layers, 2);
+    if (target_feature_tap != nullptr) {
+        // the hidden state the draft was trained on (b13382): "layer_input" (the default) or "attn_input"
+        gguf_set_val_str(g, (a + ".target_feature_tap").c_str(), target_feature_tap);
+    }
     gguf_set_val_bool(g, (a + ".sample_from_anchor").c_str(), false);
     gguf_set_val_bool(g, (a + ".has_confidence_head").c_str(), false);
     gguf_set_val_bool(g, (a + ".has_markov_context").c_str(), markov_context && !dflash2);

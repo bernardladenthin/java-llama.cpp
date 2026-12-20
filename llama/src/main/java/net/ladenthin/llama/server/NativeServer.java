@@ -391,7 +391,9 @@ public final class NativeServer implements AutoCloseable {
 
     /**
      * Where the running server listens, as llama-server prints it: {@code http://<host>:<port>}
-     * ({@code https://} behind TLS) or {@code unix://<path>}, one per address of {@code --host}. Unlike
+     * ({@code https://} behind TLS) or {@code unix://<path>}, one per address of {@code --host}; a server
+     * bound to {@code 127.0.0.1} or {@code ::1} names itself {@code localhost} when that name resolves to
+     * its address (llama.cpp b13406 and later). Unlike
      * {@link #getPort()}, which reads the arguments, this is the port the server bound -- the one the
      * system picked for {@code --port 0}, so a caller need not probe for a free port first, which another
      * program could take before the server binds it.

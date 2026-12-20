@@ -394,6 +394,16 @@ Two checks outside the pipeline were red on this branch, none of them a required
     LFM3-Omni vision encoder next to the d1 template, and a spoken lfm3-d1-omni question in a packed set
     (`fill_task_set`, which calls `process_mtmd_prompt` without `patches/0054`'s `media_may_end`) an lfm3-d1-omni
     generator. `LlamaModel.handleSystemOne`'s Javadoc does not name the new options and answer types.
+  - **The quantizer's measured dKL scoring** (b13415, #33794): upstream's `llama-quantize` scores the search of a
+    target size by the degrade-one dKL probe rows an importance matrix can carry (`llama-imatrix --dkl-probe`,
+    `llama_model_quantize_params::dkl_probes`); `jllama_quantize_target` passes no probes, so one matrix gives
+    another type mix than upstream, and `jllama_imatrix` writes none (the probe needs a writable, unmapped model).
+    The loader now refuses a matrix whose probe arrays are partly missing or of unequal length -- untested here.
+  - **The graph allocator's zero-size free** (b13411, #34898): freeing a tensor of no elements inside a free block
+    no longer splits it; upstream's `test_free_zero_size` needs a buffer type of alignment 8, which no test here
+    has (the trainer's chunked buffer type could take it).
+  - **Thin images** (b13404, #34952): the resizers of Qwen2/2.5-VL, Pixtral, MiniCPM-V and LFM2 cap the long edge of
+    a very thin image; no generator writes one of those projectors.
 - **From the b13085-b13197 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **RPC graph uids across two models on one endpoint** (b13095, #34054): `RpcLoopback.AGraphCachedBeforeABufferWasFreedIsSentAgain`

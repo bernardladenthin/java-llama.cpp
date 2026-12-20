@@ -3886,7 +3886,8 @@ TEST(CApiVisionNonCausal, AnImageLargerThanTheUbatchOfANonCausalProjectorIsRefus
         Owned completion;
         const jllama_status status = jllama_completions(model, request.dump().c_str(), &completion.s);
         if (std::string(ubatch) == "8") {
-            EXPECT_EQ(status, JLLAMA_STATUS_ERROR);
+            // the caller's fault, as upstream's own "too large to process" is since b13386 (#34579)
+            EXPECT_EQ(status, JLLAMA_STATUS_INVALID_REQUEST);
             const std::string error = jllama_last_error();
             EXPECT_NE(error.find("an image of the input takes 16 tokens"), std::string::npos) << error;
             EXPECT_NE(error.find("current batch size: 8"), std::string::npos) << error;
@@ -9523,6 +9524,46 @@ TEST(CApiInkling2, ADraftWhoseUbatchIsSmallerThanABlockDraftsWhatFits) {
     std::filesystem::remove(draft, ec);
 }
 
+TEST(CApiInkling2, ADFlashDraftThatReadsTheAttentionInputDraftsOnlyForATargetThatExposesIt) {
+    // b13382 (#33695): a DFlash draft names the hidden state it was trained on (dflash.target_feature_tap):
+    // "layer_input", the default, or "attn_input", which only Qwen4's graph exposes. For any other target the
+    // speculative context refuses such a draft and the server runs without it, and an unknown tap is refused by
+    // name; until b13381 the key was read by nobody and the draft drafted from the wrong hidden state.
+    const std::string path = write_tiny_inkling2_gguf("jllama-c-api-inkling2-tap-target", 8, 160);
+    ASSERT_FALSE(path.empty());
+    jllama_model *alone = load_tiny(path, {});
+    ASSERT_NE(alone, nullptr) << jllama_last_error();
+    const json expected = greedy_completion(alone, 32);
+    jllama_model_free(alone);
+    const struct {
+        const char *tap;
+        const char *refusal; // nullptr: the draft drafts
+    } cases[] = {{"layer_input", nullptr},
+                 {"attn_input", "DFlash: the draft reads the attention input, which this target does not expose"},
+                 {"bogus", "DFlash: unknown target_feature_tap: bogus"}};
+    for (const auto &c : cases) {
+        SCOPED_TRACE(c.tap);
+        const std::string draft = write_tiny_inkling2_dspark_gguf("jllama-c-api-inkling2-tap", 160, 8, false, false,
+                                                                  true, false, 3, 30.0f, true, 0.1f, 0.0f, 0.0f, c.tap);
+        ASSERT_FALSE(draft.empty());
+        DsparkLog log;
+        jllama_model *model = load_with_log(path, {"--spec-draft-model", draft, "--spec-draft-ngl", "0"}, log);
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        expect_same_greedy_answer(expected, greedy_completion(model, 32));
+        if (c.refusal == nullptr) {
+            EXPECT_GT(drafted_tokens(model), 0) << "the draft drafted nothing";
+        } else {
+            EXPECT_NE(log.text.find(c.refusal), std::string::npos) << log.text;
+            EXPECT_EQ(drafted_tokens(model), 0);
+        }
+        jllama_model_free(model);
+        std::error_code ec;
+        std::filesystem::remove(draft, ec);
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
 TEST(CApiInkling2, ADSparkDraftWithAContextNormButNoMarkovContextIsRefused) {
     // markov_ctx_norm without has_markov_context true: the loader refuses the draft by name, and the
     // process loads the next model.
@@ -11241,7 +11282,9 @@ TEST(CApiBatchSize, AnEmbeddingContextWithAUbatchOfOneTokenLoads) {
     jllama_model *encoder = load_tiny(bert, {"--embedding", "-b", "1", "-ub", "1", "--warmup"});
     ASSERT_NE(encoder, nullptr) << jllama_last_error();
     Owned refused;
-    EXPECT_NE(jllama_embeddings(encoder, R"({"content":"hello there"})", false, &refused.s), JLLAMA_STATUS_OK);
+    // the caller's fault since b13386 (#34579; a server error before)
+    EXPECT_EQ(jllama_embeddings(encoder, R"({"content":"hello there"})", false, &refused.s),
+              JLLAMA_STATUS_INVALID_REQUEST);
     EXPECT_NE(std::string(jllama_last_error()).find("too large to process"), std::string::npos) << jllama_last_error();
     jllama_model_free(encoder);
     std::error_code ignored;
@@ -13256,7 +13299,12 @@ TEST(CApiServer, AServerNamesTheAddressesItListensOn) {
     ASSERT_TRUE(listed.is_array());
     ASSERT_EQ(listed.size(), 1u) << listed.dump();
     const std::string address = listed.at(0).get<std::string>();
-    const std::string prefix = "http://127.0.0.1:";
+    // since b13406 (#34847) a server bound to 127.0.0.1 names itself localhost when localhost resolves to it
+    std::vector<std::string> localhost;
+    httplib::hosted_at("localhost", localhost);
+    const std::string host =
+        std::find(localhost.begin(), localhost.end(), "127.0.0.1") != localhost.end() ? "localhost" : "127.0.0.1";
+    const std::string prefix = "http://" + host + ":";
     ASSERT_EQ(address.rfind(prefix, 0), 0u) << address;
     const int port = std::stoi(address.substr(prefix.size()));
     EXPECT_GT(port, 0);
@@ -13275,8 +13323,7 @@ TEST(CApiServer, AServerNamesTheAddressesItListensOn) {
         Owned attached_addresses;
         ASSERT_EQ(jllama_server_listening_addresses(attached.server, &attached_addresses.s), JLLAMA_STATUS_OK)
             << jllama_last_error();
-        EXPECT_EQ(json::parse(attached_addresses.str()),
-                  json::array({"http://127.0.0.1:" + std::to_string(attached.port)}));
+        EXPECT_EQ(json::parse(attached_addresses.str()), json::array({prefix + std::to_string(attached.port)}));
     }
     jllama_model_free(model);
 
@@ -21484,7 +21531,8 @@ TEST(CApiBert, AnInputLongerThanTheUbatchIsRefusedAndTheEncoderGoesOn) {
     ASSERT_NE(model, nullptr) << jllama_last_error();
     Owned refused;
     const std::string long_text = json{{"content", "hello there world hello there world hello there world"}}.dump();
-    EXPECT_NE(jllama_embeddings(model, long_text.c_str(), false, &refused.s), JLLAMA_STATUS_OK);
+    // the caller's fault since b13386 (#34579; a server error before)
+    EXPECT_EQ(jllama_embeddings(model, long_text.c_str(), false, &refused.s), JLLAMA_STATUS_INVALID_REQUEST);
     EXPECT_NE(std::string(jllama_last_error()).find("too large to process"), std::string::npos) << jllama_last_error();
     EXPECT_EQ(embedding_rows(model, "hello there world", 32).size(), 1u);
     jllama_model_free(model);

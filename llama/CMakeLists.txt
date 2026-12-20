@@ -360,8 +360,9 @@ set(GGML_RPC      ON  CACHE BOOL "" FORCE)
 set(GGML_RPC_RDMA OFF CACHE BOOL "" FORCE)
 # OpenCL: no download of Qualcomm's Adreno binary kernel library at configure time. Since b12674
 # (#31759) ggml-opencl fetches adreno-opencl-kernels.dll from the Qualcomm Software Center on every
-# Windows ARM64 configure (GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH, default ON) and copies it with its
-# license next to the executables. It is a proprietary binary under Qualcomm's own license, which
+# Windows ARM64 configure (GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH, default ON), and since b13400 (#34530)
+# libadreno-opencl-kernels.so on every Android ARM64 one, and copies it with its license next to the
+# executables. It is a proprietary binary under Qualcomm's own license, which
 # no natives jar ships (a module directory holds its one module, merge-native-artifacts.sh refuses
 # anything else); a configure must not reach the network for it, and upstream's own opencl-adreno
 # release job turns the fetch off too. GGML_OPENCL_USE_ADRENO_BIN_KERNELS stays at upstream's ON:
@@ -396,8 +397,8 @@ endif()
 # hash, every other consumer keeps the number, and the pin check after FetchContent_MakeAvailable
 # asserts that the fetched commit's count IS the number. Clear it once the tag exists;
 # `llama-next-version.sh` says when, and `llama-next-version.sh --resolve b<nnnn>` prints the hash.
-set(JLLAMA_GIT_TAG    b13378)
-set(JLLAMA_GIT_COMMIT "db1abdd89d154a3cdd3261c233529c86267b123e")   # the commit the number b13378 names (the commit stays the pin)
+set(JLLAMA_GIT_TAG    b13418)
+set(JLLAMA_GIT_COMMIT "b06819177df7a0d97d7dbe69a9247c018278393d")   # the commit the number b13418 names (the commit stays the pin)
 if(NOT JLLAMA_GIT_TAG MATCHES "^b[0-9]+$")
     message(FATAL_ERROR "JLLAMA_GIT_TAG must be a llama.cpp release number b<nnnn>, got '${JLLAMA_GIT_TAG}'")
 endif()
@@ -1645,6 +1646,8 @@ if(BUILD_TESTING)
         src/test/cpp/test_dsv4_hc.cpp
         src/test/cpp/test_conv_2d_dw.cpp
         src/test/cpp/test_pad_circular.cpp
+        src/test/cpp/test_graph_plan.cpp
+        src/test/cpp/test_cross_entropy_loss.cpp
         ${llama.cpp_SOURCE_DIR}/tools/server/server-common.cpp
         ${llama.cpp_SOURCE_DIR}/tools/server/server-chat.cpp
         ${llama.cpp_SOURCE_DIR}/tools/server/server-context.cpp

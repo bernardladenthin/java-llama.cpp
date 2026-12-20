@@ -19,6 +19,7 @@ import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.URL;
+import java.net.UnknownHostException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -79,8 +80,9 @@ public class NativeServerTakenPortTest {
         try (NativeServer started = server.start()) {
             List<String> addresses = started.getListeningAddresses();
             assertThat(addresses, hasSize(1));
-            assertThat(addresses.get(0), startsWith("http://127.0.0.1:"));
-            int port = Integer.parseInt(addresses.get(0).substring("http://127.0.0.1:".length()));
+            String prefix = "http://" + loopbackName() + ":";
+            assertThat(addresses.get(0), startsWith(prefix));
+            int port = Integer.parseInt(addresses.get(0).substring(prefix.length()));
             assertThat(port, greaterThan(0));
             HttpURLConnection health =
                     (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/health").openConnection();
@@ -88,5 +90,24 @@ public class NativeServerTakenPortTest {
             health.disconnect();
         }
         assertThat(server.getListeningAddresses(), is(empty()));
+    }
+
+    /**
+     * The host a server bound to 127.0.0.1 names itself by: {@code localhost} when that name resolves to
+     * 127.0.0.1, since llama.cpp b13406 (#34847), else the address.
+     *
+     * @return {@code localhost} or {@code 127.0.0.1}
+     */
+    static String loopbackName() {
+        try {
+            for (InetAddress address : InetAddress.getAllByName("localhost")) {
+                if ("127.0.0.1".equals(address.getHostAddress())) {
+                    return "localhost";
+                }
+            }
+        } catch (UnknownHostException e) {
+            return "127.0.0.1";
+        }
+        return "127.0.0.1";
     }
 }

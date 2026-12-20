@@ -631,6 +631,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13418** (from b13378, 40 upstream commits). A server bound to `127.0.0.1` or `::1` names itself
+  `localhost` in `NativeServer.getListeningAddresses()` (and the C and FFM equivalents) when that name resolves to its
+  address (b13406, #34847). An input longer than the physical batch -- an encoder's text, an image a non-causal
+  projector reads at once (`patches/0096`) -- is the caller's mistake (`InvalidRequestException`; a `LlamaException`
+  before; b13386, #34579). A DFlash draft trained on Qwen4's attention input is refused for any other target, and
+  the model runs without it (b13382, #33695).
 - **llama.cpp b13378** (from b13355, 23 upstream commits). lfm3-d1 decision models answer typed questions (number,
   box, boxes, multiple choice) and take the request options `set_size`, `score_readout` and `abstain_below`, which
   every other decision type refuses; a set of questions too large for the physical batch is split instead of failing,

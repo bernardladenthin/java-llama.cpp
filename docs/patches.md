@@ -3393,7 +3393,9 @@ process mtmd chunk", naming no cause.
 
 When a slot starts its prompt, an image chunk the model attends to at once and that is larger than the
 ubatch is refused, like the input of an encoder that cannot split ("increase the physical batch size",
-the message of upstream's check next to it): the error names the image's tokens and the batch size.
+the message of upstream's check next to it): the error names the image's tokens and the batch size. It
+is the caller's fault (ERROR_TYPE_INVALID_REQUEST), as upstream's own check next to it is since b13386
+(#34579); a server error until then.
 
 Guard: CApiVisionNonCausal.AnImageLargerThanTheUbatchOfANonCausalProjectorIsRefusedByItsCause (the
 generator's Gemma 3 projector, 16 embeddings per image: with -ub 8 the request is refused naming 16 tokens

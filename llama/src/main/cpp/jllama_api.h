@@ -673,7 +673,8 @@ JLLAMA_API bool jllama_server_is_running(const jllama_server *server);
 /**
  * Where the server listens, as a JSON array of strings in *addresses_json (jllama_string_free), one per
  * address of --host, as llama-server prints them: "http://<host>:<port>" ("https://" behind TLS) or
- * "unix://<path>". A server started with --port 0 lists the port the system picked. Known from the start
+ * "unix://<path>"; a server bound to 127.0.0.1 or ::1 names itself "localhost" when that name resolves to
+ * its address (since b13406). A server started with --port 0 lists the port the system picked. Known from the start
  * on (jllama_server_start returns once the server listens) and unchanged after; a null server or out
  * is JLLAMA_STATUS_INVALID_ARGUMENT.
  */
