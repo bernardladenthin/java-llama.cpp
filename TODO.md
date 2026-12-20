@@ -412,6 +412,16 @@ Two checks outside the pipeline were red on this branch, none of them a required
     feature nor how to turn it off (`-np 1`, `--no-kv-unified`, `-fa off`).
   - **`--moe-cache-fit`** (b13435, #34318): a new option without a `ModelFlag`; it chooses the MoE cache arguments
     for a GPU and does nothing on the CPU.
+  - **The service's log lease in an embedded router** (b13446, #34350): `GET /service/logs?follow=1&lease=1` ends
+    its lease on a detached thread that holds a reference to the models manager (`server_service_lease_end`) and
+    may still run after an embedded router stopped and destroyed it -- a use after free inside the JVM, reachable
+    only with `--service-sock` and a client following the log with a lease. A patch would track or join the lease
+    threads in `server_service::shutdown()`; a test would end a lease while the router stops.
+  - **`/models` reports `evicted`** (b13446): a spawned model the scheduler unloaded to make room is
+    `status.evicted`; `value.RouterModel` and `RouterModelsResponseParser` ignore it.
+  - **`llama_model_n_embd_nextn`** (b13459, #34462): new in llama.h; qwen4exp and deepseek4 with `--embedding` no
+    longer read out of bounds at warmup, and the model meta's `n_embd_out` is their embedding width now. No generator
+    writes either.
 - **From the b13085-b13197 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **RPC graph uids across two models on one endpoint** (b13095, #34054): `RpcLoopback.AGraphCachedBeforeABufferWasFreedIsSentAgain`

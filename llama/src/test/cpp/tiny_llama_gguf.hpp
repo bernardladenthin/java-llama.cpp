@@ -268,8 +268,9 @@ struct tiny_model_spec {
     // SENTENCEPIECE_BYTES adds the 256 byte pieces (<0x00> .. <0xFF>) a real SentencePiece vocabulary
     // falls back to for a character it has no piece for. UNIGRAM is T5's tokenizer ("t5": the best
     // scoring segmentation, <pad> </s> <unk> first), RWKV the greedy longest match over byte strings
-    // ("rwkv": escaped tokens, no special ones of its own).
-    enum class tokenizer_kind { BYTES, BPE_MERGES, SENTENCEPIECE, SENTENCEPIECE_BYTES, UNIGRAM, RWKV };
+    // ("rwkv": escaped tokens, no special ones of its own). UNIGRAM_BYTES is UNIGRAM with the 256 byte pieces,
+    // which a Unigram vocabulary falls back to since b13461.
+    enum class tokenizer_kind { BYTES, BPE_MERGES, SENTENCEPIECE, SENTENCEPIECE_BYTES, UNIGRAM, RWKV, UNIGRAM_BYTES };
     tokenizer_kind tokenizer = tokenizer_kind::BYTES;
     // More pieces of the SentencePiece kinds (normal, scored -0.5, above every piece they are built
     // from), e.g. "\xE2\x96\x81<": a real Llama vocabulary joins the space prefix of a text with its
@@ -851,7 +852,7 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     }
 
     using kind = tiny_model_spec::tokenizer_kind;
-    const bool unigram = spec.tokenizer == kind::UNIGRAM;
+    const bool unigram = spec.tokenizer == kind::UNIGRAM || spec.tokenizer == kind::UNIGRAM_BYTES;
     const bool rwkv = spec.tokenizer == kind::RWKV;
     // the two SentencePiece kinds and the Unigram one are scored pieces over U+2581
     const bool sentencepiece =
@@ -889,7 +890,7 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         for (const std::string &extra : spec.extra_pieces) {
             piece(extra, -0.5f);
         }
-        if (spec.tokenizer == kind::SENTENCEPIECE_BYTES) {
+        if (spec.tokenizer == kind::SENTENCEPIECE_BYTES || spec.tokenizer == kind::UNIGRAM_BYTES) {
             for (int byte = 0; byte < 256; ++byte) {
                 char name[8];
                 std::snprintf(name, sizeof(name), "<0x%02X>", byte);

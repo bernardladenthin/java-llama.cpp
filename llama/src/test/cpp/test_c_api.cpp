@@ -23717,6 +23717,26 @@ void an_embedded_router_serves_its_service_socket_and_stops_through_it() {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         EXPECT_TRUE(std::filesystem::exists(lock_file));
+        // since b13446 (#34350) service.json names the router by the URL it listens on, the first address it
+        // logs, where it named the host before
+        if (std::filesystem::exists(lock_file)) {
+            std::ifstream in(lock_file);
+            const json lock = json::parse(std::string((std::istreambuf_iterator<char>(in)), {}));
+            Owned addresses;
+            ASSERT_EQ(jllama_server_listening_addresses(server, &addresses.s), JLLAMA_STATUS_OK) << jllama_last_error();
+            EXPECT_EQ(lock.value("url", std::string()), json::parse(addresses.str()).at(0).get<std::string>())
+                << lock.dump();
+            EXPECT_FALSE(lock.contains("host")) << lock.dump();
+        }
+        // and a spawn that asks for router options other than the running router's is refused by name before a
+        // worker starts (check_router_options)
+        const json spawn = {{"args", json::array({"-m", (dir / "missing.gguf").string(), "--port", "1234"})},
+                            {"check_router_options", true}};
+        const auto refused = client.Post("/service/spawn", spawn.dump(), "application/json");
+        ASSERT_TRUE(refused) << httplib::to_string(refused.error());
+        EXPECT_EQ(refused->status, 400) << refused->body;
+        EXPECT_NE(refused->body.find("the running llama service uses other values for --port"), std::string::npos)
+            << refused->body;
         if (round == 0) {
             const auto stop = client.Post("/service/stop", "", "application/json");
             ASSERT_TRUE(stop) << httplib::to_string(stop.error());
@@ -25640,6 +25660,61 @@ TEST(CApiTokenizers, AUnigramVocabularyTakesTheBestScoringPiecesAndEndsWithItsEo
     jllama_model_free(model);
     std::error_code ec;
     std::filesystem::remove(path, ec);
+}
+
+TEST(CApiTokenizers, AUnigramVocabularyWithByteTokensSpellsACharacterItHasNoPieceForInBytes) {
+    // b13461 (#34983): a Unigram vocabulary that carries all 256 byte pieces (<0x00> .. <0xFF>) tokenizes a
+    // character it has no piece for as its UTF-8 bytes, as SentencePiece does; until b13460 it was one <unk>, and
+    // the character was lost in a round trip. The plain Unigram vocabulary keeps the <unk>
+    // (AUnigramVocabularyTakesTheBestScoringPiecesAndEndsWithItsEos).
+    tiny_model_spec spec;
+    spec.prefix = "jllama-unigram-bytes";
+    spec.tokenizer = tiny_model_spec::tokenizer_kind::UNIGRAM_BYTES;
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    // <pad> </s> <unk>, the space piece, 94 characters, 10 pieces of the two words, then the byte pieces
+    const int bytes = 3 + 1 + 94 + 10;
+    const std::string sun = "\xE6\x97\xA5"; // U+65E5
+    EXPECT_EQ(token_ids(model, sun), (std::vector<int>{3, bytes + 0xE6, bytes + 0x97, bytes + 0xA5}));
+    EXPECT_EQ(detokenized(model, token_ids(model, "x" + sun + "y")), " x" + sun + "y");
+    jllama_model_free(model);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(CApiTokenizers, TheExaoneMoePreTokenizerKeepsTheSpacesBeforePunctuation) {
+    // b13462 (#35060): llama_detokenize leaves its clean-up of spaces off for the pre-tokenizer "exaone-moe"
+    // (unless the GGUF sets tokenizer.ggml.clean_spaces); until b13461 a detokenized " ." and " ," lost their space.
+    // The default pre-tokenizer cleans them up. Over llama.h: the server's routes, and jllama_detokenize with them,
+    // put the pieces together without that pass.
+    for (const std::string pre : {"exaone-moe", "default"}) {
+        SCOPED_TRACE(pre);
+        tiny_model_spec spec;
+        spec.prefix = "jllama-exaone-moe-" + pre;
+        spec.pre_tokenizer = pre;
+        const std::string path = write_tiny_llama_gguf(spec);
+        ASSERT_FALSE(path.empty());
+        llama_model_params mp = llama_model_default_params();
+        mp.vocab_only = true;
+        llama_model *model = llama_model_load_from_file(path.c_str(), mp);
+        ASSERT_NE(model, nullptr);
+        const llama_vocab *vocab = llama_model_get_vocab(model);
+        const std::string text = "a . b ,";
+        std::vector<llama_token> tokens(64);
+        const int32_t n = llama_tokenize(vocab, text.c_str(), static_cast<int32_t>(text.size()), tokens.data(),
+                                         static_cast<int32_t>(tokens.size()), false, false);
+        ASSERT_GT(n, 0);
+        std::vector<char> out(256);
+        const int32_t length =
+            llama_detokenize(vocab, tokens.data(), n, out.data(), static_cast<int32_t>(out.size()), false, false);
+        ASSERT_GE(length, 0);
+        EXPECT_EQ(std::string(out.data(), static_cast<size_t>(length)), pre == "default" ? "a. b," : text);
+        llama_model_free(model);
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
 }
 
 TEST(CApiTokenizers, AnRwkvVocabularyMatchesTheLongestTokenGreedily) {
