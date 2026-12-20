@@ -619,6 +619,16 @@ struct tiny_model_spec {
         return spec;
     }
 
+    // GPT-NeoX (arch "gptneox", the Pythia models): LayerNorms with biases, one QKV matrix with its bias, RoPE, a
+    // feed-forward of up and down with biases and no gate, attention and feed-forward in parallel on the same input.
+    // Its activation is <arch>.hidden_activation when the file names one (extra_str), else exact GELU (b13549).
+    static tiny_model_spec gptneox(const std::string &prefix = "jllama-gptneox") {
+        tiny_model_spec spec;
+        spec.prefix = prefix;
+        spec.arch = "gptneox";
+        return spec;
+    }
+
     // A decision model of type "openjev" (see decision_type).
     static tiny_model_spec decision(const std::string &prefix = "jllama-decision") {
         tiny_model_spec spec;
@@ -689,6 +699,7 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     const bool grovemoe = spec.arch == "grovemoe";
     const bool qwen1 = spec.arch == "qwen";
     const bool nemochonk = spec.arch == "nemochonk";
+    const bool gptneox = spec.arch == "gptneox";
     // deepseek2's latent attention: the query's and the latent's low ranks, the nope part of a head's key and
     // its value width; the rope part is head_dim (rope.dimension_count, 8). Apart from each other and from the
     // sizes made of them -- the cached key row kv_lora + rope (24), a head's query and key nope + rope (20) --,
@@ -787,6 +798,10 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         gguf_set_val_u32(g, (a + ".ssm.time_step_rank").c_str(), GDN_V_HEADS);
         gguf_set_val_u32(g, (a + ".ssm.group_count").c_str(), GDN_K_HEADS);
         gguf_set_val_u32(g, (a + ".full_attention_interval").c_str(), 2);
+    }
+    if (gptneox) {
+        gguf_set_val_f32(g, (a + ".attention.layer_norm_epsilon").c_str(), 1e-5f);
+        gguf_set_val_bool(g, (a + ".use_parallel_residual").c_str(), true);
     }
     if (nemochonk) {
         // per layer: no key head marks the delta product, a dense feed-forward width, an expert width
@@ -1178,6 +1193,9 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     if (nemochonk && !spec.mtp_only) {
         fixed(g, "hc_head_read.weight", {NC_STREAMS}, nc_read); // the streams the output norm reads
     }
+    if (gptneox) {
+        add_random_tensor(g, ctx, rng, "output_norm.bias", {spec.n_embd}, 0.1f);
+    }
     if (zaya1) {
         // the token embedding is shifted and scaled before the first layer
         add_random_tensor(g, ctx, rng, "res_scale_in.weight", {spec.n_embd}, 1.0f);
@@ -1261,6 +1279,23 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
             }
             add_random_tensor(to, ctx, rng, p + "ssm_d", {ssm_inner}, 1.0f);
             matrix(to, p + "ssm_out.weight", {ssm_inner, spec.n_embd});
+            continue;
+        }
+        if (gptneox) {
+            const int n = spec.n_embd;
+            for (const char *norm : {"attn_norm", "ffn_norm"}) {
+                add_random_tensor(to, ctx, rng, p + norm + ".weight", {n}, 1.0f);
+                add_random_tensor(to, ctx, rng, p + norm + ".bias", {n}, 0.1f);
+            }
+            matrix(to, p + "attn_qkv.weight", {n, 3 * n});
+            add_random_tensor(to, ctx, rng, p + "attn_qkv.bias", {3 * n}, 0.1f);
+            matrix(to, p + "attn_output.weight", {n, n});
+            add_random_tensor(to, ctx, rng, p + "attn_output.bias", {n}, 0.1f);
+            // drawn larger than the other matrices, so that the activation decides something
+            add_random_tensor(to, ctx, rng, p + "ffn_up.weight", {n, spec.n_ff}, 1.0f);
+            add_random_tensor(to, ctx, rng, p + "ffn_up.bias", {spec.n_ff}, 0.1f);
+            add_random_tensor(to, ctx, rng, p + "ffn_down.weight", {spec.n_ff, n}, 1.0f);
+            add_random_tensor(to, ctx, rng, p + "ffn_down.bias", {n}, 0.1f);
             continue;
         }
         if (nemochonk) {

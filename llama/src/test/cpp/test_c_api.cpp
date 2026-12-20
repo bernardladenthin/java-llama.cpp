@@ -5239,6 +5239,7 @@ std::vector<generated_architecture> generated_architectures() {
         {"grovemoe", spec(tiny_model_spec::grovemoe("jllama-c-api-every-tensor-grovemoe"))},
         {"qwen1", spec(tiny_model_spec::qwen1("jllama-c-api-every-tensor-qwen1"))},
         {"nemochonk", spec(tiny_model_spec::nemochonk("jllama-c-api-every-tensor-nemochonk", 1))},
+        {"gptneox", spec(tiny_model_spec::gptneox("jllama-c-api-every-tensor-gptneox"))},
     };
 }
 
@@ -5438,7 +5439,7 @@ INSTANTIATE_TEST_SUITE_P(Architectures, CApiEveryTensor,
                                            sweep_case{"qwen35"}, sweep_case{"zaya1"}, sweep_case{"minicpm5_moe"},
                                            sweep_case{"ergo"}, sweep_case{"olmo2"}, sweep_case{"inkling2"},
                                            sweep_case{"deepseek2"}, sweep_case{"grovemoe"}, sweep_case{"qwen1"},
-                                           sweep_case{"nemochonk"}),
+                                           sweep_case{"nemochonk"}, sweep_case{"gptneox"}),
                          sweep_case_name);
 
 std::string base64_of(const std::vector<uint8_t> &bytes); // defined with the audio tests below
@@ -10955,6 +10956,37 @@ TEST(CApiNemoChonk, AConfigurationLlamaCppDoesNotRunIsRefusedAndTheProcessGoesOn
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiGptNeox, TheFilesHiddenActivationIsTheFeedForwardsAndExactGeluWithoutOne) {
+    // b13549 (#33441): GPT-NeoX reads its activation from <arch>.hidden_activation, which the converter writes
+    // since, and takes exact (erf) GELU without one -- the activation of every Pythia; until b13548 every GPT-NeoX
+    // ran tanh GELU, whatever its file said. The generated GPT-NeoX (tiny_model_spec::gptneox) written three times
+    // with the same weights: without the key it answers as with "gelu", bit for bit, and otherwise than with
+    // "gelu_new" (tanh) and "relu".
+    const auto answer = [](const std::vector<std::pair<std::string, std::string>> &keys, const std::string &name) {
+        tiny_model_spec spec = tiny_model_spec::gptneox("jllama-c-api-gptneox-" + name);
+        spec.extra_str = keys;
+        const std::string path = write_tiny_llama_gguf(spec);
+        EXPECT_FALSE(path.empty());
+        jllama_model *model = load_tiny(path, {});
+        EXPECT_NE(model, nullptr) << jllama_last_error();
+        json a = model != nullptr ? greedy_completion(model, 8, "Hello there, how are you") : json::object();
+        jllama_model_free(model);
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+        return a;
+    };
+    const json none = answer({}, "none");
+    const json erf = answer({{"hidden_activation", "gelu"}}, "gelu");
+    const json tanh_gelu = answer({{"hidden_activation", "gelu_new"}}, "gelu-new");
+    const json relu = answer({{"hidden_activation", "relu"}}, "relu");
+    ASSERT_TRUE(none.contains("completion_probabilities")) << none.dump();
+    EXPECT_FALSE(none.at("content").get<std::string>().empty());
+    EXPECT_EQ(none.at("completion_probabilities"), erf.at("completion_probabilities"));
+    EXPECT_NE(none.at("completion_probabilities"), tanh_gelu.at("completion_probabilities"))
+        << "without the key, GPT-NeoX runs tanh GELU";
+    EXPECT_GT(largest_logprob_difference(erf, relu), 1e-3) << "the file's activation is not read";
 }
 
 TEST(CApiLoadErrors, HyperparametersOutOfRangeFailTheLoadAndTheProcessGoesOn) {

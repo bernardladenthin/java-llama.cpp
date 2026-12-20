@@ -308,7 +308,7 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
-- **From the b13197-b13548 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
+- **From the b13197-b13549 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **Nemotron 3.5 Decision** (b13205, #33620): the decision type `nvidia-nemotron-decision` reads the option logits
     at the mask token of a bidirectional pass over a template upstream renders itself (`fill_task_nemotron`),
@@ -455,6 +455,11 @@ Two checks outside the pipeline were red on this branch, none of them a required
     only by the restore answering as the cached prompt, not by a revert. The generator always writes the MTP block's
     `ffn_pre_exp_norm`, which llama.cpp loads as optional for the draft (`routed = cur` without it): that path is not
     reached.
+  - **llama.cpp's saver drops `hidden_activation`** (b13549, #33441): GPT-NeoX and ModernBERT read their activation
+    from `<arch>.hidden_activation`, which `llama_model_save_to_file` does not write. A GPT-NeoX with tanh GELU
+    (`gelu_new`) fine-tuned by `jllama_finetune` comes back from its own output with exact GELU, slightly other
+    answers, without an error. Upstream's to fix (the saver would map `llm_ffn_op` back to a name); a test would
+    fine-tune the generated GPT-NeoX with `gelu_new` and compare the output's key.
   - **Not reached by a generator:** the KV cache re-created when automatic flash attention resolves to disabled
     (b13516, #26460; the CPU resolves it enabled, a GPU without flash attention reaches it).
 - **From the b13085-b13197 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
