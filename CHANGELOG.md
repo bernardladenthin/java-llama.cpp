@@ -631,6 +631,8 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13546** (from b13534, 12 upstream commits; upstream master of 2026-12-20, pinned by commit). mtmd
+  hands encoded image and audio embeddings to the decode batch directly (b13535, #35055); no behaviour change here.
 - **llama.cpp b13534** (from b13495, 39 upstream commits; pinned by commit, a number upstream has not tagged). The
   loader of b13528 (#35171) refuses a pooling type it does not know and the saver no longer writes an unspecified
   one; a model fine-tuned with this library before (whose file says pooling type `0xFFFFFFFF`), and a quantization
