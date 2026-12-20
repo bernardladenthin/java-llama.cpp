@@ -34689,6 +34689,87 @@ TEST(CApiPromptSharing, ASecondSlotCopiesThePrefixItSharesWithABusySlot) {
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiPreemption, AFullUnifiedCachePausesARequestAndBothAnswerAsAlone) {
+    // b13482 (#33562): when a token finds no cell in a full unified KV cache, the server pauses the newest request
+    // that holds cells, frees them and recomputes its history once there is room; until b13481 the requests failed.
+    // Two requests of 60 prompt and 100 generated tokens each fit a cache of 256 cells alone, not together; started
+    // in the held loop's first step, both answer what they answer alone. --no-kv-unified-preempt is the behaviour
+    // before: a request fails.
+    tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-kv-preempt";
+    spec.n_ctx_train = 256;
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    std::vector<std::string> prompts;
+    for (int r = 0; r < 2; ++r) {
+        std::string p;
+        for (int i = 0; i < 60; ++i) {
+            p += static_cast<char>('a' + (i * (5 + r * 2)) % 26);
+        }
+        prompts.push_back(p);
+    }
+    const auto request = [](const std::string &prompt) {
+        return json{{"prompt", prompt}, {"temperature", 0}, {"n_predict", 100}, {"ignore_eos", true}, {"n_probs", 2}};
+    };
+    const std::vector<std::string> base = {"-c", "256", "-np", "2", "-kvu", "--no-warmup"};
+    std::vector<std::string> alone;
+    for (const std::string &prompt : prompts) {
+        jllama_model *model = load_tiny(path, base);
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        Owned answer;
+        ASSERT_EQ(jllama_completions(model, request(prompt).dump().c_str(), &answer.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        alone.push_back(json::parse(answer.str()).at("content").get<std::string>());
+        jllama_model_free(model);
+    }
+    for (const bool preempt : {true, false}) {
+        SCOPED_TRACE(preempt ? "preemption" : "--no-kv-unified-preempt");
+        set_the_loop_gate(false);
+        jllama::engine::set_worker_start_hook_for_testing(&hold_the_loop_until_the_gate_opens);
+        struct Release {
+            ~Release() {
+                set_the_loop_gate(true);
+                jllama::engine::set_worker_start_hook_for_testing(nullptr);
+            }
+        } release;
+        std::vector<std::string> args = base;
+        if (!preempt) {
+            args.push_back("--no-kv-unified-preempt");
+        }
+        jllama_model *model = load_tiny(path, args);
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        std::vector<jllama_status> status(2, JLLAMA_STATUS_ERROR);
+        std::vector<std::string> content(2);
+        std::vector<std::thread> callers;
+        for (size_t i = 0; i < 2; ++i) {
+            callers.emplace_back([&, i]() {
+                Owned answer;
+                status[i] = jllama_completions(model, request(prompts[i]).dump().c_str(), &answer.s);
+                if (status[i] == JLLAMA_STATUS_OK) {
+                    content[i] = json::parse(answer.str()).at("content").get<std::string>();
+                }
+            });
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        set_the_loop_gate(true);
+        for (auto &caller : callers) {
+            caller.join();
+        }
+        if (preempt) {
+            for (size_t i = 0; i < 2; ++i) {
+                EXPECT_EQ(status[i], JLLAMA_STATUS_OK) << "request " << i;
+                EXPECT_EQ(content[i], alone[i]) << "request " << i;
+            }
+        } else {
+            EXPECT_TRUE(status[0] != JLLAMA_STATUS_OK || status[1] != JLLAMA_STATUS_OK)
+                << "both requests fit the cache: the case does not fill it";
+        }
+        jllama_model_free(model);
+    }
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiKvUnified, APerSlotLimitIsTheContextOfEverySlotOfAUnifiedCache) {
     // --kv-unified-per-slot (llama.cpp's server option, LLAMA_EXAMPLE_SERVER only): with a unified KV
     // cache every slot may use the whole cache, and the option caps each slot's context

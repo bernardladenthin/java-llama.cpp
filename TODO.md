@@ -426,6 +426,11 @@ Two checks outside the pipeline were red on this branch, none of them a required
     (`GGML_HIP_OFFLOAD_COMPRESS`, default ON) and then reverted it at b13495 over a ccache issue of its Ubuntu ROCm
     release; `llama/CMakeLists.txt` keeps its own line either way. Whether the issue concerns sccache over compressed
     bundles too is unread (#35094).
+  - **KV preemption** (b13482, #33562): `--kv-unified-preempt` / `--no-kv-unified-preempt` have no `ModelFlag`,
+    and the metrics' preemption counters (`kv_preemptions_total`, `kv_preempted_tokens_total`) do not reach
+    `server_metrics_to_json` / `value.ServerMetrics`. Untested: a paused request that `jllama_slot_action` saves,
+    erases or restores, one the caller interrupts or releases while paused, and `patches/0106`'s runtime tuning
+    posted while a request is paused.
 - **From the b13085-b13197 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **RPC graph uids across two models on one endpoint** (b13095, #34054): `RpcLoopback.AGraphCachedBeforeABufferWasFreedIsSentAgain`

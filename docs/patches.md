@@ -2436,7 +2436,7 @@ its own, drop the patch (and the deadline this project documents).
 
 ## 0071-server-a-model-that-cannot-be-loaded-again-after-sleeping-keeps-the-server-asleep.patch
 
-**Files (3):** `tools/server/server-queue.h`, `tools/server/server-queue.cpp`, `tools/server/server-context.cpp`
+**Files (3):** `tools/server/server-context.cpp`, `tools/server/server-queue.cpp`, `tools/server/server-queue.h`
 
 The patch's own header, verbatim:
 
