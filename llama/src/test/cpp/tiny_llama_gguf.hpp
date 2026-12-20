@@ -370,6 +370,7 @@ struct tiny_model_spec {
     // Further metadata of the architecture, written as <arch>.<key>: a number (F32) or a string.
     std::vector<std::pair<std::string, float>> extra_f32 = {};
     std::vector<std::pair<std::string, std::string>> extra_str = {};
+    std::vector<std::pair<std::string, uint32_t>> extra_u32 = {};
     // Metadata written under its own key, without the architecture's prefix (general.sampling.*): INT32.
     std::vector<std::pair<std::string, int32_t>> general_i32 = {};
 
@@ -699,6 +700,9 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     }
     for (const auto &kv : spec.extra_str) {
         gguf_set_val_str(g, (a + "." + kv.first).c_str(), kv.second.c_str());
+    }
+    for (const auto &kv : spec.extra_u32) {
+        gguf_set_val_u32(g, (a + "." + kv.first).c_str(), kv.second);
     }
     for (const auto &kv : spec.general_i32) {
         gguf_set_val_i32(g, kv.first.c_str(), kv.second);

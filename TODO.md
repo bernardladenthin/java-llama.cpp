@@ -308,7 +308,7 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
-- **From the b13197-b13534 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
+- **From the b13197-b13546 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **Nemotron 3.5 Decision** (b13205, #33620): the decision type `nvidia-nemotron-decision` reads the option logits
     at the mask token of a bidirectional pass over a template upstream renders itself (`fill_task_nemotron`),
@@ -436,6 +436,15 @@ Two checks outside the pipeline were red on this branch, none of them a required
     has no generator; a test would extend `write_tiny_mmproj_gguf` with the projector type and check an image's and
     a video's embedding counts against the converter's layout. The same commit estimates a video's frame count from
     its duration when the container gives none (WebM), which `CApiQwen3VlVideo` holds.
+    b13509 (#35170) and b13514 (#35195) changed its frame sampling and its graph's accumulation, still without a
+    generator.
+  - **`patches/0111` has no Windows guard** (b13517, #35218): the router's spawn route and the service socket are
+    reached by `CApiServer.AnEmbeddedRouterServesItsServiceSocketAndStopsThroughIt` only, which runs on POSIX; a
+    Windows port of that test, with a model under a non-ASCII name spawned through `/service/spawn`, would turn
+    the patch red there.
+  - **Not reached by a generator:** NemoChonk's recurrent rollback (b13518, #35206); the KV cache re-created when
+    automatic flash attention resolves to disabled (b13516, #26460; the CPU resolves it enabled, a GPU without
+    flash attention reaches it).
 - **From the b13085-b13197 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **RPC graph uids across two models on one endpoint** (b13095, #34054): `RpcLoopback.AGraphCachedBeforeABufferWasFreedIsSentAgain`

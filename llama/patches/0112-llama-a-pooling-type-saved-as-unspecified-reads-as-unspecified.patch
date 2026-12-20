@@ -1,0 +1,32 @@
+llama: a pooling type saved as unspecified reads as unspecified
+
+Since b13528 (#35171) the loader refuses a pooling type above LLAMA_POOLING_TYPE_RANK
+(src/llama-model-loader.cpp, "invalid pooling type %u") and the saver no longer writes an unspecified
+one. Every file llama_model_save_to_file wrote before that -- the output of a fine-tuning run
+(jllama_finetune, LlamaTrainer) of a model without a pooling type, and a quantization of such a file,
+which copies the key -- carries <arch>.pooling_type = 0xFFFFFFFF, LLAMA_POOLING_TYPE_UNSPECIFIED as a
+uint32, and stopped loading. The patch reads that one value as unspecified, as every version before
+b13528 did; any other value above RANK is still refused.
+
+Guard: CApiLoadErrors.APoolingTypeSavedAsUnspecifiedLoadsAndOneOutOfRangeIsRefused (a llama model with
+pooling_type 0xFFFFFFFF loads and answers as the model without the key; 7 is refused by name; red
+without the patch: the first load was refused).
+
+Drop-check: drop the patch when the loader reads 0xFFFFFFFF as unspecified itself.
+
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 43d001b4d..0938a15b1 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -455,6 +455,11 @@ namespace GGUFMeta {
+         uint32_t tmp;
+         const bool found = get_key(kid, tmp, required);
+         if (found) {
++            // a file saved before b13528 wrote an unspecified pooling type as 0xFFFFFFFF; it reads as unspecified
++            if (tmp == (uint32_t) LLAMA_POOLING_TYPE_UNSPECIFIED) {
++                result = LLAMA_POOLING_TYPE_UNSPECIFIED;
++                return found;
++            }
+             if (tmp > LLAMA_POOLING_TYPE_RANK) {
+                 throw std::runtime_error(format("invalid pooling type %u for key %s", tmp, llm_kv(kid).c_str()));
+             }

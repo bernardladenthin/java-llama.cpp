@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**94 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**96 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -116,6 +116,8 @@ match a binary to this page.
 | 0108 | [`0108-server-an-audio-streams-rows-go-into-the-batch-a-share-at-a-time.patch`](#0108-server-an-audio-streams-rows-go-into-the-batch-a-share-at-a-timepatch) | server: an audio stream's rows go into the batch a slot's share at a time | 1 | 3 |
 | 0109 | [`0109-common-a-caller-can-apply-a-variable-of-the-parse-itself.patch`](#0109-common-a-caller-can-apply-a-variable-of-the-parse-itselfpatch) | common: a caller can apply a variable of the parse itself | 2 | 4 |
 | 0110 | [`0110-vendor-wuffs-a-picture-the-decoder-does-not-write-is-black.patch`](#0110-vendor-wuffs-a-picture-the-decoder-does-not-write-is-blackpatch) | vendor : a picture Wuffs does not write is black, not the heap's content | 1 | 1 |
+| 0111 | [`0111-server-router-and-service-paths-read-utf8.patch`](#0111-server-router-and-service-paths-read-utf8patch) | server: the router's and the service's paths are read as UTF-8 on Windows | 2 | 6 |
+| 0112 | [`0112-llama-a-pooling-type-saved-as-unspecified-reads-as-unspecified.patch`](#0112-llama-a-pooling-type-saved-as-unspecified-reads-as-unspecifiedpatch) | llama: a pooling type saved as unspecified reads as unspecified | 1 | 1 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -3934,4 +3936,57 @@ were the white picture's without the patch (glibc), every byte 0 with it.
 Drop-check: read wuffs_drop_in__stb__load1 in vendor/wuffs/wuffs-v0.4.c -- once the pixel buffer is
 zeroed (or the JPEG decoder refuses a frame without a scan, or mtmd's wuffs-image.c refuses it), drop
 the patch.
+```
+
+## 0111-server-router-and-service-paths-read-utf8.patch
+
+**Files (2):** `tools/server/server-models.cpp`, `tools/server/server-service.cpp`
+
+The patch's own header, verbatim:
+
+```text
+server: the router's and the service's paths are read as UTF-8 on Windows
+
+b13517 (#35218, "server: drop u8path()") turned the paths of tools/server/server-models.cpp and
+server-service.cpp back into narrow strings converted to std::filesystem::path directly: same_path()
+(which compares a preset's model, projector and draft with the router's own), check_router_options()
+and server_models::spawn() (which resolve a spawn request's relative paths against its cwd, and name a
+model by its file's stem), and the removal of the service socket. Upstream's reason is that its
+executables select UTF-8 as the process code page with an app manifest; a library loaded into java.exe
+cannot, so MSVC reads such a string in the active code page (1252 and the like) and a path outside
+ASCII names another file: the stem of a model under a non-ASCII name is mangled, two spellings of one
+model compare unequal, and a spawn's model under such a directory is not found. The patch puts back the
+u8path() calls #35218 removed, the identity where the narrow encoding is UTF-8 already. Same class as
+0024 to 0030 and 0039.
+
+Not measured on Windows: the service socket and its spawn route are reached only by
+CApiServer.AnEmbeddedRouterServesItsServiceSocketAndStopsThroughIt, which runs on POSIX, so no job can
+turn this patch red (TODO.md).
+
+Drop-check: drop this patch when the five sites no longer convert a narrow string (u8path, a wide
+conversion) or upstream's server reads paths as UTF-8 another way.
+```
+
+## 0112-llama-a-pooling-type-saved-as-unspecified-reads-as-unspecified.patch
+
+**Files (1):** `src/llama-model-loader.cpp`
+
+The patch's own header, verbatim:
+
+```text
+llama: a pooling type saved as unspecified reads as unspecified
+
+Since b13528 (#35171) the loader refuses a pooling type above LLAMA_POOLING_TYPE_RANK
+(src/llama-model-loader.cpp, "invalid pooling type %u") and the saver no longer writes an unspecified
+one. Every file llama_model_save_to_file wrote before that -- the output of a fine-tuning run
+(jllama_finetune, LlamaTrainer) of a model without a pooling type, and a quantization of such a file,
+which copies the key -- carries <arch>.pooling_type = 0xFFFFFFFF, LLAMA_POOLING_TYPE_UNSPECIFIED as a
+uint32, and stopped loading. The patch reads that one value as unspecified, as every version before
+b13528 did; any other value above RANK is still refused.
+
+Guard: CApiLoadErrors.APoolingTypeSavedAsUnspecifiedLoadsAndOneOutOfRangeIsRefused (a llama model with
+pooling_type 0xFFFFFFFF loads and answers as the model without the key; 7 is refused by name; red
+without the patch: the first load was refused).
+
+Drop-check: drop the patch when the loader reads 0xFFFFFFFF as unspecified itself.
 ```

@@ -397,8 +397,8 @@ endif()
 # hash, every other consumer keeps the number, and the pin check after FetchContent_MakeAvailable
 # asserts that the fetched commit's count IS the number. Clear it once the tag exists;
 # `llama-next-version.sh` says when, and `llama-next-version.sh --resolve b<nnnn>` prints the hash.
-set(JLLAMA_GIT_TAG    b13495)
-set(JLLAMA_GIT_COMMIT "af0cdb0a1e502a5610e4d44cb2047d27208f8c60")   # the commit the number b13495 names (the commit stays the pin)
+set(JLLAMA_GIT_TAG    b13534)
+set(JLLAMA_GIT_COMMIT "f81a5a79b057ddc4f09ca02718eaa037b16dc07b")   # the commit the number b13534 names (the commit stays the pin)
 if(NOT JLLAMA_GIT_TAG MATCHES "^b[0-9]+$")
     message(FATAL_ERROR "JLLAMA_GIT_TAG must be a llama.cpp release number b<nnnn>, got '${JLLAMA_GIT_TAG}'")
 endif()
@@ -1650,6 +1650,7 @@ if(BUILD_TESTING)
         src/test/cpp/test_graph_plan.cpp
         src/test/cpp/test_cross_entropy_loss.cpp
         src/test/cpp/test_kv_rows_order.cpp
+        src/test/cpp/test_gelu_erf.cpp
         ${llama.cpp_SOURCE_DIR}/tools/server/server-common.cpp
         ${llama.cpp_SOURCE_DIR}/tools/server/server-chat.cpp
         ${llama.cpp_SOURCE_DIR}/tools/server/server-context.cpp

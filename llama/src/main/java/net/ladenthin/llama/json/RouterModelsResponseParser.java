@@ -66,7 +66,7 @@ public class RouterModelsResponseParser {
      * {@link RouterModel.Status#UNKNOWN} with an empty raw value. The failure marker is read
      * from {@code status.failed} / {@code status.exit_code}, the modalities from
      * {@code architecture.input_modalities} / {@code architecture.output_modalities} (empty when
-     * absent, as from a server before llama.cpp b11429), and the trained context length from
+     * absent, as from a server before llama.cpp b11429), and the context length from
      * {@code context_length} ({@code 0} when absent, as from a server before b11538) and the
      * aliases from {@code aliases} (empty when absent).
      *

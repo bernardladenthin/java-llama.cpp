@@ -10595,6 +10595,40 @@ TEST(CApiLoadErrors, HyperparametersOutOfRangeFailTheLoadAndTheProcessGoesOn) {
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiLoadErrors, APoolingTypeSavedAsUnspecifiedLoadsAndOneOutOfRangeIsRefused) {
+    // b13528 (#35171): the loader refuses a pooling type above LLAMA_POOLING_TYPE_RANK, and the saver no longer
+    // writes an unspecified one. Every file llama_model_save_to_file wrote before -- a fine-tuning run's output of
+    // a model without a pooling type -- carries <arch>.pooling_type 0xFFFFFFFF; llama/patches/0112 reads that one
+    // value as unspecified, as every version before did, and any other value above RANK stays refused.
+    const auto write_with = [](const char *prefix, uint32_t pooling) {
+        tiny_model_spec spec;
+        spec.prefix = prefix;
+        spec.extra_u32 = {{"pooling_type", pooling}};
+        return write_tiny_llama_gguf(spec);
+    };
+    const std::string plain_path = write_tiny_llama_gguf("jllama-c-api-pooling-none");
+    const std::string unspecified_path = write_with("jllama-c-api-pooling-unspecified", 0xFFFFFFFFu);
+    const std::string invalid_path = write_with("jllama-c-api-pooling-invalid", 7u);
+
+    jllama_model *invalid = load_tiny(invalid_path, {});
+    EXPECT_EQ(invalid, nullptr);
+    jllama_model_free(invalid);
+    const std::string error = jllama_last_error();
+    EXPECT_NE(error.find("invalid pooling type 7"), std::string::npos) << error;
+
+    jllama_model *unspecified = load_tiny(unspecified_path, {});
+    ASSERT_NE(unspecified, nullptr) << jllama_last_error();
+    jllama_model *plain = load_tiny(plain_path, {});
+    ASSERT_NE(plain, nullptr) << jllama_last_error();
+    expect_same_greedy_answer(greedy_completion(plain), greedy_completion(unspecified));
+    jllama_model_free(unspecified);
+    jllama_model_free(plain);
+    std::error_code ignored;
+    for (const std::string &p : {plain_path, unspecified_path, invalid_path}) {
+        std::filesystem::remove(p, ignored);
+    }
+}
+
 TEST(CApiLoadErrors, AFailedLoadNamesTheLoadersReason) {
     // llama_model_load() catches the loader's exception and only logs its message, so a failed load was
     // "could not load model from given file path" whatever the file was; the engine keeps the reason the
@@ -13340,6 +13374,50 @@ TEST(CApiServer, ARouterAndAnAttachedServerAreReadyWhenTheirStartReturns) {
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
+    std::filesystem::remove_all(dir, ignored);
+}
+
+TEST(CApiServer, ARoutersModelListingNamesTheContextAModelRunsWith) {
+    // b13515 (#34276): the router's /v1/models entry of a model reports as context_length the context a request may
+    // use -- the slot context the model runs with, computed from the router's configuration while the model is not
+    // loaded --, where it reported the trained maximum. A model trained on 2048 positions, listed by a router started
+    // with -c 256 -np 1, is 256, and with -c 1024 -np 2 each slot holds 512 (a slot's share is padded to 256, so
+    // -c 256 -np 2 is 256 too). Until b13514 both were 2048.
+    const std::filesystem::path dir =
+        jllama_test::test_temp_directory() / ("jllama-c-api-models-ctx-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir);
+    tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-router-ctx";
+    spec.n_ctx_train = 2048;
+    const std::string written = write_tiny_llama_gguf(spec);
+    std::filesystem::copy_file(written, dir / "ctx-model.gguf");
+    std::error_code ignored;
+    std::filesystem::remove(written, ignored);
+    const std::string models_dir = dir.string();
+    struct listing_case {
+        const char *ctx_size;
+        const char *parallel;
+        int expected;
+    };
+    for (const listing_case &c : std::vector<listing_case>{{"256", "1", 256}, {"1024", "2", 512}}) {
+        SCOPED_TRACE(c.ctx_size);
+        const char *argv[] = {"llama-server",     "--host", "127.0.0.1", "--port", "0",       "--models-dir",
+                              models_dir.c_str(), "-c",     c.ctx_size,  "-np",    c.parallel};
+        jllama_server *server = nullptr;
+        ASSERT_EQ(jllama_server_start(11, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
+        Owned addresses;
+        ASSERT_EQ(jllama_server_listening_addresses(server, &addresses.s), JLLAMA_STATUS_OK) << jllama_last_error();
+        const std::string address = json::parse(addresses.str()).at(0).get<std::string>();
+        const int port = std::stoi(address.substr(address.rfind(':') + 1));
+        httplib::Client client("127.0.0.1", port);
+        const auto listed = client.Get("/v1/models");
+        ASSERT_TRUE(listed);
+        ASSERT_EQ(listed->status, 200) << listed->body;
+        const json models = json::parse(listed->body).at("data");
+        ASSERT_EQ(models.size(), 1u) << listed->body;
+        EXPECT_EQ(models.at(0).value("context_length", -1), c.expected) << models.at(0).dump();
+        EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK) << jllama_last_error();
+    }
     std::filesystem::remove_all(dir, ignored);
 }
 
@@ -18953,6 +19031,28 @@ TEST_F(CApi, FinetuneKeepsTheModelsContextLength) {
         std::error_code ec;
         std::filesystem::remove(out, ec);
     }
+}
+
+TEST_F(CApi, FinetuneWritesNoPoolingTypeForAModelWithoutOneAndTheOutputLoads) {
+    // b13528 (#35171): the saver writes <arch>.pooling_type only when the model has one; before, a fine-tuning run
+    // of a model without one wrote 0xFFFFFFFF, which the loader of b13528 refuses (llama/patches/0112 reads it
+    // again). The output of a run over the generator's model, which declares none, carries no key and loads.
+    const std::string out = path_ + ".pooling.gguf";
+    const json config = {{"model_path", path_},   {"training_text", training_corpus(24)},
+                         {"output_path", out},    {"epochs", 1},
+                         {"learning_rate", 1e-4}, {"n_ctx", 64},
+                         {"n_gpu_layers", 0},     {"val_split", 0.0}};
+    ASSERT_EQ(jllama_finetune(config.dump().c_str()), JLLAMA_STATUS_OK) << jllama_last_error();
+    gguf_init_params params = {/*no_alloc =*/true, /*ctx =*/nullptr};
+    gguf_context *ctx = gguf_init_from_file(out.c_str(), params);
+    ASSERT_NE(ctx, nullptr);
+    EXPECT_LT(gguf_find_key(ctx, "llama.pooling_type"), 0);
+    gguf_free(ctx);
+    jllama_model *trained = load_tiny(out, {});
+    EXPECT_NE(trained, nullptr) << jllama_last_error();
+    jllama_model_free(trained);
+    std::error_code ec;
+    std::filesystem::remove(out, ec);
 }
 
 TEST_F(CApi, FinetuneRefusesABatchThatDoesNotDivideTheContextAndTheProcessGoesOn) {
@@ -25381,6 +25481,35 @@ TEST(CApiTokenizers, ABilgeVocabularyKeepsATurkishSuffixAfterAnApostropheWhole) 
     std::error_code ec;
     std::filesystem::remove(bilge_path, ec);
     std::filesystem::remove(llama3_path, ec);
+}
+
+TEST(CApiTokenizers, AGpt4oVocabularySplitsALowercaseLetterFromAnUppercaseOrTitlecaseOne) {
+    // b13531 (#35163): GPT-4o's pre-tokenizer (and TEKKEN's) starts a word at an uppercase or titlecase letter after a
+    // lowercase one, as its reference does: "a\u00c0" is "a" "\u00c0", "a\u01c5" (a titlecase letter) "a" "\u01c5".
+    // From b13495 to b13530 the engine kept both whole. The merges build "a\u00c0" and "a\u01c5" (byte-level
+    // "a\u00c3\u0122", "a\u00c7\u0127"), which only a pre-token that holds them can use; the letters themselves
+    // stay two bytes each.
+    tiny_model_spec spec;
+    spec.prefix = "jllama-bpe-gpt4o-case";
+    spec.pre_tokenizer = "gpt-4o";
+    spec.extra_merges = {"a \u00c3", "a\u00c3 \u0122", "a \u00c7", "a\u00c7 \u0127"};
+    const std::string path = write_tiny_llama_gguf(spec);
+    jllama_model *model = load_tiny(path, {});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const auto pieces = [model](const char *text) {
+        std::vector<std::string> out;
+        for (int id : token_ids(model, text)) {
+            out.push_back(detokenized(model, {id}));
+        }
+        return out;
+    };
+    EXPECT_EQ(pieces("a\u00c0"), (std::vector<std::string>{"a", "\xc3", "\x80"}));
+    EXPECT_EQ(pieces("a\u01c5"), (std::vector<std::string>{"a", "\xc7", "\x85"}));
+    EXPECT_EQ(pieces("a\u00c0b"), (std::vector<std::string>{"a", "\xc3", "\x80", "b"}));
+    EXPECT_EQ(detokenized(model, token_ids(model, "a\u00c0b a\u01c5")), "a\u00c0b a\u01c5");
+    jllama_model_free(model);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
 }
 
 TEST(CApiTokenizers, ARaonVocabularyGroupsDigitsFromTheRightAndComposesAccents) {

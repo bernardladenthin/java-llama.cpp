@@ -631,6 +631,15 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13534** (from b13495, 39 upstream commits; pinned by commit, a number upstream has not tagged). The
+  loader of b13528 (#35171) refuses a pooling type it does not know and the saver no longer writes an unspecified
+  one; a model fine-tuned with this library before (whose file says pooling type `0xFFFFFFFF`), and a quantization
+  of it, still loads (`patches/0112`). The router's model listing reports as `context_length` the context a request
+  to the model may use -- its slot context -- instead of the trained one (b13515, #34276), which
+  `RouterModel.getContextLength()` returns. GPT-4o's and TEKKEN's pre-tokenizers split a word at an uppercase or
+  titlecase letter after a lowercase one, as their reference tokenizers do (b13531, #35163). The exact GELU is
+  right in its negative tail (b13525, #35117). On Windows the router's and the service's paths outside ASCII are
+  read as UTF-8 again (`patches/0111`, after #35218 removed it upstream).
 - **llama.cpp b13495** (from b13486, 9 upstream commits). A pre-tokenizer regex engine of llama.cpp's own replaces
   `std::regex` (b13495, #35021): the text splits of several BPE vocabularies (llama3's family, DeepSeek, GPT-4o,
   MiniMax M2, Youtu, Tiny Aya, SuperBPE) match the reference tokenizers in more cases, so a few rare inputs tokenize
