@@ -24,7 +24,7 @@ texts are not needed here.
 |---|---|---|---|---|---|
 | llama.cpp (ggml / llama / mtmd / llama-common / tools/server / CPU+Metal+GPU kernels / WebUI own code) | b12843 918fe468dbaae80bcdaf975c1b368023f2578ead (texts unchanged since fa3645feb) | all 23 jars + both AARs | MIT | `llama.cpp` | https://github.com/ggml-org/llama.cpp/blob/fa3645feb5f47cbb30df5e6d031c22543d43d240/LICENSE |
 | nlohmann/json | 3.12.0 + vendor/nlohmann/json-deep-nesting.patch | library jars | MIT | `nlohmann-json` | https://github.com/ggml-org/llama.cpp/blob/fa3645feb5f47cbb30df5e6d031c22543d43d240/licenses/LICENSE-jsonhpp |
-| cpp-httplib | v0.67.0 | library jars | MIT | `cpp-httplib` | https://github.com/ggml-org/llama.cpp/blob/fa3645feb5f47cbb30df5e6d031c22543d43d240/vendor/cpp-httplib/LICENSE |
+| cpp-httplib | v0.71.0 | library jars | MIT | `cpp-httplib` | https://github.com/ggml-org/llama.cpp/blob/8ba0c502ef69b8dcce40a7cf9c1bba784af12913/vendor/cpp-httplib/LICENSE |
 | BoringSSL (ssl + crypto; static; OPENSSL_NO_ASM) | 0.20261208.0 = c7106ddc0d6b65b3bfbc82513f521ab7f53dbe94 | library jars except cpu-android-* and cpu-linux-s390x | Apache-2.0 | `boringssl` | https://boringssl.googlesource.com/boringssl/+/refs/tags/0.20261208.0/LICENSE |
 | BoringSSL third_party/fiat (fiat-crypto) | 6ccc6638716d4632304baf1adbb5c47c3a12ea6f | same as BoringSSL | Apache-2.0 (BoringSSL ships the Apache variant of MIT/Apache/BSD-1) | `boringssl/third_party-fiat` | https://boringssl.googlesource.com/boringssl/+/refs/tags/0.20261208.0/third_party/fiat/LICENSE |
 | BoringSSL Go-licensed TLS test code | n/a | not compiled (stated in BoringSSL LICENSE) | BSD-3-Clause | `(not shipped)` | - |

@@ -2631,6 +2631,36 @@ TEST(CApiTemplate, TupleLiteralsMayBeEmptyOrEndWithAComma) {
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiTemplate, AnArrayInAnArrayIsMembership) {
+    // Jinja of b13430 (#34995): `in` and `not in` with an array on both sides test membership, as in jinja2;
+    // until b13429 the call fell through to "Unknown operator \"in\" between Array and Array", so a template that
+    // asked whether a nullable tool parameter's type list ["string", "null"] was in a list failed to render.
+    // Upstream's own cases.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-jinja-in-array");
+    ASSERT_FALSE(path.empty());
+    const std::string tmpl = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}"
+                             "{%- set x = ['string', 'null'] -%}"
+                             "|{{ x in ['number', 'integer'] }}|{{ x not in ['number', 'integer'] }}"
+                             "|{{ [1] in [[1], [2]] }}|{{ [3] in [[1], [2]] }}";
+    const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
+                                           tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
+    std::vector<const char *> argv;
+    for (const auto &a : args) {
+        argv.push_back(a.c_str());
+    }
+    jllama_model *model = nullptr;
+    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    Owned rendered;
+    EXPECT_EQ(jllama_apply_template(model, R"({"messages":[{"role":"user","content":"x"}]})", &rendered.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(rendered.str(), "x|False|True|True|False");
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiTemplate, TheIntFilterParsesAStringAsJinja2Does) {
     // Jinja of b13133 (#33880): |int read a string with std::stoi, so a number beyond 32 bits was the default 0,
     // "1e3" was 1, "12abc" was 12 and "0o17" in base 0 was 0. It reads the whole string now, as jinja2 does: 64
@@ -21865,6 +21895,63 @@ TEST(CApiMoe, AMixtureOfExpertsAnswersTheSameOnBothRepackPathsAndInEveryQuantiza
     std::filesystem::remove(dense_path, ec);
 }
 
+TEST(CApiMoe, ALoraWhoseExpertCountDiffersFromTheModelsIsRefused) {
+    // b13419 (#29144): a LoRA adapter on an expert tensor (ffn_*_exps) has to have the model's expert count, since
+    // the adapter's matmul reuses the model's expert ids; one with fewer experts is refused at load ("incorrect
+    // expert count"). Until b13418 it loaded, and the CPU's matmul read and wrote past its experts.
+    const tiny_model_spec spec = moe_spec();
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    const auto write_lora = [&](int64_t n_expert, const std::string &name) {
+        const std::string lora = (jllama_test::test_temp_directory() /
+                                  ("jllama-moe-lora-" + name + "-" + std::to_string(std::random_device{}()) + ".gguf"))
+                                     .string();
+        std::mt19937 rng(11);
+        gguf_context *g = gguf_init_empty();
+        gguf_set_val_str(g, "general.type", "adapter");
+        gguf_set_val_str(g, "general.architecture", "llama");
+        gguf_set_val_str(g, "adapter.type", "lora");
+        gguf_set_val_f32(g, "adapter.lora.alpha", 4.0f);
+        ggml_init_params ip = {8u * 1024 * 1024, nullptr, false};
+        ggml_context *ctx = ggml_init(ip);
+        for (int il = 0; il < spec.n_layer; ++il) {
+            const std::string p = "blk." + std::to_string(il) + ".ffn_down_exps.weight.";
+            add_random_tensor(g, ctx, rng, p + "lora_a", {spec.n_ff, 4, n_expert}, 1.0f);
+            add_random_tensor(g, ctx, rng, p + "lora_b", {4, spec.n_embd, n_expert}, 1.0f);
+        }
+        const bool ok = gguf_write_to_file(g, lora.c_str(), false);
+        gguf_free(g);
+        ggml_free(ctx);
+        return ok ? lora : std::string();
+    };
+    const std::string fewer = write_lora(spec.n_expert - 1, "fewer");
+    const std::string matching = write_lora(spec.n_expert, "matching");
+    ASSERT_FALSE(fewer.empty());
+    ASSERT_FALSE(matching.empty());
+
+    LogCapture log;
+    jllama_model *refused = load_tiny(path, {"--lora", fewer});
+    log.stop();
+    EXPECT_EQ(refused, nullptr);
+    if (refused != nullptr) {
+        jllama_model_free(refused);
+    }
+    EXPECT_NE(log.text().find("has incorrect expert count"), std::string::npos) << log.text();
+
+    jllama_model *plain = load_tiny(path, {});
+    ASSERT_NE(plain, nullptr) << jllama_last_error();
+    const std::string plain_answer = greedy_answer(plain, 16);
+    jllama_model_free(plain);
+    jllama_model *adapted = load_tiny(path, {"--lora", matching});
+    ASSERT_NE(adapted, nullptr) << jllama_last_error();
+    EXPECT_NE(greedy_answer(adapted, 16), plain_answer) << "the adapter on the experts changed nothing";
+    jllama_model_free(adapted);
+    std::error_code ignored;
+    for (const std::string &p : {path, fewer, matching}) {
+        std::filesystem::remove(p, ignored);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------
 // jllama_imatrix: the importance matrix computed here, not written by the fixture.
 // ---------------------------------------------------------------------------------------------------
@@ -29909,6 +29996,62 @@ TEST(CApiQwen3TtsClone, AReferenceClipTooShortForTheSpeakerEncoderIsTheCallersMi
     for (const std::string &p : {backbone, mmproj, clip}) {
         std::remove(p.c_str());
     }
+}
+
+namespace {
+// The body of the next test, in a process of its own: a clip the speaker encoder cannot pad ended the process.
+void a_reference_of_a_few_mel_frames_is_the_callers_mistake() {
+    const std::string backbone = jllama_test::write_tiny_qwen3tts_gguf("jllama-qwen3tts-clone-frames");
+    const std::string mmproj =
+        jllama_test::write_tiny_qwen3tts_mmproj_gguf("jllama-qwen3tts-clone-frames-mmproj", true);
+    jllama_tts_model *tts = nullptr;
+    ASSERT_EQ(jllama_tts_load(backbone.c_str(), mmproj.c_str(), 0, 2, &tts), JLLAMA_STATUS_OK) << jllama_last_error();
+    const std::string clip = (jllama_test::test_temp_directory() / "jllama-qwen3tts-frames.wav").string();
+    jllama_tts_options options;
+    jllama_tts_options_init(&options);
+    options.max_frames = 10;
+    unsigned char *wav = nullptr;
+    size_t length = 0;
+    // at 24 kHz, the pipeline's rate: a mel frame per 256 samples of a 1024-sample window, so 400, 600 and 1279
+    // samples are one, two and four frames, which the ECAPA encoder's dilated convolutions pad past their ends
+    for (const size_t samples : {400, 600, 1279}) {
+        SCOPED_TRACE(std::to_string(samples) + " samples");
+        std::vector<float> pcm(samples);
+        for (size_t i = 0; i < samples; ++i) {
+            pcm[i] = 0.25f * std::sin(0.05f * static_cast<float>(i));
+        }
+        const std::vector<uint8_t> bytes = jllama_tts::pcm_to_wav16_bytes(pcm, 24000);
+        write_bytes(clip, std::string(bytes.begin(), bytes.end()));
+        options.speaker_reference_path = clip.c_str();
+        EXPECT_EQ(jllama_tts_synthesize_options(tts, "hello", &options, &wav, &length), JLLAMA_STATUS_INVALID_REQUEST)
+            << jllama_last_error();
+        EXPECT_NE(std::string(jllama_last_error()).find("speaker reference"), std::string::npos) << jllama_last_error();
+        EXPECT_EQ(wav, nullptr);
+    }
+    // five frames are enough
+    std::vector<float> pcm(1280);
+    for (size_t i = 0; i < pcm.size(); ++i) {
+        pcm[i] = 0.25f * std::sin(0.05f * static_cast<float>(i));
+    }
+    const std::vector<uint8_t> bytes = jllama_tts::pcm_to_wav16_bytes(pcm, 24000);
+    write_bytes(clip, std::string(bytes.begin(), bytes.end()));
+    options.speaker_reference_path = clip.c_str();
+    EXPECT_EQ(jllama_tts_synthesize_options(tts, "hello", &options, &wav, &length), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    jllama_bytes_free(wav);
+    jllama_tts_free(tts);
+    for (const std::string &p : {backbone, mmproj, clip}) {
+        std::remove(p.c_str());
+    }
+}
+} // namespace
+
+TEST(CApiQwen3TtsClone, AReferenceOfAFewMelFramesIsTheCallersMistake) {
+    // b13426 (#34993): a speaker reference long enough for the mel's reflect padding (385 samples at 24 kHz) but of
+    // at most four mel frames is refused by the speaker encoder's preprocessor ("audio too short"), which the engine
+    // answers as the request's fault; until b13425 the ECAPA encoder's dilated convolutions padded more frames than
+    // the clip had, and ggml_pad_reflect_1d ended the process. Five frames synthesize.
+    in_a_process_of_its_own(&a_reference_of_a_few_mel_frames_is_the_callers_mistake);
 }
 
 #if defined(__linux__)

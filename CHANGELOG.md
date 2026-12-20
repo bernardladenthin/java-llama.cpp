@@ -631,6 +631,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13431** (from b13418, 13 upstream commits; pinned by commit, a number upstream has not tagged).
+  cpp-httplib 0.71.0. A Qwen3-TTS speaker reference too short for the speaker encoder is refused as the caller's
+  mistake instead of ending the process (b13426, #34993); a LoRA adapter whose expert count differs from the model's
+  is refused at load (b13419, #29144); a chat template may test whether a list is in a list of lists (b13430, #34995).
 - **llama.cpp b13418** (from b13378, 40 upstream commits). A server bound to `127.0.0.1` or `::1` names itself
   `localhost` in `NativeServer.getListeningAddresses()` (and the C and FFM equivalents) when that name resolves to its
   address (b13406, #34847). An input longer than the physical batch -- an encoder's text, an image a non-causal
