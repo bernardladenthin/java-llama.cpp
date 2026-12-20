@@ -631,6 +631,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13232** (from b13206, 26 upstream commits; pinned by commit, a number upstream has not tagged).
+  `ModelParameters.disableChatInputSpecial()` (`--no-chat-input-special`, b13229, #32033): the special tokens a user
+  writes in a chat are tokenized as text -- experimental upstream, refused with `--no-jinja`. The library now
+  tokenizes every prompt a chat template rendered the way upstream's chat route does (the template's parts and the
+  user's input apart); with the default nothing changes. The Jinja `indent` filter keeps leading blank lines
+  (b13230, #33769), PNM and TGA images are read again (b13232, #34512), and the OpenCL module indexes its MoE
+  activation reorder with 32 bits (b13227, #34505).
 - **llama.cpp b13206** (from b13205, one upstream commit; pinned by commit, a number upstream has not tagged).
   mtmd decodes images with Wuffs instead of stb_image (#34268): BMP, GIF, JPEG and PNG (WebP through the video
   decoder as before; TGA, PNM, PSD, HDR and PIC no longer at this number). `patches/0061` is gone with stb_image

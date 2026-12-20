@@ -627,10 +627,12 @@ public class ModelParametersTest {
                 .setReasoning(Reasoning.OFF)
                 .enableSkipChatParsing()
                 .disablePrefillAssistant()
+                .disableChatInputSpecial()
                 .setLogPromptsDir("/tmp/prompts");
         assertThat(p.parameters.get("--reasoning"), is("off"));
         assertThat(p.parameters, hasKey("--skip-chat-parsing"));
         assertThat(p.parameters, hasKey("--no-prefill-assistant"));
+        assertThat(p.parameters, hasKey("--no-chat-input-special"));
         assertThat(p.parameters.get("--log-prompts-dir"), is("/tmp/prompts"));
         assertThat(new ModelParameters().setReasoning(Reasoning.AUTO).parameters.get("--reasoning"), is("auto"));
         assertThat(new ModelParameters().setReasoning(Reasoning.ON).parameters.get("--reasoning"), is("on"));

@@ -1647,6 +1647,19 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
+     * Tokenize special tokens written in the user input of a chat as plain text ({@code --no-chat-input-special},
+     * llama.cpp b13229): the text of a token, say {@code <|im_start|>}, typed by a user is not that token. By
+     * default llama.cpp parses them as the tokens they name. The template's own parts are parsed either way; a raw
+     * completion of a prompt of the caller's is not affected. llama.cpp calls the option experimental and not a
+     * security feature (do not rely on it against prompt injection), and refuses it with {@code --no-jinja}.
+     *
+     * @return this builder
+     */
+    public ModelParameters disableChatInputSpecial() {
+        return setFlag(ModelFlag.NO_CHAT_INPUT_SPECIAL);
+    }
+
+    /**
      * Log the prompt of every request into a directory ({@code --log-prompts-dir}), which is created when
      * it does not exist; for debugging.
      *

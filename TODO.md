@@ -315,6 +315,20 @@ Two checks outside the pipeline were red on this branch, none of them a required
     labels from the GGUF, an optional state-end token, at most 512 questions and no media. No generator writes
     such a model; a test would extend the decision generator (`tiny_model_spec::decision()`) with the type, a mask
     token, labels and non-causal attention, and check a distribution per question and the request refusals.
+  - **Llama 4's layer pattern** (b13219, #33758): llama4 reads `<arch>.attention.rope_pattern` and a file with
+    `sliding_window` 0 is all-RoPE (its last layer was NoPE and the graph ended the process at
+    `GGML_ASSERT(f_attn_temp_scale != 0)`). No generator writes llama4 (chunked attention, interleaved MoE layers
+    with a shared expert); a test would load an all-RoPE file and one with a pattern and compare one batch with
+    `-ub 1`.
+  - **A joint decision's span cap** (b13231, #34514): a decision head reads at most 1024 spans
+    (`llama_n_spans_max`), and a clef / clef-omni request with more questions and options is refused. No generator
+    writes clef; with one, 342 yes/no questions must be refused and the model answer afterwards.
+  - **`--no-chat-input-special` and the Java server's token count** (b13229, #32033): the engine tokenizes every
+    prompt a chat session rendered through `tokenize_chat_prompt` now, so its chat, raw-`messages` and media paths
+    honour the option. `OpenAiCompatServer`'s count routes (`/v1/messages/count_tokens` & co.,
+    `OpenAiBackend.countTokens`) count `applyTemplate` + `tokenize`, which parses every special token: with the
+    option set they count the user's special-token text as one token where the generation takes its bytes. A
+    count through a session (a C API function over `tokenize_chat_prompt` with `is_placeholder`) would close it.
 - **From the b13085-b13197 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **RPC graph uids across two models on one endpoint** (b13095, #34054): `RpcLoopback.AGraphCachedBeforeABufferWasFreedIsSentAgain`

@@ -1988,6 +1988,11 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
             if (refusal.empty()) {
                 refusal = draft_length_refusal(params, true);
             }
+            if (refusal.empty() && !params.chat_input_special && !params.use_jinja) {
+                // as upstream's server_setup_features (b13229): the legacy template engine does not mark the
+                // user's input, so the option would change nothing
+                refusal = "--no-chat-input-special is not compatible with --no-jinja";
+            }
         }
         log_file_probe probe;
         if (refusal.empty()) {
@@ -2478,19 +2483,29 @@ void populate_completion_task(server_task &task, jllama_context *jctx,
             throw std::logic_error("a multimodal prompt carried no media");
         }
     } else if (!configure_multimodal_task_impl(task, has_mtmd, data, files, session, media_tokenizer_of(jctx))) {
-        auto tokenized_prompts = naming_vocabulary_gaps([&]() {
-            return tokenize_input_prompts(jctx->vocab, nullptr, data.at("prompt"), true, true,
-                                          mtmd_helper_init_opt_default());
-        });
-        // A task carries one prompt. Upstream answers several prompts with one choice each; taking the
-        // first here dropped the others without a word, so they are refused instead.
-        if (tokenized_prompts.size() > 1) {
-            throw jllama_invalid_request("a request takes one prompt, this one has " +
-                                         std::to_string(tokenized_prompts.size()) +
-                                         " prompts; send them as separate requests");
-        }
-        if (!tokenized_prompts.empty()) {
-            task.tokens = std::move(tokenized_prompts[0]);
+        if (session != nullptr && session->has_template()) {
+            // as upstream's chat route since b13229 (#32033): the session's template and user-input parts, the
+            // user's special tokens parsed only with chat_input_special (--no-chat-input-special makes them
+            // text); the prompt is the session's, which oaicompat_chat_params_parse wrote into "prompt"
+            task.tokens = naming_vocabulary_gaps([&]() {
+                return tokenize_chat_prompt(jctx->vocab, nullptr, *session, {}, jctx->params.chat_input_special,
+                                            mtmd_helper_init_opt_default());
+            });
+        } else {
+            auto tokenized_prompts = naming_vocabulary_gaps([&]() {
+                return tokenize_input_prompts(jctx->vocab, nullptr, data.at("prompt"), true, true,
+                                              mtmd_helper_init_opt_default());
+            });
+            // A task carries one prompt. Upstream answers several prompts with one choice each; taking the
+            // first here dropped the others without a word, so they are refused instead.
+            if (tokenized_prompts.size() > 1) {
+                throw jllama_invalid_request("a request takes one prompt, this one has " +
+                                             std::to_string(tokenized_prompts.size()) +
+                                             " prompts; send them as separate requests");
+            }
+            if (!tokenized_prompts.empty()) {
+                task.tokens = std::move(tokenized_prompts[0]);
+            }
         }
     }
     name_vocabulary_gaps_of_schema_texts(jctx->vocab, data);
@@ -2572,13 +2587,11 @@ static void apply_raw_chat_sampling(server_task &task, const raw_chat_sampling &
     task.params.sampling.preserved_tokens.insert(raw_chat.preserved_tokens.begin(), raw_chat.preserved_tokens.end());
 }
 
-// The session whose media parts are media (process_mtmd_chat_prompt): the chat's, or the one a raw
-// completion with "messages" was rendered by. Only a request with media needs it.
-static const common_chat_session *media_session(const std::vector<raw_buffer> &files,
-                                                const common_chat_session &session, const raw_chat_sampling &raw_chat) {
-    if (files.empty()) {
-        return nullptr;
-    }
+// The session a prompt was rendered by: the chat's, or the one a raw completion with "messages" was rendered
+// by. Its media parts are media and its user-input parts are parsed for special tokens only with
+// chat_input_special (tokenize_chat_prompt, b13229); a raw prompt of the caller's has none.
+static const common_chat_session *prompt_session(const common_chat_session &session,
+                                                 const raw_chat_sampling &raw_chat) {
     if (session.has_template()) {
         return &session;
     }
@@ -2609,8 +2622,8 @@ std::vector<server_task_result_ptr> blocking_completion(jllama_context *jctx, co
     server_task task(task_type);
     task.id = rd.get_new_id();
     try {
-        const common_chat_session *with_media = media_session(files, session, raw_chat); // before files is moved
-        populate_completion_task(task, jctx, meta.logit_bias_eog, data, meta.has_mtmd, std::move(files), with_media);
+        const common_chat_session *rendered_by = prompt_session(session, raw_chat);
+        populate_completion_task(task, jctx, meta.logit_bias_eog, data, meta.has_mtmd, std::move(files), rendered_by);
     } catch (const std::exception &e) {
         throw jllama_invalid_request(e.what());
     }
@@ -2643,8 +2656,8 @@ int streaming_request(jllama_context *jctx, const json &data, server_task_type t
     try {
         server_task task(task_type);
         task.id = tid;
-        const common_chat_session *with_media = media_session(files, session, raw_chat); // before files is moved
-        populate_completion_task(task, jctx, meta.logit_bias_eog, data, meta.has_mtmd, std::move(files), with_media);
+        const common_chat_session *rendered_by = prompt_session(session, raw_chat);
+        populate_completion_task(task, jctx, meta.logit_bias_eog, data, meta.has_mtmd, std::move(files), rendered_by);
         task.apply_chat_session(session);
         apply_raw_chat_sampling(task, raw_chat);
         task.params.res_type = res_type;
@@ -3147,9 +3160,8 @@ static raw_chat_sampling render_messages_into_prompt(jllama_context *jctx, json 
     }
     add_template_stops(jctx, data, session.additional_stops());
     raw_chat_sampling raw_chat;
-    if (!files.empty()) {
-        raw_chat.session = std::make_shared<const common_chat_session>(session);
-    }
+    // the prompt's template and user-input parts, as the chat path tokenizes them (prompt_session)
+    raw_chat.session = std::make_shared<const common_chat_session>(session);
     common_params_sampling applied; // the session's sampler fields, as apply_chat_session takes them
     session.apply_sampling(applied);
     raw_chat.preserved_tokens = std::move(applied.preserved_tokens);

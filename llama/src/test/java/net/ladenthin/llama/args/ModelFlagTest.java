@@ -44,6 +44,7 @@ public class ModelFlagTest {
             {ModelFlag.NO_REASONING_PRESERVE, "--no-reasoning-preserve"},
             {ModelFlag.SKIP_CHAT_PARSING, "--skip-chat-parsing"},
             {ModelFlag.NO_PREFILL_ASSISTANT, "--no-prefill-assistant"},
+            {ModelFlag.NO_CHAT_INPUT_SPECIAL, "--no-chat-input-special"},
             {ModelFlag.VOCAB_ONLY, "--vocab-only"},
             {ModelFlag.KV_UNIFIED, "--kv-unified"},
             {ModelFlag.NO_KV_UNIFIED, "--no-kv-unified"},
@@ -98,9 +99,9 @@ public class ModelFlagTest {
         // NO_LOG_PREFIX / NO_LOG_TIMESTAMPS (2026-12-06, the opposites of LOG_PREFIX / LOG_TIMESTAMPS); the
         // last four added: REASONING_PRESERVE / NO_REASONING_PRESERVE, SKIP_CHAT_PARSING and NO_PREFILL_ASSISTANT
         // (2026-12-07, TODO AB4); then CPU_MOE, SPEC_DRAFT_CPU_MOE, NO_HOST, REPACK / NO_REPACK, OP_OFFLOAD /
-        // NO_OP_OFFLOAD and BACKEND_SAMPLING (2026-12-07, TODO AB5).
+        // NO_OP_OFFLOAD and BACKEND_SAMPLING (2026-12-07, TODO AB5); NO_CHAT_INPUT_SPECIAL (llama.cpp b13229).
         // src/test/cpp/test_model_flags.cpp enforces this against the real option table.
-        assertEquals(55, ModelFlag.values().length);
+        assertEquals(56, ModelFlag.values().length);
     }
 
     @ParameterizedTest(name = "{0} -> {1}")

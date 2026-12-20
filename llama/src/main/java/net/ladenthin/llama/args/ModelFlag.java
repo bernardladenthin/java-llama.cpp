@@ -129,6 +129,9 @@ public enum ModelFlag {
     /** Treat a last assistant message as a full message instead of the start of the answer. */
     NO_PREFILL_ASSISTANT("--no-prefill-assistant"),
 
+    /** Tokenize special tokens in a chat's user input as plain text (llama.cpp b13229; needs Jinja templates). */
+    NO_CHAT_INPUT_SPECIAL("--no-chat-input-special"),
+
     /** Only load the vocabulary for tokenization; no weights are loaded. */
     VOCAB_ONLY("--vocab-only", CliContract.PROJECT_PSEUDO),
 

@@ -8,8 +8,10 @@ model waited for itself, and the task's message spans were computed from no toke
 got no checkpoint at the start of a user message (TODO MM3, CT2).
 
 server_context::tokenize_media_prompt() tokenizes a prompt with media on the calling thread, as the HTTP
-routes do: with a session that has a template through process_mtmd_chat_prompt() (only the session's
-marked media parts are media), else through process_mtmd_prompt(). The engine calls it while it holds the
+routes do: with a session that has a template through tokenize_chat_prompt() (process_mtmd_chat_prompt()
+until b13229, #32033: only the session's marked media parts are media, and the server's chat_input_special
+decides whether special tokens in the user's text are parsed, as on the chat route), else through
+process_mtmd_prompt(). The engine calls it while it holds the
 server awake and posts the tokens. Its CLI path (patches 0062 and 0086, which carried a session in the task
 and kept a deferred task's prompt) is not used any more and went with this patch.
 
@@ -22,10 +24,10 @@ Drop-check: none upstream -- llama-server's routes reach the context themselves.
 engine can reach the mtmd context otherwise.
 
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 5702bf69e..db94bffbc 100644
+index b08947faa..98e34fc9d 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -5488,6 +5488,18 @@ void server_context::set_video_decoder(const mtmd_helper_video_decoder * decoder
+@@ -5529,6 +5529,18 @@ void server_context::set_video_decoder(const mtmd_helper_video_decoder * decoder
      impl->init_opt.video_params.decoder = decoder;
  }
  
@@ -36,7 +38,7 @@ index 5702bf69e..db94bffbc 100644
 +        throw std::invalid_argument("Multimodal data provided, but model does not support multimodal requests.");
 +    }
 +    if (session != nullptr && session->has_template()) {
-+        return process_mtmd_chat_prompt(impl->mctx, *session, files, impl->init_opt);
++        return tokenize_chat_prompt(impl->vocab, impl->mctx, *session, files, impl->params_base.chat_input_special, impl->init_opt);
 +    }
 +    return process_mtmd_prompt(impl->mctx, prompt, files, impl->init_opt);
 +}

@@ -63,7 +63,7 @@ match a binary to this page.
 | 0051 | [`0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twice.patch`](#0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twicepatch) | ggml-cpu : a work buffer that cannot be allocated is not freed twice | 1 | 2 |
 | 0052 | [`0052-mtmd-helper-an-audio-clip-of-fewer-than-two-samples-is-refused.patch`](#0052-mtmd-helper-an-audio-clip-of-fewer-than-two-samples-is-refusedpatch) | mtmd-helper : an audio clip of fewer than two samples is refused, not asserted on | 1 | 1 |
 | 0053 | [`0053-server-an-embedded-server-leaves-the-hosts-backend-alone-when-it-stops.patch`](#0053-server-an-embedded-server-leaves-the-hosts-backend-alone-when-it-stopspatch) | server : an embedded server leaves the host's backend alone when it stops | 1 | 2 |
-| 0054 | [`0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refused.patch`](#0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refusedpatch) | server : a multimodal prompt that ends with its media is refused, not asserted on | 3 | 7 |
+| 0054 | [`0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refused.patch`](#0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refusedpatch) | server : a multimodal prompt that ends with its media is refused, not asserted on | 3 | 6 |
 | 0055 | [`0055-ggml-opt-the-gradient-accumulators-of-a-graph-built-per-step-are-zeroed-every-period.patch`](#0055-ggml-opt-the-gradient-accumulators-of-a-graph-built-per-step-are-zeroed-every-periodpatch) | ggml-opt : the gradient accumulators of a graph built for every step are zeroed every period | 1 | 1 |
 | 0056 | [`0056-ggml-the-gradient-of-a-view-of-a-strided-tensor-lands-on-its-own-elements.patch`](#0056-ggml-the-gradient-of-a-view-of-a-strided-tensor-lands-on-its-own-elementspatch) | ggml : the gradient of a view of a tensor that is not contiguous lands on its own elements | 1 | 1 |
 | 0057 | [`0057-server-a-stop-cancels-the-stream-sessions-before-it-waits-for-their-workers.patch`](#0057-server-a-stop-cancels-the-stream-sessions-before-it-waits-for-their-workerspatch) | server : a stop cancels the stream sessions before it waits for their workers | 2 | 3 |
@@ -1758,6 +1758,10 @@ each red without the patch; and the prompt that keeps every tool, so that the ne
 the cache (CApiChatTokens.ANamedToolChoiceKeepsEveryToolInThePromptAndTheCachedPrefix, red with the
 server's filter).
 
+Refreshed at the b13232 bump: b13229 (#32033) marks the text of a continued final message in the prompt
+(chat_mark_continuation) after the Jinja render; the patch's apply lambda does it for each render, so the
+prompt it takes from the render with every tool is marked as upstream's.
+
 Drop-check on every bump: read common_chat_templates_apply() in common/chat.cpp and the
 tool_choice handling of server_chat_convert_responses_to_chatcmpl() and server_chat_convert_anthropic_to_oai()
 in tools/server/server-chat.cpp -- once every parser honours the allowed tools and both routes convert their
@@ -1985,8 +1989,8 @@ The patch's own header, verbatim:
 ```text
 server : a multimodal prompt that ends with its media is refused, not asserted on
 
-process_mtmd_prompt and, since b13000 (#33555), process_mtmd_chat_prompt (tools/server/server-common.cpp)
-tokenized a prompt whose last chunk is an image or a clip, and the slot then had no text token to take the logits from: update_slots asserted on the empty batch
+process_mtmd_prompt and, since b13000 (#33555), process_mtmd_chat_prompt -- merged into tokenize_chat_prompt at b13229
+(#32033) -- (tools/server/server-common.cpp) tokenized a prompt whose last chunk is an image or a clip, and the slot then had no text token to take the logits from: update_slots asserted on the empty batch
 (GGML_ASSERT(batch.size() > 0) in server-context.cpp). A chat template that renders nothing after the last
 message (a base model's, a user's own) ends the prompt of a message whose last part is an image with the
 media marker, so a chat request to the embedded server ended the process at the request of any client; the
@@ -1994,7 +1998,8 @@ raw prompt object with a marker at its end did the same. The prompt is refused a
 (std::invalid_argument, answered 400). Token counting (is_placeholder) is left as it was. java-llama.cpp's
 engine refuses such a prompt before it posts a task (jllama_engine.hpp, configure_multimodal_task_impl); this
 patch covers the server's own routes, which a NativeServer serves. Both functions call one check,
-refuse_media_at_the_end(): the chat route tokenizes through the second since b13000. The decision code
+refuse_media_at_the_end(): the chat route tokenizes through the second since b13000 (tokenize_chat_prompt since
+b13229, which also tokenizes the prompts the engine's media tokenizer hands it, patches/0094). The decision code
 (tools/server/server-decision.cpp) tokenizes the media alone and appends the text after them -- the media
 markers of an lfm2-d1-omni prompt, the head of a clef prompt -- so those two calls pass media_may_end, a
 parameter this patch adds to process_mtmd_prompt; until 2026-12-05 the check refused every decision of an
@@ -2006,7 +2011,7 @@ answers 400 to such a request and 200 to the same with text after the image; an 
 without the patch). CApiSystemOne.AnLfm2D1OmniDecisionTakesAnImage (a generated lfm2-d1-omni model with the
 random vision projector answers a decision with an image; refused before media_may_end).
 
-Drop-check on every bump: read process_mtmd_prompt, process_mtmd_chat_prompt and the GGML_ASSERT(batch.size() > 0) of update_slots --
+Drop-check on every bump: read process_mtmd_prompt, tokenize_chat_prompt and the GGML_ASSERT(batch.size() > 0) of update_slots --
 once a prompt ending with media is refused or evaluated without the assertion, drop the patch.
 ```
 
@@ -3379,8 +3384,10 @@ model waited for itself, and the task's message spans were computed from no toke
 got no checkpoint at the start of a user message (TODO MM3, CT2).
 
 server_context::tokenize_media_prompt() tokenizes a prompt with media on the calling thread, as the HTTP
-routes do: with a session that has a template through process_mtmd_chat_prompt() (only the session's
-marked media parts are media), else through process_mtmd_prompt(). The engine calls it while it holds the
+routes do: with a session that has a template through tokenize_chat_prompt() (process_mtmd_chat_prompt()
+until b13229, #32033: only the session's marked media parts are media, and the server's chat_input_special
+decides whether special tokens in the user's text are parsed, as on the chat route), else through
+process_mtmd_prompt(). The engine calls it while it holds the
 server awake and posts the tokens. Its CLI path (patches 0062 and 0086, which carried a session in the task
 and kept a deferred task's prompt) is not used any more and went with this patch.
 

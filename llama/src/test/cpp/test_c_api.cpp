@@ -2043,7 +2043,7 @@ TEST_F(CApiVision, TheMarkerTypedIntoAChatMessageIsText) {
     // media_marker typed into the text of a message is text, as upstream's
     // test_vision_chat_completion_media_marker_in_text expects. At b12979 it was a media slot: one image
     // and two markers were refused. The engine tokenizes a chat prompt through the session's marked parts
-    // (process_mtmd_chat_prompt, patches/0094), on the chat and the raw "messages" paths alike. Every byte is one token
+    // (tokenize_chat_prompt, patches/0094), on the chat and the raw "messages" paths alike. Every byte is one token
     // here, so the typed marker costs as many tokens as as many 'x' bytes, and the image its four patches.
     const std::string marker = media_marker();
     ASSERT_FALSE(marker.empty());
@@ -2911,6 +2911,25 @@ jllama_model *load_with_chat_template(const std::string &path, const std::string
     EXPECT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
         << jllama_last_error();
     return model;
+}
+
+TEST(CApiTemplate, TheIndentFilterKeepsLeadingBlankLines) {
+    // Jinja of b13230 (#33769): indent decided "first line" by whether its output was still empty, so the blank
+    // lines a text starts with were dropped ("\n\na\nb"|indent(2) gave "a\n  b"). It keeps them now, as jinja2:
+    // the first line is indented only with first=true, a blank line not without blank=true.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-jinja-indent");
+    ASSERT_FALSE(path.empty());
+    const std::string tmpl = "{%- set c = messages[0].content -%}{{ c|indent(2) }}|{{ c|indent(2, true) }}";
+    jllama_model *model = load_with_chat_template(path, tmpl);
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    Owned rendered;
+    EXPECT_EQ(jllama_apply_template(model, R"({"messages":[{"role":"user","content":"\n\na\nb"}]})", &rendered.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(rendered.str(), "\n\n  a\n  b|  \n\n  a\n  b");
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
 }
 
 json budget_request(int budget) {
@@ -7213,6 +7232,43 @@ TEST(MtmdImages, AJpegWithoutAScanIsABlackPictureAndNoHeapContent) {
         EXPECT_EQ(non_zero, 0u);
         mtmd_bitmap_free(j.bitmap);
     }
+}
+
+TEST(MtmdImages, PnmAndTgaAreDecodedToTheirPixels) {
+    // Wuffs dropped PNM and TGA at b13206 (#34268, stb_image read both) and b13232 (#34512) builds them in again:
+    // a binary PPM (P6) and an uncompressed true-colour TGA of two pixels, red and blue, decode to those pixels.
+    const std::vector<uint8_t> ppm = {'P', '6', '\n', '2', ' ', '1', '\n', '2', '5', '5', '\n', 255, 0, 0, 0, 0, 255};
+    // a TGA: no id, no colour map, type 2, origin at the top left (descriptor bit 5), 24 bits, BGR pixels
+    std::vector<uint8_t> tga(18, 0);
+    tga[2] = 2;
+    tga[12] = 2; // width
+    tga[14] = 1; // height
+    tga[16] = 24;
+    tga[17] = 0x20;
+    for (const uint8_t b : {0, 0, 255, 255, 0, 0}) {
+        tga.push_back(b);
+    }
+    // what the image decoder refuses goes to the video decoder: an ffmpeg directory that holds no ffmpeg keeps a
+    // refusal the image decoder's
+    const std::filesystem::path no_ffmpeg =
+        jllama_test::test_temp_directory() / ("jllama-pnm-tga-no-ffmpeg-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(no_ffmpeg);
+    const std::string no_ffmpeg_dir = no_ffmpeg.string();
+    mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
+    opt.video_params.ffmpeg_bin_dir = no_ffmpeg_dir.c_str();
+    for (const auto &[name, file] : {std::pair<const char *, const std::vector<uint8_t> &>{"ppm", ppm},
+                                     std::pair<const char *, const std::vector<uint8_t> &>{"tga", tga}}) {
+        SCOPED_TRACE(name);
+        mtmd_helper_bitmap_wrapper w = mtmd_helper_bitmap_init_from_buf(nullptr, file.data(), file.size(), false, opt);
+        ASSERT_NE(w.bitmap, nullptr);
+        ASSERT_EQ(mtmd_bitmap_get_nx(w.bitmap), 2u);
+        ASSERT_EQ(mtmd_bitmap_get_ny(w.bitmap), 1u);
+        const unsigned char *data = mtmd_bitmap_get_data(w.bitmap);
+        EXPECT_EQ(std::vector<int>(data, data + 6), (std::vector<int>{255, 0, 0, 0, 0, 255}));
+        mtmd_bitmap_free(w.bitmap);
+    }
+    std::error_code ignored;
+    std::filesystem::remove_all(no_ffmpeg, ignored);
 }
 
 TEST_F(CApiVision, ATopDownBmpIsTheSamePictureAsABottomUpOne) {
@@ -34348,6 +34404,70 @@ TEST(CApiChatTokens, AThinkingTagEndsTheReasoningOnlyAsItsTokenNotSpelledOut) {
     EXPECT_NE(text.find("plan</think>answer"), std::string::npos) << spelled.dump();
     EXPECT_NE(without_eos_byte(spelled.value("content", std::string())), "answer") << spelled.dump();
     jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiChatTokens, NoChatInputSpecialTokenizesTheUsersSpecialTokensAsText) {
+    // --no-chat-input-special (b13229, #32033): the text of a special token in a chat's user input is tokenized
+    // as plain text, the template's own text still as tokens. "<think>" is a control token of the vocabulary:
+    // one prompt token by default, its seven bytes with the option -- on the engine's chat path, its raw path
+    // with "messages", and the attached server's route. The engine tokenized the rendered prompt as one string
+    // and parsed every special token whatever the option said.
+    const std::string path =
+        write_tiny_llama_gguf("jllama-c-api-chat-input-special", false, 4, {"<think>", "</think>", "<|im_start|>"});
+    ASSERT_FALSE(path.empty());
+    const std::string tmpl = "{%- for message in messages -%}"
+                             "{{- '<|im_start|>' + message.role + '\\n' + message.content + '\\n' -}}"
+                             "{%- endfor -%}"
+                             "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n' -}}{%- endif -%}";
+    const json request = {{"messages", json::array({json{{"role", "user"}, {"content", "<think>x"}}})},
+                          {"temperature", 0},
+                          {"max_tokens", 1}};
+    std::map<bool, std::vector<int>> counts;
+    for (const bool special : {true, false}) {
+        SCOPED_TRACE(special);
+        std::vector<std::string> args = {"--chat-template", tmpl};
+        if (!special) {
+            args.push_back("--no-chat-input-special");
+        }
+        jllama_model *model = load_tiny(path, args);
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        Owned chat;
+        ASSERT_EQ(jllama_chat_completions(model, request.dump().c_str(), &chat.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        counts[special].push_back(json::parse(chat.str()).at("usage").at("prompt_tokens").get<int>());
+        json raw_request = request;
+        raw_request["n_predict"] = 1;
+        raw_request.erase("max_tokens");
+        Owned raw;
+        ASSERT_EQ(jllama_completions(model, raw_request.dump().c_str(), &raw.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        counts[special].push_back(json::parse(raw.str()).at("tokens_evaluated").get<int>());
+        {
+            AttachedServer attached(model);
+            httplib::Client client = attached.client();
+            const auto answer = client.Post("/v1/chat/completions", request.dump(), "application/json");
+            ASSERT_TRUE(answer);
+            ASSERT_EQ(answer->status, 200) << answer->body;
+            counts[special].push_back(json::parse(answer->body).at("usage").at("prompt_tokens").get<int>());
+        }
+        jllama_model_free(model);
+    }
+    // the legacy template engine marks no user input: the option is refused with it, as upstream's server does
+    jllama_model *legacy = load_tiny(path, {"--no-jinja", "--no-chat-input-special"});
+    EXPECT_EQ(legacy, nullptr);
+    EXPECT_NE(std::string(jllama_last_error()).find("not compatible with --no-jinja"), std::string::npos)
+        << jllama_last_error();
+    if (legacy != nullptr) {
+        jllama_model_free(legacy);
+    }
+    ASSERT_EQ(counts[true].size(), 3u);
+    ASSERT_EQ(counts[false].size(), 3u);
+    for (size_t i = 0; i < 3; ++i) {
+        SCOPED_TRACE(i);
+        EXPECT_EQ(counts[false][i], counts[true][i] + 6) << "chat, raw, route";
+    }
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }

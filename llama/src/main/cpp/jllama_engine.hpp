@@ -130,8 +130,8 @@ void wake_and_post(jllama_context *jctx, server_response_reader &rd, std::vector
 struct raw_chat_sampling {
     std::string generation_prompt;
     std::set<llama_token> preserved_tokens;
-    // the session the prompt was rendered by, when the messages carry media: the media are its marked
-    // parts (process_mtmd_chat_prompt)
+    // the session the prompt was rendered by: the media are its marked parts, and its user-input parts are
+    // parsed for special tokens only with chat_input_special (tokenize_chat_prompt)
     std::shared_ptr<const common_chat_session> session;
 };
 
@@ -516,7 +516,7 @@ using media_tokenizer = std::function<server_tokens(const std::string &prompt, c
     // the last message (a base model's, a user's own) rendered one from a chat whose last part is an image.
     // Every path that tokenizes media comes through here.
     // A prompt rendered from a chat marks its media with a marker of the request's own (b13000), which
-    // process_mtmd_chat_prompt finds in the session's media parts; a raw prompt carries the process-wide one.
+    // tokenize_chat_prompt finds in the session's media parts; a raw prompt carries the process-wide one.
     if (session != nullptr && !session->has_template()) {
         session = nullptr;
     }
