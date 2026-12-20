@@ -329,6 +329,22 @@ Two checks outside the pipeline were red on this branch, none of them a required
     `OpenAiBackend.countTokens`) count `applyTemplate` + `tokenize`, which parses every special token: with the
     option set they count the user's special-token text as one token where the generation takes its bytes. A
     count through a session (a C API function over `tokenize_chat_prompt` with `is_placeholder`) would close it.
+  - **The Java server's Responses items after a cut-off** (b13236, #31638): upstream's `/v1/responses` marks the
+    message `incomplete` only without tool calls, the last `function_call` `incomplete` (and sends it no
+    `response.function_call_arguments.done`), sets `completed_at` null and `incomplete_details` null on a complete
+    answer. `OpenAiCompatServer`'s translator (`ResponsesApiSupport`, `ResponsesStreamTranslator`) sees only the chat
+    answer's `finish_reason` and keeps `max_output_tokens` for every limit; the item statuses and the
+    `arguments.done` rule could follow upstream's (`ResponsesApiSupportTest`).
+  - **A DFlash draft over an M-RoPE target** (b13233, #34486): a draft without rope sections gets the degenerate
+    sections `[n_rot/2, 0, 0, 0]` and follows the target's positions. A test would write a DFlash draft at the
+    width of `tiny_model_spec::qwen3vl()` with and without the sections and compare the sampled answers.
+  - **Vulkan shaders compiled at run time** (b13265, #33639): Shaderc compiles each shader on its first use, which
+    is latency at a model's first requests, not measured on a GPU. A rebuild of the Vulkan module from the release's
+    source archive without network needs Shaderc's four sources (`-DGGML_VULKAN_SHADERC_SOURCE_DIR`, a Shaderc
+    checkout with `third_party/{glslang,spirv-tools,spirv-headers}`), which the archive does not carry. The
+    module's size with Shaderc linked in is not measured either.
+  - **Phonon's other keys** (b13241, #34439): `clip.gen.audio.eos_threshold`, `clip.gen.audio.flow.time_rms_norm`
+    and the bias of the latent-to-backbone linear are read for a Phonon pack; the test covers the frame rule only.
 - **From the b13085-b13197 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **RPC graph uids across two models on one endpoint** (b13095, #34054): `RpcLoopback.AGraphCachedBeforeABufferWasFreedIsSentAgain`

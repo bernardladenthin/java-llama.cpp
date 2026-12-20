@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**95 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**94 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -89,7 +89,6 @@ match a binary to this page.
 | 0079 | [`0079-server-a-stop-during-the-models-download-ends-the-download.patch`](#0079-server-a-stop-during-the-models-download-ends-the-downloadpatch) | server : a stop during the model's download ends the download | 1 | 6 |
 | 0080 | [`0080-ggml-the-gradient-of-a-broadcast-second-source-of-sub-and-div-is-summed-back.patch`](#0080-ggml-the-gradient-of-a-broadcast-second-source-of-sub-and-div-is-summed-backpatch) | ggml : the gradient of a broadcast second source of SUB and DIV is summed back to its shape | 1 | 2 |
 | 0081 | [`0081-common-a-log-sink-swap-loses-no-line.patch`](#0081-common-a-log-sink-swap-loses-no-linepatch) | common : a log sink swap loses no line | 2 | 13 |
-| 0082 | [`0082-common-a-draft-for-another-target-is-refused-and-not-aborted-on.patch`](#0082-common-a-draft-for-another-target-is-refused-and-not-aborted-onpatch) | common : a draft for another target is refused and not aborted on | 1 | 2 |
 | 0083 | [`0083-server-a-boolean-json-schema-is-read-on-the-chat-path.patch`](#0083-server-a-boolean-json-schema-is-read-on-the-chat-pathpatch) | server : a boolean JSON schema is read on the chat path | 1 | 1 |
 | 0084 | [`0084-server-an-attached-servers-props-describe-its-own-frontend.patch`](#0084-server-an-attached-servers-props-describe-its-own-frontendpatch) | server : an attached server's props describe its own frontend | 1 | 2 |
 | 0085 | [`0085-server-the-media-of-a-content-array-can-be-loaded-by-an-embedding-host.patch`](#0085-server-the-media-of-a-content-array-can-be-loaded-by-an-embedding-hostpatch) | server : the media of a content array can be loaded by an embedding host | 2 | 2 |
@@ -1947,8 +1946,14 @@ reference).
 Refreshed at b13186: #33985 resamples audio with a windowed sinc for an lfm3-d1 decision and marks the bitmap id
 of such a clip next to this check; only context moved.
 
-Drop-check on every bump: read the audio branch of mtmd_helper_bitmap_init_impl and the assertion in mtmd_tokenize --
-once a clip of one sample is refused there or tokenized without the assertion, drop the patch.
+Since b13243 (#34578) mtmd_tokenize returns an error for such a clip instead of asserting, so the process no
+longer ends without the patch; the request then fails as "Failed to tokenize prompt" (std::runtime_error, a server
+error, 500). The patch stays for the cause: the clip is the caller's, an invalid request (400), as a clip that cannot
+be read is.
+
+Drop-check on every bump: read the audio branch of mtmd_helper_bitmap_init_impl and the audio check of
+mtmd_tokenize -- once a clip of one sample is refused as the caller's (an invalid argument the server answers 400),
+drop the patch.
 ```
 
 ## 0053-server-an-embedded-server-leaves-the-hosts-backend-alone-when-it-stops.patch
@@ -3022,77 +3027,6 @@ lines.
              resume();
          }
      }
-```
-
-## 0082-common-a-draft-for-another-target-is-refused-and-not-aborted-on.patch
-
-**Files (1):** `common/speculative.cpp`
-
-The patch's own header, verbatim:
-
-```text
-common : a draft for another target is refused and not aborted on
-
-An EAGLE-3 or DFlash draft names the target layers whose inputs it reads (eagle3.target_layers,
-dflash.target_layers). A draft built for a target of more layers names layers this target does not
-have, and llama.cpp ended the process when the server set up speculative decoding: EAGLE-3's
-constructor aborts (GGML_ABORT "target layer id ... exceeds target n_layer"), DFlash's turns the
-extraction on through llama_set_embeddings_layer_inp(), which asserts lid <= n_layer. DFlash also
-asserted that the draft names any target layer.
-
-Both constructors check the ids before they set anything up and throw std::runtime_error, which the
-server catches as it does for any draft that cannot run (patches/0038): it logs "failed to initialize
-speculative decoding context: <reason>" and the model runs without speculative decoding. Applies after
-0038 and 0039 (common/speculative.cpp).
-
-Guards: CApiEagle3.ADraftForATargetOfMoreLayersIsRefusedAndTheModelAnswersWithoutIt and
-CApiInkling2.ADFlashDraftForATargetOfMoreLayersIsRefusedAndTheModelAnswersWithoutIt (death-test
-children: an abort without the patch; with it the model answers as alone, drafts nothing and the log
-names the layer).
-
-Drop-check: read the EAGLE-3 and DFlash constructors in common/speculative.cpp -- once a target layer
-id beyond the target is an error before set-up, drop the patch.
-
---- a/common/speculative.cpp
-+++ b/common/speculative.cpp
-@@ -570,6 +570,16 @@
-         n_embd_enc = (int32_t) target_layer_ids_n * n_embd_tgt;
-         n_layer_tgt = llama_model_n_layer(model_tgt);
- 
-+        // a draft built for a larger target names layers this one does not have: refused before anything
-+        // is set up, like any draft that cannot run (the loop below aborted on it)
-+        for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-+            if (target_layer_ids[k] < 0 || target_layer_ids[k] > n_layer_tgt) {
-+                throw std::runtime_error("EAGLE3: target layer id " + std::to_string(target_layer_ids[k]) +
-+                                         " exceeds target n_layer " + std::to_string(n_layer_tgt) +
-+                                         " (a draft for another target)");
-+            }
-+        }
-+
-         batch     = common_batch(ctx_dft);
-         batch_enc = common_batch(ctx_dft);
- 
-@@ -1045,7 +1055,19 @@
- 
-         target_layer_ids   = llama_model_target_layer_ids  (model_dft);
-         target_layer_ids_n = llama_model_target_layer_ids_n(model_dft);
--        GGML_ASSERT(target_layer_ids_n > 0 && "DFlash model has no target_layer_ids");
-+        if (target_layer_ids_n == 0) {
-+            throw std::runtime_error("DFlash model has no target_layer_ids");
-+        }
-+        // a draft built for a larger target names layers this one does not have: refused before anything
-+        // is set up (llama_set_embeddings_layer_inp asserted on it)
-+        const int32_t n_layer_target = llama_model_n_layer(model_tgt);
-+        for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-+            if (target_layer_ids[k] < 0 || target_layer_ids[k] > n_layer_target) {
-+                throw std::runtime_error("DFlash: target layer id " + std::to_string(target_layer_ids[k]) +
-+                                         " exceeds target n_layer " + std::to_string(n_layer_target) +
-+                                         " (a draft for another target)");
-+            }
-+        }
- 
-         n_embd_tgt    = llama_model_n_embd(model_tgt);
-         n_embd_dec    = llama_model_n_embd(model_dft);
 ```
 
 ## 0083-server-a-boolean-json-schema-is-read-on-the-chat-path.patch

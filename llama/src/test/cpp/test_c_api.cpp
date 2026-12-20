@@ -9070,39 +9070,29 @@ void expect_dspark_drafts_and_answers_the_same(bool markov_context, const std::s
 }
 } // namespace
 
-TEST(CApiInkling2, ADFlashDraftForATargetOfMoreLayersIsRefusedAndTheModelAnswersWithoutIt) {
+TEST(CApiInkling2, ADFlashDraftForATargetOfMoreLayersFailsTheLoadByItsReason) {
     // TODO DC5: a DFlash draft names the target layers whose inputs it reads (dflash.target_layers); one
     // built for a larger target names layers this target does not have, and llama.cpp ended the process
     // when the server set up speculative decoding (GGML_ASSERT(lid <= n_layer) in
-    // llama_set_embeddings_layer_inp). It is refused like any draft that cannot run (patches/0038), and
-    // the model answers without it.
+    // llama_set_embeddings_layer_inp), which patches/0082 turned into a draft refused at set-up. Since b13234
+    // (#29286) the draft's context checks the layers (and its encoder width) against the target when it is
+    // created, and the load fails naming them; the process goes on, and the target loads without the draft.
     const std::string path = write_tiny_inkling2_gguf("jllama-c-api-inkling2-larger-target", 8, 160);
     const std::string draft =
         write_tiny_inkling2_dspark_gguf("jllama-c-api-inkling2-dspark-larger", 160, 8, true, false, false, false, 7);
     ASSERT_FALSE(path.empty());
     ASSERT_FALSE(draft.empty());
-    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    const auto child = [&]() {
-        jllama_model *alone = load_tiny(path, {});
-        if (alone == nullptr) {
-            exit_death_test_child(2, {path, draft});
-        }
-        const std::string expected = greedy_answer(alone);
-        jllama_model_free(alone);
-        DsparkLog log;
-        jllama_model *model = load_with_log(path, {"--spec-draft-model", draft, "--spec-draft-ngl", "0"}, log);
-        if (model == nullptr) {
-            std::fprintf(stderr, "load failed: %s\n", jllama_last_error());
-            exit_death_test_child(3, {path, draft});
-        }
-        const bool same = greedy_answer(model) == expected;
-        const int drafted = drafted_tokens(model);
+    jllama_model *model = load_tiny(path, {"--spec-draft-model", draft, "--spec-draft-ngl", "0"});
+    const std::string error = jllama_last_error();
+    EXPECT_EQ(model, nullptr);
+    if (model != nullptr) {
         jllama_model_free(model);
-        const bool named = log.text.find("target layer id 7 exceeds target n_layer 3") != std::string::npos;
-        std::fprintf(stderr, "same answer: %d\ndrafted: %d\nnamed: %d\n", same ? 1 : 0, drafted, named ? 1 : 0);
-        exit_death_test_child(0, {path, draft});
-    };
-    EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "same answer: 1\ndrafted: 0\nnamed: 1");
+    }
+    EXPECT_NE(error.find("target layer id 7 is out of range [0, 3]"), std::string::npos) << error;
+    jllama_model *alone = load_tiny(path, {});
+    ASSERT_NE(alone, nullptr) << jllama_last_error();
+    EXPECT_FALSE(greedy_answer(alone).empty());
+    jllama_model_free(alone);
     std::error_code ec;
     std::filesystem::remove(path, ec);
     std::filesystem::remove(draft, ec);
@@ -14791,6 +14781,30 @@ TEST_F(CApiPocketTts, ALongerChunkGetsThreeFramesAfterTheEndOfSpeech) {
     // "Hello." is 7 tokens already (the space piece, H, e, l, l, o, .): the pieces are lower case
     ASSERT_EQ(speak(eos_tts(), "Hello.", &wav), JLLAMA_STATUS_OK) << jllama_last_error();
     EXPECT_EQ(frames_of(wav), 3) << "more than 6 tokens: 3 frames after the end of speech";
+}
+
+TEST_F(CApiPocketTts, PhononCountsTheFramesAfterTheEndOfSpeechByWords) {
+    // Phonon (b13241, #34439), a Pocket TTS derivative whose pack the model variant "phonon" names: a chunk of
+    // at most four words gets 4 frames after the end of speech, a longer one 2 -- by words where the english
+    // pack counts tokens (5 frames up to 6 tokens, 3 for more). The end of speech comes at the first frame, so
+    // the frames are those after it. Red before #34439, which read "phonon" as an unknown pack: 5 and 3.
+    const std::string phonon =
+        jllama_test::write_tiny_pockettts_mmproj_gguf("jllama-pockettts-phonon", 100.0f, {"alba"}, "phonon");
+    ASSERT_FALSE(phonon.empty());
+    jllama_tts_model *tts = nullptr;
+    ASSERT_EQ(jllama_tts_load(backbone().c_str(), phonon.c_str(), 0, 2, &tts), JLLAMA_STATUS_OK) << jllama_last_error();
+    std::vector<unsigned char> one_word;
+    std::vector<unsigned char> five_words;
+    ASSERT_EQ(speak(tts, "Hi.", &one_word), JLLAMA_STATUS_OK) << jllama_last_error();
+    ASSERT_EQ(speak(tts, "hi hi hi hi hi.", &five_words), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(frames_of(one_word), 4);
+    EXPECT_EQ(frames_of(five_words), 2);
+    jllama_tts_free(tts);
+    // the english pack: by tokens
+    std::vector<unsigned char> english;
+    ASSERT_EQ(speak(eos_tts(), "hi hi hi hi hi.", &english), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(frames_of(english), 3);
+    std::remove(phonon.c_str());
 }
 
 TEST_F(CApiPocketTts, WithoutTheEndOfSpeechAChunkEndsAtItsBudget) {
@@ -24662,11 +24676,13 @@ TEST(CApiEagle3, ADraftOverTheLlamaDecoderDraftsAndAnswersTheSameWithout) {
     expect_eagle3_drafts_and_answers_the_same(target, true);
 }
 
-TEST(CApiEagle3, ADraftForATargetOfMoreLayersIsRefusedAndTheModelAnswersWithoutIt) {
+TEST(CApiEagle3, ADraftForATargetOfMoreLayersFailsTheLoadByItsReason) {
     // TODO DC5: an EAGLE-3 draft names the target layers it reads (eagle3.target_layers), and one built
     // for a larger target names layers this target does not have; llama.cpp ended the process when the
-    // server set up speculative decoding (GGML_ABORT "target layer id ... exceeds target n_layer"). It is
-    // refused like any draft that cannot run (patches/0038): logged, and the model answers without it.
+    // server set up speculative decoding (GGML_ABORT "target layer id ... exceeds target n_layer"), which
+    // patches/0082 turned into a draft refused at set-up. Since b13234 (#29286) the draft's context checks the
+    // layers against the target when it is created, and the load fails naming them (0082 was dropped); the
+    // process goes on, and the target loads without the draft.
     tiny_model_spec target;
     target.prefix = "jllama-eagle3-larger";
     target.n_layer = 3;
@@ -24676,40 +24692,18 @@ TEST(CApiEagle3, ADraftForATargetOfMoreLayersIsRefusedAndTheModelAnswersWithoutI
     const std::string draft = write_tiny_eagle3_gguf(larger, false, "jllama-eagle3-for-12-layers");
     ASSERT_FALSE(path.empty());
     ASSERT_FALSE(draft.empty());
-    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    const auto child = [&]() {
-        jllama_model *alone = load_tiny(path, {});
-        if (alone == nullptr) {
-            exit_death_test_child(2, {path, draft});
-        }
-        const std::string expected = greedy_answer(alone);
-        jllama_model_free(alone);
-        struct Sink {
-            std::mutex m;
-            std::string text;
-        } sink;
-        jllama_set_log_callback(
-            [](int, const char *text, void *ud) {
-                auto *s = static_cast<Sink *>(ud);
-                std::lock_guard<std::mutex> lk(s->m);
-                s->text += text;
-            },
-            &sink);
-        jllama_model *model =
-            load_tiny(path, {"--spec-draft-model", draft, "--spec-draft-ngl", "0", "--spec-type", "draft-eagle3"});
-        jllama_set_log_callback(nullptr, nullptr);
-        if (model == nullptr) {
-            std::fprintf(stderr, "load failed: %s\n", jllama_last_error());
-            exit_death_test_child(3, {path, draft});
-        }
-        const bool same = greedy_answer(model) == expected;
-        const int drafted = drafted_tokens(model);
+    jllama_model *model =
+        load_tiny(path, {"--spec-draft-model", draft, "--spec-draft-ngl", "0", "--spec-type", "draft-eagle3"});
+    const std::string error = jllama_last_error();
+    EXPECT_EQ(model, nullptr);
+    if (model != nullptr) {
         jllama_model_free(model);
-        const bool named = sink.text.find("target layer id 6 exceeds target n_layer 3") != std::string::npos;
-        std::fprintf(stderr, "same answer: %d\ndrafted: %d\nnamed: %d\n", same ? 1 : 0, drafted, named ? 1 : 0);
-        exit_death_test_child(0, {path, draft});
-    };
-    EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "same answer: 1\ndrafted: 0\nnamed: 1");
+    }
+    EXPECT_NE(error.find("eagle3 target layer id 6 is out of range [0, 3]"), std::string::npos) << error;
+    jllama_model *alone = load_tiny(path, {});
+    ASSERT_NE(alone, nullptr) << jllama_last_error();
+    EXPECT_FALSE(greedy_answer(alone).empty());
+    jllama_model_free(alone);
     std::error_code ec;
     std::filesystem::remove(path, ec);
     std::filesystem::remove(draft, ec);

@@ -1,0 +1,1 @@
+LICENSE: verbatim copy of https://github.com/KhronosGroup/SPIRV-Tools/blob/ef96ed763b43b59b33b31b362f09a02b729fa1c9/LICENSE (the commit ggml-vulkan builds, ggml/src/ggml-vulkan/cmake/shaderc/sources.json at llama.cpp b13265)

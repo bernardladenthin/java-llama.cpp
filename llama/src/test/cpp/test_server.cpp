@@ -1246,9 +1246,61 @@ TEST(ServerTaskResultCmplFinal, NonOaicompat_StopType_Word) {
 
 TEST(ServerTaskResultCmplFinal, NonOaicompat_StopType_Limit) {
     server_task_result_cmpl_final f;
-    f.stop = STOP_TYPE_LIMIT;
+    f.stop = STOP_TYPE_LIMIT_TOKEN;
     const json j = f.to_json_non_oaicompat();
     EXPECT_EQ(j.at("stop_type").get<std::string>(), "limit");
+}
+
+TEST(ServerTaskResultCmplFinal, ResponsesAnswerCutOffByALimitIsIncompleteWithItsReason) {
+    // b13236 (#31638) splits STOP_TYPE_LIMIT into the token, context, indentation and time limits, and a
+    // Responses answer one of them cut off is "incomplete" with the reason, completed_at null; an answer that
+    // ended by itself is "completed" with incomplete_details null. Every answer was "completed" before.
+    const std::vector<std::pair<stop_type, const char *>> limits = {{STOP_TYPE_LIMIT_TOKEN, "max_output_tokens"},
+                                                                    {STOP_TYPE_LIMIT_CONTEXT, "context_limit"},
+                                                                    {STOP_TYPE_LIMIT_INDENTATION, "indentation_limit"},
+                                                                    {STOP_TYPE_LIMIT_TIME, "time_limit"}};
+    for (const auto &[stop, reason] : limits) {
+        SCOPED_TRACE(reason);
+        server_task_result_cmpl_final f;
+        f.stop = stop;
+        f.content.text = "partial";
+        const json j = f.to_json_oaicompat_resp();
+        EXPECT_EQ(j.at("status"), "incomplete");
+        EXPECT_EQ(j.at("incomplete_details").at("reason"), reason);
+        EXPECT_TRUE(j.at("completed_at").is_null());
+        ASSERT_EQ(j.at("output").size(), 1u);
+        EXPECT_EQ(j.at("output").at(0).at("status"), "incomplete");
+    }
+    for (const stop_type stop : {STOP_TYPE_EOS, STOP_TYPE_WORD}) {
+        server_task_result_cmpl_final f;
+        f.stop = stop;
+        f.content.text = "whole";
+        const json j = f.to_json_oaicompat_resp();
+        EXPECT_EQ(j.at("status"), "completed");
+        EXPECT_TRUE(j.at("incomplete_details").is_null());
+        EXPECT_TRUE(j.at("completed_at").is_number());
+        EXPECT_EQ(j.at("output").at(0).at("status"), "completed");
+    }
+    // cut off after two tool calls: the message is complete (it has calls), the last call is not
+    server_task_result_cmpl_final f;
+    f.stop = STOP_TYPE_LIMIT_TOKEN;
+    f.oaicompat_msg.role = "assistant";
+    f.oaicompat_msg.content = "calling";
+    for (const char *name : {"a", "b"}) {
+        common_chat_tool_call call;
+        call.name = name;
+        call.id = name;
+        call.arguments = "{}";
+        f.oaicompat_msg.tool_calls.push_back(call);
+    }
+    const json j = f.to_json_oaicompat_resp();
+    EXPECT_EQ(j.at("status"), "incomplete");
+    const json &output = j.at("output");
+    ASSERT_EQ(output.size(), 3u);
+    EXPECT_EQ(output.at(0).at("type"), "message");
+    EXPECT_EQ(output.at(0).at("status"), "completed");
+    EXPECT_EQ(output.at(1).at("status"), "completed");
+    EXPECT_EQ(output.at(2).at("status"), "incomplete");
 }
 
 TEST(ServerTaskResultCmplFinal, NonOaicompat_NoProbsOutput_CompletionProbabilitiesAbsent) {
@@ -1357,7 +1409,7 @@ TEST(CmplFinalOaicompat, FinishReason_StopForEos) {
 
 TEST(CmplFinalOaicompat, FinishReason_LengthForLimit) {
     auto f = make_oai_final();
-    f.stop = STOP_TYPE_LIMIT;
+    f.stop = STOP_TYPE_LIMIT_TOKEN;
     const json j = f.to_json_oaicompat();
     EXPECT_EQ(j.at("choices")[0].at("finish_reason").get<std::string>(), "length");
 }
@@ -1421,7 +1473,7 @@ TEST(CmplFinalOaicompatChat, FinishReason_StopForEos) {
 
 TEST(CmplFinalOaicompatChat, FinishReason_LengthForLimit) {
     auto f = make_oai_final();
-    f.stop = STOP_TYPE_LIMIT;
+    f.stop = STOP_TYPE_LIMIT_TOKEN;
     const json j = f.to_json_oaicompat_chat();
     EXPECT_EQ(j.at("choices")[0].at("finish_reason").get<std::string>(), "length");
 }
@@ -1497,7 +1549,7 @@ TEST(CmplFinalOaicompatChat, WithToolCalls_ArgumentsIsJsonStringNotObject) {
 
 TEST(CmplFinalAnthropic, StopReason_MaxTokensByDefault) {
     auto f = make_oai_final();
-    f.stop = STOP_TYPE_LIMIT;
+    f.stop = STOP_TYPE_LIMIT_TOKEN;
     const json j = f.to_json_anthropic();
     EXPECT_EQ(j.at("stop_reason").get<std::string>(), "max_tokens");
 }
@@ -2299,7 +2351,7 @@ TEST(CmplFinalAnthropicStream, SecondToLast_IsMessageDelta_WithStopReason) {
 }
 
 TEST(CmplFinalAnthropicStream, MessageDelta_MaxTokensForLimit) {
-    const json j = make_anthropic_stream_final(STOP_TYPE_LIMIT).to_json_anthropic_stream();
+    const json j = make_anthropic_stream_final(STOP_TYPE_LIMIT_TOKEN).to_json_anthropic_stream();
     ASSERT_GE(j.size(), 2u);
     const json &md = j[j.size() - 2];
     EXPECT_EQ(md.at("data").at("delta").at("stop_reason").get<std::string>(), "max_tokens");

@@ -1,1 +1,1 @@
-LICENSE: https://github.com/KhronosGroup/SPIRV-Headers/blob/vulkan-sdk-1.4.357.0/LICENSE
+LICENSE: https://github.com/KhronosGroup/SPIRV-Headers/blob/04fd3caa1e8267e4d95c806cad901181728e1006/LICENSE (the commit ggml-vulkan builds Shaderc with since llama.cpp b13265; the same text as at vulkan-sdk-1.4.357.0, the SDK the Windows Vulkan jobs install)

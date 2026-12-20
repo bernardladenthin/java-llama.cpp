@@ -3270,7 +3270,8 @@ inline std::string write_tiny_pockettts_gguf(const std::string &prefix = "jllama
 // width per position (the real pack has 25, 73 to 154 rows each); none for a model without them.
 inline std::string write_tiny_pockettts_mmproj_gguf(const std::string &prefix = "jllama-pockettts-mmproj",
                                                     float eos_bias = -100.0f,
-                                                    const std::vector<std::string> &voices = {"alba", "marius"}) {
+                                                    const std::vector<std::string> &voices = {"alba", "marius"},
+                                                    const std::string &variant = "english_2026-04") {
     constexpr int EMBD = 32, LAT = 8, FC = 16, TF = 8, WE = 16, WFF = 32, C0 = 16;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
@@ -3288,7 +3289,7 @@ inline std::string write_tiny_pockettts_mmproj_gguf(const std::string &prefix = 
     gguf_set_val_u32(g, "clip.gen.audio.block_count", 1);
     gguf_set_val_u32(g, "clip.gen.audio.attention.head_count", 2);
     gguf_set_val_f32(g, "clip.gen.audio.attention.layer_norm_epsilon", 1e-5f);
-    gguf_set_val_str(g, "clip.gen.audio.model_variant", "english_2026-04");
+    gguf_set_val_str(g, "clip.gen.audio.model_variant", variant.c_str());
 
     ggml_init_params ip = {16u * 1024 * 1024, nullptr, false};
     ggml_context *ctx = ggml_init(ip);

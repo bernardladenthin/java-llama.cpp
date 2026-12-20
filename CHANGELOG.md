@@ -631,6 +631,14 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13269** (from b13232, 37 upstream commits). A speculative draft built for another target (an
+  EAGLE-3 or DFlash draft naming layers the target does not have, or of another width) now fails the model load
+  naming the layer (b13234, #29286); `patches/0082`, which let the model run without such a draft, is dropped. The
+  Vulkan module compiles its shaders at run time with Shaderc, which it links statically with glslang and
+  SPIRV-Tools (b13265, #33639; the natives carry their license texts and the SBOM names them); the first use of
+  each shader compiles it. Upstream's `/v1/responses` reports why an answer was cut off (b13236, #31638), Phonon
+  TTS packs are read (b13241, #34439), and a clip too short to tokenize is an error instead of an assertion in
+  mtmd (b13243, #34578).
 - **llama.cpp b13232** (from b13206, 26 upstream commits; pinned by commit, a number upstream has not tagged).
   `ModelParameters.disableChatInputSpecial()` (`--no-chat-input-special`, b13229, #32033): the special tokens a user
   writes in a chat are tokenized as text -- experimental upstream, refused with `--no-jinja`. The library now

@@ -16,8 +16,14 @@ reference).
 Refreshed at b13186: #33985 resamples audio with a windowed sinc for an lfm3-d1 decision and marks the bitmap id
 of such a clip next to this check; only context moved.
 
-Drop-check on every bump: read the audio branch of mtmd_helper_bitmap_init_impl and the assertion in mtmd_tokenize --
-once a clip of one sample is refused there or tokenized without the assertion, drop the patch.
+Since b13243 (#34578) mtmd_tokenize returns an error for such a clip instead of asserting, so the process no
+longer ends without the patch; the request then fails as "Failed to tokenize prompt" (std::runtime_error, a server
+error, 500). The patch stays for the cause: the clip is the caller's, an invalid request (400), as a clip that cannot
+be read is.
+
+Drop-check on every bump: read the audio branch of mtmd_helper_bitmap_init_impl and the audio check of
+mtmd_tokenize -- once a clip of one sample is refused as the caller's (an invalid argument the server answers 400),
+drop the patch.
 
 diff --git a/tools/mtmd/mtmd-helper.cpp b/tools/mtmd/mtmd-helper.cpp
 index 0361b9138..d522f3eec 100644

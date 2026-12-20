@@ -1,0 +1,1 @@
+LICENSE: verbatim copy of https://github.com/google/shaderc/blob/b64fd42c4a2a9d501c47aca5d3571f7673a5e9cc/LICENSE (the commit ggml-vulkan builds, ggml/src/ggml-vulkan/cmake/shaderc/sources.json at llama.cpp b13265)
