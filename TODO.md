@@ -343,6 +343,26 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13556-b13584 bump (2026-12-21)** -- what the bump's tests could not reach:
+  - **The imatrix engine never meets a split host copy** (b13584, #34482: a split's copy of a host weight is named
+    `<backend>#<weight>#s<split>` now, where `collector::weight_name` read the backend's name in
+    `s<split>#<backend>#<weight>`). Such a copy exists only where a backend other than the weights' takes an op
+    that reads them -- upstream's case is `llama-imatrix --cpu-moe` on CUDA, whose `offload_op` takes the host
+    experts' MUL_MAT_ID. `jllama_imatrix` takes no argv (no `-cmoe`, no `--rpc`) and drops every RPC device its
+    load did not ask for (`exclude_stale_devices`), and an RPC device has no `offload_op`: measured 2026-12-21 with a
+    live loopback RPC server and `GGML_SCHED_DEBUG=2`, a mixture of experts at `n_gpu_layers` 0 and 99 runs every
+    split on the CPU and the matrix holds the `blk.N.ffn_*_exps` entries. So no test here can be red; on a GPU host
+    a partial offload reaches the copies (the layers left on the CPU, offloaded op by op). Before #34482 the
+    collector's `blk.` filter skipped the misnamed MUL_MATs (missing entries, no error) while their MUL_MAT_IDs were
+    collected under the backend's name. `RpcLoopback.AHostWeightReadBySeveralSplitsIsCopiedInEachSplit` holds the
+    naming itself. Part of "Not measured on a GPU or accelerator".
+  - **The router's eviction guard** (b13571, #35268): of the change, the refusal of a request without autoload to a
+    model whose stop is under way has a test (`CApiServer.ARouterRefusesARequestWithoutAutoloadToAModelWhoseStopIsUnderWay`).
+    Not covered: a model evicted between the readiness check and the request's hold (the hold is taken under the
+    same lock now; a test needs a seam between the two, which upstream has not, and `LLAMA_SERVER_DEBUG_FAKE_TIMING`
+    sleeps after the hold), and a proxy that outlives a killed worker no longer decrementing the next worker's
+    request count (a second worker holding a request while an eviction is tried). Recorded rather than covered by a
+    stress test that could pass by chance.
 - **From the b13197-b13549 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **Nemotron 3.5 Decision** (b13205, #33620; `tiny_model_spec::nemotron_decision()` since 2026-12-21): not reached
@@ -974,7 +994,7 @@ OpenCL module's decomposed flash attention on an Adreno GPU (#32046) and the CUD
 the SYCL XMX (DPAS) code paths (b11980, #31125); the CUDA and HIP MMQ path re-quantizing IQ2_XS to
 Q8_0 on load (b13548, #35243; IQ2_S since b13551, #35307), the simplified MMVQ launches (b13550, #35142), the OpenCL
 Adreno kernels of b13554-b13556 (a residual add fused into the following RMS norm, #30184; Adreno 850 with an
-unparsed compiler version, #30555; the 32-bit transpose when restoring Q4_0 weights, #35298) and the launch bounds of CUDA's RMS norm (b13547, #34667). Not benchmarked: the NEON 4x4 `sgemm` tile on
+unparsed compiler version, #30555; the 32-bit transpose when restoring Q4_0 weights, #35298) and the launch bounds of CUDA's RMS norm (b13547, #34667). The cache size `--moe-cache-fit` picks with a projector and `--fit off` (b13564, #35356: the projector's measured memory is its margin per device; on the CPU only the measure is checked, `CApiMoe.MoeCacheFitWithFitOffKeepsTheProjectorsMemoryAsItsMargin`), and the split host copies of a partly offloaded `jllama_imatrix` run named as b13584 names them (#34482). Not benchmarked: the NEON 4x4 `sgemm` tile on
 aarch64 (CI builds and runs it).
 
 **Compatibility notes to carry into the release notes**

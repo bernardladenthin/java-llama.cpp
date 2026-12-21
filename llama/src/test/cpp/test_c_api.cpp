@@ -21068,6 +21068,40 @@ TEST(CApiMoe, MoeCacheFitLeavesAHostWithoutADeviceAsItIs) {
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiMoe, MoeCacheFitWithFitOffKeepsTheProjectorsMemoryAsItsMargin) {
+    // b13564 (#35356): the server measures a projector's memory per device and adds it to fit_params_target,
+    // which --moe-cache-fit reads as the margin it keeps free on each device -- with --fit off too, where the
+    // measure was skipped before and the cache could take the projector's memory. On a host without a GPU the
+    // margin changes no cache size (TODO.md, "Not measured on a GPU"), so the test holds that it is computed:
+    // the two lines of the measure, at -lv 5 (the second is a debug line), with fit on, with --fit off and
+    // --moe-cache-fit, and not with --fit off alone. The CPU device is one of the devices fit_params_target
+    // has a margin for.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-moe-fit-mmproj");
+    const std::string mmproj = write_tiny_mmproj_gguf();
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(mmproj.empty());
+    const auto measured = [&](const std::vector<std::string> &flags) {
+        std::vector<std::string> extra = {"--mmproj", mmproj, "-lv", "5"};
+        extra.insert(extra.end(), flags.begin(), flags.end());
+        LogCapture log;
+        jllama_model *model = load_tiny(path, extra);
+        EXPECT_NE(model, nullptr) << jllama_last_error();
+        jllama_model_free(model);
+        log.stop();
+        const std::string text = log.text();
+        const bool estimated = text.find("[mtmd] estimated worst-case memory usage of mmproj") != std::string::npos;
+        const bool added = text.find("to fit_params_target for device") != std::string::npos;
+        EXPECT_EQ(estimated, added) << text;
+        return estimated && added;
+    };
+    EXPECT_TRUE(measured({})) << "fit is on by default";
+    EXPECT_TRUE(measured({"--fit", "off", "--moe-cache-fit"}));
+    EXPECT_FALSE(measured({"--fit", "off"}));
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(mmproj, ignored);
+}
+
 // ---------------------------------------------------------------------------------------------------
 // jllama_imatrix: the importance matrix computed here, not written by the fixture.
 // ---------------------------------------------------------------------------------------------------
@@ -29638,6 +29672,38 @@ TEST(CApiServer, ARouterDownloadsAModelWithAWorkerOverTheCApiAndServesIt) {
     in_a_process_of_its_own(&router_downloads_a_model_with_a_worker_over_the_c_api);
 }
 
+// The status of `model` in a router's GET /models ("loaded", "unloaded", ...), empty when the router does not
+// answer or does not list it.
+static std::string router_model_status(httplib::Client &client, const std::string &model) {
+    const auto res = client.Get("/models");
+    if (!res || res->status != 200) {
+        return std::string();
+    }
+    const json listed = json::parse(res->body);
+    for (const auto &m : listed.at("data")) {
+        if (m.value("id", std::string()) == model) {
+            const json &status = m.at("status");
+            return status.is_object() ? status.value("value", std::string()) : status.get<std::string>();
+        }
+    }
+    return std::string();
+}
+
+// Polls router_model_status until it is `wanted` or two minutes passed; the last status seen.
+static std::string wait_for_router_model_status(httplib::Client &client, const std::string &model,
+                                                const std::string &wanted) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+    std::string status;
+    while (std::chrono::steady_clock::now() < deadline) {
+        status = router_model_status(client, model);
+        if (status == wanted) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return status;
+}
+
 TEST(CApiServer, ARouterUnloadThatWaitsAnswersOnceTheWorkerEnded) {
     // b13188 (#34351): POST /models/unload?wait=1 answers once the model's worker has ended, so a load right after
     // it does not meet --models-max; without the parameter the answer comes when the worker is asked to stop. The
@@ -29670,45 +29736,138 @@ TEST(CApiServer, ARouterUnloadThatWaitsAnswersOnceTheWorkerEnded) {
     ASSERT_GT(port, 0);
     httplib::Client client("127.0.0.1", port);
     client.set_read_timeout(std::chrono::seconds(60));
-    const auto status_of = [&client](const std::string &model) {
-        const auto res = client.Get("/models");
-        if (!res || res->status != 200) {
-            return std::string();
-        }
-        const json listed = json::parse(res->body);
-        for (const auto &m : listed.at("data")) {
-            if (m.value("id", std::string()) == model) {
-                const json &status = m.at("status");
-                return status.is_object() ? status.value("value", std::string()) : status.get<std::string>();
-            }
-        }
-        return std::string();
-    };
-    const auto wait_for = [&status_of](const std::string &model, const std::string &wanted) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
-        std::string status;
-        while (std::chrono::steady_clock::now() < deadline) {
-            status = status_of(model);
-            if (status == wanted) {
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-        return status;
-    };
-
     const auto loaded = client.Post("/models/load", R"({"model":"first"})", "application/json");
     ASSERT_TRUE(loaded);
     ASSERT_EQ(loaded->status, 200) << loaded->body;
-    ASSERT_EQ(wait_for("first", "loaded"), "loaded");
+    ASSERT_EQ(wait_for_router_model_status(client, "first", "loaded"), "loaded");
     const auto unloaded = client.Post("/models/unload?wait=1", R"({"model":"first"})", "application/json");
     ASSERT_TRUE(unloaded);
     ASSERT_EQ(unloaded->status, 200) << unloaded->body;
-    EXPECT_EQ(status_of("first"), "unloaded") << "the answer came before the worker ended";
+    EXPECT_EQ(router_model_status(client, "first"), "unloaded") << "the answer came before the worker ended";
     const auto second = client.Post("/models/load", R"({"model":"second"})", "application/json");
     ASSERT_TRUE(second);
     EXPECT_EQ(second->status, 200) << second->body;
-    EXPECT_EQ(wait_for("second", "loaded"), "loaded");
+    EXPECT_EQ(wait_for_router_model_status(client, "second", "loaded"), "loaded");
+}
+
+// The body of the test below, in a process of its own: the worker command is the process's, and the workers it
+// kills are reaped there.
+static void a_router_refuses_a_request_without_autoload_to_a_model_whose_stop_is_under_way() {
+    const std::string tiny = write_tiny_llama_gguf("jllama-c-api-router-stopping");
+    ASSERT_FALSE(tiny.empty());
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-router-stopping");
+    // The worker is jllama_server_main reading a FIFO instead of its pipe from the router, so it never reads the
+    // router's exit command and a stop stays under way until the test kills the worker; this process keeps the
+    // FIFO open for writing, so the worker's open does not wait and its read never ends (O_RDWR on a FIFO is
+    // undefined in POSIX: a reader that does not wait is opened first, which lets the writer's open return).
+    const std::filesystem::path fifo = dir / "stdin";
+    ASSERT_EQ(mkfifo(fifo.c_str(), 0600), 0) << std::strerror(errno);
+    const int keep_reader = open(fifo.c_str(), O_RDONLY | O_NONBLOCK);
+    ASSERT_GE(keep_reader, 0) << std::strerror(errno);
+    const int keep_writer = open(fifo.c_str(), O_WRONLY);
+    ASSERT_GE(keep_writer, 0) << std::strerror(errno);
+    const std::filesystem::path pids = dir / "pids";
+    const std::filesystem::path script = dir / "worker.sh";
+    {
+        std::ofstream out(script, std::ios::binary);
+        out << "#!/bin/sh\necho $$ >> '" << pids.string() << "'\nexec '" << JLLAMA_SERVER_MAIN << "' \"$@\" < '"
+            << fifo.string() << "'\n";
+    }
+    std::filesystem::permissions(script, std::filesystem::perms::owner_all);
+    const std::filesystem::path preset = dir / "models.ini";
+    {
+        std::ofstream out(preset, std::ios::binary);
+        out << "[tiny]\nmodel = " << tiny << "\nstop-timeout = 60\n";
+    }
+    const std::string script_path = script.string();
+    const char *worker[] = {script_path.c_str()};
+    ASSERT_EQ(jllama_server_set_worker_argv(1, worker), JLLAMA_STATUS_OK) << jllama_last_error();
+    // the pids the workers wrote, waiting until there are `count`
+    const auto worker_pids = [&](size_t count) {
+        std::vector<pid_t> found;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (std::chrono::steady_clock::now() < deadline) {
+            found.clear();
+            std::ifstream in(pids);
+            for (long pid; in >> pid;) {
+                found.push_back(static_cast<pid_t>(pid));
+            }
+            if (found.size() >= count) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return found;
+    };
+    const at_scope_exit clean_up([&]() {
+        jllama_server_set_worker_argv(0, nullptr);
+        close(keep_writer);
+        close(keep_reader);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::remove(tiny, ec);
+    });
+
+    const std::string preset_path = preset.string();
+    const char *argv[] = {"llama-server",      "--host", "127.0.0.1", "--port", "0", "--models-preset",
+                          preset_path.c_str(), "-c",     "64",        "-ngl",   "0", "--no-warmup"};
+    jllama_server *server = nullptr;
+    ASSERT_EQ(jllama_server_start(12, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
+    const auto stop_on_exit = stop_at_scope_exit(server);
+    // runs before the stop: a worker that does not read its exit command would hold the stop for its timeout
+    const at_scope_exit kill_workers([&]() {
+        for (const pid_t pid : worker_pids(0)) {
+            kill(pid, SIGKILL);
+        }
+    });
+    const int port = bound_port(server);
+    ASSERT_GT(port, 0);
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(std::chrono::seconds(120));
+
+    const auto loaded = client.Post("/models/load", R"({"model":"tiny"})", "application/json");
+    ASSERT_TRUE(loaded);
+    ASSERT_EQ(loaded->status, 200) << loaded->body;
+    ASSERT_EQ(wait_for_router_model_status(client, "tiny", "loaded"), "loaded");
+    const auto running = client.Get("/props?model=tiny&autoload=false");
+    ASSERT_TRUE(running);
+    ASSERT_EQ(running->status, 200) << "a request without autoload reaches a running model: " << running->body;
+    const std::vector<pid_t> first = worker_pids(1);
+    ASSERT_EQ(first.size(), 1u);
+
+    // the unload answers once the router asked the worker to stop, which the worker does not read
+    const auto unloaded = client.Post("/models/unload", R"({"model":"tiny"})", "application/json");
+    ASSERT_TRUE(unloaded);
+    ASSERT_EQ(unloaded->status, 200) << unloaded->body;
+    ASSERT_EQ(kill(first[0], 0), 0) << "the worker ended before the request";
+    const auto stopping = client.Get("/props?model=tiny&autoload=false");
+    ASSERT_TRUE(stopping);
+    EXPECT_EQ(stopping->status, 400) << stopping->body;
+    EXPECT_NE(stopping->body.find("model name=tiny is not running"), std::string::npos) << stopping->body;
+
+    // coverage: a request with autoload waits for the stop and is answered by the next worker
+    std::shared_ptr<httplib::Result> waited;
+    std::thread waiting([&]() {
+        httplib::Client other("127.0.0.1", port);
+        other.set_read_timeout(std::chrono::seconds(120));
+        waited = std::make_shared<httplib::Result>(other.Get("/props?model=tiny"));
+    });
+    kill(first[0], SIGKILL);
+    waiting.join();
+    ASSERT_TRUE(waited && *waited);
+    EXPECT_EQ((*waited)->status, 200) << (*waited)->body;
+    const std::vector<pid_t> both = worker_pids(2);
+    ASSERT_EQ(both.size(), 2u) << "no second worker answered";
+    kill(both[1], SIGKILL);
+    EXPECT_EQ(wait_for_router_model_status(client, "tiny", "unloaded"), "unloaded");
+}
+
+TEST(CApiServer, ARouterRefusesARequestWithoutAutoloadToAModelWhoseStopIsUnderWay) {
+    // b13571 (#35268): a router request takes its hold on the worker under the lock of the readiness check, and a
+    // model whose stop is under way -- an unload posted, the worker not ended yet -- takes no new request: without
+    // autoload it is refused (400, "model name=tiny is not running"), where it was proxied to the stopping worker
+    // before; with autoload it waits for the stop and goes to the next worker. The worker is jllama_server_main.
+    in_a_process_of_its_own(&a_router_refuses_a_request_without_autoload_to_a_model_whose_stop_is_under_way);
 }
 
 // The body of the test below, in a process of its own: its environment says AIP_MODE=PREDICTION, and the check is

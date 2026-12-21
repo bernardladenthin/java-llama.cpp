@@ -685,6 +685,15 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13584** (from b13556, 28 upstream commits, the last of 2026-12-21). A `NativeServer` router
+  refuses a request without autoload to a model whose unload is under way (400, "model name=... is not running";
+  it was proxied to the stopping worker) and takes a request's hold on a worker under the lock of its readiness
+  check, so the model cannot be evicted in between (#35268; `patches/0105` refreshed). `--moe-cache-fit` keeps the
+  projector's memory free with `--fit off` too (#35356). A host weight copied for a split is named
+  `<backend>#<weight>#s<split>`, as every other scheduler copy (#34482). Tests:
+  `CApiServer.ARouterRefusesARequestWithoutAutoloadToAModelWhoseStopIsUnderWay`,
+  `CApiMoe.MoeCacheFitWithFitOffKeepsTheProjectorsMemoryAsItsMargin` and the copies' names in
+  `RpcLoopback.AHostWeightReadBySeveralSplitsIsCopiedInEachSplit`, each red with its change reverted.
 - **llama.cpp b13556** (from b13549, 7 upstream commits; upstream master of 2026-12-20). CUDA (simplified MMVQ
   launches, IQ2_S re-quantized to Q8_0 on load in MMQ), OpenCL (a residual add fused into the following RMS norm,
   Adreno 850 detection, Q4_0 bin-kernel weights restored with a 32-bit transpose) and Hexagon only; nothing changes

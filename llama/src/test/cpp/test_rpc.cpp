@@ -526,12 +526,17 @@ namespace {
 struct copy_count {
     int calls = 0;
     std::set<std::string> names;
+    std::string misnamed; // a copy whose name is not <backend>#<weight>#<suffix>
 };
 
-bool count_copies(ggml_backend_t, const ggml_tensor *, ggml_tensor *dst, ggml_cgraph *, void *user_data) {
+bool count_copies(ggml_backend_t backend, const ggml_tensor *src, ggml_tensor *dst, ggml_cgraph *, void *user_data) {
     auto *state = static_cast<copy_count *>(user_data);
     ++state->calls;
     state->names.insert(dst->name);
+    const std::string prefix = std::string(ggml_backend_name(backend)) + "#" + src->name + "#";
+    if (std::string(dst->name).rfind(prefix, 0) != 0) {
+        state->misnamed = dst->name;
+    }
     return false; // the scheduler copies itself
 }
 } // namespace
@@ -540,7 +545,10 @@ bool count_copies(ggml_backend_t, const ggml_tensor *, ggml_tensor *dst, ggml_cg
 // got one copy shared by every split of that backend, alive for the whole graph. Each split gets a copy of its own
 // now (one copy callback per split, the copy freed after its split), and a view of a host weight starts a split and
 // gets a copy on each reader. The RPC device cannot read the CPU's buffer, as a GPU cannot: upstream's
-// test-backend-sched case over the RPC backend.
+// test-backend-sched case over the RPC backend. b13584 (#34482) names every copy <backend>#<weight>#<suffix>, the
+// split's copies with the suffix s<split> (they were s<split>#<backend>#<weight>, so a callback that reads the
+// weight's name between the first two '#' -- llama-imatrix, the imatrix engine -- read the backend's name); the
+// weight's name is short, as in upstream's case, since a name of GGML_MAX_NAME - 1 characters now loses its suffix.
 TEST(RpcLoopback, AHostWeightReadBySeveralSplitsIsCopiedInEachSplit) {
     loopback_server server;
     ASSERT_TRUE(server.listening()) << "no free port found for the loopback RPC server";
@@ -553,7 +561,7 @@ TEST(RpcLoopback, AHostWeightReadBySeveralSplitsIsCopiedInEachSplit) {
     ggml_init_params static_params = {2 * ggml_tensor_overhead(), nullptr, true};
     ggml_context *cpu_ctx = ggml_init(static_params);
     ggml_tensor *wa = ggml_new_tensor_1d(cpu_ctx, GGML_TYPE_F32, n);
-    ggml_set_name(wa, "blk.12.ffn_gate_up_exps.weight_long_name_for_truncation_test_01"); // 63 characters
+    ggml_set_name(wa, "blk.12.ffn_gate_up_exps.weight");
     ggml_tensor *wb = ggml_new_tensor_1d(cpu_ctx, GGML_TYPE_F32, n);
     ggml_set_name(wb, "wb");
     ggml_backend_buffer_t cpu_buf = ggml_backend_alloc_ctx_tensors(cpu_ctx, cpu);
@@ -621,6 +629,7 @@ TEST(RpcLoopback, AHostWeightReadBySeveralSplitsIsCopiedInEachSplit) {
         }
         EXPECT_EQ(copies.calls, 2 * passes) << passes << " passes";
         EXPECT_EQ(static_cast<int>(copies.names.size()), 2 * passes) << passes << " passes";
+        EXPECT_EQ(copies.misnamed, "") << passes << " passes";
     }
 
     copy_count copies;
@@ -643,6 +652,7 @@ TEST(RpcLoopback, AHostWeightReadBySeveralSplitsIsCopiedInEachSplit) {
     EXPECT_EQ(n_splits, 3);
     EXPECT_EQ(copies.calls, 2);
     EXPECT_EQ(static_cast<int>(copies.names.size()), 2);
+    EXPECT_EQ(copies.misnamed, "");
 
     ggml_backend_buffer_free(rpc_buf);
     ggml_backend_buffer_free(cpu_buf);
