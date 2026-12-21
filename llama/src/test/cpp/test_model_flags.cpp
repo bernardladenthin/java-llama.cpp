@@ -166,13 +166,17 @@ TEST(JavaCliFlagContract, ProjectPseudoFlagsAreStillUnknownToTheServerParser) {
 
 namespace {
 
-bool server_parser_accepts(const std::string &option, const std::string &value, common_params &params) {
-    std::vector<std::string> args = {"jllama", option, value};
+// args (with the program name) parsed into params by the real server parser
+bool server_parse(std::vector<std::string> args, common_params &params) {
     std::vector<char *> argv;
     for (auto &arg : args) {
         argv.push_back(arg.data());
     }
     return common_params_parse(static_cast<int>(argv.size()), argv.data(), params, LLAMA_EXAMPLE_SERVER);
+}
+
+bool server_parser_accepts(const std::string &option, const std::string &value, common_params &params) {
+    return server_parse({"jllama", option, value}, params);
 }
 
 } // namespace
@@ -312,12 +316,8 @@ TEST(DrySequenceBreakers, EveryParseReplacesTheDefaultsWithTheBreakersItNames) {
             args.push_back("--dry-sequence-breaker");
             args.push_back(value);
         }
-        std::vector<char *> argv;
-        for (auto &arg : args) {
-            argv.push_back(arg.data());
-        }
         common_params params;
-        EXPECT_TRUE(common_params_parse(static_cast<int>(argv.size()), argv.data(), params, LLAMA_EXAMPLE_SERVER));
+        EXPECT_TRUE(server_parse(args, params));
         return params.sampling.dry_sequence_breakers;
     };
     const std::vector<std::string> defaults = common_params().sampling.dry_sequence_breakers;

@@ -20,7 +20,11 @@
 #include <cmath>
 #include <vector>
 
+#include "llama_direct_support.hpp"
+
 namespace {
+
+using namespace jllama_test;
 
 // above -5.5 the CPU keeps 1 + erff, which is a few percent off at -5 already; the fix covers its tail only
 const std::vector<float> INPUTS = {-1.0f, -2.0f, -5.6f, -6.0f, -7.0f, -8.0f, -10.0f, -12.0f};
@@ -38,8 +42,8 @@ void expect_close(const ggml_tensor *out) {
 TEST(GeluErf, TheNegativeTailIsTheFunctionAndNotZero) {
     for (const bool gated : {false, true}) {
         SCOPED_TRACE(gated ? "GEGLU_ERF" : "GELU_ERF");
-        ggml_init_params ip = {1024u * 1024, nullptr, false};
-        ggml_context *ctx = ggml_init(ip);
+        const ggml_context_ptr owner = cpu_context(1024u * 1024);
+        ggml_context *ctx = owner.get();
         const int64_t n = static_cast<int64_t>(INPUTS.size());
         ggml_tensor *x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
         ggml_tensor *gate = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
@@ -48,11 +52,8 @@ TEST(GeluErf, TheNegativeTailIsTheFunctionAndNotZero) {
             ggml_set_f32_1d(gate, static_cast<int>(i), 1.0f);
         }
         ggml_tensor *out = gated ? ggml_geglu_erf_split(ctx, x, gate) : ggml_gelu_erf(ctx, x);
-        ggml_cgraph *gf = ggml_new_graph(ctx);
-        ggml_build_forward_expand(gf, out);
-        ASSERT_EQ(ggml_graph_compute_with_ctx(ctx, gf, 1), GGML_STATUS_SUCCESS);
+        ASSERT_EQ(compute_on_cpu(ctx, out, 1), GGML_STATUS_SUCCESS);
         expect_close(out);
-        ggml_free(ctx);
     }
 }
 

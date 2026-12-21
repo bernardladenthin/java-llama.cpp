@@ -41,13 +41,15 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <random>
 #include <string>
-#include <limits>
 #include <vector>
 
+#include "llama_direct_support.hpp"
+
 namespace {
+
+using namespace jllama_test;
 
 constexpr int64_t K = 256;      // row length: one Q4_K/Q8_K super-block, eight 32-blocks
 constexpr int64_t N = 72;       // rows per expert: 9 column blocks of 8, not a multiple of 3 or 4
@@ -183,26 +185,14 @@ class MoeRepack : public testing::TestWithParam<Case> {
 std::vector<float> run(ggml_tensor *w, const std::vector<float> &x_data, const Routing &routing, int64_t ne11,
                        int n_threads) {
     const int64_t n_tokens = (int64_t)routing.ids.size();
-    // a context over memory filled with NaN: an output row no kernel writes shows as NaN, where the zeroed
-    // pages of a fresh context would pass for the zero a slot of -1 must have
-    std::vector<float> arena(64u * 1024 * 1024 / sizeof(float), std::numeric_limits<float>::quiet_NaN());
-    ggml_init_params ip = {arena.size() * sizeof(float), arena.data(), false};
-    ggml_context *ctx = ggml_init(ip);
-    ggml_tensor *x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, w->ne[0], ne11, n_tokens);
-    std::memcpy(x->data, x_data.data(), ggml_nbytes(x));
-    ggml_tensor *ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, routing.n_used, n_tokens);
-    for (int64_t t = 0; t < n_tokens; ++t) {
-        for (int s = 0; s < routing.n_used; ++s) {
-            ((int32_t *)ids->data)[t * routing.n_used + s] = routing.ids[t][s];
-        }
-    }
+    // NaN shows an output row no kernel writes, where a zero would pass for the zero a slot of -1 must have
+    const nan_arena_context arena(64u * 1024 * 1024);
+    ggml_context *ctx = arena.ctx.get();
+    ggml_tensor *x = tensor_from(ctx, GGML_TYPE_F32, {w->ne[0], ne11, n_tokens}, x_data);
+    ggml_tensor *ids = routing_tensor(ctx, routing.ids, routing.n_used);
     ggml_tensor *out = ggml_mul_mat_id(ctx, w, x, ids);
-    ggml_cgraph *gf = ggml_new_graph(ctx);
-    ggml_build_forward_expand(gf, out);
-    EXPECT_EQ(ggml_graph_compute_with_ctx(ctx, gf, n_threads), GGML_STATUS_SUCCESS);
-    std::vector<float> result((const float *)out->data, (const float *)out->data + ggml_nelements(out));
-    ggml_free(ctx);
-    return result;
+    EXPECT_EQ(compute_on_cpu(ctx, out, n_threads), GGML_STATUS_SUCCESS);
+    return f32_values(out);
 }
 
 TEST_P(MoeRepack, BothPathsComputeWhatTheGenericPathComputes) {
@@ -224,21 +214,16 @@ TEST_P(MoeRepack, BothPathsComputeWhatTheGenericPathComputes) {
     ggml_quantize_chunk(c.type, w_f32.data(), w_q.data(), 0, N * N_EXPERT, k, nullptr);
 
     // the reference: the weights in plain memory, ggml's generic MUL_MAT_ID
-    ggml_init_params plain_ip = {w_q.size() + 4096, nullptr, false};
-    ggml_context *plain_ctx = ggml_init(plain_ip);
-    ggml_tensor *w_plain = ggml_new_tensor_3d(plain_ctx, c.type, k, N, N_EXPERT);
-    std::memcpy(w_plain->data, w_q.data(), w_q.size());
+    const ggml_context_ptr plain_ctx = cpu_context(w_q.size() + 4096);
+    ggml_tensor *w_plain = tensor_from(plain_ctx.get(), c.type, {k, N, N_EXPERT}, w_q);
 
     // the subject: the same weights repacked
     ggml_init_params repack_ip = {ggml_tensor_overhead() * 2, nullptr, true};
-    ggml_context *repack_ctx = ggml_init(repack_ip);
-    ggml_tensor *w_repack = ggml_new_tensor_3d(repack_ctx, c.type, k, N, N_EXPERT);
-    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors_from_buft(repack_ctx, repack);
-    ASSERT_NE(buffer, nullptr);
+    const ggml_context_ptr repack_ctx(ggml_init(repack_ip));
+    ggml_tensor *w_repack = ggml_new_tensor_3d(repack_ctx.get(), c.type, k, N, N_EXPERT);
+    const ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors_from_buft(repack_ctx.get(), repack));
+    ASSERT_NE(buffer.get(), nullptr);
     if (w_repack->extra == nullptr) {
-        ggml_backend_buffer_free(buffer);
-        ggml_free(repack_ctx);
-        ggml_free(plain_ctx);
         GTEST_SKIP() << ggml_type_name(c.type) << " is not repacked on this CPU";
     }
     ggml_backend_tensor_set(w_repack, w_q.data(), 0, w_q.size());
@@ -305,10 +290,6 @@ TEST_P(MoeRepack, BothPathsComputeWhatTheGenericPathComputes) {
             }
         }
     }
-
-    ggml_backend_buffer_free(buffer);
-    ggml_free(repack_ctx);
-    ggml_free(plain_ctx);
 }
 
 std::vector<Case> cases() {

@@ -25,31 +25,26 @@
 
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-cpp.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
 
 #include <gtest/gtest.h>
 
 #include <cstdint>
-#include <memory>
 #include <vector>
 
 namespace {
 
 constexpr int64_t N = 16;
 
-struct ctx_deleter {
-    void operator()(ggml_context *ctx) const { ggml_free(ctx); }
-};
-using ctx_ptr = std::unique_ptr<ggml_context, ctx_deleter>;
-
-ctx_ptr new_no_alloc_context(size_t n_tensors, size_t n_graphs) {
+ggml_context_ptr new_no_alloc_context(size_t n_tensors, size_t n_graphs) {
     ggml_init_params params = {
         /*.mem_size   =*/ggml_tensor_overhead() * n_tensors + ggml_graph_overhead() * n_graphs,
         /*.mem_buffer =*/nullptr,
         /*.no_alloc   =*/true,
     };
-    return ctx_ptr(ggml_init(params));
+    return ggml_context_ptr(ggml_init(params));
 }
 
 } // namespace
@@ -59,14 +54,14 @@ TEST(GallocrLeafOrder, AGraphWithItsLeafsInAnotherOrderIsAllocatedAgain) {
     ASSERT_NE(backend, nullptr);
 
     // the "weight": a leaf that already has data, so the reserve gives it no slot of its own
-    ctx_ptr wctx = new_no_alloc_context(1, 0);
+    ggml_context_ptr wctx = new_no_alloc_context(1, 0);
     ggml_tensor *w = ggml_new_tensor_1d(wctx.get(), GGML_TYPE_F32, N);
     ggml_set_name(w, "w");
     ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx.get(), backend);
     ASSERT_NE(wbuf, nullptr);
 
     // the "input": a leaf without data, which the allocator has to place
-    ctx_ptr gctx = new_no_alloc_context(8, 2);
+    ggml_context_ptr gctx = new_no_alloc_context(8, 2);
     ggml_tensor *x = ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, N);
     ggml_set_name(x, "x");
     ggml_set_input(x);
@@ -118,7 +113,7 @@ TEST(GallocrLeafOrder, AGraphWithItsLeafsInAnotherOrderIsAllocatedAgain) {
 TEST(GallocrLeafOrder, TwoLeafsOfTheSameSizeThatSwapPlacesAreAllocatedAgain) {
     ggml_backend_t backend = ggml_backend_cpu_init();
     ASSERT_NE(backend, nullptr);
-    ctx_ptr gctx = new_no_alloc_context(16, 2);
+    ggml_context_ptr gctx = new_no_alloc_context(16, 2);
     ggml_tensor *a = ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, N);
     ggml_set_name(a, "a");
     ggml_tensor *b = ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, N);
@@ -164,7 +159,7 @@ namespace {
 
 struct view_graph {
     ggml_backend_t backend = nullptr;
-    ctx_ptr ctx;
+    ggml_context_ptr ctx;
     ggml_tensor *x = nullptr;
     ggml_tensor *n1 = nullptr;
     ggml_gallocr_t galloc = nullptr;

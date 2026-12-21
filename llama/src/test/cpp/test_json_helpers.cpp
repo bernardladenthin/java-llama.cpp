@@ -53,31 +53,26 @@ static server_task_result_ptr make_error(int id_, const std::string &msg) {
     return r;
 }
 
-// Generic success result: to_json() returns {"content": msg}.
-struct fake_ok_result : server_task_result {
-    std::string msg;
-    explicit fake_ok_result(int id_, std::string m) : msg(std::move(m)) { id = id_; }
-    json to_json() override { return {{"content", msg}}; }
+// A success result of task id id_ whose to_json() returns value.
+struct fixed_json_result : server_task_result {
+    json value;
+    fixed_json_result(int id_, json v) : value(std::move(v)) { id = id_; }
+    json to_json() override { return value; }
 };
 
+static server_task_result_ptr fixed_json(int id_, json value) {
+    return std::make_unique<fixed_json_result>(id_, std::move(value));
+}
+
+// Generic success result: to_json() returns {"content": msg}.
 static server_task_result_ptr make_ok(int id_, const std::string &msg = "ok") {
-    return std::make_unique<fake_ok_result>(id_, msg);
+    return fixed_json(id_, {{"content", msg}});
 }
 
 // Embedding result: to_json() returns the shape expected by
 // format_embeddings_response_oaicompat.
-struct fake_embedding_result : server_task_result {
-    std::vector<float> vec;
-    int tokens_evaluated;
-    explicit fake_embedding_result(int id_, std::vector<float> v, int tok = 4)
-        : vec(std::move(v)), tokens_evaluated(tok) {
-        id = id_;
-    }
-    json to_json() override { return {{"embedding", vec}, {"tokens_evaluated", tokens_evaluated}}; }
-};
-
 static server_task_result_ptr make_embedding(int id_, std::vector<float> v = {0.1f, 0.2f, 0.3f}) {
-    return std::make_unique<fake_embedding_result>(id_, std::move(v));
+    return fixed_json(id_, {{"embedding", v}, {"tokens_evaluated", 4}});
 }
 
 } // namespace
@@ -162,14 +157,8 @@ TEST(ResultsToJson, SingleErrorResult_ReturnsObjectDirectly) {
 // ============================================================
 
 namespace {
-struct fake_rerank_result : server_task_result {
-    int index;
-    float score;
-    fake_rerank_result(int id_, int idx, float sc) : index(idx), score(sc) { id = id_; }
-    json to_json() override { return {{"index", index}, {"score", score}}; }
-};
 static server_task_result_ptr make_rerank(int id_, int idx, float sc) {
-    return std::make_unique<fake_rerank_result>(id_, idx, sc);
+    return fixed_json(id_, {{"index", idx}, {"score", sc}});
 }
 } // namespace
 
@@ -189,22 +178,12 @@ TEST(RerankResultsToJson, TwoResults_CorrectShape) {
     EXPECT_EQ(out[1].value("document", ""), "doc B");
 }
 
-namespace {
-// The shape upstream's server_task_result_rerank::to_json emits, with the evaluated tokens.
-struct fake_rerank_result_with_tokens : server_task_result {
-    int index;
-    float score;
-    int n_tokens;
-    fake_rerank_result_with_tokens(int idx, float sc, int n) : index(idx), score(sc), n_tokens(n) {}
-    json to_json() override { return {{"index", index}, {"score", score}, {"tokens_evaluated", n_tokens}}; }
-};
-} // namespace
-
 TEST(RerankResultsToJson, TokensEvaluatedArePassedOnAndDefaultToZero) {
     // The OpenAI-shaped /v1/rerank answer carries usage (prompt_tokens = the sum of the evaluated
     // tokens, as upstream's format_response_rerank computes it), so the array has to carry them.
     std::vector<server_task_result_ptr> results;
-    results.push_back(std::make_unique<fake_rerank_result_with_tokens>(0, 0.9f, 7));
+    // the shape upstream's server_task_result_rerank::to_json emits, with the evaluated tokens; -1 is the default id
+    results.push_back(fixed_json(-1, {{"index", 0}, {"score", 0.9f}, {"tokens_evaluated", 7}}));
     results.push_back(make_rerank(2, 1, 0.4f)); // a result without the field
     std::vector<std::string> docs = {"doc A", "doc B"};
 
@@ -269,15 +248,7 @@ TEST(RerankResultsToJson, PreservesInputOrder) {
 // A rerank result whose to_json() omits the "index" field entirely. The real
 // upstream formatter always emits it, but a malformed/future result may not, and
 // rerank_results_to_json must reject it rather than throw json::type_error.
-struct fake_rerank_result_no_index : server_task_result {
-    float score;
-    explicit fake_rerank_result_no_index(int id_, float sc) : score(sc) { id = id_; }
-    json to_json() override { return {{"score", score}}; }
-};
-
-static server_task_result_ptr make_rerank_no_index(int id_, float sc) {
-    return std::make_unique<fake_rerank_result_no_index>(id_, sc);
-}
+static server_task_result_ptr make_rerank_no_index(int id_, float sc) { return fixed_json(id_, {{"score", sc}}); }
 
 TEST(RerankResultsToJson, MissingIndex_ThrowsInvalidArgument) {
     std::vector<server_task_result_ptr> results;

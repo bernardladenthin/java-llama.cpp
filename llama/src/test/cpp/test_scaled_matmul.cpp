@@ -30,13 +30,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <random>
 #include <string>
-#include <limits>
 #include <vector>
 
+#include "llama_direct_support.hpp"
+
 namespace {
+
+using namespace jllama_test;
 
 constexpr int64_t K = 256;      // row length: four NVFP4 blocks, eight Q8_0 blocks
 constexpr int64_t N = 24;       // output channels per matrix
@@ -266,19 +268,14 @@ double scale_at(ScaleShape shape, const std::vector<float> &s, int64_t n, int64_
 }
 
 ggml_tensor *scale_tensor(ggml_context *ctx, ScaleShape shape, const std::vector<float> &s) {
-    ggml_tensor *t = shape == ScaleShape::CHANNEL_AND_EXPERT
-                         ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N, N_EXPERT)
-                         : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, static_cast<int64_t>(s.size()));
-    std::memcpy(t->data, s.data(), s.size() * sizeof(float));
-    return t;
+    return shape == ScaleShape::CHANNEL_AND_EXPERT
+               ? tensor_from(ctx, GGML_TYPE_F32, {N, N_EXPERT}, s)
+               : tensor_from(ctx, GGML_TYPE_F32, {static_cast<int64_t>(s.size())}, s);
 }
 
 std::vector<float> compute(ggml_context *ctx, ggml_tensor *out, int n_threads) {
-    ggml_cgraph *gf = ggml_new_graph(ctx);
-    ggml_build_forward_expand(gf, out);
-    EXPECT_EQ(ggml_graph_compute_with_ctx(ctx, gf, n_threads), GGML_STATUS_SUCCESS);
-    return std::vector<float>(static_cast<const float *>(out->data),
-                              static_cast<const float *>(out->data) + ggml_nelements(out));
+    EXPECT_EQ(compute_on_cpu(ctx, out, n_threads), GGML_STATUS_SUCCESS);
+    return f32_values(out);
 }
 
 class ScaledWeights : public testing::TestWithParam<ggml_type> {};
@@ -363,9 +360,7 @@ TEST_P(ScaledWeights, TheBytesDecodeAsTheConverterLaysThemOutAndHoldTheValuesQua
 // activations exact in Q8_0 after the division too. The CPU backend reads none (measured at b12843): what this
 // holds is that a backend which does reads it as the contract says, and not as a second factor.
 ggml_tensor *activation_scale(ggml_context *ctx, const std::vector<float> &s) {
-    ggml_tensor *t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, static_cast<int64_t>(s.size()));
-    std::memcpy(t->data, s.data(), s.size() * sizeof(float));
-    return t;
+    return tensor_from(ctx, GGML_TYPE_F32, {static_cast<int64_t>(s.size())}, s);
 }
 
 TEST_P(ScaledWeights, AMatmulWithAWeightScaleIsTheScaledProductOfTheDecodedWeights) {
@@ -388,12 +383,10 @@ TEST_P(ScaledWeights, AMatmulWithAWeightScaleIsTheScaledProductOfTheDecodedWeigh
             }
             for (bool with_activation_scale : {false, true}) {
                 for (int n_threads : {1, 3}) {
-                    ggml_init_params ip = {8u * 1024 * 1024, nullptr, false};
-                    ggml_context *ctx = ggml_init(ip);
-                    ggml_tensor *weight = ggml_new_tensor_2d(ctx, type, K, N);
-                    std::memcpy(weight->data, w.bytes.data(), w.bytes.size());
-                    ggml_tensor *input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, n_tokens);
-                    std::memcpy(input->data, x.data(), x.size() * sizeof(float));
+                    const ggml_context_ptr owner = cpu_context(8u * 1024 * 1024);
+                    ggml_context *ctx = owner.get();
+                    ggml_tensor *weight = tensor_from(ctx, type, {K, N}, w.bytes);
+                    ggml_tensor *input = tensor_from(ctx, GGML_TYPE_F32, {K, n_tokens}, x);
                     ggml_tensor *out =
                         ggml_mul_mat_ext(ctx, weight, input, scale_tensor(ctx, shape, s),
                                          with_activation_scale ? activation_scale(ctx, {4.0f}) : nullptr);
@@ -401,7 +394,6 @@ TEST_P(ScaledWeights, AMatmulWithAWeightScaleIsTheScaledProductOfTheDecodedWeigh
                                  std::string(set.name) + ", " + shape_name(shape) +
                                      (with_activation_scale ? ", an activation scale of 4, " : ", ") +
                                      std::to_string(n_threads) + " thread(s)");
-                    ggml_free(ctx);
                 }
             }
         }
@@ -445,21 +437,12 @@ TEST_P(ScaledWeights, AnExpertMatmulWithAWeightScaleIsTheScaledProductOfEachToke
                     shape == ScaleShape::TENSOR ? std::vector<bool>{false, true} : std::vector<bool>{false};
                 for (bool with_activation_scale : activation_scales) {
                     for (int n_threads : {1, 3, 5}) {
-                        // over memory filled with NaN: the row of the slot of -1 shows unless a kernel zeroes it
-                        std::vector<float> arena(8u * 1024 * 1024 / sizeof(float),
-                                                 std::numeric_limits<float>::quiet_NaN());
-                        ggml_init_params ip = {arena.size() * sizeof(float), arena.data(), false};
-                        ggml_context *ctx = ggml_init(ip);
-                        ggml_tensor *weight = ggml_new_tensor_3d(ctx, type, K, N, N_EXPERT);
-                        std::memcpy(weight->data, w.bytes.data(), w.bytes.size());
-                        ggml_tensor *input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, ne11, n_tokens);
-                        std::memcpy(input->data, x.data(), x.size() * sizeof(float));
-                        ggml_tensor *routing = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
-                        for (int64_t t = 0; t < n_tokens; ++t) {
-                            for (int64_t slot = 0; slot < n_used; ++slot) {
-                                static_cast<int32_t *>(routing->data)[t * n_used + slot] = ids[t][slot];
-                            }
-                        }
+                        // NaN shows the row of the slot of -1 unless a kernel zeroes it
+                        const nan_arena_context arena(8u * 1024 * 1024);
+                        ggml_context *ctx = arena.ctx.get();
+                        ggml_tensor *weight = tensor_from(ctx, type, {K, N, N_EXPERT}, w.bytes);
+                        ggml_tensor *input = tensor_from(ctx, GGML_TYPE_F32, {K, ne11, n_tokens}, x);
+                        ggml_tensor *routing = routing_tensor(ctx, ids, n_used);
                         ggml_tensor *out = ggml_mul_mat_id_ext(
                             ctx, weight, input, routing, scale_tensor(ctx, shape, s),
                             with_activation_scale ? activation_scale(ctx, {2.0f, 0.5f, 4.0f, 0.25f}) : nullptr);
@@ -468,7 +451,6 @@ TEST_P(ScaledWeights, AnExpertMatmulWithAWeightScaleIsTheScaledProductOfEachToke
                                          (row_per_slot ? ", a row per slot, " : ", a row per token, ") +
                                          (with_activation_scale ? "activation scales per expert, " : "") +
                                          std::to_string(n_threads) + " thread(s)");
-                        ggml_free(ctx);
                     }
                 }
             }

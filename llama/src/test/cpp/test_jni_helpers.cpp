@@ -96,8 +96,17 @@ static jobject JNICALL stub_NewObjectV(JNIEnv *, jclass, jmethodID mid, va_list 
 }
 static void JNICALL stub_DeleteLocalRef(JNIEnv *, jobject) { g_delete_local_ref_count++; }
 
+// A test over the mock env make builds: the env and its function table, made before the test body runs.
+template <JNIEnv *(*Make)(JNIEnv_ &, JNINativeInterface_ &)> struct MockEnvTest : ::testing::Test {
+    JNINativeInterface_ table{};
+    JNIEnv_ env_obj{};
+    JNIEnv *env = nullptr;
+
+    void SetUp() override { env = Make(env_obj, table); }
+};
+
 // Minimal env: ThrowNew + GetLongField + string-construction stubs.
-JNIEnv *make_mock_env(JNINativeInterface_ &table, JNIEnv_ &env_obj) {
+JNIEnv *make_mock_env(JNIEnv_ &env_obj, JNINativeInterface_ &table) {
     std::memset(&table, 0, sizeof(table));
     table.ThrowNew = stub_ThrowNew;
     table.GetLongField = stub_GetLongField;
@@ -111,10 +120,7 @@ JNIEnv *make_mock_env(JNINativeInterface_ &table, JNIEnv_ &env_obj) {
 }
 
 // Base fixture: resets all mock state.
-struct MockJniFixture : ::testing::Test {
-    JNINativeInterface_ table{};
-    JNIEnv_ env_obj{};
-    JNIEnv *env = nullptr;
+struct MockJniFixture : MockEnvTest<make_mock_env> {
     jfieldID dummy_field = reinterpret_cast<jfieldID>(0x1);
     jclass dummy_class = reinterpret_cast<jclass>(0x2);
     // Sentinels passed to the parameterized string-conversion helpers.
@@ -123,7 +129,7 @@ struct MockJniFixture : ::testing::Test {
     jobject charset_name = reinterpret_cast<jobject>(0x55);
 
     void SetUp() override {
-        env = make_mock_env(table, env_obj);
+        MockEnvTest::SetUp();
         g_mock_handle = 0;
         g_throw_called = false;
         g_throw_message.clear();
@@ -315,7 +321,7 @@ static void JNICALL stub_ReleaseIntArrayElements(JNIEnv *, jintArray, jint *, ji
     g_release_mode = mode;
 }
 
-JNIEnv *make_array_env(JNINativeInterface_ &table, JNIEnv_ &env_obj) {
+JNIEnv *make_array_env(JNIEnv_ &env_obj, JNINativeInterface_ &table) {
     std::memset(&table, 0, sizeof(table));
     table.GetArrayLength = stub_GetArrayLength;
     table.GetIntArrayElements = stub_GetIntArrayElements;
@@ -342,13 +348,9 @@ static jint JNICALL stub_ThrowNewNpe(JNIEnv *, jclass cls, const char *message) 
 static jboolean JNICALL stub_ExceptionCheckFalse(JNIEnv *) { return JNI_FALSE; }
 static jint *JNICALL stub_GetIntArrayElementsNull(JNIEnv *, jintArray, jboolean *) { return nullptr; }
 
-struct ArrayFixture : ::testing::Test {
-    JNINativeInterface_ table{};
-    JNIEnv_ env_obj{};
-    JNIEnv *env = nullptr;
-
+struct ArrayFixture : MockEnvTest<make_array_env> {
     void SetUp() override {
-        env = make_array_env(table, env_obj);
+        MockEnvTest::SetUp();
         g_release_called = false;
         g_release_mode = -1;
         std::memset(g_array_data, 0, sizeof(g_array_data));
@@ -773,24 +775,18 @@ JNIEnv *make_guard_env(JNIEnv_ &fake_env, JNINativeInterface_ &iface) {
 // Any non-null value works: the mock ThrowNew never dereferences the class.
 jclass fake_exception_class() { return reinterpret_cast<jclass>(&g_guard_probe); }
 
+using JniGuard = MockEnvTest<make_guard_env>;
+
 } // namespace
 
-TEST(JniGuard, PassesThroughTheReturnValueWhenNothingThrows) {
-    JNIEnv_ fake_env;
-    JNINativeInterface_ iface;
-    JNIEnv *env = make_guard_env(fake_env, iface);
-
+TEST_F(JniGuard, PassesThroughTheReturnValueWhenNothingThrows) {
     const jint result = jni_guard_impl(env, fake_exception_class(), [&]() -> jint { return 42; });
 
     EXPECT_EQ(result, 42);
     EXPECT_FALSE(g_guard_probe.threw);
 }
 
-TEST(JniGuard, ConvertsStdExceptionIntoAJavaThrowAndReturnsZero) {
-    JNIEnv_ fake_env;
-    JNINativeInterface_ iface;
-    JNIEnv *env = make_guard_env(fake_env, iface);
-
+TEST_F(JniGuard, ConvertsStdExceptionIntoAJavaThrowAndReturnsZero) {
     const jint result =
         jni_guard_impl(env, fake_exception_class(), [&]() -> jint { throw std::runtime_error("boom"); });
 
@@ -801,11 +797,7 @@ TEST(JniGuard, ConvertsStdExceptionIntoAJavaThrowAndReturnsZero) {
 
 // The arm that matters: an exception NOT derived from std::exception has no other backstop
 // anywhere, and unwinding it across the JNI boundary is undefined behaviour.
-TEST(JniGuard, ConvertsANonStdExceptionInsteadOfLettingItEscape) {
-    JNIEnv_ fake_env;
-    JNINativeInterface_ iface;
-    JNIEnv *env = make_guard_env(fake_env, iface);
-
+TEST_F(JniGuard, ConvertsANonStdExceptionInsteadOfLettingItEscape) {
     const jint result = jni_guard_impl(env, fake_exception_class(), [&]() -> jint { throw 17; });
 
     EXPECT_EQ(result, 0);
@@ -813,11 +805,7 @@ TEST(JniGuard, ConvertsANonStdExceptionInsteadOfLettingItEscape) {
     EXPECT_EQ(g_guard_probe.message, "unknown C++ exception crossed the JNI boundary");
 }
 
-TEST(JniGuard, PointerReturningEntryPointsYieldNullptrOnThrow) {
-    JNIEnv_ fake_env;
-    JNINativeInterface_ iface;
-    JNIEnv *env = make_guard_env(fake_env, iface);
-
+TEST_F(JniGuard, PointerReturningEntryPointsYieldNullptrOnThrow) {
     const jstring result =
         jni_guard_impl(env, fake_exception_class(), [&]() -> jstring { throw std::runtime_error("boom"); });
 
@@ -825,11 +813,7 @@ TEST(JniGuard, PointerReturningEntryPointsYieldNullptrOnThrow) {
     EXPECT_TRUE(g_guard_probe.threw);
 }
 
-TEST(JniGuard, VoidEntryPointsStillReportTheException) {
-    JNIEnv_ fake_env;
-    JNINativeInterface_ iface;
-    JNIEnv *env = make_guard_env(fake_env, iface);
-
+TEST_F(JniGuard, VoidEntryPointsStillReportTheException) {
     jni_guard_impl(env, fake_exception_class(), [&]() -> void { throw std::runtime_error("boom"); });
 
     EXPECT_TRUE(g_guard_probe.threw);
@@ -838,10 +822,7 @@ TEST(JniGuard, VoidEntryPointsStillReportTheException) {
 
 // The JNI spec forbids most calls while a Java exception is pending, and the pending one is the
 // more precise error — so the guard must leave it alone rather than overwrite it.
-TEST(JniGuard, DoesNotThrowOverAnAlreadyPendingJavaException) {
-    JNIEnv_ fake_env;
-    JNINativeInterface_ iface;
-    JNIEnv *env = make_guard_env(fake_env, iface);
+TEST_F(JniGuard, DoesNotThrowOverAnAlreadyPendingJavaException) {
     g_guard_probe.exception_pending = true;
 
     const jint result =
@@ -853,11 +834,7 @@ TEST(JniGuard, DoesNotThrowOverAnAlreadyPendingJavaException) {
 
 // JNI_OnLoad has not cached the exception class yet and JNI_OnUnload has already released it;
 // a null class must never reach ThrowNew.
-TEST(JniGuard, DoesNotThrowWithoutAnExceptionClass) {
-    JNIEnv_ fake_env;
-    JNINativeInterface_ iface;
-    JNIEnv *env = make_guard_env(fake_env, iface);
-
+TEST_F(JniGuard, DoesNotThrowWithoutAnExceptionClass) {
     const jint result = jni_guard_impl(env, nullptr, [&]() -> jint { throw std::runtime_error("boom"); });
 
     EXPECT_EQ(result, 0);
@@ -957,13 +934,11 @@ JNIEnv *make_utf8_env(JNIEnv_ &fake_env, JNINativeInterface_ &iface) {
 
 const char *const kEmojiMessage = "model not found: /models/\xF0\x9F\x98\x80.gguf"; // U+1F600
 
+using JniUtf8 = MockEnvTest<make_utf8_env>;
+
 } // namespace
 
-TEST(JniUtf8, AnAsciiMessageIsThrownWithThrowNew) {
-    JNIEnv_ fake_env;
-    JNINativeInterface_ iface;
-    JNIEnv *env = make_utf8_env(fake_env, iface);
-
+TEST_F(JniUtf8, AnAsciiMessageIsThrownWithThrowNew) {
     throw_utf8_impl(env, kExceptionClass, "plain text");
 
     EXPECT_EQ(g_utf8.throw_new_calls, 1);
@@ -972,11 +947,7 @@ TEST(JniUtf8, AnAsciiMessageIsThrownWithThrowNew) {
 }
 
 // The defect: the 4-byte sequence reached ThrowNew, which reads it as Modified UTF-8.
-TEST(JniUtf8, AFourByteCharacterReachesTheExceptionAsStandardUtf8Bytes) {
-    JNIEnv_ fake_env;
-    JNINativeInterface_ iface;
-    JNIEnv *env = make_utf8_env(fake_env, iface);
-
+TEST_F(JniUtf8, AFourByteCharacterReachesTheExceptionAsStandardUtf8Bytes) {
     throw_utf8_impl(env, kExceptionClass, kEmojiMessage);
 
     EXPECT_EQ(g_utf8.throw_new_calls, 0) << "ThrowNew got: " << g_utf8.throw_new_message;
@@ -989,10 +960,7 @@ TEST(JniUtf8, AFourByteCharacterReachesTheExceptionAsStandardUtf8Bytes) {
 
 // A pending Java exception is the more precise error, and the JNI spec forbids most calls while one
 // is pending: neither path may replace it, nor call FindClass/NewObject over it.
-TEST(JniUtf8, APendingExceptionIsLeftInPlaceOnBothPaths) {
-    JNIEnv_ fake_env;
-    JNINativeInterface_ iface;
-    JNIEnv *env = make_utf8_env(fake_env, iface);
+TEST_F(JniUtf8, APendingExceptionIsLeftInPlaceOnBothPaths) {
     g_utf8.exception_pending = true;
 
     throw_utf8_impl(env, kExceptionClass, "plain text");
@@ -1006,11 +974,7 @@ TEST(JniUtf8, APendingExceptionIsLeftInPlaceOnBothPaths) {
 }
 
 // An invalid sequence is not ours to repair either: Java's decoder replaces it with U+FFFD.
-TEST(JniUtf8, AnInvalidByteSequenceIsLeftToJavasDecoder) {
-    JNIEnv_ fake_env;
-    JNINativeInterface_ iface;
-    JNIEnv *env = make_utf8_env(fake_env, iface);
-
+TEST_F(JniUtf8, AnInvalidByteSequenceIsLeftToJavasDecoder) {
     throw_utf8_impl(env, kExceptionClass, "bad \xC3 byte");
 
     EXPECT_EQ(g_utf8.throw_new_calls, 0);
@@ -1018,32 +982,20 @@ TEST(JniUtf8, AnInvalidByteSequenceIsLeftToJavasDecoder) {
     EXPECT_EQ(g_utf8.thrown, kException);
 }
 
-TEST(JniUtf8, NewStringKeepsAsciiOnNewStringUtf) {
-    JNIEnv_ fake_env;
-    JNINativeInterface_ iface;
-    JNIEnv *env = make_utf8_env(fake_env, iface);
-
+TEST_F(JniUtf8, NewStringKeepsAsciiOnNewStringUtf) {
     EXPECT_EQ(new_string_utf8_impl(env, "done"), kDecoded);
     EXPECT_EQ(g_utf8.new_string_utf_value, "done");
     EXPECT_TRUE(g_utf8.bytes.empty());
 }
 
-TEST(JniUtf8, NewStringBuildsAFourByteCharacterFromBytes) {
-    JNIEnv_ fake_env;
-    JNINativeInterface_ iface;
-    JNIEnv *env = make_utf8_env(fake_env, iface);
-
+TEST_F(JniUtf8, NewStringBuildsAFourByteCharacterFromBytes) {
     EXPECT_EQ(new_string_utf8_impl(env, kEmojiMessage), kDecoded);
     EXPECT_EQ(g_utf8.bytes, kEmojiMessage);
     EXPECT_EQ(g_utf8.new_string_utf_value, "UTF-8") << "only the charset name may go through NewStringUTF";
 }
 
 // The JNI exception boundary carries the same messages.
-TEST(JniUtf8, TheGuardReportsAFourByteCharacterAsStandardUtf8) {
-    JNIEnv_ fake_env;
-    JNINativeInterface_ iface;
-    JNIEnv *env = make_utf8_env(fake_env, iface);
-
+TEST_F(JniUtf8, TheGuardReportsAFourByteCharacterAsStandardUtf8) {
     jni_guard_impl(env, kExceptionClass, [&]() -> void { throw std::runtime_error(kEmojiMessage); });
 
     EXPECT_EQ(g_utf8.throw_new_calls, 0);

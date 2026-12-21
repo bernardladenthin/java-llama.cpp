@@ -21,7 +21,11 @@
 #include <cstdint>
 #include <vector>
 
+#include "llama_direct_support.hpp"
+
 namespace {
+
+using namespace jllama_test;
 
 constexpr int64_t NE[4] = {3, 2, 2, 1};
 constexpr int LP[4] = {5, 3, 3, 0};
@@ -36,8 +40,8 @@ float value(int64_t x, int64_t y, int64_t z, int64_t w) {
 TEST(PadCircular, APaddingWiderThanItsDimensionWrapsAroundTheTorus) {
     for (const int threads : {1, 3}) {
         SCOPED_TRACE(threads);
-        ggml_init_params ip = {1024u * 1024, nullptr, false};
-        ggml_context *ctx = ggml_init(ip);
+        const ggml_context_ptr owner = cpu_context(1024u * 1024);
+        ggml_context *ctx = owner.get();
         ggml_tensor *a = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, NE[0], NE[1], NE[2], NE[3]);
         for (int64_t w = 0; w < NE[3]; ++w) {
             for (int64_t z = 0; z < NE[2]; ++z) {
@@ -50,9 +54,7 @@ TEST(PadCircular, APaddingWiderThanItsDimensionWrapsAroundTheTorus) {
             }
         }
         ggml_tensor *out = ggml_pad_ext_circular(ctx, a, LP[0], RP[0], LP[1], RP[1], LP[2], RP[2], LP[3], RP[3]);
-        ggml_cgraph *gf = ggml_new_graph(ctx);
-        ggml_build_forward_expand(gf, out);
-        ASSERT_EQ(ggml_graph_compute_with_ctx(ctx, gf, threads), GGML_STATUS_SUCCESS);
+        ASSERT_EQ(compute_on_cpu(ctx, out, threads), GGML_STATUS_SUCCESS);
         for (int d = 0; d < 4; ++d) {
             ASSERT_EQ(out->ne[d], NE[d] + LP[d] + RP[d]) << d;
         }
@@ -75,7 +77,6 @@ TEST(PadCircular, APaddingWiderThanItsDimensionWrapsAroundTheTorus) {
             }
         }
         EXPECT_EQ(wrong, 0u);
-        ggml_free(ctx);
     }
 }
 

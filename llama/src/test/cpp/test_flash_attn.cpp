@@ -25,7 +25,11 @@
 #include <string>
 #include <vector>
 
+#include "llama_direct_support.hpp"
+
 namespace {
+
+using namespace jllama_test;
 
 struct fa_case {
     int64_t n_q;
@@ -33,8 +37,12 @@ struct fa_case {
     int n_threads;
 };
 
+std::string label(const fa_case &c) {
+    return "q" + std::to_string(c.n_q) + "_kv" + std::to_string(c.n_kv) + "_t" + std::to_string(c.n_threads);
+}
+
 // googletest prints a parameter without a printer as its bytes, the struct's padding included
-void PrintTo(const fa_case &c, std::ostream *os) { *os << "q" << c.n_q << " kv" << c.n_kv << " t" << c.n_threads; }
+void PrintTo(const fa_case &c, std::ostream *os) { *os << label(c); }
 
 class FlashAttnAccumulation : public ::testing::TestWithParam<fa_case> {};
 
@@ -44,8 +52,8 @@ TEST_P(FlashAttnAccumulation, ASumOfValuesBeyondF16IsAveragedRight) {
     const int64_t n_kv = c.n_kv;
     const int64_t n_head = 2;
     const float value = 40000.0f;
-    ggml_init_params ip = {32u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
+    const ggml_context_ptr owner = cpu_context(32u * 1024 * 1024);
+    ggml_context *ctx = owner.get();
     ASSERT_NE(ctx, nullptr);
     ggml_tensor *q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, c.n_q, n_head);
     ggml_tensor *k = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, n_kv, n_head);
@@ -61,9 +69,7 @@ TEST_P(FlashAttnAccumulation, ASumOfValuesBeyondF16IsAveragedRight) {
         vd[i] = ggml_fp32_to_fp16(value);
     }
     ggml_tensor *out = ggml_flash_attn_ext(ctx, q, k, v, nullptr, 1.0f / std::sqrt(static_cast<float>(D)), 0.0f, 0.0f);
-    ggml_cgraph *gf = ggml_new_graph(ctx);
-    ggml_build_forward_expand(gf, out);
-    ASSERT_EQ(ggml_graph_compute_with_ctx(ctx, gf, c.n_threads), GGML_STATUS_SUCCESS);
+    ASSERT_EQ(compute_on_cpu(ctx, out, c.n_threads), GGML_STATUS_SUCCESS);
     ASSERT_EQ(out->type, GGML_TYPE_F32);
     const auto *od = static_cast<const float *>(out->data);
     int wrong = 0;
@@ -75,16 +81,12 @@ TEST_P(FlashAttnAccumulation, ASumOfValuesBeyondF16IsAveragedRight) {
         }
     }
     EXPECT_EQ(wrong, 0) << "of " << ggml_nelements(out);
-    ggml_free(ctx);
 }
 
 INSTANTIATE_TEST_SUITE_P(Rows, FlashAttnAccumulation,
                          ::testing::Values(fa_case{1, 16, 1}, fa_case{1, 16, 4}, fa_case{1, 512, 1}, fa_case{1, 512, 4},
                                            fa_case{64, 16, 1}, fa_case{64, 16, 4}),
-                         [](const ::testing::TestParamInfo<fa_case> &info) {
-                             return "q" + std::to_string(info.param.n_q) + "_kv" + std::to_string(info.param.n_kv) +
-                                    "_t" + std::to_string(info.param.n_threads);
-                         });
+                         [](const ::testing::TestParamInfo<fa_case> &info) { return label(info.param); });
 
 // b13355 (upstream #33664): from 64 query rows the tiled kernel takes quantized and asymmetric K/V too, converting
 // each K and V row to F32 (until b13354 they took the kernel that walks the keys one at a time and quantizes the query
@@ -98,9 +100,11 @@ struct fa_quant_case {
     int n_threads;
 };
 
-void PrintTo(const fa_quant_case &c, std::ostream *os) {
-    *os << ggml_type_name(c.k_type) << "_" << ggml_type_name(c.v_type) << "_t" << c.n_threads;
+std::string label(const fa_quant_case &c) {
+    return std::string(ggml_type_name(c.k_type)) + "_" + ggml_type_name(c.v_type) + "_t" + std::to_string(c.n_threads);
 }
+
+void PrintTo(const fa_quant_case &c, std::ostream *os) { *os << label(c); }
 
 class FlashAttnQuantizedKv : public ::testing::TestWithParam<fa_quant_case> {};
 
@@ -110,8 +114,8 @@ TEST_P(FlashAttnQuantizedKv, TheTiledKernelComputesTheAttentionOverTheDequantize
     const int64_t n_q = 64;
     const int64_t n_kv = 80;
     const int64_t n_head = 2;
-    ggml_init_params ip = {64u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
+    const ggml_context_ptr owner = cpu_context(64u * 1024 * 1024);
+    ggml_context *ctx = owner.get();
     ASSERT_NE(ctx, nullptr);
     ggml_tensor *q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, n_q, n_head);
     ggml_tensor *k = ggml_new_tensor_3d(ctx, c.k_type, D, n_kv, n_head);
@@ -149,9 +153,7 @@ TEST_P(FlashAttnQuantizedKv, TheTiledKernelComputesTheAttentionOverTheDequantize
     }
     const float scale = 1.0f / std::sqrt(static_cast<float>(D));
     ggml_tensor *out = ggml_flash_attn_ext(ctx, q, k, v, mask, scale, 0.0f, 0.0f);
-    ggml_cgraph *gf = ggml_new_graph(ctx);
-    ggml_build_forward_expand(gf, out);
-    ASSERT_EQ(ggml_graph_compute_with_ctx(ctx, gf, c.n_threads), GGML_STATUS_SUCCESS);
+    ASSERT_EQ(compute_on_cpu(ctx, out, c.n_threads), GGML_STATUS_SUCCESS);
     // the output is permuted: [D, n_head, n_q]
     const auto *od = static_cast<const float *>(out->data);
     double worst = 0.0;
@@ -184,7 +186,6 @@ TEST_P(FlashAttnQuantizedKv, TheTiledKernelComputesTheAttentionOverTheDequantize
         }
     }
     EXPECT_LT(worst, 1e-5) << "the largest difference to the double-precision attention";
-    ggml_free(ctx);
 }
 
 INSTANTIATE_TEST_SUITE_P(Types, FlashAttnQuantizedKv,
@@ -194,9 +195,6 @@ INSTANTIATE_TEST_SUITE_P(Types, FlashAttnQuantizedKv,
                                            fa_quant_case{GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, 4},
                                            fa_quant_case{GGML_TYPE_F16, GGML_TYPE_Q8_0, 1},
                                            fa_quant_case{GGML_TYPE_Q8_0, GGML_TYPE_F16, 1}),
-                         [](const ::testing::TestParamInfo<fa_quant_case> &info) {
-                             return std::string(ggml_type_name(info.param.k_type)) + "_" +
-                                    ggml_type_name(info.param.v_type) + "_t" + std::to_string(info.param.n_threads);
-                         });
+                         [](const ::testing::TestParamInfo<fa_quant_case> &info) { return label(info.param); });
 
 } // namespace

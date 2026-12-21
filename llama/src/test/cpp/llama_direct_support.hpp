@@ -4,11 +4,14 @@
 
 // Helpers of the tests that drive llama.h directly, without the C API: a model loaded quietly on the CPU alone, the
 // parameters of a CPU context, the decode of one or several sequences with the logits of their outputs, the
-// comparison of logits, a deterministic token list, and the double-precision primitives the reference
-// implementations (test_kolibri1.cpp, test_deepseek2.cpp) are written with.
+// comparison of logits, a deterministic token list, the double-precision primitives the reference implementations
+// (test_kolibri1.cpp, test_deepseek2.cpp) are written with, and the contexts, inputs and compute of the tests that
+// run one ggml op on the CPU.
 
 #pragma once
 
+#include "ggml-cpp.h"
+#include "ggml-cpu.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -16,7 +19,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -258,6 +263,60 @@ inline std::vector<llama_token> tokens_of(int seed, int n) {
         tokens.push_back(static_cast<llama_token>(33 + (seed * 37 + i * 11) % 90));
     }
     return tokens;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// One ggml op on the CPU.
+// ---------------------------------------------------------------------------------------------------------------
+
+// A context of bytes whose tensors take their memory from it (from mem when given), freed with the pointer.
+inline ggml_context_ptr cpu_context(size_t bytes, void *mem = nullptr) {
+    ggml_init_params ip = {bytes, mem, false};
+    return ggml_context_ptr(ggml_init(ip));
+}
+
+// A context over memory filled with NaN: an output element no kernel writes shows as NaN, where the zeroed pages of a
+// fresh context would pass for a zero.
+struct nan_arena_context {
+    std::vector<float> arena;
+    ggml_context_ptr ctx;
+    explicit nan_arena_context(size_t bytes)
+        : arena(bytes / sizeof(float), std::numeric_limits<float>::quiet_NaN()),
+          ctx(cpu_context(arena.size() * sizeof(float), arena.data())) {}
+};
+
+// out computed on the CPU on threads, over a graph of its own in ctx.
+inline ggml_status compute_on_cpu(ggml_context *ctx, ggml_tensor *out, int threads) {
+    ggml_cgraph *gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, out);
+    return ggml_graph_compute_with_ctx(ctx, gf, threads);
+}
+
+// The elements of an F32 tensor.
+inline std::vector<float> f32_values(const ggml_tensor *t) {
+    const auto *data = static_cast<const float *>(t->data);
+    return std::vector<float>(data, data + ggml_nelements(t));
+}
+
+// A tensor of type and shape ne in ctx holding the bytes of data.
+template <class T>
+ggml_tensor *tensor_from(ggml_context *ctx, ggml_type type, std::initializer_list<int64_t> ne,
+                         const std::vector<T> &data) {
+    ggml_tensor *t = ggml_new_tensor(ctx, type, static_cast<int>(ne.size()), ne.begin());
+    std::memcpy(t->data, data.data(), data.size() * sizeof(T));
+    return t;
+}
+
+// The I32 routing tensor of MUL_MAT_ID: ids[token][slot] -> expert, n_used slots per token.
+inline ggml_tensor *routing_tensor(ggml_context *ctx, const std::vector<std::vector<int32_t>> &ids, int64_t n_used) {
+    const auto n_tokens = static_cast<int64_t>(ids.size());
+    ggml_tensor *t = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
+    for (int64_t token = 0; token < n_tokens; ++token) {
+        for (int64_t slot = 0; slot < n_used; ++slot) {
+            static_cast<int32_t *>(t->data)[token * n_used + slot] = ids[token][slot];
+        }
+    }
+    return t;
 }
 
 // ---------------------------------------------------------------------------------------------------------------

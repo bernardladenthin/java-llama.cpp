@@ -19,12 +19,16 @@
 #include <cstdint>
 #include <vector>
 
+#include "llama_direct_support.hpp"
+
 namespace {
+
+using namespace jllama_test;
 
 TEST(CrossEntropyLoss, APermutedViewOfTheLogitsIsReadRowByRow) {
     const int64_t nc = 5;
-    ggml_init_params ip = {1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
+    const ggml_context_ptr owner = cpu_context(1024 * 1024);
+    ggml_context *ctx = owner.get();
     ASSERT_NE(ctx, nullptr);
     ggml_tensor *base = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, nc, 2, 3);
     ggml_tensor *labels = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, nc, 3, 2);
@@ -49,9 +53,7 @@ TEST(CrossEntropyLoss, APermutedViewOfTheLogitsIsReadRowByRow) {
     ASSERT_EQ(logits->ne[1], 3);
     ASSERT_EQ(logits->ne[2], 2);
     ggml_tensor *loss = ggml_cross_entropy_loss(ctx, logits, labels);
-    ggml_cgraph *gf = ggml_new_graph(ctx);
-    ggml_build_forward_expand(gf, loss);
-    ASSERT_EQ(ggml_graph_compute_with_ctx(ctx, gf, 1), GGML_STATUS_SUCCESS);
+    ASSERT_EQ(compute_on_cpu(ctx, loss, 1), GGML_STATUS_SUCCESS);
 
     double expected = 0.0;
     for (int64_t i2 = 0; i2 < 2; ++i2) {
@@ -73,7 +75,6 @@ TEST(CrossEntropyLoss, APermutedViewOfTheLogitsIsReadRowByRow) {
     }
     expected /= 6.0;
     EXPECT_NEAR(static_cast<const float *>(loss->data)[0], expected, 1e-4);
-    ggml_free(ctx);
 }
 
 } // namespace

@@ -24,7 +24,11 @@
 #include <string>
 #include <vector>
 
+#include "llama_direct_support.hpp"
+
 namespace {
+
+using namespace jllama_test;
 
 struct conv_case {
     ggml_type kernel_type;
@@ -61,8 +65,8 @@ struct conv_result {
 };
 
 conv_result compute(const conv_case &c) {
-    ggml_init_params ip = {4u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
+    const ggml_context_ptr owner = cpu_context(4u * 1024 * 1024);
+    ggml_context *ctx = owner.get();
     // with the channels innermost the kernel is too, as the CPU's CWHN kernel requires: stored as C, 1, KW, KH and
     // viewed as KW, KH, 1, C (upstream's test-backend-ops lays it out the same way)
     ggml_tensor *kernel = c.channels_innermost
@@ -97,12 +101,9 @@ conv_result compute(const conv_case &c) {
     conv_result r;
     r.supported = ggml_backend_dev_supports_op(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), out);
     if (!r.supported) {
-        ggml_free(ctx);
         return r; // the compute would assert
     }
-    ggml_cgraph *gf = ggml_new_graph(ctx);
-    ggml_build_forward_expand(gf, out);
-    EXPECT_EQ(ggml_graph_compute_with_ctx(ctx, gf, THREADS), GGML_STATUS_SUCCESS);
+    EXPECT_EQ(compute_on_cpu(ctx, out, THREADS), GGML_STATUS_SUCCESS);
     for (int64_t n = 0; n < out->ne[3]; ++n) {
         for (int64_t ch = 0; ch < out->ne[2]; ++ch) {
             for (int64_t y = 0; y < out->ne[1]; ++y) {
@@ -113,7 +114,6 @@ conv_result compute(const conv_case &c) {
             }
         }
     }
-    ggml_free(ctx);
     return r;
 }
 

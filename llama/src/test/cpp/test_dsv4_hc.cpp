@@ -26,7 +26,11 @@
 #include <string>
 #include <vector>
 
+#include "llama_direct_support.hpp"
+
 namespace {
+
+using namespace jllama_test;
 
 enum class hc_op { pre, pre_gated, post, post_identity };
 
@@ -59,8 +63,8 @@ ggml_tensor *tensor(ggml_context *ctx, ggml_type type, const std::vector<int64_t
 
 // the op over inputs of one type, computed on the CPU; the result as floats and its type
 std::vector<float> compute(const hc_case &c, ggml_type type, ggml_type *result_type) {
-    ggml_init_params ip = {16u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
+    const ggml_context_ptr owner = cpu_context(16u * 1024 * 1024);
+    ggml_context *ctx = owner.get();
     ggml_tensor *out = nullptr;
     switch (c.op) {
     case hc_op::pre:
@@ -81,16 +85,13 @@ std::vector<float> compute(const hc_case &c, ggml_type type, ggml_type *result_t
                                 nullptr);
         break;
     }
-    ggml_cgraph *gf = ggml_new_graph(ctx);
-    ggml_build_forward_expand(gf, out);
-    EXPECT_EQ(ggml_graph_compute_with_ctx(ctx, gf, c.threads), GGML_STATUS_SUCCESS);
+    EXPECT_EQ(compute_on_cpu(ctx, out, c.threads), GGML_STATUS_SUCCESS);
     *result_type = out->type;
     std::vector<float> values(static_cast<size_t>(ggml_nelements(out)));
     for (int64_t i = 0; i < ggml_nelements(out); ++i) {
         values[i] = out->type == GGML_TYPE_F32 ? static_cast<const float *>(out->data)[i]
                                                : ggml_bf16_to_fp32(static_cast<const ggml_bf16_t *>(out->data)[i]);
     }
-    ggml_free(ctx);
     return values;
 }
 

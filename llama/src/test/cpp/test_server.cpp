@@ -42,6 +42,28 @@
 #include <time.h> // clock_gettime(CLOCK_THREAD_CPUTIME_ID), the thread's CPU time of the timing tests
 #endif
 
+namespace {
+
+// A completion's final result as the builders below start it: the model and the completion id.
+server_task_result_cmpl_final final_result(const std::string &model, const std::string &id) {
+    server_task_result_cmpl_final f;
+    f.oaicompat_model = model;
+    f.oaicompat_cmpl_id = id;
+    return f;
+}
+
+// A completion's updated partial result of the response type rt, of model and completion id.
+server_task_result_cmpl_partial partial_result(task_response_type rt, const std::string &model, const std::string &id) {
+    server_task_result_cmpl_partial p;
+    p.is_updated = true;
+    p.res_type = rt;
+    p.oaicompat_model = model;
+    p.oaicompat_cmpl_id = id;
+    return p;
+}
+
+} // namespace
+
 // ============================================================
 // server_slot_stats::to_json
 //   b10408 (upstream #26920) replaced result_timings — which carried
@@ -1377,10 +1399,8 @@ TEST(ServerTaskResultCmplFinal, UsageJsonOaicompat_TotalTokensIsSumOfBoth) {
 
 namespace {
 server_task_result_cmpl_final make_oai_final(const std::string &content = "hello") {
-    server_task_result_cmpl_final f;
+    server_task_result_cmpl_final f = final_result("test-model", "cmpl-test");
     f.content = common_chat_input(content);
-    f.oaicompat_model = "test-model";
-    f.oaicompat_cmpl_id = "cmpl-test";
     f.n_decoded = 3;
     f.n_prompt_tokens = 5;
     return f;
@@ -1659,12 +1679,8 @@ TEST(CmplFinalAnthropic, Timings_PresentWhenStatsSet) {
 
 namespace {
 server_task_result_cmpl_partial make_partial(const std::string &content = "tok") {
-    server_task_result_cmpl_partial p;
-    p.is_updated = true;
-    p.res_type = TASK_RESPONSE_TYPE_OAI_CMPL;
+    server_task_result_cmpl_partial p = partial_result(TASK_RESPONSE_TYPE_OAI_CMPL, "test-model", "cmpl-part");
     p.content = common_chat_input(content);
-    p.oaicompat_model = "test-model";
-    p.oaicompat_cmpl_id = "cmpl-part";
     return p;
 }
 } // namespace
@@ -1778,13 +1794,11 @@ TEST(CmplPartialToJsonDispatch, ResTypeAnthropic_RoutesToAnthropicStream) {
 namespace {
 // Minimal final result ready for to_json(); no vocab-dependent fields.
 server_task_result_cmpl_final make_dispatched_final(task_response_type rt, bool stream = false) {
-    server_task_result_cmpl_final f;
+    server_task_result_cmpl_final f = final_result("m", "id");
     f.is_updated = true;
     f.res_type = rt;
     f.stream = stream;
     f.content = common_chat_input("hi");
-    f.oaicompat_model = "m";
-    f.oaicompat_cmpl_id = "id";
     return f;
 }
 } // namespace
@@ -1886,9 +1900,7 @@ TEST(CmplFinalVerboseFlag, Oaicompat_TimingsPresentWhenStatsSet) {
 
 namespace {
 server_task_result_cmpl_final make_stream_final(bool include_usage = false) {
-    server_task_result_cmpl_final f;
-    f.oaicompat_model = "m";
-    f.oaicompat_cmpl_id = "id";
+    server_task_result_cmpl_final f = final_result("m", "id");
     f.stop = STOP_TYPE_EOS;
     f.include_usage = include_usage;
     // No oaicompat_msg_diffs → just the single terminal chunk
@@ -2259,12 +2271,8 @@ TEST(CmplFinalResponseFields, ContentValue_PreservedThroughProjection) {
 
 namespace {
 server_task_result_cmpl_partial make_chat_partial(int n_decoded = 1) {
-    server_task_result_cmpl_partial p;
-    p.is_updated = true;
-    p.res_type = TASK_RESPONSE_TYPE_OAI_CHAT;
+    server_task_result_cmpl_partial p = partial_result(TASK_RESPONSE_TYPE_OAI_CHAT, "m", "id");
     p.n_decoded = n_decoded;
-    p.oaicompat_model = "m";
-    p.oaicompat_cmpl_id = "id";
     return p;
 }
 } // namespace
@@ -2322,10 +2330,8 @@ TEST(CmplPartialOaicompatChat, AllChunks_FinishReasonIsNull) {
 
 namespace {
 server_task_result_cmpl_final make_anthropic_stream_final(stop_type st = STOP_TYPE_EOS) {
-    server_task_result_cmpl_final f;
+    server_task_result_cmpl_final f = final_result("m", "id");
     f.stop = st;
-    f.oaicompat_model = "m";
-    f.oaicompat_cmpl_id = "id";
     return f;
 }
 } // namespace
@@ -2434,13 +2440,9 @@ TEST(CmplFinalAnthropicStream, MessageDelta_NoTimingsWithoutStats) {
 
 namespace {
 server_task_result_cmpl_partial make_anthropic_partial(int n_decoded = 1) {
-    server_task_result_cmpl_partial p;
-    p.is_updated = true;
-    p.res_type = TASK_RESPONSE_TYPE_ANTHROPIC;
+    server_task_result_cmpl_partial p = partial_result(TASK_RESPONSE_TYPE_ANTHROPIC, "test-model", "msg-id");
     p.n_decoded = n_decoded;
     p.n_prompt_tokens = 10;
-    p.oaicompat_model = "test-model";
-    p.oaicompat_cmpl_id = "msg-id";
     return p;
 }
 } // namespace

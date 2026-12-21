@@ -44,12 +44,8 @@ struct Tuning {
     float similarity = -1.0f;
 };
 
-// The threads of the context and the scheduler's similarity, read while the call that woke the
-// server still holds it awake -- as every C API call does -- so the context cannot sleep under it.
-Tuning tuning_after_a_wake(jllama_model *model) {
-    auto *jctx = reinterpret_cast<jllama_context *>(model);
-    jllama_context_guard guard{acquire_jllama_context(jctx)};
-    jllama::engine::wake_server(jctx);
+// The threads of the context and the scheduler's similarity as they are now.
+Tuning read_tuning(jllama_context *jctx) {
     Tuning t;
     llama_context *lctx = jctx->server.get_llama_context();
     if (lctx != nullptr) {
@@ -60,6 +56,15 @@ Tuning tuning_after_a_wake(jllama_model *model) {
     return t;
 }
 
+// The tuning read while the call that woke the server still holds it awake -- as every C API call does -- so
+// the context cannot sleep under it.
+Tuning tuning_after_a_wake(jllama_model *model) {
+    auto *jctx = reinterpret_cast<jllama_context *>(model);
+    jllama_context_guard guard{acquire_jllama_context(jctx)};
+    jllama::engine::wake_server(jctx);
+    return read_tuning(jctx);
+}
+
 // The same, for a wake that does not go through the engine: an HTTP route of an attached server
 // wakes the queue itself (server_routes waits in wait_until_no_sleep()), and the engine applied
 // configure()'s values only in wake_server(), i.e. at the next engine call (TODO P5).
@@ -68,13 +73,7 @@ Tuning tuning_after_a_wake_of_the_queue(jllama_model *model) {
     jllama_context_guard guard{acquire_jllama_context(jctx)};
     server_response_reader rd = jctx->server.get_response_reader();
     rd.queue_tasks.wait_until_no_sleep();
-    Tuning t;
-    llama_context *lctx = jctx->server.get_llama_context();
-    if (lctx != nullptr) {
-        t.threads = llama_n_threads(lctx);
-        t.threads_batch = llama_n_threads_batch(lctx);
-    }
-    t.similarity = jctx->server.get_slot_prompt_similarity();
+    const Tuning t = read_tuning(jctx);
     rd.queue_tasks.release_inflight();
     return t;
 }
