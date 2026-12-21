@@ -2237,6 +2237,96 @@ TEST(Qwen4ToolCalls, TheThoughtOpensAndClosesWithoutANewline) {
 }
 
 // ============================================================
+// Muse Glimmer and Muse Spark: one token-aware parser (b13580, #35283)
+//
+//   An assistant turn is a list of messages "<|start|>assistant to=RECIPIENT<|message|>...<|eom|>", the
+//   recipient self (reasoning), commentary (a preamble for the user), user (the answer) or a tool. Until
+//   b13579 Glimmer and Spark had a parser each: neither declared the thinking tags (so no reasoning budget
+//   applied), Glimmer refused a commentary message, a required call followed any number of reasoning
+//   messages, and Spark's grammar was lazy and took any recipient as the call's header. One parser
+//   (common/parsers/muse.cpp) reads all three of upstream's templates now, Glimmer 1.5 (new) included. The
+//   templates are upstream's, read from the fetched llama.cpp tree.
+// ============================================================
+
+namespace {
+
+const std::string MUSE_CALL = "<atem:function_calls>\n"
+                              "<atem:invoke name=\"special_function\">\n"
+                              "<atem:parameter name=\"arg1\">1</atem:parameter>\n"
+                              "</atem:invoke>\n"
+                              "</atem:function_calls>";
+
+common_chat_params muse_params(const std::string &file, common_chat_tool_choice choice, bool with_tool) {
+    const std::string tmpl = jllama_test::upstream_template(file);
+    EXPECT_FALSE(tmpl.empty()) << file << " is not in the fetched llama.cpp tree";
+    std::vector<common_chat_tool> tools;
+    if (with_tool) {
+        tools.push_back(tool_with_one_argument("special_function", "arg1", "integer"));
+    }
+    common_chat_templates_inputs inputs = one_user_message(tools, choice);
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+    return apply_inputs(tmpl, "", inputs);
+}
+
+} // namespace
+
+TEST(MuseToolCalls, GlimmerAndSparkShareOneParserWithTheThinkingTags) {
+    for (const std::string file : {"muse-glimmer.jinja", "muse-glimmer-1.5.jinja", "muse-spark.jinja"}) {
+        SCOPED_TRACE(file);
+        const common_chat_params params = muse_params(file, COMMON_CHAT_TOOL_CHOICE_AUTO, false);
+        EXPECT_EQ(params.generation_prompt, "<|start|>assistant");
+        EXPECT_EQ(params.thinking_start_tag, "<|start|>assistant to=self<|message|>");
+        EXPECT_EQ(params.thinking_end_tags, (std::vector<std::string>{"<|eom|>"}));
+        const common_chat_msg msg =
+            parse_answer(params, " to=self<|message|>I'm\nthinking<|eom|><|start|>assistant to=user<|message|>Done!");
+        EXPECT_EQ(msg.reasoning_content, "I'm\nthinking");
+        EXPECT_EQ(msg.content, "Done!");
+    }
+}
+
+TEST(MuseToolCalls, AGlimmerAnswerMayCarryACommentaryPreamble) {
+    const common_chat_msg text =
+        parse_answer(muse_params("muse-glimmer.jinja", COMMON_CHAT_TOOL_CHOICE_AUTO, false),
+                     " to=self<|message|>I'm\nthinking<|eom|><|start|>assistant to=commentary<|message|>Let me look "
+                     "that up.<|eom|><|start|>assistant to=user<|message|>Done!");
+    EXPECT_EQ(text.reasoning_content, "I'm\nthinking");
+    EXPECT_EQ(text.content, "Let me look that up.Done!");
+
+    const common_chat_msg call =
+        parse_answer(muse_params("muse-glimmer.jinja", COMMON_CHAT_TOOL_CHOICE_AUTO, true),
+                     " to=commentary<|message|>Let me look that up.<|eom|><|start|>assistant to=special_function"
+                     "<|message|>" +
+                         MUSE_CALL);
+    EXPECT_EQ(call.content, "Let me look that up.");
+    ASSERT_EQ(call.tool_calls.size(), 1u) << "content: " << call.content;
+    EXPECT_EQ(call.tool_calls[0].name, "special_function");
+    EXPECT_EQ(json::parse(call.tool_calls[0].arguments), json::parse(R"({"arg1": 1})"));
+}
+
+TEST(MuseToolCalls, ARequiredCallFollowsOneReasoningMessageAtMostAndSparkNamesItsTool) {
+    const common_chat_params required = muse_params("muse-glimmer.jinja", COMMON_CHAT_TOOL_CHOICE_REQUIRED, true);
+    const std::string analysis = " to=self<|message|>I'm\nthinking<|eom|>";
+    const std::string header = "<|start|>assistant to=special_function<|message|>";
+    const common_chat_msg one = parse_answer(required, analysis + header + MUSE_CALL);
+    EXPECT_EQ(one.reasoning_content, "I'm\nthinking");
+    ASSERT_EQ(one.tool_calls.size(), 1u) << "content: " << one.content;
+    EXPECT_EQ(one.tool_calls[0].name, "special_function");
+    EXPECT_THROW(parse_answer(required, analysis + "<|start|>assistant" + analysis + header + MUSE_CALL),
+                 std::runtime_error);
+
+    // Every message starts with its recipient, so Spark's grammar is not lazy: it holds from the first token, and
+    // a header that names another recipient is no call to the tool the markup names.
+    const common_chat_params spark = muse_params("muse-spark.jinja", COMMON_CHAT_TOOL_CHOICE_AUTO, true);
+    EXPECT_FALSE(spark.grammar.empty());
+    EXPECT_FALSE(spark.grammar_lazy);
+    EXPECT_TRUE(spark.grammar_triggers.empty());
+    const common_chat_msg named = parse_answer(spark, " to=special_function<|message|>" + MUSE_CALL);
+    ASSERT_EQ(named.tool_calls.size(), 1u) << "content: " << named.content;
+    EXPECT_EQ(named.tool_calls[0].name, "special_function");
+    EXPECT_THROW(parse_answer(spark, " to=other<|message|>" + MUSE_CALL), std::runtime_error);
+}
+
+// ============================================================
 // K2 Horizon: a tool call that opens before the thought is closed (b12830, #32993)
 //
 //   K2 Horizon thinks in `<ifm|think>` (high), `<ifm|think_fast>` (medium) or `<ifm|think_faster>`

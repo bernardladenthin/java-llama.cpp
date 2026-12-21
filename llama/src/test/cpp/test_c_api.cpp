@@ -2944,6 +2944,58 @@ TEST(CApiReasoningBudget, TheBudgetForcesQwen4sBareCloserRightAfterTheThought) {
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiReasoningBudget, TheBudgetEndsAMuseGlimmerThoughtWithEom) {
+    // b13580 (#35283): the Muse parser declares the thinking tags, "<|start|>assistant to=self<|message|>" and
+    // <|eom|>, so the reasoning budget applies to Muse Glimmer; until b13579 neither Muse parser declared them and
+    // a budget did nothing. The generation prompt is "<|start|>assistant", which names no recipient yet, so the
+    // budget would wait for the model to open the thought; a continued reasoning message opens it in the prompt.
+    // Its tags are control tokens of the vocabulary, as in Muse's own, whose output rows the generator scales to
+    // almost nothing: the forced <|eom|> is the budget's. Upstream's own template, read from the fetched tree.
+    const std::string tmpl = upstream_template("muse-glimmer.jinja");
+    ASSERT_FALSE(tmpl.empty()) << "the Muse Glimmer template is not in the fetched llama.cpp tree";
+    tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-budget-muse";
+    spec.eos = 4;
+    spec.special = {"<|start|>", "<|message|>", "<|eom|>"};
+    spec.n_ctx_train = 2048; // the server caps a slot at the training context
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_with_chat_template(path, tmpl, "2048");
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const auto continued_thought = [](int budget) {
+        json request = without_prompt_cache(budget_request(budget));
+        request["messages"].push_back(json{{"role", "assistant"}, {"content", ""}, {"reasoning_content", "Hm"}});
+        request["continue_final_message"] = "reasoning_content";
+        request["add_generation_prompt"] = false;
+        return request;
+    };
+    Owned prompt;
+    ASSERT_EQ(jllama_apply_template(model, continued_thought(2).dump().c_str(), &prompt.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const std::string opened = "<|start|>assistant to=self<|message|>Hm";
+    const std::string rendered = prompt.str();
+    ASSERT_GE(rendered.size(), opened.size()) << rendered;
+    EXPECT_EQ(rendered.substr(rendered.size() - opened.size()), opened) << rendered;
+
+    Owned completion;
+    // The budget counts the continued thought's two tokens, "H" and "m", and forces <|eom|> next. With a budget of 0
+    // the sampler would force from the start tag on and count "Hm" as forced positions (upstream's
+    // reasoning-budget.cpp, TODO.md).
+    ASSERT_EQ(jllama_completions(model, continued_thought(2).dump().c_str(), &completion.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const std::string content = json::parse(completion.str()).at("content").get<std::string>();
+    EXPECT_EQ(content.rfind("<|eom|>", 0), 0u) << completion.str();
+    // without a budget the random model does not end the thought: the <|eom|> above is the budget's
+    Owned unbounded;
+    ASSERT_EQ(jllama_completions(model, continued_thought(-1).dump().c_str(), &unbounded.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_EQ(json::parse(unbounded.str()).at("content").get<std::string>().find("<|eom|>"), std::string::npos)
+        << unbounded.str();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiReasoningBudget, ARawCompletionWithoutMessagesForcesTheEndTagOfItsOwnTags) {
     // A raw completion names the budget's tags itself. Upstream's completion schema sets the sequence
     // the budget forces only in the handler of reasoning_budget_message, so tags without a message
@@ -24268,6 +24320,15 @@ std::string detokenized(jllama_model *model, const std::vector<int> &ids) {
     return text.s != nullptr ? std::string(text.s, length) : std::string();
 }
 
+// The tokens of `text`, each detokenized on its own: where the pre-tokenizer and the merges split the text.
+std::vector<std::string> token_pieces(jllama_model *model, const std::string &text) {
+    std::vector<std::string> out;
+    for (int id : token_ids(model, text)) {
+        out.push_back(detokenized(model, {id}));
+    }
+    return out;
+}
+
 } // namespace
 
 // jllama_tokenize_request takes the body of upstream's POST /tokenize: content (a string, or an array
@@ -24457,15 +24518,8 @@ TEST(CApiTokenizers, ABilgeVocabularyKeepsATurkishSuffixAfterAnApostropheWhole) 
     jllama_model *llama3 = load_tiny(llama3_path, {});
     ASSERT_NE(llama3, nullptr) << jllama_last_error();
 
-    const auto pieces = [](jllama_model *model, const std::string &text) {
-        std::vector<std::string> out;
-        for (int id : token_ids(model, text)) {
-            out.push_back(detokenized(model, {id}));
-        }
-        return out;
-    };
-    EXPECT_EQ(pieces(bilge, "x'dan"), (std::vector<std::string>{"x", "'dan"}));
-    EXPECT_EQ(pieces(llama3, "x'dan"), (std::vector<std::string>{"x", "'d", "a", "n"}));
+    EXPECT_EQ(token_pieces(bilge, "x'dan"), (std::vector<std::string>{"x", "'dan"}));
+    EXPECT_EQ(token_pieces(llama3, "x'dan"), (std::vector<std::string>{"x", "'d", "a", "n"}));
     EXPECT_EQ(detokenized(bilge, token_ids(bilge, "Ankara'dan geldi")), "Ankara'dan geldi");
     jllama_model_free(bilge);
     jllama_model_free(llama3);
@@ -24487,21 +24541,98 @@ TEST(CApiTokenizers, AGpt4oVocabularySplitsALowercaseLetterFromAnUppercaseOrTitl
     const std::string path = write_tiny_llama_gguf(spec);
     jllama_model *model = load_tiny(path, {});
     ASSERT_NE(model, nullptr) << jllama_last_error();
-    const auto pieces = [model](const char *text) {
-        std::vector<std::string> out;
-        for (int id : token_ids(model, text)) {
-            out.push_back(detokenized(model, {id}));
-        }
-        return out;
-    };
-    EXPECT_EQ(pieces("a\u00c0"), (std::vector<std::string>{"a", "\xc3", "\x80"}));
-    EXPECT_EQ(pieces("a\u01c5"), (std::vector<std::string>{"a", "\xc7", "\x85"}));
-    EXPECT_EQ(pieces("a\u00c0b"), (std::vector<std::string>{"a", "\xc3", "\x80", "b"}));
+    EXPECT_EQ(token_pieces(model, "a\u00c0"), (std::vector<std::string>{"a", "\xc3", "\x80"}));
+    EXPECT_EQ(token_pieces(model, "a\u01c5"), (std::vector<std::string>{"a", "\xc7", "\x85"}));
+    EXPECT_EQ(token_pieces(model, "a\u00c0b"), (std::vector<std::string>{"a", "\xc3", "\x80", "b"}));
     EXPECT_EQ(detokenized(model, token_ids(model, "a\u00c0b a\u01c5")), "a\u00c0b a\u01c5");
     jllama_model_free(model);
     std::error_code ec;
     std::filesystem::remove(path, ec);
 }
+
+namespace {
+
+// A pre-tokenizer (tokenizer.ggml.pre) with merges that span the boundary only one way of splitting keeps inside
+// a pre-token, so the tokens of `text` show where the pre-tokenizer splits it. Merges are in GPT-2's byte-level
+// form ("\u013e" is the byte 0x9C, "\u010d" the carriage return, "\u010a" the line feed).
+struct pre_tokenizer_split {
+    const char *name;
+    const char *pre;
+    std::vector<std::string> merges;
+    std::string text;
+    std::vector<std::string> pieces;
+};
+
+const std::vector<pre_tokenizer_split> PRE_TOKENIZER_SPLITS = {
+    // b13572 (#35303): AFMOE splits a run of numbers first, then the digits from the right, and keeps each
+    // Asian script a pre-token of its own. Before it one character class took Hangul and CJK together ("\uD55C\u4E2D"
+    // one pre-token, the merge of 0x9C 0xE4 applied), "\u00B234" was one pre-token after "12", and Thai ran into
+    // the following Latin letter.
+    {"AfmoeSplitsHangulFromCjk",
+     "afmoe",
+     {"\u013e \u00e4"},
+     "\uD55C\u4E2D",
+     {"\xED", "\x95", "\x9C", "\xE4", "\xB8", "\xAD"}},
+    {"AfmoeSplitsASuperscriptFromTheDigitsAfterIt",
+     "afmoe",
+     {"\u00c2 \u00b2", "\u00c2\u00b2 3"},
+     "12\u00B234567",
+     {"1", "2", "\u00B2", "3", "4", "5", "6", "7"}},
+    {"AfmoeSplitsThaiFromLatin", "afmoe", {"\u0123 A"}, "\u0E01A", {"\xE0", "\xB8", "\x81", "A"}},
+    // Tiny Aya's first regex groups digits by three from the left, as its reference does; the fast splitter it used
+    // until b13571 grouped them from the right, 1|234.
+    {"TinyAyaGroupsDigitsFromTheLeft",
+     "tiny_aya",
+     {"1 2", "12 3", "2 3", "23 4"},
+     "1234abc",
+     {"123", "4", "a", "b", "c"}},
+    // \d is \p{Nd}, so SuperBPE groups Arabic-Indic digits from the right as it does ASCII ones; until b13571 \d was
+    // 0-9 only and the four digits stayed one pre-token, in which the merge of 0xA1 0xD9 applied.
+    {"SuperbpeGroupsArabicIndicDigits",
+     "superbpe",
+     {"\u00a1 \u00d9"},
+     "\u0661\u0662\u0663\u0664",
+     {"\xD9", "\xA1", "\xD9", "\xA2", "\xD9", "\xA3", "\xD9", "\xA4"}},
+    // Laguna keeps a run of line breaks together; until b13571 each \r and \n was a pre-token of its own.
+    {"LagunaKeepsARunOfLineBreaksTogether", "laguna", {"\u010d \u010a"}, "\r\n\r\nx", {"\r\n", "\r\n", "x"}},
+    // b13574 (#35304): DeepSeek LLM splits every digit, as its reference does; until b13573 a run of digits was one
+    // pre-token, so the merges built "123".
+    {"DeepseekLlmSplitsEveryDigit", "deepseek-llm", {"1 2", "12 3"}, "a123", {"a", "1", "2", "3"}},
+    // coverage: the control for the row above, the same merges under llama.cpp's default pre-tokenizer, which keeps
+    // three digits together -- the merges do apply where a pre-token holds them
+    {"DefaultKeepsThreeDigitsTogether", "default", {"1 2", "12 3"}, "a123", {"a", "123"}},
+};
+
+// A failure names the row, not the bytes of the struct.
+void PrintTo(const pre_tokenizer_split &row, std::ostream *os) { *os << row.name; }
+
+class CApiPreTokenizerSplits : public ::testing::TestWithParam<pre_tokenizer_split> {};
+
+} // namespace
+
+TEST_P(CApiPreTokenizerSplits, TheTokensShowWhereThePreTokenizerSplits) {
+    // The pre-tokenizers are byte-order independent (unicode_cpt_flags decodes its bits on big-endian hosts too),
+    // so these rows run unchanged under qemu on s390x.
+    const pre_tokenizer_split &row = GetParam();
+    tiny_model_spec spec;
+    spec.prefix = std::string("jllama-bpe-split-") + row.pre;
+    spec.pre_tokenizer = row.pre;
+    spec.extra_merges = row.merges;
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    EXPECT_EQ(token_pieces(model, row.text), row.pieces);
+    EXPECT_EQ(detokenized(model, token_ids(model, row.text)), row.text);
+    jllama_model_free(model);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+INSTANTIATE_TEST_SUITE_P(PreTokenizers, CApiPreTokenizerSplits, ::testing::ValuesIn(PRE_TOKENIZER_SPLITS),
+                         [](const ::testing::TestParamInfo<pre_tokenizer_split> &info) {
+                             return std::string(info.param.name);
+                         });
 
 TEST(CApiTokenizers, ARaonVocabularyGroupsDigitsFromTheRightAndComposesAccents) {
     // b12406 (#32176): the pre-tokenizer "raon" (Raon-1 mini) splits a number into groups of three from
@@ -24523,15 +24654,8 @@ TEST(CApiTokenizers, ARaonVocabularyGroupsDigitsFromTheRightAndComposesAccents) 
     jllama_model *plain = load_tiny(plain_path, {});
     ASSERT_NE(plain, nullptr) << jllama_last_error();
 
-    const auto pieces = [](jllama_model *model, const std::string &text) {
-        std::vector<std::string> out;
-        for (int id : token_ids(model, text)) {
-            out.push_back(detokenized(model, {id}));
-        }
-        return out;
-    };
-    EXPECT_EQ(pieces(raon, "1234567"), (std::vector<std::string>{"1", "234", "567"}));
-    EXPECT_EQ(pieces(plain, "1234567"), (std::vector<std::string>{"123", "4", "56", "7"}));
+    EXPECT_EQ(token_pieces(raon, "1234567"), (std::vector<std::string>{"1", "234", "567"}));
+    EXPECT_EQ(token_pieces(plain, "1234567"), (std::vector<std::string>{"123", "4", "56", "7"}));
     const std::string composed = "caf\xC3\xA9";    // é, U+00E9
     const std::string decomposed = "cafe\xCC\x81"; // e and U+0301, the combining acute accent
     EXPECT_EQ(token_ids(raon, decomposed), token_ids(raon, composed));

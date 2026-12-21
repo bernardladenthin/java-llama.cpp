@@ -371,6 +371,19 @@ Two checks outside the pipeline were red on this branch, none of them a required
     `--split-mode tensor` (`llm_arch_supports_sm_tensor`) needs a GPU. And with the sliding-window type left unset at
     load the generated model ends the process (SIGSEGV) instead of failing its load: not investigated, since no
     file can unset it (the type is the architecture's).
+  - **Muse on the token path** (b13580, #35283): `MuseToolCalls` runs the parser over the templates alone, where no
+    vocabulary registers `<|start|>`, `<|message|>` and `<|eom|>`, so `p.token()` takes its literal fallback; only
+    `CApiReasoningBudget.TheBudgetEndsAMuseGlimmerThoughtWithEom` has them as control tokens. A real Muse GGUF (GPT-4o
+    byte BPE with the tags special) and Spark's tool grammar over it are not reached.
+  - **A reasoning budget of 0 next to a continued thought forces a cut end tag** (upstream's
+    `common/reasoning-budget.cpp`, measured 2026-12-21 with the generated model and upstream's Muse Glimmer template):
+    the sampler is primed with the generation prompt, reaches `FORCING` at the start tag and counts every token of the
+    continued thought after it as a forced position, so with a two-token thought it forced `eom|>` of a byte-spelled
+    `<|eom|>`, and nothing at all where `<|eom|>` is one control token. A budget of at least the thought's length is
+    unaffected (the test takes 2). Not ours to patch for now; an upstream report once the policy allows.
+  - **`tinylaya-for-testing` is probably a `tiny_aya` vocabulary** (b13572, #35303 changed how Tiny Aya groups
+    digits): `SystemOneIntegrationTest`'s texts carry no digits, so nothing is expected to move; read its first Java
+    run after the bump.
 - **From the b13197-b13549 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **Nemotron 3.5 Decision** (b13205, #33620; `tiny_model_spec::nemotron_decision()` since 2026-12-21): not reached

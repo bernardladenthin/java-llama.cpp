@@ -714,6 +714,17 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   reverted; `CApiQwen3Asr.TheTranscriptionRoutePutsTheContextIntoTheSystemTurnAndTheClipAloneIntoTheUserTurn` takes
   upstream's Qwen3-ASR template and the continued prefix (its own template wrote the prefix into the generation
   prompt, which became part of the transcript).
+  The pre-tokenizers of AFMOE (Arcee's Trinity), Tiny Aya / Cohere2 MoE, SuperBPE and Laguna split as their
+  references (#35303: `\d` is `\p{Nd}`; AFMOE splits a run of numbers first and keeps Hangul, CJK and Thai apart
+  from each other and from Latin, Tiny Aya groups digits from the left, Laguna keeps a run of line breaks together),
+  and DeepSeek LLM's splits every digit (#35304), so a vocabulary of one of them tokenizes such texts into other
+  tokens than before. Muse Glimmer 1.0, Muse Glimmer 1.5 and Muse Spark share one chat parser (#35283): it declares
+  the thinking tags, so a reasoning budget (`reasoning_budget_tokens`, `--reasoning-budget`) applies to them now and
+  forces `<|eom|>`; Glimmer reads a commentary message as content, a required tool call follows at most one
+  reasoning message, and Spark's grammar holds from the first token and takes the tool's name from the message
+  header. Tests: `CApiPreTokenizerSplits` (a row per pre-tokenizer change, and a control row),
+  `MuseToolCalls` and `CApiReasoningBudget.TheBudgetEndsAMuseGlimmerThoughtWithEom`, each red with its change
+  reverted.
 - **llama.cpp b13556** (from b13549, 7 upstream commits; upstream master of 2026-12-20). CUDA (simplified MMVQ
   launches, IQ2_S re-quantized to Q8_0 on load in MMQ), OpenCL (a residual add fused into the following RMS norm,
   Adreno 850 detection, Q4_0 bin-kernel weights restored with a 32-bit transpose) and Hexagon only; nothing changes
