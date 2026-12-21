@@ -3,17 +3,23 @@
 // SPDX-License-Identifier: MIT
 
 // Helpers the tests of the C API share: the string holder, a scope guard, a shared-model suite, the log capture, the
-// argv of a load, whole files, environment variables and a polling wait. Nothing here depends on a JSON library, so a
+// argv of a load, whole files, environment variables, a polling wait, and the speech side: loaded speech pairs, a
+// synthesis, the fields of a WAV and sine tones. Nothing here depends on a JSON library, so a
 // file whose `json` is the server's (test_engine_tuning.cpp) includes it as well as one whose `json` is nlohmann's.
 
 #pragma once
 
 #include "jllama_api.h"
 #include "test_temp_dir.hpp"
+#include "tts_wav.hpp"
 
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -269,5 +275,132 @@ bool eventually(Predicate predicate, std::chrono::milliseconds budget = std::chr
     } while (std::chrono::steady_clock::now() < deadline);
     return predicate();
 }
+
+// ---- Speech ----
+
+// The fields of a WAV's bytes (any container of bytes): the little-endian 32-bit and 16-bit values at `at` and the
+// four characters of a chunk tag.
+template <class Bytes> uint32_t wav_u32(const Bytes &b, size_t at) {
+    return uint32_t(uint8_t(b[at])) | uint32_t(uint8_t(b[at + 1])) << 8 | uint32_t(uint8_t(b[at + 2])) << 16 |
+           uint32_t(uint8_t(b[at + 3])) << 24;
+}
+template <class Bytes> uint16_t wav_u16(const Bytes &b, size_t at) {
+    return static_cast<uint16_t>(uint8_t(b[at]) | uint8_t(b[at + 1]) << 8);
+}
+template <class Bytes> std::string four_cc(const Bytes &b, size_t at) {
+    return std::string(b.begin() + static_cast<std::ptrdiff_t>(at), b.begin() + static_cast<std::ptrdiff_t>(at + 4));
+}
+
+// The sample rate of a WAV, 0 for fewer bytes than the field.
+template <class Bytes> uint32_t wav_rate(const Bytes &b) { return b.size() < 28 ? 0 : wav_u32(b, 24); }
+
+// The 16-bit samples per channel behind a WAV's 44-byte header, 0 for fewer bytes than a header.
+template <class Bytes> size_t wav_samples(const Bytes &b, size_t channels = 1) {
+    return b.size() < 44 ? 0 : (b.size() - 44) / (2 * channels);
+}
+
+// The frames of `per_frame` samples a 16-bit mono WAV holds, -1 when it is shorter than a header or its samples are
+// no whole number of frames.
+template <class Bytes> long wav_frames(const Bytes &b, size_t per_frame) {
+    if (b.size() < 44) {
+        return -1;
+    }
+    const size_t samples = wav_samples(b);
+    return samples % per_frame == 0 ? static_cast<long>(samples / per_frame) : -1;
+}
+
+// `samples` samples of a sine of `hz` at `rate` samples a second and the given amplitude.
+inline std::vector<float> sine(size_t samples, float hz = 440.0f, int rate = 16000, float amplitude = 0.5f) {
+    std::vector<float> tone(samples);
+    for (size_t i = 0; i < tone.size(); ++i) {
+        tone[i] = amplitude * std::sin(2.0f * 3.14159265f * hz * static_cast<float>(i) / static_cast<float>(rate));
+    }
+    return tone;
+}
+
+// The same sine as a 16-bit WAV.
+inline std::vector<uint8_t> sine_wav(size_t samples, float hz = 440.0f, int rate = 16000, float amplitude = 0.5f) {
+    return jllama_tts::pcm_to_wav16_bytes(sine(samples, hz, rate, amplitude), rate);
+}
+
+// The same sine as PCM16 the way the wire carries it: little-endian on every host (TODO X2-2), `peak` the amplitude.
+inline std::vector<uint8_t> sine_pcm16_le(size_t samples, float hz = 440.0f, int rate = 16000, float peak = 16000.0f) {
+    std::vector<uint8_t> pcm;
+    pcm.reserve(2 * samples);
+    for (const float value : sine(samples, hz, rate, peak)) {
+        const auto u = static_cast<uint16_t>(static_cast<int16_t>(value));
+        pcm.push_back(static_cast<uint8_t>(u & 0xff));
+        pcm.push_back(static_cast<uint8_t>(u >> 8));
+    }
+    return pcm;
+}
+
+// The options of a synthesis: the library's defaults with `seed`.
+inline jllama_tts_options tts_options(unsigned int seed) {
+    jllama_tts_options options;
+    jllama_tts_options_init(&options);
+    options.seed = seed;
+    return options;
+}
+
+// Synthesizes `text` with `options`; the status, and on success the WAV in *wav when one is given.
+inline jllama_status tts_synthesize(jllama_tts_model *tts, const char *text, const jllama_tts_options &options,
+                                    std::vector<unsigned char> *wav) {
+    unsigned char *bytes = nullptr;
+    size_t length = 0;
+    const jllama_status status = jllama_tts_synthesize_options(tts, text, &options, &bytes, &length);
+    if (status == JLLAMA_STATUS_OK && wav != nullptr) {
+        wav->assign(bytes, bytes + length);
+    }
+    jllama_bytes_free(bytes);
+    return status;
+}
+
+// A backbone and a projector loaded as one speech model by the object, which frees it and removes both files. The
+// owner writes the two files and calls load().
+struct TtsPair {
+    std::string backbone;
+    std::string mmproj;
+    jllama_tts_model *tts = nullptr;
+    TtsPair() = default;
+    TtsPair(const TtsPair &) = delete;
+    TtsPair &operator=(const TtsPair &) = delete;
+    ~TtsPair() {
+        jllama_tts_free(tts);
+        std::remove(backbone.c_str());
+        std::remove(mmproj.c_str());
+    }
+    void load(int threads) {
+        EXPECT_EQ(jllama_tts_load(backbone.c_str(), mmproj.c_str(), 0, threads, &tts), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+    }
+};
+
+// The base of a suite whose tests share one speech model: the suite's SetUpTestSuite writes backbone() and mmproj()
+// and calls load_pair(); TearDownTestSuite frees the model and removes both files. Suite is the suite itself, so every
+// suite has statics of its own.
+template <class Suite> class SharedTts : public ::testing::Test {
+  protected:
+    static void load_pair() {
+        ASSERT_FALSE(backbone().empty());
+        ASSERT_FALSE(mmproj().empty());
+        ASSERT_EQ(jllama_tts_load(backbone().c_str(), mmproj().c_str(), 0, 2, &tts()), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+    }
+    static void TearDownTestSuite() {
+        jllama_tts_free(tts());
+        tts() = nullptr;
+        std::remove(backbone().c_str());
+        std::remove(mmproj().c_str());
+    }
+    static std::string &backbone() { return backbone_; }
+    static std::string &mmproj() { return mmproj_; }
+    static jllama_tts_model *&tts() { return tts_; }
+
+  private:
+    static inline std::string backbone_;
+    static inline std::string mmproj_;
+    static inline jllama_tts_model *tts_ = nullptr;
+};
 
 } // namespace jllama_test

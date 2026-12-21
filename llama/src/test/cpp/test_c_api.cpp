@@ -5134,13 +5134,7 @@ struct generated_projector {
     json request_fields = json::object();
 };
 
-std::string half_a_second_of_a_tone() {
-    std::vector<float> tone(8000);
-    for (size_t i = 0; i < tone.size(); ++i) {
-        tone[i] = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 16000.0f);
-    }
-    return base64_of(jllama_tts::pcm_to_wav16_bytes(tone, 16000));
-}
+std::string half_a_second_of_a_tone() { return base64_of(sine_wav(8000)); }
 
 std::vector<uint8_t> bmp_solid(int32_t width, int32_t height, const std::array<uint8_t, 3> &rgb); // with the BMP tests
 
@@ -6708,13 +6702,6 @@ TEST(CApiSlotFiles, ASlotFileThatDoesNotFitTheModelIsRefusedAndTheModelGoesOn) {
     std::filesystem::remove_all(dir, ignored);
 }
 
-// A PCM16 sample as the wire carries it: little-endian on every host (TODO X2-2).
-void append_pcm16_le(std::string &pcm, int16_t v) {
-    const auto u = static_cast<uint16_t>(v);
-    pcm.push_back(static_cast<char>(u & 0xff));
-    pcm.push_back(static_cast<char>(u >> 8));
-}
-
 // Little-endian float32 values (a base64 embedding), on every host.
 std::vector<float> floats_from_le(const std::vector<uint8_t> &bytes) {
     std::vector<float> out(bytes.size() / 4);
@@ -6789,17 +6776,12 @@ TEST(CApiAudio, AClipOfThirtySecondsIsOneChunkAndOneSampleMoreIsTwo) {
         << jllama_last_error();
     const int text_tokens = json::parse(text_only.str()).at("tokens_evaluated").get<int>();
     const auto evaluated = [&](size_t samples) {
-        std::vector<float> tone(samples);
-        for (size_t i = 0; i < tone.size(); ++i) {
-            tone[i] = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 16000.0f);
-        }
-        const json request = {
-            {"prompt",
-             {{"prompt_string", "hear " + marker + " now"},
-              {"multimodal_data", json::array({base64_of(jllama_tts::pcm_to_wav16_bytes(tone, 16000))})}}},
-            {"n_predict", 1},
-            {"temperature", 0},
-            {"cache_prompt", false}};
+        const json request = {{"prompt",
+                               {{"prompt_string", "hear " + marker + " now"},
+                                {"multimodal_data", json::array({base64_of(sine_wav(samples))})}}},
+                              {"n_predict", 1},
+                              {"temperature", 0},
+                              {"cache_prompt", false}};
         Owned completion;
         if (jllama_completions(model, request.dump().c_str(), &completion.s) != JLLAMA_STATUS_OK) {
             ADD_FAILURE() << jllama_last_error();
@@ -7078,17 +7060,12 @@ TEST(CApiQwen3Audio, AClipCostsTheEmbeddingsOfItsFramesWithoutThePaddingOfItsLas
     const std::string marker = m.value("media_marker", std::string());
     ASSERT_FALSE(marker.empty());
     const auto evaluated = [&](size_t samples) {
-        std::vector<float> tone(samples);
-        for (size_t i = 0; i < tone.size(); ++i) {
-            tone[i] = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 16000.0f);
-        }
-        const json request = {
-            {"prompt",
-             {{"prompt_string", "hear " + marker + " now"},
-              {"multimodal_data", json::array({base64_of(jllama_tts::pcm_to_wav16_bytes(tone, 16000))})}}},
-            {"n_predict", 1},
-            {"temperature", 0},
-            {"cache_prompt", false}};
+        const json request = {{"prompt",
+                               {{"prompt_string", "hear " + marker + " now"},
+                                {"multimodal_data", json::array({base64_of(sine_wav(samples))})}}},
+                              {"n_predict", 1},
+                              {"temperature", 0},
+                              {"cache_prompt", false}};
         Owned completion;
         if (jllama_completions(model, request.dump().c_str(), &completion.s) != JLLAMA_STATUS_OK) {
             ADD_FAILURE() << samples << " samples: " << jllama_last_error();
@@ -7162,11 +7139,7 @@ TEST(CApiQwen3Omni, AnOmniProjectorPadsItsAudioRowsToTheDeepstackVisionWidth) {
     const std::string marker = m.value("media_marker", std::string());
     ASSERT_FALSE(marker.empty());
 
-    std::vector<float> tone(16000);
-    for (size_t i = 0; i < tone.size(); ++i) {
-        tone[i] = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 16000.0f);
-    }
-    const std::string clip = base64_of(jllama_tts::pcm_to_wav16_bytes(tone, 16000));
+    const std::string clip = base64_of(sine_wav(16000));
     // the probabilities of the first token after the clip
     const auto heard = [&](jllama_model *model) {
         const json request = {
@@ -7298,15 +7271,10 @@ int embeddings_of_a_chunk(int a_embd, int stack) {
     jllama_model_meta(model, &meta.s);
     const std::string marker = json::parse(meta.str()).value("media_marker", std::string());
     const auto evaluated = [&](bool with_clip) {
-        std::vector<float> tone(480000);
-        for (size_t i = 0; i < tone.size(); ++i) {
-            tone[i] = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 16000.0f);
-        }
         json request = {{"n_predict", 1}, {"temperature", 0}, {"cache_prompt", false}};
         if (with_clip) {
-            request["prompt"] = {
-                {"prompt_string", "hear " + marker + " now"},
-                {"multimodal_data", json::array({base64_of(jllama_tts::pcm_to_wav16_bytes(tone, 16000))})}};
+            request["prompt"] = {{"prompt_string", "hear " + marker + " now"},
+                                 {"multimodal_data", json::array({base64_of(sine_wav(480000))})}};
         } else {
             request["prompt"] = "hear  now";
         }
@@ -7416,11 +7384,7 @@ TEST(CApiAudio, AModelWithAnAudioProjectorHearsAClipInAPrompt) {
     ASSERT_FALSE(marker.empty());
 
     // half a second of a 440 Hz tone at 16 kHz, as a WAV file
-    std::vector<float> tone(8000);
-    for (size_t i = 0; i < tone.size(); ++i) {
-        tone[i] = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 16000.0f);
-    }
-    const std::string clip = base64_of(jllama_tts::pcm_to_wav16_bytes(tone, 16000));
+    const std::string clip = base64_of(sine_wav(8000));
 
     Owned text_only;
     ASSERT_EQ(jllama_completions(model, R"({"prompt":"hear  now","n_predict":1,"temperature":0})", &text_only.s),
@@ -14167,59 +14131,20 @@ namespace {
 // The voices speak REVERB_VOICE_TEXT (a text weight of 10) in REVERB_VOICE_FRAMES (20) frames, two frames a unit of
 // weight, so a text of 30 letters is 60 frames; the driver cuts the last 0.2 s (5 frames) of every piece and trims
 // silence the random codec does not make: 960 * (frames - 5) samples.
-class CApiReverbTts : public ::testing::Test {
+class CApiReverbTts : public jllama_test::SharedTts<CApiReverbTts> {
   protected:
     static void SetUpTestSuite() {
         backbone() = jllama_test::write_tiny_reverb_gguf("jllama-c-api-reverb");
         mmproj() = jllama_test::write_tiny_reverb_mmproj_gguf("jllama-c-api-reverb-mmproj");
-        ASSERT_FALSE(backbone().empty());
-        ASSERT_FALSE(mmproj().empty());
-        ASSERT_EQ(jllama_tts_load(backbone().c_str(), mmproj().c_str(), 0, 2, &tts()), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-    }
-    static void TearDownTestSuite() {
-        jllama_tts_free(tts());
-        tts() = nullptr;
-        std::remove(backbone().c_str());
-        std::remove(mmproj().c_str());
+        load_pair();
     }
     void SetUp() override { ASSERT_NE(tts(), nullptr); }
-    static std::string &backbone() {
-        static std::string p;
-        return p;
-    }
-    static std::string &mmproj() {
-        static std::string p;
-        return p;
-    }
-    static jllama_tts_model *&tts() {
-        static jllama_tts_model *t = nullptr;
-        return t;
-    }
     static constexpr const char *TEXT = "abcdefghijklmnopqrstuvwxyzabcd"; // a weight of 30: 60 frames
     static jllama_status speak(std::vector<unsigned char> *wav, const jllama_tts_options &options,
                                const char *text = TEXT) {
-        unsigned char *bytes = nullptr;
-        size_t length = 0;
-        const jllama_status status = jllama_tts_synthesize_options(tts(), text, &options, &bytes, &length);
-        if (status == JLLAMA_STATUS_OK && wav != nullptr) {
-            wav->assign(bytes, bytes + length);
-        }
-        jllama_bytes_free(bytes);
-        return status;
+        return tts_synthesize(tts(), text, options, wav);
     }
-    static jllama_tts_options defaults(unsigned int seed = 7) {
-        jllama_tts_options options;
-        jllama_tts_options_init(&options);
-        options.seed = seed;
-        return options;
-    }
-    static uint32_t le32(const std::vector<unsigned char> &b, size_t at) {
-        return uint32_t(b[at]) | uint32_t(b[at + 1]) << 8 | uint32_t(b[at + 2]) << 16 | uint32_t(b[at + 3]) << 24;
-    }
-    static long samples_of(const std::vector<unsigned char> &wav) {
-        return wav.size() < 44 ? -1 : static_cast<long>((wav.size() - 44) / 2);
-    }
+    static jllama_tts_options defaults(unsigned int seed = 7) { return tts_options(seed); }
 };
 } // namespace
 
@@ -14241,9 +14166,9 @@ TEST_F(CApiReverbTts, ASynthesisIsAWavAt24kHzOfTheFramesTheTextIsEstimatedAt) {
     ASSERT_EQ(speak(&wav, defaults()), JLLAMA_STATUS_OK) << jllama_last_error();
     ASSERT_GT(wav.size(), 44u);
     EXPECT_EQ(std::string(wav.begin(), wav.begin() + 4), "RIFF");
-    EXPECT_EQ(le32(wav, 24), 24000u);
+    EXPECT_EQ(wav_u32(wav, 24), 24000u);
     EXPECT_EQ(wav[22] | wav[23] << 8, 1) << "mono";
-    EXPECT_EQ(samples_of(wav), 960L * (60 - 5));
+    EXPECT_EQ(wav_samples(wav), 960u * (60 - 5));
     // the same seed gives the same audio, another seed other audio (the main passes sample with Gumbel noise)
     std::vector<unsigned char> again;
     ASSERT_EQ(speak(&again, defaults()), JLLAMA_STATUS_OK) << jllama_last_error();
@@ -14254,7 +14179,7 @@ TEST_F(CApiReverbTts, ASynthesisIsAWavAt24kHzOfTheFramesTheTextIsEstimatedAt) {
     // a short text is stretched towards 50 frames (50 * cbrt(f / 50)): "abcde" is 10 frames, spoken in 29
     std::vector<unsigned char> short_text;
     ASSERT_EQ(speak(&short_text, defaults(), "abcde"), JLLAMA_STATUS_OK) << jllama_last_error();
-    EXPECT_EQ(samples_of(short_text), 960L * (29 - 5));
+    EXPECT_EQ(wav_samples(short_text), 960u * (29 - 5));
 }
 
 TEST_F(CApiReverbTts, TheSpeedDividesTheFramesAndTheFlowStepsAreTheMainPasses) {
@@ -14264,11 +14189,11 @@ TEST_F(CApiReverbTts, TheSpeedDividesTheFramesAndTheFlowStepsAreTheMainPasses) {
     fast.speed = 2.0f;
     std::vector<unsigned char> wav;
     ASSERT_EQ(speak(&wav, fast), JLLAMA_STATUS_OK) << jllama_last_error();
-    EXPECT_EQ(samples_of(wav), 960L * (30 - 5));
+    EXPECT_EQ(wav_samples(wav), 960u * (30 - 5));
     jllama_tts_options slow = defaults();
     slow.speed = 0.5f;
     ASSERT_EQ(speak(&wav, slow), JLLAMA_STATUS_OK) << jllama_last_error();
-    EXPECT_EQ(samples_of(wav), 960L * (120 - 5));
+    EXPECT_EQ(wav_samples(wav), 960u * (120 - 5));
     // eight main passes are the model's own; two give other codes of the same length
     jllama_tts_options eight = defaults();
     eight.flow_steps = 8;
@@ -14277,7 +14202,7 @@ TEST_F(CApiReverbTts, TheSpeedDividesTheFramesAndTheFlowStepsAreTheMainPasses) {
     jllama_tts_options two = defaults();
     two.flow_steps = 2;
     ASSERT_EQ(speak(&wav, two), JLLAMA_STATUS_OK) << jllama_last_error();
-    EXPECT_EQ(samples_of(wav), samples_of(base));
+    EXPECT_EQ(wav_samples(wav), wav_samples(base));
     EXPECT_NE(wav, base);
 }
 
@@ -14294,7 +14219,7 @@ TEST_F(CApiReverbTts, TheVoiceAndTheLanguageReachThePrompt) {
     other.voice = jllama_test::REVERB_VOICE_2;
     ASSERT_EQ(speak(&wav, other), JLLAMA_STATUS_OK) << jllama_last_error();
     EXPECT_NE(wav, base);
-    EXPECT_EQ(samples_of(wav), samples_of(base)) << "both voices have the same pace";
+    EXPECT_EQ(wav_samples(wav), wav_samples(base)) << "both voices have the same pace";
     // the language is a part of the prompt: en is the driver's default, de another prompt
     jllama_tts_options english = defaults();
     english.lang = "en";
@@ -14364,31 +14289,16 @@ class CApiPocketTts : public ::testing::Test {
     }
     static jllama_status speak(jllama_tts_model *tts, const char *text, std::vector<unsigned char> *wav,
                                const char *voice = nullptr, int seed = 7, float temperature = -1.0f) {
-        jllama_tts_options options;
-        jllama_tts_options_init(&options);
+        jllama_tts_options options = tts_options(seed);
         options.max_frames = 0;
-        options.seed = seed;
         options.voice = voice;
         if (temperature >= 0.0f) {
             options.temperature = temperature;
         }
-        unsigned char *bytes = nullptr;
-        size_t length = 0;
-        const jllama_status status = jllama_tts_synthesize_options(tts, text, &options, &bytes, &length);
-        if (status == JLLAMA_STATUS_OK && wav != nullptr) {
-            wav->assign(bytes, bytes + length);
-        }
-        jllama_bytes_free(bytes);
-        return status;
-    }
-    static uint32_t le32(const std::vector<unsigned char> &b, size_t at) {
-        return uint32_t(b[at]) | uint32_t(b[at + 1]) << 8 | uint32_t(b[at + 2]) << 16 | uint32_t(b[at + 3]) << 24;
+        return tts_synthesize(tts, text, options, wav);
     }
     // the frames of a 16-bit mono WAV, -1 when its samples are no whole number of frames
-    static long frames_of(const std::vector<unsigned char> &wav) {
-        const size_t samples = (wav.size() - 44) / 2;
-        return samples % 1920 == 0 ? static_cast<long>(samples / 1920) : -1;
-    }
+    static long frames_of(const std::vector<unsigned char> &wav) { return wav_frames(wav, 1920); }
 };
 
 TEST_F(CApiPocketTts, ItsPredefinedVoicesAreListedAndItClonesNone) {
@@ -14409,7 +14319,7 @@ TEST_F(CApiPocketTts, ASynthesisIsAWavOfWholeFramesAt24kHz) {
     ASSERT_EQ(speak(eos_tts(), "Hi.", &wav), JLLAMA_STATUS_OK) << jllama_last_error();
     ASSERT_GT(wav.size(), 44u);
     EXPECT_EQ(std::string(wav.begin(), wav.begin() + 4), "RIFF");
-    EXPECT_EQ(le32(wav, 24), 24000u);
+    EXPECT_EQ(wav_u32(wav, 24), 24000u);
     EXPECT_EQ(wav[22] | wav[23] << 8, 1) << "mono";
     EXPECT_EQ(frames_of(wav), 5) << "end of speech at the first frame, 5 frames after it for a short chunk";
     std::vector<unsigned char> again;
@@ -14569,64 +14479,28 @@ TEST_F(CApiPocketTts, APackWithoutVoicesSpeaksWithoutOne) {
 // The backbone cannot end its speech, so every synthesis runs to its frame cap on every platform: with
 // an end of speech about as likely as a random code, a seeded synthesis could end early wherever the
 // rounding of the platform moved one draw (a 150-frame one ended at frame 86 on Windows arm64 and macOS).
-class CApiQwen3Tts : public ::testing::Test {
+class CApiQwen3Tts : public jllama_test::SharedTts<CApiQwen3Tts> {
   protected:
     static void SetUpTestSuite() {
         backbone() = jllama_test::write_tiny_qwen3tts_gguf("jllama-qwen3tts", false);
         mmproj() = jllama_test::write_tiny_qwen3tts_mmproj_gguf();
-        ASSERT_FALSE(backbone().empty());
-        ASSERT_FALSE(mmproj().empty());
-        ASSERT_EQ(jllama_tts_load(backbone().c_str(), mmproj().c_str(), 0, 2, &tts()), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-    }
-    static void TearDownTestSuite() {
-        jllama_tts_free(tts());
-        tts() = nullptr;
-        std::remove(backbone().c_str());
-        std::remove(mmproj().c_str());
-    }
-    static std::string &backbone() {
-        static std::string p;
-        return p;
-    }
-    static std::string &mmproj() {
-        static std::string p;
-        return p;
-    }
-    static jllama_tts_model *&tts() {
-        static jllama_tts_model *t = nullptr;
-        return t;
+        load_pair();
     }
     static jllama_status speak(const char *text, std::vector<unsigned char> *wav, int max_frames = 10,
                                unsigned seed = 7, const char *lang = nullptr) {
-        jllama_tts_options options;
-        jllama_tts_options_init(&options);
+        jllama_tts_options options = tts_options(seed);
         options.max_frames = max_frames;
-        options.seed = seed;
         options.lang = lang;
-        unsigned char *bytes = nullptr;
-        size_t length = 0;
-        const jllama_status status = jllama_tts_synthesize_options(tts(), text, &options, &bytes, &length);
-        if (status == JLLAMA_STATUS_OK && wav != nullptr) {
-            wav->assign(bytes, bytes + length);
-        }
-        jllama_bytes_free(bytes);
-        return status;
+        return tts_synthesize(tts(), text, options, wav);
     }
-    static uint32_t le32(const std::vector<unsigned char> &b, size_t at) {
-        return uint32_t(b[at]) | uint32_t(b[at + 1]) << 8 | uint32_t(b[at + 2]) << 16 | uint32_t(b[at + 3]) << 24;
-    }
-    static long frames_of(const std::vector<unsigned char> &wav) {
-        const size_t samples = (wav.size() - 44) / 2;
-        return samples % 1920 == 0 ? static_cast<long>(samples / 1920) : -1;
-    }
+    static long frames_of(const std::vector<unsigned char> &wav) { return wav_frames(wav, 1920); }
 };
 
 TEST_F(CApiQwen3Tts, ASynthesisIsAWavOfWholeFramesAt24kHz) {
     std::vector<unsigned char> wav;
     ASSERT_EQ(speak("hello world", &wav), JLLAMA_STATUS_OK) << jllama_last_error();
     ASSERT_GT(wav.size(), 44u);
-    EXPECT_EQ(le32(wav, 24), 24000u);
+    EXPECT_EQ(wav_u32(wav, 24), 24000u);
     EXPECT_EQ(frames_of(wav), 10) << wav.size();
     EXPECT_EQ(wav[22] | wav[23] << 8, 1) << "mono";
     std::vector<unsigned char> again;
@@ -14646,16 +14520,9 @@ TEST_F(CApiQwen3Tts, Code2wavDecodesAcrossItsSeventyTwoFrameWindow) {
     jllama_tts_model *tts = nullptr;
     ASSERT_EQ(jllama_tts_load(endless.c_str(), mmproj().c_str(), 0, 2, &tts), JLLAMA_STATUS_OK) << jllama_last_error();
     const auto synthesize = [&](int max_frames, std::vector<unsigned char> *wav) {
-        jllama_tts_options options;
-        jllama_tts_options_init(&options);
+        jllama_tts_options options = tts_options(7);
         options.max_frames = max_frames;
-        options.seed = 7;
-        unsigned char *bytes = nullptr;
-        size_t length = 0;
-        ASSERT_EQ(jllama_tts_synthesize_options(tts, "hello world", &options, &bytes, &length), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        wav->assign(bytes, bytes + length);
-        jllama_bytes_free(bytes);
+        ASSERT_EQ(tts_synthesize(tts, "hello world", options, wav), JLLAMA_STATUS_OK) << jllama_last_error();
     };
     std::vector<unsigned char> one;
     std::vector<unsigned char> two;
@@ -14694,19 +14561,10 @@ TEST_F(CApiQwen3Tts, TheLanguageIsATokenOfThePromptAndAnUnknownOneFails) {
 TEST_F(CApiQwen3Tts, WithTopKOneTheSeedDoesNotMatter) {
     // top_k reaches the backbone sampler and the code predictor: 1 makes both greedy
     const auto greedy = [](unsigned seed, std::vector<unsigned char> *wav) {
-        jllama_tts_options options;
-        jllama_tts_options_init(&options);
+        jllama_tts_options options = tts_options(seed);
         options.max_frames = 10;
-        options.seed = seed;
         options.top_k = 1;
-        unsigned char *bytes = nullptr;
-        size_t length = 0;
-        const jllama_status status = jllama_tts_synthesize_options(tts(), "hello world", &options, &bytes, &length);
-        if (status == JLLAMA_STATUS_OK) {
-            wav->assign(bytes, bytes + length);
-        }
-        jllama_bytes_free(bytes);
-        return status;
+        return tts_synthesize(tts(), "hello world", options, wav);
     };
     std::vector<unsigned char> a;
     std::vector<unsigned char> b;
@@ -14723,20 +14581,11 @@ TEST_F(CApiQwen3Tts, TopPAndTheRepetitionPenaltyReachTheSampler) {
     // changes the codes against the defaults, and the same options give the same audio twice. A
     // value that reached nothing would leave the audio of the defaults.
     const auto speak_with = [](float top_p, float repeat_penalty, std::vector<unsigned char> *wav) {
-        jllama_tts_options options;
-        jllama_tts_options_init(&options);
+        jllama_tts_options options = tts_options(7);
         options.max_frames = 16;
-        options.seed = 7;
         options.top_p = top_p;
         options.repeat_penalty = repeat_penalty;
-        unsigned char *bytes = nullptr;
-        size_t length = 0;
-        const jllama_status status = jllama_tts_synthesize_options(tts(), "hello world", &options, &bytes, &length);
-        if (status == JLLAMA_STATUS_OK) {
-            wav->assign(bytes, bytes + length);
-        }
-        jllama_bytes_free(bytes);
-        return status;
+        return tts_synthesize(tts(), "hello world", options, wav);
     };
     jllama_tts_options defaults;
     jllama_tts_options_init(&defaults);
@@ -14792,10 +14641,8 @@ TEST_F(CApiQwen3Tts, ItClonesNoVoiceAndATranscriptAloneChangesNothing) {
     // the transcript of b12491 (#32438) continues a reference; without one it is not used
     std::vector<unsigned char> own;
     ASSERT_EQ(speak("hello world", &own), JLLAMA_STATUS_OK) << jllama_last_error();
-    jllama_tts_options options;
-    jllama_tts_options_init(&options);
+    jllama_tts_options options = tts_options(7);
     options.max_frames = 10;
-    options.seed = 7;
     options.speaker_reference_text = "what the reference says";
     unsigned char *bytes = nullptr;
     size_t length = 0;
@@ -14818,12 +14665,8 @@ TEST(CApiQwen3TtsClone, ATranscriptContinuesTheReferenceSpeechWithTheTokenizersE
         jllama_test::write_tiny_qwen3tts_mmproj_gguf("jllama-qwen3tts-icl-mmproj", true, true);
     const std::string without_encoder =
         jllama_test::write_tiny_qwen3tts_mmproj_gguf("jllama-qwen3tts-icl-plain-mmproj", true, false);
-    std::vector<float> tone(24000);
-    for (size_t i = 0; i < tone.size(); ++i) {
-        tone[i] = 0.4f * std::sin(2.0f * 3.14159265f * 220.0f * static_cast<float>(i) / 24000.0f);
-    }
     const std::string clip = (jllama_test::test_temp_directory() / "jllama-qwen3tts-icl-ref.wav").string();
-    const std::vector<uint8_t> clip_wav = jllama_tts::pcm_to_wav16_bytes(tone, 24000);
+    const std::vector<uint8_t> clip_wav = sine_wav(24000, 220.0f, 24000, 0.4f);
     std::ofstream(clip, std::ios::binary).write(reinterpret_cast<const char *>(clip_wav.data()), clip_wav.size());
     const auto synthesize = [&](const std::string &mmproj, const char *transcript) {
         jllama_tts_model *tts = nullptr;
@@ -14833,11 +14676,9 @@ TEST(CApiQwen3TtsClone, ATranscriptContinuesTheReferenceSpeechWithTheTokenizersE
         if (tts == nullptr) {
             return wav;
         }
-        jllama_tts_options options;
-        jllama_tts_options_init(&options);
+        jllama_tts_options options = tts_options(7);
         options.max_frames = 30;
         options.top_k = 1; // greedy, as AReferenceClipClonesTheVoice: an argmax over 30 frames sees a prompt row
-        options.seed = 7;
         options.speaker_reference_path = clip.c_str();
         options.speaker_reference_text = transcript;
         unsigned char *bytes = nullptr;
@@ -14856,7 +14697,7 @@ TEST(CApiQwen3TtsClone, ATranscriptContinuesTheReferenceSpeechWithTheTokenizersE
     const std::vector<unsigned char> continued_again = synthesize(with_encoder, "a low tone");
     const std::vector<unsigned char> other_transcript = synthesize(with_encoder, "something else entirely");
     ASSERT_FALSE(continued.empty());
-    EXPECT_EQ((continued.size() - 44) / 2, 30u * 1920) << "the frames spoken, not the reference's";
+    EXPECT_EQ(wav_samples(continued), 30u * 1920) << "the frames spoken, not the reference's";
     EXPECT_NE(continued, embedding_only) << "the transcript and the clip's codes join the prompt";
     EXPECT_EQ(continued, continued_again);
     EXPECT_NE(continued, other_transcript);
@@ -14877,39 +14718,26 @@ TEST(CApiQwen3TtsClone, AReferenceClipClonesTheVoice) {
     ASSERT_EQ(jllama_tts_supports_speaker_reference(tts, &supported), JLLAMA_STATUS_OK);
     EXPECT_TRUE(supported);
     const auto clip = [](float hz) {
-        std::vector<float> tone(24000);
-        for (size_t i = 0; i < tone.size(); ++i) {
-            tone[i] = 0.4f * std::sin(2.0f * 3.14159265f * hz * static_cast<float>(i) / 24000.0f);
-        }
         const std::string path = (jllama_test::test_temp_directory() /
                                   ("jllama-qwen3tts-ref-" + std::to_string(static_cast<int>(hz)) + ".wav"))
                                      .string();
-        const std::vector<uint8_t> wav = jllama_tts::pcm_to_wav16_bytes(tone, 24000);
+        const std::vector<uint8_t> wav = sine_wav(24000, hz, 24000, 0.4f);
         std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char *>(wav.data()), wav.size());
         return path;
     };
     const std::string low = clip(220.0f);
     const std::string high = clip(880.0f);
     const auto speak = [&](const char *reference, std::vector<unsigned char> *wav, const char *transcript = nullptr) {
-        jllama_tts_options options;
-        jllama_tts_options_init(&options);
+        jllama_tts_options options = tts_options(7);
         // greedy over 30 frames: a random backbone of two layers moves its sampling distribution only a
         // little for one more prompt row (measured: the row reaches the prompt, 22 rows instead of 21,
         // and the seeded draws of top-k 4 stayed the same), while an argmax over 30 frames of four codes
         // flips as soon as the hidden state moves
         options.max_frames = 30;
         options.top_k = 1;
-        options.seed = 7;
         options.speaker_reference_path = reference;
         options.speaker_reference_text = transcript;
-        unsigned char *bytes = nullptr;
-        size_t length = 0;
-        const jllama_status status = jllama_tts_synthesize_options(tts, "hello world", &options, &bytes, &length);
-        if (status == JLLAMA_STATUS_OK && wav != nullptr) {
-            wav->assign(bytes, bytes + length);
-        }
-        jllama_bytes_free(bytes);
-        return status;
+        return tts_synthesize(tts, "hello world", options, wav);
     };
     std::vector<unsigned char> own;
     std::vector<unsigned char> cloned_low;
@@ -14941,57 +14769,24 @@ TEST(CApiQwen3TtsClone, AReferenceClipClonesTheVoice) {
 // template renders the prompt, the backbone's hidden state seeds three MaskGIT passes of the
 // depthformer over the 12 codebooks, the codec decoder turns each frame into six STFT frames and the
 // host ISTFT into 1920 samples at 24 kHz. A frame with the end-of-audio code in any codebook ends it.
-class CApiLfm3Tts : public ::testing::Test {
+class CApiLfm3Tts : public jllama_test::SharedTts<CApiLfm3Tts> {
   protected:
     static void SetUpTestSuite() {
         backbone() = jllama_test::write_tiny_lfm3_gguf();
         mmproj() = jllama_test::write_tiny_lfm3_mmproj_gguf();
-        ASSERT_FALSE(backbone().empty());
-        ASSERT_FALSE(mmproj().empty());
-        ASSERT_EQ(jllama_tts_load(backbone().c_str(), mmproj().c_str(), 0, 2, &tts()), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-    }
-    static void TearDownTestSuite() {
-        jllama_tts_free(tts());
-        tts() = nullptr;
-        std::remove(backbone().c_str());
-        std::remove(mmproj().c_str());
-    }
-    static std::string &backbone() {
-        static std::string p;
-        return p;
-    }
-    static std::string &mmproj() {
-        static std::string p;
-        return p;
-    }
-    static jllama_tts_model *&tts() {
-        static jllama_tts_model *t = nullptr;
-        return t;
+        load_pair();
     }
     static jllama_status speak(const char *text, std::vector<unsigned char> *wav, int max_frames = 10,
                                unsigned seed = 7, const char *lang = nullptr, const char *voice = nullptr,
                                float temperature = -1.0f) {
-        jllama_tts_options options;
-        jllama_tts_options_init(&options);
+        jllama_tts_options options = tts_options(seed);
         options.max_frames = max_frames;
-        options.seed = seed;
         options.lang = lang;
         options.voice = voice;
         if (temperature >= 0.0f) {
             options.temperature = temperature;
         }
-        unsigned char *bytes = nullptr;
-        size_t length = 0;
-        const jllama_status status = jllama_tts_synthesize_options(tts(), text, &options, &bytes, &length);
-        if (status == JLLAMA_STATUS_OK && wav != nullptr) {
-            wav->assign(bytes, bytes + length);
-        }
-        jllama_bytes_free(bytes);
-        return status;
-    }
-    static uint32_t le32(const std::vector<unsigned char> &b, size_t at) {
-        return uint32_t(b[at]) | uint32_t(b[at + 1]) << 8 | uint32_t(b[at + 2]) << 16 | uint32_t(b[at + 3]) << 24;
+        return tts_synthesize(tts(), text, options, wav);
     }
 };
 
@@ -15002,9 +14797,9 @@ TEST_F(CApiLfm3Tts, AFrameIs1920SamplesAt24kHzAcrossTheDecoderWindow) {
         std::vector<unsigned char> wav;
         ASSERT_EQ(speak("hello world", &wav, frames, 7, nullptr, nullptr, 0.0f), JLLAMA_STATUS_OK)
             << jllama_last_error();
-        EXPECT_EQ(le32(wav, 24), 24000u);
+        EXPECT_EQ(wav_u32(wav, 24), 24000u);
         EXPECT_EQ(wav[22] | wav[23] << 8, 1) << "mono";
-        EXPECT_EQ((wav.size() - 44) / 2, static_cast<size_t>(frames) * 1920u) << frames;
+        EXPECT_EQ(wav_samples(wav), static_cast<size_t>(frames) * 1920u) << frames;
     }
     // the decoder carries its window and the ISTFT its overlap: a frame's samples are final once the
     // next one is decoded, so 29 frames of a 30-frame and a 31-frame synthesis are the same
@@ -15068,21 +14863,12 @@ TEST_F(CApiLfm3Tts, ARawPromptSkipsTheTemplate) {
     // b12494's raw_prompt: the text goes to the model as it is. The prompt the template renders, given
     // raw, is the same synthesis; the bare text ends in text instead of <|audio_start|> and cannot speak
     const auto speak_raw = [](const char *text, int raw, size_t struct_size, std::vector<unsigned char> *wav) {
-        jllama_tts_options options;
-        jllama_tts_options_init(&options);
+        jllama_tts_options options = tts_options(7);
         options.max_frames = 10;
-        options.seed = 7;
         options.temperature = 0.0f;
         options.raw_prompt = raw;
         options.struct_size = struct_size;
-        unsigned char *bytes = nullptr;
-        size_t length = 0;
-        const jllama_status status = jllama_tts_synthesize_options(tts(), text, &options, &bytes, &length);
-        if (status == JLLAMA_STATUS_OK && wav != nullptr) {
-            wav->assign(bytes, bytes + length);
-        }
-        jllama_bytes_free(bytes);
-        return status;
+        return tts_synthesize(tts(), text, options, wav);
     };
     std::vector<unsigned char> templated;
     ASSERT_EQ(speak("hello world", &templated, 10, 7, nullptr, nullptr, 0.0f), JLLAMA_STATUS_OK) << jllama_last_error();
@@ -15164,13 +14950,7 @@ class CApiLfm3Audio : public ::testing::Test {
         static jllama_model *m = nullptr;
         return m;
     }
-    static std::string wav_of(size_t samples, float frequency) {
-        std::vector<float> tone(samples);
-        for (size_t i = 0; i < tone.size(); ++i) {
-            tone[i] = 0.5f * std::sin(2.0f * 3.14159265f * frequency * static_cast<float>(i) / 16000.0f);
-        }
-        return base64_of(jllama_tts::pcm_to_wav16_bytes(tone, 16000));
-    }
+    static std::string wav_of(size_t samples, float frequency) { return base64_of(sine_wav(samples, frequency)); }
     // the prompt with one clip, greedy, with the top probabilities of the first token
     static json hear(const std::string &wav, int n_predict = 1) {
         const json request = {
@@ -15254,17 +15034,10 @@ TEST_F(CApiLfm3Audio, TheEncoderInTheSameFileLeavesTheSpeechAsItWas) {
         jllama_tts_model *tts = nullptr;
         ASSERT_EQ(jllama_tts_load(backbone().c_str(), projector.c_str(), 0, 2, &tts), JLLAMA_STATUS_OK)
             << jllama_last_error();
-        jllama_tts_options options;
-        jllama_tts_options_init(&options);
+        jllama_tts_options options = tts_options(7);
         options.max_frames = 10;
-        options.seed = 7;
         options.temperature = 0.0f;
-        unsigned char *bytes = nullptr;
-        size_t length = 0;
-        ASSERT_EQ(jllama_tts_synthesize_options(tts, "hello world", &options, &bytes, &length), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        wav->assign(bytes, bytes + length);
-        jllama_bytes_free(bytes);
+        ASSERT_EQ(tts_synthesize(tts, "hello world", options, wav), JLLAMA_STATUS_OK) << jllama_last_error();
         jllama_tts_free(tts);
     };
     std::vector<unsigned char> both;
@@ -15281,11 +15054,7 @@ TEST_F(CApiLfm3Audio, ATranscriptionIsTheChatAnswerToTheAsrPresetOfTheTemplate) 
     // request of the template's ASR preset (the system turn "Perform ASR in German." and the clip as the user
     // turn, common_chat_get_asr_prompt) and answers upstream's transcript object; numbers may be JSON numbers or
     // the strings a form sends. Before, a transcription was reachable through the embedded server alone.
-    std::vector<float> tone(16000);
-    for (size_t i = 0; i < tone.size(); ++i) {
-        tone[i] = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 16000.0f);
-    }
-    const std::vector<uint8_t> wav = jllama_tts::pcm_to_wav16_bytes(tone, 16000);
+    const std::vector<uint8_t> wav = sine_wav(16000);
     const json chat = {
         {"messages",
          json::array({{{"role", "system"}, {"content", "Perform ASR in German."}},
@@ -15354,11 +15123,7 @@ TEST_F(CApiLfm3Audio, AStreamedTranscriptionSendsTheTextAsDeltasAndEndsWithTheDo
     // piece of the parsed content, and transcript.text.done with the whole text and the usage last.
     // jllama_transcriptions_stream_request starts it, jllama_chat_completions_stream_receive hands out the events:
     // the deltas add up to the text of the blocking answer, and the done event is that answer.
-    std::vector<float> tone(16000);
-    for (size_t i = 0; i < tone.size(); ++i) {
-        tone[i] = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 16000.0f);
-    }
-    const std::vector<uint8_t> wav = jllama_tts::pcm_to_wav16_bytes(tone, 16000);
+    const std::vector<uint8_t> wav = sine_wav(16000);
     // the random model answers bytes of no character (the blocking text is one U+FFFD); a grammar holds it to
     // letters the deltas carry. Every chat field of the form reaches the chat request, as upstream converts it.
     const json body = {{"language", "de"},
@@ -15462,11 +15227,7 @@ TEST_F(CApiLfm3Audio, TheTranscriptionRouteAsksTheLfm3AsrPromptInTheLanguage) {
     // /v1/audio/transcriptions builds a chat request from an LFM3 template's ASR preset: the system turn
     // "Perform ASR in German." and the clip as the user turn (common_chat_get_asr_prompt). The route's
     // text is therefore the chat answer to exactly those messages.
-    std::vector<float> tone(16000);
-    for (size_t i = 0; i < tone.size(); ++i) {
-        tone[i] = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 16000.0f);
-    }
-    const std::vector<uint8_t> wav = jllama_tts::pcm_to_wav16_bytes(tone, 16000);
+    const std::vector<uint8_t> wav = sine_wav(16000);
     std::string transcript;
     {
         AttachedServer attached(model());
@@ -15529,11 +15290,7 @@ TEST(CApiQwen3Asr, TheTranscriptionRoutePutsTheContextIntoTheSystemTurnAndTheCli
     jllama_model *model = load_tiny(path, {"--mmproj", mmproj, "-c", "1024", "-b", "1024", "-ub", "1024", "--cache-ram",
                                            "0", "--chat-template", tmpl});
     ASSERT_NE(model, nullptr) << jllama_last_error();
-    std::vector<float> tone(16000);
-    for (size_t i = 0; i < tone.size(); ++i) {
-        tone[i] = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 16000.0f);
-    }
-    const std::vector<uint8_t> wav = jllama_tts::pcm_to_wav16_bytes(tone, 16000);
+    const std::vector<uint8_t> wav = sine_wav(16000);
     const json audio_part = {{"type", "input_audio"}, {"input_audio", {{"data", base64_of(wav)}, {"format", "wav"}}}};
     // the chat answer and the prompt tokens of the messages the preset should make
     const auto chat = [&](const json &messages) {
@@ -15618,13 +15375,7 @@ class CApiCohereAsr : public ::testing::Test {
     }
     void SetUp() override { ASSERT_NE(model_, nullptr) << jllama_last_error(); }
 
-    static std::vector<uint8_t> tone(float hz, size_t samples = 16000) {
-        std::vector<float> pcm(samples);
-        for (size_t i = 0; i < pcm.size(); ++i) {
-            pcm[i] = 0.5f * std::sin(2.0f * 3.14159265f * hz * static_cast<float>(i) / 16000.0f);
-        }
-        return jllama_tts::pcm_to_wav16_bytes(pcm, 16000);
-    }
+    static std::vector<uint8_t> tone(float hz, size_t samples = 16000) { return sine_wav(samples, hz); }
     // The chat answer to a system turn and a clip, greedy, held to lowercase letters (a random model's answer is
     // otherwise byte pieces of no valid UTF-8): its text, its prompt tokens and the first step's three best tokens.
     struct answer {
@@ -15787,11 +15538,7 @@ TEST(CApiAudio, AStreamedTranscriptionCarriesTheTranscriptAndNotTheReasoning) {
     jllama_model *model = load_tiny(
         path, {"--mmproj", mmproj, "-c", "512", "--chat-template", THINKING_TEMPLATE, "--reasoning-budget", "2"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
-    std::vector<float> tone(16000);
-    for (size_t i = 0; i < tone.size(); ++i) {
-        tone[i] = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 16000.0f);
-    }
-    const std::vector<uint8_t> wav = jllama_tts::pcm_to_wav16_bytes(tone, 16000);
+    const std::vector<uint8_t> wav = sine_wav(16000);
     const auto transcribe = [&](httplib::Client &client, bool stream) {
         const httplib::UploadFormDataItems items = {
             {"file", std::string(wav.begin(), wav.end()), "clip.wav", "audio/wav"},
@@ -15861,14 +15608,8 @@ TEST_F(CApiLfm3Audio, LiveTranscriptionHearsTheStreamedAudioAndCompletesTheItem)
     ASSERT_EQ(created.value("type", std::string()), "session.created") << message;
     EXPECT_EQ(created.at("session").at("audio").at("input").at("format").at("rate").get<int>(), 16000) << message;
 
-    std::string pcm;
-    for (int i = 0; i < 16000; ++i) {
-        const auto v = static_cast<int16_t>(16000.0f * std::sin(2.0f * 3.14159265f * 440.0f * i / 16000.0f));
-        append_pcm16_le(pcm, v);
-    }
-    ASSERT_TRUE(ws.send(
-        json{{"type", "input_audio_buffer.append"}, {"audio", base64_of(std::vector<uint8_t>(pcm.begin(), pcm.end()))}}
-            .dump()));
+    ASSERT_TRUE(
+        ws.send(json{{"type", "input_audio_buffer.append"}, {"audio", base64_of(sine_pcm16_le(16000))}}.dump()));
     ASSERT_TRUE(ws.send(json{{"type", "input_audio_buffer.commit"}, {"final", true}}.dump()));
 
     std::string deltas;
@@ -15909,14 +15650,8 @@ void a_live_transcription_on_a_small_batch() {
         ASSERT_TRUE(ws.connect());
         std::string message;
         ASSERT_EQ(ws.read(message), httplib::ws::ReadResult::Text);
-        std::string pcm;
-        for (int i = 0; i < 32000; ++i) {
-            const auto v = static_cast<int16_t>(16000.0f * std::sin(2.0f * 3.14159265f * 440.0f * i / 16000.0f));
-            append_pcm16_le(pcm, v);
-        }
-        ASSERT_TRUE(ws.send(json{{"type", "input_audio_buffer.append"},
-                                 {"audio", base64_of(std::vector<uint8_t>(pcm.begin(), pcm.end()))}}
-                                .dump()));
+        ASSERT_TRUE(
+            ws.send(json{{"type", "input_audio_buffer.append"}, {"audio", base64_of(sine_pcm16_le(32000))}}.dump()));
         ASSERT_TRUE(ws.send(json{{"type", "input_audio_buffer.commit"}, {"final", true}}.dump()));
         // the rows of each step go in over several steps, and the item is completed with the text of its deltas
         std::string deltas;
@@ -15961,12 +15696,7 @@ TEST_F(CApiLfm3Audio, ALiveTranscriptionPromptGoesInBeforeTheAudio) {
     // without a prompt the answer is the same every time, so the difference is the prompt's.
     AttachedServer attached(model());
     ASSERT_NE(attached.server, nullptr);
-    std::string pcm;
-    for (int i = 0; i < 16000; ++i) {
-        const auto v = static_cast<int16_t>(16000.0f * std::sin(2.0f * 3.14159265f * 440.0f * i / 16000.0f));
-        append_pcm16_le(pcm, v);
-    }
-    const std::string audio = base64_of(std::vector<uint8_t>(pcm.begin(), pcm.end()));
+    const std::string audio = base64_of(sine_pcm16_le(16000));
     const auto transcribe = [&](const std::string &prompt, std::string *deltas) {
         httplib::ws::WebSocketClient ws("ws://127.0.0.1:" + std::to_string(attached.port) + "/v1/realtime");
         ws.set_read_timeout(std::chrono::seconds(60));
@@ -16119,13 +15849,7 @@ TEST(CApiLfm3AudioSleep, ARealtimeSessionWakesASleepingModel) {
             const json created = session.next();
             ASSERT_EQ(created.value("type", std::string()), "session.created") << created.dump();
             EXPECT_EQ(created.at("session").at("audio").at("input").at("format").at("rate").get<int>(), 16000);
-            std::vector<uint8_t> pcm;
-            for (int i = 0; i < 16000; ++i) {
-                const auto v = static_cast<int16_t>(16000.0f * std::sin(2.0f * 3.14159265f * 440.0f * i / 16000.0f));
-                pcm.push_back(static_cast<uint8_t>(v & 0xff));
-                pcm.push_back(static_cast<uint8_t>((v >> 8) & 0xff));
-            }
-            session.send({{"type", "input_audio_buffer.append"}, {"audio", base64_of(pcm)}});
+            session.send({{"type", "input_audio_buffer.append"}, {"audio", base64_of(sine_pcm16_le(16000))}});
             session.send({{"type", "input_audio_buffer.commit"}, {"final", true}});
             const json completed = session.await("conversation.item.input_audio_transcription.completed");
             EXPECT_EQ(completed.value("type", std::string()), "conversation.item.input_audio_transcription.completed")
@@ -16272,13 +15996,7 @@ TEST_F(CApiLfm3Audio, ARealtimeSessionAnswersSpokenInput) {
     RealtimeSession session(attached.port);
     ASSERT_TRUE(session.open());
     session.await("session.created");
-    std::string pcm;
-    for (int i = 0; i < 8000; ++i) {
-        const auto v = static_cast<int16_t>(16000.0f * std::sin(2.0f * 3.14159265f * 440.0f * i / 16000.0f));
-        append_pcm16_le(pcm, v);
-    }
-    ASSERT_TRUE(session.send(
-        {{"type", "input_audio_buffer.append"}, {"audio", base64_of(std::vector<uint8_t>(pcm.begin(), pcm.end()))}}));
+    ASSERT_TRUE(session.send({{"type", "input_audio_buffer.append"}, {"audio", base64_of(sine_pcm16_le(8000))}}));
     ASSERT_TRUE(session.send({{"type", "input_audio_buffer.commit"}}));
     const json committed = session.await("input_audio_buffer.committed");
     ASSERT_EQ(committed.value("type", std::string()), "input_audio_buffer.committed") << committed.dump();
@@ -16321,45 +16039,23 @@ TEST_F(CApiLfm3Audio, ARealtimeSessionRefusesAResponseWithoutATurnAndUnknownEven
 // gives every token the same frames (write_tiny_voca_mmproj_gguf), so a length is exact: the prompt's
 // phonemes plus <bos>, the full stop the pipeline adds when the text has no final mark, and <eos>.
 namespace {
-struct TinyVocaPair {
-    std::string backbone;
-    std::string mmproj;
-    jllama_tts_model *tts = nullptr;
+struct TinyVocaPair : jllama_test::TtsPair {
     TinyVocaPair(const std::string &tts_template, int frames, float presence, int g2p_symbol) {
         backbone = jllama_test::write_tiny_voca_gguf("jllama-tiny-voca", tts_template);
         mmproj = jllama_test::write_tiny_voca_mmproj_gguf("jllama-tiny-voca-mmproj", frames, presence, g2p_symbol);
-        EXPECT_EQ(jllama_tts_load(backbone.c_str(), mmproj.c_str(), 0, 2, &tts), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-    }
-    ~TinyVocaPair() {
-        jllama_tts_free(tts);
-        std::remove(backbone.c_str());
-        std::remove(mmproj.c_str());
+        load(2);
     }
     jllama_status speak(const char *text, std::vector<unsigned char> *wav, float speed = 1.0f,
                         const char *voice = nullptr, unsigned seed = 7, int raw_prompt = 0,
                         float loudness = 0.0f) const {
-        jllama_tts_options options;
-        jllama_tts_options_init(&options);
-        options.seed = seed;
+        jllama_tts_options options = tts_options(seed);
         options.voice = voice;
         options.speed = speed;
         options.loudness = loudness;
         options.raw_prompt = raw_prompt;
-        unsigned char *bytes = nullptr;
-        size_t length = 0;
-        const jllama_status status = jllama_tts_synthesize_options(tts, text, &options, &bytes, &length);
-        if (status == JLLAMA_STATUS_OK && wav != nullptr) {
-            wav->assign(bytes, bytes + length);
-        }
-        jllama_bytes_free(bytes);
-        return status;
+        return tts_synthesize(tts, text, options, wav);
     }
 };
-size_t wav_samples(const std::vector<unsigned char> &wav) { return wav.size() < 44 ? 0 : (wav.size() - 44) / 2; }
-uint32_t wav_rate(const std::vector<unsigned char> &wav) {
-    return wav.size() < 28 ? 0 : wav[24] | (wav[25] << 8) | (wav[26] << 16) | (static_cast<uint32_t>(wav[27]) << 24);
-}
 const char *const TINY_VOCA_HELLO = "h \xC9\x99 l o\xCA\x8A"; // h ə l oʊ, four phonemes
 } // namespace
 
@@ -16605,55 +16301,22 @@ TEST(CApiLfm3TtsEnd, WithoutItsTtsTemplateTheModelCannotSpeak) {
 // contract, not the sound. Its delivery is the part no other model in the C++ suite reaches: a speed
 // and a loudness are spoken (another pipeline answers 2 from set_input), and they change the prompt,
 // so the same seed gives other audio.
-class CApiZonos3 : public ::testing::Test {
+class CApiZonos3 : public jllama_test::SharedTts<CApiZonos3> {
   protected:
     static void SetUpTestSuite() {
-        model_path() = jllama_test::write_tiny_zonos3_gguf();
-        mmproj_path() = jllama_test::write_tiny_zonos3_mmproj_gguf();
-        ASSERT_FALSE(model_path().empty());
-        ASSERT_FALSE(mmproj_path().empty());
-        ASSERT_EQ(jllama_tts_load(model_path().c_str(), mmproj_path().c_str(), 0, 2, &tts()), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-    }
-    static void TearDownTestSuite() {
-        jllama_tts_free(tts());
-        tts() = nullptr;
-        std::remove(model_path().c_str());
-        std::remove(mmproj_path().c_str());
-    }
-    static std::string &model_path() {
-        static std::string p;
-        return p;
-    }
-    static std::string &mmproj_path() {
-        static std::string p;
-        return p;
-    }
-    static jllama_tts_model *&tts() {
-        static jllama_tts_model *t = nullptr;
-        return t;
+        backbone() = jllama_test::write_tiny_zonos3_gguf();
+        mmproj() = jllama_test::write_tiny_zonos3_mmproj_gguf();
+        load_pair();
     }
     // A synthesis of 40 frames with a fixed seed; the status, and the WAV in *wav. Fewer frames give no
     // audio: the ten codebooks are delayed by one row each behind three rows of codec silence, so the
     // codec has a frame to decode only once a code row has passed through all of them.
     static jllama_status speak(float speed, float loudness, std::vector<unsigned char> *wav, int max_frames = 40) {
-        jllama_tts_options options;
-        jllama_tts_options_init(&options);
+        jllama_tts_options options = tts_options(7);
         options.max_frames = max_frames;
-        options.seed = 7;
         options.speed = speed;
         options.loudness = loudness;
-        unsigned char *bytes = nullptr;
-        size_t length = 0;
-        const jllama_status status = jllama_tts_synthesize_options(tts(), "Hello.", &options, &bytes, &length);
-        if (status == JLLAMA_STATUS_OK && wav != nullptr) {
-            wav->assign(bytes, bytes + length);
-        }
-        jllama_bytes_free(bytes);
-        return status;
-    }
-    static uint32_t le32(const std::vector<unsigned char> &b, size_t at) {
-        return uint32_t(b[at]) | uint32_t(b[at + 1]) << 8 | uint32_t(b[at + 2]) << 16 | uint32_t(b[at + 3]) << 24;
+        return tts_synthesize(tts(), "Hello.", options, wav);
     }
 };
 
@@ -16663,7 +16326,7 @@ TEST_F(CApiZonos3, AModelLoadedWithItsSpeechProjectorRefusesCompletionsAsUpstrea
     // server does not support chat/completions"). The engine's paths generated with it (TODO CT1); a
     // backbone without an LM head of its own would hand the sampler no logits. They are refused now, the
     // model answers what it supports (the meta, tokenization).
-    jllama_model *model = load_tiny(model_path(), {"--mmproj", mmproj_path()});
+    jllama_model *model = load_tiny(backbone(), {"--mmproj", mmproj()});
     ASSERT_NE(model, nullptr) << jllama_last_error();
     Owned meta;
     ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
@@ -16739,7 +16402,7 @@ TEST_F(CApiZonos3, ASynthesisIsAWavAtTheCodecsRate) {
     ASSERT_GT(wav.size(), 44u);
     EXPECT_EQ(std::string(wav.begin(), wav.begin() + 4), "RIFF");
     EXPECT_EQ(std::string(wav.begin() + 8, wav.begin() + 12), "WAVE");
-    EXPECT_EQ(le32(wav, 24), 44100u) << "ZONOS3's ZAC codec resamples to 44.1 kHz";
+    EXPECT_EQ(wav_u32(wav, 24), 44100u) << "ZONOS3's ZAC codec resamples to 44.1 kHz";
     EXPECT_EQ(wav[22] | wav[23] << 8, 1)
         << "ZONOS3 is mono (b12459: the header follows mtmd_gen_audio_info::n_channels)";
     std::vector<unsigned char> again;
@@ -16772,19 +16435,10 @@ TEST_F(CApiZonos3, AnOlderHeadersOptionsAndATranscriptTheModelDoesNotUseLeaveThe
     std::vector<unsigned char> own;
     ASSERT_EQ(speak(1.0f, 0.0f, &own), JLLAMA_STATUS_OK) << jllama_last_error();
     const auto synthesize = [](const jllama_tts_options &options, std::vector<unsigned char> *wav) {
-        unsigned char *bytes = nullptr;
-        size_t length = 0;
-        const jllama_status status = jllama_tts_synthesize_options(tts(), "Hello.", &options, &bytes, &length);
-        if (status == JLLAMA_STATUS_OK) {
-            wav->assign(bytes, bytes + length);
-        }
-        jllama_bytes_free(bytes);
-        return status;
+        return tts_synthesize(tts(), "Hello.", options, wav);
     };
-    jllama_tts_options options;
-    jllama_tts_options_init(&options);
+    jllama_tts_options options = tts_options(7);
     options.max_frames = 40;
-    options.seed = 7;
     options.struct_size = offsetof(jllama_tts_options, speaker_reference_text);
     options.speaker_reference_text = reinterpret_cast<const char *>(static_cast<uintptr_t>(1));
     std::vector<unsigned char> older;
@@ -16825,17 +16479,11 @@ TEST_F(CApiZonos3, AFrameCapOfZeroIsTheModelsOwn) {
 // rather than the delivery; the model answers the next request.
 TEST_F(CApiZonos3, GuidanceAndSolverStepsAreRefusedByAModelWithoutThem) {
     const auto speak_with = [](float cfg_scale, int flow_steps) {
-        jllama_tts_options options;
-        jllama_tts_options_init(&options);
+        jllama_tts_options options = tts_options(7);
         options.max_frames = 40;
-        options.seed = 7;
         options.cfg_scale = cfg_scale;
         options.flow_steps = flow_steps;
-        unsigned char *bytes = nullptr;
-        size_t length = 0;
-        const jllama_status status = jllama_tts_synthesize_options(tts(), "Hello.", &options, &bytes, &length);
-        jllama_bytes_free(bytes);
-        return status;
+        return tts_synthesize(tts(), "Hello.", options, nullptr);
     };
     EXPECT_EQ(speak_with(1.5f, 0), JLLAMA_STATUS_INVALID_REQUEST);
     EXPECT_NE(std::string(jllama_last_error()).find("cfg_scale or flow_steps"), std::string::npos)
@@ -16851,10 +16499,8 @@ TEST_F(CApiZonos3, ADeliveryNextToGuidanceIsRefusedNamingBothCauses) {
     // the request (it checks the delivery first, the guidance after it) and says which in its log only.
     // The message names both, instead of blaming the guidance alone as it did until 2026-11-19 -- of the
     // delivery the speed, which is what the request set (since 2026-12-06).
-    jllama_tts_options options;
-    jllama_tts_options_init(&options);
+    jllama_tts_options options = tts_options(7);
     options.max_frames = 40;
-    options.seed = 7;
     options.speed = 1.2f;
     options.flow_steps = 8;
     unsigned char *bytes = nullptr;
@@ -16877,53 +16523,20 @@ TEST_F(CApiZonos3, ADeliveryNextToGuidanceIsRefusedNamingBothCauses) {
 // next to the prompt), whose audio comes out of flow matching (an ODE over the latents, solved in
 // cfg_scale and flow_steps) and whose WAV is stereo. On noise weights, so what is asserted is the
 // contract, not the music.
-class CApiMusic3 : public ::testing::Test {
+class CApiMusic3 : public jllama_test::SharedTts<CApiMusic3> {
   protected:
     static void SetUpTestSuite() {
-        model_path() = jllama_test::write_tiny_music3_gguf();
-        mmproj_path() = jllama_test::write_tiny_music3_mmproj_gguf();
-        ASSERT_FALSE(model_path().empty());
-        ASSERT_FALSE(mmproj_path().empty());
-        ASSERT_EQ(jllama_tts_load(model_path().c_str(), mmproj_path().c_str(), 0, 2, &tts()), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-    }
-    static void TearDownTestSuite() {
-        jllama_tts_free(tts());
-        tts() = nullptr;
-        std::remove(model_path().c_str());
-        std::remove(mmproj_path().c_str());
-    }
-    static std::string &model_path() {
-        static std::string p;
-        return p;
-    }
-    static std::string &mmproj_path() {
-        static std::string p;
-        return p;
-    }
-    static jllama_tts_model *&tts() {
-        static jllama_tts_model *t = nullptr;
-        return t;
+        backbone() = jllama_test::write_tiny_music3_gguf();
+        mmproj() = jllama_test::write_tiny_music3_mmproj_gguf();
+        load_pair();
     }
     static jllama_status sing(const char *text, float cfg_scale, int flow_steps, std::vector<unsigned char> *wav,
                               int max_frames = 12) {
-        jllama_tts_options options;
-        jllama_tts_options_init(&options);
+        jllama_tts_options options = tts_options(11);
         options.max_frames = max_frames;
-        options.seed = 11;
         options.cfg_scale = cfg_scale;
         options.flow_steps = flow_steps;
-        unsigned char *bytes = nullptr;
-        size_t length = 0;
-        const jllama_status status = jllama_tts_synthesize_options(tts(), text, &options, &bytes, &length);
-        if (status == JLLAMA_STATUS_OK && wav != nullptr) {
-            wav->assign(bytes, bytes + length);
-        }
-        jllama_bytes_free(bytes);
-        return status;
-    }
-    static uint32_t le32(const std::vector<unsigned char> &b, size_t at) {
-        return uint32_t(b[at]) | uint32_t(b[at + 1]) << 8 | uint32_t(b[at + 2]) << 16 | uint32_t(b[at + 3]) << 24;
+        return tts_synthesize(tts(), text, options, wav);
     }
 };
 
@@ -16933,10 +16546,10 @@ TEST_F(CApiMusic3, ASongIsAStereoWavAt44100Hz) {
     ASSERT_GT(wav.size(), 44u);
     EXPECT_EQ(std::string(wav.begin(), wav.begin() + 4), "RIFF");
     EXPECT_EQ(std::string(wav.begin() + 8, wav.begin() + 12), "WAVE");
-    EXPECT_EQ(le32(wav, 24), 44100u) << "the DAC vocoder's rate";
+    EXPECT_EQ(wav_u32(wav, 24), 44100u) << "the DAC vocoder's rate";
     EXPECT_EQ(wav[22] | wav[23] << 8, 2) << "MiniMax Music 3 is stereo (mtmd_gen_audio_info::n_channels)";
     // 16-bit stereo, and every latent frame is 512 samples per channel
-    const size_t samples = (wav.size() - 44) / 4;
+    const size_t samples = wav_samples(wav, 2);
     EXPECT_EQ(samples % 512, 0u) << samples;
     EXPECT_GT(samples, 0u);
     std::vector<unsigned char> again;
@@ -16978,7 +16591,7 @@ TEST_F(CApiMusic3, MoreFramesAreALongerSongAndALongSongIsDecodedInWindows) {
     // windows: [0, 200) is 689 latent frames and loses its last 258, [100, 260) is 551 and loses its
     // first 86, so 431 + 465 = 896 latent frames of 512 samples. One window over all 260 rows would be
     // 895 (260 * 44100 / 24000 * 960 / 512), so the length tells the windows apart.
-    const size_t samples = (windowed.size() - 44) / 4;
+    const size_t samples = wav_samples(windowed, 2);
     EXPECT_EQ(samples, 896u * 512u) << samples;
     EXPECT_GT(windowed.size(), 10 * longer.size()) << windowed.size() << " vs " << longer.size();
     std::vector<unsigned char> again;
@@ -16995,33 +16608,12 @@ TEST_F(CApiMusic3, MoreFramesAreALongerSongAndALongSongIsDecodedInWindows) {
 // minimum of protocol.py): the frame cap decides its length. An engine step is one backbone token -- a
 // score token, the step that closes the score with </abc><|music_start|>, or a code -- and the
 // generator's score is exactly 32 tokens long. On noise weights, so what is asserted is the contract.
-class CApiYuE2 : public ::testing::Test {
+class CApiYuE2 : public jllama_test::SharedTts<CApiYuE2> {
   protected:
     static void SetUpTestSuite() {
-        model_path() = jllama_test::write_tiny_yue2_gguf();
-        mmproj_path() = jllama_test::write_tiny_yue2_mmproj_gguf();
-        ASSERT_FALSE(model_path().empty());
-        ASSERT_FALSE(mmproj_path().empty());
-        ASSERT_EQ(jllama_tts_load(model_path().c_str(), mmproj_path().c_str(), 0, 2, &tts()), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-    }
-    static void TearDownTestSuite() {
-        jllama_tts_free(tts());
-        tts() = nullptr;
-        std::remove(model_path().c_str());
-        std::remove(mmproj_path().c_str());
-    }
-    static std::string &model_path() {
-        static std::string p;
-        return p;
-    }
-    static std::string &mmproj_path() {
-        static std::string p;
-        return p;
-    }
-    static jllama_tts_model *&tts() {
-        static jllama_tts_model *t = nullptr;
-        return t;
+        backbone() = jllama_test::write_tiny_yue2_gguf();
+        mmproj() = jllama_test::write_tiny_yue2_mmproj_gguf();
+        load_pair();
     }
     struct song {
         const char *voice = "off"; // the template's mode: off, melody or full (the default)
@@ -17033,26 +16625,17 @@ class CApiYuE2 : public ::testing::Test {
         const char *speaker_reference = nullptr;
     };
     static jllama_status sing(const char *text, const song &s, std::vector<unsigned char> *wav) {
-        jllama_tts_options options;
-        jllama_tts_options_init(&options);
+        jllama_tts_options options = tts_options(s.seed);
         options.voice = s.voice;
         options.max_frames = s.max_frames;
-        options.seed = s.seed;
         options.cfg_scale = s.cfg_scale;
         options.flow_steps = s.flow_steps;
         options.raw_prompt = s.raw_prompt;
         options.speaker_reference_path = s.speaker_reference;
-        unsigned char *bytes = nullptr;
-        size_t length = 0;
-        const jllama_status status = jllama_tts_synthesize_options(tts(), text, &options, &bytes, &length);
-        if (status == JLLAMA_STATUS_OK && wav != nullptr) {
-            wav->assign(bytes, bytes + length);
-        }
-        jllama_bytes_free(bytes);
-        return status;
+        return tts_synthesize(tts(), text, options, wav);
     }
     // 16-bit stereo behind the 44-byte header
-    static size_t samples_per_channel(const std::vector<unsigned char> &wav) { return (wav.size() - 44) / 4; }
+    static size_t samples_per_channel(const std::vector<unsigned char> &wav) { return wav_samples(wav, 2); }
     static size_t song_of(size_t codes) { return 1920 * codes - 64; }
     static constexpr const char *LYRICS = "[Tags]\npop\n[Lyrics]\nla la la";
 };
@@ -17069,11 +16652,9 @@ TEST(CApiYuE2Context, AModelThatNeedsItsTrainingContextSingsWithIt) {
     ASSERT_FALSE(mmproj.empty());
     jllama_tts_model *tts = nullptr;
     ASSERT_EQ(jllama_tts_load(model.c_str(), mmproj.c_str(), 0, 2, &tts), JLLAMA_STATUS_OK) << jllama_last_error();
-    jllama_tts_options options;
-    jllama_tts_options_init(&options);
+    jllama_tts_options options = tts_options(11);
     options.voice = "off";
     options.max_frames = 12;
-    options.seed = 11;
     options.flow_steps = 2;
     unsigned char *bytes = nullptr;
     size_t length = 0;
@@ -17093,14 +16674,14 @@ TEST_F(CApiYuE2, TheProjectorLoadsWithoutTheRerankingHead) {
     // it be absent; before it every YuE2 pair failed to load ("tensor cls.output.weight is missing from
     // the mmproj").
     gguf_init_params params = {true, nullptr};
-    gguf_context *g = gguf_init_from_file(mmproj_path().c_str(), params);
+    gguf_context *g = gguf_init_from_file(mmproj().c_str(), params);
     ASSERT_NE(g, nullptr);
     for (int64_t i = 0; i < gguf_get_n_tensors(g); ++i) {
         EXPECT_EQ(std::string(gguf_get_tensor_name(g, i)).find("cls"), std::string::npos) << gguf_get_tensor_name(g, i);
     }
     gguf_free(g);
     jllama_tts_model *again = nullptr;
-    ASSERT_EQ(jllama_tts_load(model_path().c_str(), mmproj_path().c_str(), 0, 2, &again), JLLAMA_STATUS_OK)
+    ASSERT_EQ(jllama_tts_load(backbone().c_str(), mmproj().c_str(), 0, 2, &again), JLLAMA_STATUS_OK)
         << jllama_last_error();
     jllama_tts_free(again);
 }
@@ -17287,38 +16868,20 @@ TEST_F(CApiYuE2, ARawPromptMustBeThePromptOfItsTemplate) {
 // pair of CI's model set reaches (Drama-3's smallest is 14.6 GB, S2 Pro's 6.3 GB). The backbone's end-of-speech
 // row decides alone (TINY_FISH_LEAD): by default it never wins, so a synthesis speaks exactly max_frames frames.
 namespace {
-struct FishPair {
-    std::string backbone;
-    std::string mmproj;
-    jllama_tts_model *tts = nullptr;
+struct FishPair : jllama_test::TtsPair {
     FishPair(bool drama3, float eos_scale = -10.0f, bool codec_encoder = false) {
         const std::string name = drama3 ? "jllama-drama3" : "jllama-fish-s2";
         backbone = jllama_test::write_tiny_fish_backbone_gguf(name, drama3, eos_scale);
         mmproj = jllama_test::write_tiny_fish_mmproj_gguf(name + "-mmproj", drama3, codec_encoder);
-        EXPECT_EQ(jllama_tts_load(backbone.c_str(), mmproj.c_str(), 0, 1, &tts), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-    }
-    ~FishPair() {
-        jllama_tts_free(tts);
-        std::remove(backbone.c_str());
-        std::remove(mmproj.c_str());
+        load(1);
     }
     jllama_status speak(const char *text, int frames, std::vector<unsigned char> *wav, unsigned seed = 7,
                         const char *reference = nullptr, const char *transcript = nullptr) const {
-        jllama_tts_options options;
-        jllama_tts_options_init(&options);
+        jllama_tts_options options = tts_options(seed);
         options.max_frames = frames;
-        options.seed = seed;
         options.speaker_reference_path = reference;
         options.speaker_reference_text = transcript;
-        unsigned char *bytes = nullptr;
-        size_t length = 0;
-        const jllama_status status = jllama_tts_synthesize_options(tts, text, &options, &bytes, &length);
-        if (status == JLLAMA_STATUS_OK && wav != nullptr) {
-            wav->assign(bytes, bytes + length);
-        }
-        jllama_bytes_free(bytes);
-        return status;
+        return tts_synthesize(tts, text, options, wav);
     }
 };
 
@@ -17422,15 +16985,11 @@ TEST_P(CApiFishCodec, TheCodecEncoderClonesAVoiceFromAClipAndItsTranscript) {
     EXPECT_TRUE(clones);
     // named by the pipeline too: ctest may run the two instances at once, and one removed the other's clip
     const auto clip = [drama3](float hz) {
-        std::vector<float> tone(44100);
-        for (size_t i = 0; i < tone.size(); ++i) {
-            tone[i] = 0.4f * std::sin(2.0f * 3.14159265f * hz * static_cast<float>(i) / 44100.0f);
-        }
         const std::string path =
             (jllama_test::test_temp_directory() / (std::string("jllama-fish-ref-") + (drama3 ? "drama3-" : "fish-s2-") +
                                                    std::to_string(static_cast<int>(hz)) + ".wav"))
                 .string();
-        const std::vector<uint8_t> wav = jllama_tts::pcm_to_wav16_bytes(tone, 44100);
+        const std::vector<uint8_t> wav = sine_wav(44100, hz, 44100, 0.4f);
         std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char *>(wav.data()), wav.size());
         return path;
     };
@@ -17527,29 +17086,14 @@ class CApiVoxCpm2 : public ::testing::Test {
     // A synthesis with seed 7 and the defaults, what `set` changes on top; the WAV in *wav.
     static jllama_status speak(jllama_tts_model *tts, const char *text, std::vector<unsigned char> *wav,
                                const std::function<void(jllama_tts_options &)> &set = nullptr) {
-        jllama_tts_options options;
-        jllama_tts_options_init(&options);
-        options.seed = 7;
+        jllama_tts_options options = tts_options(7);
         if (set) {
             set(options);
         }
-        unsigned char *bytes = nullptr;
-        size_t length = 0;
-        const jllama_status status = jllama_tts_synthesize_options(tts, text, &options, &bytes, &length);
-        if (status == JLLAMA_STATUS_OK && wav != nullptr) {
-            wav->assign(bytes, bytes + length);
-        }
-        jllama_bytes_free(bytes);
-        return status;
-    }
-    static uint32_t le32(const std::vector<unsigned char> &b, size_t at) {
-        return uint32_t(b[at]) | uint32_t(b[at + 1]) << 8 | uint32_t(b[at + 2]) << 16 | uint32_t(b[at + 3]) << 24;
+        return tts_synthesize(tts, text, options, wav);
     }
     // the frames of a 16-bit mono WAV, -1 when its samples are no whole number of 7680-sample frames
-    static long frames_of(const std::vector<unsigned char> &wav) {
-        const size_t samples = (wav.size() - 44) / 2;
-        return samples % 7680 == 0 ? static_cast<long>(samples / 7680) : -1;
-    }
+    static long frames_of(const std::vector<unsigned char> &wav) { return wav_frames(wav, 7680); }
     // the samples of the first `frames` frames, as the bytes of the WAV
     static std::vector<unsigned char> head(const std::vector<unsigned char> &wav, size_t frames) {
         const size_t end = std::min(wav.size(), 44 + frames * 7680 * 2);
@@ -17582,9 +17126,9 @@ TEST_F(CApiVoxCpm2, ASynthesisIsAMonoWavOfWholeFramesAt48kHz) {
     ASSERT_GT(wav.size(), 44u);
     EXPECT_EQ(std::string(wav.begin(), wav.begin() + 4), "RIFF");
     EXPECT_EQ(std::string(wav.begin() + 8, wav.begin() + 12), "WAVE");
-    EXPECT_EQ(le32(wav, 24), 48000u) << "the AudioVAE decoder's rate";
+    EXPECT_EQ(wav_u32(wav, 24), 48000u) << "the AudioVAE decoder's rate";
     EXPECT_EQ(wav[22] | wav[23] << 8, 1) << "mono";
-    EXPECT_EQ(le32(wav, 40), wav.size() - 44) << "the data chunk holds every sample";
+    EXPECT_EQ(wav_u32(wav, 40), wav.size() - 44) << "the data chunk holds every sample";
     // a stop at the first frame is held back to 4 frames (n_frames > min_len + 1), 0.64 s
     EXPECT_EQ(frames_of(wav), 4) << wav.size();
     // the generator keeps the decoder inside tanh's range (measured: RMS 5114, peak 30080 of 32767), so the
@@ -17811,14 +17355,11 @@ TEST(CApiVoxCpm2Clone, TheEncoderClonesAVoiceThroughTheCApiAndThePipeline) {
     ASSERT_FALSE(backbone.empty());
     ASSERT_FALSE(mmproj.empty());
     const auto clip = [](float hz) {
-        std::vector<float> tone(16000); // one second at the encoder's 16 kHz: 7 rows of 2560 samples
-        for (size_t i = 0; i < tone.size(); ++i) {
-            tone[i] = 0.4f * std::sin(2.0f * 3.14159265f * hz * static_cast<float>(i) / 16000.0f);
-        }
         const std::string path = (jllama_test::test_temp_directory() /
                                   ("jllama-voxcpm2-ref-" + std::to_string(static_cast<int>(hz)) + ".wav"))
                                      .string();
-        const std::vector<uint8_t> wav = jllama_tts::pcm_to_wav16_bytes(tone, 16000);
+        // one second at the encoder's 16 kHz: 7 rows of 2560 samples
+        const std::vector<uint8_t> wav = sine_wav(16000, hz, 16000, 0.4f);
         std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char *>(wav.data()), wav.size());
         return path;
     };
@@ -17833,10 +17374,8 @@ TEST(CApiVoxCpm2Clone, TheEncoderClonesAVoiceThroughTheCApiAndThePipeline) {
     EXPECT_TRUE(supported);
     // the WAV of "Hi" with seed 7, cloned from the clip at `reference` (null: none); empty on a failure
     const auto synthesize = [&](const char *reference) -> std::vector<uint8_t> {
-        jllama_tts_options options;
-        jllama_tts_options_init(&options);
+        jllama_tts_options options = tts_options(7);
         options.speaker_reference_path = reference;
-        options.seed = 7;
         unsigned char *bytes = nullptr;
         size_t length = 0;
         if (jllama_tts_synthesize_options(tts, "Hi", &options, &bytes, &length) != JLLAMA_STATUS_OK) {
@@ -17963,7 +17502,7 @@ TEST(CApiVoxCpm2Clone, TheEncoderClonesAVoiceThroughTheCApiAndThePipeline) {
 // looked-up word gives exactly the audio of its entry, an unknown one its own. A dictionary with
 // fewer values than keys is ignored, so a template that names it fails the synthesis by its name.
 // tts_g2p() (b12497, #32427) asks the projector's letter-to-sound model, which only tiny-voca has.
-class CApiTtsDict : public ::testing::Test {
+class CApiTtsDict : public jllama_test::SharedTts<CApiTtsDict> {
   protected:
     static void SetUpTestSuite() {
         const std::string tmpl = "{%- set text = messages[0].content -%}"
@@ -17975,44 +17514,14 @@ class CApiTtsDict : public ::testing::Test {
             {"lex", {"Hi.", "foo"}, {R"({"say":"Hello."})", R"({"say":"Goodbye."})"}},
             {"broken", {"a", "b"}, {R"({"say":"x"})"}},
         };
-        model_path() = jllama_test::write_tiny_zonos3_gguf("jllama-zonos3-dict", tmpl, dicts);
-        mmproj_path() = jllama_test::write_tiny_zonos3_mmproj_gguf();
-        ASSERT_FALSE(model_path().empty());
-        ASSERT_FALSE(mmproj_path().empty());
-        ASSERT_EQ(jllama_tts_load(model_path().c_str(), mmproj_path().c_str(), 0, 2, &tts()), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-    }
-    static void TearDownTestSuite() {
-        jllama_tts_free(tts());
-        tts() = nullptr;
-        std::remove(model_path().c_str());
-        std::remove(mmproj_path().c_str());
-    }
-    static std::string &model_path() {
-        static std::string p;
-        return p;
-    }
-    static std::string &mmproj_path() {
-        static std::string p;
-        return p;
-    }
-    static jllama_tts_model *&tts() {
-        static jllama_tts_model *t = nullptr;
-        return t;
+        backbone() = jllama_test::write_tiny_zonos3_gguf("jllama-zonos3-dict", tmpl, dicts);
+        mmproj() = jllama_test::write_tiny_zonos3_mmproj_gguf();
+        load_pair();
     }
     static jllama_status speak(const char *text, std::vector<unsigned char> *wav) {
-        jllama_tts_options options;
-        jllama_tts_options_init(&options);
+        jllama_tts_options options = tts_options(7);
         options.max_frames = 40;
-        options.seed = 7;
-        unsigned char *bytes = nullptr;
-        size_t length = 0;
-        const jllama_status status = jllama_tts_synthesize_options(tts(), text, &options, &bytes, &length);
-        if (status == JLLAMA_STATUS_OK && wav != nullptr) {
-            wav->assign(bytes, bytes + length);
-        }
-        jllama_bytes_free(bytes);
-        return status;
+        return tts_synthesize(tts(), text, options, wav);
     }
 };
 
@@ -18070,7 +17579,7 @@ TEST_F(CApiTtsDict, AMalformedDictionaryIsIgnoredAndATemplateNamingItFails) {
 TEST_F(CApiTtsDict, TheDictionaryArraysAreKeptAndNoOtherArray) {
     llama_model_params params = llama_model_default_params();
     params.vocab_only = true;
-    llama_model *model = llama_model_load_from_file(model_path().c_str(), params);
+    llama_model *model = llama_model_load_from_file(backbone().c_str(), params);
     ASSERT_NE(model, nullptr);
     EXPECT_EQ(llama_model_meta_arr_n(model, "tokenizer.tts_dicts"), 2);
     EXPECT_STREQ(llama_model_meta_arr_str(model, "tokenizer.tts_dicts", 0), "lex");
@@ -27217,11 +26726,7 @@ TEST(CApiNonAsciiPaths, TheDraftModelControlVectorAndSpeechFilesTakeNonAsciiPath
     for (const std::string &file : {model, cvec, backbone, mmproj}) {
         ASSERT_FALSE(file.empty());
     }
-    std::vector<float> tone(24000);
-    for (size_t i = 0; i < tone.size(); ++i) {
-        tone[i] = 0.4f * std::sin(2.0f * 3.14159265f * 220.0f * static_cast<float>(i) / 24000.0f);
-    }
-    const std::vector<uint8_t> wav = jllama_tts::pcm_to_wav16_bytes(tone, 24000);
+    const std::vector<uint8_t> wav = sine_wav(24000, 220.0f, 24000, 0.4f);
 
     for (const auto &place : non_ascii_places("jllama-c-api-utf8-more")) {
         SCOPED_TRACE(place.what);
@@ -29706,11 +29211,7 @@ TEST(CApiQwen3TtsCloneServer, AReferenceThatIsNoAudioIsRefusedWithoutStartingADe
         EXPECT_NE(answer->body.find("no audio"), std::string::npos) << answer->body;
         EXPECT_FALSE(std::filesystem::exists(marker)) << "ffmpeg or ffprobe ran on the reference";
         // a reference that is audio is still taken
-        std::vector<float> tone(16000);
-        for (size_t i = 0; i < tone.size(); ++i) {
-            tone[i] = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 16000.0f);
-        }
-        const auto clip = tts.speak_with(jllama_tts::pcm_to_wav16_bytes(tone, 16000));
+        const auto clip = tts.speak_with(sine_wav(16000));
         ASSERT_TRUE(clip) << httplib::to_string(clip.error());
         EXPECT_EQ(clip->status, 200) << clip->body;
     }
@@ -29762,15 +29263,6 @@ TEST(CApiQwen3TtsServer, TheTtsRouteAnswersLittleEndianWavAndPcm) {
     AttachedTtsServer tts("jllama-qwen3tts-server-le");
     ASSERT_NE(tts.model, nullptr) << jllama_last_error();
     ASSERT_NE(tts.server, nullptr) << jllama_last_error();
-    const auto u32 = [](const std::string &b, size_t at) {
-        return static_cast<uint32_t>(static_cast<uint8_t>(b[at])) |
-               static_cast<uint32_t>(static_cast<uint8_t>(b[at + 1])) << 8 |
-               static_cast<uint32_t>(static_cast<uint8_t>(b[at + 2])) << 16 |
-               static_cast<uint32_t>(static_cast<uint8_t>(b[at + 3])) << 24;
-    };
-    const auto u16 = [](const std::string &b, size_t at) {
-        return static_cast<uint16_t>(static_cast<uint8_t>(b[at]) | static_cast<uint8_t>(b[at + 1]) << 8);
-    };
     const json body = {{"input", "hello"}, {"n_predict", 10}, {"seed", 7}};
     const auto wav = tts.post(body);
     ASSERT_TRUE(wav) << httplib::to_string(wav.error());
@@ -29778,14 +29270,14 @@ TEST(CApiQwen3TtsServer, TheTtsRouteAnswersLittleEndianWavAndPcm) {
     const std::string &w = wav->body;
     ASSERT_GT(w.size(), 44u);
     EXPECT_EQ(w.substr(0, 4), "RIFF");
-    EXPECT_EQ(u32(w, 4), w.size() - 8);
+    EXPECT_EQ(wav_u32(w, 4), w.size() - 8);
     EXPECT_EQ(w.substr(8, 4), "WAVE");
-    EXPECT_EQ(u16(w, 20), 1u) << "PCM";
-    EXPECT_EQ(u16(w, 22), 1u) << "one channel";
-    EXPECT_EQ(u32(w, 24), 24000u) << "the sample rate";
-    EXPECT_EQ(u16(w, 34), 16u) << "bits per sample";
+    EXPECT_EQ(wav_u16(w, 20), 1u) << "PCM";
+    EXPECT_EQ(wav_u16(w, 22), 1u) << "one channel";
+    EXPECT_EQ(wav_u32(w, 24), 24000u) << "the sample rate";
+    EXPECT_EQ(wav_u16(w, 34), 16u) << "bits per sample";
     EXPECT_EQ(w.substr(36, 4), "data");
-    EXPECT_EQ(u32(w, 40), w.size() - 44);
+    EXPECT_EQ(wav_u32(w, 40), w.size() - 44);
 
     json as_pcm16 = body;
     as_pcm16["response_format"] = "pcm16";
@@ -29801,11 +29293,11 @@ TEST(CApiQwen3TtsServer, TheTtsRouteAnswersLittleEndianWavAndPcm) {
     ASSERT_EQ(pcm->status, 200) << pcm->body;
     ASSERT_EQ(pcm->body.size(), 2 * pcm16->body.size());
     for (size_t i = 0; i < pcm16->body.size() / 2; ++i) {
-        const uint32_t bits = u32(pcm->body, 4 * i);
+        const uint32_t bits = wav_u32(pcm->body, 4 * i);
         float sample = 0.0f;
         std::memcpy(&sample, &bits, sizeof(sample));
         const auto expected = static_cast<int16_t>(std::lround(std::max(-1.0f, std::min(1.0f, sample)) * 32767.0f));
-        ASSERT_EQ(static_cast<int16_t>(u16(pcm16->body, 2 * i)), expected) << "sample " << i;
+        ASSERT_EQ(static_cast<int16_t>(wav_u16(pcm16->body, 2 * i)), expected) << "sample " << i;
     }
 }
 #endif
@@ -34228,19 +33720,10 @@ TEST_F(CApiMusic3, AnOptionsStructOfTheHeaderBeforeGuidanceLeavesGuidanceAndStep
     // guidance or solver steps (b12459), and the model's own -- the defaults, 0 -- apply. Set to values
     // that change the song when read, they must leave it as the defaults sing it.
     const auto sing_with = [](const jllama_tts_options &options, std::vector<unsigned char> *wav) {
-        unsigned char *bytes = nullptr;
-        size_t length = 0;
-        const jllama_status status = jllama_tts_synthesize_options(tts(), "la la la", &options, &bytes, &length);
-        if (status == JLLAMA_STATUS_OK) {
-            wav->assign(bytes, bytes + length);
-        }
-        jllama_bytes_free(bytes);
-        return status;
+        return tts_synthesize(tts(), "la la la", options, wav);
     };
-    jllama_tts_options options;
-    jllama_tts_options_init(&options);
+    jllama_tts_options options = tts_options(11);
     options.max_frames = 12;
-    options.seed = 11;
     ASSERT_EQ(options.cfg_scale, 0.0f);
     ASSERT_EQ(options.flow_steps, 0);
     std::vector<unsigned char> own;
@@ -35930,13 +35413,9 @@ TEST_P(CApiEverySpeechTensor, ChangesTheAudioWhenItChanges) {
     ASSERT_FALSE(mmproj.empty());
     std::string clip;
     if (found->clone_hz != 0) {
-        std::vector<float> tone(static_cast<size_t>(found->clone_rate));
-        for (size_t i = 0; i < tone.size(); ++i) {
-            tone[i] = 0.4f * std::sin(2.0f * 3.14159265f * static_cast<float>(found->clone_hz) * static_cast<float>(i) /
-                                      static_cast<float>(found->clone_rate));
-        }
         clip = (jllama_test::test_temp_directory() / ("jllama-c-api-every-speech-tensor-" + param + ".wav")).string();
-        const std::vector<uint8_t> wav = jllama_tts::pcm_to_wav16_bytes(tone, found->clone_rate);
+        const std::vector<uint8_t> wav = sine_wav(static_cast<size_t>(found->clone_rate),
+                                                  static_cast<float>(found->clone_hz), found->clone_rate, 0.4f);
         std::ofstream(clip, std::ios::binary).write(reinterpret_cast<const char *>(wav.data()), wav.size());
     }
     const auto audio = [&](const std::string &projector) {
@@ -35947,10 +35426,8 @@ TEST_P(CApiEverySpeechTensor, ChangesTheAudioWhenItChanges) {
         if (jllama_tts_load(backbone.c_str(), projector.c_str(), 0, 1, &tts) != JLLAMA_STATUS_OK) {
             return std::string("refused at load: ") + jllama_last_error();
         }
-        jllama_tts_options options;
-        jllama_tts_options_init(&options);
+        jllama_tts_options options = tts_options(7);
         options.max_frames = found->max_frames;
-        options.seed = 7;
         options.voice = found->voice.empty() ? nullptr : found->voice.c_str();
         options.flow_steps = found->flow_steps;
         options.speaker_reference_path = clip.empty() ? nullptr : clip.c_str();
@@ -35958,15 +35435,10 @@ TEST_P(CApiEverySpeechTensor, ChangesTheAudioWhenItChanges) {
         if (found->top_k != 0) {
             options.top_k = found->top_k;
         }
-        unsigned char *bytes = nullptr;
-        size_t length = 0;
-        std::string result;
-        if (jllama_tts_synthesize_options(tts, found->text.c_str(), &options, &bytes, &length) == JLLAMA_STATUS_OK) {
-            result.assign(reinterpret_cast<const char *>(bytes), length);
-        } else {
-            result = std::string("refused: ") + jllama_last_error();
-        }
-        jllama_bytes_free(bytes);
+        std::vector<unsigned char> wav;
+        const std::string result = tts_synthesize(tts, found->text.c_str(), options, &wav) == JLLAMA_STATUS_OK
+                                       ? std::string(wav.begin(), wav.end())
+                                       : std::string("refused: ") + jllama_last_error();
         jllama_tts_free(tts);
         return result;
     };
