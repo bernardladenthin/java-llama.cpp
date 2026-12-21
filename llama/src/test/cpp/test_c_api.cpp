@@ -1608,8 +1608,7 @@ TEST(CApiSlotFiles, ASlotFileCutInsideItsStateIsRefusedAndTheModelGoesOn) {
     // refusal names the end of the file for every cut.
     const std::string path = write_tiny_llama_gguf("jllama-c-api-slot-cut");
     ASSERT_FALSE(path.empty());
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-slot-cut-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-slot-cut");
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     const std::vector<std::string> args = {
         "jllama", "-m", path, "-c", "64", "-ngl", "0", "--no-warmup", "-t", "2", "--slot-save-path", dir.string()};
@@ -4046,9 +4045,7 @@ TEST(CApiVisionTemplate, ATemplateThatRewritesTheMessageTextKeepsItsImage) {
     const json without_image = json::array({json{{"role", "user"}, {"content", "hello"}}});
     for (const std::string expr : {"m.content.replace('/think', '')", "m.content.replace('hello', 'hi')",
                                    "[m.content, 'x'] | join('\\n\\n')", "m.content.split('zzz') | join('zzz')"}) {
-        const std::filesystem::path tmpl =
-            jllama_test::test_temp_directory() /
-            ("jllama-c-api-vision-string-ops-" + std::to_string(std::random_device{}()) + ".jinja");
+        const std::filesystem::path tmpl = jllama_test::unique_temp_path("jllama-c-api-vision-string-ops", ".jinja");
         std::ofstream(tmpl, std::ios::binary)
             << "{%- for m in messages -%}<start_of_turn>{{ m.role }}\n{{ " << expr
             << " }}<end_of_turn>\n{%- endfor -%}{%- if add_generation_prompt -%}<start_of_turn>model\n{%- endif -%}";
@@ -4547,8 +4544,7 @@ TEST(CApiPromptCache, APromptCacheOnDiskKeepsAPromptForTheNextLoadAndCountsItInT
     // counters of the disk cache reach getMetrics() under prompt_cache_disk (server_metrics_to_json).
     const std::string path = write_prompt_cache_model("jllama-c-api-prompt-cache-disk");
     ASSERT_FALSE(path.empty());
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-cache-disk-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-cache-disk");
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     const auto dir_u8 = dir.u8string();
     const std::string dir_arg(dir_u8.begin(), dir_u8.end());
@@ -6112,8 +6108,7 @@ TEST(CApiShard, AModelSplitByGgufSplitLoadsFromItsFirstFile) {
     jllama_model_free(reference);
     ASSERT_FALSE(expected.empty());
 
-    const std::filesystem::path base =
-        jllama_test::test_temp_directory() / ("jllama-c-api-gguf-split-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path base = jllama_test::unique_temp_path("jllama-c-api-gguf-split");
     const auto utf8 = [](const std::filesystem::path &p) {
         const auto u8 = p.u8string();
         return std::string(u8.begin(), u8.end());
@@ -6219,35 +6214,19 @@ TEST(CApiShard, AnExtraShardInAnotherDirectoryCompletesTheModel) {
 // the refusal apart from any other failed load.
 TEST(CApiHrm, ASlotCountThatDoesNotMatchTheBlockCountFailsTheLoadAndTheProcessGoesOn) {
     const auto write = [](const std::string &prefix, uint32_t per_stack, uint32_t h_cycles, uint32_t l_cycles) {
-        const std::string path = (jllama_test::test_temp_directory() / (prefix + ".gguf")).string();
-        gguf_context *g = gguf_init_empty();
-        const std::string a = "hrm_text";
-        gguf_set_val_str(g, "general.architecture", a.c_str());
-        gguf_set_val_u32(g, (a + ".context_length").c_str(), 64);
-        gguf_set_val_u32(g, (a + ".embedding_length").c_str(), 32);
-        gguf_set_val_u32(g, (a + ".block_count").c_str(), 4);
-        gguf_set_val_u32(g, (a + ".feed_forward_length").c_str(), 64);
-        gguf_set_val_u32(g, (a + ".attention.head_count").c_str(), 2);
-        gguf_set_val_u32(g, (a + ".attention.head_count_kv").c_str(), 2);
-        gguf_set_val_f32(g, (a + ".attention.layer_norm_rms_epsilon").c_str(), 1e-6f);
-        gguf_set_val_u32(g, (a + ".hrm.layers_per_stack").c_str(), per_stack);
-        gguf_set_val_u32(g, (a + ".hrm.h_cycles").c_str(), h_cycles);
-        gguf_set_val_u32(g, (a + ".hrm.l_cycles").c_str(), l_cycles);
-        const std::vector<std::string> tokens = jllama_test::byte_tokens();
-        std::vector<const char *> token_ptrs;
-        for (const std::string &t : tokens) {
-            token_ptrs.push_back(t.c_str());
-        }
-        const std::vector<int32_t> token_types(tokens.size(), 1);
-        const char *merges[] = {"Ġ Ġ"};
-        gguf_set_val_str(g, "tokenizer.ggml.model", "gpt2");
-        gguf_set_val_str(g, "tokenizer.ggml.pre", "default");
-        gguf_set_arr_str(g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
-        gguf_set_arr_data(g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types.data(), token_types.size());
-        gguf_set_arr_str(g, "tokenizer.ggml.merges", merges, 1);
-        const bool ok = gguf_write_to_file(g, path.c_str(), false);
-        gguf_free(g);
-        return ok ? path : std::string();
+        jllama_test::gguf_file f("hrm_text", 0, 1u << 20);
+        f.u32(f.key("context_length"), 64);
+        f.u32(f.key("embedding_length"), 32);
+        f.u32(f.key("block_count"), 4);
+        f.u32(f.key("feed_forward_length"), 64);
+        f.u32(f.key("attention.head_count"), 2);
+        f.u32(f.key("attention.head_count_kv"), 2);
+        f.f32(f.key("attention.layer_norm_rms_epsilon"), 1e-6f);
+        f.u32(f.key("hrm.layers_per_stack"), per_stack);
+        f.u32(f.key("hrm.h_cycles"), h_cycles);
+        f.u32(f.key("hrm.l_cycles"), l_cycles);
+        jllama_test::tiny_vocabulary::bytes().write_gpt2(f, "default");
+        return f.write_to((jllama_test::test_temp_directory() / (prefix + ".gguf")).string());
     };
     const auto load_log = [](const std::string &path) {
         LogCapture log;
@@ -6877,8 +6856,7 @@ TEST(CApiSlotFiles, ASlotFileNameWithNonAsciiCharactersIsOneFileThatRestoresWhol
     // and both said ok (patches/0025). So: exactly one file, and the restore reads what the save wrote.
     const std::string path = write_tiny_llama_gguf("jllama-c-api-slot-utf8-name");
     ASSERT_FALSE(path.empty());
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-slots-ascii-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-slots-ascii");
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     const std::string dir_arg = dir.string(); // ASCII, the same in every encoding
 
@@ -6932,8 +6910,7 @@ TEST(CApiSlotFiles, ASlotIdOutOfRangeWrapsAroundAsUpstreamsServerDoesAndANegativ
     // (slot 1 of two) and its "Invalid slot ID" branch was unreachable.
     const std::string path = write_tiny_llama_gguf("jllama-c-api-slot-ids");
     ASSERT_FALSE(path.empty());
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-slot-ids-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-slot-ids");
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     const json request = {
         {"prompt", "Hello there, a prompt of some length"}, {"n_predict", 2}, {"temperature", 0}, {"id_slot", 1}};
@@ -7008,8 +6985,7 @@ TEST(CApiSlotFiles, ASlotFileThatDoesNotFitTheModelIsRefusedAndTheModelGoesOn) {
     // is left empty, and the model answers the next request. One of a model of the same shape with other
     // weights fits, and is restored (TODO L4): nothing in the file tells the two apart, so the caller
     // keeps a slot directory per model.
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-slot-foreign-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-slot-foreign");
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     const std::string target_path = write_tiny_llama_gguf("jllama-c-api-slot-foreign-target");
     tiny_model_spec bpe;
@@ -7212,8 +7188,7 @@ TEST_F(CApiVision, AGifOfAnLzwCodeSizeAboveEightIsRefusedAndAJpegWithoutAScanIsA
     // patches/0110 (MtmdImages.AJpegWithoutAScanIsABlackPictureAndNoHeapContent) -- and the request is answered.
     // What the decoder refuses, mtmd hands to its video decoder, and ffmpeg reads that GIF: the model is loaded
     // with an ffmpeg directory that holds no ffmpeg, so that the refusal is the image decoder's on every machine.
-    const std::filesystem::path no_ffmpeg =
-        jllama_test::test_temp_directory() / ("jllama-c-api-no-ffmpeg-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path no_ffmpeg = jllama_test::unique_temp_path("jllama-c-api-no-ffmpeg");
     std::filesystem::create_directories(no_ffmpeg);
     jllama_model *model = load_tiny(path_, {"--mmproj", mmproj_, "--video-ffmpeg-dir", no_ffmpeg.string()});
     ASSERT_NE(model, nullptr) << jllama_last_error();
@@ -7372,8 +7347,7 @@ TEST(MtmdImages, PnmAndTgaAreDecodedToTheirPixels) {
     }
     // what the image decoder refuses goes to the video decoder: an ffmpeg directory that holds no ffmpeg keeps a
     // refusal the image decoder's
-    const std::filesystem::path no_ffmpeg =
-        jllama_test::test_temp_directory() / ("jllama-pnm-tga-no-ffmpeg-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path no_ffmpeg = jllama_test::unique_temp_path("jllama-pnm-tga-no-ffmpeg");
     std::filesystem::create_directories(no_ffmpeg);
     const std::string no_ffmpeg_dir = no_ffmpeg.string();
     mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
@@ -7402,8 +7376,7 @@ TEST_F(CApiVision, ATopDownBmpIsTheSamePictureAsABottomUpOne) {
     // same probabilities, the third others, so the picture reaches the model. What stb refuses, mtmd hands
     // to its video decoder, which reads a BMP: the model is loaded with an ffmpeg directory that holds no
     // ffmpeg, so that a refusal is the image decoder's on every machine.
-    const std::filesystem::path no_ffmpeg =
-        jllama_test::test_temp_directory() / ("jllama-c-api-bmp-no-ffmpeg-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path no_ffmpeg = jllama_test::unique_temp_path("jllama-c-api-bmp-no-ffmpeg");
     std::filesystem::create_directories(no_ffmpeg);
     jllama_model *model = load_tiny(path_, {"--mmproj", mmproj_, "--video-ffmpeg-dir", no_ffmpeg.string()});
     ASSERT_NE(model, nullptr) << jllama_last_error();
@@ -7946,8 +7919,7 @@ TEST(CApiFp8Cache, AModelWithCacheScalesRunsAnEightBitFloatCache) {
         EXPECT_FALSE(answer_of(with_scales, {"--cache-type-v", "f8_e4m3", "--flash-attn", flash}).empty());
     }
 
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-slots-fp8-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-slots-fp8");
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     jllama_model *model = load_tiny(
         with_scales, {"--cache-type-k", "f8_e4m3", "--cache-type-v", "f8_e4m3", "--slot-save-path", dir.string()});
@@ -8153,8 +8125,7 @@ TEST(CApiRecurrent, ARecurrentModelAnswersTheSameFromACachedPromptAndARestoredSl
     // a slot saved and restored.
     const std::string path = write_tiny_llama_gguf(tiny_model_spec::recurrent("jllama-c-api-mamba"));
     ASSERT_FALSE(path.empty());
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-slots-mamba-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-slots-mamba");
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     // without the host-memory prompt cache, so the slot file is the only place the state can come from
     jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string(), "--cache-ram", "0"});
@@ -8216,8 +8187,7 @@ TEST(CApiZaya1, AZaya1ModelAnswersAndRestoresItsHybridState) {
     // the cached prompt, and answer the same from a slot saved, erased and restored.
     const std::string path = write_tiny_llama_gguf(tiny_model_spec::zaya1("jllama-c-api-zaya1"));
     ASSERT_FALSE(path.empty());
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-slots-zaya1-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-slots-zaya1");
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string()});
     ASSERT_NE(model, nullptr) << jllama_last_error();
@@ -8462,8 +8432,7 @@ namespace {
 void rwkv_answers_the_same_over_its_cached_prompt_and_from_a_restored_slot(const tiny_model_spec &spec) {
     const std::string path = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(path.empty());
-    const std::filesystem::path dir = jllama_test::test_temp_directory() /
-                                      ("jllama-slots-" + spec.arch + "-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-slots-" + spec.arch);
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     // --cache-ram 0: the slot file is the only other source of the state
     jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string(), "--cache-ram", "0", "-np", "1"});
@@ -8659,8 +8628,7 @@ TEST(CApiMiniCpm5Moe, AMiniCpm5MoeModelAnswersAndRestoresItsSlot) {
     // erased and restored.
     const std::string path = write_tiny_llama_gguf(tiny_model_spec::minicpm5_moe("jllama-c-api-minicpm5"));
     ASSERT_FALSE(path.empty());
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-slots-minicpm5-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-slots-minicpm5");
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string()});
     ASSERT_NE(model, nullptr) << jllama_last_error();
@@ -8921,8 +8889,7 @@ std::string inkling2_request(const std::string &prompt, int n_predict) {
 TEST(CApiInkling2, AnInkling2ModelAnswersAndRestoresItsHybridState) {
     const std::string path = write_tiny_inkling2_gguf("jllama-c-api-inkling2");
     ASSERT_FALSE(path.empty());
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-slots-inkling2-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-slots-inkling2");
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string()});
     ASSERT_NE(model, nullptr) << jllama_last_error();
@@ -9896,8 +9863,7 @@ TEST(CApiDomynEdge, ADomynEdgeModelAnswersAndRestoresItsSlot) {
     // continues from one of them, evaluating at most the last two prompt tokens.
     const std::string path = write_tiny_llama_gguf(tiny_model_spec::domyn_edge(8, "jllama-c-api-domyn"));
     ASSERT_FALSE(path.empty());
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-slots-domyn-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-slots-domyn");
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     // without the host-memory prompt cache, so the slot file is the only place the state can come from
     jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string(), "--cache-ram", "0"});
@@ -10063,8 +10029,7 @@ TEST(CApiErgo, AnErgoModelAnswersAndRestoresItsSlot) {
     // after the restore continues from one, evaluating at most the last two prompt tokens.
     const std::string path = write_tiny_llama_gguf(tiny_model_spec::ergo(8, "jllama-c-api-ergo"));
     ASSERT_FALSE(path.empty());
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-slots-ergo-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-slots-ergo");
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string(), "--cache-ram", "0"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
@@ -10245,8 +10210,7 @@ TEST(CApiDeepseek2, ADeepseek2ModelAnswersAndRestoresItsSlot) {
     // restored, which holds the latent rows of the KV cache.
     const std::string path = write_tiny_llama_gguf(tiny_model_spec::deepseek2("jllama-c-api-deepseek2"));
     ASSERT_FALSE(path.empty());
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-slots-deepseek2-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-slots-deepseek2");
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string()});
     ASSERT_NE(model, nullptr) << jllama_last_error();
@@ -10436,8 +10400,7 @@ TEST(CApiGroveMoe, AGroveMoeModelAnswersAndRestoresItsSlot) {
     // cached prompt, and the same from a slot saved, erased and restored (coverage).
     const std::string path = write_tiny_llama_gguf(tiny_model_spec::grovemoe("jllama-c-api-grovemoe"));
     ASSERT_FALSE(path.empty());
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-slots-grovemoe-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-slots-grovemoe");
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string()});
     ASSERT_NE(model, nullptr) << jllama_last_error();
@@ -10585,8 +10548,7 @@ TEST(CApiNemoChonk, ANemoChonkModelAnswersAndRestoresItsSlot) {
     // the KV rows and the indexer's keys.
     const std::string path = write_tiny_llama_gguf(tiny_model_spec::nemochonk("jllama-c-api-nemochonk"));
     ASSERT_FALSE(path.empty());
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-slots-nemochonk-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-slots-nemochonk");
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string()});
     ASSERT_NE(model, nullptr) << jllama_last_error();
@@ -11083,8 +11045,7 @@ TEST(CApiLoadErrors, AFailedLoadNamesTheLoadersReason) {
     // llama_model_load() catches the loader's exception and only logs its message, so a failed load was
     // "could not load model from given file path" whatever the file was; the engine keeps the reason the
     // loader logged on the loading thread and appends it (jllama_last_error, a Java LlamaException).
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-load-errors-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-load-errors");
     std::filesystem::create_directories(dir);
     const std::string not_gguf = (dir / "not-a-model.gguf").string();
     {
@@ -11128,8 +11089,7 @@ TEST(CApiLoadErrors, AFailedLoadNamesTheLoadersReason) {
 // The loader's reason reaches every engine that loads a model, not only jllama_model_load (TODO DL2): text to
 // speech, the trainer and the importance matrix named the file and nothing else.
 TEST(CApiLoadErrors, EveryEngineNamesTheLoadersReason) {
-    const std::filesystem::path dir = jllama_test::test_temp_directory() /
-                                      ("jllama-c-api-engine-load-errors-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-engine-load-errors");
     std::filesystem::create_directories(dir);
     const std::string not_gguf = (dir / "not-a-model.gguf").string();
     {
@@ -11201,8 +11161,7 @@ TEST(CApiLoadErrors, AFailedLoadNamesItsReasonWhileAnotherThreadLoads) {
     // tries, measured 2026-11-27). The other thread here loads in a loop -- mostly a file that is not there
     // (a load that fails before the model), every eighth time the tiny model (a load that runs the fit's
     // log scope, which saves and restores the logger) -- while this one fails to load a file that is no GGUF.
-    const std::filesystem::path dir = jllama_test::test_temp_directory() /
-                                      ("jllama-c-api-load-errors-threads-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-load-errors-threads");
     std::filesystem::create_directories(dir);
     const std::string not_gguf = (dir / "not-a-model.gguf").string();
     {
@@ -12815,8 +12774,7 @@ TEST(CApiServer, TheCommandLineMarkerLetsARequestPrintAndEndTheProcess) {
 void a_config_file_that_asks_for_a_command_line_request_does_not_end_the_process() {
     const std::string path = write_tiny_llama_gguf("jllama-c-api-config-requests");
     ASSERT_FALSE(path.empty());
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-config-requests-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-config-requests");
     ASSERT_TRUE(std::filesystem::create_directories(dir / "llama.cpp"));
 #if defined(_WIN32)
     _putenv_s("APPDATA", dir.string().c_str());
@@ -13337,8 +13295,7 @@ TEST(CApiSystemOne, SpokenInstructionsAreRefusedByEveryModelButLfm3D1OmniWithAud
 TEST(CApiSlotFiles, OldContextCheckpointsAreThinnedToTheMinimumSpacingBeforeTheListIsFull) {
     const std::string path = write_tiny_llama_gguf(tiny_model_spec::swa(16, "jllama-c-api-checkpoint-spacing"));
     ASSERT_FALSE(path.empty());
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-slots-spacing-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-slots-spacing");
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     const int requests = 8;
     const auto checkpoints_kept = [&](const char *room, const char *min_step) {
@@ -13394,8 +13351,7 @@ TEST(CApiSlotFiles, ASlidingWindowModelsSlotFileCarriesItsContextCheckpoints) {
     // they stay in the one file, and the restore reads them back.
     const std::string path = write_tiny_llama_gguf(tiny_model_spec::swa(16, "jllama-c-api-slot-swa"));
     ASSERT_FALSE(path.empty());
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-slots-swa-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-slots-swa");
     ASSERT_TRUE(std::filesystem::create_directories(dir));
 
     struct Lines {
@@ -13481,8 +13437,7 @@ TEST(CApiServer, StoppingAnEmbeddedServerLeavesAQuantizationOnAnotherThreadRunni
     const std::string imatrix = write_tiny_imatrix_gguf(spec);
     ASSERT_FALSE(model.empty());
     ASSERT_FALSE(imatrix.empty());
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-models-q-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-models-q");
     std::filesystem::create_directories(dir);
     const std::string models_dir = dir.string();
     std::atomic<bool> done{false};
@@ -13528,8 +13483,7 @@ TEST(CApiServer, StoppingAnEmbeddedServerLeavesAQuantizationOnAnotherThreadRunni
 }
 
 TEST(CApiServer, TheEmbeddedServerStartsInRouterModeAndStops) {
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-models-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-models");
     std::filesystem::create_directories(dir);
     const std::string models_dir = dir.string();
     const char *argv[] = {"llama-server", "--host", "127.0.0.1", "--port", "0", "--models-dir", models_dir.c_str()};
@@ -13567,8 +13521,7 @@ TEST(CApiServer, AnApiKeyFileThatCanBeReadOnlyOnceProtectsTheServer) {
     ASSERT_EQ(write(fds[1], line.data(), line.size()), static_cast<ssize_t>(line.size()));
     close(fds[1]);
     const std::string key_file = "/dev/fd/" + std::to_string(fds[0]);
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-api-key-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-api-key");
     std::filesystem::create_directories(dir);
     const std::string models_dir = dir.string();
     const std::string port_text = "0";
@@ -13649,8 +13602,7 @@ TEST(CApiParseFiles, AFileOptionThatWaitsForItsWriterHoldsNoLoggerSwap) {
     // parse their contents (patches/0093); a FIFO the test writes only after a swap stands in for the writer.
     const std::string path = write_tiny_llama_gguf("jllama-c-api-parse-files");
     ASSERT_FALSE(path.empty());
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-parse-files-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-parse-files");
     std::filesystem::create_directories(dir);
     const std::string fifo = (dir / "file").string();
     struct env_reset {
@@ -13733,8 +13685,7 @@ TEST(CApiServer, AServerWhoseModelFailsToLoadEndsAndTheNextServerStarts) {
     // that is no GGUF ends llama_server(), the server reports that it no longer runs, a stop returns
     // at once, and the process can start the next server (one server per process, so the first must
     // really be gone).
-    const std::filesystem::path broken = jllama_test::test_temp_directory() /
-                                         ("jllama-c-api-broken-" + std::to_string(std::random_device{}()) + ".gguf");
+    const std::filesystem::path broken = jllama_test::unique_temp_path("jllama-c-api-broken", ".gguf");
     {
         std::ofstream out(broken, std::ios::binary);
         out << "this is no gguf file";
@@ -13753,8 +13704,7 @@ TEST(CApiServer, AServerWhoseModelFailsToLoadEndsAndTheNextServerStarts) {
     EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK) << jllama_last_error();
     EXPECT_LT(std::chrono::steady_clock::now() - before_stop, std::chrono::seconds(5));
 
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-models-next-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-models-next");
     std::filesystem::create_directories(dir);
     const std::string models_dir = dir.string();
     const char *router[] = {"llama-server", "--host", "127.0.0.1", "--port", "0", "--models-dir", models_dir.c_str()};
@@ -13825,8 +13775,7 @@ TEST(CApiServer, ARouterAcceptsTheDeprecatedUiAgentAndReportsItsUiConfig) {
     // b13110 (#34107) --ui-agent is a deprecated no-op and /props has no ui_agent any more (b12724 to b13109 it
     // had); a launch script that passes it still starts. The attached server's case is
     // TheAttachedServersPropsDescribeItsOwnFrontend.
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-router-props-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-router-props");
     std::filesystem::create_directories(dir);
     const std::string models_dir = dir.string();
     const auto props = [&models_dir](std::vector<std::string> extra) {
@@ -13889,8 +13838,7 @@ TEST(CApiServer, ARouterAndAnAttachedServerAreReadyWhenTheirStartReturns) {
         }
         ~hook_scope() { jllama::server_engine::set_listened_hook_for_testing(nullptr); }
     } hold;
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-ready-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-ready");
     std::filesystem::create_directories(dir);
     const std::string models_dir = dir.string();
     {
@@ -13928,8 +13876,7 @@ TEST(CApiServer, ARoutersModelListingNamesTheContextAModelRunsWith) {
     // loaded --, where it reported the trained maximum. A model trained on 2048 positions, listed by a router started
     // with -c 256 -np 1, is 256, and with -c 1024 -np 2 each slot holds 512 (a slot's share is padded to 256, so
     // -c 256 -np 2 is 256 too). Until b13514 both were 2048.
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-models-ctx-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-models-ctx");
     std::filesystem::create_directories(dir);
     tiny_model_spec spec;
     spec.prefix = "jllama-c-api-router-ctx";
@@ -13970,8 +13917,7 @@ TEST(CApiServer, AServerNamesTheAddressesItListensOn) {
     // TODO N4: a server started with --port 0 listens on a port the system picked, and nothing said which --
     // patches/0075 hands the addresses to the engine, which used them only to wait for the start. A caller had
     // to probe for a free port first, which another program can take before the server binds it (TODO X1-13).
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-models-addr-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-models-addr");
     std::filesystem::create_directories(dir);
     const std::string models_dir = dir.string();
     const char *argv[] = {"llama-server", "--host", "127.0.0.1", "--port", "0", "--models-dir", models_dir.c_str()};
@@ -14208,8 +14154,7 @@ void set_variable(const char *name, const char *value) {
 void a_prediction_route_that_is_taken_fails_the_server_start() {
     const std::string path = write_tiny_llama_gguf("jllama-c-api-gcp-route");
     ASSERT_FALSE(path.empty());
-    const std::filesystem::path models =
-        jllama_test::test_temp_directory() / ("jllama-gcp-models-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path models = jllama_test::unique_temp_path("jllama-gcp-models");
     ASSERT_TRUE(std::filesystem::create_directories(models));
     const std::string models_dir = models.string();
     jllama_model *model = load_tiny(path, {});
@@ -14469,8 +14414,7 @@ TEST(CApiRpc, TheRpcServerServesTheCpuOverLoopbackAndStops) {
 // directory before it starts the server, the Java RpcServer did too): the C API and FFM serve with a directory
 // that did not exist cached nothing (TODO W6). The serve creates it now, and refuses one it cannot create.
 TEST(CApiRpc, ServeCreatesItsTensorCacheDirectoryAndRefusesOneItCannotCreate) {
-    const std::filesystem::path root =
-        jllama_test::test_temp_directory() / ("jllama-c-api-rpc-cache-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path root = jllama_test::unique_temp_path("jllama-c-api-rpc-cache");
     ASSERT_TRUE(std::filesystem::create_directories(root));
     {
         std::ofstream file(root / "file");
@@ -19670,8 +19614,7 @@ TEST(CApiSlotFiles, ASlotSaveTheFileSystemCutsShortKeepsTheFileThatWasThere) {
     // file's size cuts the appendix, and one at half its size the state.
     const std::string path = write_tiny_llama_gguf(tiny_model_spec::swa(16, "jllama-c-api-slot-fsize"));
     ASSERT_FALSE(path.empty());
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-slots-fsize-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-slots-fsize");
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string()});
     ASSERT_NE(model, nullptr) << jllama_last_error();
@@ -21106,8 +21049,7 @@ TEST_F(CApiVideo, WithoutTheFfmpegProgramsAVideoIsRefusedAndTheModelGoesOn) {
     REQUIRE_FFMPEG();
     // --video-ffmpeg-dir names where the two programs are; a directory without them is a machine
     // without ffmpeg, which must answer the request with an error and leave the process alone
-    const std::filesystem::path empty =
-        jllama_test::test_temp_directory() / ("jllama-no-ffmpeg-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path empty = jllama_test::unique_temp_path("jllama-no-ffmpeg");
     std::filesystem::create_directories(empty);
     jllama_model *model = load({"--video-ffmpeg-dir", empty.string()});
     ASSERT_NE(model, nullptr) << jllama_last_error();
@@ -22369,8 +22311,7 @@ TEST(CApiSleep, EveryOperationAsTheFirstCallAfterASleepLetsTheModelSleepAgain) {
     // after a sleep, so the slot saved and restored is the empty one a wake leaves).
     const std::string path = write_tiny_llama_gguf("jllama-c-api-sleep-every", true);
     ASSERT_FALSE(path.empty());
-    const std::filesystem::path slots =
-        jllama_test::test_temp_directory() / ("jllama-c-api-sleep-every-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path slots = jllama_test::unique_temp_path("jllama-c-api-sleep-every");
     ASSERT_TRUE(std::filesystem::create_directories(slots));
     SleepWatch watch;
     jllama_model *model =
@@ -23179,26 +23120,12 @@ TEST(CApiMoe, ALoraWhoseExpertCountDiffersFromTheModelsIsRefused) {
     const std::string path = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(path.empty());
     const auto write_lora = [&](int64_t n_expert, const std::string &name) {
-        const std::string lora = (jllama_test::test_temp_directory() /
-                                  ("jllama-moe-lora-" + name + "-" + std::to_string(std::random_device{}()) + ".gguf"))
-                                     .string();
-        std::mt19937 rng(11);
-        gguf_context *g = gguf_init_empty();
-        gguf_set_val_str(g, "general.type", "adapter");
-        gguf_set_val_str(g, "general.architecture", "llama");
-        gguf_set_val_str(g, "adapter.type", "lora");
-        gguf_set_val_f32(g, "adapter.lora.alpha", 4.0f);
-        ggml_init_params ip = {8u * 1024 * 1024, nullptr, false};
-        ggml_context *ctx = ggml_init(ip);
+        jllama_test::tiny_lora lora("llama", 11, 4.0f);
         for (int il = 0; il < spec.n_layer; ++il) {
-            const std::string p = "blk." + std::to_string(il) + ".ffn_down_exps.weight.";
-            add_random_tensor(g, ctx, rng, p + "lora_a", {spec.n_ff, 4, n_expert}, 1.0f);
-            add_random_tensor(g, ctx, rng, p + "lora_b", {4, spec.n_embd, n_expert}, 1.0f);
+            lora.adapt("blk." + std::to_string(il) + ".ffn_down_exps.weight", {spec.n_ff, 4, n_expert},
+                       {4, spec.n_embd, n_expert});
         }
-        const bool ok = gguf_write_to_file(g, lora.c_str(), false);
-        gguf_free(g);
-        ggml_free(ctx);
-        return ok ? lora : std::string();
+        return lora.write_to(jllama_test::unique_temp_path("jllama-moe-lora-" + name, ".gguf").string());
     };
     const std::string fewer = write_lora(spec.n_expert - 1, "fewer");
     const std::string matching = write_lora(spec.n_expert, "matching");
@@ -23302,44 +23229,26 @@ namespace {
 // optionally column means of another type: what a file from elsewhere may hold.
 std::string write_crafted_imatrix(const std::string &prefix, int64_t n_sums, int64_t n_counts,
                                   ggml_type in_sum_type = GGML_TYPE_COUNT, bool chunk_count_as_string = false) {
-    static const unsigned run = std::random_device{}();
-    const std::string path =
-        (jllama_test::test_temp_directory() / (prefix + "-" + std::to_string(run) + ".gguf")).string();
     const size_t bytes = 3 * ggml_tensor_overhead() + 8 * static_cast<size_t>(n_sums + n_counts) + 4096;
-    ggml_init_params ip = {bytes, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
-    gguf_context *g = gguf_init_empty();
+    jllama_test::gguf_file f(jllama_test::gguf_file::no_architecture(), 0, bytes);
     const char *datasets[] = {"crafted.txt"};
-    gguf_set_val_str(g, "general.type", "imatrix");
-    gguf_set_arr_str(g, "imatrix.datasets", datasets, 1);
+    f.str("general.type", "imatrix");
+    gguf_set_arr_str(f.g, "imatrix.datasets", datasets, 1);
     if (chunk_count_as_string) {
-        gguf_set_val_str(g, "imatrix.chunk_count", "one");
+        f.str("imatrix.chunk_count", "one");
     } else {
-        gguf_set_val_u32(g, "imatrix.chunk_count", 1);
+        f.u32("imatrix.chunk_count", 1);
     }
-    gguf_set_val_u32(g, "imatrix.chunk_size", 32);
-    ggml_tensor *sums = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_sums);
-    ggml_set_name(sums, "blk.0.attn_q.weight.in_sum2");
+    f.u32("imatrix.chunk_size", 32);
+    ggml_tensor *sums = f.zeros(GGML_TYPE_F32, "blk.0.attn_q.weight.in_sum2", {n_sums});
     for (int64_t i = 0; i < n_sums; ++i) {
         static_cast<uint32_t *>(sums->data)[i] = 0x41414141u; // a pointer, should it land in one
     }
-    ggml_tensor *counts = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_counts);
-    ggml_set_name(counts, "blk.0.attn_q.weight.counts");
-    for (int64_t i = 0; i < n_counts; ++i) {
-        static_cast<float *>(counts->data)[i] = 1.0f;
-    }
-    gguf_add_tensor(g, sums);
-    gguf_add_tensor(g, counts);
+    f.fixed("blk.0.attn_q.weight.counts", {n_counts}, std::vector<float>(static_cast<size_t>(n_counts), 1.0f));
     if (in_sum_type != GGML_TYPE_COUNT) {
-        ggml_tensor *means = ggml_new_tensor_1d(ctx, in_sum_type, n_sums);
-        ggml_set_name(means, "blk.0.attn_q.weight.in_sum");
-        std::memset(means->data, 0, ggml_nbytes(means));
-        gguf_add_tensor(g, means);
+        f.zeros(in_sum_type, "blk.0.attn_q.weight.in_sum", {n_sums});
     }
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    return f.write(prefix);
 }
 
 } // namespace
@@ -24390,8 +24299,7 @@ TEST(CApiMtp, ASlotOfAModelDraftingWithItsMtpBlockIsSavedAndRestoredWhole) {
     // what was written, and the model has to go on drafting and answering as before.
     const std::string path = write_tiny_llama_gguf(tiny_model_spec::mtp("jllama-mtp-slot"));
     ASSERT_FALSE(path.empty());
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-mtp-slots-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-mtp-slots");
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     std::map<std::string, size_t> written;
     for (const char *type : {"none", "draft-mtp"}) {
@@ -24559,8 +24467,7 @@ TEST(CApiDownload, AModelUrlIsDownloadedToItsPathAndLoaded) {
     } stop{http, serving};
     http.wait_until_ready();
 
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-download-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-download");
     std::filesystem::create_directories(dir);
     const std::string target = (dir / "downloaded.gguf").string();
     const std::string url = "http://127.0.0.1:" + std::to_string(port) + "/model.gguf";
@@ -24610,8 +24517,7 @@ TEST(CApiDownload, AModelUrlWhoseResponseCarriesAHeaderLineLongerThan8KbIsDownlo
         }
     } stop{http, serving};
     http.wait_until_ready();
-    const std::filesystem::path dir = jllama_test::test_temp_directory() /
-                                      ("jllama-c-api-download-long-header-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-download-long-header");
     std::filesystem::create_directories(dir);
     const std::string target = (dir / "downloaded.gguf").string();
     jllama_model *downloaded =
@@ -24783,8 +24689,7 @@ TEST(CApiServer, ASingleModelServerReportsItsDownloadAndLoadOverModelsSse) {
     ASSERT_GT(bytes.size(), 2u);
     HeldModelServer model_server(bytes);
     ASSERT_GT(model_server.port, 0);
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-sse-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-sse");
     std::filesystem::create_directories(dir);
     const std::string target = (dir / "downloaded.gguf").string();
     const std::string url = "http://127.0.0.1:" + std::to_string(model_server.port) + "/model.gguf";
@@ -24873,8 +24778,7 @@ TEST(CApiServer, ASingleModelServerWhoseModelFailsToLoadSaysSoOverModelsSseAndEn
     const std::string bytes(4096, 'x');
     HeldModelServer model_server(bytes);
     ASSERT_GT(model_server.port, 0);
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-sse-bad-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-sse-bad");
     std::filesystem::create_directories(dir);
     const std::string target = (dir / "downloaded.gguf").string();
     const std::string url = "http://127.0.0.1:" + std::to_string(model_server.port) + "/model.gguf";
@@ -24917,8 +24821,7 @@ TEST(CApiServer, AServerThatCannotListenFailsItsStartAndTheNextOneStarts) {
     // gave a "running" server that had ended already, and NativeServer's next start was refused as
     // "another NativeServer is already running" (TODO N4). The start waits until the server listens or
     // ends now, and fails with the address when it ends.
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-taken-port-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-taken-port");
     std::filesystem::create_directories(dir / "models");
     const std::string models_dir = (dir / "models").string();
     httplib::Server taken;
@@ -24963,8 +24866,7 @@ TEST(CApiServer, AServerThatCannotListenFailsItsStartAndTheNextOneStarts) {
 
 TEST(CApiServer, TheExitCodeIsMinusOneWhileTheServerRunsAndForNull) {
     EXPECT_EQ(jllama_server_exit_code(nullptr), -1);
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-exit-code-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-exit-code");
     std::filesystem::create_directories(dir / "models");
     const std::string port_text = "0";
     const std::string models_dir = (dir / "models").string();
@@ -25444,8 +25346,7 @@ void stop_a_server_behind_tls_while(const std::function<void(int)> &client, cons
         std::_Exit(5);
     }).detach();
     const std::string path = write_tiny_llama_gguf("jllama-c-api-stop-tls");
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-tls-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-tls");
     std::filesystem::create_directories(dir);
     const std::string key = (dir / "key.pem").string();
     const std::string cert = (dir / "cert.pem").string();
@@ -25599,8 +25500,7 @@ TEST(CApiServer, ASingleModelServerWhoseDownloadFailsSaysSoOverModelsSseAndEnds)
     } model_server;
     const int model_port = model_server.port;
     ASSERT_GT(model_port, 0);
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-sse-404-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-sse-404");
     std::filesystem::create_directories(dir);
     const std::string target = (dir / "downloaded.gguf").string();
     const std::string url = "http://127.0.0.1:" + std::to_string(model_port) + "/model.gguf";
@@ -25697,8 +25597,7 @@ TEST(CApiServer, AStopDuringTheModelsDownloadEndsTheDownload) {
     ASSERT_GT(bytes.size(), 256u * 40) << "the trickle would end before the stop";
     TricklingModelServer model_server(bytes);
     ASSERT_GT(model_server.port, 0);
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-stop-download-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-stop-download");
     std::filesystem::create_directories(dir);
     const std::string target = (dir / "downloaded.gguf").string();
     const std::string url = "http://127.0.0.1:" + std::to_string(model_server.port) + "/model.gguf";
@@ -25756,8 +25655,7 @@ void a_download_worker_ends_its_download_when_its_host_stops_it() {
     ASSERT_GT(bytes.size(), 256u * 40) << "the trickle would end before the stop";
     TricklingModelServer model_server(bytes);
     ASSERT_GT(model_server.port, 0);
-    const std::filesystem::path dir = jllama_test::test_temp_directory() /
-                                      ("jllama-c-api-stop-download-worker-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-stop-download-worker");
     std::filesystem::create_directories(dir);
     const std::string target = (dir / "downloaded.gguf").string();
     const std::string url = "http://127.0.0.1:" + std::to_string(model_server.port) + "/model.gguf";
@@ -25862,8 +25760,7 @@ TEST(CApiServer, ARouterHandsItsWorkersItsArgvWithoutADeviceListOfItsOwn) {
         jllama_model_free(other);
         std::remove(generated.c_str());
     } // the server stops here; its device stays registered, and the router below did not ask for it
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-router-argv-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-router-argv");
     const std::filesystem::path models = dir / "models";
     std::filesystem::create_directories(models);
     const std::string generated = write_tiny_llama_gguf("jllama-c-api-router-argv");
@@ -25938,8 +25835,7 @@ namespace {
 // The arguments a router hands the worker of its one model when the host's worker command is a script
 // that writes them and exits (patches/0008); empty when no worker started.
 std::vector<std::string> arguments_of_a_router_worker(const std::string &tag) {
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-" + tag + "-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-" + tag);
     const std::filesystem::path models = dir / "models";
     std::filesystem::create_directories(models);
     const std::string generated = write_tiny_llama_gguf("jllama-c-api-" + tag);
@@ -26106,8 +26002,7 @@ TEST(CApiServer, ARouterCancelsTheLoadOfAModelWhoseWorkerHasNotComeUpAndCanLoadI
     // jllama_server_set_worker_command (patches/0008) -- is force-killed, the stream reports the model
     // unloaded, the worker process is gone, and a second load starts a new worker, which the server's
     // stop ends too. No model is loaded: the file in --models-dir only gives the router a model to list.
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-cancel-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-cancel");
     const std::filesystem::path models = dir / "models";
     std::filesystem::create_directories(models);
     const std::string generated = write_tiny_llama_gguf("jllama-c-api-cancel");
@@ -27412,8 +27307,7 @@ struct non_ascii_place {
 };
 
 std::vector<non_ascii_place> non_ascii_places(const std::string &prefix) {
-    const std::filesystem::path base =
-        jllama_test::test_temp_directory() / (prefix + "-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path base = jllama_test::unique_temp_path(prefix);
     const std::filesystem::path in_dir = base / std::filesystem::u8path("d-\xC3\xA4-\xE6\x97\xA5");
     std::filesystem::create_directories(in_dir);
     return {{"a non-ASCII directory", in_dir, "f"}, {"a non-ASCII file name", base, "f-\xC3\xA4-\xE6\x97\xA5"}};
@@ -27430,28 +27324,13 @@ std::string utf8(const std::filesystem::path &p) {
 
 // A LoRA adapter for write_tiny_llama_gguf()'s model (rank 4 on attn_k and attn_v).
 std::string write_tiny_lora_for_paths() {
-    const std::string path = (jllama_test::test_temp_directory() /
-                              ("jllama-c-api-utf8-lora-" + std::to_string(std::random_device{}()) + ".gguf"))
-                                 .string();
-    std::mt19937 rng(7);
-    gguf_context *g = gguf_init_empty();
-    gguf_set_val_str(g, "general.type", "adapter");
-    gguf_set_val_str(g, "general.architecture", "llama");
-    gguf_set_val_str(g, "adapter.type", "lora");
-    gguf_set_val_f32(g, "adapter.lora.alpha", 4.0f);
-    ggml_init_params ip = {4u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
+    jllama_test::tiny_lora lora("llama", 7, 4.0f, 4u * 1024 * 1024);
     for (int il = 0; il < N_LAYER; ++il) {
-        const std::string p = "blk." + std::to_string(il) + ".";
         for (const char *name : {"attn_k", "attn_v"}) {
-            add_random_tensor(g, ctx, rng, p + name + ".weight.lora_a", {N_EMBD, 4}, 1.0f);
-            add_random_tensor(g, ctx, rng, p + name + ".weight.lora_b", {4, N_HEAD_KV * HEAD_DIM}, 1.0f);
+            lora.adapt("blk." + std::to_string(il) + "." + name + ".weight", {N_EMBD, 4}, {4, N_HEAD_KV * HEAD_DIM});
         }
     }
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    return lora.write("jllama-c-api-utf8-lora");
 }
 
 } // namespace
@@ -27971,8 +27850,7 @@ TEST(CApiParseFiles, AValueOfAnotherOptionThatReadsLikeAFileOptionOpensNoFile) {
     // for a writer it never gets (the parse refuses the FIFO's path as an argument it does not know).
     const std::string path = write_tiny_llama_gguf("jllama-c-api-file-option-as-value");
     ASSERT_FALSE(path.empty());
-    const std::filesystem::path dir = jllama_test::test_temp_directory() /
-                                      ("jllama-c-api-file-option-as-value-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-file-option-as-value");
     std::filesystem::create_directories(dir);
     const std::string fifo = (dir / "file").string();
     ASSERT_EQ(mkfifo(fifo.c_str(), 0600), 0) << std::strerror(errno);
@@ -28154,9 +28032,7 @@ TEST(CApiLogFile, TheLogPrefixAndTimestampOptionsOfTheArgvTakeEffect) {
     // the embedded server: router mode over an empty directory needs no model
     const auto server_log = log_file_path("jllama-c-api-log-format-server");
     std::filesystem::remove(server_log, ec);
-    const std::filesystem::path models_dir =
-        jllama_test::test_temp_directory() /
-        ("jllama-c-api-log-format-models-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path models_dir = jllama_test::unique_temp_path("jllama-c-api-log-format-models");
     std::filesystem::create_directories(models_dir);
     const std::vector<std::string> args = {
         "llama-server", "--models-dir",      models_dir.string(),  "--host", "127.0.0.1", "--port", "0",
@@ -28635,9 +28511,7 @@ TEST(CApiLogFile, AFailedLoadThatNamedAnotherLogFileGivesTheFileBack) {
         jllama_model_free(owner);
         owner = load_tiny(model, {"--log-file", a.string()});
         ASSERT_NE(owner, nullptr) << jllama_last_error();
-        const std::filesystem::path models_dir =
-            jllama_test::test_temp_directory() /
-            ("jllama-log-give-back-models-" + std::to_string(std::random_device{}()));
+        const std::filesystem::path models_dir = jllama_test::unique_temp_path("jllama-log-give-back-models");
         std::filesystem::create_directories(models_dir, ec);
         const std::string models_name = models_dir.string();
         const std::string b_name = b.string();
@@ -28754,8 +28628,7 @@ TEST(CApiLogFile, AStoppedServerClosesTheLogFileItsArgvOpened) {
     // returns, in both modes.
     const std::string model = write_tiny_llama_gguf("jllama-c-api-log-file-server");
     ASSERT_FALSE(model.empty());
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-log-file-models-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-log-file-models");
     std::filesystem::create_directories(dir);
     const std::string models_dir = dir.string();
     std::error_code ec;
@@ -29158,8 +29031,7 @@ struct scoped_env {
 };
 
 std::filesystem::path fresh_dir(const std::string &prefix) {
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / (prefix + "-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path(prefix);
     std::filesystem::create_directories(dir);
     return dir;
 }
@@ -30122,9 +29994,7 @@ TEST(CApiTrainer, AnAutomaticContextOfManyTokensIsNamedInAWarning) {
     ASSERT_FALSE(long_model.empty());
     ASSERT_FALSE(short_model.empty());
     // an output in a directory that does not exist: the run is refused before the model is loaded
-    const std::string output = (jllama_test::test_temp_directory() /
-                                ("jllama-no-such-dir-" + std::to_string(std::random_device{}())) / "out.gguf")
-                                   .string();
+    const std::string output = (jllama_test::unique_temp_path("jllama-no-such-dir") / "out.gguf").string();
     const auto run = [&](const std::string &model, int n_ctx) {
         LogCapture capture;
         json config = {{"model_path", model}, {"training_text", "some text to train on"}, {"output_path", output}};
@@ -31498,9 +31368,7 @@ TEST(CApiQwen3TtsClone, AVideoAsTheSpeakerReferenceIsRefusedAndLeavesNoDecoderRu
     }
     const std::vector<uint8_t> clip = ffmpeg_test_clip(2, 4);
     ASSERT_FALSE(clip.empty());
-    const std::string mp4 = (jllama_test::test_temp_directory() /
-                             ("jllama-qwen3tts-reference-" + std::to_string(std::random_device{}()) + ".mp4"))
-                                .string();
+    const std::string mp4 = (jllama_test::unique_temp_path("jllama-qwen3tts-reference", ".mp4")).string();
     write_bytes(mp4, std::string(clip.begin(), clip.end()));
     const std::string backbone = jllama_test::write_tiny_qwen3tts_gguf("jllama-qwen3tts-clone-video");
     const std::string mmproj = jllama_test::write_tiny_qwen3tts_mmproj_gguf("jllama-qwen3tts-clone-video-mmproj", true);
@@ -31536,8 +31404,7 @@ TEST(CApiQwen3TtsClone, AVideoAsTheSpeakerReferenceIsRefusedAndLeavesNoDecoderRu
 // reference -- from an HTTP client, /tts's speaker_ref_b64 -- started ffmpeg on bytes the caller chose. A
 // fake ffmpeg and ffprobe first on PATH leave a marker when they run.
 TEST(CApiQwen3TtsClone, AReferenceThatIsNoAudioIsRefusedWithoutStartingADecoder) {
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-fake-ffmpeg-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-fake-ffmpeg");
     std::filesystem::create_directories(dir);
     const std::filesystem::path marker = dir / "ran";
     for (const char *tool : {"ffmpeg", "ffprobe"}) {
@@ -31642,8 +31509,7 @@ struct AttachedTtsServer {
 // (patches/0087 refuses them first, as the engine does). Fake programs first on PATH leave a marker when
 // they run.
 TEST(CApiQwen3TtsCloneServer, AReferenceThatIsNoAudioIsRefusedWithoutStartingADecoder) {
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-fake-ffmpeg-tts-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-fake-ffmpeg-tts");
     std::filesystem::create_directories(dir);
     const std::filesystem::path marker = dir / "ran";
     for (const char *tool : {"ffmpeg", "ffprobe"}) {
@@ -31964,8 +31830,7 @@ TEST(CApiDownload, AFailedDownloadNamesItsUrlWithoutItsCredentialsOrQuery) {
     } stop{http, serving};
     http.wait_until_ready();
 
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-download-secret-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-download-secret");
     std::filesystem::create_directories(dir);
     const std::string target = (dir / "model.gguf").string();
     for (const std::string &url :
@@ -32591,8 +32456,7 @@ TEST(CApiServer, ARouterUnloadThatWaitsAnswersOnceTheWorkerEnded) {
 static void a_failed_router_start_leaves_no_measure_worker_behind() {
     const std::string tiny = write_tiny_llama_gguf("jllama-c-api-router-measure");
     ASSERT_FALSE(tiny.empty());
-    const std::filesystem::path models =
-        jllama_test::test_temp_directory() / ("jllama-router-measure-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path models = jllama_test::unique_temp_path("jllama-router-measure");
     ASSERT_TRUE(std::filesystem::create_directories(models));
     std::filesystem::copy_file(tiny, models / "tiny.gguf");
     const char *worker[] = {JLLAMA_SERVER_MAIN};
@@ -32630,8 +32494,7 @@ static void a_failed_router_start_leaves_no_measure_worker_behind() {
 static void a_router_that_fails_while_it_is_created_leaves_no_measure_worker_behind() {
     const std::string tiny = write_tiny_llama_gguf("jllama-c-api-router-measure-create");
     ASSERT_FALSE(tiny.empty());
-    const std::filesystem::path models =
-        jllama_test::test_temp_directory() / ("jllama-router-measure-create-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path models = jllama_test::unique_temp_path("jllama-router-measure-create");
     ASSERT_TRUE(std::filesystem::create_directories(models));
     std::filesystem::copy_file(tiny, models / "tiny.gguf");
     const std::filesystem::path preset = models / "preset.ini";
@@ -33282,8 +33145,7 @@ void a_failed_load_undoes_only_what_it_set_and_nobody_set_since() {
     // file after a --log-disable does not take the joiner's log away -- the joiner claimed the pause it found and did
     // not resume (the review of dc101fb4), and then claimed nothing and lost its running log (the review of 5db82e2b)
     {
-        const std::filesystem::path file = jllama_test::test_temp_directory() /
-                                           ("jllama-log-joined-" + std::to_string(std::random_device{}()) + ".log");
+        const std::filesystem::path file = jllama_test::unique_temp_path("jllama-log-joined", ".log");
         held_load failing;
         failing.start(path, {"--log-disable", "--log-file", file.string()});
         ASSERT_TRUE(failing.wait_parsed()) << failing.error();
@@ -33335,8 +33197,7 @@ void a_failed_load_undoes_only_what_it_set_and_nobody_set_since() {
     // a change made after a load began and before its parse (the load waits for a file option here) is not the
     // load's: a load that fails afterwards leaves it
     {
-        const std::filesystem::path fifo =
-            jllama_test::test_temp_directory() / ("jllama-log-concurrent-" + std::to_string(std::random_device{}()));
+        const std::filesystem::path fifo = jllama_test::unique_temp_path("jllama-log-concurrent");
         ASSERT_EQ(mkfifo(fifo.c_str(), 0600), 0) << std::strerror(errno);
         jllama_status status = JLLAMA_STATUS_OK;
         std::thread waiting([&]() {
@@ -33469,8 +33330,7 @@ std::string g_callback_race_error; // the second start's jllama_last_error() (th
 std::thread g_callback_race_second;
 
 void a_failed_start_leaves_the_listening_callback_of_the_next_start() {
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-callback-race-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-callback-race");
     std::filesystem::create_directories(dir / "models");
     g_callback_race_models_dir = (dir / "models").string();
     httplib::Server taken;
@@ -33571,8 +33431,7 @@ TEST(CApiLogFile, AServerThatListenedKeepsTheFileItTookOverWhicheverThreadComesF
     // it when it listens now, before it goes on.
     const std::string model = write_tiny_llama_gguf("jllama-c-api-log-server-race");
     ASSERT_FALSE(model.empty());
-    const std::filesystem::path broken = jllama_test::test_temp_directory() /
-                                         ("jllama-log-server-race-" + std::to_string(std::random_device{}()) + ".gguf");
+    const std::filesystem::path broken = jllama_test::unique_temp_path("jllama-log-server-race", ".gguf");
     {
         std::ofstream out(broken, std::ios::binary);
         out << "this is no GGUF file";
@@ -35441,8 +35300,7 @@ TEST(CApiImatrix, AnOutputInADirectoryThatDoesNotExistIsRefusedByItsPath) {
     ASSERT_EQ(jllama_imatrix(model.c_str(), text.c_str(), written.c_str(), 32, 0, 2, 0, nullptr, nullptr, nullptr),
               JLLAMA_STATUS_OK)
         << jllama_last_error();
-    const std::filesystem::path missing_dir =
-        jllama_test::test_temp_directory() / ("jllama-imatrix-no-such-dir-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path missing_dir = jllama_test::unique_temp_path("jllama-imatrix-no-such-dir");
     ASSERT_FALSE(std::filesystem::exists(missing_dir));
     const auto refused = [](jllama_status status, const std::string &output, const char *what) {
         EXPECT_EQ(status, JLLAMA_STATUS_ERROR) << what;
@@ -37349,8 +37207,7 @@ TEST(CApiServerTools, TheShellToolAsksForADescriptionFirstAndRunsWithoutOne) {
     // b12667 (#32894): exec_shell_command's schema asks for a short `description` of the command, as its
     // first and a required property, so that a client can show it while the call streams; the tool
     // ignores it, and a call without it still runs. At b12666 the schema had no such property.
-    const std::filesystem::path models =
-        jllama_test::test_temp_directory() / ("jllama-c-api-shell-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path models = jllama_test::unique_temp_path("jllama-c-api-shell");
     std::filesystem::create_directories(models);
     const std::string models_dir = models.string();
     const std::string port_text = "0";
@@ -37424,8 +37281,7 @@ TEST(CApiServerTools, TheShellToolRunsTheCommandAsAJobItEndsWithEverythingItStar
     // output until EOF and its timeout killed only the shell: a process the command left running kept
     // the pipe open, so the call waited for it -- a background `sleep 30` held a call for 30 s, and
     // `sleep 30; echo done` with a timeout of 2 s answered after 30 s, with "done" in it.
-    const std::filesystem::path models =
-        jllama_test::test_temp_directory() / ("jllama-c-api-shell-job-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path models = jllama_test::unique_temp_path("jllama-c-api-shell-job");
     std::filesystem::create_directories(models);
     const std::string models_dir = models.string();
     const std::string port_text = "0";
@@ -37497,8 +37353,7 @@ TEST(CApiServerTools, ABackgroundTaskOfTheShellToolOutlivesItsCallAndEndsWithThe
     // running is stopped when the server goes -- in a JVM that is the embedded server's stop, not the end
     // of the process, so a task left behind would outlive it. Until b12901 the flag was ignored and the
     // call waited for the command.
-    const std::filesystem::path models =
-        jllama_test::test_temp_directory() / ("jllama-c-api-shell-tasks-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path models = jllama_test::unique_temp_path("jllama-c-api-shell-tasks");
     std::filesystem::create_directories(models);
     const std::string models_dir = models.string();
     const std::string port_text = "0";
@@ -37605,8 +37460,7 @@ TEST(CApiServerTools, AnMcpToolResultCarriesItsImageAndAudioAsDataUris) {
     // own as a data URI, its base64 joined when the server wrapped it; a part of another type is still
     // left out. At b12707 only the text part was kept. The stand-in MCP server is a POSIX shell script
     // that answers initialize, tools/list (one tool, "picture") and tools/call by the request's id.
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-mcp-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-mcp");
     const std::filesystem::path models = dir / "models";
     std::filesystem::create_directories(models);
     const std::filesystem::path script = dir / "mcp-stand-in.sh";
@@ -37685,8 +37539,7 @@ TEST(CApiServerTools, GrepSearchPagesItsMatchesByOffsetInTheOrderOfTheFiles) {
     // files give 150 matches: a.txt 90 (every second of its lines), b.txt 60. The first page is a.txt's
     // 90 and b.txt's first 10, the second the other 50 of b.txt and no continuation. At b12639 the
     // offset was ignored and the second call answered the first page again.
-    const std::filesystem::path dir =
-        jllama_test::test_temp_directory() / ("jllama-c-api-grep-" + std::to_string(std::random_device{}()));
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-grep");
     const std::filesystem::path data = dir / "data";
     std::filesystem::create_directories(data);
     {

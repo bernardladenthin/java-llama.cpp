@@ -15,6 +15,8 @@
 #pragma once
 
 #include <filesystem>
+#include <random>
+#include <string>
 #include <system_error>
 #include <type_traits>
 
@@ -51,6 +53,11 @@ inline const std::filesystem::path &test_temp_directory() {
         return temp;
     }();
     return dir;
+}
+
+// A path below test_temp_directory() that no other test or run takes: <name>-<a random number><suffix>.
+inline std::filesystem::path unique_temp_path(const std::string &name, const std::string &suffix = std::string()) {
+    return test_temp_directory() / (name + "-" + std::to_string(std::random_device{}()) + suffix);
 }
 
 } // namespace jllama_test

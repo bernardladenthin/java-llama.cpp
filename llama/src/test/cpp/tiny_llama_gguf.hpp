@@ -22,6 +22,7 @@
 #include <memory>
 #include <random>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -806,6 +807,15 @@ class gguf_file {
     ggml_tensor *fixed(const std::string &name, std::initializer_list<int64_t> ne, const std::vector<float> &values) {
         return add_fixed_tensor(to, ctx, name, ne, values);
     }
+    // a tensor of any type whose bytes are all zero, for a caller to fill
+    ggml_tensor *zeros(ggml_type type, const std::string &name, std::initializer_list<int64_t> ne) {
+        const std::vector<int64_t> d(ne);
+        ggml_tensor *t = ggml_new_tensor(ctx, type, static_cast<int>(d.size()), d.data());
+        std::memset(t->data, 0, ggml_nbytes(t));
+        ggml_set_name(t, name.c_str());
+        gguf_add_tensor(to, t);
+        return t;
+    }
     ggml_tensor *noise_or(const std::string &name, std::vector<int64_t> ne, float value) {
         return fill(name, ne, value, value < 0 ? -value : 0.0f);
     }
@@ -814,10 +824,9 @@ class gguf_file {
     }
 
     // writes the file under unique_gguf_path(prefix): its path, or "" when it could not be written
-    std::string write(const std::string &prefix) {
-        const std::string path = unique_gguf_path(prefix);
-        return write_gguf_whole(g, path) ? path : std::string();
-    }
+    std::string write(const std::string &prefix) { return write_to(unique_gguf_path(prefix)); }
+    // writes the file to path: path, or "" when it could not be written
+    std::string write_to(const std::string &path) { return write_gguf_whole(g, path) ? path : std::string(); }
 
   private:
     gguf_file(const std::string &arch, unsigned seed, size_t ctx_bytes, bool with_architecture)
@@ -909,6 +918,25 @@ struct tiny_vocabulary {
         f.str("tokenizer.ggml.pre", pre);
         write_tokens(f.g);
         write_merges(f.g);
+    }
+};
+
+// A LoRA adapter for a model of `arch`, as llama.cpp's convert_lora_to_gguf.py writes one: general.type "adapter", the
+// architecture, adapter.type "lora" and the alpha, then per adapted weight its two matrices (adapt()), drawn with unit
+// spread in the order they are adapted. llama-adapter.cpp wants lora_a {in, rank} and lora_b {rank, out} in ggml order,
+// with a third dimension of the expert count for the experts' weights, and the model's architecture.
+class tiny_lora : public gguf_file {
+  public:
+    tiny_lora(const std::string &arch, unsigned seed, float alpha, size_t ctx_bytes = 8u * 1024 * 1024)
+        : gguf_file(no_architecture(), seed, ctx_bytes) {
+        str("general.type", "adapter");
+        str("general.architecture", arch);
+        str("adapter.type", "lora");
+        f32("adapter.lora.alpha", alpha);
+    }
+    void adapt(const std::string &weight, std::initializer_list<int64_t> a, std::initializer_list<int64_t> b) {
+        random(weight + ".lora_a", a, 1.0f);
+        random(weight + ".lora_b", b, 1.0f);
     }
 };
 
