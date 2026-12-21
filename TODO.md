@@ -187,18 +187,12 @@ point at the first ID.
   one `unique_gguf_path` for the 34 copies of the path code; `gguf_file`, the GGUF a generator writes (key-value
   store, ggml context, random numbers, the three ways of filling a tensor the generators used, `write`), which 28 of
   the standalone writers use; `add_snake_vae` for the snake VAE decoder MiniMax Music 3, YuE2 and Reverb wrote three
-  times. Every file a test writes stayed byte for byte what it was (a full `ctest` with a temporary FNV hook in
-  `write_gguf_whole`, before and after). Left, in the order of their value:
-  - **`write_tiny_llama_gguf` (about 1100 lines, 22 architecture flags) as a hierarchy.** Today one function writes
-    every decoder, each section (hyperparameters, vocabulary, globals, the layer loop, output) branching on the
-    flags. A base `decoder_writer` holding the spec and its `gguf_file`, with one virtual step per section
-    (`hparams()`, `globals()`, `attention(il)`, `feed_forward(il)`, `layer_extra(il)`, `output()`), and a class per
-    family deriving from it: plain attention (llama, qwen1, qwen2vl/qwen3vl, apertus, gptneox, olmo2, cohere2,
-    llama4), attention with norms and windows (gemma4, domyn edge, ergo), latent attention (deepseek2), mixtures of
-    experts as a mixin on the feed-forward step (minicpm5 moe, grovemoe, llama4's moe layers, deepseek2), recurrent
-    (mamba, rwkv6, rwkv7) and hybrid (qwen3next, qwen35, zaya1, nemochonk), the MTP block as a step of its own.
-    The tensors must be drawn in the order they are today (the file, and with it every random model the tests rely
-    on, depends on it): checked with the same digest hook, a full run before and after.
+  times; the same day `write_tiny_llama_gguf`, one function of 22 architecture switches, became `decoder_writer`
+  (the keys, the vocabulary, the global tensors and the plain llama layer, each a virtual step, with the shared
+  blocks -- q/k/v, gated feed-forward, router, selection bias, experts, shared expert, MTP block -- as helpers) and a
+  class per architecture overriding the steps it changes, chosen by `make_decoder_writer`. Every file a test writes
+  stayed byte for byte what it was (a full `ctest` with a temporary FNV hook in `write_gguf_whole`, before and after
+  each stage). Left, in the order of their value:
   - The four writers `gguf_file` does not fit yet: `write_tiny_bert_gguf` (a shard file of its own),
     `write_tiny_imatrix_gguf`, `write_tiny_inkling2_gguf` and its DSpark draft (their own tensor fills), and the
     Fish backbone.
