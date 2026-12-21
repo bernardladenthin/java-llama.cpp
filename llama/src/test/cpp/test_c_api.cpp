@@ -4906,13 +4906,6 @@ TEST(CApiNormWeights, TheQueryAndKeyNormWeightsMeetInTheDotProductForTheNeoxArch
     }
 }
 
-namespace {
-// A copy of the GGUF at `src` with every tensor handed to `rewrite` (its name and its F32 data) before it is written.
-bool name_ends_with(const std::string &s, const std::string &suffix) {
-    return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
-}
-} // namespace
-
 TEST(CApiNormWeights, APostNormWeightActsOnTheOutputOfItsOwnSublayer) {
     // TODO GN1, the post norms: every post-norm weight the generator writes is one, so a graph that dropped one,
     // or read the feed-forward's after the attention, computed what the right one computes. Gemma 4, Domyn Edge and
@@ -10153,7 +10146,7 @@ std::string with_nvfp4_experts(const std::string &src, const std::string &prefix
     bool ok = true;
     for (ggml_tensor *t : copy.tensors()) {
         const std::string name = ggml_get_name(t);
-        if (name.size() < suffix.size() || name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) {
+        if (!jllama_test::name_ends_with(name, suffix)) {
             copy.add(t);
             continue;
         }

@@ -16,6 +16,7 @@
 
 #include "llama.h"
 
+#include "llama_direct_support.hpp"
 #include "tiny_llama_gguf.hpp"
 
 #include <gtest/gtest.h>
@@ -28,53 +29,17 @@
 
 namespace {
 
-void quiet_log(ggml_log_level, const char *, void *) {}
+using jllama_test::max_abs_diff;
 
-struct lfm2_model {
-    std::string path;
-    llama_model *model = nullptr;
-
-    explicit lfm2_model(bool dense_out) {
-        path = jllama_test::write_tiny_lfm2_gguf(dense_out ? "jllama-lfm2-dense" : "jllama-lfm2", dense_out);
-        llama_backend_init();
-        llama_log_set(quiet_log, nullptr);
-        llama_model_params mp = llama_model_default_params();
-        mp.n_gpu_layers = 0;
-        // the CPU alone: an RPC server another test of the same process registered stays a device
-        static ggml_backend_dev_t no_devices[] = {nullptr};
-        mp.devices = no_devices;
-        if (!path.empty()) {
-            model = llama_model_load_from_file(path.c_str(), mp);
-        }
-        llama_log_set(nullptr, nullptr);
-    }
-    ~lfm2_model() {
-        if (model != nullptr) {
-            llama_model_free(model);
-        }
-        if (!path.empty()) {
-            std::remove(path.c_str());
-        }
-    }
-    lfm2_model(const lfm2_model &) = delete;
-    lfm2_model &operator=(const lfm2_model &) = delete;
+struct lfm2_model : jllama_test::cpu_model {
+    explicit lfm2_model(bool dense_out)
+        : cpu_model(jllama_test::write_tiny_lfm2_gguf(dense_out ? "jllama-lfm2-dense" : "jllama-lfm2", dense_out)) {}
 
     llama_context *context(bool embeddings) const {
-        llama_context_params cp = llama_context_default_params();
-        cp.n_ctx = 256;
-        cp.n_batch = 64;
-        cp.n_ubatch = 64;
-        cp.n_seq_max = 1;
-        cp.n_threads = 2;
-        cp.n_threads_batch = 2;
+        llama_context_params cp = jllama_test::cpu_context_params(256, 64, 64);
         cp.embeddings = embeddings;
         cp.pooling_type = LLAMA_POOLING_TYPE_NONE;
-        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
-        cp.op_offload = false;
-        llama_log_set(quiet_log, nullptr);
-        llama_context *ctx = llama_init_from_model(model, cp);
-        llama_log_set(nullptr, nullptr);
-        return ctx;
+        return jllama_test::init_quietly(model, cp);
     }
 };
 
@@ -95,17 +60,13 @@ outputs decode_all(const lfm2_model &m, bool embeddings) {
         return out;
     }
     llama_batch_ext *batch = llama_batch_ext_init(ctx);
-    bool ok = batch != nullptr;
-    for (size_t i = 0; ok && i < TOKENS.size(); ++i) {
-        const int32_t idx = llama_batch_ext_add_token(batch, 0, TOKENS[i]);
-        const llama_pos pos = static_cast<llama_pos>(i);
-        ok = idx == static_cast<int32_t>(i) && llama_batch_ext_set_pos(batch, idx, &pos) &&
-             llama_batch_ext_set_output_logits(batch, idx, true);
-    }
-    llama_log_set(quiet_log, nullptr);
+    std::vector<int32_t> indices;
+    const bool ok =
+        batch != nullptr && jllama_test::add_part(batch, {0, TOKENS, jllama_test::all_outputs(TOKENS.size())}, indices);
+    const jllama_test::quiet_llama_log quiet;
     out.decoded = ok && llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0;
     if (out.decoded) {
-        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(m.model));
+        const int n_vocab = m.n_vocab();
         const int n_embd_out = llama_model_n_embd_out(m.model);
         // llama_get_logits and not _ith: the latter aborts a debug build when the context keeps no logits
         const float *logits = llama_get_logits(ctx);
@@ -121,40 +82,7 @@ outputs decode_all(const lfm2_model &m, bool embeddings) {
     }
     llama_batch_ext_free(batch);
     llama_free(ctx);
-    llama_log_set(nullptr, nullptr);
     return out;
-}
-
-double max_abs_diff(const std::vector<std::vector<float>> &a, const std::vector<std::vector<float>> &b) {
-    double d = 0.0;
-    for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
-        for (size_t j = 0; j < a[i].size() && j < b[i].size(); ++j) {
-            d = std::max(d, std::fabs(static_cast<double>(a[i][j]) - b[i][j]));
-        }
-    }
-    return d;
-}
-
-// The F32 values of a tensor of a GGUF file.
-std::vector<float> tensor_values(const std::string &path, const char *name) {
-    ggml_context *data = nullptr;
-    gguf_init_params params = {false, &data};
-    gguf_context *g = gguf_init_from_file(path.c_str(), params);
-    std::vector<float> values;
-    if (g != nullptr && data != nullptr) {
-        const ggml_tensor *t = ggml_get_tensor(data, name);
-        if (t != nullptr && t->type == GGML_TYPE_F32) {
-            const float *v = static_cast<const float *>(t->data);
-            values.assign(v, v + ggml_nelements(t));
-        }
-    }
-    if (g != nullptr) {
-        gguf_free(g);
-    }
-    if (data != nullptr) {
-        ggml_free(data);
-    }
-    return values;
 }
 
 } // namespace
@@ -189,8 +117,9 @@ TEST(Lfm2, ADenseEmbeddingModelOutputsItsProjectedRowsAndNoLogits) {
     ASSERT_EQ(projected.embd.size(), TOKENS.size());
 
     // the dense model's rows are dense_2 * (the plain model's rows) + bias: the two files share every other weight
-    const std::vector<float> w = tensor_values(dense.path, "dense_2.weight");
-    const std::vector<float> b = tensor_values(dense.path, "dense_2.bias");
+    const jllama_test::gguf_reader file(dense.path);
+    const std::vector<float> w = file.f32("dense_2.weight");
+    const std::vector<float> b = file.f32("dense_2.bias");
     constexpr int N_IN = jllama_test::LFM2_EMBD, N_OUT = jllama_test::LFM2_EMBD_OUT;
     ASSERT_EQ(w.size(), static_cast<size_t>(N_IN * N_OUT));
     ASSERT_EQ(b.size(), static_cast<size_t>(N_OUT));

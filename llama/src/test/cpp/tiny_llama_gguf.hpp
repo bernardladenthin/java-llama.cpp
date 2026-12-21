@@ -5454,15 +5454,59 @@ inline std::string write_tiny_voxcpm2_mmproj_gguf(const std::string &prefix = "j
 constexpr const char *TINY_PNG_BASE64 =
     "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg==";
 
+// whether a tensor's name ends with suffix
+inline bool name_ends_with(const std::string &name, const std::string &suffix) {
+    return name.size() >= suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+// A GGUF read whole: its key-value store and its tensors, with their data.
+class gguf_reader {
+  public:
+    explicit gguf_reader(const std::string &path) {
+        gguf_init_params params = {false, &data};
+        in = gguf_init_from_file(path.c_str(), params);
+    }
+    ~gguf_reader() {
+        if (in != nullptr) {
+            gguf_free(in);
+        }
+        if (data != nullptr) {
+            ggml_free(data);
+        }
+    }
+    gguf_reader(const gguf_reader &) = delete;
+    gguf_reader &operator=(const gguf_reader &) = delete;
+
+    // false when the file could not be read
+    bool ok() const { return in != nullptr; }
+    // the id of a key, or -1
+    int64_t key_id(const std::string &key) const { return ok() ? gguf_find_key(in, key.c_str()) : -1; }
+    // a tensor by its name, or nullptr
+    ggml_tensor *tensor(const std::string &name) const {
+        return data == nullptr ? nullptr : ggml_get_tensor(data, name.c_str());
+    }
+    // the values of an F32 tensor, or nothing when there is no such tensor or it is of another type
+    std::vector<float> f32(const std::string &name) const {
+        const ggml_tensor *t = tensor(name);
+        if (t == nullptr || t->type != GGML_TYPE_F32) {
+            return std::vector<float>();
+        }
+        const float *v = static_cast<const float *>(t->data);
+        return std::vector<float>(v, v + ggml_nelements(t));
+    }
+
+    gguf_context *in = nullptr;
+    ggml_context *data = nullptr; // the tensors
+};
+
 // A GGUF read whole, to be written again under a new name with its keys or tensors changed. Its keys are copied onto
 // `out`, where a rewriter may change them; its tensors come in file order (tensors()), and the rewriter adds each to
 // the copy as it is or changed in place, a tensor of its own in its place (new_tensor), or more tensors after it.
 // The copy holds what was added, in the order it was added.
-class gguf_copy {
+class gguf_copy : public gguf_reader {
   public:
-    explicit gguf_copy(const std::string &src, size_t extra_bytes = 64u * 1024 * 1024) : extra_bytes_(extra_bytes) {
-        gguf_init_params params = {false, &data};
-        in = gguf_init_from_file(src.c_str(), params);
+    explicit gguf_copy(const std::string &src, size_t extra_bytes = 64u * 1024 * 1024)
+        : gguf_reader(src), extra_bytes_(extra_bytes) {
         if (in != nullptr) {
             out = gguf_init_empty();
             gguf_set_kv(out, in);
@@ -5472,12 +5516,6 @@ class gguf_copy {
         if (out != nullptr) {
             gguf_free(out);
         }
-        if (in != nullptr) {
-            gguf_free(in);
-        }
-        if (data != nullptr) {
-            ggml_free(data);
-        }
         if (extra_ != nullptr) {
             ggml_free(extra_);
         }
@@ -5485,8 +5523,6 @@ class gguf_copy {
     gguf_copy(const gguf_copy &) = delete;
     gguf_copy &operator=(const gguf_copy &) = delete;
 
-    // false when the source could not be read
-    bool ok() const { return in != nullptr; }
     // the source's tensors in file order
     std::vector<ggml_tensor *> tensors() const {
         std::vector<ggml_tensor *> all;
@@ -5495,8 +5531,6 @@ class gguf_copy {
         }
         return all;
     }
-    // a tensor of the source by its name, or nullptr
-    ggml_tensor *tensor(const std::string &name) const { return ggml_get_tensor(data, name.c_str()); }
     // a tensor of the copy's own, named and not yet added
     ggml_tensor *new_tensor(ggml_type type, const std::string &name, std::initializer_list<int64_t> ne) {
         if (extra_ == nullptr) {
@@ -5513,9 +5547,7 @@ class gguf_copy {
     std::string write(const std::string &prefix) { return write_to(unique_gguf_path(prefix)); }
     std::string write_to(const std::string &path) { return ok() && write_gguf_whole(out, path) ? path : std::string(); }
 
-    gguf_context *in = nullptr;
     gguf_context *out = nullptr;
-    ggml_context *data = nullptr; // the source's tensors
 
   private:
     size_t extra_bytes_;
