@@ -324,6 +324,9 @@ struct tiny_model_spec {
     int n_vocab_out = 0;
     int head_dim_swa = 0;
     int n_rot_swa = -1;
+    // arch "quark": the key and value heads of the sliding-window layers (0: n_head_kv), which the converter writes
+    // per layer next to the global layers' n_head_kv (num_local_key_value_heads, num_key_value_heads)
+    int n_head_kv_swa = 0;
     // arch "gemma4": the last n_kv_shared layers keep no KV of their own and read the KV of the last
     // layer before them with the same attention type (a sliding-window one or a full one).
     int n_kv_shared = 0;
@@ -431,6 +434,27 @@ struct tiny_model_spec {
         spec.n_swa = window;
         spec.swa_pattern = {1, 0, 1};
         spec.head_dim_swa = spec.head_dim / 2;
+        return spec;
+    }
+
+    // Quark (b13559, #34041) in the converter's layout (conversion/quark.py) and the pattern of upstream's
+    // test-llama-archs.cpp: three local layers and a global one. A local layer runs a sliding-window attention with
+    // a sink per head and plain RoPE (rope.freq_base_swa) next to LFM2's gated short convolution, blended by
+    // local_mix (the share of the attention); the global layer a full attention whose RoPE takes rope.freq_base and
+    // the frequency factors of rope_freqs. Every layer after the first mixes layer 0's values into its own (the
+    // value residual: attn_value_res_z and attn_value_res_lambda), norms its queries and keys per head, and has
+    // sandwich norms and a gated ReLU^2 feed-forward; an input norm after the token embedding, the output tied to
+    // it. The local layers keep two key and value heads, the global one one, so the value residual's shapes differ
+    // between them.
+    static tiny_model_spec quark(int window = 8, const std::string &prefix = "jllama-quark") {
+        tiny_model_spec spec;
+        spec.prefix = prefix;
+        spec.arch = "quark";
+        spec.n_layer = 4;
+        spec.n_swa = window;
+        spec.swa_pattern = {1, 1, 1, 0};
+        spec.n_head_kv = 1;
+        spec.n_head_kv_swa = 2;
         return spec;
     }
 
@@ -1139,6 +1163,16 @@ class decoder_writer {
     void attn_output(const std::string &p, int head_dim) {
         matrix(p + "attn_output.weight", {spec.n_head * head_dim, spec.n_embd});
     }
+    // the frequency factors of RoPE, one tensor for every layer that reads them: plain RoPE, or the pairs past
+    // spec.rope_freqs_rotated left unrotated (the converter's form of a partial rotation)
+    void rope_freqs() {
+        std::vector<float> freqs(spec.head_dim / 2);
+        for (size_t i = 0; i < freqs.size(); ++i) {
+            const bool rotated = spec.rope_freqs_rotated < 0 || static_cast<int>(i) < spec.rope_freqs_rotated;
+            freqs[i] = rotated ? 1.0f : 1e30f;
+        }
+        fixed("rope_freqs.weight", {spec.head_dim / 2}, freqs);
+    }
     void qk_norms(const std::string &p, int width) {
         ones(p + "attn_q_norm.weight", width);
         ones(p + "attn_k_norm.weight", width);
@@ -1672,16 +1706,8 @@ class gemma4_writer : public decoder_writer {
         f.u32(f.key("embedding_length_per_layer_input"), 0); // no per-layer embeddings
     }
     bool tied_output() const override { return true; }
-    void output_extras() override {
-        // the frequency factors of the full-attention layers' RoPE, one tensor for all: plain RoPE, or the
-        // pairs past rope_freqs_rotated left unrotated
-        std::vector<float> freqs(spec.head_dim / 2);
-        for (size_t i = 0; i < freqs.size(); ++i) {
-            const bool rotated = spec.rope_freqs_rotated < 0 || static_cast<int>(i) < spec.rope_freqs_rotated;
-            freqs[i] = rotated ? 1.0f : 1e30f;
-        }
-        fixed("rope_freqs.weight", {spec.head_dim / 2}, freqs);
-    }
+    // the frequency factors of the full-attention layers' RoPE
+    void output_extras() override { rope_freqs(); }
     void layer(int il, const std::string &p) override {
         const int hd = spec.swa_pattern.at(il) != 0 ? spec.head_dim_swa : spec.head_dim;
         const bool has_kv = il < spec.n_layer - spec.n_kv_shared;
@@ -1728,6 +1754,77 @@ class domyn_edge_writer : public decoder_writer {
         ones(p + "ffn_norm.weight", spec.n_embd);
         gated_ffn(p, spec.n_ff);
         ones(p + "post_ffw_norm.weight", spec.n_embd);
+    }
+};
+
+// Quark: local layers (a sliding-window attention with sinks next to a gated short convolution, blended by
+// local_mix) and global ones (a full attention with the frequency factors), a value residual from layer 0 into
+// every later layer, q/k norms per head, sandwich norms, an input norm, a tied output.
+class quark_writer : public decoder_writer {
+  public:
+    using decoder_writer::decoder_writer;
+
+  protected:
+    static constexpr int CONV = 3; // shortconv.l_cache: the convolution's taps
+    bool local(int il) const { return spec.swa_pattern.at(il) != 0; }
+    int kv(int il) const { return local(il) && spec.n_head_kv_swa > 0 ? spec.n_head_kv_swa : spec.n_head_kv; }
+    int head(int il) const { return local(il) && spec.head_dim_swa > 0 ? spec.head_dim_swa : spec.head_dim; }
+
+    void arch_keys() override {
+        std::vector<uint32_t> kvs;
+        for (int il = 0; il < spec.n_layer; ++il) {
+            kvs.push_back(static_cast<uint32_t>(kv(il)));
+        }
+        u32_array(f.key("attention.head_count_kv"), kvs);
+        sliding_window(static_cast<uint32_t>(spec.n_swa));
+        u32_array(f.key("attention.sliding_window_pattern"), spec.swa_pattern);
+        f.u32(f.key("shortconv.l_cache"), CONV);
+        // required; a test that names it in extra_f32 has written it already
+        const bool named =
+            std::any_of(spec.extra_f32.begin(), spec.extra_f32.end(),
+                        [](const std::pair<std::string, float> &kv) { return kv.first == "rope.freq_base_swa"; });
+        if (!named) {
+            f.f32(f.key("rope.freq_base_swa"), 1e4f);
+        }
+        if (spec.head_dim_swa > 0) {
+            f.u32(f.key("attention.key_length_swa"), static_cast<uint32_t>(spec.head_dim_swa));
+            f.u32(f.key("attention.value_length_swa"), static_cast<uint32_t>(spec.head_dim_swa));
+        }
+    }
+    bool tied_output() const override { return true; } // the converter drops lm_head.weight
+    void output_norm_extras() override { ones("token_embd_norm.weight", spec.n_embd); } // the input norm
+    void global_extras() override { rope_freqs(); }                                     // the global layers' factors
+    void layer(int il, const std::string &p) override {
+        const int n = spec.n_embd, hd = head(il);
+        ones(p + "attn_norm.weight", n);
+        matrix(p + "attn_q.weight", {n, spec.n_head * hd});
+        matrix(p + "attn_k.weight", {n, kv(il) * hd});
+        matrix(p + "attn_v.weight", {n, kv(il) * hd});
+        attn_output(p, hd);
+        qk_norms(p, hd);
+        if (il > 0) {
+            // the gate logits of the layer's value heads, then their mixing logits over layer 0's heads
+            matrix(p + "attn_value_res_z.weight", {n, kv(il) * (1 + kv(0))});
+            random(p + "attn_value_res_lambda.weight", {kv(0), kv(il)}, 0.5f);
+        }
+        if (local(il)) {
+            // distinct sinks: a constant would raise every head's normalisation alike
+            std::vector<float> sinks(spec.n_head);
+            for (int h = 0; h < spec.n_head; ++h) {
+                sinks[h] = -1.0f + 0.75f * static_cast<float>(h);
+            }
+            fixed(p + "attn_sinks.weight", {spec.n_head}, sinks);
+            random(p + "shortconv.conv.weight", {CONV, n}, 0.1f);
+            matrix(p + "shortconv.in_proj.weight", {n, 3 * n});
+            matrix(p + "shortconv.out_proj.weight", {n, n});
+            // half attention, half convolution: a 1-D tensor of random() would be ones, which leaves the
+            // convolution out
+            fixed(p + "local_mix.weight", {n}, std::vector<float>(n, 0.5f));
+        }
+        ones(p + "post_attention_norm.weight", n);
+        ones(p + "ffn_norm.weight", n);
+        gated_ffn(p, spec.n_ff);
+        ones(p + "post_ffw_norm.weight", n);
     }
 };
 
@@ -2324,6 +2421,7 @@ inline std::unique_ptr<decoder_writer> make_decoder_writer(const tiny_model_spec
         {"olmo2", &make_writer<olmo2_writer>},
         {"gemma4", &make_writer<gemma4_writer>},
         {"domynedge", &make_writer<domyn_edge_writer>},
+        {"quark", &make_writer<quark_writer>},
         {"ergo", &make_writer<ergo_writer>},
         {"grovemoe", &make_writer<grovemoe_writer>},
         {"deepseek2", &make_writer<deepseek2_writer>},

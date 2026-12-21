@@ -5036,6 +5036,7 @@ std::vector<generated_architecture> generated_architectures() {
         {"gptneox", spec(tiny_model_spec::gptneox("jllama-c-api-every-tensor-gptneox"))},
         {"llama4", spec(tiny_model_spec::llama4("jllama-c-api-every-tensor-llama4"))},
         {"lfm2", []() { return write_tiny_lfm2_gguf("jllama-c-api-every-tensor-lfm2"); }},
+        {"quark", spec(tiny_model_spec::quark(8, "jllama-c-api-every-tensor-quark"))},
     };
 }
 
@@ -5264,7 +5265,7 @@ INSTANTIATE_TEST_SUITE_P(Architectures, CApiEveryTensor,
                                            sweep_case{"ergo"}, sweep_case{"olmo2"}, sweep_case{"inkling2"},
                                            sweep_case{"deepseek2"}, sweep_case{"grovemoe"}, sweep_case{"qwen1"},
                                            sweep_case{"nemochonk"}, sweep_case{"gptneox"}, sweep_case{"llama4"},
-                                           sweep_case{"lfm2"}),
+                                           sweep_case{"lfm2"}, sweep_case{"quark"}),
                          sweep_case_name);
 
 std::string base64_of(const std::vector<uint8_t> &bytes); // defined with the audio tests below
@@ -5601,6 +5602,8 @@ TEST(CApiWeightScales, EveryDecoderOfTheGeneratorAppliesItsScales) {
     expect_weight_scales_applied(tiny_model_spec::ergo(8, "jllama-c-api-scales-ergo"));
     expect_weight_scales_applied(tiny_model_spec::deepseek2("jllama-c-api-scales-deepseek2"));
     expect_weight_scales_applied(tiny_model_spec::qwen1("jllama-c-api-scales-qwen1"));
+    // Quark (b13559): its value residual and its short convolution's projections go through build_lora_mm too
+    expect_weight_scales_applied(tiny_model_spec::quark(8, "jllama-c-api-scales-quark"));
 }
 
 TEST(CApiWeightScales, AScaledModelWithAnMtpBlockLoadsWithoutMtpDrafting) {
@@ -7863,13 +7866,11 @@ TEST(CApiZaya1, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
     std::filesystem::remove(path, ignored);
 }
 
-TEST(CApiZaya1, TheQuantizerKeepsTheRouterAndTheGroupedConvolutionInF32) {
-    // b12521 (#32071): ZAYA1's top-1 router (ffn_router_*) and its grouped convolution kernels
-    // (cca_conv_grp) stay F32 when the model is quantized, every other matrix takes the type asked
-    // for. On the wide model every one of them fits a Q8_0 block, so it is the name that decides; the
-    // quantized model loads and answers.
-    const std::string path = write_tiny_llama_gguf(tiny_model_spec::zaya1_wide("jllama-c-api-zaya1-quant"));
-    ASSERT_FALSE(path.empty());
+namespace {
+// The model at `path` quantized to Q8_0: the tensors of `quantized` are Q8_0, those of `kept` F32, and the quantized
+// model loads and answers.
+void expect_q8_0_except(const std::string &path, const std::vector<std::string> &quantized,
+                        const std::vector<std::string> &kept) {
     const std::string out = path + ".q8_0.gguf";
     ASSERT_EQ(jllama_quantize(path.c_str(), out.c_str(), /*LLAMA_FTYPE_MOSTLY_Q8_0*/ 7, 1, false), JLLAMA_STATUS_OK)
         << jllama_last_error();
@@ -7881,12 +7882,10 @@ TEST(CApiZaya1, TheQuantizerKeepsTheRouterAndTheGroupedConvolutionInF32) {
         EXPECT_GE(id, 0) << name;
         return id >= 0 ? gguf_get_tensor_type(g, id) : GGML_TYPE_COUNT;
     };
-    for (const char *name : {"blk.0.attn_q.weight", "blk.0.attn_output.weight", "blk.1.ffn_gate_up_exps.weight",
-                             "blk.1.ffn_down_exps.weight"}) {
+    for (const std::string &name : quantized) {
         EXPECT_EQ(type_of(name), GGML_TYPE_Q8_0) << name;
     }
-    for (const char *name : {"blk.0.cca_conv_grp.weight", "blk.1.cca_conv_grp.weight", "blk.0.ffn_router_fc1.weight",
-                             "blk.0.ffn_router_fc2.weight", "blk.1.ffn_router_out.weight"}) {
+    for (const std::string &name : kept) {
         EXPECT_EQ(type_of(name), GGML_TYPE_F32) << name;
     }
     gguf_free(g);
@@ -7895,8 +7894,24 @@ TEST(CApiZaya1, TheQuantizerKeepsTheRouterAndTheGroupedConvolutionInF32) {
     EXPECT_FALSE(greedy_answer(model, 8).empty());
     jllama_model_free(model);
     std::error_code ignored;
-    std::filesystem::remove(path, ignored);
     std::filesystem::remove(out, ignored);
+}
+} // namespace
+
+TEST(CApiZaya1, TheQuantizerKeepsTheRouterAndTheGroupedConvolutionInF32) {
+    // b12521 (#32071): ZAYA1's top-1 router (ffn_router_*) and its grouped convolution kernels
+    // (cca_conv_grp) stay F32 when the model is quantized, every other matrix takes the type asked
+    // for. On the wide model every one of them fits a Q8_0 block, so it is the name that decides; the
+    // quantized model loads and answers.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::zaya1_wide("jllama-c-api-zaya1-quant"));
+    ASSERT_FALSE(path.empty());
+    expect_q8_0_except(path,
+                       {"blk.0.attn_q.weight", "blk.0.attn_output.weight", "blk.1.ffn_gate_up_exps.weight",
+                        "blk.1.ffn_down_exps.weight"},
+                       {"blk.0.cca_conv_grp.weight", "blk.1.cca_conv_grp.weight", "blk.0.ffn_router_fc1.weight",
+                        "blk.0.ffn_router_fc2.weight", "blk.1.ffn_router_out.weight"});
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
 }
 
 namespace {
@@ -8949,6 +8964,23 @@ std::string with_attention_outputs_zeroed(const std::string &src, const std::str
         }
     });
 }
+
+// The greedy completion of 6 tokens of the model at `path` with the attention of the `silenced` layers adding
+// nothing (with_attention_outputs_zeroed); an empty object when it could not be written or loaded.
+json answer_with_attention_silenced(const std::string &path, const std::string &prefix, const std::set<int> &silenced) {
+    const std::string quiet = with_attention_outputs_zeroed(path, prefix, silenced);
+    EXPECT_FALSE(quiet.empty());
+    json result = json::object();
+    jllama_model *model = quiet.empty() ? nullptr : load_tiny(quiet, {});
+    EXPECT_NE(model, nullptr) << jllama_last_error();
+    if (model != nullptr) {
+        result = greedy_completion(model, 6);
+        jllama_model_free(model);
+    }
+    std::error_code ec;
+    std::filesystem::remove(quiet, ec);
+    return result;
+}
 } // namespace
 
 TEST(CApiGemma4, EachLayerTypeRotatesWithItsOwnBaseAndTheFactorsReachTheFullLayersOnly) {
@@ -8974,18 +9006,9 @@ TEST(CApiGemma4, EachLayerTypeRotatesWithItsOwnBaseAndTheFactorsReachTheFullLaye
         spec.extra_f32 = {{"rope.freq_base", v.base}, {"rope.freq_base_swa", v.base_swa}};
         spec.rope_freqs_rotated = v.rotated;
         const std::string path = write_tiny_llama_gguf(spec);
-        const std::string quiet = with_attention_outputs_zeroed(path, "jllama-c-api-gemma4-rope-quiet", silenced);
-        EXPECT_FALSE(quiet.empty());
-        json result = json::object();
-        jllama_model *model = quiet.empty() ? nullptr : load_tiny(quiet, {});
-        EXPECT_NE(model, nullptr) << jllama_last_error();
-        if (model != nullptr) {
-            result = greedy_completion(model, 6);
-            jllama_model_free(model);
-        }
+        const json result = answer_with_attention_silenced(path, "jllama-c-api-gemma4-rope-quiet", silenced);
         std::error_code ec;
         std::filesystem::remove(path, ec);
-        std::filesystem::remove(quiet, ec);
         return result;
     };
     const std::set<int> full = {1, 3}; // swa_pattern 1, 0, 1, 0
@@ -9078,6 +9101,31 @@ std::vector<double> domyn_first_logprobs(jllama_model *model, const std::string 
     return out;
 }
 
+// The same weights with a window of 4 (`narrow_spec`) and of 512 (`wide_spec`), only the metadata different: a
+// prompt inside both windows gets the same probabilities, a longer one does not -- the sliding-window layers of the
+// narrow model no longer see its beginning.
+void expect_the_window_limits_what_the_layers_see(const tiny_model_spec &narrow_spec,
+                                                  const tiny_model_spec &wide_spec) {
+    const std::string narrow = write_tiny_llama_gguf(narrow_spec);
+    const std::string wide = write_tiny_llama_gguf(wide_spec);
+    ASSERT_FALSE(narrow.empty());
+    ASSERT_FALSE(wide.empty());
+    std::vector<std::vector<double>> got[2];
+    for (int w = 0; w < 2; ++w) {
+        jllama_model *model = load_tiny(w == 0 ? narrow : wide, {});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        got[w].push_back(domyn_first_logprobs(model, "Hi"));
+        got[w].push_back(domyn_first_logprobs(model, "Yellow paint on a long wall, how are you"));
+        jllama_model_free(model);
+    }
+    ASSERT_EQ(got[0][0].size(), 3u);
+    EXPECT_LT(max_difference(got[0][0], got[1][0]), 1e-5) << "a prompt inside both windows";
+    EXPECT_GT(max_difference(got[0][1], got[1][1]), 1e-3) << "a prompt longer than the narrow window";
+    std::error_code ignored;
+    std::filesystem::remove(narrow, ignored);
+    std::filesystem::remove(wide, ignored);
+}
+
 } // namespace
 
 TEST(CApiDomynEdge, ADomynEdgeModelAnswersAndRestoresItsSlot) {
@@ -9152,31 +9200,10 @@ TEST(CApiDomynEdge, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
 }
 
 TEST(CApiDomynEdge, TheSlidingWindowLimitsWhatItsLayersSee) {
-    // The same weights with a window of 4 and of 512 (only the metadata differs): a prompt shorter than
-    // 4 tokens fits both windows and gets the same probabilities, a longer one does not -- the
-    // sliding-window layers of the narrow model no longer see its beginning. Red with the window left
-    // unbounded at load (the second half), and a window that reached into a prompt shorter than it
-    // fails the first.
-    const std::string narrow = write_tiny_llama_gguf(tiny_model_spec::domyn_edge(4, "jllama-c-api-domyn-w4"));
-    const std::string wide = write_tiny_llama_gguf(tiny_model_spec::domyn_edge(512, "jllama-c-api-domyn-w512"));
-    ASSERT_FALSE(narrow.empty());
-    ASSERT_FALSE(wide.empty());
-    const std::string short_prompt = "Hi";
-    const std::string long_prompt = "Yellow paint on a long wall, how are you";
-    std::vector<std::vector<double>> got[2];
-    for (int w = 0; w < 2; ++w) {
-        jllama_model *model = load_tiny(w == 0 ? narrow : wide, {});
-        ASSERT_NE(model, nullptr) << jllama_last_error();
-        got[w].push_back(domyn_first_logprobs(model, short_prompt));
-        got[w].push_back(domyn_first_logprobs(model, long_prompt));
-        jllama_model_free(model);
-    }
-    ASSERT_EQ(got[0][0].size(), 3u);
-    EXPECT_LT(max_difference(got[0][0], got[1][0]), 1e-5) << "a prompt inside both windows";
-    EXPECT_GT(max_difference(got[0][1], got[1][1]), 1e-3) << "a prompt longer than the narrow window";
-    std::error_code ignored;
-    std::filesystem::remove(narrow, ignored);
-    std::filesystem::remove(wide, ignored);
+    // Red with the window left unbounded at load (the second half), and a window that reached into a prompt
+    // shorter than it fails the first.
+    expect_the_window_limits_what_the_layers_see(tiny_model_spec::domyn_edge(4, "jllama-c-api-domyn-w4"),
+                                                 tiny_model_spec::domyn_edge(512, "jllama-c-api-domyn-w512"));
 }
 
 TEST(CApiDomynEdge, ARotationWiderThanTheSlidingWindowHeadIsRefusedAndTheProcessGoesOn) {
@@ -9203,6 +9230,245 @@ TEST(CApiDomynEdge, ARotationWiderThanTheSlidingWindowHeadIsRefusedAndTheProcess
     std::error_code ignored;
     std::filesystem::remove(bad, ignored);
     std::filesystem::remove(good, ignored);
+}
+
+// Quark (b13559, #34041) on the generator's tiny_model_spec::quark(): three local layers -- a sliding-window
+// attention with a sink per head next to LFM2's gated short convolution, blended by local_mix -- and a global one,
+// a value residual from layer 0's values into every later layer, the hybrid iSWA memory (a sliding-window KV cache
+// and a convolution state for the local layers, a full KV cache for the global one). The architecture is new, so
+// every case is coverage of it unless its comment names a red check.
+TEST(CApiQuark, AQuarkModelAnswersAndRestoresItsHybridState) {
+    // The slot file carries both caches and the convolution states; the request after the restore takes the
+    // prompt as the cached one does and answers what it answers.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::quark(8, "jllama-c-api-quark"));
+    ASSERT_FALSE(path.empty());
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-slots-quark");
+    ASSERT_TRUE(std::filesystem::create_directories(dir));
+    jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string()});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    ASSERT_NO_FATAL_FAILURE(expect_architecture(model, "quark"));
+    const std::string request = R"({"prompt":"Hello there, how are you","temperature":0,"n_predict":16})";
+    // an answer compared with another is computed over the same cached prefix (F272)
+    json second, third;
+    answer_over_the_cached_prompt(model, request, {"cache_n", "prompt_n"}, second, third);
+
+    json saved, restored;
+    ASSERT_NO_FATAL_FAILURE(save_erase_restore(model, "quark.bin", saved, restored));
+    EXPECT_GT(saved.at("n_written").get<size_t>(), 0u);
+    expect_read_whole(saved, restored);
+    const json after_restore = completion_of(model, request);
+    expect_same_timings(third, after_restore, {"cache_n", "prompt_n"});
+    EXPECT_EQ(after_restore.at("content"), third.at("content"));
+
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove_all(dir, ignored);
+}
+
+TEST(CApiQuark, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
+    // A prompt longer than the window of 8, whole and one token at a time (-ub 1): the convolution reads its last
+    // inputs from the batch or from the state, the sliding-window layers mask the batch or read the window from the
+    // cache; with flash attention on and off, since the local layers' sinks go into both attention paths.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::quark(8, "jllama-c-api-quark-ub"));
+    ASSERT_FALSE(path.empty());
+    expect_whole_and_token_by_token_alike(path, probe_request("Yellow paint on a long wall, how are you", 6), true);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiQuark, TwoSlotsAtOnceAnswerAsEachAlone) {
+    // Two sequences in one batch, each with its own convolution state and its own rows in both KV caches, and the
+    // value residual of each token taken from its own layer-0 values.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::quark(8, "jllama-c-api-quark-slots"));
+    ASSERT_FALSE(path.empty());
+    expect_two_slots_answer_as_each_alone(path, {"Hello there, how are you today", "Yellow paint, how are you today"});
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiQuark, TheSlidingWindowLimitsWhatItsLayersSee) {
+    // Red with the window unbounded at load (both models then answer the long prompt alike); with the
+    // sliding-window type left unset (hparams.swa_type) the process ends (SIGSEGV, measured).
+    expect_the_window_limits_what_the_layers_see(tiny_model_spec::quark(4, "jllama-c-api-quark-w4"),
+                                                 tiny_model_spec::quark(512, "jllama-c-api-quark-w512"));
+}
+
+TEST(CApiQuark, TheLocalMixIsTheShareOfTheAttention) {
+    // The converter stores local_mix as the share of the attention in a local layer's output (sigmoid of the
+    // checkpoint's mix), and llama.cpp computes y_conv + local_mix * (y_attn - y_conv). With local_mix 0 the local
+    // attention cannot change the answer: another query projection of the local layers answers bit for bit alike
+    // (the queries reach nothing but the attention, unlike the values, which the value residual carries on). With
+    // the generator's 0.5 the same change is seen. Red with the blend reversed (y_attn + local_mix * (y_conv -
+    // y_attn)).
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::quark(8, "jllama-c-api-quark-mix"));
+    ASSERT_FALSE(path.empty());
+    const auto local_query = [](const std::string &name) {
+        return name == "blk.0.attn_q.weight" || name == "blk.1.attn_q.weight" || name == "blk.2.attn_q.weight";
+    };
+    const auto rewritten = [&](const std::string &prefix, bool no_attention_share, bool other_queries) {
+        return with_tensors_rewritten(path, prefix, [&](const std::string &name, ggml_tensor *t) {
+            float *data = f32_data(t);
+            if (no_attention_share && name.find(".local_mix.weight") != std::string::npos) {
+                std::fill(data, data + ggml_nelements(t), 0.0f);
+            }
+            if (other_queries && local_query(name)) {
+                for (int64_t i = 0; i < ggml_nelements(t); ++i) {
+                    data[i] = -data[i] + 0.05f * std::sin(static_cast<float>(i));
+                }
+            }
+        });
+    };
+    const std::string files[] = {rewritten("jllama-c-api-quark-mix0", true, false),
+                                 rewritten("jllama-c-api-quark-mix0-q", true, true),
+                                 rewritten("jllama-c-api-quark-mix-q", false, true)};
+    json answers[4];
+    for (int i = 0; i < 4; ++i) {
+        const std::string &file = i < 3 ? files[i] : path;
+        ASSERT_FALSE(file.empty());
+        jllama_model *model = load_tiny(file, {});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        answers[i] = greedy_completion(model, 6, "Yellow paint on a long wall, how are you");
+        jllama_model_free(model);
+    }
+    EXPECT_EQ(answers[0].at("completion_probabilities"), answers[1].at("completion_probabilities"))
+        << "with local_mix 0 the local attention changed the answer";
+    EXPECT_GT(largest_logprob_difference(answers[3], answers[2]), 1e-3)
+        << "with local_mix 0.5 the local attention changes nothing";
+    std::error_code ignored;
+    for (const std::string &file : files) {
+        std::filesystem::remove(file, ignored);
+    }
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiQuark, EachLayerTypeRotatesWithItsOwnParameters) {
+    // Quark's local layers rotate with plain RoPE over rope.freq_base_swa, whatever the file's scaling says; its
+    // global layer with rope.freq_base and the frequency factors of rope_freqs, in which the converter writes YaRN
+    // (with its magnitude as rope.scaling.attn_factor), so a global layer with the factors takes no other
+    // frequency scale, and one without them takes the file's scaling (the review point of #34041). With the global
+    // layer silenced (its attention output projection zero) only what the local layers read may change the answer,
+    // with the local attentions silenced (their convolution has no positions) only what the global layer reads.
+    // Red with each branch of llama_model_quark::get_rope_params reverted: the local layers' attention factor of 1
+    // (the magnitude row), the global layer's frequency scale of 1 next to the factors (the linear row with them),
+    // or that branch taken without the factors too (the linear row without them).
+    struct answers_of {
+        json local;  // the global layer silenced
+        json global; // the local attentions silenced
+    };
+    const auto answer = [](const std::function<void(tiny_model_spec &)> &change, bool without_factors) {
+        tiny_model_spec spec = tiny_model_spec::quark(8, "jllama-c-api-quark-rope");
+        spec.extra_f32 = {{"rope.freq_base", 1e6f}, {"rope.freq_base_swa", 1e4f}};
+        spec.rope_freqs_rotated = 2;
+        change(spec);
+        const std::string written = write_tiny_llama_gguf(spec);
+        std::string path = written;
+        if (without_factors) {
+            jllama_test::gguf_copy copy(written);
+            for (ggml_tensor *t : copy.tensors()) {
+                if (std::string(ggml_get_name(t)) != "rope_freqs.weight") {
+                    copy.add(t);
+                }
+            }
+            path = copy.write("jllama-c-api-quark-rope-plain");
+        }
+        EXPECT_FALSE(path.empty());
+        answers_of result;
+        result.local = answer_with_attention_silenced(path, "jllama-c-api-quark-rope-quiet", {3});
+        result.global = answer_with_attention_silenced(path, "jllama-c-api-quark-rope-quiet", {0, 1, 2});
+        std::error_code ec;
+        std::filesystem::remove(written, ec);
+        std::filesystem::remove(path, ec);
+        return result;
+    };
+    const auto unchanged = [](tiny_model_spec &) {};
+    const answers_of reference = answer(unchanged, false);
+    ASSERT_TRUE(reference.local.contains("completion_probabilities"));
+    ASSERT_TRUE(reference.global.contains("completion_probabilities"));
+    const auto linear = [](tiny_model_spec &spec) {
+        spec.extra_str.push_back({"rope.scaling.type", "linear"});
+        spec.extra_f32.push_back({"rope.scaling.factor", 4.0f});
+    };
+    const struct {
+        const char *name;
+        std::function<void(tiny_model_spec &)> change;
+        bool local_changes;
+        bool global_changes;
+    } rows[] = {
+        {"another global base", [](tiny_model_spec &spec) { spec.extra_f32[0].second = 5e4f; }, false, true},
+        {"another local base", [](tiny_model_spec &spec) { spec.extra_f32[1].second = 100.0f; }, true, false},
+        // the second pair left unrotated too: the third and fourth turn too slowly at a base of 1e6 over a prompt
+        // of 20 positions for rotating them to show (measured: 9.6e-4), and the first turns at the same speed
+        // whatever the base
+        {"the second pair unrotated", [](tiny_model_spec &spec) { spec.rope_freqs_rotated = 1; }, false, true},
+        {"the converter's YaRN magnitude",
+         [](tiny_model_spec &spec) { spec.extra_f32.push_back({"rope.scaling.attn_factor", 1.2f}); }, false, true},
+        {"a linear scaling next to the factors", linear, false, false},
+    };
+    for (const auto &row : rows) {
+        SCOPED_TRACE(row.name);
+        const answers_of got = answer(row.change, false);
+        const double local_change = largest_logprob_difference(reference.local, got.local);
+        const double global_change = largest_logprob_difference(reference.global, got.global);
+        if (row.local_changes) {
+            EXPECT_GT(local_change, 1e-3) << "the local layers do not read it";
+        } else {
+            EXPECT_EQ(local_change, 0.0) << "the local layers read it";
+        }
+        if (row.global_changes) {
+            EXPECT_GT(global_change, 1e-3) << "the global layer does not read it";
+        } else {
+            EXPECT_EQ(global_change, 0.0) << "the global layer reads it";
+        }
+    }
+    // without the factors the global layer takes the file's scaling, and the local layers still do not
+    SCOPED_TRACE("a linear scaling without the factors");
+    const answers_of plain = answer(unchanged, true);
+    const answers_of scaled = answer(linear, true);
+    EXPECT_EQ(largest_logprob_difference(plain.local, scaled.local), 0.0) << "the local layers read it";
+    EXPECT_GT(largest_logprob_difference(plain.global, scaled.global), 1e-3) << "the global layer does not read it";
+}
+
+TEST(CApiQuark, AHeadSizeThatDiffersBetweenLayerTypesIsRefusedAndTheProcessGoesOn) {
+    // The value residual mixes layer 0's values into every layer, so llama.cpp refuses a Quark whose local layers
+    // have heads of another size (attention.key_length_swa / value_length_swa) at load, naming the reason, and the
+    // next model loads in the same process. Red with the check of llama_model_quark::load_arch_hparams removed: the
+    // load then fails later, on the shape of the global layer's query (the loader takes layer 0's head size).
+    tiny_model_spec spec = tiny_model_spec::quark(8, "jllama-c-api-quark-head");
+    spec.head_dim_swa = spec.head_dim / 2;
+    const std::string bad = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(bad.empty());
+    std::string text;
+    {
+        LogCapture log; // llama.cpp names the reason in its load log, the C API the failed load
+        EXPECT_EQ(load_tiny(bad, {}), nullptr);
+        log.stop();
+        text = log.text() + jllama_last_error();
+    }
+    EXPECT_NE(text.find("quark: all layers need the same key and value head size"), std::string::npos) << text;
+    const std::string good = write_tiny_llama_gguf(tiny_model_spec::quark(8, "jllama-c-api-quark-head-ok"));
+    jllama_model *model = load_tiny(good, {});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    EXPECT_FALSE(greedy_answer(model, 4).empty());
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(bad, ignored);
+    std::filesystem::remove(good, ignored);
+}
+
+TEST(CApiQuark, TheQuantizerKeepsTheValueResidualInF32) {
+    // llama-quant keeps Quark's value residual projections (attn_value_res_*) F32. Every row of attn_value_res_z
+    // is 32 values, one Q8_0 block, so the name decides; attn_value_res_lambda, rows of 2 values, would fall back to
+    // F16. The other matrices take Q8_0, and the quantized model answers. Red with Quark's rule in llama-quant.cpp
+    // removed (Q8_0 and F16).
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::quark(8, "jllama-c-api-quark-quant"));
+    ASSERT_FALSE(path.empty());
+    expect_q8_0_except(
+        path, {"blk.0.attn_q.weight", "blk.1.attn_v.weight", "blk.0.shortconv.in_proj.weight", "blk.3.ffn_up.weight"},
+        {"blk.1.attn_value_res_z.weight", "blk.2.attn_value_res_z.weight", "blk.3.attn_value_res_z.weight",
+         "blk.1.attn_value_res_lambda.weight", "blk.3.attn_value_res_lambda.weight"});
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
 }
 
 // Ergo (Amazon-FMR, b12938, #33485) on the generator's tiny_model_spec::ergo(): a sliding-window layer, a
@@ -9264,27 +9530,9 @@ TEST(CApiErgo, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
 }
 
 TEST(CApiErgo, TheSlidingWindowLimitsWhatItsLayersSee) {
-    // The same weights with a window of 4 and of 512 (only the metadata differs): a prompt inside both windows
-    // gets the same probabilities, a longer one does not -- the sliding-window layers of the narrow model no
-    // longer see its beginning, while the full-attention layer between them does in both.
-    const std::string narrow = write_tiny_llama_gguf(tiny_model_spec::ergo(4, "jllama-c-api-ergo-w4"));
-    const std::string wide = write_tiny_llama_gguf(tiny_model_spec::ergo(512, "jllama-c-api-ergo-w512"));
-    ASSERT_FALSE(narrow.empty());
-    ASSERT_FALSE(wide.empty());
-    std::vector<std::vector<double>> got[2];
-    for (int w = 0; w < 2; ++w) {
-        jllama_model *model = load_tiny(w == 0 ? narrow : wide, {});
-        ASSERT_NE(model, nullptr) << jllama_last_error();
-        got[w].push_back(domyn_first_logprobs(model, "Hi"));
-        got[w].push_back(domyn_first_logprobs(model, "Yellow paint on a long wall, how are you"));
-        jllama_model_free(model);
-    }
-    ASSERT_EQ(got[0][0].size(), 3u);
-    EXPECT_LT(max_difference(got[0][0], got[1][0]), 1e-5) << "a prompt inside both windows";
-    EXPECT_GT(max_difference(got[0][1], got[1][1]), 1e-3) << "a prompt longer than the narrow window";
-    std::error_code ignored;
-    std::filesystem::remove(narrow, ignored);
-    std::filesystem::remove(wide, ignored);
+    // the full-attention layer between the sliding-window ones sees the whole prompt in both models
+    expect_the_window_limits_what_the_layers_see(tiny_model_spec::ergo(4, "jllama-c-api-ergo-w4"),
+                                                 tiny_model_spec::ergo(512, "jllama-c-api-ergo-w512"));
 }
 
 TEST(CApiErgo, TwoSlotsAtOnceAnswerAsEachAlone) {
@@ -27403,6 +27651,8 @@ TEST(CApiTrainer, AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAnd
         {"cohere2", tiny_model_spec::swa(16, "jllama-c-api-train-cohere2"), "NORM"},
         // the LayerNorm of GPT-NeoX: llama.cpp's saver would also drop its hidden_activation key (TODO.md)
         {"gptneox", tiny_model_spec::gptneox("jllama-c-api-train-gptneox"), "NORM"},
+        // its local layers' short convolution, which the walk meets before the sinks of their attention
+        {"quark", tiny_model_spec::quark(8, "jllama-c-api-train-quark"), "SSM_CONV"},
     };
     const std::filesystem::path dir = fresh_dir("jllama-c-api-train-refused");
     for (const auto &row : rows) {

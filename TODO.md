@@ -363,6 +363,14 @@ Two checks outside the pipeline were red on this branch, none of them a required
     sleeps after the hold), and a proxy that outlives a killed worker no longer decrementing the next worker's
     request count (a second worker holding a request while an eviction is tried). Recorded rather than covered by a
     stress test that could pass by chance.
+  - **Quark** (b13559, #34041; `tiny_model_spec::quark()`, `CApiQuark`): the tests hold which parameter reaches
+    which layer type (equivalences and changes), not the numbers. Not reached: the YaRN of a real checkpoint as the
+    converter writes it (the ramp in `rope_freqs`, `rope.scaling.attn_factor`) against the Python reference, and the
+    value residual and the depth-scaled residual against an independent double-precision reference, as
+    `test_deepseek2.cpp` holds DeepSeek-V2 -- a `test_quark.cpp` of that kind is open. The refusal of
+    `--split-mode tensor` (`llm_arch_supports_sm_tensor`) needs a GPU. And with the sliding-window type left unset at
+    load the generated model ends the process (SIGSEGV) instead of failing its load: not investigated, since no
+    file can unset it (the type is the architecture's).
 - **From the b13197-b13549 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **Nemotron 3.5 Decision** (b13205, #33620; `tiny_model_spec::nemotron_decision()` since 2026-12-21): not reached

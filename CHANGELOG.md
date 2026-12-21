@@ -10,6 +10,17 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **A generated Quark for the C++ tests** (`tiny_model_spec::quark()`, `CApiQuark`, llama.cpp b13559, #34041): three
+  local layers -- a sliding-window attention with a sink per head next to LFM2's gated short convolution, blended by
+  `local_mix` -- and a global one, the value residual from layer 0's values, the hybrid iSWA memory. It answers and
+  restores its slot, `-ub 1` and both attention paths answer alike, two slots answer as each alone, the window bounds
+  the local layers, `local_mix` is the share of the attention, each layer type rotates with its own RoPE parameters
+  (the local layers with plain RoPE whatever the file's scaling, the global one through `rope_freqs` without the
+  file's frequency scale, and with it where the file has no factors), a GGUF whose local heads have another size is
+  refused by name, and the quantizer keeps the value residual F32. Red against the reverted line where upstream has
+  one: the sliding-window type, the blend, each of the three RoPE branches, the head-size check and the quantizer's
+  rule. Every tensor read (`CApiEveryTensor`), the weight scales applied, fine-tuning refused for its short
+  convolution (`SSM_CONV`).
 - **Generated Cohere Transcribe 2.0 and Reverb-TTS pairs for the C++ tests** (`CApiCohereAsr`,
   `CApiReverbTts`, llama.cpp b13189 and b13289): the encoder-decoder transcription model with its conformer
   projector (rows per clip, the task tags of the system turn, the transcription route's language), and the
