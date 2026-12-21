@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**98 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**99 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -120,6 +120,7 @@ match a binary to this page.
 | 0112 | [`0112-llama-a-pooling-type-saved-as-unspecified-reads-as-unspecified.patch`](#0112-llama-a-pooling-type-saved-as-unspecified-reads-as-unspecifiedpatch) | llama: a pooling type saved as unspecified reads as unspecified | 1 | 1 |
 | 0113 | [`0113-common-a-dflash-draft-whose-window-does-not-bound-every-layer-is-refused.patch`](#0113-common-a-dflash-draft-whose-window-does-not-bound-every-layer-is-refusedpatch) | common: a DFlash draft whose window does not bound every layer is refused, not asserted on | 1 | 1 |
 | 0114 | [`0114-server-the-service-stop-and-lease-threads-do-not-outlive-the-router.patch`](#0114-server-the-service-stop-and-lease-threads-do-not-outlive-the-routerpatch) | server: the service's stop and lease threads do not outlive the router | 2 | 8 |
+| 0115 | [`0115-common-an-encoder-decoder-contexts-memory-probe-needs-no-encoder-output.patch`](#0115-common-an-encoder-decoder-contexts-memory-probe-needs-no-encoder-outputpatch) | common: an encoder-decoder context's memory probe needs no encoder output | 1 | 1 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -4049,4 +4050,28 @@ thread ran after the stop returned) and CApiServer.AServiceStopTheHostOvertookLe
 without the cancel).
 
 Drop-check: drop the patch when the service joins or cancels these threads itself.
+```
+
+## 0115-common-an-encoder-decoder-contexts-memory-probe-needs-no-encoder-output.patch
+
+**Files (1):** `common/common.cpp`
+
+The patch's own header, verbatim:
+
+```text
+common: an encoder-decoder context's memory probe needs no encoder output
+
+The server's model load asks common_context_can_seq_rm() whether its context removes a part of a sequence, and the
+probe decodes two tokens to find out. An encoder-decoder model (Cohere Transcribe 2.0, b13189; T5) decodes only
+after llama_encode: its cross attention reads the encoder's output, and a decode before it asserts
+(GGML_ASSERT(!cross->seq_ids_enc.empty() && "llama_encode must be called first"), src/llama-graph.cpp). The warmup
+encodes first, so a load with the warmup worked, and one without it -- --no-warmup, ModelParameters.disableWarmup --
+ended the process. The probe answers partial removal for such a context without decoding: its decoder keeps a KV
+cache, which is what the probe answers after a warmup.
+
+Guard: CApiCohereAsrLoad.AnEncoderDecoderModelLoadsWithOneSlotOnly and the CApiCohereAsr suite (the generated
+Cohere Transcribe pair loaded without the warmup; an abort of the test process without the patch).
+
+Drop-check: drop the patch when common_context_can_seq_rm() no longer decodes before an encoder-decoder model was
+encoded.
 ```

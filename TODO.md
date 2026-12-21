@@ -183,6 +183,28 @@ point at the first ID.
 
 #### GN -- tiny model generator (agent 26)
 
+- [ ] **GN-R** refactor of the generators (`tiny_llama_gguf.hpp`), the stages after the first. Done 2026-12-21:
+  one `unique_gguf_path` for the 34 copies of the path code; `gguf_file`, the GGUF a generator writes (key-value
+  store, ggml context, random numbers, the three ways of filling a tensor the generators used, `write`), which 28 of
+  the standalone writers use; `add_snake_vae` for the snake VAE decoder MiniMax Music 3, YuE2 and Reverb wrote three
+  times. Every file a test writes stayed byte for byte what it was (a full `ctest` with a temporary FNV hook in
+  `write_gguf_whole`, before and after). Left, in the order of their value:
+  - **`write_tiny_llama_gguf` (about 1100 lines, 22 architecture flags) as a hierarchy.** Today one function writes
+    every decoder, each section (hyperparameters, vocabulary, globals, the layer loop, output) branching on the
+    flags. A base `decoder_writer` holding the spec and its `gguf_file`, with one virtual step per section
+    (`hparams()`, `globals()`, `attention(il)`, `feed_forward(il)`, `layer_extra(il)`, `output()`), and a class per
+    family deriving from it: plain attention (llama, qwen1, qwen2vl/qwen3vl, apertus, gptneox, olmo2, cohere2,
+    llama4), attention with norms and windows (gemma4, domyn edge, ergo), latent attention (deepseek2), mixtures of
+    experts as a mixin on the feed-forward step (minicpm5 moe, grovemoe, llama4's moe layers, deepseek2), recurrent
+    (mamba, rwkv6, rwkv7) and hybrid (qwen3next, qwen35, zaya1, nemochonk), the MTP block as a step of its own.
+    The tensors must be drawn in the order they are today (the file, and with it every random model the tests rely
+    on, depends on it): checked with the same digest hook, a full run before and after.
+  - The four writers `gguf_file` does not fit yet: `write_tiny_bert_gguf` (a shard file of its own),
+    `write_tiny_imatrix_gguf`, `write_tiny_inkling2_gguf` and its DSpark draft (their own tensor fills), and the
+    Fish backbone.
+  - A vocabulary helper for the eleven GPT-2 byte vocabularies with control tokens and merges.
+  - The GGUF rewriters inside `test_c_api.cpp` (`gguf_write_to_file` there, six places) on `with_tensors_rewritten`.
+
 - [ ] **GN1** test-gap (most serious; the pre-norm half done 2026-12-07: `CApiNormWeights.APreNormWeightScalesTheInputOfTheMatricesAfterIt` gives the llama model's attn_norm, ffn_norm and output_norm weights of 1 + N(0, 0.5) and requires the same answer with them folded into the input columns of the matrices after each norm, and another one folded into the other sublayer's, red with ffn_norm before the attention; the selection bias of a sigmoid router done the same day: `CApiMiniCpm5Moe.TheSelectionBiasChoosesTheExpertsAndLeavesTheirWeights` sets `exp_probs_b` of MiniCPM5 MoE and Ergo through `tiny_model_spec::expert_selection_bias` -- another favoured pair of experts gives another answer, a larger bias for the same pair the same answer bit for bit --, red with the bias left as ones and with the bias added to the expert weights in `llama-graph.cpp`; the query and key norms of Ergo done the same day: `CApiNormWeights.TheQueryAndKeyNormWeightsMeetInTheDotProductOfTheirHeadDimensions` gives the query norm `w` and the key norm `1/w`, one value per pair normal RoPE rotates, which leave every attention logit as it is, and requires the answer of weights all one, and another answer for either alone (red with the key-norm weight dropped in the Ergo graph; a swap of the two weights is invisible to it, the dot product being symmetric); ZAYA1's selection bias done the same day: `CApiZaya1.TheSelectionBiasChoosesTheExpertAndTheSkipAndLeavesTheWeight` (`expert_selection_bias` with the skip class last: another expert and the skip class give other answers, a larger bias for the same expert the same answer bit for bit); the q/k norms of the NeoX architectures done the same day: `CApiNormWeights.TheQueryAndKeyNormWeightsMeetInTheDotProductForTheNeoxArchitectures` (Apertus, HY-V3 with its MTP block, Qwen3-VL; w and 1/w paired as NeoX pairs dimensions, red with Apertus' key-norm weight dropped; Gemma 4 left out, its KV-shared layers read another layer's keys); the post norms done the same day: `CApiNormWeights.APostNormWeightActsOnTheOutputOfItsOwnSublayer` (Gemma 4, Domyn Edge, Ergo: with every attention silenced -- `attn_output` zero -- the weight of `post_attention_norm` sees zeros and may not change the answer, bit for bit, while `post_ffw_norm`'s must; with every feed-forward silenced the other way round; red with Domyn Edge's attention output normed with `post_ffw_norm`); and every tensor of every architecture done the same day: `Architectures/CApiEveryTensor.ChangesTheAnswerWhenItChanges` (21 generator architectures since DeepSeek-V2, GroveMoE and Qwen (v1) joined on 2026-12-08, every tensor perturbed on its own -- noise of its own size, stronger, reversed, at last NaN, which any read carries into the answer -- must change the greedy answer; read only by design are the MTP blocks of HY-V3 and Qwen3.5 and RWKV7's layer-0 `time_mix_v0/v1/v2`, which llama.cpp loads as 'actually not used'; red with Domyn Edge's `attn_post_norm` dropped from its graph; it proves that a tensor is read, not that it is read for the right place), and every tensor of four generated projectors the same day (`Projectors/CApiEveryProjectorTensor.ChangesTheAnswerToItsMediaWhenItChanges`: LLaVA, Gemma 3, Ultravox, Qwen3 audio, the answer to a prompt with an image or a clip; by design LLaVA's last encoder layer, as `tools/mtmd/models/llava.cpp` takes the second to last; red with LLaVA's `mm.2.bias` dropped from its graph), and every tensor of the generated speech projectors the same day (`SpeechPipelines/CApiEverySpeechTensor.ChangesTheAudioWhenItChanges`: ZONOS3, Pocket TTS, Qwen3-TTS, LFM3, VoxCPM2, MiniMax Music 3, tiny-voca, YuE2, the WAV of a seeded synthesis; since 2026-12-07 Drama-3, Fish Audio S2 and Fish S2's codec encoder, since 2026-12-08 Qwen3-TTS's reference encoder in ICL mode, `qwen3tts_icl`, whose test passed with every weight of the encoder zero; by design the predefined voices the synthesis does not choose and Qwen3-TTS's RVQ input projections, which only an encoder reads; tiny-voca with negative presence logits and VoxCPM2 with a stop score of +1 within twelve frames, so that `a.gen.token_class` and the stop head decide something); left: where a tensor is read, for the other biases and other architectures than llama): every 1-D tensor is 1.0 (tiny_llama_gguf.hpp:76) -> ZAYA1 exp_probs_b bias, cca_temp, DSpark ctx_mix/markov_ctx_mix (rms_norm cancels), all norm weights (q_norm vs k_norm, Domyn K-norm-with-weight), intended-noise biases unobservable. Separate rng for 1-D, noise for biases, 1+noise for norms, explicit ones(). Audit detail: the hy_v3 MTP block omits the optional nextn.shared_head_norm real checkpoints carry (hy-v3.cpp:86, fallback at 344-346), so the fallback path is always taken; with every norm weight 1, the wrong norm (q_norm/k_norm, post_attention/post_ffw, hy_v3 output_norm instead of shared_head_norm) computes the same result.
 
 #### A -- Android AAR + app (agent 32)
@@ -348,11 +370,14 @@ Two checks outside the pipeline were red on this branch, none of them a required
     module's size with Shaderc linked in is not measured either.
   - **Phonon's other keys** (b13241, #34439): `clip.gen.audio.eos_threshold`, `clip.gen.audio.flow.time_rms_norm`
     and the bias of the latent-to-backbone linear are read for a Phonon pack; the test covers the frame rule only.
-  - **Reverb-TTS and clef-2 without generators** (b13289, #34638; b13276, #34533): Reverb's masked diffusion over 8
-    codebooks with a non-causal Qwen3 backbone (preset voices, cloning from a clip with its transcript, speed and
-    flow steps) and clef-2's decision head over a qwen4exp trunk are reached only through upstream's code. The
-    engine's rules for Reverb (clones, needs the transcript) are unit-tested in `test_tts_params.cpp`; a synthesis
-    test needs a Reverb generator.
+  - **Reverb-TTS's voice cloning and clef-2 without generators** (b13289, #34638; b13276, #34533): the generator
+    writes Reverb's backbone and its generation projector with predefined voices (`CApiReverbTts`), not the speaker
+    encoder that clones from a clip with its transcript (a codec encoder, HuBERT, the semantic encoder and the RVQ:
+    about 190 tensors more, and a warmup over 20 s of audio). clef-2's decision head over a qwen4exp trunk is
+    reached only through upstream's code. The engine's rules for Reverb (clones, needs the transcript) are
+    unit-tested in `test_tts_params.cpp`.
+  - **T5 has no generator**: `patches/0115` (an encoder-decoder model's memory probe) is held by the Cohere pair; a
+    T5 model, the other encoder-decoder architecture, is loaded by no test.
   - **BF16 matmul results** (b13272, #33024): the CPU can write a BF16 MUL_MAT / MUL_MAT_ID result, which the
     repack buffer refuses -- should a llama graph set that compute type, MoE matmuls leave `patches/0022`'s batched
     path for ggml's generic one, and `patches/0044`'s walk meets BF16 results whose backward pass is unverified.
@@ -516,13 +541,6 @@ Two checks outside the pipeline were red on this branch, none of them a required
     `clip.vision.image_input_max_pixels` downscaled first. The generator writes lfm3-d1 decision models and the
     LFM3 projectors, but no test sends a d1 decision media; a guard would hold a clip at another rate than 16 kHz
     answering otherwise than the chat path's linear resampling, and an anamorphic video's frame count.
-  - **Cohere Transcribe 2.0** (b13189, #34034): a speech recognition pair (`cohere-asr-v2`, a llama model and an
-    mtmd audio projector with a mel front end of its own); the generator writes neither, so nothing here hears
-    through it. A transcription test would mirror `CApiQwen3Asr`.
-  - **LFM2 embedding models keep their logits** (b13193, #34407): an LFM2 GGUF with dense output modules is an
-    embedding model whose outputs are the projected rows, and one without them computes its logits in embeddings
-    mode too now. The generator writes no LFM2 model (only LFM3 and its lfm2 pre-tokenizer); a guard would be
-    `CApiBert`'s dense case over LFM2.
 - **From the b12849-b12874 bumps (2026-11-30)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **T5's dense KQ bias** (b12859, #33178, moved into the mask of the path without flash attention) is

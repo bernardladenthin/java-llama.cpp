@@ -1632,6 +1632,7 @@ if(BUILD_TESTING)
         src/test/cpp/test_kolibri1.cpp
         src/test/cpp/test_gemma4.cpp
         src/test/cpp/test_kv_swa_cells.cpp
+        src/test/cpp/test_lfm2.cpp
         src/test/cpp/test_deepseek2.cpp
         src/test/cpp/test_model_flags.cpp
         src/test/cpp/test_wire_contracts.cpp

@@ -691,6 +691,16 @@ struct tiny_model_spec {
 
 // Writes a generated GGUF and, when the write fails part way (a full disk), removes what it left: a cut
 // file under a name a test loads would be read as a model.
+// A path in the test directory for a generated file: <prefix>-<run id>-<n>.gguf. The run id keeps the files of two
+// test processes apart, the counter those of one; the name says nothing about the contents.
+inline std::string unique_gguf_path(const std::string &prefix) {
+    static std::atomic<int> counter{0};
+    static const unsigned run_id = std::random_device{}();
+    return (jllama_test::test_temp_directory() /
+            (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
+        .string();
+}
+
 inline bool write_gguf_whole(const gguf_context *g, const std::string &path) {
     if (gguf_write_to_file(g, path.c_str(), false)) {
         return true;
@@ -709,12 +719,126 @@ inline void set_expert_selection_bias(ggml_tensor *bias, const tiny_model_spec &
     std::copy(spec.expert_selection_bias.begin(), spec.expert_selection_bias.end(), static_cast<float *>(bias->data));
 }
 
+// The F32 values of a tensor the generator made.
+inline float *f32_data(ggml_tensor *t) { return static_cast<float *>(t->data); }
+
+// The GGUF a generator writes: its key-value store, the ggml context its tensors live in, and the random numbers they
+// are drawn from. Every tensor is F32 and drawn in the order it is added, so a generator that adds its tensors in one
+// order writes the same file every time and on every platform (portable_normal). The three ways of filling a tensor
+// are the three the generators always used, kept apart because a file depends on which one draws numbers:
+//   random()   noise of `scale`, except a 1-D tensor, which is all ones and draws nothing (add_random_tensor);
+//   noise_or() value < 0: noise of -value; otherwise every element is value and nothing is drawn;
+//   sigma_or() value < 0: noise of `sigma`; otherwise every element is value and nothing is drawn.
+class gguf_file {
+  public:
+    gguf_file(const std::string &arch, unsigned seed, size_t ctx_bytes = 16u * 1024 * 1024)
+        : arch_(arch), rng(seed), g(gguf_init_empty()) {
+        ggml_init_params ip = {ctx_bytes, nullptr, false};
+        ctx = ggml_init(ip);
+        gguf_set_val_str(g, "general.architecture", arch.c_str());
+    }
+    ~gguf_file() {
+        gguf_free(g);
+        ggml_free(ctx);
+    }
+    gguf_file(const gguf_file &) = delete;
+    gguf_file &operator=(const gguf_file &) = delete;
+
+    // a key of the architecture: "<arch>.<suffix>"
+    std::string key(const std::string &suffix) const { return arch_ + "." + suffix; }
+    void u32(const std::string &k, uint32_t v) { gguf_set_val_u32(g, k.c_str(), v); }
+    void i32(const std::string &k, int32_t v) { gguf_set_val_i32(g, k.c_str(), v); }
+    void f32(const std::string &k, float v) { gguf_set_val_f32(g, k.c_str(), v); }
+    void str(const std::string &k, const std::string &v) { gguf_set_val_str(g, k.c_str(), v.c_str()); }
+    void flag(const std::string &k, bool v) { gguf_set_val_bool(g, k.c_str(), v); }
+
+    ggml_tensor *random(const std::string &name, std::initializer_list<int64_t> ne, float scale) {
+        return add_random_tensor(g, ctx, rng, name, ne, scale);
+    }
+    ggml_tensor *noise_or(const std::string &name, std::vector<int64_t> ne, float value) {
+        return fill(name, ne, value, value < 0 ? -value : 0.0f);
+    }
+    ggml_tensor *sigma_or(const std::string &name, std::vector<int64_t> ne, float value, float sigma) {
+        return fill(name, ne, value, sigma);
+    }
+
+    // writes the file under unique_gguf_path(prefix): its path, or "" when it could not be written
+    std::string write(const std::string &prefix) {
+        const std::string path = unique_gguf_path(prefix);
+        return write_gguf_whole(g, path) ? path : std::string();
+    }
+
+  private:
+    ggml_tensor *fill(const std::string &name, const std::vector<int64_t> &ne, float value, float sigma) {
+        ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(ne.size()), ne.data());
+        const portable_normal dist(0.0f, sigma);
+        auto *data = static_cast<float *>(t->data);
+        for (int64_t i = 0; i < ggml_nelements(t); ++i) {
+            data[i] = value < 0 ? dist(rng) : value;
+        }
+        ggml_set_name(t, name.c_str());
+        gguf_add_tensor(g, t);
+        return t;
+    }
+
+    std::string arch_;
+
+  public:
+    std::mt19937 rng;
+    gguf_context *g;
+    ggml_context *ctx = nullptr;
+};
+
+// The snake VAE decoder of the audio generators (a.gen.vae.*, llama.cpp's mtmd_snake_vae): conv_in from `latent`
+// channels, a block per stride -- snake, the transposed convolution of kernel 2 * stride, three residual units of
+// two snakes and two convolutions (dilations 1, 3, 9) --, the last snake and conv_out to `out_channels`. Every
+// convolution has `channels` channels. add(name, shape, value) adds a tensor: value < 0 is noise of -value, any
+// other value fills it (gguf_file::noise_or, and the local helpers of the older generators). An in_proj before
+// conv_in is the caller's. The product of the strides is the samples of one latent frame.
+struct snake_vae_shape {
+    int latent;
+    int channels;
+    std::vector<int> strides;
+    int conv_in_kernel = 3;
+    float conv_in_scale = -0.3f;
+    float beta = 0.5f;
+    float conv_out_scale = -0.3f;
+    int out_channels = 1;
+    bool out_bias = true;
+};
+template <class Add> void add_snake_vae(Add &&add, const snake_vae_shape &shape) {
+    const std::string v = "a.gen.vae";
+    const int c = shape.channels;
+    const auto snake = [&](const std::string &q) {
+        add(q + ".alpha", {c}, 1.0f);
+        add(q + ".beta", {c}, shape.beta);
+    };
+    add(v + ".conv_in.weight", {shape.conv_in_kernel, shape.latent, c}, shape.conv_in_scale);
+    add(v + ".conv_in.bias", {c}, 0.0f);
+    for (size_t b = 0; b < shape.strides.size(); ++b) {
+        const std::string q = v + ".blk." + std::to_string(b);
+        snake(q + ".snake");
+        add(q + ".up.weight", {2 * shape.strides[b], c, c}, -0.3f);
+        add(q + ".up.bias", {c}, 0.0f);
+        for (int r = 0; r < 3; ++r) {
+            const std::string rq = q + ".res." + std::to_string(r);
+            snake(rq + ".snake1");
+            add(rq + ".conv1.weight", {7, c, c}, -0.1f);
+            add(rq + ".conv1.bias", {c}, 0.0f);
+            snake(rq + ".snake2");
+            add(rq + ".conv2.weight", {1, c, c}, -0.1f);
+            add(rq + ".conv2.bias", {c}, 0.0f);
+        }
+    }
+    snake(v + ".post_snake");
+    add(v + ".conv_out.weight", {7, c, shape.out_channels}, shape.conv_out_scale);
+    if (shape.out_bias) {
+        add(v + ".conv_out.bias", {shape.out_channels}, 0.0f);
+    }
+}
+
 inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::string *shard_path = nullptr) {
-    static std::atomic<int> counter{0};
-    static const unsigned run_id = std::random_device{}();
-    const std::string path = (jllama_test::test_temp_directory() /
-                              (spec.prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
-                                 .string();
+    const std::string path = unique_gguf_path(spec.prefix);
     std::mt19937 rng(42);
     gguf_context *g = gguf_init_empty();
     const std::string a = spec.arch;
@@ -1837,11 +1961,7 @@ inline std::string write_tiny_inkling2_gguf(const std::string &prefix = "jllama-
     const int EMBD = embd;
     constexpr int N_HEAD_A = 4, N_HEAD_KV_A = 2, HEAD = 8, FF_EXP = 16, N_LAYER_A = 3;
     constexpr int N_EXPERT_A = 4, N_EXPERT_USED_A = 2, N_REL = 4, REL_EXTENT = 16, N_CONV = 4, VOCAB_PAD = 2;
-    static std::atomic<int> counter{0};
-    static const unsigned run_id = std::random_device{}();
-    const std::string path = (jllama_test::test_temp_directory() /
-                              (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
-                                 .string();
+    const std::string path = unique_gguf_path(prefix);
     std::mt19937 rng(29);
     gguf_context *g = gguf_init_empty();
     const std::string a = "inkling2";
@@ -1984,11 +2104,7 @@ inline std::string write_tiny_inkling2_dspark_gguf(
     float final_softcap = 30.0f, bool tok_norm = true, float selector_scale = 0.1f, float attn_bias = 0.0f,
     float attn_output_bias = 0.0f, const char *target_feature_tap = nullptr, bool hyper_connection_key = false) {
     constexpr int N_HEAD_D = 4, N_HEAD_KV_D = 2, HEAD = 8, FF_D = 32, N_LAYER_D = 2, BLOCK = 4, RANK = 8;
-    static std::atomic<int> counter{0};
-    static const unsigned run_id = std::random_device{}();
-    const std::string path = (jllama_test::test_temp_directory() /
-                              (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
-                                 .string();
+    const std::string path = unique_gguf_path(prefix);
     std::mt19937 rng(31);
     std::mt19937 bias_rng(47);
     gguf_context *g = gguf_init_empty();
@@ -2129,16 +2245,11 @@ inline std::string write_tiny_inkling2_dspark_gguf(
 // changes a greedy answer of the random model.
 inline std::string write_tiny_control_vector_gguf(const std::string &prefix = "jllama-control-vector",
                                                   int n_layer = N_LAYER, int n_embd = N_EMBD) {
-    static std::atomic<int> counter{0};
-    const std::string path =
-        (jllama_test::test_temp_directory() /
-         (prefix + "-" + std::to_string(std::random_device{}()) + "-" + std::to_string(counter++) + ".gguf"))
-            .string();
-    std::mt19937 rng(11);
-    gguf_context *g = gguf_init_empty();
-    gguf_set_val_str(g, "general.architecture", "controlvector");
-    ggml_init_params ip = {static_cast<size_t>(n_layer) * n_embd * sizeof(float) + 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
+    gguf_file f("controlvector", 11, static_cast<size_t>(n_layer) * n_embd * sizeof(float) + 1024 * 1024);
+    // the raw handles, for the tensors this generator builds itself
+    gguf_context *g = f.g;
+    ggml_context *ctx = f.ctx;
+    std::mt19937 &rng = f.rng;
     portable_normal dist(0.0f, 8.0f);
     for (int il = 1; il <= n_layer; ++il) {
         // add_random_tensor writes a 1-D tensor as ones (a norm); a direction is noise
@@ -2150,10 +2261,7 @@ inline std::string write_tiny_control_vector_gguf(const std::string &prefix = "j
         ggml_set_name(t, ("direction." + std::to_string(il)).c_str());
         gguf_add_tensor(g, t);
     }
-    const bool ok = write_gguf_whole(g, path);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    return f.write(prefix);
 }
 
 inline std::string write_tiny_llama_gguf(const std::string &prefix = "jllama-c-api", bool fim = false,
@@ -2195,28 +2303,23 @@ inline std::string write_tiny_eagle3_gguf(const tiny_model_spec &target, bool ow
     if (target.tokenizer != tiny_model_spec::tokenizer_kind::BYTES || target.n_layer < 3) {
         return std::string();
     }
-    static std::atomic<int> counter{0};
-    static const unsigned run_id = std::random_device{}();
-    const std::string path = (jllama_test::test_temp_directory() /
-                              (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
-                                 .string();
-    std::mt19937 rng(43);
-    gguf_context *g = gguf_init_empty();
-    const std::string a = "eagle3";
-    gguf_set_val_str(g, "general.architecture", a.c_str());
-    gguf_set_val_u32(g, (a + ".context_length").c_str(), target.n_ctx_train);
-    gguf_set_val_u32(g, (a + ".embedding_length").c_str(), target.n_embd);
-    gguf_set_val_u32(g, (a + ".block_count").c_str(), 1);
-    gguf_set_val_u32(g, (a + ".feed_forward_length").c_str(), target.n_ff);
-    gguf_set_val_u32(g, (a + ".attention.head_count").c_str(), target.n_head);
-    gguf_set_val_u32(g, (a + ".attention.head_count_kv").c_str(), target.n_head_kv);
-    gguf_set_val_f32(g, (a + ".attention.layer_norm_rms_epsilon").c_str(), 1e-5f);
-    gguf_set_val_u32(g, (a + ".rope.dimension_count").c_str(), target.head_dim);
+    gguf_file f("eagle3", 43);
+    // the raw handles, for the tensors this generator builds itself
+    gguf_context *g = f.g;
+    ggml_context *ctx = f.ctx;
+    f.u32(f.key("context_length"), target.n_ctx_train);
+    f.u32(f.key("embedding_length"), target.n_embd);
+    f.u32(f.key("block_count"), 1);
+    f.u32(f.key("feed_forward_length"), target.n_ff);
+    f.u32(f.key("attention.head_count"), target.n_head);
+    f.u32(f.key("attention.head_count_kv"), target.n_head_kv);
+    f.f32(f.key("attention.layer_norm_rms_epsilon"), 1e-5f);
+    f.u32(f.key("rope.dimension_count"), target.head_dim);
     const int32_t target_layers[3] = {2, target.n_layer / 2, target.n_layer - 3};
-    gguf_set_arr_data(g, (a + ".target_layers").c_str(), GGUF_TYPE_INT32, target_layers, 3);
-    gguf_set_val_u32(g, (a + ".target_hidden_size").c_str(), static_cast<uint32_t>(target.n_embd));
-    gguf_set_val_bool(g, (a + ".norm_before_residual").c_str(), false);
-    gguf_set_val_bool(g, (a + ".norm_before_fc").c_str(), false);
+    gguf_set_arr_data(f.g, f.key("target_layers").c_str(), GGUF_TYPE_INT32, target_layers, 3);
+    f.u32(f.key("target_hidden_size"), static_cast<uint32_t>(target.n_embd));
+    f.flag(f.key("norm_before_residual"), false);
+    f.flag(f.key("norm_before_fc"), false);
 
     std::vector<std::string> tokens = byte_tokens();
     tokens.insert(tokens.end(), target.special.begin(), target.special.end());
@@ -2230,43 +2333,38 @@ inline std::string write_tiny_eagle3_gguf(const tiny_model_spec &target, bool ow
         token_ptrs.push_back(t.c_str());
     }
     const char *merge = "Ġ Ġ"; // never applies, as in the target
-    gguf_set_val_str(g, "tokenizer.ggml.model", "gpt2");
-    gguf_set_val_str(g, "tokenizer.ggml.pre", "default");
-    gguf_set_arr_str(g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
-    gguf_set_arr_data(g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types.data(), token_types.size());
-    gguf_set_arr_str(g, "tokenizer.ggml.merges", &merge, 1);
-    gguf_set_val_u32(g, "tokenizer.ggml.bos_token_id", '<');
-    gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", target.eos);
+    f.str("tokenizer.ggml.model", "gpt2");
+    f.str("tokenizer.ggml.pre", "default");
+    gguf_set_arr_str(f.g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
+    gguf_set_arr_data(f.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types.data(), token_types.size());
+    gguf_set_arr_str(f.g, "tokenizer.ggml.merges", &merge, 1);
+    f.u32("tokenizer.ggml.bos_token_id", '<');
+    f.u32("tokenizer.ggml.eos_token_id", target.eos);
 
     const int n = target.n_embd;
-    ggml_init_params ip = {16u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
-    add_random_tensor(g, ctx, rng, "fc.weight", {3 * n, n}, 0.1f);
-    add_random_tensor(g, ctx, rng, "output_norm.weight", {n}, 1.0f);
+    f.random("fc.weight", {3 * n, n}, 0.1f);
+    f.random("output_norm.weight", {n}, 1.0f);
     if (own_head) {
         const std::vector<int64_t> d2t = tiny_eagle3_draft_vocabulary();
-        add_random_tensor(g, ctx, rng, "output.weight", {n, static_cast<int64_t>(d2t.size())}, 0.1f);
+        f.random("output.weight", {n, static_cast<int64_t>(d2t.size())}, 0.1f);
         ggml_tensor *map = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, static_cast<int64_t>(d2t.size()));
         std::copy(d2t.begin(), d2t.end(), static_cast<int64_t *>(map->data));
         ggml_set_name(map, "d2t");
         gguf_add_tensor(g, map);
     }
     const std::string p = "blk.0.";
-    add_random_tensor(g, ctx, rng, p + "attn_norm.weight", {n}, 1.0f);
-    add_random_tensor(g, ctx, rng, p + "attn_norm_2.weight", {n}, 1.0f);
+    f.random(p + "attn_norm.weight", {n}, 1.0f);
+    f.random(p + "attn_norm_2.weight", {n}, 1.0f);
     // the attention reads the token embedding and g side by side
-    add_random_tensor(g, ctx, rng, p + "attn_q.weight", {2 * n, target.n_head * target.head_dim}, 0.1f);
-    add_random_tensor(g, ctx, rng, p + "attn_k.weight", {2 * n, target.n_head_kv * target.head_dim}, 0.1f);
-    add_random_tensor(g, ctx, rng, p + "attn_v.weight", {2 * n, target.n_head_kv * target.head_dim}, 0.1f);
-    add_random_tensor(g, ctx, rng, p + "attn_output.weight", {target.n_head * target.head_dim, n}, 0.1f);
-    add_random_tensor(g, ctx, rng, p + "ffn_norm.weight", {n}, 1.0f);
-    add_random_tensor(g, ctx, rng, p + "ffn_gate.weight", {n, target.n_ff}, 0.1f);
-    add_random_tensor(g, ctx, rng, p + "ffn_up.weight", {n, target.n_ff}, 0.1f);
-    add_random_tensor(g, ctx, rng, p + "ffn_down.weight", {target.n_ff, n}, 0.1f);
-    const bool ok = write_gguf_whole(g, path);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    f.random(p + "attn_q.weight", {2 * n, target.n_head * target.head_dim}, 0.1f);
+    f.random(p + "attn_k.weight", {2 * n, target.n_head_kv * target.head_dim}, 0.1f);
+    f.random(p + "attn_v.weight", {2 * n, target.n_head_kv * target.head_dim}, 0.1f);
+    f.random(p + "attn_output.weight", {target.n_head * target.head_dim, n}, 0.1f);
+    f.random(p + "ffn_norm.weight", {n}, 1.0f);
+    f.random(p + "ffn_gate.weight", {n, target.n_ff}, 0.1f);
+    f.random(p + "ffn_up.weight", {n, target.n_ff}, 0.1f);
+    f.random(p + "ffn_down.weight", {target.n_ff, n}, 0.1f);
+    return f.write(prefix);
 }
 
 // A random BERT: an encoder with learned positions, a WordPiece vocabulary of a few words and,
@@ -2285,11 +2383,7 @@ inline std::string write_tiny_bert_gguf(bool classifier = false, int pooling_typ
                                         const std::string &prefix = "jllama-bert", std::string *shard_path = nullptr,
                                         int dense_out = 0) {
     constexpr int B_EMBD = 32, B_HEAD = 4, B_FF = 64, B_LAYER = 2, B_CTX = 64;
-    static std::atomic<int> counter{0};
-    static const unsigned run_id = std::random_device{}();
-    const std::string path = (jllama_test::test_temp_directory() /
-                              (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
-                                 .string();
+    const std::string path = unique_gguf_path(prefix);
     std::mt19937 rng(1234);
     gguf_context *g = gguf_init_empty();
     const std::string a = "bert";
@@ -2415,11 +2509,7 @@ inline std::string write_tiny_bert_gguf(bool classifier = false, int pooling_typ
 // does not record)
 inline std::string write_tiny_imatrix_gguf(const tiny_model_spec &spec = tiny_model_spec(),
                                            const std::string &prefix = "jllama-imatrix", uint32_t chunk_count = 3) {
-    static std::atomic<int> counter{0};
-    static const unsigned run_id = std::random_device{}();
-    const std::string path = (jllama_test::test_temp_directory() /
-                              (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
-                                 .string();
+    const std::string path = unique_gguf_path(prefix);
     std::mt19937 rng(7);
     portable_uniform dist(0.5f, 2.0f);
     gguf_context *g = gguf_init_empty();
@@ -2471,44 +2561,28 @@ inline std::string write_tiny_mmproj_gguf(const std::string &prefix = "jllama-mm
     const int IMG = gemma3 ? 64 : 32, PATCH = gemma3 ? 8 : 16;
     constexpr int V_EMBD = 16, V_HEAD = 2, V_FF = 32, V_LAYER = 2, PROJ = 32;
     const int N_PATCHES = (IMG / PATCH) * (IMG / PATCH);
-    static std::atomic<int> counter{0};
-    static const unsigned run_id = std::random_device{}();
-    const std::string path = (jllama_test::test_temp_directory() /
-                              (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
-                                 .string();
-    std::mt19937 rng(7);
-    gguf_context *g = gguf_init_empty();
-    gguf_set_val_str(g, "general.architecture", "clip");
-    gguf_set_val_str(g, "clip.projector_type", gemma3 ? "gemma3" : "mlp");
-    gguf_set_val_bool(g, "clip.has_vision_encoder", true);
-    gguf_set_val_bool(g, "clip.use_gelu", true);
+    gguf_file f("clip", 7, 4u * 1024 * 1024);
+    f.str("clip.projector_type", gemma3 ? "gemma3" : "mlp");
+    f.flag("clip.has_vision_encoder", true);
+    f.flag("clip.use_gelu", true);
     if (gemma3) {
-        gguf_set_val_u32(g, "clip.vision.projector.scale_factor", 2);
+        f.u32("clip.vision.projector.scale_factor", 2);
     }
-    gguf_set_val_u32(g, "clip.vision.image_size", IMG);
-    gguf_set_val_u32(g, "clip.vision.patch_size", PATCH);
-    gguf_set_val_u32(g, "clip.vision.embedding_length", V_EMBD);
-    gguf_set_val_u32(g, "clip.vision.feed_forward_length", V_FF);
-    gguf_set_val_u32(g, "clip.vision.block_count", V_LAYER);
-    gguf_set_val_u32(g, "clip.vision.projection_dim", PROJ);
-    gguf_set_val_u32(g, "clip.vision.attention.head_count", V_HEAD);
-    gguf_set_val_f32(g, "clip.vision.attention.layer_norm_epsilon", 1e-5f);
+    f.u32("clip.vision.image_size", IMG);
+    f.u32("clip.vision.patch_size", PATCH);
+    f.u32("clip.vision.embedding_length", V_EMBD);
+    f.u32("clip.vision.feed_forward_length", V_FF);
+    f.u32("clip.vision.block_count", V_LAYER);
+    f.u32("clip.vision.projection_dim", PROJ);
+    f.u32("clip.vision.attention.head_count", V_HEAD);
+    f.f32("clip.vision.attention.layer_norm_epsilon", 1e-5f);
     const float mean_std[] = {0.5f, 0.5f, 0.5f};
-    gguf_set_arr_data(g, "clip.vision.image_mean", GGUF_TYPE_FLOAT32, mean_std, 3);
-    gguf_set_arr_data(g, "clip.vision.image_std", GGUF_TYPE_FLOAT32, mean_std, 3);
+    gguf_set_arr_data(f.g, "clip.vision.image_mean", GGUF_TYPE_FLOAT32, mean_std, 3);
+    gguf_set_arr_data(f.g, "clip.vision.image_std", GGUF_TYPE_FLOAT32, mean_std, 3);
 
-    ggml_init_params ip = {4u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
     // value < 0: small noise (weights, biases); otherwise every element is value (norms).
-    auto add = [&](const std::string &name, std::vector<int64_t> ne, float value) {
-        ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(ne.size()), ne.data());
-        portable_normal dist(0.0f, 0.1f);
-        auto *data = (float *)t->data;
-        for (int64_t i = 0; i < ggml_nelements(t); ++i) {
-            data[i] = value < 0 ? dist(rng) : value;
-        }
-        ggml_set_name(t, name.c_str());
-        gguf_add_tensor(g, t);
+    const auto add = [&f](const std::string &name, std::vector<int64_t> ne, float value) {
+        return f.sigma_or(name, std::move(ne), value, 0.1f);
     };
     add("v.patch_embd.weight", {PATCH, PATCH, 3, V_EMBD}, -1);
     add("v.patch_embd.bias", {V_EMBD}, -1);
@@ -2537,10 +2611,7 @@ inline std::string write_tiny_mmproj_gguf(const std::string &prefix = "jllama-mm
         add("mm.2.weight", {PROJ, N_EMBD}, -1);
         add("mm.2.bias", {N_EMBD}, -1);
     }
-    const bool ok = write_gguf_whole(g, path);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    return f.write(prefix);
 }
 
 // A random Muse Glimmer vision projector (tools/mtmd/models/muse-glimmer.cpp) for the model above, in the layout of
@@ -2559,31 +2630,26 @@ inline std::string write_tiny_mmproj_gguf(const std::string &prefix = "jllama-mm
 inline std::string write_tiny_muse_glimmer_mmproj_gguf(const std::string &prefix = "jllama-mmproj-muse-glimmer",
                                                        bool version15 = true, int kernels = 2) {
     constexpr int PATCH = 8, V_EMBD = 16, V_HEAD = 2, V_FF = 32, V_LAYER = 2, SIDE = 4, MID = 32;
-    static std::atomic<int> counter{0};
-    static const unsigned run_id = std::random_device{}();
-    const std::string path = (jllama_test::test_temp_directory() /
-                              (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
-                                 .string();
-    std::mt19937 rng(11);
-    gguf_context *g = gguf_init_empty();
-    gguf_set_val_str(g, "general.architecture", "clip");
-    gguf_set_val_str(g, "clip.projector_type", version15 ? "muse-glimmer-1.5" : "muse-glimmer");
-    gguf_set_val_bool(g, "clip.has_vision_encoder", true);
-    gguf_set_val_u32(g, "clip.vision.image_size", SIDE * PATCH * 2); // the converter's pos side x patch x merge
-    gguf_set_val_u32(g, "clip.vision.patch_size", PATCH);
-    gguf_set_val_u32(g, "clip.vision.spatial_merge_size", 2);
-    gguf_set_val_u32(g, "clip.vision.embedding_length", V_EMBD);
-    gguf_set_val_u32(g, "clip.vision.feed_forward_length", V_FF);
-    gguf_set_val_u32(g, "clip.vision.block_count", V_LAYER);
-    gguf_set_val_u32(g, "clip.vision.projection_dim", N_EMBD);
-    gguf_set_val_u32(g, "clip.vision.attention.head_count", V_HEAD);
-    gguf_set_val_f32(g, "clip.vision.attention.layer_norm_epsilon", 1e-5f);
+    gguf_file f("clip", 11, 4u * 1024 * 1024);
+    // the raw handles, for the tensors this generator builds itself
+    gguf_context *g = f.g;
+    ggml_context *ctx = f.ctx;
+    std::mt19937 &rng = f.rng;
+    f.str("clip.projector_type", version15 ? "muse-glimmer-1.5" : "muse-glimmer");
+    f.flag("clip.has_vision_encoder", true);
+    f.u32("clip.vision.image_size", SIDE * PATCH * 2); // the converter's pos side x patch x merge
+    f.u32("clip.vision.patch_size", PATCH);
+    f.u32("clip.vision.spatial_merge_size", 2);
+    f.u32("clip.vision.embedding_length", V_EMBD);
+    f.u32("clip.vision.feed_forward_length", V_FF);
+    f.u32("clip.vision.block_count", V_LAYER);
+    f.u32("clip.vision.projection_dim", N_EMBD);
+    f.u32("clip.vision.attention.head_count", V_HEAD);
+    f.f32("clip.vision.attention.layer_norm_epsilon", 1e-5f);
     const float mean_std[] = {0.5f, 0.5f, 0.5f};
-    gguf_set_arr_data(g, "clip.vision.image_mean", GGUF_TYPE_FLOAT32, mean_std, 3);
-    gguf_set_arr_data(g, "clip.vision.image_std", GGUF_TYPE_FLOAT32, mean_std, 3);
+    gguf_set_arr_data(f.g, "clip.vision.image_mean", GGUF_TYPE_FLOAT32, mean_std, 3);
+    gguf_set_arr_data(f.g, "clip.vision.image_std", GGUF_TYPE_FLOAT32, mean_std, 3);
 
-    ggml_init_params ip = {4u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
     portable_normal dist(0.0f, 0.1f);
     const auto draw = [&](int64_t n) {
         std::vector<float> v(static_cast<size_t>(n));
@@ -2648,10 +2714,7 @@ inline std::string write_tiny_muse_glimmer_mmproj_gguf(const std::string &prefix
     add("mm.0.weight", {4 * V_EMBD, MID}, -1); // the 2 x 2 neighbours of the shuffle, channel-outer
     add("mm.1.weight", {MID, MID}, -1);
     add("mm.2.weight", {MID, N_EMBD}, -1);
-    const bool ok = write_gguf_whole(g, path);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    return f.write(prefix);
 }
 
 // A random ultravox-style audio projector for the model above: a Whisper encoder (two
@@ -2672,37 +2735,21 @@ inline std::string write_tiny_audio_mmproj_gguf(const std::string &prefix = "jll
                                                 int stack = 4) {
     const int A_EMBD = a_embd, STACK = stack;
     constexpr int A_HEAD = 2, A_FF = 32, A_LAYER = 1, A_MEL = 16, A_POS = 1500, HIDDEN = 32;
-    static std::atomic<int> counter{0};
-    static const unsigned run_id = std::random_device{}();
-    const std::string path = (jllama_test::test_temp_directory() /
-                              (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
-                                 .string();
-    std::mt19937 rng(11);
-    gguf_context *g = gguf_init_empty();
-    gguf_set_val_str(g, "general.architecture", "clip");
-    gguf_set_val_str(g, "clip.projector_type", "ultravox");
-    gguf_set_val_bool(g, "clip.has_audio_encoder", true);
-    gguf_set_val_u32(g, "clip.audio.num_mel_bins", A_MEL);
-    gguf_set_val_u32(g, "clip.audio.embedding_length", A_EMBD);
-    gguf_set_val_u32(g, "clip.audio.feed_forward_length", A_FF);
-    gguf_set_val_u32(g, "clip.audio.block_count", A_LAYER);
-    gguf_set_val_u32(g, "clip.audio.projection_dim", N_EMBD);
-    gguf_set_val_u32(g, "clip.audio.attention.head_count", A_HEAD);
-    gguf_set_val_f32(g, "clip.audio.attention.layer_norm_epsilon", 1e-5f);
-    gguf_set_val_u32(g, "clip.audio.projector.stack_factor", STACK);
+    gguf_file f("clip", 11, 4u * 1024 * 1024);
+    f.str("clip.projector_type", "ultravox");
+    f.flag("clip.has_audio_encoder", true);
+    f.u32("clip.audio.num_mel_bins", A_MEL);
+    f.u32("clip.audio.embedding_length", A_EMBD);
+    f.u32("clip.audio.feed_forward_length", A_FF);
+    f.u32("clip.audio.block_count", A_LAYER);
+    f.u32("clip.audio.projection_dim", N_EMBD);
+    f.u32("clip.audio.attention.head_count", A_HEAD);
+    f.f32("clip.audio.attention.layer_norm_epsilon", 1e-5f);
+    f.u32("clip.audio.projector.stack_factor", STACK);
 
-    ggml_init_params ip = {4u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
     // value < 0: small noise (weights, biases); otherwise every element is value (norms).
-    auto add = [&](const std::string &name, std::vector<int64_t> ne, float value) {
-        ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(ne.size()), ne.data());
-        portable_normal dist(0.0f, 0.1f);
-        auto *data = (float *)t->data;
-        for (int64_t i = 0; i < ggml_nelements(t); ++i) {
-            data[i] = value < 0 ? dist(rng) : value;
-        }
-        ggml_set_name(t, name.c_str());
-        gguf_add_tensor(g, t);
+    const auto add = [&f](const std::string &name, std::vector<int64_t> ne, float value) {
+        return f.sigma_or(name, std::move(ne), value, 0.1f);
     };
     add("a.conv1d.1.weight", {3, A_MEL, A_EMBD}, -1);
     add("a.conv1d.1.bias", {1, A_EMBD}, -1);
@@ -2732,10 +2779,7 @@ inline std::string write_tiny_audio_mmproj_gguf(const std::string &prefix = "jll
     add("mm.a.mlp.1.weight", {A_EMBD * STACK, HIDDEN}, -1);
     add("mm.a.norm_mid.weight", {HIDDEN / 2}, 1.0f); // the gated activation halves the width
     add("mm.a.mlp.2.weight", {HIDDEN / 2, N_EMBD}, -1);
-    const bool ok = write_gguf_whole(g, path);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    return f.write(prefix);
 }
 
 // A random Qwen3-Omni / Qwen3-ASR audio projector (projector type qwen3a) for the model above, in
@@ -2758,36 +2802,20 @@ inline std::string write_tiny_qwen3a_mmproj_gguf(const std::string &prefix = "jl
     constexpr int A_EMBD = 16, A_HEAD = 2, A_FF = 32, A_LAYER = 1, A_MEL = 16, CONV = 4, A_POS = 100;
     constexpr int OUT_BINS = 2; // 16 mel bins after three stride-2 convolutions
     constexpr int HIDDEN = 32;
-    static std::atomic<int> counter{0};
-    static const unsigned run_id = std::random_device{}();
-    const std::string path = (jllama_test::test_temp_directory() /
-                              (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
-                                 .string();
-    std::mt19937 rng(13);
-    gguf_context *g = gguf_init_empty();
-    gguf_set_val_str(g, "general.architecture", "clip");
-    gguf_set_val_str(g, with_vision ? "clip.audio.projector_type" : "clip.projector_type", "qwen3a");
-    gguf_set_val_bool(g, "clip.has_audio_encoder", true);
-    gguf_set_val_u32(g, "clip.audio.num_mel_bins", A_MEL);
-    gguf_set_val_u32(g, "clip.audio.embedding_length", A_EMBD);
-    gguf_set_val_u32(g, "clip.audio.feed_forward_length", A_FF);
-    gguf_set_val_u32(g, "clip.audio.block_count", A_LAYER);
-    gguf_set_val_u32(g, "clip.audio.projection_dim", N_EMBD);
-    gguf_set_val_u32(g, "clip.audio.attention.head_count", A_HEAD);
-    gguf_set_val_f32(g, "clip.audio.attention.layer_norm_epsilon", 1e-5f);
+    gguf_file f("clip", 13, 4u * 1024 * 1024);
+    f.str(with_vision ? "clip.audio.projector_type" : "clip.projector_type", "qwen3a");
+    f.flag("clip.has_audio_encoder", true);
+    f.u32("clip.audio.num_mel_bins", A_MEL);
+    f.u32("clip.audio.embedding_length", A_EMBD);
+    f.u32("clip.audio.feed_forward_length", A_FF);
+    f.u32("clip.audio.block_count", A_LAYER);
+    f.u32("clip.audio.projection_dim", N_EMBD);
+    f.u32("clip.audio.attention.head_count", A_HEAD);
+    f.f32("clip.audio.attention.layer_norm_epsilon", 1e-5f);
 
-    ggml_init_params ip = {4u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
     // value < 0: small noise (weights, biases); otherwise every element is value (norms).
-    auto add = [&](const std::string &name, std::vector<int64_t> ne, float value) {
-        ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(ne.size()), ne.data());
-        portable_normal dist(0.0f, 0.1f);
-        auto *data = (float *)t->data;
-        for (int64_t i = 0; i < ggml_nelements(t); ++i) {
-            data[i] = value < 0 ? dist(rng) : value;
-        }
-        ggml_set_name(t, name.c_str());
-        gguf_add_tensor(g, t);
+    const auto add = [&f](const std::string &name, std::vector<int64_t> ne, float value) {
+        return f.sigma_or(name, std::move(ne), value, 0.1f);
     };
     add("a.conv2d.1.weight", {3, 3, 1, CONV}, -1);
     add("a.conv2d.1.bias", {CONV}, -1);
@@ -2821,21 +2849,21 @@ inline std::string write_tiny_qwen3a_mmproj_gguf(const std::string &prefix = "jl
     if (with_vision) {
         constexpr int IMG = 64, PATCH = 16, V_EMBD = 16, V_HEAD = 2, V_FF = 32, V_LAYER = 2, MERGED = 4 * V_EMBD;
         constexpr int GRID = (IMG / PATCH) * (IMG / PATCH);
-        rng.seed(17);
-        gguf_set_val_bool(g, "clip.has_vision_encoder", true);
-        gguf_set_val_str(g, "clip.vision.projector_type", "qwen3vl_merger");
-        gguf_set_val_bool(g, "clip.use_gelu", true);
-        gguf_set_val_u32(g, "clip.vision.image_size", IMG);
-        gguf_set_val_u32(g, "clip.vision.patch_size", PATCH);
-        gguf_set_val_u32(g, "clip.vision.embedding_length", V_EMBD);
-        gguf_set_val_u32(g, "clip.vision.feed_forward_length", V_FF);
-        gguf_set_val_u32(g, "clip.vision.block_count", V_LAYER);
-        gguf_set_val_u32(g, "clip.vision.projection_dim", N_EMBD);
-        gguf_set_val_u32(g, "clip.vision.attention.head_count", V_HEAD);
-        gguf_set_val_f32(g, "clip.vision.attention.layer_norm_epsilon", 1e-6f);
+        f.rng.seed(17);
+        f.flag("clip.has_vision_encoder", true);
+        f.str("clip.vision.projector_type", "qwen3vl_merger");
+        f.flag("clip.use_gelu", true);
+        f.u32("clip.vision.image_size", IMG);
+        f.u32("clip.vision.patch_size", PATCH);
+        f.u32("clip.vision.embedding_length", V_EMBD);
+        f.u32("clip.vision.feed_forward_length", V_FF);
+        f.u32("clip.vision.block_count", V_LAYER);
+        f.u32("clip.vision.projection_dim", N_EMBD);
+        f.u32("clip.vision.attention.head_count", V_HEAD);
+        f.f32("clip.vision.attention.layer_norm_epsilon", 1e-6f);
         const float mean_std[] = {0.5f, 0.5f, 0.5f};
-        gguf_set_arr_data(g, "clip.vision.image_mean", GGUF_TYPE_FLOAT32, mean_std, 3);
-        gguf_set_arr_data(g, "clip.vision.image_std", GGUF_TYPE_FLOAT32, mean_std, 3);
+        gguf_set_arr_data(f.g, "clip.vision.image_mean", GGUF_TYPE_FLOAT32, mean_std, 3);
+        gguf_set_arr_data(f.g, "clip.vision.image_std", GGUF_TYPE_FLOAT32, mean_std, 3);
         // the two frames of the temporal merge, a still image taken twice
         add("v.patch_embd.weight", {PATCH, PATCH, 3, V_EMBD}, -1);
         add("v.patch_embd.weight.1", {PATCH, PATCH, 3, V_EMBD}, -1);
@@ -2868,10 +2896,185 @@ inline std::string write_tiny_qwen3a_mmproj_gguf(const std::string &prefix = "jl
         add("mm.2.weight", {HIDDEN, N_EMBD}, -1);
         add("mm.2.bias", {N_EMBD}, -1);
     }
-    const bool ok = write_gguf_whole(g, path);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    return f.write(prefix);
+}
+
+// Cohere Transcribe 2.0 (b13189, #34034): the decoder (arch cohere_asr_v2) and its audio projector, in the layout
+// of upstream's converter (conversion/cohere_asr.py). The decoder is an encoder-decoder model whose encoder is the
+// identity over the projector's rows: llama_encode keeps them for the cross attention, the text prompt is decoded
+// after them. Every layer: self attention with RMS norms on queries and keys and NeoX RoPE (grouped, one key head),
+// cross attention over the encoder rows (no RoPE, RMS norms on queries and keys, a key head per query head), a SwiGLU
+// feed-forward; the output is tied to the token embedding (an output.weight fails the load). The vocabulary is
+// SentencePiece (llama) with the 256 byte pieces, the task tags the chat template and the transcription preset use
+// as control tokens, and the lowercase letters; the template is the converter's. COHERE_ASR_DEC_START is the decoder
+// start token llama.cpp puts before the text of an encoder-decoder prompt.
+constexpr int COHERE_ASR_EMBD = 32, COHERE_ASR_DEC_START = 1;
+inline const char *cohere_asr_chat_template() {
+    return "{%- set ns = namespace(task='<|verbatim|><|unklang|>') -%}"
+           "{%- for message in messages -%}"
+           "{%- if message['role'] == 'system' -%}{%- set ns.task = message['content'] -%}"
+           "{%- elif message['role'] == 'user' -%}{{- message['content'] -}}"
+           "{%- endif -%}"
+           "{%- endfor -%}"
+           "{{- '<|startofcontext|><|startoftranscript|><|pnc|>' ~ ns.task -}}";
+}
+inline std::string write_tiny_cohere_asr_gguf(const std::string &prefix = "jllama-cohere-asr") {
+    constexpr int N_HEAD = 2, N_HEAD_KV = 1, HEAD = 16, FF = 64, N_LAYER = 2;
+    gguf_file f("cohere_asr_v2", 67);
+    f.u32(f.key("context_length"), 1024);
+    f.u32(f.key("embedding_length"), COHERE_ASR_EMBD);
+    f.u32(f.key("block_count"), N_LAYER);
+    f.u32(f.key("feed_forward_length"), FF);
+    f.u32(f.key("attention.head_count"), N_HEAD);
+    f.u32(f.key("attention.head_count_kv"), N_HEAD_KV);
+    f.f32(f.key("attention.layer_norm_rms_epsilon"), 1e-5f);
+    f.u32(f.key("decoder_start_token_id"), COHERE_ASR_DEC_START);
+
+    std::vector<std::string> tokens = {"<unk>", "<s>", "<|endoftext|>"};
+    std::vector<int32_t> types = {2, 3, 3};
+    for (const char *t : {"<|startofcontext|>", "<|startoftranscript|>", "<|pnc|>", "<|nopnc|>", "<|verbatim|>",
+                          "<|unklang|>", "<|en|>", "<|de|>", "<|fr|>"}) {
+        tokens.push_back(t);
+        types.push_back(3);
+    }
+    char byte_piece[8];
+    for (int b = 0; b < 256; ++b) {
+        std::snprintf(byte_piece, sizeof(byte_piece), "<0x%02X>", b);
+        tokens.push_back(byte_piece);
+        types.push_back(6);
+    }
+    tokens.push_back("\xE2\x96\x81"); // the word start
+    types.push_back(1);
+    for (char c = 'a'; c <= 'z'; ++c) {
+        tokens.push_back(std::string(1, c));
+        types.push_back(1);
+    }
+    const int n_vocab = static_cast<int>(tokens.size());
+    std::vector<const char *> token_ptrs;
+    std::vector<float> scores;
+    for (const std::string &t : tokens) {
+        token_ptrs.push_back(t.c_str());
+        scores.push_back(0.0f);
+    }
+    f.str("tokenizer.ggml.model", "llama");
+    f.str("tokenizer.ggml.pre", "default");
+    gguf_set_arr_str(f.g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
+    gguf_set_arr_data(f.g, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
+    gguf_set_arr_data(f.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
+    f.flag("tokenizer.ggml.add_space_prefix", true);
+    f.flag("tokenizer.ggml.add_bos_token", false);
+    f.flag("tokenizer.ggml.add_eos_token", false);
+    f.u32("tokenizer.ggml.bos_token_id", 1);
+    f.u32("tokenizer.ggml.eos_token_id", 2);
+    f.str("tokenizer.chat_template", cohere_asr_chat_template());
+
+    f.random("token_embd.weight", {COHERE_ASR_EMBD, n_vocab}, 0.1f);
+    f.random("output_norm.weight", {COHERE_ASR_EMBD}, 1.0f);
+    for (int il = 0; il < N_LAYER; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        const std::string c = "dec.blk." + std::to_string(il) + ".";
+        f.random(p + "attn_norm.weight", {COHERE_ASR_EMBD}, 1.0f);
+        f.random(p + "attn_q.weight", {COHERE_ASR_EMBD, N_HEAD * HEAD}, 0.1f);
+        f.random(p + "attn_k.weight", {COHERE_ASR_EMBD, N_HEAD_KV * HEAD}, 0.1f);
+        f.random(p + "attn_v.weight", {COHERE_ASR_EMBD, N_HEAD_KV * HEAD}, 0.1f);
+        f.random(p + "attn_output.weight", {N_HEAD * HEAD, COHERE_ASR_EMBD}, 0.1f);
+        f.random(p + "attn_q_norm.weight", {HEAD}, 1.0f);
+        f.random(p + "attn_k_norm.weight", {HEAD}, 1.0f);
+        f.random(c + "cross_attn_norm.weight", {COHERE_ASR_EMBD}, 1.0f);
+        f.random(c + "cross_attn_q.weight", {COHERE_ASR_EMBD, N_HEAD * HEAD}, 0.1f);
+        // the encoder rows are strong enough to move the answer: the projector's rows are small next to a token
+        f.random(c + "cross_attn_k.weight", {COHERE_ASR_EMBD, N_HEAD * HEAD}, 1.0f);
+        f.random(c + "cross_attn_v.weight", {COHERE_ASR_EMBD, N_HEAD * HEAD}, 1.0f);
+        f.random(c + "cross_attn_o.weight", {N_HEAD * HEAD, COHERE_ASR_EMBD}, 0.1f);
+        f.random(c + "cross_attn_q_norm.weight", {HEAD}, 1.0f);
+        f.random(c + "cross_attn_k_norm.weight", {HEAD}, 1.0f);
+        f.random(p + "ffn_norm.weight", {COHERE_ASR_EMBD}, 1.0f);
+        f.random(p + "ffn_gate.weight", {COHERE_ASR_EMBD, FF}, 0.1f);
+        f.random(p + "ffn_up.weight", {COHERE_ASR_EMBD, FF}, 0.1f);
+        f.random(p + "ffn_down.weight", {FF, COHERE_ASR_EMBD}, 0.1f);
+    }
+    return f.write(prefix);
+}
+
+// The projector of the decoder above (projector type cohere_asr_v2): the conv subsampling (a convolution, then a
+// depthwise and a pointwise convolution twice, each stride 2 over time and mel bins, CA_CH channels), its output
+// projection, one macaron conformer layer (half a SwiGLU feed-forward, attention with RMS norms on queries and keys
+// and NeoX RoPE, the convolution module of a GLU, a depthwise convolution of CA_KERNEL taps, a folded batch norm and
+// a pointwise convolution, the other half feed-forward), the final RMS norm and the bridge to the decoder's width.
+// 16 mel bins (the real 128) from a filter bank of rectangles, a Hann window of 400; llama.cpp fixes 16 kHz, a hop of
+// 160 and the subsampling by 8, so a clip of n samples is ceil(floor(n / 160) / 8) rows.
+constexpr int CA_MEL = 16, CA_EMBD = 16, CA_CH = 4, CA_KERNEL = 3;
+inline std::string write_tiny_cohere_asr_mmproj_gguf(const std::string &prefix = "jllama-cohere-asr-mmproj") {
+    constexpr int A_HEAD = 2, A_FF = 32, A_LAYER = 1, N_FFT_BINS = 257, WINDOW = 400;
+    constexpr int OUT_BINS = 2; // 16 mel bins after three stride-2 convolutions
+    gguf_file f("clip", 71);
+    f.str("clip.projector_type", "cohere_asr_v2");
+    f.flag("clip.has_audio_encoder", true);
+    f.u32("clip.audio.num_mel_bins", CA_MEL);
+    f.u32("clip.audio.embedding_length", CA_EMBD);
+    f.u32("clip.audio.feed_forward_length", A_FF);
+    f.u32("clip.audio.block_count", A_LAYER);
+    f.u32("clip.audio.projection_dim", COHERE_ASR_EMBD);
+    f.u32("clip.audio.attention.head_count", A_HEAD);
+    f.f32("clip.audio.attention.layer_norm_epsilon", 1e-5f);
+    f.u32("clip.audio.subsampling_factor", 8);
+    f.u32("clip.audio.conv_kernel_size", CA_KERNEL);
+
+    // value < 0: small noise (weights, biases); otherwise every element is value (norms).
+    const auto add = [&f](const std::string &name, std::vector<int64_t> ne, float value) {
+        return f.sigma_or(name, std::move(ne), value, 0.3f);
+    };
+    // a rectangle of 16 frequency bins per mel bin, and a symmetric Hann window (the converter's periodic=False)
+    float *filters = f32_data(add("a.mel_filters", {N_FFT_BINS, CA_MEL}, 0.0f));
+    for (int m = 0; m < CA_MEL; ++m) {
+        for (int k = 1 + 16 * m; k < 1 + 16 * (m + 1); ++k) {
+            filters[m * N_FFT_BINS + k] = 1.0f / 16.0f;
+        }
+    }
+    float *window = f32_data(add("a.window", {WINDOW}, 0.0f));
+    for (int i = 0; i < WINDOW; ++i) {
+        window[i] = 0.5f - 0.5f * std::cos(2.0f * 3.14159265f * static_cast<float>(i) / (WINDOW - 1));
+    }
+    add("a.conv1d.0.weight", {3, 3, 1, CA_CH}, -1);
+    add("a.conv1d.0.bias", {1, 1, CA_CH, 1}, -1);
+    for (int i : {2, 5}) {
+        add("a.conv1d." + std::to_string(i) + ".weight", {3, 3, 1, CA_CH}, -1);
+        add("a.conv1d." + std::to_string(i) + ".bias", {1, 1, CA_CH, 1}, -1);
+        add("a.conv1d." + std::to_string(i + 1) + ".weight", {1, 1, CA_CH, CA_CH}, -1);
+        add("a.conv1d." + std::to_string(i + 1) + ".bias", {1, 1, CA_CH, 1}, -1);
+    }
+    add("a.pre_encode.out.weight", {OUT_BINS * CA_CH, CA_EMBD}, -1);
+    add("a.pre_encode.out.bias", {CA_EMBD}, -1);
+    for (int il = 0; il < A_LAYER; ++il) {
+        const std::string p = "a.blk." + std::to_string(il) + ".";
+        for (const char *n : {"ffn_norm", "ffn_norm_1", "ln1", "norm_conv"}) {
+            add(p + n + ".weight", {CA_EMBD}, 1.0f);
+        }
+        for (const char *ffn : {"", "_1"}) {
+            add(p + "ffn_up" + ffn + ".weight", {CA_EMBD, A_FF}, -1);
+            add(p + "ffn_up" + ffn + ".bias", {A_FF}, -1);
+            add(p + "ffn_gate" + ffn + ".weight", {CA_EMBD, A_FF}, -1);
+            add(p + "ffn_gate" + ffn + ".bias", {A_FF}, -1);
+            add(p + "ffn_down" + ffn + ".weight", {A_FF, CA_EMBD}, -1);
+            add(p + "ffn_down" + ffn + ".bias", {CA_EMBD}, -1);
+        }
+        for (const char *n : {"attn_q", "attn_k", "attn_v", "attn_out"}) {
+            add(p + n + ".weight", {CA_EMBD, CA_EMBD}, -1);
+        }
+        add(p + "attn_q_norm.weight", {CA_EMBD / A_HEAD}, 1.0f);
+        add(p + "attn_k_norm.weight", {CA_EMBD / A_HEAD}, 1.0f);
+        add(p + "conv_pw1.weight", {CA_EMBD, 2 * CA_EMBD}, -1);
+        add(p + "conv_pw1.bias", {2 * CA_EMBD}, -1);
+        add(p + "conv_dw.weight", {CA_KERNEL, CA_EMBD}, -1);
+        add(p + "conv_dw.bias", {CA_EMBD}, -1);
+        add(p + "conv_norm.weight", {CA_EMBD}, 1.0f);
+        add(p + "conv_norm.bias", {CA_EMBD}, -1);
+        add(p + "conv_pw2.weight", {CA_EMBD, CA_EMBD}, -1);
+        add(p + "conv_pw2.bias", {CA_EMBD}, -1);
+    }
+    add("a.post_ln.weight", {CA_EMBD}, 1.0f);
+    add("mm.a.fc.weight", {CA_EMBD, COHERE_ASR_EMBD}, -1);
+    return f.write(prefix);
 }
 
 // The pair of a random ZONOS3 (llama.cpp b12431, #32020): the one speech pipeline with delivery
@@ -2884,6 +3087,119 @@ inline std::string write_tiny_qwen3a_mmproj_gguf(const std::string &prefix = "jl
 // residuals of the architecture (attn_res_score, ffn_res_score, output_res_score). The vocabulary is
 // the GPT-2 byte tokens behind <|unused_0|> <|unused_1|> <|bos|> <|eos|> (ids 0-3, BOS 2, EOS 3, both
 // added to every tokenization), and the condition tokens the pipeline looks up by name.
+// The pair of a random Reverb-TTS (llama.cpp b13289, #34638): masked diffusion over 8 codebooks of 1024 codes plus
+// the mask with a non-causal Qwen3 backbone, in the layout of upstream's converter (conversion/reverb.py). Every
+// width llama.cpp leaves free is small; what it fixes stays: 8 codebooks, 1025 codes, 960 samples a frame at 24 kHz.
+//
+// The backbone: one qwen3 layer without causal attention (the pipeline refuses a causal context), the GPT-2 byte
+// tokens (a letter's id is its byte) and the seven tags of the prompt the driver builds as control tokens:
+// <|denoise|><|lang_start|>xx<|lang_end|><|instruct_start|>None<|instruct_end|><|text_start|>, the transcript of the
+// reference, the text, <|text_end|> and the reference's frames.
+constexpr int REVERB_EMBD = 32;
+inline std::string write_tiny_reverb_gguf(const std::string &prefix = "jllama-reverb") {
+    constexpr int N_HEAD = 2, N_HEAD_KV = 1, HEAD = 16, FF = 64, N_LAYER = 1;
+    gguf_file f("qwen3", 73);
+    f.u32(f.key("context_length"), 8192);
+    f.u32(f.key("embedding_length"), REVERB_EMBD);
+    f.u32(f.key("block_count"), N_LAYER);
+    f.u32(f.key("feed_forward_length"), FF);
+    f.u32(f.key("attention.head_count"), N_HEAD);
+    f.u32(f.key("attention.head_count_kv"), N_HEAD_KV);
+    f.u32(f.key("attention.key_length"), HEAD);
+    f.u32(f.key("attention.value_length"), HEAD);
+    f.f32(f.key("attention.layer_norm_rms_epsilon"), 1e-6f);
+    f.f32(f.key("rope.freq_base"), 1000000.0f);
+    f.flag(f.key("attention.causal"), false);
+
+    std::vector<std::string> tokens = byte_tokens();
+    std::vector<int32_t> types(tokens.size(), 1);
+    for (const char *t : {"<|endoftext|>", "<|denoise|>", "<|lang_start|>", "<|lang_end|>", "<|instruct_start|>",
+                          "<|instruct_end|>", "<|text_start|>", "<|text_end|>"}) {
+        tokens.push_back(t);
+        types.push_back(3);
+    }
+    const int n_vocab = static_cast<int>(tokens.size());
+    std::vector<const char *> token_ptrs;
+    for (const std::string &t : tokens) {
+        token_ptrs.push_back(t.c_str());
+    }
+    const char *merges[] = {"Ġ Ġ"};
+    f.str("tokenizer.ggml.model", "gpt2");
+    f.str("tokenizer.ggml.pre", "qwen2");
+    gguf_set_arr_str(f.g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
+    gguf_set_arr_data(f.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
+    gguf_set_arr_str(f.g, "tokenizer.ggml.merges", merges, 1);
+    f.u32("tokenizer.ggml.eos_token_id", 256);
+    f.flag("tokenizer.ggml.add_bos_token", false);
+
+    f.random("token_embd.weight", {REVERB_EMBD, n_vocab}, 0.1f);
+    f.random("output_norm.weight", {REVERB_EMBD}, 1.0f);
+    for (int il = 0; il < N_LAYER; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        f.random(p + "attn_norm.weight", {REVERB_EMBD}, 1.0f);
+        f.random(p + "attn_q.weight", {REVERB_EMBD, N_HEAD * HEAD}, 0.1f);
+        f.random(p + "attn_k.weight", {REVERB_EMBD, N_HEAD_KV * HEAD}, 0.1f);
+        f.random(p + "attn_v.weight", {REVERB_EMBD, N_HEAD_KV * HEAD}, 0.1f);
+        f.random(p + "attn_output.weight", {N_HEAD * HEAD, REVERB_EMBD}, 0.1f);
+        f.random(p + "attn_q_norm.weight", {HEAD}, 1.0f);
+        f.random(p + "attn_k_norm.weight", {HEAD}, 1.0f);
+        f.random(p + "ffn_norm.weight", {REVERB_EMBD}, 1.0f);
+        f.random(p + "ffn_gate.weight", {REVERB_EMBD, FF}, 0.1f);
+        f.random(p + "ffn_up.weight", {REVERB_EMBD, FF}, 0.1f);
+        f.random(p + "ffn_down.weight", {FF, REVERB_EMBD}, 0.1f);
+    }
+    return f.write(prefix);
+}
+
+// The projector of the backbone above (reverb_gen): the code tables (a row of the backbone's width per code of each
+// codebook, and the head of the same shape the logits come from), the residual VQ folded to REVERB_LATENT latent
+// channels, and the snake VAE decoder of four blocks of strides 8, 5, 4 and 6 (960 samples a frame) with
+// REVERB_VAE channels. Two predefined voices, REVERB_VOICE first (the default): REVERB_VOICE_FRAMES rows each, the
+// transcript REVERB_VOICE_TEXT as the backbone's token ids and a speaking time of REVERB_VOICE_FRAMES frames. No
+// speaker encoder: the pair speaks the predefined voices only.
+constexpr int REVERB_LATENT = 4, REVERB_VAE = 4, REVERB_VOICE_FRAMES = 20;
+constexpr const char *REVERB_VOICE = "en_male_narrator_1";
+constexpr const char *REVERB_VOICE_2 = "de_female_1";
+constexpr const char *REVERB_VOICE_TEXT = "abcdefghij"; // a text weight of 10, half a letter a frame
+inline std::string write_tiny_reverb_mmproj_gguf(const std::string &prefix = "jllama-reverb-mmproj") {
+    constexpr int N_CB = 8, N_CODES = 1025, N_ENTRIES = 1024;
+    gguf_file f("clip", 79);
+    f.flag("clip.has_gen_audio_encoder", true);
+    f.str("clip.gen.audio.projector_type", "reverb_gen");
+    f.u32("clip.gen.audio.projection_dim", REVERB_EMBD);
+    f.u32("clip.gen.audio.embedding_length", REVERB_EMBD);
+    f.u32("clip.gen.audio.feed_forward_length", REVERB_EMBD);
+    f.u32("clip.gen.audio.block_count", 0);
+    f.u32("clip.gen.audio.attention.head_count", 1);
+    f.f32("clip.gen.audio.attention.layer_norm_epsilon", 1e-5f);
+    f.str("clip.gen.audio.default_voice", REVERB_VOICE);
+
+    // value < 0: noise of that magnitude (weights); otherwise every element is value (norms, biases)
+    const auto add = [&f](const std::string &name, std::vector<int64_t> ne, float value) {
+        return f.noise_or(name, std::move(ne), value);
+    };
+    add("a.gen.code.embd.weight", {REVERB_EMBD, N_CODES, N_CB}, -0.3f);
+    add("a.gen.code.head.weight", {REVERB_EMBD, N_CODES, N_CB}, -0.3f);
+    add("a.gen.rvq.weight", {REVERB_LATENT, N_CB * N_ENTRIES}, -0.3f);
+    add("a.gen.rvq.bias", {REVERB_LATENT}, 0.0f);
+
+    // 960 samples a frame, snakes with a beta of one
+    add_snake_vae(add, {REVERB_LATENT, REVERB_VAE, {8, 5, 4, 6}, 3, -0.3f, 1.0f, -0.5f});
+
+    // the voices: their frames as rows of the backbone's width, the transcript's token ids, the speaking time
+    for (const char *voice : {REVERB_VOICE, REVERB_VOICE_2}) {
+        const std::string name = std::string("voice.") + voice;
+        add(name, {REVERB_EMBD, REVERB_VOICE_FRAMES}, -0.3f);
+        const std::string text = REVERB_VOICE_TEXT;
+        float *ids = f32_data(add(name + ".text", {static_cast<int64_t>(text.size())}, 0.0f));
+        for (size_t i = 0; i < text.size(); ++i) {
+            ids[i] = static_cast<float>(static_cast<unsigned char>(text[i]));
+        }
+        add(name + ".speech", {1}, static_cast<float>(REVERB_VOICE_FRAMES));
+    }
+    return f.write(prefix);
+}
+
 // A dictionary of a speech model for the tts template's tts_dict(name, key) (llama.cpp b12480, #32397):
 // written as tokenizer.tts_dict.<name>.keys / .values, both string arrays, the keys sorted by their
 // bytes and each value a JSON document. More values than keys or fewer make the dictionary malformed,
@@ -2902,35 +3218,30 @@ inline std::string write_tiny_zonos3_gguf(const std::string &prefix = "jllama-zo
                                           const std::string &chat_template = "") {
     constexpr int EMBD = 32, N_HEAD_A = 2, HEAD = 16, FF = 64, GDN_HEADS = 2, GDN_HEAD_DIM = 8, GDN_KERNEL = 4;
     constexpr int D_INNER = GDN_HEADS * GDN_HEAD_DIM;
-    static std::atomic<int> counter{0};
-    static const unsigned run_id = std::random_device{}();
-    const std::string path = (jllama_test::test_temp_directory() /
-                              (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
-                                 .string();
-    std::mt19937 rng(23);
-    gguf_context *g = gguf_init_empty();
-    const std::string a = "zonos3";
-    gguf_set_val_str(g, "general.architecture", a.c_str());
-    gguf_set_val_u32(g, (a + ".context_length").c_str(), 8192);
-    gguf_set_val_u32(g, (a + ".embedding_length").c_str(), EMBD);
-    gguf_set_val_u32(g, (a + ".block_count").c_str(), 2);
-    gguf_set_val_u32(g, (a + ".feed_forward_length").c_str(), FF);
-    gguf_set_val_u32(g, (a + ".attention.head_count").c_str(), N_HEAD_A);
-    gguf_set_val_u32(g, (a + ".attention.head_count_kv").c_str(), N_HEAD_A);
-    gguf_set_val_u32(g, (a + ".attention.key_length").c_str(), HEAD);
-    gguf_set_val_u32(g, (a + ".attention.value_length").c_str(), HEAD);
-    gguf_set_val_u32(g, (a + ".rope.dimension_count").c_str(), HEAD);
-    gguf_set_val_f32(g, (a + ".rope.freq_base").c_str(), 10000.0f);
-    gguf_set_val_f32(g, (a + ".attention.layer_norm_rms_epsilon").c_str(), 1e-5f);
-    gguf_set_val_u32(g, (a + ".full_attention_interval").c_str(), 2);
-    gguf_set_val_u32(g, (a + ".ssm.conv_kernel").c_str(), GDN_KERNEL);
-    gguf_set_val_u32(g, (a + ".ssm.inner_size").c_str(), D_INNER);
-    gguf_set_val_u32(g, (a + ".ssm.state_size").c_str(), GDN_HEAD_DIM);
-    gguf_set_val_u32(g, (a + ".ssm.time_step_rank").c_str(), GDN_HEADS);
-    gguf_set_val_u32(g, (a + ".ssm.group_count").c_str(), GDN_HEADS);
-    gguf_set_val_u32(g, (a + ".leading_dense_block_count").c_str(), 2);
-    gguf_set_val_u32(g, (a + ".expert_feed_forward_length").c_str(), FF);
-    gguf_set_val_u32(g, (a + ".moe_latent_size").c_str(), 16);
+    gguf_file f("zonos3", 23);
+    // the raw handles, for the tensors this generator builds itself
+    gguf_context *g = f.g;
+    ggml_context *ctx = f.ctx;
+    f.u32(f.key("context_length"), 8192);
+    f.u32(f.key("embedding_length"), EMBD);
+    f.u32(f.key("block_count"), 2);
+    f.u32(f.key("feed_forward_length"), FF);
+    f.u32(f.key("attention.head_count"), N_HEAD_A);
+    f.u32(f.key("attention.head_count_kv"), N_HEAD_A);
+    f.u32(f.key("attention.key_length"), HEAD);
+    f.u32(f.key("attention.value_length"), HEAD);
+    f.u32(f.key("rope.dimension_count"), HEAD);
+    f.f32(f.key("rope.freq_base"), 10000.0f);
+    f.f32(f.key("attention.layer_norm_rms_epsilon"), 1e-5f);
+    f.u32(f.key("full_attention_interval"), 2);
+    f.u32(f.key("ssm.conv_kernel"), GDN_KERNEL);
+    f.u32(f.key("ssm.inner_size"), D_INNER);
+    f.u32(f.key("ssm.state_size"), GDN_HEAD_DIM);
+    f.u32(f.key("ssm.time_step_rank"), GDN_HEADS);
+    f.u32(f.key("ssm.group_count"), GDN_HEADS);
+    f.u32(f.key("leading_dense_block_count"), 2);
+    f.u32(f.key("expert_feed_forward_length"), FF);
+    f.u32(f.key("moe_latent_size"), 16);
 
     std::vector<std::string> tokens = {"<|unused_0|>", "<|unused_1|>", "<|bos|>", "<|eos|>"};
     std::vector<int32_t> token_types(tokens.size(), 3);
@@ -2956,20 +3267,20 @@ inline std::string write_tiny_zonos3_gguf(const std::string &prefix = "jllama-zo
         token_ptrs.push_back(t.c_str());
     }
     const char *merges[] = {"Ġ Ġ"}; // never applies
-    gguf_set_val_str(g, "tokenizer.ggml.model", "gpt2");
-    gguf_set_val_str(g, "tokenizer.ggml.pre", "zonos3");
-    gguf_set_arr_str(g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
-    gguf_set_arr_data(g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types.data(), token_types.size());
-    gguf_set_arr_str(g, "tokenizer.ggml.merges", merges, 1);
-    gguf_set_val_u32(g, "tokenizer.ggml.bos_token_id", 2);
-    gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", 3);
-    gguf_set_val_bool(g, "tokenizer.ggml.add_bos_token", true);
-    gguf_set_val_bool(g, "tokenizer.ggml.add_eos_token", true);
+    f.str("tokenizer.ggml.model", "gpt2");
+    f.str("tokenizer.ggml.pre", "zonos3");
+    gguf_set_arr_str(f.g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
+    gguf_set_arr_data(f.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types.data(), token_types.size());
+    gguf_set_arr_str(f.g, "tokenizer.ggml.merges", merges, 1);
+    f.u32("tokenizer.ggml.bos_token_id", 2);
+    f.u32("tokenizer.ggml.eos_token_id", 3);
+    f.flag("tokenizer.ggml.add_bos_token", true);
+    f.flag("tokenizer.ggml.add_eos_token", true);
     if (!chat_template.empty()) { // the default chat template, which llama.cpp parses at every load
-        gguf_set_val_str(g, "tokenizer.chat_template", chat_template.c_str());
+        f.str("tokenizer.chat_template", chat_template.c_str());
     }
     if (!tts_template.empty()) {
-        gguf_set_val_str(g, "tokenizer.chat_template.tts", tts_template.c_str());
+        f.str("tokenizer.chat_template.tts", tts_template.c_str());
     }
     if (!dicts.empty()) {
         std::vector<const char *> names;
@@ -2983,14 +3294,12 @@ inline std::string write_tiny_zonos3_gguf(const std::string &prefix = "jllama-zo
             for (const std::string &v : d.values) {
                 values.push_back(v.c_str());
             }
-            gguf_set_arr_str(g, ("tokenizer.tts_dict." + d.name + ".keys").c_str(), keys.data(), keys.size());
-            gguf_set_arr_str(g, ("tokenizer.tts_dict." + d.name + ".values").c_str(), values.data(), values.size());
+            gguf_set_arr_str(f.g, ("tokenizer.tts_dict." + d.name + ".keys").c_str(), keys.data(), keys.size());
+            gguf_set_arr_str(f.g, ("tokenizer.tts_dict." + d.name + ".values").c_str(), values.data(), values.size());
         }
-        gguf_set_arr_str(g, "tokenizer.tts_dicts", names.data(), names.size());
+        gguf_set_arr_str(f.g, "tokenizer.tts_dicts", names.data(), names.size());
     }
 
-    ggml_init_params ip = {16u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
     auto ones = [&](const std::string &name, std::initializer_list<int64_t> ne) {
         const std::vector<int64_t> d(ne);
         ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(d.size()), d.data());
@@ -3001,45 +3310,42 @@ inline std::string write_tiny_zonos3_gguf(const std::string &prefix = "jllama-zo
         gguf_add_tensor(g, t);
         return t;
     };
-    add_random_tensor(g, ctx, rng, "token_embd.weight", {EMBD, n_vocab}, 0.1f);
-    add_random_tensor(g, ctx, rng, "output_norm.weight", {EMBD}, 1.0f);
-    add_random_tensor(g, ctx, rng, "output_res_score.weight", {EMBD}, 1.0f);
+    f.random("token_embd.weight", {EMBD, n_vocab}, 0.1f);
+    f.random("output_norm.weight", {EMBD}, 1.0f);
+    f.random("output_res_score.weight", {EMBD}, 1.0f);
     for (int il = 0; il < 2; ++il) {
         const std::string p = "blk." + std::to_string(il) + ".";
-        add_random_tensor(g, ctx, rng, p + "attn_norm.weight", {EMBD}, 1.0f);
-        add_random_tensor(g, ctx, rng, p + "ffn_norm.weight", {EMBD}, 1.0f);
-        add_random_tensor(g, ctx, rng, p + "attn_res_score.weight", {EMBD}, 1.0f);
-        add_random_tensor(g, ctx, rng, p + "ffn_res_score.weight", {EMBD}, 1.0f);
+        f.random(p + "attn_norm.weight", {EMBD}, 1.0f);
+        f.random(p + "ffn_norm.weight", {EMBD}, 1.0f);
+        f.random(p + "attn_res_score.weight", {EMBD}, 1.0f);
+        f.random(p + "ffn_res_score.weight", {EMBD}, 1.0f);
         if (il == 0) { // the gated delta net
-            add_random_tensor(g, ctx, rng, p + "attn_qkv.weight", {EMBD, 3 * D_INNER}, 0.1f);
-            add_random_tensor(g, ctx, rng, p + "attn_gate.weight", {EMBD, D_INNER}, 0.1f);
-            add_random_tensor(g, ctx, rng, p + "ssm_conv1d.weight", {GDN_KERNEL, 3 * D_INNER}, 0.1f);
-            add_random_tensor(g, ctx, rng, p + "ssm_dt.bias", {GDN_HEADS}, 1.0f);
+            f.random(p + "attn_qkv.weight", {EMBD, 3 * D_INNER}, 0.1f);
+            f.random(p + "attn_gate.weight", {EMBD, D_INNER}, 0.1f);
+            f.random(p + "ssm_conv1d.weight", {GDN_KERNEL, 3 * D_INNER}, 0.1f);
+            f.random(p + "ssm_dt.bias", {GDN_HEADS}, 1.0f);
             // -A_log.exp(): negative, so the state decays
-            ggml_tensor *ssm_a = add_random_tensor(g, ctx, rng, p + "ssm_a", {GDN_HEADS}, 1.0f);
+            ggml_tensor *ssm_a = f.random(p + "ssm_a", {GDN_HEADS}, 1.0f);
             for (int64_t i = 0; i < ggml_nelements(ssm_a); ++i) {
                 ((float *)ssm_a->data)[i] = -0.5f;
             }
-            add_random_tensor(g, ctx, rng, p + "ssm_alpha.weight", {EMBD, GDN_HEADS}, 0.1f);
-            add_random_tensor(g, ctx, rng, p + "ssm_beta.weight", {EMBD, GDN_HEADS}, 0.1f);
-            add_random_tensor(g, ctx, rng, p + "ssm_norm.weight", {GDN_HEAD_DIM}, 1.0f);
-            add_random_tensor(g, ctx, rng, p + "ssm_out.weight", {D_INNER, EMBD}, 0.1f);
+            f.random(p + "ssm_alpha.weight", {EMBD, GDN_HEADS}, 0.1f);
+            f.random(p + "ssm_beta.weight", {EMBD, GDN_HEADS}, 0.1f);
+            f.random(p + "ssm_norm.weight", {GDN_HEAD_DIM}, 1.0f);
+            f.random(p + "ssm_out.weight", {D_INNER, EMBD}, 0.1f);
         } else { // attention with a per-head output gate and a weighted QK norm on Q
-            add_random_tensor(g, ctx, rng, p + "attn_q.weight", {EMBD, N_HEAD_A * HEAD}, 0.1f);
-            add_random_tensor(g, ctx, rng, p + "attn_k.weight", {EMBD, N_HEAD_A * HEAD}, 0.1f);
-            add_random_tensor(g, ctx, rng, p + "attn_v.weight", {EMBD, N_HEAD_A * HEAD}, 0.1f);
-            add_random_tensor(g, ctx, rng, p + "attn_output.weight", {N_HEAD_A * HEAD, EMBD}, 0.1f);
+            f.random(p + "attn_q.weight", {EMBD, N_HEAD_A * HEAD}, 0.1f);
+            f.random(p + "attn_k.weight", {EMBD, N_HEAD_A * HEAD}, 0.1f);
+            f.random(p + "attn_v.weight", {EMBD, N_HEAD_A * HEAD}, 0.1f);
+            f.random(p + "attn_output.weight", {N_HEAD_A * HEAD, EMBD}, 0.1f);
             ones(p + "attn_q_norm.weight", {HEAD, N_HEAD_A});
-            add_random_tensor(g, ctx, rng, p + "attn_gate.weight", {EMBD, N_HEAD_A}, 0.1f);
+            f.random(p + "attn_gate.weight", {EMBD, N_HEAD_A}, 0.1f);
         }
-        add_random_tensor(g, ctx, rng, p + "ffn_gate.weight", {EMBD, FF}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "ffn_up.weight", {EMBD, FF}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "ffn_down.weight", {FF, EMBD}, 0.1f);
+        f.random(p + "ffn_gate.weight", {EMBD, FF}, 0.1f);
+        f.random(p + "ffn_up.weight", {EMBD, FF}, 0.1f);
+        f.random(p + "ffn_down.weight", {FF, EMBD}, 0.1f);
     }
-    const bool ok = write_gguf_whole(g, path);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    return f.write(prefix);
 }
 
 // The mmproj of the backbone above: the ten codebook heads and the summed code embedding
@@ -3053,34 +3359,19 @@ inline std::string write_tiny_zonos3_mmproj_gguf(const std::string &prefix = "jl
     constexpr int EMBD = 32, N_CB = 10, N_CB_ROWS = 4098, N_CODES = 4096, SEM = 8, LATENT = 8, STAGE = 8, K = 3,
                   PW = 16;
     constexpr int SPEC_ROWS = 736 + 2 + 2208 + 2;
-    static std::atomic<int> counter{0};
-    static const unsigned run_id = std::random_device{}();
-    const std::string path = (jllama_test::test_temp_directory() /
-                              (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
-                                 .string();
-    std::mt19937 rng(29);
-    gguf_context *g = gguf_init_empty();
-    gguf_set_val_str(g, "general.architecture", "clip");
-    gguf_set_val_bool(g, "clip.has_gen_audio_encoder", true);
-    gguf_set_val_str(g, "clip.gen.audio.projector_type", "zonos3_gen");
-    gguf_set_val_u32(g, "clip.gen.audio.projection_dim", EMBD);
-    gguf_set_val_u32(g, "clip.gen.audio.embedding_length", EMBD);
-    gguf_set_val_u32(g, "clip.gen.audio.feed_forward_length", 0);
-    gguf_set_val_u32(g, "clip.gen.audio.block_count", 0);
-    gguf_set_val_u32(g, "clip.gen.audio.attention.head_count", 0);
-    gguf_set_val_f32(g, "clip.gen.audio.attention.layer_norm_epsilon", 1e-5f);
+    gguf_file f("clip", 29, 64u * 1024 * 1024);
+    f.flag("clip.has_gen_audio_encoder", true);
+    f.str("clip.gen.audio.projector_type", "zonos3_gen");
+    f.u32("clip.gen.audio.projection_dim", EMBD);
+    f.u32("clip.gen.audio.embedding_length", EMBD);
+    f.u32("clip.gen.audio.feed_forward_length", 0);
+    f.u32("clip.gen.audio.block_count", 0);
+    f.u32("clip.gen.audio.attention.head_count", 0);
+    f.f32("clip.gen.audio.attention.layer_norm_epsilon", 1e-5f);
 
-    ggml_init_params ip = {64u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
     // value < 0: noise of that magnitude (weights); otherwise every element is value (norms, biases)
-    auto add = [&](const std::string &name, std::vector<int64_t> ne, float value) {
-        ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(ne.size()), ne.data());
-        portable_normal dist(0.0f, value < 0 ? -value : 0.0f);
-        for (int64_t i = 0; i < ggml_nelements(t); ++i) {
-            ((float *)t->data)[i] = value < 0 ? dist(rng) : value;
-        }
-        ggml_set_name(t, name.c_str());
-        gguf_add_tensor(g, t);
+    const auto add = [&f](const std::string &name, std::vector<int64_t> ne, float value) {
+        return f.noise_or(name, std::move(ne), value);
     };
     add("a.gen.code.head.weight", {EMBD, N_CB * N_CB_ROWS}, -0.1f);
     add("a.gen.code.out_embd.weight", {EMBD, N_CB * N_CB_ROWS}, -0.05f);
@@ -3117,10 +3408,7 @@ inline std::string write_tiny_zonos3_mmproj_gguf(const std::string &prefix = "jl
     add(w + ".head.out.bias", {SPEC_ROWS}, 0.0f);
     add(w + ".mixer.weight", {3, 2}, -0.1f);
     add(w + ".resample.weight", {736, 735}, -0.01f);
-    const bool ok = write_gguf_whole(g, path);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    return f.write(prefix);
 }
 
 // The pair of a random MiniMax Music 3 (llama.cpp b12480, #32435): songs from a caption and lyrics,
@@ -3137,26 +3425,18 @@ inline std::string write_tiny_zonos3_mmproj_gguf(const std::string &prefix = "jl
 // cleanup, which needs a "[Tags]\n...\n[Lyrics]\n..." text.
 inline std::string write_tiny_music3_gguf(const std::string &prefix = "jllama-music3") {
     constexpr int EMBD = 32, N_HEAD = 2, HEAD = 16, FF = 64, N_VOCAB = 151675 + 16384;
-    static std::atomic<int> counter{0};
-    static const unsigned run_id = std::random_device{}();
-    const std::string path = (jllama_test::test_temp_directory() /
-                              (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
-                                 .string();
-    std::mt19937 rng(31);
-    gguf_context *g = gguf_init_empty();
-    const std::string a = "qwen3";
-    gguf_set_val_str(g, "general.architecture", a.c_str());
-    gguf_set_val_u32(g, (a + ".context_length").c_str(), 8192);
-    gguf_set_val_u32(g, (a + ".embedding_length").c_str(), EMBD);
-    gguf_set_val_u32(g, (a + ".block_count").c_str(), 1);
-    gguf_set_val_u32(g, (a + ".feed_forward_length").c_str(), FF);
-    gguf_set_val_u32(g, (a + ".attention.head_count").c_str(), N_HEAD);
-    gguf_set_val_u32(g, (a + ".attention.head_count_kv").c_str(), N_HEAD);
-    gguf_set_val_u32(g, (a + ".attention.key_length").c_str(), HEAD);
-    gguf_set_val_u32(g, (a + ".attention.value_length").c_str(), HEAD);
-    gguf_set_val_f32(g, (a + ".rope.freq_base").c_str(), 10000.0f);
-    gguf_set_val_f32(g, (a + ".attention.layer_norm_rms_epsilon").c_str(), 1e-6f);
-    gguf_set_val_bool(g, (a + ".classifier_free_guidance").c_str(), true);
+    gguf_file f("qwen3", 31, 32u * 1024 * 1024);
+    f.u32(f.key("context_length"), 8192);
+    f.u32(f.key("embedding_length"), EMBD);
+    f.u32(f.key("block_count"), 1);
+    f.u32(f.key("feed_forward_length"), FF);
+    f.u32(f.key("attention.head_count"), N_HEAD);
+    f.u32(f.key("attention.head_count_kv"), N_HEAD);
+    f.u32(f.key("attention.key_length"), HEAD);
+    f.u32(f.key("attention.value_length"), HEAD);
+    f.f32(f.key("rope.freq_base"), 10000.0f);
+    f.f32(f.key("attention.layer_norm_rms_epsilon"), 1e-6f);
+    f.flag(f.key("classifier_free_guidance"), true);
 
     std::vector<std::string> tokens = byte_tokens();
     std::vector<int32_t> token_types(tokens.size(), 1);
@@ -3187,36 +3467,30 @@ inline std::string write_tiny_music3_gguf(const std::string &prefix = "jllama-mu
         token_ptrs.push_back(t.c_str());
     }
     const char *merges[] = {"Ġ Ġ"}; // never applies
-    gguf_set_val_str(g, "tokenizer.ggml.model", "gpt2");
-    gguf_set_val_str(g, "tokenizer.ggml.pre", "qwen2");
-    gguf_set_arr_str(g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
-    gguf_set_arr_data(g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types.data(), token_types.size());
-    gguf_set_arr_str(g, "tokenizer.ggml.merges", merges, 1);
-    gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", 151670);
-    gguf_set_val_bool(g, "tokenizer.ggml.add_bos_token", false);
-    gguf_set_val_str(g, "tokenizer.chat_template.tts",
-                     "{{- '<|im_start|>' ~ messages[0]['content'] ~ '<|audio_start|>' -}}");
+    f.str("tokenizer.ggml.model", "gpt2");
+    f.str("tokenizer.ggml.pre", "qwen2");
+    gguf_set_arr_str(f.g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
+    gguf_set_arr_data(f.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types.data(), token_types.size());
+    gguf_set_arr_str(f.g, "tokenizer.ggml.merges", merges, 1);
+    f.u32("tokenizer.ggml.eos_token_id", 151670);
+    f.flag("tokenizer.ggml.add_bos_token", false);
+    f.str("tokenizer.chat_template.tts", "{{- '<|im_start|>' ~ messages[0]['content'] ~ '<|audio_start|>' -}}");
 
-    ggml_init_params ip = {32u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
-    add_random_tensor(g, ctx, rng, "token_embd.weight", {EMBD, N_VOCAB}, 0.1f);
-    add_random_tensor(g, ctx, rng, "output_norm.weight", {EMBD}, 1.0f);
+    f.random("token_embd.weight", {EMBD, N_VOCAB}, 0.1f);
+    f.random("output_norm.weight", {EMBD}, 1.0f);
     const std::string p = "blk.0.";
-    add_random_tensor(g, ctx, rng, p + "attn_norm.weight", {EMBD}, 1.0f);
-    add_random_tensor(g, ctx, rng, p + "attn_q.weight", {EMBD, N_HEAD * HEAD}, 0.1f);
-    add_random_tensor(g, ctx, rng, p + "attn_k.weight", {EMBD, N_HEAD * HEAD}, 0.1f);
-    add_random_tensor(g, ctx, rng, p + "attn_v.weight", {EMBD, N_HEAD * HEAD}, 0.1f);
-    add_random_tensor(g, ctx, rng, p + "attn_output.weight", {N_HEAD * HEAD, EMBD}, 0.1f);
-    add_random_tensor(g, ctx, rng, p + "attn_q_norm.weight", {HEAD}, 1.0f);
-    add_random_tensor(g, ctx, rng, p + "attn_k_norm.weight", {HEAD}, 1.0f);
-    add_random_tensor(g, ctx, rng, p + "ffn_norm.weight", {EMBD}, 1.0f);
-    add_random_tensor(g, ctx, rng, p + "ffn_gate.weight", {EMBD, FF}, 0.1f);
-    add_random_tensor(g, ctx, rng, p + "ffn_up.weight", {EMBD, FF}, 0.1f);
-    add_random_tensor(g, ctx, rng, p + "ffn_down.weight", {FF, EMBD}, 0.1f);
-    const bool ok = write_gguf_whole(g, path);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    f.random(p + "attn_norm.weight", {EMBD}, 1.0f);
+    f.random(p + "attn_q.weight", {EMBD, N_HEAD * HEAD}, 0.1f);
+    f.random(p + "attn_k.weight", {EMBD, N_HEAD * HEAD}, 0.1f);
+    f.random(p + "attn_v.weight", {EMBD, N_HEAD * HEAD}, 0.1f);
+    f.random(p + "attn_output.weight", {N_HEAD * HEAD, EMBD}, 0.1f);
+    f.random(p + "attn_q_norm.weight", {HEAD}, 1.0f);
+    f.random(p + "attn_k_norm.weight", {HEAD}, 1.0f);
+    f.random(p + "ffn_norm.weight", {EMBD}, 1.0f);
+    f.random(p + "ffn_gate.weight", {EMBD, FF}, 0.1f);
+    f.random(p + "ffn_up.weight", {EMBD, FF}, 0.1f);
+    f.random(p + "ffn_down.weight", {FF, EMBD}, 0.1f);
+    return f.write(prefix);
 }
 
 // The mmproj of the backbone above: the RVQ depth decoder (a.gen.code.*: one layer over the backbone
@@ -3229,34 +3503,19 @@ inline std::string write_tiny_music3_mmproj_gguf(const std::string &prefix = "jl
     constexpr int EMBD = 32, N_HEAD = 2, FF = 64, N_CB = 2, N_CODES = 16, N_SEMANTIC = 16384;
     constexpr int N_COND = 8, N_LATENT = 128, N_IN = 2 * N_LATENT + N_COND, DIT = 64, DIT_FF = 64, FREQ = 8, TIME = 16,
                   VAE = 4;
-    static std::atomic<int> counter{0};
-    static const unsigned run_id = std::random_device{}();
-    const std::string path = (jllama_test::test_temp_directory() /
-                              (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
-                                 .string();
-    std::mt19937 rng(37);
-    gguf_context *g = gguf_init_empty();
-    gguf_set_val_str(g, "general.architecture", "clip");
-    gguf_set_val_bool(g, "clip.has_gen_audio_encoder", true);
-    gguf_set_val_str(g, "clip.gen.audio.projector_type", "minimax_music3_gen");
-    gguf_set_val_u32(g, "clip.gen.audio.projection_dim", EMBD);
-    gguf_set_val_u32(g, "clip.gen.audio.embedding_length", EMBD);
-    gguf_set_val_u32(g, "clip.gen.audio.feed_forward_length", FF);
-    gguf_set_val_u32(g, "clip.gen.audio.block_count", 1);
-    gguf_set_val_u32(g, "clip.gen.audio.attention.head_count", N_HEAD);
-    gguf_set_val_f32(g, "clip.gen.audio.attention.layer_norm_epsilon", 1e-6f);
+    gguf_file f("clip", 37);
+    f.flag("clip.has_gen_audio_encoder", true);
+    f.str("clip.gen.audio.projector_type", "minimax_music3_gen");
+    f.u32("clip.gen.audio.projection_dim", EMBD);
+    f.u32("clip.gen.audio.embedding_length", EMBD);
+    f.u32("clip.gen.audio.feed_forward_length", FF);
+    f.u32("clip.gen.audio.block_count", 1);
+    f.u32("clip.gen.audio.attention.head_count", N_HEAD);
+    f.f32("clip.gen.audio.attention.layer_norm_epsilon", 1e-6f);
 
-    ggml_init_params ip = {16u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
     // value < 0: noise of that magnitude (weights); otherwise every element is value (norms, biases)
-    auto add = [&](const std::string &name, std::vector<int64_t> ne, float value) {
-        ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(ne.size()), ne.data());
-        portable_normal dist(0.0f, value < 0 ? -value : 0.0f);
-        for (int64_t i = 0; i < ggml_nelements(t); ++i) {
-            ((float *)t->data)[i] = value < 0 ? dist(rng) : value;
-        }
-        ggml_set_name(t, name.c_str());
-        gguf_add_tensor(g, t);
+    const auto add = [&f](const std::string &name, std::vector<int64_t> ne, float value) {
+        return f.noise_or(name, std::move(ne), value);
     };
     const std::string c = "a.gen.code";
     add(c + ".blk.0.ln1.weight", {EMBD}, 1.0f);
@@ -3279,62 +3538,35 @@ inline std::string write_tiny_music3_mmproj_gguf(const std::string &prefix = "jl
     add("a.gen.cond.proj.weight", {3, EMBD, N_COND}, -0.1f);
     add("a.gen.cond.proj.bias", {N_COND}, 0.0f);
 
-    const std::string f = "a.gen.flow";
-    add(f + ".time_freq", {FREQ}, -1.0f);
-    add(f + ".time_in.weight", {2 * FREQ, TIME}, -0.1f);
-    add(f + ".time_in.bias", {TIME}, 0.0f);
-    add(f + ".time_out.weight", {TIME, DIT}, -0.1f);
-    add(f + ".time_out.bias", {DIT}, 0.0f);
-    add(f + ".pre.weight", {N_IN, N_IN}, -0.01f);
-    add(f + ".proj_in.weight", {N_IN, DIT}, -0.05f);
-    add(f + ".proj_out.weight", {DIT, N_LATENT}, -0.05f);
-    add(f + ".post.weight", {N_LATENT, N_LATENT}, -0.01f);
-    add(f + ".blk.0.ln1.weight", {DIT}, 1.0f);
-    add(f + ".blk.0.ln1.bias", {DIT}, 0.0f);
-    add(f + ".blk.0.attn_q.weight", {DIT, DIT}, -0.1f);
-    add(f + ".blk.0.attn_k.weight", {DIT, DIT}, -0.1f);
-    add(f + ".blk.0.attn_v.weight", {DIT, DIT}, -0.1f);
-    add(f + ".blk.0.attn_out.weight", {DIT, DIT}, -0.1f);
-    add(f + ".blk.0.ln2.weight", {DIT}, 1.0f);
-    add(f + ".blk.0.ln2.bias", {DIT}, 0.0f);
-    add(f + ".blk.0.ffn_up.weight", {DIT, DIT_FF}, -0.1f);
-    add(f + ".blk.0.ffn_up.bias", {DIT_FF}, 0.0f);
-    add(f + ".blk.0.ffn_gate.weight", {DIT, DIT_FF}, -0.1f);
-    add(f + ".blk.0.ffn_gate.bias", {DIT_FF}, 0.0f);
-    add(f + ".blk.0.ffn_down.weight", {DIT_FF, DIT}, -0.1f);
-    add(f + ".blk.0.ffn_down.bias", {DIT}, 0.0f);
+    const std::string flow = "a.gen.flow";
+    add(flow + ".time_freq", {FREQ}, -1.0f);
+    add(flow + ".time_in.weight", {2 * FREQ, TIME}, -0.1f);
+    add(flow + ".time_in.bias", {TIME}, 0.0f);
+    add(flow + ".time_out.weight", {TIME, DIT}, -0.1f);
+    add(flow + ".time_out.bias", {DIT}, 0.0f);
+    add(flow + ".pre.weight", {N_IN, N_IN}, -0.01f);
+    add(flow + ".proj_in.weight", {N_IN, DIT}, -0.05f);
+    add(flow + ".proj_out.weight", {DIT, N_LATENT}, -0.05f);
+    add(flow + ".post.weight", {N_LATENT, N_LATENT}, -0.01f);
+    add(flow + ".blk.0.ln1.weight", {DIT}, 1.0f);
+    add(flow + ".blk.0.ln1.bias", {DIT}, 0.0f);
+    add(flow + ".blk.0.attn_q.weight", {DIT, DIT}, -0.1f);
+    add(flow + ".blk.0.attn_k.weight", {DIT, DIT}, -0.1f);
+    add(flow + ".blk.0.attn_v.weight", {DIT, DIT}, -0.1f);
+    add(flow + ".blk.0.attn_out.weight", {DIT, DIT}, -0.1f);
+    add(flow + ".blk.0.ln2.weight", {DIT}, 1.0f);
+    add(flow + ".blk.0.ln2.bias", {DIT}, 0.0f);
+    add(flow + ".blk.0.ffn_up.weight", {DIT, DIT_FF}, -0.1f);
+    add(flow + ".blk.0.ffn_up.bias", {DIT_FF}, 0.0f);
+    add(flow + ".blk.0.ffn_gate.weight", {DIT, DIT_FF}, -0.1f);
+    add(flow + ".blk.0.ffn_gate.bias", {DIT_FF}, 0.0f);
+    add(flow + ".blk.0.ffn_down.weight", {DIT_FF, DIT}, -0.1f);
+    add(flow + ".blk.0.ffn_down.bias", {DIT}, 0.0f);
 
-    const std::string v = "a.gen.vae";
-    const auto snake = [&](const std::string &q) {
-        add(q + ".alpha", {VAE}, 1.0f);
-        add(q + ".beta", {VAE}, 0.5f);
-    };
-    add(v + ".in_proj.weight", {1, N_LATENT / 2, VAE}, -0.1f);
-    add(v + ".in_proj.bias", {VAE}, 0.0f);
-    add(v + ".conv_in.weight", {3, VAE, VAE}, -0.3f);
-    add(v + ".conv_in.bias", {VAE}, 0.0f);
-    for (int b = 0; b < 3; ++b) { // strides 8 * 8 * 8 = 512 samples per latent frame
-        const std::string q = v + ".blk." + std::to_string(b);
-        snake(q + ".snake");
-        add(q + ".up.weight", {16, VAE, VAE}, -0.3f);
-        add(q + ".up.bias", {VAE}, 0.0f);
-        for (int r = 0; r < 3; ++r) {
-            const std::string rq = q + ".res." + std::to_string(r);
-            snake(rq + ".snake1");
-            add(rq + ".conv1.weight", {7, VAE, VAE}, -0.1f);
-            add(rq + ".conv1.bias", {VAE}, 0.0f);
-            snake(rq + ".snake2");
-            add(rq + ".conv2.weight", {1, VAE, VAE}, -0.1f);
-            add(rq + ".conv2.bias", {VAE}, 0.0f);
-        }
-    }
-    snake(v + ".post_snake");
-    add(v + ".conv_out.weight", {7, VAE, 1}, -0.3f);
-    add(v + ".conv_out.bias", {1}, 0.0f);
-    const bool ok = write_gguf_whole(g, path);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    add("a.gen.vae.in_proj.weight", {1, N_LATENT / 2, VAE}, -0.1f);
+    add("a.gen.vae.in_proj.bias", {VAE}, 0.0f);
+    add_snake_vae(add, {VAE, VAE, {8, 8, 8}}); // 512 samples per latent frame
+    return f.write(prefix);
 }
 
 // The pair of a random YuE2 (m-a-p's YuE2-3B, llama.cpp b12459, #32369): songs from tags and lyrics,
@@ -3359,26 +3591,18 @@ inline std::string write_tiny_yue2_gguf(const std::string &prefix = "jllama-yue2
     constexpr int EMBD = 32, N_HEAD = 2, HEAD = 16, FF = 64;
     constexpr int EOD = 151643, ABC_START = 151847, ABC_END = 151848, MUSIC_START = 151851, MUSIC_END = 151852,
                   CODEC0 = 151853, N_CODEC = 32768, LATENT0 = CODEC0 + N_CODEC, N_VOCAB = LATENT0 + 3;
-    static std::atomic<int> counter{0};
-    static const unsigned run_id = std::random_device{}();
-    const std::string path = (jllama_test::test_temp_directory() /
-                              (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
-                                 .string();
-    std::mt19937 rng(41);
-    gguf_context *g = gguf_init_empty();
-    const std::string a = "qwen3";
-    gguf_set_val_str(g, "general.architecture", a.c_str());
-    gguf_set_val_u32(g, (a + ".context_length").c_str(), context_length);
-    gguf_set_val_u32(g, (a + ".embedding_length").c_str(), EMBD);
-    gguf_set_val_u32(g, (a + ".block_count").c_str(), 1);
-    gguf_set_val_u32(g, (a + ".feed_forward_length").c_str(), FF);
-    gguf_set_val_u32(g, (a + ".attention.head_count").c_str(), N_HEAD);
-    gguf_set_val_u32(g, (a + ".attention.head_count_kv").c_str(), N_HEAD);
-    gguf_set_val_u32(g, (a + ".attention.key_length").c_str(), HEAD);
-    gguf_set_val_u32(g, (a + ".attention.value_length").c_str(), HEAD);
-    gguf_set_val_f32(g, (a + ".rope.freq_base").c_str(), 1000000.0f);
-    gguf_set_val_f32(g, (a + ".attention.layer_norm_rms_epsilon").c_str(), 1e-6f);
-    gguf_set_val_bool(g, (a + ".classifier_free_guidance").c_str(), true);
+    gguf_file f("qwen3", 41, 32u * 1024 * 1024);
+    f.u32(f.key("context_length"), context_length);
+    f.u32(f.key("embedding_length"), EMBD);
+    f.u32(f.key("block_count"), 1);
+    f.u32(f.key("feed_forward_length"), FF);
+    f.u32(f.key("attention.head_count"), N_HEAD);
+    f.u32(f.key("attention.head_count_kv"), N_HEAD);
+    f.u32(f.key("attention.key_length"), HEAD);
+    f.u32(f.key("attention.value_length"), HEAD);
+    f.f32(f.key("rope.freq_base"), 1000000.0f);
+    f.f32(f.key("attention.layer_norm_rms_epsilon"), 1e-6f);
+    f.flag(f.key("classifier_free_guidance"), true);
 
     // the specials the converter numbers from <|endoftext|> on, <abc> and </abc> among the extras
     std::vector<std::string> specials = {"<|endoftext|>", "<|im_start|>", "<|im_end|>", "<R>",
@@ -3421,18 +3645,18 @@ inline std::string write_tiny_yue2_gguf(const std::string &prefix = "jllama-yue2
         token_ptrs.push_back(t.c_str());
     }
     const char *merges[] = {"Ġ Ġ"}; // never applies
-    gguf_set_val_str(g, "tokenizer.ggml.model", "gpt2");
-    gguf_set_val_str(g, "tokenizer.ggml.pre", "qwen2");
-    gguf_set_arr_str(g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
-    gguf_set_arr_data(g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types.data(), token_types.size());
-    gguf_set_arr_str(g, "tokenizer.ggml.merges", merges, 1);
-    gguf_set_val_u32(g, "tokenizer.ggml.bos_token_id", EOD);
-    gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", MUSIC_END);
-    gguf_set_val_u32(g, "tokenizer.ggml.padding_token_id", EOD);
-    gguf_set_val_bool(g, "tokenizer.ggml.add_bos_token", false);
+    f.str("tokenizer.ggml.model", "gpt2");
+    f.str("tokenizer.ggml.pre", "qwen2");
+    gguf_set_arr_str(f.g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
+    gguf_set_arr_data(f.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types.data(), token_types.size());
+    gguf_set_arr_str(f.g, "tokenizer.ggml.merges", merges, 1);
+    f.u32("tokenizer.ggml.bos_token_id", EOD);
+    f.u32("tokenizer.ggml.eos_token_id", MUSIC_END);
+    f.u32("tokenizer.ggml.padding_token_id", EOD);
+    f.flag("tokenizer.ggml.add_bos_token", false);
     // upstream's TTS_TEMPLATE (conversion/yue2.py), verbatim
     gguf_set_val_str(
-        g, "tokenizer.chat_template.tts",
+        f.g, "tokenizer.chat_template.tts",
         R"({%- set text = messages[0]['content'] -%})"
         R"({%- set mode = (voice | lower) if voice is defined and voice and (voice | lower) in ['full', 'melody', 'off'] else 'full' -%})"
         R"({%- set parts = text.split('\n[ABC]\n') -%})"
@@ -3444,30 +3668,25 @@ inline std::string write_tiny_yue2_gguf(const std::string &prefix = "jllama-yue2
         R"({%- elif parts | length > 1 -%}{{- '<abc>' + parts[1] + '</abc><|music_start|>' -}})"
         R"({%- else -%}{{- '<abc>' -}}{%- endif -%})");
 
-    ggml_init_params ip = {32u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
-    ggml_tensor *embd = add_random_tensor(g, ctx, rng, "token_embd.weight", {EMBD, N_VOCAB}, 0.1f);
+    ggml_tensor *embd = f.random("token_embd.weight", {EMBD, N_VOCAB}, 0.1f);
     auto *e = static_cast<float *>(embd->data);
     for (int64_t t = 0; t < N_VOCAB; ++t) {
         e[t * EMBD] = t == ABC_END ? 50.0f : 5.0f;
     }
-    add_random_tensor(g, ctx, rng, "output_norm.weight", {EMBD}, 1.0f);
+    f.random("output_norm.weight", {EMBD}, 1.0f);
     const std::string p = "blk.0.";
-    add_random_tensor(g, ctx, rng, p + "attn_norm.weight", {EMBD}, 1.0f);
-    add_random_tensor(g, ctx, rng, p + "attn_q.weight", {EMBD, N_HEAD * HEAD}, 0.1f);
-    add_random_tensor(g, ctx, rng, p + "attn_k.weight", {EMBD, N_HEAD * HEAD}, 0.1f);
-    add_random_tensor(g, ctx, rng, p + "attn_v.weight", {EMBD, N_HEAD * HEAD}, 0.1f);
-    add_random_tensor(g, ctx, rng, p + "attn_output.weight", {N_HEAD * HEAD, EMBD}, 0.1f);
-    add_random_tensor(g, ctx, rng, p + "attn_q_norm.weight", {HEAD}, 1.0f);
-    add_random_tensor(g, ctx, rng, p + "attn_k_norm.weight", {HEAD}, 1.0f);
-    add_random_tensor(g, ctx, rng, p + "ffn_norm.weight", {EMBD}, 1.0f);
-    add_random_tensor(g, ctx, rng, p + "ffn_gate.weight", {EMBD, FF}, 0.1f);
-    add_random_tensor(g, ctx, rng, p + "ffn_up.weight", {EMBD, FF}, 0.1f);
-    add_random_tensor(g, ctx, rng, p + "ffn_down.weight", {FF, EMBD}, 0.1f);
-    const bool ok = write_gguf_whole(g, path);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    f.random(p + "attn_norm.weight", {EMBD}, 1.0f);
+    f.random(p + "attn_q.weight", {EMBD, N_HEAD * HEAD}, 0.1f);
+    f.random(p + "attn_k.weight", {EMBD, N_HEAD * HEAD}, 0.1f);
+    f.random(p + "attn_v.weight", {EMBD, N_HEAD * HEAD}, 0.1f);
+    f.random(p + "attn_output.weight", {N_HEAD * HEAD, EMBD}, 0.1f);
+    f.random(p + "attn_q_norm.weight", {HEAD}, 1.0f);
+    f.random(p + "attn_k_norm.weight", {HEAD}, 1.0f);
+    f.random(p + "ffn_norm.weight", {EMBD}, 1.0f);
+    f.random(p + "ffn_gate.weight", {EMBD, FF}, 0.1f);
+    f.random(p + "ffn_up.weight", {EMBD, FF}, 0.1f);
+    f.random(p + "ffn_down.weight", {FF, EMBD}, 0.1f);
+    return f.write(prefix);
 }
 
 // The mmproj of the backbone above, in the converter's layout: the projections of the flow-matching
@@ -3481,35 +3700,20 @@ inline std::string write_tiny_yue2_gguf(const std::string &prefix = "jllama-yue2
 // built from metadata, asks for. Before b12553 (#32606) its absence failed the load.
 inline std::string write_tiny_yue2_mmproj_gguf(const std::string &prefix = "jllama-yue2-mmproj") {
     constexpr int EMBD = 32, N_HEAD = 2, HEAD = 16, FF = 64, N_LATENT = 64, N_FREQ = 256, VAE = 4;
-    static std::atomic<int> counter{0};
-    static const unsigned run_id = std::random_device{}();
-    const std::string path = (jllama_test::test_temp_directory() /
-                              (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
-                                 .string();
-    std::mt19937 rng(43);
-    gguf_context *g = gguf_init_empty();
-    gguf_set_val_str(g, "general.architecture", "clip");
-    gguf_set_val_bool(g, "clip.has_gen_audio_encoder", true);
-    gguf_set_val_str(g, "clip.gen.audio.projector_type", "yue2_gen");
-    gguf_set_val_u32(g, "clip.gen.audio.projection_dim", EMBD);
-    gguf_set_val_u32(g, "clip.gen.audio.embedding_length", EMBD);
-    gguf_set_val_u32(g, "clip.gen.audio.feed_forward_length", FF);
-    gguf_set_val_u32(g, "clip.gen.audio.block_count", 1);
-    gguf_set_val_u32(g, "clip.gen.audio.attention.head_count", N_HEAD);
-    gguf_set_val_u32(g, "clip.gen.audio.attention.head_count_kv", N_HEAD);
-    gguf_set_val_f32(g, "clip.gen.audio.attention.layer_norm_epsilon", 1e-6f);
+    gguf_file f("clip", 43, 8u * 1024 * 1024);
+    f.flag("clip.has_gen_audio_encoder", true);
+    f.str("clip.gen.audio.projector_type", "yue2_gen");
+    f.u32("clip.gen.audio.projection_dim", EMBD);
+    f.u32("clip.gen.audio.embedding_length", EMBD);
+    f.u32("clip.gen.audio.feed_forward_length", FF);
+    f.u32("clip.gen.audio.block_count", 1);
+    f.u32("clip.gen.audio.attention.head_count", N_HEAD);
+    f.u32("clip.gen.audio.attention.head_count_kv", N_HEAD);
+    f.f32("clip.gen.audio.attention.layer_norm_epsilon", 1e-6f);
 
-    ggml_init_params ip = {8u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
     // value < 0: noise of that magnitude (weights); otherwise every element is value (norms, biases)
-    auto add = [&](const std::string &name, std::vector<int64_t> ne, float value) {
-        ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(ne.size()), ne.data());
-        portable_normal dist(0.0f, value < 0 ? -value : 0.0f);
-        for (int64_t i = 0; i < ggml_nelements(t); ++i) {
-            ((float *)t->data)[i] = value < 0 ? dist(rng) : value;
-        }
-        ggml_set_name(t, name.c_str());
-        gguf_add_tensor(g, t);
+    const auto add = [&f](const std::string &name, std::vector<int64_t> ne, float value) {
+        return f.noise_or(name, std::move(ne), value);
     };
     const std::string n = "a.gen.nar";
     add(n + ".inp.weight", {N_LATENT, EMBD}, -0.1f);
@@ -3534,35 +3738,9 @@ inline std::string write_tiny_yue2_mmproj_gguf(const std::string &prefix = "jlla
     add(b + "ffn_down.weight", {FF, EMBD}, -0.1f);
     add(n + ".output_norm.weight", {EMBD}, 1.0f);
 
-    const std::string v = "a.gen.vae";
-    const auto snake = [&](const std::string &q) {
-        add(q + ".alpha", {VAE}, 1.0f);
-        add(q + ".beta", {VAE}, 0.5f);
-    };
-    add(v + ".conv_in.weight", {7, N_LATENT, VAE}, -0.1f);
-    add(v + ".conv_in.bias", {VAE}, 0.0f);
-    const int strides[] = {8, 12, 20}; // 1920 samples per latent frame
-    for (int i = 0; i < 3; ++i) {
-        const std::string q = v + ".blk." + std::to_string(i);
-        snake(q + ".snake");
-        add(q + ".up.weight", {2 * strides[i], VAE, VAE}, -0.3f);
-        add(q + ".up.bias", {VAE}, 0.0f);
-        for (int r = 0; r < 3; ++r) {
-            const std::string rq = q + ".res." + std::to_string(r);
-            snake(rq + ".snake1");
-            add(rq + ".conv1.weight", {7, VAE, VAE}, -0.1f);
-            add(rq + ".conv1.bias", {VAE}, 0.0f);
-            snake(rq + ".snake2");
-            add(rq + ".conv2.weight", {1, VAE, VAE}, -0.1f);
-            add(rq + ".conv2.bias", {VAE}, 0.0f);
-        }
-    }
-    snake(v + ".post_snake");
-    add(v + ".conv_out.weight", {7, VAE, 2}, -0.1f);
-    const bool ok = write_gguf_whole(g, path);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    // 1920 samples per latent frame, two output channels without a bias
+    add_snake_vae(add, {N_LATENT, VAE, {8, 12, 20}, 7, -0.1f, 0.5f, -0.1f, 2, false});
+    return f.write(prefix);
 }
 
 // The pair of a random Pocket TTS (kyutai, llama.cpp's pockettts / pockettts_gen), in the layout of
@@ -3574,22 +3752,14 @@ inline std::string write_tiny_yue2_mmproj_gguf(const std::string &prefix = "jlla
 // turns each hidden state into a latent, the Mimi decoder the latents into 24 kHz audio.
 inline std::string write_tiny_pockettts_gguf(const std::string &prefix = "jllama-pockettts") {
     constexpr int EMBD = 32, N_HEAD = 2, FF = 64, N_LAYER = 2;
-    static std::atomic<int> counter{0};
-    static const unsigned run_id = std::random_device{}();
-    const std::string path = (jllama_test::test_temp_directory() /
-                              (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
-                                 .string();
-    std::mt19937 rng(41);
-    gguf_context *g = gguf_init_empty();
-    const std::string a = "pockettts";
-    gguf_set_val_str(g, "general.architecture", a.c_str());
-    gguf_set_val_u32(g, (a + ".block_count").c_str(), N_LAYER);
-    gguf_set_val_u32(g, (a + ".context_length").c_str(), 4096);
-    gguf_set_val_u32(g, (a + ".embedding_length").c_str(), EMBD);
-    gguf_set_val_u32(g, (a + ".feed_forward_length").c_str(), FF);
-    gguf_set_val_u32(g, (a + ".attention.head_count").c_str(), N_HEAD);
-    gguf_set_val_f32(g, (a + ".rope.freq_base").c_str(), 10000.0f);
-    gguf_set_val_f32(g, (a + ".attention.layer_norm_epsilon").c_str(), 1e-5f);
+    gguf_file f("pockettts", 41);
+    f.u32(f.key("block_count"), N_LAYER);
+    f.u32(f.key("context_length"), 4096);
+    f.u32(f.key("embedding_length"), EMBD);
+    f.u32(f.key("feed_forward_length"), FF);
+    f.u32(f.key("attention.head_count"), N_HEAD);
+    f.f32(f.key("rope.freq_base"), 10000.0f);
+    f.f32(f.key("attention.layer_norm_epsilon"), 1e-5f);
 
     std::vector<std::string> tokens;
     std::vector<int32_t> types; // 1 normal, 2 unknown, 3 control, 6 byte
@@ -3626,37 +3796,32 @@ inline std::string write_tiny_pockettts_gguf(const std::string &prefix = "jllama
     for (const std::string &t : tokens) {
         token_ptrs.push_back(t.c_str());
     }
-    gguf_set_val_str(g, "tokenizer.ggml.model", "t5");
-    gguf_set_val_str(g, "tokenizer.ggml.pre", "default");
-    gguf_set_arr_str(g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
-    gguf_set_arr_data(g, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
-    gguf_set_arr_data(g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
-    gguf_set_val_bool(g, "tokenizer.ggml.add_space_prefix", true);
-    gguf_set_val_bool(g, "tokenizer.ggml.remove_extra_whitespaces", false);
-    gguf_set_val_bool(g, "tokenizer.ggml.add_bos_token", false);
-    gguf_set_val_bool(g, "tokenizer.ggml.add_eos_token", false);
+    f.str("tokenizer.ggml.model", "t5");
+    f.str("tokenizer.ggml.pre", "default");
+    gguf_set_arr_str(f.g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
+    gguf_set_arr_data(f.g, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
+    gguf_set_arr_data(f.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
+    f.flag("tokenizer.ggml.add_space_prefix", true);
+    f.flag("tokenizer.ggml.remove_extra_whitespaces", false);
+    f.flag("tokenizer.ggml.add_bos_token", false);
+    f.flag("tokenizer.ggml.add_eos_token", false);
 
-    ggml_init_params ip = {16u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
-    add_random_tensor(g, ctx, rng, "token_embd.weight", {EMBD, n_vocab}, 0.1f);
-    add_random_tensor(g, ctx, rng, "output_norm.weight", {EMBD}, 1.0f);
-    add_random_tensor(g, ctx, rng, "output_norm.bias", {EMBD}, 0.0f);
+    f.random("token_embd.weight", {EMBD, n_vocab}, 0.1f);
+    f.random("output_norm.weight", {EMBD}, 1.0f);
+    f.random("output_norm.bias", {EMBD}, 0.0f);
     for (int il = 0; il < N_LAYER; ++il) {
         const std::string p = "blk." + std::to_string(il) + ".";
-        add_random_tensor(g, ctx, rng, p + "attn_norm.weight", {EMBD}, 1.0f);
-        add_random_tensor(g, ctx, rng, p + "attn_norm.bias", {EMBD}, 0.0f);
-        add_random_tensor(g, ctx, rng, p + "ffn_norm.weight", {EMBD}, 1.0f);
-        add_random_tensor(g, ctx, rng, p + "ffn_norm.bias", {EMBD}, 0.0f);
+        f.random(p + "attn_norm.weight", {EMBD}, 1.0f);
+        f.random(p + "attn_norm.bias", {EMBD}, 0.0f);
+        f.random(p + "ffn_norm.weight", {EMBD}, 1.0f);
+        f.random(p + "ffn_norm.bias", {EMBD}, 0.0f);
         for (const char *m : {"attn_q", "attn_k", "attn_v", "attn_output"}) {
-            add_random_tensor(g, ctx, rng, p + m + ".weight", {EMBD, EMBD}, 0.1f);
+            f.random(p + m + ".weight", {EMBD, EMBD}, 0.1f);
         }
-        add_random_tensor(g, ctx, rng, p + "ffn_up.weight", {EMBD, FF}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "ffn_down.weight", {FF, EMBD}, 0.1f);
+        f.random(p + "ffn_up.weight", {EMBD, FF}, 0.1f);
+        f.random(p + "ffn_down.weight", {FF, EMBD}, 0.1f);
     }
-    const bool ok = write_gguf_whole(g, path);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    return f.write(prefix);
 }
 
 // The mmproj of the backbone above (pockettts_gen), every free width made small, what llama.cpp
@@ -3671,53 +3836,40 @@ inline std::string write_tiny_pockettts_mmproj_gguf(const std::string &prefix = 
                                                     const std::vector<std::string> &voices = {"alba", "marius"},
                                                     const std::string &variant = "english_2026-04") {
     constexpr int EMBD = 32, LAT = 8, FC = 16, TF = 8, WE = 16, WFF = 32, C0 = 16;
-    static std::atomic<int> counter{0};
-    static const unsigned run_id = std::random_device{}();
-    const std::string path = (jllama_test::test_temp_directory() /
-                              (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
-                                 .string();
-    std::mt19937 rng(43);
-    gguf_context *g = gguf_init_empty();
-    gguf_set_val_str(g, "general.architecture", "clip");
-    gguf_set_val_bool(g, "clip.has_gen_audio_encoder", true);
-    gguf_set_val_str(g, "clip.gen.audio.projector_type", "pockettts_gen");
-    gguf_set_val_u32(g, "clip.gen.audio.projection_dim", EMBD);
-    gguf_set_val_u32(g, "clip.gen.audio.embedding_length", WE);
-    gguf_set_val_u32(g, "clip.gen.audio.feed_forward_length", WFF);
-    gguf_set_val_u32(g, "clip.gen.audio.block_count", 1);
-    gguf_set_val_u32(g, "clip.gen.audio.attention.head_count", 2);
-    gguf_set_val_f32(g, "clip.gen.audio.attention.layer_norm_epsilon", 1e-5f);
-    gguf_set_val_str(g, "clip.gen.audio.model_variant", variant.c_str());
+    gguf_file f("clip", 43);
+    // the raw handles, for the tensors this generator builds itself
+    ggml_context *ctx = f.ctx;
+    f.flag("clip.has_gen_audio_encoder", true);
+    f.str("clip.gen.audio.projector_type", "pockettts_gen");
+    f.u32("clip.gen.audio.projection_dim", EMBD);
+    f.u32("clip.gen.audio.embedding_length", WE);
+    f.u32("clip.gen.audio.feed_forward_length", WFF);
+    f.u32("clip.gen.audio.block_count", 1);
+    f.u32("clip.gen.audio.attention.head_count", 2);
+    f.f32("clip.gen.audio.attention.layer_norm_epsilon", 1e-5f);
+    f.str("clip.gen.audio.model_variant", variant.c_str());
 
-    ggml_init_params ip = {16u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
     // value < 0: noise of that magnitude (weights); otherwise every element is value (norms, biases)
-    auto add = [&](const std::string &name, std::vector<int64_t> ne, float value) {
-        ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(ne.size()), ne.data());
-        portable_normal dist(0.0f, value < 0 ? -value : 0.0f);
-        for (int64_t i = 0; i < ggml_nelements(t); ++i) {
-            ((float *)t->data)[i] = value < 0 ? dist(rng) : value;
-        }
-        ggml_set_name(t, name.c_str());
-        gguf_add_tensor(g, t);
+    const auto add = [&f](const std::string &name, std::vector<int64_t> ne, float value) {
+        return f.noise_or(name, std::move(ne), value);
     };
     int rows = 3;
     for (const std::string &v : voices) {
         add("voice." + v, {EMBD, rows++}, -0.1f);
     }
-    const std::string f = "a.gen.flow";
+    const std::string flow = "a.gen.flow";
     add("a.gen.emb_mean", {LAT}, 0.0f);
     add("a.gen.emb_std", {LAT}, 1.0f);
-    add(f + ".cond_embd.weight", {EMBD, FC}, -0.1f);
-    add(f + ".cond_embd.bias", {FC}, 0.0f);
-    add(f + ".final.ada.weight", {FC, 2 * FC}, -0.1f);
-    add(f + ".final.ada.bias", {2 * FC}, 0.0f);
-    add(f + ".final.proj.weight", {FC, LAT}, -0.1f);
-    add(f + ".final.proj.bias", {LAT}, 0.0f);
-    add(f + ".input_proj.weight", {LAT, FC}, -0.1f);
-    add(f + ".input_proj.bias", {FC}, 0.0f);
+    add(flow + ".cond_embd.weight", {EMBD, FC}, -0.1f);
+    add(flow + ".cond_embd.bias", {FC}, 0.0f);
+    add(flow + ".final.ada.weight", {FC, 2 * FC}, -0.1f);
+    add(flow + ".final.ada.bias", {2 * FC}, 0.0f);
+    add(flow + ".final.proj.weight", {FC, LAT}, -0.1f);
+    add(flow + ".final.proj.bias", {LAT}, 0.0f);
+    add(flow + ".input_proj.weight", {LAT, FC}, -0.1f);
+    add(flow + ".input_proj.bias", {FC}, 0.0f);
     for (int b = 0; b < 2; ++b) {
-        const std::string q = f + ".blk." + std::to_string(b);
+        const std::string q = flow + ".blk." + std::to_string(b);
         add(q + ".ada.weight", {FC, 3 * FC}, -0.1f);
         add(q + ".ada.bias", {3 * FC}, 0.0f);
         add(q + ".norm.weight", {FC}, 1.0f);
@@ -3728,7 +3880,7 @@ inline std::string write_tiny_pockettts_mmproj_gguf(const std::string &prefix = 
         add(q + ".down.bias", {FC}, 0.0f);
     }
     for (int i = 0; i < 2; ++i) {
-        const std::string q = f + ".time." + std::to_string(i);
+        const std::string q = flow + ".time." + std::to_string(i);
         add(q + ".freqs", {TF}, 0.5f);
         add(q + ".up.weight", {2 * TF, FC}, -0.1f);
         add(q + ".up.bias", {FC}, 0.0f);
@@ -3778,10 +3930,7 @@ inline std::string write_tiny_pockettts_mmproj_gguf(const std::string &prefix = 
     for (const char *m : {"attn_q", "attn_k", "attn_v", "attn_out"}) {
         add(t + "." + m + ".weight", {WE, WE}, -0.1f);
     }
-    const bool ok = write_gguf_whole(g, path);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    return f.write(prefix);
 }
 
 // The pair of a random Qwen3-TTS (llama.cpp's qwen3tts / qwen3tts_gen), in the layout of CI's real
@@ -3800,27 +3949,19 @@ inline constexpr int TINY_QWEN3TTS_CODEC = 32;
 inline constexpr int TINY_QWEN3TTS_CODEBOOK = 16;
 inline std::string write_tiny_qwen3tts_gguf(const std::string &prefix = "jllama-qwen3tts", bool ends = true) {
     constexpr int EMBD = 32, N_HEAD = 2, N_HEAD_KV = 1, HEAD = 16, FF = 64, N_LAYER = 2;
-    static std::atomic<int> counter{0};
-    static const unsigned run_id = std::random_device{}();
-    const std::string path = (jllama_test::test_temp_directory() /
-                              (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
-                                 .string();
-    std::mt19937 rng(47);
-    gguf_context *g = gguf_init_empty();
-    const std::string a = "qwen3tts";
-    gguf_set_val_str(g, "general.architecture", a.c_str());
-    gguf_set_val_u32(g, (a + ".block_count").c_str(), N_LAYER);
-    gguf_set_val_u32(g, (a + ".context_length").c_str(), 4096);
-    gguf_set_val_u32(g, (a + ".embedding_length").c_str(), EMBD);
-    gguf_set_val_u32(g, (a + ".feed_forward_length").c_str(), FF);
-    gguf_set_val_u32(g, (a + ".attention.head_count").c_str(), N_HEAD);
-    gguf_set_val_u32(g, (a + ".attention.head_count_kv").c_str(), N_HEAD_KV);
-    gguf_set_val_u32(g, (a + ".attention.key_length").c_str(), HEAD);
-    gguf_set_val_u32(g, (a + ".attention.value_length").c_str(), HEAD);
+    gguf_file f("qwen3tts", 47);
+    f.u32(f.key("block_count"), N_LAYER);
+    f.u32(f.key("context_length"), 4096);
+    f.u32(f.key("embedding_length"), EMBD);
+    f.u32(f.key("feed_forward_length"), FF);
+    f.u32(f.key("attention.head_count"), N_HEAD);
+    f.u32(f.key("attention.head_count_kv"), N_HEAD_KV);
+    f.u32(f.key("attention.key_length"), HEAD);
+    f.u32(f.key("attention.value_length"), HEAD);
     const int32_t sections[4] = {4, 2, 2, 0}; // half the head, as the real 24/20/20 of 128
-    gguf_set_arr_data(g, (a + ".rope.dimension_sections").c_str(), GGUF_TYPE_INT32, sections, 4);
-    gguf_set_val_f32(g, (a + ".rope.freq_base").c_str(), 1000000.0f);
-    gguf_set_val_f32(g, (a + ".attention.layer_norm_rms_epsilon").c_str(), 1e-6f);
+    gguf_set_arr_data(f.g, f.key("rope.dimension_sections").c_str(), GGUF_TYPE_INT32, sections, 4);
+    f.f32(f.key("rope.freq_base"), 1000000.0f);
+    f.f32(f.key("attention.layer_norm_rms_epsilon"), 1e-6f);
 
     std::vector<std::string> tokens = byte_tokens();
     std::vector<int32_t> types(tokens.size(), 1);
@@ -3864,43 +4005,38 @@ inline std::string write_tiny_qwen3tts_gguf(const std::string &prefix = "jllama-
     for (const std::string &m : merges) {
         merge_ptrs.push_back(m.c_str());
     }
-    gguf_set_val_str(g, "tokenizer.ggml.model", "gpt2");
-    gguf_set_val_str(g, "tokenizer.ggml.pre", "qwen2");
-    gguf_set_arr_str(g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
-    gguf_set_arr_data(g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
-    gguf_set_arr_str(g, "tokenizer.ggml.merges", merge_ptrs.data(), merge_ptrs.size());
-    gguf_set_arr_data(g, "tokenizer.ggml.suppress_tokens", GGUF_TYPE_INT32, suppress.data(), suppress.size());
-    gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", static_cast<uint32_t>(codec_eos));
-    gguf_set_val_bool(g, "tokenizer.ggml.add_bos_token", false);
-    gguf_set_val_bool(g, "tokenizer.ggml.add_eos_token", false);
+    f.str("tokenizer.ggml.model", "gpt2");
+    f.str("tokenizer.ggml.pre", "qwen2");
+    gguf_set_arr_str(f.g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
+    gguf_set_arr_data(f.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
+    gguf_set_arr_str(f.g, "tokenizer.ggml.merges", merge_ptrs.data(), merge_ptrs.size());
+    gguf_set_arr_data(f.g, "tokenizer.ggml.suppress_tokens", GGUF_TYPE_INT32, suppress.data(), suppress.size());
+    f.u32("tokenizer.ggml.eos_token_id", static_cast<uint32_t>(codec_eos));
+    f.flag("tokenizer.ggml.add_bos_token", false);
+    f.flag("tokenizer.ggml.add_eos_token", false);
 
-    ggml_init_params ip = {16u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
-    add_random_tensor(g, ctx, rng, "token_embd.weight", {EMBD, n_vocab}, 0.1f);
-    add_random_tensor(g, ctx, rng, "output_norm.weight", {EMBD}, 1.0f);
+    f.random("token_embd.weight", {EMBD, n_vocab}, 0.1f);
+    f.random("output_norm.weight", {EMBD}, 1.0f);
     // the codec head; the end of speech scores low, so a synthesis speaks until its frame cap
-    ggml_tensor *head = add_random_tensor(g, ctx, rng, "output.weight", {EMBD, TINY_QWEN3TTS_CODEC}, 0.1f);
+    ggml_tensor *head = f.random("output.weight", {EMBD, TINY_QWEN3TTS_CODEC}, 0.1f);
     for (int i = 0; i < EMBD; ++i) {
         ((float *)head->data)[(codec_eos - codec_0) * EMBD + i] = 0.0f;
     }
     for (int il = 0; il < N_LAYER; ++il) {
         const std::string p = "blk." + std::to_string(il) + ".";
-        add_random_tensor(g, ctx, rng, p + "attn_norm.weight", {EMBD}, 1.0f);
-        add_random_tensor(g, ctx, rng, p + "ffn_norm.weight", {EMBD}, 1.0f);
-        add_random_tensor(g, ctx, rng, p + "attn_q.weight", {EMBD, N_HEAD * HEAD}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "attn_k.weight", {EMBD, N_HEAD_KV * HEAD}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "attn_v.weight", {EMBD, N_HEAD_KV * HEAD}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "attn_output.weight", {N_HEAD * HEAD, EMBD}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "attn_q_norm.weight", {HEAD}, 1.0f);
-        add_random_tensor(g, ctx, rng, p + "attn_k_norm.weight", {HEAD}, 1.0f);
-        add_random_tensor(g, ctx, rng, p + "ffn_gate.weight", {EMBD, FF}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "ffn_up.weight", {EMBD, FF}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "ffn_down.weight", {FF, EMBD}, 0.1f);
+        f.random(p + "attn_norm.weight", {EMBD}, 1.0f);
+        f.random(p + "ffn_norm.weight", {EMBD}, 1.0f);
+        f.random(p + "attn_q.weight", {EMBD, N_HEAD * HEAD}, 0.1f);
+        f.random(p + "attn_k.weight", {EMBD, N_HEAD_KV * HEAD}, 0.1f);
+        f.random(p + "attn_v.weight", {EMBD, N_HEAD_KV * HEAD}, 0.1f);
+        f.random(p + "attn_output.weight", {N_HEAD * HEAD, EMBD}, 0.1f);
+        f.random(p + "attn_q_norm.weight", {HEAD}, 1.0f);
+        f.random(p + "attn_k_norm.weight", {HEAD}, 1.0f);
+        f.random(p + "ffn_gate.weight", {EMBD, FF}, 0.1f);
+        f.random(p + "ffn_up.weight", {EMBD, FF}, 0.1f);
+        f.random(p + "ffn_down.weight", {FF, EMBD}, 0.1f);
     }
-    const bool ok = write_gguf_whole(g, path);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    return f.write(prefix);
 }
 
 // The mmproj of the backbone above (qwen3tts_gen, no speaker encoder): the code predictor (one
@@ -3921,35 +4057,20 @@ inline std::string write_tiny_qwen3tts_mmproj_gguf(const std::string &prefix = "
     // asserts that the query's rows are a multiple of 16 bytes (b12946, #33172)
     constexpr int EMBD = 32, CP = 16, CP_HEAD = 8, CP_FF = 32, N_AC = 3, QD = 8, H0 = 16, C1 = 16, W2 = 16, W_HEAD = 4,
                   W_FF = 32, D0 = 32;
-    static std::atomic<int> counter{0};
-    static const unsigned run_id = std::random_device{}();
-    const std::string path = (jllama_test::test_temp_directory() /
-                              (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
-                                 .string();
-    std::mt19937 rng(53);
-    gguf_context *g = gguf_init_empty();
-    gguf_set_val_str(g, "general.architecture", "clip");
-    gguf_set_val_bool(g, "clip.has_gen_audio_encoder", true);
-    gguf_set_val_str(g, "clip.gen.audio.projector_type", "qwen3tts_gen");
-    gguf_set_val_u32(g, "clip.gen.audio.projection_dim", EMBD);
-    gguf_set_val_u32(g, "clip.gen.audio.embedding_length", CP);
-    gguf_set_val_u32(g, "clip.gen.audio.feed_forward_length", CP_FF);
-    gguf_set_val_u32(g, "clip.gen.audio.block_count", 1);
-    gguf_set_val_u32(g, "clip.gen.audio.attention.head_count", 2);
-    gguf_set_val_u32(g, "clip.gen.audio.attention.head_count_kv", 1);
-    gguf_set_val_f32(g, "clip.gen.audio.attention.layer_norm_epsilon", 1e-6f);
+    gguf_file f("clip", 53);
+    f.flag("clip.has_gen_audio_encoder", true);
+    f.str("clip.gen.audio.projector_type", "qwen3tts_gen");
+    f.u32("clip.gen.audio.projection_dim", EMBD);
+    f.u32("clip.gen.audio.embedding_length", CP);
+    f.u32("clip.gen.audio.feed_forward_length", CP_FF);
+    f.u32("clip.gen.audio.block_count", 1);
+    f.u32("clip.gen.audio.attention.head_count", 2);
+    f.u32("clip.gen.audio.attention.head_count_kv", 1);
+    f.f32("clip.gen.audio.attention.layer_norm_epsilon", 1e-6f);
 
-    ggml_init_params ip = {16u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
     // value < 0: noise of that magnitude (weights); otherwise every element is value (norms, biases)
-    auto add = [&](const std::string &name, std::vector<int64_t> ne, float value) {
-        ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(ne.size()), ne.data());
-        portable_normal dist(0.0f, value < 0 ? -value : 0.0f);
-        for (int64_t i = 0; i < ggml_nelements(t); ++i) {
-            ((float *)t->data)[i] = value < 0 ? dist(rng) : value;
-        }
-        ggml_set_name(t, name.c_str());
-        gguf_add_tensor(g, t);
+    const auto add = [&f](const std::string &name, std::vector<int64_t> ne, float value) {
+        return f.noise_or(name, std::move(ne), value);
     };
     const int K = TINY_QWEN3TTS_CODEBOOK;
     // the code predictor
@@ -4044,15 +4165,15 @@ inline std::string write_tiny_qwen3tts_mmproj_gguf(const std::string &prefix = "
     add(w + ".dac.post_conv.bias", {1}, 0.0f);
     if (speaker_encoder) {
         constexpr int MEL = 16, SC = 16, ATT = 8;
-        gguf_set_val_bool(g, "clip.has_audio_encoder", true);
-        gguf_set_val_str(g, "clip.audio.projector_type", "qwen3tts_spkenc");
-        gguf_set_val_u32(g, "clip.audio.projection_dim", EMBD);
-        gguf_set_val_u32(g, "clip.audio.num_mel_bins", MEL);
-        gguf_set_val_u32(g, "clip.audio.block_count", 3);
-        gguf_set_val_u32(g, "clip.audio.embedding_length", 3 * SC);
-        gguf_set_val_u32(g, "clip.audio.attention.head_count", 1);
-        gguf_set_val_u32(g, "clip.audio.feed_forward_length", 3 * SC);
-        gguf_set_val_f32(g, "clip.audio.attention.layer_norm_epsilon", 1e-5f);
+        f.flag("clip.has_audio_encoder", true);
+        f.str("clip.audio.projector_type", "qwen3tts_spkenc");
+        f.u32("clip.audio.projection_dim", EMBD);
+        f.u32("clip.audio.num_mel_bins", MEL);
+        f.u32("clip.audio.block_count", 3);
+        f.u32("clip.audio.embedding_length", 3 * SC);
+        f.u32("clip.audio.attention.head_count", 1);
+        f.u32("clip.audio.feed_forward_length", 3 * SC);
+        f.f32("clip.audio.attention.layer_norm_epsilon", 1e-5f);
         add("a.conv1d.0.weight", {5, MEL, SC}, -0.1f);
         add("a.conv1d.0.bias", {SC}, 0.0f);
         for (int b = 1; b <= 3; ++b) {
@@ -4118,10 +4239,7 @@ inline std::string write_tiny_qwen3tts_mmproj_gguf(const std::string &prefix = "
         add("a.gen.enc.quant.rest.in_proj.weight", {RD, RQ}, -0.3f);
         add("a.gen.enc.quant.rest.codebook.weight", {RQ, K, N_AC}, -1.0f);
     }
-    const bool ok = write_gguf_whole(g, path);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    return f.write(prefix);
 }
 
 // The pair of a random LFM3-Audio (llama.cpp's lfm3 / lfm3a_gen), in the layout of CI's real 2B pair,
@@ -4149,36 +4267,28 @@ inline std::string write_tiny_lfm3_gguf(const std::string &prefix = "jllama-lfm3
                                         bool chat_templates = false, bool d1_decision = false) {
     constexpr int EMBD = 32, N_HEAD = 2, HEAD = 16, FF = 64, L_CACHE = 3;
     const int n_layer = d1_decision ? 2 : 3;
-    static std::atomic<int> counter{0};
-    static const unsigned run_id = std::random_device{}();
-    const std::string path = (jllama_test::test_temp_directory() /
-                              (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
-                                 .string();
-    std::mt19937 rng(59);
-    gguf_context *g = gguf_init_empty();
-    const std::string a = "lfm3";
-    gguf_set_val_str(g, "general.architecture", a.c_str());
-    gguf_set_val_u32(g, (a + ".block_count").c_str(), static_cast<uint32_t>(n_layer));
-    gguf_set_val_u32(g, (a + ".context_length").c_str(), 4096);
-    gguf_set_val_u32(g, (a + ".embedding_length").c_str(), EMBD);
-    gguf_set_val_u32(g, (a + ".feed_forward_length").c_str(), FF);
-    gguf_set_val_u32(g, (a + ".attention.head_count").c_str(), N_HEAD);
+    gguf_file f("lfm3", 59);
+    f.u32(f.key("block_count"), static_cast<uint32_t>(n_layer));
+    f.u32(f.key("context_length"), 4096);
+    f.u32(f.key("embedding_length"), EMBD);
+    f.u32(f.key("feed_forward_length"), FF);
+    f.u32(f.key("attention.head_count"), N_HEAD);
     const int32_t kv3[3] = {0, 1, 1}; // 0: the short convolution
     const int32_t kv2[2] = {1, 1};
     const int32_t *kv = d1_decision ? kv2 : kv3;
-    gguf_set_arr_data(g, (a + ".attention.head_count_kv").c_str(), GGUF_TYPE_INT32, kv, n_layer);
+    gguf_set_arr_data(f.g, f.key("attention.head_count_kv").c_str(), GGUF_TYPE_INT32, kv, n_layer);
     const bool swa3[3] = {false, true, false};
     const bool swa2[2] = {true, false};
-    gguf_set_arr_data(g, (a + ".attention.sliding_window_pattern").c_str(), GGUF_TYPE_BOOL, d1_decision ? swa2 : swa3,
+    gguf_set_arr_data(f.g, f.key("attention.sliding_window_pattern").c_str(), GGUF_TYPE_BOOL, d1_decision ? swa2 : swa3,
                       n_layer);
-    gguf_set_val_u32(g, (a + ".attention.sliding_window").c_str(), 64);
-    gguf_set_val_f32(g, (a + ".rope.freq_base").c_str(), 1000000.0f);
-    gguf_set_val_f32(g, (a + ".rope.freq_base_swa").c_str(), 10000.0f);
-    gguf_set_val_f32(g, (a + ".attention.layer_norm_rms_epsilon").c_str(), 1e-5f);
-    gguf_set_val_u32(g, (a + ".attention.key_length").c_str(), HEAD);
-    gguf_set_val_u32(g, (a + ".attention.value_length").c_str(), HEAD);
-    gguf_set_val_u32(g, (a + ".rope.dimension_count").c_str(), HEAD);
-    gguf_set_val_u32(g, (a + ".shortconv.l_cache").c_str(), L_CACHE);
+    f.u32(f.key("attention.sliding_window"), 64);
+    f.f32(f.key("rope.freq_base"), 1000000.0f);
+    f.f32(f.key("rope.freq_base_swa"), 10000.0f);
+    f.f32(f.key("attention.layer_norm_rms_epsilon"), 1e-5f);
+    f.u32(f.key("attention.key_length"), HEAD);
+    f.u32(f.key("attention.value_length"), HEAD);
+    f.u32(f.key("rope.dimension_count"), HEAD);
+    f.u32(f.key("shortconv.l_cache"), L_CACHE);
 
     std::vector<std::string> tokens = byte_tokens();
     std::vector<int32_t> types(tokens.size(), 1);
@@ -4207,31 +4317,31 @@ inline std::string write_tiny_lfm3_gguf(const std::string &prefix = "jllama-lfm3
     for (const std::string &t : tokens) {
         token_ptrs.push_back(t.c_str());
     }
-    gguf_set_val_str(g, "tokenizer.ggml.model", "gpt2");
-    gguf_set_val_str(g, "tokenizer.ggml.pre", "lfm2");
-    gguf_set_arr_str(g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
-    gguf_set_arr_data(g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
-    gguf_set_arr_str(g, "tokenizer.ggml.merges", merges.data(), merges.size());
-    gguf_set_val_u32(g, "tokenizer.ggml.padding_token_id", static_cast<uint32_t>(first_control));
-    gguf_set_val_u32(g, "tokenizer.ggml.bos_token_id", static_cast<uint32_t>(first_control + 1));
-    gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", static_cast<uint32_t>(first_control + 4));
-    gguf_set_val_bool(g, "tokenizer.ggml.add_bos_token", false);
-    gguf_set_val_bool(g, "tokenizer.ggml.add_eos_token", false);
+    f.str("tokenizer.ggml.model", "gpt2");
+    f.str("tokenizer.ggml.pre", "lfm2");
+    gguf_set_arr_str(f.g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
+    gguf_set_arr_data(f.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
+    gguf_set_arr_str(f.g, "tokenizer.ggml.merges", merges.data(), merges.size());
+    f.u32("tokenizer.ggml.padding_token_id", static_cast<uint32_t>(first_control));
+    f.u32("tokenizer.ggml.bos_token_id", static_cast<uint32_t>(first_control + 1));
+    f.u32("tokenizer.ggml.eos_token_id", static_cast<uint32_t>(first_control + 4));
+    f.flag("tokenizer.ggml.add_bos_token", false);
+    f.flag("tokenizer.ggml.add_eos_token", false);
     if (d1_decision) {
-        gguf_set_val_bool(g, (a + ".attention.causal").c_str(), false);
-        gguf_set_val_str(g, (a + ".decision.type").c_str(), "lfm3-d1");
-        gguf_set_val_str(g, "tokenizer.chat_template.systemone",
-                         "<|startoftext|><|im_start|>user\n"
-                         "{% if state is not none %}{{ state }}\nQUESTION:\n{% endif %}"
-                         "{{ instructions }}\n"
-                         "{% for o in options %}{{ o.label }}: {{ o.key }}\n{% endfor %}"
-                         // a newline as an expression: Jinja drops the one the template ends with, and the
-                         // decision context finds the assistant header with its newline at load (b13376)
-                         "<|im_end|>\n<|im_start|>assistant{{ '\\n' }}");
+        f.flag(f.key("attention.causal"), false);
+        f.str(f.key("decision.type"), "lfm3-d1");
+        f.str("tokenizer.chat_template.systemone",
+              "<|startoftext|><|im_start|>user\n"
+              "{% if state is not none %}{{ state }}\nQUESTION:\n{% endif %}"
+              "{{ instructions }}\n"
+              "{% for o in options %}{{ o.label }}: {{ o.key }}\n{% endfor %}"
+              // a newline as an expression: Jinja drops the one the template ends with, and the
+              // decision context finds the assistant header with its newline at load (b13376)
+              "<|im_end|>\n<|im_start|>assistant{{ '\\n' }}");
     }
     if (tts_template) {
         gguf_set_val_str(
-            g, "tokenizer.chat_template.tts",
+            f.g, "tokenizer.chat_template.tts",
             "{%- set names = {'en': 'English', 'de': 'German'} -%}"
             "{%- set code = (language | lower) if language else 'en' -%}"
             "{%- set lang = names[code] if code in names else language -%}"
@@ -4242,59 +4352,137 @@ inline std::string write_tiny_lfm3_gguf(const std::string &prefix = "jllama-lfm3
             "{{- '<|im_start|>assistant\\n<|audio_start|>' -}}");
         if (!chat_templates) {
             const char *template_names[] = {"tts"};
-            gguf_set_arr_str(g, "tokenizer.chat_templates", template_names, 1);
+            gguf_set_arr_str(f.g, "tokenizer.chat_templates", template_names, 1);
         }
     }
     if (chat_templates) {
-        gguf_set_val_str(g, "tokenizer.chat_template",
-                         "{#- an LFM3 template: <additional_tools> -#}{{- bos_token -}}"
-                         "{%- for m in messages -%}"
-                         "{{- '<|im_start|>' + m['role'] + '\\n' + m['content'] + '<|im_end|>\\n' -}}"
-                         "{%- endfor -%}"
-                         "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n' -}}{%- endif -%}");
-        gguf_set_val_str(g, "tokenizer.chat_template.asr",
-                         "{{- bos_token -}}{{- '<|im_start|>system\\nPerform live ASR.<|im_end|>\\n' -}}"
-                         "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n' -}}{%- endif -%}");
+        f.str("tokenizer.chat_template",
+              "{#- an LFM3 template: <additional_tools> -#}{{- bos_token -}}"
+              "{%- for m in messages -%}"
+              "{{- '<|im_start|>' + m['role'] + '\\n' + m['content'] + '<|im_end|>\\n' -}}"
+              "{%- endfor -%}"
+              "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n' -}}{%- endif -%}");
+        f.str("tokenizer.chat_template.asr",
+              "{{- bos_token -}}{{- '<|im_start|>system\\nPerform live ASR.<|im_end|>\\n' -}}"
+              "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n' -}}{%- endif -%}");
         if (tts_template) {
             const char *template_names[] = {"tts", "asr"};
-            gguf_set_arr_str(g, "tokenizer.chat_templates", template_names, 2);
+            gguf_set_arr_str(f.g, "tokenizer.chat_templates", template_names, 2);
         } else {
             const char *template_names[] = {"asr"};
-            gguf_set_arr_str(g, "tokenizer.chat_templates", template_names, 1);
+            gguf_set_arr_str(f.g, "tokenizer.chat_templates", template_names, 1);
         }
     }
 
-    ggml_init_params ip = {16u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
-    add_random_tensor(g, ctx, rng, "token_embd.weight", {EMBD, n_vocab}, 0.1f);
-    add_random_tensor(g, ctx, rng, "output_norm.weight", {EMBD}, 1.0f);
-    add_random_tensor(g, ctx, rng, "rope_freqs.weight", {HEAD / 2}, 1.0f);
+    f.random("token_embd.weight", {EMBD, n_vocab}, 0.1f);
+    f.random("output_norm.weight", {EMBD}, 1.0f);
+    f.random("rope_freqs.weight", {HEAD / 2}, 1.0f);
     for (int il = 0; il < n_layer; ++il) {
         const std::string p = "blk." + std::to_string(il) + ".";
         for (const char *n : {"attn_norm", "ffn_norm", "post_attention_norm", "post_ffw_norm"}) {
-            add_random_tensor(g, ctx, rng, p + n + ".weight", {EMBD}, 1.0f);
+            f.random(p + n + ".weight", {EMBD}, 1.0f);
         }
-        add_random_tensor(g, ctx, rng, p + "ffn_gate.weight", {EMBD, FF}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "ffn_up.weight", {EMBD, FF}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "ffn_down.weight", {FF, EMBD}, 0.1f);
+        f.random(p + "ffn_gate.weight", {EMBD, FF}, 0.1f);
+        f.random(p + "ffn_up.weight", {EMBD, FF}, 0.1f);
+        f.random(p + "ffn_down.weight", {FF, EMBD}, 0.1f);
         if (kv[il] == 0) {
-            add_random_tensor(g, ctx, rng, p + "shortconv.conv.weight", {L_CACHE, EMBD}, 0.1f);
-            add_random_tensor(g, ctx, rng, p + "shortconv.in_proj.weight", {EMBD, 3 * EMBD}, 0.1f);
-            add_random_tensor(g, ctx, rng, p + "shortconv.out_proj.weight", {EMBD, EMBD}, 0.1f);
+            f.random(p + "shortconv.conv.weight", {L_CACHE, EMBD}, 0.1f);
+            f.random(p + "shortconv.in_proj.weight", {EMBD, 3 * EMBD}, 0.1f);
+            f.random(p + "shortconv.out_proj.weight", {EMBD, EMBD}, 0.1f);
         } else {
-            add_random_tensor(g, ctx, rng, p + "attn_q.weight", {EMBD, N_HEAD * HEAD}, 0.1f);
-            add_random_tensor(g, ctx, rng, p + "attn_k.weight", {EMBD, HEAD}, 0.1f);
-            add_random_tensor(g, ctx, rng, p + "attn_v.weight", {EMBD, HEAD}, 0.1f);
-            add_random_tensor(g, ctx, rng, p + "attn_output.weight", {N_HEAD * HEAD, EMBD}, 0.1f);
-            add_random_tensor(g, ctx, rng, p + "attn_q_norm.weight", {HEAD}, 1.0f);
-            add_random_tensor(g, ctx, rng, p + "attn_k_norm.weight", {HEAD}, 1.0f);
-            add_random_tensor(g, ctx, rng, p + "attn_gate.weight", {EMBD, N_HEAD}, 0.1f);
+            f.random(p + "attn_q.weight", {EMBD, N_HEAD * HEAD}, 0.1f);
+            f.random(p + "attn_k.weight", {EMBD, HEAD}, 0.1f);
+            f.random(p + "attn_v.weight", {EMBD, HEAD}, 0.1f);
+            f.random(p + "attn_output.weight", {N_HEAD * HEAD, EMBD}, 0.1f);
+            f.random(p + "attn_q_norm.weight", {HEAD}, 1.0f);
+            f.random(p + "attn_k_norm.weight", {HEAD}, 1.0f);
+            f.random(p + "attn_gate.weight", {EMBD, N_HEAD}, 0.1f);
         }
     }
-    const bool ok = write_gguf_whole(g, path);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    return f.write(prefix);
+}
+
+// An LFM2 model (arch lfm2): the short convolution and grouped-query attention with q/k norms in turn -- a
+// convolution, an attention and a convolution layer, the kinds the real models interleave --, each with a SwiGLU
+// feed-forward, the output norm under its historical name token_embd_norm and an output head of its own. With
+// dense_out, LFM2-ColBERT's dense module too (dense_2, weight and bias, to LFM2_EMBD_OUT values a row, declared by
+// lfm2.embedding_length_out): an embedding model whose outputs in embeddings mode are the projected rows (b13193,
+// #34407). The dense tensors come last in the file and draw from the generator after every other tensor, so the
+// model with them and the one without share every other weight.
+constexpr int LFM2_EMBD = 32, LFM2_HEAD = 16, LFM2_EMBD_OUT = 24;
+inline std::string write_tiny_lfm2_gguf(const std::string &prefix = "jllama-lfm2", bool dense_out = false) {
+    constexpr int N_HEAD = 2, FF = 64, L_CACHE = 3, N_LAYER = 3;
+    gguf_file f("lfm2", 61);
+    f.u32(f.key("block_count"), N_LAYER);
+    f.u32(f.key("context_length"), 4096);
+    f.u32(f.key("embedding_length"), LFM2_EMBD);
+    f.u32(f.key("feed_forward_length"), FF);
+    f.u32(f.key("attention.head_count"), N_HEAD);
+    const int32_t kv[N_LAYER] = {0, 1, 0}; // 0: the short convolution
+    gguf_set_arr_data(f.g, f.key("attention.head_count_kv").c_str(), GGUF_TYPE_INT32, kv, N_LAYER);
+    f.f32(f.key("rope.freq_base"), 1000000.0f);
+    f.f32(f.key("attention.layer_norm_rms_epsilon"), 1e-5f);
+    f.u32(f.key("shortconv.l_cache"), L_CACHE);
+    if (dense_out) {
+        f.u32(f.key("embedding_length_out"), LFM2_EMBD_OUT);
+    }
+
+    std::vector<std::string> tokens = byte_tokens();
+    std::vector<int32_t> types(tokens.size(), 1);
+    const int first_control = static_cast<int>(tokens.size());
+    for (const char *t : {"<|pad|>", "<|startoftext|>", "<|endoftext|>", "<|im_start|>", "<|im_end|>"}) {
+        tokens.push_back(t);
+        types.push_back(3);
+    }
+    const int n_vocab = static_cast<int>(tokens.size());
+    std::vector<const char *> token_ptrs;
+    for (const std::string &t : tokens) {
+        token_ptrs.push_back(t.c_str());
+    }
+    const char *merges[] = {"Ġ Ġ"};
+    f.str("tokenizer.ggml.model", "gpt2");
+    f.str("tokenizer.ggml.pre", "lfm2");
+    gguf_set_arr_str(f.g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
+    gguf_set_arr_data(f.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
+    gguf_set_arr_str(f.g, "tokenizer.ggml.merges", merges, 1);
+    f.u32("tokenizer.ggml.padding_token_id", static_cast<uint32_t>(first_control));
+    f.u32("tokenizer.ggml.bos_token_id", static_cast<uint32_t>(first_control + 1));
+    f.u32("tokenizer.ggml.eos_token_id", static_cast<uint32_t>(first_control + 4));
+    f.flag("tokenizer.ggml.add_bos_token", false);
+    f.flag("tokenizer.ggml.add_eos_token", false);
+
+    f.random("token_embd.weight", {LFM2_EMBD, n_vocab}, 0.1f);
+    f.random("token_embd_norm.weight", {LFM2_EMBD}, 1.0f);
+    confine_output_to_ascii(f.random("output.weight", {LFM2_EMBD, n_vocab}, 0.1f));
+    for (int il = 0; il < N_LAYER; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        f.random(p + "attn_norm.weight", {LFM2_EMBD}, 1.0f);
+        f.random(p + "ffn_norm.weight", {LFM2_EMBD}, 1.0f);
+        f.random(p + "ffn_gate.weight", {LFM2_EMBD, FF}, 0.1f);
+        f.random(p + "ffn_up.weight", {LFM2_EMBD, FF}, 0.1f);
+        f.random(p + "ffn_down.weight", {FF, LFM2_EMBD}, 0.1f);
+        if (kv[il] == 0) {
+            f.random(p + "shortconv.conv.weight", {L_CACHE, LFM2_EMBD}, 0.1f);
+            f.random(p + "shortconv.in_proj.weight", {LFM2_EMBD, 3 * LFM2_EMBD}, 0.1f);
+            f.random(p + "shortconv.out_proj.weight", {LFM2_EMBD, LFM2_EMBD}, 0.1f);
+        } else {
+            f.random(p + "attn_q.weight", {LFM2_EMBD, N_HEAD * LFM2_HEAD}, 0.1f);
+            f.random(p + "attn_k.weight", {LFM2_EMBD, LFM2_HEAD}, 0.1f);
+            f.random(p + "attn_v.weight", {LFM2_EMBD, LFM2_HEAD}, 0.1f);
+            f.random(p + "attn_output.weight", {N_HEAD * LFM2_HEAD, LFM2_EMBD}, 0.1f);
+            f.random(p + "attn_q_norm.weight", {LFM2_HEAD}, 1.0f);
+            f.random(p + "attn_k_norm.weight", {LFM2_HEAD}, 1.0f);
+        }
+    }
+    if (dense_out) {
+        f.random("dense_2.weight", {LFM2_EMBD, LFM2_EMBD_OUT}, 0.2f);
+        // a bias that is no constant: add_random_tensor writes ones into every 1-D tensor
+        ggml_tensor *bias = f.random("dense_2.bias", {LFM2_EMBD_OUT}, 1.0f);
+        for (int i = 0; i < LFM2_EMBD_OUT; ++i) {
+            static_cast<float *>(bias->data)[i] = 0.05f * static_cast<float>(i - LFM2_EMBD_OUT / 2);
+        }
+    }
+    return f.write(prefix);
 }
 
 // The mmproj of the backbone above (lfm3a_gen): the depthformer (one gated attention layer over the 12
@@ -4327,55 +4515,41 @@ inline std::string write_tiny_lfm3_mmproj_gguf(const std::string &prefix = "jlla
                                                bool audio_encoder = false, float audio_temp = 1.0f,
                                                bool vision_encoder = false, bool speech_generator = true) {
     constexpr int EMBD = 32, CP = 16, CP_HEAD = 8, N_CB = 12, V = 17, QO = 16, DEC = 512, D_HEAD = 8, DEC_FF = 32;
-    static std::atomic<int> counter{0};
-    static const unsigned run_id = std::random_device{}();
-    const std::string path = (jllama_test::test_temp_directory() /
-                              (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
-                                 .string();
-    std::mt19937 rng(61);
-    gguf_context *g = gguf_init_empty();
-    gguf_set_val_str(g, "general.architecture", "clip");
+    gguf_file f("clip", 61, 64u * 1024 * 1024);
+    // the raw handles, for the tensors this generator builds itself
+    gguf_context *g = f.g;
     if (speech_generator) {
-        gguf_set_val_bool(g, "clip.has_gen_audio_encoder", true);
-        gguf_set_val_str(g, "clip.gen.audio.projector_type", "lfm3a_gen");
-        gguf_set_val_u32(g, "clip.gen.audio.projection_dim", EMBD);
-        gguf_set_val_u32(g, "clip.gen.audio.embedding_length", CP);
-        gguf_set_val_u32(g, "clip.gen.audio.feed_forward_length", 32);
-        gguf_set_val_u32(g, "clip.gen.audio.block_count", 1);
-        gguf_set_val_u32(g, "clip.gen.audio.attention.head_count", 2);
-        gguf_set_val_u32(g, "clip.gen.audio.attention.head_count_kv", 1);
-        gguf_set_val_f32(g, "clip.gen.audio.attention.layer_norm_epsilon", 1e-5f);
-        gguf_set_val_f32(g, "clip.gen.audio.sampling.temp", audio_temp);
+        f.flag("clip.has_gen_audio_encoder", true);
+        f.str("clip.gen.audio.projector_type", "lfm3a_gen");
+        f.u32("clip.gen.audio.projection_dim", EMBD);
+        f.u32("clip.gen.audio.embedding_length", CP);
+        f.u32("clip.gen.audio.feed_forward_length", 32);
+        f.u32("clip.gen.audio.block_count", 1);
+        f.u32("clip.gen.audio.attention.head_count", 2);
+        f.u32("clip.gen.audio.attention.head_count_kv", 1);
+        f.f32("clip.gen.audio.attention.layer_norm_epsilon", 1e-5f);
+        f.f32("clip.gen.audio.sampling.temp", audio_temp);
         gguf_set_val_i32(g, "clip.gen.audio.sampling.top_k", 128);
-        gguf_set_val_f32(g, "clip.gen.audio.sampling.penalty_repeat", 1.1f);
+        f.f32("clip.gen.audio.sampling.penalty_repeat", 1.1f);
         gguf_set_val_i32(g, "clip.gen.audio.sampling.penalty_last_n", 4096);
     }
     if (audio_encoder) {
-        gguf_set_val_bool(g, "clip.has_audio_encoder", true);
-        gguf_set_val_str(g, "clip.audio.projector_type", "lfm3a");
-        gguf_set_val_u32(g, "clip.audio.projection_dim", EMBD);
-        gguf_set_val_u32(g, "clip.audio.embedding_length", LFM3A_EMBD);
-        gguf_set_val_u32(g, "clip.audio.feed_forward_length", 32);
-        gguf_set_val_u32(g, "clip.audio.block_count", 2);
-        gguf_set_val_u32(g, "clip.audio.attention.head_count", 2);
-        gguf_set_val_u32(g, "clip.audio.attention.head_count_kv", 1);
-        gguf_set_val_f32(g, "clip.audio.attention.layer_norm_epsilon", 1e-5f);
-        gguf_set_val_u32(g, "clip.audio.num_mel_bins", LFM3A_MEL);
-        gguf_set_val_u32(g, "clip.audio.window_size", LFM3A_WINDOW);
+        f.flag("clip.has_audio_encoder", true);
+        f.str("clip.audio.projector_type", "lfm3a");
+        f.u32("clip.audio.projection_dim", EMBD);
+        f.u32("clip.audio.embedding_length", LFM3A_EMBD);
+        f.u32("clip.audio.feed_forward_length", 32);
+        f.u32("clip.audio.block_count", 2);
+        f.u32("clip.audio.attention.head_count", 2);
+        f.u32("clip.audio.attention.head_count_kv", 1);
+        f.f32("clip.audio.attention.layer_norm_epsilon", 1e-5f);
+        f.u32("clip.audio.num_mel_bins", LFM3A_MEL);
+        f.u32("clip.audio.window_size", LFM3A_WINDOW);
     }
 
-    ggml_init_params ip = {64u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
     // value < 0: noise of that magnitude (weights); otherwise every element is value (norms, biases)
-    auto add = [&](const std::string &name, std::vector<int64_t> ne, float value) {
-        ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(ne.size()), ne.data());
-        portable_normal dist(0.0f, value < 0 ? -value : 0.0f);
-        for (int64_t i = 0; i < ggml_nelements(t); ++i) {
-            ((float *)t->data)[i] = value < 0 ? dist(rng) : value;
-        }
-        ggml_set_name(t, name.c_str());
-        gguf_add_tensor(g, t);
-        return t;
+    const auto add = [&f](const std::string &name, std::vector<int64_t> ne, float value) {
+        return f.noise_or(name, std::move(ne), value);
     };
     if (speech_generator) {
         // the depthformer; its head is tied to the code embedding
@@ -4494,25 +4668,25 @@ inline std::string write_tiny_lfm3_mmproj_gguf(const std::string &prefix = "jlla
     }
     if (vision_encoder) {
         constexpr int V_EMBD = 16, V_HEAD = 2, V_HEAD_KV = 1, V_D_HEAD = V_EMBD / V_HEAD, V_FF = 32, HIDDEN = 32;
-        gguf_set_val_bool(g, "clip.has_vision_encoder", true);
-        gguf_set_val_str(g, "clip.vision.projector_type", "lfm3vl");
-        gguf_set_val_bool(g, "clip.use_silu", true);
-        gguf_set_val_u32(g, "clip.vision.image_size", 32);
-        gguf_set_val_u32(g, "clip.vision.patch_size", LFM3VL_PATCH);
-        gguf_set_val_u32(g, "clip.vision.embedding_length", V_EMBD);
-        gguf_set_val_u32(g, "clip.vision.feed_forward_length", V_FF);
-        gguf_set_val_u32(g, "clip.vision.block_count", 2);
-        gguf_set_val_u32(g, "clip.vision.projection_dim", EMBD);
-        gguf_set_val_u32(g, "clip.vision.attention.head_count", V_HEAD);
-        gguf_set_val_u32(g, "clip.vision.attention.head_count_kv", V_HEAD_KV);
-        gguf_set_val_f32(g, "clip.vision.attention.layer_norm_epsilon", 1e-6f);
-        gguf_set_val_str(g, "clip.vision.image_resize_algo", "bilinear");
-        gguf_set_val_u32(g, "clip.vision.spatial_merge_size", 2);
-        gguf_set_val_u32(g, "clip.vision.image_min_pixels", LFM3VL_MIN_PIXELS);
-        gguf_set_val_u32(g, "clip.vision.image_max_pixels", LFM3VL_MAX_PIXELS);
+        f.flag("clip.has_vision_encoder", true);
+        f.str("clip.vision.projector_type", "lfm3vl");
+        f.flag("clip.use_silu", true);
+        f.u32("clip.vision.image_size", 32);
+        f.u32("clip.vision.patch_size", LFM3VL_PATCH);
+        f.u32("clip.vision.embedding_length", V_EMBD);
+        f.u32("clip.vision.feed_forward_length", V_FF);
+        f.u32("clip.vision.block_count", 2);
+        f.u32("clip.vision.projection_dim", EMBD);
+        f.u32("clip.vision.attention.head_count", V_HEAD);
+        f.u32("clip.vision.attention.head_count_kv", V_HEAD_KV);
+        f.f32("clip.vision.attention.layer_norm_epsilon", 1e-6f);
+        f.str("clip.vision.image_resize_algo", "bilinear");
+        f.u32("clip.vision.spatial_merge_size", 2);
+        f.u32("clip.vision.image_min_pixels", LFM3VL_MIN_PIXELS);
+        f.u32("clip.vision.image_max_pixels", LFM3VL_MAX_PIXELS);
         const float mean_std[] = {0.5f, 0.5f, 0.5f};
-        gguf_set_arr_data(g, "clip.vision.image_mean", GGUF_TYPE_FLOAT32, mean_std, 3);
-        gguf_set_arr_data(g, "clip.vision.image_std", GGUF_TYPE_FLOAT32, mean_std, 3);
+        gguf_set_arr_data(f.g, "clip.vision.image_mean", GGUF_TYPE_FLOAT32, mean_std, 3);
+        gguf_set_arr_data(f.g, "clip.vision.image_std", GGUF_TYPE_FLOAT32, mean_std, 3);
         add("v.patch_embd.weight", {LFM3VL_PATCH, LFM3VL_PATCH, 3, V_EMBD}, -0.1f);
         add("v.patch_embd.weight.1", {LFM3VL_PATCH, LFM3VL_PATCH, 3, V_EMBD}, -0.1f);
         add("v.embedding_norm.weight", {V_EMBD}, 1.0f);
@@ -4543,10 +4717,7 @@ inline std::string write_tiny_lfm3_mmproj_gguf(const std::string &prefix = "jlla
         add("mm.2.weight", {HIDDEN, EMBD}, -0.2f);
         add("mm.2.bias", {EMBD}, 0.0f);
     }
-    const bool ok = write_gguf_whole(g, path);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    return f.write(prefix);
 }
 
 // tiny-voca's 76 symbols, in the order of the real vocabulary: four specials, <unk>, punctuation, the IPA
@@ -4674,25 +4845,21 @@ inline void tiny_voca_stack(gguf_context *g, ggml_context *ctx, std::mt19937 &rn
 inline std::string write_tiny_voca_gguf(const std::string &prefix = "jllama-tiny-voca",
                                         const std::string &tts_template = "") {
     constexpr int EMBD = 16, N_HEAD = 2, FF = 32, N_LAYER = 2;
-    static std::atomic<int> counter{0};
-    static const unsigned run_id = std::random_device{}();
-    const std::string path = (jllama_test::test_temp_directory() /
-                              (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
-                                 .string();
-    std::mt19937 rng(71);
-    gguf_context *g = gguf_init_empty();
-    const std::string a = "tiny-voca";
-    gguf_set_val_str(g, "general.architecture", a.c_str());
-    gguf_set_val_u32(g, (a + ".block_count").c_str(), N_LAYER);
-    gguf_set_val_u32(g, (a + ".context_length").c_str(), 512);
-    gguf_set_val_u32(g, (a + ".embedding_length").c_str(), EMBD);
-    gguf_set_val_u32(g, (a + ".feed_forward_length").c_str(), FF);
-    gguf_set_val_u32(g, (a + ".attention.head_count").c_str(), N_HEAD);
-    gguf_set_val_u32(g, (a + ".attention.head_count_kv").c_str(), N_HEAD);
-    gguf_set_val_f32(g, (a + ".rope.freq_base").c_str(), 10000.0f);
-    gguf_set_val_f32(g, (a + ".attention.layer_norm_epsilon").c_str(), 1e-5f);
-    gguf_set_val_bool(g, (a + ".attention.causal").c_str(), false);
-    gguf_set_val_u32(g, (a + ".pooling_type").c_str(), 0);
+    gguf_file f("tiny-voca", 71);
+    // the raw handles, for the tensors this generator builds itself
+    gguf_context *g = f.g;
+    ggml_context *ctx = f.ctx;
+    std::mt19937 &rng = f.rng;
+    f.u32(f.key("block_count"), N_LAYER);
+    f.u32(f.key("context_length"), 512);
+    f.u32(f.key("embedding_length"), EMBD);
+    f.u32(f.key("feed_forward_length"), FF);
+    f.u32(f.key("attention.head_count"), N_HEAD);
+    f.u32(f.key("attention.head_count_kv"), N_HEAD);
+    f.f32(f.key("rope.freq_base"), 10000.0f);
+    f.f32(f.key("attention.layer_norm_epsilon"), 1e-5f);
+    f.flag(f.key("attention.causal"), false);
+    f.u32(f.key("pooling_type"), 0);
 
     const std::vector<std::string> tokens = tiny_voca_tokens();
     std::vector<const char *> token_ptrs;
@@ -4702,31 +4869,26 @@ inline std::string write_tiny_voca_gguf(const std::string &prefix = "jllama-tiny
         types.push_back(i < 4 ? 3 : 1); // the four specials are control tokens, <unk> a normal one, as in the real file
     }
     const std::vector<float> scores(tokens.size(), 0.0f);
-    gguf_set_val_str(g, "tokenizer.ggml.model", "llama");
-    gguf_set_val_str(g, "tokenizer.ggml.pre", "default");
-    gguf_set_arr_str(g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
-    gguf_set_arr_data(g, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
-    gguf_set_arr_data(g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
-    gguf_set_val_u32(g, "tokenizer.ggml.bos_token_id", 1);
-    gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", 2);
-    gguf_set_val_u32(g, "tokenizer.ggml.padding_token_id", 0);
-    gguf_set_val_u32(g, "tokenizer.ggml.unknown_token_id", 4);
-    gguf_set_val_bool(g, "tokenizer.ggml.add_bos_token", false);
-    gguf_set_val_bool(g, "tokenizer.ggml.add_eos_token", false);
+    f.str("tokenizer.ggml.model", "llama");
+    f.str("tokenizer.ggml.pre", "default");
+    gguf_set_arr_str(f.g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
+    gguf_set_arr_data(f.g, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
+    gguf_set_arr_data(f.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
+    f.u32("tokenizer.ggml.bos_token_id", 1);
+    f.u32("tokenizer.ggml.eos_token_id", 2);
+    f.u32("tokenizer.ggml.padding_token_id", 0);
+    f.u32("tokenizer.ggml.unknown_token_id", 4);
+    f.flag("tokenizer.ggml.add_bos_token", false);
+    f.flag("tokenizer.ggml.add_eos_token", false);
     if (!tts_template.empty()) {
-        gguf_set_val_str(g, "tokenizer.chat_template.tts", tts_template.c_str());
+        f.str("tokenizer.chat_template.tts", tts_template.c_str());
         const char *template_names[] = {"tts"};
-        gguf_set_arr_str(g, "tokenizer.chat_templates", template_names, 1);
+        gguf_set_arr_str(f.g, "tokenizer.chat_templates", template_names, 1);
     }
 
-    ggml_init_params ip = {16u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
-    add_random_tensor(g, ctx, rng, "token_embd.weight", {EMBD, static_cast<int64_t>(tokens.size())}, 0.1f);
+    f.random("token_embd.weight", {EMBD, static_cast<int64_t>(tokens.size())}, 0.1f);
     tiny_voca_stack(g, ctx, rng, "", N_LAYER, EMBD, FF);
-    const bool ok = write_gguf_whole(g, path);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    return f.write(prefix);
 }
 
 // The mmproj of the backbone above (tiny_voca): the duration predictor (two convolutions of 3 with
@@ -4745,36 +4907,24 @@ inline std::string write_tiny_voca_gguf(const std::string &prefix = "jllama-tiny
 inline std::string write_tiny_voca_mmproj_gguf(const std::string &prefix = "jllama-tiny-voca-mmproj", int frames = 3,
                                                float presence = 1.0f, int g2p_symbol = 0) {
     constexpr int EMBD = 16, N_HEAD = 2, FF = 32, DUR = 8, G2P_W = 4, G2P_H = 4;
-    static std::atomic<int> counter{0};
-    static const unsigned run_id = std::random_device{}();
-    const std::string path = (jllama_test::test_temp_directory() /
-                              (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
-                                 .string();
-    std::mt19937 rng(73);
-    gguf_context *g = gguf_init_empty();
-    gguf_set_val_str(g, "general.architecture", "clip");
-    gguf_set_val_bool(g, "clip.has_gen_audio_encoder", true);
-    gguf_set_val_str(g, "clip.gen.audio.projector_type", "tiny_voca");
-    gguf_set_val_u32(g, "clip.gen.audio.projection_dim", EMBD);
-    gguf_set_val_u32(g, "clip.gen.audio.embedding_length", EMBD);
-    gguf_set_val_u32(g, "clip.gen.audio.feed_forward_length", FF);
-    gguf_set_val_u32(g, "clip.gen.audio.block_count", 5);
-    gguf_set_val_u32(g, "clip.gen.audio.attention.head_count", N_HEAD);
-    gguf_set_val_f32(g, "clip.gen.audio.attention.layer_norm_epsilon", 1e-5f);
-    gguf_set_val_str(g, "clip.gen.audio.default_voice", "M2");
+    gguf_file f("clip", 73);
+    // the raw handles, for the tensors this generator builds itself
+    gguf_context *g = f.g;
+    ggml_context *ctx = f.ctx;
+    std::mt19937 &rng = f.rng;
+    f.flag("clip.has_gen_audio_encoder", true);
+    f.str("clip.gen.audio.projector_type", "tiny_voca");
+    f.u32("clip.gen.audio.projection_dim", EMBD);
+    f.u32("clip.gen.audio.embedding_length", EMBD);
+    f.u32("clip.gen.audio.feed_forward_length", FF);
+    f.u32("clip.gen.audio.block_count", 5);
+    f.u32("clip.gen.audio.attention.head_count", N_HEAD);
+    f.f32("clip.gen.audio.attention.layer_norm_epsilon", 1e-5f);
+    f.str("clip.gen.audio.default_voice", "M2");
 
-    ggml_init_params ip = {16u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
     // value < 0: noise of that magnitude; otherwise every element is value
-    auto add = [&](const std::string &name, std::vector<int64_t> ne, float value) {
-        ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(ne.size()), ne.data());
-        portable_normal dist(0.0f, value < 0 ? -value : 0.0f);
-        for (int64_t i = 0; i < ggml_nelements(t); ++i) {
-            ((float *)t->data)[i] = value < 0 ? dist(rng) : value;
-        }
-        ggml_set_name(t, name.c_str());
-        gguf_add_tensor(g, t);
-        return t;
+    const auto add = [&f](const std::string &name, std::vector<int64_t> ne, float value) {
+        return f.noise_or(name, std::move(ne), value);
     };
     const std::vector<std::string> tokens = tiny_voca_tokens();
     const int64_t n_vocab = static_cast<int64_t>(tokens.size());
@@ -4824,10 +4974,7 @@ inline std::string write_tiny_voca_mmproj_gguf(const std::string &prefix = "jlla
     add("a.gen.voc.harmonic.bias", {98}, 0.0f);
     add("a.gen.voc.noise.weight", {EMBD, 36}, -0.1f);
     add("a.gen.voc.noise.bias", {36}, 0.0f);
-    const bool ok = write_gguf_whole(g, path);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    return f.write(prefix);
 }
 
 // The pair of a random VoxCPM2 (openbmb, llama.cpp's minicpm + voxcpm2_gen / voxcpm2_spkenc, b12531,
@@ -4843,26 +4990,18 @@ inline std::string write_tiny_voca_mmproj_gguf(const std::string &prefix = "jlla
 // of n characters without spaces is n + 1 tokens (the space prefix, then one piece per character).
 inline std::string write_tiny_voxcpm2_gguf(const std::string &prefix = "jllama-voxcpm2") {
     constexpr int EMBD = 32, N_HEAD = 2, FF = 64, N_LAYER = 2;
-    static std::atomic<int> counter{0};
-    static const unsigned run_id = std::random_device{}();
-    const std::string path = (jllama_test::test_temp_directory() /
-                              (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
-                                 .string();
-    std::mt19937 rng(79);
-    gguf_context *g = gguf_init_empty();
-    const std::string a = "minicpm";
-    gguf_set_val_str(g, "general.architecture", a.c_str());
-    gguf_set_val_u32(g, (a + ".block_count").c_str(), N_LAYER);
-    gguf_set_val_u32(g, (a + ".context_length").c_str(), 8192);
-    gguf_set_val_u32(g, (a + ".embedding_length").c_str(), EMBD);
-    gguf_set_val_u32(g, (a + ".feed_forward_length").c_str(), FF);
-    gguf_set_val_u32(g, (a + ".attention.head_count").c_str(), N_HEAD);
-    gguf_set_val_u32(g, (a + ".attention.head_count_kv").c_str(), N_HEAD);
-    gguf_set_val_f32(g, (a + ".rope.freq_base").c_str(), 10000.0f);
-    gguf_set_val_f32(g, (a + ".attention.layer_norm_rms_epsilon").c_str(), 1e-5f);
-    gguf_set_val_f32(g, (a + ".embedding_scale").c_str(), 1.0f);
-    gguf_set_val_f32(g, (a + ".residual_scale").c_str(), 1.0f);
-    gguf_set_val_f32(g, (a + ".logit_scale").c_str(), 1.0f);
+    gguf_file f("minicpm", 79);
+    f.u32(f.key("block_count"), N_LAYER);
+    f.u32(f.key("context_length"), 8192);
+    f.u32(f.key("embedding_length"), EMBD);
+    f.u32(f.key("feed_forward_length"), FF);
+    f.u32(f.key("attention.head_count"), N_HEAD);
+    f.u32(f.key("attention.head_count_kv"), N_HEAD);
+    f.f32(f.key("rope.freq_base"), 10000.0f);
+    f.f32(f.key("attention.layer_norm_rms_epsilon"), 1e-5f);
+    f.f32(f.key("embedding_scale"), 1.0f);
+    f.f32(f.key("residual_scale"), 1.0f);
+    f.f32(f.key("logit_scale"), 1.0f);
 
     std::vector<std::string> tokens;
     std::vector<int32_t> types; // 1 normal, 2 unknown, 3 control, 6 byte
@@ -4895,34 +5034,29 @@ inline std::string write_tiny_voxcpm2_gguf(const std::string &prefix = "jllama-v
     for (const std::string &t : tokens) {
         token_ptrs.push_back(t.c_str());
     }
-    gguf_set_val_str(g, "tokenizer.ggml.model", "llama");
-    gguf_set_val_str(g, "tokenizer.ggml.pre", "default");
-    gguf_set_arr_str(g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
-    gguf_set_arr_data(g, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
-    gguf_set_arr_data(g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
-    gguf_set_val_u32(g, "tokenizer.ggml.unknown_token_id", 0);
-    gguf_set_val_u32(g, "tokenizer.ggml.bos_token_id", 1);
-    gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", 2);
+    f.str("tokenizer.ggml.model", "llama");
+    f.str("tokenizer.ggml.pre", "default");
+    gguf_set_arr_str(f.g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
+    gguf_set_arr_data(f.g, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
+    gguf_set_arr_data(f.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
+    f.u32("tokenizer.ggml.unknown_token_id", 0);
+    f.u32("tokenizer.ggml.bos_token_id", 1);
+    f.u32("tokenizer.ggml.eos_token_id", 2);
 
-    ggml_init_params ip = {16u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
-    add_random_tensor(g, ctx, rng, "token_embd.weight", {EMBD, n_vocab}, 0.1f);
-    add_random_tensor(g, ctx, rng, "output_norm.weight", {EMBD}, 1.0f);
+    f.random("token_embd.weight", {EMBD, n_vocab}, 0.1f);
+    f.random("output_norm.weight", {EMBD}, 1.0f);
     for (int il = 0; il < N_LAYER; ++il) {
         const std::string p = "blk." + std::to_string(il) + ".";
-        add_random_tensor(g, ctx, rng, p + "attn_norm.weight", {EMBD}, 1.0f);
+        f.random(p + "attn_norm.weight", {EMBD}, 1.0f);
         for (const char *m : {"attn_q", "attn_k", "attn_v", "attn_output"}) {
-            add_random_tensor(g, ctx, rng, p + m + ".weight", {EMBD, EMBD}, 0.1f);
+            f.random(p + m + ".weight", {EMBD, EMBD}, 0.1f);
         }
-        add_random_tensor(g, ctx, rng, p + "ffn_norm.weight", {EMBD}, 1.0f);
-        add_random_tensor(g, ctx, rng, p + "ffn_gate.weight", {EMBD, FF}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "ffn_up.weight", {EMBD, FF}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "ffn_down.weight", {FF, EMBD}, 0.1f);
+        f.random(p + "ffn_norm.weight", {EMBD}, 1.0f);
+        f.random(p + "ffn_gate.weight", {EMBD, FF}, 0.1f);
+        f.random(p + "ffn_up.weight", {EMBD, FF}, 0.1f);
+        f.random(p + "ffn_down.weight", {FF, EMBD}, 0.1f);
     }
-    const bool ok = write_gguf_whole(g, path);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    return f.write(prefix);
 }
 
 // The mmproj of the backbone above (voxcpm2_gen), what llama.cpp fixes kept and every free width
@@ -4950,36 +5084,20 @@ inline std::string write_tiny_voxcpm2_gguf(const std::string &prefix = "jllama-v
 inline std::string write_tiny_voxcpm2_mmproj_gguf(const std::string &prefix = "jllama-voxcpm2-mmproj",
                                                   float eos_bias = -100.0f, bool speaker_encoder = false) {
     constexpr int TEXT = 32, E = 32, FF = 64, HEAD = 128, LATENT = 64, FSQ = 8, STOP = 8, RES_FF = 64, D0 = 32;
-    static std::atomic<int> counter{0};
-    static const unsigned run_id = std::random_device{}();
-    const std::string path = (jllama_test::test_temp_directory() /
-                              (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
-                                 .string();
-    std::mt19937 rng(83);
-    gguf_context *g = gguf_init_empty();
-    gguf_set_val_str(g, "general.architecture", "clip");
-    gguf_set_val_bool(g, "clip.has_gen_audio_encoder", true);
-    gguf_set_val_str(g, "clip.gen.audio.projector_type", "voxcpm2_gen");
-    gguf_set_val_u32(g, "clip.gen.audio.projection_dim", TEXT);
-    gguf_set_val_u32(g, "clip.gen.audio.embedding_length", E);
-    gguf_set_val_u32(g, "clip.gen.audio.feed_forward_length", FF);
-    gguf_set_val_u32(g, "clip.gen.audio.block_count", 1);
-    gguf_set_val_u32(g, "clip.gen.audio.attention.head_count", 1);
-    gguf_set_val_u32(g, "clip.gen.audio.attention.head_count_kv", 1);
-    gguf_set_val_f32(g, "clip.gen.audio.attention.layer_norm_epsilon", 1e-5f);
+    gguf_file f("clip", 83);
+    f.flag("clip.has_gen_audio_encoder", true);
+    f.str("clip.gen.audio.projector_type", "voxcpm2_gen");
+    f.u32("clip.gen.audio.projection_dim", TEXT);
+    f.u32("clip.gen.audio.embedding_length", E);
+    f.u32("clip.gen.audio.feed_forward_length", FF);
+    f.u32("clip.gen.audio.block_count", 1);
+    f.u32("clip.gen.audio.attention.head_count", 1);
+    f.u32("clip.gen.audio.attention.head_count_kv", 1);
+    f.f32("clip.gen.audio.attention.layer_norm_epsilon", 1e-5f);
 
-    ggml_init_params ip = {16u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
     // value < 0: noise of that magnitude (weights); otherwise every element is value (norms, biases)
-    auto add = [&](const std::string &name, std::vector<int64_t> ne, float value) {
-        ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(ne.size()), ne.data());
-        portable_normal dist(0.0f, value < 0 ? -value : 0.0f);
-        for (int64_t i = 0; i < ggml_nelements(t); ++i) {
-            ((float *)t->data)[i] = value < 0 ? dist(rng) : value;
-        }
-        ggml_set_name(t, name.c_str());
-        gguf_add_tensor(g, t);
-        return t;
+    const auto add = [&f](const std::string &name, std::vector<int64_t> ne, float value) {
+        return f.noise_or(name, std::move(ne), value);
     };
     // LocDiT (the generic a.gen.code.* layers) and LocEnc: bidirectional MiniCPM layers, RMS norms
     const auto layer = [&](const std::string &q) {
@@ -5086,15 +5204,15 @@ inline std::string write_tiny_voxcpm2_mmproj_gguf(const std::string &prefix = "j
 
     if (speaker_encoder) {
         constexpr int C0 = 2;
-        gguf_set_val_bool(g, "clip.has_audio_encoder", true);
-        gguf_set_val_str(g, "clip.audio.projector_type", "voxcpm2_spkenc");
-        gguf_set_val_u32(g, "clip.audio.projection_dim", TEXT);
-        gguf_set_val_u32(g, "clip.audio.num_mel_bins", 1);
-        gguf_set_val_u32(g, "clip.audio.block_count", 0);
-        gguf_set_val_u32(g, "clip.audio.embedding_length", 16 * C0);
-        gguf_set_val_u32(g, "clip.audio.feed_forward_length", 16 * C0);
-        gguf_set_val_u32(g, "clip.audio.attention.head_count", 1);
-        gguf_set_val_f32(g, "clip.audio.attention.layer_norm_epsilon", 1e-5f);
+        f.flag("clip.has_audio_encoder", true);
+        f.str("clip.audio.projector_type", "voxcpm2_spkenc");
+        f.u32("clip.audio.projection_dim", TEXT);
+        f.u32("clip.audio.num_mel_bins", 1);
+        f.u32("clip.audio.block_count", 0);
+        f.u32("clip.audio.embedding_length", 16 * C0);
+        f.u32("clip.audio.feed_forward_length", 16 * C0);
+        f.u32("clip.audio.attention.head_count", 1);
+        f.f32("clip.audio.attention.layer_norm_epsilon", 1e-5f);
         const std::string e = "a.vae.enc";
         add(e + ".conv_in.weight", {7, 1, C0}, -0.5f);
         add(e + ".conv_in.bias", {C0}, 0.0f);
@@ -5111,10 +5229,7 @@ inline std::string write_tiny_voxcpm2_mmproj_gguf(const std::string &prefix = "j
         add(e + ".fc_mu.weight", {3, ce, LATENT}, -0.3f);
         add(e + ".fc_mu.bias", {LATENT}, 0.0f);
     }
-    const bool ok = write_gguf_whole(g, path);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    return f.write(prefix);
 }
 
 // A 2x2 red PNG, base64: an image stb_image decodes, small enough to inline, for the projector above.
@@ -5139,11 +5254,7 @@ inline std::string with_tensors_rewritten(const std::string &src, const std::str
         rewrite(name, t);
         gguf_add_tensor(out, t);
     }
-    static std::atomic<int> counter{0};
-    const std::string path =
-        (jllama_test::test_temp_directory() /
-         (prefix + "-" + std::to_string(std::random_device{}()) + "-" + std::to_string(counter++) + ".gguf"))
-            .string();
+    const std::string path = unique_gguf_path(prefix);
     const bool ok = gguf_write_to_file(out, path.c_str(), false);
     gguf_free(out);
     gguf_free(in);
@@ -5302,40 +5413,24 @@ template <typename Add> inline void add_tiny_fish_dac(Add &add) {
 // decoder's -- one backbone row and ten codes per 2048 samples of the clip.
 inline std::string write_tiny_fish_mmproj_gguf(const std::string &prefix, bool drama3, bool codec_encoder = false) {
     constexpr int B = N_EMBD, FF = 64;
-    static std::atomic<int> counter{0};
-    static const unsigned run_id = std::random_device{}();
-    const std::string path = (jllama_test::test_temp_directory() /
-                              (prefix + "-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
-                                 .string();
-    std::mt19937 rng(drama3 ? 73 : 79);
-    gguf_context *g = gguf_init_empty();
     const int n_shared = 1;
     const int n_layer = drama3 ? n_shared + TINY_FISH_CODEBOOKS - 1 : 2;
     const int n_head = drama3 ? 1 : 2;
     const int head = drama3 ? 64 : 8;
-    gguf_set_val_str(g, "general.architecture", "clip");
-    gguf_set_val_bool(g, "clip.has_gen_audio_encoder", true);
-    gguf_set_val_str(g, "clip.gen.audio.projector_type", drama3 ? "drama3_gen" : "fish_s2_gen");
-    gguf_set_val_u32(g, "clip.gen.audio.projection_dim", B);
-    gguf_set_val_u32(g, "clip.gen.audio.embedding_length", B);
-    gguf_set_val_u32(g, "clip.gen.audio.feed_forward_length", FF);
-    gguf_set_val_u32(g, "clip.gen.audio.block_count", n_layer);
-    gguf_set_val_u32(g, "clip.gen.audio.attention.head_count", n_head);
-    gguf_set_val_u32(g, "clip.gen.audio.attention.head_count_kv", 1);
-    gguf_set_val_f32(g, "clip.gen.audio.attention.layer_norm_epsilon", 1e-6f);
+    gguf_file f("clip", drama3 ? 73 : 79, 64u * 1024 * 1024);
+    f.flag("clip.has_gen_audio_encoder", true);
+    f.str("clip.gen.audio.projector_type", drama3 ? "drama3_gen" : "fish_s2_gen");
+    f.u32("clip.gen.audio.projection_dim", B);
+    f.u32("clip.gen.audio.embedding_length", B);
+    f.u32("clip.gen.audio.feed_forward_length", FF);
+    f.u32("clip.gen.audio.block_count", n_layer);
+    f.u32("clip.gen.audio.attention.head_count", n_head);
+    f.u32("clip.gen.audio.attention.head_count_kv", 1);
+    f.f32("clip.gen.audio.attention.layer_norm_epsilon", 1e-6f);
 
-    ggml_init_params ip = {64u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
     // value < 0: noise of that magnitude (weights); otherwise every element is value (norms, biases)
-    auto add = [&](const std::string &name, std::vector<int64_t> ne, float value) {
-        ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(ne.size()), ne.data());
-        portable_normal dist(0.0f, value < 0 ? -value : 0.0f);
-        for (int64_t i = 0; i < ggml_nelements(t); ++i) {
-            ((float *)t->data)[i] = value < 0 ? dist(rng) : value;
-        }
-        ggml_set_name(t, name.c_str());
-        gguf_add_tensor(g, t);
-        return t;
+    const auto add = [&f](const std::string &name, std::vector<int64_t> ne, float value) {
+        return f.noise_or(name, std::move(ne), value);
     };
     // The backbone row of a step is a mean over these tables (Drama-3: the semantic band and the table of the
     // first residual code, over sqrt 2; Fish S2: the band and all ten tables, over sqrt 11): their first
@@ -5387,15 +5482,15 @@ inline std::string write_tiny_fish_mmproj_gguf(const std::string &prefix, bool d
     add_tiny_fish_dac(add);
     if (codec_encoder) {
         constexpr int C0 = 2, DL = 16, DQ = 8, E_FF = 64;
-        gguf_set_val_bool(g, "clip.has_audio_encoder", true);
-        gguf_set_val_str(g, "clip.audio.projector_type", "fish_s2_spkenc");
-        gguf_set_val_u32(g, "clip.audio.projection_dim", B);
-        gguf_set_val_u32(g, "clip.audio.num_mel_bins", 1);
-        gguf_set_val_u32(g, "clip.audio.block_count", 12);
-        gguf_set_val_u32(g, "clip.audio.embedding_length", 16 * C0);
-        gguf_set_val_u32(g, "clip.audio.feed_forward_length", E_FF);
-        gguf_set_val_u32(g, "clip.audio.attention.head_count", 16);
-        gguf_set_val_f32(g, "clip.audio.attention.layer_norm_epsilon", 1e-5f);
+        f.flag("clip.has_audio_encoder", true);
+        f.str("clip.audio.projector_type", "fish_s2_spkenc");
+        f.u32("clip.audio.projection_dim", B);
+        f.u32("clip.audio.num_mel_bins", 1);
+        f.u32("clip.audio.block_count", 12);
+        f.u32("clip.audio.embedding_length", 16 * C0);
+        f.u32("clip.audio.feed_forward_length", E_FF);
+        f.u32("clip.audio.attention.head_count", 16);
+        f.f32("clip.audio.attention.layer_norm_epsilon", 1e-5f);
         // convolutions taps-major: [stride * in, out, kernel / stride] (conversion/drama3.py, conv_wb)
         add("a.codec.enc.entry.weight", {1, C0, 7}, -0.3f);
         add("a.codec.enc.entry.bias", {C0}, 0.0f);
@@ -5465,10 +5560,7 @@ inline std::string write_tiny_fish_mmproj_gguf(const std::string &prefix, bool d
         add("a.codec.vq.rest.in_proj.bias", {DQ, TINY_FISH_CODEBOOKS - 1}, 0.0f);
         add("a.codec.vq.rest.codebook.weight", {DQ, TINY_FISH_RESIDUAL, TINY_FISH_CODEBOOKS - 1}, -1.0f);
     }
-    const bool ok = write_gguf_whole(g, path);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    return f.write(prefix);
 }
 
 } // namespace jllama_test

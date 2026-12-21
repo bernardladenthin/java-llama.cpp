@@ -1,0 +1,34 @@
+common: an encoder-decoder context's memory probe needs no encoder output
+
+The server's model load asks common_context_can_seq_rm() whether its context removes a part of a sequence, and the
+probe decodes two tokens to find out. An encoder-decoder model (Cohere Transcribe 2.0, b13189; T5) decodes only
+after llama_encode: its cross attention reads the encoder's output, and a decode before it asserts
+(GGML_ASSERT(!cross->seq_ids_enc.empty() && "llama_encode must be called first"), src/llama-graph.cpp). The warmup
+encodes first, so a load with the warmup worked, and one without it -- --no-warmup, ModelParameters.disableWarmup --
+ended the process. The probe answers partial removal for such a context without decoding: its decoder keeps a KV
+cache, which is what the probe answers after a warmup.
+
+Guard: CApiCohereAsrLoad.AnEncoderDecoderModelLoadsWithOneSlotOnly and the CApiCohereAsr suite (the generated
+Cohere Transcribe pair loaded without the warmup; an abort of the test process without the patch).
+
+Drop-check: drop the patch when common_context_can_seq_rm() no longer decodes before an encoder-decoder model was
+encoded.
+
+diff --git a/common/common.cpp b/common/common.cpp
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -2098,6 +2098,14 @@
+         return COMMON_CONTEXT_SEQ_RM_TYPE_RS;
+     }
+ 
++    // an encoder-decoder model decodes only after llama_encode (the cross attention reads the encoder's output,
++    // which an empty context has not got: a decode asserts); its decoder keeps a KV cache, which removes partially
++    const llama_model * model = llama_get_model(ctx);
++    if (llama_model_has_encoder(model) && llama_model_has_decoder(model)) {
++        COM_TRC("%s", "an encoder-decoder context supports partial sequence removal\n");
++        return COMMON_CONTEXT_SEQ_RM_TYPE_PART;
++    }
++
+     common_context_seq_rm_type res = COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+ 
+     llama_memory_clear(mem, true);

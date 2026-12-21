@@ -10,6 +10,15 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **Generated Cohere Transcribe 2.0 and Reverb-TTS pairs for the C++ tests** (`CApiCohereAsr`,
+  `CApiReverbTts`, llama.cpp b13189 and b13289): the encoder-decoder transcription model with its conformer
+  projector (rows per clip, the task tags of the system turn, the transcription route's language), and the
+  masked-diffusion speech pair with two predefined voices (the length the text is estimated at, the speed, the
+  flow steps, the voice and the language).
+- **A generated LFM2 for the C++ tests** (`write_tiny_lfm2_gguf`, `test_lfm2.cpp`, llama.cpp b13193): an
+  embeddings context without pooling keeps its logits, and with LFM2-ColBERT's dense module the rows are the
+  projected hidden states and no LM head is computed; each red with its half of the upstream change reverted. LFM2
+  joins the tensor sweep.
 - **A generated Nemotron 3.5 Decision for the C++ tests** (`tiny_model_spec::nemotron_decision()`, b13205): the
   decoder without causal attention, read at its mask token over the label tokens of the GGUF; a distribution per
   question, the same answer twice, the type's refusals, and a request that spells the mask or the state-end token in
@@ -406,6 +415,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   Tests now feed every enum value to llama.cpp's parser and run it against a model.
 
 ### Changed
+- **The C++ tests' model generator shares its file handling** (`tiny_llama_gguf.hpp`): one path helper for the
+  34 copies of the path code, a `gguf_file` that 28 of the standalone generators write through, and one snake VAE
+  writer for MiniMax Music 3, YuE2 and Reverb; every file a test writes is byte for byte what it was (TODO.md, GN-R,
+  for the stages left).
 - **`OSInfo.isAndroid()` starts `uname -o` once** (TODO Ld13): whether this is Termux cannot change while the
   JVM runs, and every call -- the loader, every `NativeServer`, the natives folder lookup -- spawned the
   process again; the answer is kept per process runner -- also the answer of a `uname` that could not be started
@@ -1912,6 +1925,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **An encoder-decoder model loads without the warmup** (`patches/0115`): with `--no-warmup`
+  (`ModelParameters.disableWarmup`) a Cohere Transcribe or T5 model ended the process at its load, since the
+  server's memory probe decoded before the model was encoded.
 - **Two ends of the JVM through llama.cpp's server and speculative decoding.** A DFlash draft with
   `dflash.hyper_connection.count` and a full-attention layer ended the process at the server's speculative set-up
   (an assertion); the model loads without the draft now (`patches/0113`). And an embedded router with
