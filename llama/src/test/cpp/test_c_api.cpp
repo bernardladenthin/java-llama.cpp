@@ -3342,6 +3342,9 @@ jllama_model *load_tiny(const std::string &model_path, const std::vector<std::st
 }
 
 #ifdef JLLAMA_HAS_NATIVE_SERVER
+// The port of a listening address "host:port", after its last ':'.
+int port_of_address(const std::string &address) { return std::stoi(address.substr(address.rfind(':') + 1)); }
+
 // The port of the first address a server listens on. The tests start their servers with --port 0 and read the
 // port back: a port probed free first could be taken by another program, a test running in parallel, before the
 // server binds it (TODO X1-13). 0 when the server does not run.
@@ -3357,8 +3360,101 @@ int bound_port(const jllama_server *server) {
     if (!listed.is_array() || listed.empty()) {
         return 0;
     }
-    const std::string first = listed.at(0).get<std::string>();
-    return std::stoi(first.substr(first.rfind(':') + 1));
+    return port_of_address(listed.at(0).get<std::string>());
+}
+
+// The port of the first address a server started with --port 0 listens on; that the listing succeeds is an
+// expectation of the test.
+int first_listening_port(const jllama_server *server) {
+    Owned addresses;
+    EXPECT_EQ(jllama_server_listening_addresses(server, &addresses.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    return port_of_address(json::parse(addresses.str()).at(0).get<std::string>());
+}
+
+// Asks for GET /health through `get` up to `tries` times, 50 ms apart, until it answers 200; whether it did.
+template <class Get> bool healthy_within(int tries, Get get) {
+    for (int i = 0; i < tries; i++) {
+        const auto health = get();
+        if (health && health->status == 200) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return false;
+}
+
+// The same through one client.
+template <class Client> bool wait_until_healthy(Client &client, int tries = 100) {
+    return healthy_within(tries, [&client]() { return client.Get("/health"); });
+}
+
+// Serves an HTTP server of the test on a loopback port the system picks, on a thread of its own, until the object
+// goes: then it stops the server and joins the thread. The server must outlive it.
+class LoopbackServing {
+  public:
+    LoopbackServing() = default;
+    LoopbackServing(const LoopbackServing &) = delete;
+    LoopbackServing &operator=(const LoopbackServing &) = delete;
+    ~LoopbackServing() {
+        if (serving_.joinable()) {
+            http_->stop();
+            serving_.join();
+        }
+    }
+    // Binds `http` and serves it once it is ready; the port, or a value <= 0 when none could be bound (then
+    // nothing serves).
+    int serve(httplib::Server &http) {
+        const int port = http.bind_to_any_port("127.0.0.1");
+        if (port > 0) {
+            http_ = &http;
+            serving_ = std::thread([&http]() { http.listen_after_bind(); });
+            http.wait_until_ready();
+        }
+        return port;
+    }
+
+  private:
+    httplib::Server *http_ = nullptr;
+    std::thread serving_;
+};
+
+// A loopback HTTP server whose handlers may wait until the test releases them (or until their own limit passed):
+// a download the test holds at a point of its choice. The destructor releases them before the server stops.
+struct GatedHttpServer {
+    int port = 0;
+    void release() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        released_ = true;
+        released_cv_.notify_all();
+    }
+    // Waits until released or `limit` passed; whether released.
+    bool wait_released(std::chrono::milliseconds limit) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return released_cv_.wait_for(lock, limit, [this] { return released_; });
+    }
+    ~GatedHttpServer() { release(); }
+
+  protected:
+    GatedHttpServer() = default;
+    // Starts serving once the handlers are registered on `http`.
+    void serve() { port = serving_.serve(http); }
+    httplib::Server http; // declared before serving_, which stops it
+
+  private:
+    std::mutex mutex_;
+    std::condition_variable released_cv_;
+    bool released_ = false;
+    LoopbackServing serving_; // destroyed first: stops the server and joins its thread
+};
+
+// Stops the server when the scope ends, also through an ASSERT's early return; not when the test stopped it
+// itself and cleared the pointer.
+at_scope_exit stop_at_scope_exit(jllama_server *&server) {
+    return at_scope_exit([&server]() {
+        if (server != nullptr) {
+            jllama_server_stop(server);
+        }
+    });
 }
 #endif
 
@@ -10622,14 +10718,7 @@ TEST(CApiBatchSize, AServerWithABatchOfOneTokenStartsAndAnswers) {
     };
     const auto answers = [](int port) {
         httplib::Client client("127.0.0.1", port);
-        httplib::Result health;
-        for (int i = 0; i < 200 && !(health && health->status == 200); i++) {
-            health = client.Get("/health");
-            if (!(health && health->status == 200)) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            }
-        }
-        EXPECT_TRUE(health && health->status == 200);
+        EXPECT_TRUE(wait_until_healthy(client, 200));
         const auto completion =
             client.Post("/completion", R"({"prompt":"Hello there","n_predict":4,"temperature":0})", "application/json");
         EXPECT_TRUE(completion) << httplib::to_string(completion.error());
@@ -12262,14 +12351,7 @@ TEST(CApiServer, AnApiKeyFileThatCanBeReadOnlyOnceProtectsTheServer) {
     ASSERT_EQ(jllama_server_start(9, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
     const int port = bound_port(server);
     httplib::Client client("127.0.0.1", port);
-    httplib::Result health;
-    for (int i = 0; i < 100 && !(health && health->status == 200); i++) {
-        health = client.Get("/health");
-        if (!(health && health->status == 200)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-    }
-    EXPECT_TRUE(health && health->status == 200);
+    EXPECT_TRUE(wait_until_healthy(client));
     const auto without = client.Get("/models");
     ASSERT_TRUE(without) << httplib::to_string(without.error());
     EXPECT_EQ(without->status, 401) << "the server answered without its key: " << without->body;
@@ -12450,21 +12532,10 @@ struct AttachedServer {
         args.insert(args.end(), extra.begin(), extra.end());
         EXPECT_EQ(server_attach_args(model, args, &server), JLLAMA_STATUS_OK) << jllama_last_error();
         if (server != nullptr) {
-            Owned addresses;
-            EXPECT_EQ(jllama_server_listening_addresses(server, &addresses.s), JLLAMA_STATUS_OK) << jllama_last_error();
-            const std::string first = json::parse(addresses.str()).at(0).get<std::string>();
-            port = std::stoi(first.substr(first.rfind(':') + 1));
+            port = first_listening_port(server);
         }
         httplib::Client client("127.0.0.1", port);
-        bool healthy = false;
-        for (int i = 0; i < 100 && !healthy; i++) {
-            const auto health = client.Get("/health");
-            healthy = health && health->status == 200;
-            if (!healthy) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            }
-        }
-        EXPECT_TRUE(healthy) << "the attached server did not answer /health on port " << port;
+        EXPECT_TRUE(wait_until_healthy(client)) << "the attached server did not answer /health on port " << port;
     }
     ~AttachedServer() {
         if (server != nullptr) {
@@ -12500,10 +12571,7 @@ TEST(CApiServer, ARouterAcceptsTheDeprecatedUiAgentAndReportsItsUiConfig) {
         if (server == nullptr) {
             return answer;
         }
-        Owned addresses;
-        EXPECT_EQ(jllama_server_listening_addresses(server, &addresses.s), JLLAMA_STATUS_OK) << jllama_last_error();
-        const std::string first = json::parse(addresses.str()).at(0).get<std::string>();
-        httplib::Client client("127.0.0.1", std::stoi(first.substr(first.rfind(':') + 1)));
+        httplib::Client client("127.0.0.1", first_listening_port(server));
         client.set_read_timeout(std::chrono::seconds(30));
         const auto res = client.Get("/props");
         EXPECT_TRUE(res) << httplib::to_string(res.error());
@@ -12522,14 +12590,6 @@ TEST(CApiServer, ARouterAcceptsTheDeprecatedUiAgentAndReportsItsUiConfig) {
     EXPECT_EQ(agent.at("ui_settings").dump(), R"({"from":"router"})") << agent.dump();
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
-}
-
-// The first port a server started with --port 0 listens on.
-int first_listening_port(jllama_server *server) {
-    Owned addresses;
-    EXPECT_EQ(jllama_server_listening_addresses(server, &addresses.s), JLLAMA_STATUS_OK) << jllama_last_error();
-    const std::string first = json::parse(addresses.str()).at(0).get<std::string>();
-    return std::stoi(first.substr(first.rfind(':') + 1));
 }
 
 TEST(CApiServer, ARouterAndAnAttachedServerAreReadyWhenTheirStartReturns) {
@@ -12604,8 +12664,7 @@ TEST(CApiServer, ARoutersModelListingNamesTheContextAModelRunsWith) {
         ASSERT_EQ(jllama_server_start(11, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
         Owned addresses;
         ASSERT_EQ(jllama_server_listening_addresses(server, &addresses.s), JLLAMA_STATUS_OK) << jllama_last_error();
-        const std::string address = json::parse(addresses.str()).at(0).get<std::string>();
-        const int port = std::stoi(address.substr(address.rfind(':') + 1));
+        const int port = port_of_address(json::parse(addresses.str()).at(0).get<std::string>());
         httplib::Client client("127.0.0.1", port);
         const auto listed = client.Get("/v1/models");
         ASSERT_TRUE(listed);
@@ -13003,15 +13062,7 @@ TEST_F(CApi, TheAttachedServerServesTheModelAndLeavesItUsable) {
     // the HTTP frontend serves the model (until 2026-12-06 this test bound port 0 and sent nothing)
     httplib::Client client("127.0.0.1", port);
     client.set_read_timeout(std::chrono::seconds(60));
-    bool healthy = false;
-    for (int i = 0; i < 100 && !healthy; i++) {
-        const auto health = client.Get("/health");
-        healthy = health && health->status == 200;
-        if (!healthy) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-    }
-    ASSERT_TRUE(healthy) << "the attached server did not answer /health";
+    ASSERT_TRUE(wait_until_healthy(client)) << "the attached server did not answer /health";
     const auto answer = client.Post("/v1/chat/completions", CHAT_REQUEST, "application/json");
     ASSERT_TRUE(answer) << httplib::to_string(answer.error());
     EXPECT_EQ(answer->status, 200) << answer->body;
@@ -13040,14 +13091,7 @@ TEST_F(CApi, TheAttachedServerKeepsTheConnectionAfterAStreamedResponse) {
     client.set_read_timeout(std::chrono::seconds(30));
     std::atomic<int> sockets{0};
     client.set_socket_options([&sockets](auto) { sockets.fetch_add(1); });
-    httplib::Result health;
-    for (int i = 0; i < 100 && !(health && health->status == 200); i++) {
-        health = client.Get("/health");
-        if (!(health && health->status == 200)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-    }
-    ASSERT_TRUE(health && health->status == 200);
+    ASSERT_TRUE(wait_until_healthy(client));
     const int before = sockets.load();
 
     const auto streamed = client.Post("/completion", R"({"prompt":"Hi","n_predict":4,"temperature":0,"stream":true})",
@@ -15593,6 +15637,33 @@ TEST(CApiAudio, AStreamedTranscriptionCarriesTheTranscriptAndNotTheReasoning) {
     std::remove(mmproj.c_str());
 }
 
+namespace {
+// Connects a realtime client with a read timeout of 60 s and reads the session's first event into `first`.
+void connect_realtime(httplib::ws::WebSocketClient &ws, std::string *first) {
+    ws.set_read_timeout(std::chrono::seconds(60));
+    ASSERT_TRUE(ws.connect());
+    ASSERT_EQ(ws.read(*first), httplib::ws::ReadResult::Text);
+}
+
+// Reads the events of a live transcription until its item is completed: the text of its deltas is added to
+// `deltas`, the completing event goes to `completed`. A read that fails or an error event fails the test.
+void read_until_transcription_completed(httplib::ws::WebSocketClient &ws, std::string *deltas, json *completed) {
+    std::string message;
+    while (completed->is_null()) {
+        message.clear();
+        ASSERT_EQ(ws.read(message), httplib::ws::ReadResult::Text) << "deltas so far: " << *deltas;
+        const json event = json::parse(message);
+        const std::string type = event.value("type", std::string());
+        ASSERT_NE(type, "error") << message;
+        if (type == "conversation.item.input_audio_transcription.delta") {
+            *deltas += event.at("delta").get<std::string>();
+        } else if (type == "conversation.item.input_audio_transcription.completed") {
+            *completed = event;
+        }
+    }
+}
+} // namespace
+
 TEST_F(CApiLfm3Audio, LiveTranscriptionHearsTheStreamedAudioAndCompletesTheItem) {
     // /v1/realtime?intent=transcription with the "asr" template: audio appended as 16-bit PCM, the
     // buffer committed as final, and the item completed with the text of its deltas
@@ -15600,10 +15671,8 @@ TEST_F(CApiLfm3Audio, LiveTranscriptionHearsTheStreamedAudioAndCompletesTheItem)
     ASSERT_NE(attached.server, nullptr);
     httplib::ws::WebSocketClient ws("ws://127.0.0.1:" + std::to_string(attached.port) +
                                     "/v1/realtime?intent=transcription");
-    ws.set_read_timeout(std::chrono::seconds(60));
-    ASSERT_TRUE(ws.connect());
     std::string message;
-    ASSERT_EQ(ws.read(message), httplib::ws::ReadResult::Text);
+    ASSERT_NO_FATAL_FAILURE(connect_realtime(ws, &message));
     const json created = json::parse(message);
     ASSERT_EQ(created.value("type", std::string()), "session.created") << message;
     EXPECT_EQ(created.at("session").at("audio").at("input").at("format").at("rate").get<int>(), 16000) << message;
@@ -15614,19 +15683,7 @@ TEST_F(CApiLfm3Audio, LiveTranscriptionHearsTheStreamedAudioAndCompletesTheItem)
 
     std::string deltas;
     json completed;
-    while (completed.is_null()) {
-        message.clear();
-        const auto read = ws.read(message);
-        ASSERT_EQ(read, httplib::ws::ReadResult::Text) << "deltas so far: " << deltas;
-        const json event = json::parse(message);
-        const std::string type = event.value("type", std::string());
-        ASSERT_NE(type, "error") << message;
-        if (type == "conversation.item.input_audio_transcription.delta") {
-            deltas += event.at("delta").get<std::string>();
-        } else if (type == "conversation.item.input_audio_transcription.completed") {
-            completed = event;
-        }
-    }
+    ASSERT_NO_FATAL_FAILURE(read_until_transcription_completed(ws, &deltas, &completed));
     EXPECT_FALSE(deltas.empty()) << "the model answered the audio in text";
     EXPECT_EQ(completed.at("transcript").get<std::string>(), deltas) << completed.dump();
     ws.close();
@@ -15646,28 +15703,15 @@ void a_live_transcription_on_a_small_batch() {
         ASSERT_NE(attached.server, nullptr);
         httplib::ws::WebSocketClient ws("ws://127.0.0.1:" + std::to_string(attached.port) +
                                         "/v1/realtime?intent=transcription");
-        ws.set_read_timeout(std::chrono::seconds(60));
-        ASSERT_TRUE(ws.connect());
         std::string message;
-        ASSERT_EQ(ws.read(message), httplib::ws::ReadResult::Text);
+        ASSERT_NO_FATAL_FAILURE(connect_realtime(ws, &message));
         ASSERT_TRUE(
             ws.send(json{{"type", "input_audio_buffer.append"}, {"audio", base64_of(sine_pcm16_le(32000))}}.dump()));
         ASSERT_TRUE(ws.send(json{{"type", "input_audio_buffer.commit"}, {"final", true}}.dump()));
         // the rows of each step go in over several steps, and the item is completed with the text of its deltas
         std::string deltas;
         json completed;
-        while (completed.is_null()) {
-            message.clear();
-            ASSERT_EQ(ws.read(message), httplib::ws::ReadResult::Text) << "deltas so far: " << deltas;
-            const json event = json::parse(message);
-            const std::string type = event.value("type", std::string());
-            ASSERT_NE(type, "error") << message;
-            if (type == "conversation.item.input_audio_transcription.delta") {
-                deltas += event.at("delta").get<std::string>();
-            } else if (type == "conversation.item.input_audio_transcription.completed") {
-                completed = event;
-            }
-        }
+        ASSERT_NO_FATAL_FAILURE(read_until_transcription_completed(ws, &deltas, &completed));
         EXPECT_FALSE(deltas.empty()) << "the model answered the audio in text";
         EXPECT_EQ(completed.at("transcript").get<std::string>(), deltas) << completed.dump();
         ws.close();
@@ -15699,10 +15743,8 @@ TEST_F(CApiLfm3Audio, ALiveTranscriptionPromptGoesInBeforeTheAudio) {
     const std::string audio = base64_of(sine_pcm16_le(16000));
     const auto transcribe = [&](const std::string &prompt, std::string *deltas) {
         httplib::ws::WebSocketClient ws("ws://127.0.0.1:" + std::to_string(attached.port) + "/v1/realtime");
-        ws.set_read_timeout(std::chrono::seconds(60));
-        ASSERT_TRUE(ws.connect());
         std::string message;
-        ASSERT_EQ(ws.read(message), httplib::ws::ReadResult::Text);
+        ASSERT_NO_FATAL_FAILURE(connect_realtime(ws, &message));
         json transcription = json::object();
         if (!prompt.empty()) {
             transcription["prompt"] = prompt;
@@ -15729,18 +15771,7 @@ TEST_F(CApiLfm3Audio, ALiveTranscriptionPromptGoesInBeforeTheAudio) {
         ASSERT_TRUE(ws.send(json{{"type", "input_audio_buffer.append"}, {"audio", audio}}.dump()));
         ASSERT_TRUE(ws.send(json{{"type", "input_audio_buffer.commit"}}.dump()));
         json completed;
-        while (completed.is_null()) {
-            message.clear();
-            ASSERT_EQ(ws.read(message), httplib::ws::ReadResult::Text) << "deltas so far: " << *deltas;
-            const json event = json::parse(message);
-            const std::string type = event.value("type", std::string());
-            ASSERT_NE(type, "error") << message;
-            if (type == "conversation.item.input_audio_transcription.delta") {
-                *deltas += event.at("delta").get<std::string>();
-            } else if (type == "conversation.item.input_audio_transcription.completed") {
-                completed = event;
-            }
-        }
+        ASSERT_NO_FATAL_FAILURE(read_until_transcription_completed(ws, deltas, &completed));
         ws.close();
     };
     std::string plain;
@@ -22363,18 +22394,9 @@ TEST(CApiDownload, AModelUrlIsDownloadedToItsPathAndLoaded) {
     http.Get("/model.gguf", [&bytes](const httplib::Request &, httplib::Response &res) {
         res.set_content(bytes, "application/octet-stream");
     });
-    const int port = http.bind_to_any_port("127.0.0.1");
+    LoopbackServing serving;
+    const int port = serving.serve(http);
     ASSERT_GT(port, 0);
-    std::thread serving([&http]() { http.listen_after_bind(); });
-    struct stop_http {
-        httplib::Server &http;
-        std::thread &serving;
-        ~stop_http() {
-            http.stop();
-            serving.join();
-        }
-    } stop{http, serving};
-    http.wait_until_ready();
 
     const std::filesystem::path dir = fresh_dir("jllama-c-api-download");
     const std::string target = (dir / "downloaded.gguf").string();
@@ -22409,18 +22431,9 @@ TEST(CApiDownload, AModelUrlWhoseResponseCarriesAHeaderLineLongerThan8KbIsDownlo
         res.set_header("X-Jllama-Long", std::string(16000, 'a'));
         res.set_content(bytes, "application/octet-stream");
     });
-    const int port = http.bind_to_any_port("127.0.0.1");
+    LoopbackServing serving;
+    const int port = serving.serve(http);
     ASSERT_GT(port, 0);
-    std::thread serving([&http]() { http.listen_after_bind(); });
-    struct stop_http {
-        httplib::Server &http;
-        std::thread &serving;
-        ~stop_http() {
-            http.stop();
-            serving.join();
-        }
-    } stop{http, serving};
-    http.wait_until_ready();
     const std::filesystem::path dir = fresh_dir("jllama-c-api-download-long-header");
     const std::string target = (dir / "downloaded.gguf").string();
     jllama_model *downloaded =
@@ -22436,13 +22449,7 @@ TEST(CApiDownload, AModelUrlWhoseResponseCarriesAHeaderLineLongerThan8KbIsDownlo
 namespace {
 // a loopback HTTP server that serves `bytes` at /model.gguf and holds the body after its first half
 // until release(): a download the test can watch while it runs
-struct HeldModelServer {
-    httplib::Server http;
-    std::thread serving;
-    std::mutex mutex;
-    std::condition_variable cv;
-    bool released = false;
-    int port = 0;
+struct HeldModelServer : GatedHttpServer {
     explicit HeldModelServer(const std::string &bytes) {
         http.Get("/model.gguf", [this, &bytes](const httplib::Request &, httplib::Response &res) {
             res.set_content_provider(bytes.size(), "application/octet-stream",
@@ -22451,24 +22458,11 @@ struct HeldModelServer {
                                          if (offset < half) {
                                              return sink.write(bytes.data() + offset, half - offset);
                                          }
-                                         std::unique_lock<std::mutex> lock(mutex);
-                                         cv.wait_for(lock, std::chrono::seconds(60), [this] { return released; });
+                                         wait_released(std::chrono::seconds(60));
                                          return sink.write(bytes.data() + offset, bytes.size() - offset);
                                      });
         });
-        port = http.bind_to_any_port("127.0.0.1");
-        serving = std::thread([this]() { http.listen_after_bind(); });
-        http.wait_until_ready();
-    }
-    void release() {
-        std::lock_guard<std::mutex> lock(mutex);
-        released = true;
-        cv.notify_all();
-    }
-    ~HeldModelServer() {
-        release();
-        http.stop();
-        serving.join();
+        serve();
     }
 };
 
@@ -22907,6 +22901,67 @@ void stop_after_a_resumable_stream_whose_client_left(int port, const std::functi
     }
 }
 
+// A stop scenario: it is given the server's port and a stop of the server.
+using stop_scenario = std::function<void(int port, const std::function<int()> &stop)>;
+
+// Runs `scenario` in a child process on a server that loads its own model, the tiny one written under `prefix`,
+// with `args` after -m; the child ends with 6 when the server does not start, with 0 once the scenario is done.
+void expect_stop_scenario_on_own_model(const std::string &prefix, const std::vector<std::string> &args,
+                                       const stop_scenario &scenario) {
+    const auto own_model = [&]() {
+        const std::string path = write_tiny_llama_gguf(prefix);
+        std::vector<std::string> argv = {"llama-server", "-m", path};
+        argv.insert(argv.end(), args.begin(), args.end());
+        argv.insert(argv.end(), {"--host", "127.0.0.1", "--port", "0"});
+        jllama_server *server = nullptr;
+        if (server_start_args(argv, &server) != JLLAMA_STATUS_OK) {
+            std::_Exit(6);
+        }
+        const int port = bound_port(server);
+        httplib::Client health("127.0.0.1", port);
+        wait_until_healthy(health, 200);
+        scenario(port, [server]() { return jllama_server_stop(server); });
+        std::error_code ignored; // the child wrote the model, and std::_Exit skips its cleanup (TODO GN6)
+        std::filesystem::remove(path, ignored);
+    };
+    EXPECT_EXIT(
+        {
+            own_model();
+            std::_Exit(0);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+
+// The same on a server attached to the tiny model written under `prefix` and loaded with `load`; the scenario stops
+// the server. Without `free_model` the child ends without freeing the model, which may still generate for a request
+// the server left behind.
+void expect_stop_scenario_on_attached(const std::string &prefix, const std::vector<std::string> &load, bool free_model,
+                                      const stop_scenario &scenario) {
+    const auto attached_to_a_model = [&]() {
+        const std::string path = write_tiny_llama_gguf(prefix);
+        jllama_model *model = load_tiny(path, load);
+        if (model == nullptr) {
+            std::_Exit(6);
+        }
+        auto *attached = new AttachedServer(model);
+        const int port = attached->port;
+        jllama_server *server = attached->server;
+        attached->server = nullptr; // the scenario stops it
+        scenario(port, [server]() { return jllama_server_stop(server); });
+        if (free_model) {
+            jllama_model_free(model);
+        }
+        std::error_code ignored; // the child wrote the model, and std::_Exit skips its cleanup (TODO GN6)
+        std::filesystem::remove(path, ignored);
+    };
+    EXPECT_EXIT(
+        {
+            attached_to_a_model();
+            std::_Exit(0);
+        },
+        ::testing::ExitedWithCode(0), "");
+}
+
 } // namespace
 
 TEST(CApiServer, AStopDoesNotWaitForAResumableStreamWhoseClientLeft) {
@@ -22915,57 +22970,12 @@ TEST(CApiServer, AStopDoesNotWaitForAResumableStreamWhoseClientLeft) {
     // sessions without cancelling them: the stop then waited for the worker -- for ever on a server that loads its
     // own model (its generation ends with the queue), until the generation ended on one attached to a model. With
     // context shift and no token limit it does not end. Each scenario runs in a child process.
-    const auto own_model = []() {
-        const std::string path = write_tiny_llama_gguf("jllama-c-api-resumable-stop");
-        const std::string port_text = "0";
-        const std::vector<const char *> argv = {
-            "llama-server", "-m", path.c_str(), "-c",        "256",    "--context-shift", "-ngl", "0",
-            "-np",          "1",  "--host",     "127.0.0.1", "--port", port_text.c_str()};
-        jllama_server *server = nullptr;
-        if (jllama_server_start(static_cast<int>(argv.size()), argv.data(), &server) != JLLAMA_STATUS_OK) {
-            std::_Exit(6);
-        }
-        const int port = bound_port(server);
-        httplib::Client health("127.0.0.1", port);
-        for (int i = 0; i < 200; i++) {
-            const auto res = health.Get("/health");
-            if (res && res->status == 200) {
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-        stop_after_a_resumable_stream_whose_client_left(port, [server]() { return jllama_server_stop(server); });
-        std::error_code ignored; // the child wrote the model, and std::_Exit skips its cleanup (TODO GN6)
-        std::filesystem::remove(path, ignored);
-    };
-    const auto attached_to_a_model = []() {
-        const std::string path = write_tiny_llama_gguf("jllama-c-api-resumable-stop-attached");
-        jllama_model *model = load_tiny(path, {"-c", "256", "--context-shift"});
-        if (model == nullptr) {
-            std::_Exit(6);
-        }
-        auto *attached = new AttachedServer(model);
-        const int port = attached->port;
-        jllama_server *server = attached->server;
-        attached->server = nullptr; // the scenario stops it
-        stop_after_a_resumable_stream_whose_client_left(port, [server]() { return jllama_server_stop(server); });
-        jllama_model_free(model);
-        std::error_code ignored; // the child wrote the model, and std::_Exit skips its cleanup (TODO GN6)
-        std::filesystem::remove(path, ignored);
-    };
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    EXPECT_EXIT(
-        {
-            own_model();
-            std::_Exit(0);
-        },
-        ::testing::ExitedWithCode(0), "");
-    EXPECT_EXIT(
-        {
-            attached_to_a_model();
-            std::_Exit(0);
-        },
-        ::testing::ExitedWithCode(0), "");
+    expect_stop_scenario_on_own_model("jllama-c-api-resumable-stop",
+                                      {"-c", "256", "--context-shift", "-ngl", "0", "-np", "1"},
+                                      stop_after_a_resumable_stream_whose_client_left);
+    expect_stop_scenario_on_attached("jllama-c-api-resumable-stop-attached", {"-c", "256", "--context-shift"}, true,
+                                     stop_after_a_resumable_stream_whose_client_left);
 }
 
 namespace {
@@ -23050,59 +23060,17 @@ TEST(CApiServer, AStopEndsARequestWhoseClientStillWaitsForItsGeneration) {
     // waits for its workers, never returned. Streamed and blocking, on a server that loads its own model.
     // Attached to a model the server's stop leaves the model running, so a request keeps its generation; the
     // stop must still not wait for it. Each scenario runs in a child process.
-    const auto own_model = [](bool stream) {
-        const std::string path = write_tiny_llama_gguf("jllama-c-api-stop-waiting-client");
-        const std::string port_text = "0";
-        const std::vector<const char *> argv = {
-            "llama-server", "-m", path.c_str(), "-c",        "256",    "--context-shift", "-ngl", "0",
-            "-np",          "1",  "--host",     "127.0.0.1", "--port", port_text.c_str()};
-        jllama_server *server = nullptr;
-        if (jllama_server_start(static_cast<int>(argv.size()), argv.data(), &server) != JLLAMA_STATUS_OK) {
-            std::_Exit(6);
-        }
-        const int port = bound_port(server);
-        httplib::Client health("127.0.0.1", port);
-        for (int i = 0; i < 200; i++) {
-            const auto res = health.Get("/health");
-            if (res && res->status == 200) {
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-        stop_while_a_client_waits_for_a_generation(port, stream, [server]() { return jllama_server_stop(server); });
-        std::error_code ignored; // the child wrote the model, and std::_Exit skips its cleanup (TODO GN6)
-        std::filesystem::remove(path, ignored);
-    };
-    const auto attached_to_a_model = [](bool stream) {
-        const std::string path = write_tiny_llama_gguf("jllama-c-api-stop-waiting-client-attached");
-        jllama_model *model = load_tiny(path, {"-c", "256", "--context-shift"});
-        if (model == nullptr) {
-            std::_Exit(6);
-        }
-        auto *attached = new AttachedServer(model);
-        const int port = attached->port;
-        jllama_server *server = attached->server;
-        attached->server = nullptr; // the scenario stops it
-        stop_while_a_client_waits_for_a_generation(port, stream, [server]() { return jllama_server_stop(server); });
-        std::error_code ignored; // the child wrote the model, and std::_Exit skips its cleanup (TODO GN6)
-        std::filesystem::remove(path, ignored);
-        std::_Exit(0); // the model still generates for the request the server left behind
-    };
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
     for (const bool stream : {true, false}) {
         SCOPED_TRACE(stream ? "streamed" : "blocking");
-        EXPECT_EXIT(
-            {
-                own_model(stream);
-                std::_Exit(0);
-            },
-            ::testing::ExitedWithCode(0), "");
-        EXPECT_EXIT(
-            {
-                attached_to_a_model(stream);
-                std::_Exit(0);
-            },
-            ::testing::ExitedWithCode(0), "");
+        const stop_scenario scenario = [stream](int port, const std::function<int()> &stop) {
+            stop_while_a_client_waits_for_a_generation(port, stream, stop);
+        };
+        expect_stop_scenario_on_own_model("jllama-c-api-stop-waiting-client",
+                                          {"-c", "256", "--context-shift", "-ngl", "0", "-np", "1"}, scenario);
+        // the model still generates for the request the server left behind
+        expect_stop_scenario_on_attached("jllama-c-api-stop-waiting-client-attached", {"-c", "256", "--context-shift"},
+                                         false, scenario);
     }
 }
 
@@ -23158,57 +23126,11 @@ TEST(CApiServer, AStopDoesNotWaitForAClientThatSentHalfAHeader) {
     // server's read timeout (llama-server's --timeout), and the HTTP server's stop joins the workers: a client that
     // sent the start of a request header and then nothing held the stop of a classic or an attached server for the
     // read timeout. Each scenario runs in a child process.
-    const auto own_model = []() {
-        const std::string path = write_tiny_llama_gguf("jllama-c-api-half-header-stop");
-        const std::string port_text = "0";
-        const std::vector<const char *> argv = {"llama-server",   "-m", path.c_str(), "-c",        "64",
-                                                "-ngl",           "0",  "--host",     "127.0.0.1", "--port",
-                                                port_text.c_str()};
-        jllama_server *server = nullptr;
-        if (jllama_server_start(static_cast<int>(argv.size()), argv.data(), &server) != JLLAMA_STATUS_OK) {
-            std::_Exit(6);
-        }
-        const int port = bound_port(server);
-        httplib::Client health("127.0.0.1", port);
-        for (int i = 0; i < 200; i++) {
-            const auto res = health.Get("/health");
-            if (res && res->status == 200) {
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-        stop_while_a_client_sends_half_a_header(port, [server]() { return jllama_server_stop(server); });
-        std::error_code ignored; // the child wrote the model, and std::_Exit skips its cleanup (TODO GN6)
-        std::filesystem::remove(path, ignored);
-    };
-    const auto attached_to_a_model = []() {
-        const std::string path = write_tiny_llama_gguf("jllama-c-api-half-header-stop-attached");
-        jllama_model *model = load_tiny(path, {"-c", "64"});
-        if (model == nullptr) {
-            std::_Exit(6);
-        }
-        auto *attached = new AttachedServer(model);
-        const int port = attached->port;
-        jllama_server *server = attached->server;
-        attached->server = nullptr; // the scenario stops it
-        stop_while_a_client_sends_half_a_header(port, [server]() { return jllama_server_stop(server); });
-        jllama_model_free(model);
-        std::error_code ignored; // the child wrote the model, and std::_Exit skips its cleanup (TODO GN6)
-        std::filesystem::remove(path, ignored);
-    };
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    EXPECT_EXIT(
-        {
-            own_model();
-            std::_Exit(0);
-        },
-        ::testing::ExitedWithCode(0), "");
-    EXPECT_EXIT(
-        {
-            attached_to_a_model();
-            std::_Exit(0);
-        },
-        ::testing::ExitedWithCode(0), "");
+    expect_stop_scenario_on_own_model("jllama-c-api-half-header-stop", {"-c", "64", "-ngl", "0"},
+                                      stop_while_a_client_sends_half_a_header);
+    expect_stop_scenario_on_attached("jllama-c-api-half-header-stop-attached", {"-c", "64"}, true,
+                                     stop_while_a_client_sends_half_a_header);
 }
 
 #ifdef CPPHTTPLIB_SSL_ENABLED
@@ -23254,16 +23176,12 @@ void stop_a_server_behind_tls_while(const std::function<void(int)> &client, cons
         std::_Exit(6);
     }
     const int port = bound_port(server);
-    bool ready = false;
-    for (int i = 0; i < 200 && !ready; i++) {
+    // a client of its own for every try, as the first ones meet a server that does not listen yet
+    const bool ready = healthy_within(200, [port]() {
         httplib::SSLClient health("127.0.0.1", port);
         health.enable_server_certificate_verification(false);
-        const auto res = health.Get("/health");
-        ready = res && res->status == 200;
-        if (!ready) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-    }
+        return health.Get("/health");
+    });
     if (!ready) {
         std::_Exit(8);
     }
@@ -23345,32 +23263,13 @@ TEST(CApiServer, ASingleModelServerWhoseDownloadFailsSaysSoOverModelsSseAndEnds)
     // patches/0046 the two events raced the stop of the HTTP server as the failed load's do (lost every
     // time with the 30 ms pause after each chunk).
     const SseChunkPause pause(30);
-    struct HeldNotFound {
-        httplib::Server http;
-        std::thread serving;
-        std::mutex mutex;
-        std::condition_variable cv;
-        bool released = false;
-        int port = 0;
+    struct HeldNotFound : GatedHttpServer {
         HeldNotFound() {
             http.Get("/model.gguf", [this](const httplib::Request &, httplib::Response &res) {
-                std::unique_lock<std::mutex> lock(mutex);
-                cv.wait_for(lock, std::chrono::seconds(60), [this] { return released; });
+                wait_released(std::chrono::seconds(60));
                 res.status = 404;
             });
-            port = http.bind_to_any_port("127.0.0.1");
-            serving = std::thread([this]() { http.listen_after_bind(); });
-            http.wait_until_ready();
-        }
-        void release() {
-            std::lock_guard<std::mutex> lock(mutex);
-            released = true;
-            cv.notify_all();
-        }
-        ~HeldNotFound() {
-            release();
-            http.stop();
-            serving.join();
+            serve();
         }
     } model_server;
     const int model_port = model_server.port;
@@ -23415,40 +23314,18 @@ namespace {
 
 // A model server that sends its file a little at a time -- 256 bytes every 50 ms -- until it is released:
 // a download that goes on for longer than a test waits, and calls its progress callback all along.
-struct TricklingModelServer {
-    httplib::Server http;
-    std::thread serving;
-    std::mutex mutex;
-    std::condition_variable cv;
-    bool released = false;
-    int port = 0;
+struct TricklingModelServer : GatedHttpServer {
     explicit TricklingModelServer(const std::string &bytes) {
         http.Get("/model.gguf", [this, &bytes](const httplib::Request &, httplib::Response &res) {
-            res.set_content_provider(
-                bytes.size(), "application/octet-stream",
-                [this, &bytes](size_t offset, size_t, httplib::DataSink &sink) {
-                    bool all = false;
-                    {
-                        std::unique_lock<std::mutex> lock(mutex);
-                        all = cv.wait_for(lock, std::chrono::milliseconds(50), [this] { return released; });
-                    }
-                    const size_t n = all ? bytes.size() - offset : std::min<size_t>(256, bytes.size() - offset);
-                    return sink.write(bytes.data() + offset, n);
-                });
+            res.set_content_provider(bytes.size(), "application/octet-stream",
+                                     [this, &bytes](size_t offset, size_t, httplib::DataSink &sink) {
+                                         const bool all = wait_released(std::chrono::milliseconds(50));
+                                         const size_t n =
+                                             all ? bytes.size() - offset : std::min<size_t>(256, bytes.size() - offset);
+                                         return sink.write(bytes.data() + offset, n);
+                                     });
         });
-        port = http.bind_to_any_port("127.0.0.1");
-        serving = std::thread([this]() { http.listen_after_bind(); });
-        http.wait_until_ready();
-    }
-    void release() {
-        std::lock_guard<std::mutex> lock(mutex);
-        released = true;
-        cv.notify_all();
-    }
-    ~TricklingModelServer() {
-        release();
-        http.stop();
-        serving.join();
+        serve();
     }
 };
 
@@ -23640,14 +23517,7 @@ TEST(CApiServer, ARouterHandsItsWorkersItsArgvWithoutADeviceListOfItsOwn) {
     const int port = bound_port(server);
     std::vector<std::string> worker_args;
     {
-        struct StopOnExit {
-            jllama_server *&server;
-            ~StopOnExit() {
-                if (server != nullptr) {
-                    jllama_server_stop(server);
-                }
-            }
-        } stop_on_exit{server};
+        const auto stop_on_exit = stop_at_scope_exit(server);
         httplib::Client client("127.0.0.1", port);
         client.set_read_timeout(std::chrono::seconds(30));
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
@@ -23792,14 +23662,7 @@ TEST(CApiServer, AWorkerCommandIsAListOfArgumentsAndLeavesTheEnvironmentAlone) {
     const int port = bound_port(server);
     std::vector<std::string> worker_args;
     {
-        struct StopOnExit {
-            jllama_server *&server;
-            ~StopOnExit() {
-                if (server != nullptr) {
-                    jllama_server_stop(server);
-                }
-            }
-        } stop_on_exit{server};
+        const auto stop_on_exit = stop_at_scope_exit(server);
         httplib::Client client("127.0.0.1", port);
         client.set_read_timeout(std::chrono::seconds(30));
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
@@ -23904,14 +23767,7 @@ TEST(CApiServer, ARouterCancelsTheLoadOfAModelWhoseWorkerHasNotComeUpAndCanLoadI
         ModelsSseReader sse(port);
         // on every way out of this block, a failed assertion included, the server stops before the
         // reader waits for the end of its stream (and a worker left behind ends with its sleep)
-        struct StopOnExit {
-            jllama_server *&server;
-            ~StopOnExit() {
-                if (server != nullptr) {
-                    jllama_server_stop(server);
-                }
-            }
-        } stop_on_exit{server};
+        const auto stop_on_exit = stop_at_scope_exit(server);
         httplib::Client client("127.0.0.1", port);
         client.set_read_timeout(std::chrono::seconds(30));
         // the model's entry of GET /models, once the router answers
@@ -29173,13 +29029,7 @@ struct AttachedTtsServer {
     httplib::Result post(const json &body, const std::string &route = "/tts") const {
         httplib::Client client("127.0.0.1", port);
         client.set_read_timeout(std::chrono::seconds(60));
-        for (int i = 0; i < 100; i++) {
-            const auto health = client.Get("/health");
-            if (health && health->status == 200) {
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
+        wait_until_healthy(client);
         return client.Post(route, body.dump(), "application/json");
     }
 };
@@ -29475,18 +29325,9 @@ TEST(CApiDownload, AFailedDownloadNamesItsUrlWithoutItsCredentialsOrQuery) {
     // logs or shows. The error keeps the scheme, host, port and path, and masks the rest.
     httplib::Server http;
     http.Get("/model.gguf", [](const httplib::Request &, httplib::Response &res) { res.status = 404; });
-    const int port = http.bind_to_any_port("127.0.0.1");
+    LoopbackServing serving;
+    const int port = serving.serve(http);
     ASSERT_GT(port, 0);
-    std::thread serving([&http]() { http.listen_after_bind(); });
-    struct stop_http {
-        httplib::Server &http;
-        std::thread &serving;
-        ~stop_http() {
-            http.stop();
-            serving.join();
-        }
-    } stop{http, serving};
-    http.wait_until_ready();
 
     const std::filesystem::path dir = fresh_dir("jllama-c-api-download-secret");
     const std::string target = (dir / "model.gguf").string();
@@ -29516,18 +29357,9 @@ TEST(CApiDownload, ARerankerWithoutAHeadIsRefusedAfterItsDownload) {
     http.Get("/encoder.gguf", [&bytes](const httplib::Request &, httplib::Response &res) {
         res.set_content(bytes, "application/octet-stream");
     });
-    const int port = http.bind_to_any_port("127.0.0.1");
+    LoopbackServing serving;
+    const int port = serving.serve(http);
     ASSERT_GT(port, 0);
-    std::thread serving([&http]() { http.listen_after_bind(); });
-    struct stop_http {
-        httplib::Server &http;
-        std::thread &serving;
-        ~stop_http() {
-            http.stop();
-            serving.join();
-        }
-    } stop{http, serving};
-    http.wait_until_ready();
     const std::filesystem::path dir = fresh_dir("jllama-c-api-download-reranker");
     const std::string target = (dir / "encoder.gguf").string();
     const std::string url = "http://127.0.0.1:" + std::to_string(port) + "/encoder.gguf";
@@ -29543,37 +29375,86 @@ TEST(CApiDownload, ARerankerWithoutAHeadIsRefusedAfterItsDownload) {
     std::filesystem::remove(encoder, ec);
 }
 
+namespace {
+// A stand-in for the Hugging Face hub on a loopback port: the API's refs and tree of one repository at `commit`, and
+// its files with the given contents. It records the names of the files fetched with GET.
+class FakeHfHub {
+  public:
+    FakeHfHub(const std::string &repo, const std::string &commit,
+              std::vector<std::pair<std::string, std::string>> files,
+              const std::string &content_type = "application/octet-stream")
+        : files_(std::move(files)), content_type_(content_type) {
+        http_.Get("/api/models/" + repo + "/refs", [commit](const httplib::Request &, httplib::Response &res) {
+            res.set_content(json{{"branches", json::array({{{"name", "main"}, {"targetCommit", commit}}})}}.dump(),
+                            "application/json");
+        });
+        http_.Get("/api/models/" + repo + "/tree/" + commit, [this](const httplib::Request &, httplib::Response &res) {
+            json tree = json::array();
+            for (const auto &file : files_) {
+                tree.push_back({{"type", "file"}, {"path", file.first}, {"size", file.second.size()}});
+            }
+            res.set_content(tree.dump(), "application/json");
+        });
+        http_.Get("/" + repo + R"(/resolve/[0-9a-f]+/(.+))",
+                  [this](const httplib::Request &req, httplib::Response &res) {
+                      const std::string name = req.matches[1].str();
+                      for (const auto &file : files_) {
+                          if (file.first == name) {
+                              if (req.method == "GET") {
+                                  std::lock_guard<std::mutex> lock(mutex_);
+                                  fetched_.push_back(name);
+                              }
+                              res.set_content(file.second, content_type_);
+                              return;
+                          }
+                      }
+                      res.status = 404;
+                  });
+        port_ = serving_.serve(http_);
+    }
+    // The port it serves on, <= 0 when it could not bind one.
+    int port() const { return port_; }
+    // What MODEL_ENDPOINT names for it.
+    std::string endpoint() const { return "http://127.0.0.1:" + std::to_string(port_) + "/"; }
+    // The names of the files fetched with GET, each once, and how many fetches there were.
+    std::set<std::string> fetched() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return std::set<std::string>(fetched_.begin(), fetched_.end());
+    }
+    size_t fetch_count() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return fetched_.size();
+    }
+
+  private:
+    const std::vector<std::pair<std::string, std::string>> files_;
+    const std::string content_type_;
+    mutable std::mutex mutex_;
+    std::vector<std::string> fetched_;
+    httplib::Server http_;
+    LoopbackServing serving_; // last: stops the server before the members its handlers read go
+    int port_ = 0;
+};
+
+// The environment of a download from the hub at `endpoint` into the cache directory `cache`, for the life of the
+// object.
+struct HfDownloadEnv {
+    HfDownloadEnv(const std::string &endpoint, const std::filesystem::path &cache)
+        : model_endpoint("MODEL_ENDPOINT", endpoint.c_str()), hf_home("HF_HOME", cache.string().c_str()),
+          llama_cache("LLAMA_CACHE", cache.string().c_str()) {}
+    const scoped_env model_endpoint;
+    const scoped_env hf_home;
+    const scoped_env llama_cache;
+};
+} // namespace
+
 static void a_repository_of_presets_is_refused_by_its_cause() {
     const std::string commit = "0123456789abcdef0123456789abcdef01234567";
     const std::string preset = "[*]\nctx-size = 64\n";
-    httplib::Server hub;
-    hub.Get("/api/models/jllama/presets/refs", [&commit](const httplib::Request &, httplib::Response &res) {
-        res.set_content(json{{"branches", json::array({{{"name", "main"}, {"targetCommit", commit}}})}}.dump(),
-                        "application/json");
-    });
-    hub.Get("/api/models/jllama/presets/tree/" + commit, [&preset](const httplib::Request &, httplib::Response &res) {
-        res.set_content(json::array({{{"type", "file"}, {"path", "preset.ini"}, {"size", preset.size()}}}).dump(),
-                        "application/json");
-    });
-    hub.Get("/jllama/presets/resolve/" + commit + "/preset.ini",
-            [&preset](const httplib::Request &, httplib::Response &res) { res.set_content(preset, "text/plain"); });
-    const int port = hub.bind_to_any_port("127.0.0.1");
-    ASSERT_GT(port, 0);
-    std::thread serving([&hub]() { hub.listen_after_bind(); });
-    struct stop_http {
-        httplib::Server &http;
-        std::thread &serving;
-        ~stop_http() {
-            http.stop();
-            serving.join();
-        }
-    } stop{hub, serving};
-    hub.wait_until_ready();
+    const FakeHfHub hub("jllama/presets", commit, {{"preset.ini", preset}}, "text/plain");
+    ASSERT_GT(hub.port(), 0);
     const std::filesystem::path cache = fresh_dir("jllama-c-api-hf-cache");
-    const std::string endpoint = "http://127.0.0.1:" + std::to_string(port) + "/";
-    const scoped_env model_endpoint("MODEL_ENDPOINT", endpoint.c_str());
-    const scoped_env hf_home("HF_HOME", cache.string().c_str());
-    const scoped_env llama_cache("LLAMA_CACHE", cache.string().c_str());
+    const HfDownloadEnv env(hub.endpoint(), cache);
     const std::vector<const char *> argv = {"jllama", "-hf", "jllama/presets", "-c", "64", "-ngl", "0", "--no-warmup"};
     jllama_model *model = nullptr;
     EXPECT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model),
@@ -29597,54 +29478,17 @@ static void hf_without_a_tag_takes_a_q4k_file_before_q8_0() {
     ASSERT_FALSE(tiny.empty());
     std::string bytes = file_contents(tiny);
     const std::string commit = "89abcdef0123456789abcdef0123456789abcdef";
-    const std::vector<std::string> files = {"model-BF16.gguf", "model-Q4_K.gguf", "model-Q8_0.gguf"};
-    httplib::Server hub;
-    std::mutex fetched_mutex;
-    std::set<std::string> fetched;
-    hub.Get("/api/models/jllama/q4k/refs", [&commit](const httplib::Request &, httplib::Response &res) {
-        res.set_content(json{{"branches", json::array({{{"name", "main"}, {"targetCommit", commit}}})}}.dump(),
-                        "application/json");
-    });
-    hub.Get("/api/models/jllama/q4k/tree/" + commit, [&](const httplib::Request &, httplib::Response &res) {
-        json tree = json::array();
-        for (const auto &file : files) {
-            tree.push_back({{"type", "file"}, {"path", file}, {"size", bytes.size()}});
-        }
-        res.set_content(tree.dump(), "application/json");
-    });
-    hub.Get(R"(/jllama/q4k/resolve/[0-9a-f]+/(.+))", [&](const httplib::Request &req, httplib::Response &res) {
-        if (req.method == "GET") {
-            std::lock_guard<std::mutex> lock(fetched_mutex);
-            fetched.insert(req.matches[1].str());
-        }
-        res.set_content(bytes, "application/octet-stream");
-    });
-    const int port = hub.bind_to_any_port("127.0.0.1");
-    ASSERT_GT(port, 0);
-    std::thread serving([&hub]() { hub.listen_after_bind(); });
-    struct stop_http {
-        httplib::Server &http;
-        std::thread &serving;
-        ~stop_http() {
-            http.stop();
-            serving.join();
-        }
-    } stop{hub, serving};
-    hub.wait_until_ready();
+    const FakeHfHub hub("jllama/q4k", commit,
+                        {{"model-BF16.gguf", bytes}, {"model-Q4_K.gguf", bytes}, {"model-Q8_0.gguf", bytes}});
+    ASSERT_GT(hub.port(), 0);
     const std::filesystem::path cache = fresh_dir("jllama-c-api-hf-q4k-cache");
-    const std::string endpoint = "http://127.0.0.1:" + std::to_string(port) + "/";
-    const scoped_env model_endpoint("MODEL_ENDPOINT", endpoint.c_str());
-    const scoped_env hf_home("HF_HOME", cache.string().c_str());
-    const scoped_env llama_cache("LLAMA_CACHE", cache.string().c_str());
+    const HfDownloadEnv env(hub.endpoint(), cache);
     const std::vector<const char *> argv = {"jllama", "-hf", "jllama/q4k", "-c", "64", "-ngl", "0", "--no-warmup"};
     jllama_model *model = nullptr;
     EXPECT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
         << jllama_last_error();
     jllama_model_free(model);
-    {
-        std::lock_guard<std::mutex> lock(fetched_mutex);
-        EXPECT_EQ(fetched, std::set<std::string>({"model-Q4_K.gguf"}));
-    }
+    EXPECT_EQ(hub.fetched(), std::set<std::string>({"model-Q4_K.gguf"}));
     std::error_code ec;
     std::filesystem::remove_all(cache, ec);
     std::filesystem::remove(tiny, ec);
@@ -29716,41 +29560,11 @@ static void router_downloads_a_model_with_a_worker_over_the_c_api() {
     ASSERT_FALSE(tiny.empty());
     std::string bytes = file_contents(tiny);
     const std::string commit = "fedcba9876543210fedcba9876543210fedcba98";
-    httplib::Server hub;
-    std::atomic<int> fetched{0};
-    hub.Get("/api/models/jllama/tiny/refs", [&commit](const httplib::Request &, httplib::Response &res) {
-        res.set_content(json{{"branches", json::array({{{"name", "main"}, {"targetCommit", commit}}})}}.dump(),
-                        "application/json");
-    });
-    hub.Get("/api/models/jllama/tiny/tree/" + commit, [&](const httplib::Request &, httplib::Response &res) {
-        res.set_content(json::array({{{"type", "file"}, {"path", "tiny-Q8_0.gguf"}, {"size", bytes.size()}}}).dump(),
-                        "application/json");
-    });
-    hub.Get(R"(/jllama/tiny/resolve/[0-9a-f]+/tiny-Q8_0\.gguf)",
-            [&](const httplib::Request &req, httplib::Response &res) {
-                if (req.method == "GET") {
-                    fetched++;
-                }
-                res.set_content(bytes, "application/octet-stream");
-            });
-    const int hub_port = hub.bind_to_any_port("127.0.0.1");
-    ASSERT_GT(hub_port, 0);
-    std::thread serving([&hub]() { hub.listen_after_bind(); });
-    struct stop_http {
-        httplib::Server &http;
-        std::thread &serving;
-        ~stop_http() {
-            http.stop();
-            serving.join();
-        }
-    } stop_hub{hub, serving};
-    hub.wait_until_ready();
+    const FakeHfHub hub("jllama/tiny", commit, {{"tiny-Q8_0.gguf", bytes}});
+    ASSERT_GT(hub.port(), 0);
 
     const std::filesystem::path cache = fresh_dir("jllama-c-api-router-download-cache");
-    const std::string endpoint = "http://127.0.0.1:" + std::to_string(hub_port) + "/";
-    const scoped_env model_endpoint("MODEL_ENDPOINT", endpoint.c_str());
-    const scoped_env hf_home("HF_HOME", cache.string().c_str());
-    const scoped_env llama_cache("LLAMA_CACHE", cache.string().c_str());
+    const HfDownloadEnv env(hub.endpoint(), cache);
 #ifdef JLLAMA_TEST_ASAN
     // Under AddressSanitizer the workers are sanitized builds too, and a report of theirs reached the router's log
     // only: the router keeps no exit code of a download worker. Their reports go to files the test reads at its end.
@@ -29773,10 +29587,7 @@ static void router_downloads_a_model_with_a_worker_over_the_c_api() {
     const char *argv[] = {"llama-server", "--host", "127.0.0.1", "--port", "0", "-c", "64", "-ngl", "0", "--no-warmup"};
     jllama_server *server = nullptr;
     ASSERT_EQ(jllama_server_start(10, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
-    struct StopOnExit {
-        jllama_server *&server;
-        ~StopOnExit() { jllama_server_stop(server); }
-    } stop_on_exit{server};
+    const auto stop_on_exit = stop_at_scope_exit(server);
     const int port = bound_port(server);
     ASSERT_GT(port, 0);
     httplib::Client client("127.0.0.1", port);
@@ -29821,7 +29632,7 @@ static void router_downloads_a_model_with_a_worker_over_the_c_api() {
     ASSERT_EQ(downloaded->status, 200) << downloaded->body;
     const std::string after_download = wait_for({"unloaded", "downloaded"});
     ASSERT_TRUE(after_download == "unloaded" || after_download == "downloaded") << last_listing;
-    EXPECT_EQ(fetched.load(), 1);
+    EXPECT_EQ(hub.fetch_count(), 1u);
     EXPECT_EQ(listed_id, "jllama/tiny:Q8_0") << last_listing;
 
     const auto loaded = client.Post("/models/load", json{{"model", listed_id}}.dump(), "application/json");
@@ -29907,14 +29718,10 @@ static void a_router_relays_the_download_of_an_instance() {
     std::unique_ptr<ModelsSseReader> sse; // destroyed after the router is stopped, which ends its stream
     jllama_server *server = nullptr;
     ASSERT_EQ(jllama_server_start(12, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
-    struct StopOnExit {
-        jllama_server *&server;
-        HeldModelServer &held;
-        ~StopOnExit() {
-            held.release();
-            jllama_server_stop(server);
-        }
-    } stop_on_exit{server, held};
+    const at_scope_exit stop_on_exit([&server, &held]() {
+        held.release();
+        jllama_server_stop(server);
+    });
     const int port = bound_port(server);
     ASSERT_GT(port, 0);
     sse = std::make_unique<ModelsSseReader>(port);
@@ -30023,10 +29830,7 @@ TEST(CApiServer, ARouterUnloadThatWaitsAnswersOnceTheWorkerEnded) {
                           "--models-max",      "1"};
     jllama_server *server = nullptr;
     ASSERT_EQ(jllama_server_start(14, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
-    struct StopOnExit {
-        jllama_server *&server;
-        ~StopOnExit() { jllama_server_stop(server); }
-    } stop_on_exit{server};
+    const auto stop_on_exit = stop_at_scope_exit(server);
     const int port = bound_port(server);
     ASSERT_GT(port, 0);
     httplib::Client client("127.0.0.1", port);
@@ -34774,14 +34578,7 @@ TEST(CApiServerTools, TheShellToolAsksForADescriptionFirstAndRunsWithoutOne) {
     ASSERT_EQ(jllama_server_start(9, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
     const int port = bound_port(server);
     httplib::Client client("127.0.0.1", port);
-    httplib::Result health;
-    for (int i = 0; i < 100 && !(health && health->status == 200); i++) {
-        health = client.Get("/health");
-        if (!(health && health->status == 200)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-    }
-    ASSERT_TRUE(health && health->status == 200);
+    ASSERT_TRUE(wait_until_healthy(client));
 
     const auto listed = client.Get("/tools");
     ASSERT_TRUE(listed && listed->status == 200) << (listed ? listed->body : httplib::to_string(listed.error()));
@@ -34848,14 +34645,7 @@ TEST(CApiServerTools, TheShellToolRunsTheCommandAsAJobItEndsWithEverythingItStar
     const int port = bound_port(server);
     httplib::Client client("127.0.0.1", port);
     client.set_read_timeout(60, 0);
-    httplib::Result health;
-    for (int i = 0; i < 100 && !(health && health->status == 200); i++) {
-        health = client.Get("/health");
-        if (!(health && health->status == 200)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-    }
-    ASSERT_TRUE(health && health->status == 200);
+    ASSERT_TRUE(wait_until_healthy(client));
     // the tool's text and how long the call took
     const auto run = [&](const std::string &command, int timeout, double *seconds) {
         const json body = {{"tool", "exec_shell_command"}, {"params", {{"command", command}, {"timeout", timeout}}}};
@@ -34918,14 +34708,7 @@ TEST(CApiServerTools, ABackgroundTaskOfTheShellToolOutlivesItsCallAndEndsWithThe
     const int port = bound_port(server);
     httplib::Client client("127.0.0.1", port);
     client.set_read_timeout(60, 0);
-    httplib::Result health;
-    for (int i = 0; i < 100 && !(health && health->status == 200); i++) {
-        health = client.Get("/health");
-        if (!(health && health->status == 200)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-    }
-    ASSERT_TRUE(health && health->status == 200);
+    ASSERT_TRUE(wait_until_healthy(client));
     const httplib::Headers conversation = {{"X-Conversation-Id", "jllama-conv::some/model"}};
     const auto call = [&](const char *tool, const json &params, const httplib::Headers &headers) {
         const json body = {{"tool", tool}, {"params", params}};
@@ -35051,14 +34834,7 @@ TEST(CApiServerTools, AnMcpToolResultCarriesItsImageAndAudioAsDataUris) {
     ASSERT_EQ(jllama_server_start(9, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
     const int port = bound_port(server);
     httplib::Client client("127.0.0.1", port);
-    httplib::Result health;
-    for (int i = 0; i < 100 && !(health && health->status == 200); i++) {
-        health = client.Get("/health");
-        if (!(health && health->status == 200)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-    }
-    ASSERT_TRUE(health && health->status == 200);
+    ASSERT_TRUE(wait_until_healthy(client));
 
     const auto listed = client.Get("/tools");
     ASSERT_TRUE(listed && listed->status == 200) << (listed ? listed->body : httplib::to_string(listed.error()));
@@ -35123,14 +34899,7 @@ TEST(CApiServerTools, GrepSearchPagesItsMatchesByOffsetInTheOrderOfTheFiles) {
     ASSERT_EQ(jllama_server_start(9, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
     const int port = bound_port(server);
     httplib::Client client("127.0.0.1", port);
-    httplib::Result health;
-    for (int i = 0; i < 100 && !(health && health->status == 200); i++) {
-        health = client.Get("/health");
-        if (!(health && health->status == 200)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-    }
-    ASSERT_TRUE(health && health->status == 200);
+    ASSERT_TRUE(wait_until_healthy(client));
     const auto search = [&](const json &offset) {
         json params = {{"path", data.string()}, {"pattern", "^match"}};
         if (!offset.is_null()) {
