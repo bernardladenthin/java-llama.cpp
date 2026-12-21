@@ -849,6 +849,69 @@ class gguf_file {
     ggml_context *ctx = nullptr;
 };
 
+// A generator's vocabulary: the tokens with their llama_token_type (1 normal, 2 unknown, 3 control, 5 user-defined,
+// 6 byte) and the BPE merges. bytes() is the GPT-2 byte vocabulary most generators start from -- any leading control
+// tokens, the 256 byte tokens of byte_tokens(), and one merge that never applies (two spaces are two tokens) --, to
+// which a generator adds its own tokens; write_gpt2() writes it as they all do: the model, the pre-tokenizer, the
+// tokens, their types and the merges. The token ids and flags after them are each generator's.
+struct tiny_vocabulary {
+    std::vector<std::string> tokens;
+    std::vector<int32_t> types;
+    std::vector<std::string> merges;
+
+    static tiny_vocabulary bytes(const std::vector<std::string> &leading_control = {}) {
+        tiny_vocabulary v;
+        for (const std::string &t : leading_control) {
+            v.control(t);
+        }
+        for (const std::string &t : byte_tokens()) {
+            v.add(t, 1);
+        }
+        v.merges = {"Ġ Ġ"};
+        return v;
+    }
+    int size() const { return static_cast<int>(tokens.size()); }
+    // the id of the token added
+    int add(const std::string &token, int32_t type) {
+        tokens.push_back(token);
+        types.push_back(type);
+        return size() - 1;
+    }
+    int control(const std::string &token) { return add(token, 3); }
+    // the merge of left and right, and the token it builds
+    int merge(const std::string &left, const std::string &right) {
+        merges.push_back(left + " " + right);
+        return add(left + right, 1);
+    }
+    int id(const std::string &token) const {
+        const auto it = std::find(tokens.begin(), tokens.end(), token);
+        return it == tokens.end() ? -1 : static_cast<int>(it - tokens.begin());
+    }
+
+    void write_tokens(gguf_context *g) const {
+        std::vector<const char *> ptrs;
+        ptrs.reserve(tokens.size());
+        for (const std::string &t : tokens) {
+            ptrs.push_back(t.c_str());
+        }
+        gguf_set_arr_str(g, "tokenizer.ggml.tokens", ptrs.data(), ptrs.size());
+        gguf_set_arr_data(g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
+    }
+    void write_merges(gguf_context *g) const {
+        std::vector<const char *> ptrs;
+        for (const std::string &m : merges) {
+            ptrs.push_back(m.c_str());
+        }
+        gguf_set_arr_str(g, "tokenizer.ggml.merges", ptrs.data(), ptrs.size());
+    }
+    void write_gpt2(gguf_file &f, const std::string &pre) const {
+        f.str("tokenizer.ggml.model", "gpt2");
+        f.str("tokenizer.ggml.pre", pre);
+        write_tokens(f.g);
+        write_merges(f.g);
+    }
+};
+
 // The snake VAE decoder of the audio generators (a.gen.vae.*, llama.cpp's mtmd_snake_vae): conv_in from `latent`
 // channels, a block per stride -- snake, the transposed convolution of kernel 2 * stride, three residual units of
 // two snakes and two convolutions (dilations 1, 3, 9) --, the last snake and conv_out to `out_channels`. Every
@@ -1172,21 +1235,17 @@ class decoder_writer {
     }
 
     void vocabulary() {
-        gguf_context *g = f.g;
         using kind = tiny_model_spec::tokenizer_kind;
         const bool unigram = spec.tokenizer == kind::UNIGRAM || spec.tokenizer == kind::UNIGRAM_BYTES;
         const bool rwkv = spec.tokenizer == kind::RWKV;
         sentencepiece = spec.tokenizer == kind::SENTENCEPIECE || spec.tokenizer == kind::SENTENCEPIECE_BYTES || unigram;
-        std::vector<std::string> tokens;
-        std::vector<int32_t> token_types; // 1 normal, 2 unknown, 3 control (llama_token_type)
+        tiny_vocabulary v;
         std::vector<float> scores;
-        std::vector<std::string> merges = {"Ġ Ġ"}; // never applies: two spaces are two tokens
         if (sentencepiece) {
             const std::string sp = "\xE2\x96\x81"; // U+2581, SentencePiece's space
             const auto piece = [&](const std::string &text, float score, int32_t type = 1) {
-                tokens.push_back(text);
+                v.add(text, type);
                 scores.push_back(score);
-                token_types.push_back(type);
             };
             if (unigram) {
                 piece("<pad>", 0.0f, 3);
@@ -1228,67 +1287,57 @@ class decoder_writer {
                 } else {
                     std::snprintf(name, sizeof(name), "\\x%02x", byte);
                 }
-                tokens.push_back(name);
+                v.add(name, 1);
             }
-            tokens.push_back("hello");
-            tokens.push_back(" world");
-            token_types.assign(tokens.size(), 1);
+            v.add("hello", 1);
+            v.add(" world", 1);
         } else {
-            tokens = byte_tokens();
-            token_types.assign(tokens.size(), 1);
+            v = tiny_vocabulary::bytes();
             if (spec.tokenizer == kind::BPE_MERGES) {
-                merges = {"h e", "l l", "he ll", "hell o", "Ġ w", "o r", "Ġw or", "l d", "Ġwor ld"};
-                for (const char *merged : {"he", "ll", "hell", "hello", "Ġw", "or", "Ġwor", "ld", "Ġworld"}) {
-                    tokens.push_back(merged);
-                    token_types.push_back(1);
+                // the merges replace the one that never applies
+                v.merges.clear();
+                for (const auto &m : std::vector<std::pair<const char *, const char *>>{{"h", "e"},
+                                                                                        {"l", "l"},
+                                                                                        {"he", "ll"},
+                                                                                        {"hell", "o"},
+                                                                                        {"Ġ", "w"},
+                                                                                        {"o", "r"},
+                                                                                        {"Ġw", "or"},
+                                                                                        {"l", "d"},
+                                                                                        {"Ġwor", "ld"}}) {
+                    v.merge(m.first, m.second);
                 }
             }
             for (const std::string &unmerged : spec.unmerged_tokens) {
-                tokens.push_back(unmerged);
-                token_types.push_back(1);
+                v.add(unmerged, 1);
             }
             for (const std::string &merge : spec.extra_merges) {
                 const size_t space = merge.find(' ');
                 const std::string merged = merge.substr(0, space) + merge.substr(space + 1);
-                merges.push_back(merge);
-                if (std::find(tokens.begin(), tokens.end(), merged) == tokens.end()) {
-                    tokens.push_back(merged);
-                    token_types.push_back(1);
+                v.merges.push_back(merge);
+                if (v.id(merged) < 0) {
+                    v.add(merged, 1);
                 }
             }
         }
-        tokens.insert(tokens.end(), spec.special.begin(), spec.special.end());
-        n_vocab = static_cast<int>(tokens.size());
-        if (!spec.mask_token.empty()) {
-            const auto mask = std::find(tokens.begin(), tokens.end(), spec.mask_token);
-            if (mask != tokens.end()) {
-                f.u32("tokenizer.ggml.mask_token_id", static_cast<uint32_t>(mask - tokens.begin()));
-            }
+        for (const std::string &special : spec.special) {
+            v.control(special);
         }
-        if (!spec.decision_state_end.empty()) {
-            const auto end = std::find(tokens.begin(), tokens.end(), spec.decision_state_end);
-            if (end != tokens.end()) {
-                f.u32(f.key("decision.state_end_token_id"), static_cast<uint32_t>(end - tokens.begin()));
-            }
+        n_vocab = v.size();
+        if (!spec.mask_token.empty() && v.id(spec.mask_token) >= 0) {
+            f.u32("tokenizer.ggml.mask_token_id", static_cast<uint32_t>(v.id(spec.mask_token)));
         }
-        token_types.resize(n_vocab, 3);
+        if (!spec.decision_state_end.empty() && v.id(spec.decision_state_end) >= 0) {
+            f.u32(f.key("decision.state_end_token_id"), static_cast<uint32_t>(v.id(spec.decision_state_end)));
+        }
         if (spec.eos_is_control && !sentencepiece) {
-            token_types[spec.eos] = 3;
+            v.types[spec.eos] = 3;
         }
         scores.resize(sentencepiece ? n_vocab : 0, 0.0f);
-        std::vector<const char *> token_ptrs;
-        for (const std::string &t : tokens) {
-            token_ptrs.push_back(t.c_str());
-        }
-        std::vector<const char *> merge_ptrs;
-        for (const std::string &m : merges) {
-            merge_ptrs.push_back(m.c_str());
-        }
-        gguf_set_arr_str(g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
-        gguf_set_arr_data(g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types.data(), token_types.size());
+        v.write_tokens(f.g);
         if (unigram) {
             f.str("tokenizer.ggml.model", "t5");
-            gguf_set_arr_data(g, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
+            gguf_set_arr_data(f.g, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
             // what the converter writes for a SentencePiece model with add_dummy_prefix, as T5's has;
             // llama.cpp's own default for this tokenizer is no space in front of the text
             f.flag("tokenizer.ggml.add_space_prefix", true);
@@ -1300,7 +1349,7 @@ class decoder_writer {
             if (!spec.metaspace_prepend_scheme.empty()) {
                 f.str("tokenizer.ggml.metaspace.prepend_scheme", spec.metaspace_prepend_scheme);
             }
-            gguf_set_arr_data(g, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
+            gguf_set_arr_data(f.g, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
             f.u32("tokenizer.ggml.unknown_token_id", 0);
             f.u32("tokenizer.ggml.bos_token_id", 1);
             f.u32("tokenizer.ggml.eos_token_id", 2);
@@ -1314,7 +1363,7 @@ class decoder_writer {
             if (!spec.metaspace_prepend_scheme.empty()) {
                 f.str("tokenizer.ggml.metaspace.prepend_scheme", spec.metaspace_prepend_scheme);
             }
-            gguf_set_arr_str(g, "tokenizer.ggml.merges", merge_ptrs.data(), merge_ptrs.size());
+            v.write_merges(f.g);
             f.u32("tokenizer.ggml.bos_token_id", '<');
             f.u32("tokenizer.ggml.eos_token_id", spec.eos);
         }
@@ -2315,21 +2364,11 @@ inline std::string write_tiny_inkling2_gguf(const std::string &prefix = "jllama-
     f.u32(f.key("expert_count"), N_EXPERT_A);
     f.u32(f.key("expert_used_count"), N_EXPERT_USED_A);
 
-    std::vector<std::string> tokens = byte_tokens();
-    std::vector<int32_t> token_types(tokens.size(), 1);
-    const int n_vocab = static_cast<int>(tokens.size());
+    const tiny_vocabulary vocab = tiny_vocabulary::bytes();
+    const int n_vocab = vocab.size();
     f.u32(f.key("vocab_size"), static_cast<uint32_t>(n_vocab + VOCAB_PAD));
     f.u32(f.key("vocab_size_unpadded"), static_cast<uint32_t>(n_vocab));
-    std::vector<const char *> token_ptrs;
-    for (const std::string &t : tokens) {
-        token_ptrs.push_back(t.c_str());
-    }
-    const char *merges[] = {"Ġ Ġ"}; // never applies
-    f.str("tokenizer.ggml.model", "gpt2");
-    f.str("tokenizer.ggml.pre", "default");
-    gguf_set_arr_str(f.g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
-    gguf_set_arr_data(f.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types.data(), token_types.size());
-    gguf_set_arr_str(f.g, "tokenizer.ggml.merges", merges, 1);
+    vocab.write_gpt2(f, "default");
     f.u32("tokenizer.ggml.bos_token_id", '<');
     f.u32("tokenizer.ggml.eos_token_id", '>');
 
@@ -2462,19 +2501,9 @@ inline std::string write_tiny_inkling2_dspark_gguf(
         }
     }
 
-    std::vector<std::string> tokens = byte_tokens();
-    std::vector<int32_t> token_types(tokens.size(), 1);
-    const int n_vocab = static_cast<int>(tokens.size());
-    std::vector<const char *> token_ptrs;
-    for (const std::string &t : tokens) {
-        token_ptrs.push_back(t.c_str());
-    }
-    const char *merges[] = {"Ġ Ġ"}; // never applies, as in the target
-    f.str("tokenizer.ggml.model", "gpt2");
-    f.str("tokenizer.ggml.pre", "default");
-    gguf_set_arr_str(f.g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
-    gguf_set_arr_data(f.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types.data(), token_types.size());
-    gguf_set_arr_str(f.g, "tokenizer.ggml.merges", merges, 1);
+    const tiny_vocabulary vocab = tiny_vocabulary::bytes(); // as the target's
+    const int n_vocab = vocab.size();
+    vocab.write_gpt2(f, "default");
     f.u32("tokenizer.ggml.bos_token_id", '<');
     f.u32("tokenizer.ggml.eos_token_id", '>');
     // the block uses mask_embd, the mask token id is not used
@@ -2628,23 +2657,14 @@ inline std::string write_tiny_eagle3_gguf(const tiny_model_spec &target, bool ow
     f.flag(f.key("norm_before_residual"), false);
     f.flag(f.key("norm_before_fc"), false);
 
-    std::vector<std::string> tokens = byte_tokens();
-    tokens.insert(tokens.end(), target.special.begin(), target.special.end());
-    std::vector<int32_t> token_types(256, 1);
-    token_types.resize(tokens.size(), 3);
+    tiny_vocabulary vocab = tiny_vocabulary::bytes(); // the target's
+    for (const std::string &special : target.special) {
+        vocab.control(special);
+    }
     if (target.eos_is_control) {
-        token_types[target.eos] = 3;
+        vocab.types[target.eos] = 3;
     }
-    std::vector<const char *> token_ptrs;
-    for (const std::string &t : tokens) {
-        token_ptrs.push_back(t.c_str());
-    }
-    const char *merge = "Ġ Ġ"; // never applies, as in the target
-    f.str("tokenizer.ggml.model", "gpt2");
-    f.str("tokenizer.ggml.pre", "default");
-    gguf_set_arr_str(f.g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
-    gguf_set_arr_data(f.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types.data(), token_types.size());
-    gguf_set_arr_str(f.g, "tokenizer.ggml.merges", &merge, 1);
+    vocab.write_gpt2(f, "default");
     f.u32("tokenizer.ggml.bos_token_id", '<');
     f.u32("tokenizer.ggml.eos_token_id", target.eos);
 
@@ -3375,24 +3395,13 @@ inline std::string write_tiny_reverb_gguf(const std::string &prefix = "jllama-re
     f.f32(f.key("rope.freq_base"), 1000000.0f);
     f.flag(f.key("attention.causal"), false);
 
-    std::vector<std::string> tokens = byte_tokens();
-    std::vector<int32_t> types(tokens.size(), 1);
+    tiny_vocabulary vocab = tiny_vocabulary::bytes();
     for (const char *t : {"<|endoftext|>", "<|denoise|>", "<|lang_start|>", "<|lang_end|>", "<|instruct_start|>",
                           "<|instruct_end|>", "<|text_start|>", "<|text_end|>"}) {
-        tokens.push_back(t);
-        types.push_back(3);
+        vocab.control(t);
     }
-    const int n_vocab = static_cast<int>(tokens.size());
-    std::vector<const char *> token_ptrs;
-    for (const std::string &t : tokens) {
-        token_ptrs.push_back(t.c_str());
-    }
-    const char *merges[] = {"Ġ Ġ"};
-    f.str("tokenizer.ggml.model", "gpt2");
-    f.str("tokenizer.ggml.pre", "qwen2");
-    gguf_set_arr_str(f.g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
-    gguf_set_arr_data(f.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
-    gguf_set_arr_str(f.g, "tokenizer.ggml.merges", merges, 1);
+    const int n_vocab = vocab.size();
+    vocab.write_gpt2(f, "qwen2");
     f.u32("tokenizer.ggml.eos_token_id", 256);
     f.flag("tokenizer.ggml.add_bos_token", false);
 
@@ -3507,12 +3516,7 @@ inline std::string write_tiny_zonos3_gguf(const std::string &prefix = "jllama-zo
     f.u32(f.key("expert_feed_forward_length"), FF);
     f.u32(f.key("moe_latent_size"), 16);
 
-    std::vector<std::string> tokens = {"<|unused_0|>", "<|unused_1|>", "<|bos|>", "<|eos|>"};
-    std::vector<int32_t> token_types(tokens.size(), 3);
-    for (const std::string &t : byte_tokens()) {
-        tokens.push_back(t);
-        token_types.push_back(1);
-    }
+    tiny_vocabulary vocab = tiny_vocabulary::bytes({"<|unused_0|>", "<|unused_1|>", "<|bos|>", "<|eos|>"});
     std::vector<std::string> conditions = {"<|text_pad|>"};
     for (int i = 0; i < 10; ++i) { // nine loudness edges, ten buckets
         conditions.push_back("<|loudness_" + std::to_string(i) + "|>");
@@ -3523,19 +3527,11 @@ inline std::string write_tiny_zonos3_gguf(const std::string &prefix = "jllama-zo
         conditions.push_back("<|speaking_rate_" + std::to_string(i) + "|>");
     }
     conditions.push_back("<|speaking_rate_unk|>");
-    tokens.insert(tokens.end(), conditions.begin(), conditions.end());
-    token_types.resize(tokens.size(), 3);
-    const int n_vocab = static_cast<int>(tokens.size());
-    std::vector<const char *> token_ptrs;
-    for (const std::string &t : tokens) {
-        token_ptrs.push_back(t.c_str());
+    for (const std::string &condition : conditions) {
+        vocab.control(condition);
     }
-    const char *merges[] = {"Ġ Ġ"}; // never applies
-    f.str("tokenizer.ggml.model", "gpt2");
-    f.str("tokenizer.ggml.pre", "zonos3");
-    gguf_set_arr_str(f.g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
-    gguf_set_arr_data(f.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types.data(), token_types.size());
-    gguf_set_arr_str(f.g, "tokenizer.ggml.merges", merges, 1);
+    const int n_vocab = vocab.size();
+    vocab.write_gpt2(f, "zonos3");
     f.u32("tokenizer.ggml.bos_token_id", 2);
     f.u32("tokenizer.ggml.eos_token_id", 3);
     f.flag("tokenizer.ggml.add_bos_token", true);
@@ -3702,10 +3698,8 @@ inline std::string write_tiny_music3_gguf(const std::string &prefix = "jllama-mu
     f.f32(f.key("attention.layer_norm_rms_epsilon"), 1e-6f);
     f.flag(f.key("classifier_free_guidance"), true);
 
-    std::vector<std::string> tokens = byte_tokens();
-    std::vector<int32_t> token_types(tokens.size(), 1);
-    tokens.reserve(N_VOCAB);
-    for (int id = static_cast<int>(tokens.size()); id < N_VOCAB; ++id) {
+    tiny_vocabulary vocab = tiny_vocabulary::bytes();
+    for (int id = vocab.size(); id < N_VOCAB; ++id) {
         std::string name;
         int32_t type = 3;
         if (id == 151644) {
@@ -3722,20 +3716,9 @@ inline std::string write_tiny_music3_gguf(const std::string &prefix = "jllama-mu
             name = "<|unused_" + std::to_string(id) + "|>";
             type = 1;
         }
-        tokens.push_back(name);
-        token_types.push_back(type);
+        vocab.add(name, type);
     }
-    std::vector<const char *> token_ptrs;
-    token_ptrs.reserve(tokens.size());
-    for (const std::string &t : tokens) {
-        token_ptrs.push_back(t.c_str());
-    }
-    const char *merges[] = {"Ġ Ġ"}; // never applies
-    f.str("tokenizer.ggml.model", "gpt2");
-    f.str("tokenizer.ggml.pre", "qwen2");
-    gguf_set_arr_str(f.g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
-    gguf_set_arr_data(f.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types.data(), token_types.size());
-    gguf_set_arr_str(f.g, "tokenizer.ggml.merges", merges, 1);
+    vocab.write_gpt2(f, "qwen2");
     f.u32("tokenizer.ggml.eos_token_id", 151670);
     f.flag("tokenizer.ggml.add_bos_token", false);
     f.str("tokenizer.chat_template.tts", "{{- '<|im_start|>' ~ messages[0]['content'] ~ '<|audio_start|>' -}}");
@@ -3876,10 +3859,8 @@ inline std::string write_tiny_yue2_gguf(const std::string &prefix = "jllama-yue2
     }
     specials[ABC_START - EOD] = "<abc>";
     specials[ABC_END - EOD] = "</abc>";
-    std::vector<std::string> tokens = byte_tokens();
-    std::vector<int32_t> token_types(tokens.size(), 1);
-    tokens.reserve(N_VOCAB);
-    for (int id = static_cast<int>(tokens.size()); id < N_VOCAB; ++id) {
+    tiny_vocabulary vocab = tiny_vocabulary::bytes();
+    for (int id = vocab.size(); id < N_VOCAB; ++id) {
         std::string name;
         int32_t type = 3;
         if (id < EOD) {
@@ -3900,20 +3881,9 @@ inline std::string write_tiny_yue2_gguf(const std::string &prefix = "jllama-yue2
             name = "[PAD" + std::to_string(id) + "]";
             type = 5;
         }
-        tokens.push_back(name);
-        token_types.push_back(type);
+        vocab.add(name, type);
     }
-    std::vector<const char *> token_ptrs;
-    token_ptrs.reserve(tokens.size());
-    for (const std::string &t : tokens) {
-        token_ptrs.push_back(t.c_str());
-    }
-    const char *merges[] = {"Ġ Ġ"}; // never applies
-    f.str("tokenizer.ggml.model", "gpt2");
-    f.str("tokenizer.ggml.pre", "qwen2");
-    gguf_set_arr_str(f.g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
-    gguf_set_arr_data(f.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types.data(), token_types.size());
-    gguf_set_arr_str(f.g, "tokenizer.ggml.merges", merges, 1);
+    vocab.write_gpt2(f, "qwen2");
     f.u32("tokenizer.ggml.bos_token_id", EOD);
     f.u32("tokenizer.ggml.eos_token_id", MUSIC_END);
     f.u32("tokenizer.ggml.padding_token_id", EOD);
@@ -4227,33 +4197,29 @@ inline std::string write_tiny_qwen3tts_gguf(const std::string &prefix = "jllama-
     f.f32(f.key("rope.freq_base"), 1000000.0f);
     f.f32(f.key("attention.layer_norm_rms_epsilon"), 1e-6f);
 
-    std::vector<std::string> tokens = byte_tokens();
-    std::vector<int32_t> types(tokens.size(), 1);
-    std::vector<std::string> merges;
+    // "assistant" merged letter by letter, and no merge that never applies
+    tiny_vocabulary vocab = tiny_vocabulary::bytes();
+    vocab.merges.clear();
     const std::string word = "assistant";
     for (size_t n = 2; n <= word.size(); ++n) {
-        merges.push_back(word.substr(0, n - 1) + " " + word.substr(n - 1, 1));
-        tokens.push_back(word.substr(0, n));
-        types.push_back(1);
+        vocab.merge(word.substr(0, n - 1), word.substr(n - 1, 1));
     }
     for (const char *t : {"<|endoftext|>", "<|im_start|>", "<|im_end|>", "<tts_pad>", "<tts_text_bos>",
                           "<tts_text_eod>", "<tts_text_bos_single>"}) {
-        tokens.push_back(t);
-        types.push_back(3);
+        vocab.control(t);
     }
-    const int codec_0 = static_cast<int>(tokens.size());
+    const int codec_0 = vocab.size();
     const std::vector<std::string> codec_specials = {
         "<|codec_language_english|>", "<|codec_language_german|>", "<|codec_pad|>",     "<|codec_bos|>",
         "<|codec_eos_token|>",        "<|codec_think|>",           "<|codec_nothink|>", "<|codec_think_bos|>",
         "<|codec_think_eos|>"};
     for (int i = 0; i < TINY_QWEN3TTS_CODEC; ++i) {
         const int special = i - TINY_QWEN3TTS_CODEBOOK - 2;
-        tokens.push_back(special >= 0 && special < static_cast<int>(codec_specials.size())
-                             ? codec_specials[static_cast<size_t>(special)]
-                             : "<|codec_" + std::to_string(i) + "|>");
-        types.push_back(3);
+        vocab.control(special >= 0 && special < static_cast<int>(codec_specials.size())
+                          ? codec_specials[static_cast<size_t>(special)]
+                          : "<|codec_" + std::to_string(i) + "|>");
     }
-    const int n_vocab = static_cast<int>(tokens.size());
+    const int n_vocab = vocab.size();
     const int codec_eos = codec_0 + TINY_QWEN3TTS_CODEBOOK + 2 + 4;
     std::vector<int32_t> suppress;
     for (int id = codec_0 + TINY_QWEN3TTS_CODEBOOK; id < n_vocab; ++id) {
@@ -4261,19 +4227,7 @@ inline std::string write_tiny_qwen3tts_gguf(const std::string &prefix = "jllama-
             suppress.push_back(id);
         }
     }
-    std::vector<const char *> token_ptrs;
-    for (const std::string &t : tokens) {
-        token_ptrs.push_back(t.c_str());
-    }
-    std::vector<const char *> merge_ptrs;
-    for (const std::string &m : merges) {
-        merge_ptrs.push_back(m.c_str());
-    }
-    f.str("tokenizer.ggml.model", "gpt2");
-    f.str("tokenizer.ggml.pre", "qwen2");
-    gguf_set_arr_str(f.g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
-    gguf_set_arr_data(f.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
-    gguf_set_arr_str(f.g, "tokenizer.ggml.merges", merge_ptrs.data(), merge_ptrs.size());
+    vocab.write_gpt2(f, "qwen2");
     gguf_set_arr_data(f.g, "tokenizer.ggml.suppress_tokens", GGUF_TYPE_INT32, suppress.data(), suppress.size());
     f.u32("tokenizer.ggml.eos_token_id", static_cast<uint32_t>(codec_eos));
     f.flag("tokenizer.ggml.add_bos_token", false);
@@ -4554,38 +4508,21 @@ inline std::string write_tiny_lfm3_gguf(const std::string &prefix = "jllama-lfm3
     f.u32(f.key("rope.dimension_count"), HEAD);
     f.u32(f.key("shortconv.l_cache"), L_CACHE);
 
-    std::vector<std::string> tokens = byte_tokens();
-    std::vector<int32_t> types(tokens.size(), 1);
-    const std::vector<std::string> control = {"<|pad|>",         "<|startoftext|>", "<|endoftext|>",
-                                              "<|im_start|>",    "<|im_end|>",      "<|text_end|>",
-                                              "<|audio_start|>", "<|mixed_start|>", "<|mixed_end|>"};
-    const int first_control = static_cast<int>(tokens.size());
-    for (const std::string &t : control) {
-        tokens.push_back(t);
-        types.push_back(3);
+    tiny_vocabulary vocab = tiny_vocabulary::bytes();
+    const int first_control = vocab.size();
+    for (const char *t : {"<|pad|>", "<|startoftext|>", "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<|text_end|>",
+                          "<|audio_start|>", "<|mixed_start|>", "<|mixed_end|>"}) {
+        vocab.control(t);
     }
-    std::vector<const char *> merges = {"Ġ Ġ"};
     if (d1_decision) {
         // since b13376 (#33987) the decision context reads the labels of its yes/no questions at load and refuses a
         // model whose "yes" or "no" is no single token
-        for (const char *t : {"ye", "yes", "no"}) {
-            tokens.push_back(t);
-            types.push_back(1);
-        }
-        for (const char *m : {"y e", "ye s", "n o"}) {
-            merges.push_back(m);
-        }
+        vocab.merge("y", "e");
+        vocab.merge("ye", "s");
+        vocab.merge("n", "o");
     }
-    const int n_vocab = static_cast<int>(tokens.size());
-    std::vector<const char *> token_ptrs;
-    for (const std::string &t : tokens) {
-        token_ptrs.push_back(t.c_str());
-    }
-    f.str("tokenizer.ggml.model", "gpt2");
-    f.str("tokenizer.ggml.pre", "lfm2");
-    gguf_set_arr_str(f.g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
-    gguf_set_arr_data(f.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
-    gguf_set_arr_str(f.g, "tokenizer.ggml.merges", merges.data(), merges.size());
+    const int n_vocab = vocab.size();
+    vocab.write_gpt2(f, "lfm2");
     f.u32("tokenizer.ggml.padding_token_id", static_cast<uint32_t>(first_control));
     f.u32("tokenizer.ggml.bos_token_id", static_cast<uint32_t>(first_control + 1));
     f.u32("tokenizer.ggml.eos_token_id", static_cast<uint32_t>(first_control + 4));
@@ -4691,24 +4628,13 @@ inline std::string write_tiny_lfm2_gguf(const std::string &prefix = "jllama-lfm2
         f.u32(f.key("embedding_length_out"), LFM2_EMBD_OUT);
     }
 
-    std::vector<std::string> tokens = byte_tokens();
-    std::vector<int32_t> types(tokens.size(), 1);
-    const int first_control = static_cast<int>(tokens.size());
+    tiny_vocabulary vocab = tiny_vocabulary::bytes();
+    const int first_control = vocab.size();
     for (const char *t : {"<|pad|>", "<|startoftext|>", "<|endoftext|>", "<|im_start|>", "<|im_end|>"}) {
-        tokens.push_back(t);
-        types.push_back(3);
+        vocab.control(t);
     }
-    const int n_vocab = static_cast<int>(tokens.size());
-    std::vector<const char *> token_ptrs;
-    for (const std::string &t : tokens) {
-        token_ptrs.push_back(t.c_str());
-    }
-    const char *merges[] = {"Ġ Ġ"};
-    f.str("tokenizer.ggml.model", "gpt2");
-    f.str("tokenizer.ggml.pre", "lfm2");
-    gguf_set_arr_str(f.g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
-    gguf_set_arr_data(f.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
-    gguf_set_arr_str(f.g, "tokenizer.ggml.merges", merges, 1);
+    const int n_vocab = vocab.size();
+    vocab.write_gpt2(f, "lfm2");
     f.u32("tokenizer.ggml.padding_token_id", static_cast<uint32_t>(first_control));
     f.u32("tokenizer.ggml.bos_token_id", static_cast<uint32_t>(first_control + 1));
     f.u32("tokenizer.ggml.eos_token_id", static_cast<uint32_t>(first_control + 4));
@@ -5520,8 +5446,7 @@ inline std::string with_tensors_rewritten(const std::string &src, const std::str
     }
     const std::string path = unique_gguf_path(prefix);
     const bool ok = gguf_write_to_file(out, path.c_str(), false);
-    if (ok)
-        gguf_free(out);
+    gguf_free(out);
     gguf_free(in);
     ggml_free(data);
     return ok ? path : std::string();

@@ -420,7 +420,8 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   writer for MiniMax Music 3, YuE2 and Reverb; and the decoder generator, one function of 22 architecture switches,
   is a class per architecture now: `decoder_writer` writes the keys, the vocabulary, the global tensors and the
   layers of the plain llama decoder, and each architecture overrides the steps it changes; BERT, the importance
-  matrix, Inkling 2 and its DSpark draft and the Fish backbone write through the same helpers. Every file a test writes
+  matrix, Inkling 2 and its DSpark draft and the Fish backbone write through the same helpers, and the eleven
+  GPT-2 byte vocabularies through one vocabulary helper. Every file a test writes
   is byte for byte what it was (TODO.md, GN-R, for the stages left).
 - **`OSInfo.isAndroid()` starts `uname -o` once** (TODO Ld13): whether this is Termux cannot change while the
   JVM runs, and every call -- the loader, every `NativeServer`, the natives folder lookup -- spawned the

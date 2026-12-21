@@ -194,10 +194,12 @@ point at the first ID.
   that still built their files by hand went onto them too: BERT and its shard (`gguf_file::to`, a shard written by
   `write_model_and_shard`, which the decoder shares), the importance matrix (a `gguf_file` without an architecture),
   Inkling 2 and its DSpark draft, and the Fish backbone, which wrote a decoder and rewrote two of its tensors in a copy
-  and is now the decoder's writer with the rewrite as its `before_write` step. Every file a test writes
-  stayed byte for byte what it was (a full `ctest` with a temporary FNV hook in `write_gguf_whole`, before and after
+  and is now the decoder's writer with the rewrite as its `before_write` step; and the eleven GPT-2 byte vocabularies
+  (the decoder's, Inkling 2 and its draft, EAGLE-3, Reverb, ZONOS3, MiniMax Music 3, YuE2, Qwen3-TTS, LFM3, LFM2)
+  are a `tiny_vocabulary` each, which writes them as they all did. Every file a test writes
+  stayed byte for byte what it was (a full `ctest` with a temporary FNV hook in `write_gguf_whole` and, from the
+  third stage on, `with_tensors_rewritten`, before and after
   each stage). Left, in the order of their value:
-  - A vocabulary helper for the eleven GPT-2 byte vocabularies with control tokens and merges.
   - The GGUF rewriters inside `test_c_api.cpp` (`gguf_write_to_file` there, six places) on `with_tensors_rewritten`.
   - The DFlash draft's attention biases (`write_tiny_inkling2_dspark_gguf`'s `attn_bias`, `attn_output_bias`) are
     ones: the generator drew them through `add_random_tensor`, which makes any 1-D tensor ones, so the values only
