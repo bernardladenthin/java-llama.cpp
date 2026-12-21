@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Java bindings for [llama.cpp](https://github.com/ggerganov/llama.cpp) via JNI, providing a high-level API for LLM inference in Java. The Java layer communicates with a native C++ library through JNI.
 
-Current llama.cpp pinned version: **b13556**
+Current llama.cpp pinned version: **b13584**
 
 ## Natives jars: library jars and GPU module jars (`.github/natives.csv`)
 
@@ -1412,7 +1412,7 @@ cache lives in **Depot Cache** over sccache's **WebDAV** backend:
 - `SCCACHE_WEBDAV_TOKEN: ${{ secrets.DEPOT_TOKEN }}` — a Depot **organization** token, stored
   as the repo secret **`DEPOT_TOKEN`**.
 
-Because `sccache` is **content-addressed** and llama.cpp is pinned (`JLLAMA_GIT_TAG b13556`), the
+Because `sccache` is **content-addressed** and llama.cpp is pinned (`JLLAMA_GIT_TAG b13584`), the
 ~280 upstream object files are byte-identical every run, so a warm cache recompiles only the
 *changed* files. Depot's cache is **shared across all branches** (unlike GitHub's
 per-branch `actions/cache`), so every branch builds incrementally; a `b<nnnn>` version bump
@@ -3336,7 +3336,7 @@ Job Object's limit on the committed memory of the death-test child here, since 2
 
 #### Upstream source location (in CMake build tree)
 
-llama.cpp is fetched via CMake FetchContent, pinned to `JLLAMA_GIT_TAG b13556`.
+llama.cpp is fetched via CMake FetchContent, pinned to `JLLAMA_GIT_TAG b13584`.
 
 **GoogleTest** is a separate `BUILD_TESTING`-only FetchContent (the v1.18.0 release archive, `URL` +
 `URL_HASH`; a git clone of it failed on the macOS runners in two runs in a row on 2026-12-05), used solely

@@ -2774,7 +2774,8 @@ static json prepare_transcription(jllama_context *jctx, const unsigned char *aud
     in_files["file"] = uploaded_file{raw_buffer(audio, audio + audio_len), "audio", ""};
     json data;
     try {
-        json chat = convert_transcriptions_to_chatcmpl(body, meta.chat_params.tmpls.get(), in_files, files);
+        json chat = convert_transcriptions_to_chatcmpl(body, meta.chat_params.tmpls.get(), in_files, files,
+                                                       meta.chat_params.force_pure_content);
         data = oaicompat_chat_params_parse(jctx->vocab, chat, meta.chat_params, files, session,
                                            /* allow_media_marker_parts */ true);
     } catch (const jllama_invalid_request &) {
