@@ -172,7 +172,28 @@ void in_a_process_of_its_own(void (*body)()) {
     EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "failed: 0");
 }
 
-class CApi : public ::testing::Test {
+// The request of a probe that compares answers: greedy, the n_probs best candidates of every step, the whole prompt
+// evaluated (nothing cached), and with ignore_eos every step generated.
+std::string probe_request(const std::string &prompt, int n_predict, int n_probs = 3, bool ignore_eos = true) {
+    json request = {{"prompt", prompt},
+                    {"n_predict", n_predict},
+                    {"temperature", 0},
+                    {"n_probs", n_probs},
+                    {"cache_prompt", false}};
+    if (ignore_eos) {
+        request["ignore_eos"] = true;
+    }
+    return request.dump();
+}
+
+// The whole response of `model` to `request`, an empty object when the completion failed.
+json completion_of(jllama_model *model, const std::string &request) {
+    Owned completion;
+    EXPECT_EQ(jllama_completions(model, request.c_str(), &completion.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    return completion.s != nullptr ? json::parse(completion.str()) : json::object();
+}
+
+class CApi : public SharedModel<CApi> {
   protected:
     static void SetUpTestSuite() {
         path_ = write_tiny_llama_gguf();
@@ -183,17 +204,7 @@ class CApi : public ::testing::Test {
         ASSERT_EQ(status, JLLAMA_STATUS_OK) << jllama_last_error();
         ASSERT_NE(model_, nullptr);
     }
-    static void TearDownTestSuite() {
-        jllama_model_free(model_);
-        model_ = nullptr;
-        std::error_code ignored;
-        std::filesystem::remove(path_, ignored);
-    }
-    static std::string path_;
-    static jllama_model *model_;
 };
-std::string CApi::path_;
-jllama_model *CApi::model_ = nullptr;
 
 const char *CHAT_REQUEST = R"({"messages":[{"role":"user","content":"Hi"}],"max_tokens":4,"temperature":0})";
 
@@ -754,8 +765,7 @@ TEST(CApiLoadModes, EveryLoadModeReadsTheSameWeights) {
     // to 32 bytes, not to a sector, so the unaligned path is the one taken.
     const std::string path = write_tiny_llama_gguf("jllama-c-api-load-modes");
     ASSERT_FALSE(path.empty());
-    const json request = {{"prompt", "Hello"}, {"n_predict", 6},     {"temperature", 0},
-                          {"n_probs", 3},      {"ignore_eos", true}, {"cache_prompt", false}};
+    const std::string request = probe_request("Hello", 6);
     std::vector<json> answers;
     std::string dio_log;
     for (const char *mode : {"none", "mmap", "dio"}) {
@@ -772,8 +782,7 @@ TEST(CApiLoadModes, EveryLoadModeReadsTheSameWeights) {
             }
         }
         Owned response;
-        ASSERT_EQ(jllama_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
+        ASSERT_EQ(jllama_completions(model, request.c_str(), &response.s), JLLAMA_STATUS_OK) << jllama_last_error();
         const json j = json::parse(response.str());
         answers.push_back({{"content", j.at("content")}, {"probs", j.at("completion_probabilities")}});
         jllama_model_free(model);
@@ -1198,7 +1207,7 @@ namespace {
 // no inference loop. Every operation that needs the server is refused with one message (F266); before,
 // they reached the never-loaded server_context and crashed the process (SIGSEGV in
 // llama_vocab::token_bos()) or waited forever for a result no loop would produce (metrics).
-class CApiVocabOnly : public ::testing::Test {
+class CApiVocabOnly : public SharedModel<CApiVocabOnly> {
   protected:
     static void SetUpTestSuite() {
         path_ = write_tiny_llama_gguf("jllama-c-api-vocab-only");
@@ -1206,17 +1215,7 @@ class CApiVocabOnly : public ::testing::Test {
         const std::vector<std::string> args = {"jllama", "-m", path_, "--vocab-only"};
         ASSERT_EQ(load_args(args, &model_), JLLAMA_STATUS_OK) << jllama_last_error();
     }
-    static void TearDownTestSuite() {
-        jllama_model_free(model_);
-        model_ = nullptr;
-        std::error_code ignored;
-        std::filesystem::remove(path_, ignored);
-    }
-    static std::string path_;
-    static jllama_model *model_;
 };
-std::string CApiVocabOnly::path_;
-jllama_model *CApiVocabOnly::model_ = nullptr;
 
 // One operation that needs the server, called on a vocab-only model; returns its status.
 struct vocab_only_call {
@@ -1637,7 +1636,7 @@ json receive_to_stop(jllama_model *model, int task) {
 }
 
 // The same random model with fill-in-the-middle tokens.
-class CApiFim : public ::testing::Test {
+class CApiFim : public SharedModel<CApiFim> {
   protected:
     static void SetUpTestSuite() {
         path_ = write_tiny_llama_gguf("jllama-c-api-fim", true);
@@ -1646,17 +1645,7 @@ class CApiFim : public ::testing::Test {
                                                "-ngl",   "0",  "--no-warmup", "-t", "2"};
         ASSERT_EQ(load_args(args, &model_), JLLAMA_STATUS_OK) << jllama_last_error();
     }
-    static void TearDownTestSuite() {
-        jllama_model_free(model_);
-        model_ = nullptr;
-        std::error_code ignored;
-        std::filesystem::remove(path_, ignored);
-    }
-    static std::string path_;
-    static jllama_model *model_;
 };
-std::string CApiFim::path_;
-jllama_model *CApiFim::model_ = nullptr;
 
 const char *INFILL_REQUEST = R"({"input_prefix":"abcdefghij","input_suffix":"klmnopqrst","n_predict":1,)"
                              R"("temperature":0})";
@@ -1696,23 +1685,17 @@ TEST_F(CApiFim, ARawCompletionWithOnlyOneInfillFieldIsRefused) {
 namespace {
 
 // The same random model with a random vision projector (--mmproj): a multimodal server.
-class CApiVision : public ::testing::Test {
+class CApiVision : public SharedModel<CApiVision> {
   protected:
     static void SetUpTestSuite() {
         path_ = write_tiny_llama_gguf("jllama-c-api-vision");
         mmproj_ = write_tiny_mmproj_gguf();
+        files_ = {mmproj_};
         ASSERT_FALSE(path_.empty());
         ASSERT_FALSE(mmproj_.empty());
         const std::vector<std::string> args = {"jllama", "-m",   path_, "--mmproj",    mmproj_, "-c",
                                                "128",    "-ngl", "0",   "--no-warmup", "-t",    "2"};
         ASSERT_EQ(load_args(args, &model_), JLLAMA_STATUS_OK) << jllama_last_error();
-    }
-    static void TearDownTestSuite() {
-        jllama_model_free(model_);
-        model_ = nullptr;
-        std::error_code ignored;
-        std::filesystem::remove(path_, ignored);
-        std::filesystem::remove(mmproj_, ignored);
     }
     // The server's media marker, which a raw multimodal prompt places where each image goes.
     static std::string media_marker() {
@@ -1723,13 +1706,8 @@ class CApiVision : public ::testing::Test {
         }
         return json::parse(meta.str()).value("media_marker", std::string());
     }
-    static std::string path_;
-    static std::string mmproj_;
-    static jllama_model *model_;
+    static inline std::string mmproj_;
 };
-std::string CApiVision::path_;
-std::string CApiVision::mmproj_;
-jllama_model *CApiVision::model_ = nullptr;
 
 // A raw request whose prompt is upstream's multimodal prompt object.
 std::string multimodal_prompt_request(const std::string &prompt_string, int n_images, const char *length_field) {
@@ -3397,10 +3375,7 @@ std::string greedy_answer(jllama_model *model, int n_predict = 8) {
 // expect_same_greedy_answer compares.
 json greedy_completion(jllama_model *model, int n_predict = 8, const std::string &prompt = "Hello there") {
     const json request = {{"prompt", prompt}, {"temperature", 0}, {"n_predict", n_predict}, {"n_probs", 2}};
-    Owned completion;
-    EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &completion.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    return completion.s != nullptr ? json::parse(completion.str()) : json::object();
+    return completion_of(model, request.dump());
 }
 
 // Two greedy answers of one model computed in different batch shapes -- one batch against one token at a time
@@ -3430,6 +3405,139 @@ void expect_same_greedy_answer(const json &expected, const json &actual, double 
     }
     ASSERT_EQ(e.size(), a.size());
     EXPECT_EQ(expected.at("content"), actual.at("content"));
+}
+
+// What the model in the file answers to `request` when loaded with `extra`: the whole response, null when the load
+// or the completion failed.
+json answer_of_file(const std::string &path, const std::vector<std::string> &extra, const std::string &request) {
+    jllama_model *model = load_tiny(path, extra);
+    EXPECT_NE(model, nullptr) << jllama_last_error();
+    if (model == nullptr) {
+        return json();
+    }
+    Owned response;
+    EXPECT_EQ(jllama_completions(model, request.c_str(), &response.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    jllama_model_free(model);
+    return response.s != nullptr ? json::parse(response.str()) : json();
+}
+
+// The probabilities of every step of that answer as JSON text, empty when the load or the completion failed.
+std::string completion_probabilities_of_file(const std::string &path, const std::string &request) {
+    const json j = answer_of_file(path, {}, request);
+    return j.is_null() ? std::string() : j.at("completion_probabilities").dump();
+}
+
+// A timing of a response (cache_n, prompt_n, ...).
+int timing_of(const json &response, const char *key) { return response.at("timings").at(key).get<int>(); }
+
+// The `keys` timings of `actual` are those of `expected`: it reused as much of the cache.
+void expect_same_timings(const json &expected, const json &actual, std::initializer_list<const char *> keys) {
+    for (const char *key : keys) {
+        EXPECT_EQ(timing_of(actual, key), timing_of(expected, key)) << actual.dump();
+    }
+}
+
+// The log-probabilities of the top tokens of every step of a completion.
+std::vector<double> top_logprobs_of(const json &response) {
+    std::vector<double> out;
+    const json &steps = response.at("completion_probabilities");
+    for (size_t s = 0; s < steps.size(); ++s) {
+        const json &top = steps[s].at("top_logprobs");
+        for (size_t t = 0; t < top.size(); ++t) {
+            out.push_back(top[t].at("logprob").get<double>());
+        }
+    }
+    return out;
+}
+
+// The largest difference of two such lists, 1e9 when their lengths differ.
+double max_difference(const std::vector<double> &a, const std::vector<double> &b) {
+    double d = a.size() == b.size() ? 0.0 : 1e9;
+    for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+        d = std::max(d, std::fabs(a[i] - b[i]));
+    }
+    return d;
+}
+
+// The architecture the model's meta names.
+void expect_architecture(jllama_model *model, const std::string &architecture) {
+    Owned meta;
+    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(json::parse(meta.str()).at("architecture").get<std::string>(), architecture) << meta.str();
+}
+
+// Answers `request` three times: the first answers, the second takes a prefix from the slot's cache, and the third
+// has the `equal` timings of the second and its text -- both over the same cached prefix (F272). `second` and
+// `third` are their responses.
+void answer_over_the_cached_prompt(jllama_model *model, const std::string &request,
+                                   std::initializer_list<const char *> equal, json &second, json &third) {
+    const json first = completion_of(model, request);
+    EXPECT_FALSE(first.at("content").get<std::string>().empty());
+    second = completion_of(model, request);
+    third = completion_of(model, request);
+    EXPECT_GT(timing_of(second, "cache_n"), 0) << second.dump();
+    expect_same_timings(second, third, equal);
+    EXPECT_EQ(second.at("content"), third.at("content"));
+}
+
+// Saves slot 0 to `file`, erases it and restores it from the file; `saved` and `restored` are the two answers.
+void save_erase_restore(jllama_model *model, const std::string &file, json &saved, json &restored) {
+    Owned save;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, file.c_str(), &save.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    saved = json::parse(save.str());
+    Owned erased;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 0, nullptr, &erased.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    Owned restore;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, file.c_str(), &restore.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    restored = json::parse(restore.str());
+}
+
+// The request of the cases that answer over a cached prompt and from a restored slot: 16 greedy tokens.
+constexpr const char *GREEDY_16_REQUEST = R"({"prompt":"Hello there","temperature":0,"n_predict":16})";
+
+// The restore read every byte the save wrote.
+void expect_read_whole(const json &saved, const json &restored) {
+    EXPECT_EQ(restored.at("n_read").get<size_t>(), saved.at("n_written").get<size_t>()) << restored.dump();
+}
+
+// The answers to `request` of the model loaded with `extra`, the prompt evaluated in one batch, and with `extra`
+// and -ub 1, one token at a time.
+void answer_whole_and_token_by_token(const std::string &path, const std::string &request,
+                                     const std::vector<std::string> &extra, std::vector<json> &answers) {
+    std::vector<std::string> ubatch_one = extra;
+    ubatch_one.insert(ubatch_one.end(), {"-ub", "1"});
+    for (const std::vector<std::string> &args : {extra, ubatch_one}) {
+        jllama_model *model = load_tiny(path, args);
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        at_scope_exit free_model([model]() { jllama_model_free(model); });
+        Owned response;
+        ASSERT_EQ(jllama_completions(model, request.c_str(), &response.s), JLLAMA_STATUS_OK) << jllama_last_error();
+        answers.push_back(json::parse(response.str()));
+    }
+}
+
+// The prompt in one batch and one token at a time give the same greedy answer up to rounding; with
+// `both_attention_paths` with flash attention on and off, and the two paths the same answer too.
+void expect_whole_and_token_by_token_alike(const std::string &path, const std::string &request,
+                                           bool both_attention_paths = false) {
+    std::vector<json> whole;
+    const std::vector<std::vector<std::string>> paths =
+        both_attention_paths ? std::vector<std::vector<std::string>>{{"-fa", "on"}, {"-fa", "off"}}
+                             : std::vector<std::vector<std::string>>{{}};
+    for (const std::vector<std::string> &extra : paths) {
+        SCOPED_TRACE(extra.empty() ? std::string() : "flash attention " + extra[1]);
+        std::vector<json> answers;
+        ASSERT_NO_FATAL_FAILURE(answer_whole_and_token_by_token(path, request, extra, answers));
+        expect_same_greedy_answer(answers[0], answers[1]);
+        whole.push_back(answers[0]);
+    }
+    if (both_attention_paths) {
+        SCOPED_TRACE("flash attention on against off");
+        expect_same_greedy_answer(whole[0], whole[1]);
+    }
 }
 
 } // namespace
@@ -4311,23 +4419,9 @@ namespace {
 
 // What a model answers greedily, with the probabilities of every step: two models that compute the
 // same logits bit for bit answer the same here, and every other difference shows in the numbers.
-json scored_answer(const std::string &path) {
-    jllama_model *model = load_tiny(path, {});
-    EXPECT_NE(model, nullptr) << jllama_last_error();
-    if (model == nullptr) {
-        return json();
-    }
-    const json request = {{"prompt", "Hello there"}, {"n_predict", 6},       {"temperature", 0}, {"n_probs", 3},
-                          {"ignore_eos", true},      {"cache_prompt", false}};
-    Owned response;
-    EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK) << jllama_last_error();
-    json answer;
-    if (response.s != nullptr) {
-        const json j = json::parse(response.str());
-        answer = {{"content", j.at("content")}, {"probs", j.at("completion_probabilities")}};
-    }
-    jllama_model_free(model);
-    return answer;
+json scored_answer(const std::string &path, int n_predict = 6) {
+    const json j = answer_of_file(path, {}, probe_request("Hello there", n_predict));
+    return j.is_null() ? json() : json{{"content", j.at("content")}, {"probs", j.at("completion_probabilities")}};
 }
 
 // The same model written three ways: without scales, with a <matrix>.scale of 2 next to every weight
@@ -4428,25 +4522,9 @@ TEST(CApiCohere2, AnUntiedOutputWeightIsTheLmHead) {
     const std::string sharp = with_untied_output(tied, "jllama-c-api-cohere2-untied-2", 2.0f);
     ASSERT_FALSE(same.empty());
     ASSERT_FALSE(sharp.empty());
-    const auto scored = [](const std::string &path) {
-        jllama_model *model = load_tiny(path, {});
-        EXPECT_NE(model, nullptr) << jllama_last_error();
-        if (model == nullptr) {
-            return json();
-        }
-        const json request = {{"prompt", "Hello there"}, {"n_predict", 4},       {"temperature", 0}, {"n_probs", 3},
-                              {"ignore_eos", true},      {"cache_prompt", false}};
-        Owned out;
-        EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &out.s), JLLAMA_STATUS_OK) << jllama_last_error();
-        jllama_model_free(model);
-        const json answer = out.s != nullptr ? json::parse(out.str(), nullptr, false) : json();
-        return answer.is_object() ? json{{"content", answer.value("content", std::string())},
-                                         {"probs", answer.value("completion_probabilities", json::array())}}
-                                  : json();
-    };
-    const json t = scored(tied);
-    const json s = scored(same);
-    const json d = scored(sharp);
+    const json t = scored_answer(tied, 4);
+    const json s = scored_answer(same, 4);
+    const json d = scored_answer(sharp, 4);
     ASSERT_FALSE(t.is_null());
     ASSERT_FALSE(s.is_null());
     ASSERT_FALSE(d.is_null());
@@ -6047,15 +6125,15 @@ TEST(CApiDraft, APlainDraftModelGivesTheGreedyAnswerOfTheModelAlone) {
     std::filesystem::remove(path, ignored);
 }
 
-TEST(CApiQwen35, ARejectedDraftLeavesTheDeltaNetStateAsTheModelAloneHasIt) {
-    // Qwen3.5 is a model llama.cpp rolls a recurrent state back for: its MTP block drafts, and the state
-    // of the gated delta net must forget the draft tokens the model rejects. Since b12676 (#31669)
-    // llama.cpp keeps one state and the inputs of the last ubatch and replays the kept tokens
-    // (rs_replay, which the load logs) where it kept a snapshot per draft token before. The random MTP
-    // block is rejected most of the time; greedily the answer must still be the model's alone, every
-    // token of it. (A plain draft model, draft-simple, takes no rollback: the server keeps context
-    // checkpoints for it instead.)
-    const std::string path = write_tiny_llama_gguf(tiny_model_spec::qwen35("jllama-qwen35-mtp", 1));
+namespace {
+
+// A model whose MTP block drafts rolls its recurrent state back for the drafts the target rejects. The random block
+// is rejected most of the time; greedily the answer drafted with it must still be the model's alone, every token of
+// it, with drafts made and some of them rejected. The draft load logs each `logged` needle (with its message when
+// it does not).
+void expect_rejected_mtp_drafts_leave_the_answer(const tiny_model_spec &spec,
+                                                 const std::vector<std::pair<std::string, std::string>> &logged) {
+    const std::string path = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(path.empty());
     jllama_model *alone = load_tiny(path, {});
     ASSERT_NE(alone, nullptr) << jllama_last_error();
@@ -6068,8 +6146,9 @@ TEST(CApiQwen35, ARejectedDraftLeavesTheDeltaNetStateAsTheModelAloneHasIt) {
     jllama_model *drafted = load_tiny(path, {"--spec-type", "draft-mtp", "-lv", "4"});
     ASSERT_EQ(sink.stop(), JLLAMA_STATUS_OK); // flushes
     ASSERT_NE(drafted, nullptr) << jllama_last_error();
-    EXPECT_NE(sink.text().find("rs_replay             = true"), std::string::npos)
-        << "the target context does not replay its delta net";
+    for (const auto &line : logged) {
+        EXPECT_NE(sink.text().find(line.first), std::string::npos) << line.second;
+    }
     EXPECT_FALSE(expected.at("content").get<std::string>().empty());
     expect_same_greedy_answer(expected, greedy_completion(drafted, 48));
     Owned metrics;
@@ -6084,21 +6163,12 @@ TEST(CApiQwen35, ARejectedDraftLeavesTheDeltaNetStateAsTheModelAloneHasIt) {
     std::filesystem::remove(path, ignored);
 }
 
-TEST(CApiQwen35, AUbatchTooSmallForTheDraftsRollbackFailsTheLoadAndTheProcessGoesOn) {
-    // A model that rolls its recurrent state back for a rejected draft (MTP, EAGLE-3 and the DFlash family
-    // on Qwen3.5, Inkling 2, ...) keeps the last n_rs_seq + 1 tokens of a sequence -- n_rs_seq is the draft
-    // length -- in one ubatch, and llama.cpp asserted n_ubatch > n_rs_seq + 1 where it splits a batch
-    // (split_equal): -ub 4 with the default draft of three tokens, -b 4, --spec-draft-n-max 8 with -ub 8, or
-    // a long draft in a small context ended the process at the first decode (TODO B1).
-    // llama/patches/0069 refuses such a context, which fails the load naming the sizes.
-    const std::string path = write_tiny_llama_gguf(tiny_model_spec::qwen35("jllama-qwen35-ubatch", 1));
+// The loads of `refused` fail naming n_ubatch (patches/0069: the ubatch cannot hold the draft's rollback), and the
+// process loads the model with a ubatch that holds it, which drafts.
+void expect_too_small_ubatch_refused(const tiny_model_spec &spec,
+                                     const std::vector<std::vector<std::string>> &refused) {
+    const std::string path = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(path.empty());
-    const std::vector<std::vector<std::string>> refused = {
-        {"--spec-type", "draft-mtp", "-ub", "4"},
-        {"--spec-type", "draft-mtp", "-b", "4"},
-        {"--spec-type", "draft-mtp", "-ub", "8", "--spec-draft-n-max", "8"},
-        {"--spec-type", "draft-mtp", "-c", "64", "--spec-draft-n-max", "300"},
-    };
     for (const auto &args : refused) {
         SCOPED_TRACE(json(args).dump());
         jllama_model *model = load_tiny(path, args);
@@ -6115,6 +6185,37 @@ TEST(CApiQwen35, AUbatchTooSmallForTheDraftsRollbackFailsTheLoadAndTheProcessGoe
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
+}
+
+} // namespace
+
+TEST(CApiQwen35, ARejectedDraftLeavesTheDeltaNetStateAsTheModelAloneHasIt) {
+    // Qwen3.5 is a model llama.cpp rolls a recurrent state back for: its MTP block drafts, and the state
+    // of the gated delta net must forget the draft tokens the model rejects. Since b12676 (#31669)
+    // llama.cpp keeps one state and the inputs of the last ubatch and replays the kept tokens
+    // (rs_replay, which the load logs) where it kept a snapshot per draft token before. The random MTP
+    // block is rejected most of the time; greedily the answer must still be the model's alone, every
+    // token of it. (A plain draft model, draft-simple, takes no rollback: the server keeps context
+    // checkpoints for it instead.)
+    expect_rejected_mtp_drafts_leave_the_answer(
+        tiny_model_spec::qwen35("jllama-qwen35-mtp", 1),
+        {{"rs_replay             = true", "the target context does not replay its delta net"}});
+}
+
+TEST(CApiQwen35, AUbatchTooSmallForTheDraftsRollbackFailsTheLoadAndTheProcessGoesOn) {
+    // A model that rolls its recurrent state back for a rejected draft (MTP, EAGLE-3 and the DFlash family
+    // on Qwen3.5, Inkling 2, ...) keeps the last n_rs_seq + 1 tokens of a sequence -- n_rs_seq is the draft
+    // length -- in one ubatch, and llama.cpp asserted n_ubatch > n_rs_seq + 1 where it splits a batch
+    // (split_equal): -ub 4 with the default draft of three tokens, -b 4, --spec-draft-n-max 8 with -ub 8, or
+    // a long draft in a small context ended the process at the first decode (TODO B1).
+    // llama/patches/0069 refuses such a context, which fails the load naming the sizes.
+    expect_too_small_ubatch_refused(tiny_model_spec::qwen35("jllama-qwen35-ubatch", 1),
+                                    {
+                                        {"--spec-type", "draft-mtp", "-ub", "4"},
+                                        {"--spec-type", "draft-mtp", "-b", "4"},
+                                        {"--spec-type", "draft-mtp", "-ub", "8", "--spec-draft-n-max", "8"},
+                                        {"--spec-type", "draft-mtp", "-c", "64", "--spec-draft-n-max", "300"},
+                                    });
 }
 
 TEST(CApiQwen35, AnMtpSidecarWithATrimmedDraftVocabularyDrafts) {
@@ -6154,6 +6255,51 @@ TEST(CApiQwen35, AnMtpSidecarWithATrimmedDraftVocabularyDrafts) {
     std::filesystem::remove(mtp, ignored);
 }
 
+namespace {
+
+// The top logprobs of the first step of a greedy answer to "Hello there", 8 candidates; null when it failed.
+json first_top_logprobs(jllama_model *model) {
+    Owned completion;
+    const json request = {{"prompt", "Hello there"}, {"n_predict", 1}, {"n_probs", 8}, {"temperature", 0}};
+    if (jllama_completions(model, request.dump().c_str(), &completion.s) != JLLAMA_STATUS_OK) {
+        ADD_FAILURE() << jllama_last_error();
+        return json();
+    }
+    return json::parse(completion.str()).at("completion_probabilities").at(0).at("top_logprobs");
+}
+
+// The file of `spec` and the same with the RMS norm's epsilon under attention.layer_norm_epsilon (prefix
+// `layer_norm_prefix`) answer alike: the greedy text and the first step's probabilities. With `architecture` the
+// first file's meta names it.
+void expect_rms_eps_under_layer_norm_key_answers_alike(tiny_model_spec spec, const std::string &layer_norm_prefix,
+                                                       const std::string &architecture = "") {
+    const std::string rms_key = write_tiny_llama_gguf(spec);
+    spec.prefix = layer_norm_prefix;
+    spec.rms_eps_under_layer_norm_key = true;
+    const std::string layer_norm_key = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(rms_key.empty());
+    ASSERT_FALSE(layer_norm_key.empty());
+    jllama_model *a = load_tiny(rms_key, {});
+    ASSERT_NE(a, nullptr) << jllama_last_error();
+    if (!architecture.empty()) {
+        ASSERT_NO_FATAL_FAILURE(expect_architecture(a, architecture));
+    }
+    const std::string answer = greedy_answer(a, 32);
+    const json probs = first_top_logprobs(a);
+    jllama_model_free(a);
+    jllama_model *b = load_tiny(layer_norm_key, {});
+    ASSERT_NE(b, nullptr) << jllama_last_error();
+    EXPECT_FALSE(answer.empty());
+    EXPECT_EQ(greedy_answer(b, 32), answer);
+    EXPECT_EQ(first_top_logprobs(b), probs);
+    jllama_model_free(b);
+    std::error_code ignored;
+    std::filesystem::remove(rms_key, ignored);
+    std::filesystem::remove(layer_norm_key, ignored);
+}
+
+} // namespace
+
 TEST(CApiExaone, AnEpsilonUnderTheLayerNormKeyIsTheRmsNormsEpsilon) {
     // b12990 (#33693): some converted Qwen (v1) and EXAONE files carry the RMS norm's epsilon under
     // attention.layer_norm_epsilon, the key of a LayerNorm, and did not load (the RMS key is required).
@@ -6162,35 +6308,7 @@ TEST(CApiExaone, AnEpsilonUnderTheLayerNormKeyIsTheRmsNormsEpsilon) {
     tiny_model_spec spec;
     spec.prefix = "jllama-exaone-rms-key";
     spec.arch = "exaone";
-    const std::string rms_key = write_tiny_llama_gguf(spec);
-    spec.prefix = "jllama-exaone-layer-norm-key";
-    spec.rms_eps_under_layer_norm_key = true;
-    const std::string layer_norm_key = write_tiny_llama_gguf(spec);
-    ASSERT_FALSE(rms_key.empty());
-    ASSERT_FALSE(layer_norm_key.empty());
-    const auto first_probs = [](jllama_model *model) {
-        Owned completion;
-        const json request = {{"prompt", "Hello there"}, {"n_predict", 1}, {"n_probs", 8}, {"temperature", 0}};
-        if (jllama_completions(model, request.dump().c_str(), &completion.s) != JLLAMA_STATUS_OK) {
-            ADD_FAILURE() << jllama_last_error();
-            return json();
-        }
-        return json::parse(completion.str()).at("completion_probabilities").at(0).at("top_logprobs");
-    };
-    jllama_model *a = load_tiny(rms_key, {});
-    ASSERT_NE(a, nullptr) << jllama_last_error();
-    const std::string answer = greedy_answer(a, 32);
-    const json probs = first_probs(a);
-    jllama_model_free(a);
-    jllama_model *b = load_tiny(layer_norm_key, {});
-    ASSERT_NE(b, nullptr) << jllama_last_error();
-    EXPECT_FALSE(answer.empty());
-    EXPECT_EQ(greedy_answer(b, 32), answer);
-    EXPECT_EQ(first_probs(b), probs);
-    jllama_model_free(b);
-    std::error_code ignored;
-    std::filesystem::remove(rms_key, ignored);
-    std::filesystem::remove(layer_norm_key, ignored);
+    expect_rms_eps_under_layer_norm_key_answers_alike(spec, "jllama-exaone-layer-norm-key");
 }
 
 TEST(CApiQwen2Vl, TheRmsNormEpsilonOfTheFileIsRead) {
@@ -6199,25 +6317,14 @@ TEST(CApiQwen2Vl, TheRmsNormEpsilonOfTheFileIsRead) {
     // attention.layer_norm_rms_epsilon now: the same file answers otherwise with the epsilon set to 1.
     const std::string path = write_tiny_llama_gguf(tiny_model_spec::qwen2vl("jllama-qwen2vl-eps"));
     ASSERT_FALSE(path.empty());
-    const auto first_probs = [](jllama_model *model) {
-        Owned completion;
-        const json request = {{"prompt", "Hello there"}, {"n_predict", 1}, {"n_probs", 8}, {"temperature", 0}};
-        if (jllama_completions(model, request.dump().c_str(), &completion.s) != JLLAMA_STATUS_OK) {
-            ADD_FAILURE() << jllama_last_error();
-            return json();
-        }
-        return json::parse(completion.str()).at("completion_probabilities").at(0).at("top_logprobs");
-    };
     jllama_model *plain = load_tiny(path, {});
     ASSERT_NE(plain, nullptr) << jllama_last_error();
-    Owned meta;
-    ASSERT_EQ(jllama_model_meta(plain, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
-    EXPECT_EQ(json::parse(meta.str()).at("architecture").get<std::string>(), "qwen2vl") << meta.str();
-    const json probs = first_probs(plain);
+    ASSERT_NO_FATAL_FAILURE(expect_architecture(plain, "qwen2vl"));
+    const json probs = first_top_logprobs(plain);
     jllama_model_free(plain);
     jllama_model *wide = load_tiny(path, {"--override-kv", "qwen2vl.attention.layer_norm_rms_epsilon=float:1"});
     ASSERT_NE(wide, nullptr) << jllama_last_error();
-    const json wide_probs = first_probs(wide);
+    const json wide_probs = first_top_logprobs(wide);
     jllama_model_free(wide);
     ASSERT_FALSE(probs.empty());
     EXPECT_NE(wide_probs, probs) << "the epsilon of the file changes nothing: it is not read";
@@ -6229,39 +6336,8 @@ TEST(CApiQwen1, AnEpsilonUnderTheLayerNormKeyIsTheRmsNormsEpsilon) {
     // b12990 (#33693), the Qwen (v1) half of the EXAONE case above: a converted Qwen file with the RMS norm's
     // epsilon under attention.layer_norm_epsilon did not load (the RMS key was required); llama.cpp reads it from
     // there when the RMS key is missing. The two files differ only in the key, and answer alike.
-    tiny_model_spec spec = tiny_model_spec::qwen1("jllama-qwen1-rms-key");
-    const std::string rms_key = write_tiny_llama_gguf(spec);
-    spec.prefix = "jllama-qwen1-layer-norm-key";
-    spec.rms_eps_under_layer_norm_key = true;
-    const std::string layer_norm_key = write_tiny_llama_gguf(spec);
-    ASSERT_FALSE(rms_key.empty());
-    ASSERT_FALSE(layer_norm_key.empty());
-    jllama_model *a = load_tiny(rms_key, {});
-    ASSERT_NE(a, nullptr) << jllama_last_error();
-    Owned meta;
-    ASSERT_EQ(jllama_model_meta(a, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
-    EXPECT_EQ(json::parse(meta.str()).at("architecture").get<std::string>(), "qwen") << meta.str();
-    const auto first_probs = [](jllama_model *model) {
-        Owned completion;
-        const json request = {{"prompt", "Hello there"}, {"n_predict", 1}, {"n_probs", 8}, {"temperature", 0}};
-        if (jllama_completions(model, request.dump().c_str(), &completion.s) != JLLAMA_STATUS_OK) {
-            ADD_FAILURE() << jllama_last_error();
-            return json();
-        }
-        return json::parse(completion.str()).at("completion_probabilities").at(0).at("top_logprobs");
-    };
-    const std::string answer = greedy_answer(a, 32);
-    const json probs = first_probs(a);
-    jllama_model_free(a);
-    jllama_model *b = load_tiny(layer_norm_key, {});
-    ASSERT_NE(b, nullptr) << jllama_last_error();
-    EXPECT_FALSE(answer.empty());
-    EXPECT_EQ(greedy_answer(b, 32), answer);
-    EXPECT_EQ(first_probs(b), probs);
-    jllama_model_free(b);
-    std::error_code ignored;
-    std::filesystem::remove(rms_key, ignored);
-    std::filesystem::remove(layer_norm_key, ignored);
+    expect_rms_eps_under_layer_norm_key_answers_alike(tiny_model_spec::qwen1("jllama-qwen1-rms-key"),
+                                                      "jllama-qwen1-layer-norm-key", "qwen");
 }
 
 TEST(CApiAlias, TheAliasIsTheModelOfEveryOpenAiAnswer) {
@@ -7690,46 +7766,19 @@ TEST(CApiRecurrent, ARecurrentModelAnswersTheSameFromACachedPromptAndARestoredSl
     jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string(), "--cache-ram", "0"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
 
-    Owned meta;
-    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
-    EXPECT_EQ(json::parse(meta.str()).at("architecture").get<std::string>(), "mamba") << meta.str();
+    ASSERT_NO_FATAL_FAILURE(expect_architecture(model, "mamba"));
+    json second, third;
+    answer_over_the_cached_prompt(model, GREEDY_16_REQUEST, {"prompt_n"}, second, third);
 
-    const auto answer = [model]() {
-        Owned completion;
-        EXPECT_EQ(
-            jllama_completions(model, R"({"prompt":"Hello there","temperature":0,"n_predict":16})", &completion.s),
-            JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        return completion.s != nullptr ? json::parse(completion.str()) : json::object();
-    };
-    const auto timing = [](const json &response, const char *key) { return response.at("timings").at(key).get<int>(); };
-    const json first = answer();
-    EXPECT_FALSE(first.at("content").get<std::string>().empty());
-    const json second = answer();
-    const json third = answer();
-    EXPECT_GT(timing(second, "cache_n"), 0) << second.dump();
-    EXPECT_EQ(timing(third, "prompt_n"), timing(second, "prompt_n")) << third.dump();
-    EXPECT_EQ(second.at("content"), third.at("content")); // both over the cached prompt (F272)
-
-    Owned saved;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "mamba.bin", &saved.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    const json saved_json = json::parse(saved.str());
-    EXPECT_GT(saved_json.at("n_written").get<size_t>(), 0u);
-    Owned erased;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 0, nullptr, &erased.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    Owned restored;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "mamba.bin", &restored.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    const json restored_json = json::parse(restored.str());
-    EXPECT_EQ(restored_json.at("n_read").get<size_t>(), saved_json.at("n_written").get<size_t>()) << restored.str();
-    EXPECT_EQ(restored_json.at("n_restored").get<int>(), saved_json.at("n_saved").get<int>()) << restored.str();
+    json saved, restored;
+    ASSERT_NO_FATAL_FAILURE(save_erase_restore(model, "mamba.bin", saved, restored));
+    EXPECT_GT(saved.at("n_written").get<size_t>(), 0u);
+    expect_read_whole(saved, restored);
+    EXPECT_EQ(restored.at("n_restored").get<int>(), saved.at("n_saved").get<int>()) << restored.dump();
     // the request continues from the restored state as the third did from the cached one, rather than
     // evaluating the prompt again (which a restore that loaded nothing would also answer)
-    const json after_restore = answer();
-    EXPECT_EQ(timing(after_restore, "cache_n"), timing(third, "cache_n")) << after_restore.dump();
-    EXPECT_EQ(timing(after_restore, "prompt_n"), timing(third, "prompt_n")) << after_restore.dump();
+    const json after_restore = completion_of(model, GREEDY_16_REQUEST);
+    expect_same_timings(third, after_restore, {"cache_n", "prompt_n"});
     EXPECT_EQ(after_restore.at("content"), third.at("content"));
 
     jllama_model_free(model);
@@ -7751,45 +7800,19 @@ TEST(CApiZaya1, AZaya1ModelAnswersAndRestoresItsHybridState) {
     jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string()});
     ASSERT_NE(model, nullptr) << jllama_last_error();
 
-    Owned meta;
-    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
-    EXPECT_EQ(json::parse(meta.str()).at("architecture").get<std::string>(), "zaya1") << meta.str();
+    ASSERT_NO_FATAL_FAILURE(expect_architecture(model, "zaya1"));
+    // An answer compared with another must be computed over the same cached prefix (F272), so every
+    // comparison below asserts the reuse it relies on.
+    json second, third;
+    answer_over_the_cached_prompt(model, GREEDY_16_REQUEST, {"cache_n", "prompt_n"}, second, third);
 
-    // The whole response, for the timings: an answer compared with another must be computed over the
-    // same cached prefix (F272), so every comparison below asserts the reuse it relies on.
-    const auto answer = [model]() {
-        Owned completion;
-        const std::string request = R"({"prompt":"Hello there","temperature":0,"n_predict":16})";
-        EXPECT_EQ(jllama_completions(model, request.c_str(), &completion.s), JLLAMA_STATUS_OK) << jllama_last_error();
-        return completion.s != nullptr ? json::parse(completion.str()) : json::object();
-    };
-    const auto timing = [](const json &response, const char *key) { return response.at("timings").at(key).get<int>(); };
-    const json first = answer();
-    EXPECT_FALSE(first.at("content").get<std::string>().empty());
-    const json second = answer();
-    const json third = answer();
-    EXPECT_GT(timing(second, "cache_n"), 0) << second.dump();
-    EXPECT_EQ(timing(third, "cache_n"), timing(second, "cache_n")) << third.dump();
-    EXPECT_EQ(timing(third, "prompt_n"), timing(second, "prompt_n")) << third.dump();
-    EXPECT_EQ(second.at("content"), third.at("content")); // both over the cached prompt
-
-    Owned saved;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "zaya1.bin", &saved.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    const json saved_json = json::parse(saved.str());
-    EXPECT_GT(saved_json.at("n_written").get<size_t>(), 0u);
-    Owned erased;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 0, nullptr, &erased.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    Owned restored;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "zaya1.bin", &restored.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    const json restored_json = json::parse(restored.str());
-    EXPECT_EQ(restored_json.at("n_read").get<size_t>(), saved_json.at("n_written").get<size_t>()) << restored.str();
-    const json after_restore = answer();
+    json saved, restored;
+    ASSERT_NO_FATAL_FAILURE(save_erase_restore(model, "zaya1.bin", saved, restored));
+    EXPECT_GT(saved.at("n_written").get<size_t>(), 0u);
+    expect_read_whole(saved, restored);
+    const json after_restore = completion_of(model, GREEDY_16_REQUEST);
     // the restored state is reused as the slot's own was, not evaluated again
-    EXPECT_EQ(timing(after_restore, "cache_n"), timing(third, "cache_n")) << after_restore.dump();
-    EXPECT_EQ(timing(after_restore, "prompt_n"), timing(third, "prompt_n")) << after_restore.dump();
+    expect_same_timings(third, after_restore, {"cache_n", "prompt_n"});
     EXPECT_EQ(after_restore.at("content"), third.at("content"));
 
     jllama_model_free(model);
@@ -7805,23 +7828,7 @@ TEST(CApiZaya1, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
     // agree up to rounding -- a state written or read at the wrong place does not.
     const std::string path = write_tiny_llama_gguf(tiny_model_spec::zaya1("jllama-c-api-zaya1-ubatch"));
     ASSERT_FALSE(path.empty());
-    const json request = {{"prompt", "Yellow paint, how are you"},
-                          {"n_predict", 6},
-                          {"temperature", 0},
-                          {"n_probs", 3},
-                          {"ignore_eos", true},
-                          {"cache_prompt", false}};
-    std::vector<json> answers;
-    for (const std::vector<std::string> extra : {std::vector<std::string>{}, std::vector<std::string>{"-ub", "1"}}) {
-        jllama_model *model = load_tiny(path, extra);
-        ASSERT_NE(model, nullptr) << jllama_last_error();
-        Owned response;
-        ASSERT_EQ(jllama_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        answers.push_back(json::parse(response.str()));
-        jllama_model_free(model);
-    }
-    expect_same_greedy_answer(answers[0], answers[1]);
+    expect_whole_and_token_by_token_alike(path, probe_request("Yellow paint, how are you", 6));
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -7913,6 +7920,82 @@ bool run_at_once(jllama_model *model, const std::vector<std::string> &requests, 
     return false;
 }
 
+// Every request answered by `model`, one after the other.
+void answer_each(jllama_model *model, const std::vector<std::string> &requests, std::vector<json> &answers) {
+    for (const std::string &request : requests) {
+        Owned response;
+        ASSERT_EQ(jllama_completions(model, request.c_str(), &response.s), JLLAMA_STATUS_OK) << jllama_last_error();
+        answers.push_back(json::parse(response.str()));
+    }
+}
+
+// Every request answered alone, one after the other, by the model loaded with `extra`.
+void answer_alone(const std::string &path, const std::vector<std::string> &extra,
+                  const std::vector<std::string> &requests, std::vector<json> &answers) {
+    jllama_model *model = load_tiny(path, extra);
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    at_scope_exit free_model([model]() { jllama_model_free(model); });
+    answer_each(model, requests, answers);
+}
+
+// Two prompts answered alone with other probabilities (`logprobs` of them each, unless 0): what the comparison of
+// the answers at once with those alone tells apart.
+void expect_answered_apart(const json &a, const json &b, size_t logprobs = 0) {
+    const std::vector<double> x = top_logprobs_of(a);
+    const std::vector<double> y = top_logprobs_of(b);
+    if (logprobs != 0) {
+        ASSERT_EQ(x.size(), logprobs);
+        ASSERT_EQ(y.size(), logprobs);
+    }
+    EXPECT_GT(max_difference(x, y), 1e-3) << "the two prompts are answered with other probabilities";
+}
+
+// The model loaded with `extra` takes the requests at once, two of them in one decode, and each answers what it
+// answered alone up to rounding. `check` sees the model and the answers before the model is freed.
+void expect_answered_at_once_as_alone(
+    const std::string &path, const std::vector<std::string> &extra, const std::vector<std::string> &requests,
+    const std::vector<json> &alone,
+    const std::function<void(jllama_model *, const std::vector<json> &)> &check = nullptr) {
+    jllama_model *model = load_tiny(path, extra);
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    at_scope_exit free_model([model]() { jllama_model_free(model); });
+    std::vector<Owned> together;
+    std::vector<jllama_status> status;
+    EXPECT_TRUE(run_at_once(model, requests, together, status)) << "the requests never shared a decode";
+    std::vector<json> answers;
+    for (size_t p = 0; p < requests.size(); ++p) {
+        ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p << ": " << jllama_last_error();
+        answers.push_back(json::parse(together[p].str()));
+        SCOPED_TRACE("prompt " + std::to_string(p));
+        // one batch of several sequences against one of one: the same answer up to rounding
+        expect_same_greedy_answer(alone[p], answers[p]);
+    }
+    if (check) {
+        check(model, answers);
+    }
+}
+
+// The probe requests of the prompts.
+std::vector<std::string> probe_requests(const std::vector<std::string> &prompts, int n_predict, int n_probs = 3,
+                                        bool ignore_eos = true) {
+    std::vector<std::string> requests;
+    for (const std::string &prompt : prompts) {
+        requests.push_back(probe_request(prompt, n_predict, n_probs, ignore_eos));
+    }
+    return requests;
+}
+
+// Two prompts answered alone (-c `ctx`) with other probabilities, 4 steps of 3 each, and at once on two slots
+// (-c `ctx` -np 2) as alone: the shape of the "two slots at once" cases.
+void expect_two_slots_answer_as_each_alone(const std::string &path, const std::vector<std::string> &prompts,
+                                           const std::string &ctx = "128", size_t logprobs = 12) {
+    const std::vector<std::string> requests = probe_requests(prompts, 4);
+    std::vector<json> alone;
+    ASSERT_NO_FATAL_FAILURE(answer_alone(path, {"-c", ctx}, requests, alone));
+    ASSERT_NO_FATAL_FAILURE(expect_answered_apart(alone[0], alone[1], logprobs));
+    expect_answered_at_once_as_alone(path, {"-c", ctx, "-np", "2"}, requests, alone);
+}
+
 } // namespace
 
 TEST(CApiZaya1, TwoSlotsAtOnceAnswerAsEachAlone) {
@@ -7924,61 +8007,7 @@ TEST(CApiZaya1, TwoSlotsAtOnceAnswerAsEachAlone) {
     ASSERT_FALSE(path.empty());
     // the same last tokens: what tells the answers apart has to come through the attention and the state
     const std::vector<std::string> prompts = {"Hello there, how are you", "Yellow paint, how are you"};
-    const auto request = [](const std::string &prompt) {
-        return json{{"prompt", prompt}, {"n_predict", 4},     {"temperature", 0},
-                    {"n_probs", 3},     {"ignore_eos", true}, {"cache_prompt", false}}
-            .dump();
-    };
-    // the log-probabilities of the top tokens of every step
-    const auto logprobs = [](const Owned &response) {
-        std::vector<double> out;
-        const json steps = json::parse(response.str()).at("completion_probabilities");
-        for (size_t s = 0; s < steps.size(); ++s) {
-            const json &top = steps[s].at("top_logprobs");
-            for (size_t t = 0; t < top.size(); ++t) {
-                out.push_back(top[t].at("logprob").get<double>());
-            }
-        }
-        return out;
-    };
-    std::vector<std::vector<double>> alone;
-    std::vector<json> alone_results;
-    {
-        jllama_model *model = load_tiny(path, {"-c", "128"});
-        ASSERT_NE(model, nullptr) << jllama_last_error();
-        for (const std::string &prompt : prompts) {
-            Owned response;
-            ASSERT_EQ(jllama_completions(model, request(prompt).c_str(), &response.s), JLLAMA_STATUS_OK)
-                << jllama_last_error();
-            alone.push_back(logprobs(response));
-            alone_results.push_back(json::parse(response.str()));
-        }
-        jllama_model_free(model);
-    }
-    ASSERT_EQ(alone[0].size(), 12u); // 4 steps of 3
-    ASSERT_EQ(alone[1].size(), 12u);
-    double apart = 0.0;
-    for (size_t i = 0; i < alone[0].size(); ++i) {
-        apart = std::max(apart, std::fabs(alone[0][i] - alone[1][i]));
-    }
-    EXPECT_GT(apart, 1e-3) << "the two prompts are answered with other probabilities";
-
-    jllama_model *model = load_tiny(path, {"-c", "128", "-np", "2"});
-    ASSERT_NE(model, nullptr) << jllama_last_error();
-    std::vector<std::string> requests;
-    for (size_t i = 0; i < prompts.size(); ++i) {
-        requests.push_back(request(prompts[i]));
-    }
-    std::vector<Owned> together;
-    std::vector<jllama_status> status;
-    EXPECT_TRUE(run_at_once(model, requests, together, status)) << "the requests never shared a decode";
-    for (size_t p = 0; p < prompts.size(); ++p) {
-        ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p;
-        SCOPED_TRACE("prompt " + std::to_string(p));
-        // one batch of several sequences against one of one: the same answer up to rounding
-        expect_same_greedy_answer(alone_results[p], json::parse(together[p].str()));
-    }
-    jllama_model_free(model);
+    expect_two_slots_answer_as_each_alone(path, prompts);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -7996,40 +8025,19 @@ void rwkv_answers_the_same_over_its_cached_prompt_and_from_a_restored_slot(const
     // --cache-ram 0: the slot file is the only other source of the state
     jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string(), "--cache-ram", "0", "-np", "1"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
-    Owned meta;
-    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
-    EXPECT_EQ(json::parse(meta.str()).at("architecture").get<std::string>(), spec.arch) << meta.str();
-    const auto answer = [model]() {
-        Owned completion;
-        const std::string request = R"({"prompt":"Hello there","temperature":0,"n_predict":16,"n_probs":2})";
-        EXPECT_EQ(jllama_completions(model, request.c_str(), &completion.s), JLLAMA_STATUS_OK) << jllama_last_error();
-        return completion.s != nullptr ? json::parse(completion.str()) : json::object();
-    };
-    const auto timing = [](const json &response, const char *key) { return response.at("timings").at(key).get<int>(); };
-    const json first = answer();
-    EXPECT_FALSE(first.at("content").get<std::string>().empty());
-    const json second = answer();
-    const json third = answer();
-    EXPECT_GT(timing(second, "cache_n"), 0) << second.dump();
-    EXPECT_EQ(timing(third, "cache_n"), timing(second, "cache_n")) << third.dump();
-    EXPECT_EQ(second.at("content"), third.at("content")); // both over the cached prompt
+    ASSERT_NO_FATAL_FAILURE(expect_architecture(model, spec.arch));
+    json second, third;
+    answer_over_the_cached_prompt(model, R"({"prompt":"Hello there","temperature":0,"n_predict":16,"n_probs":2})",
+                                  {"cache_n"}, second, third);
 
-    Owned saved;
-    const std::string file = spec.arch + ".bin";
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, file.c_str(), &saved.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    Owned erased;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 0, nullptr, &erased.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    Owned restored;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, file.c_str(), &restored.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    EXPECT_EQ(json::parse(restored.str()).at("n_read").get<size_t>(),
-              json::parse(saved.str()).at("n_written").get<size_t>());
-    const json after_restore = answer();
-    EXPECT_EQ(timing(after_restore, "cache_n"), timing(third, "cache_n")) << after_restore.dump();
-    EXPECT_EQ(timing(after_restore, "prompt_n"), timing(third, "prompt_n")) << after_restore.dump();
+    json saved, restored;
+    ASSERT_NO_FATAL_FAILURE(save_erase_restore(model, spec.arch + ".bin", saved, restored));
+    expect_read_whole(saved, restored);
+    const json after_restore =
+        completion_of(model, R"({"prompt":"Hello there","temperature":0,"n_predict":16,"n_probs":2})");
+    expect_same_timings(third, after_restore, {"cache_n", "prompt_n"});
     expect_same_greedy_answer(third, after_restore);
+
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
@@ -8041,23 +8049,7 @@ void rwkv_answers_the_same_over_its_cached_prompt_and_from_a_restored_slot(const
 void rwkv_the_prompt_in_one_batch_and_one_token_at_a_time_give_the_same_answer(const tiny_model_spec &spec) {
     const std::string path = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(path.empty());
-    const json request = {{"prompt", "Yellow paint, how are you"},
-                          {"n_predict", 6},
-                          {"temperature", 0},
-                          {"n_probs", 3},
-                          {"ignore_eos", true},
-                          {"cache_prompt", false}};
-    std::vector<json> answers;
-    for (const std::vector<std::string> extra : {std::vector<std::string>{}, std::vector<std::string>{"-ub", "1"}}) {
-        jllama_model *model = load_tiny(path, extra);
-        ASSERT_NE(model, nullptr) << jllama_last_error();
-        Owned response;
-        ASSERT_EQ(jllama_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        answers.push_back(json::parse(response.str()));
-        jllama_model_free(model);
-    }
-    expect_same_greedy_answer(answers[0], answers[1]);
+    expect_whole_and_token_by_token_alike(path, probe_request("Yellow paint, how are you", 6));
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -8069,40 +8061,12 @@ void rwkv_two_slots_at_once_answer_as_each_alone(const tiny_model_spec &spec) {
     ASSERT_FALSE(path.empty());
     // the state forgets fast in a random RWKV, so the prompts end differently
     const std::vector<std::string> prompts = {"Hello there, how are you", "Yellow paint is drying"};
-    const auto request = [](const std::string &prompt) {
-        return json{{"prompt", prompt}, {"n_predict", 4},     {"temperature", 0},
-                    {"n_probs", 3},     {"ignore_eos", true}, {"cache_prompt", false}}
-            .dump();
-    };
+    const std::vector<std::string> requests = probe_requests(prompts, 4);
     std::vector<json> alone;
-    {
-        jllama_model *model = load_tiny(path, {"-c", "128"});
-        ASSERT_NE(model, nullptr) << jllama_last_error();
-        for (const std::string &prompt : prompts) {
-            Owned response;
-            ASSERT_EQ(jllama_completions(model, request(prompt).c_str(), &response.s), JLLAMA_STATUS_OK)
-                << jllama_last_error();
-            alone.push_back(json::parse(response.str()));
-        }
-        jllama_model_free(model);
-    }
+    ASSERT_NO_FATAL_FAILURE(answer_alone(path, {"-c", "128"}, requests, alone));
     EXPECT_GT(largest_logprob_difference(alone[0], alone[1]), 1e-3)
         << "the two prompts are answered with the same probabilities";
-    jllama_model *model = load_tiny(path, {"-c", "128", "-np", "2"});
-    ASSERT_NE(model, nullptr) << jllama_last_error();
-    std::vector<std::string> requests;
-    for (const std::string &prompt : prompts) {
-        requests.push_back(request(prompt));
-    }
-    std::vector<Owned> together;
-    std::vector<jllama_status> status;
-    EXPECT_TRUE(run_at_once(model, requests, together, status)) << "the requests never shared a decode";
-    for (size_t p = 0; p < prompts.size(); ++p) {
-        ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p;
-        SCOPED_TRACE("prompt " + std::to_string(p));
-        expect_same_greedy_answer(alone[p], json::parse(together[p].str()));
-    }
-    jllama_model_free(model);
+    expect_answered_at_once_as_alone(path, {"-c", "128", "-np", "2"}, requests, alone);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -8192,39 +8156,16 @@ TEST(CApiMiniCpm5Moe, AMiniCpm5MoeModelAnswersAndRestoresItsSlot) {
     jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string()});
     ASSERT_NE(model, nullptr) << jllama_last_error();
 
-    Owned meta;
-    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
-    EXPECT_EQ(json::parse(meta.str()).at("architecture").get<std::string>(), "minicpm5_moe") << meta.str();
+    ASSERT_NO_FATAL_FAILURE(expect_architecture(model, "minicpm5_moe"));
+    json second, third;
+    answer_over_the_cached_prompt(model, GREEDY_16_REQUEST, {"cache_n"}, second, third);
 
-    const auto answer = [model]() {
-        Owned completion;
-        const std::string request = R"({"prompt":"Hello there","temperature":0,"n_predict":16})";
-        EXPECT_EQ(jllama_completions(model, request.c_str(), &completion.s), JLLAMA_STATUS_OK) << jllama_last_error();
-        return completion.s != nullptr ? json::parse(completion.str()) : json::object();
-    };
-    const auto timing = [](const json &response, const char *key) { return response.at("timings").at(key).get<int>(); };
-    const json first = answer();
-    EXPECT_FALSE(first.at("content").get<std::string>().empty());
-    const json second = answer();
-    const json third = answer();
-    EXPECT_GT(timing(second, "cache_n"), 0) << second.dump();
-    EXPECT_EQ(timing(third, "cache_n"), timing(second, "cache_n")) << third.dump();
-    EXPECT_EQ(second.at("content"), third.at("content")); // both over the cached prompt
-
-    Owned saved;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "minicpm5.bin", &saved.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    const json saved_json = json::parse(saved.str());
-    EXPECT_GT(saved_json.at("n_written").get<size_t>(), 0u);
-    Owned erased;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 0, nullptr, &erased.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    Owned restored;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "minicpm5.bin", &restored.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    EXPECT_EQ(json::parse(restored.str()).at("n_read").get<size_t>(), saved_json.at("n_written").get<size_t>());
-    const json after_restore = answer();
-    EXPECT_EQ(timing(after_restore, "cache_n"), timing(third, "cache_n")) << after_restore.dump();
+    json saved, restored;
+    ASSERT_NO_FATAL_FAILURE(save_erase_restore(model, "minicpm5.bin", saved, restored));
+    EXPECT_GT(saved.at("n_written").get<size_t>(), 0u);
+    expect_read_whole(saved, restored);
+    const json after_restore = completion_of(model, GREEDY_16_REQUEST);
+    expect_same_timings(third, after_restore, {"cache_n"});
     EXPECT_EQ(after_restore.at("content"), third.at("content"));
 
     jllama_model_free(model);
@@ -8239,23 +8180,7 @@ TEST(CApiMiniCpm5Moe, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
     // probabilities of its first token up to rounding.
     const std::string path = write_tiny_llama_gguf(tiny_model_spec::minicpm5_moe("jllama-c-api-minicpm5-ubatch"));
     ASSERT_FALSE(path.empty());
-    const json request = {{"prompt", "Yellow paint, how are you"},
-                          {"n_predict", 6},
-                          {"temperature", 0},
-                          {"n_probs", 3},
-                          {"ignore_eos", true},
-                          {"cache_prompt", false}};
-    std::vector<json> answers;
-    for (const std::vector<std::string> extra : {std::vector<std::string>{}, std::vector<std::string>{"-ub", "1"}}) {
-        jllama_model *model = load_tiny(path, extra);
-        ASSERT_NE(model, nullptr) << jllama_last_error();
-        Owned response;
-        ASSERT_EQ(jllama_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        answers.push_back(json::parse(response.str()));
-        jllama_model_free(model);
-    }
-    expect_same_greedy_answer(answers[0], answers[1]);
+    expect_whole_and_token_by_token_alike(path, probe_request("Yellow paint, how are you", 6));
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -8267,12 +8192,7 @@ TEST(CApiMiniCpm5Moe, TheSelectionBiasChoosesTheExpertsAndLeavesTheirWeights) {
     // another answer, and a larger bias for the same pair the same answer bit for bit, since the bias only
     // chooses and the weights of the chosen experts come from the router's scores (DeepSeek-V3's rule, which
     // MiniCPM5 MoE and Ergo follow).
-    const json request = {{"prompt", "Yellow paint, how are you"},
-                          {"n_predict", 4},
-                          {"temperature", 0},
-                          {"n_probs", 5},
-                          {"ignore_eos", true},
-                          {"cache_prompt", false}};
+    const std::string request = probe_request("Yellow paint, how are you", 4, 5);
     for (const bool ergo : {false, true}) {
         SCOPED_TRACE(ergo ? "ergo" : "minicpm5_moe");
         const auto probabilities = [&](const std::vector<float> &bias, const std::string &name) {
@@ -8282,18 +8202,7 @@ TEST(CApiMiniCpm5Moe, TheSelectionBiasChoosesTheExpertsAndLeavesTheirWeights) {
             spec.expert_selection_bias = bias;
             const std::string path = write_tiny_llama_gguf(spec);
             EXPECT_FALSE(path.empty());
-            jllama_model *model = load_tiny(path, {});
-            EXPECT_NE(model, nullptr) << jllama_last_error();
-            std::string probs;
-            if (model != nullptr) {
-                Owned response;
-                EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
-                    << jllama_last_error();
-                if (response.s != nullptr) {
-                    probs = json::parse(response.str()).at("completion_probabilities").dump();
-                }
-                jllama_model_free(model);
-            }
+            const std::string probs = completion_probabilities_of_file(path, request);
             std::remove(path.c_str());
             return probs;
         };
@@ -8317,29 +8226,13 @@ TEST(CApiZaya1, TheSelectionBiasChoosesTheExpertAndTheSkipAndLeavesTheWeight) {
     // is dropped); a skip class biased above a biased expert 1 the same answer as the skip class alone (the skip
     // decision compares the two biased scores); and a larger bias for the same expert the same answer bit for
     // bit (the weight is the unbiased probability). Red with the bias not added and with the skip not applied.
-    const json request = {{"prompt", "Yellow paint, how are you"},
-                          {"n_predict", 4},
-                          {"temperature", 0},
-                          {"n_probs", 5},
-                          {"ignore_eos", true},
-                          {"cache_prompt", false}};
+    const std::string request = probe_request("Yellow paint, how are you", 4, 5);
     const auto probabilities = [&](const std::vector<float> &bias, const std::string &name) {
         jllama_test::tiny_model_spec spec = jllama_test::tiny_model_spec::zaya1("jllama-c-api-zaya1-bias-" + name);
         spec.expert_selection_bias = bias;
         const std::string path = write_tiny_llama_gguf(spec);
         EXPECT_FALSE(path.empty());
-        jllama_model *model = load_tiny(path, {});
-        EXPECT_NE(model, nullptr) << jllama_last_error();
-        std::string probs;
-        if (model != nullptr) {
-            Owned response;
-            EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
-                << jllama_last_error();
-            if (response.s != nullptr) {
-                probs = json::parse(response.str()).at("completion_probabilities").dump();
-            }
-            jllama_model_free(model);
-        }
+        const std::string probs = completion_probabilities_of_file(path, request);
         std::remove(path.c_str());
         return probs;
     };
@@ -8362,59 +8255,7 @@ TEST(CApiMiniCpm5Moe, TwoSlotsAtOnceAnswerAsEachAlone) {
     const std::string path = write_tiny_llama_gguf(tiny_model_spec::minicpm5_moe("jllama-c-api-minicpm5-slots"));
     ASSERT_FALSE(path.empty());
     const std::vector<std::string> prompts = {"Hello there, how are you", "Yellow paint, how are you"};
-    const auto request = [](const std::string &prompt) {
-        return json{{"prompt", prompt}, {"n_predict", 4},     {"temperature", 0},
-                    {"n_probs", 3},     {"ignore_eos", true}, {"cache_prompt", false}}
-            .dump();
-    };
-    const auto logprobs = [](const Owned &response) {
-        std::vector<double> out;
-        const json steps = json::parse(response.str()).at("completion_probabilities");
-        for (size_t s = 0; s < steps.size(); ++s) {
-            for (const json &top : steps[s].at("top_logprobs")) {
-                out.push_back(top.at("logprob").get<double>());
-            }
-        }
-        return out;
-    };
-    std::vector<std::vector<double>> alone;
-    std::vector<json> alone_results;
-    {
-        jllama_model *model = load_tiny(path, {"-c", "128"});
-        ASSERT_NE(model, nullptr) << jllama_last_error();
-        for (const std::string &prompt : prompts) {
-            Owned response;
-            ASSERT_EQ(jllama_completions(model, request(prompt).c_str(), &response.s), JLLAMA_STATUS_OK)
-                << jllama_last_error();
-            alone.push_back(logprobs(response));
-            alone_results.push_back(json::parse(response.str()));
-        }
-        jllama_model_free(model);
-    }
-    ASSERT_EQ(alone[0].size(), 12u); // 4 steps of 3
-    ASSERT_EQ(alone[1].size(), 12u);
-    double apart = 0.0;
-    for (size_t i = 0; i < alone[0].size(); ++i) {
-        apart = std::max(apart, std::fabs(alone[0][i] - alone[1][i]));
-    }
-    EXPECT_GT(apart, 1e-3) << "the two prompts are answered with other probabilities";
-
-    jllama_model *model = load_tiny(path, {"-c", "128", "-np", "2"});
-    ASSERT_NE(model, nullptr) << jllama_last_error();
-    std::vector<std::string> requests;
-    for (size_t i = 0; i < prompts.size(); ++i) {
-        requests.push_back(request(prompts[i]));
-    }
-    std::vector<Owned> together;
-    std::vector<jllama_status> status;
-    EXPECT_TRUE(run_at_once(model, requests, together, status)) << "the requests never shared a decode";
-    for (size_t p = 0; p < prompts.size(); ++p) {
-        ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p;
-        SCOPED_TRACE("prompt " + std::to_string(p));
-        // one batch of several sequences against one of one: the same answer up to rounding
-        expect_same_greedy_answer(alone_results[p], json::parse(together[p].str()));
-    }
-    jllama_model_free(model);
+    expect_two_slots_answer_as_each_alone(path, prompts);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -8424,26 +8265,6 @@ TEST(CApiMiniCpm5Moe, TwoSlotsAtOnceAnswerAsEachAlone) {
 // over the distance carries the positions) and a recurrent state per sequence (the last three inputs
 // of each of its four short convolutions). A prompt longer than the sliding window of eight positions
 // reaches the window's edge, the relative bias of both layer types and the convolution state.
-namespace {
-// The log-probabilities of the top tokens of every step of a completion.
-std::vector<double> top_logprobs_of(const json &response) {
-    std::vector<double> out;
-    const json &steps = response.at("completion_probabilities");
-    for (size_t s = 0; s < steps.size(); ++s) {
-        const json &top = steps[s].at("top_logprobs");
-        for (size_t t = 0; t < top.size(); ++t) {
-            out.push_back(top[t].at("logprob").get<double>());
-        }
-    }
-    return out;
-}
-
-std::string inkling2_request(const std::string &prompt, int n_predict) {
-    return json{{"prompt", prompt}, {"n_predict", n_predict}, {"temperature", 0},
-                {"n_probs", 3},     {"ignore_eos", true},     {"cache_prompt", false}}
-        .dump();
-}
-} // namespace
 
 TEST(CApiInkling2, AnInkling2ModelAnswersAndRestoresItsHybridState) {
     const std::string path = write_tiny_inkling2_gguf("jllama-c-api-inkling2");
@@ -8453,43 +8274,19 @@ TEST(CApiInkling2, AnInkling2ModelAnswersAndRestoresItsHybridState) {
     jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string()});
     ASSERT_NE(model, nullptr) << jllama_last_error();
 
-    Owned meta;
-    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
-    EXPECT_EQ(json::parse(meta.str()).at("architecture").get<std::string>(), "inkling2") << meta.str();
-
+    ASSERT_NO_FATAL_FAILURE(expect_architecture(model, "inkling2"));
     // an answer compared with another is computed over the same cached prefix (F272)
-    const auto answer = [model]() {
-        Owned completion;
-        const std::string request = R"({"prompt":"Hello there, how are you","temperature":0,"n_predict":16})";
-        EXPECT_EQ(jllama_completions(model, request.c_str(), &completion.s), JLLAMA_STATUS_OK) << jllama_last_error();
-        return completion.s != nullptr ? json::parse(completion.str()) : json::object();
-    };
-    const auto timing = [](const json &response, const char *key) { return response.at("timings").at(key).get<int>(); };
-    const json first = answer();
-    EXPECT_FALSE(first.at("content").get<std::string>().empty());
-    const json second = answer();
-    const json third = answer();
-    EXPECT_GT(timing(second, "cache_n"), 0) << second.dump();
-    EXPECT_EQ(timing(third, "cache_n"), timing(second, "cache_n")) << third.dump();
-    EXPECT_EQ(timing(third, "prompt_n"), timing(second, "prompt_n")) << third.dump();
-    EXPECT_EQ(second.at("content"), third.at("content"));
+    json second, third;
+    answer_over_the_cached_prompt(model, R"({"prompt":"Hello there, how are you","temperature":0,"n_predict":16})",
+                                  {"cache_n", "prompt_n"}, second, third);
 
-    Owned saved;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "inkling2.bin", &saved.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    const json saved_json = json::parse(saved.str());
-    EXPECT_GT(saved_json.at("n_written").get<size_t>(), 0u);
-    Owned erased;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 0, nullptr, &erased.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    Owned restored;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "inkling2.bin", &restored.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    const json restored_json = json::parse(restored.str());
-    EXPECT_EQ(restored_json.at("n_read").get<size_t>(), saved_json.at("n_written").get<size_t>()) << restored.str();
-    const json after_restore = answer();
-    EXPECT_EQ(timing(after_restore, "cache_n"), timing(third, "cache_n")) << after_restore.dump();
-    EXPECT_EQ(timing(after_restore, "prompt_n"), timing(third, "prompt_n")) << after_restore.dump();
+    json saved, restored;
+    ASSERT_NO_FATAL_FAILURE(save_erase_restore(model, "inkling2.bin", saved, restored));
+    EXPECT_GT(saved.at("n_written").get<size_t>(), 0u);
+    expect_read_whole(saved, restored);
+    const json after_restore =
+        completion_of(model, R"({"prompt":"Hello there, how are you","temperature":0,"n_predict":16})");
+    expect_same_timings(third, after_restore, {"cache_n", "prompt_n"});
     EXPECT_EQ(after_restore.at("content"), third.at("content"));
 
     jllama_model_free(model);
@@ -8506,27 +8303,16 @@ TEST(CApiInkling2, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
     // llama.cpp versions can be compared.
     const std::string path = write_tiny_inkling2_gguf("jllama-c-api-inkling2-ubatch");
     ASSERT_FALSE(path.empty());
-    std::vector<std::vector<double>> answers;
     std::vector<json> results;
-    for (const std::vector<std::string> extra : {std::vector<std::string>{}, std::vector<std::string>{"-ub", "1"}}) {
-        jllama_model *model = load_tiny(path, extra);
-        ASSERT_NE(model, nullptr) << jllama_last_error();
-        Owned response;
-        ASSERT_EQ(
-            jllama_completions(model, inkling2_request("Yellow paint, how are you today", 6).c_str(), &response.s),
-            JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        const json parsed = json::parse(response.str());
-        answers.push_back(top_logprobs_of(parsed));
-        results.push_back(parsed);
-        jllama_model_free(model);
-    }
+    ASSERT_NO_FATAL_FAILURE(
+        answer_whole_and_token_by_token(path, probe_request("Yellow paint, how are you today", 6), {}, results));
     expect_same_greedy_answer(results[0], results[1]);
-    ASSERT_EQ(answers[0].size(), 18u); // 6 steps of 3
+    const std::vector<double> answer = top_logprobs_of(results[0]);
+    ASSERT_EQ(answer.size(), 18u); // 6 steps of 3
     std::string recorded;
-    for (size_t i = 0; i < answers[0].size(); ++i) {
+    for (size_t i = 0; i < answer.size(); ++i) {
         char value[32];
-        std::snprintf(value, sizeof(value), "%s%.6f", i == 0 ? "" : " ", answers[0][i]);
+        std::snprintf(value, sizeof(value), "%s%.6f", i == 0 ? "" : " ", answer[i]);
         recorded += value;
     }
     RecordProperty("logprobs", recorded);
@@ -8547,9 +8333,8 @@ TEST(CApiInkling2, FlashAttentionWithTheIndexedBiasAnswersWhatTheDenseBiasAnswer
         jllama_model *model = load_tiny(path, {"-fa", fa});
         ASSERT_NE(model, nullptr) << jllama_last_error();
         Owned response;
-        ASSERT_EQ(
-            jllama_completions(model, inkling2_request("Yellow paint, how are you today", 6).c_str(), &response.s),
-            JLLAMA_STATUS_OK)
+        ASSERT_EQ(jllama_completions(model, probe_request("Yellow paint, how are you today", 6).c_str(), &response.s),
+                  JLLAMA_STATUS_OK)
             << jllama_last_error();
         answers.push_back(top_logprobs_of(json::parse(response.str())));
         jllama_model_free(model);
@@ -8582,44 +8367,7 @@ TEST(CApiInkling2, TwoSlotsAtOnceAnswerAsEachAlone) {
     ASSERT_FALSE(path.empty());
     // the same last tokens: what tells the answers apart has to come through the attention and the state
     const std::vector<std::string> prompts = {"Hello there, how are you", "Yellow paint, how are you"};
-    std::vector<std::vector<double>> alone;
-    std::vector<json> alone_results;
-    {
-        jllama_model *model = load_tiny(path, {"-c", "256"});
-        ASSERT_NE(model, nullptr) << jllama_last_error();
-        for (const std::string &prompt : prompts) {
-            Owned response;
-            ASSERT_EQ(jllama_completions(model, inkling2_request(prompt, 4).c_str(), &response.s), JLLAMA_STATUS_OK)
-                << jllama_last_error();
-            alone.push_back(top_logprobs_of(json::parse(response.str())));
-            alone_results.push_back(json::parse(response.str()));
-        }
-        jllama_model_free(model);
-    }
-    ASSERT_EQ(alone[0].size(), 12u); // 4 steps of 3
-    ASSERT_EQ(alone[1].size(), 12u);
-    double apart = 0.0;
-    for (size_t i = 0; i < alone[0].size(); ++i) {
-        apart = std::max(apart, std::fabs(alone[0][i] - alone[1][i]));
-    }
-    EXPECT_GT(apart, 1e-3) << "the two prompts are answered with other probabilities";
-
-    jllama_model *model = load_tiny(path, {"-c", "256", "-np", "2"});
-    ASSERT_NE(model, nullptr) << jllama_last_error();
-    std::vector<std::string> requests;
-    for (size_t i = 0; i < prompts.size(); ++i) {
-        requests.push_back(inkling2_request(prompts[i], 4));
-    }
-    std::vector<Owned> together;
-    std::vector<jllama_status> status;
-    EXPECT_TRUE(run_at_once(model, requests, together, status)) << "the requests never shared a decode";
-    for (size_t p = 0; p < prompts.size(); ++p) {
-        ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p;
-        SCOPED_TRACE("prompt " + std::to_string(p));
-        // one batch of several sequences against one of one: the same answer up to rounding
-        expect_same_greedy_answer(alone_results[p], json::parse(together[p].str()));
-    }
-    jllama_model_free(model);
+    expect_two_slots_answer_as_each_alone(path, prompts, "256");
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -8990,54 +8738,19 @@ TEST(CApiInkling2, TwoSlotsDraftingWithDSparkAtOnceAnswerAsEachAlone) {
     ASSERT_FALSE(path.empty());
     ASSERT_FALSE(draft.empty());
     const std::vector<std::string> prompts = {"Hello there, how are you", "Yellow paint, how are you"};
-    const auto request = [](const std::string &prompt) {
-        return json{{"prompt", prompt}, {"n_predict", 24}, {"temperature", 0}, {"n_probs", 3}, {"cache_prompt", false}}
-            .dump();
-    };
+    const std::vector<std::string> requests = probe_requests(prompts, 24, 3, false);
     std::vector<json> alone;
-    std::vector<std::vector<double>> alone_probs;
-    {
-        jllama_model *model = load_tiny(path, {"-c", "256"});
-        ASSERT_NE(model, nullptr) << jllama_last_error();
-        for (const std::string &prompt : prompts) {
-            Owned response;
-            ASSERT_EQ(jllama_completions(model, request(prompt).c_str(), &response.s), JLLAMA_STATUS_OK)
-                << jllama_last_error();
-            const json result = json::parse(response.str());
-            alone.push_back(result);
-            alone_probs.push_back(top_logprobs_of(result));
-        }
-        jllama_model_free(model);
-    }
+    ASSERT_NO_FATAL_FAILURE(answer_alone(path, {"-c", "256"}, requests, alone));
     // the probabilities, not the text: the greedy answers of the two prompts are the same loop on
     // Windows and macOS (run 45555863304), while what the model computes for them differs
-    ASSERT_EQ(alone_probs[0].size(), 72u); // 24 steps of 3
-    ASSERT_EQ(alone_probs[1].size(), 72u);
-    double apart = 0.0;
-    for (size_t i = 0; i < alone_probs[0].size(); ++i) {
-        apart = std::max(apart, std::fabs(alone_probs[0][i] - alone_probs[1][i]));
-    }
-    EXPECT_GT(apart, 1e-3) << "the two prompts are answered with other probabilities";
-
-    jllama_model *model = load_tiny(path, {"-c", "256", "-np", "2", "--spec-draft-model", draft, "--spec-draft-ngl",
-                                           "0", "--spec-type", "draft-dspark"});
-    ASSERT_NE(model, nullptr) << jllama_last_error();
-    std::vector<std::string> requests;
-    for (size_t i = 0; i < prompts.size(); ++i) {
-        requests.push_back(request(prompts[i]));
-    }
-    std::vector<Owned> together;
-    std::vector<jllama_status> status;
-    EXPECT_TRUE(run_at_once(model, requests, together, status)) << "the requests never shared a decode";
-    for (size_t p = 0; p < prompts.size(); ++p) {
-        ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p;
-        const json result = json::parse(together[p].str());
-        SCOPED_TRACE("prompt " + std::to_string(p));
-        // the target checks the drafts in batches, so the answers agree up to rounding
-        expect_same_greedy_answer(alone[p], result);
-    }
-    EXPECT_GT(drafted_tokens(model), 0) << "the DSpark draft drafted nothing";
-    jllama_model_free(model);
+    ASSERT_NO_FATAL_FAILURE(expect_answered_apart(alone[0], alone[1], 72)); // 24 steps of 3
+    // the target checks the drafts in batches, so the answers agree up to rounding
+    expect_answered_at_once_as_alone(
+        path,
+        {"-c", "256", "-np", "2", "--spec-draft-model", draft, "--spec-draft-ngl", "0", "--spec-type", "draft-dspark"},
+        requests, alone, [](jllama_model *model, const std::vector<json> &) {
+            EXPECT_GT(drafted_tokens(model), 0) << "the DSpark draft drafted nothing";
+        });
     std::error_code ec;
     std::filesystem::remove(path, ec);
     std::filesystem::remove(draft, ec);
@@ -9053,46 +8766,22 @@ TEST(CApiInkling2, TwoSlotsDraftingBlocksIntoASmallBatchAnswerAsEachAlone) {
     const std::string path = write_tiny_inkling2_gguf("jllama-c-api-inkling2-small-batch-target", 8, 160);
     ASSERT_FALSE(path.empty());
     const std::vector<std::string> prompts = {"Hello there, how are you", "Yellow paint, how are you"};
-    const auto request = [](const std::string &prompt) {
-        return json{{"prompt", prompt}, {"n_predict", 24}, {"temperature", 0}, {"n_probs", 2}, {"cache_prompt", false}}
-            .dump();
-    };
+    const std::vector<std::string> requests = probe_requests(prompts, 24, 2, false);
     std::vector<json> alone;
-    {
-        jllama_model *model = load_tiny(path, {"-c", "256"});
-        ASSERT_NE(model, nullptr) << jllama_last_error();
-        for (const std::string &prompt : prompts) {
-            Owned response;
-            ASSERT_EQ(jllama_completions(model, request(prompt).c_str(), &response.s), JLLAMA_STATUS_OK)
-                << jllama_last_error();
-            alone.push_back(json::parse(response.str()));
-        }
-        jllama_model_free(model);
-    }
+    ASSERT_NO_FATAL_FAILURE(answer_alone(path, {"-c", "256"}, requests, alone));
     for (const bool dflash2 : {false, true}) {
         SCOPED_TRACE(dflash2 ? "DFlash2" : "DSpark");
         const std::string draft = write_tiny_inkling2_dspark_gguf(dflash2 ? "jllama-c-api-inkling2-small-batch-dflash2"
                                                                           : "jllama-c-api-inkling2-small-batch-dspark",
                                                                   160, 8, !dflash2, false, dflash2);
         ASSERT_FALSE(draft.empty());
-        jllama_model *model =
-            load_tiny(path, {"-c", "256", "-np", "2", "-b", "5", "-ub", "5", "--spec-draft-model", draft,
-                             "--spec-draft-ngl", "0", "--spec-type", dflash2 ? "draft-dflash2" : "draft-dspark"});
-        ASSERT_NE(model, nullptr) << jllama_last_error();
-        std::vector<std::string> requests;
-        for (size_t i = 0; i < prompts.size(); ++i) {
-            requests.push_back(request(prompts[i]));
-        }
-        std::vector<Owned> together;
-        std::vector<jllama_status> status;
-        EXPECT_TRUE(run_at_once(model, requests, together, status)) << "the requests never shared a decode";
-        for (size_t p = 0; p < prompts.size(); ++p) {
-            ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p << ": " << jllama_last_error();
-            SCOPED_TRACE("prompt " + std::to_string(p));
-            expect_same_greedy_answer(alone[p], json::parse(together[p].str()));
-        }
-        EXPECT_GT(drafted_tokens(model), 0) << "the draft drafted nothing";
-        jllama_model_free(model);
+        ASSERT_NO_FATAL_FAILURE(expect_answered_at_once_as_alone(
+            path,
+            {"-c", "256", "-np", "2", "-b", "5", "-ub", "5", "--spec-draft-model", draft, "--spec-draft-ngl", "0",
+             "--spec-type", dflash2 ? "draft-dflash2" : "draft-dspark"},
+            requests, alone, [](jllama_model *model, const std::vector<json> &) {
+                EXPECT_GT(drafted_tokens(model), 0) << "the draft drafted nothing";
+            }));
         std::error_code ec;
         std::filesystem::remove(draft, ec);
     }
@@ -9306,70 +8995,37 @@ TEST(CApiGemma4, ThreeSlotsAtOnceAnswerAsEachAlone) {
     // longer than the window of 8, and of other lengths, so the slots are in other phases at a time
     const std::vector<std::string> prompts = {"Hello there, how are you", "Yellow paint dries in the sun today",
                                               "The quick brown fox jumps over the lazy dog at noon"};
-    const auto request = [](const std::string &prompt) {
-        return json{{"prompt", prompt}, {"n_predict", 12},    {"temperature", 0},
-                    {"n_probs", 3},     {"ignore_eos", true}, {"cache_prompt", false}}
-            .dump();
-    };
-    // the log-probabilities of the top tokens of every step, and the number of prompt tokens evaluated
-    const auto read = [](const Owned &response) {
-        std::vector<double> out;
-        const json j = json::parse(response.str());
-        for (const json &step : j.at("completion_probabilities")) {
-            for (const json &top : step.at("top_logprobs")) {
-                out.push_back(top.at("logprob").get<double>());
-            }
-        }
-        out.push_back(j.at("timings").at("prompt_n").get<double>());
-        return out;
-    };
-    std::vector<std::vector<double>> alone;
-    std::vector<json> alone_results;
+    const std::vector<std::string> requests = probe_requests(prompts, 12);
+    std::vector<json> alone;
     {
         jllama_model *model = load_tiny(path, {"-c", "128", "-b", "8", "-ub", "8"});
         ASSERT_NE(model, nullptr) << jllama_last_error();
+        at_scope_exit free_model([model]() { jllama_model_free(model); });
         Owned meta;
         ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
         EXPECT_EQ(json::parse(meta.str()).at("architecture").get<std::string>(), "gemma4");
-        for (const std::string &prompt : prompts) {
-            Owned response;
-            ASSERT_EQ(jllama_completions(model, request(prompt).c_str(), &response.s), JLLAMA_STATUS_OK)
-                << jllama_last_error();
-            alone.push_back(read(response));
-            alone_results.push_back(json::parse(response.str()));
-        }
-        jllama_model_free(model);
+        ASSERT_NO_FATAL_FAILURE(answer_each(model, requests, alone));
     }
+    // the number of prompt tokens evaluated
+    const auto prompt_n = [](const json &answer) { return timing_of(answer, "prompt_n"); };
     for (size_t p = 0; p < prompts.size(); ++p) {
-        ASSERT_EQ(alone[p].size(), 12u * 3u + 1u) << p;
-        EXPECT_EQ(alone[p].back(), static_cast<double>(prompts[p].size())) << "the whole prompt, no cache";
+        ASSERT_EQ(top_logprobs_of(alone[p]).size(), 12u * 3u) << p;
+        EXPECT_EQ(prompt_n(alone[p]), static_cast<int>(prompts[p].size())) << "the whole prompt, no cache";
     }
-    double apart = 0.0;
-    for (size_t i = 0; i + 1 < alone[0].size(); ++i) {
-        apart = std::max(apart, std::fabs(alone[0][i] - alone[1][i]));
-    }
-    EXPECT_GT(apart, 1e-3) << "the prompts are answered with other probabilities";
+    EXPECT_GT(max_difference(top_logprobs_of(alone[0]), top_logprobs_of(alone[1])), 1e-3)
+        << "the prompts are answered with other probabilities";
 
     for (const char *kv : {"--kv-unified", "--no-kv-unified"}) {
         SCOPED_TRACE(kv);
-        jllama_model *model = load_tiny(path, {"-c", "384", "-np", "3", "-b", "8", "-ub", "8", kv});
-        ASSERT_NE(model, nullptr) << jllama_last_error();
-        std::vector<std::string> requests;
-        for (size_t i = 0; i < prompts.size(); ++i) {
-            requests.push_back(request(prompts[i]));
-        }
-        std::vector<Owned> together;
-        std::vector<jllama_status> status;
-        EXPECT_TRUE(run_at_once(model, requests, together, status)) << "the requests never shared a decode";
-        for (size_t p = 0; p < prompts.size(); ++p) {
-            ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p;
-            SCOPED_TRACE("prompt " + std::to_string(p));
-            // the prompt tokens evaluated: the whole prompt, as alone
-            EXPECT_EQ(read(together[p]).back(), alone[p].back());
-            // one batch of several sequences against one of one: the same answer up to rounding
-            expect_same_greedy_answer(alone_results[p], json::parse(together[p].str()));
-        }
-        jllama_model_free(model);
+        ASSERT_NO_FATAL_FAILURE(
+            expect_answered_at_once_as_alone(path, {"-c", "384", "-np", "3", "-b", "8", "-ub", "8", kv}, requests,
+                                             alone, [&](jllama_model *, const std::vector<json> &together) {
+                                                 for (size_t p = 0; p < together.size(); ++p) {
+                                                     SCOPED_TRACE("prompt " + std::to_string(p));
+                                                     // the prompt tokens evaluated: the whole prompt, as alone
+                                                     EXPECT_EQ(prompt_n(together[p]), prompt_n(alone[p]));
+                                                 }
+                                             }));
     }
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
@@ -9381,28 +9037,16 @@ namespace {
 
 // The first token's top log-probabilities of a greedy answer to `prompt`, the whole prompt evaluated.
 std::vector<double> domyn_first_logprobs(jllama_model *model, const std::string &prompt) {
-    const json request = {{"prompt", prompt}, {"n_predict", 1},     {"temperature", 0},
-                          {"n_probs", 3},     {"ignore_eos", true}, {"cache_prompt", false}};
-    Owned response;
-    EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    const json parsed = completion_of(model, probe_request(prompt, 1));
     std::vector<double> out;
-    if (response.s == nullptr) {
+    if (parsed.empty()) {
         return out;
     }
-    const json parsed = json::parse(response.str()); // a range-for over a member of a temporary dangles
     for (const json &top : parsed.at("completion_probabilities").at(0).at("top_logprobs")) {
         out.push_back(top.at("logprob").get<double>());
     }
-    EXPECT_EQ(out.size(), 3u) << response.str();
+    EXPECT_EQ(out.size(), 3u) << parsed.dump();
     return out;
-}
-
-double max_difference(const std::vector<double> &a, const std::vector<double> &b) {
-    double d = a.size() == b.size() ? 0.0 : 1e9;
-    for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
-        d = std::max(d, std::fabs(a[i] - b[i]));
-    }
-    return d;
 }
 
 } // namespace
@@ -9421,48 +9065,25 @@ TEST(CApiDomynEdge, ADomynEdgeModelAnswersAndRestoresItsSlot) {
     // without the host-memory prompt cache, so the slot file is the only place the state can come from
     jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string(), "--cache-ram", "0"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
-    Owned meta;
-    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
-    EXPECT_EQ(json::parse(meta.str()).at("architecture").get<std::string>(), "domynedge") << meta.str();
-
-    const auto answer = [model]() {
-        Owned completion;
-        const std::string request =
-            R"({"prompt":"Hello there, a prompt longer than the window","temperature":0,"n_predict":8,"n_probs":3})";
-        EXPECT_EQ(jllama_completions(model, request.c_str(), &completion.s), JLLAMA_STATUS_OK) << jllama_last_error();
-        return completion.s != nullptr ? json::parse(completion.str()) : json::object();
-    };
-    const auto timing = [](const json &response, const char *key) { return response.at("timings").at(key).get<int>(); };
-    const json first = answer();
-    EXPECT_FALSE(first.at("content").get<std::string>().empty());
-    const json second = answer();
-    const json third = answer();
-    EXPECT_GT(timing(second, "cache_n"), 0) << second.dump();
-    EXPECT_EQ(timing(third, "cache_n"), timing(second, "cache_n")) << third.dump();
-    EXPECT_EQ(second.at("content"), third.at("content")); // both over the cached prompt (F272)
+    ASSERT_NO_FATAL_FAILURE(expect_architecture(model, "domynedge"));
+    const std::string request =
+        R"({"prompt":"Hello there, a prompt longer than the window","temperature":0,"n_predict":8,"n_probs":3})";
+    json second, third;
+    answer_over_the_cached_prompt(model, request, {"cache_n"}, second, third);
 
     LogCapture lines;
-    Owned saved;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "domyn.bin", &saved.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    const json saved_json = json::parse(saved.str());
-    EXPECT_GT(saved_json.at("n_written").get<size_t>(), 0u);
-    Owned erased;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 0, nullptr, &erased.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    Owned restored;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "domyn.bin", &restored.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    EXPECT_EQ(json::parse(restored.str()).at("n_read").get<size_t>(), saved_json.at("n_written").get<size_t>())
-        << restored.str();
-    const json after_restore = answer();
+    json saved, restored;
+    ASSERT_NO_FATAL_FAILURE(save_erase_restore(model, "domyn.bin", saved, restored));
+    EXPECT_GT(saved.at("n_written").get<size_t>(), 0u);
+    expect_read_whole(saved, restored);
+    const json after_restore = completion_of(model, request);
     lines.stop();
     EXPECT_EQ(lines.count("context checkpoint(s) ("), 1) << "the save appended no checkpoints: " << lines.text();
     EXPECT_EQ(lines.count("context checkpoint(s) from '"), 1) << "the restore read none: " << lines.text();
     const int prompt_tokens = after_restore.at("tokens_evaluated").get<int>();
-    EXPECT_GE(timing(after_restore, "prompt_n"), 1) << after_restore.dump();
-    EXPECT_LE(timing(after_restore, "prompt_n"), 2) << after_restore.dump();
-    EXPECT_EQ(timing(after_restore, "cache_n") + timing(after_restore, "prompt_n"), prompt_tokens)
+    EXPECT_GE(timing_of(after_restore, "prompt_n"), 1) << after_restore.dump();
+    EXPECT_LE(timing_of(after_restore, "prompt_n"), 2) << after_restore.dump();
+    EXPECT_EQ(timing_of(after_restore, "cache_n") + timing_of(after_restore, "prompt_n"), prompt_tokens)
         << after_restore.dump();
     // The restore continues from a checkpoint (two prompt tokens evaluated), the third answer from the
     // slot (one): two splits of the prompt, whose logits differ by rounding, so the text is compared only
@@ -9480,9 +9101,8 @@ TEST(CApiDomynEdge, ADomynEdgeModelAnswersAndRestoresItsSlot) {
     Owned restored_again;
     ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "domyn.bin", &restored_again.s), JLLAMA_STATUS_OK)
         << jllama_last_error();
-    const json after_second_restore = answer();
-    EXPECT_EQ(timing(after_second_restore, "prompt_n"), timing(after_restore, "prompt_n"))
-        << after_second_restore.dump();
+    const json after_second_restore = completion_of(model, request);
+    expect_same_timings(after_restore, after_second_restore, {"prompt_n"});
     EXPECT_EQ(after_second_restore.at("content"), after_restore.at("content"));
     jllama_model_free(model);
     std::error_code ignored;
@@ -9497,23 +9117,7 @@ TEST(CApiDomynEdge, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
     // probabilities agree up to rounding.
     const std::string path = write_tiny_llama_gguf(tiny_model_spec::domyn_edge(8, "jllama-c-api-domyn-ub"));
     ASSERT_FALSE(path.empty());
-    const json request = {{"prompt", "Yellow paint on a long wall, how are you"},
-                          {"n_predict", 6},
-                          {"temperature", 0},
-                          {"n_probs", 3},
-                          {"ignore_eos", true},
-                          {"cache_prompt", false}};
-    std::vector<json> answers;
-    for (const std::vector<std::string> extra : {std::vector<std::string>{}, std::vector<std::string>{"-ub", "1"}}) {
-        jllama_model *model = load_tiny(path, extra);
-        ASSERT_NE(model, nullptr) << jllama_last_error();
-        Owned response;
-        ASSERT_EQ(jllama_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        answers.push_back(json::parse(response.str()));
-        jllama_model_free(model);
-    }
-    expect_same_greedy_answer(answers[0], answers[1]);
+    expect_whole_and_token_by_token_alike(path, probe_request("Yellow paint on a long wall, how are you", 6));
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -9586,46 +9190,23 @@ TEST(CApiErgo, AnErgoModelAnswersAndRestoresItsSlot) {
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string(), "--cache-ram", "0"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
-    Owned meta;
-    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
-    EXPECT_EQ(json::parse(meta.str()).at("architecture").get<std::string>(), "ergo") << meta.str();
-
-    const auto answer = [model]() {
-        Owned completion;
-        const std::string request =
-            R"({"prompt":"Hello there, a prompt longer than the window","temperature":0,"n_predict":8,"n_probs":3})";
-        EXPECT_EQ(jllama_completions(model, request.c_str(), &completion.s), JLLAMA_STATUS_OK) << jllama_last_error();
-        return completion.s != nullptr ? json::parse(completion.str()) : json::object();
-    };
-    const auto timing = [](const json &response, const char *key) { return response.at("timings").at(key).get<int>(); };
-    const json first = answer();
-    EXPECT_FALSE(first.at("content").get<std::string>().empty());
-    const json second = answer();
-    const json third = answer();
-    EXPECT_GT(timing(second, "cache_n"), 0) << second.dump();
-    EXPECT_EQ(timing(third, "cache_n"), timing(second, "cache_n")) << third.dump();
-    EXPECT_EQ(second.at("content"), third.at("content")); // both over the cached prompt (F272)
+    ASSERT_NO_FATAL_FAILURE(expect_architecture(model, "ergo"));
+    const std::string request =
+        R"({"prompt":"Hello there, a prompt longer than the window","temperature":0,"n_predict":8,"n_probs":3})";
+    json second, third;
+    answer_over_the_cached_prompt(model, request, {"cache_n"}, second, third);
 
     LogCapture lines;
-    Owned saved;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "ergo.bin", &saved.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    const json saved_json = json::parse(saved.str());
-    Owned erased;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 0, nullptr, &erased.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    Owned restored;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "ergo.bin", &restored.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    EXPECT_EQ(json::parse(restored.str()).at("n_read").get<size_t>(), saved_json.at("n_written").get<size_t>())
-        << restored.str();
-    const json after_restore = answer();
+    json saved, restored;
+    ASSERT_NO_FATAL_FAILURE(save_erase_restore(model, "ergo.bin", saved, restored));
+    expect_read_whole(saved, restored);
+    const json after_restore = completion_of(model, request);
     lines.stop();
     EXPECT_EQ(lines.count("context checkpoint(s) ("), 1) << "the save appended no checkpoints: " << lines.text();
     EXPECT_EQ(lines.count("context checkpoint(s) from '"), 1) << "the restore read none: " << lines.text();
-    EXPECT_GE(timing(after_restore, "prompt_n"), 1) << after_restore.dump();
-    EXPECT_LE(timing(after_restore, "prompt_n"), 2) << after_restore.dump();
-    EXPECT_EQ(timing(after_restore, "cache_n") + timing(after_restore, "prompt_n"),
+    EXPECT_GE(timing_of(after_restore, "prompt_n"), 1) << after_restore.dump();
+    EXPECT_LE(timing_of(after_restore, "prompt_n"), 2) << after_restore.dump();
+    EXPECT_EQ(timing_of(after_restore, "cache_n") + timing_of(after_restore, "prompt_n"),
               after_restore.at("tokens_evaluated").get<int>())
         << after_restore.dump();
     // two splits of the prompt, whose logits differ by rounding: compared by the probabilities (F272)
@@ -9648,23 +9229,7 @@ TEST(CApiErgo, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
     // token at a time (-ub 1) give the same answer and the same probabilities of its first token up to rounding.
     const std::string path = write_tiny_llama_gguf(tiny_model_spec::ergo(8, "jllama-c-api-ergo-ub"));
     ASSERT_FALSE(path.empty());
-    const json request = {{"prompt", "Yellow paint on a long wall, how are you"},
-                          {"n_predict", 6},
-                          {"temperature", 0},
-                          {"n_probs", 3},
-                          {"ignore_eos", true},
-                          {"cache_prompt", false}};
-    std::vector<json> answers;
-    for (const std::vector<std::string> extra : {std::vector<std::string>{}, std::vector<std::string>{"-ub", "1"}}) {
-        jllama_model *model = load_tiny(path, extra);
-        ASSERT_NE(model, nullptr) << jllama_last_error();
-        Owned response;
-        ASSERT_EQ(jllama_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        answers.push_back(json::parse(response.str()));
-        jllama_model_free(model);
-    }
-    expect_same_greedy_answer(answers[0], answers[1]);
+    expect_whole_and_token_by_token_alike(path, probe_request("Yellow paint on a long wall, how are you", 6));
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -9699,55 +9264,7 @@ TEST(CApiErgo, TwoSlotsAtOnceAnswerAsEachAlone) {
     const std::string path = write_tiny_llama_gguf(tiny_model_spec::ergo(8, "jllama-c-api-ergo-slots"));
     ASSERT_FALSE(path.empty());
     const std::vector<std::string> prompts = {"Hello there, how are you today", "Yellow paint, how are you today"};
-    const auto request = [](const std::string &prompt) {
-        return json{{"prompt", prompt}, {"n_predict", 4},     {"temperature", 0},
-                    {"n_probs", 3},     {"ignore_eos", true}, {"cache_prompt", false}}
-            .dump();
-    };
-    const auto logprobs = [](const Owned &response) {
-        std::vector<double> out;
-        const json steps = json::parse(response.str()).at("completion_probabilities");
-        for (size_t s = 0; s < steps.size(); ++s) {
-            for (const json &top : steps[s].at("top_logprobs")) {
-                out.push_back(top.at("logprob").get<double>());
-            }
-        }
-        return out;
-    };
-    std::vector<std::vector<double>> alone;
-    std::vector<json> alone_results;
-    {
-        jllama_model *model = load_tiny(path, {"-c", "128"});
-        ASSERT_NE(model, nullptr) << jllama_last_error();
-        for (const std::string &prompt : prompts) {
-            Owned response;
-            ASSERT_EQ(jllama_completions(model, request(prompt).c_str(), &response.s), JLLAMA_STATUS_OK)
-                << jllama_last_error();
-            alone.push_back(logprobs(response));
-            alone_results.push_back(json::parse(response.str()));
-        }
-        jllama_model_free(model);
-    }
-    ASSERT_EQ(alone[0].size(), 12u); // 4 steps of 3
-    ASSERT_EQ(alone[1].size(), 12u);
-    EXPECT_GT(max_difference(alone[0], alone[1]), 1e-3) << "the two prompts are answered with other probabilities";
-
-    jllama_model *model = load_tiny(path, {"-c", "128", "-np", "2"});
-    ASSERT_NE(model, nullptr) << jllama_last_error();
-    std::vector<std::string> requests;
-    for (size_t i = 0; i < prompts.size(); ++i) {
-        requests.push_back(request(prompts[i]));
-    }
-    std::vector<Owned> together;
-    std::vector<jllama_status> status;
-    EXPECT_TRUE(run_at_once(model, requests, together, status)) << "the requests never shared a decode";
-    for (size_t p = 0; p < prompts.size(); ++p) {
-        ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p;
-        SCOPED_TRACE("prompt " + std::to_string(p));
-        // one batch of several sequences against one of one: the same answer up to rounding
-        expect_same_greedy_answer(alone_results[p], json::parse(together[p].str()));
-    }
-    jllama_model_free(model);
+    expect_two_slots_answer_as_each_alone(path, prompts);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -9768,39 +9285,16 @@ TEST(CApiDeepseek2, ADeepseek2ModelAnswersAndRestoresItsSlot) {
     jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string()});
     ASSERT_NE(model, nullptr) << jllama_last_error();
 
-    Owned meta;
-    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
-    EXPECT_EQ(json::parse(meta.str()).at("architecture").get<std::string>(), "deepseek2") << meta.str();
+    ASSERT_NO_FATAL_FAILURE(expect_architecture(model, "deepseek2"));
+    json second, third;
+    answer_over_the_cached_prompt(model, GREEDY_16_REQUEST, {"cache_n"}, second, third);
 
-    const auto answer = [model]() {
-        Owned completion;
-        const std::string request = R"({"prompt":"Hello there","temperature":0,"n_predict":16})";
-        EXPECT_EQ(jllama_completions(model, request.c_str(), &completion.s), JLLAMA_STATUS_OK) << jllama_last_error();
-        return completion.s != nullptr ? json::parse(completion.str()) : json::object();
-    };
-    const auto timing = [](const json &response, const char *key) { return response.at("timings").at(key).get<int>(); };
-    const json first = answer();
-    EXPECT_FALSE(first.at("content").get<std::string>().empty());
-    const json second = answer();
-    const json third = answer();
-    EXPECT_GT(timing(second, "cache_n"), 0) << second.dump();
-    EXPECT_EQ(timing(third, "cache_n"), timing(second, "cache_n")) << third.dump();
-    EXPECT_EQ(second.at("content"), third.at("content")); // both over the cached prompt (F272)
-
-    Owned saved;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "deepseek2.bin", &saved.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    const json saved_json = json::parse(saved.str());
-    EXPECT_GT(saved_json.at("n_written").get<size_t>(), 0u);
-    Owned erased;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 0, nullptr, &erased.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    Owned restored;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "deepseek2.bin", &restored.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    EXPECT_EQ(json::parse(restored.str()).at("n_read").get<size_t>(), saved_json.at("n_written").get<size_t>());
-    const json after_restore = answer();
-    EXPECT_EQ(timing(after_restore, "cache_n"), timing(third, "cache_n")) << after_restore.dump();
+    json saved, restored;
+    ASSERT_NO_FATAL_FAILURE(save_erase_restore(model, "deepseek2.bin", saved, restored));
+    EXPECT_GT(saved.at("n_written").get<size_t>(), 0u);
+    expect_read_whole(saved, restored);
+    const json after_restore = completion_of(model, GREEDY_16_REQUEST);
+    expect_same_timings(third, after_restore, {"cache_n"});
     EXPECT_EQ(after_restore.at("content"), third.at("content"));
 
     jllama_model_free(model);
@@ -9816,31 +9310,7 @@ TEST(CApiDeepseek2, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
     // two attention paths give the same answer too.
     const std::string path = write_tiny_llama_gguf(tiny_model_spec::deepseek2("jllama-c-api-deepseek2-ubatch"));
     ASSERT_FALSE(path.empty());
-    const json request = {{"prompt", "Yellow paint, how are you"},
-                          {"n_predict", 6},
-                          {"temperature", 0},
-                          {"n_probs", 3},
-                          {"ignore_eos", true},
-                          {"cache_prompt", false}};
-    std::vector<json> whole;
-    for (const char *fa : {"on", "off"}) {
-        SCOPED_TRACE(std::string("flash attention ") + fa);
-        std::vector<json> answers;
-        for (const std::vector<std::string> extra :
-             {std::vector<std::string>{"-fa", fa}, std::vector<std::string>{"-fa", fa, "-ub", "1"}}) {
-            jllama_model *model = load_tiny(path, extra);
-            ASSERT_NE(model, nullptr) << jllama_last_error();
-            Owned response;
-            ASSERT_EQ(jllama_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
-                << jllama_last_error();
-            answers.push_back(json::parse(response.str()));
-            jllama_model_free(model);
-        }
-        expect_same_greedy_answer(answers[0], answers[1]);
-        whole.push_back(answers[0]);
-    }
-    SCOPED_TRACE("flash attention on against off");
-    expect_same_greedy_answer(whole[0], whole[1]);
+    expect_whole_and_token_by_token_alike(path, probe_request("Yellow paint, how are you", 6), true);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -9851,41 +9321,7 @@ TEST(CApiDeepseek2, TwoSlotsAtOnceAnswerAsEachAlone) {
     const std::string path = write_tiny_llama_gguf(tiny_model_spec::deepseek2("jllama-c-api-deepseek2-slots"));
     ASSERT_FALSE(path.empty());
     const std::vector<std::string> prompts = {"Hello there, how are you", "Yellow paint, how are you"};
-    const auto request = [](const std::string &prompt) {
-        return json{{"prompt", prompt}, {"n_predict", 4},     {"temperature", 0},
-                    {"n_probs", 3},     {"ignore_eos", true}, {"cache_prompt", false}}
-            .dump();
-    };
-    std::vector<json> alone;
-    {
-        jllama_model *model = load_tiny(path, {"-c", "128"});
-        ASSERT_NE(model, nullptr) << jllama_last_error();
-        for (const std::string &prompt : prompts) {
-            Owned response;
-            ASSERT_EQ(jllama_completions(model, request(prompt).c_str(), &response.s), JLLAMA_STATUS_OK)
-                << jllama_last_error();
-            alone.push_back(json::parse(response.str()));
-        }
-        jllama_model_free(model);
-    }
-    EXPECT_GT(max_difference(top_logprobs_of(alone[0]), top_logprobs_of(alone[1])), 1e-3)
-        << "the two prompts are answered with other probabilities";
-
-    jllama_model *model = load_tiny(path, {"-c", "128", "-np", "2"});
-    ASSERT_NE(model, nullptr) << jllama_last_error();
-    std::vector<std::string> requests;
-    for (const std::string &prompt : prompts) {
-        requests.push_back(request(prompt));
-    }
-    std::vector<Owned> together;
-    std::vector<jllama_status> status;
-    EXPECT_TRUE(run_at_once(model, requests, together, status)) << "the requests never shared a decode";
-    for (size_t p = 0; p < prompts.size(); ++p) {
-        ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p;
-        SCOPED_TRACE("prompt " + std::to_string(p));
-        expect_same_greedy_answer(alone[p], json::parse(together[p].str()));
-    }
-    jllama_model_free(model);
+    expect_two_slots_answer_as_each_alone(path, prompts, "128", 0);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -9957,35 +9393,14 @@ TEST(CApiGroveMoe, AGroveMoeModelAnswersAndRestoresItsSlot) {
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string()});
     ASSERT_NE(model, nullptr) << jllama_last_error();
-    Owned meta;
-    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
-    EXPECT_EQ(json::parse(meta.str()).at("architecture").get<std::string>(), "grovemoe") << meta.str();
+    ASSERT_NO_FATAL_FAILURE(expect_architecture(model, "grovemoe"));
+    json second, third;
+    answer_over_the_cached_prompt(model, GREEDY_16_REQUEST, {}, second, third);
 
-    const auto answer = [model]() {
-        Owned completion;
-        const std::string request = R"({"prompt":"Hello there","temperature":0,"n_predict":16})";
-        EXPECT_EQ(jllama_completions(model, request.c_str(), &completion.s), JLLAMA_STATUS_OK) << jllama_last_error();
-        return completion.s != nullptr ? json::parse(completion.str()) : json::object();
-    };
-    const auto timing = [](const json &response, const char *key) { return response.at("timings").at(key).get<int>(); };
-    const json first = answer();
-    EXPECT_FALSE(first.at("content").get<std::string>().empty());
-    const json second = answer();
-    const json third = answer();
-    EXPECT_GT(timing(second, "cache_n"), 0) << second.dump();
-    EXPECT_EQ(second.at("content"), third.at("content")); // both over the cached prompt (F272)
-
-    Owned saved;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "grovemoe.bin", &saved.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    Owned erased;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 0, nullptr, &erased.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    Owned restored;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "grovemoe.bin", &restored.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    const json after_restore = answer();
-    EXPECT_EQ(timing(after_restore, "cache_n"), timing(third, "cache_n")) << after_restore.dump();
+    json saved, restored;
+    ASSERT_NO_FATAL_FAILURE(save_erase_restore(model, "grovemoe.bin", saved, restored));
+    const json after_restore = completion_of(model, GREEDY_16_REQUEST);
+    expect_same_timings(third, after_restore, {"cache_n"});
     EXPECT_EQ(after_restore.at("content"), third.at("content"));
 
     jllama_model_free(model);
@@ -10080,21 +9495,6 @@ TEST(CApiGroveMoe, AGroupSizeThatDoesNotDivideTheExpertsIsRefusedAndTheProcessGo
 // gated delta product of three Householder updates per token, attention of one key head without positions behind
 // a lightning indexer that keeps the top_k best keys, a latent mixture of experts with a sigmoid router and a shared
 // expert, and an MTP block. No model of the CI set has the architecture.
-namespace {
-std::string nemochonk_request(const std::string &prompt, int n_predict) {
-    return json{{"prompt", prompt}, {"n_predict", n_predict}, {"temperature", 0},
-                {"n_probs", 3},     {"ignore_eos", true},     {"cache_prompt", false}}
-        .dump();
-}
-
-json nemochonk_answer(jllama_model *model, const std::string &prompt, int n_predict) {
-    Owned response;
-    EXPECT_EQ(jllama_completions(model, nemochonk_request(prompt, n_predict).c_str(), &response.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    return response.s != nullptr ? json::parse(response.str()) : json::object();
-}
-} // namespace
-
 TEST(CApiNemoChonk, ANemoChonkModelAnswersAndRestoresItsSlot) {
     // It has to load -- every tensor in the layout upstream's converter writes --, answer, answer the same over the
     // cached prompt, and the same from a slot saved, erased and restored, which holds the delta product's states,
@@ -10106,40 +9506,16 @@ TEST(CApiNemoChonk, ANemoChonkModelAnswersAndRestoresItsSlot) {
     jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string()});
     ASSERT_NE(model, nullptr) << jllama_last_error();
 
-    Owned meta;
-    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
-    EXPECT_EQ(json::parse(meta.str()).at("architecture").get<std::string>(), "nemochonk") << meta.str();
+    ASSERT_NO_FATAL_FAILURE(expect_architecture(model, "nemochonk"));
+    json second, third;
+    answer_over_the_cached_prompt(model, GREEDY_16_REQUEST, {"cache_n"}, second, third);
 
-    const auto answer = [model]() {
-        Owned completion;
-        const std::string request = R"({"prompt":"Hello there","temperature":0,"n_predict":16})";
-        EXPECT_EQ(jllama_completions(model, request.c_str(), &completion.s), JLLAMA_STATUS_OK) << jllama_last_error();
-        return completion.s != nullptr ? json::parse(completion.str()) : json::object();
-    };
-    const auto timing = [](const json &response, const char *key) { return response.at("timings").at(key).get<int>(); };
-    const json first = answer();
-    EXPECT_FALSE(first.at("content").get<std::string>().empty());
-    const json second = answer();
-    const json third = answer();
-    EXPECT_GT(timing(second, "cache_n"), 0) << second.dump();
-    EXPECT_EQ(timing(third, "cache_n"), timing(second, "cache_n")) << third.dump();
-    EXPECT_EQ(second.at("content"), third.at("content")); // both over the cached prompt (F272)
-
-    Owned saved;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "nemochonk.bin", &saved.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    const json saved_json = json::parse(saved.str());
-    EXPECT_GT(saved_json.at("n_written").get<size_t>(), 0u);
-    Owned erased;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 0, nullptr, &erased.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    Owned restored;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "nemochonk.bin", &restored.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    EXPECT_EQ(json::parse(restored.str()).at("n_read").get<size_t>(), saved_json.at("n_written").get<size_t>());
-    const json after_restore = answer();
-    EXPECT_EQ(timing(after_restore, "cache_n"), timing(third, "cache_n")) << after_restore.dump();
-    EXPECT_EQ(timing(after_restore, "prompt_n"), timing(third, "prompt_n")) << after_restore.dump();
+    json saved, restored;
+    ASSERT_NO_FATAL_FAILURE(save_erase_restore(model, "nemochonk.bin", saved, restored));
+    EXPECT_GT(saved.at("n_written").get<size_t>(), 0u);
+    expect_read_whole(saved, restored);
+    const json after_restore = completion_of(model, GREEDY_16_REQUEST);
+    expect_same_timings(third, after_restore, {"cache_n", "prompt_n"});
     EXPECT_EQ(after_restore.at("content"), third.at("content"));
 
     jllama_model_free(model);
@@ -10155,22 +9531,7 @@ TEST(CApiNemoChonk, ThePromptInOneBatchAndOneTokenAtATimeGiveTheSameAnswer) {
     // -- and the two attention paths give the same answer too.
     const std::string path = write_tiny_llama_gguf(tiny_model_spec::nemochonk("jllama-c-api-nemochonk-ubatch"));
     ASSERT_FALSE(path.empty());
-    std::vector<json> whole;
-    for (const char *fa : {"on", "off"}) {
-        SCOPED_TRACE(std::string("flash attention ") + fa);
-        std::vector<json> answers;
-        for (const std::vector<std::string> extra :
-             {std::vector<std::string>{"-fa", fa}, std::vector<std::string>{"-fa", fa, "-ub", "1"}}) {
-            jllama_model *model = load_tiny(path, extra);
-            ASSERT_NE(model, nullptr) << jllama_last_error();
-            answers.push_back(nemochonk_answer(model, "Yellow paint, how are you", 6));
-            jllama_model_free(model);
-        }
-        expect_same_greedy_answer(answers[0], answers[1]);
-        whole.push_back(answers[0]);
-    }
-    SCOPED_TRACE("flash attention on against off");
-    expect_same_greedy_answer(whole[0], whole[1]);
+    expect_whole_and_token_by_token_alike(path, probe_request("Yellow paint, how are you", 6), true);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -10182,38 +9543,17 @@ TEST(CApiNemoChonk, TwoSlotsAtOnceAnswerAsEachAlone) {
     const std::string path = write_tiny_llama_gguf(tiny_model_spec::nemochonk("jllama-c-api-nemochonk-slots"));
     ASSERT_FALSE(path.empty());
     const std::vector<std::string> prompts = {"Hello there, how are you", "Yellow paint, how are you"};
+    const std::vector<std::string> requests = probe_requests(prompts, 4);
     for (const std::vector<std::string> unified : {std::vector<std::string>{}, std::vector<std::string>{"-kvu"}}) {
         SCOPED_TRACE(unified.empty() ? "a cache per sequence" : "a unified cache");
+        std::vector<std::string> alone_args = {"-c", "128"};
+        alone_args.insert(alone_args.end(), unified.begin(), unified.end());
         std::vector<json> alone;
-        {
-            std::vector<std::string> args = {"-c", "128"};
-            args.insert(args.end(), unified.begin(), unified.end());
-            jllama_model *model = load_tiny(path, args);
-            ASSERT_NE(model, nullptr) << jllama_last_error();
-            for (const std::string &prompt : prompts) {
-                alone.push_back(nemochonk_answer(model, prompt, 4));
-            }
-            jllama_model_free(model);
-        }
-        EXPECT_GT(max_difference(top_logprobs_of(alone[0]), top_logprobs_of(alone[1])), 1e-3)
-            << "the two prompts are answered with other probabilities";
+        ASSERT_NO_FATAL_FAILURE(answer_alone(path, alone_args, requests, alone));
+        expect_answered_apart(alone[0], alone[1]);
         std::vector<std::string> args = {"-c", "256", "-np", "2"};
         args.insert(args.end(), unified.begin(), unified.end());
-        jllama_model *model = load_tiny(path, args);
-        ASSERT_NE(model, nullptr) << jllama_last_error();
-        std::vector<std::string> requests;
-        for (const std::string &prompt : prompts) {
-            requests.push_back(nemochonk_request(prompt, 4));
-        }
-        std::vector<Owned> together;
-        std::vector<jllama_status> status;
-        EXPECT_TRUE(run_at_once(model, requests, together, status)) << "the requests never shared a decode";
-        for (size_t p = 0; p < prompts.size(); ++p) {
-            ASSERT_EQ(status[p], JLLAMA_STATUS_OK) << p;
-            SCOPED_TRACE("prompt " + std::to_string(p));
-            expect_same_greedy_answer(alone[p], json::parse(together[p].str()));
-        }
-        jllama_model_free(model);
+        ASSERT_NO_FATAL_FAILURE(expect_answered_at_once_as_alone(path, args, requests, alone));
     }
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
@@ -10238,7 +9578,7 @@ TEST(CApiNemoChonk, TheIndexerKeepsTheTopKKeys) {
         if (model == nullptr) {
             return std::vector<double>();
         }
-        const json answer = nemochonk_answer(model, prompt, 1);
+        const json answer = completion_of(model, probe_request(prompt, 1));
         jllama_model_free(model);
         return top_logprobs_of(answer);
     };
@@ -10287,64 +9627,22 @@ TEST(CApiNemoChonk, ARejectedDraftLeavesTheGatedDeltaProductStateAsTheModelAlone
     // rollback: n_rs_seq was 0 and the server kept full checkpoints instead, with the same answer -- so the log is
     // what tells. The random MTP block is rejected most of the time; greedily the answer must still be the model's
     // alone, every token of it.
-    const std::string path = write_tiny_llama_gguf(tiny_model_spec::nemochonk("jllama-c-api-nemochonk-rollback", 1));
-    ASSERT_FALSE(path.empty());
-    jllama_model *alone = load_tiny(path, {});
-    ASSERT_NE(alone, nullptr) << jllama_last_error();
-    const json expected = greedy_completion(alone, 48);
-    EXPECT_EQ(drafted_tokens(alone), 0);
-    jllama_model_free(alone);
-
-    LogCapture sink;
-    ASSERT_TRUE(sink.started());
-    jllama_model *drafted = load_tiny(path, {"--spec-type", "draft-mtp", "-lv", "4"});
-    ASSERT_EQ(sink.stop(), JLLAMA_STATUS_OK); // flushes
-    ASSERT_NE(drafted, nullptr) << jllama_last_error();
-    EXPECT_NE(sink.text().find("n_rs_seq              = 3"), std::string::npos)
-        << "the target context keeps no recurrent rollback for the draft";
-    EXPECT_NE(sink.text().find("rs_replay             = true"), std::string::npos)
-        << "the target context does not replay its delta product";
-    EXPECT_FALSE(expected.at("content").get<std::string>().empty());
-    expect_same_greedy_answer(expected, greedy_completion(drafted, 48));
-    Owned metrics;
-    ASSERT_EQ(jllama_metrics(drafted, &metrics.s), JLLAMA_STATUS_OK) << jllama_last_error();
-    const json m = json::parse(metrics.str());
-    const int n_drafted = m.at("n_draft_tokens_total").get<int>();
-    const int n_accepted = m.at("n_draft_accepted_total").get<int>();
-    EXPECT_GT(n_drafted, 0);
-    EXPECT_LT(n_accepted, n_drafted) << "no draft token was rejected, so nothing was rolled back";
-    jllama_model_free(drafted);
-    std::error_code ignored;
-    std::filesystem::remove(path, ignored);
+    expect_rejected_mtp_drafts_leave_the_answer(
+        tiny_model_spec::nemochonk("jllama-c-api-nemochonk-rollback", 1),
+        {{"n_rs_seq              = 3", "the target context keeps no recurrent rollback for the draft"},
+         {"rs_replay             = true", "the target context does not replay its delta product"}});
 }
 
 TEST(CApiNemoChonk, AUbatchTooSmallForTheDraftsRollbackFailsTheLoadAndTheProcessGoesOn) {
     // With the rollback of b13518 a NemoChonk draft keeps the last n_rs_seq + 1 tokens of a sequence in one ubatch,
     // and llama/patches/0069 refuses a context whose ubatch cannot hold them (an assertion that ended the process
     // where llama.cpp splits a batch) -- as for Qwen3.5 (CApiQwen35).
-    const std::string path =
-        write_tiny_llama_gguf(tiny_model_spec::nemochonk("jllama-c-api-nemochonk-ubatch-draft", 1));
-    ASSERT_FALSE(path.empty());
-    const std::vector<std::vector<std::string>> refused = {
-        {"--spec-type", "draft-mtp", "-ub", "4"},
-        {"--spec-type", "draft-mtp", "-b", "4"},
-        {"--spec-type", "draft-mtp", "-ub", "8", "--spec-draft-n-max", "8"},
-    };
-    for (const auto &args : refused) {
-        SCOPED_TRACE(json(args).dump());
-        jllama_model *model = load_tiny(path, args);
-        EXPECT_EQ(model, nullptr);
-        jllama_model_free(model);
-        const std::string error = jllama_last_error();
-        EXPECT_NE(error.find("n_ubatch"), std::string::npos) << error;
-    }
-    jllama_model *model = load_tiny(path, {"--spec-type", "draft-mtp", "-ub", "8"});
-    ASSERT_NE(model, nullptr) << jllama_last_error();
-    EXPECT_FALSE(greedy_answer(model, 16).empty());
-    EXPECT_GT(drafted_tokens(model), 0);
-    jllama_model_free(model);
-    std::error_code ignored;
-    std::filesystem::remove(path, ignored);
+    expect_too_small_ubatch_refused(tiny_model_spec::nemochonk("jllama-c-api-nemochonk-ubatch-draft", 1),
+                                    {
+                                        {"--spec-type", "draft-mtp", "-ub", "4"},
+                                        {"--spec-type", "draft-mtp", "-b", "4"},
+                                        {"--spec-type", "draft-mtp", "-ub", "8", "--spec-draft-n-max", "8"},
+                                    });
 }
 
 TEST(CApiNemoChonk, AnMtpSidecarDrafts) {
@@ -10939,7 +10237,7 @@ TEST(CApiInkling2, Nvfp4ExpertsWithAScalePerExpertAnswerAsTheirScaledWeights) {
             return std::vector<double>();
         }
         Owned response;
-        EXPECT_EQ(jllama_completions(model, inkling2_request("Hello there, how are you today, my friend", 4).c_str(),
+        EXPECT_EQ(jllama_completions(model, probe_request("Hello there, how are you today, my friend", 4).c_str(),
                                      &response.s),
                   JLLAMA_STATUS_OK)
             << jllama_last_error();
@@ -11094,8 +10392,7 @@ TEST(CApiThreads, ALongPromptsEmbeddingLookupGivesTheSameAnswerOnOneAndOnFourThr
             prompt += ' ';
         }
     }
-    const json request = {{"prompt", prompt}, {"n_predict", 2},     {"temperature", 0},
-                          {"n_probs", 3},     {"ignore_eos", true}, {"cache_prompt", false}};
+    const std::string request = probe_request(prompt, 2);
     std::vector<json> answers;
     for (const char *threads : {"1", "4"}) {
         const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "4096", "-b",    "4096", "-ub",
@@ -11103,8 +10400,7 @@ TEST(CApiThreads, ALongPromptsEmbeddingLookupGivesTheSameAnswerOnOneAndOnFourThr
         jllama_model *model = nullptr;
         ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
         Owned response;
-        ASSERT_EQ(jllama_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
+        ASSERT_EQ(jllama_completions(model, request.c_str(), &response.s), JLLAMA_STATUS_OK) << jllama_last_error();
         const json j = json::parse(response.str());
         EXPECT_GE(j.at("timings").at("prompt_n").get<int>(), 2048) << "one batch over the threshold";
         answers.push_back(j);
@@ -24820,14 +24116,11 @@ TEST(CApiServer, ARouterHandsItsWorkersItsArgvWithoutADeviceListOfItsOwn) {
     }
     std::filesystem::permissions(worker, std::filesystem::perms::owner_all);
     ASSERT_EQ(jllama_server_set_worker_command(worker.string().c_str()), JLLAMA_STATUS_OK);
-    struct ResetWorkerCommand {
-        const std::filesystem::path &dir;
-        ~ResetWorkerCommand() {
-            jllama_server_set_worker_command("");
-            std::error_code ec;
-            std::filesystem::remove_all(dir, ec);
-        }
-    } reset_worker_command{dir};
+    const at_scope_exit reset_worker_command([&]() {
+        jllama_server_set_worker_command("");
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    });
 
     const std::string port_text = "0";
     const std::string models_dir = models.string();
@@ -24974,14 +24267,11 @@ TEST(CApiServer, AWorkerCommandIsAListOfArgumentsAndLeavesTheEnvironmentAlone) {
     const std::string worker_path = worker.string();
     const char *command[] = {worker_path.c_str(), "--note", "two words"};
     ASSERT_EQ(jllama_server_set_worker_argv(3, command), JLLAMA_STATUS_OK) << jllama_last_error();
-    struct ResetWorkerCommand {
-        const std::filesystem::path &dir;
-        ~ResetWorkerCommand() {
-            jllama_server_set_worker_argv(0, nullptr);
-            std::error_code ec;
-            std::filesystem::remove_all(dir, ec);
-        }
-    } reset_worker_command{dir};
+    const at_scope_exit reset_worker_command([&]() {
+        jllama_server_set_worker_argv(0, nullptr);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    });
     EXPECT_EQ(std::getenv("LLAMA_SERVER_WORKER_CMD"), nullptr) << "the command went into the environment";
 
     const std::string port_text = "0";
@@ -25060,14 +24350,11 @@ TEST(CApiServer, ARouterCancelsTheLoadOfAModelWhoseWorkerHasNotComeUpAndCanLoadI
     std::filesystem::permissions(worker, std::filesystem::perms::owner_all);
     ASSERT_EQ(jllama_server_set_worker_command(worker.string().c_str()), JLLAMA_STATUS_OK);
     // the worker command is the process's; a later test in this process must not spawn the script
-    struct ResetWorkerCommand {
-        const std::filesystem::path &dir;
-        ~ResetWorkerCommand() {
-            jllama_server_set_worker_command("");
-            std::error_code ec;
-            std::filesystem::remove_all(dir, ec);
-        }
-    } reset_worker_command{dir};
+    const at_scope_exit reset_worker_command([&]() {
+        jllama_server_set_worker_command("");
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    });
 
     // the pids the workers wrote, waiting until there are `count`
     const auto worker_pids = [&](size_t count) {
@@ -26042,7 +25329,7 @@ const char *const ONE_TOOL =
 // llama.cpp feeds that prompt to the grammar first: an end token inside an unfinished grammar is
 // GGML_ABORT("fatal error") in llama_grammar_accept_impl, the whole process. No real model has an
 // end token that the text of its own template tokenizes to, so this is the fixture's trap.
-class CApiStructured : public ::testing::Test {
+class CApiStructured : public SharedModel<CApiStructured> {
   protected:
     static void SetUpTestSuite() {
         tiny_model_spec spec;
@@ -26054,17 +25341,7 @@ class CApiStructured : public ::testing::Test {
         model_ = load_tiny(path_, {});
         ASSERT_NE(model_, nullptr) << jllama_last_error();
     }
-    static void TearDownTestSuite() {
-        jllama_model_free(model_);
-        model_ = nullptr;
-        std::error_code ignored;
-        std::filesystem::remove(path_, ignored);
-    }
-    static std::string path_;
-    static jllama_model *model_;
 };
-std::string CApiStructured::path_;
-jllama_model *CApiStructured::model_ = nullptr;
 
 TEST_F(CApiStructured, AResponseFormatConstrainsTheAnswerInBothSpellingsOfTheSchema) {
     // unconstrained, the random model does not happen to write one of the two strings
@@ -30994,16 +30271,12 @@ static void router_downloads_a_model_with_a_worker_over_the_c_api() {
 #endif
     const char *worker[] = {JLLAMA_SERVER_MAIN};
     ASSERT_EQ(jllama_server_set_worker_argv(1, worker), JLLAMA_STATUS_OK) << jllama_last_error();
-    struct ResetWorker {
-        const std::filesystem::path &cache;
-        const std::string &tiny;
-        ~ResetWorker() {
-            jllama_server_set_worker_argv(0, nullptr);
-            std::error_code ec;
-            std::filesystem::remove_all(cache, ec);
-            std::filesystem::remove(tiny, ec);
-        }
-    } reset_worker{cache, tiny};
+    const at_scope_exit reset_worker([&]() {
+        jllama_server_set_worker_argv(0, nullptr);
+        std::error_code ec;
+        std::filesystem::remove_all(cache, ec);
+        std::filesystem::remove(tiny, ec);
+    });
 
     const char *argv[] = {"llama-server", "--host", "127.0.0.1", "--port", "0", "-c", "64", "-ngl", "0", "--no-warmup"};
     jllama_server *server = nullptr;
@@ -31129,16 +30402,12 @@ static void a_router_relays_the_download_of_an_instance() {
 #endif
     const char *worker[] = {JLLAMA_SERVER_MAIN};
     ASSERT_EQ(jllama_server_set_worker_argv(1, worker), JLLAMA_STATUS_OK) << jllama_last_error();
-    struct ResetWorker {
-        const std::filesystem::path &cache;
-        const std::string &tiny;
-        ~ResetWorker() {
-            jllama_server_set_worker_argv(0, nullptr);
-            std::error_code ec;
-            std::filesystem::remove_all(cache, ec);
-            std::filesystem::remove(tiny, ec);
-        }
-    } reset_worker{cache, tiny};
+    const at_scope_exit reset_worker([&]() {
+        jllama_server_set_worker_argv(0, nullptr);
+        std::error_code ec;
+        std::filesystem::remove_all(cache, ec);
+        std::filesystem::remove(tiny, ec);
+    });
 
     const std::string preset_path = preset.string();
     const char *argv[] = {"llama-server",      "--host", "127.0.0.1", "--port", "0", "--models-preset",
@@ -31250,16 +30519,12 @@ TEST(CApiServer, ARouterUnloadThatWaitsAnswersOnceTheWorkerEnded) {
     }
     const char *worker[] = {JLLAMA_SERVER_MAIN};
     ASSERT_EQ(jllama_server_set_worker_argv(1, worker), JLLAMA_STATUS_OK) << jllama_last_error();
-    struct ResetWorker {
-        const std::filesystem::path &dir;
-        const std::string &tiny;
-        ~ResetWorker() {
-            jllama_server_set_worker_argv(0, nullptr);
-            std::error_code ec;
-            std::filesystem::remove_all(dir, ec);
-            std::filesystem::remove(tiny, ec);
-        }
-    } reset_worker{dir, tiny};
+    const at_scope_exit reset_worker([&]() {
+        jllama_server_set_worker_argv(0, nullptr);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::remove(tiny, ec);
+    });
     const std::string preset_path = preset.string();
     const char *argv[] = {"llama-server",      "--host", "127.0.0.1", "--port", "0", "--models-preset",
                           preset_path.c_str(), "-c",     "64",        "-ngl",   "0", "--no-warmup",

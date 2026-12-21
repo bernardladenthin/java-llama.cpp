@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Helpers the tests of the C API share: the string holder, a scope guard, the log capture, the argv of a load,
-// whole files, environment variables and a polling wait. Nothing here depends on a JSON library, so a file whose `json`
-// is the server's (test_engine_tuning.cpp) includes it as well as one whose `json` is nlohmann's.
+// Helpers the tests of the C API share: the string holder, a scope guard, a shared-model suite, the log capture, the
+// argv of a load, whole files, environment variables and a polling wait. Nothing here depends on a JSON library, so a
+// file whose `json` is the server's (test_engine_tuning.cpp) includes it as well as one whose `json` is nlohmann's.
 
 #pragma once
 
@@ -60,6 +60,26 @@ class at_scope_exit {
 
   private:
     std::function<void()> cleanup_;
+};
+
+// The base of a suite whose tests share one model: the suite's SetUpTestSuite writes the model to path_ (and any
+// further file it adds to files_) and loads it into model_; TearDownTestSuite frees the model and then removes
+// path_ and files_, directories with what they hold. Suite is the suite itself, so every suite has statics of its own.
+template <class Suite> class SharedModel : public ::testing::Test {
+  protected:
+    static void TearDownTestSuite() {
+        jllama_model_free(model_);
+        model_ = nullptr;
+        std::error_code ignored;
+        std::filesystem::remove(path_, ignored);
+        for (const std::string &file : files_) {
+            std::filesystem::remove_all(file, ignored);
+        }
+        files_.clear();
+    }
+    static inline std::string path_;
+    static inline jllama_model *model_ = nullptr;
+    static inline std::vector<std::string> files_;
 };
 
 // Every line the library logs while it lives (the log callback is process-wide), as one text.

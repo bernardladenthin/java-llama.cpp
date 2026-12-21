@@ -74,25 +74,19 @@ std::string write_tiny_lora_gguf(const std::string &name = "adapter", unsigned s
 // reused from the cache when it is sent again.
 const char *PROMPT = "The quick brown fox jumps over the lazy dog while the cache keeps every token";
 
-class LoraCache : public ::testing::Test {
+class LoraCache : public SharedModel<LoraCache> {
   protected:
     static void SetUpTestSuite() {
-        model_path_ = write_tiny_llama_gguf("jllama-lora-cache-model");
+        path_ = write_tiny_llama_gguf("jllama-lora-cache-model");
         adapter_path_ = write_tiny_lora_gguf();
-        ASSERT_FALSE(model_path_.empty());
+        files_ = {adapter_path_};
+        ASSERT_FALSE(path_.empty());
         ASSERT_FALSE(adapter_path_.empty());
         // --cache-ram 0: no host-memory prompt cache, so the slot's own KV cache is the only one.
-        const std::vector<std::string> args = {"jllama", "-m",          model_path_, "--lora",     adapter_path_, "-c",
-                                               "128",    "-np",         "1",         "-ngl",       "0",           "-t",
-                                               "2",      "--cache-ram", "0",         "--no-warmup"};
+        const std::vector<std::string> args = {"jllama", "-m",          path_, "--lora",     adapter_path_, "-c",
+                                               "128",    "-np",         "1",   "-ngl",       "0",           "-t",
+                                               "2",      "--cache-ram", "0",   "--no-warmup"};
         ASSERT_EQ(load_args(args, &model_), JLLAMA_STATUS_OK) << jllama_last_error();
-    }
-    static void TearDownTestSuite() {
-        jllama_model_free(model_);
-        model_ = nullptr;
-        std::error_code ignored;
-        std::filesystem::remove(model_path_, ignored);
-        std::filesystem::remove(adapter_path_, ignored);
     }
     void SetUp() override {
         ASSERT_NE(model_, nullptr);
@@ -131,13 +125,8 @@ class LoraCache : public ::testing::Test {
         return complete().at("content").get<std::string>();
     }
 
-    static std::string model_path_;
-    static std::string adapter_path_;
-    static jllama_model *model_;
+    static inline std::string adapter_path_;
 };
-std::string LoraCache::model_path_;
-std::string LoraCache::adapter_path_;
-jllama_model *LoraCache::model_ = nullptr;
 
 } // namespace
 
@@ -216,28 +205,21 @@ namespace {
 
 // Two slots and a slot-save directory: a state restored from a slot file is labelled with the LoRA
 // config it was saved with (patches/0021), into a slot that has never run a task as into any other.
-class LoraCacheFreshSlot : public ::testing::Test {
+class LoraCacheFreshSlot : public SharedModel<LoraCacheFreshSlot> {
   protected:
     static void SetUpTestSuite() {
-        model_path_ = write_tiny_llama_gguf("jllama-lora-cache-fresh-model");
+        path_ = write_tiny_llama_gguf("jllama-lora-cache-fresh-model");
         adapter_path_ = write_tiny_lora_gguf();
         save_dir_ = (jllama_test::unique_temp_path("jllama-lora-cache-slots")).string();
-        ASSERT_FALSE(model_path_.empty());
+        files_ = {adapter_path_, save_dir_};
+        ASSERT_FALSE(path_.empty());
         ASSERT_FALSE(adapter_path_.empty());
         ASSERT_TRUE(std::filesystem::create_directories(save_dir_));
         const std::vector<std::string> args = {
-            "jllama",  "-m",         model_path_, "--lora", adapter_path_, "-c",          "256", "-np",
-            "2",       "-ngl",       "0",         "-t",     "2",           "--cache-ram", "0",   "--slot-save-path",
+            "jllama",  "-m",         path_, "--lora", adapter_path_, "-c",          "256", "-np",
+            "2",       "-ngl",       "0",   "-t",     "2",           "--cache-ram", "0",   "--slot-save-path",
             save_dir_, "--no-warmup"};
         ASSERT_EQ(load_args(args, &model_), JLLAMA_STATUS_OK) << jllama_last_error();
-    }
-    static void TearDownTestSuite() {
-        jllama_model_free(model_);
-        model_ = nullptr;
-        std::error_code ignored;
-        std::filesystem::remove(model_path_, ignored);
-        std::filesystem::remove(adapter_path_, ignored);
-        std::filesystem::remove_all(save_dir_, ignored);
     }
 
     static json complete_on(int slot) {
@@ -271,15 +253,9 @@ class LoraCacheFreshSlot : public ::testing::Test {
             << jllama_last_error();
     }
 
-    static std::string model_path_;
-    static std::string adapter_path_;
-    static std::string save_dir_;
-    static jllama_model *model_;
+    static inline std::string adapter_path_;
+    static inline std::string save_dir_;
 };
-std::string LoraCacheFreshSlot::model_path_;
-std::string LoraCacheFreshSlot::adapter_path_;
-std::string LoraCacheFreshSlot::save_dir_;
-jllama_model *LoraCacheFreshSlot::model_ = nullptr;
 
 } // namespace
 
@@ -1040,24 +1016,18 @@ namespace {
 // since upstream #32434 (b12498): a state computed under other adapters is not loaded into a slot,
 // and one computed under the task's adapters is, after a change and back. Before it the cache
 // stored states without their adapters (and the change back threw the matching state away).
-class LoraCacheHostMemory : public ::testing::Test {
+class LoraCacheHostMemory : public SharedModel<LoraCacheHostMemory> {
   protected:
     static void SetUpTestSuite() {
-        model_path_ = write_tiny_llama_gguf("jllama-lora-cache-ram-model");
+        path_ = write_tiny_llama_gguf("jllama-lora-cache-ram-model");
         adapter_path_ = write_tiny_lora_gguf();
-        ASSERT_FALSE(model_path_.empty());
+        files_ = {adapter_path_};
+        ASSERT_FALSE(path_.empty());
         ASSERT_FALSE(adapter_path_.empty());
-        const std::vector<std::string> args = {"jllama", "-m",          model_path_, "--lora",     adapter_path_, "-c",
-                                               "128",    "-np",         "1",         "-ngl",       "0",           "-t",
-                                               "2",      "--cache-ram", "64",        "--no-warmup"};
+        const std::vector<std::string> args = {"jllama", "-m",          path_, "--lora",     adapter_path_, "-c",
+                                               "128",    "-np",         "1",   "-ngl",       "0",           "-t",
+                                               "2",      "--cache-ram", "64",  "--no-warmup"};
         ASSERT_EQ(load_args(args, &model_), JLLAMA_STATUS_OK) << jllama_last_error();
-    }
-    static void TearDownTestSuite() {
-        jllama_model_free(model_);
-        model_ = nullptr;
-        std::error_code ignored;
-        std::filesystem::remove(model_path_, ignored);
-        std::filesystem::remove(adapter_path_, ignored);
     }
     static json complete() {
         const json request = {{"prompt", PROMPT}, {"n_predict", 8},       {"temperature", 0},
@@ -1074,13 +1044,8 @@ class LoraCacheHostMemory : public ::testing::Test {
             << jllama_last_error();
     }
 
-    static std::string model_path_;
-    static std::string adapter_path_;
-    static jllama_model *model_;
+    static inline std::string adapter_path_;
 };
-std::string LoraCacheHostMemory::model_path_;
-std::string LoraCacheHostMemory::adapter_path_;
-jllama_model *LoraCacheHostMemory::model_ = nullptr;
 
 int timing(const json &response, const char *key) { return response.at("timings").at(key).get<int>(); }
 
