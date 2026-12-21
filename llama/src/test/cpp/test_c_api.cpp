@@ -13073,6 +13073,122 @@ TEST(CApiSystemOne, ADecisionModelAnswersEveryQuestionType) {
     std::filesystem::remove(path, ignored);
 }
 
+// A request of two questions for Nemotron 3.5 Decision: a choice of three options and a yes/no question.
+std::string nemotron_request(const std::string &state, const std::string &extra = "") {
+    json request = {{"state", state},
+                    {"questions",
+                     {{"route",
+                       {{"type", "choice"},
+                        {"instructions", "Which team should handle this?"},
+                        {"criteria", {{"billing", "payments"}, {"shipping", "parcels"}, {"technical", "software"}}}}},
+                      {"angry", {{"type", "noul"}, {"instructions", "Is the customer angry?"}}}}}};
+    if (!extra.empty()) {
+        request.update(json::parse(extra));
+    }
+    return request.dump();
+}
+
+TEST(CApiSystemOne, ANemotronDecisionAnswersAtItsMaskToken) {
+    // Coverage. Nemotron 3.5 Decision (b13205, #33620; tiny_model_spec::nemotron_decision): a bidirectional read of a
+    // prompt the "systemone" template renders from the request, the answer read at the trailing mask token over the
+    // logits of the label tokens of the GGUF, as many options as labels at most. Asserted is the contract: a
+    // distribution per question that sums to one, the choice its most probable option, the same answer twice, and the
+    // refusals of the type -- more options than labels, a field a text decision does not take; an empty "assets" object
+    // is taken.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::nemotron_decision("jllama-c-api-nemotron"));
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"-c", "1024", "-ub", "1024", "-b", "1024"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+
+    const std::string request = nemotron_request("The parcel arrived damaged and nobody answers my mails.");
+    Owned response;
+    ASSERT_EQ(jllama_systemone(model, request.c_str(), &response.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    const json answers = json::parse(response.str()).at("answers");
+    const json &route = answers.at("route");
+    ASSERT_EQ(route.at("probabilities").size(), 3u) << response.str();
+    EXPECT_NEAR(sum_of(route.at("probabilities")), 1.0, 1e-4);
+    const std::string choice = route.at("choice").get<std::string>();
+    for (const auto &option : route.at("probabilities").items()) {
+        EXPECT_LE(option.value().get<double>(), route.at("probabilities").at(choice).get<double>()) << option.key();
+    }
+    EXPECT_GE(answers.at("angry").at("noul").get<double>(), 0.0);
+    EXPECT_LE(answers.at("angry").at("noul").get<double>(), 1.0);
+    Owned again;
+    ASSERT_EQ(jllama_systemone(model, request.c_str(), &again.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(json::parse(again.str()).at("answers"), answers);
+    // another state, other probabilities: the state is read
+    Owned other;
+    ASSERT_EQ(jllama_systemone(model, nemotron_request("Everything is fine, thank you.").c_str(), &other.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    EXPECT_NE(json::parse(other.str()).at("answers").at("route").at("probabilities"), route.at("probabilities"));
+
+    Owned refused;
+    const json five_options = {{"state", "x"},
+                               {"questions",
+                                {{"q",
+                                  {{"type", "choice"},
+                                   {"instructions", "Pick one"},
+                                   {"criteria", {{"a", "1"}, {"b", "2"}, {"c", "3"}, {"d", "4"}, {"e", "5"}}}}}}}};
+    EXPECT_EQ(jllama_systemone(model, five_options.dump().c_str(), &refused.s), JLLAMA_STATUS_INVALID_REQUEST);
+    EXPECT_EQ(jllama_systemone(model, nemotron_request("x", R"({"images": []})").c_str(), &refused.s),
+              JLLAMA_STATUS_INVALID_REQUEST);
+    EXPECT_NE(std::string(jllama_last_error()).find("unsupported field for text decisions"), std::string::npos)
+        << jllama_last_error();
+    Owned with_assets;
+    EXPECT_EQ(jllama_systemone(model, nemotron_request("x", R"({"assets": {}})").c_str(), &with_assets.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiSystemOne, ANemotronDecisionReadsTheSpellingOfItsControlTokensInTheRequestAsText) {
+    // The prompt of a Nemotron decision must hold the mask token once, at its end, and the state-end token
+    // (<arch>.decision.state_end_token_id) once, between the state part and the question part. A request whose state
+    // spells "<mask>" or "<sep>" must not add one: upstream tokenizes a control token in the user's text as the
+    // plain text of its spelling (fill_task_nemotron); without that the request failed ("requires a single trailing
+    // mask token"). And a state-end token that is the mask token fails the load.
+    tiny_model_spec spec = tiny_model_spec::nemotron_decision("jllama-c-api-nemotron-sep");
+    spec.special = {"<mask>", "<sep>"};
+    spec.decision_state_end = "<sep>";
+    spec.systemone_template =
+        "{{ decision_content }}{% if decision_part == 'full' or decision_part == 'question' %}<mask>{% endif %}";
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"-c", "1024", "-ub", "1024", "-b", "1024"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    Owned plain;
+    ASSERT_EQ(jllama_systemone(model, nemotron_request("a quiet day").c_str(), &plain.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    for (const char *state : {"please <mask> this", "one <sep> two", "<sep><mask>"}) {
+        SCOPED_TRACE(state);
+        Owned answered;
+        EXPECT_EQ(jllama_systemone(model, nemotron_request(state).c_str(), &answered.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+    }
+    jllama_model_free(model);
+
+    tiny_model_spec at_mask = spec;
+    at_mask.prefix = "jllama-c-api-nemotron-sep-mask";
+    at_mask.decision_state_end = "<mask>";
+    const std::string bad = write_tiny_llama_gguf(at_mask);
+    ASSERT_FALSE(bad.empty());
+    LogCapture log;
+    EXPECT_EQ(load_tiny(bad, {"-c", "1024"}), nullptr);
+    log.stop();
+    // the reason is a line of the server's log; the load's error names no reason (TODO.md, "A decision model the
+    // server refuses at load")
+    EXPECT_NE(log.text().find("invalid decision state-end token"), std::string::npos) << log.text();
+    jllama_model *after = load_tiny(path, {"-c", "1024", "-ub", "1024", "-b", "1024"});
+    EXPECT_NE(after, nullptr) << jllama_last_error();
+    jllama_model_free(after);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(bad, ignored);
+}
+
 TEST(CApiSystemOne, AnLfm2D1OmniDecisionTakesAnImage) {
     // The decision type lfm2-d1-omni reads the score of each option at the mask token before it, and its
     // prompt starts with the media: server-decision.cpp tokenizes the media markers alone
@@ -22921,13 +23037,14 @@ TEST(CApiMoe, MoeCacheFitLeavesAHostWithoutADeviceAsItIs) {
     ASSERT_FALSE(path.empty());
     jllama_model *plain = load_tiny(path, {});
     ASSERT_NE(plain, nullptr) << jllama_last_error();
-    const std::string expected = greedy_answer(plain, 16);
+    const json expected = greedy_completion(plain, 16);
     jllama_model_free(plain);
 
     LogCapture log;
     jllama_model *fitted = load_tiny(path, {"--moe-cache-fit"});
     ASSERT_NE(fitted, nullptr) << jllama_last_error();
-    EXPECT_EQ(greedy_answer(fitted, 16), expected);
+    // on a GPU host the fit may pick other batch sizes, whose rounding can flip a greedy near tie
+    expect_same_greedy_answer(expected, greedy_completion(fitted, 16));
     jllama_model_free(fitted);
     log.stop();
     bool has_gpu = false;

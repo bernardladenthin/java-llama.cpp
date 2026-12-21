@@ -4035,9 +4035,11 @@ outlive the router in the JVM that embeds it:
 - POST /service/stop answers and stops the router from a thread 200 ms later. A host that stopped the server
   itself in that time and started another one had the new one stopped.
 
-Both threads belong to the service now: the lease threads are kept in server_service_leases and the stop thread
-waits on a condition variable; server_service::shutdown() (and the destructor) cancels the pending stop and joins
-every thread before the router returns. Two test seams: server_service_set_lease_end_hook_for_testing (a
+Both threads belong to the service now: the lease threads are kept in server_service_leases (one that finished is
+joined when the next one starts, so a long-running service does not keep them) and the stop thread waits on a
+condition variable; server_service::shutdown() cancels the pending stop and joins every thread before the router
+returns, and the destructor does the same after it stopped the listener, should an exception have skipped
+shutdown(). Two test seams: server_service_set_lease_end_hook_for_testing (a
 function the lease thread calls first) and server_service_set_stop_delay_for_testing (the 200 ms).
 
 Guards: CApiServer.ALeaseThatEndsWhileTheRouterStopsDoesNotOutliveIt (POSIX, jllama_server_main as the worker:

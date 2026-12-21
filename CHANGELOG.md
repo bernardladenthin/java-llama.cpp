@@ -10,6 +10,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **A generated Nemotron 3.5 Decision for the C++ tests** (`tiny_model_spec::nemotron_decision()`, b13205): the
+  decoder without causal attention, read at its mask token over the label tokens of the GGUF; a distribution per
+  question, the same answer twice, the type's refusals, and a request that spells the mask or the state-end token in
+  its state answered (upstream tokenizes those spellings as text; red with that reverted).
 - **A generated Llama 4 for the C++ tests** (`tiny_model_spec::llama4()`, `CApiLlama4`): dense and mixture-of-experts
   layers in turn with a shared expert, the real models' layout (the last of four layers without RoPE) or
   `sliding_window` 0 and a `rope_pattern` (llama.cpp b13219): a file without a window answers as the one whose pattern
@@ -1914,7 +1918,8 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `--service-sock` let two detached threads outlive it: the one that unloads a model when its last log lease ends
   used the freed models manager when the lease ended with a stop of the router, and the delayed stop of
   `POST /service/stop` stopped the next router a host started within 200 ms; the service joins and cancels them
-  when it shuts down (`patches/0114`). Each red without its patch.
+  when it shuts down (`patches/0114`; a finished lease thread is joined when the next one starts, and the service's
+  destructor stops its listener first should an exception skip the shutdown). Each red without its patch.
 
 - **A router `NativeServer` with the service socket keeps its shutdown safe** (b13177, `patches/0006`): the
   router's shutdown handler stops the service socket, which upstream declares after the object that clears the

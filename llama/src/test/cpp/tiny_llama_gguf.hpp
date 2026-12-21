@@ -235,6 +235,12 @@ struct tiny_model_spec {
     // a token of `special` declared the vocabulary's mask token (tokenizer.ggml.mask_token_id), which
     // the decision type lfm2-d1-omni reads its answers at
     std::string mask_token = {};
+    // <arch>.decision.labels: the tokens a decision is read at, one per option (h2o-lightning,
+    // nvidia-nemotron-decision); each must be a single token of the vocabulary
+    std::vector<std::string> decision_labels = {};
+    // a token of `special` the vocabulary's ids name as <arch>.decision.state_end_token_id (nvidia-nemotron-decision:
+    // the token between the state part and the question part of the prompt)
+    std::string decision_state_end = {};
     // KV cache scales: one F32 scalar per layer and side (blk.N.attn_k.k_scale, attn_v.v_scale), which
     // an 8-bit float cache (--cache-type-k/-v f8_e4m3) divides K and V by before it stores them and
     // multiplies back in the attention, so the stored values fit the format's range. No other cache
@@ -657,6 +663,21 @@ struct tiny_model_spec {
         return spec;
     }
 
+    // Nemotron 3.5 Decision (decision type "nvidia-nemotron-decision", b13205, #33620): the decoder without causal
+    // attention, read at its mask token "<mask>" (a control token) over the logits of the label tokens A to D, after a
+    // prompt the "systemone" template renders from the request as a JSON-like text (decision_content), the mask after
+    // the question part (or the whole prompt, decision_part "full").
+    static tiny_model_spec nemotron_decision(const std::string &prefix = "jllama-nemotron-decision") {
+        tiny_model_spec spec = decision(prefix);
+        spec.decision_type = "nvidia-nemotron-decision";
+        spec.causal = false;
+        spec.special = {"<mask>"};
+        spec.mask_token = "<mask>";
+        spec.decision_labels = {"A", "B", "C", "D"};
+        spec.systemone_template = "{{ decision_content }}{% if decision_part != 'state' %}<mask>{% endif %}";
+        return spec;
+    }
+
     // A model whose every weight row is `width` long (width must be a multiple of the head count).
     static tiny_model_spec wide(int width, const std::string &prefix = "jllama-wide") {
         tiny_model_spec spec;
@@ -967,6 +988,13 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
                              : "Question: {{ instructions | tojson }}\nState: {{ state | tojson }}\n"
                                "Options: {{ options | tojson }}\nAnswer: ");
     }
+    if (!spec.decision_labels.empty()) {
+        std::vector<const char *> labels;
+        for (const std::string &label : spec.decision_labels) {
+            labels.push_back(label.c_str());
+        }
+        gguf_set_arr_str(g, (a + ".decision.labels").c_str(), labels.data(), labels.size());
+    }
     if (!spec.causal) {
         gguf_set_val_bool(g, (a + ".attention.causal").c_str(), false);
     }
@@ -1066,6 +1094,13 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         const auto mask = std::find(tokens.begin(), tokens.end(), spec.mask_token);
         if (mask != tokens.end()) {
             gguf_set_val_u32(g, "tokenizer.ggml.mask_token_id", static_cast<uint32_t>(mask - tokens.begin()));
+        }
+    }
+    if (!spec.decision_state_end.empty()) {
+        const auto end = std::find(tokens.begin(), tokens.end(), spec.decision_state_end);
+        if (end != tokens.end()) {
+            gguf_set_val_u32(g, (spec.arch + ".decision.state_end_token_id").c_str(),
+                             static_cast<uint32_t>(end - tokens.begin()));
         }
     }
     token_types.resize(n_vocab, 3);

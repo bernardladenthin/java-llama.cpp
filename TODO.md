@@ -310,15 +310,19 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 - **From the b13197-b13549 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
   left to decide:
-  - **Nemotron 3.5 Decision** (b13205, #33620): the decision type `nvidia-nemotron-decision` reads the option logits
-    at the mask token of a bidirectional pass over a template upstream renders itself (`fill_task_nemotron`),
-    labels from the GGUF, an optional state-end token, at most 512 questions and no media. No generator writes
-    such a model; a test would extend the decision generator (`tiny_model_spec::decision()`) with the type, a mask
-    token, labels and non-causal attention, and check a distribution per question and the request refusals.
+  - **Nemotron 3.5 Decision** (b13205, #33620; `tiny_model_spec::nemotron_decision()` since 2026-12-21): not reached
+    are more than 512 questions (refused by upstream), a request without a state-end token next to a model that has
+    one, and the "full" template part's answers against the state/question split.
   - **Llama 4** (b13219, #33758; `tiny_model_spec::llama4()` since 2026-12-21): the generator writes its dense and
     expert layers in turn, the shared expert, and the real models' layout or `sliding_window` 0 / a `rope_pattern`.
     Not reached: the chunked attention and the temperature tuning act from position 8192 on, past any generated
     context, and the MobileLLM variant without experts is refused by llama.cpp at load.
+  - **A decision model the server refuses at load names no reason** (found 2026-12-21 with the generated Nemotron
+    Decision): `server_context::load_model` logs "failed to init decision model: <reason>" with `SRV_ERR`, a line of
+    `common_log`, and the engine's load keeps only llama.cpp's own log lines (`load_error_scope`), so the error is
+    "could not load model from given file path" alone (a state-end token that is the mask token, labels that are no
+    single tokens, a decision type llama.cpp does not know). The same holds for every other `SRV_ERR` refusal of
+    `load_model`. A fix would keep the first `SRV_ERR` line of the loading thread as well.
   - **A joint decision's span cap** (b13231, #34514): a decision head reads at most 1024 spans
     (`llama_n_spans_max`), and a clef / clef-omni request with more questions and options is refused. No generator
     writes clef; with one, 342 yes/no questions must be refused and the model answer afterwards.
