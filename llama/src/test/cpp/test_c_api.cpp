@@ -16,6 +16,7 @@
 #include "jllama_java_enum_values.h"
 #include "rpc_support.hpp"
 #include "k2_horizon_template.hpp"
+#include "upstream_templates.hpp"
 #include "tiny_llama_gguf.hpp"
 #include "ngram-cache.h"
 #include "tts_params.hpp"
@@ -2076,6 +2077,44 @@ TEST_F(CApi, ARawCompletionWithMessagesTakesLogprobsAsTheChatPathDoesAndRefusesT
     EXPECT_EQ(jllama_completions(model_, quiet.dump().c_str(), &response.s), JLLAMA_STATUS_OK) << jllama_last_error();
 }
 
+namespace {
+
+// Loads the tiny model at `path` with `tmpl` as its chat template, or returns null (the failed load an EXPECT).
+jllama_model *load_with_chat_template(const std::string &path, const std::string &tmpl, const char *n_ctx = "128") {
+    const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          n_ctx, "--chat-template",
+                                           tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
+    jllama_model *model = nullptr;
+    EXPECT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
+    return model;
+}
+
+// The request most template tests render: one user message "x".
+constexpr const char *ONE_USER_MESSAGE_X = R"({"messages":[{"role":"user","content":"x"}]})";
+
+// What `tmpl` renders for `request` on the tiny model written under `prefix`, which is freed and removed again;
+// empty when a step fails (each failure an EXPECT of its own).
+std::string rendered_by_template(const std::string &prefix, const std::string &tmpl,
+                                 const std::string &request = ONE_USER_MESSAGE_X) {
+    const std::string path = write_tiny_llama_gguf(prefix);
+    EXPECT_FALSE(path.empty());
+    if (path.empty()) {
+        return std::string();
+    }
+    std::string text;
+    jllama_model *model = load_with_chat_template(path, tmpl);
+    if (model != nullptr) {
+        Owned rendered;
+        EXPECT_EQ(jllama_apply_template(model, request.c_str(), &rendered.s), JLLAMA_STATUS_OK) << jllama_last_error();
+        text = rendered.str();
+        jllama_model_free(model);
+    }
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    return text;
+}
+
+} // namespace
+
 TEST(CApiTemplate, AToolCallWhoseArgumentsWereCutOffIsTheCallersFaultAndTheHistoryWithoutItIsRendered) {
     // b12663 (#32738) makes the WebUI drop a tool call that Stop cut off mid-stream, with the tool result
     // that answers it, from the next request: for a template that reads a call's arguments as an object,
@@ -2095,10 +2134,8 @@ TEST(CApiTemplate, AToolCallWhoseArgumentsWereCutOffIsTheCallersFaultAndTheHisto
                              "{%- endfor -%}"
                              "{%- if tools -%}[{{ tools[0].function.name }}]{%- endif -%}"
                              "{%- if add_generation_prompt -%}<assistant>{%- endif -%}";
-    const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
-                                           tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    jllama_model *model = nullptr;
-    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
+    jllama_model *model = load_with_chat_template(path, tmpl);
+    ASSERT_NE(model, nullptr) << jllama_last_error();
 
     const auto history = [](const char *arguments, bool with_call) {
         json messages = json::array({json{{"role", "user"}, {"content", "Hi"}}});
@@ -2175,10 +2212,8 @@ TEST(CApiTemplate, AChatTemplateMayChainComparisonsAndUnpackArguments) {
                              "[{{ 'few' if 0 < messages|length < 3 else 'many' }}]"
                              "{%- if add_generation_prompt -%}{{ tag('assistant', **{'text': '', 'close': false}) }}"
                              "{%- endif -%}";
-    const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
-                                           tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    jllama_model *model = nullptr;
-    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
+    jllama_model *model = load_with_chat_template(path, tmpl);
+    ASSERT_NE(model, nullptr) << jllama_last_error();
 
     Owned one;
     EXPECT_EQ(jllama_apply_template(model, R"({"messages":[{"role":"user","content":"Hi"}]})", &one.s),
@@ -2204,8 +2239,6 @@ TEST(CApiTemplate, AChatTemplateMayRenderJsonWithSortedKeys) {
     // Jinja since b12440 (upstream #32366): tojson(sort_keys=true) orders the keys of every object, at
     // every level, as Python's json.dumps does; before, it threw "not implemented", which a template
     // rendering the tools that way turned into a failed load. Without the flag the order is the input's.
-    const std::string path = write_tiny_llama_gguf("jllama-c-api-sortkeys");
-    ASSERT_FALSE(path.empty());
     const std::string tmpl = "{%- for message in messages -%}"
                              "<{{ message.role }}>{{ message.content }}</{{ message.role }}>"
                              "{%- endfor -%}"
@@ -2213,20 +2246,11 @@ TEST(CApiTemplate, AChatTemplateMayRenderJsonWithSortedKeys) {
                              "[{{ tools[0] | tojson(sort_keys=true) }}|{{ tools[0] | tojson }}]"
                              "{%- endif -%}"
                              "{%- if add_generation_prompt -%}<assistant>{%- endif -%}";
-    const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
-                                           tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    jllama_model *model = nullptr;
-    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
-
-    Owned rendered;
-    EXPECT_EQ(jllama_apply_template(model,
-                                    R"({"messages":[{"role":"user","content":"Hi"}],)"
-                                    R"("tools":[{"type":"function","function":{"name":"f","description":"d",)"
-                                    R"("parameters":{"type":"object","properties":{}}}}]})",
-                                    &rendered.s),
-              JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    const std::string text = rendered.str();
+    const std::string text =
+        rendered_by_template("jllama-c-api-sortkeys", tmpl,
+                             R"({"messages":[{"role":"user","content":"Hi"}],)"
+                             R"("tools":[{"type":"function","function":{"name":"f","description":"d",)"
+                             R"("parameters":{"type":"object","properties":{}}}}]})");
     const size_t open = text.find('[');
     const size_t bar = text.find('|', open);
     ASSERT_NE(open, std::string::npos) << text;
@@ -2241,10 +2265,6 @@ TEST(CApiTemplate, AChatTemplateMayRenderJsonWithSortedKeys) {
     // the same object without the flag keeps "type" first, so the flag is what sorted it
     EXPECT_LT(unsorted.find("\"type\""), unsorted.find("\"function\"")) << unsorted;
     EXPECT_NE(sorted, unsorted);
-
-    jllama_model_free(model);
-    std::error_code ignored;
-    std::filesystem::remove(path, ignored);
 }
 
 TEST(CApiTemplate, AnIntegerOutsideItsRangeSaturatesInAChatTemplate) {
@@ -2252,50 +2272,26 @@ TEST(CApiTemplate, AnIntegerOutsideItsRangeSaturatesInAChatTemplate) {
     // product, sum or remainder computed through a double, saturate at the int64 limits and make NaN
     // zero. Before, the plain cast was undefined behaviour outside the range (on x86-64 it gave
     // INT64_MIN for both directions).
-    const std::string path = write_tiny_llama_gguf("jllama-c-api-jinja-int");
-    ASSERT_FALSE(path.empty());
     const std::string tmpl =
         "{%- for message in messages -%}{{ message.content }}{%- endfor -%}"
         "[{{ 100000000000000000000000.0 | int }}|{{ -100000000000000000000000.0 | int }}|{{ 9223372036854775807 * 2 }}"
         "|{{ [9223372036854775807, 9223372036854775807] | sum }}|{{ 2.5 | int }}]";
-    const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
-                                           tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    jllama_model *model = nullptr;
-    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
-    Owned rendered;
-    EXPECT_EQ(jllama_apply_template(model, R"({"messages":[{"role":"user","content":"x"}]})", &rendered.s),
-              JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    EXPECT_EQ(rendered.str(), "x[9223372036854775807|-9223372036854775808|9223372036854775807|9223372036854775807|2]");
-    jllama_model_free(model);
-    std::error_code ignored;
-    std::filesystem::remove(path, ignored);
+    EXPECT_EQ(rendered_by_template("jllama-c-api-jinja-int", tmpl),
+              "x[9223372036854775807|-9223372036854775808|9223372036854775807|9223372036854775807|2]");
 }
 
 TEST(CApiTemplate, AChatTemplateMayUseTheJinjaOfB12431) {
     // Jinja since b12431 (upstream #32352, #32396): floor division, comparison of strings, a unary
     // minus after a keyword, sum with a start value, and a caller that outlives its call block. A
     // template that used any of them failed to parse or rendered something else, which fails the load.
-    const std::string path = write_tiny_llama_gguf("jllama-c-api-jinja-b12431");
-    ASSERT_FALSE(path.empty());
     const std::string tmpl = "{%- set ns = namespace(f=none) -%}"
                              "{%- macro keep() -%}{%- set ns.f = caller -%}{%- endmacro -%}"
                              "{%- macro outer(p) -%}{%- call keep() -%}[{{ p }}]{%- endcall -%}{%- endmacro -%}"
                              "{%- for message in messages -%}{{ message.content }}{%- endfor -%}"
                              "|{{ 7 // 2 }},{{ -7 // 2 }},{{ 'VBD' > 'VB' }},{{ 1 if false else -1 }}"
                              ",{{ [1, 2]|sum(start=10) }}|{{ outer('a') }}{{ outer('b') }}{{ ns.f() }}";
-    const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
-                                           tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    jllama_model *model = nullptr;
-    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
-    Owned rendered;
-    EXPECT_EQ(jllama_apply_template(model, R"({"messages":[{"role":"user","content":"x"}]})", &rendered.s),
-              JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    EXPECT_EQ(rendered.str(), "x|3,-4,True,-1,13|[b]") << "outer() renders nothing, the kept caller the last block";
-    jllama_model_free(model);
-    std::error_code ignored;
-    std::filesystem::remove(path, ignored);
+    EXPECT_EQ(rendered_by_template("jllama-c-api-jinja-b12431", tmpl), "x|3,-4,True,-1,13|[b]")
+        << "outer() renders nothing, the kept caller the last block";
 }
 
 TEST(CApiTemplate, AReplaceWithACountOfZeroReplacesNothingAndANegativeIndexCountsFromTheEnd) {
@@ -2303,23 +2299,10 @@ TEST(CApiTemplate, AReplaceWithACountOfZeroReplacesNothingAndANegativeIndexCount
     // replaces nothing (it replaced every occurrence, as a negative count does), and a negative index into
     // a string counts from its end (it was refused, which failed the load of every template using one).
     // A positive count stays unimplemented upstream: a template with one is refused.
-    const std::string path = write_tiny_llama_gguf("jllama-c-api-jinja-b12867");
-    ASSERT_FALSE(path.empty());
     const std::string tmpl = "{%- for message in messages -%}{{ message.content }}{%- endfor -%}"
                              "|{{ 'aaa'.replace('a', 'b', 0) }},{{ 'aaa'.replace('a', 'b', -1) }}"
                              "|{{ 'abc'[-1] }}{{ 'abc'[-3] }}";
-    const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
-                                           tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    jllama_model *model = nullptr;
-    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
-    Owned rendered;
-    EXPECT_EQ(jllama_apply_template(model, R"({"messages":[{"role":"user","content":"x"}]})", &rendered.s),
-              JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    EXPECT_EQ(rendered.str(), "x|aaa,bbb|ca");
-    jllama_model_free(model);
-    std::error_code ignored;
-    std::filesystem::remove(path, ignored);
+    EXPECT_EQ(rendered_by_template("jllama-c-api-jinja-b12867", tmpl), "x|aaa,bbb|ca");
 }
 
 TEST(CApiTemplate, ModuloLoopsTruthinessAndStripFollowPython) {
@@ -2330,8 +2313,6 @@ TEST(CApiTemplate, ModuloLoopsTruthinessAndStripFollowPython) {
     // characters (it was refused, which failed the load of the template); b12917 (#33461): strip and
     // trim remove Unicode whitespace (U+3000, U+00A0, U+2003), as Python's str.strip() does, and take
     // characters of several bytes to strip.
-    const std::string path = write_tiny_llama_gguf("jllama-c-api-jinja-b12917");
-    ASSERT_FALSE(path.empty());
     const std::string tmpl = "{%- for message in messages -%}{{ message.content }}{%- endfor -%}"
                              "|{{ (0 - 7) % 3 }},{{ 7 % (0 - 3) }},{{ (0 - 7.5) % 2 }}"
                              "|{% for c in 'abc' %}{{ loop.index }}{{ c }}{% endfor %}"
@@ -2340,26 +2321,14 @@ TEST(CApiTemplate, ModuloLoopsTruthinessAndStripFollowPython) {
                              "|[{{ '\xE3\x80\x80\xC2\xA0hi\xE2\x80\x83'|trim }}]"
                              "[{{ '\xE3\x80\x80hi\xE3\x80\x80'.lstrip() }}]"
                              "[{{ '\xE3\x80\x81hi\xE3\x80\x80'.strip('\xE3\x80\x80') }}]";
-    const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
-                                           tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    jllama_model *model = nullptr;
-    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
-    Owned rendered;
-    EXPECT_EQ(jllama_apply_template(model, R"({"messages":[{"role":"user","content":"x"}]})", &rendered.s),
-              JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    EXPECT_EQ(rendered.str(), "x|2,-2,0.5|1a2b3cempty|yes|[hi][hi\xE3\x80\x80][\xE3\x80\x81hi]");
-    jllama_model_free(model);
-    std::error_code ignored;
-    std::filesystem::remove(path, ignored);
+    EXPECT_EQ(rendered_by_template("jllama-c-api-jinja-b12917", tmpl),
+              "x|2,-2,0.5|1a2b3cempty|yes|[hi][hi\xE3\x80\x80][\xE3\x80\x81hi]");
 }
 
 TEST(CApiTemplate, EqAndNeTestsCompareNoneUndefinedArraysAndObjects) {
     // Jinja of b13066 (#33884): the comparison behind the eq / ne tests, selectattr / rejectattr with them,
     // and unique answered false for any pair other than numbers, strings and booleans whatever the operator,
     // so none was not equal to none, an array not equal to itself, and "is ne" false for any of them.
-    const std::string path = write_tiny_llama_gguf("jllama-c-api-jinja-b13066");
-    ASSERT_FALSE(path.empty());
     const std::string tmpl = "{%- for message in messages -%}{{ message.content }}{%- endfor -%}"
                              "|{{ 'y' if none is eq(none) else 'n' }}{{ 'y' if none is ne(1) else 'n' }}"
                              "{{ 'y' if undefined_x is ne(1) else 'n' }}{{ 'y' if [1, 2] is eq([1, 2]) else 'n' }}"
@@ -2367,18 +2336,7 @@ TEST(CApiTemplate, EqAndNeTestsCompareNoneUndefinedArraysAndObjects) {
                              "|{{ [{'n': 'a', 'v': 5}, {'n': 'b'}, {'n': 'c', 'v': 3}]|selectattr('v', 'ne', "
                              "5)|map(attribute='n')|join(',') }}"
                              "|{{ [none, none, [1], [1]]|unique|list|length }}";
-    const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
-                                           tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    jllama_model *model = nullptr;
-    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
-    Owned rendered;
-    EXPECT_EQ(jllama_apply_template(model, R"({"messages":[{"role":"user","content":"x"}]})", &rendered.s),
-              JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    EXPECT_EQ(rendered.str(), "x|yyyyyy|b,c|2");
-    jllama_model_free(model);
-    std::error_code ignored;
-    std::filesystem::remove(path, ignored);
+    EXPECT_EQ(rendered_by_template("jllama-c-api-jinja-b13066", tmpl), "x|yyyyyy|b,c|2");
 }
 
 TEST(CApiTemplate, AFloatIsWrittenAsPythonsStrWrites) {
@@ -2386,51 +2344,25 @@ TEST(CApiTemplate, AFloatIsWrittenAsPythonsStrWrites) {
     // default of 5e-07 in a tool's parameters reached the prompt as 0.0 and 40.6892494 as 40.689249;
     // |string wrote it as Python's str() already. The floats come from the tools of the request and from
     // chat_template_kwargs, the two ways a float of the request reaches a template.
-    const std::string path = write_tiny_llama_gguf("jllama-c-api-jinja-b13085");
-    ASSERT_FALSE(path.empty());
     const std::string tmpl = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}"
                              "[{{ tools[0].function.parameters.properties.t.default }}]"
                              "|{{ a }} {{ b }} {{ c }} {{ d }} {{ e }}|{{ 'x=' ~ b }}";
-    const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
-                                           tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    jllama_model *model = nullptr;
-    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
-    Owned rendered;
-    EXPECT_EQ(jllama_apply_template(
-                  model,
+    EXPECT_EQ(rendered_by_template(
+                  "jllama-c-api-jinja-b13085", tmpl,
                   R"({"messages":[{"role":"user","content":"x"}],)"
                   R"("tools":[{"type":"function","function":{"name":"set","parameters":{"type":"object",)"
                   R"("properties":{"t":{"type":"number","default":5e-07}}}}}],)"
-                  R"("chat_template_kwargs":{"a":5e-07,"b":40.6892494,"c":0.30000000000000004,"d":1e20,"e":1.0}})",
-                  &rendered.s),
-              JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    EXPECT_EQ(rendered.str(), "x[5e-07]|5e-07 40.6892494 0.30000000000000004 1e+20 1.0|x=40.6892494");
-    jllama_model_free(model);
-    std::error_code ignored;
-    std::filesystem::remove(path, ignored);
+                  R"("chat_template_kwargs":{"a":5e-07,"b":40.6892494,"c":0.30000000000000004,"d":1e20,"e":1.0}})"),
+              "x[5e-07]|5e-07 40.6892494 0.30000000000000004 1e+20 1.0|x=40.6892494");
 }
 
 TEST(CApiTemplate, TupleLiteralsMayBeEmptyOrEndWithAComma) {
     // Jinja of b13194 (#34382): (), (1,) and (1, 2,) are tuple literals, as in jinja2; until b13193 the parser refused
     // each of them, so a chat template with one failed to load. The cases are upstream's own (tests/test-jinja.cpp).
-    const std::string path = write_tiny_llama_gguf("jllama-c-api-jinja-tuples");
-    ASSERT_FALSE(path.empty());
     const std::string tmpl = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}"
                              "|{{ ()|string }}|{{ ()|length }}|{{ 'a' in () }}|{{ (1,)|string }}"
                              "|{{ 'medium' in ('medium',) }}|{{ (1, 2,)|string }}";
-    const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
-                                           tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    jllama_model *model = nullptr;
-    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
-    Owned rendered;
-    EXPECT_EQ(jllama_apply_template(model, R"({"messages":[{"role":"user","content":"x"}]})", &rendered.s),
-              JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    EXPECT_EQ(rendered.str(), "x|()|0|False|(1,)|True|(1, 2)");
-    jllama_model_free(model);
-    std::error_code ignored;
-    std::filesystem::remove(path, ignored);
+    EXPECT_EQ(rendered_by_template("jllama-c-api-jinja-tuples", tmpl), "x|()|0|False|(1,)|True|(1, 2)");
 }
 
 TEST(CApiTemplate, AnArrayInAnArrayIsMembership) {
@@ -2438,24 +2370,11 @@ TEST(CApiTemplate, AnArrayInAnArrayIsMembership) {
     // until b13429 the call fell through to "Unknown operator \"in\" between Array and Array", so a template that
     // asked whether a nullable tool parameter's type list ["string", "null"] was in a list failed to render.
     // Upstream's own cases.
-    const std::string path = write_tiny_llama_gguf("jllama-c-api-jinja-in-array");
-    ASSERT_FALSE(path.empty());
     const std::string tmpl = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}"
                              "{%- set x = ['string', 'null'] -%}"
                              "|{{ x in ['number', 'integer'] }}|{{ x not in ['number', 'integer'] }}"
                              "|{{ [1] in [[1], [2]] }}|{{ [3] in [[1], [2]] }}";
-    const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
-                                           tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    jllama_model *model = nullptr;
-    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
-    Owned rendered;
-    EXPECT_EQ(jllama_apply_template(model, R"({"messages":[{"role":"user","content":"x"}]})", &rendered.s),
-              JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    EXPECT_EQ(rendered.str(), "x|False|True|True|False");
-    jllama_model_free(model);
-    std::error_code ignored;
-    std::filesystem::remove(path, ignored);
+    EXPECT_EQ(rendered_by_template("jllama-c-api-jinja-in-array", tmpl), "x|False|True|True|False");
 }
 
 TEST(CApiTemplate, ANumberAfterADotIsAMemberAndDictsortGivesTuples) {
@@ -2463,25 +2382,12 @@ TEST(CApiTemplate, ANumberAfterADotIsAMemberAndDictsortGivesTuples) {
     // the nested index by dot notation was undefined. And of b13468 (#35099): dict|dictsort is a list of (key, value)
     // tuples, as in jinja2; until b13467 it was a sorted object, so (d|dictsort)[0][1] was undefined. Upstream's own
     // cases; a plain float literal still reads as a float.
-    const std::string path = write_tiny_llama_gguf("jllama-c-api-jinja-member-numerics");
-    ASSERT_FALSE(path.empty());
     const std::string tmpl = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}"
                              "{%- set t = [['a', 'b'], ['c', 'd']] -%}|{{ t.1.0 }}|{{ 1.5 }}"
                              "{%- set o = {'z': 2, 'a': 3, 'm': 1}|dictsort -%}|{{ o[0][0] }}{{ o.0[1] }}{{ o|length }}"
                              "|{%- for p in o -%}{{ p[0] }}{%- endfor -%}"
                              "|{%- for k, v in {'b': 1, 'a': 2}|dictsort(by='value') -%}{{ k }}{%- endfor -%}";
-    const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
-                                           tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    jllama_model *model = nullptr;
-    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
-    Owned rendered;
-    EXPECT_EQ(jllama_apply_template(model, R"({"messages":[{"role":"user","content":"x"}]})", &rendered.s),
-              JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    EXPECT_EQ(rendered.str(), "x|c|1.5|a33|amz|ba");
-    jllama_model_free(model);
-    std::error_code ignored;
-    std::filesystem::remove(path, ignored);
+    EXPECT_EQ(rendered_by_template("jllama-c-api-jinja-member-numerics", tmpl), "x|c|1.5|a33|amz|ba");
 }
 
 TEST(CApiTemplate, TheIntFilterParsesAStringAsJinja2Does) {
@@ -2490,27 +2396,14 @@ TEST(CApiTemplate, TheIntFilterParsesAStringAsJinja2Does) {
     // bits, a float string through int(float(...)), the 0x/0o/0b prefixes in base 0, and the default for a
     // string that is no number. The strings come from chat_template_kwargs (absent when the load checks the
     // template, hence the condition).
-    const std::string path = write_tiny_llama_gguf("jllama-c-api-jinja-int");
-    ASSERT_FALSE(path.empty());
     const std::string tmpl = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}"
                              "{%- if a is defined -%}"
                              "|{{ a|int }} {{ b|int }} {{ c|int }} {{ d|int(7) }} {{ e|int(base=0) }} {{ f|int }}"
                              "{%- endif -%}";
-    const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
-                                           tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    jllama_model *model = nullptr;
-    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
-    Owned rendered;
-    EXPECT_EQ(jllama_apply_template(model,
-                                    R"({"messages":[{"role":"user","content":"x"}],"chat_template_kwargs":)"
-                                    R"({"a":"3000000000","b":" 42 ","c":"1e3","d":"12abc","e":"0o17","f":"-42.9"}})",
-                                    &rendered.s),
-              JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    EXPECT_EQ(rendered.str(), "x|3000000000 42 1000 7 15 -42");
-    jllama_model_free(model);
-    std::error_code ignored;
-    std::filesystem::remove(path, ignored);
+    EXPECT_EQ(rendered_by_template("jllama-c-api-jinja-int", tmpl,
+                                   R"({"messages":[{"role":"user","content":"x"}],"chat_template_kwargs":)"
+                                   R"({"a":"3000000000","b":" 42 ","c":"1e3","d":"12abc","e":"0o17","f":"-42.9"}})"),
+              "x|3000000000 42 1000 7 15 -42");
 }
 
 TEST(CApiTemplate, AReasoningEffortTheTemplateRejectsIsTheCallersFaultAndNamesTheLevels) {
@@ -2527,10 +2420,8 @@ TEST(CApiTemplate, AReasoningEffortTheTemplateRejectsIsTheCallersFaultAndNamesTh
                              "{%- endfor -%}"
                              "[{{ reasoning_effort if reasoning_effort is defined else 'none' }}]"
                              "{%- if add_generation_prompt -%}<assistant>{%- endif -%}";
-    const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
-                                           tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    jllama_model *model = nullptr;
-    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
+    jllama_model *model = load_with_chat_template(path, tmpl);
+    ASSERT_NE(model, nullptr) << jllama_last_error();
 
     Owned response;
     EXPECT_EQ(jllama_chat_completions(model,
@@ -2563,13 +2454,6 @@ TEST(CApiTemplate, AReasoningEffortOfNoneReachesATemplateThatRendersIt) {
     // it is still answered, without the level.
     const std::string path = write_tiny_llama_gguf("jllama-c-api-effort-none");
     ASSERT_FALSE(path.empty());
-    const auto load = [&](const std::string &tmpl) {
-        const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
-                                               tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-        jllama_model *model = nullptr;
-        EXPECT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
-        return model;
-    };
     const auto levels = [](jllama_model *model) {
         Owned meta;
         EXPECT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
@@ -2589,7 +2473,7 @@ TEST(CApiTemplate, AReasoningEffortOfNoneReachesATemplateThatRendersIt) {
                              "[{{ reasoning_effort if reasoning_effort is defined else 'unset' }}]"
                              "{%- if add_generation_prompt -%}<assistant>{%- endif -%}";
 
-    jllama_model *renders = load(body);
+    jllama_model *renders = load_with_chat_template(path, body);
     ASSERT_NE(renders, nullptr);
     const json renders_levels = levels(renders);
     ASSERT_TRUE(renders_levels.is_array()) << renders_levels.dump();
@@ -2598,9 +2482,10 @@ TEST(CApiTemplate, AReasoningEffortOfNoneReachesATemplateThatRendersIt) {
     EXPECT_NE(render(renders, "high").find("[high]"), std::string::npos);
     jllama_model_free(renders);
 
-    jllama_model *raises = load("{%- if reasoning_effort is defined and reasoning_effort == 'none' -%}"
-                                "{{ raise_exception('none is not supported') }}{%- endif -%}" +
-                                body);
+    jllama_model *raises =
+        load_with_chat_template(path, "{%- if reasoning_effort is defined and reasoning_effort == 'none' -%}"
+                                      "{{ raise_exception('none is not supported') }}{%- endif -%}" +
+                                          body);
     ASSERT_NE(raises, nullptr);
     const json raises_levels = levels(raises);
     EXPECT_EQ(std::find(raises_levels.begin(), raises_levels.end(), json("none")), raises_levels.end())
@@ -2616,17 +2501,12 @@ TEST(CApiTemplate, AReasoningEffortOfOffTurnsThinkingOffLikeNone) {
     // from the fetched llama.cpp tree, knows the efforts xhigh, high, low and off, and refuses "off" next to
     // enable_thinking=true; until b12968 the server passed "off" on as a level and left thinking on, so the
     // template raised "Conflicting thinking settings". With thinking off it closes the thought at once.
-    std::ifstream in(std::string(JLLAMA_LLAMA_CPP_SOURCE_DIR) + "/models/templates/Qwen4-35B-A3B.jinja",
-                     std::ios::binary);
-    std::stringstream tmpl;
-    tmpl << in.rdbuf();
-    ASSERT_FALSE(tmpl.str().empty()) << "the Qwen4 template is not in the fetched llama.cpp tree";
+    const std::string tmpl = upstream_template("Qwen4-35B-A3B.jinja");
+    ASSERT_FALSE(tmpl.empty()) << "the Qwen4 template is not in the fetched llama.cpp tree";
     const std::string path = write_tiny_llama_gguf("jllama-c-api-effort-off");
     ASSERT_FALSE(path.empty());
-    const std::vector<std::string> args = {"jllama",   "-m",   path, "-c",          "128", "--chat-template",
-                                           tmpl.str(), "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    jllama_model *model = nullptr;
-    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
+    jllama_model *model = load_with_chat_template(path, tmpl);
+    ASSERT_NE(model, nullptr) << jllama_last_error();
     const auto render = [&](const char *effort) {
         const json request = {{"messages", json::array({{{"role", "user"}, {"content", "Hi"}}})},
                               {"reasoning_effort", effort}};
@@ -2664,10 +2544,8 @@ TEST(CApiTemplateStops, ARawCompletionWithMessagesStopsAtTheStopWordsOfTheChatTe
                              "<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n"
                              "{%- endfor -%}"
                              "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
-    const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
-                                           tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    jllama_model *model = nullptr;
-    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
+    jllama_model *model = load_with_chat_template(path, tmpl);
+    ASSERT_NE(model, nullptr) << jllama_last_error();
 
     const json request = {{"messages", json::array({json{{"role", "user"}, {"content", "Hi"}}})},
                           {"grammar", "root ::= \"</assistant>\""},
@@ -2727,31 +2605,14 @@ const char *THINKING_TEMPLATE =
     "{%- endfor -%}"
     "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n<think>\\n' -}}{%- endif -%}";
 
-jllama_model *load_with_chat_template(const std::string &path, const std::string &tmpl) {
-    const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
-                                           tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    jllama_model *model = nullptr;
-    EXPECT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
-    return model;
-}
-
 TEST(CApiTemplate, TheIndentFilterKeepsLeadingBlankLines) {
     // Jinja of b13230 (#33769): indent decided "first line" by whether its output was still empty, so the blank
     // lines a text starts with were dropped ("\n\na\nb"|indent(2) gave "a\n  b"). It keeps them now, as jinja2:
     // the first line is indented only with first=true, a blank line not without blank=true.
-    const std::string path = write_tiny_llama_gguf("jllama-c-api-jinja-indent");
-    ASSERT_FALSE(path.empty());
     const std::string tmpl = "{%- set c = messages[0].content -%}{{ c|indent(2) }}|{{ c|indent(2, true) }}";
-    jllama_model *model = load_with_chat_template(path, tmpl);
-    ASSERT_NE(model, nullptr) << jllama_last_error();
-    Owned rendered;
-    EXPECT_EQ(jllama_apply_template(model, R"({"messages":[{"role":"user","content":"\n\na\nb"}]})", &rendered.s),
-              JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    EXPECT_EQ(rendered.str(), "\n\n  a\n  b|  \n\n  a\n  b");
-    jllama_model_free(model);
-    std::error_code ignored;
-    std::filesystem::remove(path, ignored);
+    EXPECT_EQ(rendered_by_template("jllama-c-api-jinja-indent", tmpl,
+                                   R"({"messages":[{"role":"user","content":"\n\na\nb"}]})"),
+              "\n\n  a\n  b|  \n\n  a\n  b");
 }
 
 json budget_request(int budget) {
@@ -3041,11 +2902,8 @@ TEST(CApiReasoningBudget, TheBudgetForcesQwen4sBareCloserRightAfterTheThought) {
     // parser, which reads its template, ends the reasoning budget with the bare "</think>" now. Until b12968
     // the budget forced "\n</think>", a newline the model never writes, after a generation prompt that opened
     // the thought with "<think>\n". Upstream's own template, read from the fetched llama.cpp tree.
-    std::ifstream in(std::string(JLLAMA_LLAMA_CPP_SOURCE_DIR) + "/models/templates/Qwen4-35B-A3B.jinja",
-                     std::ios::binary);
-    std::stringstream tmpl;
-    tmpl << in.rdbuf();
-    ASSERT_FALSE(tmpl.str().empty()) << "the Qwen4 template is not in the fetched llama.cpp tree";
+    const std::string tmpl = upstream_template("Qwen4-35B-A3B.jinja");
+    ASSERT_FALSE(tmpl.empty()) << "the Qwen4 template is not in the fetched llama.cpp tree";
     tiny_model_spec spec;
     spec.prefix = "jllama-c-api-budget-qwen4";
     spec.eos = 4;
@@ -3053,10 +2911,8 @@ TEST(CApiReasoningBudget, TheBudgetForcesQwen4sBareCloserRightAfterTheThought) {
     const std::string path = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(path.empty());
     // the template's system turn alone is some hundred bytes, a token each
-    const std::vector<std::string> args = {"jllama",   "-m",   path, "-c",          "512", "--chat-template",
-                                           tmpl.str(), "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    jllama_model *model = nullptr;
-    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
+    jllama_model *model = load_with_chat_template(path, tmpl, "512");
+    ASSERT_NE(model, nullptr) << jllama_last_error();
     Owned prompt;
     ASSERT_EQ(jllama_apply_template(model, budget_request(1).dump().c_str(), &prompt.s), JLLAMA_STATUS_OK)
         << jllama_last_error();

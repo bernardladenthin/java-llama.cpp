@@ -30,6 +30,7 @@
 #include "base64.hpp"
 
 #include "k2_horizon_template.hpp"
+#include "upstream_templates.hpp"
 
 // ============================================================
 // server_grammar_trigger
@@ -1442,6 +1443,61 @@ TEST(ContentOnlyParseUtf8, IncompleteTrailingSequence_DroppedNotReplaced) {
 }
 
 // ============================================================
+// Chat-template inputs shared by the tool-call parser tests below
+// ============================================================
+
+namespace {
+
+// A tool of the name `name` with one argument `arg` of the JSON type `type`.
+common_chat_tool tool_with_one_argument(const std::string &name, const std::string &arg, const std::string &type) {
+    common_chat_tool tool;
+    tool.name = name;
+    tool.description = "a test tool";
+    tool.parameters =
+        R"({"type":"object","properties":{")" + arg + R"(":{"type":")" + type + R"("}},"required":[")" + arg + R"("]})";
+    return tool;
+}
+
+// The inputs of a request with one user message `text` and `tools` under `choice`, rendered with jinja and the
+// generation prompt; a caller sets what else its request carries.
+common_chat_templates_inputs one_user_message(const std::vector<common_chat_tool> &tools,
+                                              common_chat_tool_choice choice = COMMON_CHAT_TOOL_CHOICE_AUTO,
+                                              const std::string &text = "Hey") {
+    common_chat_msg user;
+    user.role = "user";
+    user.content = text;
+    common_chat_templates_inputs inputs;
+    inputs.messages = {user};
+    inputs.tools = tools;
+    inputs.tool_choice = choice;
+    inputs.add_generation_prompt = true;
+    inputs.use_jinja = true;
+    return inputs;
+}
+
+// The chat parameters `tmpl` (with `bos`) renders for `inputs`.
+common_chat_params apply_inputs(const std::string &tmpl, const std::string &bos,
+                                const common_chat_templates_inputs &inputs) {
+    common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, tmpl, bos);
+    return common_chat_templates_apply(tmpls.get(), inputs);
+}
+
+// The chat parameters of a request with one user message and `tools` under `choice`.
+common_chat_params params_with_tools(const std::string &tmpl, const std::string &bos,
+                                     const std::vector<common_chat_tool> &tools, common_chat_tool_choice choice) {
+    return apply_inputs(tmpl, bos, one_user_message(tools, choice));
+}
+
+// Parses `output` the way the server parses a finished answer under `params`.
+common_chat_msg parse_answer(const common_chat_params &params, const std::string &output) {
+    common_chat_parser_params parser_params(params);
+    parser_params.parser = params.parser;
+    return common_chat_parse(common_chat_input(output), /*is_partial=*/false, parser_params);
+}
+
+} // namespace
+
+// ============================================================
 // Pythonic tool arguments with control characters (upstream #31937, b12480..b12490)
 //
 //   LFM2-style models write a tool call as Python, `[python(code='a<LF>b')]`, and
@@ -1496,23 +1552,13 @@ constexpr const char *LFM2_TEMPLATE = R"TMPL({{- bos_token -}}
 // Parses `output` the way the server parses a finished answer of an LFM2 model that was
 // given the tool `python(code: string)`.
 common_chat_msg parse_lfm2_answer(const std::string &output) {
-    common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, LFM2_TEMPLATE, "<|startoftext|>");
     common_chat_tool python;
     python.name = "python";
     python.description = "an ipython interpreter";
     python.parameters = R"({"type":"object","properties":{"code":{"type":"string"}},"required":["code"]})";
-    common_chat_msg user;
-    user.role = "user";
-    user.content = "run it";
-    common_chat_templates_inputs inputs;
-    inputs.messages = {user};
-    inputs.tools = {python};
-    inputs.add_generation_prompt = true;
-    inputs.use_jinja = true;
-    const common_chat_params params = common_chat_templates_apply(tmpls.get(), inputs);
-    common_chat_parser_params parser_params(params);
-    parser_params.parser = params.parser;
-    return common_chat_parse(common_chat_input(output), /*is_partial=*/false, parser_params);
+    return parse_answer(apply_inputs(LFM2_TEMPLATE, "<|startoftext|>",
+                                     one_user_message({python}, COMMON_CHAT_TOOL_CHOICE_AUTO, "run it")),
+                        output);
 }
 
 } // namespace
@@ -1650,21 +1696,11 @@ const char *const LLAMA32_TEMPLATE = R"LLAMA32({{- bos_token }}
 
 // The chat parameters of a Llama 3.2 request that offers the tool `special_function(arg1: integer)`.
 common_chat_params llama32_params_with_a_tool(common_chat_tool_choice choice) {
-    common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, LLAMA32_TEMPLATE, "<|begin_of_text|>");
     common_chat_tool tool;
     tool.name = "special_function";
     tool.description = "I'm special";
     tool.parameters = R"({"type":"object","properties":{"arg1":{"type":"integer"}},"required":["arg1"]})";
-    common_chat_msg user;
-    user.role = "user";
-    user.content = "Hey";
-    common_chat_templates_inputs inputs;
-    inputs.messages = {user};
-    inputs.tools = {tool};
-    inputs.tool_choice = choice;
-    inputs.add_generation_prompt = true;
-    inputs.use_jinja = true;
-    return common_chat_templates_apply(tmpls.get(), inputs);
+    return params_with_tools(LLAMA32_TEMPLATE, "<|begin_of_text|>", {tool}, choice);
 }
 
 } // namespace
@@ -1691,11 +1727,8 @@ TEST(LazyToolGrammar, BareJsonToolCallsGetALazyGrammarUnderToolChoiceAuto) {
 
 TEST(LazyToolGrammar, BareJsonToolCallsAreStillParsed) {
     // The parser half was there before: the call is read from the bare object.
-    const common_chat_params params = llama32_params_with_a_tool(COMMON_CHAT_TOOL_CHOICE_AUTO);
-    common_chat_parser_params parser_params(params);
-    parser_params.parser = params.parser;
-    const common_chat_msg msg = common_chat_parse(
-        common_chat_input(R"({"name": "special_function", "parameters": {"arg1": 1}})"), false, parser_params);
+    const common_chat_msg msg = parse_answer(llama32_params_with_a_tool(COMMON_CHAT_TOOL_CHOICE_AUTO),
+                                             R"({"name": "special_function", "parameters": {"arg1": 1}})");
     ASSERT_EQ(msg.tool_calls.size(), 1u);
     EXPECT_EQ(msg.tool_calls[0].name, "special_function");
     EXPECT_EQ(json::parse(msg.tool_calls[0].arguments).at("arg1").get<int>(), 1);
@@ -1811,39 +1844,6 @@ constexpr const char *LFM25_VL_TEMPLATE = R"LFM25VL({{- bos_token -}}
     {{- "<|im_start|>assistant\n" -}}
 {%- endif -%}
 )LFM25VL";
-
-// A tool of the name `name` with one argument `arg` of the JSON type `type`.
-common_chat_tool tool_with_one_argument(const std::string &name, const std::string &arg, const std::string &type) {
-    common_chat_tool tool;
-    tool.name = name;
-    tool.description = "a test tool";
-    tool.parameters =
-        R"({"type":"object","properties":{")" + arg + R"(":{"type":")" + type + R"("}},"required":[")" + arg + R"("]})";
-    return tool;
-}
-
-// The chat parameters of a request with one user message and `tools` under `choice`.
-common_chat_params params_with_tools(const char *tmpl, const char *bos, const std::vector<common_chat_tool> &tools,
-                                     common_chat_tool_choice choice) {
-    common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, tmpl, bos);
-    common_chat_msg user;
-    user.role = "user";
-    user.content = "Hey";
-    common_chat_templates_inputs inputs;
-    inputs.messages = {user};
-    inputs.tools = tools;
-    inputs.tool_choice = choice;
-    inputs.add_generation_prompt = true;
-    inputs.use_jinja = true;
-    return common_chat_templates_apply(tmpls.get(), inputs);
-}
-
-// Parses `output` the way the server parses a finished answer under `params`.
-common_chat_msg parse_answer(const common_chat_params &params, const std::string &output) {
-    common_chat_parser_params parser_params(params);
-    parser_params.parser = params.parser;
-    return common_chat_parse(common_chat_input(output), /*is_partial=*/false, parser_params);
-}
 
 common_chat_params lfm25_vl_params() {
     return params_with_tools(LFM25_VL_TEMPLATE, "<|startoftext|>",
@@ -2104,31 +2104,15 @@ TEST(InklingToolCalls, ACallOfAToolThatWasNotOfferedIsReadWithSpacesInItsJson) {
 
 namespace {
 
-std::string olala_template() {
-    std::ifstream in(std::string(JLLAMA_LLAMA_CPP_SOURCE_DIR) + "/models/templates/OVHaiLLM-Olala-v1.0-mini.jinja",
-                     std::ios::binary);
-    std::stringstream text;
-    text << in.rdbuf();
-    return text.str();
-}
-
 common_chat_params olala_params(bool parallel) {
-    const std::string tmpl = olala_template();
+    const std::string tmpl = jllama_test::upstream_template("OVHaiLLM-Olala-v1.0-mini.jinja");
     EXPECT_FALSE(tmpl.empty()) << "the Olala template is not in the fetched llama.cpp tree";
-    common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, tmpl, "");
-    common_chat_msg user;
-    user.role = "user";
-    user.content = "Hey";
-    common_chat_templates_inputs inputs;
-    inputs.messages = {user};
-    inputs.tools = {tool_with_one_argument("special_function", "arg1", "integer"),
-                    tool_with_one_argument("other_function", "arg1", "integer")};
-    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    common_chat_templates_inputs inputs =
+        one_user_message({tool_with_one_argument("special_function", "arg1", "integer"),
+                          tool_with_one_argument("other_function", "arg1", "integer")});
     inputs.parallel_tool_calls = parallel;
     inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
-    inputs.add_generation_prompt = true;
-    inputs.use_jinja = true;
-    return common_chat_templates_apply(tmpls.get(), inputs);
+    return apply_inputs(tmpl, "", inputs);
 }
 
 } // namespace
@@ -2178,29 +2162,17 @@ TEST(OlalaToolCalls, ParallelCallsOverSeveralLinesAndToolMarkupInTheAnswerIsText
 // ============================================================
 
 TEST(Qwen3CoderToolCalls, AnEmptyStringArgumentDoesNotSwallowTheNextOne) {
-    std::ifstream in(std::string(JLLAMA_LLAMA_CPP_SOURCE_DIR) + "/models/templates/Qwen3-Coder.jinja",
-                     std::ios::binary);
-    std::stringstream text;
-    text << in.rdbuf();
-    ASSERT_FALSE(text.str().empty()) << "the Qwen3-Coder template is not in the fetched llama.cpp tree";
-    common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, text.str(), "");
+    const std::string tmpl = jllama_test::upstream_template("Qwen3-Coder.jinja");
+    ASSERT_FALSE(tmpl.empty()) << "the Qwen3-Coder template is not in the fetched llama.cpp tree";
     common_chat_tool edit;
     edit.name = "edit";
     edit.description = "Edit file";
     edit.parameters = R"({"type":"object","properties":{"filename":{"type":"string"},"oldString":{"type":"string"},)"
                       R"("newString":{"type":"string"}},"required":["filename","oldString","newString"]})";
-    common_chat_msg user;
-    user.role = "user";
-    user.content = "Hey";
-    common_chat_templates_inputs inputs;
-    inputs.messages = {user};
-    inputs.tools = {edit};
-    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    common_chat_templates_inputs inputs = one_user_message({edit});
     inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
     inputs.enable_thinking = false;
-    inputs.add_generation_prompt = true;
-    inputs.use_jinja = true;
-    const common_chat_params params = common_chat_templates_apply(tmpls.get(), inputs);
+    const common_chat_params params = apply_inputs(tmpl, "", inputs);
     for (const std::string empty : {"\n", "\n\n"}) {
         const common_chat_msg msg = parse_answer(params, "<tool_call>\n<function=edit>\n"
                                                          "<parameter=filename>\nfoo.cpp\n</parameter>\n"
@@ -2231,30 +2203,14 @@ TEST(Qwen3CoderToolCalls, AnEmptyStringArgumentDoesNotSwallowTheNextOne) {
 
 namespace {
 
-std::string qwen4_template() {
-    std::ifstream in(std::string(JLLAMA_LLAMA_CPP_SOURCE_DIR) + "/models/templates/Qwen4-35B-A3B.jinja",
-                     std::ios::binary);
-    std::stringstream text;
-    text << in.rdbuf();
-    return text.str();
-}
-
 common_chat_params qwen4_params(bool enable_thinking) {
-    const std::string tmpl = qwen4_template();
+    const std::string tmpl = jllama_test::upstream_template("Qwen4-35B-A3B.jinja");
     EXPECT_FALSE(tmpl.empty()) << "the Qwen4 template is not in the fetched llama.cpp tree";
-    common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, tmpl, "");
-    common_chat_msg user;
-    user.role = "user";
-    user.content = "Hey";
-    common_chat_templates_inputs inputs;
-    inputs.messages = {user};
-    inputs.tools = {tool_with_one_argument("special_function", "arg1", "integer")};
-    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    common_chat_templates_inputs inputs =
+        one_user_message({tool_with_one_argument("special_function", "arg1", "integer")});
     inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
     inputs.enable_thinking = enable_thinking;
-    inputs.add_generation_prompt = true;
-    inputs.use_jinja = true;
-    return common_chat_templates_apply(tmpls.get(), inputs);
+    return apply_inputs(tmpl, "", inputs);
 }
 
 bool ends_with(const std::string &text, const std::string &suffix) {
@@ -2301,23 +2257,15 @@ namespace {
 using jllama_test::K2_HORIZON_TEMPLATE;
 
 common_chat_templates_inputs k2_horizon_inputs(const std::string &effort) {
-    common_chat_msg user;
-    user.role = "user";
-    user.content = "Hey";
-    common_chat_templates_inputs inputs;
-    inputs.messages = {user};
-    inputs.tools = {tool_with_one_argument("special_function", "arg1", "integer")};
-    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    common_chat_templates_inputs inputs =
+        one_user_message({tool_with_one_argument("special_function", "arg1", "integer")});
     inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
     inputs.chat_template_kwargs["reasoning_effort"] = "\"" + effort + "\"";
-    inputs.add_generation_prompt = true;
-    inputs.use_jinja = true;
     return inputs;
 }
 
 common_chat_params k2_horizon_params(const std::string &effort) {
-    common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, K2_HORIZON_TEMPLATE, "");
-    return common_chat_templates_apply(tmpls.get(), k2_horizon_inputs(effort));
+    return apply_inputs(K2_HORIZON_TEMPLATE, "", k2_horizon_inputs(effort));
 }
 
 // The K2 Horizon parser was chosen, not the automatic one: the think tag of `effort` and its end tags in
