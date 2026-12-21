@@ -40,6 +40,8 @@
 #include <thread>
 #include <vector>
 
+#include "c_api_test_support.hpp"
+
 namespace {
 
 using nlohmann::json;
@@ -68,27 +70,6 @@ std::string write_tiny_lora_gguf(const std::string &name = "adapter", unsigned s
         (test_temp_directory() / ("jllama-lora-cache-" + name + "-" + std::to_string(run_id) + ".gguf")).string());
 }
 
-// A string the C API hands out. Taking the address of `s` (every call writes its answer through `&x.s`) frees what
-// the previous call put there, so one Owned can be reused for several calls without leaking (TODO ME4).
-struct Owned {
-    struct slot {
-        char *p = nullptr;
-        char **operator&() {
-            jllama_string_free(p);
-            p = nullptr;
-            return &p;
-        }
-        operator char *() const { return p; }
-    };
-    slot s;
-    Owned() = default;
-    Owned(const Owned &) = delete;
-    Owned &operator=(const Owned &) = delete;
-    Owned(Owned &&other) noexcept { std::swap(s.p, other.s.p); }
-    ~Owned() { jllama_string_free(s.p); }
-    std::string str() const { return s.p != nullptr ? std::string(s.p) : std::string(); }
-};
-
 // One slot, so every request lands on the same cache; long enough a prompt that most of it is
 // reused from the cache when it is sent again.
 const char *PROMPT = "The quick brown fox jumps over the lazy dog while the cache keeps every token";
@@ -104,13 +85,7 @@ class LoraCache : public ::testing::Test {
         const std::vector<std::string> args = {"jllama", "-m",          model_path_, "--lora",     adapter_path_, "-c",
                                                "128",    "-np",         "1",         "-ngl",       "0",           "-t",
                                                "2",      "--cache-ram", "0",         "--no-warmup"};
-        std::vector<const char *> argv;
-        for (const auto &a : args) {
-            argv.push_back(a.c_str());
-        }
-        ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model_),
-                  JLLAMA_STATUS_OK)
-            << jllama_last_error();
+        ASSERT_EQ(load_args(args, &model_), JLLAMA_STATUS_OK) << jllama_last_error();
     }
     static void TearDownTestSuite() {
         jllama_model_free(model_);
@@ -254,13 +229,7 @@ class LoraCacheFreshSlot : public ::testing::Test {
             "jllama",  "-m",         model_path_, "--lora", adapter_path_, "-c",          "256", "-np",
             "2",       "-ngl",       "0",         "-t",     "2",           "--cache-ram", "0",   "--slot-save-path",
             save_dir_, "--no-warmup"};
-        std::vector<const char *> argv;
-        for (const auto &a : args) {
-            argv.push_back(a.c_str());
-        }
-        ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model_),
-                  JLLAMA_STATUS_OK)
-            << jllama_last_error();
+        ASSERT_EQ(load_args(args, &model_), JLLAMA_STATUS_OK) << jllama_last_error();
     }
     static void TearDownTestSuite() {
         jllama_model_free(model_);
@@ -459,14 +428,8 @@ jllama_model *load_with_slots(const std::string &model, const std::string &adapt
     if (!adapter.empty()) {
         args.insert(args.end(), {"--lora", adapter});
     }
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *loaded = nullptr;
-    EXPECT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &loaded),
-              JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    EXPECT_EQ(load_args(args, &loaded), JLLAMA_STATUS_OK) << jllama_last_error();
     return loaded;
 }
 
@@ -493,12 +456,7 @@ std::string native_magic(uint32_t magic) {
 }
 
 bool holds_section(const std::filesystem::path &file) {
-    std::ifstream in(file, std::ios::binary);
-    const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    const uint32_t magic = 0x41524c53;
-    char native[sizeof(magic)];
-    std::memcpy(native, &magic, sizeof(magic));
-    return bytes.find(std::string(native, sizeof(native))) != std::string::npos;
+    return file_contents(file).find(native_magic(0x41524c53)) != std::string::npos;
 }
 
 } // namespace
@@ -520,9 +478,7 @@ TEST(LoraCacheFiles, ARefusalNamesTheAdapterByAShortPrintableFileName) {
     ASSERT_EQ(slot_file(first, JLLAMA_SLOT_SAVE, "scaled.bin"), JLLAMA_STATUS_OK) << jllama_last_error();
     jllama_model_free(first);
 
-    std::ifstream in(std::filesystem::path(dir) / "scaled.bin", std::ios::binary);
-    const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    in.close();
+    const std::string bytes = file_contents(std::filesystem::path(dir) / "scaled.bin");
     const size_t lora_size = 3 * sizeof(uint32_t) + sizeof(uint64_t) + adapter_path.size() + sizeof(float);
     ASSERT_GT(bytes.size(), lora_size);
     ASSERT_EQ(bytes.compare(bytes.size() - lora_size, 4, native_magic(0x41524c53)), 0);
@@ -704,14 +660,8 @@ TEST(LoraCacheFiles, AFileWithoutASectionIsKeptByAServerWhoseAdaptersAreAtScaleZ
                                                dir,
                                                "--lora-scaled",
                                                scaled};
-        std::vector<const char *> argv;
-        for (const auto &a : args) {
-            argv.push_back(a.c_str());
-        }
         jllama_model *zero = nullptr;
-        ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &zero),
-                  JLLAMA_STATUS_OK)
-            << jllama_last_error();
+        ASSERT_EQ(load_args(args, &zero), JLLAMA_STATUS_OK) << jllama_last_error();
         EXPECT_EQ(slot_file(zero, JLLAMA_SLOT_RESTORE, "plain.bin"), JLLAMA_STATUS_OK) << jllama_last_error();
         const json kept = complete_slot_zero(zero);
         EXPECT_GT(kept.at("timings").at("cache_n").get<int>(), 0) << kept.dump();
@@ -760,14 +710,8 @@ TEST(LoraCacheFiles, ASectionLostBehindADamagedDraftStateRefusesTheRestore) {
         if (with_adapter) {
             args.insert(args.end(), {"--lora", adapter_path});
         }
-        std::vector<const char *> argv;
-        for (const auto &a : args) {
-            argv.push_back(a.c_str());
-        }
         jllama_model *loaded = nullptr;
-        EXPECT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &loaded),
-                  JLLAMA_STATUS_OK)
-            << jllama_last_error();
+        EXPECT_EQ(load_args(args, &loaded), JLLAMA_STATUS_OK) << jllama_last_error();
         return loaded;
     };
     jllama_model *model = load(true);
@@ -878,16 +822,6 @@ SlotSections find_slot_sections(const std::string &bytes, size_t lora_size) {
     return found;
 }
 
-std::string read_bytes(const std::filesystem::path &file) {
-    std::ifstream in(file, std::ios::binary);
-    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-}
-
-void write_bytes(const std::filesystem::path &file, const std::string &bytes) {
-    std::ofstream out(file, std::ios::binary | std::ios::trunc);
-    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-}
-
 } // namespace
 
 TEST(LoraCacheFiles, ASlotFileWithCheckpointsADraftStateAndAConfigRoundTripsAndRefusesADamagedSection) {
@@ -958,13 +892,8 @@ TEST(LoraCacheFiles, ASlotFileWithCheckpointsADraftStateAndAConfigRoundTripsAndR
                                            "0",
                                            "--spec-type",
                                            "draft-simple"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
 
     // the prompt is longer than the window, so the server keeps checkpoints; the second request takes
     // its prompt from the cache, and is what the restored file has to answer
@@ -984,7 +913,7 @@ TEST(LoraCacheFiles, ASlotFileWithCheckpointsADraftStateAndAConfigRoundTripsAndR
         ++entries;
     }
     ASSERT_EQ(entries, 1u) << "the state and its three sections must be one file";
-    const std::string whole = read_bytes(file);
+    const std::string whole = file_contents(file);
     ASSERT_EQ(whole.size(), saved_json.at("n_written").get<size_t>()) << saved.str();
     const size_t lora_size = 3 * sizeof(uint32_t) + sizeof(uint64_t) + adapter_path.size() + sizeof(float);
     const SlotSections sections = find_slot_sections(whole, lora_size);
@@ -1102,13 +1031,8 @@ TEST(LoraCacheSleep, AStateRestoredAfterTheModelSleptIsKept) {
                                            "0",          "--slot-save-path",
                                            save_dir,     "--sleep-idle-seconds",
                                            "1",          "--no-warmup"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
     const json request = {
         {"prompt", PROMPT}, {"n_predict", 8}, {"temperature", 0}, {"top_k", 1}, {"cache_prompt", true}};
     {
@@ -1121,14 +1045,11 @@ TEST(LoraCacheSleep, AStateRestoredAfterTheModelSleptIsKept) {
         ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "slept.bin", &saved.s), JLLAMA_STATUS_OK)
             << jllama_last_error();
     }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
     const auto slept = [&lines]() {
         std::lock_guard<std::mutex> lock(lines.mutex);
         return lines.sleeps > 0;
     };
-    while (!slept() && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
+    eventually(slept, std::chrono::seconds(20), std::chrono::milliseconds(50));
     ASSERT_TRUE(slept()) << "the model did not sleep";
     {
         Owned restored; // wakes the model: its adapters are loaded again
@@ -1162,13 +1083,7 @@ class LoraCacheHostMemory : public ::testing::Test {
         const std::vector<std::string> args = {"jllama", "-m",          model_path_, "--lora",     adapter_path_, "-c",
                                                "128",    "-np",         "1",         "-ngl",       "0",           "-t",
                                                "2",      "--cache-ram", "64",        "--no-warmup"};
-        std::vector<const char *> argv;
-        for (const auto &a : args) {
-            argv.push_back(a.c_str());
-        }
-        ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model_),
-                  JLLAMA_STATUS_OK)
-            << jllama_last_error();
+        ASSERT_EQ(load_args(args, &model_), JLLAMA_STATUS_OK) << jllama_last_error();
     }
     static void TearDownTestSuite() {
         jllama_model_free(model_);
@@ -1233,14 +1148,8 @@ jllama_model *load_with(const std::string &model, const std::string &dir, const 
                                      "2",      "--cache-ram", "0",    "--no-warmup", "--slot-save-path",
                                      dir};
     args.insert(args.end(), extra.begin(), extra.end());
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *loaded = nullptr;
-    EXPECT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &loaded),
-              JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    EXPECT_EQ(load_args(args, &loaded), JLLAMA_STATUS_OK) << jllama_last_error();
     return loaded;
 }
 

@@ -34,6 +34,8 @@
 #include <thread>
 #include <vector>
 
+#include "c_api_test_support.hpp"
+
 namespace {
 
 struct SleepLines {
@@ -119,13 +121,8 @@ TEST(EngineTuning, WhatConfigureSetHoldsAfterTheIdleSleep) {
                                            "0.5",
                                            "--sleep-idle-seconds",
                                            "1"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(jllama_test::load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
     const Tuning loaded = tuning_after_a_wake(model);
     EXPECT_EQ(loaded.threads, 2);
     EXPECT_FLOAT_EQ(loaded.similarity, 0.5f);
@@ -140,10 +137,8 @@ TEST(EngineTuning, WhatConfigureSetHoldsAfterTheIdleSleep) {
 
     for (int sleep = 1; sleep <= 2; ++sleep) {
         SCOPED_TRACE("after sleep " + std::to_string(sleep));
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-        while (lines.count() < sleep && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
+        jllama_test::eventually([&] { return lines.count() >= sleep; }, std::chrono::seconds(20),
+                                std::chrono::milliseconds(50));
         ASSERT_GE(lines.count(), sleep) << "the model did not sleep";
         // the first wake is the server's own (an HTTP request's), the second the engine's
         const Tuning woken = sleep == 1 ? tuning_after_a_wake_of_the_queue(model) : tuning_after_a_wake(model);
@@ -206,12 +201,7 @@ TEST(EngineTuning, ConfigureIsAppliedByTheInferenceThread) {
     const std::vector<std::string> args = {
         "jllama", "-m", path, "-c", "64", "-ngl", "0", "--no-warmup", "-t", "2", "-tb", "2", "--slot-prompt-similarity",
         "0.5"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(jllama_test::load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
     auto *jctx = reinterpret_cast<jllama_context *>(model);
     llama_context *lctx = jctx->server.get_llama_context();
     ASSERT_NE(lctx, nullptr);

@@ -110,45 +110,13 @@
 #include <psapi.h>
 #endif
 
+#include "c_api_test_support.hpp"
+
 namespace {
 
 using nlohmann::json;
 
 using namespace jllama_test;
-
-// A string the C API hands out. Taking the address of `s` (every call writes its answer through `&x.s`) frees what
-// the previous call put there, so one Owned can be reused for several calls without leaking (TODO ME4).
-struct Owned {
-    struct slot {
-        char *p = nullptr;
-        char **operator&() {
-            jllama_string_free(p);
-            p = nullptr;
-            return &p;
-        }
-        operator char *() const { return p; }
-    };
-    slot s;
-    Owned() = default;
-    Owned(const Owned &) = delete;
-    Owned &operator=(const Owned &) = delete;
-    Owned(Owned &&other) noexcept { std::swap(s.p, other.s.p); }
-    ~Owned() { jllama_string_free(s.p); }
-    std::string str() const { return s.p != nullptr ? std::string(s.p) : std::string(); }
-};
-
-// Runs its cleanup when the test leaves the scope, also through an ASSERT's early return: a model is
-// freed and its files removed rather than left for the rest of the run.
-class at_scope_exit {
-  public:
-    explicit at_scope_exit(std::function<void()> cleanup) : cleanup_(std::move(cleanup)) {}
-    at_scope_exit(const at_scope_exit &) = delete;
-    at_scope_exit &operator=(const at_scope_exit &) = delete;
-    ~at_scope_exit() { cleanup_(); }
-
-  private:
-    std::function<void()> cleanup_;
-};
 
 } // namespace
 
@@ -268,12 +236,7 @@ class CApi : public ::testing::Test {
         ASSERT_FALSE(path_.empty());
         const std::vector<std::string> args = {"jllama", "-m", path_,         "-c", "64",
                                                "-ngl",   "0",  "--no-warmup", "-t", "2"};
-        std::vector<const char *> argv;
-        for (const auto &a : args) {
-            argv.push_back(a.c_str());
-        }
-        const jllama_status status =
-            jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model_);
+        const jllama_status status = load_args(args, &model_);
         ASSERT_EQ(status, JLLAMA_STATUS_OK) << jllama_last_error();
         ASSERT_NE(model_, nullptr);
     }
@@ -355,26 +318,20 @@ TEST_F(CApi, LoadProgressIsReportedAndAFalseReturnAbortsTheLoad) {
     } seen;
     jllama_model *second = nullptr;
     const std::vector<std::string> args = {"jllama", "-m", path_, "-c", "64", "-ngl", "0", "--no-warmup"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     auto progress = [](float p, void *ud) -> bool {
         auto *s = static_cast<Seen *>(ud);
         s->calls++;
         s->last = p;
         return true;
     };
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), progress, &seen, &second), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_args(args, &second, progress, &seen), JLLAMA_STATUS_OK) << jllama_last_error();
     EXPECT_GT(seen.calls.load(), 0);
     EXPECT_FLOAT_EQ(seen.last, 1.0f);
     jllama_model_free(second);
 
     auto abort_at_once = [](float, void *) -> bool { return false; };
     jllama_model *third = nullptr;
-    EXPECT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), abort_at_once, nullptr, &third),
-              JLLAMA_STATUS_ERROR);
+    EXPECT_EQ(load_args(args, &third, abort_at_once, nullptr), JLLAMA_STATUS_ERROR);
     EXPECT_EQ(third, nullptr);
 }
 
@@ -811,14 +768,8 @@ TEST_F(CApi, AModelLoadedWithIgnoreEosAndAGrammarIsRefused) {
         const std::string value = std::string(constraint) == "--grammar" ? "root ::= \"a\"" : R"({"type":"object"})";
         const std::vector<std::string> args = {"jllama", "-m", path_,         "-c",       "128", "-ngl",        "0",
                                                "-t",     "2",  "--no-warmup", constraint, value, "--ignore-eos"};
-        std::vector<const char *> argv;
-        for (const auto &a : args) {
-            argv.push_back(a.c_str());
-        }
         jllama_model *model = nullptr;
-        EXPECT_NE(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model),
-                  JLLAMA_STATUS_OK)
-            << constraint;
+        EXPECT_NE(load_args(args, &model), JLLAMA_STATUS_OK) << constraint;
         EXPECT_EQ(model, nullptr);
         // the refusal carries upstream's reason (patches/0031; before it, stderr had it alone)
         EXPECT_NE(std::string(jllama_last_error()).find("Failed to parse model parameters"), std::string::npos)
@@ -868,16 +819,10 @@ TEST(CApiLoadModes, EveryLoadModeReadsTheSameWeights) {
         // -lv 4: llama's INFO lines, among them the one that says the file was opened for direct I/O
         const std::vector<std::string> args = {"jllama",      "-m", path, "-c",          "128", "-ngl", "0",
                                                "--no-warmup", "-t", "2",  "--load-mode", mode,  "-lv",  "4"};
-        std::vector<const char *> argv;
-        for (const auto &a : args) {
-            argv.push_back(a.c_str());
-        }
         jllama_model *model = nullptr;
         {
             LogCapture log;
-            ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model),
-                      JLLAMA_STATUS_OK)
-                << mode << ": " << jllama_last_error();
+            ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << mode << ": " << jllama_last_error();
             log.stop();
             if (std::string(mode) == "dio") {
                 dio_log = log.text();
@@ -1004,14 +949,8 @@ TEST_F(CApi, SeveralPromptsInOneRequestAreRefusedNotDropped) {
 TEST_F(CApi, SeveralCompletionsInOneRequestAreRefusedNotDropped) {
     const std::vector<std::string> args = {"jllama", "-m",   path_, "-c",          "128", "-np",
                                            "2",      "-ngl", "0",   "--no-warmup", "-t",  "2"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *two_slots = nullptr;
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &two_slots),
-              JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_args(args, &two_slots), JLLAMA_STATUS_OK) << jllama_last_error();
 
     Owned response;
     EXPECT_EQ(jllama_completions_oai(two_slots, R"({"prompt":"Hi","n":2,"max_tokens":2})", &response.s),
@@ -1322,13 +1261,7 @@ class CApiVocabOnly : public ::testing::Test {
         path_ = write_tiny_llama_gguf("jllama-c-api-vocab-only");
         ASSERT_FALSE(path_.empty());
         const std::vector<std::string> args = {"jllama", "-m", path_, "--vocab-only"};
-        std::vector<const char *> argv;
-        for (const auto &a : args) {
-            argv.push_back(a.c_str());
-        }
-        ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model_),
-                  JLLAMA_STATUS_OK)
-            << jllama_last_error();
+        ASSERT_EQ(load_args(args, &model_), JLLAMA_STATUS_OK) << jllama_last_error();
     }
     static void TearDownTestSuite() {
         jllama_model_free(model_);
@@ -1549,12 +1482,7 @@ TEST(CApiSlotFiles, ASlotFileIsNamedInsideTheSlotSaveDirectory) {
     });
     const std::vector<std::string> args = {
         "jllama", "-m", path, "-c", "64", "-ngl", "0", "--no-warmup", "-t", "2", "--slot-save-path", dir.string()};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
     Owned completion;
     ASSERT_EQ(jllama_completions(model, R"({"prompt":"Hello","n_predict":2,"temperature":0})", &completion.s),
               JLLAMA_STATUS_OK)
@@ -1612,13 +1540,8 @@ TEST(CApiSlotFiles, ASlotFileCutInsideItsStateIsRefusedAndTheModelGoesOn) {
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     const std::vector<std::string> args = {
         "jllama", "-m", path, "-c", "64", "-ngl", "0", "--no-warmup", "-t", "2", "--slot-save-path", dir.string()};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
     const char *request =
         R"({"prompt":"Hello there, a prompt of some tokens","n_predict":4,"temperature":0,"cache_prompt":true})";
     const auto complete = [&]() {
@@ -1778,13 +1701,7 @@ class CApiFim : public ::testing::Test {
         ASSERT_FALSE(path_.empty());
         const std::vector<std::string> args = {"jllama", "-m", path_,         "-c", "128",
                                                "-ngl",   "0",  "--no-warmup", "-t", "2"};
-        std::vector<const char *> argv;
-        for (const auto &a : args) {
-            argv.push_back(a.c_str());
-        }
-        ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model_),
-                  JLLAMA_STATUS_OK)
-            << jllama_last_error();
+        ASSERT_EQ(load_args(args, &model_), JLLAMA_STATUS_OK) << jllama_last_error();
     }
     static void TearDownTestSuite() {
         jllama_model_free(model_);
@@ -1845,13 +1762,7 @@ class CApiVision : public ::testing::Test {
         ASSERT_FALSE(mmproj_.empty());
         const std::vector<std::string> args = {"jllama", "-m",   path_, "--mmproj",    mmproj_, "-c",
                                                "128",    "-ngl", "0",   "--no-warmup", "-t",    "2"};
-        std::vector<const char *> argv;
-        for (const auto &a : args) {
-            argv.push_back(a.c_str());
-        }
-        ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model_),
-                  JLLAMA_STATUS_OK)
-            << jllama_last_error();
+        ASSERT_EQ(load_args(args, &model_), JLLAMA_STATUS_OK) << jllama_last_error();
     }
     static void TearDownTestSuite() {
         jllama_model_free(model_);
@@ -2244,13 +2155,8 @@ TEST(CApiTemplate, AToolCallWhoseArgumentsWereCutOffIsTheCallersFaultAndTheHisto
                              "{%- if add_generation_prompt -%}<assistant>{%- endif -%}";
     const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
                                            tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
 
     const auto history = [](const char *arguments, bool with_call) {
         json messages = json::array({json{{"role", "user"}, {"content", "Hi"}}});
@@ -2329,13 +2235,8 @@ TEST(CApiTemplate, AChatTemplateMayChainComparisonsAndUnpackArguments) {
                              "{%- endif -%}";
     const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
                                            tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
 
     Owned one;
     EXPECT_EQ(jllama_apply_template(model, R"({"messages":[{"role":"user","content":"Hi"}]})", &one.s),
@@ -2372,13 +2273,8 @@ TEST(CApiTemplate, AChatTemplateMayRenderJsonWithSortedKeys) {
                              "{%- if add_generation_prompt -%}<assistant>{%- endif -%}";
     const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
                                            tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
 
     Owned rendered;
     EXPECT_EQ(jllama_apply_template(model,
@@ -2422,13 +2318,8 @@ TEST(CApiTemplate, AnIntegerOutsideItsRangeSaturatesInAChatTemplate) {
         "|{{ [9223372036854775807, 9223372036854775807] | sum }}|{{ 2.5 | int }}]";
     const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
                                            tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
     Owned rendered;
     EXPECT_EQ(jllama_apply_template(model, R"({"messages":[{"role":"user","content":"x"}]})", &rendered.s),
               JLLAMA_STATUS_OK)
@@ -2453,13 +2344,8 @@ TEST(CApiTemplate, AChatTemplateMayUseTheJinjaOfB12431) {
                              ",{{ [1, 2]|sum(start=10) }}|{{ outer('a') }}{{ outer('b') }}{{ ns.f() }}";
     const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
                                            tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
     Owned rendered;
     EXPECT_EQ(jllama_apply_template(model, R"({"messages":[{"role":"user","content":"x"}]})", &rendered.s),
               JLLAMA_STATUS_OK)
@@ -2482,13 +2368,8 @@ TEST(CApiTemplate, AReplaceWithACountOfZeroReplacesNothingAndANegativeIndexCount
                              "|{{ 'abc'[-1] }}{{ 'abc'[-3] }}";
     const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
                                            tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
     Owned rendered;
     EXPECT_EQ(jllama_apply_template(model, R"({"messages":[{"role":"user","content":"x"}]})", &rendered.s),
               JLLAMA_STATUS_OK)
@@ -2519,13 +2400,8 @@ TEST(CApiTemplate, ModuloLoopsTruthinessAndStripFollowPython) {
                              "[{{ '\xE3\x80\x81hi\xE3\x80\x80'.strip('\xE3\x80\x80') }}]";
     const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
                                            tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
     Owned rendered;
     EXPECT_EQ(jllama_apply_template(model, R"({"messages":[{"role":"user","content":"x"}]})", &rendered.s),
               JLLAMA_STATUS_OK)
@@ -2551,13 +2427,8 @@ TEST(CApiTemplate, EqAndNeTestsCompareNoneUndefinedArraysAndObjects) {
                              "|{{ [none, none, [1], [1]]|unique|list|length }}";
     const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
                                            tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
     Owned rendered;
     EXPECT_EQ(jllama_apply_template(model, R"({"messages":[{"role":"user","content":"x"}]})", &rendered.s),
               JLLAMA_STATUS_OK)
@@ -2580,13 +2451,8 @@ TEST(CApiTemplate, AFloatIsWrittenAsPythonsStrWrites) {
                              "|{{ a }} {{ b }} {{ c }} {{ d }} {{ e }}|{{ 'x=' ~ b }}";
     const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
                                            tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
     Owned rendered;
     EXPECT_EQ(jllama_apply_template(
                   model,
@@ -2613,13 +2479,8 @@ TEST(CApiTemplate, TupleLiteralsMayBeEmptyOrEndWithAComma) {
                              "|{{ 'medium' in ('medium',) }}|{{ (1, 2,)|string }}";
     const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
                                            tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
     Owned rendered;
     EXPECT_EQ(jllama_apply_template(model, R"({"messages":[{"role":"user","content":"x"}]})", &rendered.s),
               JLLAMA_STATUS_OK)
@@ -2643,13 +2504,8 @@ TEST(CApiTemplate, AnArrayInAnArrayIsMembership) {
                              "|{{ [1] in [[1], [2]] }}|{{ [3] in [[1], [2]] }}";
     const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
                                            tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
     Owned rendered;
     EXPECT_EQ(jllama_apply_template(model, R"({"messages":[{"role":"user","content":"x"}]})", &rendered.s),
               JLLAMA_STATUS_OK)
@@ -2674,13 +2530,8 @@ TEST(CApiTemplate, ANumberAfterADotIsAMemberAndDictsortGivesTuples) {
                              "|{%- for k, v in {'b': 1, 'a': 2}|dictsort(by='value') -%}{{ k }}{%- endfor -%}";
     const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
                                            tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
     Owned rendered;
     EXPECT_EQ(jllama_apply_template(model, R"({"messages":[{"role":"user","content":"x"}]})", &rendered.s),
               JLLAMA_STATUS_OK)
@@ -2705,13 +2556,8 @@ TEST(CApiTemplate, TheIntFilterParsesAStringAsJinja2Does) {
                              "{%- endif -%}";
     const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
                                            tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
     Owned rendered;
     EXPECT_EQ(jllama_apply_template(model,
                                     R"({"messages":[{"role":"user","content":"x"}],"chat_template_kwargs":)"
@@ -2741,13 +2587,8 @@ TEST(CApiTemplate, AReasoningEffortTheTemplateRejectsIsTheCallersFaultAndNamesTh
                              "{%- if add_generation_prompt -%}<assistant>{%- endif -%}";
     const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
                                            tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
 
     Owned response;
     EXPECT_EQ(jllama_chat_completions(model,
@@ -2783,14 +2624,8 @@ TEST(CApiTemplate, AReasoningEffortOfNoneReachesATemplateThatRendersIt) {
     const auto load = [&](const std::string &tmpl) {
         const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
                                                tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-        std::vector<const char *> argv;
-        for (const auto &a : args) {
-            argv.push_back(a.c_str());
-        }
         jllama_model *model = nullptr;
-        EXPECT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model),
-                  JLLAMA_STATUS_OK)
-            << jllama_last_error();
+        EXPECT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
         return model;
     };
     const auto levels = [](jllama_model *model) {
@@ -2848,13 +2683,8 @@ TEST(CApiTemplate, AReasoningEffortOfOffTurnsThinkingOffLikeNone) {
     ASSERT_FALSE(path.empty());
     const std::vector<std::string> args = {"jllama",   "-m",   path, "-c",          "128", "--chat-template",
                                            tmpl.str(), "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
     const auto render = [&](const char *effort) {
         const json request = {{"messages", json::array({{{"role", "user"}, {"content", "Hi"}}})},
                               {"reasoning_effort", effort}};
@@ -2894,13 +2724,8 @@ TEST(CApiTemplateStops, ARawCompletionWithMessagesStopsAtTheStopWordsOfTheChatTe
                              "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
     const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
                                            tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
 
     const json request = {{"messages", json::array({json{{"role", "user"}, {"content", "Hi"}}})},
                           {"grammar", "root ::= \"</assistant>\""},
@@ -2963,13 +2788,8 @@ const char *THINKING_TEMPLATE =
 jllama_model *load_with_chat_template(const std::string &path, const std::string &tmpl) {
     const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "128", "--chat-template",
                                            tmpl,     "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    EXPECT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    EXPECT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
     return model;
 }
 
@@ -3293,13 +3113,8 @@ TEST(CApiReasoningBudget, TheBudgetForcesQwen4sBareCloserRightAfterTheThought) {
     // the template's system turn alone is some hundred bytes, a token each
     const std::vector<std::string> args = {"jllama",   "-m",   path, "-c",          "512", "--chat-template",
                                            tmpl.str(), "-ngl", "0",  "--no-warmup", "-t",  "2"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
     Owned prompt;
     ASSERT_EQ(jllama_apply_template(model, budget_request(1).dump().c_str(), &prompt.s), JLLAMA_STATUS_OK)
         << jllama_last_error();
@@ -3327,13 +3142,8 @@ TEST(CApiReasoningBudget, ARawCompletionWithoutMessagesForcesTheEndTagOfItsOwnTa
     const std::string path = write_tiny_llama_gguf("jllama-c-api-budget-raw", false, 4, {"<think>", "</think>"});
     ASSERT_FALSE(path.empty());
     const std::vector<std::string> args = {"jllama", "-m", path, "-c", "64", "-ngl", "0", "--no-warmup", "-t", "2"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
     json request = {{"prompt", "Hi"},
                     {"n_predict", 6},
                     {"temperature", 0},
@@ -3716,14 +3526,8 @@ TEST_F(CApi, QuantizeWritesAModelThatLoads) {
     std::error_code ec;
     EXPECT_GT(std::filesystem::file_size(out, ec), 0u);
     const std::vector<std::string> args = {"jllama", "-m", out, "-c", "64", "-ngl", "0", "--no-warmup", "-t", "2"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *quantized = nullptr;
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &quantized),
-              JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_args(args, &quantized), JLLAMA_STATUS_OK) << jllama_last_error();
     jllama_model_free(quantized);
     std::filesystem::remove(out, ec);
     EXPECT_EQ(jllama_quantize("/nonexistent/in.gguf", out.c_str(), 7, 1, false), JLLAMA_STATUS_ERROR);
@@ -3756,12 +3560,8 @@ namespace {
 jllama_model *load_tiny(const std::string &model_path, const std::vector<std::string> &extra) {
     std::vector<std::string> args = {"jllama", "-m", model_path, "-c", "64", "-ngl", "0", "--no-warmup", "-t", "2"};
     args.insert(args.end(), extra.begin(), extra.end());
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model);
+    load_args(args, &model);
     return model;
 }
 
@@ -3891,18 +3691,6 @@ TEST(GreedyComparison, AnswersPartOnlyAtANearTieAndAgreeUpToRoundingElsewhere) {
 }
 
 namespace {
-
-std::string file_contents(const std::string &path) {
-    std::ifstream in(path, std::ios::binary);
-    std::stringstream bytes;
-    bytes << in.rdbuf();
-    return bytes.str();
-}
-
-void write_bytes(const std::string &path, const std::string &bytes) {
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    out << bytes;
-}
 
 // Every file in the directory of `path` whose name starts with its name and is not it: what a staged
 // write would leave behind.
@@ -5894,9 +5682,7 @@ TEST(CApiStatic, AGgufWithATypeIdOutsideItsEnumIsRefusedAndTheProcessGoesOn) {
     // outside the enum, undefined behaviour in C++. A file that carries one is refused by name.
     const std::string good = write_tiny_llama_gguf("jllama-c-api-gguf-types-good");
     ASSERT_FALSE(good.empty());
-    std::ifstream in(good, std::ios::binary);
-    const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    in.close();
+    const std::string bytes = file_contents(good);
     const auto copy = [&](const char *name) {
         const std::string path = good + "." + name + ".gguf";
         std::ofstream(path, std::ios::binary) << bytes;
@@ -5997,9 +5783,7 @@ TEST(CApiStatic, AGgufWhoseKeyOrTensorNameHoldsANulByteIsRefusedAndTheProcessGoe
     spec.extra_str = {{"jllama_extra", "x"}};
     const std::string good = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(good.empty());
-    std::ifstream in(good, std::ios::binary);
-    const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    in.close();
+    const std::string bytes = file_contents(good);
     // a copy with one byte of the string `name` (as the file stores it) set to NUL
     const auto with_nul = [&](const char *suffix, const std::string &name, size_t at) {
         std::string copy = bytes;
@@ -7188,8 +6972,7 @@ TEST_F(CApiVision, AGifOfAnLzwCodeSizeAboveEightIsRefusedAndAJpegWithoutAScanIsA
     // patches/0110 (MtmdImages.AJpegWithoutAScanIsABlackPictureAndNoHeapContent) -- and the request is answered.
     // What the decoder refuses, mtmd hands to its video decoder, and ffmpeg reads that GIF: the model is loaded
     // with an ffmpeg directory that holds no ffmpeg, so that the refusal is the image decoder's on every machine.
-    const std::filesystem::path no_ffmpeg = jllama_test::unique_temp_path("jllama-c-api-no-ffmpeg");
-    std::filesystem::create_directories(no_ffmpeg);
+    const std::filesystem::path no_ffmpeg = fresh_dir("jllama-c-api-no-ffmpeg");
     jllama_model *model = load_tiny(path_, {"--mmproj", mmproj_, "--video-ffmpeg-dir", no_ffmpeg.string()});
     ASSERT_NE(model, nullptr) << jllama_last_error();
     const auto gif = [](uint8_t code_size, const std::vector<uint8_t> &raster) {
@@ -7347,8 +7130,7 @@ TEST(MtmdImages, PnmAndTgaAreDecodedToTheirPixels) {
     }
     // what the image decoder refuses goes to the video decoder: an ffmpeg directory that holds no ffmpeg keeps a
     // refusal the image decoder's
-    const std::filesystem::path no_ffmpeg = jllama_test::unique_temp_path("jllama-pnm-tga-no-ffmpeg");
-    std::filesystem::create_directories(no_ffmpeg);
+    const std::filesystem::path no_ffmpeg = fresh_dir("jllama-pnm-tga-no-ffmpeg");
     const std::string no_ffmpeg_dir = no_ffmpeg.string();
     mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
     opt.video_params.ffmpeg_bin_dir = no_ffmpeg_dir.c_str();
@@ -7376,8 +7158,7 @@ TEST_F(CApiVision, ATopDownBmpIsTheSamePictureAsABottomUpOne) {
     // same probabilities, the third others, so the picture reaches the model. What stb refuses, mtmd hands
     // to its video decoder, which reads a BMP: the model is loaded with an ffmpeg directory that holds no
     // ffmpeg, so that a refusal is the image decoder's on every machine.
-    const std::filesystem::path no_ffmpeg = jllama_test::unique_temp_path("jllama-c-api-bmp-no-ffmpeg");
-    std::filesystem::create_directories(no_ffmpeg);
+    const std::filesystem::path no_ffmpeg = fresh_dir("jllama-c-api-bmp-no-ffmpeg");
     jllama_model *model = load_tiny(path_, {"--mmproj", mmproj_, "--video-ffmpeg-dir", no_ffmpeg.string()});
     ASSERT_NE(model, nullptr) << jllama_last_error();
     Owned meta;
@@ -11045,8 +10826,7 @@ TEST(CApiLoadErrors, AFailedLoadNamesTheLoadersReason) {
     // llama_model_load() catches the loader's exception and only logs its message, so a failed load was
     // "could not load model from given file path" whatever the file was; the engine keeps the reason the
     // loader logged on the loading thread and appends it (jllama_last_error, a Java LlamaException).
-    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-load-errors");
-    std::filesystem::create_directories(dir);
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-load-errors");
     const std::string not_gguf = (dir / "not-a-model.gguf").string();
     {
         std::ofstream out(not_gguf, std::ios::binary);
@@ -11089,8 +10869,7 @@ TEST(CApiLoadErrors, AFailedLoadNamesTheLoadersReason) {
 // The loader's reason reaches every engine that loads a model, not only jllama_model_load (TODO DL2): text to
 // speech, the trainer and the importance matrix named the file and nothing else.
 TEST(CApiLoadErrors, EveryEngineNamesTheLoadersReason) {
-    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-engine-load-errors");
-    std::filesystem::create_directories(dir);
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-engine-load-errors");
     const std::string not_gguf = (dir / "not-a-model.gguf").string();
     {
         std::ofstream out(not_gguf, std::ios::binary);
@@ -11161,8 +10940,7 @@ TEST(CApiLoadErrors, AFailedLoadNamesItsReasonWhileAnotherThreadLoads) {
     // tries, measured 2026-11-27). The other thread here loads in a loop -- mostly a file that is not there
     // (a load that fails before the model), every eighth time the tiny model (a load that runs the fit's
     // log scope, which saves and restores the logger) -- while this one fails to load a file that is no GGUF.
-    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-load-errors-threads");
-    std::filesystem::create_directories(dir);
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-load-errors-threads");
     const std::string not_gguf = (dir / "not-a-model.gguf").string();
     {
         std::ofstream out(not_gguf, std::ios::binary);
@@ -11560,14 +11338,8 @@ TEST(CApiThreads, ALongPromptsEmbeddingLookupGivesTheSameAnswerOnOneAndOnFourThr
     for (const char *threads : {"1", "4"}) {
         const std::vector<std::string> args = {"jllama", "-m",   path, "-c",          "4096", "-b",    "4096", "-ub",
                                                "4096",   "-ngl", "0",  "--no-warmup", "-t",   threads, "-tb",  threads};
-        std::vector<const char *> argv;
-        for (const auto &a : args) {
-            argv.push_back(a.c_str());
-        }
         jllama_model *model = nullptr;
-        ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model),
-                  JLLAMA_STATUS_OK)
-            << jllama_last_error();
+        ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
         Owned response;
         ASSERT_EQ(jllama_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
             << jllama_last_error();
@@ -11822,11 +11594,7 @@ TEST(CApiBatchSize, AServerWithABatchOfOneTokenStartsAndAnswers) {
         std::vector<std::string> args = {"llama-server", "-m",        path,     "-c", "64", "-ngl", "0",
                                          "--host",       "127.0.0.1", "--port", "0"};
         args.insert(args.end(), batch.begin(), batch.end());
-        std::vector<const char *> argv;
-        for (const auto &a : args) {
-            argv.push_back(a.c_str());
-        }
-        const jllama_status status = jllama_server_start(static_cast<int>(argv.size()), argv.data(), server);
+        const jllama_status status = server_start_args(args, server);
         *port = status == JLLAMA_STATUS_OK ? bound_port(*server) : 0;
         return status;
     };
@@ -11862,20 +11630,12 @@ TEST(CApiBatchSize, AServerWithABatchOfOneTokenStartsAndAnswers) {
     {
         // from the environment, which the parse applies before the argv
         SCOPED_TRACE("LLAMA_ARG_BATCH");
-#ifdef _WIN32
-        _putenv_s("LLAMA_ARG_BATCH", "1 ");
-#else
-        setenv("LLAMA_ARG_BATCH", "1 ", 1);
-#endif
+        set_env("LLAMA_ARG_BATCH", "1 ");
         jllama_server *server = nullptr;
         int port = 0;
         const jllama_status status = start({}, &server, &port);
         const std::string error = jllama_last_error();
-#ifdef _WIN32
-        _putenv_s("LLAMA_ARG_BATCH", "");
-#else
-        unsetenv("LLAMA_ARG_BATCH");
-#endif
+        set_env("LLAMA_ARG_BATCH", nullptr);
         ASSERT_EQ(status, JLLAMA_STATUS_OK) << error;
         answers(port);
         EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK) << jllama_last_error();
@@ -12010,10 +11770,7 @@ TEST(CApiInterrupt, AnInterruptEndsAStreamInFlightAndRefusesANewOne) {
             chunks.fetch_add(1);
         }
     });
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-    while (chunks.load() < 3 && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
+    eventually([&] { return chunks.load() >= 3; }, std::chrono::seconds(20), std::chrono::milliseconds(20));
     EXPECT_GE(chunks.load(), 3) << "the stream produced nothing";
     EXPECT_EQ(status.load(), -1) << "the endless stream ended by itself";
     jllama_model_interrupt(model);
@@ -12126,10 +11883,7 @@ TEST(CApiInterrupt, AnInterruptedModelIsNotWokenFromItsSleep) {
     } log_callback_reset;
     jllama_model *model = load_tiny(path, {"--sleep-idle-seconds", "1"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-    while (sleeps.entered.load() < 1 && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
+    eventually([&] { return sleeps.entered.load() >= 1; }, std::chrono::seconds(20), std::chrono::milliseconds(50));
     ASSERT_GE(sleeps.entered.load(), 1);
     jllama_model_interrupt(model);
     Owned completion;
@@ -13437,8 +13191,7 @@ TEST(CApiServer, StoppingAnEmbeddedServerLeavesAQuantizationOnAnotherThreadRunni
     const std::string imatrix = write_tiny_imatrix_gguf(spec);
     ASSERT_FALSE(model.empty());
     ASSERT_FALSE(imatrix.empty());
-    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-models-q");
-    std::filesystem::create_directories(dir);
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-models-q");
     const std::string models_dir = dir.string();
     std::atomic<bool> done{false};
     std::atomic<int> quantized{0};
@@ -13483,8 +13236,7 @@ TEST(CApiServer, StoppingAnEmbeddedServerLeavesAQuantizationOnAnotherThreadRunni
 }
 
 TEST(CApiServer, TheEmbeddedServerStartsInRouterModeAndStops) {
-    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-models");
-    std::filesystem::create_directories(dir);
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-models");
     const std::string models_dir = dir.string();
     const char *argv[] = {"llama-server", "--host", "127.0.0.1", "--port", "0", "--models-dir", models_dir.c_str()};
     jllama_server *server = nullptr;
@@ -13521,8 +13273,7 @@ TEST(CApiServer, AnApiKeyFileThatCanBeReadOnlyOnceProtectsTheServer) {
     ASSERT_EQ(write(fds[1], line.data(), line.size()), static_cast<ssize_t>(line.size()));
     close(fds[1]);
     const std::string key_file = "/dev/fd/" + std::to_string(fds[0]);
-    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-api-key");
-    std::filesystem::create_directories(dir);
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-api-key");
     const std::string models_dir = dir.string();
     const std::string port_text = "0";
     const char *argv[] = {"llama-server", "--host",           "127.0.0.1",      "--port",        port_text.c_str(),
@@ -13602,12 +13353,9 @@ TEST(CApiParseFiles, AFileOptionThatWaitsForItsWriterHoldsNoLoggerSwap) {
     // parse their contents (patches/0093); a FIFO the test writes only after a swap stands in for the writer.
     const std::string path = write_tiny_llama_gguf("jllama-c-api-parse-files");
     ASSERT_FALSE(path.empty());
-    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-parse-files");
-    std::filesystem::create_directories(dir);
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-parse-files");
     const std::string fifo = (dir / "file").string();
-    struct env_reset {
-        ~env_reset() { unsetenv("LLAMA_ARG_API_KEY_FILE"); }
-    } reset;
+    const at_scope_exit reset([] { set_env("LLAMA_ARG_API_KEY_FILE", nullptr); });
     struct round {
         const char *name;
         std::vector<std::string> extra;
@@ -13624,21 +13372,15 @@ TEST(CApiParseFiles, AFileOptionThatWaitsForItsWriterHoldsNoLoggerSwap) {
         SCOPED_TRACE(r.name);
         ASSERT_EQ(mkfifo(fifo.c_str(), 0600), 0) << std::strerror(errno);
         if (r.from_env) {
-            setenv("LLAMA_ARG_API_KEY_FILE", fifo.c_str(), 1);
+            set_env("LLAMA_ARG_API_KEY_FILE", fifo.c_str());
         }
         jllama_model *model = nullptr;
         const auto took = log_swap_while_a_reader_waits(fifo, r.text, [&]() {
             std::vector<std::string> args = {"jllama", "-m", path, "-c", "64", "-ngl", "0", "--no-warmup", "-t", "2"};
             args.insert(args.end(), r.extra.begin(), r.extra.end());
-            std::vector<const char *> argv;
-            for (const auto &a : args) {
-                argv.push_back(a.c_str());
-            }
-            EXPECT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model),
-                      JLLAMA_STATUS_OK)
-                << jllama_last_error();
+            EXPECT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
         });
-        unsetenv("LLAMA_ARG_API_KEY_FILE");
+        set_env("LLAMA_ARG_API_KEY_FILE", nullptr);
         EXPECT_GE(took.count(), 0) << "a logger swap waited for the writer of the file the parse reads";
         if (model != nullptr) {
             if (std::string(r.name) == "--grammar-file") {
@@ -13695,17 +13437,14 @@ TEST(CApiServer, AServerWhoseModelFailsToLoadEndsAndTheNextServerStarts) {
     jllama_server *server = nullptr;
     ASSERT_EQ(jllama_server_start(9, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
     ASSERT_NE(server, nullptr);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while (jllama_server_is_running(server) && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
+    eventually([&] { return !jllama_server_is_running(server); }, std::chrono::seconds(30),
+               std::chrono::milliseconds(20));
     EXPECT_FALSE(jllama_server_is_running(server)) << "a server whose model failed to load still runs";
     const auto before_stop = std::chrono::steady_clock::now();
     EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK) << jllama_last_error();
     EXPECT_LT(std::chrono::steady_clock::now() - before_stop, std::chrono::seconds(5));
 
-    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-models-next");
-    std::filesystem::create_directories(dir);
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-models-next");
     const std::string models_dir = dir.string();
     const char *router[] = {"llama-server", "--host", "127.0.0.1", "--port", "0", "--models-dir", models_dir.c_str()};
     jllama_server *next = nullptr;
@@ -13729,13 +13468,7 @@ struct AttachedServer {
         // another program (a parallel test) before the server bound it (TODO X1-13, N4)
         std::vector<std::string> args = {"llama-server", "--host", "127.0.0.1", "--port", "0"};
         args.insert(args.end(), extra.begin(), extra.end());
-        std::vector<const char *> argv;
-        for (const auto &a : args) {
-            argv.push_back(a.c_str());
-        }
-        EXPECT_EQ(jllama_server_start_attached(model, static_cast<int>(argv.size()), argv.data(), &server),
-                  JLLAMA_STATUS_OK)
-            << jllama_last_error();
+        EXPECT_EQ(server_attach_args(model, args, &server), JLLAMA_STATUS_OK) << jllama_last_error();
         if (server != nullptr) {
             Owned addresses;
             EXPECT_EQ(jllama_server_listening_addresses(server, &addresses.s), JLLAMA_STATUS_OK) << jllama_last_error();
@@ -13775,20 +13508,14 @@ TEST(CApiServer, ARouterAcceptsTheDeprecatedUiAgentAndReportsItsUiConfig) {
     // b13110 (#34107) --ui-agent is a deprecated no-op and /props has no ui_agent any more (b12724 to b13109 it
     // had); a launch script that passes it still starts. The attached server's case is
     // TheAttachedServersPropsDescribeItsOwnFrontend.
-    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-router-props");
-    std::filesystem::create_directories(dir);
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-router-props");
     const std::string models_dir = dir.string();
     const auto props = [&models_dir](std::vector<std::string> extra) {
         std::vector<std::string> args = {"llama-server", "--host",  "127.0.0.1", "--port", "0",
                                          "--models-dir", models_dir};
         args.insert(args.end(), extra.begin(), extra.end());
-        std::vector<const char *> argv;
-        for (const auto &a : args) {
-            argv.push_back(a.c_str());
-        }
         jllama_server *server = nullptr;
-        EXPECT_EQ(jllama_server_start(static_cast<int>(argv.size()), argv.data(), &server), JLLAMA_STATUS_OK)
-            << jllama_last_error();
+        EXPECT_EQ(server_start_args(args, &server), JLLAMA_STATUS_OK) << jllama_last_error();
         json answer = json::object();
         if (server == nullptr) {
             return answer;
@@ -13838,8 +13565,7 @@ TEST(CApiServer, ARouterAndAnAttachedServerAreReadyWhenTheirStartReturns) {
         }
         ~hook_scope() { jllama::server_engine::set_listened_hook_for_testing(nullptr); }
     } hold;
-    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-ready");
-    std::filesystem::create_directories(dir);
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-ready");
     const std::string models_dir = dir.string();
     {
         const char *argv[] = {"llama-server", "--host", "127.0.0.1", "--port", "0", "--models-dir", models_dir.c_str()};
@@ -13876,8 +13602,7 @@ TEST(CApiServer, ARoutersModelListingNamesTheContextAModelRunsWith) {
     // loaded --, where it reported the trained maximum. A model trained on 2048 positions, listed by a router started
     // with -c 256 -np 1, is 256, and with -c 1024 -np 2 each slot holds 512 (a slot's share is padded to 256, so
     // -c 256 -np 2 is 256 too). Until b13514 both were 2048.
-    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-models-ctx");
-    std::filesystem::create_directories(dir);
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-models-ctx");
     tiny_model_spec spec;
     spec.prefix = "jllama-c-api-router-ctx";
     spec.n_ctx_train = 2048;
@@ -13917,8 +13642,7 @@ TEST(CApiServer, AServerNamesTheAddressesItListensOn) {
     // TODO N4: a server started with --port 0 listens on a port the system picked, and nothing said which --
     // patches/0075 hands the addresses to the engine, which used them only to wait for the start. A caller had
     // to probe for a free port first, which another program can take before the server binds it (TODO X1-13).
-    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-models-addr");
-    std::filesystem::create_directories(dir);
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-models-addr");
     const std::string models_dir = dir.string();
     const char *argv[] = {"llama-server", "--host", "127.0.0.1", "--port", "0", "--models-dir", models_dir.c_str()};
     jllama_server *server = nullptr;
@@ -14143,13 +13867,6 @@ TEST(CApiServer, AModelLoadedWithTheDeprecatedUiAgentIsAttachedWithoutIt) {
 // AIP_HTTP_PORT with std::stoi at every start, whatever AIP_MODE said, on the server's thread: std::terminate. Each
 // fails the start by name now (patches/0105, the engine's run_catching), the attached one, a router and an instance,
 // and the process goes on; AIP_HTTP_PORT matters only with AIP_MODE=PREDICTION.
-void set_variable(const char *name, const char *value) {
-#if defined(_WIN32)
-    _putenv_s(name, value);
-#else
-    setenv(name, value, 1);
-#endif
-}
 
 void a_prediction_route_that_is_taken_fails_the_server_start() {
     const std::string path = write_tiny_llama_gguf("jllama-c-api-gcp-route");
@@ -14165,20 +13882,12 @@ void a_prediction_route_that_is_taken_fails_the_server_start() {
     const std::vector<std::string> instance_args = {"jllama", "-m",        path,     "-c", "64",
                                                     "--host", "127.0.0.1", "--port", "0"};
     const auto start = [](const std::vector<std::string> &args, jllama_server **out) {
-        std::vector<const char *> argv;
-        for (const auto &a : args) {
-            argv.push_back(a.c_str());
-        }
-        return jllama_server_start(static_cast<int>(argv.size()), argv.data(), out);
+        return server_start_args(args, out);
     };
     const auto attach = [model, &attach_args](jllama_server **out) {
         std::vector<std::string> args = {"jllama", "--host", "127.0.0.1", "--port", "0"};
         args.insert(args.end(), attach_args.begin(), attach_args.end());
-        std::vector<const char *> argv;
-        for (const auto &a : args) {
-            argv.push_back(a.c_str());
-        }
-        return jllama_server_start_attached(model, static_cast<int>(argv.size()), argv.data(), out);
+        return server_attach_args(model, args, out);
     };
     const auto every_start_fails = [&](const std::string &expected) {
         SCOPED_TRACE(expected);
@@ -14224,23 +13933,23 @@ void a_prediction_route_that_is_taken_fails_the_server_start() {
     };
 
     // AIP_HTTP_PORT that is no number, without AIP_MODE: not read at all
-    set_variable("AIP_MODE", "");
-    set_variable("AIP_HTTP_PORT", "no-port");
+    set_env("AIP_MODE", "");
+    set_env("AIP_HTTP_PORT", "no-port");
     every_start_starts();
 
-    set_variable("AIP_MODE", "PREDICTION");
-    set_variable("AIP_HTTP_PORT", "0"); // the mode's port replaces --port: 0, any free one
-    set_variable("AIP_PREDICT_ROUTE", "/health");
+    set_env("AIP_MODE", "PREDICTION");
+    set_env("AIP_HTTP_PORT", "0"); // the mode's port replaces --port: 0, any free one
+    set_env("AIP_PREDICT_ROUTE", "/health");
     every_start_fails("AIP_PREDICT_ROUTE=/health conflicts with an existing llama-server route");
-    set_variable("AIP_PREDICT_ROUTE", "/predict(");
+    set_env("AIP_PREDICT_ROUTE", "/predict(");
     every_start_fails("AIP_PREDICT_ROUTE=/predict( is no route the HTTP server can register");
-    set_variable("AIP_PREDICT_ROUTE", "/predict");
-    set_variable("AIP_HEALTH_ROUTE", "/health(");
+    set_env("AIP_PREDICT_ROUTE", "/predict");
+    set_env("AIP_HEALTH_ROUTE", "/health(");
     every_start_fails("AIP_HEALTH_ROUTE=/health( is no route the HTTP server can register");
-    set_variable("AIP_HEALTH_ROUTE", "");
-    set_variable("AIP_HTTP_PORT", "no-port");
+    set_env("AIP_HEALTH_ROUTE", "");
+    set_env("AIP_HTTP_PORT", "no-port");
     every_start_fails("AIP_HTTP_PORT='no-port' is no port number");
-    set_variable("AIP_HTTP_PORT", "0");
+    set_env("AIP_HTTP_PORT", "0");
     every_start_starts();
 
     jllama_model_free(model);
@@ -14888,17 +14597,11 @@ TEST(CApiRpc, ALoadWithAnUnreachableRpcServerFailsAsAServerStartDoes) {
     // among them, while jllama_server_start answers the same argv JLLAMA_STATUS_ERROR: an RPC server
     // that does not answer is no request of anybody's
     const std::vector<std::string> args = {"jllama", "-m", "/nonexistent/jllama-rpc.gguf", "--rpc", "127.0.0.1:1"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    EXPECT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model),
-              JLLAMA_STATUS_ERROR);
+    EXPECT_EQ(load_args(args, &model), JLLAMA_STATUS_ERROR);
     EXPECT_EQ(model, nullptr);
     EXPECT_NE(std::string(jllama_last_error()).find("127.0.0.1:1"), std::string::npos) << jllama_last_error();
-    EXPECT_EQ(jllama_model_load_video(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, nullptr, &model),
-              JLLAMA_STATUS_ERROR);
+    EXPECT_EQ(load_video_args(args, nullptr, &model), JLLAMA_STATUS_ERROR);
 }
 
 TEST(CApiRpc, AStopWhileNoServeRunsDoesNotStopTheNextOne) {
@@ -15101,30 +14804,21 @@ TEST(CApiRpc, ALoadWithASlowRpcServerDoesNotHoldTheLogLockWhileItConnects) {
     // long; the bound leaves the rest for a slow machine (qemu, s390x) to parse in.
     const auto delay = std::chrono::milliseconds(1500);
     const int delayed = 2;
-    struct env_reset {
-        ~env_reset() { unsetenv("LLAMA_ARG_RPC"); }
-    } reset;
+    const at_scope_exit reset([] { set_env("LLAMA_ARG_RPC", nullptr); });
     for (const bool from_env : {false, true}) {
         SCOPED_TRACE(from_env ? "LLAMA_ARG_RPC" : "--rpc");
         delaying_proxy proxy(port, delay, delayed); // a new endpoint each round: nothing of it is registered yet
         ASSERT_NE(proxy.port(), 0);
         std::vector<std::string> args = {"jllama", "-m", path, "-c", "64", "-ngl", "0", "--no-warmup", "-t", "2"};
         if (from_env) {
-            setenv("LLAMA_ARG_RPC", proxy.endpoint().c_str(), 1);
+            set_env("LLAMA_ARG_RPC", proxy.endpoint().c_str());
         } else {
             args.insert(args.end(), {"--rpc", proxy.endpoint()});
         }
         jllama_model *model = nullptr;
-        const auto longest = longest_log_swap_during([&]() {
-            std::vector<const char *> argv;
-            for (const auto &a : args) {
-                argv.push_back(a.c_str());
-            }
-            EXPECT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model),
-                      JLLAMA_STATUS_OK)
-                << jllama_last_error();
-        });
-        unsetenv("LLAMA_ARG_RPC");
+        const auto longest = longest_log_swap_during(
+            [&]() { EXPECT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error(); });
+        set_env("LLAMA_ARG_RPC", nullptr);
         EXPECT_GT(proxy.connections(), 0) << "the load never reached the server";
         EXPECT_LT(longest, delay / 2) << "a logger swap waited " << longest.count() << " ms for the parse";
         if (model != nullptr) {
@@ -15145,14 +14839,8 @@ TEST(CApiRpc, ALoadWithASlowRpcServerDoesNotHoldTheLogLockWhileItConnects) {
             "llama-server", "-m",        path,     "-c", "64",    "-ngl",          "0",
             "--host",       "127.0.0.1", "--port", "0",  "--rpc", proxy.endpoint()};
         jllama_server *native = nullptr;
-        const auto longest = longest_log_swap_during([&]() {
-            std::vector<const char *> argv;
-            for (const auto &a : args) {
-                argv.push_back(a.c_str());
-            }
-            EXPECT_EQ(jllama_server_start(static_cast<int>(argv.size()), argv.data(), &native), JLLAMA_STATUS_OK)
-                << jllama_last_error();
-        });
+        const auto longest = longest_log_swap_during(
+            [&]() { EXPECT_EQ(server_start_args(args, &native), JLLAMA_STATUS_OK) << jllama_last_error(); });
         EXPECT_GT(proxy.connections(), 0) << "the start never reached the server";
         EXPECT_LT(longest, delay / 2) << "a logger swap waited " << longest.count() << " ms for the parse";
         if (native != nullptr) {
@@ -15170,15 +14858,8 @@ TEST(CApiRpc, ALoadWithASlowRpcServerDoesNotHoldTheLogLockWhileItConnects) {
         const std::vector<std::string> args = {"llama-server", "--host",        "127.0.0.1", "--port", "0",
                                                "--rpc",        proxy.endpoint()};
         jllama_server *attached = nullptr;
-        const auto longest = longest_log_swap_during([&]() {
-            std::vector<const char *> argv;
-            for (const auto &a : args) {
-                argv.push_back(a.c_str());
-            }
-            EXPECT_EQ(jllama_server_start_attached(model, static_cast<int>(argv.size()), argv.data(), &attached),
-                      JLLAMA_STATUS_OK)
-                << jllama_last_error();
-        });
+        const auto longest = longest_log_swap_during(
+            [&]() { EXPECT_EQ(server_attach_args(model, args, &attached), JLLAMA_STATUS_OK) << jllama_last_error(); });
         EXPECT_GT(proxy.connections(), 0) << "the attach never registered the server";
         EXPECT_LT(longest, delay / 2) << "a logger swap waited " << longest.count() << " ms for the parse";
         if (attached != nullptr) {
@@ -15186,13 +14867,8 @@ TEST(CApiRpc, ALoadWithASlowRpcServerDoesNotHoldTheLogLockWhileItConnects) {
         }
         const std::vector<std::string> unreachable = {"llama-server", "--host",     "127.0.0.1", "--port", "0",
                                                       "--rpc",        "127.0.0.1:1"};
-        std::vector<const char *> argv;
-        for (const auto &a : unreachable) {
-            argv.push_back(a.c_str());
-        }
         jllama_server *refused = nullptr;
-        EXPECT_NE(jllama_server_start_attached(model, static_cast<int>(argv.size()), argv.data(), &refused),
-                  JLLAMA_STATUS_OK);
+        EXPECT_NE(server_attach_args(model, unreachable, &refused), JLLAMA_STATUS_OK);
         EXPECT_EQ(refused, nullptr);
         EXPECT_NE(std::string(jllama_last_error()).find("127.0.0.1:1"), std::string::npos) << jllama_last_error();
         jllama_model_free(model);
@@ -17433,10 +17109,7 @@ TEST(CApiLfm3AudioSleep, ARealtimeSessionWakesASleepingModel) {
                                                "5", "--sleep-idle-seconds", "1"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
     const auto asleep = [&lines](int n) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-        while (lines.count() < n && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
+        eventually([&] { return lines.count() >= n; }, std::chrono::seconds(30), std::chrono::milliseconds(50));
         return lines.count() >= n;
     };
     {
@@ -17497,10 +17170,7 @@ TEST_F(CApiLfm3Audio, AnIdleRealtimeSessionDoesNotHoldTheServerStop) {
     attached->server = nullptr; // stopped here, not by the destructor
     auto stopped = std::make_shared<std::atomic<int>>(-1);
     std::thread([server, stopped]() { stopped->store(jllama_server_stop(server)); }).detach();
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while (stopped->load() == -1 && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
+    eventually([&] { return stopped->load() != -1; }, std::chrono::seconds(30), std::chrono::milliseconds(20));
     ASSERT_EQ(stopped->load(), JLLAMA_STATUS_OK) << "the stop waited for the idle realtime client";
     EXPECT_TRUE(session.next().is_null()) << "the session outlived the server";
     // the model is the model's, not the server's: it still answers
@@ -20245,10 +19915,7 @@ TEST_F(CApiEnumSweep, AnImportanceMatrixChangesTheWeightsAndIsRecorded) {
     ASSERT_EQ(jllama_quantize_imatrix(path_.c_str(), weighted.c_str(), 15, 1, false, imatrix_.c_str()),
               JLLAMA_STATUS_OK)
         << jllama_last_error();
-    const auto bytes = [](const std::string &file) {
-        std::ifstream in(file, std::ios::binary);
-        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    };
+    const auto bytes = [](const std::string &file) { return file_contents(file); };
     EXPECT_NE(bytes(plain), bytes(weighted));
 
     gguf_init_params no_data = {true, nullptr};
@@ -20355,8 +20022,7 @@ struct quantize_report {
 };
 
 bool only_the_old_file(const std::string &out, const std::string &old_text) {
-    std::ifstream in(out, std::ios::binary);
-    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const std::string text = file_contents(out);
     if (text != old_text) {
         return false;
     }
@@ -20761,14 +20427,8 @@ TEST(CApiMediaUrls, AnImageUrlOnAPrivateAddressIsRefusedUnlessTheModelAllowsIt) 
         if (allow) {
             args.push_back("--media-allow-private-urls");
         }
-        std::vector<const char *> argv;
-        for (const auto &a : args) {
-            argv.push_back(a.c_str());
-        }
         jllama_model *model = nullptr;
-        EXPECT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model),
-                  JLLAMA_STATUS_OK)
-            << jllama_last_error();
+        EXPECT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
         return model;
     };
     const auto chat = [](const std::string &url) {
@@ -21049,8 +20709,7 @@ TEST_F(CApiVideo, WithoutTheFfmpegProgramsAVideoIsRefusedAndTheModelGoesOn) {
     REQUIRE_FFMPEG();
     // --video-ffmpeg-dir names where the two programs are; a directory without them is a machine
     // without ffmpeg, which must answer the request with an error and leave the process alone
-    const std::filesystem::path empty = jllama_test::unique_temp_path("jllama-no-ffmpeg");
-    std::filesystem::create_directories(empty);
+    const std::filesystem::path empty = fresh_dir("jllama-no-ffmpeg");
     jllama_model *model = load({"--video-ffmpeg-dir", empty.string()});
     ASSERT_NE(model, nullptr) << jllama_last_error();
     const std::vector<uint8_t> clip = ffmpeg_test_clip(2, 4);
@@ -21225,21 +20884,22 @@ struct FakeVideoDecoder {
 };
 
 // The random model with the random vision projector, loaded with `decoder` (null: none).
-jllama_model *load_tiny_vision(const std::string &path, const std::string &mmproj, const jllama_video_decoder *decoder,
-                               const std::vector<std::string> &extra = {}) {
+// A model with its projector and a context of `n_ctx` tokens, through the video decoder; null when it fails.
+jllama_model *load_with_mmproj(const std::string &path, const std::string &mmproj, const std::string &n_ctx,
+                               const jllama_video_decoder *decoder, const std::vector<std::string> &extra = {}) {
     std::vector<std::string> args = {"jllama", "-m",   path, "--mmproj",    mmproj, "-c",
-                                     "512",    "-ngl", "0",  "--no-warmup", "-t",   "2"};
+                                     n_ctx,    "-ngl", "0",  "--no-warmup", "-t",   "2"};
     args.insert(args.end(), extra.begin(), extra.end());
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    if (jllama_model_load_video(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, decoder, &model) !=
-        JLLAMA_STATUS_OK) {
+    if (load_video_args(args, decoder, &model) != JLLAMA_STATUS_OK) {
         return nullptr;
     }
     return model;
+}
+
+jllama_model *load_tiny_vision(const std::string &path, const std::string &mmproj, const jllama_video_decoder *decoder,
+                               const std::vector<std::string> &extra = {}) {
+    return load_with_mmproj(path, mmproj, "512", decoder, extra);
 }
 
 // The fixture of CApiVideo, for the cases that decode through a decoder of the application.
@@ -21338,10 +20998,7 @@ TEST_F(CApiVideoDecoder, AVideoIsDecodedOnTheCallersThreadWhileTheOtherSlotsGoOn
         video_status = jllama_completions(model, video_request.c_str(), &response.s);
     });
     const std::thread::id video_thread = video.get_id();
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while (decoder.holding.load() == 0 && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
+    eventually([&] { return decoder.holding.load() != 0; }, std::chrono::seconds(30), std::chrono::milliseconds(10));
     const bool held = decoder.holding.load() == 1;
 
     std::atomic<bool> answered{false};
@@ -21351,10 +21008,7 @@ TEST_F(CApiVideoDecoder, AVideoIsDecodedOnTheCallersThreadWhileTheOtherSlotsGoOn
         text_status = jllama_completions(model, R"({"prompt":"look  now","n_predict":4,"temperature":0})", &response.s);
         answered = true;
     });
-    const auto text_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-    while (!answered.load() && std::chrono::steady_clock::now() < text_deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
+    eventually([&] { return answered.load(); }, std::chrono::seconds(15), std::chrono::milliseconds(10));
     const bool answered_while_decoding = answered.load();
     decoder.open_gate();
     text.join();
@@ -21436,12 +21090,7 @@ TEST_F(CApiVideoDecoder, TheDecoderIsReleasedOnceAlsoWhenTheLoadFails) {
     // a decoder without its required functions is refused by name, and released
     c_decoder.read_frame = nullptr;
     const std::vector<std::string> args = {"jllama", "-m", path_, "--mmproj", mmproj_, "-ngl", "0"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
-    EXPECT_EQ(jllama_model_load_video(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &c_decoder, &model),
-              JLLAMA_STATUS_INVALID_REQUEST);
+    EXPECT_EQ(load_video_args(args, &c_decoder, &model), JLLAMA_STATUS_INVALID_REQUEST);
     EXPECT_NE(std::string(jllama_last_error()).find("open, read_frame and close"), std::string::npos)
         << jllama_last_error();
     EXPECT_EQ(decoder.released.load(), 4);
@@ -21453,18 +21102,12 @@ TEST_F(CApiVideoDecoder, TheStructSizeDecidesHowMuchOfTheDecoderIsRead) {
     // trusted with any of them, release included (TODO C13: the struct had no size).
     FakeVideoDecoder decoder;
     const std::vector<std::string> args = {"jllama", "-m", path_, "--mmproj", mmproj_, "-ngl", "0", "-c", "512"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     for (const size_t size : {size_t{0}, sizeof(jllama_video_decoder) - 1}) {
         SCOPED_TRACE(size);
         jllama_video_decoder c_decoder = decoder.c_decoder();
         c_decoder.struct_size = size;
         jllama_model *model = reinterpret_cast<jllama_model *>(&decoder); // not null: the load must clear it
-        EXPECT_EQ(
-            jllama_model_load_video(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &c_decoder, &model),
-            JLLAMA_STATUS_INVALID_ARGUMENT);
+        EXPECT_EQ(load_video_args(args, &c_decoder, &model), JLLAMA_STATUS_INVALID_ARGUMENT);
         EXPECT_NE(std::string(jllama_last_error()).find("struct_size"), std::string::npos) << jllama_last_error();
         EXPECT_EQ(model, nullptr);
         EXPECT_EQ(decoder.released.load(), 0) << "released through a struct of an unknown layout";
@@ -21476,10 +21119,7 @@ TEST_F(CApiVideoDecoder, TheStructSizeDecidesHowMuchOfTheDecoderIsRead) {
     } larger = {decoder.c_decoder(), reinterpret_cast<void *>(0x1)};
     larger.known.struct_size = sizeof(later_decoder);
     jllama_model *model = nullptr;
-    ASSERT_EQ(
-        jllama_model_load_video(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &larger.known, &model),
-        JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_video_args(args, &larger.known, &model), JLLAMA_STATUS_OK) << jllama_last_error();
     jllama_model_free(model);
     EXPECT_EQ(decoder.released.load(), 1);
 }
@@ -21488,14 +21128,8 @@ TEST_F(CApiVideoDecoder, ADecoderDoesNotGiveAModelWithoutAProjectorVideo) {
     FakeVideoDecoder decoder;
     const jllama_video_decoder c_decoder = decoder.c_decoder();
     const std::vector<std::string> args = {"jllama", "-m", path_, "-c", "128", "-ngl", "0", "--no-warmup"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    ASSERT_EQ(jllama_model_load_video(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &c_decoder, &model),
-              JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_video_args(args, &c_decoder, &model), JLLAMA_STATUS_OK) << jllama_last_error();
     Owned meta;
     ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
     EXPECT_FALSE(json::parse(meta.str()).at("modalities").at("video").get<bool>());
@@ -21608,10 +21242,7 @@ TEST_F(CApiVideoDecoder, ACallOfTheDecoderIntoTheLibraryKeepsTheModelAwakeForThe
     EXPECT_EQ(status, JLLAMA_STATUS_OK) << jllama_last_error();
     EXPECT_EQ(decoder.frames_read.load(), 4);
     // and the hold is given back when the request ends: the model sleeps again
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-    while (sleeps() == before + during && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
+    eventually([&] { return sleeps() != before + during; }, std::chrono::seconds(20), std::chrono::milliseconds(50));
     EXPECT_GT(sleeps(), before + during) << "the request kept the model awake after it returned";
     jllama_model_free(other);
     jllama_model_free(model);
@@ -21670,18 +21301,7 @@ struct Lfm3OmniPair {
 };
 
 jllama_model *load_lfm3_omni(const Lfm3OmniPair &pair, const jllama_video_decoder *decoder) {
-    const std::vector<std::string> args = {"jllama", "-m",   pair.backbone, "--mmproj",    pair.mmproj, "-c",
-                                           "2048",   "-ngl", "0",           "--no-warmup", "-t",        "2"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
-    jllama_model *model = nullptr;
-    if (jllama_model_load_video(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, decoder, &model) !=
-        JLLAMA_STATUS_OK) {
-        return nullptr;
-    }
-    return model;
+    return load_with_mmproj(pair.backbone, pair.mmproj, "2048", decoder);
 }
 
 // `seconds` of a 440 Hz tone at 16 kHz, LFM3-Audio's rate
@@ -21853,14 +21473,8 @@ TEST(CApiQwen3VlVideo, AVideoIsSampledAtTwoFramesASecondAndMergedInPairsWithoutI
     const jllama_video_decoder c_decoder = decoder.c_decoder();
     const std::vector<std::string> args = {"jllama", "-m",   text, "--mmproj",    mmproj, "-c",
                                            "2048",   "-ngl", "0",  "--no-warmup", "-t",   "2"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    ASSERT_EQ(jllama_model_load_video(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &c_decoder, &model),
-              JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_video_args(args, &c_decoder, &model), JLLAMA_STATUS_OK) << jllama_last_error();
     // two seconds at four frames a second: frames 0, 2, 5, 7 read (round(linspace(0, 7, 4))), two pairs
     const int two_seconds = tokens_evaluated(model, media_prompt_request(model, fake_video(8, 32, 32, 4)));
     EXPECT_EQ(decoder.frames_read.load(), 4);
@@ -21897,14 +21511,8 @@ TEST(CApiQwen3VlVideo, AVideoWithoutAFrameCountIsSampledByTheFramesItsDurationHo
     const jllama_video_decoder c_decoder = decoder.c_decoder();
     const std::vector<std::string> args = {"jllama", "-m",   text, "--mmproj",    mmproj, "-c",
                                            "2048",   "-ngl", "0",  "--no-warmup", "-t",   "2"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    ASSERT_EQ(jllama_model_load_video(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &c_decoder, &model),
-              JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_video_args(args, &c_decoder, &model), JLLAMA_STATUS_OK) << jllama_last_error();
     const auto first_logprobs = [&]() {
         json request = json::parse(media_prompt_request(model, fake_video(8, 32, 32, 4)));
         request["n_probs"] = 4;
@@ -21946,18 +21554,7 @@ glimmer_files write_glimmer(const std::string &name, bool version15 = true, int 
 }
 
 jllama_model *load_glimmer(const glimmer_files &files, const jllama_video_decoder *decoder) {
-    const std::vector<std::string> args = {"jllama", "-m",   files.text, "--mmproj",    files.mmproj, "-c",
-                                           "2048",   "-ngl", "0",        "--no-warmup", "-t",         "2"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
-    jllama_model *model = nullptr;
-    if (jllama_model_load_video(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, decoder, &model) !=
-        JLLAMA_STATUS_OK) {
-        return nullptr;
-    }
-    return model;
+    return load_with_mmproj(files.text, files.mmproj, "2048", decoder);
 }
 
 void remove_glimmer(const glimmer_files &files) {
@@ -22171,10 +21768,8 @@ TEST(CApiSleep, AModelWithAnIdleTimeoutSleepsAgainAfterEveryCall) {
     jllama_model *model = load_tiny(path, {"--sleep-idle-seconds", "1"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
     const auto sleeps = [&lines](int n) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-        while (lines.count("server is entering sleeping state") < n && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
+        eventually([&] { return lines.count("server is entering sleeping state") >= n; }, std::chrono::seconds(20),
+                   std::chrono::milliseconds(50));
         return lines.count("server is entering sleeping state") >= n;
     };
     // a completion (wake_server for the metadata, then wake_and_post), then metadata alone, then
@@ -22227,13 +21822,8 @@ TEST(CApiSleep, AWakeDoesNotCallTheLoadProgressCallbackAgain) {
     };
     const std::vector<std::string> args = {
         "jllama", "-m", path, "-c", "64", "-ngl", "0", "--no-warmup", "-t", "2", "--sleep-idle-seconds", "1"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), progress, &calls, &model), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(load_args(args, &model, progress, &calls), JLLAMA_STATUS_OK) << jllama_last_error();
     const int at_load = calls.load();
     EXPECT_GT(at_load, 0) << "the first load reports its progress";
     const auto slept = [&lines]() {
@@ -23495,10 +23085,7 @@ TEST(CApiImatrix, AComputedImportanceMatrixCoversEveryLayerMatrixAndQuantizesThe
     EXPECT_FLOAT_EQ(fractions.front(), 1.0f / 6.0f);
     EXPECT_FLOAT_EQ(fractions.back(), 1.0f);
     // the same input gives the same file, with or without somebody watching
-    const auto file_bytes = [](const std::string &file) {
-        std::ifstream in(file, std::ios::binary);
-        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    };
+    const auto file_bytes = [](const std::string &file) { return file_contents(file); };
     EXPECT_EQ(file_bytes(reported), file_bytes(imatrix));
 
     // and a callback that says no cancels: an error naming it, and no file
@@ -24014,10 +23601,7 @@ struct sleep_lines {
     ~sleep_lines() { jllama_set_log_callback(nullptr, nullptr); }
 
     bool reached(int count) const {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-        while (n.load() < count && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
+        eventually([&] { return n.load() >= count; }, std::chrono::seconds(20), std::chrono::milliseconds(50));
         return n.load() >= count;
     }
 };
@@ -24439,11 +24023,7 @@ TEST(CApiDownload, AModelUrlIsDownloadedToItsPathAndLoaded) {
     // fails the load by the download's own message, and nothing is left at the target.
     const std::string source = write_tiny_llama_gguf("jllama-c-api-download-source");
     ASSERT_FALSE(source.empty());
-    std::string bytes;
-    {
-        std::ifstream in(source, std::ios::binary);
-        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    }
+    std::string bytes = file_contents(source);
     ASSERT_GT(bytes.size(), 0u);
     jllama_model *reference = load_tiny(source, {});
     ASSERT_NE(reference, nullptr) << jllama_last_error();
@@ -24467,8 +24047,7 @@ TEST(CApiDownload, AModelUrlIsDownloadedToItsPathAndLoaded) {
     } stop{http, serving};
     http.wait_until_ready();
 
-    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-download");
-    std::filesystem::create_directories(dir);
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-download");
     const std::string target = (dir / "downloaded.gguf").string();
     const std::string url = "http://127.0.0.1:" + std::to_string(port) + "/model.gguf";
     jllama_model *downloaded = load_tiny(target, {"--model-url", url});
@@ -24495,11 +24074,7 @@ TEST(CApiDownload, AModelUrlWhoseResponseCarriesAHeaderLineLongerThan8KbIsDownlo
     // before its first byte. cpp-httplib 0.70.0 (b13055, #33829) allows a response 32768 bytes a line.
     const std::string source = write_tiny_llama_gguf("jllama-c-api-download-long-header-source");
     ASSERT_FALSE(source.empty());
-    std::string bytes;
-    {
-        std::ifstream in(source, std::ios::binary);
-        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    }
+    std::string bytes = file_contents(source);
     httplib::Server http;
     http.Get("/model.gguf", [&bytes](const httplib::Request &, httplib::Response &res) {
         res.set_header("X-Jllama-Long", std::string(16000, 'a'));
@@ -24517,8 +24092,7 @@ TEST(CApiDownload, AModelUrlWhoseResponseCarriesAHeaderLineLongerThan8KbIsDownlo
         }
     } stop{http, serving};
     http.wait_until_ready();
-    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-download-long-header");
-    std::filesystem::create_directories(dir);
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-download-long-header");
     const std::string target = (dir / "downloaded.gguf").string();
     jllama_model *downloaded =
         load_tiny(target, {"--model-url", "http://127.0.0.1:" + std::to_string(port) + "/model.gguf"});
@@ -24681,16 +24255,11 @@ TEST(CApiServer, ASingleModelServerReportsItsDownloadAndLoadOverModelsSse) {
     // holds the download at half the file, so the client sees it in progress whatever the timing.
     const std::string source = write_tiny_llama_gguf("jllama-c-api-sse-source");
     ASSERT_FALSE(source.empty());
-    std::string bytes;
-    {
-        std::ifstream in(source, std::ios::binary);
-        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    }
+    std::string bytes = file_contents(source);
     ASSERT_GT(bytes.size(), 2u);
     HeldModelServer model_server(bytes);
     ASSERT_GT(model_server.port, 0);
-    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-sse");
-    std::filesystem::create_directories(dir);
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-sse");
     const std::string target = (dir / "downloaded.gguf").string();
     const std::string url = "http://127.0.0.1:" + std::to_string(model_server.port) + "/model.gguf";
     const std::string port_text = "0";
@@ -24751,10 +24320,7 @@ TEST(CApiServer, ASingleModelServerReportsItsDownloadAndLoadOverModelsSse) {
             // patches/0006 stops them, as upstream's does)
             auto stopped = std::make_shared<std::atomic<int>>(-1);
             std::thread([server, stopped]() { stopped->store(jllama_server_stop(server)); }).detach();
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-            while (stopped->load() == -1 && std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            }
+            eventually([&] { return stopped->load() != -1; }, std::chrono::seconds(30), std::chrono::milliseconds(20));
             ASSERT_EQ(stopped->load(), JLLAMA_STATUS_OK) << "the stop waited for the SSE clients";
             EXPECT_TRUE(late.await_end(10)) << "the late SSE stream outlived the server";
         }
@@ -24778,8 +24344,7 @@ TEST(CApiServer, ASingleModelServerWhoseModelFailsToLoadSaysSoOverModelsSseAndEn
     const std::string bytes(4096, 'x');
     HeldModelServer model_server(bytes);
     ASSERT_GT(model_server.port, 0);
-    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-sse-bad");
-    std::filesystem::create_directories(dir);
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-sse-bad");
     const std::string target = (dir / "downloaded.gguf").string();
     const std::string url = "http://127.0.0.1:" + std::to_string(model_server.port) + "/model.gguf";
     const std::string port_text = "0";
@@ -24803,10 +24368,8 @@ TEST(CApiServer, ASingleModelServerWhoseModelFailsToLoadSaysSoOverModelsSseAndEn
                   index_of(events, [](const json &e) { return is_status(e, "unloaded"); }));
         EXPECT_TRUE(sse.await_end(15)) << "the SSE stream outlived the failed server";
     }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while (jllama_server_is_running(server) && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
+    eventually([&] { return !jllama_server_is_running(server); }, std::chrono::seconds(30),
+               std::chrono::milliseconds(20));
     EXPECT_FALSE(jllama_server_is_running(server)) << "a server whose model failed to load still runs";
     // what llama_server returned, which NativeServer.main makes its exit status (a router reads a
     // worker's exit code: 0 was a clean stop)
@@ -24917,10 +24480,8 @@ void an_embedded_router_serves_its_service_socket_and_stops_through_it() {
         EXPECT_EQ(status->status, 200) << status->body;
         EXPECT_EQ(json::parse(status->body).at("pid").get<int>(), static_cast<int>(::getpid())) << status->body;
         // the lock file is written once the HTTP server listens
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (!std::filesystem::exists(lock_file) && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
+        eventually([&] { return std::filesystem::exists(lock_file); }, std::chrono::seconds(10),
+                   std::chrono::milliseconds(10));
         EXPECT_TRUE(std::filesystem::exists(lock_file));
         // since b13446 (#34350) service.json names the router by the URL it listens on, the first address it
         // logs, where it named the host before
@@ -24946,10 +24507,8 @@ void an_embedded_router_serves_its_service_socket_and_stops_through_it() {
             const auto stop = client.Post("/service/stop", "", "application/json");
             ASSERT_TRUE(stop) << httplib::to_string(stop.error());
             EXPECT_EQ(stop->status, 200) << stop->body;
-            const auto stopped = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-            while (jllama_server_is_running(server) && std::chrono::steady_clock::now() < stopped) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            }
+            eventually([&] { return !jllama_server_is_running(server); }, std::chrono::seconds(20),
+                       std::chrono::milliseconds(20));
             EXPECT_FALSE(jllama_server_is_running(server)) << "/service/stop did not stop the embedded router";
             EXPECT_EQ(jllama_server_exit_code(server), 0);
         }
@@ -25006,10 +24565,7 @@ void stop_after_a_resumable_stream_whose_client_left(int port, const std::functi
     std::this_thread::sleep_for(std::chrono::milliseconds(500)); // the session keeps producing
     auto stopped = std::make_shared<std::atomic<int>>(-1);
     std::thread([stopped, stop]() { stopped->store(stop()); }).detach();
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-    while (stopped->load() == -1 && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
+    eventually([&] { return stopped->load() != -1; }, std::chrono::seconds(20), std::chrono::milliseconds(20));
     if (stopped->load() == -1) {
         std::fprintf(stderr, "the stop waited for the stream whose client left\n");
         std::fflush(stderr);
@@ -25134,10 +24690,7 @@ void stop_while_a_client_waits_for_a_generation(int port, bool stream, const std
     }
     auto stopped = std::make_shared<std::atomic<int>>(-1);
     std::thread([stopped, stop]() { stopped->store(stop()); }).detach();
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-    while (stopped->load() == -1 && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
+    eventually([&] { return stopped->load() != -1; }, std::chrono::seconds(20), std::chrono::milliseconds(20));
     if (stopped->load() == -1) {
         std::fprintf(stderr, "the stop waited for the client of a %s generation\n", stream ? "streamed" : "blocking");
         std::fflush(stderr);
@@ -25255,10 +24808,7 @@ void stop_while_a_client_sends_half_a_header(int port, const std::function<int()
     std::this_thread::sleep_for(std::chrono::milliseconds(500)); // a worker has taken the connection
     auto stopped = std::make_shared<std::atomic<int>>(-1);
     std::thread([stopped, stop]() { stopped->store(stop()); }).detach();
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-    while (stopped->load() == -1 && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
+    eventually([&] { return stopped->load() != -1; }, std::chrono::seconds(20), std::chrono::milliseconds(20));
     if (stopped->load() == -1) {
         std::fprintf(stderr, "the stop waited for the client that sent half a header\n");
         std::fflush(stderr);
@@ -25346,8 +24896,7 @@ void stop_a_server_behind_tls_while(const std::function<void(int)> &client, cons
         std::_Exit(5);
     }).detach();
     const std::string path = write_tiny_llama_gguf("jllama-c-api-stop-tls");
-    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-tls");
-    std::filesystem::create_directories(dir);
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-tls");
     const std::string key = (dir / "key.pem").string();
     const std::string cert = (dir / "cert.pem").string();
     const std::string make_cert = "openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 -keyout '" +
@@ -25393,10 +24942,7 @@ void stop_a_server_behind_tls_while(const std::function<void(int)> &client, cons
     std::this_thread::sleep_for(std::chrono::milliseconds(800)); // a worker has taken the connection
     auto stopped = std::make_shared<std::atomic<int>>(-1);
     std::thread([stopped, server]() { stopped->store(jllama_server_stop(server)); }).detach();
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-    while (stopped->load() == -1 && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
+    eventually([&] { return stopped->load() != -1; }, std::chrono::seconds(20), std::chrono::milliseconds(20));
     if (stopped->load() == -1) {
         std::fprintf(stderr, "the stop waited for the client that %s\n", what);
         std::fflush(stderr);
@@ -25500,8 +25046,7 @@ TEST(CApiServer, ASingleModelServerWhoseDownloadFailsSaysSoOverModelsSseAndEnds)
     } model_server;
     const int model_port = model_server.port;
     ASSERT_GT(model_port, 0);
-    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-sse-404");
-    std::filesystem::create_directories(dir);
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-sse-404");
     const std::string target = (dir / "downloaded.gguf").string();
     const std::string url = "http://127.0.0.1:" + std::to_string(model_port) + "/model.gguf";
     const std::string port_text = "0";
@@ -25529,10 +25074,8 @@ TEST(CApiServer, ASingleModelServerWhoseDownloadFailsSaysSoOverModelsSseAndEnds)
             << json(events).dump();
         EXPECT_TRUE(is_status(events.back(), "unloaded")) << json(events).dump();
     }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while (jllama_server_is_running(server) && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
+    eventually([&] { return !jllama_server_is_running(server); }, std::chrono::seconds(30),
+               std::chrono::milliseconds(20));
     EXPECT_FALSE(jllama_server_is_running(server)) << "a server whose download failed still runs";
     EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK) << jllama_last_error();
     std::error_code ec;
@@ -25589,16 +25132,11 @@ TEST(CApiServer, AStopDuringTheModelsDownloadEndsTheDownload) {
     // upstream's downloader, and the server ends without a model file.
     const std::string source = write_tiny_llama_gguf("jllama-c-api-stop-download-source");
     ASSERT_FALSE(source.empty());
-    std::string bytes;
-    {
-        std::ifstream in(source, std::ios::binary);
-        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    }
+    std::string bytes = file_contents(source);
     ASSERT_GT(bytes.size(), 256u * 40) << "the trickle would end before the stop";
     TricklingModelServer model_server(bytes);
     ASSERT_GT(model_server.port, 0);
-    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-stop-download");
-    std::filesystem::create_directories(dir);
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-stop-download");
     const std::string target = (dir / "downloaded.gguf").string();
     const std::string url = "http://127.0.0.1:" + std::to_string(model_server.port) + "/model.gguf";
     const std::string port_text = "0";
@@ -25616,16 +25154,10 @@ TEST(CApiServer, AStopDuringTheModelsDownloadEndsTheDownload) {
         ASSERT_FALSE(progress.is_null()) << "no download progress";
         auto stopped = std::make_shared<std::atomic<int>>(-1);
         std::thread([server, stopped]() { stopped->store(jllama_server_stop(server)); }).detach();
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (stopped->load() == -1 && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
+        eventually([&] { return stopped->load() != -1; }, std::chrono::seconds(10), std::chrono::milliseconds(20));
         stopped_in_time = stopped->load() != -1;
         model_server.release(); // a stop that waits for the download ends once it is complete
-        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-        while (stopped->load() == -1 && std::chrono::steady_clock::now() < end) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
+        eventually([&] { return stopped->load() != -1; }, std::chrono::seconds(60), std::chrono::milliseconds(20));
         ASSERT_EQ(stopped->load(), JLLAMA_STATUS_OK);
         EXPECT_TRUE(sse.await_end(10)) << "the SSE stream outlived the server";
     }
@@ -25647,16 +25179,11 @@ namespace {
 void a_download_worker_ends_its_download_when_its_host_stops_it() {
     const std::string source = write_tiny_llama_gguf("jllama-c-api-stop-download-worker-source");
     ASSERT_FALSE(source.empty());
-    std::string bytes;
-    {
-        std::ifstream in(source, std::ios::binary);
-        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    }
+    std::string bytes = file_contents(source);
     ASSERT_GT(bytes.size(), 256u * 40) << "the trickle would end before the stop";
     TricklingModelServer model_server(bytes);
     ASSERT_GT(model_server.port, 0);
-    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-stop-download-worker");
-    std::filesystem::create_directories(dir);
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-stop-download-worker");
     const std::string target = (dir / "downloaded.gguf").string();
     const std::string url = "http://127.0.0.1:" + std::to_string(model_server.port) + "/model.gguf";
 
@@ -25712,16 +25239,10 @@ void a_download_worker_ends_its_download_when_its_host_stops_it() {
     ASSERT_TRUE(state->progress.load()) << "the worker reported no download progress";
     auto stopped = std::make_shared<std::atomic<int>>(-1);
     std::thread([server, stopped]() { stopped->store(jllama_server_stop(server)); }).detach();
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (stopped->load() == -1 && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
+    eventually([&] { return stopped->load() != -1; }, std::chrono::seconds(10), std::chrono::milliseconds(20));
     const bool stopped_in_time = stopped->load() != -1;
     model_server.release(); // a stop that waits for the download ends once it is complete
-    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-    while (stopped->load() == -1 && std::chrono::steady_clock::now() < end) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
+    eventually([&] { return stopped->load() != -1; }, std::chrono::seconds(60), std::chrono::milliseconds(20));
     EXPECT_EQ(stopped->load(), JLLAMA_STATUS_OK);
     EXPECT_TRUE(stopped_in_time) << "the stop waited for the download";
     EXPECT_TRUE(state->result.load()) << "the worker reported no result to its router";
@@ -25968,10 +25489,8 @@ TEST(CApiServer, AWorkerCommandIsAListOfArgumentsAndLeavesTheEnvironmentAlone) {
             }
         }
         ASSERT_EQ(status, 200) << "the router never took the load";
-        const auto worker_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (!std::filesystem::exists(args) && std::chrono::steady_clock::now() < worker_deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
+        eventually([&] { return std::filesystem::exists(args); }, std::chrono::seconds(10),
+                   std::chrono::milliseconds(20));
         std::ifstream in(args);
         for (std::string line; std::getline(in, line);) {
             worker_args.push_back(line);
@@ -27561,8 +27080,7 @@ TEST(CApiNonAsciiPaths, PromptsAreLoggedUnderANonAsciiDirectory) {
     std::vector<std::string> logged;
     std::error_code ec;
     for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
-        std::ifstream in(entry.path(), std::ios::binary); // the path itself: .string() is the code page on Windows
-        logged.emplace_back((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        logged.push_back(file_contents(entry.path())); // the path itself: .string() is the code page on Windows
     }
     ASSERT_EQ(logged.size(), 1u) << "the prompt was not logged into the directory";
     EXPECT_EQ(logged.front(), "Hello there");
@@ -27634,22 +27152,6 @@ TEST(CApiNonAsciiPaths, TheMediaDirectoryIsCheckedAsUtf8) {
     std::filesystem::remove_all(dir, ignored);
     std::filesystem::remove(model, ignored);
     std::filesystem::remove(mmproj, ignored);
-}
-
-// Sets (or, with nullptr, removes) an environment variable from UTF-8 text, the way a shell or a
-// parent process hands one to the JVM: UTF-16 on Windows, bytes elsewhere.
-void set_env_utf8(const char *name, const char *value) {
-#ifdef _WIN32
-    const std::wstring wname(name, name + std::strlen(name));
-    const std::wstring wvalue = value != nullptr ? std::filesystem::u8path(value).wstring() : std::wstring();
-    _wputenv_s(wname.c_str(), wvalue.c_str()); // an empty value removes the variable
-#else
-    if (value != nullptr) {
-        setenv(name, value, 1);
-    } else {
-        unsetenv(name);
-    }
-#endif
 }
 
 TEST(CApiNonAsciiPaths, AnOptionFromTheEnvironmentIsReadAsUtf8) {
@@ -27850,8 +27352,7 @@ TEST(CApiParseFiles, AValueOfAnotherOptionThatReadsLikeAFileOptionOpensNoFile) {
     // for a writer it never gets (the parse refuses the FIFO's path as an argument it does not know).
     const std::string path = write_tiny_llama_gguf("jllama-c-api-file-option-as-value");
     ASSERT_FALSE(path.empty());
-    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-file-option-as-value");
-    std::filesystem::create_directories(dir);
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-file-option-as-value");
     const std::string fifo = (dir / "file").string();
     ASSERT_EQ(mkfifo(fifo.c_str(), 0600), 0) << std::strerror(errno);
     std::atomic<bool> returned{false};
@@ -28032,18 +27533,12 @@ TEST(CApiLogFile, TheLogPrefixAndTimestampOptionsOfTheArgvTakeEffect) {
     // the embedded server: router mode over an empty directory needs no model
     const auto server_log = log_file_path("jllama-c-api-log-format-server");
     std::filesystem::remove(server_log, ec);
-    const std::filesystem::path models_dir = jllama_test::unique_temp_path("jllama-c-api-log-format-models");
-    std::filesystem::create_directories(models_dir);
+    const std::filesystem::path models_dir = fresh_dir("jllama-c-api-log-format-models");
     const std::vector<std::string> args = {
         "llama-server", "--models-dir",      models_dir.string(),  "--host", "127.0.0.1", "--port", "0",
         "--log-file",   server_log.string(), "--no-log-timestamps"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_server *server = nullptr;
-    ASSERT_EQ(jllama_server_start(static_cast<int>(argv.size()), argv.data(), &server), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(server_start_args(args, &server), JLLAMA_STATUS_OK) << jllama_last_error();
     for (int i = 0; i < 100 && drained_size(server_log) == 0; i++) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
@@ -28173,8 +27668,7 @@ TEST(CApiLogFile, ASecondLoadOfTheSameFileKeepsItsLinesAndAFileThatCannotBeOpene
     std::filesystem::remove(log, ec);
     const auto read_all = [](const std::filesystem::path &file) {
         drained_size(file);
-        std::ifstream in(file, std::ios::binary);
-        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        return file_contents(file);
     };
     jllama_model *a = load_tiny(model_a, {"--log-file", log.string()});
     ASSERT_NE(a, nullptr) << jllama_last_error();
@@ -28302,9 +27796,7 @@ TEST(CApiLogFile, TheFileOfLlamaArgLogFileIsOwnedLikeTheOption) {
     const std::string log_name = log.string();
     std::error_code ec;
     std::filesystem::remove(log, ec);
-    struct EnvReset {
-        ~EnvReset() { set_env_utf8("LLAMA_ARG_LOG_FILE", nullptr); }
-    } env_reset;
+    const at_scope_exit env_reset([] { set_env_utf8("LLAMA_ARG_LOG_FILE", nullptr); });
     const auto closed_after = [&](const char *what) {
         set_env_utf8("LLAMA_ARG_LOG_FILE", nullptr);
         const auto written = drained_size(log);
@@ -28360,9 +27852,7 @@ TEST(CApiLogFile, TheFileOfLlamaArgLogFileIsOpenedAfterTheParseAndSharedByItsHol
     std::error_code ec;
     std::filesystem::remove(log, ec);
     std::filesystem::remove(other, ec);
-    struct EnvReset {
-        ~EnvReset() { set_env_utf8("LLAMA_ARG_LOG_FILE", nullptr); }
-    } env_reset;
+    const at_scope_exit env_reset([] { set_env_utf8("LLAMA_ARG_LOG_FILE", nullptr); });
     set_env_utf8("LLAMA_ARG_LOG_FILE", log_name.c_str());
     jllama_model *owner = load_tiny(model, {});
     ASSERT_NE(owner, nullptr) << jllama_last_error();
@@ -28561,9 +28051,7 @@ TEST(CApiLogFile, AnEmptyLogFileNameClosesTheFileForEveryHolder) {
     ASSERT_FALSE(model.empty());
     const auto log = log_file_path("jllama-c-api-log-empty");
     std::error_code ec;
-    struct EnvReset {
-        ~EnvReset() { set_env_utf8("LLAMA_ARG_LOG_FILE", nullptr); }
-    } env_reset;
+    const at_scope_exit env_reset([] { set_env_utf8("LLAMA_ARG_LOG_FILE", nullptr); });
 #ifdef _WIN32
     // the C runtime of Windows removes a variable set to an empty value: there is no empty one to read
     const std::vector<bool> sources = {false};
@@ -28628,8 +28116,7 @@ TEST(CApiLogFile, AStoppedServerClosesTheLogFileItsArgvOpened) {
     // returns, in both modes.
     const std::string model = write_tiny_llama_gguf("jllama-c-api-log-file-server");
     ASSERT_FALSE(model.empty());
-    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-log-file-models");
-    std::filesystem::create_directories(dir);
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-log-file-models");
     const std::string models_dir = dir.string();
     std::error_code ec;
     {
@@ -28769,11 +28256,6 @@ TEST(CApiNonAsciiPaths, TheImatrixQuantizerAndTrainerReadAndWriteUnderANonAsciiP
 
 namespace {
 
-void write_text(const std::filesystem::path &path, const std::string &text) {
-    std::ofstream out(path, std::ios::binary);
-    out << text;
-}
-
 // The content of a raw completion of "Hello", or "" when it failed.
 std::string raw_content(jllama_model *model, int n_predict) {
     Owned completion;
@@ -28817,10 +28299,10 @@ TEST(CApiNonAsciiPaths, ArgumentFilesAreReadUnderNonAsciiNames) {
         const auto chat_template = in_place(place, ".jinja");
         const auto schema = in_place(place, ".schema.json");
         const auto keys = in_place(place, ".keys.txt");
-        write_text(grammar, "root ::= \"a\"\n");
-        write_text(chat_template, "[from the file]{{ messages[0].content }}");
-        write_text(schema, R"({"type":"object"})");
-        write_text(keys, "# one key\njllama-utf8-key\n");
+        write_bytes(grammar, "root ::= \"a\"\n");
+        write_bytes(chat_template, "[from the file]{{ messages[0].content }}");
+        write_bytes(schema, R"({"type":"object"})");
+        write_bytes(keys, "# one key\njllama-utf8-key\n");
 
         {
             SCOPED_TRACE("--grammar-file");
@@ -29002,45 +28484,6 @@ TEST(CApiNonAsciiPaths, TheDraftModelControlVectorAndSpeechFilesTakeNonAsciiPath
 
 // ---------------------------------------------------------------------------------------------------
 // The fourth review round of 2026-11-19: what the reviewers found, each case red without its fix.
-
-namespace {
-// Sets (or, with nullptr, removes) an environment variable for the life of the object, and puts back the value
-// it had before.
-struct scoped_env {
-    std::string name;
-    bool had = false;
-    std::string before;
-    scoped_env(std::string n, const char *value) : name(std::move(n)) {
-        const char *old = std::getenv(name.c_str()); // NOLINT(concurrency-mt-unsafe): a test thread alone
-        had = old != nullptr;
-        before = had ? old : "";
-        set(value);
-    }
-    ~scoped_env() { set(had ? before.c_str() : nullptr); }
-    void set(const char *value) const {
-#ifdef _WIN32
-        _putenv_s(name.c_str(), value != nullptr ? value : "");
-#else
-        if (value != nullptr) {
-            setenv(name.c_str(), value, 1);
-        } else {
-            unsetenv(name.c_str());
-        }
-#endif
-    }
-};
-
-std::filesystem::path fresh_dir(const std::string &prefix) {
-    const std::filesystem::path dir = jllama_test::unique_temp_path(prefix);
-    std::filesystem::create_directories(dir);
-    return dir;
-}
-
-void write_bytes(const std::filesystem::path &path, const std::string &bytes) {
-    std::ofstream out(path, std::ios::binary);
-    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-}
-} // namespace
 
 TEST(CApiDraft, ADraftThatIsNoModelFailsTheLoadAndTheProcessGoesOn) {
     // patches/0038: the models handler reads the speculative type of a draft given without --spec-type
@@ -29503,11 +28946,7 @@ TEST(CApiNgramCache, ADynamicCacheWhoseCountsAreAtTheLimitIsSavedAgain) {
             run();
             // every count of the saved cache set to the limit: per n-gram 16 bytes, a count of tokens, and
             // per token its id and its count
-            std::string bytes;
-            {
-                std::ifstream in(dynamic, std::ios::binary);
-                bytes.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-            }
+            std::string bytes = file_contents(dynamic);
             size_t counts = 0;
             for (size_t at = 0; at + 20 <= bytes.size();) {
                 int32_t ntokens = 0;
@@ -29528,8 +28967,7 @@ TEST(CApiNgramCache, ADynamicCacheWhoseCountsAreAtTheLimitIsSavedAgain) {
                 out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
             }
             run(); // the same answer: the same n-grams, whose counts are added to the limit
-            std::ifstream in(dynamic, std::ios::binary);
-            const std::string saved((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            const std::string saved = file_contents(dynamic);
             for (size_t at = 0; at + 20 <= saved.size();) {
                 int32_t ntokens = 0;
                 std::memcpy(&ntokens, saved.data() + at + 16, sizeof(ntokens));
@@ -30156,19 +29594,6 @@ void lift_address_space_limit() { set_memory_limit(0); }
 
 #endif
 
-// Sets (or, for a null value, removes) a variable of this process's environment, which a death-test child inherits.
-void set_test_env(const char *name, const char *value) {
-#ifdef _WIN32
-    _putenv_s(name, value != nullptr ? value : "");
-#else
-    if (value != nullptr) {
-        setenv(name, value, 1);
-    } else {
-        unsetenv(name);
-    }
-#endif
-}
-
 // A death test's child runs the whole test again; the model its parent wrote reaches it through this variable,
 // so that the child writes none of its own (which only it could remove, and a red run left behind).
 constexpr const char *DEATH_TEST_MODEL = "JLLAMA_TEST_DEATH_TEST_MODEL";
@@ -30179,7 +29604,7 @@ std::string death_test_model(const tiny_model_spec &spec) {
     }
     const std::string model = write_tiny_llama_gguf(spec);
     if (!model.empty()) {
-        set_test_env(DEATH_TEST_MODEL, model.c_str());
+        set_env(DEATH_TEST_MODEL, model.c_str());
     }
     return model;
 }
@@ -30206,7 +29631,7 @@ void expect_finetune_fails_under_a_limit(const std::string &config, const std::f
 }
 
 void remove_death_test_model(const std::string &model) {
-    set_test_env(DEATH_TEST_MODEL, nullptr);
+    set_env(DEATH_TEST_MODEL, nullptr);
     std::error_code ec;
     std::filesystem::remove(model, ec);
     std::filesystem::remove(model + ".trained.gguf", ec);
@@ -31073,10 +30498,7 @@ TEST(CApiSleep, ASleepingModelWhoseFileIsGoneIsNotWokenAndAnswersWhenItIsBack) {
     ASSERT_NE(model, nullptr) << jllama_last_error();
     const std::string expected = greedy_answer(model);
     const auto asleep = [&sleeps](int count) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-        while (sleeps.n.load() < count && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
+        eventually([&] { return sleeps.n.load() >= count; }, std::chrono::seconds(20), std::chrono::milliseconds(50));
         return sleeps.n.load() >= count;
     };
     ASSERT_TRUE(asleep(1));
@@ -31143,10 +30565,7 @@ TEST(CApiSleep, AnHttpRequestThatCannotWakeTheModelIsAServerErrorAndTheModelAnsw
         ASSERT_TRUE(first);
         ASSERT_EQ(first->status, 200) << first->body;
         const std::string expected = json::parse(first->body).at("content").get<std::string>();
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-        while (sleeps.n.load() < 1 && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
+        eventually([&] { return sleeps.n.load() >= 1; }, std::chrono::seconds(20), std::chrono::milliseconds(50));
         ASSERT_GE(sleeps.n.load(), 1);
         const std::string moved = path + ".moved";
         std::filesystem::rename(path, moved);
@@ -31386,10 +30805,7 @@ TEST(CApiQwen3TtsClone, AVideoAsTheSpeakerReferenceIsRefusedAndLeavesNoDecoderRu
         EXPECT_NE(std::string(jllama_last_error()).find("is no audio"), std::string::npos) << jllama_last_error();
     }
     // a child the decoder's close ends is reaped there; give a slow machine a moment
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (child_processes() > before && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
+    eventually([&] { return child_processes() <= before; }, std::chrono::seconds(5), std::chrono::milliseconds(50));
     EXPECT_EQ(child_processes(), before) << "a refused video reference left its decoder running";
     jllama_tts_free(tts);
     for (const std::string &p : {backbone, mmproj, mp4}) {
@@ -31404,8 +30820,7 @@ TEST(CApiQwen3TtsClone, AVideoAsTheSpeakerReferenceIsRefusedAndLeavesNoDecoderRu
 // reference -- from an HTTP client, /tts's speaker_ref_b64 -- started ffmpeg on bytes the caller chose. A
 // fake ffmpeg and ffprobe first on PATH leave a marker when they run.
 TEST(CApiQwen3TtsClone, AReferenceThatIsNoAudioIsRefusedWithoutStartingADecoder) {
-    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-fake-ffmpeg");
-    std::filesystem::create_directories(dir);
+    const std::filesystem::path dir = fresh_dir("jllama-fake-ffmpeg");
     const std::filesystem::path marker = dir / "ran";
     for (const char *tool : {"ffmpeg", "ffprobe"}) {
         const std::filesystem::path script = dir / tool;
@@ -31413,8 +30828,7 @@ TEST(CApiQwen3TtsClone, AReferenceThatIsNoAudioIsRefusedWithoutStartingADecoder)
         std::filesystem::permissions(script, std::filesystem::perms::owner_all);
     }
     const char *old_path = std::getenv("PATH");
-    const std::string saved = old_path != nullptr ? old_path : "";
-    setenv("PATH", (dir.string() + ":" + saved).c_str(), 1);
+    const scoped_env path_env("PATH", (dir.string() + ":" + (old_path != nullptr ? old_path : "")).c_str());
     const std::string reference = (dir / "reference.bin").string();
     write_bytes(reference, "this is a text and no audio at all, and no picture either");
     const std::string backbone = jllama_test::write_tiny_qwen3tts_gguf("jllama-qwen3tts-clone-text");
@@ -31431,7 +30845,6 @@ TEST(CApiQwen3TtsClone, AReferenceThatIsNoAudioIsRefusedWithoutStartingADecoder)
     EXPECT_NE(std::string(jllama_last_error()).find("is no audio"), std::string::npos) << jllama_last_error();
     EXPECT_FALSE(std::filesystem::exists(marker)) << "ffmpeg or ffprobe ran on the reference";
     jllama_tts_free(tts);
-    setenv("PATH", saved.c_str(), 1);
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     for (const std::string &p : {backbone, mmproj}) {
@@ -31509,8 +30922,7 @@ struct AttachedTtsServer {
 // (patches/0087 refuses them first, as the engine does). Fake programs first on PATH leave a marker when
 // they run.
 TEST(CApiQwen3TtsCloneServer, AReferenceThatIsNoAudioIsRefusedWithoutStartingADecoder) {
-    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-fake-ffmpeg-tts");
-    std::filesystem::create_directories(dir);
+    const std::filesystem::path dir = fresh_dir("jllama-fake-ffmpeg-tts");
     const std::filesystem::path marker = dir / "ran";
     for (const char *tool : {"ffmpeg", "ffprobe"}) {
         const std::filesystem::path script = dir / tool;
@@ -31518,8 +30930,7 @@ TEST(CApiQwen3TtsCloneServer, AReferenceThatIsNoAudioIsRefusedWithoutStartingADe
         std::filesystem::permissions(script, std::filesystem::perms::owner_all);
     }
     const char *old_path = std::getenv("PATH");
-    const std::string saved = old_path != nullptr ? old_path : "";
-    setenv("PATH", (dir.string() + ":" + saved).c_str(), 1);
+    const scoped_env path_env("PATH", (dir.string() + ":" + (old_path != nullptr ? old_path : "")).c_str());
     {
         AttachedTtsServer tts("jllama-qwen3tts-server-text");
         ASSERT_NE(tts.model, nullptr) << jllama_last_error();
@@ -31539,7 +30950,6 @@ TEST(CApiQwen3TtsCloneServer, AReferenceThatIsNoAudioIsRefusedWithoutStartingADe
         ASSERT_TRUE(clip) << httplib::to_string(clip.error());
         EXPECT_EQ(clip->status, 200) << clip->body;
     }
-    setenv("PATH", saved.c_str(), 1);
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
@@ -31658,10 +31068,7 @@ TEST(CApiQwen3TtsCloneServer, AVideoAsTheSpeakerReferenceIsRefusedAndLeavesNoDec
         ASSERT_TRUE(answer) << httplib::to_string(answer.error());
         EXPECT_EQ(answer->status, 400) << answer->body;
     }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (child_processes() > before && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
+    eventually([&] { return child_processes() <= before; }, std::chrono::seconds(5), std::chrono::milliseconds(50));
     EXPECT_EQ(child_processes(), before) << "a video reference left its decoder running";
 }
 #endif
@@ -31775,15 +31182,10 @@ TEST(CApiServer, ASecondEmbeddedServerIsRefusedWhileOneRuns) {
     const std::filesystem::path models_dir = fresh_dir("jllama-c-api-two-servers");
     const std::vector<std::string> args = {
         "llama-server", "--models-dir", models_dir.string(), "--host", "127.0.0.1", "--port", "0"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_server *first = nullptr;
-    ASSERT_EQ(jllama_server_start(static_cast<int>(argv.size()), argv.data(), &first), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(server_start_args(args, &first), JLLAMA_STATUS_OK) << jllama_last_error();
     jllama_server *second = nullptr;
-    EXPECT_EQ(jllama_server_start(static_cast<int>(argv.size()), argv.data(), &second), JLLAMA_STATUS_ERROR);
+    EXPECT_EQ(server_start_args(args, &second), JLLAMA_STATUS_ERROR);
     EXPECT_NE(std::string(jllama_last_error()).find("already running"), std::string::npos) << jllama_last_error();
     EXPECT_EQ(second, nullptr);
     const std::string model_path = write_tiny_llama_gguf("jllama-c-api-two-servers-model");
@@ -31830,8 +31232,7 @@ TEST(CApiDownload, AFailedDownloadNamesItsUrlWithoutItsCredentialsOrQuery) {
     } stop{http, serving};
     http.wait_until_ready();
 
-    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-download-secret");
-    std::filesystem::create_directories(dir);
+    const std::filesystem::path dir = fresh_dir("jllama-c-api-download-secret");
     const std::string target = (dir / "model.gguf").string();
     for (const std::string &url :
          {"http://127.0.0.1:" + std::to_string(port) + "/model.gguf?X-Amz-Signature=deadbeef42&token=t0k3n",
@@ -31854,11 +31255,7 @@ TEST(CApiDownload, ARerankerWithoutAHeadIsRefusedAfterItsDownload) {
     // refused, and it reranked with the first value of the pooled embedding. It is read after the download.
     const std::string encoder = write_tiny_bert_gguf(false, 2 /* LLAMA_POOLING_TYPE_CLS */, "jllama-bert-download");
     ASSERT_FALSE(encoder.empty());
-    std::string bytes;
-    {
-        std::ifstream in(encoder, std::ios::binary);
-        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    }
+    std::string bytes = file_contents(encoder);
     httplib::Server http;
     http.Get("/encoder.gguf", [&bytes](const httplib::Request &, httplib::Response &res) {
         res.set_content(bytes, "application/octet-stream");
@@ -31942,11 +31339,7 @@ TEST(CApiDownload, ARepositoryOfPresetsIsRefusedByItsCause) {
 static void hf_without_a_tag_takes_a_q4k_file_before_q8_0() {
     const std::string tiny = write_tiny_llama_gguf("jllama-c-api-hf-q4k");
     ASSERT_FALSE(tiny.empty());
-    std::string bytes;
-    {
-        std::ifstream in(tiny, std::ios::binary);
-        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    }
+    std::string bytes = file_contents(tiny);
     const std::string commit = "89abcdef0123456789abcdef0123456789abcdef";
     const std::vector<std::string> files = {"model-BF16.gguf", "model-Q4_K.gguf", "model-Q8_0.gguf"};
     httplib::Server hub;
@@ -32040,10 +31433,8 @@ TEST(CApiServer, AWorkerInARoleThatNeverListensStartsAndReportsToItsRouter) {
         status = jllama_server_start(12, argv, &server);
         error = jllama_last_error();
         if (server != nullptr) {
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-            while (jllama_server_is_running(server) && std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            }
+            eventually([&] { return !jllama_server_is_running(server); }, std::chrono::seconds(60),
+                       std::chrono::milliseconds(20));
             exit_code = jllama_server_exit_code(server);
             jllama_server_stop(server);
         }
@@ -32051,11 +31442,7 @@ TEST(CApiServer, AWorkerInARoleThatNeverListensStartsAndReportsToItsRouter) {
     std::fflush(stdout);
     dup2(saved_out, 1);
     close(saved_out);
-    std::string report;
-    {
-        std::ifstream in(captured, std::ios::binary);
-        report.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    }
+    std::string report = file_contents(captured);
     EXPECT_EQ(status, JLLAMA_STATUS_OK) << error;
     EXPECT_EQ(exit_code, 0);
     EXPECT_NE(report.find("\"result\":\"measured\""), std::string::npos) << report;
@@ -32071,11 +31458,7 @@ TEST(CApiServer, AWorkerInARoleThatNeverListensStartsAndReportsToItsRouter) {
 static void router_downloads_a_model_with_a_worker_over_the_c_api() {
     const std::string tiny = write_tiny_llama_gguf("jllama-c-api-router-download");
     ASSERT_FALSE(tiny.empty());
-    std::string bytes;
-    {
-        std::ifstream in(tiny, std::ios::binary);
-        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    }
+    std::string bytes = file_contents(tiny);
     const std::string commit = "fedcba9876543210fedcba9876543210fedcba98";
     httplib::Server hub;
     std::atomic<int> fetched{0};
@@ -32221,9 +31604,8 @@ static void router_downloads_a_model_with_a_worker_over_the_c_api() {
     jllama_server_stop(server); // waits for the workers, so every report is written
     server = nullptr;
     for (const auto &entry : std::filesystem::directory_iterator(worker_reports)) {
-        std::ifstream in(entry.path(), std::ios::binary);
         ADD_FAILURE() << "a worker's sanitizer report " << entry.path().filename().string() << ":\n"
-                      << std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+                      << file_contents(entry.path());
     }
     std::error_code removed;
     std::filesystem::remove_all(worker_reports, removed);
@@ -32235,11 +31617,7 @@ static void router_downloads_a_model_with_a_worker_over_the_c_api() {
 static void a_router_relays_the_download_of_an_instance() {
     const std::string tiny = write_tiny_llama_gguf("jllama-c-api-router-instance-download");
     ASSERT_FALSE(tiny.empty());
-    std::string bytes;
-    {
-        std::ifstream in(tiny, std::ios::binary);
-        bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    }
+    std::string bytes = file_contents(tiny);
     HeldModelServer held(bytes); // /model.gguf, its second half held until release(); any other path is 404
     ASSERT_GT(held.port, 0);
     const std::string url = "http://127.0.0.1:" + std::to_string(held.port) + "/model.gguf";
@@ -32344,9 +31722,8 @@ static void a_router_relays_the_download_of_an_instance() {
     jllama_server_stop(server); // waits for the workers, so every report is written
     server = nullptr;
     for (const auto &entry : std::filesystem::directory_iterator(worker_reports)) {
-        std::ifstream in(entry.path(), std::ios::binary);
         ADD_FAILURE() << "a worker's sanitizer report " << entry.path().filename().string() << ":\n"
-                      << std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+                      << file_contents(entry.path());
     }
     std::error_code removed;
     std::filesystem::remove_all(worker_reports, removed);
@@ -32461,12 +31838,12 @@ static void a_failed_router_start_leaves_no_measure_worker_behind() {
     std::filesystem::copy_file(tiny, models / "tiny.gguf");
     const char *worker[] = {JLLAMA_SERVER_MAIN};
     ASSERT_EQ(jllama_server_set_worker_argv(1, worker), JLLAMA_STATUS_OK) << jllama_last_error();
-    set_variable("AIP_MODE", "PREDICTION");
-    set_variable("AIP_HTTP_PORT", "0");
+    set_env("AIP_MODE", "PREDICTION");
+    set_env("AIP_HTTP_PORT", "0");
     const std::string models_dir = models.string();
     for (const char *route : {"/health", "/predict("}) {
         SCOPED_TRACE(route);
-        set_variable("AIP_PREDICT_ROUTE", route);
+        set_env("AIP_PREDICT_ROUTE", route);
         // a memory margin makes the router measure every model it knows, in a worker it starts while it is created
         const char *argv[] = {"jllama", "--models-dir", models_dir.c_str(), "--models-memory-margin",
                               "1",      "--host",       "127.0.0.1",        "--port",
@@ -32517,12 +31894,8 @@ static void a_router_that_fails_while_it_is_created_leaves_no_measure_worker_beh
          "127.0.0.1", "--port", "0"}};
     for (const auto &args : cases) {
         SCOPED_TRACE(args[1] == "--models-dir" ? "a UI config that is no JSON" : "more models on startup than allowed");
-        std::vector<const char *> argv;
-        for (const auto &arg : args) {
-            argv.push_back(arg.c_str());
-        }
         jllama_server *server = nullptr;
-        EXPECT_EQ(jllama_server_start(static_cast<int>(argv.size()), argv.data(), &server), JLLAMA_STATUS_ERROR);
+        EXPECT_EQ(server_start_args(args, &server), JLLAMA_STATUS_ERROR);
         if (server != nullptr) {
             jllama_server_stop(server);
         }
@@ -32615,10 +31988,7 @@ std::atomic<bool> g_lease_hook_decided{false};
 // the manager it would use is freed.
 void wait_for_the_router_to_be_gone() {
     g_lease_hook_ran.store(true);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    while (!g_lease_router_stopped.load() && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
+    eventually([&] { return g_lease_router_stopped.load(); }, std::chrono::seconds(3), std::chrono::milliseconds(10));
     if (g_lease_router_stopped.load()) {
         g_lease_ended_after_the_router.store(true);
         g_lease_hook_decided.store(true);
@@ -32810,12 +32180,6 @@ void a_refused_parse_leaves_the_log_as_it_was() {
         std::ifstream in(captured);
         return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     };
-    const auto argv_of = [](const std::vector<std::string> &args, std::vector<const char *> &argv) {
-        argv.clear();
-        for (const auto &a : args) {
-            argv.push_back(a.c_str());
-        }
-    };
     ASSERT_NE(printed_by_a_load().find("loading model"), std::string::npos) << "the capture saw no log line";
 
     // a load whose parse is refused: --log-disable paused the log of the process for good
@@ -32864,10 +32228,8 @@ void a_refused_parse_leaves_the_log_as_it_was() {
     {
         const std::vector<std::string> args = {"jllama", "--models-dir", jllama_test::test_temp_directory().string(),
                                                "--log-disable", "--no-such-option"};
-        std::vector<const char *> argv;
-        argv_of(args, argv);
         jllama_server *server = nullptr;
-        EXPECT_NE(jllama_server_start(static_cast<int>(argv.size()), argv.data(), &server), JLLAMA_STATUS_OK);
+        EXPECT_NE(server_start_args(args, &server), JLLAMA_STATUS_OK);
         EXPECT_EQ(server, nullptr);
         EXPECT_NE(printed_by_a_load().find("loading model"), std::string::npos)
             << "a refused server start disabled the log";
@@ -32877,11 +32239,8 @@ void a_refused_parse_leaves_the_log_as_it_was() {
         jllama_model *model = load_tiny(path, {});
         ASSERT_NE(model, nullptr) << jllama_last_error();
         const std::vector<std::string> args = {"jllama", "--log-disable", "--no-such-option"};
-        std::vector<const char *> argv;
-        argv_of(args, argv);
         jllama_server *server = nullptr;
-        EXPECT_NE(jllama_server_start_attached(model, static_cast<int>(argv.size()), argv.data(), &server),
-                  JLLAMA_STATUS_OK);
+        EXPECT_NE(server_attach_args(model, args, &server), JLLAMA_STATUS_OK);
         EXPECT_EQ(server, nullptr);
         jllama_model_free(model);
         EXPECT_NE(printed_by_a_load().find("loading model"), std::string::npos) << "a refused attach disabled the log";
@@ -32901,11 +32260,9 @@ void a_refused_parse_leaves_the_log_as_it_was() {
                                                "127.0.0.1",
                                                "--port",
                                                "0"};
-        std::vector<const char *> argv;
-        argv_of(args, argv);
         const int verbosity = common_log_get_verbosity_thold();
         jllama_server *server = nullptr;
-        EXPECT_EQ(jllama_server_start(static_cast<int>(argv.size()), argv.data(), &server), JLLAMA_STATUS_ERROR);
+        EXPECT_EQ(server_start_args(args, &server), JLLAMA_STATUS_ERROR);
         EXPECT_EQ(server, nullptr);
         EXPECT_FALSE(common_log_get_jsonl()) << "a router that failed while it was created left the log JSONL";
         EXPECT_EQ(common_log_get_verbosity_thold(), verbosity);
@@ -32925,11 +32282,8 @@ void a_refused_parse_leaves_the_log_as_it_was() {
         jllama_model *model = load_tiny(path, {});
         ASSERT_NE(model, nullptr) << jllama_last_error();
         const std::vector<std::string> args = {"jllama", "--log-disable", "--host", "127.0.0.1", "--port", port};
-        std::vector<const char *> argv;
-        argv_of(args, argv);
         jllama_server *server = nullptr;
-        EXPECT_EQ(jllama_server_start_attached(model, static_cast<int>(argv.size()), argv.data(), &server),
-                  JLLAMA_STATUS_ERROR);
+        EXPECT_EQ(server_attach_args(model, args, &server), JLLAMA_STATUS_ERROR);
         EXPECT_EQ(server, nullptr);
         EXPECT_TRUE(common_log_get_running(common_log_main())) << "an attach that could not listen disabled the log";
         jllama_model_free(model);
@@ -32963,12 +32317,8 @@ void a_refused_parse_leaves_the_log_as_it_was() {
         const int verbosity = common_log_get_verbosity_thold();
         ASSERT_NE(verbosity, 5);
         const std::vector<std::string> args = {"jllama", "-m", path, "--log-jsonl", "-lv", "1", "-c", "64"};
-        std::vector<const char *> argv;
-        argv_of(args, argv);
         jllama_model *model = nullptr;
-        EXPECT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), &other_thread::sets_the_verbosity,
-                                    nullptr, &model),
-                  JLLAMA_STATUS_ERROR);
+        EXPECT_EQ(load_args(args, &model, &other_thread::sets_the_verbosity, nullptr), JLLAMA_STATUS_ERROR);
         EXPECT_EQ(model, nullptr);
         EXPECT_EQ(common_log_get_verbosity_thold(), 5) << "a failed load undid what another thread set meanwhile";
         EXPECT_FALSE(common_log_get_jsonl()) << "a failed load left the log JSONL";
@@ -33036,13 +32386,8 @@ struct held_load {
         std::vector<std::string> args = {"jllama", "-m", path, "-c", "64", "--no-warmup", "-t", "1"};
         args.insert(args.end(), options.begin(), options.end());
         thread = std::thread([load = shared, args]() {
-            std::vector<const char *> argv;
-            for (const auto &a : args) {
-                argv.push_back(a.c_str());
-            }
             jllama_model *model = nullptr;
-            const jllama_status status =
-                jllama_model_load(static_cast<int>(argv.size()), argv.data(), &held_load::hold, load.get(), &model);
+            const jllama_status status = load_args(args, &model, &held_load::hold, load.get());
             std::lock_guard<std::mutex> lock(load->mutex);
             load->status = status;
             load->model = model;
@@ -33203,12 +32548,8 @@ void a_failed_load_undoes_only_what_it_set_and_nobody_set_since() {
         std::thread waiting([&]() {
             const std::vector<std::string> args = {"jllama",         "-m",          path,
                                                    "--grammar-file", fifo.string(), "--no-such-option"};
-            std::vector<const char *> argv;
-            for (const auto &a : args) {
-                argv.push_back(a.c_str());
-            }
             jllama_model *model = nullptr;
-            status = jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model);
+            status = load_args(args, &model);
         });
         // writes the FIFO and joins the waiting load -- also when an ASSERT leaves the block first (a joinable
         // thread ended the child with std::terminate and lost the failure's message)
@@ -33271,10 +32612,8 @@ TEST(CApiLogFile, AWorkerRoleThatNeverListensKeepsTheFileItTookOverWhicheverThre
     struct hook_scope {
         hook_scope() {
             jllama::server_engine::set_started_hook_for_testing(+[](const jllama::server_engine::native_server *srv) {
-                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-                while (jllama::server_engine::running(srv) && std::chrono::steady_clock::now() < deadline) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                }
+                eventually([&] { return !jllama::server_engine::running(srv); }, std::chrono::seconds(30),
+                           std::chrono::milliseconds(10));
             });
         }
         ~hook_scope() { jllama::server_engine::set_started_hook_for_testing(nullptr); }
@@ -33343,10 +32682,8 @@ void a_failed_start_leaves_the_listening_callback_of_the_next_start() {
             return; // the second start's own
         }
         // the first start ended (its port is taken): once its server gave the slot up, the second start begins
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-        while (jllama::server_engine::running(srv) && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
+        eventually([&] { return !jllama::server_engine::running(srv); }, std::chrono::seconds(30),
+                   std::chrono::milliseconds(10));
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         jllama::server_engine::set_worker_begin_hook_for_testing(+[]() {
             g_callback_race_begun.store(true);
@@ -33369,10 +32706,8 @@ void a_failed_start_leaves_the_listening_callback_of_the_next_start() {
             g_callback_race_done.store(true);
         });
         // the second start has installed its callback and started its thread, which waits before it listens
-        const auto begun = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-        while (!g_callback_race_begun.load() && std::chrono::steady_clock::now() < begun) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
+        eventually([&] { return g_callback_race_begun.load(); }, std::chrono::seconds(30),
+                   std::chrono::milliseconds(5));
     });
     const std::string port_text = std::to_string(port);
     const char *argv[] = {"llama-server",
@@ -33386,10 +32721,7 @@ void a_failed_start_leaves_the_listening_callback_of_the_next_start() {
     EXPECT_EQ(jllama_server_start(7, argv, &first), JLLAMA_STATUS_ERROR) << "the first start listened on a taken port";
     EXPECT_TRUE(g_callback_race_begun.load()) << "the second start did not begin";
     g_callback_race_release.store(true);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while (!g_callback_race_done.load() && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
+    eventually([&] { return g_callback_race_done.load(); }, std::chrono::seconds(30), std::chrono::milliseconds(10));
     if (!g_callback_race_done.load()) {
         // its server listens and nothing told its start: it waits for ever
         std::fprintf(stderr, "the second start never learnt that its server listens: the first one cleared its "
@@ -33446,10 +32778,8 @@ TEST(CApiLogFile, AServerThatListenedKeepsTheFileItTookOverWhicheverThreadComesF
     struct hook_scope {
         hook_scope() {
             jllama::server_engine::set_started_hook_for_testing(+[](const jllama::server_engine::native_server *srv) {
-                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-                while (jllama::server_engine::running(srv) && std::chrono::steady_clock::now() < deadline) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                }
+                eventually([&] { return !jllama::server_engine::running(srv); }, std::chrono::seconds(30),
+                           std::chrono::milliseconds(10));
             });
         }
         ~hook_scope() { jllama::server_engine::set_started_hook_for_testing(nullptr); }
@@ -34073,10 +33403,7 @@ struct hang_watchdog {
     std::thread thread;
     hang_watchdog(int seconds, const char *what) {
         thread = std::thread([this, seconds, what]() {
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
-            while (!done.load() && std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            }
+            eventually([&] { return done.load(); }, std::chrono::seconds(seconds), std::chrono::milliseconds(50));
             if (!done.load()) {
                 std::fprintf(stderr, "%s\n", what);
                 std::fflush(stderr);
@@ -34140,10 +33467,7 @@ struct fifo_reader {
     }
     // true when the reader saw the end of the FIFO within `seconds`
     bool wait_ended(int seconds) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
-        while (!ended.load() && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
+        eventually([&] { return ended.load(); }, std::chrono::seconds(seconds), std::chrono::milliseconds(20));
         return ended.load();
     }
     ~fifo_reader() {
@@ -37207,8 +36531,7 @@ TEST(CApiServerTools, TheShellToolAsksForADescriptionFirstAndRunsWithoutOne) {
     // b12667 (#32894): exec_shell_command's schema asks for a short `description` of the command, as its
     // first and a required property, so that a client can show it while the call streams; the tool
     // ignores it, and a call without it still runs. At b12666 the schema had no such property.
-    const std::filesystem::path models = jllama_test::unique_temp_path("jllama-c-api-shell");
-    std::filesystem::create_directories(models);
+    const std::filesystem::path models = fresh_dir("jllama-c-api-shell");
     const std::string models_dir = models.string();
     const std::string port_text = "0";
     const char *argv[] = {"llama-server",     "--host",          "127.0.0.1",
@@ -37281,8 +36604,7 @@ TEST(CApiServerTools, TheShellToolRunsTheCommandAsAJobItEndsWithEverythingItStar
     // output until EOF and its timeout killed only the shell: a process the command left running kept
     // the pipe open, so the call waited for it -- a background `sleep 30` held a call for 30 s, and
     // `sleep 30; echo done` with a timeout of 2 s answered after 30 s, with "done" in it.
-    const std::filesystem::path models = jllama_test::unique_temp_path("jllama-c-api-shell-job");
-    std::filesystem::create_directories(models);
+    const std::filesystem::path models = fresh_dir("jllama-c-api-shell-job");
     const std::string models_dir = models.string();
     const std::string port_text = "0";
     const char *argv[] = {"llama-server",     "--host",          "127.0.0.1",
@@ -37353,8 +36675,7 @@ TEST(CApiServerTools, ABackgroundTaskOfTheShellToolOutlivesItsCallAndEndsWithThe
     // running is stopped when the server goes -- in a JVM that is the embedded server's stop, not the end
     // of the process, so a task left behind would outlive it. Until b12901 the flag was ignored and the
     // call waited for the command.
-    const std::filesystem::path models = jllama_test::unique_temp_path("jllama-c-api-shell-tasks");
-    std::filesystem::create_directories(models);
+    const std::filesystem::path models = fresh_dir("jllama-c-api-shell-tasks");
     const std::string models_dir = models.string();
     const std::string port_text = "0";
     const char *argv[] = {"llama-server", "--host",           "127.0.0.1", "--port", port_text.c_str(),
