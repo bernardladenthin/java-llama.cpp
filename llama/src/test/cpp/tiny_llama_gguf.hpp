@@ -129,6 +129,18 @@ inline ggml_tensor *add_random_tensor(gguf_context *g, ggml_context *ctx, std::m
     return t;
 }
 
+// a tensor of fixed values, which draws nothing
+inline ggml_tensor *add_fixed_tensor(gguf_context *g, ggml_context *ctx, const std::string &name,
+                                     std::initializer_list<int64_t> ne, const std::vector<float> &values) {
+    const std::vector<int64_t> d(ne);
+    ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(d.size()), d.data());
+    GGML_ASSERT(static_cast<int64_t>(values.size()) == ggml_nelements(t));
+    std::copy(values.begin(), values.end(), static_cast<float *>(t->data));
+    ggml_set_name(t, name.c_str());
+    gguf_add_tensor(g, t);
+    return t;
+}
+
 // Keep the generated tokens printable ASCII (never BOS/EOS): the output rows of every other
 // byte are scaled to almost nothing, so greedy sampling over random logits lands on an ASCII
 // byte with overwhelming probability. That matters for the streaming test -- a byte >= 0x80 is
@@ -711,6 +723,32 @@ inline bool write_gguf_whole(const gguf_context *g, const std::string &path) {
     return false;
 }
 
+// Writes g to path and, with a shard, the shard into a directory of its own next to it (<path without .gguf>.shards/
+// last-layer.gguf, an extra shard as --shard takes it), freeing the shard: path, or "" with neither file left behind
+// when a write fails part way (a full disk).
+inline std::string write_model_and_shard(gguf_context *g, gguf_context *shard, const std::string &path,
+                                         std::string *shard_path) {
+    bool ok = write_gguf_whole(g, path);
+    if (shard != nullptr) {
+        // another directory than the model's, which is what --shard is for
+        const std::filesystem::path dir = std::filesystem::path(path).replace_extension(".shards");
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        *shard_path = (dir / "last-layer.gguf").string();
+        ok = ok && !ec && write_gguf_whole(shard, *shard_path);
+        gguf_free(shard);
+    }
+    if (!ok) {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        if (shard_path != nullptr && !shard_path->empty()) {
+            std::filesystem::remove_all(std::filesystem::path(*shard_path).parent_path(), ec);
+        }
+        return std::string();
+    }
+    return path;
+}
+
 // The spec's selection bias into the router's exp_probs_b, when it names one.
 inline void set_expert_selection_bias(ggml_tensor *bias, const tiny_model_spec &spec) {
     if (spec.expert_selection_bias.empty()) {
@@ -724,20 +762,23 @@ inline void set_expert_selection_bias(ggml_tensor *bias, const tiny_model_spec &
 inline float *f32_data(ggml_tensor *t) { return static_cast<float *>(t->data); }
 
 // The GGUF a generator writes: its key-value store, the ggml context its tensors live in, and the random numbers they
-// are drawn from. Every tensor is F32 and drawn in the order it is added, so a generator that adds its tensors in one
-// order writes the same file every time and on every platform (portable_normal). The three ways of filling a tensor
-// are the three the generators always used, kept apart because a file depends on which one draws numbers:
+// are drawn from. Every tensor is F32 and
+// drawn in the order it is added, so a generator that adds its tensors in one order writes the same file every time and
+// on every platform (portable_normal). The three ways of filling a tensor are the three the generators always used,
+// kept apart because a file depends on which one draws numbers:
 //   random()   noise of `scale`, except a 1-D tensor, which is all ones and draws nothing (add_random_tensor);
 //   noise_or() value < 0: noise of -value; otherwise every element is value and nothing is drawn;
 //   sigma_or() value < 0: noise of `sigma`; otherwise every element is value and nothing is drawn.
+// ones() and noise() are the two halves of these spelled out, fixed() a tensor of given values. A tensor goes to `to`,
+// the main file unless a generator points it at a shard of its own.
 class gguf_file {
   public:
     gguf_file(const std::string &arch, unsigned seed, size_t ctx_bytes = 16u * 1024 * 1024)
-        : arch_(arch), rng(seed), g(gguf_init_empty()) {
-        ggml_init_params ip = {ctx_bytes, nullptr, false};
-        ctx = ggml_init(ip);
-        gguf_set_val_str(g, "general.architecture", arch.c_str());
-    }
+        : gguf_file(arch, seed, ctx_bytes, true) {}
+    // a file without general.architecture (an importance matrix has none)
+    struct no_architecture {};
+    gguf_file(no_architecture, unsigned seed, size_t ctx_bytes = 16u * 1024 * 1024)
+        : gguf_file(std::string(), seed, ctx_bytes, false) {}
     ~gguf_file() {
         gguf_free(g);
         ggml_free(ctx);
@@ -754,7 +795,16 @@ class gguf_file {
     void flag(const std::string &k, bool v) { gguf_set_val_bool(g, k.c_str(), v); }
 
     ggml_tensor *random(const std::string &name, std::initializer_list<int64_t> ne, float scale) {
-        return add_random_tensor(g, ctx, rng, name, ne, scale);
+        return add_random_tensor(to, ctx, rng, name, ne, scale);
+    }
+    // a norm's weight, and every other 1-D tensor random() makes: all ones, nothing drawn
+    ggml_tensor *ones(const std::string &name, int64_t n) { return random(name, {n}, 1.0f); }
+    // noise of sigma in every element, also of a 1-D tensor
+    ggml_tensor *noise(const std::string &name, std::vector<int64_t> ne, float sigma) {
+        return fill(name, ne, -1.0f, sigma);
+    }
+    ggml_tensor *fixed(const std::string &name, std::initializer_list<int64_t> ne, const std::vector<float> &values) {
+        return add_fixed_tensor(to, ctx, name, ne, values);
     }
     ggml_tensor *noise_or(const std::string &name, std::vector<int64_t> ne, float value) {
         return fill(name, ne, value, value < 0 ? -value : 0.0f);
@@ -770,6 +820,14 @@ class gguf_file {
     }
 
   private:
+    gguf_file(const std::string &arch, unsigned seed, size_t ctx_bytes, bool with_architecture)
+        : arch_(arch), rng(seed), g(gguf_init_empty()), to(g) {
+        ggml_init_params ip = {ctx_bytes, nullptr, false};
+        ctx = ggml_init(ip);
+        if (with_architecture) {
+            gguf_set_val_str(g, "general.architecture", arch.c_str());
+        }
+    }
     ggml_tensor *fill(const std::string &name, const std::vector<int64_t> &ne, float value, float sigma) {
         ggml_tensor *t = ggml_new_tensor(ctx, GGML_TYPE_F32, static_cast<int>(ne.size()), ne.data());
         const portable_normal dist(0.0f, sigma);
@@ -778,7 +836,7 @@ class gguf_file {
             data[i] = value < 0 ? dist(rng) : value;
         }
         ggml_set_name(t, name.c_str());
-        gguf_add_tensor(g, t);
+        gguf_add_tensor(to, t);
         return t;
     }
 
@@ -787,6 +845,7 @@ class gguf_file {
   public:
     std::mt19937 rng;
     gguf_context *g;
+    gguf_context *to; // the file the next tensor goes to
     ggml_context *ctx = nullptr;
 };
 
@@ -847,8 +906,7 @@ template <class Add> void add_snake_vae(Add &&add, const snake_vae_shape &shape)
 class decoder_writer {
   public:
     explicit decoder_writer(const tiny_model_spec &model)
-        : spec(model), f(model.arch, 42, context_bytes(model)), n_layer_all(model.n_layer + model.n_layer_nextn),
-          to_(f.g) {}
+        : spec(model), f(model.arch, 42, context_bytes(model)), n_layer_all(model.n_layer + model.n_layer_nextn) {}
     virtual ~decoder_writer() = default;
     decoder_writer(const decoder_writer &) = delete;
     decoder_writer &operator=(const decoder_writer &) = delete;
@@ -865,11 +923,17 @@ class decoder_writer {
             if (spec.mtp_only && il < spec.n_layer) {
                 continue;
             }
-            to_ = shard_ != nullptr && il == spec.n_layer - 1 ? shard_ : f.g;
+            f.to = shard_ != nullptr && il == spec.n_layer - 1 ? shard_ : f.g;
             layer(il, "blk." + std::to_string(il) + ".");
         }
-        to_ = f.g;
-        return split ? write_split() : write_whole(path, shard_path);
+        f.to = f.g;
+        before_write();
+        if (split) {
+            return write_split();
+        }
+        gguf_context *shard = shard_;
+        shard_ = nullptr;
+        return write_model_and_shard(f.g, shard, path, shard_path);
     }
 
   protected:
@@ -898,6 +962,11 @@ class decoder_writer {
     virtual void output_extras() {}
     // tensors after the output layer's draft vocabulary and scale, before the first layer
     virtual void global_extras() {}
+
+    // after the last layer, before the file is written: a writer may still change the values of its tensors
+    virtual void before_write() {}
+    // a tensor the writer added, by its name
+    ggml_tensor *tensor(const std::string &name) const { return ggml_get_tensor(f.ctx, name.c_str()); }
 
     // one layer: the plain decoder's, whose steps are virtual again
     virtual void layer(int il, const std::string &p) {
@@ -941,19 +1010,11 @@ class decoder_writer {
     // --- tensors: added to the file of the current layer (the shard's for the last trunk layer) ---
 
     ggml_tensor *random(const std::string &name, std::initializer_list<int64_t> ne, float scale) {
-        return add_random_tensor(to_, f.ctx, f.rng, name, ne, scale);
+        return f.random(name, ne, scale);
     }
-    // a norm's weight, and every other 1-D tensor the generator draws: all ones
-    ggml_tensor *ones(const std::string &name, int64_t n) { return random(name, {n}, 1.0f); }
-    // a tensor of fixed values, which draws nothing
+    ggml_tensor *ones(const std::string &name, int64_t n) { return f.ones(name, n); }
     ggml_tensor *fixed(const std::string &name, std::initializer_list<int64_t> ne, const std::vector<float> &values) {
-        const std::vector<int64_t> d(ne);
-        ggml_tensor *t = ggml_new_tensor(f.ctx, GGML_TYPE_F32, static_cast<int>(d.size()), d.data());
-        GGML_ASSERT(static_cast<int64_t>(values.size()) == ggml_nelements(t));
-        std::copy(values.begin(), values.end(), f32_data(t));
-        ggml_set_name(t, name.c_str());
-        gguf_add_tensor(to_, t);
-        return t;
+        return f.fixed(name, ne, values);
     }
     // a weight matrix with the scale llama.cpp's generic loader reads next to it (see weight_scale)
     ggml_tensor *matrix(const std::string &name, std::initializer_list<int64_t> ne) {
@@ -1325,31 +1386,6 @@ class decoder_writer {
         return first;
     }
 
-    std::string write_whole(const std::string &path, std::string *shard_path) {
-        bool ok = write_gguf_whole(f.g, path);
-        if (shard_ != nullptr) {
-            // another directory than the model's, which is what --shard is for
-            const std::filesystem::path dir = std::filesystem::path(path).replace_extension(".shards");
-            std::error_code ec;
-            std::filesystem::create_directories(dir, ec);
-            *shard_path = (dir / "last-layer.gguf").string();
-            ok = ok && !ec && write_gguf_whole(shard_, *shard_path);
-            gguf_free(shard_);
-            shard_ = nullptr;
-        }
-        if (!ok) {
-            // a write that failed part way (a full disk) leaves no partial file behind
-            std::error_code ec;
-            std::filesystem::remove(path, ec);
-            if (shard_path != nullptr && !shard_path->empty()) {
-                std::filesystem::remove_all(std::filesystem::path(*shard_path).parent_path(), ec);
-            }
-            return std::string();
-        }
-        return path;
-    }
-
-    gguf_context *to_;              // the file the next tensor goes to
     gguf_context *shard_ = nullptr; // the last trunk layer's file, for --shard and a split model
 };
 
@@ -2250,112 +2286,102 @@ inline std::string write_tiny_inkling2_gguf(const std::string &prefix = "jllama-
     const int EMBD = embd;
     constexpr int N_HEAD_A = 4, N_HEAD_KV_A = 2, HEAD = 8, FF_EXP = 16, N_LAYER_A = 3;
     constexpr int N_EXPERT_A = 4, N_EXPERT_USED_A = 2, N_REL = 4, REL_EXTENT = 16, N_CONV = 4, VOCAB_PAD = 2;
-    const std::string path = unique_gguf_path(prefix);
-    std::mt19937 rng(29);
-    gguf_context *g = gguf_init_empty();
-    const std::string a = "inkling2";
+    gguf_file f("inkling2", 29);
     const bool swa[N_LAYER_A] = {true, false, true};
-    gguf_set_val_str(g, "general.architecture", a.c_str());
-    gguf_set_val_u32(g, (a + ".context_length").c_str(), 2048);
-    gguf_set_val_u32(g, (a + ".embedding_length").c_str(), EMBD);
-    gguf_set_val_u32(g, (a + ".block_count").c_str(), N_LAYER_A);
-    gguf_set_val_u32(g, (a + ".feed_forward_length").c_str(), FF_EXP);
-    gguf_set_val_u32(g, (a + ".expert_feed_forward_length").c_str(), FF_EXP);
-    gguf_set_val_u32(g, (a + ".attention.head_count").c_str(), N_HEAD_A);
-    gguf_set_val_u32(g, (a + ".attention.head_count_kv").c_str(), N_HEAD_KV_A);
-    gguf_set_val_u32(g, (a + ".attention.key_length").c_str(), HEAD);
-    gguf_set_val_u32(g, (a + ".attention.value_length").c_str(), HEAD);
-    gguf_set_val_f32(g, (a + ".attention.layer_norm_rms_epsilon").c_str(), 1e-5f);
-    gguf_set_val_f32(g, (a + ".attention.qk_clip").c_str(), 0.25f);
-    gguf_set_val_u32(g, (a + ".attention.relative_length").c_str(), N_REL);
-    gguf_set_val_u32(g, (a + ".attention.relative_extent").c_str(), REL_EXTENT);
-    gguf_set_val_f32(g, (a + ".attention.relative_clip").c_str(), 0.1f);
-    gguf_set_val_u32(g, (a + ".attention.log_scale_floor").c_str(), 4);
-    gguf_set_val_f32(g, (a + ".attention.log_scale_alpha").c_str(), 0.1f);
-    gguf_set_val_u32(g, (a + ".attention.sliding_window").c_str(), static_cast<uint32_t>(n_swa));
-    gguf_set_arr_data(g, (a + ".attention.sliding_window_pattern").c_str(), GGUF_TYPE_BOOL, swa, N_LAYER_A);
-    gguf_set_val_u32(g, (a + ".attn_res.block_size").c_str(), 2);
-    gguf_set_val_u32(g, (a + ".shortconv.l_cache").c_str(), N_CONV);
-    gguf_set_val_f32(g, (a + ".activation.situ_beta").c_str(), 0.2f);
-    gguf_set_val_f32(g, (a + ".activation.situ_linear_beta").c_str(), 0.3f);
-    gguf_set_val_f32(g, (a + ".expert_weights_scale").c_str(), 8.0f);
-    gguf_set_val_f32(g, (a + ".final_logit_softcapping").c_str(), 30.0f);
-    gguf_set_val_u32(g, (a + ".expert_count").c_str(), N_EXPERT_A);
-    gguf_set_val_u32(g, (a + ".expert_used_count").c_str(), N_EXPERT_USED_A);
+    f.u32(f.key("context_length"), 2048);
+    f.u32(f.key("embedding_length"), EMBD);
+    f.u32(f.key("block_count"), N_LAYER_A);
+    f.u32(f.key("feed_forward_length"), FF_EXP);
+    f.u32(f.key("expert_feed_forward_length"), FF_EXP);
+    f.u32(f.key("attention.head_count"), N_HEAD_A);
+    f.u32(f.key("attention.head_count_kv"), N_HEAD_KV_A);
+    f.u32(f.key("attention.key_length"), HEAD);
+    f.u32(f.key("attention.value_length"), HEAD);
+    f.f32(f.key("attention.layer_norm_rms_epsilon"), 1e-5f);
+    f.f32(f.key("attention.qk_clip"), 0.25f);
+    f.u32(f.key("attention.relative_length"), N_REL);
+    f.u32(f.key("attention.relative_extent"), REL_EXTENT);
+    f.f32(f.key("attention.relative_clip"), 0.1f);
+    f.u32(f.key("attention.log_scale_floor"), 4);
+    f.f32(f.key("attention.log_scale_alpha"), 0.1f);
+    f.u32(f.key("attention.sliding_window"), static_cast<uint32_t>(n_swa));
+    gguf_set_arr_data(f.g, f.key("attention.sliding_window_pattern").c_str(), GGUF_TYPE_BOOL, swa, N_LAYER_A);
+    f.u32(f.key("attn_res.block_size"), 2);
+    f.u32(f.key("shortconv.l_cache"), N_CONV);
+    f.f32(f.key("activation.situ_beta"), 0.2f);
+    f.f32(f.key("activation.situ_linear_beta"), 0.3f);
+    f.f32(f.key("expert_weights_scale"), 8.0f);
+    f.f32(f.key("final_logit_softcapping"), 30.0f);
+    f.u32(f.key("expert_count"), N_EXPERT_A);
+    f.u32(f.key("expert_used_count"), N_EXPERT_USED_A);
 
     std::vector<std::string> tokens = byte_tokens();
     std::vector<int32_t> token_types(tokens.size(), 1);
     const int n_vocab = static_cast<int>(tokens.size());
-    gguf_set_val_u32(g, (a + ".vocab_size").c_str(), static_cast<uint32_t>(n_vocab + VOCAB_PAD));
-    gguf_set_val_u32(g, (a + ".vocab_size_unpadded").c_str(), static_cast<uint32_t>(n_vocab));
+    f.u32(f.key("vocab_size"), static_cast<uint32_t>(n_vocab + VOCAB_PAD));
+    f.u32(f.key("vocab_size_unpadded"), static_cast<uint32_t>(n_vocab));
     std::vector<const char *> token_ptrs;
     for (const std::string &t : tokens) {
         token_ptrs.push_back(t.c_str());
     }
     const char *merges[] = {"Ġ Ġ"}; // never applies
-    gguf_set_val_str(g, "tokenizer.ggml.model", "gpt2");
-    gguf_set_val_str(g, "tokenizer.ggml.pre", "default");
-    gguf_set_arr_str(g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
-    gguf_set_arr_data(g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types.data(), token_types.size());
-    gguf_set_arr_str(g, "tokenizer.ggml.merges", merges, 1);
-    gguf_set_val_u32(g, "tokenizer.ggml.bos_token_id", '<');
-    gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", '>');
+    f.str("tokenizer.ggml.model", "gpt2");
+    f.str("tokenizer.ggml.pre", "default");
+    gguf_set_arr_str(f.g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
+    gguf_set_arr_data(f.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types.data(), token_types.size());
+    gguf_set_arr_str(f.g, "tokenizer.ggml.merges", merges, 1);
+    f.u32("tokenizer.ggml.bos_token_id", '<');
+    f.u32("tokenizer.ggml.eos_token_id", '>');
 
-    ggml_init_params ip = {16u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
     // a per-channel scale near one: the clips and the norms multiply by these
     auto near_one = [&](const std::string &name, std::initializer_list<int64_t> ne) {
-        ggml_tensor *t = add_random_tensor(g, ctx, rng, name, ne, 0.1f);
+        ggml_tensor *t = f.random(name, ne, 0.1f);
         for (int64_t i = 0; i < ggml_nelements(t); ++i) {
-            static_cast<float *>(t->data)[i] += 1.0f;
+            f32_data(t)[i] += 1.0f;
         }
     };
     const int n_vocab_padded = n_vocab + VOCAB_PAD;
-    add_random_tensor(g, ctx, rng, "token_embd.weight", {EMBD, n_vocab_padded}, 0.1f);
-    add_random_tensor(g, ctx, rng, "token_embd_norm.weight", {EMBD}, 1.0f);
-    ggml_tensor *output = add_random_tensor(g, ctx, rng, "output.weight", {EMBD, n_vocab_padded}, 0.1f);
-    confine_output_to_ascii(output);
-    add_random_tensor(g, ctx, rng, "output_norm.weight", {EMBD}, 1.0f);
-    add_random_tensor(g, ctx, rng, "output_res_query.weight", {EMBD}, 1.0f);
+    f.random("token_embd.weight", {EMBD, n_vocab_padded}, 0.1f);
+    f.ones("token_embd_norm.weight", EMBD);
+    confine_output_to_ascii(f.random("output.weight", {EMBD, n_vocab_padded}, 0.1f));
+    f.ones("output_norm.weight", EMBD);
+    f.ones("output_res_query.weight", EMBD);
     for (int il = 0; il < N_LAYER_A; ++il) {
         const std::string p = "blk." + std::to_string(il) + ".";
         const int extent = swa[il] ? n_swa : REL_EXTENT;
-        add_random_tensor(g, ctx, rng, p + "attn_q.weight", {EMBD, HEAD * N_HEAD_A}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "attn_k.weight", {EMBD, HEAD * N_HEAD_KV_A}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "attn_v.weight", {EMBD, HEAD * N_HEAD_KV_A}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "attn_output.weight", {HEAD * N_HEAD_A, EMBD}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "attn_gate.weight", {EMBD, HEAD * N_HEAD_A}, 0.1f);
+        f.random(p + "attn_q.weight", {EMBD, HEAD * N_HEAD_A}, 0.1f);
+        f.random(p + "attn_k.weight", {EMBD, HEAD * N_HEAD_KV_A}, 0.1f);
+        f.random(p + "attn_v.weight", {EMBD, HEAD * N_HEAD_KV_A}, 0.1f);
+        f.random(p + "attn_output.weight", {HEAD * N_HEAD_A, EMBD}, 0.1f);
+        f.random(p + "attn_gate.weight", {EMBD, HEAD * N_HEAD_A}, 0.1f);
         near_one(p + "attn_q_clip.weight", {HEAD, N_HEAD_A});
-        add_random_tensor(g, ctx, rng, p + "attn_sink_proj.weight", {EMBD, N_HEAD_A}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "attn_rel.weight", {EMBD, N_REL * N_HEAD_A}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "attn_rel_bias.weight", {N_REL, extent}, 0.5f);
+        f.random(p + "attn_sink_proj.weight", {EMBD, N_HEAD_A}, 0.1f);
+        f.random(p + "attn_rel.weight", {EMBD, N_REL * N_HEAD_A}, 0.1f);
+        f.random(p + "attn_rel_bias.weight", {N_REL, extent}, 0.5f);
         near_one(p + "attn_rel_clip.weight", {N_REL, N_HEAD_A});
-        add_random_tensor(g, ctx, rng, p + "attn_k_conv.weight", {N_CONV, HEAD * N_HEAD_KV_A}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "attn_v_conv.weight", {N_CONV, HEAD * N_HEAD_KV_A}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "attn_post_conv.weight", {N_CONV, EMBD}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "ffn_post_conv.weight", {N_CONV, EMBD}, 0.1f);
+        f.random(p + "attn_k_conv.weight", {N_CONV, HEAD * N_HEAD_KV_A}, 0.1f);
+        f.random(p + "attn_v_conv.weight", {N_CONV, HEAD * N_HEAD_KV_A}, 0.1f);
+        f.random(p + "attn_post_conv.weight", {N_CONV, EMBD}, 0.1f);
+        f.random(p + "ffn_post_conv.weight", {N_CONV, EMBD}, 0.1f);
         if (swa[il]) {
-            add_random_tensor(g, ctx, rng, p + "attn_norm.weight", {EMBD}, 1.0f);
+            f.ones(p + "attn_norm.weight", EMBD);
         } else {
-            add_random_tensor(g, ctx, rng, p + "attn_q_inp_norm.weight", {EMBD}, 1.0f);
-            add_random_tensor(g, ctx, rng, p + "attn_k_inp_norm.weight", {EMBD}, 1.0f);
-            add_random_tensor(g, ctx, rng, p + "attn_v_inp_norm.weight", {EMBD}, 1.0f);
-            add_random_tensor(g, ctx, rng, p + "attn_k_conv_proj.weight", {EMBD, N_CONV * N_HEAD_KV_A}, 0.1f);
-            add_random_tensor(g, ctx, rng, p + "attn_v_conv_proj.weight", {EMBD, N_CONV * N_HEAD_KV_A}, 0.1f);
+            f.ones(p + "attn_q_inp_norm.weight", EMBD);
+            f.ones(p + "attn_k_inp_norm.weight", EMBD);
+            f.ones(p + "attn_v_inp_norm.weight", EMBD);
+            f.random(p + "attn_k_conv_proj.weight", {EMBD, N_CONV * N_HEAD_KV_A}, 0.1f);
+            f.random(p + "attn_v_conv_proj.weight", {EMBD, N_CONV * N_HEAD_KV_A}, 0.1f);
         }
         if (il > 0) {
-            add_random_tensor(g, ctx, rng, p + "attn_res_query.weight", {EMBD, swa[il] ? 1 : 3}, 0.5f);
+            f.random(p + "attn_res_query.weight", {EMBD, swa[il] ? 1 : 3}, 0.5f);
         }
-        add_random_tensor(g, ctx, rng, p + "ffn_res_query.weight", {EMBD}, 1.0f);
-        add_random_tensor(g, ctx, rng, p + "ffn_norm.weight", {EMBD}, 1.0f);
-        add_random_tensor(g, ctx, rng, p + "ffn_gate_inp.weight", {EMBD, N_EXPERT_A}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "ffn_gate_up_exps.weight", {EMBD, 2 * FF_EXP, N_EXPERT_A}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "ffn_down_exps.weight", {FF_EXP, EMBD, N_EXPERT_A}, 0.1f);
+        f.ones(p + "ffn_res_query.weight", EMBD);
+        f.ones(p + "ffn_norm.weight", EMBD);
+        f.random(p + "ffn_gate_inp.weight", {EMBD, N_EXPERT_A}, 0.1f);
+        f.random(p + "ffn_gate_up_exps.weight", {EMBD, 2 * FF_EXP, N_EXPERT_A}, 0.1f);
+        f.random(p + "ffn_down_exps.weight", {FF_EXP, EMBD, N_EXPERT_A}, 0.1f);
     }
-    const bool ok = write_gguf_whole(g, path);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    return f.write(prefix);
 }
 
 // An Inkling 2 DSpark draft (llama.cpp's dflash architecture with the DSpark Markov head, b12720, #32218)
@@ -2393,51 +2419,46 @@ inline std::string write_tiny_inkling2_dspark_gguf(
     float final_softcap = 30.0f, bool tok_norm = true, float selector_scale = 0.1f, float attn_bias = 0.0f,
     float attn_output_bias = 0.0f, const char *target_feature_tap = nullptr, bool hyper_connection_key = false) {
     constexpr int N_HEAD_D = 4, N_HEAD_KV_D = 2, HEAD = 8, FF_D = 32, N_LAYER_D = 2, BLOCK = 4, RANK = 8;
-    const std::string path = unique_gguf_path(prefix);
-    std::mt19937 rng(31);
-    std::mt19937 bias_rng(47);
-    gguf_context *g = gguf_init_empty();
-    const std::string a = "dflash";
+    gguf_file f("dflash", 31);
     const bool swa[N_LAYER_D] = {true, false};
     const int32_t target_layers[2] = {1, last_target_layer};
-    gguf_set_val_str(g, "general.architecture", a.c_str());
-    gguf_set_val_u32(g, (a + ".context_length").c_str(), 2048);
-    gguf_set_val_u32(g, (a + ".embedding_length").c_str(), static_cast<uint32_t>(embd));
-    gguf_set_val_u32(g, (a + ".block_count").c_str(), N_LAYER_D);
-    gguf_set_val_u32(g, (a + ".feed_forward_length").c_str(), FF_D);
-    gguf_set_val_u32(g, (a + ".attention.head_count").c_str(), N_HEAD_D);
-    gguf_set_val_u32(g, (a + ".attention.head_count_kv").c_str(), N_HEAD_KV_D);
-    gguf_set_val_u32(g, (a + ".attention.key_length").c_str(), HEAD);
-    gguf_set_val_u32(g, (a + ".attention.value_length").c_str(), HEAD);
-    gguf_set_val_u32(g, (a + ".rope.dimension_count").c_str(), HEAD);
-    gguf_set_val_f32(g, (a + ".rope.freq_base").c_str(), 10000.0f);
-    gguf_set_val_f32(g, (a + ".attention.layer_norm_rms_epsilon").c_str(), 1e-5f);
+    f.u32(f.key("context_length"), 2048);
+    f.u32(f.key("embedding_length"), static_cast<uint32_t>(embd));
+    f.u32(f.key("block_count"), N_LAYER_D);
+    f.u32(f.key("feed_forward_length"), FF_D);
+    f.u32(f.key("attention.head_count"), N_HEAD_D);
+    f.u32(f.key("attention.head_count_kv"), N_HEAD_KV_D);
+    f.u32(f.key("attention.key_length"), HEAD);
+    f.u32(f.key("attention.value_length"), HEAD);
+    f.u32(f.key("rope.dimension_count"), HEAD);
+    f.f32(f.key("rope.freq_base"), 10000.0f);
+    f.f32(f.key("attention.layer_norm_rms_epsilon"), 1e-5f);
     // the block sees W positions before the anchor, llama.cpp's sliding window n_swa - 1
-    gguf_set_val_u32(g, (a + ".attention.sliding_window").c_str(), static_cast<uint32_t>(n_swa + 1));
-    gguf_set_arr_data(g, (a + ".attention.sliding_window_pattern").c_str(), GGUF_TYPE_BOOL, swa, N_LAYER_D);
-    gguf_set_val_f32(g, (a + ".final_logit_softcapping").c_str(), final_softcap);
-    gguf_set_val_u32(g, (a + ".block_size").c_str(), BLOCK);
-    gguf_set_arr_data(g, (a + ".target_layers").c_str(), GGUF_TYPE_INT32, target_layers, 2);
+    f.u32(f.key("attention.sliding_window"), static_cast<uint32_t>(n_swa + 1));
+    gguf_set_arr_data(f.g, f.key("attention.sliding_window_pattern").c_str(), GGUF_TYPE_BOOL, swa, N_LAYER_D);
+    f.f32(f.key("final_logit_softcapping"), final_softcap);
+    f.u32(f.key("block_size"), BLOCK);
+    gguf_set_arr_data(f.g, f.key("target_layers").c_str(), GGUF_TYPE_INT32, target_layers, 2);
     if (target_feature_tap != nullptr) {
         // the hidden state the draft was trained on (b13382): "layer_input" (the default) or "attn_input"
-        gguf_set_val_str(g, (a + ".target_feature_tap").c_str(), target_feature_tap);
+        f.str(f.key("target_feature_tap"), target_feature_tap);
     }
     if (hyper_connection_key) {
         // dflash.hyper_connection.count (DeepSeek-V4.1's DSpark, b13145): with 0 the backbone stays the plain one,
         // but the DFlash driver reads the key's presence as a draft whose window it bounds
-        gguf_set_val_u32(g, (a + ".hyper_connection.count").c_str(), 0);
+        f.u32(f.key("hyper_connection.count"), 0);
     }
-    gguf_set_val_bool(g, (a + ".sample_from_anchor").c_str(), false);
-    gguf_set_val_bool(g, (a + ".has_confidence_head").c_str(), false);
-    gguf_set_val_bool(g, (a + ".has_markov_context").c_str(), markov_context && !dflash2);
+    f.flag(f.key("sample_from_anchor"), false);
+    f.flag(f.key("has_confidence_head"), false);
+    f.flag(f.key("has_markov_context"), markov_context && !dflash2);
     constexpr int CONV_KERNEL = 3, CONV_GROUP = 8, SELECTOR_TOP_K = 4;
     if (dflash2) {
-        gguf_set_val_u32(g, (a + ".conv_kernel_size").c_str(), CONV_KERNEL);
-        gguf_set_val_u32(g, (a + ".conv_group_size").c_str(), CONV_GROUP);
-        gguf_set_val_u32(g, (a + ".selector_rank").c_str(), RANK);
-        gguf_set_val_u32(g, (a + ".selector_top_k").c_str(), SELECTOR_TOP_K);
+        f.u32(f.key("conv_kernel_size"), CONV_KERNEL);
+        f.u32(f.key("conv_group_size"), CONV_GROUP);
+        f.u32(f.key("selector_rank"), RANK);
+        f.u32(f.key("selector_top_k"), SELECTOR_TOP_K);
         if (softcap_post) {
-            gguf_set_val_bool(g, (a + ".selector_softcap_after_correction").c_str(), true);
+            f.flag(f.key("selector_softcap_after_correction"), true);
         }
     }
 
@@ -2449,82 +2470,79 @@ inline std::string write_tiny_inkling2_dspark_gguf(
         token_ptrs.push_back(t.c_str());
     }
     const char *merges[] = {"Ġ Ġ"}; // never applies, as in the target
-    gguf_set_val_str(g, "tokenizer.ggml.model", "gpt2");
-    gguf_set_val_str(g, "tokenizer.ggml.pre", "default");
-    gguf_set_arr_str(g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
-    gguf_set_arr_data(g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types.data(), token_types.size());
-    gguf_set_arr_str(g, "tokenizer.ggml.merges", merges, 1);
-    gguf_set_val_u32(g, "tokenizer.ggml.bos_token_id", '<');
-    gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", '>');
+    f.str("tokenizer.ggml.model", "gpt2");
+    f.str("tokenizer.ggml.pre", "default");
+    gguf_set_arr_str(f.g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
+    gguf_set_arr_data(f.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types.data(), token_types.size());
+    gguf_set_arr_str(f.g, "tokenizer.ggml.merges", merges, 1);
+    f.u32("tokenizer.ggml.bos_token_id", '<');
+    f.u32("tokenizer.ggml.eos_token_id", '>');
     // the block uses mask_embd, the mask token id is not used
-    gguf_set_val_u32(g, "tokenizer.ggml.mask_token_id", 0);
+    f.u32("tokenizer.ggml.mask_token_id", 0);
 
-    ggml_init_params ip = {16u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
     if (tok_norm) {
-        add_random_tensor(g, ctx, rng, "token_embd_norm.weight", {embd}, 1.0f);
+        f.ones("token_embd_norm.weight", embd);
     }
-    add_random_tensor(g, ctx, rng, "output_norm.weight", {embd}, 1.0f);
+    f.ones("output_norm.weight", embd);
     if (dflash2) {
-        add_random_tensor(g, ctx, rng, "selector_predecessor.weight", {RANK, n_vocab}, selector_scale);
-        add_random_tensor(g, ctx, rng, "selector_successor.weight", {RANK, n_vocab}, selector_scale);
-        add_random_tensor(g, ctx, rng, "selector_hidden.weight", {embd, RANK}, selector_scale);
+        f.random("selector_predecessor.weight", {RANK, n_vocab}, selector_scale);
+        f.random("selector_successor.weight", {RANK, n_vocab}, selector_scale);
+        f.random("selector_hidden.weight", {embd, RANK}, selector_scale);
     } else {
-        add_random_tensor(g, ctx, rng, "mask_embd.weight", {embd, BLOCK - 1}, 0.1f);
-        add_random_tensor(g, ctx, rng, "markov_w1.weight", {RANK, n_vocab}, 0.1f);
-        add_random_tensor(g, ctx, rng, "markov_w2.weight", {RANK, n_vocab}, 0.1f);
-        add_random_tensor(g, ctx, rng, "markov_w2.bias", {n_vocab}, 1.0f);
+        f.random("mask_embd.weight", {embd, BLOCK - 1}, 0.1f);
+        f.random("markov_w1.weight", {RANK, n_vocab}, 0.1f);
+        f.random("markov_w2.weight", {RANK, n_vocab}, 0.1f);
+        f.ones("markov_w2.bias", n_vocab);
     }
     if (markov_context && !dflash2) {
         // the rnn head reads [state | markov_w1[prev] | hidden | f_rnn] and answers gate, candidate and output
-        add_random_tensor(g, ctx, rng, "joint_proj.weight", {2 * embd + 2 * RANK, 3 * RANK}, 0.1f);
-        add_random_tensor(g, ctx, rng, "joint_proj.bias", {3 * RANK}, 1.0f);
-        add_random_tensor(g, ctx, rng, "markov_ctx_mix.weight", {2}, 1.0f);
+        f.random("joint_proj.weight", {2 * embd + 2 * RANK, 3 * RANK}, 0.1f);
+        f.ones("joint_proj.bias", 3 * RANK);
+        f.ones("markov_ctx_mix.weight", 2);
     }
     if (markov_context || stale_markov_norm) {
-        add_random_tensor(g, ctx, rng, "markov_ctx_norm.weight", {embd}, 1.0f);
+        f.ones("markov_ctx_norm.weight", embd);
     }
+    // the optional attention biases of a DFlash draft (b13174, #34254: gpt-oss drafters): a 1-D tensor is all ones
+    // and draws nothing, so every other tensor is the one of the file without them; attn_bias and attn_output_bias
+    // only switch them on (their values were meant as the spread of noise, which add_random_tensor never draws)
+    const auto bias = [&](const std::string &name, int64_t n) { f.ones(name, n); };
     for (int il = 0; il < N_LAYER_D; ++il) {
         const std::string p = "blk." + std::to_string(il) + ".";
-        add_random_tensor(g, ctx, rng, p + "attn_norm.weight", {embd}, 1.0f);
-        add_random_tensor(g, ctx, rng, p + "attn_q.weight", {embd, HEAD * N_HEAD_D}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "attn_k.weight", {embd, HEAD * N_HEAD_KV_D}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "attn_v.weight", {embd, HEAD * N_HEAD_KV_D}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "attn_output.weight", {HEAD * N_HEAD_D, embd}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "attn_q_norm.weight", {HEAD}, 1.0f);
-        add_random_tensor(g, ctx, rng, p + "attn_k_norm.weight", {HEAD}, 1.0f);
-        // the optional attention biases of a DFlash draft (b13174, #34254: gpt-oss drafters), from a generator
-        // of their own, so that every other tensor is the one of the file without them
+        f.ones(p + "attn_norm.weight", embd);
+        f.random(p + "attn_q.weight", {embd, HEAD * N_HEAD_D}, 0.1f);
+        f.random(p + "attn_k.weight", {embd, HEAD * N_HEAD_KV_D}, 0.1f);
+        f.random(p + "attn_v.weight", {embd, HEAD * N_HEAD_KV_D}, 0.1f);
+        f.random(p + "attn_output.weight", {HEAD * N_HEAD_D, embd}, 0.1f);
+        f.ones(p + "attn_q_norm.weight", HEAD);
+        f.ones(p + "attn_k_norm.weight", HEAD);
         if (attn_bias != 0.0f) {
-            add_random_tensor(g, ctx, bias_rng, p + "attn_q.bias", {HEAD * N_HEAD_D}, attn_bias);
-            add_random_tensor(g, ctx, bias_rng, p + "attn_k.bias", {HEAD * N_HEAD_KV_D}, attn_bias);
-            add_random_tensor(g, ctx, bias_rng, p + "attn_v.bias", {HEAD * N_HEAD_KV_D}, attn_bias);
+            bias(p + "attn_q.bias", HEAD * N_HEAD_D);
+            bias(p + "attn_k.bias", HEAD * N_HEAD_KV_D);
+            bias(p + "attn_v.bias", HEAD * N_HEAD_KV_D);
         }
         if (attn_output_bias != 0.0f) {
-            add_random_tensor(g, ctx, bias_rng, p + "attn_output.bias", {embd}, attn_output_bias);
+            bias(p + "attn_output.bias", embd);
         }
-        add_random_tensor(g, ctx, rng, p + "ffn_norm.weight", {embd}, 1.0f);
-        add_random_tensor(g, ctx, rng, p + "ffn_gate.weight", {embd, FF_D}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "ffn_up.weight", {embd, FF_D}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "ffn_down.weight", {FF_D, embd}, 0.1f);
+        f.ones(p + "ffn_norm.weight", embd);
+        f.random(p + "ffn_gate.weight", {embd, FF_D}, 0.1f);
+        f.random(p + "ffn_up.weight", {embd, FF_D}, 0.1f);
+        f.random(p + "ffn_down.weight", {FF_D, embd}, 0.1f);
         // the context K and V of this layer, from its own mix of the two target features
-        add_random_tensor(g, ctx, rng, p + "ctx_mix.weight", {2}, 1.0f);
-        add_random_tensor(g, ctx, rng, p + "ctx_norm.weight", {embd}, 1.0f);
-        add_random_tensor(g, ctx, rng, p + "attn_k_ctx.weight", {embd, HEAD * N_HEAD_KV_D}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "attn_v_ctx.weight", {embd, HEAD * N_HEAD_KV_D}, 0.1f);
-        add_random_tensor(g, ctx, rng, p + "attn_k_ctx_norm.weight", {HEAD}, 1.0f);
+        f.ones(p + "ctx_mix.weight", 2);
+        f.ones(p + "ctx_norm.weight", embd);
+        f.random(p + "attn_k_ctx.weight", {embd, HEAD * N_HEAD_KV_D}, 0.1f);
+        f.random(p + "attn_v_ctx.weight", {embd, HEAD * N_HEAD_KV_D}, 0.1f);
+        f.ones(p + "attn_k_ctx_norm.weight", HEAD);
         if (dflash2) {
             const int projected = 2 * CONV_KERNEL * (embd / CONV_GROUP);
-            add_random_tensor(g, ctx, rng, p + "attn_conv_base", {embd, CONV_KERNEL, 2}, 0.1f);
-            add_random_tensor(g, ctx, rng, p + "attn_conv_proj.weight", {embd, projected}, 0.1f);
-            add_random_tensor(g, ctx, rng, p + "ffn_conv_base", {embd, CONV_KERNEL, 2}, 0.1f);
-            add_random_tensor(g, ctx, rng, p + "ffn_conv_proj.weight", {embd, projected}, 0.1f);
+            f.random(p + "attn_conv_base", {embd, CONV_KERNEL, 2}, 0.1f);
+            f.random(p + "attn_conv_proj.weight", {embd, projected}, 0.1f);
+            f.random(p + "ffn_conv_base", {embd, CONV_KERNEL, 2}, 0.1f);
+            f.random(p + "ffn_conv_proj.weight", {embd, projected}, 0.1f);
         }
     }
-    const bool ok = write_gguf_whole(g, path);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    return f.write(prefix);
 }
 
 // A control vector for write_tiny_llama_gguf()'s default model, in the format llama.cpp's
@@ -2672,23 +2690,19 @@ inline std::string write_tiny_bert_gguf(bool classifier = false, int pooling_typ
                                         const std::string &prefix = "jllama-bert", std::string *shard_path = nullptr,
                                         int dense_out = 0) {
     constexpr int B_EMBD = 32, B_HEAD = 4, B_FF = 64, B_LAYER = 2, B_CTX = 64;
-    const std::string path = unique_gguf_path(prefix);
-    std::mt19937 rng(1234);
-    gguf_context *g = gguf_init_empty();
-    const std::string a = "bert";
-    gguf_set_val_str(g, "general.architecture", a.c_str());
-    gguf_set_val_u32(g, (a + ".context_length").c_str(), B_CTX);
-    gguf_set_val_u32(g, (a + ".embedding_length").c_str(), B_EMBD);
-    gguf_set_val_u32(g, (a + ".block_count").c_str(), B_LAYER);
-    gguf_set_val_u32(g, (a + ".feed_forward_length").c_str(), B_FF);
-    gguf_set_val_u32(g, (a + ".attention.head_count").c_str(), B_HEAD);
-    gguf_set_val_f32(g, (a + ".attention.layer_norm_epsilon").c_str(), 1e-12f);
-    gguf_set_val_bool(g, (a + ".attention.causal").c_str(), false);
+    gguf_file f("bert", 1234, 8u * 1024 * 1024);
+    f.u32(f.key("context_length"), B_CTX);
+    f.u32(f.key("embedding_length"), B_EMBD);
+    f.u32(f.key("block_count"), B_LAYER);
+    f.u32(f.key("feed_forward_length"), B_FF);
+    f.u32(f.key("attention.head_count"), B_HEAD);
+    f.f32(f.key("attention.layer_norm_epsilon"), 1e-12f);
+    f.flag(f.key("attention.causal"), false);
     if (pooling_type >= 0) {
-        gguf_set_val_u32(g, (a + ".pooling_type").c_str(), static_cast<uint32_t>(pooling_type));
+        f.u32(f.key("pooling_type"), static_cast<uint32_t>(pooling_type));
     }
     if (dense_out > 0) {
-        gguf_set_val_u32(g, (a + ".embedding_length_out").c_str(), static_cast<uint32_t>(dense_out));
+        f.u32(f.key("embedding_length_out"), static_cast<uint32_t>(dense_out));
     }
 
     // WordPiece as the converter stores it: a word start carries U+2581, a continuation nothing
@@ -2711,83 +2725,55 @@ inline std::string write_tiny_bert_gguf(bool classifier = false, int pooling_typ
     for (int special = 0; special < 5; ++special) {
         token_types[special] = 3; // LLAMA_TOKEN_TYPE_CONTROL
     }
-    gguf_set_val_str(g, "tokenizer.ggml.model", "bert");
-    gguf_set_arr_str(g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
-    gguf_set_arr_data(g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types.data(), token_types.size());
-    gguf_set_val_u32(g, "tokenizer.ggml.token_type_count", 2);
-    gguf_set_val_u32(g, "tokenizer.ggml.padding_token_id", 0);
-    gguf_set_val_u32(g, "tokenizer.ggml.unknown_token_id", 1);
-    gguf_set_val_u32(g, "tokenizer.ggml.bos_token_id", 2);
-    gguf_set_val_u32(g, "tokenizer.ggml.cls_token_id", 2);
-    gguf_set_val_u32(g, "tokenizer.ggml.eos_token_id", 3);
-    gguf_set_val_u32(g, "tokenizer.ggml.seperator_token_id", 3);
-    gguf_set_val_u32(g, "tokenizer.ggml.mask_token_id", 4);
+    f.str("tokenizer.ggml.model", "bert");
+    gguf_set_arr_str(f.g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
+    gguf_set_arr_data(f.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types.data(), token_types.size());
+    f.u32("tokenizer.ggml.token_type_count", 2);
+    f.u32("tokenizer.ggml.padding_token_id", 0);
+    f.u32("tokenizer.ggml.unknown_token_id", 1);
+    f.u32("tokenizer.ggml.bos_token_id", 2);
+    f.u32("tokenizer.ggml.cls_token_id", 2);
+    f.u32("tokenizer.ggml.eos_token_id", 3);
+    f.u32("tokenizer.ggml.seperator_token_id", 3);
+    f.u32("tokenizer.ggml.mask_token_id", 4);
 
-    ggml_init_params ip = {8u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
     gguf_context *shard = shard_path != nullptr ? gguf_init_empty() : nullptr;
-    gguf_context *to = g; // where the next tensors go
-    const auto bias = [&](const std::string &name, int n) {
-        ggml_tensor *t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
-        portable_normal dist(0.0f, 0.02f);
-        for (int i = 0; i < n; ++i) {
-            ((float *)t->data)[i] = dist(rng);
-        }
-        ggml_set_name(t, name.c_str());
-        gguf_add_tensor(to, t);
-    };
-    add_random_tensor(g, ctx, rng, "token_embd.weight", {B_EMBD, n_vocab}, 0.1f);
-    add_random_tensor(g, ctx, rng, "token_types.weight", {B_EMBD, 2}, 0.1f);
-    add_random_tensor(g, ctx, rng, "position_embd.weight", {B_EMBD, B_CTX}, 0.1f);
-    add_random_tensor(g, ctx, rng, "token_embd_norm.weight", {B_EMBD}, 1.0f);
+    // a LayerNorm's or a matrix's bias: noise, unlike the ones random() makes of a 1-D tensor
+    const auto bias = [&](const std::string &name, int64_t n) { f.noise(name, {n}, 0.02f); };
+    f.random("token_embd.weight", {B_EMBD, n_vocab}, 0.1f);
+    f.random("token_types.weight", {B_EMBD, 2}, 0.1f);
+    f.random("position_embd.weight", {B_EMBD, B_CTX}, 0.1f);
+    f.ones("token_embd_norm.weight", B_EMBD);
     bias("token_embd_norm.bias", B_EMBD);
     for (int il = 0; il < B_LAYER; ++il) {
         const std::string p = "blk." + std::to_string(il) + ".";
         if (shard != nullptr && il == B_LAYER - 1) {
-            to = shard; // the last layer and everything after it
+            f.to = shard; // the last layer and everything after it
         }
         for (const char *t : {"attn_q", "attn_k", "attn_v", "attn_output"}) {
-            add_random_tensor(to, ctx, rng, p + t + ".weight", {B_EMBD, B_EMBD}, 0.1f);
+            f.random(p + t + ".weight", {B_EMBD, B_EMBD}, 0.1f);
             bias(p + t + ".bias", B_EMBD);
         }
-        add_random_tensor(to, ctx, rng, p + "attn_output_norm.weight", {B_EMBD}, 1.0f);
+        f.ones(p + "attn_output_norm.weight", B_EMBD);
         bias(p + "attn_output_norm.bias", B_EMBD);
-        add_random_tensor(to, ctx, rng, p + "ffn_up.weight", {B_EMBD, B_FF}, 0.1f);
+        f.random(p + "ffn_up.weight", {B_EMBD, B_FF}, 0.1f);
         bias(p + "ffn_up.bias", B_FF);
-        add_random_tensor(to, ctx, rng, p + "ffn_down.weight", {B_FF, B_EMBD}, 0.1f);
+        f.random(p + "ffn_down.weight", {B_FF, B_EMBD}, 0.1f);
         bias(p + "ffn_down.bias", B_EMBD);
-        add_random_tensor(to, ctx, rng, p + "layer_output_norm.weight", {B_EMBD}, 1.0f);
+        f.ones(p + "layer_output_norm.weight", B_EMBD);
         bias(p + "layer_output_norm.bias", B_EMBD);
     }
     if (classifier) {
-        add_random_tensor(to, ctx, rng, "cls.weight", {B_EMBD, B_EMBD}, 0.3f);
+        f.random("cls.weight", {B_EMBD, B_EMBD}, 0.3f);
         bias("cls.bias", B_EMBD);
-        add_random_tensor(to, ctx, rng, "cls.output.weight", {B_EMBD, 1}, 0.5f);
+        f.random("cls.output.weight", {B_EMBD, 1}, 0.5f);
         bias("cls.output.bias", 1);
     }
     if (dense_out > 0) {
-        add_random_tensor(to, ctx, rng, "dense_2.weight", {B_EMBD, dense_out}, 0.3f);
+        f.random("dense_2.weight", {B_EMBD, dense_out}, 0.3f);
     }
-    bool ok = write_gguf_whole(g, path);
-    if (shard != nullptr) {
-        const std::filesystem::path dir = std::filesystem::path(path).replace_extension(".shards");
-        std::error_code ec;
-        std::filesystem::create_directories(dir, ec);
-        *shard_path = (dir / "last-layer.gguf").string();
-        ok = ok && !ec && write_gguf_whole(shard, *shard_path);
-        gguf_free(shard);
-        if (!ok) {
-            std::filesystem::remove_all(dir, ec);
-        }
-    }
-    gguf_free(g);
-    ggml_free(ctx);
-    if (!ok) {
-        std::error_code ec;
-        std::filesystem::remove(path, ec);
-        return std::string();
-    }
-    return path;
+    f.to = f.g;
+    return write_model_and_shard(f.g, shard, unique_gguf_path(prefix), shard_path);
 }
 
 // An importance matrix for the model of spec, in the GGUF format llama-imatrix writes: for every
@@ -2798,28 +2784,20 @@ inline std::string write_tiny_bert_gguf(bool classifier = false, int pooling_typ
 // does not record)
 inline std::string write_tiny_imatrix_gguf(const tiny_model_spec &spec = tiny_model_spec(),
                                            const std::string &prefix = "jllama-imatrix", uint32_t chunk_count = 3) {
-    const std::string path = unique_gguf_path(prefix);
-    std::mt19937 rng(7);
+    gguf_file f(gguf_file::no_architecture(), 7, 8u * 1024 * 1024);
     portable_uniform dist(0.5f, 2.0f);
-    gguf_context *g = gguf_init_empty();
     const char *datasets[] = {"random.txt"};
-    gguf_set_val_str(g, "general.type", "imatrix");
-    gguf_set_arr_str(g, "imatrix.datasets", datasets, 1);
-    gguf_set_val_u32(g, "imatrix.chunk_count", chunk_count);
-    gguf_set_val_u32(g, "imatrix.chunk_size", 16);
-    ggml_init_params ip = {8u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
+    f.str("general.type", "imatrix");
+    gguf_set_arr_str(f.g, "imatrix.datasets", datasets, 1);
+    f.u32("imatrix.chunk_count", chunk_count);
+    f.u32("imatrix.chunk_size", 16);
     const auto add = [&](const std::string &name, int n_columns) {
-        ggml_tensor *sums = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_columns);
-        for (int i = 0; i < n_columns; ++i) {
-            ((float *)sums->data)[i] = 48.0f * dist(rng); // the sum over 48 tokens
+        std::vector<float> sums(n_columns);
+        for (float &sum : sums) {
+            sum = 48.0f * dist(f.rng); // the sum over 48 tokens
         }
-        ggml_set_name(sums, (name + ".in_sum2").c_str());
-        gguf_add_tensor(g, sums);
-        ggml_tensor *counts = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
-        ((float *)counts->data)[0] = 48.0f;
-        ggml_set_name(counts, (name + ".counts").c_str());
-        gguf_add_tensor(g, counts);
+        f.fixed(name + ".in_sum2", {n_columns}, sums);
+        f.fixed(name + ".counts", {1}, {48.0f});
     };
     for (int il = 0; il < spec.n_layer; ++il) {
         const std::string p = "blk." + std::to_string(il) + ".";
@@ -2829,10 +2807,7 @@ inline std::string write_tiny_imatrix_gguf(const tiny_model_spec &spec = tiny_mo
         add(p + "attn_output.weight", spec.n_head * spec.head_dim);
         add(p + "ffn_down.weight", spec.n_ff);
     }
-    const bool ok = write_gguf_whole(g, path);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    return f.write(prefix);
 }
 
 // A random llava-style (MLP) vision projector for the model above: 32x32 images in 16x16 patches,
@@ -5545,7 +5520,8 @@ inline std::string with_tensors_rewritten(const std::string &src, const std::str
     }
     const std::string path = unique_gguf_path(prefix);
     const bool ok = gguf_write_to_file(out, path.c_str(), false);
-    gguf_free(out);
+    if (ok)
+        gguf_free(out);
     gguf_free(in);
     ggml_free(data);
     return ok ? path : std::string();
@@ -5580,46 +5556,55 @@ inline std::vector<std::string> tiny_fish_special_tokens() {
 // The backbone: Drama-3's is a Qwen3.5 (the real one a Qwen3.5-MoE: imrope, so the pipeline hands it its
 // speech rows with M-RoPE positions), Fish S2's a plain decoder (normal positions). eos_scale: see
 // TINY_FISH_LEAD. The semantic rows of the output read every element but the first, as noise of unit size.
-inline std::string write_tiny_fish_backbone_gguf(const std::string &prefix, bool drama3, float eos_scale = -10.0f) {
-    tiny_model_spec spec = drama3 ? tiny_model_spec::qwen35(prefix + "-raw") : tiny_model_spec();
-    spec.prefix = prefix + "-raw";
-    spec.special = tiny_fish_special_tokens();
-    spec.n_ctx_train = 4096;
-    const std::string raw = write_tiny_llama_gguf(spec);
-    if (raw.empty()) {
-        return raw;
-    }
-    // the special tokens follow the 256 byte tokens in the order above
-    const int64_t im_end = 256 + 1;
-    const int64_t sem_begin = 256 + 5;
-    std::mt19937 rng(71);
-    const std::string path = with_tensors_rewritten(raw, prefix, [&](const std::string &name, ggml_tensor *t) {
-        auto *data = (float *)t->data;
-        const int64_t n = t->ne[0];
-        if (name == "token_embd.weight") {
-            // the other elements ten times the generator's noise, so that the text weighs against the constant
-            for (int64_t row = 0; row < t->ne[1]; ++row) {
-                data[row * n] = TINY_FISH_LEAD;
-                for (int64_t i = 1; i < n; ++i) {
-                    data[row * n + i] *= 10.0f;
-                }
-            }
-        } else if (name == "output.weight") {
-            portable_normal noise(0.0f, 1.0f);
-            for (int64_t row = sem_begin; row < sem_begin + TINY_FISH_SEMANTIC; ++row) {
-                data[row * n] = 0.0f;
-                for (int64_t i = 1; i < n; ++i) {
-                    data[row * n + i] = noise(rng);
-                }
-            }
-            for (int64_t i = 0; i < n; ++i) {
-                data[im_end * n + i] = i == 0 ? eos_scale : 0.0f;
+// The writer of the decoder (Decoder), with the token embedding and the output rows rewritten after the last layer,
+// from a random stream of their own.
+template <class Decoder> class fish_backbone_writer : public Decoder {
+  public:
+    fish_backbone_writer(const tiny_model_spec &model, float eos_scale) : Decoder(model), eos_scale_(eos_scale) {}
+
+  protected:
+    void before_write() override {
+        // the special tokens follow the 256 byte tokens in the order of tiny_fish_special_tokens()
+        const int64_t im_end = 256 + 1;
+        const int64_t sem_begin = 256 + 5;
+        std::mt19937 rng(71);
+        // the other elements ten times the generator's noise, so that the text weighs against the constant
+        ggml_tensor *embd = this->tensor("token_embd.weight");
+        float *data = f32_data(embd);
+        int64_t n = embd->ne[0];
+        for (int64_t row = 0; row < embd->ne[1]; ++row) {
+            data[row * n] = TINY_FISH_LEAD;
+            for (int64_t i = 1; i < n; ++i) {
+                data[row * n + i] *= 10.0f;
             }
         }
-    });
-    std::error_code ec;
-    std::filesystem::remove(std::filesystem::u8path(raw), ec);
-    return path;
+        ggml_tensor *output = this->tensor("output.weight");
+        data = f32_data(output);
+        n = output->ne[0];
+        portable_normal noise(0.0f, 1.0f);
+        for (int64_t row = sem_begin; row < sem_begin + TINY_FISH_SEMANTIC; ++row) {
+            data[row * n] = 0.0f;
+            for (int64_t i = 1; i < n; ++i) {
+                data[row * n + i] = noise(rng);
+            }
+        }
+        for (int64_t i = 0; i < n; ++i) {
+            data[im_end * n + i] = i == 0 ? eos_scale_ : 0.0f;
+        }
+    }
+
+  private:
+    float eos_scale_;
+};
+inline std::string write_tiny_fish_backbone_gguf(const std::string &prefix, bool drama3, float eos_scale = -10.0f) {
+    tiny_model_spec spec = drama3 ? tiny_model_spec::qwen35(prefix) : tiny_model_spec();
+    spec.prefix = prefix;
+    spec.special = tiny_fish_special_tokens();
+    spec.n_ctx_train = 4096;
+    if (drama3) {
+        return fish_backbone_writer<qwen35_writer>(spec, eos_scale).write(nullptr);
+    }
+    return fish_backbone_writer<decoder_writer>(spec, eos_scale).write(nullptr);
 }
 
 // The Fish DAC decoder both projectors carry (a.gen.wav.*, no quantizer or transformer projections:
