@@ -739,6 +739,19 @@ public class LlamaModel implements AutoCloseable {
      * probabilities, the expected level, or the probability of {@code true}) and reports
      * {@code "usage"}. The full description is upstream's {@code tools/server/README.md}.</p>
      *
+     * <p>LFM3 d1 and d1-omni (llama.cpp b13376) also answer questions of the types {@code "number"}
+     * (an estimate on the values of {@code "range"}, {@code "step"} apart, with an optional
+     * {@code "unit"}), {@code "box"} and {@code "boxes"} (one bounding box, or up to {@code "max"}
+     * instances, of the one image the request must carry), and a {@code "choice"} with
+     * {@code "multiple": true} (yes or no for each option); their answers go through calibration tables
+     * in the model file. Three request fields are theirs too: {@code "set_size"} (how many questions one
+     * pass reads, 16 by default), {@code "score_readout"} ({@code "median"}, {@code "mean"} or
+     * {@code "argmax"}: how a {@code "score"} is read) and {@code "abstain_below"} (a share above 0 at
+     * which a choice with an "I don't know" option picks it); every other decision type refuses them by
+     * name, as an invalid request. A question that does not fit the ubatch
+     * ({@link net.ladenthin.llama.parameters.ModelParameters#setUbatchSize(int)}) is an invalid request
+     * as well.</p>
+     *
      * <p>Needs a decision model: laya, julia-1, lev, openjev, kev, and since llama.cpp b11954 also
      * MiniCPM-OCR-Jev and LiquidAI's LFM3 d1 / d1-omni (upstream's {@code COMMON_DECISION_TYPE_*}
      * names every type it reads); any other model fails with a {@link LlamaException} saying it is not

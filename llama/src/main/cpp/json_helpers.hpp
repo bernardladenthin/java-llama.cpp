@@ -305,6 +305,31 @@
     out["n_draft_verif_steps_total"] = m.n_draft_verif_steps;
     out["n_accepted_per_pos_total"] = m.n_accepted_per_pos;
 
+    // KV preemption (llama.cpp b13482, #33562): requests a full unified cache paused, and the tokens
+    // whose cells that freed and which are evaluated again. Prometheus: kv_preemptions_total,
+    // kv_preempted_tokens_total.
+    out["n_kv_preempted_total"] = m.n_kv_preempted;
+    out["n_kv_preempted_tokens_total"] = m.n_kv_preempted_tokens;
+
+    // The prompt cache on disk (--cache-disk, b13372, #32303): the counters upstream emits as the Prometheus
+    // prompt_cache_disk_* series, all 0 without a disk cache (upstream's to_metrics() writes them
+    // either way). Durations in milliseconds like the rest of this payload.
+    const server_prompt_cache_disk_stats &d = metrics_result.cache_disk;
+    out["prompt_cache_disk"] = {
+        {"n_saves_total", d.n_saves},
+        {"n_loads_total", d.n_loads},
+        {"n_evictions_total", d.n_evictions},
+        {"n_skips_lora_total", d.n_skips_lora},
+        {"n_skips_min_tokens_total", d.n_skips_min_tokens},
+        {"n_skips_quota_total", d.n_skips_quota},
+        {"bytes_saved_total", d.size_saved},
+        {"bytes_loaded_total", d.size_loaded},
+        {"t_save_total", to_ms(d.t_save)},
+        {"t_load_total", to_ms(d.t_load)},
+        {"n_files", d.n_files},
+        {"bytes", d.size},
+    };
+
     out["slots"] = slots_result.slots_data;
     return out;
 }

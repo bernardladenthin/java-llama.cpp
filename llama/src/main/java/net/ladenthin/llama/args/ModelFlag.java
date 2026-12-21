@@ -141,6 +141,12 @@ public enum ModelFlag {
     /** Disable the unified KV buffer. */
     NO_KV_UNIFIED("--no-kv-unified"),
 
+    /** Pause the newest request when the unified KV cache is full and recompute it later (llama.cpp b13482). */
+    KV_UNIFIED_PREEMPT("--kv-unified-preempt"),
+
+    /** Fail the request instead when the unified KV cache is full. */
+    NO_KV_UNIFIED_PREEMPT("--no-kv-unified-preempt"),
+
     /** Enable saving and clearing idle slots when a new task starts. */
     CLEAR_IDLE("--cache-idle-slots"),
 
@@ -214,6 +220,9 @@ public enum ModelFlag {
 
     /** Keep every Mixture-of-Experts weight of the model in host memory. */
     CPU_MOE("--cpu-moe"),
+
+    /** Choose the MoE cache arguments not given from the free memory (llama.cpp b13435). */
+    MOE_CACHE_FIT("--moe-cache-fit"),
 
     /** Keep every Mixture-of-Experts weight of the draft model in host memory. */
     SPEC_DRAFT_CPU_MOE("--spec-draft-cpu-moe"),

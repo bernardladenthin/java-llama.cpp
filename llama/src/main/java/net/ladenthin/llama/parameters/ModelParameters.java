@@ -983,6 +983,14 @@ public final class ModelParameters extends CliParameters {
     /**
      * Set the number of parallel sequences to decode (default: 1).
      *
+     * <p>With several slots, a unified KV cache ({@link #setKvUnified(boolean)}) and flash attention
+     * ({@link #setFlashAttn(FlashAttn)}), llama.cpp (b13445) lets a request copy the prompt prefix it
+     * shares with another slot's request, also while that request still runs, instead of evaluating it
+     * again; the request waits for the other slot to have evaluated the shared part. It is on by
+     * default; {@code setParallel(1)}, {@code setKvUnified(false)} or {@code setFlashAttn(FlashAttn.OFF)}
+     * turns it off. A full unified cache pauses the newest request and evaluates it again later
+     * ({@link #setKvUnifiedPreempt(boolean)}).</p>
+     *
      * @param nParallel the number of parallel sequences to decode
      * @return this builder
      */
@@ -1196,6 +1204,20 @@ public final class ModelParameters extends CliParameters {
             throw new IllegalArgumentException("Invalid moe-cache-mib value: " + mib + " (must be >= 0; 0 = disabled)");
         }
         return putScalar(ModelOption.MOE_CACHE_MIB, mib);
+    }
+
+    /**
+     * Let llama.cpp choose the MoE cache arguments that are not given from the free memory of the
+     * devices and the CPUs ({@code --moe-cache-fit}, llama.cpp b13435): the experts kept on the CPU,
+     * {@link #setMoeCacheMib(int)}, {@link #setLoadMode}, the thread counts and the batch sizes. An
+     * argument the caller set is kept. It acts once, when the model loads; on a host without a GPU it
+     * changes nothing (llama.cpp logs "no device to offload to, nothing is changed"), and with
+     * {@code --split-mode tensor} neither.
+     *
+     * @return this builder
+     */
+    public ModelParameters enableMoeCacheFit() {
+        return setFlag(ModelFlag.MOE_CACHE_FIT);
     }
 
     /**
@@ -2043,6 +2065,11 @@ public final class ModelParameters extends CliParameters {
      * {@link SpecType#DRAFT_EAGLE3}: an EAGLE-3 draft reads the target's layer inputs, which only
      * that type hands it. {@code setSpecTypes(SpecType.NONE)} keeps the model loaded and unused.</p>
      *
+     * <p>Since llama.cpp b13338 a draft context (a draft model, MTP, EAGLE-3, DFlash) allocates its graphs
+     * in the compute buffers of its target, which never computes at the same time, so a draft costs less
+     * memory than before; {@code LLAMA_SHARE_COMPUTE_BUFFERS=0} in the environment of the process gives
+     * every context buffers of its own again.</p>
+     *
      * @param modelDraft the file path of the draft model
      * @return this builder
      */
@@ -2597,6 +2624,80 @@ public final class ModelParameters extends CliParameters {
      */
     public ModelParameters setCacheRamMib(int cacheRamMib) {
         return putScalar(ModelOption.CACHE_RAM, cacheRamMib);
+    }
+
+    /**
+     * Keep the prompt cache on disk as well ({@code --cache-disk}, llama.cpp b13372, marked
+     * experimental there): the prompts the RAM cache ({@link #setCacheRamMib}) drops, and the idle
+     * slots when the model is closed, are saved into {@code directory} and loaded back when a later
+     * request -- also of a later load of the same model -- starts with one of them. Upstream warns that
+     * the behaviour and the file format may change; a file another build cannot read is ignored.
+     *
+     * <p>Needs the RAM cache (llama.cpp ignores the option with {@code setCacheRamMib(0)}). The
+     * directory must exist, or the model does not load. Its counters are under
+     * {@code prompt_cache_disk} in {@link net.ladenthin.llama.LlamaModel#getMetrics()}
+     * ({@link net.ladenthin.llama.value.ServerMetrics#getPromptCacheDisk()}).</p>
+     *
+     * @param directory the directory of the cache files
+     * @return this builder
+     * @throws IllegalArgumentException if {@code directory} is empty
+     * @see #setCacheDiskMaxSizeMib(int)
+     * @see #setCacheDiskMinTokens(int)
+     */
+    public ModelParameters setCacheDiskPath(String directory) {
+        if (directory.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "Invalid cache-disk directory: \"" + directory + "\" (must not be empty)");
+        }
+        return putString(ModelOption.CACHE_DISK, directory);
+    }
+
+    /**
+     * Limit the size of the prompt cache on disk ({@code --cache-disk-max-size}); the oldest files are
+     * removed first. The default is no limit.
+     *
+     * @param mib the size limit in MiB, or {@code -1} for no limit
+     * @return this builder
+     * @throws IllegalArgumentException if {@code mib} is {@code 0} or below {@code -1} (upstream
+     *     rejects both as well)
+     */
+    public ModelParameters setCacheDiskMaxSizeMib(int mib) {
+        if (mib == 0 || mib < -1) {
+            throw new IllegalArgumentException(
+                    "Invalid cache-disk-max-size value: " + mib + " (must be positive, or -1 for no limit)");
+        }
+        return putScalar(ModelOption.CACHE_DISK_MAX_SIZE, mib);
+    }
+
+    /**
+     * The shortest prompt the prompt cache on disk saves, and the fewest tokens a file has to save to be
+     * loaded ({@code --cache-disk-min-tokens}; upstream's default 1024): fewer tokens are evaluated
+     * again faster than they are read.
+     *
+     * @param tokens the minimum number of tokens, {@code 0} or more
+     * @return this builder
+     * @throws IllegalArgumentException if {@code tokens} is negative (upstream rejects it as well)
+     */
+    public ModelParameters setCacheDiskMinTokens(int tokens) {
+        if (tokens < 0) {
+            throw new IllegalArgumentException("Invalid cache-disk-min-tokens value: " + tokens + " (must be >= 0)");
+        }
+        return putScalar(ModelOption.CACHE_DISK_MIN_TOKENS, tokens);
+    }
+
+    /**
+     * Let a full unified KV cache pause the newest request and evaluate it again later instead of
+     * failing it ({@code --kv-unified-preempt} / {@code --no-kv-unified-preempt}, llama.cpp b13482).
+     * Upstream turns it on by default; it acts only with a unified KV cache ({@link #setKvUnified}).
+     * {@link net.ladenthin.llama.value.ServerMetrics#getKvPreemptionsTotal()} counts the pauses.
+     *
+     * @param preempt {@code true} to pause and recompute, {@code false} to fail the request
+     * @return this builder
+     */
+    public ModelParameters setKvUnifiedPreempt(boolean preempt) {
+        setFlag(preempt ? ModelFlag.KV_UNIFIED_PREEMPT : ModelFlag.NO_KV_UNIFIED_PREEMPT);
+        clearFlag(preempt ? ModelFlag.NO_KV_UNIFIED_PREEMPT : ModelFlag.KV_UNIFIED_PREEMPT);
+        return this;
     }
 
     /**

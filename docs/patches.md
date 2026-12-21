@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**96 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**98 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -118,6 +118,8 @@ match a binary to this page.
 | 0110 | [`0110-vendor-wuffs-a-picture-the-decoder-does-not-write-is-black.patch`](#0110-vendor-wuffs-a-picture-the-decoder-does-not-write-is-blackpatch) | vendor : a picture Wuffs does not write is black, not the heap's content | 1 | 1 |
 | 0111 | [`0111-server-router-and-service-paths-read-utf8.patch`](#0111-server-router-and-service-paths-read-utf8patch) | server: the router's and the service's paths are read as UTF-8 on Windows | 2 | 6 |
 | 0112 | [`0112-llama-a-pooling-type-saved-as-unspecified-reads-as-unspecified.patch`](#0112-llama-a-pooling-type-saved-as-unspecified-reads-as-unspecifiedpatch) | llama: a pooling type saved as unspecified reads as unspecified | 1 | 1 |
+| 0113 | [`0113-common-a-dflash-draft-whose-window-does-not-bound-every-layer-is-refused.patch`](#0113-common-a-dflash-draft-whose-window-does-not-bound-every-layer-is-refusedpatch) | common: a DFlash draft whose window does not bound every layer is refused, not asserted on | 1 | 1 |
+| 0114 | [`0114-server-the-service-stop-and-lease-threads-do-not-outlive-the-router.patch`](#0114-server-the-service-stop-and-lease-threads-do-not-outlive-the-routerpatch) | server: the service's stop and lease threads do not outlive the router | 2 | 8 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -3989,4 +3991,60 @@ pooling_type 0xFFFFFFFF loads and answers as the model without the key; 7 is ref
 without the patch: the first load was refused).
 
 Drop-check: drop the patch when the loader reads 0xFFFFFFFF as unspecified itself.
+```
+
+## 0113-common-a-dflash-draft-whose-window-does-not-bound-every-layer-is-refused.patch
+
+**Files (1):** `common/speculative.cpp`
+
+The patch's own header, verbatim:
+
+```text
+common: a DFlash draft whose window does not bound every layer is refused, not asserted on
+
+A DFlash draft that carries dflash.hyper_connection.count (DeepSeek-V4.1's DSpark, b13145, #33578) and a
+sliding window has its drafts bounded by that window, and the DFlash driver of common/speculative.cpp asserted
+that every layer of the draft uses it (GGML_ASSERT(llama_model_n_layer == llama_model_n_layer_swa)): a GGUF
+with the key and a full-attention layer ended the process when the server set up speculative decoding -- the
+JVM of a LlamaModel or NativeServer, from a file the caller names. The set-up throws now, which the server
+answers by running without speculative decoding ("failed to initialize speculative decoding context").
+
+Guard: CApiInkling2.ADFlashDraftWithHyperConnectionsAndAFullAttentionLayerIsRefusedAndTheProcessGoesOn (the
+generated DSpark draft with dflash.hyper_connection.count = 0 and a sliding and a full layer: the model loads,
+answers what the target answers alone and drafts nothing; an abort of the test process without the patch).
+
+Drop-check: drop the patch when the DFlash driver refuses such a draft without an assertion.
+```
+
+## 0114-server-the-service-stop-and-lease-threads-do-not-outlive-the-router.patch
+
+**Files (2):** `tools/server/server-service.h`, `tools/server/server-service.cpp`
+
+The patch's own header, verbatim:
+
+```text
+server: the service's stop and lease threads do not outlive the router
+
+An embedded router with --service-sock (b13177, #31489) answers two requests with a detached thread, which can
+outlive the router in the JVM that embeds it:
+
+- GET /service/logs?follow=1&lease=1 holds a lease on the model it follows; when the last lease ends, a thread
+  unloads the model through the router's models manager (server_service_lease_end, b13446, #34350). A lease
+  ends when its log stream ends, which a stop of the router does, and the detached thread then used the models
+  manager after server_run_router() had returned and destroyed it -- a use after free in the host's process.
+- POST /service/stop answers and stops the router from a thread 200 ms later. A host that stopped the server
+  itself in that time and started another one had the new one stopped.
+
+Both threads belong to the service now: the lease threads are kept in server_service_leases and the stop thread
+waits on a condition variable; server_service::shutdown() (and the destructor) cancels the pending stop and joins
+every thread before the router returns. Two test seams: server_service_set_lease_end_hook_for_testing (a
+function the lease thread calls first) and server_service_set_stop_delay_for_testing (the 200 ms).
+
+Guards: CApiServer.ALeaseThatEndsWhileTheRouterStopsDoesNotOutliveIt (POSIX, jllama_server_main as the worker:
+a lease that ends while the router stops runs while the router is still there; red without the join: the
+thread ran after the stop returned) and CApiServer.AServiceStopTheHostOvertookLeavesTheNextServerRunning
+(the delay at 1.5 s, the router stopped and started again within it: the second router keeps running; red
+without the cancel).
+
+Drop-check: drop the patch when the service joins or cancels these threads itself.
 ```

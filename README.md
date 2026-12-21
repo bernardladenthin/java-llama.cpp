@@ -1250,6 +1250,18 @@ speculative-decoding tallies (`getDraftTokensTotal()`, `getDraftAcceptedTotal()`
 `getDraftVerifyStepsTotal()`, `getDraftAcceptedPerPosition()`, plus the derived
 `getDraftAcceptanceRate()`), which upstream otherwise exposes only as Prometheus text.
 
+The prompt cache in host memory (`ModelParameters.setCacheRamMib`) can also keep its prompts on disk
+(`setCacheDiskPath`, `setCacheDiskMaxSizeMib`, `setCacheDiskMinTokens`; llama.cpp's experimental
+`--cache-disk`): the prompts it drops, and the idle slots when the model is closed, are saved into a
+directory and loaded back by a later request, also of a later load of the same model. Its counters are
+`ServerMetrics.getPromptCacheDisk()`. With several slots, a unified KV cache and flash attention, a request
+copies the prompt prefix it shares with another slot's request instead of evaluating it again, and a full
+unified cache pauses the newest request and evaluates it again later instead of failing it
+(`setKvUnifiedPreempt`, on by default; counted by `getKvPreemptionsTotal()` and
+`getKvPreemptedTokensTotal()`). A draft context (a draft model, MTP, EAGLE-3, DFlash) shares the compute
+buffers of its target since llama.cpp b13338; `LLAMA_SHARE_COMPUTE_BUFFERS=0` in the environment gives every
+context buffers of its own again.
+
 `OpenAiCompatServer` exposes the same JSON at `GET /metrics` (behind the API key when one is
 configured), with the slot array alone at `GET /slots`; `NativeServer` serves upstream's routes
 instead, where `GET /metrics` is Prometheus text and needs `--metrics`

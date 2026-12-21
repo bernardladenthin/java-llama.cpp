@@ -10,6 +10,24 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **A generated Llama 4 for the C++ tests** (`tiny_model_spec::llama4()`, `CApiLlama4`): dense and mixture-of-experts
+  layers in turn with a shared expert, the real models' layout (the last of four layers without RoPE) or
+  `sliding_window` 0 and a `rope_pattern` (llama.cpp b13219): a file without a window answers as the one whose pattern
+  rotates every layer, otherwise than the one with a NoPE layer, and each the same with `-ub 1`; red with either half
+  of b13219 reverted. Every tensor read (`CApiEveryTensor`), fine-tuning refused for its experts.
+- **llama.cpp's new server options and counters reach the Java API.** `ModelParameters.setCacheDiskPath`,
+  `setCacheDiskMaxSizeMib` and `setCacheDiskMinTokens` (the prompt cache on disk, `--cache-disk` & co., b13372),
+  `setKvUnifiedPreempt` (`--kv-unified-preempt` / `--no-kv-unified-preempt`, b13482) and `enableMoeCacheFit`
+  (`--moe-cache-fit`, b13435), each a constant `test_model_flags.cpp` holds to the server parser. `getMetrics()`
+  carries the KV preemption counters (`n_kv_preempted_total`, `n_kv_preempted_tokens_total`;
+  `ServerMetrics.getKvPreemptionsTotal()` / `getKvPreemptedTokensTotal()`) and the disk cache's
+  (`prompt_cache_disk`, `ServerMetrics.getPromptCacheDisk()`), which upstream emits only as Prometheus text.
+  `RouterModel.isEvicted()` reads `/models`' `status.evicted` (b13446), a model the router unloaded to make room.
+  Tests: a prompt saved to disk when the model is freed and loaded by the next load, its counters in the metrics
+  (`CApiPromptCache`); the preemption counters of `CApiPreemption`'s full cache, 0 with preemption off;
+  `--moe-cache-fit` on a host without a GPU (coverage). The README, `setParallel`'s Javadoc (prompt sharing across
+  slots, b13445, and how to turn it off), `setModelDraft`'s (`LLAMA_SHARE_COMPUTE_BUFFERS=0`) and
+  `handleSystemOne`'s (lfm3-d1's answer types and request options, b13376) describe what they did not.
 - **`-DJLLAMA_NATIVES_DIR=<dir>`: a second build tree of one checkout writes into a natives root of its own**
   (`llama/cmake/jllama-natives-dir.cmake`). Every configure wrote its `jllama-build.txt` and `jllama-sbom.json`, and
   every build its libraries, into the checkout's `src/main/natives/`, so a counter-check build with one patch moved
@@ -1890,6 +1908,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **Two ends of the JVM through llama.cpp's server and speculative decoding.** A DFlash draft with
+  `dflash.hyper_connection.count` and a full-attention layer ended the process at the server's speculative set-up
+  (an assertion); the model loads without the draft now (`patches/0113`). And an embedded router with
+  `--service-sock` let two detached threads outlive it: the one that unloads a model when its last log lease ends
+  used the freed models manager when the lease ended with a stop of the router, and the delayed stop of
+  `POST /service/stop` stopped the next router a host started within 200 ms; the service joins and cancels them
+  when it shuts down (`patches/0114`). Each red without its patch.
 
 - **A router `NativeServer` with the service socket keeps its shutdown safe** (b13177, `patches/0006`): the
   router's shutdown handler stops the service socket, which upstream declares after the object that clears the

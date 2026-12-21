@@ -315,11 +315,10 @@ Two checks outside the pipeline were red on this branch, none of them a required
     labels from the GGUF, an optional state-end token, at most 512 questions and no media. No generator writes
     such a model; a test would extend the decision generator (`tiny_model_spec::decision()`) with the type, a mask
     token, labels and non-causal attention, and check a distribution per question and the request refusals.
-  - **Llama 4's layer pattern** (b13219, #33758): llama4 reads `<arch>.attention.rope_pattern` and a file with
-    `sliding_window` 0 is all-RoPE (its last layer was NoPE and the graph ended the process at
-    `GGML_ASSERT(f_attn_temp_scale != 0)`). No generator writes llama4 (chunked attention, interleaved MoE layers
-    with a shared expert); a test would load an all-RoPE file and one with a pattern and compare one batch with
-    `-ub 1`.
+  - **Llama 4** (b13219, #33758; `tiny_model_spec::llama4()` since 2026-12-21): the generator writes its dense and
+    expert layers in turn, the shared expert, and the real models' layout or `sliding_window` 0 / a `rope_pattern`.
+    Not reached: the chunked attention and the temperature tuning act from position 8192 on, past any generated
+    context, and the MobileLLM variant without experts is refused by llama.cpp at load.
   - **A joint decision's span cap** (b13231, #34514): a decision head reads at most 1024 spans
     (`llama_n_spans_max`), and a clef / clef-omni request with more questions and options is refused. No generator
     writes clef; with one, 342 yes/no questions must be refused and the model answer afterwards.
@@ -375,25 +374,26 @@ Two checks outside the pipeline were red on this branch, none of them a required
     context is a child of its target (`ctx_other`), and the target's destructor asserts that it has no children
     left -- any engine code that frees a target before its draft ends the process (`server_context::destroy()` frees
     the draft first). The memory a load reports for a draft (fit, `llama_get_memory_breakdown`) no longer counts the
-    shared buffer, and `LLAMA_SHARE_COMPUTE_BUFFERS=0` is an environment switch the README's list does not name yet.
+    shared buffer (`LLAMA_SHARE_COMPUTE_BUFFERS=0` turns the sharing off; README and `setModelDraft`'s Javadoc).
     No test reaches a graph reuse after the partner grew the buffers (a llama.h case with two contexts of one model,
     the target decoding one token twice around a large draft batch, would).
   - **The MoE cache borrows the prefill scratch** (b13353, #33473): GPU only (`--moe-cache-cpu-share` with a GPU
     backend); `llama_test_get_moe_cache_borrow_info` is a new export of the shipped `libllama`.
-  - **The prompt cache on disk** (b13372, #32303): `--cache-disk`, `--cache-disk-max-size` and
-    `--cache-disk-min-tokens` have no `ModelOption` constants yet (the argv carries them; `test_model_flags.cpp`
-    would hold them), and the disk statistics of the metrics task (saves, loads, evictions, skips by reason) do not
-    reach `server_metrics_to_json` / `value.ServerMetrics`. On Windows the cache directory is a narrow string
+  - **The prompt cache on disk** (b13372, #32303; `ModelParameters.setCacheDiskPath` & co. and
+    `ServerMetrics.getPromptCacheDisk()` since 2026-12-20). On Windows the cache directory is a narrow string
     (`server_prompt_cache_disk` builds its `std::filesystem::path` from it, and `common_file_lock` converts its lock
     path through the active code page) -- the same class as `patches/0024`-`0030`, but `common_file_lock` is shared
     with the download cache, whose callers pass code-page strings; a patch needs both sides at once. The disk cache
     stores only states computed with the load's LoRA config, so after `setLoraAdapters` every save is skipped
-    (visible only in `/metrics`). No test writes or reads the disk cache.
+    (visible in `getPromptCacheDisk().getSkipsLoraTotal()`). One test saves and loads a prompt across two loads
+    (`CApiPromptCache.APromptCacheOnDiskKeepsAPromptForTheNextLoadAndCountsItInTheMetrics`); untested: the size
+    limit and its evictions, the minimum length, a partial prefix match, a file of another model in the directory,
+    and two processes sharing one directory (the lock).
   - **lfm3-d1's typed answers** (b13376, #33987): number, box, boxes and multiple-choice questions, the calibration
     tables and `score_readout` / `abstain_below` beyond their refusal are reached by no test; a box needs the
     LFM3-Omni vision encoder next to the d1 template, and a spoken lfm3-d1-omni question in a packed set
     (`fill_task_set`, which calls `process_mtmd_prompt` without `patches/0054`'s `media_may_end`) an lfm3-d1-omni
-    generator. `LlamaModel.handleSystemOne`'s Javadoc does not name the new options and answer types.
+    generator.
   - **The quantizer's measured dKL scoring** (b13415, #33794): upstream's `llama-quantize` scores the search of a
     target size by the degrade-one dKL probe rows an importance matrix can carry (`llama-imatrix --dkl-probe`,
     `llama_model_quantize_params::dkl_probes`); `jllama_quantize_target` passes no probes, so one matrix gives
@@ -408,17 +408,7 @@ Two checks outside the pipeline were red on this branch, none of them a required
     slots, a unified cache and flash attention; held by one C test (two requests, one copy). Untested: a slot that
     waits for a donor (`SLOT_STATE_WAIT_OTHER`) while `jllama_slot_action` saves, restores or erases it, or while the
     donor's task is cancelled or interrupted; the interplay with `patches/0021`'s LoRA labels beyond upstream's own
-    check (a donor of other adapters is skipped); the Java documentation of `ModelParameters` names neither the
-    feature nor how to turn it off (`-np 1`, `--no-kv-unified`, `-fa off`).
-  - **`--moe-cache-fit`** (b13435, #34318): a new option without a `ModelFlag`; it chooses the MoE cache arguments
-    for a GPU and does nothing on the CPU.
-  - **The service's log lease in an embedded router** (b13446, #34350): `GET /service/logs?follow=1&lease=1` ends
-    its lease on a detached thread that holds a reference to the models manager (`server_service_lease_end`) and
-    may still run after an embedded router stopped and destroyed it -- a use after free inside the JVM, reachable
-    only with `--service-sock` and a client following the log with a lease. A patch would track or join the lease
-    threads in `server_service::shutdown()`; a test would end a lease while the router stops.
-  - **`/models` reports `evicted`** (b13446): a spawned model the scheduler unloaded to make room is
-    `status.evicted`; `value.RouterModel` and `RouterModelsResponseParser` ignore it.
+    check (a donor of other adapters is skipped).
   - **`llama_model_n_embd_nextn`** (b13459, #34462): new in llama.h; qwen4exp and deepseek4 with `--embedding` no
     longer read out of bounds at warmup, and the model meta's `n_embd_out` is their embedding width now. No generator
     writes either.
@@ -426,9 +416,8 @@ Two checks outside the pipeline were red on this branch, none of them a required
     (`GGML_HIP_OFFLOAD_COMPRESS`, default ON) and then reverted it at b13487 (#35140) over a ccache issue of its Ubuntu
     ROCm release; `llama/CMakeLists.txt` keeps its own line either way. Whether the issue concerns sccache over compressed
     bundles too is unread (#35094).
-  - **KV preemption** (b13482, #33562): `--kv-unified-preempt` / `--no-kv-unified-preempt` have no `ModelFlag`,
-    and the metrics' preemption counters (`kv_preemptions_total`, `kv_preempted_tokens_total`) do not reach
-    `server_metrics_to_json` / `value.ServerMetrics`. Untested: a paused request that `jllama_slot_action` saves,
+  - **KV preemption** (b13482, #33562; `setKvUnifiedPreempt` and `getKvPreemptionsTotal()` since 2026-12-20).
+    Untested: a paused request that `jllama_slot_action` saves,
     erases or restores, one the caller interrupts or releases while paused, and `patches/0106`'s runtime tuning
     posted while a request is paused.
   - **Glimmer 1.5, what `CApiMuseGlimmer` (2026-12-20) does not reach:** b13514 (#35195) sets BF16 accumulation on
@@ -501,13 +490,6 @@ Two checks outside the pipeline were red on this branch, none of them a required
     partial offload; the CPU computes the same values. A guard would record the node order through
     `llama_context_params.cb_eval` over the generated Inkling 2 and require each layer's bias before its
     `SET_ROWS` into `cache_k_l<il>` -- an upstream layout detail without an effect on the CPU, so not written.
-  - **A DFlash draft with hyper-connections and a full-attention layer ends the process** (b13145, #33578):
-    the DFlash init of `common/speculative.cpp` asserts `llama_model_n_layer == llama_model_n_layer_swa` for a
-    draft whose `n_swa` is above 1 and that carries `dflash.hyper_connection.count` (DeepSeek-V4.1's DSpark).
-    A GGUF that has the key and a full-attention layer is a `GGML_ASSERT` at the server's speculative set-up,
-    the JVM with it -- the shape `patches/0082` turned into a refusal for the target-layer ids. Still there at
-    b13501. A patch would throw instead, which the server answers by running without the draft; the guard
-    needs `write_tiny_inkling2_dspark_gguf` to write the key and a sliding window.
   - **DeepSeek-V4.1 (`deepseek41`) has no generator** (b13145, #33578: its prompt processing, a multi-ubatch
     SWA mask, the rollback margin and the DSpark draft's stale KV). A generator of its hyper-connections,
     compressed KV cache and indexer is large; until then nothing here runs the architecture.
@@ -523,9 +505,6 @@ Two checks outside the pipeline were red on this branch, none of them a required
     `/service/logs`. `CApiServer.AnEmbeddedRouterServesItsServiceSocketAndStopsThroughIt` covers start, status
     and stop; `/service/spawn` and `/service/logs`, Windows (AF_UNIX there) and whether `ModelParameters` / the
     README should name the option are open. Upstream's `llama service` client is not shipped.
-    And `/service/stop` stops the server from a detached thread 200 ms after its answer (upstream's one-shot): a
-    host that stops the server itself within those 200 ms and starts a new one at once has the new one stopped.
-    Not reachable by the test; a fix would hand the thread the server it was asked to stop.
   - **DSpark Spark2.5 drafts** (b13178, #34316): `src/models/dflash.cpp` reads the Spark2.5 variant; the generator
     writes no such draft.
   - **An lfm3-d1 decision prepares its media as the reference does** (b13184, #33985): frames at their stored size

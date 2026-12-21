@@ -1,0 +1,194 @@
+server: the service's stop and lease threads do not outlive the router
+
+An embedded router with --service-sock (b13177, #31489) answers two requests with a detached thread, which can
+outlive the router in the JVM that embeds it:
+
+- GET /service/logs?follow=1&lease=1 holds a lease on the model it follows; when the last lease ends, a thread
+  unloads the model through the router's models manager (server_service_lease_end, b13446, #34350). A lease
+  ends when its log stream ends, which a stop of the router does, and the detached thread then used the models
+  manager after server_run_router() had returned and destroyed it -- a use after free in the host's process.
+- POST /service/stop answers and stops the router from a thread 200 ms later. A host that stopped the server
+  itself in that time and started another one had the new one stopped.
+
+Both threads belong to the service now: the lease threads are kept in server_service_leases and the stop thread
+waits on a condition variable; server_service::shutdown() (and the destructor) cancels the pending stop and joins
+every thread before the router returns. Two test seams: server_service_set_lease_end_hook_for_testing (a
+function the lease thread calls first) and server_service_set_stop_delay_for_testing (the 200 ms).
+
+Guards: CApiServer.ALeaseThatEndsWhileTheRouterStopsDoesNotOutliveIt (POSIX, jllama_server_main as the worker:
+a lease that ends while the router stops runs while the router is still there; red without the join: the
+thread ran after the stop returned) and CApiServer.AServiceStopTheHostOvertookLeavesTheNextServerRunning
+(the delay at 1.5 s, the router stopped and started again within it: the second router keeps running; red
+without the cancel).
+
+Drop-check: drop the patch when the service joins or cancels these threads itself.
+
+diff --git a/tools/server/server-service.h b/tools/server/server-service.h
+--- a/tools/server/server-service.h
++++ b/tools/server/server-service.h
+@@ -9,6 +9,8 @@
+ #include <map>
+ #include <memory>
+ #include <mutex>
++#include <condition_variable>
++#include <thread>
+ #include <optional>
+ #include <string>
+ #include <vector>
+@@ -65,8 +67,24 @@
+ struct server_service_leases {
+     std::mutex                 mutex;
+     std::map<std::string, int> per_model;
++    // [jllama] the threads that unload a model whose last lease ended: they use the models manager, which an
++    // embedded router destroys when it returns, so server_service::shutdown() joins them instead of leaving them
++    // detached
++    std::vector<std::thread>   threads;
++
++    ~server_service_leases() {
++        for (auto & t : threads) {
++            if (t.joinable()) {
++                t.join(); // a lease that ended after shutdown() joined the others
++            }
++        }
++    }
+ };
+ 
++// [jllama] test seams: a function the thread that ends a lease calls first, and the delay of /service/stop
++void server_service_set_lease_end_hook_for_testing(void (*hook)());
++void server_service_set_stop_delay_for_testing(int milliseconds);
++
+ // the socket listener of a router, see server_run_router()
+ struct server_service {
+     using wrap_t = std::function<server_http_context::handler_t(server_http_context::handler_t)>;
+@@ -83,8 +101,18 @@
+     void stop(); // from the shutdown handler
+     void write_lock(const server_http_context & ctx_http, int argc, char ** argv); // throws when the lock file cannot be written
+     void shutdown(); // join, remove the socket file and the lock
++    ~server_service();
+ 
+ private:
++    // [jllama] cancels a pending /service/stop and joins it and the lease threads
++    void join_threads();
++
++    std::function<void()>   stop_server_fn;
++    std::mutex              stop_mutex;
++    std::condition_variable stop_cv;
++    bool                    stop_cancelled = false;
++    std::thread             stop_thread;
++
+     common_params params_service; // the listener keeps a reference to it
+     std::unique_ptr<common_file_lock> mutex; // held until the process exits
+     std::string sock;
+diff --git a/tools/server/server-service.cpp b/tools/server/server-service.cpp
+--- a/tools/server/server-service.cpp
++++ b/tools/server/server-service.cpp
+@@ -187,6 +187,17 @@
+     }
+ };
+ 
++static std::atomic<void (*)()> g_lease_end_hook{nullptr};
++static std::atomic<int>         g_stop_delay_ms{200};
++
++void server_service_set_lease_end_hook_for_testing(void (*hook)()) {
++    g_lease_end_hook.store(hook);
++}
++
++void server_service_set_stop_delay_for_testing(int milliseconds) {
++    g_stop_delay_ms.store(milliseconds);
++}
++
+ static void server_service_lease_end(const std::shared_ptr<server_service_leases> & leases, server_models & models, const std::string & name) {
+     {
+         std::lock_guard<std::mutex> lk(leases->mutex);
+@@ -196,7 +207,12 @@
+         leases->per_model.erase(name);
+     }
+     // unloading waits for the child, so it runs off the HTTP thread
+-    std::thread([&models, name]() {
++    // [jllama] and is joined by server_service::shutdown(): detached, it used the models manager after an embedded
++    // router had destroyed it
++    std::thread unloader([&models, name]() {
++        if (auto * hook = g_lease_end_hook.load()) {
++            hook();
++        }
+         auto active = [](const server_model_meta & m) {
+             return m.is_running() || m.status == SERVER_MODEL_STATUS_DOWNLOADING;
+         };
+@@ -207,7 +223,9 @@
+             models.unload(name);
+             models.wait(name, [&](const server_model_meta & m) { return !active(m) || m.port != port; });
+         }
+-    }).detach();
++    });
++    std::lock_guard<std::mutex> lk(leases->mutex);
++    leases->threads.push_back(std::move(unloader));
+ }
+ 
+ static void res_ok(std::unique_ptr<server_http_res> & res, const json & response_data) {
+@@ -302,13 +320,26 @@
+         return res;
+     };
+ 
+-    this->post_stop = [stop_server](const server_http_req &) {
++    // [jllama] the stop runs on a thread the service owns: shutdown() cancels it and joins it, so a host that stops
++    // the server itself before the delay is up does not have the next server it starts stopped by it
++    stop_server_fn = std::move(stop_server);
++    this->post_stop = [this](const server_http_req &) {
+         auto res = std::make_unique<server_http_res>();
+-        // the answer goes out before the listener stops
+-        std::thread([stop_server]() {
+-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+-            stop_server();
+-        }).detach();
++        {
++            std::lock_guard<std::mutex> lk(stop_mutex);
++            if (!stop_thread.joinable() && !stop_cancelled) {
++                // the answer goes out before the listener stops
++                stop_thread = std::thread([this]() {
++                    std::unique_lock<std::mutex> wait_lk(stop_mutex);
++                    const auto delay = std::chrono::milliseconds(g_stop_delay_ms.load());
++                    if (stop_cv.wait_for(wait_lk, delay, [this]() { return stop_cancelled; })) {
++                        return;
++                    }
++                    wait_lk.unlock();
++                    stop_server_fn();
++                });
++            }
++        }
+         res_ok(res, {{"success", true}});
+         return res;
+     };
+@@ -408,9 +439,33 @@
+     SRV_INF("service listening on unix://%s\n", sock.c_str());
+ }
+ 
++void server_service::join_threads() {
++    {
++        std::lock_guard<std::mutex> lk(stop_mutex);
++        stop_cancelled = true;
++    }
++    stop_cv.notify_all();
++    if (stop_thread.joinable()) {
++        stop_thread.join();
++    }
++    std::vector<std::thread> threads;
++    {
++        std::lock_guard<std::mutex> lk(leases->mutex);
++        threads.swap(leases->threads);
++    }
++    for (auto & t : threads) {
++        t.join();
++    }
++}
++
++server_service::~server_service() {
++    join_threads();
++}
++
+ void server_service::shutdown() {
+     ctx->stop();
+     ctx->join();
++    join_threads();
+     std::error_code ec;
+     std::filesystem::remove(std::filesystem::u8path(sock), ec);
+     server_service_lock::remove();

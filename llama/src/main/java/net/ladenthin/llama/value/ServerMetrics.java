@@ -27,7 +27,8 @@ import lombok.EqualsAndHashCode;
  * plus the cache and speculative-decoding counters
  * ({@code n_prompt_tokens_cached_total}, {@code n_draft_tokens_total},
  * {@code n_draft_accepted_total}, {@code n_draft_verif_steps_total},
- * {@code n_accepted_per_pos_total}) and a {@code slots} array.
+ * {@code n_accepted_per_pos_total}), the KV preemption counters ({@code n_kv_preempted_total},
+ * {@code n_kv_preempted_tokens_total}), the {@code prompt_cache_disk} object and a {@code slots} array.
  * </p>
  * <p>
  * Upstream llama.cpp stopped emitting this object as one piece: b10408 (upstream #26920)
@@ -132,6 +133,162 @@ public final class ServerMetrics {
      */
     public long getCumulativeCachedPromptTokens() {
         return node.path("n_prompt_tokens_cached_total").asLong(0L);
+    }
+
+    /**
+     * Lifetime count of requests a full unified KV cache paused to be evaluated again later
+     * (llama.cpp b13482; {@code n_kv_preempted_total}, upstream's Prometheus counter
+     * {@code kv_preemptions_total}). {@code 0} without a unified KV cache or with
+     * {@link net.ladenthin.llama.parameters.ModelParameters#setKvUnifiedPreempt(boolean)} off.
+     *
+     * @return the number of preemptions since server start
+     */
+    public long getKvPreemptionsTotal() {
+        return node.path("n_kv_preempted_total").asLong(0L);
+    }
+
+    /**
+     * Lifetime count of the tokens whose KV cells a preemption freed and which were therefore evaluated
+     * again ({@code n_kv_preempted_tokens_total}, upstream's {@code kv_preempted_tokens_total}).
+     *
+     * @return the number of preempted tokens since server start
+     */
+    public long getKvPreemptedTokensTotal() {
+        return node.path("n_kv_preempted_tokens_total").asLong(0L);
+    }
+
+    /**
+     * The counters of the prompt cache on disk
+     * ({@link net.ladenthin.llama.parameters.ModelParameters#setCacheDiskPath(String)};
+     * {@code prompt_cache_disk}, upstream's Prometheus {@code prompt_cache_disk_*} series), all
+     * {@code 0} without a disk cache.
+     *
+     * @return the disk cache counters
+     */
+    public PromptCacheDisk getPromptCacheDisk() {
+        return new PromptCacheDisk(node.path("prompt_cache_disk"));
+    }
+
+    /**
+     * Typed view over the {@code prompt_cache_disk} object of the metrics: the counters since server
+     * start and the state of the cache directory (the files of other models in it included).
+     */
+    @EqualsAndHashCode
+    public static final class PromptCacheDisk {
+
+        private final JsonNode node;
+
+        PromptCacheDisk(JsonNode node) {
+            this.node = node;
+        }
+
+        /**
+         * Files written.
+         *
+         * @return the number of prompts saved to disk
+         */
+        public long getSavesTotal() {
+            return node.path("n_saves_total").asLong(0L);
+        }
+
+        /**
+         * Files read.
+         *
+         * @return the number of prompts loaded from disk
+         */
+        public long getLoadsTotal() {
+            return node.path("n_loads_total").asLong(0L);
+        }
+
+        /**
+         * Files removed to stay under the size limit.
+         *
+         * @return the number of evictions
+         */
+        public long getEvictionsTotal() {
+            return node.path("n_evictions_total").asLong(0L);
+        }
+
+        /**
+         * Saves skipped because the prompt was computed under LoRA adapters.
+         *
+         * @return the number of saves skipped for LoRA
+         */
+        public long getSkipsLoraTotal() {
+            return node.path("n_skips_lora_total").asLong(0L);
+        }
+
+        /**
+         * Saves skipped because the prompt was shorter than the minimum.
+         *
+         * @return the number of saves skipped for being short
+         */
+        public long getSkipsMinTokensTotal() {
+            return node.path("n_skips_min_tokens_total").asLong(0L);
+        }
+
+        /**
+         * Saves skipped because the prompt was larger than the size limit.
+         *
+         * @return the number of saves skipped for the quota
+         */
+        public long getSkipsQuotaTotal() {
+            return node.path("n_skips_quota_total").asLong(0L);
+        }
+
+        /**
+         * Bytes written.
+         *
+         * @return the bytes saved to disk
+         */
+        public long getBytesSavedTotal() {
+            return node.path("bytes_saved_total").asLong(0L);
+        }
+
+        /**
+         * Bytes read.
+         *
+         * @return the bytes loaded from disk
+         */
+        public long getBytesLoadedTotal() {
+            return node.path("bytes_loaded_total").asLong(0L);
+        }
+
+        /**
+         * Time spent writing.
+         *
+         * @return the milliseconds spent saving
+         */
+        public double getSaveMillisTotal() {
+            return node.path("t_save_total").asDouble(0.0);
+        }
+
+        /**
+         * Time spent reading.
+         *
+         * @return the milliseconds spent loading
+         */
+        public double getLoadMillisTotal() {
+            return node.path("t_load_total").asDouble(0.0);
+        }
+
+        /**
+         * Files in the cache directory now.
+         *
+         * @return the number of files
+         */
+        public long getFiles() {
+            return node.path("n_files").asLong(0L);
+        }
+
+        /**
+         * Size of the cache directory now.
+         *
+         * @return the bytes in the directory
+         */
+        public long getBytes() {
+            return node.path("bytes").asLong(0L);
+        }
     }
 
     /**

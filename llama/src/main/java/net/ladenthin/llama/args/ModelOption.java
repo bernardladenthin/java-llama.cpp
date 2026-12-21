@@ -29,6 +29,15 @@ public enum ModelOption {
     /** CLI option {@code --cache-ram}. */
     CACHE_RAM("--cache-ram"),
 
+    /** CLI option {@code --cache-disk}, the directory of the prompt cache on disk (llama.cpp b13372). */
+    CACHE_DISK("--cache-disk"),
+
+    /** CLI option {@code --cache-disk-max-size}, the size limit of the prompt cache on disk in MiB. */
+    CACHE_DISK_MAX_SIZE("--cache-disk-max-size"),
+
+    /** CLI option {@code --cache-disk-min-tokens}, the shortest prompt the disk cache saves. */
+    CACHE_DISK_MIN_TOKENS("--cache-disk-min-tokens"),
+
     /** CLI option {@code --cache-reuse}. */
     CACHE_REUSE("--cache-reuse"),
 

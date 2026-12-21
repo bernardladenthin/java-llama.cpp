@@ -1,0 +1,29 @@
+common: a DFlash draft whose window does not bound every layer is refused, not asserted on
+
+A DFlash draft that carries dflash.hyper_connection.count (DeepSeek-V4.1's DSpark, b13145, #33578) and a
+sliding window has its drafts bounded by that window, and the DFlash driver of common/speculative.cpp asserted
+that every layer of the draft uses it (GGML_ASSERT(llama_model_n_layer == llama_model_n_layer_swa)): a GGUF
+with the key and a full-attention layer ended the process when the server set up speculative decoding -- the
+JVM of a LlamaModel or NativeServer, from a file the caller names. The set-up throws now, which the server
+answers by running without speculative decoding ("failed to initialize speculative decoding context").
+
+Guard: CApiInkling2.ADFlashDraftWithHyperConnectionsAndAFullAttentionLayerIsRefusedAndTheProcessGoesOn (the
+generated DSpark draft with dflash.hyper_connection.count = 0 and a sliding and a full layer: the model loads,
+answers what the target answers alone and drafts nothing; an abort of the test process without the patch).
+
+Drop-check: drop the patch when the DFlash driver refuses such a draft without an assertion.
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1087,7 +1087,9 @@
+         {
+             const bool is_swa_bounded = n_swa_dft > 1 && llama_model_meta_val_str(model_dft, "dflash.hyper_connection.count", nullptr, 0) >= 0;
+             if (is_swa_bounded) {
+-                GGML_ASSERT(llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft));
++                if (llama_model_n_layer(model_dft) != llama_model_n_layer_swa(model_dft)) {
++                    throw std::runtime_error("a DFlash draft with hyper-connections and a sliding window must use it in every layer");
++                }
+                 swa_bound = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
+             }
+         }

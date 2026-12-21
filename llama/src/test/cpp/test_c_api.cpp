@@ -4540,6 +4540,63 @@ TEST(CApiPromptCache, AUnifiedCacheRestoresAPromptAfterClearingTheIdleSlots) {
     std::filesystem::remove(path, ignored);
 }
 
+TEST(CApiPromptCache, APromptCacheOnDiskKeepsAPromptForTheNextLoadAndCountsItInTheMetrics) {
+    // --cache-disk (llama.cpp b13372, #32303; ModelParameters.setCacheDiskPath): the prompts the
+    // host-memory cache drops, and the idle slots when the model is freed, are saved into a directory
+    // and loaded back by a later load of the same model, as upstream's test_cache_disk_restart. The
+    // counters of the disk cache reach getMetrics() under prompt_cache_disk (server_metrics_to_json).
+    const std::string path = write_prompt_cache_model("jllama-c-api-prompt-cache-disk");
+    ASSERT_FALSE(path.empty());
+    const std::filesystem::path dir =
+        jllama_test::test_temp_directory() / ("jllama-cache-disk-" + std::to_string(std::random_device{}()));
+    ASSERT_TRUE(std::filesystem::create_directories(dir));
+    const auto dir_u8 = dir.u8string();
+    const std::string dir_arg(dir_u8.begin(), dir_u8.end());
+    const std::vector<std::string> args = {"-c", "2048", "-np", "1", "--cache-disk", dir_arg, "--cache-disk-min-tokens",
+                                           "0"};
+    const auto cache_files = [&dir] {
+        std::vector<std::filesystem::path> files;
+        for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+            if (entry.path().extension() == ".cache") {
+                files.push_back(entry.path());
+            }
+        }
+        return files;
+    };
+
+    jllama_model *first = load_tiny(path, args);
+    ASSERT_NE(first, nullptr) << jllama_last_error();
+    const auto cold = evaluate_into_slot(first, PROMPT_CACHE_LONG, 0);
+    ASSERT_GT(cold.first, 100) << "the long prompt is evaluated whole the first time";
+    EXPECT_TRUE(cache_files().empty()) << "nothing is saved while the slot holds the prompt";
+    jllama_model_free(first);
+    // the state of the idle slot is saved when the model is freed
+    const auto saved = cache_files();
+    ASSERT_EQ(saved.size(), 1u);
+    const auto file_size = static_cast<int64_t>(std::filesystem::file_size(saved[0]));
+
+    jllama_model *second = load_tiny(path, args);
+    ASSERT_NE(second, nullptr) << jllama_last_error();
+    const auto warm = evaluate_into_slot(second, PROMPT_CACHE_LONG + " and more", 0);
+    EXPECT_EQ(warm.second, cold.first) << "prompt_n " << warm.first;
+    EXPECT_LT(warm.first, 10) << "the prompt was evaluated again instead of loaded from disk";
+
+    Owned metrics;
+    ASSERT_EQ(jllama_metrics(second, &metrics.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    const json disk = json::parse(metrics.str()).at("prompt_cache_disk");
+    EXPECT_EQ(disk.at("n_loads_total").get<int64_t>(), 1) << disk.dump();
+    EXPECT_EQ(disk.at("bytes_loaded_total").get<int64_t>(), file_size) << disk.dump();
+    EXPECT_EQ(disk.at("n_saves_total").get<int64_t>(), 0) << disk.dump();
+    EXPECT_EQ(disk.at("n_files").get<int64_t>(), 1) << disk.dump();
+    EXPECT_EQ(disk.at("bytes").get<int64_t>(), file_size) << disk.dump();
+    EXPECT_GT(disk.at("t_load_total").get<double>(), 0.0) << disk.dump();
+    jllama_model_free(second);
+
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiTemplateStops, ARawCompletionWithMessagesKeepsTheCliStopsBesideTheTemplatesOwn) {
     // The completion schema falls back to the CLI's stops (-r, --reverse-prompt) when a request names
     // no effective stop; the raw paths write the template's stops into "stop", which would hide the
@@ -5240,6 +5297,7 @@ std::vector<generated_architecture> generated_architectures() {
         {"qwen1", spec(tiny_model_spec::qwen1("jllama-c-api-every-tensor-qwen1"))},
         {"nemochonk", spec(tiny_model_spec::nemochonk("jllama-c-api-every-tensor-nemochonk", 1))},
         {"gptneox", spec(tiny_model_spec::gptneox("jllama-c-api-every-tensor-gptneox"))},
+        {"llama4", spec(tiny_model_spec::llama4("jllama-c-api-every-tensor-llama4"))},
     };
 }
 
@@ -5439,7 +5497,7 @@ INSTANTIATE_TEST_SUITE_P(Architectures, CApiEveryTensor,
                                            sweep_case{"qwen35"}, sweep_case{"zaya1"}, sweep_case{"minicpm5_moe"},
                                            sweep_case{"ergo"}, sweep_case{"olmo2"}, sweep_case{"inkling2"},
                                            sweep_case{"deepseek2"}, sweep_case{"grovemoe"}, sweep_case{"qwen1"},
-                                           sweep_case{"nemochonk"}, sweep_case{"gptneox"}),
+                                           sweep_case{"nemochonk"}, sweep_case{"gptneox"}, sweep_case{"llama4"}),
                          sweep_case_name);
 
 std::string base64_of(const std::vector<uint8_t> &bytes); // defined with the audio tests below
@@ -9198,6 +9256,35 @@ void expect_dspark_drafts_and_answers_the_same(bool markov_context, const std::s
 }
 } // namespace
 
+TEST(CApiInkling2, ADFlashDraftWithHyperConnectionsAndAFullAttentionLayerIsRefusedAndTheProcessGoesOn) {
+    // patches/0113: a DFlash draft that carries dflash.hyper_connection.count (DeepSeek-V4.1's DSpark, b13145) and a
+    // sliding window has its drafts bounded by the window, which llama.cpp's DFlash driver asserted holds in every
+    // layer: a draft with a full-attention layer ended the process when the server set up speculative decoding. The
+    // set-up throws now, and the server runs without the draft: the model loads, answers what the target answers
+    // alone and drafts nothing. The generated draft has the key at 0 (the plain backbone) and a sliding and a full
+    // layer, which reaches the same assertion.
+    const std::string path = write_tiny_inkling2_gguf("jllama-c-api-inkling2-hc-target", 8, 160);
+    const std::string draft = write_tiny_inkling2_dspark_gguf("jllama-c-api-inkling2-hc", 160, 8, true, false, false,
+                                                              false, 3, 30.0f, true, 0.1f, 0.0f, 0.0f, nullptr, true);
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(draft.empty());
+    jllama_model *alone = load_tiny(path, {});
+    ASSERT_NE(alone, nullptr) << jllama_last_error();
+    const json expected = greedy_completion(alone, 32);
+    jllama_model_free(alone);
+
+    DsparkLog log;
+    jllama_model *model = load_with_log(path, {"--spec-draft-model", draft, "--spec-draft-ngl", "0"}, log);
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    EXPECT_NE(log.text.find("must use it in every layer"), std::string::npos) << log.text;
+    expect_same_greedy_answer(expected, greedy_completion(model, 32));
+    EXPECT_EQ(drafted_tokens(model), 0);
+    jllama_model_free(model);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    std::filesystem::remove(draft, ec);
+}
+
 TEST(CApiInkling2, ADFlashDraftForATargetOfMoreLayersFailsTheLoadByItsReason) {
     // TODO DC5: a DFlash draft names the target layers whose inputs it reads (dflash.target_layers); one
     // built for a larger target names layers this target does not have, and llama.cpp ended the process
@@ -10987,6 +11074,46 @@ TEST(CApiGptNeox, TheFilesHiddenActivationIsTheFeedForwardsAndExactGeluWithoutOn
     EXPECT_NE(none.at("completion_probabilities"), tanh_gelu.at("completion_probabilities"))
         << "without the key, GPT-NeoX runs tanh GELU";
     EXPECT_GT(largest_logprob_difference(erf, relu), 1e-3) << "the file's activation is not read";
+}
+
+TEST(CApiLlama4, AFileWithoutSlidingWindowRotatesEveryLayerAsTheRopePatternSays) {
+    // Llama 4 (tiny_model_spec::llama4: dense and mixture-of-experts layers in turn, a shared expert). Without
+    // <arch>.attention.sliding_window the real models' layout holds: chunked attention, and every fourth layer
+    // without RoPE and with temperature tuning, here the last one. b13219 (#33758) reads
+    // <arch>.attention.rope_pattern and makes a file with sliding_window 0 all-RoPE: until b13218 its last layer was
+    // NoPE without a temperature scale (GGML_ASSERT(f_attn_temp_scale != 0) then; the graph skips the scale since).
+    // Red with either half of b13219 reverted: the file without a window keeps a NoPE layer, and a rope_pattern is
+    // not read. The same weights three times: with sliding_window 0 the model answers as the chunked one whose
+    // rope_pattern rotates every layer (chunks of 8192 and a temperature of 1 below position 8192 change nothing on a
+    // short prompt), and otherwise than the one whose last layer stays NoPE; each answers the same in one batch and
+    // with -ub 1.
+    const auto answer = [](tiny_model_spec spec, const std::vector<std::string> &extra) {
+        const std::string path = write_tiny_llama_gguf(spec);
+        EXPECT_FALSE(path.empty());
+        jllama_model *model = load_tiny(path, extra);
+        EXPECT_NE(model, nullptr) << jllama_last_error();
+        json a = model != nullptr ? greedy_completion(model, 8, "Hello there, how are you") : json::object();
+        jllama_model_free(model);
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+        return a;
+    };
+    tiny_model_spec chunked = tiny_model_spec::llama4("jllama-c-api-llama4-chunked");
+    tiny_model_spec all_rope = tiny_model_spec::llama4("jllama-c-api-llama4-all-rope");
+    all_rope.llama4_sliding_window = 0;
+    tiny_model_spec rotating = tiny_model_spec::llama4("jllama-c-api-llama4-rotating");
+    rotating.rope_pattern = {1, 1, 1, 1};
+    const json nope_last = answer(chunked, {});
+    const json without_window = answer(all_rope, {});
+    const json every_layer = answer(rotating, {});
+    ASSERT_TRUE(nope_last.contains("completion_probabilities")) << nope_last.dump();
+    ASSERT_TRUE(without_window.contains("completion_probabilities")) << without_window.dump();
+    ASSERT_TRUE(every_layer.contains("completion_probabilities")) << every_layer.dump();
+    EXPECT_FALSE(without_window.at("content").get<std::string>().empty());
+    expect_same_greedy_answer(every_layer, without_window);
+    EXPECT_GT(largest_logprob_difference(nope_last, every_layer), 1e-3) << "the rope_pattern is not read";
+    expect_same_greedy_answer(nope_last, answer(chunked, {"-ub", "1"}));
+    expect_same_greedy_answer(without_window, answer(all_rope, {"-ub", "1"}));
 }
 
 TEST(CApiLoadErrors, HyperparametersOutOfRangeFailTheLoadAndTheProcessGoesOn) {
@@ -22784,6 +22911,39 @@ TEST(CApiMoe, ALoraWhoseExpertCountDiffersFromTheModelsIsRefused) {
     }
 }
 
+TEST(CApiMoe, MoeCacheFitLeavesAHostWithoutADeviceAsItIs) {
+    // Coverage: --moe-cache-fit (llama.cpp b13435, #34318, ModelParameters.enableMoeCacheFit) picks the
+    // MoE cache arguments the caller did not give from the free memory of the devices, at the context's
+    // creation (common_moe_cache_fit, in common_init_result, which the engine's load runs). On a host
+    // without a device to offload to it changes nothing and says so (a GPU host, the Metal job, gets another
+    // line); the model answers as without it.
+    const std::string path = write_tiny_llama_gguf(moe_spec());
+    ASSERT_FALSE(path.empty());
+    jllama_model *plain = load_tiny(path, {});
+    ASSERT_NE(plain, nullptr) << jllama_last_error();
+    const std::string expected = greedy_answer(plain, 16);
+    jllama_model_free(plain);
+
+    LogCapture log;
+    jllama_model *fitted = load_tiny(path, {"--moe-cache-fit"});
+    ASSERT_NE(fitted, nullptr) << jllama_last_error();
+    EXPECT_EQ(greedy_answer(fitted, 16), expected);
+    jllama_model_free(fitted);
+    log.stop();
+    bool has_gpu = false;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        const auto type = ggml_backend_dev_type(ggml_backend_dev_get(i));
+        has_gpu = has_gpu || type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+    }
+    if (!has_gpu) {
+        EXPECT_NE(log.text().find("common_moe_cache_fit: no device to offload to, nothing is changed"),
+                  std::string::npos)
+            << log.text();
+    }
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 // ---------------------------------------------------------------------------------------------------
 // jllama_imatrix: the importance matrix computed here, not written by the fixture.
 // ---------------------------------------------------------------------------------------------------
@@ -29431,6 +29591,7 @@ TEST(CApiTrainer, AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAnd
         {"ergo", tiny_model_spec::ergo(8, "jllama-c-api-train-ergo"), "MUL_MAT_ID"},
         {"deepseek2", tiny_model_spec::deepseek2("jllama-c-api-train-deepseek2"), "MUL_MAT_ID"},
         {"grovemoe", tiny_model_spec::grovemoe("jllama-c-api-train-grovemoe"), "MUL_MAT_ID"},
+        {"llama4", tiny_model_spec::llama4("jllama-c-api-train-llama4"), "MUL_MAT_ID"},
         // and it could not be saved either: llama.cpp asserts on saving an architecture it cannot write (TODO.md)
         {"nemochonk", tiny_model_spec::nemochonk("jllama-c-api-train-nemochonk"), "GATED_DELTA_NET"},
         {"cohere2", tiny_model_spec::swa(16, "jllama-c-api-train-cohere2"), "NORM"},
@@ -32219,6 +32380,167 @@ TEST(CApiServer, AFailedRouterStartLeavesNoMeasureWorkerBehind) {
     // which stops that worker: the worker outlived the failed start, unwatched, and stayed a child of the host --
     // before 0105 exit(1) took the process with it. Red before: waitpid found the worker.
     in_a_process_of_its_own(&a_failed_router_start_leaves_no_measure_worker_behind);
+}
+
+// patches/0114's test seams, global functions of tools/server/server-service.cpp
+void server_service_set_lease_end_hook_for_testing(void (*hook)());
+void server_service_set_stop_delay_for_testing(int milliseconds);
+
+namespace {
+
+// A config directory and a socket path of their own for the router's service (--service-sock).
+struct ServiceDirs {
+    std::filesystem::path dir;
+    std::string sock;
+    ServiceDirs(const std::string &prefix) {
+        dir = jllama_test::test_temp_directory() / (prefix + std::to_string(std::random_device{}() % 100000));
+        std::filesystem::create_directories(dir / "config");
+        EXPECT_EQ(::setenv("XDG_CONFIG_HOME", (dir / "config").c_str(), 1), 0);
+        sock = (dir / "s.sock").string();
+        EXPECT_LT(sock.size(), sizeof(sockaddr_un::sun_path)) << sock;
+    }
+    ~ServiceDirs() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+void a_service_stop_the_host_overtook_leaves_the_next_server_running() {
+    // /service/stop answers and stops the router from a thread of its own after a delay (200 ms upstream, 1.5 s
+    // through the seam here, so that the stop and the next start surely fit into it). The host stops the router
+    // itself in that time and starts another one: the delayed stop must not reach the new one.
+    ServiceDirs dirs("jllama-svc-stop-");
+    server_service_set_stop_delay_for_testing(1500);
+    const char *argv[] = {"llama-server", "--host", "127.0.0.1", "--port", "0", "--service-sock", dirs.sock.c_str()};
+    jllama_server *first = nullptr;
+    ASSERT_EQ(jllama_server_start(7, argv, &first), JLLAMA_STATUS_OK) << jllama_last_error();
+    {
+        httplib::Client client(dirs.sock);
+        client.set_address_family(AF_UNIX);
+        client.set_read_timeout(std::chrono::seconds(10));
+        const auto stop = client.Post("/service/stop", "", "application/json");
+        ASSERT_TRUE(stop) << httplib::to_string(stop.error());
+        EXPECT_EQ(stop->status, 200) << stop->body;
+    }
+    EXPECT_EQ(jllama_server_stop(first), JLLAMA_STATUS_OK) << jllama_last_error();
+    jllama_server *second = nullptr;
+    ASSERT_EQ(jllama_server_start(7, argv, &second), JLLAMA_STATUS_OK) << jllama_last_error();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+    EXPECT_TRUE(jllama_server_is_running(second)) << "the first router's /service/stop stopped the second router";
+    EXPECT_EQ(jllama_server_stop(second), JLLAMA_STATUS_OK) << jllama_last_error();
+    server_service_set_stop_delay_for_testing(200);
+}
+
+std::atomic<bool> g_lease_router_stopped{false};
+std::atomic<bool> g_lease_hook_ran{false};
+std::atomic<bool> g_lease_ended_after_the_router{false};
+std::atomic<bool> g_lease_hook_decided{false};
+
+// The thread that ends a lease waits for the router's stop to return, 3 s at most. A thread the stop joined gives up
+// waiting and goes on while the models manager lives; a detached one finds the router gone and stays here, since
+// the manager it would use is freed.
+void wait_for_the_router_to_be_gone() {
+    g_lease_hook_ran.store(true);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!g_lease_router_stopped.load() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (g_lease_router_stopped.load()) {
+        g_lease_ended_after_the_router.store(true);
+        g_lease_hook_decided.store(true);
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::hours(1));
+        }
+    }
+    g_lease_hook_decided.store(true);
+}
+
+void a_lease_that_ends_while_the_router_stops_does_not_outlive_it() {
+    // GET /service/logs?follow=1&lease=1 holds a lease on the model it follows; when the last lease ends, a thread
+    // unloads the model through the router's models manager. That thread was detached, so a lease that ended while
+    // an embedded router stopped -- the stop ends the log stream -- used the manager after the router had returned
+    // and destroyed it. The stop joins it now (patches/0114). The worker is jllama_server_main.
+    ServiceDirs dirs("jllama-svc-lease-");
+    const std::string tiny = write_tiny_llama_gguf("jllama-c-api-service-lease");
+    ASSERT_FALSE(tiny.empty());
+    const std::filesystem::path preset = dirs.dir / "models.ini";
+    {
+        std::ofstream out(preset, std::ios::binary);
+        out << "[first]\nmodel = " << tiny << "\n";
+    }
+    const char *worker[] = {JLLAMA_SERVER_MAIN};
+    ASSERT_EQ(jllama_server_set_worker_argv(1, worker), JLLAMA_STATUS_OK) << jllama_last_error();
+    server_service_set_lease_end_hook_for_testing(&wait_for_the_router_to_be_gone);
+    const std::string preset_path = preset.string();
+    const char *argv[] = {
+        "llama-server", "--host", "127.0.0.1", "--port", "0",           "--models-preset", preset_path.c_str(),
+        "-c",           "64",     "-ngl",      "0",      "--no-warmup", "--service-sock",  dirs.sock.c_str()};
+    jllama_server *server = nullptr;
+    ASSERT_EQ(jllama_server_start(14, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
+    const int port = bound_port(server);
+    httplib::Client client("127.0.0.1", port);
+    client.set_read_timeout(std::chrono::seconds(60));
+    const auto loaded = client.Post("/models/load", R"({"model":"first"})", "application/json");
+    ASSERT_TRUE(loaded);
+    ASSERT_EQ(loaded->status, 200) << loaded->body;
+    bool is_loaded = false;
+    std::string listing;
+    for (const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+         !is_loaded && std::chrono::steady_clock::now() < deadline;
+         std::this_thread::sleep_for(std::chrono::milliseconds(50))) {
+        const auto res = client.Get("/models");
+        listing = res ? res->body : httplib::to_string(res.error());
+        if (res && res->status == 200) {
+            const json listed = json::parse(res->body); // a range-for over .at() of a temporary reads freed memory
+            for (const auto &m : listed.at("data")) {
+                const json &status = m.at("status");
+                is_loaded = is_loaded || (m.value("id", std::string()) == "first" && status.is_object() &&
+                                          status.value("value", std::string()) == "loaded");
+            }
+        }
+    }
+    ASSERT_TRUE(is_loaded) << listing;
+
+    std::atomic<bool> following{false};
+    std::thread follower([&dirs, &following]() {
+        httplib::Client logs(dirs.sock);
+        logs.set_address_family(AF_UNIX);
+        logs.set_read_timeout(std::chrono::seconds(30));
+        logs.Get("/service/logs?model=first&follow=1&lease=1", [&following](const char *, size_t) {
+            following.store(true);
+            return true;
+        });
+    });
+    for (const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+         !following.load() && std::chrono::steady_clock::now() < deadline;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    EXPECT_TRUE(following.load()) << "the log stream sent nothing";
+    EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK) << jllama_last_error();
+    g_lease_router_stopped.store(true);
+    follower.join();
+    // the hook decides within its 3 s: the router was gone when it looked, or it gave up waiting
+    for (const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+         !g_lease_hook_decided.load() && std::chrono::steady_clock::now() < deadline;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    EXPECT_TRUE(g_lease_hook_ran.load()) << "the lease did not end";
+    EXPECT_FALSE(g_lease_ended_after_the_router.load())
+        << "the thread that ends the lease ran after the router was gone";
+    server_service_set_lease_end_hook_for_testing(nullptr);
+    jllama_server_set_worker_argv(0, nullptr);
+    std::error_code ec;
+    std::filesystem::remove(tiny, ec);
+}
+
+} // namespace
+
+TEST(CApiServer, AServiceStopTheHostOvertookLeavesTheNextServerRunning) {
+    in_a_process_of_its_own(&a_service_stop_the_host_overtook_leaves_the_next_server_running);
+}
+
+TEST(CApiServer, ALeaseThatEndsWhileTheRouterStopsDoesNotOutliveIt) {
+    in_a_process_of_its_own(&a_lease_that_ends_while_the_router_stops_does_not_outlive_it);
 }
 #endif
 #endif // JLLAMA_HAS_NATIVE_SERVER
@@ -35528,7 +35850,7 @@ TEST(CApiPreemption, AFullUnifiedCachePausesARequestAndBothAnswerAsAlone) {
     // that holds cells, frees them and recomputes its history once there is room; until b13481 the requests failed.
     // Two requests of 60 prompt and 100 generated tokens each fit a cache of 256 cells alone, not together; started
     // in the held loop's first step, both answer what they answer alone. --no-kv-unified-preempt is the behaviour
-    // before: a request fails.
+    // before: a request fails. The pauses are counted in getMetrics()'s n_kv_preempted_total.
     tiny_model_spec spec;
     spec.prefix = "jllama-c-api-kv-preempt";
     spec.n_ctx_train = 256;
@@ -35597,6 +35919,16 @@ TEST(CApiPreemption, AFullUnifiedCachePausesARequestAndBothAnswerAsAlone) {
         } else {
             EXPECT_TRUE(status[0] != JLLAMA_STATUS_OK || status[1] != JLLAMA_STATUS_OK)
                 << "both requests fit the cache: the case does not fill it";
+        }
+        // the pauses reach getMetrics() (server_metrics_to_json), upstream's kv_preemptions_total
+        Owned metrics;
+        ASSERT_EQ(jllama_metrics(model, &metrics.s), JLLAMA_STATUS_OK) << jllama_last_error();
+        const json counters = json::parse(metrics.str());
+        if (preempt) {
+            EXPECT_GE(counters.at("n_kv_preempted_total").get<int64_t>(), 1) << counters.dump();
+            EXPECT_GE(counters.at("n_kv_preempted_tokens_total").get<int64_t>(), 60) << counters.dump();
+        } else {
+            EXPECT_EQ(counters.at("n_kv_preempted_total").get<int64_t>(), 0) << counters.dump();
         }
         jllama_model_free(model);
     }

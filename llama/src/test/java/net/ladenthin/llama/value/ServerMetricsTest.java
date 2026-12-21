@@ -266,4 +266,54 @@ public class ServerMetricsTest {
         assertEquals(0.0, t.getPromptPerSecond(), 1e-9);
         assertEquals(0.0, t.getPredictedPerSecond(), 1e-9);
     }
+
+    private static final String PREEMPTION_AND_DISK = "{\"n_kv_preempted_total\":6,\"n_kv_preempted_tokens_total\":640,"
+            + "\"prompt_cache_disk\":{\"n_saves_total\":11,\"n_loads_total\":12,\"n_evictions_total\":13,"
+            + "\"n_skips_lora_total\":14,\"n_skips_min_tokens_total\":15,\"n_skips_quota_total\":16,"
+            + "\"bytes_saved_total\":17000,\"bytes_loaded_total\":18000,\"t_save_total\":2.5,"
+            + "\"t_load_total\":125.0,\"n_files\":19,\"bytes\":20000}}";
+
+    @Test
+    public void kvPreemptionCounters() throws Exception {
+        ServerMetrics m = parse(PREEMPTION_AND_DISK);
+        assertEquals(6L, m.getKvPreemptionsTotal());
+        assertEquals(640L, m.getKvPreemptedTokensTotal());
+    }
+
+    @Test
+    public void promptCacheDiskCounters() throws Exception {
+        ServerMetrics.PromptCacheDisk d = parse(PREEMPTION_AND_DISK).getPromptCacheDisk();
+        assertEquals(11L, d.getSavesTotal());
+        assertEquals(12L, d.getLoadsTotal());
+        assertEquals(13L, d.getEvictionsTotal());
+        assertEquals(14L, d.getSkipsLoraTotal());
+        assertEquals(15L, d.getSkipsMinTokensTotal());
+        assertEquals(16L, d.getSkipsQuotaTotal());
+        assertEquals(17000L, d.getBytesSavedTotal());
+        assertEquals(18000L, d.getBytesLoadedTotal());
+        assertEquals(2.5, d.getSaveMillisTotal(), 1e-9);
+        assertEquals(125.0, d.getLoadMillisTotal(), 1e-9);
+        assertEquals(19L, d.getFiles());
+        assertEquals(20000L, d.getBytes());
+    }
+
+    @Test
+    public void preemptionAndDiskCountersAreZeroWhenAbsent() throws Exception {
+        ServerMetrics m = parse("{}");
+        assertEquals(0L, m.getKvPreemptionsTotal());
+        assertEquals(0L, m.getKvPreemptedTokensTotal());
+        ServerMetrics.PromptCacheDisk d = m.getPromptCacheDisk();
+        assertEquals(0L, d.getSavesTotal());
+        assertEquals(0L, d.getLoadsTotal());
+        assertEquals(0L, d.getEvictionsTotal());
+        assertEquals(0L, d.getSkipsLoraTotal());
+        assertEquals(0L, d.getSkipsMinTokensTotal());
+        assertEquals(0L, d.getSkipsQuotaTotal());
+        assertEquals(0L, d.getBytesSavedTotal());
+        assertEquals(0L, d.getBytesLoadedTotal());
+        assertEquals(0.0, d.getSaveMillisTotal(), 1e-9);
+        assertEquals(0.0, d.getLoadMillisTotal(), 1e-9);
+        assertEquals(0L, d.getFiles());
+        assertEquals(0L, d.getBytes());
+    }
 }

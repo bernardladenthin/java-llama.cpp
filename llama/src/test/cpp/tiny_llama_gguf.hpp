@@ -294,6 +294,11 @@ struct tiny_model_spec {
     // RoPE and heads of head_dim_swa, 0 a full-attention layer without RoPE (NoPE) and heads of head_dim;
     // n_rot_swa (-1: head_dim_swa) is how many dimensions of a sliding-window head RoPE rotates.
     std::vector<uint32_t> swa_pattern = {};
+    // arch "llama4": <arch>.attention.sliding_window when 0 or above (0: every layer rotates, b13219; absent: the
+    // chunked attention of the real models, every fourth layer without RoPE and with temperature tuning), and
+    // <arch>.attention.rope_pattern when not empty (1 rotates the layer).
+    int llama4_sliding_window = -1;
+    std::vector<uint32_t> rope_pattern = {};
     // arch "apertus": the output layer's rows, <arch>.vocab_size_out (Apertus v1.5, b12898), when above 0
     // and below the vocabulary; llama.cpp pads the logits of the tokens past it with -FLT_MAX.
     int n_vocab_out = 0;
@@ -619,6 +624,20 @@ struct tiny_model_spec {
         return spec;
     }
 
+    // Llama 4 (arch "llama4"): the llama decoder with every second layer a mixture of four experts behind a
+    // sigmoid router (top-1, as the real models) plus a shared expert, the others dense (interleave_moe_layer_step
+    // 2); four layers, so that the real models' pattern leaves the last one without RoPE.
+    static tiny_model_spec llama4(const std::string &prefix = "jllama-llama4") {
+        tiny_model_spec spec;
+        spec.prefix = prefix;
+        spec.arch = "llama4";
+        spec.n_layer = 4;
+        spec.n_head_kv = 2;
+        spec.n_expert = 4;
+        spec.n_expert_used = 1;
+        return spec;
+    }
+
     // GPT-NeoX (arch "gptneox", the Pythia models): LayerNorms with biases, one QKV matrix with its bias, RoPE, a
     // feed-forward of up and down with biases and no gate, attention and feed-forward in parallel on the same input.
     // Its activation is <arch>.hidden_activation when the file names one (extra_str), else exact GELU (b13549).
@@ -700,6 +719,7 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
     const bool qwen1 = spec.arch == "qwen";
     const bool nemochonk = spec.arch == "nemochonk";
     const bool gptneox = spec.arch == "gptneox";
+    const bool llama4 = spec.arch == "llama4";
     // deepseek2's latent attention: the query's and the latent's low ranks, the nope part of a head's key and
     // its value width; the rope part is head_dim (rope.dimension_count, 8). Apart from each other and from the
     // sizes made of them -- the cached key row kv_lora + rope (24), a head's query and key nope + rope (20) --,
@@ -873,6 +893,18 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         // the full-attention layers are the ones without RoPE (rope_pattern = the sliding-window pattern)
         gguf_set_arr_data(g, (a + ".attention.sliding_window_pattern").c_str(), GGUF_TYPE_UINT32,
                           spec.swa_pattern.data(), spec.swa_pattern.size());
+    }
+    if (llama4) {
+        gguf_set_val_u32(g, (a + ".expert_feed_forward_length").c_str(), static_cast<uint32_t>(spec.n_ff));
+        gguf_set_val_u32(g, (a + ".interleave_moe_layer_step").c_str(), 2);
+        if (spec.llama4_sliding_window >= 0) {
+            gguf_set_val_u32(g, (a + ".attention.sliding_window").c_str(),
+                             static_cast<uint32_t>(spec.llama4_sliding_window));
+        }
+        if (!spec.rope_pattern.empty()) {
+            gguf_set_arr_data(g, (a + ".attention.rope_pattern").c_str(), GGUF_TYPE_UINT32, spec.rope_pattern.data(),
+                              spec.rope_pattern.size());
+        }
     }
     if (zaya1) {
         gguf_set_val_u32(g, (a + ".ssm.conv_kernel").c_str(), ZAYA_CONV);
@@ -1672,12 +1704,19 @@ inline std::string write_tiny_llama_gguf(const tiny_model_spec &spec, std::strin
         if (!cohere2) {
             add_random_tensor(to, ctx, rng, p + "ffn_norm.weight", {spec.n_embd}, 1.0f);
         }
-        if (spec.n_expert > 0 && !(minicpm5 && il == 0)) { // minicpm5_moe's layer 0 is its leading dense block
+        // minicpm5_moe's layer 0 is its leading dense block; llama4's experts are in every second layer
+        if (spec.n_expert > 0 && !(minicpm5 && il == 0) && !(llama4 && (il + 1) % 2 != 0)) {
             // the router needs spread-out logits, or every token takes the same experts
             add_random_tensor(to, ctx, rng, p + "ffn_gate_inp.weight", {spec.n_embd, spec.n_expert}, 1.0f);
             matrix(to, p + "ffn_gate_exps.weight", {spec.n_embd, spec.n_ff, spec.n_expert});
             matrix(to, p + "ffn_down_exps.weight", {spec.n_ff, spec.n_embd, spec.n_expert});
             matrix(to, p + "ffn_up_exps.weight", {spec.n_embd, spec.n_ff, spec.n_expert});
+            if (llama4) {
+                // the shared expert, as wide as an expert
+                matrix(to, p + "ffn_gate_shexp.weight", {spec.n_embd, spec.n_ff});
+                matrix(to, p + "ffn_up_shexp.weight", {spec.n_embd, spec.n_ff});
+                matrix(to, p + "ffn_down_shexp.weight", {spec.n_ff, spec.n_embd});
+            }
             if (minicpm5) {
                 // the selection bias of the sigmoid router, and one shared expert (expert_shared_count)
                 set_expert_selection_bias(
@@ -1902,13 +1941,13 @@ inline std::string write_tiny_inkling2_gguf(const std::string &prefix = "jllama-
 // the selector's correction), and with tok_norm false token_embd_norm.weight is left out (DFlash2 normalises
 // the target's embeddings of the block with it; DSpark, whose block is its mask embeddings, does not).
 // selector_scale is the spread of DFlash2's three selector matrices: at 0.1 a transition score is a few
-// hundredths, at 1 a few units.
-inline std::string
-write_tiny_inkling2_dspark_gguf(const std::string &prefix = "jllama-inkling2-dspark", int embd = 160, int n_swa = 8,
-                                bool markov_context = true, bool stale_markov_norm = false, bool dflash2 = false,
-                                bool softcap_post = false, int32_t last_target_layer = 3, float final_softcap = 30.0f,
-                                bool tok_norm = true, float selector_scale = 0.1f, float attn_bias = 0.0f,
-                                float attn_output_bias = 0.0f, const char *target_feature_tap = nullptr) {
+// hundredths, at 1 a few units. hyper_connection_key writes dflash.hyper_connection.count = 0: the plain
+// backbone, which the DFlash driver nevertheless bounds by its sliding window (it reads the key's presence).
+inline std::string write_tiny_inkling2_dspark_gguf(
+    const std::string &prefix = "jllama-inkling2-dspark", int embd = 160, int n_swa = 8, bool markov_context = true,
+    bool stale_markov_norm = false, bool dflash2 = false, bool softcap_post = false, int32_t last_target_layer = 3,
+    float final_softcap = 30.0f, bool tok_norm = true, float selector_scale = 0.1f, float attn_bias = 0.0f,
+    float attn_output_bias = 0.0f, const char *target_feature_tap = nullptr, bool hyper_connection_key = false) {
     constexpr int N_HEAD_D = 4, N_HEAD_KV_D = 2, HEAD = 8, FF_D = 32, N_LAYER_D = 2, BLOCK = 4, RANK = 8;
     static std::atomic<int> counter{0};
     static const unsigned run_id = std::random_device{}();
@@ -1942,6 +1981,11 @@ write_tiny_inkling2_dspark_gguf(const std::string &prefix = "jllama-inkling2-dsp
     if (target_feature_tap != nullptr) {
         // the hidden state the draft was trained on (b13382): "layer_input" (the default) or "attn_input"
         gguf_set_val_str(g, (a + ".target_feature_tap").c_str(), target_feature_tap);
+    }
+    if (hyper_connection_key) {
+        // dflash.hyper_connection.count (DeepSeek-V4.1's DSpark, b13145): with 0 the backbone stays the plain one,
+        // but the DFlash driver reads the key's presence as a draft whose window it bounds
+        gguf_set_val_u32(g, (a + ".hyper_connection.count").c_str(), 0);
     }
     gguf_set_val_bool(g, (a + ".sample_from_anchor").c_str(), false);
     gguf_set_val_bool(g, (a + ".has_confidence_head").c_str(), false);

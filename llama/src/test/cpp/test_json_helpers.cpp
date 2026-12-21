@@ -597,6 +597,20 @@ server_task_result_metrics make_metrics_half() {
     m.metrics.n_draft_accepted = 21;
     m.metrics.n_draft_verif_steps = 7;
     m.metrics.n_accepted_per_pos = {5, 3, 1};
+    m.metrics.n_kv_preempted = 6;
+    m.metrics.n_kv_preempted_tokens = 640;
+    m.cache_disk.n_saves = 11;
+    m.cache_disk.n_loads = 12;
+    m.cache_disk.n_evictions = 13;
+    m.cache_disk.n_skips_lora = 14;
+    m.cache_disk.n_skips_min_tokens = 15;
+    m.cache_disk.n_skips_quota = 16;
+    m.cache_disk.size_saved = 17000;
+    m.cache_disk.size_loaded = 18000;
+    m.cache_disk.t_save = 2500;   // us -> 2.5 ms
+    m.cache_disk.t_load = 125000; // us -> 125 ms
+    m.cache_disk.n_files = 19;
+    m.cache_disk.size = 20000;
     return m;
 }
 
@@ -655,6 +669,33 @@ TEST(ServerMetricsToJson, CarriesCacheAndSpeculativeDecodingCounters) {
     EXPECT_EQ(per_pos.at(2).get<int64_t>(), 1);
 }
 
+TEST(ServerMetricsToJson, CarriesTheKvPreemptionCounters) {
+    // b13482 (#33562): upstream emits them only as Prometheus counters.
+    const json j = server_metrics_to_json(make_metrics_half(), make_slots_half());
+    EXPECT_EQ(j.at("n_kv_preempted_total").get<int64_t>(), 6);
+    EXPECT_EQ(j.at("n_kv_preempted_tokens_total").get<int64_t>(), 640);
+}
+
+TEST(ServerMetricsToJson, CarriesThePromptCacheOnDisk) {
+    // --cache-disk (b13372, #32303): upstream's prompt_cache_disk_* Prometheus series as one object.
+    const json j = server_metrics_to_json(make_metrics_half(), make_slots_half());
+    const json d = j.at("prompt_cache_disk");
+    ASSERT_TRUE(d.is_object());
+    EXPECT_EQ(d.at("n_saves_total").get<int64_t>(), 11);
+    EXPECT_EQ(d.at("n_loads_total").get<int64_t>(), 12);
+    EXPECT_EQ(d.at("n_evictions_total").get<int64_t>(), 13);
+    EXPECT_EQ(d.at("n_skips_lora_total").get<int64_t>(), 14);
+    EXPECT_EQ(d.at("n_skips_min_tokens_total").get<int64_t>(), 15);
+    EXPECT_EQ(d.at("n_skips_quota_total").get<int64_t>(), 16);
+    EXPECT_EQ(d.at("bytes_saved_total").get<int64_t>(), 17000);
+    EXPECT_EQ(d.at("bytes_loaded_total").get<int64_t>(), 18000);
+    EXPECT_DOUBLE_EQ(d.at("t_save_total").get<double>(), 2.5);
+    EXPECT_DOUBLE_EQ(d.at("t_load_total").get<double>(), 125.0);
+    EXPECT_EQ(d.at("n_files").get<int64_t>(), 19);
+    EXPECT_EQ(d.at("bytes").get<int64_t>(), 20000);
+    EXPECT_EQ(d.size(), 12u);
+}
+
 TEST(ServerMetricsToJson, EmbedsTheSlotArrayVerbatimUnderSlots) {
     const json j = server_metrics_to_json(make_metrics_half(), make_slots_half());
     const json slots = j.at("slots");
@@ -672,6 +713,8 @@ TEST(ServerMetricsToJson, DefaultConstructedHalvesProduceZeroesAndAnEmptySlotArr
     ASSERT_TRUE(j.at("slots").is_array());
     EXPECT_EQ(j.at("slots").size(), 0u);
     EXPECT_TRUE(j.at("n_accepted_per_pos_total").is_array());
+    EXPECT_EQ(j.at("n_kv_preempted_total").get<int64_t>(), 0);
+    EXPECT_EQ(j.at("prompt_cache_disk").at("n_saves_total").get<int64_t>(), 0);
 }
 
 TEST(ServerMetricsToJson, CountersAreNumbersNotBooleans) {
@@ -680,7 +723,7 @@ TEST(ServerMetricsToJson, CountersAreNumbersNotBooleans) {
     // counter here must arrive as a number.
     const json j = server_metrics_to_json(make_metrics_half(), make_slots_half());
     for (const char *key : {"idle", "processing", "deferred", "t_start", "n_decode_total", "n_busy_slots_total",
-                            "n_prompt_tokens_cached_total"}) {
+                            "n_prompt_tokens_cached_total", "n_kv_preempted_total", "n_kv_preempted_tokens_total"}) {
         EXPECT_FALSE(j.at(key).is_boolean()) << "key serialised as a boolean: " << key;
         EXPECT_TRUE(j.at(key).is_number()) << "key is not a number: " << key;
     }
