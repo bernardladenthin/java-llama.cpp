@@ -131,29 +131,6 @@ TEST(EngineTuning, WhatConfigureSetHoldsAfterTheIdleSleep) {
     std::filesystem::remove(path, ignored);
 }
 
-namespace {
-
-// The worker of the next load waits here, between reporting ready and entering its task loop, until the test
-// opens the gate: what a decode in progress does to a configure that waits for the loop.
-std::mutex g_gate_mutex;
-std::condition_variable g_gate_changed;
-bool g_gate_open = false;
-
-void hold_until_the_gate_opens() {
-    std::unique_lock<std::mutex> lock(g_gate_mutex);
-    g_gate_changed.wait(lock, []() { return g_gate_open; });
-}
-
-void open_the_gate() {
-    {
-        std::lock_guard<std::mutex> lock(g_gate_mutex);
-        g_gate_open = true;
-    }
-    g_gate_changed.notify_all();
-}
-
-} // namespace
-
 TEST(EngineTuning, ConfigureIsAppliedByTheInferenceThread) {
     // jllama_configure set the context's thread counts (llama_set_n_threads) and the scheduler's similarity on
     // the caller's thread, while the inference thread reads them in llama_decode and in the slot selection: a
@@ -162,22 +139,20 @@ TEST(EngineTuning, ConfigureIsAppliedByTheInferenceThread) {
     // the call returned at once, the counts changed under the held loop.
     const std::string path = jllama_test::write_tiny_llama_gguf("jllama-engine-tuning-thread");
     ASSERT_FALSE(path.empty());
-    {
-        std::lock_guard<std::mutex> lock(g_gate_mutex);
-        g_gate_open = false;
-    }
-    jllama::engine::set_worker_start_hook_for_testing(&hold_until_the_gate_opens);
+    // the worker of the next load waits before its loop until the gate opens: what a decode in progress does to a
+    // configure that waits for the loop
+    jllama_test::held_loop loop;
     jllama_model *model = nullptr;
     struct Cleanup {
         jllama_model *&model;
+        jllama_test::held_loop &loop;
         ~Cleanup() {
-            open_the_gate();
+            loop.open(); // before the free, which waits for the held loop; the hook goes with `loop` after it
             if (model != nullptr) {
                 jllama_model_free(model);
             }
-            jllama::engine::set_worker_start_hook_for_testing(nullptr);
         }
-    } cleanup{model};
+    } cleanup{model, loop};
     const std::vector<std::string> args = {
         "jllama", "-m", path, "-c", "64", "-ngl", "0", "--no-warmup", "-t", "2", "-tb", "2", "--slot-prompt-similarity",
         "0.5"};
@@ -199,7 +174,7 @@ TEST(EngineTuning, ConfigureIsAppliedByTheInferenceThread) {
     EXPECT_EQ(llama_n_threads_batch(lctx), 2);
     EXPECT_FLOAT_EQ(jctx->server.get_slot_prompt_similarity(), 0.5f);
 
-    open_the_gate();
+    loop.open();
     caller.join();
     EXPECT_EQ(status.load(), JLLAMA_STATUS_OK) << jllama_last_error();
     // applied by the loop before the call returned

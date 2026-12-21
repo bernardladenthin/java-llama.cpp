@@ -2,10 +2,11 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Helpers the tests of the C API share: the string holder, a scope guard, a shared-model suite, the log capture, the
-// argv of a load, whole files, environment variables, a polling wait, and the speech side: loaded speech pairs, a
-// synthesis, the fields of a WAV and sine tones. Nothing here depends on a JSON library, so a
-// file whose `json` is the server's (test_engine_tuning.cpp) includes it as well as one whose `json` is nlohmann's.
+// Helpers the tests of the C API share: the string holder, a scope guard, a shared-model suite, the held inference
+// loop, the log capture, the argv of a load, whole files, environment variables, a polling wait, and the speech
+// side: loaded speech pairs, a synthesis, the fields of a WAV and sine tones. Nothing here depends on a JSON library,
+// so a file whose `json` is the server's (test_engine_tuning.cpp) includes it as well as one whose `json` is
+// nlohmann's.
 
 #pragma once
 
@@ -17,6 +18,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -31,6 +33,10 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+namespace jllama::engine {
+void set_worker_start_hook_for_testing(void (*hook)()); // jllama_engine.hpp, not exported
+} // namespace jllama::engine
 
 namespace jllama_test {
 
@@ -86,6 +92,48 @@ template <class Suite> class SharedModel : public ::testing::Test {
     static inline std::string path_;
     static inline jllama_model *model_ = nullptr;
     static inline std::vector<std::string> files_;
+};
+
+// Holds the worker of the next load between reporting ready and entering its task loop until open() opens the
+// gate: requests made meanwhile wait in the queue, and the loop takes them all in its first step. The end of the
+// scope opens the gate as well and then removes the hook (the engine's set_worker_start_hook_for_testing).
+class held_loop {
+  public:
+    held_loop() {
+        set_open(false);
+        jllama::engine::set_worker_start_hook_for_testing(&hold);
+    }
+    ~held_loop() {
+        open();
+        jllama::engine::set_worker_start_hook_for_testing(nullptr);
+    }
+    held_loop(const held_loop &) = delete;
+    held_loop &operator=(const held_loop &) = delete;
+    void open() { set_open(true); }
+
+  private:
+    struct gate {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool open = false;
+    };
+    static gate &the_gate() {
+        static gate g;
+        return g;
+    }
+    static void hold() {
+        gate &g = the_gate();
+        std::unique_lock<std::mutex> lock(g.mutex);
+        g.changed.wait(lock, [&g]() { return g.open; });
+    }
+    static void set_open(bool open) {
+        gate &g = the_gate();
+        {
+            std::lock_guard<std::mutex> lock(g.mutex);
+            g.open = open;
+        }
+        g.changed.notify_all();
+    }
 };
 
 // Every line the library logs while it lives (the log callback is process-wide), as one text.
