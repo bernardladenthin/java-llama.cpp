@@ -63,8 +63,13 @@ outputs decode_all(const lfm2_model &m, bool embeddings) {
     std::vector<int32_t> indices;
     const bool ok =
         batch != nullptr && jllama_test::add_part(batch, {0, TOKENS, jllama_test::all_outputs(TOKENS.size())}, indices);
+    // the rows are read by position, so every token must be the output of its own place in the batch
+    bool in_order = ok && indices.size() == TOKENS.size();
+    for (size_t i = 0; in_order && i < indices.size(); ++i) {
+        in_order = indices[i] == static_cast<int32_t>(i);
+    }
     const jllama_test::quiet_llama_log quiet;
-    out.decoded = ok && llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0;
+    out.decoded = in_order && llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0;
     if (out.decoded) {
         const int n_vocab = m.n_vocab();
         const int n_embd_out = llama_model_n_embd_out(m.model);

@@ -102,7 +102,7 @@ void complete_other(jllama_model *model, int slot = 0) {
 // Sets the scales of the loaded adapters (jllama_set_lora_adapters), an array of {"id", "scale"}.
 void set_scales(jllama_model *model, const json &adapters) {
     Owned response;
-    EXPECT_EQ(jllama_set_lora_adapters(model, adapters.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
+    ASSERT_EQ(jllama_set_lora_adapters(model, adapters.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
         << jllama_last_error();
 }
 

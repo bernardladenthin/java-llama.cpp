@@ -422,7 +422,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   layers of the plain llama decoder, and each architecture overrides the steps it changes; BERT, the importance
   matrix, Inkling 2 and its DSpark draft and the Fish backbone write through the same helpers, and the eleven
   GPT-2 byte vocabularies through one vocabulary helper; and the tests' GGUF rewriters copy a model through one class. Every file a test writes
-  is byte for byte what it was (TODO.md, GN-R, for the stages left).
+  is byte for byte what it was (TODO.md, GN-R, for the stages left). The C++ tests share their common logic too:
+  `c_api_test_support.hpp` (owned strings, scope guards, argv loads, files, environment, polling, the log capture,
+  answer comparisons, the suites over one shared model, speech pairs and WAV readers, server health waits and stop
+  harnesses, meta, tokenize, stream and metrics helpers), `llama_direct_support.hpp` (CPU loads, batch decodes and
+  reference math of the tests that call llama.h directly), `upstream_templates.hpp`, and one temporary-path helper,
+  LoRA writer and set of small GGUF builders; 3,369 lines fewer, with every test asserting what it asserted.
 - **`OSInfo.isAndroid()` starts `uname -o` once** (TODO Ld13): whether this is Termux cannot change while the
   JVM runs, and every call -- the loader, every `NativeServer`, the natives folder lookup -- spawned the
   process again; the answer is kept per process runner -- also the answer of a `uname` that could not be started

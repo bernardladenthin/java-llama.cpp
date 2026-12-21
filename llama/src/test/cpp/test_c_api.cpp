@@ -272,8 +272,11 @@ std::vector<int> token_ids(jllama_model *model, const std::string &text, bool ad
 
 // Receives a streaming task until its stop, at most `max` receives, and returns every payload parsed: the raw
 // results, or with `chat` the chat envelopes ({"stop", "data"}). A failed receive is a failure and ends the loop.
-std::vector<json> receive_all(jllama_model *model, int task, bool chat, int max = 50) {
+std::vector<json> receive_all(jllama_model *model, int task, bool chat, int max = 50, bool *failed = nullptr) {
     std::vector<json> payloads;
+    if (failed != nullptr) {
+        *failed = false;
+    }
     bool stop = false;
     for (int i = 0; i < max && !stop; ++i) {
         Owned payload;
@@ -281,6 +284,9 @@ std::vector<json> receive_all(jllama_model *model, int task, bool chat, int max 
                                           : jllama_completions_stream_receive(model, task, &payload.s, &stop);
         if (status != JLLAMA_STATUS_OK) {
             ADD_FAILURE() << jllama_last_error();
+            if (failed != nullptr) {
+                *failed = true;
+            }
             return payloads;
         }
         payloads.push_back(json::parse(payload.str()));
@@ -301,10 +307,12 @@ std::vector<json> chunks_of(const std::vector<json> &envelopes) {
     return chunks;
 }
 
-// Receives a raw streaming task until its stop and returns the last result, the one with the totals.
+// Receives a raw streaming task until its stop and returns the last result, the one with the totals; null after a
+// failed receive, so that the caller's read of a total fails at once.
 json receive_to_stop(jllama_model *model, int task) {
-    const std::vector<json> results = receive_all(model, task, false);
-    return results.empty() ? json() : results.back();
+    bool failed = false;
+    const std::vector<json> results = receive_all(model, task, false, 50, &failed);
+    return failed || results.empty() ? json() : results.back();
 }
 
 class CApi : public SharedModel<CApi> {

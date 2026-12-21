@@ -202,9 +202,16 @@ point at the first ID.
   stayed byte for byte what it was (a full `ctest` with a temporary FNV hook in `write_gguf_whole` and, from the
   third stage on, `with_tensors_rewritten`, before and after
   each stage). Left, in the order of their value:
-  - The GGUF builders left in `test_c_api.cpp` (the HRM file, the two LoRA adapters, the crafted importance matrix,
-    the dimension test's file of metadata only) build their files by hand; `gguf_file` and `tiny_vocabulary` would
-    shorten the first four.
+  - The dimension test's file of metadata only (`CApiStatic.AGgufKeepsEveryDimensionOfATensor`) still builds its
+    GGUF by hand; the HRM file, the two LoRA adapters (`tiny_lora`) and the crafted importance matrix went onto
+    `gguf_file` and `tiny_vocabulary` on 2026-12-21, and the C++ tests' common logic into `c_api_test_support.hpp`,
+    `llama_direct_support.hpp` and `upstream_templates.hpp` the same day. Left of that, each judged not worth a
+    shared form yet or not equivalent: about 15 GGUF read-back sites of `test_c_api.cpp` (`tensor_names`,
+    `gguf_tensor_bytes`, `read_gguf_bits`, `read_imatrix`, ...) not on `llama_direct_support.hpp`'s reader; the
+    free-and-remove pairs (about 350 frees, 190 removes, each test with its own order and files); 12 deadline
+    loops of another shape; the 37 `--models-dir` router starts, whose argv and restarts differ; the socket helpers
+    of `test_rpc_comm.cpp` and `test_c_api.cpp` (a shared header would bring `windows.h` into a common test
+    header); and the three LoRA suites' `SetUpTestSuite` bodies.
   - The DFlash draft's attention biases (`write_tiny_inkling2_dspark_gguf`'s `attn_bias`, `attn_output_bias`) are
     ones: the generator drew them through `add_random_tensor`, which makes any 1-D tensor ones, so the values only
     switch them on and the random stream meant for them (`bias_rng`, dropped with the move) never drew a number.
