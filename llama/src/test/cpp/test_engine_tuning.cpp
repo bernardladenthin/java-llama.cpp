@@ -38,15 +38,6 @@
 
 namespace {
 
-struct SleepLines {
-    std::mutex mutex;
-    int sleeps = 0;
-    int count() {
-        std::lock_guard<std::mutex> lock(mutex);
-        return sleeps;
-    }
-};
-
 struct Tuning {
     int threads = 0;
     int threads_batch = 0;
@@ -93,18 +84,8 @@ Tuning tuning_after_a_wake_of_the_queue(jllama_model *model) {
 TEST(EngineTuning, WhatConfigureSetHoldsAfterTheIdleSleep) {
     const std::string path = jllama_test::write_tiny_llama_gguf("jllama-engine-tuning");
     ASSERT_FALSE(path.empty());
-    SleepLines lines;
-    ASSERT_EQ(jllama_set_log_callback(
-                  [](int, const char *text, void *user) {
-                      auto *sink = static_cast<SleepLines *>(user);
-                      std::lock_guard<std::mutex> lock(sink->mutex);
-                      sink->sleeps += std::string(text).find("server is entering sleeping state") != std::string::npos;
-                  },
-                  &lines),
-              JLLAMA_STATUS_OK);
-    struct LogCallbackReset {
-        ~LogCallbackReset() { jllama_set_log_callback(nullptr, nullptr); }
-    } log_callback_reset;
+    jllama_test::LogCapture lines;
+    ASSERT_TRUE(lines.started());
     const std::vector<std::string> args = {"jllama",
                                            "-m",
                                            path,
@@ -137,9 +118,8 @@ TEST(EngineTuning, WhatConfigureSetHoldsAfterTheIdleSleep) {
 
     for (int sleep = 1; sleep <= 2; ++sleep) {
         SCOPED_TRACE("after sleep " + std::to_string(sleep));
-        jllama_test::eventually([&] { return lines.count() >= sleep; }, std::chrono::seconds(20),
-                                std::chrono::milliseconds(50));
-        ASSERT_GE(lines.count(), sleep) << "the model did not sleep";
+        jllama_test::wait_for_sleeps(lines, sleep);
+        ASSERT_GE(lines.count(jllama_test::SLEEPING_LINE), sleep) << "the model did not sleep";
         // the first wake is the server's own (an HTTP request's), the second the engine's
         const Tuning woken = sleep == 1 ? tuning_after_a_wake_of_the_queue(model) : tuning_after_a_wake(model);
         EXPECT_EQ(woken.threads, 1) << "the wake built the context with the load's threads";

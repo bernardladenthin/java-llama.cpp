@@ -842,31 +842,15 @@ TEST(LoraCacheFiles, ASlotFileWithCheckpointsADraftStateAndAConfigRoundTripsAndR
     const auto dir_u8 = dir.u8string();
     const std::string dir_arg(dir_u8.begin(), dir_u8.end());
 
-    struct Lines {
-        std::mutex mutex;
-        std::vector<std::string> text;
-        static void sink(int, const char *line, void *user) {
-            auto *lines = static_cast<Lines *>(user);
-            std::lock_guard<std::mutex> lock(lines->mutex);
-            lines->text.emplace_back(line);
-        }
-        int count(const std::string &needle) {
-            // common_log's worker hands a line to the callback after the call that logged it returned; a
-            // swap to the same sink returns once every line queued before it is delivered (patches/0081).
-            // Without it the count raced the worker, and lost under ctest -j4 (2026-12-06).
-            EXPECT_EQ(jllama_set_log_callback(&Lines::sink, this), JLLAMA_STATUS_OK);
-            std::lock_guard<std::mutex> lock(mutex);
-            int n = 0;
-            for (const std::string &line : text) {
-                n += line.find(needle) != std::string::npos ? 1 : 0;
-            }
-            return n;
-        }
-    } lines;
-    ASSERT_EQ(jllama_set_log_callback(&Lines::sink, &lines), JLLAMA_STATUS_OK);
-    struct LogCallbackReset {
-        ~LogCallbackReset() { jllama_set_log_callback(nullptr, nullptr); }
-    } log_callback_reset;
+    LogCapture lines;
+    ASSERT_TRUE(lines.started());
+    // common_log's worker hands a line to the callback after the call that logged it returned; a drain
+    // returns once every line queued before it is delivered (patches/0081). Without it the count raced
+    // the worker, and lost under ctest -j4 (2026-12-06).
+    const auto count = [&lines](const std::string &needle) {
+        lines.drain();
+        return lines.count(needle);
+    };
 
     const std::vector<std::string> args = {"jllama",
                                            "-m",
@@ -918,8 +902,8 @@ TEST(LoraCacheFiles, ASlotFileWithCheckpointsADraftStateAndAConfigRoundTripsAndR
     const size_t lora_size = 3 * sizeof(uint32_t) + sizeof(uint64_t) + adapter_path.size() + sizeof(float);
     const SlotSections sections = find_slot_sections(whole, lora_size);
     ASSERT_NE(sections.ckpt, std::string::npos) << "the file does not carry the three sections in order";
-    EXPECT_EQ(lines.count("context checkpoint(s) ("), 1) << "the save appended no checkpoints";
-    EXPECT_EQ(lines.count("appended the draft state"), 1) << "the save appended no draft state";
+    EXPECT_EQ(count("context checkpoint(s) ("), 1) << "the save appended no checkpoints";
+    EXPECT_EQ(count("appended the draft state"), 1) << "the save appended no draft state";
 
     const auto restore = [&](const std::string &file_name, Owned &response) {
         return jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, file_name.c_str(), &response.s);
@@ -928,8 +912,8 @@ TEST(LoraCacheFiles, ASlotFileWithCheckpointsADraftStateAndAConfigRoundTripsAndR
         Owned restored;
         ASSERT_EQ(restore(name, restored), JLLAMA_STATUS_OK) << jllama_last_error();
         EXPECT_EQ(json::parse(restored.str()).at("n_read").get<size_t>(), whole.size()) << restored.str();
-        EXPECT_EQ(lines.count("context checkpoint(s) from"), 1) << "the restore read no checkpoints";
-        EXPECT_EQ(lines.count("restored the draft state"), 1) << "the restore read no draft state";
+        EXPECT_EQ(count("context checkpoint(s) from"), 1) << "the restore read no checkpoints";
+        EXPECT_EQ(count("restored the draft state"), 1) << "the restore read no draft state";
         // The live slot continued from the newest checkpoint; the restored one continues from the newest
         // the file kept, one token further back -- either way the prompt comes from the file, and the
         // answer is the cached one.
@@ -983,7 +967,7 @@ TEST(LoraCacheFiles, ASlotFileWithCheckpointsADraftStateAndAConfigRoundTripsAndR
         EXPECT_EQ(restore(name, restored), JLLAMA_STATUS_OK) << jllama_last_error();
     }
     jllama_model_free(model);
-    ASSERT_EQ(jllama_set_log_callback(nullptr, nullptr), JLLAMA_STATUS_OK);
+    ASSERT_EQ(lines.stop(), JLLAMA_STATUS_OK);
     std::error_code ignored;
     std::filesystem::remove(model_path, ignored);
     std::filesystem::remove(draft_path, ignored);
@@ -1006,21 +990,8 @@ TEST(LoraCacheSleep, AStateRestoredAfterTheModelSleptIsKept) {
     ASSERT_FALSE(model_path.empty());
     ASSERT_FALSE(adapter_path.empty());
     ASSERT_TRUE(std::filesystem::create_directories(save_dir));
-    struct Lines {
-        std::mutex mutex;
-        int sleeps = 0;
-    } lines;
-    ASSERT_EQ(jllama_set_log_callback(
-                  [](int, const char *text, void *user) {
-                      auto *sink = static_cast<Lines *>(user);
-                      std::lock_guard<std::mutex> lock(sink->mutex);
-                      sink->sleeps += std::string(text).find("server is entering sleeping state") != std::string::npos;
-                  },
-                  &lines),
-              JLLAMA_STATUS_OK);
-    struct LogCallbackReset {
-        ~LogCallbackReset() { jllama_set_log_callback(nullptr, nullptr); }
-    } log_callback_reset;
+    LogCapture lines;
+    ASSERT_TRUE(lines.started());
     const std::vector<std::string> args = {"jllama",     "-m",
                                            model_path,   "--lora",
                                            adapter_path, "-c",
@@ -1045,12 +1016,8 @@ TEST(LoraCacheSleep, AStateRestoredAfterTheModelSleptIsKept) {
         ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "slept.bin", &saved.s), JLLAMA_STATUS_OK)
             << jllama_last_error();
     }
-    const auto slept = [&lines]() {
-        std::lock_guard<std::mutex> lock(lines.mutex);
-        return lines.sleeps > 0;
-    };
-    eventually(slept, std::chrono::seconds(20), std::chrono::milliseconds(50));
-    ASSERT_TRUE(slept()) << "the model did not sleep";
+    wait_for_sleeps(lines, 1);
+    ASSERT_TRUE(lines.count(SLEEPING_LINE) > 0) << "the model did not sleep";
     {
         Owned restored; // wakes the model: its adapters are loaded again
         ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "slept.bin", &restored.s), JLLAMA_STATUS_OK)

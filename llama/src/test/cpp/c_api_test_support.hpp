@@ -2,14 +2,16 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Helpers the tests of the C API share: the string holder, a scope guard, the argv of a load, whole files,
-// environment variables and a polling wait. Nothing here depends on a JSON library, so a file whose `json` is the
-// server's (test_engine_tuning.cpp) includes it as well as one whose `json` is nlohmann's.
+// Helpers the tests of the C API share: the string holder, a scope guard, the log capture, the argv of a load,
+// whole files, environment variables and a polling wait. Nothing here depends on a JSON library, so a file whose `json`
+// is the server's (test_engine_tuning.cpp) includes it as well as one whose `json` is nlohmann's.
 
 #pragma once
 
 #include "jllama_api.h"
 #include "test_temp_dir.hpp"
+
+#include <gtest/gtest.h>
 
 #include <chrono>
 #include <cstdlib>
@@ -18,6 +20,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -58,6 +61,80 @@ class at_scope_exit {
   private:
     std::function<void()> cleanup_;
 };
+
+// Every line the library logs while it lives (the log callback is process-wide), as one text.
+// stop() ends the capture and returns once the queued lines have reached it (the status of the swap).
+class LogCapture {
+  public:
+    LogCapture() : started_(jllama_set_log_callback(&LogCapture::on_line, this) == JLLAMA_STATUS_OK) {
+        EXPECT_TRUE(started_) << "jllama_set_log_callback";
+    }
+    ~LogCapture() { stop(); }
+    LogCapture(const LogCapture &) = delete;
+    LogCapture &operator=(const LogCapture &) = delete;
+
+    // Whether the constructor's jllama_set_log_callback succeeded.
+    bool started() const { return started_; }
+    jllama_status stop() {
+        if (!active_) {
+            return JLLAMA_STATUS_OK;
+        }
+        active_ = false;
+        return jllama_set_log_callback(nullptr, nullptr);
+    }
+    // Returns once every line logged before the call has reached the capture, which keeps capturing: a
+    // swap to the same sink waits for the lines queued before it (patches/0081). A count that must not
+    // have grown is read after it; without it a line still on common_log's worker is not counted yet.
+    void drain() {
+        if (active_) {
+            EXPECT_EQ(jllama_set_log_callback(&LogCapture::on_line, this), JLLAMA_STATUS_OK);
+        }
+    }
+    std::string text() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return text_;
+    }
+    int count(const std::string &needle) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        int n = 0;
+        for (size_t at = text_.find(needle); at != std::string::npos; at = text_.find(needle, at + needle.size())) {
+            ++n;
+        }
+        return n;
+    }
+    // Waits until `needle` was logged at least `n` times, polling every `step`; false after `timeout`.
+    bool wait_for(const std::string &needle, int n, std::chrono::milliseconds timeout,
+                  std::chrono::milliseconds step = std::chrono::milliseconds(20)) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (count(needle) < n) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return false;
+            }
+            std::this_thread::sleep_for(step);
+        }
+        return true;
+    }
+
+  private:
+    static void on_line(int, const char *text, void *user) {
+        auto *self = static_cast<LogCapture *>(user);
+        std::lock_guard<std::mutex> lock(self->mutex_);
+        self->text_ += text;
+    }
+    std::mutex mutex_;
+    std::string text_;
+    bool started_ = false;
+    bool active_ = true;
+};
+
+// The lines the server logs when it frees its model after the idle timeout and when it loads it again.
+constexpr const char *SLEEPING_LINE = "server is entering sleeping state";
+constexpr const char *WAKING_LINE = "server is exiting sleeping state";
+
+// Waits until the server logged its n-th sleep, polling every 50 ms; false after `timeout`.
+inline bool wait_for_sleeps(LogCapture &log, int n, std::chrono::milliseconds timeout = std::chrono::seconds(20)) {
+    return log.wait_for(SLEEPING_LINE, n, timeout, std::chrono::milliseconds(50));
+}
 
 // The argv the C API takes, pointing into `args`, which must outlive it.
 inline std::vector<const char *> c_argv(const std::vector<std::string> &args) {

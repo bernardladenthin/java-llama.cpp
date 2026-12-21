@@ -171,64 +171,6 @@ void in_a_process_of_its_own(void (*body)()) {
     EXPECT_EXIT(child(), ::testing::ExitedWithCode(0), "failed: 0");
 }
 
-// Every line the library logs while it lives (the log callback is process-wide), as one text.
-// stop() ends the capture and returns once the queued lines have reached it.
-class LogCapture {
-  public:
-    LogCapture() { EXPECT_EQ(jllama_set_log_callback(&LogCapture::on_line, this), JLLAMA_STATUS_OK); }
-    ~LogCapture() { stop(); }
-    LogCapture(const LogCapture &) = delete;
-    LogCapture &operator=(const LogCapture &) = delete;
-
-    void stop() {
-        if (active_) {
-            jllama_set_log_callback(nullptr, nullptr);
-            active_ = false;
-        }
-    }
-    // Returns once every line logged before the call has reached the capture, which keeps capturing: a
-    // swap to the same sink waits for the lines queued before it (patches/0081). A count that must not
-    // have grown is read after it; without it a line still on common_log's worker is not counted yet.
-    void drain() {
-        if (active_) {
-            EXPECT_EQ(jllama_set_log_callback(&LogCapture::on_line, this), JLLAMA_STATUS_OK);
-        }
-    }
-    std::string text() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return text_;
-    }
-    int count(const std::string &needle) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        int n = 0;
-        for (size_t at = text_.find(needle); at != std::string::npos; at = text_.find(needle, at + needle.size())) {
-            ++n;
-        }
-        return n;
-    }
-    // Waits until `needle` was logged at least `n` times; false after `timeout`.
-    bool wait_for(const std::string &needle, int n, std::chrono::milliseconds timeout) {
-        const auto deadline = std::chrono::steady_clock::now() + timeout;
-        while (count(needle) < n) {
-            if (std::chrono::steady_clock::now() >= deadline) {
-                return false;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
-        return true;
-    }
-
-  private:
-    static void on_line(int, const char *text, void *user) {
-        auto *self = static_cast<LogCapture *>(user);
-        std::lock_guard<std::mutex> lock(self->mutex_);
-        self->text_ += text;
-    }
-    std::mutex mutex_;
-    std::string text_;
-    bool active_ = true;
-};
-
 class CApi : public ::testing::Test {
   protected:
     static void SetUpTestSuite() {
@@ -6265,22 +6207,12 @@ TEST(CApiQwen35, ARejectedDraftLeavesTheDeltaNetStateAsTheModelAloneHasIt) {
     EXPECT_EQ(drafted_tokens(alone), 0);
     jllama_model_free(alone);
 
-    struct Sink {
-        std::mutex m;
-        std::string text;
-    } sink;
-    ASSERT_EQ(jllama_set_log_callback(
-                  [](int, const char *text, void *ud) {
-                      auto *s = static_cast<Sink *>(ud);
-                      std::lock_guard<std::mutex> lk(s->m);
-                      s->text += text;
-                  },
-                  &sink),
-              JLLAMA_STATUS_OK);
+    LogCapture sink;
+    ASSERT_TRUE(sink.started());
     jllama_model *drafted = load_tiny(path, {"--spec-type", "draft-mtp", "-lv", "4"});
-    ASSERT_EQ(jllama_set_log_callback(nullptr, nullptr), JLLAMA_STATUS_OK); // flushes
+    ASSERT_EQ(sink.stop(), JLLAMA_STATUS_OK); // flushes
     ASSERT_NE(drafted, nullptr) << jllama_last_error();
-    EXPECT_NE(sink.text.find("rs_replay             = true"), std::string::npos)
+    EXPECT_NE(sink.text().find("rs_replay             = true"), std::string::npos)
         << "the target context does not replay its delta net";
     EXPECT_FALSE(expected.at("content").get<std::string>().empty());
     expect_same_greedy_answer(expected, greedy_completion(drafted, 48));
@@ -6349,22 +6281,12 @@ TEST(CApiQwen35, AnMtpSidecarWithATrimmedDraftVocabularyDrafts) {
     const json expected = greedy_completion(alone, 48);
     jllama_model_free(alone);
 
-    struct Sink {
-        std::mutex m;
-        std::string text;
-    } sink;
-    ASSERT_EQ(jllama_set_log_callback(
-                  [](int, const char *text, void *ud) {
-                      auto *s = static_cast<Sink *>(ud);
-                      std::lock_guard<std::mutex> lk(s->m);
-                      s->text += text;
-                  },
-                  &sink),
-              JLLAMA_STATUS_OK);
+    LogCapture sink;
+    ASSERT_TRUE(sink.started());
     jllama_model *drafted = load_tiny(path, {"-md", mtp, "--spec-type", "draft-mtp", "-lv", "4"});
-    ASSERT_EQ(jllama_set_log_callback(nullptr, nullptr), JLLAMA_STATUS_OK); // flushes
+    ASSERT_EQ(sink.stop(), JLLAMA_STATUS_OK); // flushes
     ASSERT_NE(drafted, nullptr) << jllama_last_error();
-    EXPECT_NE(sink.text.find("draft_vocab_size = 26"), std::string::npos) << "the sidecar's d2t was not read";
+    EXPECT_NE(sink.text().find("draft_vocab_size = 26"), std::string::npos) << "the sidecar's d2t was not read";
     EXPECT_FALSE(expected.at("content").get<std::string>().empty());
     expect_same_greedy_answer(expected, greedy_completion(drafted, 48));
     Owned metrics;
@@ -8853,22 +8775,16 @@ TEST(CApiInkling2, TwoSlotsAtOnceAnswerAsEachAlone) {
 // token, then proposes a block of three tokens in one pass. The target checks every draft, so with
 // greedy sampling the answer is the target's alone; what the test holds is that the path runs and drafts.
 namespace {
+// The text a load logged.
 struct DsparkLog {
-    std::mutex m;
     std::string text;
 };
 
 jllama_model *load_with_log(const std::string &path, const std::vector<std::string> &extra, DsparkLog &log) {
-    EXPECT_EQ(jllama_set_log_callback(
-                  [](int, const char *text, void *ud) {
-                      auto *s = static_cast<DsparkLog *>(ud);
-                      std::lock_guard<std::mutex> lk(s->m);
-                      s->text += text;
-                  },
-                  &log),
-              JLLAMA_STATUS_OK);
+    LogCapture capture;
     jllama_model *model = load_tiny(path, extra);
-    EXPECT_EQ(jllama_set_log_callback(nullptr, nullptr), JLLAMA_STATUS_OK); // flushes
+    EXPECT_EQ(capture.stop(), JLLAMA_STATUS_OK); // flushes
+    log.text += capture.text();
     return model;
 }
 
@@ -10523,24 +10439,14 @@ TEST(CApiNemoChonk, ARejectedDraftLeavesTheGatedDeltaProductStateAsTheModelAlone
     EXPECT_EQ(drafted_tokens(alone), 0);
     jllama_model_free(alone);
 
-    struct Sink {
-        std::mutex m;
-        std::string text;
-    } sink;
-    ASSERT_EQ(jllama_set_log_callback(
-                  [](int, const char *text, void *ud) {
-                      auto *s = static_cast<Sink *>(ud);
-                      std::lock_guard<std::mutex> lk(s->m);
-                      s->text += text;
-                  },
-                  &sink),
-              JLLAMA_STATUS_OK);
+    LogCapture sink;
+    ASSERT_TRUE(sink.started());
     jllama_model *drafted = load_tiny(path, {"--spec-type", "draft-mtp", "-lv", "4"});
-    ASSERT_EQ(jllama_set_log_callback(nullptr, nullptr), JLLAMA_STATUS_OK); // flushes
+    ASSERT_EQ(sink.stop(), JLLAMA_STATUS_OK); // flushes
     ASSERT_NE(drafted, nullptr) << jllama_last_error();
-    EXPECT_NE(sink.text.find("n_rs_seq              = 3"), std::string::npos)
+    EXPECT_NE(sink.text().find("n_rs_seq              = 3"), std::string::npos)
         << "the target context keeps no recurrent rollback for the draft";
-    EXPECT_NE(sink.text.find("rs_replay             = true"), std::string::npos)
+    EXPECT_NE(sink.text().find("rs_replay             = true"), std::string::npos)
         << "the target context does not replay its delta product";
     EXPECT_FALSE(expected.at("content").get<std::string>().empty());
     expect_same_greedy_answer(expected, greedy_completion(drafted, 48));
@@ -11861,30 +11767,12 @@ TEST(CApiInterrupt, AnInterruptedModelIsNotWokenFromItsSleep) {
     // the model's files loaded again -- before it found out (TODO E3); it is refused before the wake now.
     const std::string path = write_tiny_llama_gguf("jllama-c-api-interrupt-asleep");
     ASSERT_FALSE(path.empty());
-    struct Sleeps {
-        std::atomic<int> entered{0};
-        std::atomic<int> left{0};
-    } sleeps;
-    ASSERT_EQ(jllama_set_log_callback(
-                  [](int, const char *text, void *user) {
-                      const std::string line(text);
-                      auto *s = static_cast<Sleeps *>(user);
-                      if (line.find("server is entering sleeping state") != std::string::npos) {
-                          s->entered++;
-                      }
-                      if (line.find("server is exiting sleeping state") != std::string::npos) {
-                          s->left++;
-                      }
-                  },
-                  &sleeps),
-              JLLAMA_STATUS_OK);
-    struct LogCallbackReset {
-        ~LogCallbackReset() { jllama_set_log_callback(nullptr, nullptr); }
-    } log_callback_reset;
+    LogCapture log;
+    ASSERT_TRUE(log.started());
     jllama_model *model = load_tiny(path, {"--sleep-idle-seconds", "1"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
-    eventually([&] { return sleeps.entered.load() >= 1; }, std::chrono::seconds(20), std::chrono::milliseconds(50));
-    ASSERT_GE(sleeps.entered.load(), 1);
+    wait_for_sleeps(log, 1);
+    ASSERT_GE(log.count(SLEEPING_LINE), 1);
     jllama_model_interrupt(model);
     Owned completion;
     EXPECT_EQ(jllama_completions(model, R"({"prompt":"Hello","n_predict":2,"temperature":0})", &completion.s),
@@ -11893,8 +11781,8 @@ TEST(CApiInterrupt, AnInterruptedModelIsNotWokenFromItsSleep) {
     EXPECT_EQ(jllama_completions_stream_request(model, R"({"prompt":"Hello","n_predict":2,"stream":true})", &task),
               JLLAMA_STATUS_INTERRUPTED);
     EXPECT_EQ(task, -1);
-    jllama_set_log_callback(nullptr, nullptr); // flushes
-    EXPECT_EQ(sleeps.left.load(), 0) << "the interrupted model was woken";
+    log.stop(); // flushes
+    EXPECT_EQ(log.count(WAKING_LINE), 0) << "the interrupted model was woken";
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
@@ -13108,32 +12996,8 @@ TEST(CApiSlotFiles, ASlidingWindowModelsSlotFileCarriesItsContextCheckpoints) {
     const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-slots-swa");
     ASSERT_TRUE(std::filesystem::create_directories(dir));
 
-    struct Lines {
-        std::mutex mutex;
-        std::vector<std::string> text;
-        int count(const std::string &needle) {
-            std::lock_guard<std::mutex> lock(mutex);
-            int n = 0;
-            for (const std::string &line : text) {
-                n += line.find(needle) != std::string::npos ? 1 : 0;
-            }
-            return n;
-        }
-    } lines;
-    ASSERT_EQ(jllama_set_log_callback(
-                  [](int, const char *text, void *user) {
-                      auto *sink = static_cast<Lines *>(user);
-                      std::lock_guard<std::mutex> lock(sink->mutex);
-                      sink->text.emplace_back(text);
-                  },
-                  &lines),
-              JLLAMA_STATUS_OK);
-    // An ASSERT below returns early, and the callback must not outlive `lines`: left installed, the
-    // next test's first log line went to this frame and ended the run (exit code 3 on Windows), so
-    // every later test went unreported.
-    struct LogCallbackReset {
-        ~LogCallbackReset() { jllama_set_log_callback(nullptr, nullptr); }
-    } log_callback_reset;
+    LogCapture lines; // its destructor clears the callback also when an ASSERT below returns early
+    ASSERT_TRUE(lines.started());
 
     jllama_model *model = load_tiny(path, {"--slot-save-path", dir.string()});
     ASSERT_NE(model, nullptr) << jllama_last_error();
@@ -13164,7 +13028,7 @@ TEST(CApiSlotFiles, ASlidingWindowModelsSlotFileCarriesItsContextCheckpoints) {
     EXPECT_EQ(restored_json.at("n_read").get<size_t>(), saved_json.at("n_written").get<size_t>()) << restored.str();
     EXPECT_FALSE(greedy_answer(model, 8).empty()); // the restored slot, checkpoints and all, still answers
     jllama_model_free(model);
-    ASSERT_EQ(jllama_set_log_callback(nullptr, nullptr), JLLAMA_STATUS_OK); // flushes
+    ASSERT_EQ(lines.stop(), JLLAMA_STATUS_OK); // flushes
 
     // without these the test would pass on a model that wrote no checkpoint at all
     EXPECT_EQ(lines.count("context checkpoint(s) ("), 1) << "the save appended no checkpoints";
@@ -17086,32 +16950,12 @@ TEST(CApiLfm3AudioSleep, ARealtimeSessionWakesASleepingModel) {
     const std::string mmproj = jllama_test::write_tiny_lfm3_mmproj_gguf("jllama-lfm3-sleep-mmproj", -10.0f, true, 0.0f);
     ASSERT_FALSE(backbone.empty());
     ASSERT_FALSE(mmproj.empty());
-    struct Lines {
-        std::mutex mutex;
-        int sleeps = 0;
-        int count() {
-            std::lock_guard<std::mutex> lock(mutex);
-            return sleeps;
-        }
-    } lines;
-    ASSERT_EQ(jllama_set_log_callback(
-                  [](int, const char *text, void *user) {
-                      auto *sink = static_cast<Lines *>(user);
-                      std::lock_guard<std::mutex> lock(sink->mutex);
-                      sink->sleeps += std::string(text).find("server is entering sleeping state") != std::string::npos;
-                  },
-                  &lines),
-              JLLAMA_STATUS_OK);
-    struct LogCallbackReset {
-        ~LogCallbackReset() { jllama_set_log_callback(nullptr, nullptr); }
-    } log_callback_reset;
+    LogCapture lines;
+    ASSERT_TRUE(lines.started());
     jllama_model *model = load_tiny(backbone, {"--mmproj", mmproj, "-c", "1024", "-b", "1024", "-ub", "1024", "--seed",
                                                "5", "--sleep-idle-seconds", "1"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
-    const auto asleep = [&lines](int n) {
-        eventually([&] { return lines.count() >= n; }, std::chrono::seconds(30), std::chrono::milliseconds(50));
-        return lines.count() >= n;
-    };
+    const auto asleep = [&lines](int n) { return wait_for_sleeps(lines, n, std::chrono::seconds(30)); };
     {
         AttachedServer attached(model);
         ASSERT_NE(attached.server, nullptr);
@@ -21152,33 +20996,13 @@ TEST_F(CApiVideoDecoder, AModelThatSleptDecodesWithTheSameDecoder) {
     // waking from the idle sleep runs load_model() again; the decoder has to be there for it
     FakeVideoDecoder decoder;
     const jllama_video_decoder c_decoder = decoder.c_decoder();
-    struct Lines {
-        std::mutex mutex;
-        int sleeps = 0;
-    } lines;
-    ASSERT_EQ(jllama_set_log_callback(
-                  [](int, const char *text, void *user) {
-                      auto *sink = static_cast<Lines *>(user);
-                      std::lock_guard<std::mutex> lock(sink->mutex);
-                      sink->sleeps += std::string(text).find("server is entering sleeping state") != std::string::npos;
-                  },
-                  &lines),
-              JLLAMA_STATUS_OK);
-    struct LogCallbackReset {
-        ~LogCallbackReset() { jllama_set_log_callback(nullptr, nullptr); }
-    } log_callback_reset;
+    LogCapture lines;
+    ASSERT_TRUE(lines.started());
     jllama_model *model = load_tiny_vision(path_, mmproj_, &c_decoder, {"--sleep-idle-seconds", "1"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
     const int awake = tokens_evaluated(model, media_prompt_request(model, fake_video(8, 32, 32, 4)));
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-    const auto slept = [&lines]() {
-        std::lock_guard<std::mutex> lock(lines.mutex);
-        return lines.sleeps > 0;
-    };
-    while (!slept() && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-    ASSERT_TRUE(slept()) << "the model did not sleep";
+    wait_for_sleeps(lines, 1);
+    ASSERT_TRUE(lines.count(SLEEPING_LINE) > 0) << "the model did not sleep";
     EXPECT_EQ(tokens_evaluated(model, media_prompt_request(model, fake_video(8, 32, 32, 4))), awake);
     EXPECT_EQ(decoder.frames_read.load(), 16);
     Owned meta;
@@ -21197,25 +21021,9 @@ TEST_F(CApiVideoDecoder, ACallOfTheDecoderIntoTheLibraryKeepsTheModelAwakeForThe
     // then takes three seconds for its first frame; the model sleeps after one idle second.
     FakeVideoDecoder decoder;
     const jllama_video_decoder c_decoder = decoder.c_decoder();
-    struct Lines {
-        std::mutex mutex;
-        int sleeps = 0;
-    } lines;
-    ASSERT_EQ(jllama_set_log_callback(
-                  [](int, const char *text, void *user) {
-                      auto *sink = static_cast<Lines *>(user);
-                      std::lock_guard<std::mutex> lock(sink->mutex);
-                      sink->sleeps += std::string(text).find("server is entering sleeping state") != std::string::npos;
-                  },
-                  &lines),
-              JLLAMA_STATUS_OK);
-    struct LogCallbackReset {
-        ~LogCallbackReset() { jllama_set_log_callback(nullptr, nullptr); }
-    } log_callback_reset;
-    const auto sleeps = [&lines]() {
-        std::lock_guard<std::mutex> lock(lines.mutex);
-        return lines.sleeps;
-    };
+    LogCapture lines;
+    ASSERT_TRUE(lines.started());
+    const auto sleeps = [&lines]() { return lines.count(SLEEPING_LINE); };
     jllama_model *model = load_tiny_vision(path_, mmproj_, &c_decoder, {"--sleep-idle-seconds", "1"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
     jllama_model *other = load_tiny(path_, {}); // a model with a server: its tokenization wakes it
@@ -21741,37 +21549,12 @@ TEST(CApiSleep, AModelWithAnIdleTimeoutSleepsAgainAfterEveryCall) {
     // after a sleep must wake the model and answer.
     const std::string path = write_tiny_llama_gguf("jllama-c-api-sleep");
     ASSERT_FALSE(path.empty());
-    struct Lines {
-        std::mutex mutex;
-        std::vector<std::string> text;
-        int count(const std::string &needle) {
-            std::lock_guard<std::mutex> lock(mutex);
-            int n = 0;
-            for (const std::string &line : text) {
-                n += line.find(needle) != std::string::npos ? 1 : 0;
-            }
-            return n;
-        }
-    } lines;
-    ASSERT_EQ(jllama_set_log_callback(
-                  [](int, const char *text, void *user) {
-                      auto *sink = static_cast<Lines *>(user);
-                      std::lock_guard<std::mutex> lock(sink->mutex);
-                      sink->text.emplace_back(text);
-                  },
-                  &lines),
-              JLLAMA_STATUS_OK);
-    struct LogCallbackReset {
-        ~LogCallbackReset() { jllama_set_log_callback(nullptr, nullptr); }
-    } log_callback_reset;
+    LogCapture lines;
+    ASSERT_TRUE(lines.started());
 
     jllama_model *model = load_tiny(path, {"--sleep-idle-seconds", "1"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
-    const auto sleeps = [&lines](int n) {
-        eventually([&] { return lines.count("server is entering sleeping state") >= n; }, std::chrono::seconds(20),
-                   std::chrono::milliseconds(50));
-        return lines.count("server is entering sleeping state") >= n;
-    };
+    const auto sleeps = [&lines](int n) { return wait_for_sleeps(lines, n); };
     // a completion (wake_server for the metadata, then wake_and_post), then metadata alone, then
     // tokenization: the three shapes of a call that wakes the server
     EXPECT_FALSE(greedy_answer(model, 4).empty());
@@ -21787,7 +21570,7 @@ TEST(CApiSleep, AModelWithAnIdleTimeoutSleepsAgainAfterEveryCall) {
     jllama_tokens_free(tokens);
     EXPECT_TRUE(sleeps(4)) << "the model did not sleep after a tokenization";
     jllama_model_free(model);
-    ASSERT_EQ(jllama_set_log_callback(nullptr, nullptr), JLLAMA_STATUS_OK);
+    ASSERT_EQ(lines.stop(), JLLAMA_STATUS_OK);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -21800,21 +21583,8 @@ TEST(CApiSleep, AWakeDoesNotCallTheLoadProgressCallbackAgain) {
     // engine forwards to the host during the first load only.
     const std::string path = write_tiny_llama_gguf("jllama-c-api-sleep-progress");
     ASSERT_FALSE(path.empty());
-    struct Lines {
-        std::mutex mutex;
-        int sleeps = 0;
-    } lines;
-    ASSERT_EQ(jllama_set_log_callback(
-                  [](int, const char *text, void *user) {
-                      auto *sink = static_cast<Lines *>(user);
-                      std::lock_guard<std::mutex> lock(sink->mutex);
-                      sink->sleeps += std::string(text).find("server is entering sleeping state") != std::string::npos;
-                  },
-                  &lines),
-              JLLAMA_STATUS_OK);
-    struct LogCallbackReset {
-        ~LogCallbackReset() { jllama_set_log_callback(nullptr, nullptr); }
-    } log_callback_reset;
+    LogCapture lines;
+    ASSERT_TRUE(lines.started());
     std::atomic<int> calls{0};
     const auto progress = [](float, void *user) -> bool {
         static_cast<std::atomic<int> *>(user)->fetch_add(1);
@@ -21826,19 +21596,7 @@ TEST(CApiSleep, AWakeDoesNotCallTheLoadProgressCallbackAgain) {
     ASSERT_EQ(load_args(args, &model, progress, &calls), JLLAMA_STATUS_OK) << jllama_last_error();
     const int at_load = calls.load();
     EXPECT_GT(at_load, 0) << "the first load reports its progress";
-    const auto slept = [&lines]() {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-        while (std::chrono::steady_clock::now() < deadline) {
-            {
-                std::lock_guard<std::mutex> lock(lines.mutex);
-                if (lines.sleeps > 0) {
-                    return true;
-                }
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-        return false;
-    };
+    const auto slept = [&lines]() { return wait_for_sleeps(lines, 1); };
     ASSERT_TRUE(slept()) << "the model did not sleep";
     EXPECT_FALSE(greedy_answer(model, 4).empty()) << "the sleeping model did not wake";
     EXPECT_EQ(calls.load(), at_load) << "the wake reported its reload to the first load's callback";
@@ -21849,45 +21607,14 @@ TEST(CApiSleep, AWakeDoesNotCallTheLoadProgressCallbackAgain) {
 
 namespace {
 
-// Counts the server's "entering sleeping state" lines through the log callback, which it holds
-// for its own lifetime.
+// Waits for the server's sleeps one at a time, through the log capture it holds for its own lifetime.
 class SleepWatch {
   public:
-    SleepWatch() {
-        EXPECT_EQ(jllama_set_log_callback(
-                      [](int, const char *text, void *user) {
-                          auto *self = static_cast<SleepWatch *>(user);
-                          if (std::string(text).find("server is entering sleeping state") != std::string::npos) {
-                              std::lock_guard<std::mutex> lock(self->mutex_);
-                              ++self->sleeps_;
-                          }
-                      },
-                      this),
-                  JLLAMA_STATUS_OK);
-    }
-    ~SleepWatch() { jllama_set_log_callback(nullptr, nullptr); }
-    SleepWatch(const SleepWatch &) = delete;
-    SleepWatch &operator=(const SleepWatch &) = delete;
-
     // Waits for one more sleep than the last call saw; false after 20 s without one.
-    bool next_sleep() {
-        const int wanted = ++expected_;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-        while (std::chrono::steady_clock::now() < deadline) {
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                if (sleeps_ >= wanted) {
-                    return true;
-                }
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-        return false;
-    }
+    bool next_sleep() { return wait_for_sleeps(log_, ++expected_); }
 
   private:
-    std::mutex mutex_;
-    int sleeps_ = 0;
+    LogCapture log_;
     int expected_ = 0;
 };
 
@@ -22051,30 +21778,12 @@ TEST(CApiSleep, AnEncoderSleepsAgainAfterItsEmbeddingsAndAfterARerank) {
 TEST(CApiSleep, ARefusedEmbedOrRerankDoesNotWakeTheModel) {
     const std::string path = write_tiny_llama_gguf("jllama-c-api-sleep-refusal");
     ASSERT_FALSE(path.empty());
-    struct Counts {
-        std::mutex mutex;
-        int sleeps = 0;
-        int wakes = 0;
-    } counts;
-    ASSERT_EQ(jllama_set_log_callback(
-                  [](int, const char *text, void *user) {
-                      auto *c = static_cast<Counts *>(user);
-                      std::lock_guard<std::mutex> lock(c->mutex);
-                      c->sleeps += std::strstr(text, "server is entering sleeping state") != nullptr ? 1 : 0;
-                      c->wakes += std::strstr(text, "server is exiting sleeping state") != nullptr ? 1 : 0;
-                  },
-                  &counts),
-              JLLAMA_STATUS_OK);
+    LogCapture log;
+    ASSERT_TRUE(log.started());
     jllama_model *model = load_tiny(path, {"--sleep-idle-seconds", "1"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
-    const auto counted = [&counts](int Counts::*field) {
-        std::lock_guard<std::mutex> lock(counts.mutex);
-        return counts.*field;
-    };
-    for (int i = 0; i < 400 && counted(&Counts::sleeps) == 0; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-    ASSERT_EQ(counted(&Counts::sleeps), 1) << "the model did not sleep after its load";
+    wait_for_sleeps(log, 1);
+    ASSERT_EQ(log.count(SLEEPING_LINE), 1) << "the model did not sleep after its load";
     float *values = nullptr;
     size_t count = 0;
     EXPECT_EQ(jllama_embed(model, "hello there", &values, &count), JLLAMA_STATUS_ERROR);
@@ -22086,8 +21795,8 @@ TEST(CApiSleep, ARefusedEmbedOrRerankDoesNotWakeTheModel) {
     Owned embedded;
     EXPECT_EQ(jllama_embeddings(model, R"({"content":"hello"})", false, &embedded.s), JLLAMA_STATUS_ERROR);
     jllama_model_free(model);
-    ASSERT_EQ(jllama_set_log_callback(nullptr, nullptr), JLLAMA_STATUS_OK); // flushes
-    EXPECT_EQ(counts.wakes, 0) << "a refused call woke the model";
+    ASSERT_EQ(log.stop(), JLLAMA_STATUS_OK); // flushes
+    EXPECT_EQ(log.count(WAKING_LINE), 0) << "a refused call woke the model";
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
@@ -23402,23 +23111,13 @@ TEST(CApiImatrix, AComputedMatrixCarriesTheActivationSumsAMergeAddsAndTheTargetS
     jllama_model *verbose = load_tiny(model, {"--vocab-only", "-lv", "4"});
     ASSERT_NE(verbose, nullptr) << jllama_last_error();
     jllama_model_free(verbose);
-    struct Sink {
-        std::mutex m;
-        std::string text;
-    } sink;
-    ASSERT_EQ(jllama_set_log_callback(
-                  [](int, const char *text, void *ud) {
-                      auto *s = static_cast<Sink *>(ud);
-                      std::lock_guard<std::mutex> lk(s->m);
-                      s->text += text;
-                  },
-                  &sink),
-              JLLAMA_STATUS_OK);
+    LogCapture sink;
+    ASSERT_TRUE(sink.started());
     const std::string out = model + ".target.gguf";
     const jllama_status quantized = jllama_quantize_target(model.c_str(), out.c_str(), 1, false, a.c_str(), 4.5, -1);
-    ASSERT_EQ(jllama_set_log_callback(nullptr, nullptr), JLLAMA_STATUS_OK); // flushes
+    ASSERT_EQ(sink.stop(), JLLAMA_STATUS_OK); // flushes
     ASSERT_EQ(quantized, JLLAMA_STATUS_OK) << jllama_last_error();
-    EXPECT_NE(sink.text.find(" activations"), std::string::npos) << "the target search got no activation sums";
+    EXPECT_NE(sink.text().find(" activations"), std::string::npos) << "the target search got no activation sums";
     std::error_code ignored;
     for (const std::string &file : {a, b, merged, legacy, mixed, out, model, text_a, text_b}) {
         std::filesystem::remove(file, ignored);
@@ -23585,27 +23284,6 @@ struct loopback_rpc_server {
     std::string endpoint() const { return "127.0.0.1:" + std::to_string(port); }
 };
 
-// Counts the server's "entering sleeping state" lines through the log callback while it lives.
-struct sleep_lines {
-    std::atomic<int> n{0};
-
-    sleep_lines() {
-        jllama_set_log_callback(
-            [](int, const char *text, void *user) {
-                if (std::string(text).find("server is entering sleeping state") != std::string::npos) {
-                    static_cast<sleep_lines *>(user)->n++;
-                }
-            },
-            this);
-    }
-    ~sleep_lines() { jllama_set_log_callback(nullptr, nullptr); }
-
-    bool reached(int count) const {
-        eventually([&] { return n.load() >= count; }, std::chrono::seconds(20), std::chrono::milliseconds(50));
-        return n.load() >= count;
-    }
-};
-
 } // namespace
 
 TEST(CApiRpc, AThreadCountBelowOneIsRefused) {
@@ -23717,11 +23395,11 @@ TEST(CApiRpc, ASleepingModelWakesOnItsOwnDevicesAndNotOnAnRpcServerRegisteredWhi
     // takes are pinned in its params now (TODO R1).
     const std::string path = write_tiny_llama_gguf("jllama-c-api-rpc-wake-own");
     ASSERT_FALSE(path.empty());
-    sleep_lines sleeps;
+    LogCapture sleeps;
     jllama_model *model = load_tiny(path, {"--sleep-idle-seconds", "1"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
     const std::string expected = greedy_answer(model);
-    ASSERT_TRUE(sleeps.reached(1));
+    ASSERT_TRUE(wait_for_sleeps(sleeps, 1));
     {
         loopback_rpc_server server;
         ASSERT_NE(server.port, 0) << "no RPC server could bind";
@@ -23825,14 +23503,14 @@ TEST(CApiRpc, AModelWhoseRpcServerWentAwayWhileItSleptIsNotWokenAndTheProcessGoe
     // looks for the model's files, and refuses the wake by the server's name (TODO R1).
     const std::string path = write_tiny_llama_gguf("jllama-c-api-rpc-wake-gone");
     ASSERT_FALSE(path.empty());
-    sleep_lines sleeps;
+    LogCapture sleeps;
     std::unique_ptr<loopback_rpc_server> server(new loopback_rpc_server());
     ASSERT_NE(server->port, 0) << "no RPC server could bind";
     const std::string endpoint = server->endpoint();
     jllama_model *model = load_tiny(path, {"--rpc", endpoint, "--sleep-idle-seconds", "1"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
     EXPECT_FALSE(greedy_answer(model).empty());
-    ASSERT_TRUE(sleeps.reached(1));
+    ASSERT_TRUE(wait_for_sleeps(sleeps, 1));
     server.reset();
     Owned refused;
     EXPECT_EQ(jllama_completions(model, R"({"prompt":"Hello there","temperature":0,"n_predict":8})", &refused.s),
@@ -23963,23 +23641,13 @@ TEST(CApiMtp, ADraftWithAnMtpBlockIsReadAsDraftMtpWithoutASpecType) {
         if (*type != 0) {
             extra.insert(extra.end(), {"--spec-type", type});
         }
-        struct Sink {
-            std::mutex m;
-            std::string text;
-        } sink;
-        ASSERT_EQ(jllama_set_log_callback(
-                      [](int, const char *text, void *ud) {
-                          auto *s = static_cast<Sink *>(ud);
-                          std::lock_guard<std::mutex> lk(s->m);
-                          s->text += text;
-                      },
-                      &sink),
-                  JLLAMA_STATUS_OK);
+        LogCapture sink;
+        ASSERT_TRUE(sink.started());
         jllama_model *model = load_tiny(path, extra);
-        ASSERT_EQ(jllama_set_log_callback(nullptr, nullptr), JLLAMA_STATUS_OK); // flushes
+        ASSERT_EQ(sink.stop(), JLLAMA_STATUS_OK); // flushes
         ASSERT_NE(model, nullptr) << jllama_last_error();
         run &r = runs[type];
-        r.simple = sink.text.find("using it as draft-simple") != std::string::npos;
+        r.simple = sink.text().find("using it as draft-simple") != std::string::npos;
         r.answer = greedy_completion(model, 48);
         Owned metrics;
         ASSERT_EQ(jllama_metrics(model, &metrics.s), JLLAMA_STATUS_OK) << jllama_last_error();
@@ -25699,23 +25367,13 @@ void expect_eagle3_drafts_and_answers_the_same(tiny_model_spec target, bool own_
         if (*type != 0 && std::string(type) != "auto") {
             extra.insert(extra.end(), {"--spec-type", type});
         }
-        struct Sink {
-            std::mutex m;
-            std::string text;
-        } sink;
-        ASSERT_EQ(jllama_set_log_callback(
-                      [](int, const char *text, void *ud) {
-                          auto *s = static_cast<Sink *>(ud);
-                          std::lock_guard<std::mutex> lk(s->m);
-                          s->text += text;
-                      },
-                      &sink),
-                  JLLAMA_STATUS_OK);
+        LogCapture sink;
+        ASSERT_TRUE(sink.started());
         jllama_model *model = load_tiny(path, extra);
-        ASSERT_EQ(jllama_set_log_callback(nullptr, nullptr), JLLAMA_STATUS_OK); // flushes
+        ASSERT_EQ(sink.stop(), JLLAMA_STATUS_OK); // flushes
         ASSERT_NE(model, nullptr) << jllama_last_error();
         if (std::string(type) == "auto") {
-            EXPECT_NE(sink.text.find("without --spec-type: using it as draft-eagle3"), std::string::npos)
+            EXPECT_NE(sink.text().find("without --spec-type: using it as draft-eagle3"), std::string::npos)
                 << "an EAGLE-3 draft run as draft-simple reads layer inputs nobody wrote";
         }
         // a fresh model evaluates the whole prompt: nothing is compared across a prompt-cache hit
@@ -30480,27 +30138,12 @@ TEST(CApiSleep, ASleepingModelWhoseFileIsGoneIsNotWokenAndAnswersWhenItIsBack) {
     // asleep, and it answers once the file is back.
     const std::string path = write_tiny_llama_gguf("jllama-c-api-sleep-moved");
     ASSERT_FALSE(path.empty());
-    struct Sleeps {
-        std::atomic<int> n{0};
-    } sleeps;
-    ASSERT_EQ(jllama_set_log_callback(
-                  [](int, const char *text, void *user) {
-                      if (std::string(text).find("server is entering sleeping state") != std::string::npos) {
-                          static_cast<Sleeps *>(user)->n++;
-                      }
-                  },
-                  &sleeps),
-              JLLAMA_STATUS_OK);
-    struct LogCallbackReset {
-        ~LogCallbackReset() { jllama_set_log_callback(nullptr, nullptr); }
-    } log_callback_reset;
+    LogCapture sleeps;
+    ASSERT_TRUE(sleeps.started());
     jllama_model *model = load_tiny(path, {"--sleep-idle-seconds", "1"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
     const std::string expected = greedy_answer(model);
-    const auto asleep = [&sleeps](int count) {
-        eventually([&] { return sleeps.n.load() >= count; }, std::chrono::seconds(20), std::chrono::milliseconds(50));
-        return sleeps.n.load() >= count;
-    };
+    const auto asleep = [&sleeps](int count) { return wait_for_sleeps(sleeps, count); };
     ASSERT_TRUE(asleep(1));
     const std::string moved = path + ".moved";
     std::filesystem::rename(path, moved);
@@ -30539,20 +30182,8 @@ TEST(CApiSleep, AnHttpRequestThatCannotWakeTheModelIsAServerErrorAndTheModelAnsw
     // keeps the server asleep and refuses the request (HTTP 500); the next request tries again.
     const std::string path = write_tiny_llama_gguf("jllama-c-api-sleep-moved-http");
     ASSERT_FALSE(path.empty());
-    struct Sleeps {
-        std::atomic<int> n{0};
-    } sleeps;
-    ASSERT_EQ(jllama_set_log_callback(
-                  [](int, const char *text, void *user) {
-                      if (std::string(text).find("server is entering sleeping state") != std::string::npos) {
-                          static_cast<Sleeps *>(user)->n++;
-                      }
-                  },
-                  &sleeps),
-              JLLAMA_STATUS_OK);
-    struct LogCallbackReset {
-        ~LogCallbackReset() { jllama_set_log_callback(nullptr, nullptr); }
-    } log_callback_reset;
+    LogCapture sleeps;
+    ASSERT_TRUE(sleeps.started());
     jllama_model *model = load_tiny(path, {"--sleep-idle-seconds", "1"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
     {
@@ -30565,8 +30196,8 @@ TEST(CApiSleep, AnHttpRequestThatCannotWakeTheModelIsAServerErrorAndTheModelAnsw
         ASSERT_TRUE(first);
         ASSERT_EQ(first->status, 200) << first->body;
         const std::string expected = json::parse(first->body).at("content").get<std::string>();
-        eventually([&] { return sleeps.n.load() >= 1; }, std::chrono::seconds(20), std::chrono::milliseconds(50));
-        ASSERT_GE(sleeps.n.load(), 1);
+        wait_for_sleeps(sleeps, 1);
+        ASSERT_GE(sleeps.count(SLEEPING_LINE), 1);
         const std::string moved = path + ".moved";
         std::filesystem::rename(path, moved);
         for (int attempt = 0; attempt < 2; ++attempt) {
@@ -30576,7 +30207,7 @@ TEST(CApiSleep, AnHttpRequestThatCannotWakeTheModelIsAServerErrorAndTheModelAnsw
             EXPECT_EQ(refused->status, 500) << refused->body;
             EXPECT_NE(refused->body.find("could not be loaded again"), std::string::npos) << refused->body;
         }
-        EXPECT_EQ(sleeps.n.load(), 1) << "the server woke";
+        EXPECT_EQ(sleeps.count(SLEEPING_LINE), 1) << "the server woke";
         std::filesystem::rename(moved, path);
         const auto back = client.Post("/completion", body, "application/json");
         ASSERT_TRUE(back);
@@ -34244,9 +33875,7 @@ TEST(CApiSleep, AStreamDrainedAfterTheModelFellAsleepDeliversEveryChunk) {
     LogCapture log;
     jllama_model *model = load_tiny(path, {"-c", "128", "--sleep-idle-seconds", "1"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
-    const char *SLEEPING = "server is entering sleeping state";
-    const char *WAKING = "server is exiting sleeping state";
-    ASSERT_TRUE(log.wait_for(SLEEPING, 1, std::chrono::seconds(20))) << "the model did not sleep after its load";
+    ASSERT_TRUE(log.wait_for(SLEEPING_LINE, 1, std::chrono::seconds(20))) << "the model did not sleep after its load";
     const json request = {
         {"prompt", "Hello there"}, {"n_predict", 8}, {"temperature", 0}, {"ignore_eos", true}, {"cache_prompt", false}};
     json streaming = request;
@@ -34255,7 +33884,7 @@ TEST(CApiSleep, AStreamDrainedAfterTheModelFellAsleepDeliversEveryChunk) {
     ASSERT_EQ(jllama_completions_stream_request(model, streaming.dump().c_str(), &task), JLLAMA_STATUS_OK)
         << jllama_last_error();
     // a log line reaches the capture on common_log's worker thread, so a line just logged is waited for
-    EXPECT_TRUE(log.wait_for(WAKING, 1, std::chrono::seconds(5))) << "the stream request did not wake the model";
+    EXPECT_TRUE(log.wait_for(WAKING_LINE, 1, std::chrono::seconds(5))) << "the stream request did not wake the model";
     std::string streamed;
     int partial = 0;
     bool stop = false;
@@ -34269,7 +33898,7 @@ TEST(CApiSleep, AStreamDrainedAfterTheModelFellAsleepDeliversEveryChunk) {
     }
     // 10 s rather than 3: the sleep comes within about two seconds of the task's end (an idle second
     // and the loop's one-second poll), and a slow machine must not turn that into a failure
-    ASSERT_TRUE(log.wait_for(SLEEPING, 2, std::chrono::seconds(10)))
+    ASSERT_TRUE(log.wait_for(SLEEPING_LINE, 2, std::chrono::seconds(10)))
         << "the model did not sleep while the stream was left half received";
     json last;
     while (!stop) {
@@ -34283,14 +33912,14 @@ TEST(CApiSleep, AStreamDrainedAfterTheModelFellAsleepDeliversEveryChunk) {
         }
     }
     log.drain(); // a wake logged by the last receive would otherwise not be counted yet
-    EXPECT_EQ(log.count(WAKING), 1) << "receiving the stream woke the model";
+    EXPECT_EQ(log.count(WAKING_LINE), 1) << "receiving the stream woke the model";
     EXPECT_EQ(partial, 8) << "a chunk was lost in the sleep";
     EXPECT_EQ(last.at("tokens_predicted").get<int>(), 8) << last.dump();
     EXPECT_EQ(last.at("timings").at("cache_n").get<int>(), 0) << last.dump();
 
     Owned again;
     ASSERT_EQ(jllama_completions(model, request.dump().c_str(), &again.s), JLLAMA_STATUS_OK) << jllama_last_error();
-    EXPECT_TRUE(log.wait_for(WAKING, 2, std::chrono::seconds(5)))
+    EXPECT_TRUE(log.wait_for(WAKING_LINE, 2, std::chrono::seconds(5)))
         << "the request after the stream did not wake the model";
     const json answer = json::parse(again.str());
     EXPECT_EQ(answer.at("timings").at("cache_n").get<int>(), 0) << answer.dump();
