@@ -15240,84 +15240,235 @@ TEST_F(CApiLfm3Audio, TheTranscriptionRouteAsksTheLfm3AsrPromptInTheLanguage) {
         << answer.str();
 }
 
+namespace {
+// The Qwen3-ASR tests over the generator's pair (a llama model with a training context of 1024 and the generated
+// Qwen3-ASR audio projector) and upstream's own template, models/templates/Qwen3-ASR.jinja: it renders an assistant
+// message's reasoning_content before '<asr_text>', so the automatic parser reads what comes before '<asr_text>' as
+// reasoning -- the answer's "language German" -- and what comes after it as the content, the transcript.
+struct Qwen3AsrPair {
+    std::string path;
+    std::string mmproj;
+    std::string tmpl = upstream_template("Qwen3-ASR.jinja");
+    Qwen3AsrPair() {
+        tiny_model_spec spec;
+        spec.prefix = "jllama-c-api-qwen3asr";
+        spec.n_ctx_train = 1024;
+        path = write_tiny_llama_gguf(spec);
+        mmproj = write_tiny_qwen3a_mmproj_gguf("jllama-mmproj-qwen3asr");
+    }
+    ~Qwen3AsrPair() {
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+        std::filesystem::remove(mmproj, ignored);
+    }
+    Qwen3AsrPair(const Qwen3AsrPair &) = delete;
+    Qwen3AsrPair &operator=(const Qwen3AsrPair &) = delete;
+    bool written() const { return !path.empty() && !mmproj.empty() && !tmpl.empty(); }
+    // no host-memory prompt cache: an erased slot starts empty, so every prompt below is evaluated whole
+    jllama_model *load(const std::vector<std::string> &extra = {}) const {
+        std::vector<std::string> args = {
+            "--mmproj", mmproj, "-c", "1024", "-b", "1024", "-ub", "1024", "--cache-ram", "0", "--chat-template", tmpl};
+        args.insert(args.end(), extra.begin(), extra.end());
+        return load_tiny(path, args);
+    }
+};
+
+// A transcription's or a chat's answer: the content (the transcript without its leading spaces, as upstream's
+// to_json_oaicompat_asr writes it), the reasoning the parser took out of it, and the prompt's tokens.
+struct AsrAnswer {
+    std::string text;
+    std::string reasoning;
+    int prompt_tokens = -1;
+};
+
+std::string without_leading_space(const std::string &text) {
+    const size_t start = text.find_first_not_of(" \t\n\r");
+    return start == std::string::npos ? std::string() : text.substr(start);
+}
+
+// The user turn of the clip alone.
+json qwen3_asr_audio_turn(const std::vector<uint8_t> &wav) {
+    return {{"role", "user"},
+            {"content",
+             json::array({{{"type", "input_audio"}, {"input_audio", {{"data", base64_of(wav)}, {"format", "wav"}}}}})}};
+}
+
+// The chat answer to `messages`; with `continued` the prompt ends with that assistant turn, continued -- what
+// convert_transcriptions_to_chatcmpl sends for a known language since b13581 (#34309) -- else with the generation
+// prompt.
+AsrAnswer qwen3_asr_chat(jllama_model *model, json messages, const std::string &continued = "") {
+    json body = {{"temperature", 0}, {"max_tokens", 6}, {"cache_prompt", false}};
+    if (!continued.empty()) {
+        messages.push_back({{"role", "assistant"}, {"content", continued}});
+        body["continue_final_message"] = true;
+        body["add_generation_prompt"] = false;
+        body["reasoning_format"] = "auto";
+    }
+    body["messages"] = messages;
+    Owned answer;
+    EXPECT_EQ(jllama_chat_completions(model, body.dump().c_str(), &answer.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    if (answer.s == nullptr) {
+        return {};
+    }
+    const json j = json::parse(answer.str());
+    const json &message = j.at("choices").at(0).at("message");
+    AsrAnswer result;
+    result.text = without_leading_space(message.value("content", std::string()));
+    result.reasoning = message.value("reasoning_content", std::string());
+    result.prompt_tokens = j.at("usage").at("prompt_tokens").get<int>();
+    return result;
+}
+
+void erase_slot_zero(jllama_model *model) {
+    Owned erased; // the form has no boolean for cache_prompt: start from an empty slot instead
+    EXPECT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 0, nullptr, &erased.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+}
+
+AsrAnswer asr_answer_of(const std::string &transcript) {
+    const json j = json::parse(transcript);
+    AsrAnswer result;
+    result.text = j.at("text").get<std::string>();
+    result.prompt_tokens = j.at("usage").at("input_tokens").get<int>();
+    return result;
+}
+
+// The transcription of the attached server's /v1/audio/transcriptions route; `language` and `prompt` are sent when
+// they are not empty.
+AsrAnswer qwen3_asr_route(jllama_model *model, httplib::Client &client, const std::vector<uint8_t> &wav,
+                          const std::string &language, const std::string &prompt = "") {
+    httplib::UploadFormDataItems items = {
+        {"file", std::string(wav.begin(), wav.end()), "clip.wav", "audio/wav"},
+        {"temperature", "0", "", ""},
+        {"max_tokens", "6", "", ""},
+    };
+    if (!language.empty()) {
+        items.push_back({"language", language, "", ""});
+    }
+    if (!prompt.empty()) {
+        items.push_back({"prompt", prompt, "", ""});
+    }
+    erase_slot_zero(model);
+    const auto response = client.Post("/v1/audio/transcriptions", items);
+    if (!response || response->status != 200) {
+        ADD_FAILURE() << (response ? response->body : httplib::to_string(response.error()));
+        return {};
+    }
+    return asr_answer_of(response->body);
+}
+
+// The same transcription through jllama_transcriptions, the engine's path (LlamaModel.handleTranscriptions and
+// OpenAiCompatServer's route).
+AsrAnswer qwen3_asr_engine(jllama_model *model, const std::vector<uint8_t> &wav, const std::string &language) {
+    json body = {{"temperature", "0"}, {"max_tokens", "6"}};
+    if (!language.empty()) {
+        body["language"] = language;
+    }
+    erase_slot_zero(model);
+    Owned transcript;
+    EXPECT_EQ(jllama_transcriptions(model, wav.data(), wav.size(), body.dump().c_str(), &transcript.s),
+              JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    return transcript.s == nullptr ? AsrAnswer() : asr_answer_of(transcript.str());
+}
+
+void expect_same_answer(const AsrAnswer &actual, const AsrAnswer &expected, const std::string &label) {
+    EXPECT_EQ(actual.text, expected.text) << label;
+    EXPECT_EQ(actual.prompt_tokens, expected.prompt_tokens) << label;
+}
+} // namespace
+
 TEST(CApiQwen3Asr, TheTranscriptionRoutePutsTheContextIntoTheSystemTurnAndTheClipAloneIntoTheUserTurn) {
     // b12864 (#33135): a Qwen3-ASR template (it marks the transcript with <asr_text>) gets its own ASR
     // preset -- the request's `prompt` (context such as names or hotwords) is the system turn, the user
-    // turn is the clip alone, and the language is left to the model. Before, it got the generic preset:
-    // the user turn "<prompt> (language: de)" or "Transcribe audio to text" before the clip, no system
-    // turn. The route's text is the chat answer to exactly the messages the preset makes.
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-qwen3asr";
-    spec.n_ctx_train = 1024;
-    const std::string path = write_tiny_llama_gguf(spec);
-    const std::string mmproj = write_tiny_qwen3a_mmproj_gguf("jllama-mmproj-qwen3asr");
-    ASSERT_FALSE(path.empty());
-    ASSERT_FALSE(mmproj.empty());
-    const std::string tmpl = "{%- for m in messages -%}<{{ m.role }}>"
-                             "{%- if m.content is string -%}{{ m.content }}"
-                             "{%- else -%}{%- for p in m.content -%}{{ p.text }}{%- endfor -%}{%- endif -%}"
-                             "</{{ m.role }}>{%- endfor -%}"
-                             "{%- if add_generation_prompt -%}<assistant>language German<asr_text>{%- endif -%}";
-    // no host-memory prompt cache: an erased slot starts empty, so every prompt below is evaluated whole
-    jllama_model *model = load_tiny(path, {"--mmproj", mmproj, "-c", "1024", "-b", "1024", "-ub", "1024", "--cache-ram",
-                                           "0", "--chat-template", tmpl});
+    // turn is the clip alone. Before, it got the generic preset: the user turn "<prompt> (language: de)"
+    // or "Transcribe audio to text" before the clip, no system turn. The route's text is the chat answer to
+    // exactly the messages the preset makes. Since b13581 (#34309) the known language "de" is the start of
+    // the assistant turn, "language German<asr_text>", which the prompt continues (adapted then: until b13580
+    // the language was left to the model, and this test's template wrote the prefix into its own generation
+    // prompt, which since then became part of the transcript; AKnownLanguageStartsTheAnswer... holds the
+    // prefix itself).
+    const Qwen3AsrPair pair;
+    ASSERT_TRUE(pair.written());
+    jllama_model *model = pair.load();
     ASSERT_NE(model, nullptr) << jllama_last_error();
     const std::vector<uint8_t> wav = sine_wav(16000);
-    const json audio_part = {{"type", "input_audio"}, {"input_audio", {{"data", base64_of(wav)}, {"format", "wav"}}}};
-    // the chat answer and the prompt tokens of the messages the preset should make
-    const auto chat = [&](const json &messages) {
-        const json body = {{"messages", messages}, {"temperature", 0}, {"max_tokens", 6}, {"cache_prompt", false}};
-        Owned answer;
-        EXPECT_EQ(jllama_chat_completions(model, body.dump().c_str(), &answer.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        if (answer.s == nullptr) {
-            return std::make_pair(std::string(), -1);
-        }
-        const json j = json::parse(answer.str());
-        return std::make_pair(j.at("choices").at(0).at("message").at("content").get<std::string>(),
-                              j.at("usage").at("prompt_tokens").get<int>());
-    };
-    std::string with_context;
-    std::string without_context;
+    AsrAnswer with_context;
+    AsrAnswer without_context;
     {
         AttachedServer attached(model);
         ASSERT_NE(attached.server, nullptr);
-        httplib::Client client("127.0.0.1", attached.port);
-        client.set_read_timeout(std::chrono::seconds(60));
-        const auto transcribe = [&](const char *prompt) {
-            httplib::UploadFormDataItems items = {
-                {"file", std::string(wav.begin(), wav.end()), "clip.wav", "audio/wav"},
-                {"language", "de", "", ""},
-                {"temperature", "0", "", ""},
-                {"max_tokens", "6", "", ""},
-            };
-            Owned erased; // the form has no boolean for cache_prompt: start from an empty slot instead
-            EXPECT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 0, nullptr, &erased.s), JLLAMA_STATUS_OK)
-                << jllama_last_error();
-            if (*prompt != 0) {
-                items.push_back({"prompt", prompt, "", ""});
-            }
-            const auto response = client.Post("/v1/audio/transcriptions", items);
-            if (!response || response->status != 200) {
-                ADD_FAILURE() << (response ? response->body : httplib::to_string(response.error()));
-                return std::string();
-            }
-            return json::parse(response->body).at("text").get<std::string>();
-        };
-        with_context = transcribe("Names: Ada Lovelace");
-        without_context = transcribe("");
+        httplib::Client client = attached.client();
+        with_context = qwen3_asr_route(model, client, wav, "de", "Names: Ada Lovelace");
+        without_context = qwen3_asr_route(model, client, wav, "de");
     }
-    const auto expected_with = chat(json::array({{{"role", "system"}, {"content", "Names: Ada Lovelace"}},
-                                                 {{"role", "user"}, {"content", json::array({audio_part})}}}));
-    const auto expected_without = chat(json::array({{{"role", "user"}, {"content", json::array({audio_part})}}}));
-    EXPECT_EQ(with_context, expected_with.first);
-    EXPECT_EQ(without_context, expected_without.first);
+    const std::string prefix = "language German<asr_text>";
+    const auto expected_with = qwen3_asr_chat(
+        model, json::array({{{"role", "system"}, {"content", "Names: Ada Lovelace"}}, qwen3_asr_audio_turn(wav)}),
+        prefix);
+    const auto expected_without = qwen3_asr_chat(model, json::array({qwen3_asr_audio_turn(wav)}), prefix);
+    expect_same_answer(with_context, expected_with, "with context");
+    expect_same_answer(without_context, expected_without, "without context");
     // the two layouts are not the same prompt, so the comparison above can tell them apart
-    EXPECT_NE(expected_with.second, expected_without.second);
+    EXPECT_NE(expected_with.prompt_tokens, expected_without.prompt_tokens);
     jllama_model_free(model);
-    std::error_code ignored;
-    std::filesystem::remove(path, ignored);
-    std::filesystem::remove(mmproj, ignored);
+}
+
+TEST(CApiQwen3Asr, AKnownLanguageStartsTheAnswerAndSkipChatParsingLeavesItToTheModel) {
+    // b13581 (#34309): a known language of a Qwen3-ASR transcription -- a code, a code with a region or the
+    // language's name -- is the start of the assistant turn, "language <Name><asr_text>", which the prompt
+    // continues; the parser takes "language <Name>" out as reasoning, so the transcript is the text after
+    // <asr_text>. An unknown language, or none, is left to the model, and so is every language of a model loaded
+    // with --skip-chat-parsing (force_pure_content), whose pure content parser does not continue a prefill. Both
+    // the engine (jllama_transcriptions) and the attached server's route. Red at b13580 (the plain chat's prompt
+    // for every language), red with the assistant_prefix assignment of common_chat_get_asr_prompt removed, and the
+    // --skip-chat-parsing case of the engine red without its force_pure_content argument to
+    // convert_transcriptions_to_chatcmpl (the route's half of it, upstream's, is its control).
+    const Qwen3AsrPair pair;
+    ASSERT_TRUE(pair.written());
+    const std::vector<uint8_t> wav = sine_wav(16000);
+    const json audio = json::array({qwen3_asr_audio_turn(wav)});
+    {
+        jllama_model *model = pair.load();
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        const AsrAnswer plain = qwen3_asr_chat(model, audio);
+        const AsrAnswer german = qwen3_asr_chat(model, audio, "language German<asr_text>");
+        const AsrAnswer english = qwen3_asr_chat(model, audio, "language English<asr_text>");
+        // the prefix is in the prompt and out of the answer: its 25 bytes are prompt tokens of the generator's byte
+        // vocabulary, and the parser reads it as the reasoning
+        EXPECT_GT(german.prompt_tokens, plain.prompt_tokens);
+        EXPECT_EQ(german.reasoning, "language German");
+        EXPECT_EQ(english.reasoning, "language English");
+        EXPECT_EQ(german.text.find("language"), std::string::npos) << german.text;
+        const std::vector<std::pair<std::string, const AsrAnswer *>> cases = {
+            {"de", &german}, {"German", &german}, {"en-US", &english}, {"xx", &plain}, {"", &plain}};
+        for (const auto &[language, expected] : cases) {
+            expect_same_answer(qwen3_asr_engine(model, wav, language), *expected,
+                               "engine, language '" + language + "'");
+        }
+        {
+            AttachedServer attached(model);
+            ASSERT_NE(attached.server, nullptr);
+            httplib::Client client = attached.client();
+            for (const auto &[language, expected] : cases) {
+                expect_same_answer(qwen3_asr_route(model, client, wav, language), *expected,
+                                   "route, language '" + language + "'");
+            }
+        }
+        jllama_model_free(model);
+    }
+    jllama_model *pure = pair.load({"--skip-chat-parsing"});
+    ASSERT_NE(pure, nullptr) << jllama_last_error();
+    const AsrAnswer plain = qwen3_asr_chat(pure, audio);
+    EXPECT_EQ(qwen3_asr_engine(pure, wav, "de").prompt_tokens, plain.prompt_tokens) << "engine, --skip-chat-parsing";
+    {
+        AttachedServer attached(pure);
+        ASSERT_NE(attached.server, nullptr);
+        httplib::Client client = attached.client();
+        EXPECT_EQ(qwen3_asr_route(pure, client, wav, "de").prompt_tokens, plain.prompt_tokens)
+            << "route, --skip-chat-parsing";
+    }
+    jllama_model_free(pure);
 }
 
 namespace {

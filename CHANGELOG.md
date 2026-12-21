@@ -690,10 +690,19 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   it was proxied to the stopping worker) and takes a request's hold on a worker under the lock of its readiness
   check, so the model cannot be evicted in between (#35268; `patches/0105` refreshed). `--moe-cache-fit` keeps the
   projector's memory free with `--fit off` too (#35356). A host weight copied for a split is named
-  `<backend>#<weight>#s<split>`, as every other scheduler copy (#34482). Tests:
+  `<backend>#<weight>#s<split>`, as every other scheduler copy (#34482). A transcription of a Qwen3-ASR model
+  (`LlamaModel.handleTranscriptions`, `jllama_transcriptions`, the `/v1/audio/transcriptions` route of
+  `OpenAiCompatServer` and `NativeServer`) takes a known `language` of the request (a code, a code with a region or
+  the language's name) as the start of the answer, `language German<asr_text>`, which the prompt continues and the
+  text leaves out; an unknown language, or a model loaded with `--skip-chat-parsing`, leaves it to the model as before
+  (#34309; the engine passes `--skip-chat-parsing` on as upstream's route does). Tests:
   `CApiServer.ARouterRefusesARequestWithoutAutoloadToAModelWhoseStopIsUnderWay`,
-  `CApiMoe.MoeCacheFitWithFitOffKeepsTheProjectorsMemoryAsItsMargin` and the copies' names in
-  `RpcLoopback.AHostWeightReadBySeveralSplitsIsCopiedInEachSplit`, each red with its change reverted.
+  `CApiMoe.MoeCacheFitWithFitOffKeepsTheProjectorsMemoryAsItsMargin`, the copies' names in
+  `RpcLoopback.AHostWeightReadBySeveralSplitsIsCopiedInEachSplit` and
+  `CApiQwen3Asr.AKnownLanguageStartsTheAnswerAndSkipChatParsingLeavesItToTheModel`, each red with its change
+  reverted; `CApiQwen3Asr.TheTranscriptionRoutePutsTheContextIntoTheSystemTurnAndTheClipAloneIntoTheUserTurn` takes
+  upstream's Qwen3-ASR template and the continued prefix (its own template wrote the prefix into the generation
+  prompt, which became part of the transcript).
 - **llama.cpp b13556** (from b13549, 7 upstream commits; upstream master of 2026-12-20). CUDA (simplified MMVQ
   launches, IQ2_S re-quantized to Q8_0 on load in MMQ), OpenCL (a residual add fused into the following RMS norm,
   Adreno 850 detection, Q4_0 bin-kernel weights restored with a 32-bit transpose) and Hexagon only; nothing changes

@@ -1495,9 +1495,10 @@ public class LlamaModel implements AutoCloseable {
     /**
      * Transcribes an audio clip (mirrors the {@code /v1/audio/transcriptions} endpoint of llama.cpp's server,
      * without HTTP): the model's chat template decides the prompt (its ASR preset, e.g. LFM3's "Perform ASR in
-     * German." or Qwen3-ASR's context turn), and the answer is upstream's transcript object, {@code {"type":
-     * "transcript.text.done", "text": ..., "usage": {...}}}. Needs a model loaded with an audio projector
-     * ({@link #supportsAudio()}).
+     * German." or Qwen3-ASR's context turn, where a known {@code language} is the start of the answer, {@code
+     * "language German<asr_text>"}, which the prompt continues and the text leaves out), and the answer is
+     * upstream's transcript object, {@code {"type": "transcript.text.done", "text": ..., "usage": {...}}}. Needs a
+     * model loaded with an audio projector ({@link #supportsAudio()}).
      *
      * @param audio the clip's bytes (WAV, MP3 or FLAC)
      * @param requestJson the route's form fields as a JSON object, {@code null} for none: {@code language},
