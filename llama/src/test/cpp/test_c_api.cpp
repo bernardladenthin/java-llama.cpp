@@ -4782,38 +4782,23 @@ namespace {
 // A model with an output.weight of its own: `factor` times its token embedding, every other tensor and key as
 // they are (the generator's Cohere2 ties its head to the token embedding and writes no output.weight).
 std::string with_untied_output(const std::string &src, const std::string &prefix, float factor) {
-    ggml_context *data = nullptr;
-    gguf_init_params params = {false, &data};
-    gguf_context *in = gguf_init_from_file(src.c_str(), params);
-    if (in == nullptr) {
+    jllama_test::gguf_copy copy(src);
+    if (!copy.ok()) {
         return std::string();
     }
-    gguf_context *out = gguf_init_empty();
-    gguf_set_kv(out, in);
-    for (int64_t i = 0; i < gguf_get_n_tensors(in); ++i) {
-        gguf_add_tensor(out, ggml_get_tensor(data, gguf_get_tensor_name(in, i)));
+    for (ggml_tensor *t : copy.tensors()) {
+        copy.add(t);
     }
-    const ggml_tensor *embd = ggml_get_tensor(data, "token_embd.weight");
-    ggml_init_params ip = {ggml_nbytes(embd) + 4096, nullptr, false};
-    ggml_context *extra = ggml_init(ip);
-    bool ok = embd != nullptr && embd->type == GGML_TYPE_F32 && ggml_get_tensor(data, "output.weight") == nullptr;
-    if (ok) {
-        ggml_tensor *head = ggml_new_tensor_2d(extra, GGML_TYPE_F32, embd->ne[0], embd->ne[1]);
-        ggml_set_name(head, "output.weight");
-        for (int64_t i = 0; i < ggml_nelements(head); ++i) {
-            static_cast<float *>(head->data)[i] = factor * static_cast<const float *>(embd->data)[i];
-        }
-        gguf_add_tensor(out, head);
+    const ggml_tensor *embd = copy.tensor("token_embd.weight");
+    if (embd == nullptr || embd->type != GGML_TYPE_F32 || copy.tensor("output.weight") != nullptr) {
+        return std::string();
     }
-    const std::string path =
-        (jllama_test::test_temp_directory() / (prefix + "-" + std::to_string(std::random_device{}()) + ".gguf"))
-            .string();
-    ok = ok && gguf_write_to_file(out, path.c_str(), false);
-    gguf_free(out);
-    gguf_free(in);
-    ggml_free(data);
-    ggml_free(extra);
-    return ok ? path : std::string();
+    ggml_tensor *head = copy.new_tensor(GGML_TYPE_F32, "output.weight", {embd->ne[0], embd->ne[1]});
+    for (int64_t i = 0; i < ggml_nelements(head); ++i) {
+        static_cast<float *>(head->data)[i] = factor * static_cast<const float *>(embd->data)[i];
+    }
+    copy.add(head);
+    return copy.write(prefix);
 }
 } // namespace
 
@@ -4901,10 +4886,8 @@ namespace {
 // norm weight scales the input of those matrices channel by channel. `swapped` folds attn_norm into the
 // feed-forward and ffn_norm into the attention: another model.
 std::string with_pre_norm_weights(const std::string &src, const std::string &prefix, bool fold, bool swapped) {
-    ggml_context *data = nullptr;
-    gguf_init_params params = {false, &data};
-    gguf_context *in = gguf_init_from_file(src.c_str(), params);
-    if (in == nullptr) {
+    jllama_test::gguf_copy copy(src);
+    if (!copy.ok()) {
         return std::string();
     }
     const auto is_norm = [](const std::string &name) {
@@ -4915,11 +4898,10 @@ std::string with_pre_norm_weights(const std::string &src, const std::string &pre
     std::mt19937 rng(17);
     jllama_test::portable_normal dist(1.0f, 0.5f);
     std::map<std::string, std::vector<float>> weights;
-    for (int64_t i = 0; i < gguf_get_n_tensors(in); ++i) {
-        const std::string name = gguf_get_tensor_name(in, i);
-        if (is_norm(name)) {
-            std::vector<float> &w = weights[name];
-            w.resize(static_cast<size_t>(ggml_nelements(ggml_get_tensor(data, name.c_str()))));
+    for (ggml_tensor *t : copy.tensors()) {
+        if (is_norm(ggml_get_name(t))) {
+            std::vector<float> &w = weights[ggml_get_name(t)];
+            w.resize(static_cast<size_t>(ggml_nelements(t)));
             for (float &x : w) {
                 x = dist(rng);
             }
@@ -4943,11 +4925,8 @@ std::string with_pre_norm_weights(const std::string &src, const std::string &pre
         }
         return layer + (attention != swapped ? "attn_norm.weight" : "ffn_norm.weight");
     };
-    gguf_context *out = gguf_init_empty();
-    gguf_set_kv(out, in);
-    for (int64_t i = 0; i < gguf_get_n_tensors(in); ++i) {
-        const std::string name = gguf_get_tensor_name(in, i);
-        ggml_tensor *t = ggml_get_tensor(data, name.c_str());
+    for (ggml_tensor *t : copy.tensors()) {
+        const std::string name = ggml_get_name(t);
         auto *values = static_cast<float *>(t->data);
         if (is_norm(name) && !fold) {
             std::copy(weights[name].begin(), weights[name].end(), values);
@@ -4961,18 +4940,9 @@ std::string with_pre_norm_weights(const std::string &src, const std::string &pre
                 }
             }
         }
-        gguf_add_tensor(out, t);
+        copy.add(t);
     }
-    static std::atomic<int> counter{0};
-    const std::string path =
-        (jllama_test::test_temp_directory() /
-         (prefix + "-" + std::to_string(std::random_device{}()) + "-" + std::to_string(counter++) + ".gguf"))
-            .string();
-    const bool ok = gguf_write_to_file(out, path.c_str(), false);
-    gguf_free(out);
-    gguf_free(in);
-    ggml_free(data);
-    return ok ? path : std::string();
+    return copy.write(prefix);
 }
 
 // A copy of the GGUF at `src` whose query-norm weights are `w` (when `query`) and whose key-norm weights are 1 / `w`
@@ -4981,20 +4951,15 @@ std::string with_pre_norm_weights(const std::string &src, const std::string &pre
 // one of weights all one.
 std::string with_qk_norm_weights(const std::string &src, const std::string &prefix, bool query, bool key,
                                  bool neox = false, int *rewritten = nullptr) {
-    ggml_context *data = nullptr;
-    gguf_init_params params = {false, &data};
-    gguf_context *in = gguf_init_from_file(src.c_str(), params);
-    if (in == nullptr) {
+    jllama_test::gguf_copy copy(src);
+    if (!copy.ok()) {
         return std::string();
     }
     std::mt19937 rng(23);
     jllama_test::portable_uniform dist(0.5f, 2.0f);
     std::map<std::string, std::vector<float>> per_layer; // "blk.N." -> w
-    gguf_context *out = gguf_init_empty();
-    gguf_set_kv(out, in);
-    for (int64_t i = 0; i < gguf_get_n_tensors(in); ++i) {
-        const std::string name = gguf_get_tensor_name(in, i);
-        ggml_tensor *t = ggml_get_tensor(data, name.c_str());
+    for (ggml_tensor *t : copy.tensors()) {
+        const std::string name = ggml_get_name(t);
         const bool q = name.find(".attn_q_norm.weight") != std::string::npos;
         const bool k = name.find(".attn_k_norm.weight") != std::string::npos;
         if ((q && query) || (k && key)) {
@@ -5022,18 +4987,9 @@ std::string with_qk_norm_weights(const std::string &src, const std::string &pref
                 values[j] = q ? w[static_cast<size_t>(j)] : 1.0f / w[static_cast<size_t>(j)];
             }
         }
-        gguf_add_tensor(out, t);
+        copy.add(t);
     }
-    static std::atomic<int> counter{0};
-    const std::string path =
-        (jllama_test::test_temp_directory() /
-         (prefix + "-" + std::to_string(std::random_device{}()) + "-" + std::to_string(counter++) + ".gguf"))
-            .string();
-    const bool ok = gguf_write_to_file(out, path.c_str(), false);
-    gguf_free(out);
-    gguf_free(in);
-    ggml_free(data);
-    return ok ? path : std::string();
+    return copy.write(prefix);
 }
 
 // The largest difference of the two best logprobs over the steps of two greedy answers, up to the first step
@@ -5722,25 +5678,16 @@ namespace {
 std::string with_every_value_head_its_own_key_head(const std::string &src, const std::string &prefix,
                                                    bool interleaved) {
     constexpr int64_t K_HEADS = 2, V_HEADS = 4, HEAD = 8, KEY = K_HEADS * HEAD, VALUE = V_HEADS * HEAD;
-    ggml_context *data = nullptr;
-    gguf_init_params params = {false, &data};
-    gguf_context *in = gguf_init_from_file(src.c_str(), params);
-    if (in == nullptr) {
+    jllama_test::gguf_copy copy(src, 16u * 1024 * 1024);
+    if (!copy.ok()) {
         return std::string();
     }
-    gguf_context *out = gguf_init_empty();
-    gguf_set_kv(out, in);
-    const std::string arch = gguf_get_val_str(in, gguf_find_key(in, "general.architecture"));
-    if (gguf_get_val_u32(in, gguf_find_key(in, (arch + ".ssm.group_count").c_str())) != K_HEADS ||
-        gguf_get_val_u32(in, gguf_find_key(in, (arch + ".ssm.time_step_rank").c_str())) != V_HEADS) {
-        gguf_free(out);
-        gguf_free(in);
-        ggml_free(data);
+    const std::string arch = gguf_get_val_str(copy.in, gguf_find_key(copy.in, "general.architecture"));
+    if (gguf_get_val_u32(copy.in, gguf_find_key(copy.in, (arch + ".ssm.group_count").c_str())) != K_HEADS ||
+        gguf_get_val_u32(copy.in, gguf_find_key(copy.in, (arch + ".ssm.time_step_rank").c_str())) != V_HEADS) {
         return std::string();
     }
-    gguf_set_val_u32(out, (arch + ".ssm.group_count").c_str(), V_HEADS);
-    ggml_init_params ip = {16u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
+    gguf_set_val_u32(copy.out, (arch + ".ssm.group_count").c_str(), V_HEADS);
     // the channel of the original that channel c of the copy takes: the query heads, the key heads, the values
     const auto source_channel = [&](int64_t c) {
         if (c >= 2 * VALUE) {
@@ -5751,16 +5698,15 @@ std::string with_every_value_head_its_own_key_head(const std::string &src, const
         const int64_t from = interleaved ? head / (V_HEADS / K_HEADS) : head % K_HEADS;
         return part * KEY + from * HEAD + c % HEAD;
     };
-    for (int64_t i = 0; i < gguf_get_n_tensors(in); ++i) {
-        const std::string name = gguf_get_tensor_name(in, i);
-        ggml_tensor *t = ggml_get_tensor(data, name.c_str());
+    for (ggml_tensor *t : copy.tensors()) {
+        const std::string name = ggml_get_name(t);
         const bool qkv = name.find(".attn_qkv.weight") != std::string::npos && t->ne[1] == 2 * KEY + VALUE;
         const bool conv = name.find(".ssm_conv1d.weight") != std::string::npos;
         if (name.find(".ssm_ba.weight") != std::string::npos) {
             // Qwen3-Next's beta and alpha rows come in groups per key head, [betas, alphas] of the value heads
             // that share it: with four key heads every group is one beta and one alpha
             constexpr int64_t SHARE = V_HEADS / K_HEADS;
-            ggml_tensor *ba = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, t->ne[0], t->ne[1]);
+            ggml_tensor *ba = copy.new_tensor(GGML_TYPE_F32, name, {t->ne[0], t->ne[1]});
             for (int64_t j = 0; j < V_HEADS; ++j) {
                 for (int64_t part = 0; part < 2; ++part) {
                     const int64_t from = (j / SHARE) * 2 * SHARE + part * SHARE + j % SHARE;
@@ -5768,33 +5714,21 @@ std::string with_every_value_head_its_own_key_head(const std::string &src, const
                                 static_cast<const char *>(t->data) + from * t->nb[1], t->nb[1]);
                 }
             }
-            ggml_set_name(ba, name.c_str());
-            gguf_add_tensor(out, ba);
+            copy.add(ba);
             continue;
         }
         if (!qkv && !conv) {
-            gguf_add_tensor(out, t);
+            copy.add(t);
             continue;
         }
-        ggml_tensor *wide = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, t->ne[0], 3 * VALUE);
+        ggml_tensor *wide = copy.new_tensor(GGML_TYPE_F32, name, {t->ne[0], 3 * VALUE});
         for (int64_t c = 0; c < 3 * VALUE; ++c) {
             std::memcpy(static_cast<char *>(wide->data) + c * wide->nb[1],
                         static_cast<const char *>(t->data) + source_channel(c) * t->nb[1], t->nb[1]);
         }
-        ggml_set_name(wide, name.c_str());
-        gguf_add_tensor(out, wide);
+        copy.add(wide);
     }
-    static std::atomic<int> counter{0};
-    const std::string path =
-        (jllama_test::test_temp_directory() /
-         (prefix + "-" + std::to_string(std::random_device{}()) + "-" + std::to_string(counter++) + ".gguf"))
-            .string();
-    const bool ok = gguf_write_to_file(out, path.c_str(), false);
-    gguf_free(out);
-    gguf_free(in);
-    ggml_free(ctx);
-    ggml_free(data);
-    return ok ? path : std::string();
+    return copy.write(prefix);
 }
 
 void expect_key_heads_paired_with_value_heads(const tiny_model_spec &spec, bool interleaved) {
@@ -7941,49 +7875,30 @@ namespace {
 // FP8 checkpoint's weights), each with an F32 scale of `scale` next to it as "<matrix>.scale" when
 // `with_scale`; the other tensors and every key as they were.
 std::string with_fp8_weights(const std::string &src, const std::string &prefix, bool with_scale, float scale = 1.0f) {
-    ggml_context *data = nullptr;
-    gguf_init_params params = {false, &data};
-    gguf_context *in = gguf_init_from_file(src.c_str(), params);
-    if (in == nullptr) {
+    jllama_test::gguf_copy copy(src);
+    if (!copy.ok()) {
         return std::string();
     }
-    gguf_context *out = gguf_init_empty();
-    gguf_set_kv(out, in);
-    ggml_init_params ip = {64u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
-    for (int64_t i = 0; i < gguf_get_n_tensors(in); ++i) {
-        const std::string name = gguf_get_tensor_name(in, i);
-        ggml_tensor *t = ggml_get_tensor(data, name.c_str());
+    for (ggml_tensor *t : copy.tensors()) {
+        const std::string name = ggml_get_name(t);
         const bool matrix = t->type == GGML_TYPE_F32 && ggml_n_dims(t) == 2 && name.rfind("blk.", 0) == 0 &&
                             (name.find("attn_") != std::string::npos || name.find("ffn_") != std::string::npos);
         if (!matrix) {
-            gguf_add_tensor(out, t);
+            copy.add(t);
             continue;
         }
-        ggml_tensor *q = ggml_new_tensor_2d(ctx, GGML_TYPE_F8_E4M3, t->ne[0], t->ne[1]);
+        ggml_tensor *q = copy.new_tensor(GGML_TYPE_F8_E4M3, name, {t->ne[0], t->ne[1]});
         ggml_quantize_chunk(GGML_TYPE_F8_E4M3, static_cast<const float *>(t->data), q->data, 0, t->ne[1], t->ne[0],
                             nullptr);
-        ggml_set_name(q, name.c_str());
-        gguf_add_tensor(out, q);
+        copy.add(q);
         if (with_scale) {
             const std::string base = name.substr(0, name.size() - std::string("weight").size());
-            ggml_tensor *sc = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+            ggml_tensor *sc = copy.new_tensor(GGML_TYPE_F32, base + "scale", {1});
             static_cast<float *>(sc->data)[0] = scale;
-            ggml_set_name(sc, (base + "scale").c_str());
-            gguf_add_tensor(out, sc);
+            copy.add(sc);
         }
     }
-    static std::atomic<int> counter{0};
-    const std::string path =
-        (jllama_test::test_temp_directory() /
-         (prefix + "-" + std::to_string(std::random_device{}()) + "-" + std::to_string(counter++) + ".gguf"))
-            .string();
-    const bool ok = gguf_write_to_file(out, path.c_str(), false);
-    gguf_free(out);
-    gguf_free(in);
-    ggml_free(ctx);
-    ggml_free(data);
-    return ok ? path : std::string();
+    return copy.write(prefix);
 }
 } // namespace
 
@@ -9788,34 +9703,13 @@ namespace {
 // adds nothing to the residual stream, whatever it computes.
 std::string with_attention_outputs_zeroed(const std::string &src, const std::string &prefix,
                                           const std::set<int> &layers) {
-    ggml_context *data = nullptr;
-    gguf_init_params params = {false, &data};
-    gguf_context *in = gguf_init_from_file(src.c_str(), params);
-    if (in == nullptr) {
-        return std::string();
-    }
-    gguf_context *out = gguf_init_empty();
-    gguf_set_kv(out, in);
-    for (int64_t i = 0; i < gguf_get_n_tensors(in); ++i) {
-        const std::string name = gguf_get_tensor_name(in, i);
-        ggml_tensor *t = ggml_get_tensor(data, name.c_str());
+    return with_tensors_rewritten(src, prefix, [&](const std::string &name, ggml_tensor *t) {
         for (const int il : layers) {
             if (name == "blk." + std::to_string(il) + ".attn_output.weight") {
                 std::memset(t->data, 0, ggml_nbytes(t));
             }
         }
-        gguf_add_tensor(out, t);
-    }
-    static std::atomic<int> counter{0};
-    const std::string path =
-        (jllama_test::test_temp_directory() /
-         (prefix + "-" + std::to_string(std::random_device{}()) + "-" + std::to_string(counter++) + ".gguf"))
-            .string();
-    const bool ok = gguf_write_to_file(out, path.c_str(), false);
-    gguf_free(out);
-    gguf_free(in);
-    ggml_free(data);
-    return ok ? path : std::string();
+    });
 }
 } // namespace
 
@@ -11426,23 +11320,16 @@ enum class Nvfp4Experts {
 // by its exponent alone, so SCALED and FOLDED hold the same values whenever the scales are powers of two.
 std::string with_nvfp4_experts(const std::string &src, const std::string &prefix, const std::vector<float> &scales,
                                Nvfp4Experts mode) {
-    ggml_context *data = nullptr;
-    gguf_init_params params = {false, &data};
-    gguf_context *in = gguf_init_from_file(src.c_str(), params);
-    if (in == nullptr) {
+    jllama_test::gguf_copy copy(src, 16u * 1024 * 1024);
+    if (!copy.ok()) {
         return std::string();
     }
-    gguf_context *out = gguf_init_empty();
-    gguf_set_kv(out, in);
-    ggml_init_params ip = {16u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
     const std::string suffix = "ffn_gate_up_exps.weight";
     bool ok = true;
-    for (int64_t i = 0; i < gguf_get_n_tensors(in); ++i) {
-        const std::string name = gguf_get_tensor_name(in, i);
-        ggml_tensor *t = ggml_get_tensor(data, name.c_str());
+    for (ggml_tensor *t : copy.tensors()) {
+        const std::string name = ggml_get_name(t);
         if (name.size() < suffix.size() || name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) {
-            gguf_add_tensor(out, t);
+            copy.add(t);
             continue;
         }
         const int64_t n_per_row = t->ne[0];
@@ -11461,10 +11348,9 @@ std::string with_nvfp4_experts(const std::string &src, const std::string &prefix
             }
         }
         if (n_per_row % 64 != 0) { // NVFP4 blocks are 64 values; ggml_quantize_chunk would assert
-            ok = false;
-            break;
+            return std::string();
         }
-        ggml_tensor *q = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, n_per_row, rows, n_expert);
+        ggml_tensor *q = copy.new_tensor(GGML_TYPE_NVFP4, name, {n_per_row, rows, n_expert});
         ggml_quantize_chunk(GGML_TYPE_NVFP4, values.data(), q->data, 0, rows * n_expert, n_per_row, nullptr);
         // every UE4M3 block scale (the first 4 bytes of a 36-byte block, exponent in bits 6..3) is 0 or normal,
         // and not 15 (ggml's encoder saturates there): the exactness of a power-of-two scale rests on it
@@ -11482,40 +11368,27 @@ std::string with_nvfp4_experts(const std::string &src, const std::string &prefix
         }
         const std::string base = name.substr(0, name.size() - std::string("weight").size());
         if (mode == Nvfp4Experts::DEQUANTIZED) {
-            ggml_tensor *f = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_per_row, rows, n_expert);
+            ggml_tensor *f = copy.new_tensor(GGML_TYPE_F32, name, {n_per_row, rows, n_expert});
             ggml_get_type_traits(GGML_TYPE_NVFP4)->to_float(q->data, static_cast<float *>(f->data), ggml_nelements(f));
             for (int64_t e = 0; e < n_expert; ++e) {
                 for (int64_t k = 0; k < per_expert; ++k) {
                     static_cast<float *>(f->data)[e * per_expert + k] *= scale_of(e);
                 }
             }
-            ggml_set_name(f, name.c_str());
-            gguf_add_tensor(out, f);
+            copy.add(f);
             continue;
         }
-        ggml_set_name(q, name.c_str());
-        gguf_add_tensor(out, q);
+        copy.add(q);
         if (mode == Nvfp4Experts::WITHOUT_SCALE) {
             continue;
         }
-        ggml_tensor *sc = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, static_cast<int64_t>(scales.size()));
+        ggml_tensor *sc = copy.new_tensor(GGML_TYPE_F32, base + "scale", {static_cast<int64_t>(scales.size())});
         for (size_t e = 0; e < scales.size(); ++e) {
             static_cast<float *>(sc->data)[e] = mode == Nvfp4Experts::FOLDED ? 1.0f : scales[e];
         }
-        ggml_set_name(sc, (base + "scale").c_str());
-        gguf_add_tensor(out, sc);
+        copy.add(sc);
     }
-    static std::atomic<int> counter{0};
-    const std::string path =
-        (jllama_test::test_temp_directory() /
-         (prefix + "-" + std::to_string(std::random_device{}()) + "-" + std::to_string(counter++) + ".gguf"))
-            .string();
-    ok = ok && gguf_write_to_file(out, path.c_str(), false);
-    gguf_free(out);
-    gguf_free(in);
-    ggml_free(ctx);
-    ggml_free(data);
-    return ok ? path : std::string();
+    return ok ? copy.write(prefix) : std::string();
 }
 } // namespace
 
@@ -24094,22 +23967,15 @@ TEST(CApiImatrix, AMergeNamesTheDatasetsByTheirFileNames) {
     // a matrix whose datasets are paths, as another tool may write them
     const std::string b = model + ".b.imatrix.gguf";
     {
-        ggml_context *ctx = nullptr;
-        gguf_init_params with_data = {false, &ctx};
-        gguf_context *g = gguf_init_from_file(a.c_str(), with_data);
-        ASSERT_NE(g, nullptr);
         // a new file with the same keys and tensors (a loaded context does not write itself back)
-        gguf_context *out = gguf_init_empty();
-        gguf_set_kv(out, g);
+        jllama_test::gguf_copy copy(a);
+        ASSERT_TRUE(copy.ok());
         const char *paths[] = {"/home/someone/private/calibration-b.txt", "C:\\Users\\someone\\calibration-c.txt"};
-        gguf_set_arr_str(out, "imatrix.datasets", paths, 2);
-        for (int64_t i = 0; i < gguf_get_n_tensors(g); ++i) {
-            gguf_add_tensor(out, ggml_get_tensor(ctx, gguf_get_tensor_name(g, i)));
+        gguf_set_arr_str(copy.out, "imatrix.datasets", paths, 2);
+        for (ggml_tensor *t : copy.tensors()) {
+            copy.add(t);
         }
-        ASSERT_TRUE(gguf_write_to_file(out, b.c_str(), false));
-        gguf_free(out);
-        gguf_free(g);
-        ggml_free(ctx);
+        ASSERT_EQ(copy.write_to(b), b);
     }
     const std::string merged = model + ".merged.imatrix.gguf";
     const char *both[] = {a.c_str(), b.c_str()};

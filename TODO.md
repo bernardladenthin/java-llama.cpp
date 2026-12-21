@@ -196,11 +196,15 @@ point at the first ID.
   Inkling 2 and its DSpark draft, and the Fish backbone, which wrote a decoder and rewrote two of its tensors in a copy
   and is now the decoder's writer with the rewrite as its `before_write` step; and the eleven GPT-2 byte vocabularies
   (the decoder's, Inkling 2 and its draft, EAGLE-3, Reverb, ZONOS3, MiniMax Music 3, YuE2, Qwen3-TTS, LFM3, LFM2)
-  are a `tiny_vocabulary` each, which writes them as they all did. Every file a test writes
+  are a `tiny_vocabulary` each, which writes them as they all did; and the eight GGUF rewriters (`with_tensors_rewritten`
+  and seven in `test_c_api.cpp`: the untied output, the pre-norm and q/k norm weights, the value heads, FP8, the
+  zeroed attention outputs, NVFP4 experts, and the importance matrix with other dataset names) are a `gguf_copy` each. Every file a test writes
   stayed byte for byte what it was (a full `ctest` with a temporary FNV hook in `write_gguf_whole` and, from the
   third stage on, `with_tensors_rewritten`, before and after
   each stage). Left, in the order of their value:
-  - The GGUF rewriters inside `test_c_api.cpp` (`gguf_write_to_file` there, six places) on `with_tensors_rewritten`.
+  - The GGUF builders left in `test_c_api.cpp` (the HRM file, the two LoRA adapters, the crafted importance matrix,
+    the dimension test's file of metadata only) build their files by hand; `gguf_file` and `tiny_vocabulary` would
+    shorten the first four.
   - The DFlash draft's attention biases (`write_tiny_inkling2_dspark_gguf`'s `attn_bias`, `attn_output_bias`) are
     ones: the generator drew them through `add_random_tensor`, which makes any 1-D tensor ones, so the values only
     switch them on and the random stream meant for them (`bias_rng`, dropped with the move) never drew a number.

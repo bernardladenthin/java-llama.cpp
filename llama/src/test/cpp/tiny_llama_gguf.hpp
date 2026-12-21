@@ -5426,30 +5426,87 @@ inline std::string write_tiny_voxcpm2_mmproj_gguf(const std::string &prefix = "j
 constexpr const char *TINY_PNG_BASE64 =
     "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg==";
 
+// A GGUF read whole, to be written again under a new name with its keys or tensors changed. Its keys are copied onto
+// `out`, where a rewriter may change them; its tensors come in file order (tensors()), and the rewriter adds each to
+// the copy as it is or changed in place, a tensor of its own in its place (new_tensor), or more tensors after it.
+// The copy holds what was added, in the order it was added.
+class gguf_copy {
+  public:
+    explicit gguf_copy(const std::string &src, size_t extra_bytes = 64u * 1024 * 1024) : extra_bytes_(extra_bytes) {
+        gguf_init_params params = {false, &data};
+        in = gguf_init_from_file(src.c_str(), params);
+        if (in != nullptr) {
+            out = gguf_init_empty();
+            gguf_set_kv(out, in);
+        }
+    }
+    ~gguf_copy() {
+        if (out != nullptr) {
+            gguf_free(out);
+        }
+        if (in != nullptr) {
+            gguf_free(in);
+        }
+        if (data != nullptr) {
+            ggml_free(data);
+        }
+        if (extra_ != nullptr) {
+            ggml_free(extra_);
+        }
+    }
+    gguf_copy(const gguf_copy &) = delete;
+    gguf_copy &operator=(const gguf_copy &) = delete;
+
+    // false when the source could not be read
+    bool ok() const { return in != nullptr; }
+    // the source's tensors in file order
+    std::vector<ggml_tensor *> tensors() const {
+        std::vector<ggml_tensor *> all;
+        for (int64_t i = 0; ok() && i < gguf_get_n_tensors(in); ++i) {
+            all.push_back(tensor(gguf_get_tensor_name(in, i)));
+        }
+        return all;
+    }
+    // a tensor of the source by its name, or nullptr
+    ggml_tensor *tensor(const std::string &name) const { return ggml_get_tensor(data, name.c_str()); }
+    // a tensor of the copy's own, named and not yet added
+    ggml_tensor *new_tensor(ggml_type type, const std::string &name, std::initializer_list<int64_t> ne) {
+        if (extra_ == nullptr) {
+            ggml_init_params ip = {extra_bytes_, nullptr, false};
+            extra_ = ggml_init(ip);
+        }
+        const std::vector<int64_t> d(ne);
+        ggml_tensor *t = ggml_new_tensor(extra_, type, static_cast<int>(d.size()), d.data());
+        ggml_set_name(t, name.c_str());
+        return t;
+    }
+    void add(ggml_tensor *t) { gguf_add_tensor(out, t); }
+    // writes the copy under unique_gguf_path(prefix), or to path: its path, or "" when it could not be written
+    std::string write(const std::string &prefix) { return write_to(unique_gguf_path(prefix)); }
+    std::string write_to(const std::string &path) { return ok() && write_gguf_whole(out, path) ? path : std::string(); }
+
+    gguf_context *in = nullptr;
+    gguf_context *out = nullptr;
+    ggml_context *data = nullptr; // the source's tensors
+
+  private:
+    size_t extra_bytes_;
+    ggml_context *extra_ = nullptr;
+};
+
 // A copy of the GGUF at src with every tensor handed to rewrite first (its name and its data, which may be
 // changed in place), written under a new name of prefix; empty when src cannot be read or the copy written.
 inline std::string with_tensors_rewritten(const std::string &src, const std::string &prefix,
                                           const std::function<void(const std::string &, ggml_tensor *)> &rewrite) {
-    ggml_context *data = nullptr;
-    gguf_init_params params = {false, &data};
-    gguf_context *in = gguf_init_from_file(src.c_str(), params);
-    if (in == nullptr) {
+    gguf_copy copy(src);
+    if (!copy.ok()) {
         return std::string();
     }
-    gguf_context *out = gguf_init_empty();
-    gguf_set_kv(out, in);
-    for (int64_t i = 0; i < gguf_get_n_tensors(in); ++i) {
-        const std::string name = gguf_get_tensor_name(in, i);
-        ggml_tensor *t = ggml_get_tensor(data, name.c_str());
-        rewrite(name, t);
-        gguf_add_tensor(out, t);
+    for (ggml_tensor *t : copy.tensors()) {
+        rewrite(ggml_get_name(t), t);
+        copy.add(t);
     }
-    const std::string path = unique_gguf_path(prefix);
-    const bool ok = gguf_write_to_file(out, path.c_str(), false);
-    gguf_free(out);
-    gguf_free(in);
-    ggml_free(data);
-    return ok ? path : std::string();
+    return copy.write(prefix);
 }
 
 // Drama-3 (llama.cpp b12116, #31613) and Fish Audio S2 Pro (b12406, #32330): a backbone samples the main
