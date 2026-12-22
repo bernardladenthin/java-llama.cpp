@@ -1226,7 +1226,7 @@ jobs:
         with:
           java-version-file: .java-version
           distribution: temurin
-      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
         with:
           # AGP 9.4.0 (the .github/android-consumer-test fixture) requires Gradle >= 9.6.0.
           gradle-version: ${{ env.GRADLE_VERSION }}
@@ -1356,7 +1356,7 @@ jobs:
         with:
           java-version-file: .java-version
           distribution: temurin
-      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
         with:
           # AGP 9.4.0 (the .github/android-consumer-test fixture) requires Gradle >= 9.6.0.
           gradle-version: ${{ env.GRADLE_VERSION }}
@@ -1488,7 +1488,7 @@ jobs:
         with:
           java-version-file: .java-version
           distribution: temurin
-      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
         with:
           # AGP 9.4.0 (android-llmservice) requires Gradle >= 9.6.0; also satisfies Kotlin
           # 2.4's Gradle-plugin floor. The AAR/lib-only jobs stay on an older Gradle since
@@ -1570,7 +1570,7 @@ jobs:
         with:
           java-version-file: .java-version
           distribution: temurin
-      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
         with:
           # AGP 9.4.0 (android-llmservice) requires Gradle >= 9.6.0.
           gradle-version: ${{ env.GRADLE_VERSION }}
@@ -2083,7 +2083,7 @@ jobs:
         with:
           arch: x64
       - name: Install Vulkan SDK
-        uses: jakoch/install-vulkan-sdk-action@7fe84289ddbf750f7eff9f8e4588e600e1dd06c8 # v1.8.1
+        uses: jakoch/install-vulkan-sdk-action@a1ad645e5ad5074820eecac037d488aa236da65c # v1.8.2
         with:
           vulkan_version: 1.4.357.0
           cache: true
@@ -4030,7 +4030,7 @@ jobs:
         run: mvn --batch-mode --no-transfer-progress -f llama-atmosphere-agent/pom.xml -P release -Dmaven.test.skip=true -DskipUpload=true deploy
         env:
           MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
-      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
         with:
           gradle-version: ${{ env.GRADLE_VERSION }}
       - name: Stage signed Android AARs locally
@@ -4170,7 +4170,7 @@ jobs:
         run: mvn --batch-mode --no-transfer-progress -f llama-atmosphere-agent/pom.xml -P release -Dmaven.test.skip=true -DskipUpload=true deploy
         env:
           MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
-      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
         with:
           gradle-version: ${{ env.GRADLE_VERSION }}
       - name: Stage signed Android AARs locally
