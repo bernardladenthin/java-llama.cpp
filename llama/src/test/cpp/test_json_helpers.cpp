@@ -42,15 +42,20 @@
 
 namespace {
 
+// An error result of a given type: to_json() → format_error_response() maps the type to the code.
+static server_task_result_ptr make_error_of_type(int id_, const std::string &msg, error_type type) {
+    auto r = std::make_unique<server_task_result_error>();
+    r->id = id_;
+    r->err_msg = msg;
+    r->err_type = type;
+    return r;
+}
+
 // Error result — reuses the real server_task_result_error so that
 // to_json() → format_error_response() → {"message": msg, ...} matches the
 // exact JSON key that get_result_error_message reads.
 static server_task_result_ptr make_error(int id_, const std::string &msg) {
-    auto r = std::make_unique<server_task_result_error>();
-    r->id = id_;
-    r->err_msg = msg;
-    r->err_type = ERROR_TYPE_SERVER;
-    return r;
+    return make_error_of_type(id_, msg, ERROR_TYPE_SERVER);
 }
 
 // A success result of task id id_ whose to_json() returns value.
@@ -725,19 +730,6 @@ TEST(RouteErrorMessage, ReturnsJsonWithoutAnErrorMessageUnchanged) {
 // ============================================================
 // get_result_error_code
 // ============================================================
-
-namespace {
-
-// An error result of a given type: to_json() → format_error_response() maps the type to the code.
-static server_task_result_ptr make_error_of_type(int id_, const std::string &msg, error_type type) {
-    auto r = std::make_unique<server_task_result_error>();
-    r->id = id_;
-    r->err_msg = msg;
-    r->err_type = type;
-    return r;
-}
-
-} // namespace
 
 TEST(GetResultErrorCode, AServerErrorIs500) { EXPECT_EQ(get_result_error_code(make_error(1, "boom")), 500); }
 

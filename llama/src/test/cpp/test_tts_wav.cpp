@@ -22,6 +22,13 @@ using jllama_test::four_cc;
 using jllama_test::wav_u16;
 using jllama_test::wav_u32;
 
+namespace {
+
+// The 16-bit sample `i` behind the 44-byte header of `wav`.
+int16_t sample_at(const std::vector<uint8_t> &wav, size_t i) { return static_cast<int16_t>(wav_u16(wav, 44 + i * 2)); }
+
+} // namespace
+
 TEST(TtsWav, HeaderAndPayloadAreWellFormed) {
     std::vector<float> pcm = {0.0f, 0.5f, -0.5f, 1.0f, -1.0f};
     std::vector<uint8_t> wav = pcm_to_wav16_bytes(pcm, 24000);
@@ -57,14 +64,10 @@ TEST(TtsWav, ClampsAndEncodesSamplesLittleEndian) {
     std::vector<uint8_t> wav = pcm_to_wav16_bytes({0.0f, 1.0f, -1.0f, -2.0f}, 24000);
     // 0 -> 0; 1.0 -> 32767; -1.0 -> -32767; -2.0 clamps to -1.0 first, as llama.cpp's own writers
     // (mtmd-helper-gen.cpp, server-common.cpp) do, so -32767 too (until 2026-11-29 -32768).
-    auto sample = [&](int i) -> int16_t {
-        size_t off = 44 + i * 2;
-        return (int16_t)((uint16_t)wav[off] | ((uint16_t)wav[off + 1] << 8));
-    };
-    EXPECT_EQ(sample(0), 0);
-    EXPECT_EQ(sample(1), 32767);
-    EXPECT_EQ(sample(2), -32767);
-    EXPECT_EQ(sample(3), -32767);
+    EXPECT_EQ(sample_at(wav, 0), 0);
+    EXPECT_EQ(sample_at(wav, 1), 32767);
+    EXPECT_EQ(sample_at(wav, 2), -32767);
+    EXPECT_EQ(sample_at(wav, 3), -32767);
 }
 
 // A NaN sample was cast to int16_t unclamped (undefined behaviour: the comparisons of the clamp are
@@ -75,16 +78,12 @@ TEST(TtsWav, NaNIsSilenceAndSamplesAreRoundedAsLlamaCppRoundsThem) {
         pcm_to_wav16_bytes({std::nanf(""), 0.75f * lsb, -0.75f * lsb, 2.25f * lsb,
                             std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()},
                            24000);
-    auto sample = [&](int i) -> int16_t {
-        size_t off = 44 + i * 2;
-        return (int16_t)((uint16_t)wav[off] | ((uint16_t)wav[off + 1] << 8));
-    };
-    EXPECT_EQ(sample(0), 0);
-    EXPECT_EQ(sample(1), 1);
-    EXPECT_EQ(sample(2), -1);
-    EXPECT_EQ(sample(3), 2);
-    EXPECT_EQ(sample(4), 32767);
-    EXPECT_EQ(sample(5), -32767);
+    EXPECT_EQ(sample_at(wav, 0), 0);
+    EXPECT_EQ(sample_at(wav, 1), 1);
+    EXPECT_EQ(sample_at(wav, 2), -1);
+    EXPECT_EQ(sample_at(wav, 3), 2);
+    EXPECT_EQ(sample_at(wav, 4), 32767);
+    EXPECT_EQ(sample_at(wav, 5), -32767);
 }
 
 // The RIFF sizes are 32-bit: past 2^31 - 18 samples data_size and chunk_size wrapped and the header
@@ -109,15 +108,11 @@ TEST(TtsWav, StereoSamplesStayInterleavedAndTheHeaderSaysTwoChannels) {
     EXPECT_EQ(wav_u32(wav, 28), 44100u * 4); // byte rate = rate * channels * 2
     EXPECT_EQ(wav_u16(wav, 32), 4u);         // block align = channels * 2
     EXPECT_EQ(wav_u32(wav, 40), 8u);         // data size
-    auto sample = [&](int i) -> int16_t {
-        const size_t off = 44 + i * 2;
-        return (int16_t)((uint16_t)wav[off] | ((uint16_t)wav[off + 1] << 8));
-    };
     // rounded as llama.cpp rounds: 0.5 * 32767 = 16383.5, 0.25 * 32767 = 8191.75
-    EXPECT_EQ(sample(0), 16384);
-    EXPECT_EQ(sample(1), -16384);
-    EXPECT_EQ(sample(2), 8192);
-    EXPECT_EQ(sample(3), -8192);
+    EXPECT_EQ(sample_at(wav, 0), 16384);
+    EXPECT_EQ(sample_at(wav, 1), -16384);
+    EXPECT_EQ(sample_at(wav, 2), 8192);
+    EXPECT_EQ(sample_at(wav, 3), -8192);
     // a count below one is mono, the one-argument call too
     EXPECT_EQ(wav_u16(pcm_to_wav16_bytes(lr, 44100, 0), 22), 1u);
     EXPECT_EQ(wav_u16(pcm_to_wav16_bytes(lr, 44100), 22), 1u);

@@ -140,7 +140,7 @@ point at the first ID.
 - [ ] **G6** doc/nit: 0017's byte-wise prefetch now prefetches x[ib+1]/x[ib+2] (near, ~no effect); drop 0017 or choose a measured distance.
 #### J -- JNI (agent 12)
 
-- [ ] **J6** nit: bad_alloc into C frames. (Done 2026-12-06: the array helpers, synthesizeNative and voicesNative leave the JVM's pending OutOfMemoryError in place instead of a ThrowNew over it, parse_jstring checks GetByteArrayElements, parse_string_array clears a failed element's error; `EmbeddingToJfloatArray_AllocFailsWithTheJvmsErrorPending_LeavesItInPlace`.)
+- [ ] **J6** nit: bad_alloc into C frames. (Done 2026-12-06: the array helpers, synthesizeNative and voicesNative leave the JVM's pending OutOfMemoryError in place instead of a ThrowNew over it, parse_jstring checks GetByteArrayElements, parse_string_array clears a failed element's error; `PrimitiveArrayConversion/EmbeddingToJfloatArray.AllocFailsWithTheJvmsErrorPending_LeavesItInPlace` and its `TokensToJintArray` twin.)
 #### Ld -- Loader (agent 19)
 
 - [ ] **Ld2** The extraction directories sit directly in the shared temp directory under predictable names (`LlamaLoader.prepareExtractionDirectory`). Another user who creates one first makes this user extract into a fresh, unreused `createTempDirectory` at every start: a nuisance, no longer a takeover. A per-user parent directory, made `rwx------` and checked for owner and link like the directories in it, would end it.

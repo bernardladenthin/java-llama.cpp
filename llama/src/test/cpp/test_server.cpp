@@ -52,6 +52,16 @@ server_task_result_cmpl_final final_result(const std::string &model, const std::
     return f;
 }
 
+// Appends the tool call `name` with `id` and `arguments` to the message of `f`.
+void with_tool_call(server_task_result_cmpl_final &f, const std::string &id, const std::string &name,
+                    const std::string &arguments) {
+    common_chat_tool_call call;
+    call.id = id;
+    call.name = name;
+    call.arguments = arguments;
+    f.oaicompat_msg.tool_calls.push_back(call);
+}
+
 // A completion's updated partial result of the response type rt, of model and completion id.
 server_task_result_cmpl_partial partial_result(task_response_type rt, const std::string &model, const std::string &id) {
     server_task_result_cmpl_partial p;
@@ -620,156 +630,62 @@ TEST(ServerTaskResultEmbd, Dispatcher_NoneRoutes_ToNonOaicompat) {
 
 namespace {
 struct ErrorCase {
+    const char *name;
     error_type type;
     int code;
     std::string type_str;
+    std::string message;
 };
 } // namespace
 
-TEST(FormatErrorResponse, InvalidRequest_400) {
-    const json j = format_error_response("bad input", ERROR_TYPE_INVALID_REQUEST);
-    EXPECT_EQ(j.at("code").get<int>(), 400);
-    EXPECT_EQ(j.at("type").get<std::string>(), "invalid_request_error");
-    EXPECT_EQ(j.at("message").get<std::string>(), "bad input");
-}
-
-TEST(FormatErrorResponse, Authentication_401) {
-    const json j = format_error_response("no auth", ERROR_TYPE_AUTHENTICATION);
-    EXPECT_EQ(j.at("code").get<int>(), 401);
-    EXPECT_EQ(j.at("type").get<std::string>(), "authentication_error");
-}
-
-TEST(FormatErrorResponse, NotFound_404) {
-    const json j = format_error_response("not found", ERROR_TYPE_NOT_FOUND);
-    EXPECT_EQ(j.at("code").get<int>(), 404);
-    EXPECT_EQ(j.at("type").get<std::string>(), "not_found_error");
-}
-
-TEST(FormatErrorResponse, Permission_403) {
-    const json j = format_error_response("denied", ERROR_TYPE_PERMISSION);
-    EXPECT_EQ(j.at("code").get<int>(), 403);
-    EXPECT_EQ(j.at("type").get<std::string>(), "permission_error");
-}
-
-TEST(FormatErrorResponse, Server_500) {
-    const json j = format_error_response("crash", ERROR_TYPE_SERVER);
-    EXPECT_EQ(j.at("code").get<int>(), 500);
-    EXPECT_EQ(j.at("type").get<std::string>(), "server_error");
-}
-
-TEST(FormatErrorResponse, Unavailable_503) {
-    const json j = format_error_response("overload", ERROR_TYPE_UNAVAILABLE);
-    EXPECT_EQ(j.at("code").get<int>(), 503);
-    EXPECT_EQ(j.at("type").get<std::string>(), "unavailable_error");
-}
-
-TEST(FormatErrorResponse, NotSupported_501) {
-    const json j = format_error_response("nope", ERROR_TYPE_NOT_SUPPORTED);
-    EXPECT_EQ(j.at("code").get<int>(), 501);
-    EXPECT_EQ(j.at("type").get<std::string>(), "not_supported_error");
+TEST(FormatErrorResponse, EveryErrorTypeHasItsCodeAndTypeAndKeepsTheMessage) {
+    const ErrorCase cases[] = {
+        {"InvalidRequest_400", ERROR_TYPE_INVALID_REQUEST, 400, "invalid_request_error", "bad input"},
+        {"Authentication_401", ERROR_TYPE_AUTHENTICATION, 401, "authentication_error", "no auth"},
+        {"NotFound_404", ERROR_TYPE_NOT_FOUND, 404, "not_found_error", "not found"},
+        {"Permission_403", ERROR_TYPE_PERMISSION, 403, "permission_error", "denied"},
+        {"Server_500", ERROR_TYPE_SERVER, 500, "server_error", "crash"},
+        {"Unavailable_503", ERROR_TYPE_UNAVAILABLE, 503, "unavailable_error", "overload"},
+        {"NotSupported_501", ERROR_TYPE_NOT_SUPPORTED, 501, "not_supported_error", "nope"},
+    };
+    for (const ErrorCase &c : cases) {
+        SCOPED_TRACE(c.name);
+        const json j = format_error_response(c.message, c.type);
+        EXPECT_EQ(j.at("code").get<int>(), c.code);
+        EXPECT_EQ(j.at("type").get<std::string>(), c.type_str);
+        EXPECT_EQ(j.at("message").get<std::string>(), c.message);
+    }
 }
 
 // ============================================================
-// server_task_type_need_embd / server_task_type_need_logits
+// server_task_type_need_embd / server_task_type_need_logits / need_sampling
 //   Routing helpers used by the scheduler to decide which
 //   pipeline branch handles a task.
 // ============================================================
 
-TEST(ServerTaskTypeHelpers, NeedEmbd_TrueForEmbeddingAndRerank) {
-    {
+TEST(ServerTaskTypeHelpers, NeedEmbdLogitsAndSamplingPerTaskType) {
+    struct task_type_case {
+        const char *name;
+        server_task_type type;
+        bool embd;
+        bool logits;
+        bool sampling;
+    };
+    const task_type_case cases[] = {
+        {"COMPLETION", SERVER_TASK_TYPE_COMPLETION, false, true, true},
+        {"INFILL", SERVER_TASK_TYPE_INFILL, false, true, true},
+        {"EMBEDDING", SERVER_TASK_TYPE_EMBEDDING, true, false, false},
+        {"RERANK", SERVER_TASK_TYPE_RERANK, true, false, false},
+        {"METRICS", SERVER_TASK_TYPE_METRICS, false, false, false},
+        {"CANCEL", SERVER_TASK_TYPE_CANCEL, false, false, false},
+    };
+    for (const task_type_case &c : cases) {
+        SCOPED_TRACE(c.name);
         server_task t;
-        t.type = SERVER_TASK_TYPE_EMBEDDING;
-        EXPECT_TRUE(t.need_embd());
-    }
-    {
-        server_task t;
-        t.type = SERVER_TASK_TYPE_RERANK;
-        EXPECT_TRUE(t.need_embd());
-    }
-}
-
-TEST(ServerTaskTypeHelpers, NeedEmbd_FalseForOtherTypes) {
-    {
-        server_task t;
-        t.type = SERVER_TASK_TYPE_COMPLETION;
-        EXPECT_FALSE(t.need_embd());
-    }
-    {
-        server_task t;
-        t.type = SERVER_TASK_TYPE_INFILL;
-        EXPECT_FALSE(t.need_embd());
-    }
-    {
-        server_task t;
-        t.type = SERVER_TASK_TYPE_METRICS;
-        EXPECT_FALSE(t.need_embd());
-    }
-    {
-        server_task t;
-        t.type = SERVER_TASK_TYPE_CANCEL;
-        EXPECT_FALSE(t.need_embd());
-    }
-}
-
-TEST(ServerTaskTypeHelpers, NeedLogits_TrueForCompletionAndInfill) {
-    {
-        server_task t;
-        t.type = SERVER_TASK_TYPE_COMPLETION;
-        EXPECT_TRUE(t.need_logits());
-    }
-    {
-        server_task t;
-        t.type = SERVER_TASK_TYPE_INFILL;
-        EXPECT_TRUE(t.need_logits());
-    }
-}
-
-TEST(ServerTaskTypeHelpers, NeedLogits_FalseForOtherTypes) {
-    {
-        server_task t;
-        t.type = SERVER_TASK_TYPE_EMBEDDING;
-        EXPECT_FALSE(t.need_logits());
-    }
-    {
-        server_task t;
-        t.type = SERVER_TASK_TYPE_RERANK;
-        EXPECT_FALSE(t.need_logits());
-    }
-    {
-        server_task t;
-        t.type = SERVER_TASK_TYPE_METRICS;
-        EXPECT_FALSE(t.need_logits());
-    }
-}
-
-TEST(ServerTaskTypeHelpers, NeedSampling_TrueForCompletionAndInfill) {
-    {
-        server_task t;
-        t.type = SERVER_TASK_TYPE_COMPLETION;
-        EXPECT_TRUE(t.need_sampling());
-    }
-    {
-        server_task t;
-        t.type = SERVER_TASK_TYPE_INFILL;
-        EXPECT_TRUE(t.need_sampling());
-    }
-}
-
-TEST(ServerTaskTypeHelpers, NeedSampling_FalseForNonGenerativeTasks) {
-    {
-        server_task t;
-        t.type = SERVER_TASK_TYPE_EMBEDDING;
-        EXPECT_FALSE(t.need_sampling());
-    }
-    {
-        server_task t;
-        t.type = SERVER_TASK_TYPE_RERANK;
-        EXPECT_FALSE(t.need_sampling());
-    }
-    {
-        server_task t;
-        t.type = SERVER_TASK_TYPE_METRICS;
-        EXPECT_FALSE(t.need_sampling());
+        t.type = c.type;
+        EXPECT_EQ(t.need_embd(), c.embd);
+        EXPECT_EQ(t.need_logits(), c.logits);
+        EXPECT_EQ(t.need_sampling(), c.sampling);
     }
 }
 
@@ -1243,36 +1159,6 @@ TEST(ServerTaskResultCmplFinal, NonOaicompat_StopAlwaysTrue) {
     EXPECT_EQ(j.at("tokens_evaluated").get<int>(), 7);
 }
 
-TEST(ServerTaskResultCmplFinal, NonOaicompat_StopType_None) {
-    server_task_result_cmpl_final f;
-    f.stop = STOP_TYPE_NONE;
-    const json j = f.to_json_non_oaicompat();
-    EXPECT_EQ(j.at("stop_type").get<std::string>(), "none");
-}
-
-TEST(ServerTaskResultCmplFinal, NonOaicompat_StopType_Eos) {
-    server_task_result_cmpl_final f;
-    f.stop = STOP_TYPE_EOS;
-    const json j = f.to_json_non_oaicompat();
-    EXPECT_EQ(j.at("stop_type").get<std::string>(), "eos");
-}
-
-TEST(ServerTaskResultCmplFinal, NonOaicompat_StopType_Word) {
-    server_task_result_cmpl_final f;
-    f.stop = STOP_TYPE_WORD;
-    f.stopping_word = "</s>";
-    const json j = f.to_json_non_oaicompat();
-    EXPECT_EQ(j.at("stop_type").get<std::string>(), "word");
-    EXPECT_EQ(j.at("stopping_word").get<std::string>(), "</s>");
-}
-
-TEST(ServerTaskResultCmplFinal, NonOaicompat_StopType_Limit) {
-    server_task_result_cmpl_final f;
-    f.stop = STOP_TYPE_LIMIT_TOKEN;
-    const json j = f.to_json_non_oaicompat();
-    EXPECT_EQ(j.at("stop_type").get<std::string>(), "limit");
-}
-
 TEST(ServerTaskResultCmplFinal, ResponsesAnswerCutOffByALimitIsIncompleteWithItsReason) {
     // b13236 (#31638) splits STOP_TYPE_LIMIT into the token, context, indentation and time limits, and a
     // Responses answer one of them cut off is "incomplete" with the reason, completed_at null; an answer that
@@ -1309,11 +1195,7 @@ TEST(ServerTaskResultCmplFinal, ResponsesAnswerCutOffByALimitIsIncompleteWithIts
     f.oaicompat_msg.role = "assistant";
     f.oaicompat_msg.content = "calling";
     for (const char *name : {"a", "b"}) {
-        common_chat_tool_call call;
-        call.name = name;
-        call.id = name;
-        call.arguments = "{}";
-        f.oaicompat_msg.tool_calls.push_back(call);
+        with_tool_call(f, name, name, "{}");
     }
     const json j = f.to_json_oaicompat_resp();
     EXPECT_EQ(j.at("status"), "incomplete");
@@ -1420,27 +1302,6 @@ TEST(CmplFinalOaicompat, Choices_ContainsContentAndIndex) {
     EXPECT_EQ(j.at("choices")[0].at("index").get<int>(), 0);
 }
 
-TEST(CmplFinalOaicompat, FinishReason_StopForEos) {
-    auto f = make_oai_final();
-    f.stop = STOP_TYPE_EOS;
-    const json j = f.to_json_oaicompat();
-    EXPECT_EQ(j.at("choices")[0].at("finish_reason").get<std::string>(), "stop");
-}
-
-TEST(CmplFinalOaicompat, FinishReason_LengthForLimit) {
-    auto f = make_oai_final();
-    f.stop = STOP_TYPE_LIMIT_TOKEN;
-    const json j = f.to_json_oaicompat();
-    EXPECT_EQ(j.at("choices")[0].at("finish_reason").get<std::string>(), "length");
-}
-
-TEST(CmplFinalOaicompat, FinishReason_StopForWord) {
-    auto f = make_oai_final();
-    f.stop = STOP_TYPE_WORD;
-    const json j = f.to_json_oaicompat();
-    EXPECT_EQ(j.at("choices")[0].at("finish_reason").get<std::string>(), "stop");
-}
-
 TEST(CmplFinalOaicompat, Usage_FieldsPresent) {
     auto f = make_oai_final();
     const json j = f.to_json_oaicompat();
@@ -1484,20 +1345,6 @@ TEST(CmplFinalOaicompatChat, Choices_ContainsMessageWithRoleAndContent) {
     EXPECT_EQ(msg.at("content").get<std::string>(), "think deeply");
 }
 
-TEST(CmplFinalOaicompatChat, FinishReason_StopForEos) {
-    auto f = make_oai_final();
-    f.stop = STOP_TYPE_EOS;
-    const json j = f.to_json_oaicompat_chat();
-    EXPECT_EQ(j.at("choices")[0].at("finish_reason").get<std::string>(), "stop");
-}
-
-TEST(CmplFinalOaicompatChat, FinishReason_LengthForLimit) {
-    auto f = make_oai_final();
-    f.stop = STOP_TYPE_LIMIT_TOKEN;
-    const json j = f.to_json_oaicompat_chat();
-    EXPECT_EQ(j.at("choices")[0].at("finish_reason").get<std::string>(), "length");
-}
-
 TEST(CmplFinalOaicompatChat, Usage_Present) {
     const json j = make_oai_final().to_json_oaicompat_chat();
     EXPECT_TRUE(j.contains("usage"));
@@ -1515,11 +1362,7 @@ TEST(CmplFinalOaicompatChat, WithToolCalls_FinishReason_IsToolCalls) {
     // When oaicompat_msg has tool_calls and stop==EOS, finish_reason must
     // be "tool_calls" (not "stop").
     auto f = make_oai_final("");
-    common_chat_tool_call tc;
-    tc.id = "call_1";
-    tc.name = "search";
-    tc.arguments = R"({"q":"test"})";
-    f.oaicompat_msg.tool_calls.push_back(tc);
+    with_tool_call(f, "call_1", "search", R"({"q":"test"})");
     f.stop = STOP_TYPE_EOS;
     const json j = f.to_json_oaicompat_chat();
     EXPECT_EQ(j.at("choices")[0].at("finish_reason").get<std::string>(), "tool_calls");
@@ -1527,11 +1370,7 @@ TEST(CmplFinalOaicompatChat, WithToolCalls_FinishReason_IsToolCalls) {
 
 TEST(CmplFinalOaicompatChat, WithToolCalls_MessageHasToolCallsArray) {
     auto f = make_oai_final("");
-    common_chat_tool_call tc;
-    tc.id = "call_1";
-    tc.name = "search";
-    tc.arguments = R"({"q":"test"})";
-    f.oaicompat_msg.tool_calls.push_back(tc);
+    with_tool_call(f, "call_1", "search", R"({"q":"test"})");
     const json j = f.to_json_oaicompat_chat();
     const json &msg = j.at("choices")[0].at("message");
     ASSERT_TRUE(msg.contains("tool_calls"));
@@ -1547,11 +1386,7 @@ TEST(CmplFinalOaicompatChat, WithToolCalls_ArgumentsIsJsonStringNotObject) {
     // pins the wire shape at the pinned llama.cpp build; if an upgrade reintroduces the regression
     // this test fails in CI before it can ship.
     auto f = make_oai_final("");
-    common_chat_tool_call tc;
-    tc.id = "call_1";
-    tc.name = "search";
-    tc.arguments = R"({"q":"test"})";
-    f.oaicompat_msg.tool_calls.push_back(tc);
+    with_tool_call(f, "call_1", "search", R"({"q":"test"})");
     const json j = f.to_json_oaicompat_chat();
     const json &args = j.at("choices")[0].at("message").at("tool_calls")[0].at("function").at("arguments");
     ASSERT_TRUE(args.is_string());
@@ -1566,28 +1401,6 @@ TEST(CmplFinalOaicompatChat, WithToolCalls_ArgumentsIsJsonStringNotObject) {
 //                   thinking block first when reasoning_content is set;
 //                   tool_use blocks for each tool call.
 // ============================================================
-
-TEST(CmplFinalAnthropic, StopReason_MaxTokensByDefault) {
-    auto f = make_oai_final();
-    f.stop = STOP_TYPE_LIMIT_TOKEN;
-    const json j = f.to_json_anthropic();
-    EXPECT_EQ(j.at("stop_reason").get<std::string>(), "max_tokens");
-}
-
-TEST(CmplFinalAnthropic, StopReason_EndTurnForEos) {
-    auto f = make_oai_final();
-    f.stop = STOP_TYPE_EOS;
-    const json j = f.to_json_anthropic();
-    EXPECT_EQ(j.at("stop_reason").get<std::string>(), "end_turn");
-}
-
-TEST(CmplFinalAnthropic, StopReason_EndTurnForWord) {
-    auto f = make_oai_final();
-    f.stop = STOP_TYPE_WORD;
-    f.stopping_word = "</s>";
-    const json j = f.to_json_anthropic();
-    EXPECT_EQ(j.at("stop_reason").get<std::string>(), "end_turn");
-}
 
 TEST(CmplFinalAnthropic, StopSequence_NullWhenEmpty) {
     auto f = make_oai_final();
@@ -1634,11 +1447,7 @@ TEST(CmplFinalAnthropic, ContentBlock_ThinkingBlockFirst) {
 
 TEST(CmplFinalAnthropic, ContentBlock_ToolUseBlock) {
     auto f = make_oai_final("");
-    common_chat_tool_call tc;
-    tc.id = "call_1";
-    tc.name = "get_weather";
-    tc.arguments = R"({"city":"Paris"})";
-    f.oaicompat_msg.tool_calls.push_back(tc);
+    with_tool_call(f, "call_1", "get_weather", R"({"city":"Paris"})");
     f.stop = STOP_TYPE_EOS;
     const json j = f.to_json_anthropic();
     EXPECT_EQ(j.at("stop_reason").get<std::string>(), "tool_use");
@@ -2336,6 +2145,73 @@ server_task_result_cmpl_final make_anthropic_stream_final(stop_type st = STOP_TY
 }
 } // namespace
 
+// The stop of a final result as each formatter names it: stop_type (to_json_non_oaicompat), finish_reason
+// (to_json_oaicompat, to_json_oaicompat_chat), stop_reason (to_json_anthropic and the penultimate event of
+// to_json_anthropic_stream, message_delta). nullptr = not asserted.
+TEST(CmplFinalStopReasons, EachFormatterNamesTheStop) {
+    struct stop_case {
+        stop_type stop;
+        const char *stopping_word;
+        const char *stop_type_text;
+        const char *oai_finish;
+        const char *chat_finish;
+        const char *anthropic_reason;
+        const char *anthropic_stream_reason;
+    };
+    const stop_case cases[] = {
+        {STOP_TYPE_NONE, nullptr, "none", nullptr, nullptr, nullptr, nullptr},
+        {STOP_TYPE_EOS, nullptr, "eos", "stop", "stop", "end_turn", "end_turn"},
+        {STOP_TYPE_WORD, "</s>", "word", "stop", nullptr, "end_turn", nullptr},
+        {STOP_TYPE_LIMIT_TOKEN, nullptr, "limit", "length", "length", "max_tokens", "max_tokens"},
+    };
+    for (const stop_case &c : cases) {
+        SCOPED_TRACE(c.stop_type_text);
+        {
+            server_task_result_cmpl_final f;
+            f.stop = c.stop;
+            if (c.stopping_word != nullptr) {
+                f.stopping_word = c.stopping_word;
+            }
+            const json j = f.to_json_non_oaicompat();
+            EXPECT_EQ(j.at("stop_type").get<std::string>(), c.stop_type_text);
+            if (c.stopping_word != nullptr) {
+                EXPECT_EQ(j.at("stopping_word").get<std::string>(), c.stopping_word);
+            }
+        }
+        if (c.oai_finish != nullptr) {
+            auto f = make_oai_final();
+            f.stop = c.stop;
+            const json j = f.to_json_oaicompat();
+            EXPECT_EQ(j.at("choices")[0].at("finish_reason").get<std::string>(), c.oai_finish);
+        }
+        if (c.chat_finish != nullptr) {
+            auto f = make_oai_final();
+            f.stop = c.stop;
+            const json j = f.to_json_oaicompat_chat();
+            EXPECT_EQ(j.at("choices")[0].at("finish_reason").get<std::string>(), c.chat_finish);
+        }
+        if (c.anthropic_reason != nullptr) {
+            auto f = make_oai_final();
+            f.stop = c.stop;
+            if (c.stopping_word != nullptr) {
+                f.stopping_word = c.stopping_word;
+            }
+            const json j = f.to_json_anthropic();
+            EXPECT_EQ(j.at("stop_reason").get<std::string>(), c.anthropic_reason);
+        }
+        if (c.anthropic_stream_reason != nullptr) {
+            [&] {
+                const json j = make_anthropic_stream_final(c.stop).to_json_anthropic_stream();
+                // message_delta is always the penultimate event
+                ASSERT_GE(j.size(), 2u);
+                const json &md = j[j.size() - 2];
+                EXPECT_EQ(md.at("event").get<std::string>(), "message_delta");
+                EXPECT_EQ(md.at("data").at("delta").at("stop_reason").get<std::string>(), c.anthropic_stream_reason);
+            }();
+        }
+    }
+}
+
 TEST(CmplFinalAnthropicStream, ReturnsArray) {
     const json j = make_anthropic_stream_final().to_json_anthropic_stream();
     EXPECT_TRUE(j.is_array());
@@ -2345,22 +2221,6 @@ TEST(CmplFinalAnthropicStream, ReturnsArray) {
 TEST(CmplFinalAnthropicStream, LastEvent_IsMessageStop) {
     const json j = make_anthropic_stream_final().to_json_anthropic_stream();
     EXPECT_EQ(j.back().at("event").get<std::string>(), "message_stop");
-}
-
-TEST(CmplFinalAnthropicStream, SecondToLast_IsMessageDelta_WithStopReason) {
-    const json j = make_anthropic_stream_final(STOP_TYPE_EOS).to_json_anthropic_stream();
-    // message_delta is always the penultimate event
-    ASSERT_GE(j.size(), 2u);
-    const json &md = j[j.size() - 2];
-    EXPECT_EQ(md.at("event").get<std::string>(), "message_delta");
-    EXPECT_EQ(md.at("data").at("delta").at("stop_reason").get<std::string>(), "end_turn");
-}
-
-TEST(CmplFinalAnthropicStream, MessageDelta_MaxTokensForLimit) {
-    const json j = make_anthropic_stream_final(STOP_TYPE_LIMIT_TOKEN).to_json_anthropic_stream();
-    ASSERT_GE(j.size(), 2u);
-    const json &md = j[j.size() - 2];
-    EXPECT_EQ(md.at("data").at("delta").at("stop_reason").get<std::string>(), "max_tokens");
 }
 
 TEST(CmplFinalAnthropicStream, WithTextDiff_EmitsContentBlockEvents) {

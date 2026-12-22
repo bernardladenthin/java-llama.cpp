@@ -513,146 +513,127 @@ TEST_F(MockJniFixture, JsonToJstring_EmojiContent_KeptAsFourByteUtf8) {
 }
 
 // ============================================================
-// embedding_to_jfloat_array_impl
+// embedding_to_jfloat_array_impl and tokens_to_jint_array_impl
+//   One suite over both conversions: each type names its JNI array, the stubs that record what the helper
+//   allocated and copied, the inputs and the message of the OutOfMemoryError it throws.
 // ============================================================
 
 namespace {
 
-static bool g_float_new_called = false;
-static jsize g_float_alloc_size = -1;
-static jsize g_float_copied_size = -1;
+struct EmbeddingToJfloatArray {
+    using elem = float;
+    static constexpr const char *name = "EmbeddingToJfloatArray";
+    static constexpr const char *oom_message = "could not allocate embedding";
+    static inline jsize alloc_size = -1;
+    static inline jsize copied_size = -1;
 
-static jfloatArray JNICALL stub_NewFloatArray(JNIEnv *, jsize n) {
-    g_float_new_called = true;
-    g_float_alloc_size = n;
-    return reinterpret_cast<jfloatArray>(0xF1);
-}
-static void JNICALL stub_SetFloatArrayRegion(JNIEnv *, jfloatArray, jsize, jsize n, const jfloat *) {
-    g_float_copied_size = n;
-}
+    static jfloatArray sentinel() { return reinterpret_cast<jfloatArray>(0xF1); }
+    static std::vector<elem> three() { return {1.0f, 2.0f, 3.0f}; }
+    static std::vector<elem> two() { return {0.1f, 0.2f}; }
+    static std::vector<elem> many() { return std::vector<elem>(5, 0.5f); }
+    static std::vector<elem> one() { return {1.0f}; }
 
-struct FloatArrayFixture : MockJniFixture {
+    static jfloatArray JNICALL new_array(JNIEnv *, jsize n) {
+        alloc_size = n;
+        return sentinel();
+    }
+    static jfloatArray JNICALL no_array(JNIEnv *, jsize) { return nullptr; }
+    static void JNICALL set_region(JNIEnv *, jfloatArray, jsize, jsize n, const jfloat *) { copied_size = n; }
+    static void install(JNINativeInterface_ &table, bool fail) {
+        table.NewFloatArray = fail ? no_array : new_array;
+        table.SetFloatArrayRegion = set_region;
+    }
+    static jfloatArray convert(JNIEnv *env, const std::vector<elem> &v, jclass oom_class) {
+        return embedding_to_jfloat_array_impl(env, v, oom_class);
+    }
+};
+
+struct TokensToJintArray {
+    using elem = int32_t;
+    static constexpr const char *name = "TokensToJintArray";
+    static constexpr const char *oom_message = "could not allocate token memory";
+    static inline jsize alloc_size = -1;
+    static inline jsize copied_size = -1;
+
+    static jintArray sentinel() { return reinterpret_cast<jintArray>(0xF2); }
+    static std::vector<elem> three() { return {1, 2, 3}; }
+    static std::vector<elem> two() { return {10, 20}; }
+    static std::vector<elem> many() { return std::vector<elem>(7, 42); }
+    static std::vector<elem> one() { return {1}; }
+
+    static jintArray JNICALL new_array(JNIEnv *, jsize n) {
+        alloc_size = n;
+        return sentinel();
+    }
+    static jintArray JNICALL no_array(JNIEnv *, jsize) { return nullptr; }
+    static void JNICALL set_region(JNIEnv *, jintArray, jsize, jsize n, const jint *) { copied_size = n; }
+    static void install(JNINativeInterface_ &table, bool fail) {
+        table.NewIntArray = fail ? no_array : new_array;
+        table.SetIntArrayRegion = set_region;
+    }
+    static jintArray convert(JNIEnv *env, const std::vector<elem> &v, jclass oom_class) {
+        return tokens_to_jint_array_impl(env, v, oom_class);
+    }
+};
+
+template <typename Conversion> struct PrimitiveArrayConversion : MockJniFixture {
     void SetUp() override {
         MockJniFixture::SetUp();
-        g_float_new_called = false;
-        g_float_alloc_size = -1;
-        g_float_copied_size = -1;
-        table.NewFloatArray = stub_NewFloatArray;
-        table.SetFloatArrayRegion = stub_SetFloatArrayRegion;
+        Conversion::alloc_size = -1;
+        Conversion::copied_size = -1;
+        Conversion::install(table, false);
         table.ExceptionCheck = [](JNIEnv *) -> jboolean { return JNI_FALSE; };
     }
 };
 
+struct PrimitiveArrayConversionNames {
+    template <typename Conversion> static std::string GetName(int) { return Conversion::name; }
+};
+
+using PrimitiveArrayConversions = ::testing::Types<EmbeddingToJfloatArray, TokensToJintArray>;
+
 } // namespace
 
-TEST_F(FloatArrayFixture, EmbeddingToJfloatArray_ReturnsSentinel) {
-    std::vector<float> v = {1.0f, 2.0f, 3.0f};
-    auto *result = embedding_to_jfloat_array_impl(env, v, dummy_class);
-    EXPECT_EQ(result, reinterpret_cast<jfloatArray>(0xF1));
+TYPED_TEST_SUITE(PrimitiveArrayConversion, PrimitiveArrayConversions, PrimitiveArrayConversionNames);
+
+TYPED_TEST(PrimitiveArrayConversion, ReturnsSentinel) {
+    auto *result = TypeParam::convert(this->env, TypeParam::three(), this->dummy_class);
+    EXPECT_EQ(result, TypeParam::sentinel());
 }
 
-TEST_F(FloatArrayFixture, EmbeddingToJfloatArray_AllocatesCorrectSize) {
-    std::vector<float> v = {0.1f, 0.2f};
-    (void)embedding_to_jfloat_array_impl(env, v, dummy_class);
-    EXPECT_EQ(g_float_alloc_size, 2);
+TYPED_TEST(PrimitiveArrayConversion, AllocatesCorrectSize) {
+    (void)TypeParam::convert(this->env, TypeParam::two(), this->dummy_class);
+    EXPECT_EQ(TypeParam::alloc_size, 2);
 }
 
-TEST_F(FloatArrayFixture, EmbeddingToJfloatArray_CopiesAllElements) {
-    std::vector<float> v(5, 0.5f);
-    (void)embedding_to_jfloat_array_impl(env, v, dummy_class);
-    EXPECT_EQ(g_float_copied_size, 5);
+TYPED_TEST(PrimitiveArrayConversion, CopiesAllElements) {
+    const auto v = TypeParam::many();
+    (void)TypeParam::convert(this->env, v, this->dummy_class);
+    EXPECT_EQ(TypeParam::copied_size, static_cast<jsize>(v.size()));
 }
 
-TEST_F(FloatArrayFixture, EmbeddingToJfloatArray_EmptyVector_AllocatesZeroLen) {
-    std::vector<float> v;
-    (void)embedding_to_jfloat_array_impl(env, v, dummy_class);
-    EXPECT_EQ(g_float_alloc_size, 0);
+TYPED_TEST(PrimitiveArrayConversion, EmptyVector_AllocatesZeroLen) {
+    (void)TypeParam::convert(this->env, {}, this->dummy_class);
+    EXPECT_EQ(TypeParam::alloc_size, 0);
     EXPECT_FALSE(g_throw_called);
 }
 
-TEST_F(FloatArrayFixture, EmbeddingToJfloatArray_AllocFails_ThrowsOomAndReturnsNull) {
-    table.NewFloatArray = [](JNIEnv *, jsize) -> jfloatArray { return nullptr; };
-    std::vector<float> v = {1.0f};
-    auto *result = embedding_to_jfloat_array_impl(env, v, dummy_class);
+TYPED_TEST(PrimitiveArrayConversion, AllocFails_ThrowsOomAndReturnsNull) {
+    TypeParam::install(this->table, true);
+    auto *result = TypeParam::convert(this->env, TypeParam::one(), this->dummy_class);
     EXPECT_EQ(result, nullptr);
     EXPECT_TRUE(g_throw_called);
-    EXPECT_EQ(g_throw_message, "could not allocate embedding");
+    EXPECT_EQ(g_throw_message, TypeParam::oom_message);
 }
 
 // A JVM that cannot allocate the array returns null with its OutOfMemoryError pending: a ThrowNew over it is a
 // JNI call with an exception pending, which the spec forbids (TODO J6). The pending error is left in place.
-TEST_F(FloatArrayFixture, EmbeddingToJfloatArray_AllocFailsWithTheJvmsErrorPending_LeavesItInPlace) {
-    table.NewFloatArray = [](JNIEnv *, jsize) -> jfloatArray { return nullptr; };
-    table.ExceptionCheck = [](JNIEnv *) -> jboolean { return JNI_TRUE; };
-    std::vector<float> v = {1.0f};
-    auto *result = embedding_to_jfloat_array_impl(env, v, dummy_class);
+TYPED_TEST(PrimitiveArrayConversion, AllocFailsWithTheJvmsErrorPending_LeavesItInPlace) {
+    TypeParam::install(this->table, true);
+    this->table.ExceptionCheck = [](JNIEnv *) -> jboolean { return JNI_TRUE; };
+    auto *result = TypeParam::convert(this->env, TypeParam::one(), this->dummy_class);
     EXPECT_EQ(result, nullptr);
     EXPECT_FALSE(g_throw_called) << "ThrowNew over the pending OutOfMemoryError";
-}
-
-// ============================================================
-// tokens_to_jint_array_impl
-// ============================================================
-
-namespace {
-
-static bool g_int_new_called = false;
-static jsize g_int_alloc_size = -1;
-static jsize g_int_copied_size = -1;
-
-static jintArray JNICALL stub_NewIntArray(JNIEnv *, jsize n) {
-    g_int_new_called = true;
-    g_int_alloc_size = n;
-    return reinterpret_cast<jintArray>(0xF2);
-}
-static void JNICALL stub_SetIntArrayRegion(JNIEnv *, jintArray, jsize, jsize n, const jint *) { g_int_copied_size = n; }
-
-struct IntArrayFixture : MockJniFixture {
-    void SetUp() override {
-        MockJniFixture::SetUp();
-        g_int_new_called = false;
-        g_int_alloc_size = -1;
-        g_int_copied_size = -1;
-        table.NewIntArray = stub_NewIntArray;
-        table.SetIntArrayRegion = stub_SetIntArrayRegion;
-        table.ExceptionCheck = [](JNIEnv *) -> jboolean { return JNI_FALSE; };
-    }
-};
-
-} // namespace
-
-TEST_F(IntArrayFixture, TokensToJintArray_ReturnsSentinel) {
-    std::vector<int32_t> v = {1, 2, 3};
-    auto *result = tokens_to_jint_array_impl(env, v, dummy_class);
-    EXPECT_EQ(result, reinterpret_cast<jintArray>(0xF2));
-}
-
-TEST_F(IntArrayFixture, TokensToJintArray_AllocatesCorrectSize) {
-    std::vector<int32_t> v = {10, 20};
-    (void)tokens_to_jint_array_impl(env, v, dummy_class);
-    EXPECT_EQ(g_int_alloc_size, 2);
-}
-
-TEST_F(IntArrayFixture, TokensToJintArray_CopiesAllElements) {
-    std::vector<int32_t> v(7, 42);
-    (void)tokens_to_jint_array_impl(env, v, dummy_class);
-    EXPECT_EQ(g_int_copied_size, 7);
-}
-
-TEST_F(IntArrayFixture, TokensToJintArray_EmptyVector_AllocatesZeroLen) {
-    std::vector<int32_t> v;
-    (void)tokens_to_jint_array_impl(env, v, dummy_class);
-    EXPECT_EQ(g_int_alloc_size, 0);
-    EXPECT_FALSE(g_throw_called);
-}
-
-TEST_F(IntArrayFixture, TokensToJintArray_AllocFails_ThrowsOomAndReturnsNull) {
-    table.NewIntArray = [](JNIEnv *, jsize) -> jintArray { return nullptr; };
-    std::vector<int32_t> v = {1};
-    auto *result = tokens_to_jint_array_impl(env, v, dummy_class);
-    EXPECT_EQ(result, nullptr);
-    EXPECT_TRUE(g_throw_called);
-    EXPECT_EQ(g_throw_message, "could not allocate token memory");
 }
 
 // ============================================================

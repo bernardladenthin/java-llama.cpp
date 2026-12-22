@@ -114,6 +114,42 @@ void set_scale(jllama_model *model, float scale) { set_scales(model, json::array
 // prompt_n, the prompt tokens it evaluated.
 int timing(const json &response, const char *key) { return response.at("timings").at(key).get<int>(); }
 
+// The request took its prompt from the cache: it evaluated at most the last prompt token and the one the slot
+// always re-evaluates. `context` precedes the response in the failure message.
+void expect_from_the_cache(const json &response, const std::string &context = "") {
+    EXPECT_LE(timing(response, "prompt_n"), 2) << context << response.dump();
+}
+
+// The request took nothing from the cache. `context` precedes the response in the failure message.
+void expect_not_from_the_cache(const json &response, const std::string &context = "") {
+    EXPECT_EQ(timing(response, "cache_n"), 0) << context << response.dump();
+}
+
+// A model of write_tiny_llama_gguf() with one slot, the slot directory and the options of `extra`.
+jllama_model *load_with(const std::string &model, const std::string &dir, const std::vector<std::string> &extra) {
+    std::vector<std::string> args = {"jllama", "-m",          model,  "-c",          "256",
+                                     "-np",    "1",           "-ngl", "0",           "-t",
+                                     "2",      "--cache-ram", "0",    "--no-warmup", "--slot-save-path",
+                                     dir};
+    args.insert(args.end(), extra.begin(), extra.end());
+    jllama_model *loaded = nullptr;
+    EXPECT_EQ(load_args(args, &loaded), JLLAMA_STATUS_OK) << jllama_last_error();
+    return loaded;
+}
+
+// The slot operation `op` on slot 0 with the file `name`; its answer goes to `response` when one is given.
+jllama_status slot_file(jllama_model *model, jllama_slot_op op, const char *name, Owned *response = nullptr) {
+    Owned ignored;
+    Owned &out = response != nullptr ? *response : ignored;
+    return jllama_slot_action(model, op, 0, name, &out.s);
+}
+
+// The size of the LoRA section a slot file ends with for the one adapter `adapter`: magic, version, count, then
+// the adapter's path (with its length) and scale.
+size_t lora_section_size(const std::string &adapter) {
+    return 3 * sizeof(uint32_t) + sizeof(uint64_t) + adapter.size() + sizeof(float);
+}
+
 class LoraCache : public SharedModel<LoraCache> {
   protected:
     static void SetUpTestSuite() {
@@ -160,7 +196,7 @@ TEST_F(LoraCache, TheAdapterChangesTheAnswerAndTheSlotReusesItsCache) {
     const std::string with_adapter = fresh_answer();
     const json again = complete_prompt(model_);
     EXPECT_GT(timing(again, "cache_n"), 0) << again.dump();
-    EXPECT_LT(again.at("timings").at("prompt_n").get<int>(), again.at("tokens_evaluated").get<int>()) << again.dump();
+    EXPECT_LT(timing(again, "prompt_n"), again.at("tokens_evaluated").get<int>()) << again.dump();
     const json once_more = complete_prompt(model_);
     EXPECT_GT(timing(once_more, "cache_n"), 0) << once_more.dump();
     EXPECT_LT(timing(once_more, "prompt_n"), once_more.at("tokens_evaluated").get<int>()) << once_more.dump();
@@ -197,7 +233,7 @@ TEST_F(LoraCache, ASetLoraChangeIsNotAnsweredFromTheOldCache) {
     set_scale(model_, 0.0f);
     const json after_change = complete_prompt(model_);
 
-    EXPECT_EQ(timing(after_change, "cache_n"), 0) << after_change.dump();
+    expect_not_from_the_cache(after_change);
     EXPECT_EQ(after_change.at("content").get<std::string>(), fresh_answer());
 }
 
@@ -207,7 +243,7 @@ TEST_F(LoraCache, ASetLoraChangeBackIsNotAnsweredFromTheOldCache) {
     set_scale(model_, 1.0f);
     const json after_change = complete_prompt(model_);
 
-    EXPECT_EQ(timing(after_change, "cache_n"), 0) << after_change.dump();
+    expect_not_from_the_cache(after_change);
     EXPECT_EQ(after_change.at("content").get<std::string>(), fresh_answer());
 }
 
@@ -217,7 +253,7 @@ TEST_F(LoraCache, TheServerAdaptersAfterARequestWithItsOwnAreNotAnsweredFromItsC
     complete_prompt(model_, 0, {{"lora", json::array({{{"id", 0}, {"scale", 0.0}}})}});
     const json after_change = complete_prompt(model_);
 
-    EXPECT_EQ(timing(after_change, "cache_n"), 0) << after_change.dump();
+    expect_not_from_the_cache(after_change);
     EXPECT_EQ(after_change.at("content").get<std::string>(), fresh_answer());
 }
 
@@ -268,10 +304,10 @@ TEST_F(LoraCacheFreshSlot, ARequestWithoutASlotGoesToTheSlotOfItsLoraConfig) {
     complete(1, scale_zero); // slot 1: the request's scale 0
     const json at_zero = complete(-1, scale_zero);
     EXPECT_EQ(at_zero.at("id_slot").get<int>(), 1) << "a request at scale 0 went to the slot of scale 1";
-    EXPECT_GT(at_zero.at("timings").at("cache_n").get<int>(), 0) << at_zero.dump();
+    EXPECT_GT(timing(at_zero, "cache_n"), 0) << at_zero.dump();
     const json at_one = complete(-1, json());
     EXPECT_EQ(at_one.at("id_slot").get<int>(), 0) << "a request at scale 1 went to the slot of scale 0";
-    EXPECT_GT(at_one.at("timings").at("cache_n").get<int>(), 0) << at_one.dump();
+    EXPECT_GT(timing(at_one, "cache_n"), 0) << at_one.dump();
 }
 
 TEST_F(LoraCacheFreshSlot, AStateRestoredIntoANeverUsedSlotIsKept) {
@@ -289,9 +325,9 @@ TEST_F(LoraCacheFreshSlot, AStateRestoredIntoANeverUsedSlotIsKept) {
     // Computed under the same adapters as the restored state, so all of the prompt but the token
     // the slot always re-evaluates comes from it; a slot that took this for an adapter change
     // cleared it and processed the whole prompt again.
-    const int prompt_n = restored.at("timings").at("prompt_n").get<int>();
+    const int prompt_n = timing(restored, "prompt_n");
     const int evaluated = restored.at("tokens_evaluated").get<int>();
-    EXPECT_LE(prompt_n, 2) << "of " << evaluated << " prompt tokens: " << restored.dump();
+    expect_from_the_cache(restored, "of " + std::to_string(evaluated) + " prompt tokens: ");
 
     // The kept state answers like the slot it was saved from, asked again over its own cache. Not
     // like slot 0's first answer: that one evaluated the prompt in one batch, while both requests here
@@ -300,13 +336,11 @@ TEST_F(LoraCacheFreshSlot, AStateRestoredIntoANeverUsedSlotIsKept) {
     // Slot 0 still holds the saved state, and each slot has a KV stream of its own (-np 2 without a
     // unified cache), so the two compute the same thing.
     const json saved_slot = complete_prompt(model_, 0);
-    EXPECT_LE(saved_slot.at("timings").at("prompt_n").get<int>(), 2)
-        << "of " << saved_slot.at("tokens_evaluated").get<int>() << " prompt tokens: " << saved_slot.dump();
-    EXPECT_EQ(saved_slot.at("timings").at("cache_n").get<int>(), restored.at("timings").at("cache_n").get<int>())
-        << saved_slot.dump() << "\n"
-        << restored.dump();
-    EXPECT_EQ(saved_slot.at("timings").at("prompt_n").get<int>(), prompt_n) << saved_slot.dump() << "\n"
-                                                                            << restored.dump();
+    expect_from_the_cache(saved_slot,
+                          "of " + std::to_string(saved_slot.at("tokens_evaluated").get<int>()) + " prompt tokens: ");
+    EXPECT_EQ(timing(saved_slot, "cache_n"), timing(restored, "cache_n")) << saved_slot.dump() << "\n"
+                                                                          << restored.dump();
+    EXPECT_EQ(timing(saved_slot, "prompt_n"), prompt_n) << saved_slot.dump() << "\n" << restored.dump();
     EXPECT_EQ(restored.at("content").get<std::string>(), saved_slot.at("content").get<std::string>());
 }
 
@@ -318,8 +352,7 @@ TEST_F(LoraCacheFreshSlot, AStateIsKeptOnlyUnderTheScalesItWasSavedWith) {
     ASSERT_NE(model_, nullptr);
     complete_prompt(model_, 0); // computed with the adapter at scale 1, the --lora default
     Owned saved;
-    ASSERT_EQ(jllama_slot_action(model_, JLLAMA_SLOT_SAVE, 0, "scaled.bin", &saved.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(slot_file(model_, JLLAMA_SLOT_SAVE, "scaled.bin", &saved), JLLAMA_STATUS_OK) << jllama_last_error();
     const auto scaled = std::filesystem::path(save_dir_) / "scaled.bin";
     // the bytes the save reports are the whole file, the section included
     EXPECT_EQ(json::parse(saved.str()).at("n_written").get<uintmax_t>(), std::filesystem::file_size(scaled))
@@ -332,7 +365,7 @@ TEST_F(LoraCacheFreshSlot, AStateIsKeptOnlyUnderTheScalesItWasSavedWith) {
     complete_other(model_, 1);
     slot_action(JLLAMA_SLOT_RESTORE, 1, "scaled.bin");
     const json other_scale = complete_prompt(model_, 1);
-    EXPECT_EQ(other_scale.at("timings").at("cache_n").get<int>(), 0) << other_scale.dump();
+    expect_not_from_the_cache(other_scale);
     set_scale(model_, 1.0f);
 
     std::error_code ec;
@@ -346,14 +379,14 @@ TEST_F(LoraCacheFreshSlot, AStateIsKeptOnlyUnderTheScalesItWasSavedWith) {
     EXPECT_EQ(json::parse(restored.str()).at("n_read").get<uintmax_t>(), std::filesystem::file_size(scaled))
         << restored.str();
     const json copied = complete_prompt(model_, 1);
-    EXPECT_LE(copied.at("timings").at("prompt_n").get<int>(), 2) << copied.dump();
+    expect_from_the_cache(copied);
 
     // and the file it saved under these adapters is kept: slot 1 holds another prompt, so only the
     // restored state can supply this one
     complete_other(model_, 1);
     slot_action(JLLAMA_SLOT_RESTORE, 1, "scaled.bin");
     const json same_scale = complete_prompt(model_, 1);
-    EXPECT_LE(same_scale.at("timings").at("prompt_n").get<int>(), 2) << same_scale.dump();
+    expect_from_the_cache(same_scale);
 }
 
 TEST_F(LoraCacheFreshSlot, ASectionThatCannotBeReadRefusesTheRestore) {
@@ -373,28 +406,15 @@ TEST_F(LoraCacheFreshSlot, ASectionThatCannotBeReadRefusesTheRestore) {
     EXPECT_EQ(jllama_slot_action(model_, JLLAMA_SLOT_RESTORE, 1, "cut.bin", &refused.s), JLLAMA_STATUS_INVALID_REQUEST);
     EXPECT_NE(std::string(jllama_last_error()).find("truncated LoRA config"), std::string::npos) << jllama_last_error();
     const json after = complete_prompt(model_, 1);
-    EXPECT_EQ(after.at("timings").at("cache_n").get<int>(), 0) << "the refused state stayed: " << after.dump();
+    expect_not_from_the_cache(after, "the refused state stayed: ");
 }
 
 namespace {
 
 // A model of write_tiny_llama_gguf() with the slot directory and, when adapter is not empty, the adapter.
 jllama_model *load_with_slots(const std::string &model, const std::string &adapter, const std::string &dir) {
-    std::vector<std::string> args = {"jllama", "-m",          model,  "-c",          "256",
-                                     "-np",    "1",           "-ngl", "0",           "-t",
-                                     "2",      "--cache-ram", "0",    "--no-warmup", "--slot-save-path",
-                                     dir};
-    if (!adapter.empty()) {
-        args.insert(args.end(), {"--lora", adapter});
-    }
-    jllama_model *loaded = nullptr;
-    EXPECT_EQ(load_args(args, &loaded), JLLAMA_STATUS_OK) << jllama_last_error();
-    return loaded;
-}
-
-jllama_status slot_file(jllama_model *model, jllama_slot_op op, const char *name) {
-    Owned response;
-    return jllama_slot_action(model, op, 0, name, &response.s);
+    return load_with(model, dir,
+                     adapter.empty() ? std::vector<std::string>{} : std::vector<std::string>{"--lora", adapter});
 }
 
 // The section's magic is a uint32_t the server writes in the host's byte order ("SLRA" on a
@@ -430,7 +450,7 @@ TEST(LoraCacheFiles, ARefusalNamesTheAdapterByAShortPrintableFileName) {
     jllama_model_free(first);
 
     const std::string bytes = file_contents(std::filesystem::path(dir) / "scaled.bin");
-    const size_t lora_size = 3 * sizeof(uint32_t) + sizeof(uint64_t) + adapter_path.size() + sizeof(float);
+    const size_t lora_size = lora_section_size(adapter_path);
     ASSERT_GT(bytes.size(), lora_size);
     ASSERT_EQ(bytes.compare(bytes.size() - lora_size, 4, native_magic(0x41524c53)), 0);
     // the section again, naming one adapter by a path no server has: a directory, then a name with an escape
@@ -502,10 +522,10 @@ TEST(LoraCacheFiles, AFileCarriesItsConfigIntoTheNextProcess) {
         EXPECT_NE(error.find(std::filesystem::path(adapter_path).filename().string()), std::string::npos) << error;
         EXPECT_NE(error.find("which this server has not loaded"), std::string::npos) << error;
         const json refused = complete_prompt(plain);
-        EXPECT_EQ(refused.at("timings").at("cache_n").get<int>(), 0) << refused.dump();
+        expect_not_from_the_cache(refused);
         EXPECT_EQ(slot_file(plain, JLLAMA_SLOT_RESTORE, "zero.bin"), JLLAMA_STATUS_OK) << jllama_last_error();
         const json zero = complete_prompt(plain);
-        EXPECT_LE(zero.at("timings").at("prompt_n").get<int>(), 2) << zero.dump();
+        expect_from_the_cache(zero);
         EXPECT_EQ(slot_file(plain, JLLAMA_SLOT_SAVE, "plain.bin"), JLLAMA_STATUS_OK) << jllama_last_error();
         jllama_model_free(plain);
     }
@@ -515,11 +535,11 @@ TEST(LoraCacheFiles, AFileCarriesItsConfigIntoTheNextProcess) {
         ASSERT_NE(again, nullptr);
         EXPECT_EQ(slot_file(again, JLLAMA_SLOT_RESTORE, "scaled.bin"), JLLAMA_STATUS_OK) << jllama_last_error();
         const json kept = complete_prompt(again);
-        EXPECT_LE(kept.at("timings").at("prompt_n").get<int>(), 2) << kept.dump();
+        expect_from_the_cache(kept);
         // a file without a section counts as computed under none, which the task at scale 1 clears
         EXPECT_EQ(slot_file(again, JLLAMA_SLOT_RESTORE, "plain.bin"), JLLAMA_STATUS_OK) << jllama_last_error();
         const json none = complete_prompt(again);
-        EXPECT_EQ(none.at("timings").at("cache_n").get<int>(), 0) << none.dump();
+        expect_not_from_the_cache(none);
         jllama_model_free(again);
     }
     std::error_code ignored;
@@ -562,7 +582,7 @@ TEST(LoraCacheFiles, AnAdapterUnderAnotherSpellingOfItsPathIsTheSameAdapter) {
         EXPECT_EQ(slot_file(again, JLLAMA_SLOT_RESTORE, "spelled.bin"), JLLAMA_STATUS_OK)
             << spelling << ": " << jllama_last_error();
         const json kept = complete_prompt(again);
-        EXPECT_LE(kept.at("timings").at("prompt_n").get<int>(), 2) << spelling << ": " << kept.dump();
+        expect_from_the_cache(kept, spelling + ": ");
         jllama_model_free(again);
     }
     std::error_code ignored;
@@ -593,30 +613,12 @@ TEST(LoraCacheFiles, AFileWithoutASectionIsKeptByAServerWhoseAdaptersAreAtScaleZ
     EXPECT_FALSE(holds_section(std::filesystem::path(dir) / "plain.bin"));
     {
         const std::string scaled = adapter_path + ":0";
-        const std::vector<std::string> args = {"jllama",
-                                               "-m",
-                                               model_path,
-                                               "-c",
-                                               "256",
-                                               "-np",
-                                               "1",
-                                               "-ngl",
-                                               "0",
-                                               "-t",
-                                               "2",
-                                               "--cache-ram",
-                                               "0",
-                                               "--no-warmup",
-                                               "--slot-save-path",
-                                               dir,
-                                               "--lora-scaled",
-                                               scaled};
-        jllama_model *zero = nullptr;
-        ASSERT_EQ(load_args(args, &zero), JLLAMA_STATUS_OK) << jllama_last_error();
+        jllama_model *zero = load_with(model_path, dir, {"--lora-scaled", scaled});
+        ASSERT_NE(zero, nullptr);
         EXPECT_EQ(slot_file(zero, JLLAMA_SLOT_RESTORE, "plain.bin"), JLLAMA_STATUS_OK) << jllama_last_error();
         const json kept = complete_prompt(zero);
-        EXPECT_GT(kept.at("timings").at("cache_n").get<int>(), 0) << kept.dump();
-        EXPECT_LE(kept.at("timings").at("prompt_n").get<int>(), 2) << kept.dump();
+        EXPECT_GT(timing(kept, "cache_n"), 0) << kept.dump();
+        expect_from_the_cache(kept);
         jllama_model_free(zero);
     }
     std::error_code ignored;
@@ -638,32 +640,11 @@ TEST(LoraCacheFiles, ASectionLostBehindADamagedDraftStateRefusesTheRestore) {
     ASSERT_FALSE(adapter_path.empty());
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     const auto load = [&](bool with_adapter) {
-        std::vector<std::string> args = {"jllama",
-                                         "-m",
-                                         model_path,
-                                         "-c",
-                                         "256",
-                                         "-np",
-                                         "1",
-                                         "-ngl",
-                                         "0",
-                                         "-t",
-                                         "2",
-                                         "--cache-ram",
-                                         "0",
-                                         "--no-warmup",
-                                         "--slot-save-path",
-                                         dir,
-                                         "--spec-draft-model",
-                                         model_path,
-                                         "--spec-draft-ngl",
-                                         "0"};
+        std::vector<std::string> extra = {"--spec-draft-model", model_path, "--spec-draft-ngl", "0"};
         if (with_adapter) {
-            args.insert(args.end(), {"--lora", adapter_path});
+            extra.insert(extra.end(), {"--lora", adapter_path});
         }
-        jllama_model *loaded = nullptr;
-        EXPECT_EQ(load_args(args, &loaded), JLLAMA_STATUS_OK) << jllama_last_error();
-        return loaded;
+        return load_with(model_path, dir, extra);
     };
     jllama_model *model = load(true);
     ASSERT_NE(model, nullptr);
@@ -671,8 +652,7 @@ TEST(LoraCacheFiles, ASectionLostBehindADamagedDraftStateRefusesTheRestore) {
     ASSERT_EQ(slot_file(model, JLLAMA_SLOT_SAVE, "whole.bin"), JLLAMA_STATUS_OK) << jllama_last_error();
     const auto whole = std::filesystem::path(dir) / "whole.bin";
     ASSERT_TRUE(holds_section(whole));
-    // the LoRA section: magic, version, count, then the adapter's path (with its length) and scale
-    const uintmax_t section = 3 * sizeof(uint32_t) + sizeof(uint64_t) + adapter_path.size() + sizeof(float);
+    const uintmax_t section = lora_section_size(adapter_path);
     std::error_code ec;
     std::filesystem::copy_file(whole, std::filesystem::path(dir) / "cut.bin",
                                std::filesystem::copy_options::overwrite_existing, ec);
@@ -691,14 +671,14 @@ TEST(LoraCacheFiles, ASectionLostBehindADamagedDraftStateRefusesTheRestore) {
         EXPECT_NE(std::string(jllama_last_error()).find("LoRA config is unknown"), std::string::npos)
             << jllama_last_error();
         const json after = complete_prompt(model);
-        EXPECT_EQ(after.at("timings").at("cache_n").get<int>(), 0) << "the refused state stayed: " << after.dump();
+        expect_not_from_the_cache(after, "the refused state stayed: ");
     }
     jllama_model_free(model);
     model = load(true);
     ASSERT_NE(model, nullptr);
     EXPECT_EQ(slot_file(model, JLLAMA_SLOT_RESTORE, "whole.bin"), JLLAMA_STATUS_OK) << jllama_last_error();
     const json kept = complete_prompt(model);
-    EXPECT_LE(kept.at("timings").at("prompt_n").get<int>(), 2) << kept.dump();
+    expect_from_the_cache(kept);
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(model_path, ignored);
@@ -803,44 +783,21 @@ TEST(LoraCacheFiles, ASlotFileWithCheckpointsADraftStateAndAConfigRoundTripsAndR
         return lines.count(needle);
     };
 
-    const std::vector<std::string> args = {"jllama",
-                                           "-m",
-                                           model_path,
-                                           "-c",
-                                           "256",
-                                           "-np",
-                                           "1",
-                                           "-ngl",
-                                           "0",
-                                           "-t",
-                                           "2",
-                                           "--cache-ram",
-                                           "0",
-                                           "--no-warmup",
-                                           "--slot-save-path",
-                                           dir_arg,
-                                           "--lora",
-                                           adapter_path,
-                                           "--spec-draft-model",
-                                           draft_path,
-                                           "--spec-draft-ngl",
-                                           "0",
-                                           "--spec-type",
-                                           "draft-simple"};
-    jllama_model *model = nullptr;
-    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
+    jllama_model *model = load_with(model_path, dir_arg,
+                                    {"--lora", adapter_path, "--spec-draft-model", draft_path, "--spec-draft-ngl", "0",
+                                     "--spec-type", "draft-simple"});
+    ASSERT_NE(model, nullptr);
 
     // the prompt is longer than the window, so the server keeps checkpoints; the second request takes
     // its prompt from the cache, and is what the restored file has to answer
     complete_prompt(model);
     const json cached = complete_prompt(model);
-    ASSERT_GT(cached.at("timings").at("cache_n").get<int>(), 0) << cached.dump();
+    ASSERT_GT(timing(cached, "cache_n"), 0) << cached.dump();
 
     const std::string name = "all-\xC3\xA4-\xE6\x97\xA5.bin";
     const std::filesystem::path file = dir / std::filesystem::u8path(name);
     Owned saved;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, name.c_str(), &saved.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(slot_file(model, JLLAMA_SLOT_SAVE, name.c_str(), &saved), JLLAMA_STATUS_OK) << jllama_last_error();
     const json saved_json = json::parse(saved.str());
     size_t entries = 0;
     for (const auto &entry : std::filesystem::directory_iterator(dir)) {
@@ -850,14 +807,14 @@ TEST(LoraCacheFiles, ASlotFileWithCheckpointsADraftStateAndAConfigRoundTripsAndR
     ASSERT_EQ(entries, 1u) << "the state and its three sections must be one file";
     const std::string whole = file_contents(file);
     ASSERT_EQ(whole.size(), saved_json.at("n_written").get<size_t>()) << saved.str();
-    const size_t lora_size = 3 * sizeof(uint32_t) + sizeof(uint64_t) + adapter_path.size() + sizeof(float);
+    const size_t lora_size = lora_section_size(adapter_path);
     const SlotSections sections = find_slot_sections(whole, lora_size);
     ASSERT_NE(sections.ckpt, std::string::npos) << "the file does not carry the three sections in order";
     EXPECT_EQ(count("context checkpoint(s) ("), 1) << "the save appended no checkpoints";
     EXPECT_EQ(count("appended the draft state"), 1) << "the save appended no draft state";
 
     const auto restore = [&](const std::string &file_name, Owned &response) {
-        return jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, file_name.c_str(), &response.s);
+        return slot_file(model, JLLAMA_SLOT_RESTORE, file_name.c_str(), &response);
     };
     {
         Owned restored;
@@ -869,8 +826,8 @@ TEST(LoraCacheFiles, ASlotFileWithCheckpointsADraftStateAndAConfigRoundTripsAndR
         // the file kept, one token further back -- either way the prompt comes from the file, and the
         // answer is the cached one.
         const json again = complete_prompt(model);
-        EXPECT_GT(again.at("timings").at("cache_n").get<int>(), 0) << again.dump();
-        EXPECT_LE(again.at("timings").at("prompt_n").get<int>(), 2) << again.dump();
+        EXPECT_GT(timing(again, "cache_n"), 0) << again.dump();
+        expect_from_the_cache(again);
         EXPECT_EQ(again.at("content"), cached.at("content"));
     }
 
@@ -910,7 +867,7 @@ TEST(LoraCacheFiles, ASlotFileWithCheckpointsADraftStateAndAConfigRoundTripsAndR
         EXPECT_EQ(restore(copy, refused), JLLAMA_STATUS_INVALID_REQUEST) << refused.str();
         EXPECT_NE(std::string(jllama_last_error()).find(damages[i].error), std::string::npos) << jllama_last_error();
         const json after = complete_prompt(model);
-        EXPECT_EQ(after.at("timings").at("cache_n").get<int>(), 0) << "the refused state stayed: " << after.dump();
+        expect_not_from_the_cache(after, "the refused state stayed: ");
     }
     {
         // and the whole file still restores
@@ -943,18 +900,8 @@ TEST(LoraCacheSleep, AStateRestoredAfterTheModelSleptIsKept) {
     ASSERT_TRUE(std::filesystem::create_directories(save_dir));
     LogCapture lines;
     ASSERT_TRUE(lines.started());
-    const std::vector<std::string> args = {"jllama",     "-m",
-                                           model_path,   "--lora",
-                                           adapter_path, "-c",
-                                           "256",        "-np",
-                                           "1",          "-ngl",
-                                           "0",          "-t",
-                                           "2",          "--cache-ram",
-                                           "0",          "--slot-save-path",
-                                           save_dir,     "--sleep-idle-seconds",
-                                           "1",          "--no-warmup"};
-    jllama_model *model = nullptr;
-    ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
+    jllama_model *model = load_with(model_path, save_dir, {"--lora", adapter_path, "--sleep-idle-seconds", "1"});
+    ASSERT_NE(model, nullptr);
     const json request = {
         {"prompt", PROMPT}, {"n_predict", 8}, {"temperature", 0}, {"top_k", 1}, {"cache_prompt", true}};
     {
@@ -962,22 +909,15 @@ TEST(LoraCacheSleep, AStateRestoredAfterTheModelSleptIsKept) {
         ASSERT_EQ(jllama_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
             << jllama_last_error();
     }
-    {
-        Owned saved;
-        ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "slept.bin", &saved.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-    }
+    ASSERT_EQ(slot_file(model, JLLAMA_SLOT_SAVE, "slept.bin"), JLLAMA_STATUS_OK) << jllama_last_error();
     wait_for_sleeps(lines, 1);
     ASSERT_TRUE(lines.count(SLEEPING_LINE) > 0) << "the model did not sleep";
-    {
-        Owned restored; // wakes the model: its adapters are loaded again
-        ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "slept.bin", &restored.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-    }
+    // wakes the model: its adapters are loaded again
+    ASSERT_EQ(slot_file(model, JLLAMA_SLOT_RESTORE, "slept.bin"), JLLAMA_STATUS_OK) << jllama_last_error();
     Owned response;
     ASSERT_EQ(jllama_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK) << jllama_last_error();
     const json after = json::parse(response.str());
-    EXPECT_LE(after.at("timings").at("prompt_n").get<int>(), 2) << after.dump();
+    expect_from_the_cache(after);
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(model_path, ignored);
@@ -1016,13 +956,13 @@ TEST_F(LoraCacheHostMemory, AStateIsLoadedOnlyUnderTheAdaptersItWasComputedWith)
     set_scale(model_, 0.0f);
     // the state goes to the host-memory cache when the next task takes the slot; it is not taken back
     const json without = complete_prompt(model_);
-    EXPECT_EQ(timing(without, "cache_n"), 0) << without.dump();
+    expect_not_from_the_cache(without);
 
     set_scale(model_, 1.0f);
     // the slot's state (scale 0) goes to the cache, the one of scale 1 comes back from it
     const json back = complete_prompt(model_);
     EXPECT_GT(timing(back, "cache_n"), 0) << back.dump();
-    EXPECT_LE(timing(back, "prompt_n"), 2) << back.dump();
+    expect_from_the_cache(back);
     // and it answers like a second request over the same cache (two requests over a cached prompt
     // compute the same thing, F272)
     const json again = complete_prompt(model_);
@@ -1031,18 +971,6 @@ TEST_F(LoraCacheHostMemory, AStateIsLoadedOnlyUnderTheAdaptersItWasComputedWith)
 }
 
 namespace {
-
-// A model of write_tiny_llama_gguf() with one slot, the slot directory and the options of `extra`.
-jllama_model *load_with(const std::string &model, const std::string &dir, const std::vector<std::string> &extra) {
-    std::vector<std::string> args = {"jllama", "-m",          model,  "-c",          "256",
-                                     "-np",    "1",           "-ngl", "0",           "-t",
-                                     "2",      "--cache-ram", "0",    "--no-warmup", "--slot-save-path",
-                                     dir};
-    args.insert(args.end(), extra.begin(), extra.end());
-    jllama_model *loaded = nullptr;
-    EXPECT_EQ(load_args(args, &loaded), JLLAMA_STATUS_OK) << jllama_last_error();
-    return loaded;
-}
 
 // The adapters the server lists, path -> scale.
 std::map<std::string, float> listed_adapters(jllama_model *model) {
@@ -1059,14 +987,12 @@ std::map<std::string, float> listed_adapters(jllama_model *model) {
 
 // The answer to PROMPT on an emptied slot, its whole prompt evaluated in one batch.
 std::string fresh_answer_of(jllama_model *model) {
-    Owned erased;
-    EXPECT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 0, nullptr, &erased.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    EXPECT_EQ(slot_file(model, JLLAMA_SLOT_ERASE, nullptr), JLLAMA_STATUS_OK) << jllama_last_error();
     const json answer = complete_prompt(model, 0, {{"cache_prompt", false}});
     if (answer.empty()) {
         return std::string();
     }
-    EXPECT_EQ(answer.at("timings").at("cache_n").get<int>(), 0) << answer.dump();
+    expect_not_from_the_cache(answer);
     return answer.at("content").get<std::string>();
 }
 
@@ -1102,16 +1028,12 @@ TEST(LoraCacheTwoAdapters, BothAdaptersApplyAndASlotFileMatchesThemByPathInEithe
         set_scales(pair, json::array({{{"id", 0}, {"scale", 1.0f}}, {{"id", 1}, {"scale", 0.5f}}}));
         scaled_answer = fresh_answer_of(pair);
         EXPECT_NE(scaled_answer, both) << "the scale 0.5 changed nothing";
-        Owned saved;
-        ASSERT_EQ(jllama_slot_action(pair, JLLAMA_SLOT_SAVE, 0, "pair.bin", &saved.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
+        ASSERT_EQ(slot_file(pair, JLLAMA_SLOT_SAVE, "pair.bin"), JLLAMA_STATUS_OK) << jllama_last_error();
         jllama_model_free(pair);
     }
     const auto restore_and_complete = [](jllama_model *model) {
         complete_other(model);
-        Owned restored;
-        EXPECT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "pair.bin", &restored.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
+        EXPECT_EQ(slot_file(model, JLLAMA_SLOT_RESTORE, "pair.bin"), JLLAMA_STATUS_OK) << jllama_last_error();
         return complete_prompt(model);
     };
     {
@@ -1120,11 +1042,11 @@ TEST(LoraCacheTwoAdapters, BothAdaptersApplyAndASlotFileMatchesThemByPathInEithe
         ASSERT_NE(reversed, nullptr);
         set_scales(reversed, json::array({{{"id", 0}, {"scale", 0.5f}}, {{"id", 1}, {"scale", 1.0f}}}));
         const json kept = restore_and_complete(reversed);
-        EXPECT_LE(kept.at("timings").at("prompt_n").get<int>(), 2) << kept.dump();
+        expect_from_the_cache(kept);
         // the same places at the file's scales are the scales swapped: b at 1, a at 0.5
         set_scales(reversed, json::array({{{"id", 0}, {"scale", 1.0f}}, {{"id", 1}, {"scale", 0.5f}}}));
         const json swapped = restore_and_complete(reversed);
-        EXPECT_EQ(swapped.at("timings").at("cache_n").get<int>(), 0) << swapped.dump();
+        expect_not_from_the_cache(swapped);
         jllama_model_free(reversed);
     }
     // Another spelling of the same two files: <dir>/./<file>. --lora-scaled splits FNAME:SCALE at the
@@ -1149,7 +1071,7 @@ TEST(LoraCacheTwoAdapters, BothAdaptersApplyAndASlotFileMatchesThemByPathInEithe
     // which are the same adapters at the same scales, so the state is kept (until 2026-12-08 the match was by
     // the string, and the restore refused them as adapters this server has not loaded)
     const json kept = restore_and_complete(scaled);
-    EXPECT_LE(kept.at("timings").at("prompt_n").get<int>(), 2) << kept.dump();
+    expect_from_the_cache(kept);
     jllama_model_free(scaled);
     std::filesystem::remove(model_path, ec);
     std::filesystem::remove(a, ec);

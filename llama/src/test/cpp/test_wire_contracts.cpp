@@ -33,6 +33,8 @@
 #include "jllama_java_request_fields.h"
 #include "jllama_java_training_fields.h"
 
+#include "wire_contract_support.hpp"
+
 #include <gtest/gtest.h>
 
 #include <memory>
@@ -66,7 +68,9 @@ std::set<std::string> schema_keys() {
     return keys;
 }
 
-bool is_oai_layer(int index) { return std::string(JLLAMA_JAVA_REQUEST_CONTRACTS[index]) == "OAI_LAYER"; }
+constexpr const char *OAI_LAYER = "OAI_LAYER";
+
+bool is_oai_layer(int index) { return std::string(JLLAMA_JAVA_REQUEST_CONTRACTS[index]) == OAI_LAYER; }
 
 } // namespace
 
@@ -94,21 +98,9 @@ TEST(JavaRequestFieldContract, SchemaFieldTableIsPopulated) {
 TEST(JavaRequestFieldContract, EverySchemaKeyIsAcceptedByTheRequestSchema) {
     const std::set<std::string> keys = schema_keys();
 
-    std::vector<std::string> rejected;
-    for (int i = 0; i < JLLAMA_JAVA_REQUEST_COUNT; ++i) {
-        if (is_oai_layer(i)) {
-            continue;
-        }
-        const std::string key = JLLAMA_JAVA_REQUEST_NAMES[i];
-        if (keys.count(key) == 0) {
-            rejected.push_back(key);
-        }
-    }
-
-    std::string message;
-    for (const auto &key : rejected) {
-        message += "\n  " + key;
-    }
+    const std::vector<std::string> rejected = jllama_test::names_outside(
+        JLLAMA_JAVA_REQUEST_NAMES, JLLAMA_JAVA_REQUEST_CONTRACTS, JLLAMA_JAVA_REQUEST_COUNT, OAI_LAYER, keys, false);
+    const std::string message = jllama_test::bullet_list(rejected);
     EXPECT_TRUE(rejected.empty())
         << "The Java layer writes " << rejected.size()
         << " request key(s) llama.cpp's schema does not read. The server discards an unknown key "
@@ -126,13 +118,11 @@ TEST(JavaRequestFieldContract, EverySchemaKeyIsAcceptedByTheRequestSchema) {
 TEST(JavaRequestFieldContract, OaiLayerKeysAreStillOutsideTheSchema) {
     const std::set<std::string> keys = schema_keys();
 
-    int oai_count = 0;
-    for (int i = 0; i < JLLAMA_JAVA_REQUEST_COUNT; ++i) {
-        if (!is_oai_layer(i)) {
-            continue;
-        }
-        ++oai_count;
-        const std::string key = JLLAMA_JAVA_REQUEST_NAMES[i];
+    // every OAI_LAYER key: none is held by an empty oracle
+    const std::vector<std::string> oai = jllama_test::names_outside(
+        JLLAMA_JAVA_REQUEST_NAMES, JLLAMA_JAVA_REQUEST_CONTRACTS, JLLAMA_JAVA_REQUEST_COUNT, OAI_LAYER, {}, true);
+    const int oai_count = static_cast<int>(oai.size());
+    for (const std::string &key : oai) {
         EXPECT_EQ(keys.count(key), 0u)
             << key
             << " is declared OAI_LAYER but the request schema now reads it -- drop the override so "
@@ -190,18 +180,8 @@ TEST(JavaTrainingFieldContract, JavaAndEngineAgreeOnEveryKey) {
     const std::set<std::string> engine_keys(engine_list.begin(), engine_list.end());
     ASSERT_EQ(engine_keys.size(), engine_list.size()) << "jllama_train::config_keys() lists a key twice";
 
-    std::string only_java;
-    for (const auto &key : java_keys) {
-        if (engine_keys.count(key) == 0) {
-            only_java += "\n  " + key;
-        }
-    }
-    std::string only_engine;
-    for (const auto &key : engine_keys) {
-        if (java_keys.count(key) == 0) {
-            only_engine += "\n  " + key;
-        }
-    }
+    const std::string only_java = jllama_test::bullet_list(jllama_test::names_outside(java_keys, engine_keys));
+    const std::string only_engine = jllama_test::bullet_list(jllama_test::names_outside(engine_keys, java_keys));
 
     EXPECT_TRUE(only_java.empty()) << "TrainingParameters writes key(s) train_engine.cpp never "
                                       "reads; they fall back to the engine default silently:"
