@@ -457,7 +457,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   answer comparisons, the suites over one shared model, speech pairs and WAV readers, server health waits and stop
   harnesses, meta, tokenize, stream and metrics helpers), `llama_direct_support.hpp` (CPU loads, batch decodes and
   reference math of the tests that call llama.h directly), `upstream_templates.hpp`, and one temporary-path helper,
-  LoRA writer and set of small GGUF builders; 3,369 lines fewer, with every test asserting what it asserted.
+  LoRA writer and set of small GGUF builders; 3,369 lines fewer, with every test asserting what it asserted. A
+  second pass wrote once what differed only in its values: the per-architecture "answers and restores its slot"
+  scenarios, the load-a-file-and-compute-one-thing helpers, the drafting, load-refusal, router, RPC and
+  refusal-with-its-reason checks, the request builders, tables (`TEST_P`) for the UTF-8, error-type, task-type
+  and stop-string cases of the small suites, and the generator's shared blocks (every file byte-identical);
+  2,081 lines fewer again.
 - **`OSInfo.isAndroid()` starts `uname -o` once** (TODO Ld13): whether this is Termux cannot change while the
   JVM runs, and every call -- the loader, every `NativeServer`, the natives folder lookup -- spawned the
   process again; the answer is kept per process runner -- also the answer of a `uname` that could not be started
