@@ -1782,7 +1782,7 @@ class quark_writer : public decoder_writer {
         // required; a test that names it in extra_f32 has written it already
         const bool named =
             std::any_of(spec.extra_f32.begin(), spec.extra_f32.end(),
-                        [](const std::pair<std::string, float> &kv) { return kv.first == "rope.freq_base_swa"; });
+                        [](const std::pair<std::string, float> &entry) { return entry.first == "rope.freq_base_swa"; });
         if (!named) {
             f.f32(f.key("rope.freq_base_swa"), 1e4f);
         }

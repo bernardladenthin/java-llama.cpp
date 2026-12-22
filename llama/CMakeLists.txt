@@ -395,8 +395,9 @@ endif()
 # upstream has pushed the tag yet. That is what JLLAMA_GIT_COMMIT is for: while the tag is not
 # published, set it to that commit's full hash (a "virtual" b-number) -- the fetch below takes the
 # hash, every other consumer keeps the number, and the pin check after FetchContent_MakeAvailable
-# asserts that the fetched commit's count IS the number. Clear it once the tag exists;
-# `llama-next-version.sh` says when, and `llama-next-version.sh --resolve b<nnnn>` prints the hash.
+# asserts that the fetched commit's count IS the number. Keep it once the tag exists: a tag is a moving
+# reference, the commit is the pin (CI refuses a fetch by name, JLLAMA_REQUIRE_COMMIT);
+# `llama-next-version.sh --resolve b<nnnn>` prints the hash.
 set(JLLAMA_GIT_TAG    b13584)
 set(JLLAMA_GIT_COMMIT "30b3543c9438d7a05f3e085a2e232e2b071ad974")   # the commit the number b13584 names (the commit stays the pin)
 if(NOT JLLAMA_GIT_TAG MATCHES "^b[0-9]+$")

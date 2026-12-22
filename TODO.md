@@ -355,7 +355,17 @@ Two checks outside the pipeline were red on this branch, none of them a required
     a partial offload reaches the copies (the layers left on the CPU, offloaded op by op). Before #34482 the
     collector's `blk.` filter skipped the misnamed MUL_MATs (missing entries, no error) while their MUL_MAT_IDs were
     collected under the backend's name. `RpcLoopback.AHostWeightReadBySeveralSplitsIsCopiedInEachSplit` holds the
-    naming itself. Part of "Not measured on a GPU or accelerator".
+    naming itself. Part of "Not measured on a GPU or accelerator". And since #34482 the split index is the end of
+    the name, which `ggml_format_name` cuts at `GGML_MAX_NAME - 1` characters: a weight whose name is that long
+    gives every split's copy the same name (before, the index led and survived the cut; upstream shortened the name
+    in its own test, as `RpcLoopback.AHostWeightReadBySeveralSplitsIsCopiedInEachSplit` did, so no test holds distinct
+    names under truncation). Harmless for the scheduler, which identifies a copy by its tensor; a callback that keys
+    on the name (an imatrix over such a weight) would merge two splits' copies. No real GGUF of the generator or CI
+    has a 63-character weight name.
+  - **DFlash2's graph after #35371** (b13578): strided views instead of contiguous copies, a broadcast instead of a
+    repeat. `CApiInkling2`'s DFlash2 cases pass, but they hold the target's answers and relative effects, not the
+    draft's own numbers; whether the draft computes bit for bit what it did at b13556 was not compared (the draft's
+    tokens and logits recorded on both trees).
   - **The router's eviction guard** (b13571, #35268): of the change, the refusal of a request without autoload to a
     model whose stop is under way has a test (`CApiServer.ARouterRefusesARequestWithoutAutoloadToAModelWhoseStopIsUnderWay`).
     Not covered: a model evicted between the readiness check and the request's hold (the hold is taken under the
