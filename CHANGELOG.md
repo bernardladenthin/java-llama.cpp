@@ -744,6 +744,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   header. Tests: `CApiPreTokenizerSplits` (a row per pre-tokenizer change, and a control row),
   `MuseToolCalls` and `CApiReasoningBudget.TheBudgetEndsAMuseGlimmerThoughtWithEom`, each red with its change
   reverted.
+  A Quark model (`QuarkForCausalLM`, #34041) loads, its value residual kept F32 by the quantizer; the generated
+  Quark of the C++ tests is under "Added", as are `ModelParameters.setKvOffloadDir` (#34174) and the MoE cache's
+  warmup at load (#35301). The `cuda13` modules no longer abort the process in the MoE cache's host call with a
+  CUDA 13.0 driver next to the 13.5 runtime (#35378), and their nvcc host pass no longer reads GCC's AMX headers
+  (#34991). Not measured, as no runner has the GPU: the OpenCL kernels for Adreno (#30183, #35324, #35278, #34622,
+  #35326), the CUDA `mul_mat` path for very small K (#35314), the Vulkan BF16 matmul fixes (#35244) and
+  `--split-mode tensor` across two GPUs (#35367).
 - **llama.cpp b13556** (from b13549, 7 upstream commits; upstream master of 2026-12-20). CUDA (simplified MMVQ
   launches, IQ2_S re-quantized to Q8_0 on load in MMQ), OpenCL (a residual add fused into the following RMS norm,
   Adreno 850 detection, Q4_0 bin-kernel weights restored with a 32-bit transpose) and Hexagon only; nothing changes

@@ -1260,7 +1260,10 @@ unified cache pauses the newest request and evaluates it again later instead of 
 (`setKvUnifiedPreempt`, on by default; counted by `getKvPreemptionsTotal()` and
 `getKvPreemptedTokensTotal()`). A draft context (a draft model, MTP, EAGLE-3, DFlash) shares the compute
 buffers of its target since llama.cpp b13338; `LLAMA_SHARE_COMPUTE_BUFFERS=0` in the environment gives every
-context buffers of its own again.
+context buffers of its own again. A model whose attention layers pick their keys with an indexer (NemoChonk, Kimi K3.1, Qwen4 Exp,
+DeepSeek-V3.2 and the other DSA models) can keep the K/V of those layers in a file mapped to host memory
+(`setKvOffloadDir`, llama.cpp's `--kv-offload-dir`, Linux and macOS only); every other model refuses the option,
+and a file system that runs full ends the process.
 
 `OpenAiCompatServer` exposes the same JSON at `GET /metrics` (behind the API key when one is
 configured), with the slot array alone at `GET /slots`; `NativeServer` serves upstream's routes

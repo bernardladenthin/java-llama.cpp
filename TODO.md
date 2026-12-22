@@ -384,6 +384,11 @@ Two checks outside the pipeline were red on this branch, none of them a required
   - **`tinylaya-for-testing` is probably a `tiny_aya` vocabulary** (b13572, #35303 changed how Tiny Aya groups
     digits): `SystemOneIntegrationTest`'s texts carry no digits, so nothing is expected to move; read its first Java
     run after the bump.
+  - **A later gcc-toolset for the CUDA job needs #34991** (b13569): `ggml-cuda/internal-ops.cu` included
+    `<immintrin.h>` from b13146 (#33963) to b13568, whose AMX headers nvcc's host pass cannot parse with a newer GCC;
+    it includes `<emmintrin.h>` now. The `crosscompile-linux-x86_64-cuda` job (manylinux_2_28, gcc-toolset-14) built
+    either way. When the image or `build_cuda_linux.sh` moves to gcc-toolset-15 (CUDA 13.5 takes GCC up to 15), this is
+    the change that lets it build; nothing to do at this pin.
 - **From the b13197-b13549 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **Nemotron 3.5 Decision** (b13205, #33620; `tiny_model_spec::nemotron_decision()` since 2026-12-21): not reached
@@ -1040,7 +1045,7 @@ OpenCL module's decomposed flash attention on an Adreno GPU (#32046) and the CUD
 the SYCL XMX (DPAS) code paths (b11980, #31125); the CUDA and HIP MMQ path re-quantizing IQ2_XS to
 Q8_0 on load (b13548, #35243; IQ2_S since b13551, #35307), the simplified MMVQ launches (b13550, #35142), the OpenCL
 Adreno kernels of b13554-b13556 (a residual add fused into the following RMS norm, #30184; Adreno 850 with an
-unparsed compiler version, #30555; the 32-bit transpose when restoring Q4_0 weights, #35298) and the launch bounds of CUDA's RMS norm (b13547, #34667). The cache size `--moe-cache-fit` picks with a projector and `--fit off` (b13564, #35356: the projector's measured memory is its margin per device; on the CPU only the measure is checked, `CApiMoe.MoeCacheFitWithFitOffKeepsTheProjectorsMemoryAsItsMargin`), and the split host copies of a partly offloaded `jllama_imatrix` run named as b13584 names them (#34482). Not benchmarked: the NEON 4x4 `sgemm` tile on
+unparsed compiler version, #30555; the 32-bit transpose when restoring Q4_0 weights, #35298) and the launch bounds of CUDA's RMS norm (b13547, #34667); the OpenCL kernels of b13557-b13562 (the gated delta net's chunked prefill and recurrent-cache fusions and Mamba2's `ssm_scan` row fold, #30183; int8 attention scores for 512-wide heads on an Adreno 850, #35324; the Q5 noshuffle GEMM's output offset, #35278; `MUL_MAT_ID` for the IQ expert types, #34622; the decode GEMV over the resident slots, #35326), the CUDA `mul_mat` path for K <= 8 (b13565, #35314), the CUDA module's internal host call on a driver below 13.1 (b13566, #35378: the MoE cache's host call took `cudaLaunchHostFunc_v2`, which needs a 13.1 driver, and aborted with a 13.0 driver next to the 13.5 runtime; it falls back to `cudaLaunchHostFunc` now), the Vulkan BF16 and misaligned-batch-stride matmul fixes (b13579, #35244) and `--split-mode tensor` across two GPUs with a zero-sized slice (b13568, #35367: the meta backend's `graph_optimize` forwarding and its delayed AllReduce; one device is reached by the Metal jobs' `CApiEnumSweep` row). The cache size `--moe-cache-fit` picks with a projector and `--fit off` (b13564, #35356: the projector's measured memory is its margin per device; on the CPU only the measure is checked, `CApiMoe.MoeCacheFitWithFitOffKeepsTheProjectorsMemoryAsItsMargin`), and the split host copies of a partly offloaded `jllama_imatrix` run named as b13584 names them (#34482). Not benchmarked: the NEON 4x4 `sgemm` tile on
 aarch64 (CI builds and runs it).
 
 **Compatibility notes to carry into the release notes**
