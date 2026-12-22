@@ -20,6 +20,7 @@
 #endif
 
 #include "jllama_api.h"
+#include "c_api_test_support.hpp"
 #include "ggml.h"
 
 #include <gtest/gtest.h>
@@ -39,6 +40,7 @@
 namespace {
 
 using namespace std::chrono_literals;
+using jllama_test::eventually;
 #ifdef _WIN32
 using fd_t = SOCKET;
 constexpr fd_t invalid_fd = INVALID_SOCKET;
@@ -136,17 +138,6 @@ fd_t try_connect(const char *host, int port) {
     return result;
 }
 
-template <class Predicate> bool eventually(Predicate predicate, std::chrono::milliseconds budget = 5s) {
-    const auto deadline = std::chrono::steady_clock::now() + budget;
-    do {
-        if (predicate()) {
-            return true;
-        }
-        std::this_thread::sleep_for(5ms);
-    } while (std::chrono::steady_clock::now() < deadline);
-    return predicate();
-}
-
 void send_bytes(fd_t fd, const void *data, size_t size) {
     auto bytes = static_cast<const char *>(data);
     while (size != 0) {
@@ -190,6 +181,26 @@ void hello(fd_t fd) {
     // b12217 (#29413): the fourth byte, padding until then, carries server feature flags
     // b12931 (#32532): 11.0.0, RPC_CMD_SUPPORTS_OP appended after COMM_FREE; the commands used here kept their numbers
     require(response[0] == 12, "expected RPC protocol v12");
+}
+
+// a connection to the server on port that passed the HELLO exchange; what names a connection that failed
+fd_t connected_client(int port, const char *what) {
+    const fd_t fd = try_connect("127.0.0.1", port);
+    require(fd != invalid_fd, what);
+    hello(fd);
+    return fd;
+}
+
+// the answer of a command whose answer has a fixed size; size_changed names an answer of another size
+template <class T>
+T answer(fd_t fd,
+         const char *size_changed = "an answer of another size than its struct: update the protocol-v12 fixture") {
+    uint64_t size = 0;
+    recv_bytes(fd, &size, sizeof(size));
+    require(size == sizeof(T), size_changed);
+    T value{};
+    recv_bytes(fd, &value, sizeof(value));
+    return value;
 }
 
 void comm_init(fd_t fd, int port, bool rank_one, uint32_t world = 2) {
@@ -309,17 +320,11 @@ void join_as_rank(fd_t fd, uint32_t rank) {
 
 void run_scenario(scenario mode) {
     init_sockets();
-#ifdef _WIN32
-    _putenv_s("GGML_RPC_DEBUG", "2");
-#else
-    setenv("GGML_RPC_DEBUG", "2", 1);
-#endif
+    jllama_test::set_env("GGML_RPC_DEBUG", "2");
     watchdog deadline;
     running_server server(mode == scenario::bind_network ? "0.0.0.0" : "127.0.0.1");
     const int main_port = server.port();
-    socket_owner client(try_connect("127.0.0.1", main_port));
-    require(client.fd != invalid_fd, "main connection failed");
-    hello(client.fd);
+    socket_owner client(connected_client(main_port, "main connection failed"));
     // probed: the client names the port the server opens its peer listener on, and ggml-rpc has no way to
     // ask for one the system picks (the race of TODO X1-13 is left here)
     const int peer_port = free_port();
@@ -360,11 +365,7 @@ void run_scenario(scenario mode) {
                 recv_bytes(fd, all_ranks.data(), all_ranks.size());
                 require(all_ranks == std::array<uint8_t, 3>{0, 0, 0}, "three CPU ranks negotiated a communicator");
             }
-            uint64_t size = 0;
-            uint8_t ok = 1;
-            recv_bytes(client.fd, &size, sizeof(size));
-            require(size == 1, "COMM_INIT response size changed");
-            recv_bytes(client.fd, &ok, sizeof(ok));
+            const auto ok = answer<uint8_t>(client.fd, "COMM_INIT response size changed");
             require(ok == 0, "COMM_INIT accepted three ranks without a backend communicator");
         }
         // second_peer_missing: rank 0 now waits in its second accept, which the stop below must end
@@ -393,25 +394,17 @@ void run_scenario(scenario mode) {
             require(eventually([&]() { return trace.accepted.load(); }), "server did not accept the peer");
         }
         if (mode == scenario::established || mode == scenario::bind_local) {
-            std::array<uint8_t, 24> caps{};
-            send_bytes(peer.fd, caps.data(), caps.size());
-            recv_bytes(peer.fd, caps.data(), caps.size());
             // b12079 (#28967): a peer names its rank after the capability exchange, and the ranks
             // then agree on the communicator -- every rank sends one byte (whether its backend
             // has one; this fake peer has none) and rank 0 answers with the bytes of all ranks.
             // Without a backend communicator on both sides the pair falls back to the pairwise path.
-            const uint32_t peer_rank = 1;
-            send_bytes(peer.fd, &peer_rank, sizeof(peer_rank));
+            join_as_rank(peer.fd, 1);
             const uint8_t no_backend_communicator = 0;
             send_bytes(peer.fd, &no_backend_communicator, sizeof(no_backend_communicator));
             std::array<uint8_t, 2> all_ranks{};
             recv_bytes(peer.fd, all_ranks.data(), all_ranks.size());
             require(all_ranks[0] == 0 && all_ranks[1] == 0, "the CPU pair negotiated a backend communicator");
-            uint64_t size = 0;
-            uint8_t ok = 0;
-            recv_bytes(client.fd, &size, sizeof(size));
-            require(size == 1, "COMM_INIT response size changed");
-            recv_bytes(client.fd, &ok, sizeof(ok));
+            const auto ok = answer<uint8_t>(client.fd, "COMM_INIT response size changed");
             require(ok == 1, "COMM_INIT rejected a valid pair");
         }
     }
@@ -428,9 +421,7 @@ void run_scenario(scenario mode) {
             continue; // this listener belongs to the test, not the RPC server
         }
         running_server restarted("127.0.0.1", port);
-        socket_owner next(try_connect("127.0.0.1", port));
-        require(next.fd != invalid_fd, "restart could not reuse the old port");
-        hello(next.fd);
+        socket_owner next(connected_client(port, "restart could not reuse the old port"));
         restarted.stop();
     }
     ggml_log_set(nullptr, nullptr);
@@ -482,16 +473,6 @@ constexpr uint8_t cmd_alloc_buffer = 0;
 constexpr uint8_t cmd_buffer_get_base = 3;
 constexpr uint8_t cmd_get_tensor = 8;
 
-// the answer of a command whose answer has a fixed size
-template <class T> T answer(fd_t fd) {
-    uint64_t size = 0;
-    recv_bytes(fd, &size, sizeof(size));
-    require(size == sizeof(T), "an answer of another size than its struct: update the protocol-v12 fixture");
-    T value{};
-    recv_bytes(fd, &value, sizeof(value));
-    return value;
-}
-
 // whether the server ended the connection: an orderly close, not an answer and not the timeout
 bool closed_by_server(fd_t fd) {
     char byte = 0;
@@ -511,9 +492,7 @@ void run_bad_request(bad_request kind) {
     running_server server;
     const int port = server.port();
     {
-        socket_owner client(try_connect("127.0.0.1", port));
-        require(client.fd != invalid_fd, "main connection failed");
-        hello(client.fd);
+        socket_owner client(connected_client(port, "main connection failed"));
         get_tensor_request request{};
         request.tensor.id = 1;
         request.tensor.type = GGML_TYPE_F32;
@@ -553,31 +532,28 @@ void run_bad_request(bad_request kind) {
         require(closed_by_server(client.fd), "the server answered or kept a request it must refuse");
     }
     // the process and its listener live on: the next client is served
-    socket_owner next(try_connect("127.0.0.1", port));
-    require(next.fd != invalid_fd, "the server stopped listening after it refused a request");
-    hello(next.fd);
+    socket_owner next(connected_client(port, "the server stopped listening after it refused a request"));
     server.stop();
 }
 
-void check_bad_request(bad_request kind) {
+// fn in a fresh child process, which must exit with 0. Re-exec instead of forking a process that may have ggml worker
+// threads from earlier tests.
+template <class Fn> void in_fresh_child(Fn fn) {
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
     ASSERT_EXIT(
         {
-            run_bad_request(kind);
+            fn();
             std::_Exit(0);
         },
         ::testing::ExitedWithCode(0), "");
 }
 
+void check_bad_request(bad_request kind) {
+    in_fresh_child([kind] { run_bad_request(kind); });
+}
+
 void check_scenario(scenario mode) {
-    // Re-exec instead of forking a process that may have ggml worker threads from earlier tests.
-    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    ASSERT_EXIT(
-        {
-            run_scenario(mode);
-            std::_Exit(0);
-        },
-        ::testing::ExitedWithCode(0), "");
+    in_fresh_child([mode] { run_scenario(mode); });
 }
 
 } // namespace

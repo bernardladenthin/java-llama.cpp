@@ -34,18 +34,13 @@
 #include <cstdint>
 #include <vector>
 
+#include "llama_direct_support.hpp"
+
 namespace {
 
-constexpr int64_t N = 16;
+using jllama_test::metadata_context;
 
-ggml_context_ptr new_no_alloc_context(size_t n_tensors, size_t n_graphs) {
-    ggml_init_params params = {
-        /*.mem_size   =*/ggml_tensor_overhead() * n_tensors + ggml_graph_overhead() * n_graphs,
-        /*.mem_buffer =*/nullptr,
-        /*.no_alloc   =*/true,
-    };
-    return ggml_context_ptr(ggml_init(params));
-}
+constexpr int64_t N = 16;
 
 } // namespace
 
@@ -54,14 +49,14 @@ TEST(GallocrLeafOrder, AGraphWithItsLeafsInAnotherOrderIsAllocatedAgain) {
     ASSERT_NE(backend, nullptr);
 
     // the "weight": a leaf that already has data, so the reserve gives it no slot of its own
-    ggml_context_ptr wctx = new_no_alloc_context(1, 0);
+    ggml_context_ptr wctx = metadata_context(ggml_tensor_overhead());
     ggml_tensor *w = ggml_new_tensor_1d(wctx.get(), GGML_TYPE_F32, N);
     ggml_set_name(w, "w");
     ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx.get(), backend);
     ASSERT_NE(wbuf, nullptr);
 
     // the "input": a leaf without data, which the allocator has to place
-    ggml_context_ptr gctx = new_no_alloc_context(8, 2);
+    ggml_context_ptr gctx = metadata_context(8 * ggml_tensor_overhead() + 2 * ggml_graph_overhead());
     ggml_tensor *x = ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, N);
     ggml_set_name(x, "x");
     ggml_set_input(x);
@@ -113,7 +108,7 @@ TEST(GallocrLeafOrder, AGraphWithItsLeafsInAnotherOrderIsAllocatedAgain) {
 TEST(GallocrLeafOrder, TwoLeafsOfTheSameSizeThatSwapPlacesAreAllocatedAgain) {
     ggml_backend_t backend = ggml_backend_cpu_init();
     ASSERT_NE(backend, nullptr);
-    ggml_context_ptr gctx = new_no_alloc_context(16, 2);
+    ggml_context_ptr gctx = metadata_context(16 * ggml_tensor_overhead() + 2 * ggml_graph_overhead());
     ggml_tensor *a = ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, N);
     ggml_set_name(a, "a");
     ggml_tensor *b = ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, N);
@@ -166,7 +161,7 @@ struct view_graph {
 
     view_graph() {
         backend = ggml_backend_cpu_init();
-        ctx = new_no_alloc_context(16, 1);
+        ctx = metadata_context(16, GGML_DEFAULT_GRAPH_SIZE);
         x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 4, 6);
         ggml_set_name(x, "x");
         ggml_set_input(x);

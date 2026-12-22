@@ -218,8 +218,7 @@ TEST_P(MoeRepack, BothPathsComputeWhatTheGenericPathComputes) {
     ggml_tensor *w_plain = tensor_from(plain_ctx.get(), c.type, {k, N, N_EXPERT}, w_q);
 
     // the subject: the same weights repacked
-    ggml_init_params repack_ip = {ggml_tensor_overhead() * 2, nullptr, true};
-    const ggml_context_ptr repack_ctx(ggml_init(repack_ip));
+    const ggml_context_ptr repack_ctx = metadata_context(ggml_tensor_overhead() * 2);
     ggml_tensor *w_repack = ggml_new_tensor_3d(repack_ctx.get(), c.type, k, N, N_EXPERT);
     const ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors_from_buft(repack_ctx.get(), repack));
     ASSERT_NE(buffer.get(), nullptr);

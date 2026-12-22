@@ -275,6 +275,18 @@ inline ggml_context_ptr cpu_context(size_t bytes, void *mem = nullptr) {
     return ggml_context_ptr(ggml_init(ip));
 }
 
+// A context of bytes that holds tensor and graph metadata only (no_alloc): its tensors get their memory from a
+// backend buffer or an allocator. Declare it before the buffers allocated from it, so a buffer is freed first.
+inline ggml_context_ptr metadata_context(size_t bytes) {
+    ggml_init_params ip = {bytes, nullptr, true};
+    return ggml_context_ptr(ggml_init(ip));
+}
+
+// The same, sized for n_tensors tensors and one graph of graph_size nodes (with gradients when grads).
+inline ggml_context_ptr metadata_context(size_t n_tensors, size_t graph_size, bool grads = false) {
+    return metadata_context(n_tensors * ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, grads));
+}
+
 // A context over memory filled with NaN: an output element no kernel writes shows as NaN, where the zeroed pages of a
 // fresh context would pass for a zero.
 struct nan_arena_context {

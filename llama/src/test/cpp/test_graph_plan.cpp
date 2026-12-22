@@ -14,11 +14,13 @@
 
 #include <gtest/gtest.h>
 
+#include "llama_direct_support.hpp"
+
 namespace {
 
 TEST(GraphPlan, AnUnselectedBranchNeitherGrowsTheWorkBufferNorWakesThreads) {
-    ggml_init_params ip = {4u * 1024 * 1024, nullptr, true};
-    ggml_context *ctx = ggml_init(ip);
+    const ggml_context_ptr context = jllama_test::metadata_context(4u * 1024 * 1024);
+    ggml_context *ctx = context.get();
     ASSERT_NE(ctx, nullptr);
     ggml_tensor *w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 256, 64);
     ggml_tensor *x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 8);
@@ -40,7 +42,6 @@ TEST(GraphPlan, AnUnselectedBranchNeitherGrowsTheWorkBufferNorWakesThreads) {
     EXPECT_GT(with_matmul.work_size, alone.work_size) << "the matmul needs a work buffer for its activations";
     EXPECT_EQ(selected.work_size, alone.work_size) << "the unselected matmul sized the work buffer";
     EXPECT_EQ(selected.n_threads, alone.n_threads);
-    ggml_free(ctx);
 }
 
 } // namespace

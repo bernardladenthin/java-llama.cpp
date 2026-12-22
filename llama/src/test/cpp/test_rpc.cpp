@@ -13,6 +13,8 @@
 
 #include <cpp-httplib/httplib.h> // before the ggml headers, which may pull in <windows.h>
 
+#include "c_api_test_support.hpp"
+#include "llama_direct_support.hpp"
 #include "rpc_support.hpp"
 
 #include "ggml-alloc.h"
@@ -33,6 +35,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <set>
 #include <string>
@@ -42,6 +45,7 @@
 using jllama::rpc::device_info;
 using jllama::rpc::device_override;
 using jllama::rpc::mmproj_device_override;
+using jllama_test::metadata_context;
 
 namespace {
 
@@ -73,6 +77,22 @@ device_info cpu() {
     device_info d;
     d.name = "CPU";
     return d;
+}
+
+// fn throws std::invalid_argument whose message names every needle; unexpected is the failure when it returns. That
+// failure is fatal to this function only: where the test goes on, call it through ASSERT_NO_FATAL_FAILURE.
+template <class Fn>
+void expect_invalid_argument(Fn fn, std::initializer_list<std::string> needles,
+                             const char *unexpected = "expected std::invalid_argument") {
+    try {
+        fn();
+        FAIL() << unexpected;
+    } catch (const std::invalid_argument &e) {
+        const std::string what = e.what();
+        for (const std::string &needle : needles) {
+            EXPECT_NE(what.find(needle), std::string::npos) << what;
+        }
+    }
 }
 
 } // namespace
@@ -117,12 +137,8 @@ TEST(RpcSupport, AnEmptyEntryIsKeptAsUpstreamKeepsIt) {
     // that the parse no longer sees --rpc
     EXPECT_EQ(jllama::rpc::requested_endpoints({"llama", "--rpc", "a:1,"}), (std::vector<std::string>{"a:1", ""}));
     EXPECT_EQ(jllama::rpc::requested_endpoints({"llama", "--rpc", ""}), (std::vector<std::string>{""}));
-    try {
-        (void)jllama::rpc::register_requested_servers({"llama", "--rpc", ","});
-        FAIL() << "expected std::invalid_argument";
-    } catch (const std::invalid_argument &e) {
-        EXPECT_NE(std::string(e.what()).find("empty RPC server"), std::string::npos) << e.what();
-    }
+    expect_invalid_argument([] { (void)jllama::rpc::register_requested_servers({"llama", "--rpc", ","}); },
+                            {"empty RPC server"});
 }
 
 TEST(RpcSupport, TheParsedArgvHasNoRpcOptionLeft) {
@@ -258,10 +274,13 @@ class loopback_server {
     // tests are about, not the device behind it.
     loopback_server() : loopback_server(jllama::rpc::server_devices({"CPU"})) {}
 
-    explicit loopback_server(std::vector<ggml_backend_dev_t> devices) : devices_(std::move(devices)) {
+    // the devices on endpoint ("127.0.0.1:0": a port the system picks), served by threads threads
+    explicit loopback_server(std::vector<ggml_backend_dev_t> devices, std::string endpoint = "127.0.0.1:0",
+                             size_t threads = 2)
+        : devices_(std::move(devices)), endpoint_(std::move(endpoint)) {
         auto done = std::make_shared<std::atomic<bool>>(false);
-        thread_ = std::thread([this, done]() {
-            ggml_backend_rpc_start_server("127.0.0.1:0", nullptr, 2, devices_.size(), devices_.data());
+        thread_ = std::thread([this, done, threads]() {
+            ggml_backend_rpc_start_server(endpoint_.c_str(), nullptr, threads, devices_.size(), devices_.data());
             done->store(true);
         });
         // Listening, or returned because no socket could be bound.
@@ -291,6 +310,7 @@ class loopback_server {
 
   private:
     std::vector<ggml_backend_dev_t> devices_;
+    std::string endpoint_;
     std::thread thread_;
     bool listening_ = false;
     int port_ = 0;
@@ -303,8 +323,8 @@ std::string closed_endpoint() { return "127.0.0.1:1"; }
 std::vector<float> mul_mat_on(ggml_backend_t backend) {
     const int64_t k = 4;
     const int64_t n = 3;
-    ggml_init_params params = {ggml_tensor_overhead() * 8 + ggml_graph_overhead(), nullptr, true};
-    ggml_context *ctx = ggml_init(params);
+    const ggml_context_ptr context = metadata_context(8, GGML_DEFAULT_GRAPH_SIZE);
+    ggml_context *ctx = context.get();
     ggml_tensor *w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
     ggml_tensor *x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
     ggml_tensor *y = ggml_mul_mat(ctx, w, x);
@@ -325,11 +345,70 @@ std::vector<float> mul_mat_on(ggml_backend_t backend) {
     ggml_backend_tensor_get(y, out.data(), 0, ggml_nbytes(y));
 
     ggml_backend_buffer_free(buffer);
-    ggml_free(ctx);
     return out;
 }
 
+// Allocates a buffer of one tensor on backend and frees it again (a server drops its cached graphs then); whether
+// the buffer was allocated.
+bool free_a_buffer_on(ggml_backend_t backend) {
+    const ggml_context_ptr ctx = metadata_context(ggml_tensor_overhead());
+    ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 4);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx.get(), backend);
+    ggml_backend_buffer_free(buffer);
+    return buffer != nullptr;
+}
+
+// c = a + b over vectors of four floats in a buffer of backend, a and b set to the values below (when the buffer
+// was allocated), and the graph of c.
+struct add_graph {
+    static constexpr float a_values[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    static constexpr float b_values[4] = {10.0f, 20.0f, 30.0f, 40.0f};
+
+    ggml_context_ptr ctx = metadata_context(4, 4);
+    ggml_tensor *a = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 4);
+    ggml_tensor *b = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 4);
+    ggml_tensor *c = ggml_add(ctx.get(), a, b);
+    ggml_backend_buffer_ptr buffer;
+    ggml_cgraph *graph = nullptr;
+
+    explicit add_graph(ggml_backend_t backend) : buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend)) {
+        if (buffer != nullptr) {
+            ggml_backend_tensor_set(a, a_values, 0, sizeof(a_values));
+            ggml_backend_tensor_set(b, b_values, 0, sizeof(b_values));
+        }
+        graph = ggml_new_graph_custom(ctx.get(), 4, false);
+        ggml_build_forward_expand(graph, c);
+    }
+};
+
+// The first device ggml-rpc registers for server, as a load registers it; call it through ASSERT_NO_FATAL_FAILURE.
+void rpc_device_of(const loopback_server &server, ggml_backend_dev_t &device) {
+    ggml_backend_reg_t reg = ggml_backend_rpc_add_server(server.endpoint().c_str());
+    ASSERT_NE(reg, nullptr);
+    ASSERT_GE(ggml_backend_reg_dev_count(reg), 1u);
+    device = ggml_backend_reg_dev_get(reg, 0);
+}
+
 } // namespace
+
+// The real client and server: serve() starts a loopback server, connect() also connects a backend to it, each
+// called through ASSERT_NO_FATAL_FAILURE; the backend is freed before the server.
+class RpcLoopback : public ::testing::Test {
+  protected:
+    template <class... Args> void serve(Args &&...args) {
+        server = std::make_unique<loopback_server>(std::forward<Args>(args)...);
+        ASSERT_TRUE(server->listening()) << "no free port found for the loopback RPC server";
+    }
+
+    void connect() {
+        ASSERT_NO_FATAL_FAILURE(serve());
+        rpc.reset(ggml_backend_rpc_init(server->endpoint().c_str(), 0));
+        ASSERT_NE(rpc.get(), nullptr);
+    }
+
+    std::unique_ptr<loopback_server> server;
+    ggml_backend_ptr rpc;
+};
 
 TEST(RpcServerDevices, NamedDevicesAreFoundWithoutRegardToCaseAndDeduplicated) {
     const auto devices = jllama::rpc::server_devices({"cpu", "CPU"});
@@ -345,28 +424,13 @@ TEST(RpcServerDevices, NoNamesMeansTheDefaultChoice) {
 }
 
 TEST(RpcServerDevices, AnUnknownNameListsTheAvailableDevices) {
-    try {
-        (void)jllama::rpc::server_devices({"CPU", "NO-SUCH-DEVICE"});
-        FAIL() << "expected std::invalid_argument";
-    } catch (const std::invalid_argument &e) {
-        const std::string what = e.what();
-        EXPECT_NE(what.find("unknown device 'NO-SUCH-DEVICE'"), std::string::npos) << what;
-        EXPECT_NE(what.find("available: "), std::string::npos) << what;
-        EXPECT_NE(what.find("CPU"), std::string::npos) << what;
-    }
+    expect_invalid_argument([] { (void)jllama::rpc::server_devices({"CPU", "NO-SUCH-DEVICE"}); },
+                            {"unknown device 'NO-SUCH-DEVICE'", "available: ", "CPU"});
 }
 
-TEST(RpcLoopback, ServerComputesTheSameResultAsTheLocalCpu) {
-    loopback_server server;
-    ASSERT_TRUE(server.listening()) << "no free port found for the loopback RPC server";
-
-    std::vector<float> remote;
-    {
-        ggml_backend_t rpc = ggml_backend_rpc_init(server.endpoint().c_str(), 0);
-        ASSERT_NE(rpc, nullptr);
-        remote = mul_mat_on(rpc);
-        ggml_backend_free(rpc);
-    }
+TEST_F(RpcLoopback, ServerComputesTheSameResultAsTheLocalCpu) {
+    ASSERT_NO_FATAL_FAILURE(connect());
+    const std::vector<float> remote = mul_mat_on(rpc.get());
     ggml_backend_t local = ggml_backend_cpu_init();
     const auto expected = mul_mat_on(local);
     ggml_backend_free(local);
@@ -380,28 +444,22 @@ TEST(RpcLoopback, ServerComputesTheSameResultAsTheLocalCpu) {
 // b13079 (upstream #33709): an asynchronous read of zero bytes (a split input without rows, its destination
 // null) went to the server as a command without an answer, and the server answered it all the same: the next
 // command with an answer read that one's header and ended the process. A read of no bytes sends nothing now.
-TEST(RpcLoopback, AnAsynchronousReadOfNoBytesLeavesNoAnswerOnTheConnection) {
-    loopback_server server;
-    ASSERT_TRUE(server.listening()) << "no free port found for the loopback RPC server";
-    ggml_backend_t rpc = ggml_backend_rpc_init(server.endpoint().c_str(), 0);
-    ASSERT_NE(rpc, nullptr);
-    ggml_init_params params = {ggml_tensor_overhead() * 2, nullptr, true};
-    ggml_context *ctx = ggml_init(params);
-    ggml_tensor *src = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4);
-    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, rpc);
+TEST_F(RpcLoopback, AnAsynchronousReadOfNoBytesLeavesNoAnswerOnTheConnection) {
+    ASSERT_NO_FATAL_FAILURE(connect());
+    const ggml_context_ptr ctx = metadata_context(ggml_tensor_overhead() * 2);
+    ggml_tensor *src = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 4);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx.get(), rpc.get());
     ASSERT_NE(buffer, nullptr);
     const float data[4] = {1.0f, 2.0f, 3.0f, 4.0f};
     ggml_backend_tensor_set(src, data, 0, sizeof(data));
 
-    ggml_backend_tensor_get_async(rpc, src, nullptr, 0, 0);
+    ggml_backend_tensor_get_async(rpc.get(), src, nullptr, 0, 0);
     float result[4] = {};
     ggml_backend_tensor_get(src, result, 0, sizeof(result));
     for (int i = 0; i < 4; ++i) {
         EXPECT_FLOAT_EQ(result[i], data[i]) << "at " << i;
     }
     ggml_backend_buffer_free(buffer);
-    ggml_free(ctx);
-    ggml_backend_free(rpc);
 }
 
 // b13095 (upstream #34054): a server forgets every graph it cached when a buffer is freed, and the client kept the
@@ -409,47 +467,25 @@ TEST(RpcLoopback, AnAsynchronousReadOfNoBytesLeavesNoAnswerOnTheConnection) {
 // had; the server closed the connection and the client ended the process ("Remote RPC server crashed or returned
 // malformed response"). A model with a projector on an RPC device reaches it: the projector's load frees a buffer
 // between two decodes. The client forgets its uids with the free now and sends the graph again.
-TEST(RpcLoopback, AGraphCachedBeforeABufferWasFreedIsSentAgain) {
-    loopback_server server;
-    ASSERT_TRUE(server.listening()) << "no free port found for the loopback RPC server";
-    ggml_backend_t rpc = ggml_backend_rpc_init(server.endpoint().c_str(), 0);
-    ASSERT_NE(rpc, nullptr);
-    ggml_init_params params = {4 * ggml_tensor_overhead() + ggml_graph_overhead_custom(4, false), nullptr, true};
-    ggml_context *ctx = ggml_init(params);
-    ggml_tensor *a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4);
-    ggml_tensor *b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4);
-    ggml_tensor *c = ggml_add(ctx, a, b);
-    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, rpc);
-    ASSERT_NE(buffer, nullptr);
-    const float data_a[4] = {1.0f, 2.0f, 3.0f, 4.0f};
-    const float data_b[4] = {10.0f, 20.0f, 30.0f, 40.0f};
-    ggml_backend_tensor_set(a, data_a, 0, sizeof(data_a));
-    ggml_backend_tensor_set(b, data_b, 0, sizeof(data_b));
-    ggml_cgraph *graph = ggml_new_graph_custom(ctx, 4, false);
-    ggml_build_forward_expand(graph, c);
-    graph->uid = 0x7e57; // a graph with a uid is cached by the client and the server
-    ASSERT_EQ(ggml_backend_graph_compute(rpc, graph), GGML_STATUS_SUCCESS);
-    ASSERT_EQ(ggml_backend_graph_compute(rpc, graph), GGML_STATUS_SUCCESS); // recomputed from the server's cache
+TEST_F(RpcLoopback, AGraphCachedBeforeABufferWasFreedIsSentAgain) {
+    ASSERT_NO_FATAL_FAILURE(connect());
+    add_graph g(rpc.get());
+    ASSERT_NE(g.buffer.get(), nullptr);
+    g.graph->uid = 0x7e57; // a graph with a uid is cached by the client and the server
+    ASSERT_EQ(ggml_backend_graph_compute(rpc.get(), g.graph), GGML_STATUS_SUCCESS);
+    ASSERT_EQ(ggml_backend_graph_compute(rpc.get(), g.graph),
+              GGML_STATUS_SUCCESS); // recomputed from the server's cache
 
-    ggml_init_params tmp_params = {ggml_tensor_overhead(), nullptr, true};
-    ggml_context *tmp_ctx = ggml_init(tmp_params);
-    ggml_new_tensor_1d(tmp_ctx, GGML_TYPE_F32, 4);
-    ggml_backend_buffer_t tmp = ggml_backend_alloc_ctx_tensors(tmp_ctx, rpc);
-    ASSERT_NE(tmp, nullptr);
-    ggml_backend_buffer_free(tmp); // another buffer: the server drops its cached graphs
-    ggml_free(tmp_ctx);
+    ASSERT_TRUE(free_a_buffer_on(rpc.get())); // another buffer: the server drops its cached graphs
 
     const float data_b2[4] = {100.0f, 200.0f, 300.0f, 400.0f};
-    ggml_backend_tensor_set(b, data_b2, 0, sizeof(data_b2));
-    ASSERT_EQ(ggml_backend_graph_compute(rpc, graph), GGML_STATUS_SUCCESS);
+    ggml_backend_tensor_set(g.b, data_b2, 0, sizeof(data_b2));
+    ASSERT_EQ(ggml_backend_graph_compute(rpc.get(), g.graph), GGML_STATUS_SUCCESS);
     float result[4] = {};
-    ggml_backend_tensor_get(c, result, 0, sizeof(result));
+    ggml_backend_tensor_get(g.c, result, 0, sizeof(result));
     for (int i = 0; i < 4; ++i) {
-        EXPECT_FLOAT_EQ(result[i], data_a[i] + data_b2[i]) << "at " << i;
+        EXPECT_FLOAT_EQ(result[i], add_graph::a_values[i] + data_b2[i]) << "at " << i;
     }
-    ggml_backend_buffer_free(buffer);
-    ggml_free(ctx);
-    ggml_backend_free(rpc);
 }
 
 namespace {
@@ -463,50 +499,34 @@ void a_graph_cached_after_a_free_survives_the_cache_limit() {
     if (rpc == nullptr) {
         std::exit(3);
     }
-    ggml_init_params params = {4 * ggml_tensor_overhead() + ggml_graph_overhead_custom(4, false), nullptr, true};
-    ggml_context *ctx = ggml_init(params);
-    ggml_tensor *a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4);
-    ggml_tensor *b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4);
-    ggml_tensor *c = ggml_add(ctx, a, b);
-    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, rpc);
-    const float data_a[4] = {1.0f, 2.0f, 3.0f, 4.0f};
-    const float data_b[4] = {10.0f, 20.0f, 30.0f, 40.0f};
-    ggml_backend_tensor_set(a, data_a, 0, sizeof(data_a));
-    ggml_backend_tensor_set(b, data_b, 0, sizeof(data_b));
-    ggml_cgraph *graph = ggml_new_graph_custom(ctx, 4, false);
-    ggml_build_forward_expand(graph, c);
-    const auto compute = [&](uint64_t uid) {
-        graph->uid = uid;
-        if (ggml_backend_graph_compute(rpc, graph) != GGML_STATUS_SUCCESS) {
-            std::exit(4);
+    {
+        add_graph g(rpc);
+        const auto compute = [&](uint64_t uid) {
+            g.graph->uid = uid;
+            if (ggml_backend_graph_compute(rpc, g.graph) != GGML_STATUS_SUCCESS) {
+                std::exit(4);
+            }
+        };
+        for (uint64_t i = 0; i < 600; ++i) {
+            compute(0x10000 + i);
         }
-    };
-    for (uint64_t i = 0; i < 600; ++i) {
-        compute(0x10000 + i);
-    }
-    ggml_init_params tmp_params = {ggml_tensor_overhead(), nullptr, true};
-    ggml_context *tmp_ctx = ggml_init(tmp_params);
-    ggml_new_tensor_1d(tmp_ctx, GGML_TYPE_F32, 4);
-    ggml_backend_buffer_t tmp = ggml_backend_alloc_ctx_tensors(tmp_ctx, rpc);
-    ggml_backend_buffer_free(tmp); // both sides forget the 600 graphs
-    ggml_free(tmp_ctx);
-    const uint64_t uid_x = 0x20000;
-    compute(uid_x);
-    for (uint64_t i = 0; i < 500; ++i) {
-        compute(0x30000 + i); // 1101 graphs since the start, 501 since the free
-    }
-    const float data_b2[4] = {1000.0f, 2000.0f, 3000.0f, 4000.0f};
-    ggml_backend_tensor_set(b, data_b2, 0, sizeof(data_b2));
-    compute(uid_x); // the client still counts X as cached and asks the server to recompute it
-    float result[4] = {};
-    ggml_backend_tensor_get(c, result, 0, sizeof(result));
-    for (int i = 0; i < 4; ++i) {
-        if (result[i] != data_a[i] + data_b2[i]) {
-            std::exit(5);
+        (void)free_a_buffer_on(rpc); // both sides forget the 600 graphs
+        const uint64_t uid_x = 0x20000;
+        compute(uid_x);
+        for (uint64_t i = 0; i < 500; ++i) {
+            compute(0x30000 + i); // 1101 graphs since the start, 501 since the free
         }
-    }
-    ggml_backend_buffer_free(buffer);
-    ggml_free(ctx);
+        const float data_b2[4] = {1000.0f, 2000.0f, 3000.0f, 4000.0f};
+        ggml_backend_tensor_set(g.b, data_b2, 0, sizeof(data_b2));
+        compute(uid_x); // the client still counts X as cached and asks the server to recompute it
+        float result[4] = {};
+        ggml_backend_tensor_get(g.c, result, 0, sizeof(result));
+        for (int i = 0; i < 4; ++i) {
+            if (result[i] != add_graph::a_values[i] + data_b2[i]) {
+                std::exit(5);
+            }
+        }
+    } // the buffer and the context freed before the backend, as std::exit would skip it
     ggml_backend_free(rpc);
     std::exit(0);
 }
@@ -517,7 +537,7 @@ void a_graph_cached_after_a_free_survives_the_cache_limit() {
 // a null graph, reached the limit with the graphs from before the free and evicted every graph, among them one the
 // client still counted as cached; its recompute failed ("graph with uid N not found"), the server closed the
 // connection and the client ended the process. Upstream's test-rpc-multi-server case, in a process of its own.
-TEST(RpcLoopback, AGraphCachedAfterABufferWasFreedSurvivesTheCacheLimit) {
+TEST_F(RpcLoopback, AGraphCachedAfterABufferWasFreedSurvivesTheCacheLimit) {
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
     EXPECT_EXIT(a_graph_cached_after_a_free_survives_the_cache_limit(), ::testing::ExitedWithCode(0), "");
 }
@@ -549,28 +569,24 @@ bool count_copies(ggml_backend_t backend, const ggml_tensor *src, ggml_tensor *d
 // split's copies with the suffix s<split> (they were s<split>#<backend>#<weight>, so a callback that reads the
 // weight's name between the first two '#' -- llama-imatrix, the imatrix engine -- read the backend's name); the
 // weight's name is short, as in upstream's case, since a name of GGML_MAX_NAME - 1 characters now loses its suffix.
-TEST(RpcLoopback, AHostWeightReadBySeveralSplitsIsCopiedInEachSplit) {
-    loopback_server server;
-    ASSERT_TRUE(server.listening()) << "no free port found for the loopback RPC server";
-    ggml_backend_t rpc = ggml_backend_rpc_init(server.endpoint().c_str(), 0);
-    ASSERT_NE(rpc, nullptr);
+TEST_F(RpcLoopback, AHostWeightReadBySeveralSplitsIsCopiedInEachSplit) {
+    ASSERT_NO_FATAL_FAILURE(connect());
     ggml_backend_t cpu = ggml_backend_cpu_init();
     ASSERT_NE(cpu, nullptr);
     const int64_t n = 32;
-    std::vector<ggml_backend_t> backends = {rpc, cpu};
-    ggml_init_params static_params = {2 * ggml_tensor_overhead(), nullptr, true};
-    ggml_context *cpu_ctx = ggml_init(static_params);
-    ggml_tensor *wa = ggml_new_tensor_1d(cpu_ctx, GGML_TYPE_F32, n);
+    std::vector<ggml_backend_t> backends = {rpc.get(), cpu};
+    const ggml_context_ptr cpu_ctx = metadata_context(2 * ggml_tensor_overhead());
+    ggml_tensor *wa = ggml_new_tensor_1d(cpu_ctx.get(), GGML_TYPE_F32, n);
     ggml_set_name(wa, "blk.12.ffn_gate_up_exps.weight");
-    ggml_tensor *wb = ggml_new_tensor_1d(cpu_ctx, GGML_TYPE_F32, n);
+    ggml_tensor *wb = ggml_new_tensor_1d(cpu_ctx.get(), GGML_TYPE_F32, n);
     ggml_set_name(wb, "wb");
-    ggml_backend_buffer_t cpu_buf = ggml_backend_alloc_ctx_tensors(cpu_ctx, cpu);
+    ggml_backend_buffer_t cpu_buf = ggml_backend_alloc_ctx_tensors(cpu_ctx.get(), cpu);
     ASSERT_NE(cpu_buf, nullptr);
     ggml_backend_buffer_set_usage(cpu_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-    ASSERT_FALSE(ggml_backend_supports_buft(rpc, ggml_backend_buffer_get_type(cpu_buf)));
-    ggml_context *rpc_ctx = ggml_init(static_params);
-    ggml_tensor *zero = ggml_new_tensor_1d(rpc_ctx, GGML_TYPE_F32, n);
-    ggml_backend_buffer_t rpc_buf = ggml_backend_alloc_ctx_tensors(rpc_ctx, rpc);
+    ASSERT_FALSE(ggml_backend_supports_buft(rpc.get(), ggml_backend_buffer_get_type(cpu_buf)));
+    const ggml_context_ptr rpc_ctx = metadata_context(2 * ggml_tensor_overhead());
+    ggml_tensor *zero = ggml_new_tensor_1d(rpc_ctx.get(), GGML_TYPE_F32, n);
+    ggml_backend_buffer_t rpc_buf = ggml_backend_alloc_ctx_tensors(rpc_ctx.get(), rpc.get());
     ASSERT_NE(rpc_buf, nullptr);
     std::vector<float> data(n, 0.0f);
     ggml_backend_tensor_set(zero, data.data(), 0, ggml_nbytes(zero));
@@ -582,27 +598,25 @@ TEST(RpcLoopback, AHostWeightReadBySeveralSplitsIsCopiedInEachSplit) {
     const size_t graph_size = 64;
     const auto run = [&](const std::function<ggml_tensor *(ggml_context *, std::vector<ggml_tensor *> &)> &build,
                          copy_count &copies, int *n_splits) {
-        ggml_backend_sched_t sched = ggml_backend_sched_new(backends.data(), nullptr, static_cast<int>(backends.size()),
-                                                            graph_size, false, true);
+        const ggml_backend_sched_ptr owned_sched(ggml_backend_sched_new(
+            backends.data(), nullptr, static_cast<int>(backends.size()), graph_size, false, true));
+        ggml_backend_sched_t sched = owned_sched.get();
         ggml_backend_sched_set_copy_callback(sched, count_copies, &copies);
-        ggml_init_params params = {
-            (graph_size + 8) * ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false), nullptr, true};
-        ggml_context *ctx = ggml_init(params);
+        const ggml_context_ptr context = metadata_context(graph_size + 8, graph_size); // freed before the scheduler
+        ggml_context *ctx = context.get();
         ggml_cgraph *graph = ggml_new_graph_custom(ctx, graph_size, false);
         std::vector<ggml_tensor *> nodes;
         ggml_tensor *out = build(ctx, nodes);
         ggml_set_output(out);
         ggml_build_forward_expand(graph, out);
         for (ggml_tensor *node : nodes) {
-            ggml_backend_sched_set_tensor_backend(sched, node, rpc);
+            ggml_backend_sched_set_tensor_backend(sched, node, rpc.get());
         }
         EXPECT_TRUE(ggml_backend_sched_alloc_graph(sched, graph));
         EXPECT_EQ(ggml_backend_sched_graph_compute(sched, graph), GGML_STATUS_SUCCESS);
         *n_splits = ggml_backend_sched_get_n_splits(sched);
         std::vector<float> result(n);
         ggml_backend_tensor_get(out, result.data(), 0, ggml_nbytes(out));
-        ggml_free(ctx);
-        ggml_backend_sched_free(sched);
         return result;
     };
 
@@ -656,31 +670,25 @@ TEST(RpcLoopback, AHostWeightReadBySeveralSplitsIsCopiedInEachSplit) {
 
     ggml_backend_buffer_free(rpc_buf);
     ggml_backend_buffer_free(cpu_buf);
-    ggml_free(rpc_ctx);
-    ggml_free(cpu_ctx);
     ggml_backend_free(cpu);
-    ggml_backend_free(rpc);
 }
 
 // b13074 (upstream #33716): the scheduler placed an in-place op by its sources, so an add into a tensor of the
 // CPU buffer whose other source lives on the RPC device ran on the RPC backend, which cannot write the CPU's
 // buffer -- the result never reached the tensor it was computed into. The op is placed on a backend that can
 // write its view source now.
-TEST(RpcLoopback, AnInPlaceOpRunsOnABackendThatCanWriteItsTensor) {
-    loopback_server server;
-    ASSERT_TRUE(server.listening()) << "no free port found for the loopback RPC server";
-    ggml_backend_t rpc = ggml_backend_rpc_init(server.endpoint().c_str(), 0);
-    ASSERT_NE(rpc, nullptr);
+TEST_F(RpcLoopback, AnInPlaceOpRunsOnABackendThatCanWriteItsTensor) {
+    ASSERT_NO_FATAL_FAILURE(connect());
     ggml_backend_t cpu = ggml_backend_cpu_init();
     ASSERT_NE(cpu, nullptr);
     const int64_t n = 32;
-    std::vector<ggml_backend_t> backends = {rpc, cpu}; // the CPU last, as the scheduler requires
+    std::vector<ggml_backend_t> backends = {rpc.get(), cpu}; // the CPU last, as the scheduler requires
     std::vector<ggml_tensor *> zero, one;
-    std::vector<ggml_context *> input_ctxs;
+    std::vector<ggml_context_ptr> input_ctxs;
     std::vector<ggml_backend_buffer_t> input_bufs;
     for (ggml_backend_t backend : backends) {
-        ggml_init_params params = {2 * ggml_tensor_overhead(), nullptr, true};
-        ggml_context *ctx = ggml_init(params);
+        input_ctxs.push_back(metadata_context(2 * ggml_tensor_overhead()));
+        ggml_context *ctx = input_ctxs.back().get();
         ggml_tensor *z = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
         ggml_tensor *o = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
@@ -690,23 +698,22 @@ TEST(RpcLoopback, AnInPlaceOpRunsOnABackendThatCanWriteItsTensor) {
         ggml_backend_tensor_set(o, ones.data(), 0, ggml_nbytes(o));
         zero.push_back(z);
         one.push_back(o);
-        input_ctxs.push_back(ctx);
         input_bufs.push_back(buf);
     }
     const size_t graph_size = 16;
-    ggml_backend_sched_t sched =
-        ggml_backend_sched_new(backends.data(), nullptr, static_cast<int>(backends.size()), graph_size, false, true);
+    ggml_backend_sched_ptr owned_sched(
+        ggml_backend_sched_new(backends.data(), nullptr, static_cast<int>(backends.size()), graph_size, false, true));
+    ggml_backend_sched_t sched = owned_sched.get();
     ASSERT_NE(sched, nullptr);
-    ggml_init_params params = {ggml_graph_overhead_custom(graph_size, false) + graph_size * ggml_tensor_overhead(),
-                               nullptr, true};
-    ggml_context *ctx = ggml_init(params);
+    ggml_context_ptr context = metadata_context(graph_size, graph_size);
+    ggml_context *ctx = context.get();
     ggml_cgraph *graph = ggml_new_graph_custom(ctx, graph_size, false);
     ggml_tensor *base = ggml_add(ctx, one[1], one[1]);  // 2, on the CPU
     ggml_tensor *mask = ggml_add(ctx, zero[0], one[0]); // 1, on the RPC device
     ggml_tensor *sum = ggml_add_inplace(ctx, base, mask);
     ggml_build_forward_expand(graph, sum);
     ggml_backend_sched_set_tensor_backend(sched, base, cpu);
-    ggml_backend_sched_set_tensor_backend(sched, mask, rpc);
+    ggml_backend_sched_set_tensor_backend(sched, mask, rpc.get());
     ASSERT_TRUE(ggml_backend_sched_alloc_graph(sched, graph));
     ggml_backend_t placed = ggml_backend_sched_get_tensor_backend(sched, sum);
     ASSERT_NE(placed, nullptr);
@@ -719,39 +726,35 @@ TEST(RpcLoopback, AnInPlaceOpRunsOnABackendThatCanWriteItsTensor) {
     for (int64_t i = 0; i < n; ++i) {
         EXPECT_FLOAT_EQ(data[i], 3.0f) << "at " << i;
     }
-    ggml_free(ctx);
-    ggml_backend_sched_free(sched);
+    context.reset();
+    owned_sched.reset();
     for (size_t b = 0; b < backends.size(); ++b) {
         ggml_backend_buffer_free(input_bufs[b]);
-        ggml_free(input_ctxs[b]);
+        input_ctxs[b].reset();
     }
     ggml_backend_free(cpu);
-    ggml_backend_free(rpc);
 }
 
 // GGML_OP_SLEEP (b12550, protocol 10.0.1) busy-waits on the device that runs it and returns its input
 // as a view. Over RPC that device is the server's: the client's compute takes at least the wait, and
 // the data comes back as it went in. A server whose op table lacks the new op would not wait.
-TEST(RpcLoopback, TheSleepOperationRunsOnTheServerAndKeepsItsInput) {
-    loopback_server server;
-    ASSERT_TRUE(server.listening()) << "no free port found for the loopback RPC server";
-    ggml_backend_t rpc = ggml_backend_rpc_init(server.endpoint().c_str(), 0);
-    ASSERT_NE(rpc, nullptr);
+TEST_F(RpcLoopback, TheSleepOperationRunsOnTheServerAndKeepsItsInput) {
+    ASSERT_NO_FATAL_FAILURE(connect());
 
-    ggml_init_params params = {ggml_tensor_overhead() * 4 + ggml_graph_overhead(), nullptr, true};
-    ggml_context *ctx = ggml_init(params);
+    const ggml_context_ptr context = metadata_context(4, GGML_DEFAULT_GRAPH_SIZE);
+    ggml_context *ctx = context.get();
     ggml_tensor *x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4);
     const int32_t wait_us = 300000;
     ggml_tensor *y = ggml_sleep(ctx, x, wait_us);
     ggml_cgraph *graph = ggml_new_graph(ctx);
     ggml_build_forward_expand(graph, y);
-    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, rpc);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, rpc.get());
     ASSERT_NE(buffer, nullptr);
     const std::vector<float> in = {1.5f, -2.0f, 3.25f, 0.0f};
     ggml_backend_tensor_set(x, in.data(), 0, ggml_nbytes(x));
 
     const auto started = std::chrono::steady_clock::now();
-    EXPECT_EQ(ggml_backend_graph_compute(rpc, graph), GGML_STATUS_SUCCESS);
+    EXPECT_EQ(ggml_backend_graph_compute(rpc.get(), graph), GGML_STATUS_SUCCESS);
     std::vector<float> out(in.size());
     ggml_backend_tensor_get(y, out.data(), 0, ggml_nbytes(y));
     const auto elapsed = std::chrono::steady_clock::now() - started;
@@ -759,8 +762,6 @@ TEST(RpcLoopback, TheSleepOperationRunsOnTheServerAndKeepsItsInput) {
     EXPECT_GE(elapsed, std::chrono::microseconds(wait_us)) << "the server did not wait";
     EXPECT_EQ(out, in);
     ggml_backend_buffer_free(buffer);
-    ggml_free(ctx);
-    ggml_backend_free(rpc);
 }
 
 // b12931 (#32532, protocol 11.0.0): the RPC device asks its server which operations the served
@@ -769,18 +770,15 @@ TEST(RpcLoopback, TheSleepOperationRunsOnTheServerAndKeepsItsInput) {
 // the reason every computing test here serves the CPU. The CPU refuses MUL_MAT_ID over Q4_0 experts
 // with F16 activations (it converts the activations to Q8_0 from F32 or BF16 only), and the RPC device
 // serving the CPU must refuse it too, while it takes the same op with F32 activations.
-TEST(RpcLoopback, TheDeviceAnswersSupportsOpAsTheServedDeviceDoes) {
-    loopback_server server;
-    ASSERT_TRUE(server.listening()) << "no free port found for the loopback RPC server";
-    ggml_backend_reg_t reg = ggml_backend_rpc_add_server(server.endpoint().c_str());
-    ASSERT_NE(reg, nullptr);
-    ASSERT_GE(ggml_backend_reg_dev_count(reg), 1u);
-    ggml_backend_dev_t rpc = ggml_backend_reg_dev_get(reg, 0);
+TEST_F(RpcLoopback, TheDeviceAnswersSupportsOpAsTheServedDeviceDoes) {
+    ASSERT_NO_FATAL_FAILURE(serve());
+    ggml_backend_dev_t remote = nullptr;
+    ASSERT_NO_FATAL_FAILURE(rpc_device_of(*server, remote));
     ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     ASSERT_NE(cpu, nullptr);
 
-    ggml_init_params params = {ggml_tensor_overhead() * 16, nullptr, true};
-    ggml_context *ctx = ggml_init(params);
+    const ggml_context_ptr context = metadata_context(ggml_tensor_overhead() * 16);
+    ggml_context *ctx = context.get();
     const int64_t k = 64;
     const int64_t n = 8;
     const int64_t n_expert = 2;
@@ -793,27 +791,23 @@ TEST(RpcLoopback, TheDeviceAnswersSupportsOpAsTheServedDeviceDoes) {
 
     ASSERT_TRUE(ggml_backend_dev_supports_op(cpu, with_f32));
     ASSERT_FALSE(ggml_backend_dev_supports_op(cpu, with_f16)) << "the CPU takes F16 activations now: pick another op";
-    EXPECT_TRUE(ggml_backend_dev_supports_op(rpc, with_f32));
-    EXPECT_FALSE(ggml_backend_dev_supports_op(rpc, with_f16)) << "the RPC device claims an op its server refuses";
-    ggml_free(ctx);
+    EXPECT_TRUE(ggml_backend_dev_supports_op(remote, with_f32));
+    EXPECT_FALSE(ggml_backend_dev_supports_op(remote, with_f16)) << "the RPC device claims an op its server refuses";
 }
 
 // b13170 (#34302): the op params of a custom op are pointers of the client (a function and its user data, or the id
 // string of an internal op such as qwen4exp's ggml_internal_top_k_rows), which the server dereferenced in its
 // supports_op and its compute. The RPC device refuses every custom op without asking its server, so the scheduler
 // runs it on another backend; the CPU it serves takes the same op.
-TEST(RpcLoopback, TheDeviceRefusesACustomOpWhoseParamsAreClientPointers) {
-    loopback_server server;
-    ASSERT_TRUE(server.listening()) << "no free port found for the loopback RPC server";
-    ggml_backend_reg_t reg = ggml_backend_rpc_add_server(server.endpoint().c_str());
-    ASSERT_NE(reg, nullptr);
-    ASSERT_GE(ggml_backend_reg_dev_count(reg), 1u);
-    ggml_backend_dev_t rpc = ggml_backend_reg_dev_get(reg, 0);
+TEST_F(RpcLoopback, TheDeviceRefusesACustomOpWhoseParamsAreClientPointers) {
+    ASSERT_NO_FATAL_FAILURE(serve());
+    ggml_backend_dev_t remote = nullptr;
+    ASSERT_NO_FATAL_FAILURE(rpc_device_of(*server, remote));
     ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     ASSERT_NE(cpu, nullptr);
 
-    ggml_init_params params = {ggml_tensor_overhead() * 16, nullptr, true};
-    ggml_context *ctx = ggml_init(params);
+    const ggml_context_ptr context = metadata_context(ggml_tensor_overhead() * 16);
+    ggml_context *ctx = context.get();
     ggml_tensor *a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
     ggml_tensor *b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
     ggml_custom1_op_t neg1 = [](ggml_tensor *dst, const ggml_tensor *src, int, int, void *) {
@@ -833,10 +827,9 @@ TEST(RpcLoopback, TheDeviceRefusesACustomOpWhoseParamsAreClientPointers) {
 
     ASSERT_TRUE(ggml_backend_dev_supports_op(cpu, custom1));
     ASSERT_TRUE(ggml_backend_dev_supports_op(cpu, custom2));
-    EXPECT_FALSE(ggml_backend_dev_supports_op(rpc, custom1)) << "the RPC device claims a custom op";
-    EXPECT_FALSE(ggml_backend_dev_supports_op(rpc, custom2)) << "the RPC device claims a custom op";
-    EXPECT_TRUE(ggml_backend_dev_supports_op(rpc, plain)) << "the RPC device refuses an ordinary op too";
-    ggml_free(ctx);
+    EXPECT_FALSE(ggml_backend_dev_supports_op(remote, custom1)) << "the RPC device claims a custom op";
+    EXPECT_FALSE(ggml_backend_dev_supports_op(remote, custom2)) << "the RPC device claims a custom op";
+    EXPECT_TRUE(ggml_backend_dev_supports_op(remote, plain)) << "the RPC device refuses an ordinary op too";
 }
 
 namespace {
@@ -889,22 +882,20 @@ struct expanding_cpu_device {
 
 } // namespace
 
-TEST(RpcLoopback, TheAllocSizeOfAnOpIsAskedAgainForALargerSource) {
+TEST_F(RpcLoopback, TheAllocSizeOfAnOpIsAskedAgainForALargerSource) {
     // b12971 (#33611): the client caches the server's alloc size of an op whose size may grow with its
     // sources (ggml_op_alloc_size_may_expand). The key held the op's own layout only, so a TOP_K over 4096
     // values got the size cached for one over 64, and the server's compute buffer was overrun (Metal's TOP_K,
     // CUDA's and Metal's FLASH_ATTN_EXT with the KV length). The key holds the sources' layouts now.
     expanding_cpu_device &device = expanding_cpu_device::instance();
     ASSERT_NE(device.cpu, nullptr);
-    loopback_server server(std::vector<ggml_backend_dev_t>{&device.dev});
-    ASSERT_TRUE(server.listening()) << "no free port found for the loopback RPC server";
-    ggml_backend_reg_t reg = ggml_backend_rpc_add_server(server.endpoint().c_str());
-    ASSERT_NE(reg, nullptr);
-    ASSERT_GE(ggml_backend_reg_dev_count(reg), 1u);
-    ggml_backend_buffer_type_t rpc_buft = ggml_backend_dev_buffer_type(ggml_backend_reg_dev_get(reg, 0));
+    ASSERT_NO_FATAL_FAILURE(serve(std::vector<ggml_backend_dev_t>{&device.dev}));
+    ggml_backend_dev_t remote = nullptr;
+    ASSERT_NO_FATAL_FAILURE(rpc_device_of(*server, remote));
+    ggml_backend_buffer_type_t rpc_buft = ggml_backend_dev_buffer_type(remote);
 
-    ggml_init_params params = {ggml_tensor_overhead() * 8, nullptr, true};
-    ggml_context *ctx = ggml_init(params);
+    const ggml_context_ptr context = metadata_context(ggml_tensor_overhead() * 8);
+    ggml_context *ctx = context.get();
     ggml_tensor *small_top_k = ggml_top_k(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64), 4);
     ggml_tensor *large = ggml_top_k(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4096), 4);
     ASSERT_EQ(ggml_nbytes(small_top_k), ggml_nbytes(large));
@@ -913,44 +904,31 @@ TEST(RpcLoopback, TheAllocSizeOfAnOpIsAskedAgainForALargerSource) {
         << "the size cached for the smaller source came back for the larger one";
     // the same layout again is answered from the cache, with the same size
     EXPECT_EQ(ggml_backend_buft_get_alloc_size(rpc_buft, small_top_k), ggml_nbytes(small_top_k) + 64 * sizeof(float));
-    ggml_free(ctx);
 }
 
-TEST(RpcLoopback, StopEndsTheServerAndFreesThePort) {
-    loopback_server server;
-    ASSERT_TRUE(server.listening());
-    ASSERT_TRUE(accepts_connections(server.port())) << "the probe does not see a server that listens";
-    server.stop();
+TEST_F(RpcLoopback, StopEndsTheServerAndFreesThePort) {
+    ASSERT_NO_FATAL_FAILURE(serve());
+    ASSERT_TRUE(accepts_connections(server->port())) << "the probe does not see a server that listens";
+    server->stop();
     EXPECT_FALSE(ggml_backend_rpc_server_listening());
     // nothing listens on the port any more (a new server binding it proves nothing on Windows)
-    EXPECT_FALSE(accepts_connections(server.port())) << "a connection to the stopped server's port was accepted";
+    EXPECT_FALSE(accepts_connections(server->port())) << "a connection to the stopped server's port was accepted";
     // and the port is free again: a new server can bind the very same endpoint
-    const std::string endpoint = server.endpoint();
-    auto devices = jllama::rpc::server_devices({"CPU"});
-    std::thread again(
-        [&]() { ggml_backend_rpc_start_server(endpoint.c_str(), nullptr, 1, devices.size(), devices.data()); });
-    for (int i = 0; i < 500 && !ggml_backend_rpc_server_listening(); ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
+    loopback_server again(jllama::rpc::server_devices({"CPU"}), server->endpoint(), 1);
     EXPECT_TRUE(ggml_backend_rpc_server_listening());
-    ggml_backend_rpc_stop_server();
-    again.join();
+    again.stop();
 }
 
-TEST(RpcLoopback, StopDisconnectsAClientThatIsStillConnected) {
-    loopback_server server;
-    ASSERT_TRUE(server.listening());
+TEST_F(RpcLoopback, StopDisconnectsAClientThatIsStillConnected) {
     // an open backend keeps its connection -- the server is inside rpc_serve_client when stopped
-    ggml_backend_t rpc = ggml_backend_rpc_init(server.endpoint().c_str(), 0);
-    ASSERT_NE(rpc, nullptr);
+    ASSERT_NO_FATAL_FAILURE(connect());
     // Must return rather than wait for the client to hang up. Without the deadline this passed on
     // Windows after 120 s, where shutdown() alone does not wake the server's blocked recv().
     const auto started = std::chrono::steady_clock::now();
-    server.stop();
+    server->stop();
     EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds(10))
         << "stop waited for the connected client instead of disconnecting it";
     EXPECT_FALSE(ggml_backend_rpc_server_listening());
-    ggml_backend_free(rpc);
 }
 
 TEST(RpcClient, UnreachableServerIsAFailureNotAnAbort) {
@@ -962,13 +940,40 @@ TEST(RpcClient, MalformedEndpointIsAFailureNotAnAbort) {
 }
 
 TEST(RpcClient, TheRegistrationRejectsAnUnreachableServerWithItsName) {
-    try {
-        (void)jllama::rpc::register_requested_servers({"llama", "--rpc", closed_endpoint()});
-        FAIL() << "expected std::invalid_argument";
-    } catch (const std::invalid_argument &e) {
-        EXPECT_NE(std::string(e.what()).find(closed_endpoint()), std::string::npos) << e.what();
-    }
+    expect_invalid_argument(
+        [] { (void)jllama::rpc::register_requested_servers({"llama", "--rpc", closed_endpoint()}); },
+        {closed_endpoint()});
 }
+
+namespace {
+
+// The registry's name of the RPC device of endpoint (the last one registered for it); empty when there is none.
+std::string registered_name_of(const std::string &endpoint) {
+    std::string name;
+    for (const auto &info : jllama::rpc::registered_devices()) {
+        if (info.endpoint == endpoint) {
+            name = info.name;
+        }
+    }
+    return name;
+}
+
+// What pin_devices leaves of a load's parsed devices, its projector's GPU choice and its projector device, for a
+// load that asked for the RPC servers requested; the defaults are a parse that named none of them.
+struct pinned {
+    std::vector<ggml_backend_dev_t> devices;
+    bool mmproj_gpu;
+    ggml_backend_dev_t mmproj;
+};
+
+pinned pin(const std::vector<std::string> &requested, std::vector<ggml_backend_dev_t> devices = {},
+           bool mmproj_gpu = true, ggml_backend_dev_t mmproj = nullptr) {
+    pinned p{std::move(devices), mmproj_gpu, mmproj};
+    jllama::rpc::pin_devices(p.devices, false, p.mmproj_gpu, p.mmproj, requested);
+    return p;
+}
+
+} // namespace
 
 TEST(RpcClient, AStaleServerIsKeptOutOfALaterLoadThatDidNotAskForIt) {
     loopback_server server;
@@ -991,12 +996,7 @@ TEST(RpcClient, AStaleServerIsKeptOutOfALaterLoadThatDidNotAskForIt) {
     // stale ones
     const auto requested = jllama::rpc::register_requested_servers({"llama", "--rpc", endpoint});
     EXPECT_EQ(requested, (std::vector<std::string>{endpoint}));
-    std::string own_name;
-    for (const auto &info : jllama::rpc::registered_devices()) {
-        if (info.endpoint == endpoint) {
-            own_name = info.name;
-        }
-    }
+    const std::string own_name = registered_name_of(endpoint);
     ASSERT_FALSE(own_name.empty()) << endpoint;
     const auto names = [](const std::vector<ggml_backend_dev_t> &list) {
         std::vector<std::string> out;
@@ -1008,10 +1008,7 @@ TEST(RpcClient, AStaleServerIsKeptOutOfALaterLoadThatDidNotAskForIt) {
         return out;
     };
     {
-        std::vector<ggml_backend_dev_t> devices;
-        bool mmproj_gpu = true;
-        ggml_backend_dev_t mmproj = nullptr;
-        jllama::rpc::pin_devices(devices, false, mmproj_gpu, mmproj, requested);
+        const auto [devices, mmproj_gpu, mmproj] = pin(requested);
         ASSERT_FALSE(devices.empty());
         EXPECT_EQ(devices.back(), nullptr) << "null-terminated like parse_device_list";
         const auto listed = names(devices);
@@ -1030,10 +1027,7 @@ TEST(RpcClient, AStaleServerIsKeptOutOfALaterLoadThatDidNotAskForIt) {
 
     // a later load without --rpc is pinned to a list without any RPC device, and so is its projector
     {
-        std::vector<ggml_backend_dev_t> devices;
-        bool mmproj_gpu = true;
-        ggml_backend_dev_t mmproj = nullptr;
-        jllama::rpc::pin_devices(devices, false, mmproj_gpu, mmproj, {});
+        const auto [devices, mmproj_gpu, mmproj] = pin({});
         ASSERT_FALSE(devices.empty());
         EXPECT_EQ(devices.back(), nullptr);
         for (ggml_backend_dev_t dev : devices) {
@@ -1050,20 +1044,14 @@ TEST(RpcClient, AStaleServerIsKeptOutOfALaterLoadThatDidNotAskForIt) {
     // projector follow it), a projector kept on the CPU (--no-mmproj-offload, LLAMA_ARG_MMPROJ_OFFLOAD)
     // or named (--mmproj-device, MTMD_BACKEND_DEVICE)
     {
-        std::vector<ggml_backend_dev_t> devices = {nullptr}; // -dev none
-        bool mmproj_gpu = false;
-        ggml_backend_dev_t mmproj = nullptr;
-        jllama::rpc::pin_devices(devices, false, mmproj_gpu, mmproj, {});
+        const auto [devices, mmproj_gpu, mmproj] = pin({}, {nullptr}, false); // -dev none, --no-mmproj-offload
         EXPECT_EQ(devices, (std::vector<ggml_backend_dev_t>{nullptr}));
         EXPECT_FALSE(mmproj_gpu);
         EXPECT_EQ(mmproj, nullptr);
     }
     {
         ggml_backend_dev_t own = ggml_backend_dev_by_name(own_name.c_str());
-        std::vector<ggml_backend_dev_t> devices;
-        bool mmproj_gpu = true;
-        ggml_backend_dev_t mmproj = own;
-        jllama::rpc::pin_devices(devices, false, mmproj_gpu, mmproj, {});
+        const auto [devices, mmproj_gpu, mmproj] = pin({}, {}, true, own);
         EXPECT_TRUE(mmproj_gpu);
         EXPECT_EQ(mmproj, own) << "a projector device the caller named is not replaced";
     }
@@ -1118,59 +1106,28 @@ TEST(RpcClient, ARegisteredServerThatWentAwayIsReportedOnTheNextRegistration) {
     EXPECT_NE(ggml_backend_rpc_add_server(endpoint.c_str()), nullptr);
     // ... so the registration asks the server itself (patches/0015 exposes the device count), and
     // the load fails now instead of at the first tensor upload
-    try {
-        jllama::rpc::register_server(endpoint);
-        FAIL() << "a server that went away was registered";
-    } catch (const std::invalid_argument &e) {
-        EXPECT_NE(std::string(e.what()).find(endpoint), std::string::npos) << e.what();
-    }
+    expect_invalid_argument([&] { jllama::rpc::register_server(endpoint); }, {endpoint},
+                            "a server that went away was registered");
 }
 
 TEST(RpcClient, TheEnvironmentsServersAreRegisteredAndAnUnreachableOneIsRefused) {
     // upstream's parse registers LLAMA_ARG_RPC's servers itself, so register_requested_servers registers
     // them too: before the parse (outside its lock), with the same message for an unreachable one
-    struct env_reset {
-        ~env_reset() {
-#ifdef _WIN32
-            _putenv_s("LLAMA_ARG_RPC", "");
-#else
-            unsetenv("LLAMA_ARG_RPC");
-#endif
-        }
-    } reset;
-    const auto set_env = [](const std::string &value) {
-#ifdef _WIN32
-        _putenv_s("LLAMA_ARG_RPC", value.c_str());
-#else
-        setenv("LLAMA_ARG_RPC", value.c_str(), 1);
-#endif
-    };
-    set_env(closed_endpoint());
-    try {
-        (void)jllama::rpc::register_requested_servers({"llama", "-m", "x.gguf"});
-        FAIL() << "expected std::invalid_argument";
-    } catch (const std::invalid_argument &e) {
-        EXPECT_NE(std::string(e.what()).find(closed_endpoint()), std::string::npos) << e.what();
-    }
+    const jllama_test::at_scope_exit unset([] { jllama_test::set_env("LLAMA_ARG_RPC", nullptr); });
+    jllama_test::set_env("LLAMA_ARG_RPC", closed_endpoint().c_str());
+    ASSERT_NO_FATAL_FAILURE(expect_invalid_argument(
+        [] { (void)jllama::rpc::register_requested_servers({"llama", "-m", "x.gguf"}); }, {closed_endpoint()}));
     loopback_server server;
     ASSERT_TRUE(server.listening());
-    set_env(server.endpoint());
+    jllama_test::set_env("LLAMA_ARG_RPC", server.endpoint().c_str());
     const auto requested = jllama::rpc::register_requested_servers({"llama", "-m", "x.gguf"});
     EXPECT_EQ(requested, (std::vector<std::string>{server.endpoint()}));
     EXPECT_TRUE(jllama::rpc::is_registered(server.endpoint()));
     // Other tests of this process leave RPC devices behind; the pinned list keeps them out and names
     // the environment's server: this load asked for it.
-    std::string name;
-    for (const auto &device : jllama::rpc::registered_devices()) {
-        if (device.endpoint == server.endpoint()) {
-            name = device.name;
-        }
-    }
+    const std::string name = registered_name_of(server.endpoint());
     ASSERT_FALSE(name.empty());
-    std::vector<ggml_backend_dev_t> devices;
-    bool mmproj_gpu = true;
-    ggml_backend_dev_t mmproj = nullptr;
-    jllama::rpc::pin_devices(devices, false, mmproj_gpu, mmproj, requested);
+    const std::vector<ggml_backend_dev_t> devices = pin(requested).devices;
     ASSERT_FALSE(devices.empty());
     ASSERT_NE(devices.front(), nullptr);
     EXPECT_EQ(std::string(ggml_backend_dev_name(devices.front())), name);
@@ -1367,15 +1324,10 @@ TEST(RpcClient, AServerRestartedWithFewerDevicesIsRefusedOnTheNextRegistration) 
     {
         device_count_server server(1, port);
         ASSERT_TRUE(server.listening()) << "port " << port << " could not be bound again";
-        try {
-            jllama::rpc::register_server(endpoint);
-            FAIL() << "a server serving fewer devices than were registered was registered";
-        } catch (const std::invalid_argument &e) {
-            const std::string message = e.what();
-            EXPECT_NE(message.find(endpoint), std::string::npos) << message;
-            EXPECT_NE(message.find("1 device"), std::string::npos) << message;
-            EXPECT_NE(message.find("2 "), std::string::npos) << message;
-        }
+        ASSERT_NO_FATAL_FAILURE(expect_invalid_argument([&] { jllama::rpc::register_server(endpoint); },
+                                                        {endpoint, "1 device", "2 "},
+                                                        "a server serving fewer devices than were registered was "
+                                                        "registered"));
     }
     {
         device_count_server server(3, port);
