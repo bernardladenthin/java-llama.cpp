@@ -720,6 +720,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13609** (from b13602, 7 upstream commits, upstream master of 2026-12-22, pinned by its commit). A
+  MiniMax-01 GGUF with a `full_attention_interval` of 0 fails its load by name, where it ended the process
+  (`SIGFPE`), and a Nemotron-H one with an `ssm.group_count` of 0 likewise (#35489, #35492); the Linux aarch64 jar's
+  SVE modules compute the Q8_0 dot product with i8mm (#33545); `--fit` and `--moe-cache-fit` measure a DFlash,
+  EAGLE-3 or Gemma 4 assistant draft with its target (#35189, a GPU host's concern); the rest changes the CUDA and
+  Vulkan backends.
 - **llama.cpp b13602** (from b13598, 4 upstream commits, upstream master of 2026-12-22). A fused op of a CPU layer --
   flash attention among them -- stays on when an accelerator device (ggml-blas, ggml-zdnn, ggml-zendnn) runs it
   (#35519); before, llama.cpp turned it off wherever such a device was registered. No shipped jar has one;

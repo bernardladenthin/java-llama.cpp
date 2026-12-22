@@ -6221,6 +6221,77 @@ TEST(CApiShard, AnExtraShardInAnotherDirectoryCompletesTheModel) {
 // in 64 bits. The GGUF carries the hparams and a byte vocabulary, no tensors: the check stands before
 // the tensors, so a count that matches fails the load at the first missing tensor instead, which tells
 // the refusal apart from any other failed load.
+namespace {
+
+// An architecture whose hyperparameters include one a load divides by: a GGUF of the hyperparameters and a vocabulary
+// only, with that value 0 or 1.
+struct zero_divisor_case {
+    const char *name;
+    const char *arch;
+    const char *key;     // the divisor, below the architecture
+    const char *refusal; // what the load names for 0
+    void (*write_rest)(jllama_test::gguf_file &f);
+};
+
+void PrintTo(const zero_divisor_case &c, std::ostream *os) { *os << c.name; }
+
+// The load of a GGUF of `c`'s hyperparameters with the divisor `value`, in a process of its own: until b13609 a 0
+// ended the process with a division by zero (SIGFPE). The child writes the loader's log to stderr and ends with 0.
+void load_with_divisor(const zero_divisor_case &c, uint32_t value) {
+    jllama_test::gguf_file f(c.arch, 0, 1u << 20);
+    f.u32(f.key("context_length"), 64);
+    f.u32(f.key("embedding_length"), 32);
+    f.u32(f.key("block_count"), 4);
+    f.u32(f.key("feed_forward_length"), 64);
+    f.u32(f.key("attention.head_count"), 2);
+    f.u32(f.key("attention.head_count_kv"), 2);
+    c.write_rest(f);
+    f.u32(f.key(c.key), value);
+    jllama_test::tiny_vocabulary::bytes().write_gpt2(f, "default");
+    const std::string path = f.write_to(
+        (jllama_test::test_temp_directory() / (std::string("jllama-c-api-divisor-") + c.name + ".gguf")).string());
+    LogCapture log;
+    jllama_model *model = load_tiny(path, {});
+    log.stop();
+    std::fprintf(stderr, "loaded: %d\n%s\n", model != nullptr ? 1 : 0, log.text().c_str());
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::_Exit(0);
+}
+
+class CApiZeroDivisor : public ::testing::TestWithParam<zero_divisor_case> {};
+
+TEST_P(CApiZeroDivisor, AHyperparameterThatWouldDivideByZeroFailsTheLoadByName) {
+    // b13609 (#35489, #35492): red at b13602, where a 0 ended the process (MiniMax-01's layer pattern divides by the
+    // interval) or reached the tensors and failed there (Nemotron-H's group count) instead of naming the value
+    const zero_divisor_case &c = GetParam();
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    EXPECT_EXIT(load_with_divisor(c, 0), ::testing::ExitedWithCode(0), std::string("loaded: 0(.|\n)*") + c.refusal);
+    // a divisor of 1 passes the check and fails at the tensors the GGUF does not have
+    EXPECT_EXIT(load_with_divisor(c, 1), ::testing::ExitedWithCode(0),
+                "loaded: 0(.|\n)*tensor 'token_embd.weight' not found");
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Architectures, CApiZeroDivisor,
+    ::testing::Values(zero_divisor_case{"minimax_01", "minimax-01", "full_attention_interval",
+                                        "full_attention_interval must be > 0",
+                                        [](jllama_test::gguf_file &f) {
+                                            f.f32(f.key("attention.layer_norm_rms_epsilon"), 1e-6f);
+                                            f.f32(f.key("residual_scale"), 1.0f);
+                                        }},
+                      zero_divisor_case{"nemotron_h", "nemotron_h", "ssm.group_count", "ssm_n_group must be > 0",
+                                        [](jllama_test::gguf_file &f) {
+                                            f.f32(f.key("attention.layer_norm_epsilon"), 1e-5f);
+                                            f.u32(f.key("ssm.conv_kernel"), 4);
+                                            f.u32(f.key("ssm.inner_size"), 64);
+                                            f.u32(f.key("ssm.state_size"), 16);
+                                            f.u32(f.key("ssm.time_step_rank"), 2);
+                                        }}),
+    [](const ::testing::TestParamInfo<zero_divisor_case> &info) { return std::string(info.param.name); });
+
+} // namespace
+
 TEST(CApiHrm, ASlotCountThatDoesNotMatchTheBlockCountFailsTheLoadAndTheProcessGoesOn) {
     const auto write = [](const std::string &prefix, uint32_t per_stack, uint32_t h_cycles, uint32_t l_cycles) {
         jllama_test::gguf_file f("hrm_text", 0, 1u << 20);
@@ -33163,7 +33234,8 @@ TEST(CApiLogCallback, ALoggerSetDuringAFitIsTheLoggerAfterIt) {
     uint32_t ngl_skip = 0;
     uint32_t n_ctx_train = 0;
     uint32_t n_expert = 0;
-    common_get_device_memory_data({path}, &mparams, &cparams, devs, ngl, ngl_skip, n_ctx_train, n_expert,
+    // since b13608 (#35189) the measurement can keep its model and context for the caller (nullptr: freed)
+    common_get_device_memory_data({path}, &mparams, &cparams, devs, ngl, ngl_skip, n_ctx_train, n_expert, nullptr,
                                   GGML_LOG_LEVEL_ERROR);
     ASSERT_TRUE(g_fit_scope_probe.set) << "no line of the fit reached the logger";
     ASSERT_NE(g_fit_scope_probe.installed, nullptr);
