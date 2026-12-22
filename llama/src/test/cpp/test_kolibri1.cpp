@@ -300,14 +300,8 @@ Mat concat(const std::vector<Mat> &parts) {
 
 std::string write_gguf(const Weights &w, const Dialect &d) {
     jllama_test::gguf_file f(d.arch, 0, 64u * 1024 * 1024);
-    f.u32(f.key("context_length"), N_CTX_TRAIN);
-    f.u32(f.key("embedding_length"), N_EMBD);
-    f.u32(f.key("block_count"), N_LAYER);
-    f.u32(f.key("feed_forward_length"), N_FF_EXP);
-    f.u32(f.key("attention.head_count"), N_HEAD);
-    f.u32(f.key("attention.head_count_kv"), N_HEAD_KV);
-    f.u32(f.key("attention.key_length"), HEAD_DIM);
-    f.u32(f.key("attention.value_length"), HEAD_DIM);
+    f.decoder_dims(N_CTX_TRAIN, N_EMBD, N_LAYER, N_FF_EXP, N_HEAD, N_HEAD_KV);
+    f.head_length(HEAD_DIM);
     f.f32(f.key("attention.layer_norm_rms_epsilon"), RMS_EPS);
     f.u32(f.key("attention.sliding_window"), N_SWA);
     std::vector<int8_t> pattern(IS_SWA.begin(), IS_SWA.end()); // gguf bool is one byte
