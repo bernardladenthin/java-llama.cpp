@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -28,6 +29,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -338,6 +340,26 @@ bool eventually(Predicate predicate, std::chrono::milliseconds budget = std::chr
     } while (std::chrono::steady_clock::now() < deadline);
     return predicate();
 }
+
+// A stop run on a thread of its own, which nothing joins: a stop that hangs must not hang the test, or a death-test
+// child, which ends with std::_Exit. The thread keeps the result alive through its shared pointer.
+class stop_on_a_thread {
+  public:
+    explicit stop_on_a_thread(std::function<int()> stop) : status_(std::make_shared<std::atomic<int>>(-1)) {
+        std::thread([status = status_, stop = std::move(stop)]() { status->store(stop()); }).detach();
+    }
+    // Whether the stop has returned within `budget` (asked every 20 ms).
+    bool returned_within(std::chrono::milliseconds budget) const {
+        eventually([&] { return returned(); }, budget, std::chrono::milliseconds(20));
+        return returned();
+    }
+    bool returned() const { return status_->load() != -1; }
+    // What the stop returned, -1 while it runs.
+    int status() const { return status_->load(); }
+
+  private:
+    std::shared_ptr<std::atomic<int>> status_;
+};
 
 // ---- Speech ----
 

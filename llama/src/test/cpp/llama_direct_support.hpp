@@ -304,6 +304,10 @@ inline ggml_status compute_on_cpu(ggml_context *ctx, ggml_tensor *out, int threa
     return ggml_graph_compute_with_ctx(ctx, gf, threads);
 }
 
+// The i-th value of a grid of multiples of 1/8 in [-2, 2], shifted by salt: inputs every type of F32, F16 and BF16
+// holds exactly, so a result over them can be held to the same result in another type.
+inline float grid_value(int64_t i, int salt) { return static_cast<float>(((i * 7 + salt * 13) % 33) - 16) / 8.0f; }
+
 // The elements of an F32 tensor.
 inline std::vector<float> f32_values(const ggml_tensor *t) {
     const auto *data = static_cast<const float *>(t->data);

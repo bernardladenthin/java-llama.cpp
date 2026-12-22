@@ -50,14 +50,11 @@ constexpr int D0 = 3;
 constexpr int D1 = 1;
 constexpr int THREADS = 3;
 
-// a value of the grid of multiples of 1/8 in [-2, 2]
-float grid(int64_t i, int salt) { return static_cast<float>(((i * 7 + salt * 13) % 33) - 16) / 8.0f; }
-
 int64_t out_size(int in, int k, int s, int p, int d) { return (in + 2 * p - d * (k - 1) - 1) / s + 1; }
 
-float input_value(int64_t x, int64_t y, int64_t c, int64_t n) { return grid(x + W * (y + H * (c + C * n)), 1); }
+float input_value(int64_t x, int64_t y, int64_t c, int64_t n) { return grid_value(x + W * (y + H * (c + C * n)), 1); }
 
-float kernel_value(int64_t kx, int64_t ky, int64_t c) { return grid(kx + KW * (ky + KH * c), 2); }
+float kernel_value(int64_t kx, int64_t ky, int64_t c) { return grid_value(kx + KW * (ky + KH * c), 2); }
 
 struct conv_result {
     std::vector<float> values; // in the order x, y, c, n

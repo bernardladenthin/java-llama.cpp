@@ -45,13 +45,10 @@ constexpr int64_t HC = 4;
 constexpr int64_t N_TOKENS = 3;
 constexpr float GATE_SCALE = 0.5f;
 
-// a value of the grid of multiples of 1/8 in [-2, 2], all representable in BF16
-float grid(int64_t i, int salt) { return static_cast<float>(((i * 7 + salt * 13) % 33) - 16) / 8.0f; }
-
 ggml_tensor *tensor(ggml_context *ctx, ggml_type type, const std::vector<int64_t> &ne, int salt) {
     ggml_tensor *t = ggml_new_tensor(ctx, type, static_cast<int>(ne.size()), ne.data());
     for (int64_t i = 0; i < ggml_nelements(t); ++i) {
-        const float v = grid(i, salt);
+        const float v = grid_value(i, salt);
         if (type == GGML_TYPE_F32) {
             static_cast<float *>(t->data)[i] = v;
         } else {
@@ -103,11 +100,11 @@ std::vector<double> reference(hc_op op) {
             for (int64_t i = 0; i < N_EMBD; ++i) {
                 double sum = 0.0;
                 for (int64_t h = 0; h < HC; ++h) {
-                    const double x = grid(i + N_EMBD * (h + HC * t), 1);
+                    const double x = grid_value(i + N_EMBD * (h + HC * t), 1);
                     if (op == hc_op::pre) {
-                        sum += x * grid(h + HC * t, 2);
+                        sum += x * grid_value(h + HC * t, 2);
                     } else {
-                        sum += x / (1.0 + std::exp(-static_cast<double>(grid(i + N_EMBD * (h + HC * t), 3))));
+                        sum += x / (1.0 + std::exp(-static_cast<double>(grid_value(i + N_EMBD * (h + HC * t), 3))));
                     }
                 }
                 r.push_back(op == hc_op::pre ? sum : GATE_SCALE * sum);
@@ -118,14 +115,14 @@ std::vector<double> reference(hc_op op) {
     for (int64_t t = 0; t < N_TOKENS; ++t) {
         for (int64_t dst = 0; dst < HC; ++dst) {
             for (int64_t i = 0; i < N_EMBD; ++i) {
-                double v = static_cast<double>(grid(i + N_EMBD * t, 4)) * grid(dst + HC * t, 6);
+                double v = static_cast<double>(grid_value(i + N_EMBD * t, 4)) * grid_value(dst + HC * t, 6);
                 if (op == hc_op::post) {
                     for (int64_t src = 0; src < HC; ++src) {
-                        v += static_cast<double>(grid(i + N_EMBD * (src + HC * t), 5)) *
-                             grid(dst + HC * (src + HC * t), 7);
+                        v += static_cast<double>(grid_value(i + N_EMBD * (src + HC * t), 5)) *
+                             grid_value(dst + HC * (src + HC * t), 7);
                     }
                 } else {
-                    v += grid(i + N_EMBD * (dst + HC * t), 5);
+                    v += grid_value(i + N_EMBD * (dst + HC * t), 5);
                 }
                 r.push_back(v);
             }
