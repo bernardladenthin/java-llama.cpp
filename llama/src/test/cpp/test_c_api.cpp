@@ -10071,6 +10071,106 @@ jllama_model *load_with_kv_file(const std::string &path, std::vector<std::string
 
 } // namespace
 
+namespace {
+
+// An accelerator device of the test's own (GGML_BACKEND_DEVICE_TYPE_ACCEL, as ggml-blas, ggml-zdnn and ggml-zendnn
+// register one): it takes ops of the CPU layers and computes them with a CPU backend, whose graphs it counts.
+// Registered in a process of its own, since ggml's registry has no unregister and every context initialises an ACCEL
+// backend of every such device.
+namespace fake_accel {
+
+std::atomic<int> graphs_computed{0};
+ggml_status (*cpu_graph_compute)(ggml_backend_t, ggml_cgraph *) = nullptr;
+ggml_guid guid = {0x6a, 0x6c, 0x6c, 0x61, 0x6d, 0x61, 0x2d, 0x61, 0x63, 0x63, 0x65, 0x6c, 0x2d, 0x74, 0x73, 0x74};
+
+ggml_status counting_graph_compute(ggml_backend_t backend, ggml_cgraph *graph) {
+    graphs_computed.fetch_add(1);
+    return cpu_graph_compute(backend, graph);
+}
+
+const char *name(ggml_backend_dev_t) { return "FAKEACCEL"; }
+void memory(ggml_backend_dev_t, size_t *free, size_t *total) { *free = *total = 0; }
+enum ggml_backend_dev_type type(ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_ACCEL; }
+void props(ggml_backend_dev_t dev, ggml_backend_dev_props *props) {
+    *props = ggml_backend_dev_props{};
+    props->name = name(dev);
+    props->description = name(dev);
+    props->type = GGML_BACKEND_DEVICE_TYPE_ACCEL;
+}
+ggml_backend_t init(ggml_backend_dev_t dev, const char *) {
+    ggml_backend_t backend = ggml_backend_cpu_init(); // its free() deletes the context and the backend
+    cpu_graph_compute = backend->iface.graph_compute;
+    backend->iface.graph_compute = &counting_graph_compute;
+    backend->guid = &guid;
+    backend->device = dev;
+    return backend;
+}
+ggml_backend_buffer_type_t buffer_type(ggml_backend_dev_t) { return ggml_backend_cpu_buffer_type(); }
+// every op the CPU takes: the scheduler gives an accelerator the ops with weights in a buffer it can read (the
+// matmuls of the CPU layers) and the ops after them, flash attention among them (it skips flash attention's own
+// sources when it chooses by weights)
+bool supports_op(ggml_backend_dev_t, const ggml_tensor *op) {
+    return ggml_backend_dev_supports_op(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), op);
+}
+bool supports_buft(ggml_backend_dev_t, ggml_backend_buffer_type_t buft) {
+    return buft == ggml_backend_cpu_buffer_type();
+}
+
+ggml_backend_reg reg = {};
+ggml_backend_device device = {};
+const char *reg_name(ggml_backend_reg_t) { return "FAKEACCEL"; }
+size_t device_count(ggml_backend_reg_t) { return 1; }
+ggml_backend_dev_t device_at(ggml_backend_reg_t, size_t) { return &device; }
+
+void register_it() {
+    device.iface = ggml_backend_device_i{};
+    device.iface.get_name = &name;
+    device.iface.get_description = &name;
+    device.iface.get_memory = &memory;
+    device.iface.get_type = &type;
+    device.iface.get_props = &props;
+    device.iface.init_backend = &init;
+    device.iface.get_buffer_type = &buffer_type;
+    device.iface.supports_op = &supports_op;
+    device.iface.supports_buft = &supports_buft;
+    device.reg = &reg;
+    reg.api_version = GGML_BACKEND_API_VERSION;
+    reg.iface = ggml_backend_reg_i{};
+    reg.iface.get_name = &reg_name;
+    reg.iface.get_device_count = &device_count;
+    reg.iface.get_device = &device_at;
+    ggml_backend_register(&reg);
+}
+
+} // namespace fake_accel
+
+// b13602 (#35519): the probe of flash attention (and of the other fused ops) compared the device the op runs on
+// with the device of its layer, and an accelerator that runs the op of a CPU layer was a mismatch, so flash
+// attention was turned off ("not supported, set to disabled") wherever such a device was registered.
+void an_accelerator_that_runs_the_flash_attention_of_cpu_layers_keeps_it_on() {
+    fake_accel::register_it();
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-fake-accel");
+    ASSERT_FALSE(path.empty());
+    LogCapture log;
+    jllama_model *model = load_tiny(path, {"-lv", "5"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    EXPECT_FALSE(greedy_answer(model, 4).empty());
+    jllama_model_free(model);
+    log.stop();
+    EXPECT_EQ(log.count("Flash Attention not supported, set to disabled"), 0) << log.text();
+    EXPECT_GE(log.count("Flash Attention enabled"), 1) << log.text();
+    EXPECT_GT(fake_accel::graphs_computed.load(), 0) << "the accelerator computed no graph: it took no flash attention";
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+} // namespace
+
+TEST(CApiAccelDevice, AnAcceleratorThatRunsTheFlashAttentionOfCpuLayersKeepsItOn) {
+    // red at b13598: flash attention was disabled, and the accelerator computed nothing
+    in_a_process_of_its_own(&an_accelerator_that_runs_the_flash_attention_of_cpu_layers_keeps_it_on);
+}
+
 TEST(CApiKvOffloadDir, ANemoChonkKeepsItsAttentionKvInTheFileAndAnswersAsWithout) {
     // The load names the file's one layer, the directory stays empty (the file is unlinked), and the model answers
     // as without the option -- on one backend bitwise, since only the place of the rows changes. With a second
