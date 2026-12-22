@@ -949,7 +949,10 @@ public final class InferenceParameters extends JsonParameters {
      * b12969 {@code "off"}) turns thinking off and, since b12624, also reaches a template that renders it
      * as a level of its own; another
      * level becomes the template variable {@code reasoning_effort}, and a level the template raises on
-     * is refused as an {@code InvalidRequestException} naming the levels it supports (b12431).
+     * is refused as an {@code InvalidRequestException} naming the levels it supports (b12431). Since
+     * b13586 some chat formats name their levels themselves (gpt-oss and llm-jp: low, medium, high;
+     * Muse Glimmer 1.0: low to xhigh; Olala: none to high) and refuse the other levels the same way; there
+     * a {@code "none"} the format does not list renders the template's own default level.
      * {@code ModelMeta.getReasoningEffortLevels()} lists the levels a template renders differently.
      *
      * @param effort the level, e.g. {@code "none"}, {@code "low"} or {@code "high"}

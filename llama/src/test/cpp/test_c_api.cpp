@@ -95,6 +95,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/resource.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -2574,6 +2575,126 @@ TEST(CApiTemplate, AReasoningEffortOfOffTurnsThinkingOffLikeNone) {
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
 }
+
+namespace {
+
+// A dialect of llama.cpp's chat code that caps the reasoning_effort levels of its template (b13586, #35332). Each
+// template renders a level as it is given, so before the dialect named its levels every one of the seven was the
+// template's and none was refused.
+struct effort_cap_case {
+    const char *name;
+    const char *file;                  // upstream's template, read from the fetched llama.cpp tree
+    std::vector<std::string> levels;   // chat_template_caps.reasoning_effort_levels
+    std::vector<std::string> rejected; // chat_template_caps.reasoning_effort_rejected
+    std::string marker;                // what the template renders before the level
+    std::string marker_end;            // and after it
+    std::string none_renders;          // the level the prompt names for a request with "none"
+};
+
+void PrintTo(const effort_cap_case &c, std::ostream *os) { *os << c.name; }
+
+class CApiReasoningEffortCaps : public ::testing::TestWithParam<effort_cap_case> {};
+
+TEST_P(CApiReasoningEffortCaps, ADialectCapsTheReasoningEffortItsTemplateWouldRenderVerbatim) {
+    const effort_cap_case &c = GetParam();
+    const std::string tmpl = upstream_template(c.file);
+    ASSERT_FALSE(tmpl.empty()) << c.file << " is not in the fetched llama.cpp tree";
+    const std::string path = write_tiny_llama_gguf(std::string("jllama-c-api-effort-caps-") + c.name);
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_with_chat_template(path, tmpl);
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const at_scope_exit cleanup([&]() {
+        jllama_model_free(model);
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+    });
+
+    Owned meta;
+    ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    const json caps = json::parse(meta.str()).at("chat_template_caps");
+    EXPECT_EQ(caps.at("reasoning_effort_levels").get<std::vector<std::string>>(), c.levels) << caps.dump();
+    EXPECT_EQ(caps.at("reasoning_effort_rejected").get<std::vector<std::string>>(), c.rejected) << caps.dump();
+
+    std::string supported;
+    for (const std::string &level : c.levels) {
+        supported += (supported.empty() ? "" : ", ") + level;
+    }
+    for (const std::string &level : c.rejected) {
+        Owned prompt;
+        EXPECT_EQ(jllama_apply_template(model, effort_request(level.c_str()).dump().c_str(), &prompt.s),
+                  JLLAMA_STATUS_INVALID_REQUEST)
+            << level;
+        const std::string error = jllama_last_error();
+        EXPECT_NE(error.find("is not supported by the chat template, supported levels: " + supported),
+                  std::string::npos)
+            << level << ": " << error;
+    }
+    for (const std::string &level : c.levels) {
+        if (level != "none") {
+            const std::string prompt = rendered(model, effort_request(level.c_str()).dump());
+            EXPECT_NE(prompt.find(c.marker + level + c.marker_end), std::string::npos) << level << ": " << prompt;
+        }
+    }
+    // "none" is never refused. A template whose levels do not hold it renders its own default: the server leaves
+    // the level out and only turns thinking off, which none of these templates reads.
+    const std::string none = rendered(model, effort_request("none").dump());
+    EXPECT_NE(none.find(c.marker + c.none_renders + c.marker_end), std::string::npos) << none;
+}
+
+INSTANTIATE_TEST_SUITE_P(Dialects, CApiReasoningEffortCaps,
+                         ::testing::Values(effort_cap_case{"gpt_oss",
+                                                           "openai-gpt-oss-120b.jinja",
+                                                           {"low", "medium", "high"},
+                                                           {"minimal", "xhigh", "max"},
+                                                           "Reasoning: ",
+                                                           "\n",
+                                                           "medium"},
+                                           effort_cap_case{"llm_jp",
+                                                           "llm-jp-llm-jp-4.1-8b-thinking.jinja",
+                                                           {"low", "medium", "high"},
+                                                           {"minimal", "xhigh", "max"},
+                                                           "Reasoning: ",
+                                                           "\n",
+                                                           "medium"},
+                                           effort_cap_case{"olala",
+                                                           "OVHaiLLM-Olala-v1.0-mini.jinja",
+                                                           {"none", "low", "medium", "high"},
+                                                           {"minimal", "xhigh", "max"},
+                                                           "Reasoning effort: ",
+                                                           "\n",
+                                                           "none"},
+                                           effort_cap_case{"muse_glimmer",
+                                                           "muse-glimmer.jinja",
+                                                           {"low", "medium", "high", "xhigh"},
+                                                           {"minimal", "max"},
+                                                           "Reasoning strength: ",
+                                                           ".",
+                                                           "high"}),
+                         [](const ::testing::TestParamInfo<effort_cap_case> &info) {
+                             return std::string(info.param.name);
+                         });
+
+TEST(CApiReasoningEffortCheck, ALevelOutsideTheCandidatesOrGivenAsATemplateKwargIsNotChecked) {
+    // Coverage: the server checks a request's reasoning_effort against the levels only when it is one of the six
+    // candidates (minimal, low, medium, high, xhigh, max), and only the body's field: "ultra" and a level given
+    // through chat_template_kwargs reach gpt-oss's template as they are.
+    const std::string tmpl = upstream_template("openai-gpt-oss-120b.jinja");
+    ASSERT_FALSE(tmpl.empty()) << "the gpt-oss template is not in the fetched llama.cpp tree";
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-effort-caps-unchecked");
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_with_chat_template(path, tmpl);
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    EXPECT_NE(rendered(model, effort_request("ultra").dump()).find("Reasoning: ultra\n"), std::string::npos);
+    json kwarg = effort_request("high");
+    kwarg.erase("reasoning_effort");
+    kwarg["chat_template_kwargs"] = {{"reasoning_effort", "xhigh"}};
+    EXPECT_NE(rendered(model, kwarg.dump()).find("Reasoning: xhigh\n"), std::string::npos);
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+} // namespace
 
 TEST(CApiTemplateStops, ARawCompletionWithMessagesStopsAtTheStopWordsOfTheChatTemplate) {
     // A chat template can add stop strings of its own (upstream's Laguna workaround adds
@@ -11826,41 +11947,59 @@ TEST(CApiServer, TheCommandLineMarkerLetsARequestPrintAndEndTheProcess) {
     EXPECT_NE(std::string(jllama_last_error()).find("--version "), std::string::npos) << jllama_last_error();
 }
 
-// Every parse reads llama.cpp's config files before the argv (common_params_apply_system_config: the user's
-// $XDG_CONFIG_HOME/llama.cpp/config.ini, %APPDATA%\llama.cpp\config.ini on Windows, and the system's), and a key there
-// is any option without its dashes: one of the requests that print and call exit(0) ended the process at the next
-// load. Here the user's file names each of them in turn (one key per load: a key that ends the process ends this
-// child), and each load answers.
-void a_config_file_that_asks_for_a_command_line_request_does_not_end_the_process() {
-    const std::string path = write_tiny_llama_gguf("jllama-c-api-config-requests");
-    ASSERT_FALSE(path.empty());
-    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-config-requests");
-    ASSERT_TRUE(std::filesystem::create_directories(dir / "llama.cpp"));
+// Points the user's config directory of llama.cpp at `dir` for this process: $XDG_CONFIG_HOME, %APPDATA% on Windows.
+// The user's config file is <dir>/llama/config.ini since b13588 (#35229), <dir>/llama.cpp/config.ini before, which is
+// read while the new one does not exist (and, with patches/0116, not moved).
+void use_as_user_config_directory(const std::filesystem::path &dir) {
 #if defined(_WIN32)
     _putenv_s("APPDATA", dir.string().c_str());
 #else
     setenv("XDG_CONFIG_HOME", dir.string().c_str(), 1);
 #endif
+}
+
+// Writes `text` as the config file of the user's config directory `dir`, under `sub` ("llama" or "llama.cpp").
+void write_user_config(const std::filesystem::path &dir, const char *sub, const std::string &text) {
+    std::filesystem::create_directories(dir / sub);
+    std::ofstream config(dir / sub / "config.ini", std::ios::binary | std::ios::trunc);
+    config << text;
+}
+
+// Every parse reads llama.cpp's config files before the argv (common_params_apply_system_config: the user's
+// $XDG_CONFIG_HOME/llama/config.ini, %APPDATA%\llama\config.ini on Windows, the legacy llama.cpp directory while that
+// does not exist, and the system's), and a key there is any option without its dashes: one of the requests that print
+// and call exit(0) ended the process at the next load. Here the user's file names each of them in turn (one key per
+// load: a key that ends the process ends this child), and each load answers; the legacy file is read the same way.
+void a_config_file_that_asks_for_a_command_line_request_does_not_end_the_process() {
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-config-requests");
+    ASSERT_FALSE(path.empty());
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-config-requests");
+    ASSERT_TRUE(std::filesystem::create_directories(dir));
+    use_as_user_config_directory(dir);
     for (const char *key : {"help", "h", "usage", "completion-bash", "list-devices", "cache-list", "cl"}) {
-        {
-            std::ofstream config(dir / "llama.cpp" / "config.ini", std::ios::binary | std::ios::trunc);
-            config << key << " = true\n";
-        }
+        write_user_config(dir, "llama", std::string(key) + " = true\n");
         jllama_model *model = load_tiny(path, {});
         ASSERT_NE(model, nullptr) << key << ": " << jllama_last_error();
         EXPECT_FALSE(greedy_answer(model, 4).empty()) << key;
         jllama_model_free(model);
     }
     // the file is read: a key of it that is no request applies, here the model's name
-    {
-        std::ofstream config(dir / "llama.cpp" / "config.ini", std::ios::binary | std::ios::trunc);
-        config << "list-devices = true\nalias = from-config\n";
-    }
+    write_user_config(dir, "llama", "list-devices = true\nalias = from-config\n");
     jllama_model *model = load_tiny(path, {});
     ASSERT_NE(model, nullptr) << jllama_last_error();
     Owned meta;
     ASSERT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
     EXPECT_EQ(json::parse(meta.str()).at("name").get<std::string>(), "from-config") << meta.str();
+    jllama_model_free(model);
+    // the legacy file, read while the new one does not exist, is filtered the same way (the same loop over the files)
+    std::error_code removed;
+    std::filesystem::remove_all(dir / "llama", removed);
+    write_user_config(dir, "llama.cpp", "help = true\nalias = from-legacy\n");
+    model = load_tiny(path, {});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    Owned legacy_meta;
+    ASSERT_EQ(jllama_model_meta(model, &legacy_meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(json::parse(legacy_meta.str()).at("name").get<std::string>(), "from-legacy") << legacy_meta.str();
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
@@ -11871,6 +12010,53 @@ TEST(CApiParseErrors, AConfigFileThatAsksForACommandLineRequestDoesNotEndTheProc
     // patches/0104: red before -- the child printed the usage, the devices, the cache or the completion script and
     // ended with status 0 at its first load
     in_a_process_of_its_own(&a_config_file_that_asks_for_a_command_line_request_does_not_end_the_process);
+}
+
+// The name a model of the tiny file at `path` gets from the user's config files (alias), "" when the
+// load or the meta fails (each an EXPECT of its own).
+std::string name_from_user_config(const std::string &path) {
+    jllama_model *model = load_tiny(path, {});
+    EXPECT_NE(model, nullptr) << jllama_last_error();
+    if (model == nullptr) {
+        return std::string();
+    }
+    Owned meta;
+    EXPECT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    jllama_model_free(model);
+    return meta.s == nullptr ? std::string() : json::parse(meta.str()).at("name").get<std::string>();
+}
+
+// The user's config files of b13588 (#35229): the new directory wins over the legacy one, and a legacy file alone is
+// read where it is -- upstream moves it into the new directory at every parse, which patches/0116 leaves out: a
+// library moves none of the user's files (an older llama.cpp on the machine lost its config at the first model load).
+void the_user_config_files_are_read_and_none_is_moved() {
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-user-config");
+    ASSERT_FALSE(path.empty());
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-user-config");
+    ASSERT_TRUE(std::filesystem::create_directories(dir));
+    use_as_user_config_directory(dir);
+    std::error_code ignored;
+
+    write_user_config(dir, "llama", "alias = from-new\n");
+    EXPECT_EQ(name_from_user_config(path), "from-new") << "the user's config of the new directory is not read";
+
+    write_user_config(dir, "llama.cpp", "alias = from-legacy\n");
+    EXPECT_EQ(name_from_user_config(path), "from-new") << "the legacy config won over the new one";
+    EXPECT_TRUE(std::filesystem::exists(dir / "llama.cpp" / "config.ini"));
+
+    std::filesystem::remove_all(dir / "llama", ignored);
+    EXPECT_EQ(name_from_user_config(path), "from-legacy") << "a legacy config alone is not read";
+    EXPECT_TRUE(std::filesystem::exists(dir / "llama.cpp" / "config.ini")) << "the legacy config was moved";
+    EXPECT_FALSE(std::filesystem::exists(dir / "llama")) << "the load created the new config directory";
+
+    std::filesystem::remove_all(dir, ignored);
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiParseErrors, TheUserConfigFilesAreReadAndNoneIsMoved) {
+    // b13588 (#35229): red with the commit reverted (the new directory was not read); the last part red without
+    // patches/0116 (the legacy file moved into the new directory)
+    in_a_process_of_its_own(&the_user_config_files_are_read_and_none_is_moved);
 }
 
 TEST(CApiParseErrors, AnOptionThatPrintsAndEndsTheProcessIsRefused) {
@@ -22728,19 +22914,23 @@ TEST(CApiServer, TheExitCodeIsMinusOneWhileTheServerRunsAndForNull) {
 namespace {
 
 // b13177 (#31489): a router started with --service-sock also serves its API without the API key on a UNIX socket,
-// for upstream's 'llama service' client, and writes service.json into the user's config directory
-// ($XDG_CONFIG_HOME/llama.cpp), holding the service.lock there while it runs. A process of its own, since the
-// config directory comes from the environment.
+// for upstream's 'llama service' client, and writes service.json into llama's data directory ($LLAMA_HOME, else
+// ~/.llama; the config directory $XDG_CONFIG_HOME/llama.cpp until b13587), holding the service.lock there while it
+// runs. A process of its own, since both directories come from the environment.
 void an_embedded_router_serves_its_service_socket_and_stops_through_it() {
     const std::filesystem::path dir =
         jllama_test::test_temp_directory() / ("jllama-svc-" + std::to_string(std::random_device{}() % 100000));
     std::filesystem::create_directories(dir / "models");
     std::filesystem::create_directories(dir / "config");
     ASSERT_EQ(::setenv("XDG_CONFIG_HOME", (dir / "config").c_str(), 1), 0);
+    // since b13588 (#35229) the service keeps its files in llama's data directory, $LLAMA_HOME else ~/.llama, which
+    // it creates for its owner alone; before, in the config directory, $XDG_CONFIG_HOME/llama.cpp
+    ASSERT_EQ(::setenv("LLAMA_HOME", (dir / "home").c_str(), 1), 0);
+    ::umask(022);
     const std::string sock = (dir / "s.sock").string();
     ASSERT_LT(sock.size(), sizeof(sockaddr_un::sun_path)) << sock;
     const std::string models_dir = (dir / "models").string();
-    const std::filesystem::path lock_file = dir / "config" / "llama.cpp" / "service.json";
+    const std::filesystem::path lock_file = dir / "home" / "service.json";
     const char *argv[] = {"llama-server", "--host",           "127.0.0.1",      "--port",    "0",
                           "--models-dir", models_dir.c_str(), "--service-sock", sock.c_str()};
     // twice in one process: the service gives its socket, its lock file and its mutex back when it stops
@@ -22762,6 +22952,13 @@ void an_embedded_router_serves_its_service_socket_and_stops_through_it() {
         eventually([&] { return std::filesystem::exists(lock_file); }, std::chrono::seconds(10),
                    std::chrono::milliseconds(10));
         EXPECT_TRUE(std::filesystem::exists(lock_file));
+        // service.json, which names the router's URL and pid, is its owner's alone, and so is the directory (b13588)
+        const auto others = std::filesystem::perms::group_all | std::filesystem::perms::others_all;
+        EXPECT_EQ(std::filesystem::status(lock_file).permissions() & others, std::filesystem::perms::none);
+        EXPECT_EQ(std::filesystem::status(dir / "home").permissions() & std::filesystem::perms::all,
+                  std::filesystem::perms::owner_all);
+        EXPECT_TRUE(std::filesystem::exists(dir / "home" / "service.lock"));
+        EXPECT_FALSE(std::filesystem::exists(dir / "config" / "llama.cpp")) << "a service file in the config directory";
         // since b13446 (#34350) service.json names the router by the URL it listens on, the first address it
         // logs, where it named the host before
         if (std::filesystem::exists(lock_file)) {
@@ -22803,6 +23000,70 @@ void an_embedded_router_serves_its_service_socket_and_stops_through_it() {
 
 TEST(CApiServer, AnEmbeddedRouterServesItsServiceSocketAndStopsThroughIt) {
     in_a_process_of_its_own(&an_embedded_router_serves_its_service_socket_and_stops_through_it);
+}
+
+namespace {
+
+// Holds an exclusive flock on `file` (created with its directory) while it lives, as the mutex of a service would:
+// flock locks one open file description, so the service in this process sees it held.
+struct held_service_lock {
+    int fd = -1;
+    explicit held_service_lock(const std::filesystem::path &file) {
+        std::filesystem::create_directories(file.parent_path());
+        fd = ::open(file.c_str(), O_RDWR | O_CREAT, 0600);
+        EXPECT_GE(fd, 0) << file;
+        EXPECT_EQ(fd < 0 ? -1 : ::flock(fd, LOCK_EX | LOCK_NB), 0) << file;
+    }
+    ~held_service_lock() {
+        if (fd >= 0) {
+            ::close(fd);
+        }
+    }
+    held_service_lock(const held_service_lock &) = delete;
+    held_service_lock &operator=(const held_service_lock &) = delete;
+};
+
+// The service's mutex since b13588 (#35229) is service.lock of llama's data directory ($LLAMA_HOME here): a held one
+// refuses the start, one in the old config directory ($XDG_CONFIG_HOME/llama.cpp), the mutex before, does not while
+// $LLAMA_HOME is set (an older build's service is looked for there only without it).
+void the_service_mutex_is_in_the_data_directory() {
+    const std::filesystem::path dir =
+        jllama_test::test_temp_directory() / ("jllama-svc-lock-" + std::to_string(std::random_device{}() % 100000));
+    std::filesystem::create_directories(dir / "config");
+    ASSERT_EQ(::setenv("XDG_CONFIG_HOME", (dir / "config").c_str(), 1), 0);
+    ASSERT_EQ(::setenv("LLAMA_HOME", (dir / "home").c_str(), 1), 0);
+    const std::string sock = (dir / "s.sock").string();
+    ASSERT_LT(sock.size(), sizeof(sockaddr_un::sun_path)) << sock;
+    const char *argv[] = {"llama-server", "--host", "127.0.0.1", "--port", "0", "--service-sock", sock.c_str()};
+    {
+        const held_service_lock legacy(dir / "config" / "llama.cpp" / "service.lock");
+        jllama_server *server = nullptr;
+        ASSERT_EQ(jllama_server_start(7, argv, &server), JLLAMA_STATUS_OK)
+            << "a lock of the old config directory refused the start: " << jllama_last_error();
+        EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK) << jllama_last_error();
+    }
+    {
+        const held_service_lock data(dir / "home" / "service.lock");
+        jllama_server *server = nullptr;
+        EXPECT_EQ(jllama_server_start(7, argv, &server), JLLAMA_STATUS_ERROR)
+            << "a held service.lock of the data directory did not refuse the start";
+        if (server != nullptr) {
+            jllama_server_stop(server);
+        }
+    }
+    jllama_server *server = nullptr;
+    ASSERT_EQ(jllama_server_start(7, argv, &server), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK) << jllama_last_error();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+} // namespace
+
+TEST(CApiServer, TheServiceMutexIsInTheDataDirectory) {
+    // b13588 (#35229): red with the commit reverted (the old config directory's lock refused the start, the data
+    // directory's did not)
+    in_a_process_of_its_own(&the_service_mutex_is_in_the_data_directory);
 }
 #endif
 
@@ -29868,7 +30129,7 @@ void server_service_set_stop_delay_for_testing(int milliseconds);
 
 namespace {
 
-// A config directory and a socket path of their own for the router's service (--service-sock).
+// A config directory, a data directory and a socket path of their own for the router's service (--service-sock).
 struct ServiceDirs {
     std::filesystem::path dir;
     std::string sock;
@@ -29876,6 +30137,9 @@ struct ServiceDirs {
         dir = jllama_test::test_temp_directory() / (prefix + std::to_string(std::random_device{}() % 100000));
         std::filesystem::create_directories(dir / "config");
         EXPECT_EQ(::setenv("XDG_CONFIG_HOME", (dir / "config").c_str(), 1), 0);
+        // the service's files and its mutex (b13588: $LLAMA_HOME), apart from the developer's ~/.llama and from the
+        // other service tests that ctest runs at the same time
+        EXPECT_EQ(::setenv("LLAMA_HOME", (dir / "home").c_str(), 1), 0);
         sock = (dir / "s.sock").string();
         EXPECT_LT(sock.size(), sizeof(sockaddr_un::sun_path)) << sock;
     }

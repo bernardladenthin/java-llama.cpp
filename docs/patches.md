@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**99 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**100 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -121,6 +121,7 @@ match a binary to this page.
 | 0113 | [`0113-common-a-dflash-draft-whose-window-does-not-bound-every-layer-is-refused.patch`](#0113-common-a-dflash-draft-whose-window-does-not-bound-every-layer-is-refusedpatch) | common: a DFlash draft whose window does not bound every layer is refused, not asserted on | 1 | 1 |
 | 0114 | [`0114-server-the-service-stop-and-lease-threads-do-not-outlive-the-router.patch`](#0114-server-the-service-stop-and-lease-threads-do-not-outlive-the-routerpatch) | server: the service's stop and lease threads do not outlive the router | 2 | 8 |
 | 0115 | [`0115-common-an-encoder-decoder-contexts-memory-probe-needs-no-encoder-output.patch`](#0115-common-an-encoder-decoder-contexts-memory-probe-needs-no-encoder-outputpatch) | common: an encoder-decoder context's memory probe needs no encoder output | 1 | 1 |
+| 0116 | [`0116-common-a-parse-moves-none-of-the-users-config-files.patch`](#0116-common-a-parse-moves-none-of-the-users-config-filespatch) | common: a parse moves none of the user's config files | 1 | 2 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -3725,18 +3726,20 @@ The patch's own header, verbatim:
 common: a config file asks for no request of a command line
 
 Every parse applies llama.cpp's config files before the argv (common_params_apply_system_config: the system's
-/etc/llama.cpp/config.ini, %PROGRAMDATA% on Windows, and the user's ${XDG_CONFIG_HOME:-~/.config}/llama.cpp/
-config.ini, %APPDATA% on Windows), and a key there is any option of the program's parser without its dashes.
-The requests of a command line -- help, h, usage, completion-bash, list-devices, cache-list, cl -- print and
-call exit(0): a file with one of them ended every program that parses at its next parse, a library's host too (a
-JVM, at its next model load or server start), where the engine refuses the same options in an argv. (version
-cannot come from a file: the preset reader skips that key.)
+/etc/llama.cpp/config.ini and, since b13588, /etc/llama/config.ini, %PROGRAMDATA% on Windows; the user's
+${XDG_CONFIG_HOME:-~/.config}/llama/config.ini, %APPDATA% on Windows, or the legacy llama.cpp directory's while that
+does not exist), and a key there is any option of the program's parser without its dashes. The requests of a
+command line -- help, h, usage, completion-bash, list-devices, cache-list, cl -- print and call exit(0): a file with
+one of them ended every program that parses at its next parse, a library's host too (a JVM, at its next model load
+or server start), where the engine refuses the same options in an argv. (version cannot come from a file: the preset
+reader skips that key.)
 
 They are left out of the file's options with a warning; every other key applies as before.
 
 Guard: CApiParseErrors.AConfigFileThatAsksForACommandLineRequestDoesNotEndTheProcess (a death-test child with the
-user's config directory pointed at a file of one such key per load: each load answers, and a key that is no
-request, alias, still applies; the child printed and ended with status 0 at its first load without the patch).
+user's config directory pointed at a file of one such key per load, then a legacy file with one: each load answers,
+and a key that is no request, alias, still applies; the child printed and ended with status 0 at its first load
+without the patch).
 
 Drop-check on every bump: read common_params_apply_system_config in common/arg.cpp -- once a config file cannot
 ask for a request that ends the process, drop the patch.
@@ -4074,4 +4077,29 @@ Cohere Transcribe pair loaded without the warmup; an abort of the test process w
 
 Drop-check: drop the patch when common_context_can_seq_rm() no longer decodes before an encoder-decoder model was
 encoded.
+```
+
+## 0116-common-a-parse-moves-none-of-the-users-config-files.patch
+
+**Files (1):** `common/arg.cpp`
+
+The patch's own header, verbatim:
+
+```text
+common: a parse moves none of the user's config files
+
+Since b13588 (#35229) the user's config file is ${XDG_CONFIG_HOME:-~/.config}/llama/config.ini (%APPDATA%\llama on
+Windows), and common_params_apply_system_config moves the legacy llama.cpp directory's config.ini there on every
+parse (migrate_legacy_config) while the new one does not exist. Inside a library a parse runs at every model load and
+server start, so the first program on the machine that loads a model through this library moved a file that belongs
+to the user and to the llama.cpp tools installed beside it: an older llama.cpp, or an older jar of this library, lost
+its config. The call is left out; upstream's own fallback then reads the legacy file where it is while the new one
+does not exist, as upstream does when the move fails (a read-only mount, another device).
+
+Guard: CApiParseErrors.TheUserConfigFilesAreReadAndNoneIsMoved (a death-test child with the user's config directory
+pointed at a temporary one: a legacy file alone is read and stays where it is, and no new directory is created;
+moved without the patch).
+
+Drop-check on every bump: read common_params_apply_system_config in common/arg.cpp -- drop the patch once upstream
+moves no file in a parse, or an embedding host can turn the move off.
 ```

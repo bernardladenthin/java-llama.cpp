@@ -720,6 +720,21 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13598** (from b13584, 14 upstream commits, upstream master of 2026-12-22, pinned by its commit).
+  Four chat templates take only the `reasoning_effort` levels their dialect names since b13586 (#35332): gpt-oss and
+  llm-jp low, medium and high, Olala none, low, medium and high, Muse Glimmer 1.0 low, medium, high and xhigh. The
+  other candidates (minimal and max, and for all but Glimmer xhigh) are refused as the caller's fault naming the levels
+  (`InvalidRequestException`, HTTP 400), also where it comes from Ollama's, Anthropic's or the Responses API's
+  effort; a "none" their levels lack -- Ollama's `think: false` -- renders the template's default, medium or, for
+  Glimmer, high (TODO.md). Since b13588 (#35229) llama.cpp reads the user's config file from
+  `~/.config/llama/config.ini` (`%APPDATA%\llama`), and `/etc/llama/config.ini` next to `/etc/llama.cpp`; the
+  legacy `~/.config/llama.cpp/config.ini` is read while the new one does not exist. Upstream moves the legacy file
+  into the new directory at every parse; a load of this library does not (`patches/0116`), so an older llama.cpp
+  beside it keeps its config. A `NativeServer` router with `--service-sock` keeps `service.json` (mode 0600) and
+  `service.lock` in `$LLAMA_HOME`, else `~/.llama` (`%LOCALAPPDATA%\llama`). The OpenCL modules keep the
+  flash-attention programs in their on-disk program cache too (b13591, #31484; README); the other commits change
+  the OpenCL, CUDA and WebGPU backends, and ggml-metal no longer links MetalKit (b13598, #34287), which left the
+  macOS allowlist of `verify-native-deps.py`. `patches/0104` is refreshed, the other patches apply unchanged.
 - **llama.cpp b13584** (from b13556, 28 upstream commits, the last of 2026-12-21). A `NativeServer` router
   refuses a request without autoload to a model whose unload is under way (400, "model name=... is not running";
   it was proxied to the stopping worker) and takes a request's hold on a worker under the lock of its readiness

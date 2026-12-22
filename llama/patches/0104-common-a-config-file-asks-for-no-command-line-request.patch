@@ -1,18 +1,20 @@
 common: a config file asks for no request of a command line
 
 Every parse applies llama.cpp's config files before the argv (common_params_apply_system_config: the system's
-/etc/llama.cpp/config.ini, %PROGRAMDATA% on Windows, and the user's ${XDG_CONFIG_HOME:-~/.config}/llama.cpp/
-config.ini, %APPDATA% on Windows), and a key there is any option of the program's parser without its dashes.
-The requests of a command line -- help, h, usage, completion-bash, list-devices, cache-list, cl -- print and
-call exit(0): a file with one of them ended every program that parses at its next parse, a library's host too (a
-JVM, at its next model load or server start), where the engine refuses the same options in an argv. (version
-cannot come from a file: the preset reader skips that key.)
+/etc/llama.cpp/config.ini and, since b13588, /etc/llama/config.ini, %PROGRAMDATA% on Windows; the user's
+${XDG_CONFIG_HOME:-~/.config}/llama/config.ini, %APPDATA% on Windows, or the legacy llama.cpp directory's while that
+does not exist), and a key there is any option of the program's parser without its dashes. The requests of a
+command line -- help, h, usage, completion-bash, list-devices, cache-list, cl -- print and call exit(0): a file with
+one of them ended every program that parses at its next parse, a library's host too (a JVM, at its next model load
+or server start), where the engine refuses the same options in an argv. (version cannot come from a file: the preset
+reader skips that key.)
 
 They are left out of the file's options with a warning; every other key applies as before.
 
 Guard: CApiParseErrors.AConfigFileThatAsksForACommandLineRequestDoesNotEndTheProcess (a death-test child with the
-user's config directory pointed at a file of one such key per load: each load answers, and a key that is no
-request, alias, still applies; the child printed and ended with status 0 at its first load without the patch).
+user's config directory pointed at a file of one such key per load, then a legacy file with one: each load answers,
+and a key that is no request, alias, still applies; the child printed and ended with status 0 at its first load
+without the patch).
 
 Drop-check on every bump: read common_params_apply_system_config in common/arg.cpp -- once a config file cannot
 ask for a request that ends the process, drop the patch.
@@ -20,9 +22,9 @@ ask for a request that ends the process, drop the patch.
 diff --git a/common/arg.cpp b/common/arg.cpp
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -774,6 +774,32 @@
- // CLI argument parsing functions
- //
+@@ -805,6 +805,32 @@
+     LOG_WRN("failed to move %s to %s: %s\n", from.string().c_str(), to.string().c_str(), ec.message().c_str());
+ }
  
 +// [jllama] the requests of a command line: they print something and end the process (exit(0))
 +static bool common_arg_ends_the_process(const common_arg & opt) {
@@ -51,9 +53,9 @@ diff --git a/common/arg.cpp b/common/arg.cpp
 +}
 +
  // apply config files (if present), a later file overrides an earlier one:
- // 1. system-wide: /etc/llama.cpp/config.ini (%PROGRAMDATA%\llama.cpp\config.ini on windows)
- // 2. user-level: ${XDG_CONFIG_HOME:-~/.config}/llama.cpp/config.ini (%APPDATA%\llama.cpp\config.ini on windows)
-@@ -812,9 +838,11 @@
+ // 1. system-wide: /etc/llama/config.ini (%PROGRAMDATA%\llama\config.ini on windows), after the old llama.cpp folder
+ // 2. user-level: ${XDG_CONFIG_HOME:-~/.config}/llama/config.ini (%APPDATA%\llama\config.ini on windows)
+@@ -854,9 +880,11 @@
          LOG_INF("using config file: %s\n", path.string().c_str());
          common_preset global;
          common_presets presets = ctx.load_from_ini(path, global);

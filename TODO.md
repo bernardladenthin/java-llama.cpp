@@ -343,6 +343,28 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13584-b13598 bump (2026-12-22)** -- what the bump's tests could not reach or leave open:
+  - **Muse Glimmer 1.0 renders high effort for `reasoning_effort` "none"** (upstream, b13586, #35332): its dialect's
+    levels are low, medium, high and xhigh, so the server leaves a "none" out and only turns thinking off, which
+    neither the template nor the parser reads; the template's default is "high" (`Reasoning strength: high.`), where
+    it rendered "none" before. gpt-oss and llm-jp render their default "medium" the same way. Ollama's `think: false`
+    is translated to "none" (`OllamaApiSupport`), so such a request now asks these models for medium or high effort.
+    An upstream report is worth considering; `CApiReasoningEffortCaps` holds the behaviour as it is.
+  - **A `reasoning_effort` in `chat_template_kwargs` is not checked** against the levels (only the body's field is,
+    `server-common.cpp`): it reaches the template as given (`ALevelOutsideTheCandidatesOrGivenAsATemplateKwargIsNotChecked`,
+    coverage). Upstream's behaviour, not changed.
+  - **The tests read the developer's real config files** (`~/.config/llama[.cpp]/config.ini`,
+    `/etc/llama[.cpp]/config.ini`): only the tests that point `XDG_CONFIG_HOME` / `APPDATA` at a directory of their
+    own are isolated. Since `patches/0116` no test moves such a file, but a key there (an `alias`, a `ctx-size`)
+    changes what every other test loads. A global test environment (ctest `ENVIRONMENT`, surefire
+    `environmentVariables`: `XDG_CONFIG_HOME`, `APPDATA`, `LLAMA_HOME`) would isolate them; the system file needs
+    root and stays as it is.
+  - **`service.lock` is created with mode 0664** (`common/file-lock.cpp`), inside the 0700 data directory and never
+    removed; only `service.json` is the owner's alone. Harmless inside a private directory, noted only.
+  - **The OpenCL program cache under a `%LOCALAPPDATA%` outside ASCII** (Windows, since b10121, the flash-attention
+    programs since b13591): `default_cache_dir()` builds the path from the narrow `getenv` value and
+    `make_dir_recursive` reads it through `fs::u8path`, which mis-decodes a code-page string (the class of
+    `patches/0024`-`0030`). Needs Windows and an OpenCL device; unverified.
 - **From the b13556-b13584 bump (2026-12-21)** -- what the bump's tests could not reach:
   - **The imatrix engine never meets a split host copy** (b13584, #34482: a split's copy of a host weight is named
     `<backend>#<weight>#s<split>` now, where `collector::weight_name` read the backend's name in
@@ -616,8 +638,10 @@ Two checks outside the pipeline were red on this branch, none of them a required
     (`CApiMoeCache` holds only the refusal without one), so nothing here runs it; upstream's
     `test-moe-cache-ops` covers the ops on a GPU. Part of "Not measured on a GPU or accelerator".
   - **The router's service socket in a `NativeServer`** (b13177, #31489): `--service-sock <path>.sock` makes an
-    embedded router the user's llama.cpp service -- `service.json` and `service.lock` in the config directory
-    (`$XDG_CONFIG_HOME/llama.cpp`, `%APPDATA%\llama.cpp`), the router API without the API key on the socket,
+    embedded router the user's llama.cpp service -- `service.json` (mode 0600) and `service.lock` in llama's
+    data directory since b13588 (#35229: `$LLAMA_HOME`, else `~/.llama`, `%LOCALAPPDATA%\llama`; the config
+    directory `$XDG_CONFIG_HOME/llama.cpp` before, where an older build's running service is still found),
+    the router API without the API key on the socket,
     `/service/spawn` (models started through the router's worker command, `setWorkerCommand`) and
     `/service/logs`. `CApiServer.AnEmbeddedRouterServesItsServiceSocketAndStopsThroughIt` covers start, status
     and stop; `/service/spawn` and `/service/logs`, Windows (AF_UNIX there) and whether `ModelParameters` / the
@@ -935,12 +959,13 @@ fix every site measured, [`docs/handover/local-agent-report-windows-non-ascii-pa
 
 **Left open by the review of 2026-11-18** (two review agents over the branch; the defects they
 found are fixed, these are what is left)
-- **Keys of `/etc/llama.cpp/config.ini`** (`common_params_apply_system_config`, applied inside every
+- **Keys of llama.cpp's config files** (`/etc/llama[.cpp]/config.ini`, the user's; `common_params_apply_system_config`, applied inside every
   parse): the log keys bypass the log-file holders and the scan for `--log-disable`; an `rpc` key
   connects to its server inside the parse, under the log lock (the argv and `LLAMA_ARG_RPC` no longer
   do, see "RPC backend"), and `pin_devices`, which does not know that server, leaves its device out of
-  the load. The user's file is read too (`$XDG_CONFIG_HOME/llama.cpp/config.ini`, `%APPDATA%` on
-  Windows). The keys of the requests that print and `exit(0)` (`help`, `list-devices`, `cache-list`, ...)
+  the load. The user's file is read too (`$XDG_CONFIG_HOME/llama/config.ini`, `%APPDATA%` on Windows, since
+  b13588; the legacy `llama.cpp` directory's while that does not exist, which `patches/0116` keeps from being
+  moved), and the system's `/etc/llama/config.ini` next to the legacy one. The keys of the requests that print and `exit(0)` (`help`, `list-devices`, `cache-list`, ...)
   are dropped with a warning since 2026-12-08 (`patches/0104`; `version` was never read, the preset reader
   skips that key); the log and `rpc` keys are not handled (the review of 2026-11-19).
 - **The models handler honours its environment** (since the load runs it, 2026-11-19):
@@ -1056,7 +1081,7 @@ the SYCL XMX (DPAS) code paths (b11980, #31125); the CUDA and HIP MMQ path re-qu
 Q8_0 on load (b13548, #35243; IQ2_S since b13551, #35307), the simplified MMVQ launches (b13550, #35142), the OpenCL
 Adreno kernels of b13554-b13556 (a residual add fused into the following RMS norm, #30184; Adreno 850 with an
 unparsed compiler version, #30555; the 32-bit transpose when restoring Q4_0 weights, #35298) and the launch bounds of CUDA's RMS norm (b13547, #34667); the OpenCL kernels of b13557-b13562 (the gated delta net's chunked prefill and recurrent-cache fusions and Mamba2's `ssm_scan` row fold, #30183; int8 attention scores for 512-wide heads on an Adreno 850, #35324; the Q5 noshuffle GEMM's output offset, #35278; `MUL_MAT_ID` for the IQ expert types, #34622; the decode GEMV over the resident slots, #35326), the CUDA `mul_mat` path for K <= 8 (b13565, #35314), the CUDA module's internal host call on a driver below 13.1 (b13566, #35378: the MoE cache's host call took `cudaLaunchHostFunc_v2`, which needs a 13.1 driver, and aborted with a 13.0 driver next to the 13.5 runtime; it falls back to `cudaLaunchHostFunc` now), the Vulkan BF16 and misaligned-batch-stride matmul fixes (b13579, #35244) and `--split-mode tensor` across two GPUs with a zero-sized slice (b13568, #35367: the meta backend's `graph_optimize` forwarding and its delayed AllReduce; one device is reached by the Metal jobs' `CApiEnumSweep` row). The cache size `--moe-cache-fit` picks with a projector and `--fit off` (b13564, #35356: the projector's measured memory is its margin per device; on the CPU only the measure is checked, `CApiMoe.MoeCacheFitWithFitOffKeepsTheProjectorsMemoryAsItsMargin`), and the split host copies of a partly offloaded `jllama_imatrix` run named as b13584 names them (#34482). Not benchmarked: the NEON 4x4 `sgemm` tile on
-aarch64 (CI builds and runs it).
+aarch64 (CI builds and runs it); the OpenCL changes of b13590-b13596 (contiguous f32 LEAKY_RELU, #34465; the flash-attention programs in the on-disk program cache, #31484; the Q4_K scales' address space, #35252; the MoE dp4a kernels' host side for Q4_1, Q5_0, Q5_1 and Q5_K, #33640, effective only with Qualcomm's kernel library; Q4_0 and Q8_0 views through get_tensor and MUL_MAT, #35439 and #35441; the argsort pointer casts, #35477), the CUDA ssm_conv_state fusion along the tokens of a prompt batch (b13597, #34386), and that the macOS dylib no longer links MetalKit (b13598, #34287), which only `verify-native-deps.py` over the real artifact in the `package` job proves.
 
 **Compatibility notes to carry into the release notes**
 - **RPC protocol 11** (b12931, `RPC_CMD_SUPPORTS_OP`; 10 since b12387, 9 since b12217): `RpcServer` and

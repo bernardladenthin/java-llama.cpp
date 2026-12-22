@@ -12,7 +12,7 @@
 **Build:**  
 ![Java 8+](https://img.shields.io/badge/Java-8%2B-informational)  
 ![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Android-lightgrey)  
-[![llama.cpp b13584](https://img.shields.io/badge/llama.cpp-%23b13584-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b13584)  
+[![llama.cpp b13598](https://img.shields.io/badge/llama.cpp-%23b13598-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b13598)  
 [![JPMS](https://img.shields.io/badge/JPMS-modular%20JAR-25A162)](https://openjdk.org/projects/jigsaw/)  
 ![JUnit](https://img.shields.io/badge/tested%20with-JUnit6-25A162)  
 [![JSpecify](https://img.shields.io/badge/JSpecify-1.0.1%20%40NullMarked-25A162)](https://jspecify.dev)  
@@ -338,6 +338,14 @@ iGPU, the example being a Core Ultra 7 165U).
 > (`libOpenCL.so.1`, package `ocl-icd-libopencl1`), which its own runtime archive does not include.
 > So its jar on the classpath does nothing until `net.ladenthin.llama.backend` names it, and the
 > loader says so on stderr.
+>
+> **The OpenCL modules keep compiled programs on disk.** ggml-opencl caches every OpenCL program it
+> builds, the flash-attention ones too since llama.cpp b13591 (upstream #31484), so the next start
+> skips the driver's compile: under `%LOCALAPPDATA%\llama.cpp\cl-cache` on Windows (else `%APPDATA%`,
+> then `%TEMP%`), and below the temporary directory on Android (`<tmp>/llama.cpp/cl-cache`, no cache
+> when there is none). `GGML_OPENCL_KERNEL_CACHE_DIR` names another directory, and `0`, `off`, `none`,
+> `disable` or `disabled` turn the cache off. It concerns `opencl-windows-x86-64`,
+> `opencl-windows-aarch64`, `opencl-android-aarch64` and the `llama-android-opencl` AAR.
 >
 > **Vulkan is the one that behaves exactly as designed** and is the recommended portable choice:
 > without an ICD it is skipped, with throughput identical to the CPU baseline (201.8/24.1 against
@@ -852,7 +860,10 @@ something. Since b12624 `none` is one of them when the template renders it, and 
 `reasoning_effort: none` then passes it to the template; otherwise `none` only turns thinking off.
 `InferenceParameters.withReasoningEffort(String)` sets the level of a request, and `OpenAiCompatServer`
 forwards an OpenAI request's `reasoning_effort` the same way; a level the template raises on is refused
-as an `InvalidRequestException` naming the levels it supports.
+as an `InvalidRequestException` naming the levels it supports. Since llama.cpp b13586 four chat formats
+name their levels themselves although their templates render any level: gpt-oss and llm-jp low, medium and
+high, Muse Glimmer 1.0 low to xhigh, Olala none to high; another level is refused the same way, and a
+`none` they do not name renders the template's default level.
 
 ### Tool Calling
 
