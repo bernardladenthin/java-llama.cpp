@@ -284,6 +284,9 @@ public enum ModelOption {
     /** CLI option {@code --prio-batch}. */
     PRIO_BATCH("--prio-batch"),
 
+    /** CLI option {@code --prompt-hints}: whether a chat prompt says which tools it may call ({@code on}, {@code off}). */
+    PROMPT_HINTS("--prompt-hints"),
+
     /** CLI option {@code --reasoning}: whether the chat thinks ({@code on}, {@code off}, {@code auto}). */
     REASONING("--reasoning"),
 

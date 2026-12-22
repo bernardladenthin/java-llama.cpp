@@ -280,6 +280,11 @@ Since the review of 2026-11-18 the patch also adds llama_server_attach_parsed(pa
 entry over an argv the host has parsed already (see 0006's llama_server_parsed: one parse, so a file
 option from a pipe is read once).
 
+Since the b13638 bump the attached frontend also answers the WebUI's /storage/settings (b13630, #34711) as
+a server that keeps no settings file does: GET {"writable": false}, POST 403. The file, ui.json in the user's
+llama config directory, belongs to a llama-server the user runs, not to a model embedded in some program;
+without the routes the WebUI got a 404.
+
 Drop-check on every bump: read tools/server/server.cpp for an entry point that serves the HTTP
 routes over a server_context the caller loaded -- once upstream has one, port the attach mode to it
 and drop the patch.

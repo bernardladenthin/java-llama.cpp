@@ -398,8 +398,8 @@ endif()
 # asserts that the fetched commit's count IS the number. Keep it once the tag exists: a tag is a moving
 # reference, the commit is the pin (CI refuses a fetch by name, JLLAMA_REQUIRE_COMMIT);
 # `llama-next-version.sh --resolve b<nnnn>` prints the hash.
-set(JLLAMA_GIT_TAG    b13610)
-set(JLLAMA_GIT_COMMIT "726e634cfb82f96a1c9ff11e77cdb1fd63550fa0")   # the commit the number b13610 names (the commit stays the pin)
+set(JLLAMA_GIT_TAG    b13638)
+set(JLLAMA_GIT_COMMIT "cbe12fcefd4a7380bc3fafce8b91f6309e0f79f4")   # the commit the number b13638 names (the commit stays the pin)
 if(NOT JLLAMA_GIT_TAG MATCHES "^b[0-9]+$")
     message(FATAL_ERROR "JLLAMA_GIT_TAG must be a llama.cpp release number b<nnnn>, got '${JLLAMA_GIT_TAG}'")
 endif()
@@ -1106,10 +1106,14 @@ target_sources(jllama PRIVATE
     ${llama.cpp_SOURCE_DIR}/tools/server/server-slot-sched.cpp
 )
 # server-slot-sched.cpp (b12416, #32154) picks the slot for a task (server_slot_sched);
-# server-context.cpp calls it for every task, so it is mandatory too, and platform-neutral. From the
-# same change to b13216 server-common.cpp hashed the prompt (the running hash) and media with
-# vendor::hash, which jllama therefore linked; b13217 (#34449) removed the running hash, and no server
-# source includes hash/ since (mtmd-helper.cpp, which still does, gets it through mtmd's own link).
+# server-context.cpp calls it for every task, so it is mandatory too, and platform-neutral.
+#
+# vendor::hash: server_tokens::get_hash (server-common.cpp) and the prompt cache on disk
+# (server-slot-sched.cpp, b13372) call hash_sha256, as upstream's server target links it itself. mtmd
+# links it too, which is enough where mtmd is static; where mtmd is a shared library (JLLAMA_BACKEND_DL)
+# nothing passes it on: mtmd.dll does not export the function, so jllama.dll did not link, while
+# libmtmd.so exports every symbol and libjllama.so took it from there.
+target_link_libraries(jllama PRIVATE vendor::hash)
 #
 # server-models-sched.cpp (b11930, #21231) is the router's request queue and device-memory
 # accounting (server_models_sched, --models-memory-margin); server-models.cpp holds one and calls it
@@ -1152,6 +1156,9 @@ if(NOT ANDROID_ABI AND NOT OS_NAME MATCHES "Android")
         # socket for upstream's 'llama service' client; server.cpp references the class unconditionally, so
         # the unit is a link requirement of server.cpp.
         ${llama.cpp_SOURCE_DIR}/tools/server/server-service.cpp
+        # server-storage.cpp (b13630, #34711): the WebUI's settings file of the user's config directory and
+        # its /storage/settings routes, which server.cpp registers.
+        ${llama.cpp_SOURCE_DIR}/tools/server/server-storage.cpp
         ${CMAKE_SOURCE_DIR}/src/main/cpp/native_server_engine.cpp
         ${CMAKE_SOURCE_DIR}/src/main/cpp/native_server.cpp
     )
@@ -1244,6 +1251,13 @@ if(APPLE)
 elseif(NOT WIN32)
     target_link_options(jllama PRIVATE "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/jllama-exports.map")
     set_property(TARGET jllama APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/cmake/jllama-exports.map)
+    # An undefined symbol fails the link here as it does with ld64 and on Windows. An ELF linker lets a shared
+    # library carry one, so a missing source file or library of upstream's server was red in the macOS and
+    # Windows jobs only (server-mcp.cpp at b10154).
+    target_link_options(jllama PRIVATE "LINKER:-z,defs")
+    # dladdr (backend_modules.cpp) is libdl's on the glibc 2.28 the Linux jars are built against (libc's only since
+    # 2.34); a static ggml passes libdl on, the shared one of JLLAMA_BACKEND_DL does not
+    target_link_libraries(jllama PRIVATE ${CMAKE_DL_LIBS})
 endif()
 target_include_directories(jllama PRIVATE
     src/main/cpp
@@ -1683,7 +1697,7 @@ if(BUILD_TESTING)
         # The generated Java-CLI-flag list consumed by test_model_flags.cpp.
         ${CMAKE_CURRENT_BINARY_DIR}/generated
     )
-    target_link_libraries(jllama_test PRIVATE llama-common mtmd llama cpp-httplib GTest::gtest_main)
+    target_link_libraries(jllama_test PRIVATE llama-common mtmd llama cpp-httplib vendor::hash GTest::gtest_main)
     target_compile_features(jllama_test PRIVATE cxx_std_17)
 
     # The embedded llama-server's shutdown path (test_native_server_shutdown.cpp) drives the real
@@ -1700,6 +1714,7 @@ if(BUILD_TESTING)
             ${llama.cpp_SOURCE_DIR}/tools/server/server.cpp
             ${llama.cpp_SOURCE_DIR}/tools/server/server-connect.cpp
             ${llama.cpp_SOURCE_DIR}/tools/server/server-service.cpp
+            ${llama.cpp_SOURCE_DIR}/tools/server/server-storage.cpp
             ${llama.cpp_SOURCE_DIR}/tools/server/server-tools.cpp
             ${llama.cpp_SOURCE_DIR}/tools/server/server-mcp.cpp
             ${llama.cpp_SOURCE_DIR}/tools/server/server-http.cpp

@@ -1698,6 +1698,22 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
+     * Whether llama.cpp tells the model in a chat prompt what the request's {@code tool_choice} allows
+     * ({@code --prompt-hints}, llama.cpp b13625; on by default). The grammar restricts the calls either way.
+     * With {@code none}, a named function or {@code allowed_tools}, a sentence is appended to the last user
+     * message before the template renders it; plain {@code auto} and {@code required} leave the prompt as it
+     * is. The sentence is not part of the conversation a caller sends back, so the next turn evaluates the
+     * prompt again from that message on; without the hints it is taken from the cache. A request overrides it
+     * with {@link InferenceParameters#withPromptHints(boolean)}.
+     *
+     * @param promptHints {@code false} for the prompt without the sentence
+     * @return this builder
+     */
+    public ModelParameters setPromptHints(boolean promptHints) {
+        return putString(ModelOption.PROMPT_HINTS, promptHints ? "on" : "off");
+    }
+
+    /**
      * Log the prompt of every request into a directory ({@code --log-prompts-dir}), which is created when
      * it does not exist; for debugging.
      *

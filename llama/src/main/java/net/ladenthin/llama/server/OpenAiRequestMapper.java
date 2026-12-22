@@ -32,7 +32,7 @@ import org.jspecify.annotations.Nullable;
  * {@code required}); a {@code tool_choice} naming one function, or OpenAI's {@code allowed_tools}, becomes
  * its mode with only the tools it allows forwarded, and any other object form ({@code custom},
  * {@code mcp}, ...) is refused (see {@link ToolChoiceRestriction}).
- * {@code parallel_tool_calls} is read as a boolean. Sampling fields are translated to the
+ * {@code parallel_tool_calls} and llama.cpp's {@code prompt_hints} are read as booleans. Sampling fields are translated to the
  * matching {@code InferenceParameters.with*} setter, as are the llama.cpp sampling extensions upstream's
  * request schema reads ({@code min_p}, {@code repeat_penalty}, {@code grammar}, ...) and the reasoning
  * controls upstream's chat
@@ -111,6 +111,10 @@ final class OpenAiRequestMapper {
             JsonNode parallelToolCalls = request.path("parallel_tool_calls");
             if (parallelToolCalls.isBoolean()) {
                 params = params.withParallelToolCalls(parallelToolCalls.asBoolean());
+            }
+            JsonNode promptHints = request.path("prompt_hints");
+            if (promptHints.isBoolean()) {
+                params = params.withPromptHints(promptHints.asBoolean());
             }
         } else {
             // without tools a choice that names any names an unknown one, which llama.cpp refuses too

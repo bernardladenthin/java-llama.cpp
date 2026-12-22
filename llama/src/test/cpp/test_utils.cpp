@@ -993,7 +993,7 @@ json parse_chat_params(json &body, const server_chat_params &opt, std::vector<ra
 }
 
 server_chat_params make_no_jinja_opts() {
-    server_chat_params opt;
+    server_chat_params opt{}; // the bool members without a default are read by the parse
     opt.use_jinja = false;
     // tmpls: shared_ptr default-constructs to nullptr — no explicit set needed
     return opt;
@@ -1724,6 +1724,31 @@ TEST(Qwen3CoderToolCalls, AnEmptyStringArgumentDoesNotSwallowTheNextOne) {
         ASSERT_NE(expect_one_call(msg, "edit", R"({"filename": "foo.cpp", "newString": "", "oldString": "foo"})"),
                   nullptr);
     }
+}
+
+// ============================================================
+// Kimi K2: a JSON schema holds the answer (b13626, #35194)
+//
+//   Kimi K2's parser writes a grammar of its own, and until b13625 only for tool calls: a request with a
+//   response_format or json_schema got no grammar at all, so the answer was not held to the schema. The
+//   template is upstream's own, read from the fetched llama.cpp tree
+//   (models/templates/Kimi-K2-Thinking.jinja).
+// ============================================================
+
+TEST(KimiK2ResponseFormat, ASchemaWritesAGrammarAndTheThoughtBeforeTheAnswerIsReasoning) {
+    const std::string tmpl = jllama_test::upstream_template("Kimi-K2-Thinking.jinja");
+    ASSERT_FALSE(tmpl.empty()) << "the Kimi K2 template is not in the fetched llama.cpp tree";
+    common_chat_templates_inputs inputs = one_user_message({});
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+    inputs.json_schema = R"({"type":"object","properties":{"jllama_n":{"type":"integer"}},"required":["jllama_n"]})";
+    const common_chat_params params = apply_inputs(tmpl, "", inputs);
+    EXPECT_NE(params.grammar.find("jllama_n"), std::string::npos) << "no grammar for the schema: " << params.grammar;
+    EXPECT_FALSE(params.grammar_lazy) << "the schema holds the answer from its start";
+    const std::string answer = R"({"jllama_n": 42})";
+    const common_chat_msg thought = parse_answer(params, "<think>Count.</think>\n" + answer);
+    EXPECT_EQ(thought.reasoning_content, "Count.");
+    EXPECT_EQ(thought.content, answer);
+    EXPECT_EQ(parse_answer(params, answer).content, answer);
 }
 
 // ============================================================

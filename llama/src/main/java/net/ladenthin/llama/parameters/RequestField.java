@@ -139,6 +139,9 @@ enum RequestField {
     /** Request key {@code prompt}, consumed by the OAI/task layer. */
     PROMPT("prompt", RequestContract.OAI_LAYER),
 
+    /** Request key {@code prompt_hints}, consumed by the OAI/task layer. */
+    PROMPT_HINTS("prompt_hints", RequestContract.OAI_LAYER),
+
     /** Request key {@code reasoning_budget_end_tags}. */
     REASONING_BUDGET_END_TAGS("reasoning_budget_end_tags"),
 

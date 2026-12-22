@@ -142,6 +142,12 @@ public class InferenceParametersTest {
     }
 
     @Test
+    public void testWithPromptHints() {
+        assertThat(new InferenceParameters("").withPromptHints(false).parameters.get("prompt_hints"), is("false"));
+        assertThat(new InferenceParameters("").withPromptHints(true).parameters.get("prompt_hints"), is("true"));
+    }
+
+    @Test
     public void testSetParallelToolCalls() {
         InferenceParameters params = new InferenceParameters("").withParallelToolCalls(false);
         assertThat(params.parameters.get("parallel_tool_calls"), is("false"));

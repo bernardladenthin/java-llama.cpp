@@ -65,6 +65,7 @@ final class ResponsesApiSupport {
             "frequency_penalty",
             "stop",
             "chat_template_kwargs",
+            "prompt_hints",
             "response_format",
             "cache_prompt",
             "n_cache_reuse",

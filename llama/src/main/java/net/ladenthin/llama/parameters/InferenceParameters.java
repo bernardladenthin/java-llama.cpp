@@ -852,6 +852,18 @@ public final class InferenceParameters extends JsonParameters {
     }
 
     /**
+     * Returns a new request with the {@code prompt_hints} flag replaced: whether llama.cpp tells the model
+     * in the prompt what a {@code tool_choice} allows (b13625), overriding
+     * {@link ModelParameters#setPromptHints(boolean)} for this chat request.
+     *
+     * @param promptHints whether the hint is added to the last user message
+     * @return a new instance; this instance is unchanged
+     */
+    public InferenceParameters withPromptHints(boolean promptHints) {
+        return withScalar(RequestField.PROMPT_HINTS, promptHints);
+    }
+
+    /**
      * Returns a new request with the top-n-sigma threshold replaced (default: -1.0, disabled).
      *
      * @param topNSigma sigma threshold (-1.0 = disabled)

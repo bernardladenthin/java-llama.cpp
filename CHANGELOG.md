@@ -10,6 +10,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **`ModelParameters.setPromptHints(boolean)` and `InferenceParameters.withPromptHints(boolean)`** (llama.cpp
+  b13625, #33394, `--prompt-hints`, the request field `prompt_hints`, which `OpenAiCompatServer` forwards): whether
+  the prompt tells the model what `tool_choice` allows. On by default: with `none`, a named function or
+  `allowed_tools` the last user message ends with a sentence naming it; plain `auto` and `required` leave the prompt
+  as it was. The sentence is not part of the conversation the client sends back, so the next turn evaluates the prompt
+  again from that message on; without the hints it takes everything before its new message from the cache. Tests: `CApiChatTokens.APromptHintSaysWhatTheToolChoiceAllowsUnlessTheRequestOrTheLoadTurnsItOff` and the
+  builders' and mapper's unit tests.
 - **`ModelParameters.setKvOffloadDir(String)`** (llama.cpp b13576, #34174, `--kv-offload-dir`, the variable
   `LLAMA_ARG_KV_OFFLOAD_DIR`): the K/V of the sparse attention layers -- those whose keys an indexer picks -- are
   kept in a file of the directory, mapped to host memory, instead of in a device or RAM buffer. llama.cpp creates the
@@ -445,6 +452,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   Tests now feed every enum value to llama.cpp's parser and run it against a model.
 
 ### Changed
+- **`llama-langchain4j` over langchain4j 1.25.0**: an exception the handler's `onError` throws comes out of
+  `JllamaStreamingChatModel.chat()` once the stream is over, langchain4j's own contract since 1.25.0 (it was logged and
+  dropped); the stream still goes on after it.
 - **The C++ tests' model generator shares its file handling** (`tiny_llama_gguf.hpp`): one path helper for the
   34 copies of the path code, a `gguf_file` that 28 of the standalone generators write through, and one snake VAE
   writer for MiniMax Music 3, YuE2 and Reverb; and the decoder generator, one function of 22 architecture switches,
@@ -720,6 +730,15 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13638** (from b13610, 28 upstream commits, upstream master of 2026-12-22, pinned by its commit). A chat
+  prompt says what its `tool_choice` allows (#33394, see "Added"); Kimi K2 answers are held to a `response_format` or
+  `json_schema`, which got no grammar before (#35194); the WebUI of a `NativeServer` whose
+  origins are restricted -- `--cors-origins` other than `*`, which `--tools`, MCP servers and `--ui-mcp-proxy` also set --
+  and that listens on a loopback address or has an API key keeps its settings in `~/.config/llama/ui.json`, shared by
+  every browser (#34711); a server without these and an attached one write nothing, and `patches/0007` answers the route
+  on the latter; cpp-httplib 0.72.0;
+  Inkling 2 mixes its depth stacks with one outer product (#35255). The rest is GPU backends (Vulkan, OpenCL, CUDA,
+  HIP, SYCL), the converters and upstream's tools.
 - **llama.cpp b13610** (from b13609, 1 upstream commit, upstream master of 2026-12-22, pinned by its commit). The
   meta backend of `--split-mode tensor` rotates the compute views of a buffer whose tensors are only sources of the
   graph, the weights, so a graph allocation no longer leaks them until ggml runs out of object space (#35486); a
@@ -2035,6 +2054,11 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **The modular Windows natives link again**: since llama.cpp b13372 the server's prompt cache on disk calls
+  `hash_sha256`, which `jllama.dll` got only where mtmd is linked statically; `jllama` links it itself. An undefined
+  symbol now fails the link on Linux and Android too (`-z defs`), where a library carried it silently; `dladdr` was such a symbol on glibc 2.28, resolved only because another library
+  of the directory loads libdl, and `jllama` links libdl itself now.
+- **CodeQL reads the Kotlin module again**: Kotlin is back at 2.4.21, since CodeQL refuses 2.5.0.
 - **An encoder-decoder model loads without the warmup** (`patches/0115`): with `--no-warmup`
   (`ModelParameters.disableWarmup`) a Cohere Transcribe or T5 model ended the process at its load, since the
   server's memory probe decoded before the model was encoded.

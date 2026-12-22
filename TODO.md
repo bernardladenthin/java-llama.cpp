@@ -343,6 +343,25 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13610-b13638 bump (2026-12-22)** -- what the bump's tests could not reach or leave open:
+  - **Inkling 2's depth mix without OUT_PROD** (b13638, #35255): where the layer's device does not run the op, the
+    model falls back to the matmul over a transposed copy. The CPU runs it, so no test takes the fallback.
+    Measured once with the fallback forced: the probabilities `CApiInkling2` records differ by at most 1e-6.
+  - **`OpenAiCompatServer` sends no prompt hint for a named tool** (b13625, #33394): the Java mapper turns a named
+    `tool_choice` or `allowed_tools` into its mode with only the allowed tools forwarded (`ToolChoiceRestriction`, from
+    before `patches/0048`), so llama.cpp sees plain `required` / `auto`, writes no hint, and the prompt lists the
+    allowed tools only -- a conversation whose turns name different tools loses its cached prefix there, which
+    `patches/0048` avoids on the native routes. Forwarding the choice as it came would give both; the refusals of
+    the Java side (its messages, its unknown names) have to stay.
+  - **`ui.json` under a Windows profile outside ASCII** (b13630, #34711): `/storage/settings` answers the file's path
+    through `path.string()`, the active code page, so the WebUI shows a mangled name; and `%APPDATA%` is read with the
+    narrow `getenv` (`common_get_env`), so a profile name the code page cannot spell gives another path, which
+    Windows refuses: GET answers no settings and every POST fails. Read, not measured; class of `patches/0030`.
+  - **The GPU changes of the bump are not measured**: Vulkan (missing copy synchronisation #35202, partial KV tiles in
+    the coopmat1 flash attention #35044, FP8 KV flash attention #35377, very small K #35102, MoE density gate #27332),
+    OpenCL (one program per kernel on Adreno A6x #30185, sparse flash attention #35463, the Adreno kernel library is
+    looked for next to the backend module first #35471 -- in the loader's extraction directory here), CUDA (grouped
+    MMVQ #34307, IM2COL #35469) and HIP (staged upload chunks #35322).
 - **From the b13598-b13610 bumps (2026-12-22)** -- what no CI job reaches:
   - **The meta backend's rotation of source-only buffers** (b13610, #35486): with `--split-mode tensor` over several
     GPUs every graph allocation leaked compute views of the weights until ggml ran out of object space. No runner has
@@ -738,7 +757,9 @@ Two checks outside the pipeline were red on this branch, none of them a required
     recent ... supports versions below 2.4.30") and fails the whole Java analysis. Dependabot's weekly
     `maven` group will propose `kotlin-stdlib` / `kotlin-maven-plugin` 2.5.x again; leave it unmerged (or
     take it together with a CodeQL release whose changelog names Kotlin 2.5) -- `llama-kotlin/pom.xml`
-    says the same next to the version. The CodeQL workflow is the reusable one of bernardladenthin/actions.
+    says the same next to the version. It came back with the group merge of 2026-12-20 (bernardladenthin/java-llama.cpp#646, CodeQL red on `main`) and
+    was set back to 2.4.21 a second time; an `ignore` for `org.jetbrains.kotlin:*` >= 2.5 would need the template of
+    bernardladenthin/actions, or `.github/dependabot.yml` taken out of the templates here. The CodeQL workflow is the reusable one of bernardladenthin/actions.
   - **GCC 15 drops stores before a throwing `new`** (`-fassume-sane-operators-new-delete`, its default):
     `patches/0051` relied on that and did nothing in a GCC 15 build, found on the `ubuntu-26.04` runner
     image. No other place of ours resets state before a throwing allocation on purpose (the review round

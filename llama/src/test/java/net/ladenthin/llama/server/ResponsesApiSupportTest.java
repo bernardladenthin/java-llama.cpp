@@ -786,10 +786,12 @@ public class ResponsesApiSupportTest {
         // The Responses API uses the same tool_choice + parallel_tool_calls fields as chat.
         JsonNode openAi = ResponsesApiSupport.toOpenAiChatRequest(read("{\"model\":\"m\",\"input\":\"hi\","
                 + "\"tools\":[{\"type\":\"function\",\"name\":\"f\",\"parameters\":{\"type\":\"object\"}}],"
-                + "\"tool_choice\":\"required\",\"parallel_tool_calls\":false}"));
+                + "\"tool_choice\":\"required\",\"parallel_tool_calls\":false,\"prompt_hints\":false}"));
         assertThat(openAi.path("tool_choice").asText(), is("required"));
         assertThat(openAi.path("parallel_tool_calls").isBoolean(), is(true));
         assertThat(openAi.path("parallel_tool_calls").asBoolean(), is(false));
+        // llama.cpp's own field next to them (b13625), which its converter keeps on this route too
+        assertThat(openAi.path("prompt_hints").asBoolean(true), is(false));
     }
 
     @Test

@@ -6236,8 +6236,9 @@ struct zero_divisor_case {
 void PrintTo(const zero_divisor_case &c, std::ostream *os) { *os << c.name; }
 
 // The load of a GGUF of `c`'s hyperparameters with the divisor `value`, in a process of its own: until b13609 a 0
-// ended the process with a division by zero (SIGFPE). The child writes the loader's log to stderr and ends with 0.
-void load_with_divisor(const zero_divisor_case &c, uint32_t value) {
+// ended the process with a division by zero (SIGFPE). The child ends with 0 when the load failed and its log names
+// `reason`, else with 1; it writes the log to stderr.
+void load_with_divisor(const zero_divisor_case &c, uint32_t value, const char *reason) {
     jllama_test::gguf_file f(c.arch, 0, 1u << 20);
     f.u32(f.key("context_length"), 64);
     f.u32(f.key("embedding_length"), 32);
@@ -6253,10 +6254,11 @@ void load_with_divisor(const zero_divisor_case &c, uint32_t value) {
     LogCapture log;
     jllama_model *model = load_tiny(path, {});
     log.stop();
-    std::fprintf(stderr, "loaded: %d\n%s\n", model != nullptr ? 1 : 0, log.text().c_str());
+    const std::string text = log.text();
+    std::fprintf(stderr, "loaded: %d\n%s\n", model != nullptr ? 1 : 0, text.c_str());
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
-    std::_Exit(0);
+    std::_Exit(model == nullptr && text.find(reason) != std::string::npos ? 0 : 1);
 }
 
 class CApiZeroDivisor : public ::testing::TestWithParam<zero_divisor_case> {};
@@ -6266,10 +6268,10 @@ TEST_P(CApiZeroDivisor, AHyperparameterThatWouldDivideByZeroFailsTheLoadByName) 
     // interval) or reached the tensors and failed there (Nemotron-H's group count) instead of naming the value
     const zero_divisor_case &c = GetParam();
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-    EXPECT_EXIT(load_with_divisor(c, 0), ::testing::ExitedWithCode(0), std::string("loaded: 0(.|\n)*") + c.refusal);
+    EXPECT_EXIT(load_with_divisor(c, 0, c.refusal), ::testing::ExitedWithCode(0), "loaded: 0");
     // a divisor of 1 passes the check and fails at the tensors the GGUF does not have
-    EXPECT_EXIT(load_with_divisor(c, 1), ::testing::ExitedWithCode(0),
-                "loaded: 0(.|\n)*tensor 'token_embd.weight' not found");
+    EXPECT_EXIT(load_with_divisor(c, 1, "tensor 'token_embd.weight' not found"), ::testing::ExitedWithCode(0),
+                "loaded: 0");
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -13361,6 +13363,88 @@ TEST_F(CApi, TheAttachedServerKeepsItsApiKeyAndItsCorsOriginsAndAnswersTheDisabl
     const auto deleted = client.Delete("/tools/tasks?conv_id=c&id=1", BEARER_SECRET);
     ASSERT_TRUE(deleted) << httplib::to_string(deleted.error());
     EXPECT_EQ(deleted->status, 403) << deleted->body;
+}
+
+namespace {
+
+// b13630 (#34711): the WebUI keeps its settings in ui.json of the user's llama config directory where the server allows
+// it. A process of its own, since that directory comes from the environment.
+void the_web_ui_settings_are_kept_in_the_config_directory_where_the_origins_are_restricted() {
+    const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-ui-settings");
+    std::filesystem::create_directories(dir / "models");
+    std::filesystem::create_directories(dir / "config");
+    use_as_user_config_directory(dir / "config");
+    const std::filesystem::path file = dir / "config" / "llama" / "ui.json";
+    const std::string models_dir = (dir / "models").string();
+    const char *const route = "/storage/settings";
+    const char *const settings = R"({"settings_theme":"dark","settings_n":3,"settings_on":true})";
+
+    const auto with_router = [&](std::vector<const char *> extra, const std::function<void(httplib::Client &)> &use) {
+        std::vector<const char *> argv = {"llama-server", "--host",          "127.0.0.1", "--port", "0",
+                                          "--models-dir", models_dir.c_str()};
+        argv.insert(argv.end(), extra.begin(), extra.end());
+        jllama_server *server = nullptr;
+        ASSERT_EQ(jllama_server_start(static_cast<int>(argv.size()), argv.data(), &server), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        httplib::Client client("127.0.0.1", bound_port(server));
+        client.set_read_timeout(std::chrono::seconds(30));
+        use(client);
+        EXPECT_EQ(jllama_server_stop(server), JLLAMA_STATUS_OK) << jllama_last_error();
+    };
+    const auto expect_not_kept = [&](httplib::Client &client) {
+        const auto get = client.Get(route);
+        ASSERT_TRUE(get) << httplib::to_string(get.error());
+        EXPECT_EQ(get->status, 200) << get->body;
+        EXPECT_EQ(json::parse(get->body), json({{"writable", false}})) << get->body;
+        EXPECT_EQ(status_of(client.Post(route, settings, "application/json")), 403);
+        EXPECT_FALSE(std::filesystem::exists(file)) << "a server that may not write the settings wrote them";
+    };
+
+    // every origin is allowed by default: any page of the user's browser could write the file
+    with_router({}, expect_not_kept);
+    // an attached server leaves the user's config directory alone, whatever its origins (patches/0007)
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-ui-settings");
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    {
+        AttachedServer attached(model, {"--cors-origins", "localhost"});
+        ASSERT_NE(attached.server, nullptr);
+        httplib::Client client = attached.client();
+        expect_not_kept(client);
+    }
+    jllama_model_free(model);
+
+    with_router({"--cors-origins", "localhost"}, [&](httplib::Client &client) {
+        const auto before = client.Get(route);
+        ASSERT_TRUE(before) << httplib::to_string(before.error());
+        EXPECT_TRUE(json::parse(before->body).at("writable").get<bool>()) << before->body;
+        EXPECT_TRUE(json::parse(before->body).at("settings").is_null()) << before->body;
+        // a setting is a scalar, and the settings are an object
+        EXPECT_EQ(status_of(client.Post(route, R"({"a":{"b":1}})", "application/json")), 400);
+        EXPECT_EQ(status_of(client.Post(route, "[1]", "application/json")), 400);
+        EXPECT_FALSE(std::filesystem::exists(file)) << "refused settings were written";
+        const auto post = client.Post(route, settings, "application/json");
+        ASSERT_TRUE(post) << httplib::to_string(post.error());
+        EXPECT_EQ(post->status, 200) << post->body;
+        EXPECT_EQ(json::parse(post->body).at("settings"), json::parse(settings)) << post->body;
+        EXPECT_TRUE(std::filesystem::exists(file)) << file;
+    });
+    // and the next server reads them
+    with_router({"--cors-origins", "localhost"}, [&](httplib::Client &client) {
+        const auto get = client.Get(route);
+        ASSERT_TRUE(get) << httplib::to_string(get.error());
+        EXPECT_EQ(json::parse(get->body).at("settings"), json::parse(settings)) << get->body;
+    });
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove_all(dir, ignored);
+}
+
+} // namespace
+
+TEST(CApiServer, TheWebUiSettingsAreKeptInTheConfigDirectoryWhereTheOriginsAreRestricted) {
+    in_a_process_of_its_own(&the_web_ui_settings_are_kept_in_the_config_directory_where_the_origins_are_restricted);
 }
 
 TEST(CApiServer, TheEndpointTogglesOfTheAttachedServerAreTheModelsParameters) {
@@ -25063,8 +25147,9 @@ TEST_F(CApiStructured, AResponseFormatNextToToolsIsRefused) {
     EXPECT_NE(std::string(jllama_last_error()).find("Cannot use response_format or json_schema with tools"),
               std::string::npos)
         << jllama_last_error();
+    // (without the prompt hint "none" adds since b13625, for which the slot's 128 tokens have no room)
     const std::string content =
-        chat_content(model_, std::string(YES_NO_NESTED) + ONE_TOOL + R"(,"tool_choice":"none")");
+        chat_content(model_, std::string(YES_NO_NESTED) + ONE_TOOL + R"(,"tool_choice":"none","prompt_hints":false)");
     EXPECT_TRUE(is_yes_or_no(content)) << content;
 }
 
@@ -34289,6 +34374,7 @@ TEST(CApiChatTokens, ANamedToolChoiceHoldsForASpecializedParser) {
     // Without the patch the greedy model called the same tool either way.
     tiny_model_spec spec;
     spec.prefix = "jllama-c-api-minicpm5-named-tool";
+    spec.n_ctx_train = 512; // the server caps a slot at the training context
     spec.eos = 4;
     spec.eos_is_control = true; // or the end byte is text after the call, which MiniCPM5's parser refuses
     spec.special = {"<function", "</function>"};
@@ -34299,8 +34385,9 @@ TEST(CApiChatTokens, ANamedToolChoiceHoldsForASpecializedParser) {
                              "{{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' -}}"
                              "{%- endfor -%}"
                              "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n' -}}{%- endif -%}";
-    jllama_model *model = load_with_chat_template(path, tmpl);
-    ASSERT_NE(model, nullptr);
+    // room for the sentence llama.cpp's prompt hints add to the user message (b13625)
+    jllama_model *model = load_tiny(path, {"-c", "512", "--chat-template", tmpl});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
     const int tool_call = N_VOCAB;
     const int tool_close = N_VOCAB + 1;
     const int eos = single_token(model, "\x04");
@@ -34360,15 +34447,17 @@ TEST(CApiChatTokens, ANamedToolChoiceKeepsEveryToolInThePromptAndTheCachedPrefix
     // every tool now, as upstream's automatic parser does (its grammar admits only the named ones); the grammar
     // and the parser come from the named tools. The Hermes-style template lists the tool names in its system
     // turn; the second request names the other tool and takes everything but its last prompt token from the
-    // cache.
+    // cache. Without llama.cpp's prompt hints (b13625, #33394), which name the tool in the last user message:
+    // with them the second turn keeps the tool list and evaluates that message.
     const std::string path = write_named_tool_model("jllama-c-api-named-tool-prefix");
     ASSERT_FALSE(path.empty());
     jllama_model *model = load_tiny(path, {"-c", "2048", "-np", "1", "--chat-template", hermes_tool_template()});
     ASSERT_NE(model, nullptr) << jllama_last_error();
-    const auto request = [](const char *name) {
+    const auto request = [](const char *name, bool hints = false) {
         return json{{"messages", json::array({json{{"role", "user"}, {"content", "Hi"}}})},
                     {"tools", json::array({flag_tool("set"), flag_tool("get")})},
                     {"tool_choice", {{"type", "function"}, {"function", {{"name", name}}}}},
+                    {"prompt_hints", hints},
                     {"temperature", 0},
                     {"n_predict", 1}};
     };
@@ -34379,14 +34468,76 @@ TEST(CApiChatTokens, ANamedToolChoiceKeepsEveryToolInThePromptAndTheCachedPrefix
             << jllama_last_error();
         EXPECT_NE(prompt.str().find("system\nset\nget\n"), std::string::npos) << prompt.str();
     }
-    json timings;
-    for (const char *name : {"set", "get"}) {
-        Owned response;
-        ASSERT_EQ(jllama_chat_completions(model, request(name).dump().c_str(), &response.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        timings = json::parse(response.str()).at("timings");
-    }
-    EXPECT_EQ(timings.at("prompt_n").get<int>(), 1) << "the second turn evaluated its prompt again: " << timings.dump();
+    // the timings of the second of two turns that name different tools
+    const auto second_turn = [&](bool hints) {
+        json timings;
+        for (const char *name : {"set", "get"}) {
+            Owned response;
+            EXPECT_EQ(jllama_chat_completions(model, request(name, hints).dump().c_str(), &response.s),
+                      JLLAMA_STATUS_OK)
+                << jllama_last_error();
+            timings = json::parse(response.str()).at("timings");
+        }
+        return timings;
+    };
+    const json plain = second_turn(false);
+    EXPECT_EQ(plain.at("prompt_n").get<int>(), 1) << "the second turn evaluated its prompt again: " << plain.dump();
+    // with the hints the system turn, which lists the tools, still comes from the cache (a token is a byte here)
+    const json hinted = second_turn(true);
+    EXPECT_GE(hinted.at("cache_n").get<int>(), 20) << hinted.dump();
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiChatTokens, APromptHintSaysWhatTheToolChoiceAllowsUnlessTheRequestOrTheLoadTurnsItOff) {
+    // b13625 (#33394, --prompt-hints, on by default): the last user message ends with a sentence about what
+    // tool_choice allows -- "none", a named function, allowed_tools --, which the template renders; plain "auto" and
+    // "required" change nothing, and neither does a request without tools. The request's prompt_hints overrides the
+    // load's option. The patched prompt of a named choice (patches/0048: every tool listed) carries it too.
+    const std::string path = write_named_tool_model("jllama-c-api-prompt-hints");
+    ASSERT_FALSE(path.empty());
+    const auto load = [&](std::vector<std::string> extra) {
+        extra.insert(extra.end(), {"-c", "2048", "--chat-template", hermes_tool_template()});
+        return load_tiny(path, extra);
+    };
+    const auto request = [](const json &choice, const json &more = json::object()) {
+        json body = {{"messages", json::array({json{{"role", "user"}, {"content", "First"}},
+                                               json{{"role", "assistant"}, {"content", "Yes"}},
+                                               json{{"role", "user"}, {"content", "Hi"}}})},
+                     {"tools", json::array({flag_tool("set"), flag_tool("get")})},
+                     {"tool_choice", choice}};
+        for (const auto &item : more.items()) {
+            body[item.key()] = item.value();
+        }
+        return body.dump();
+    };
+    const std::string plain = "user\nHi<|im_end|>";
+    const std::string none = "user\nHi\n\nTool calling is disabled for this response.";
+    const std::string named = "user\nHi\n\nYou must call a tool from this list for this response: [\"get\"]";
+    const std::string allowed =
+        "user\nHi\n\nIf a tool is unavailable, say so. For this response, the available tools are "
+        "[\"get\"]";
+    const auto expect_turn = [](const std::string &prompt, const std::string &turn) {
+        EXPECT_NE(prompt.find(turn), std::string::npos) << prompt;
+        EXPECT_NE(prompt.find("user\nFirst<|im_end|>"), std::string::npos) << "an earlier turn changed: " << prompt;
+        EXPECT_NE(prompt.find("system\nset\nget\n"), std::string::npos) << "the tool list changed: " << prompt;
+    };
+
+    jllama_model *model = load({});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    expect_turn(rendered(model, request("none")), none);
+    expect_turn(rendered(model, request(named_tool("get"))), named);
+    expect_turn(rendered(model, request(allowed_tools("auto", json::array({"get"})))), allowed);
+    expect_turn(rendered(model, request("auto")), plain);
+    expect_turn(rendered(model, request("required")), plain);
+    expect_turn(rendered(model, request("none", {{"prompt_hints", false}})), plain);
+    jllama_model_free(model);
+
+    model = load({"--prompt-hints", "off"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    expect_turn(rendered(model, request("none")), plain);
+    expect_turn(rendered(model, request("none", {{"prompt_hints", true}})), none);
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
