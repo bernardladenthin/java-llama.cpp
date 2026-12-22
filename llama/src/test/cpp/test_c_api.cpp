@@ -6793,6 +6793,48 @@ TEST(CApiMoeCache, TheCpuShareOfTheMoeCacheIsAcceptedAndRangeChecked) {
     std::filesystem::remove(path, ignored);
 }
 
+namespace {
+// Saves slot 0 of `model` as `name_utf8` (UTF-8, as the C API takes it on every platform) into its --slot-save-path
+// `dir` and restores it: the file under that name holds every byte the save reports (n_written, the appendix of
+// checkpoints and draft state included) and the restore reads all of them back. With `only_file` the save leaves
+// exactly that one file in `dir`; with `check_n_restored` the restore takes back every token the save saved.
+// Fatal failures: call it under ASSERT_NO_FATAL_FAILURE.
+void expect_slot_file_round_trip(jllama_model *model, const std::filesystem::path &dir, const std::string &name_utf8,
+                                 bool only_file, bool check_n_restored) {
+    Owned saved;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, name_utf8.c_str(), &saved.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const json saved_json = json::parse(saved.str());
+    if (only_file) {
+        std::vector<std::string> files;
+        for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+            const auto u8 = entry.path().filename().u8string();
+            files.emplace_back(u8.begin(), u8.end());
+        }
+        ASSERT_EQ(files.size(), 1u) << "the slot file and its appendix must be one file";
+        EXPECT_EQ(files[0], name_utf8);
+    }
+    std::error_code ec;
+    const auto on_disk = std::filesystem::file_size(dir / std::filesystem::u8path(name_utf8), ec);
+    if (!only_file) {
+        // without the listing, the size is what shows the file is there under its real name
+        ASSERT_FALSE(ec) << "no file under the directory's real name: " << ec.message();
+    }
+    // the server reports what it wrote, appendix included: all of it has to be in this one file
+    EXPECT_EQ(on_disk, saved_json.at("n_written").get<size_t>()) << saved.str();
+
+    Owned restored;
+    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, name_utf8.c_str(), &restored.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    const json restored_json = json::parse(restored.str());
+    if (check_n_restored) {
+        EXPECT_EQ(restored_json.at("n_restored").get<int>(), saved_json.at("n_saved").get<int>()) << restored.str();
+    }
+    EXPECT_EQ(restored_json.at("n_read").get<size_t>(), on_disk) << restored.str();
+    EXPECT_EQ(restored_json.at("n_read").get<size_t>(), saved_json.at("n_written").get<size_t>()) << restored.str();
+}
+} // namespace
+
 TEST(CApiSlotFiles, ASlotDirectoryWithNonAsciiCharactersHoldsTheWholeSlotFile) {
     // Since llama.cpp b12131/b12132 upstream builds its paths from plain std::string, which Windows
     // reads in the process's active code page, where it used u8path(); its own executables are UTF-8
@@ -6822,24 +6864,9 @@ TEST(CApiSlotFiles, ASlotDirectoryWithNonAsciiCharactersHoldsTheWholeSlotFile) {
         ASSERT_NE(model, nullptr) << jllama_last_error();
         EXPECT_FALSE(greedy_answer(model, 48).empty());
 
+        // an ASCII name: through u8path it is the same name
         const std::string name = with_draft ? "draft.bin" : "plain.bin";
-        Owned saved;
-        ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, name.c_str(), &saved.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        const json saved_json = json::parse(saved.str());
-        std::error_code ec;
-        const auto on_disk = std::filesystem::file_size(dir / name, ec);
-        ASSERT_FALSE(ec) << "no file under the directory's real name: " << ec.message();
-        // the server reports what it wrote, appendix included: all of it has to be in this one file
-        EXPECT_EQ(on_disk, saved_json.at("n_written").get<size_t>()) << saved.str();
-
-        Owned restored;
-        ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, name.c_str(), &restored.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        const json restored_json = json::parse(restored.str());
-        EXPECT_EQ(restored_json.at("n_restored").get<int>(), saved_json.at("n_saved").get<int>()) << restored.str();
-        EXPECT_EQ(restored_json.at("n_read").get<size_t>(), on_disk) << restored.str();
-        EXPECT_EQ(restored_json.at("n_read").get<size_t>(), saved_json.at("n_written").get<size_t>()) << restored.str();
+        ASSERT_NO_FATAL_FAILURE(expect_slot_file_round_trip(model, dir, name, false, true));
         jllama_model_free(model);
     }
     // the draft's file carries the appendix this test is about: without it the case above proves nothing
@@ -6883,29 +6910,9 @@ TEST(CApiSlotFiles, ASlotFileNameWithNonAsciiCharactersIsOneFileThatRestoresWhol
         EXPECT_FALSE(greedy_answer(model, 48).empty());
 
         const std::string name = std::string("f-\xC3\xA4-\xE6\x97\xA5-") + (with_draft ? "draft.bin" : "plain.bin");
-        Owned saved;
-        ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, name.c_str(), &saved.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        const json saved_json = json::parse(saved.str());
-        std::vector<std::string> files;
-        for (const auto &entry : std::filesystem::directory_iterator(dir)) {
-            const auto u8 = entry.path().filename().u8string();
-            files.emplace_back(u8.begin(), u8.end());
-        }
-        ASSERT_EQ(files.size(), 1u) << "the slot file and its appendix must be one file";
-        EXPECT_EQ(files[0], name);
-        std::error_code ec;
-        EXPECT_EQ(std::filesystem::file_size(dir / std::filesystem::u8path(name), ec),
-                  saved_json.at("n_written").get<size_t>())
-            << saved.str();
-
-        Owned restored;
-        ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, name.c_str(), &restored.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        const json restored_json = json::parse(restored.str());
-        EXPECT_EQ(restored_json.at("n_read").get<size_t>(), saved_json.at("n_written").get<size_t>()) << restored.str();
-        EXPECT_EQ(restored_json.at("n_restored").get<int>(), saved_json.at("n_saved").get<int>()) << restored.str();
+        ASSERT_NO_FATAL_FAILURE(expect_slot_file_round_trip(model, dir, name, true, true));
         jllama_model_free(model);
+        std::error_code ec;
         std::filesystem::remove(dir / std::filesystem::u8path(name), ec);
     }
     std::error_code ignored;
@@ -12505,28 +12512,9 @@ TEST(CApiSlotFiles, ASlidingWindowModelsSlotFileCarriesItsContextCheckpoints) {
     // longer than the window, so the window has moved on by the time the slot is saved
     EXPECT_FALSE(greedy_answer(model, 48).empty());
 
+    // the appendix here is the checkpoints
     const std::string name = "swa-\xC3\xA4-\xE6\x97\xA5.bin";
-    Owned saved;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, name.c_str(), &saved.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    const json saved_json = json::parse(saved.str());
-    std::vector<std::string> files;
-    for (const auto &entry : std::filesystem::directory_iterator(dir)) {
-        const auto u8 = entry.path().filename().u8string();
-        files.emplace_back(u8.begin(), u8.end());
-    }
-    ASSERT_EQ(files.size(), 1u) << "the slot file and its checkpoints must be one file";
-    EXPECT_EQ(files[0], name);
-    std::error_code ec;
-    EXPECT_EQ(std::filesystem::file_size(dir / std::filesystem::u8path(name), ec),
-              saved_json.at("n_written").get<size_t>())
-        << saved.str();
-
-    Owned restored;
-    ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, name.c_str(), &restored.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    const json restored_json = json::parse(restored.str());
-    EXPECT_EQ(restored_json.at("n_read").get<size_t>(), saved_json.at("n_written").get<size_t>()) << restored.str();
+    ASSERT_NO_FATAL_FAILURE(expect_slot_file_round_trip(model, dir, name, true, false));
     EXPECT_FALSE(greedy_answer(model, 8).empty()); // the restored slot, checkpoints and all, still answers
     jllama_model_free(model);
     ASSERT_EQ(lines.stop(), JLLAMA_STATUS_OK); // flushes
@@ -14447,25 +14435,18 @@ class CApiReverbTts : public jllama_test::SharedTts<CApiReverbTts> {
 } // namespace
 
 TEST_F(CApiReverbTts, ItsPredefinedVoicesAreListedTheDefaultFirstAndItClonesNone) {
-    char **names = nullptr;
-    size_t count = 0;
-    ASSERT_EQ(jllama_tts_voices(tts(), &names, &count), JLLAMA_STATUS_OK) << jllama_last_error();
-    ASSERT_EQ(count, 2u);
-    EXPECT_STREQ(names[0], jllama_test::REVERB_VOICE);
-    EXPECT_STREQ(names[1], jllama_test::REVERB_VOICE_2);
-    jllama_strings_free(names, count);
-    bool supported = true;
-    ASSERT_EQ(jllama_tts_supports_speaker_reference(tts(), &supported), JLLAMA_STATUS_OK);
-    EXPECT_FALSE(supported) << "a projector without the speaker encoder clones no voice";
+    std::vector<std::string> names;
+    ASSERT_NO_FATAL_FAILURE(tts_voices(tts(), names));
+    ASSERT_EQ(names.size(), 2u);
+    EXPECT_EQ(names[0], jllama_test::REVERB_VOICE);
+    EXPECT_EQ(names[1], jllama_test::REVERB_VOICE_2);
+    ASSERT_NO_FATAL_FAILURE(expect_clones(tts(), false, "a projector without the speaker encoder clones no voice"));
 }
 
 TEST_F(CApiReverbTts, ASynthesisIsAWavAt24kHzOfTheFramesTheTextIsEstimatedAt) {
     std::vector<unsigned char> wav;
     ASSERT_EQ(speak(&wav, defaults()), JLLAMA_STATUS_OK) << jllama_last_error();
-    ASSERT_GT(wav.size(), 44u);
-    EXPECT_EQ(std::string(wav.begin(), wav.begin() + 4), "RIFF");
-    EXPECT_EQ(wav_u32(wav, 24), 24000u);
-    EXPECT_EQ(wav[22] | wav[23] << 8, 1) << "mono";
+    ASSERT_NO_FATAL_FAILURE(expect_wav_header(wav, 24000, 1, "mono"));
     EXPECT_EQ(wav_samples(wav), 960u * (60 - 5));
     // the same seed gives the same audio, another seed other audio (the main passes sample with Gumbel noise)
     std::vector<unsigned char> again;
@@ -14600,25 +14581,18 @@ class CApiPocketTts : public ::testing::Test {
 };
 
 TEST_F(CApiPocketTts, ItsPredefinedVoicesAreListedAndItClonesNone) {
-    char **names = nullptr;
-    size_t count = 0;
-    ASSERT_EQ(jllama_tts_voices(budget_tts(), &names, &count), JLLAMA_STATUS_OK);
-    ASSERT_EQ(count, 2u);
-    EXPECT_STREQ(names[0], "alba");
-    EXPECT_STREQ(names[1], "marius");
-    jllama_strings_free(names, count);
-    bool supported = true;
-    ASSERT_EQ(jllama_tts_supports_speaker_reference(budget_tts(), &supported), JLLAMA_STATUS_OK);
-    EXPECT_FALSE(supported) << "the english pack has no speaker encoder";
+    std::vector<std::string> names;
+    ASSERT_NO_FATAL_FAILURE(tts_voices(budget_tts(), names));
+    ASSERT_EQ(names.size(), 2u);
+    EXPECT_EQ(names[0], "alba");
+    EXPECT_EQ(names[1], "marius");
+    ASSERT_NO_FATAL_FAILURE(expect_clones(budget_tts(), false, "the english pack has no speaker encoder"));
 }
 
 TEST_F(CApiPocketTts, ASynthesisIsAWavOfWholeFramesAt24kHz) {
     std::vector<unsigned char> wav;
     ASSERT_EQ(speak(eos_tts(), "Hi.", &wav), JLLAMA_STATUS_OK) << jllama_last_error();
-    ASSERT_GT(wav.size(), 44u);
-    EXPECT_EQ(std::string(wav.begin(), wav.begin() + 4), "RIFF");
-    EXPECT_EQ(wav_u32(wav, 24), 24000u);
-    EXPECT_EQ(wav[22] | wav[23] << 8, 1) << "mono";
+    ASSERT_NO_FATAL_FAILURE(expect_wav_header(wav, 24000, 1, "mono"));
     EXPECT_EQ(frames_of(wav), 5) << "end of speech at the first frame, 5 frames after it for a short chunk";
     std::vector<unsigned char> again;
     ASSERT_EQ(speak(eos_tts(), "Hi.", &again), JLLAMA_STATUS_OK) << jllama_last_error();
@@ -14755,11 +14729,9 @@ TEST_F(CApiPocketTts, APackWithoutVoicesSpeaksWithoutOne) {
     jllama_tts_model *tts = nullptr;
     ASSERT_EQ(jllama_tts_load(backbone().c_str(), no_voices().c_str(), 0, 2, &tts), JLLAMA_STATUS_OK)
         << jllama_last_error();
-    char **names = nullptr;
-    size_t count = 7;
-    ASSERT_EQ(jllama_tts_voices(tts, &names, &count), JLLAMA_STATUS_OK);
-    EXPECT_EQ(count, 0u);
-    jllama_strings_free(names, count);
+    std::vector<std::string> names;
+    ASSERT_NO_FATAL_FAILURE(tts_voices(tts, names));
+    EXPECT_EQ(names.size(), 0u);
     std::vector<unsigned char> wav;
     EXPECT_EQ(speak(tts, "Hi.", &wav), JLLAMA_STATUS_OK) << jllama_last_error();
     EXPECT_EQ(frames_of(wav), 5);
@@ -14797,10 +14769,8 @@ class CApiQwen3Tts : public jllama_test::SharedTts<CApiQwen3Tts> {
 TEST_F(CApiQwen3Tts, ASynthesisIsAWavOfWholeFramesAt24kHz) {
     std::vector<unsigned char> wav;
     ASSERT_EQ(speak("hello world", &wav), JLLAMA_STATUS_OK) << jllama_last_error();
-    ASSERT_GT(wav.size(), 44u);
-    EXPECT_EQ(wav_u32(wav, 24), 24000u);
+    ASSERT_NO_FATAL_FAILURE(expect_wav_header(wav, 24000, 1, "mono"));
     EXPECT_EQ(frames_of(wav), 10) << wav.size();
-    EXPECT_EQ(wav[22] | wav[23] << 8, 1) << "mono";
     std::vector<unsigned char> again;
     ASSERT_EQ(speak("hello world", &again), JLLAMA_STATUS_OK) << jllama_last_error();
     EXPECT_EQ(wav, again) << "the same seed gives the same audio";
@@ -14928,14 +14898,10 @@ TEST_F(CApiQwen3Tts, TwoSynthesesOnOneHandleAtOnceEqualTheSameOneAfterTheOther) 
 }
 
 TEST_F(CApiQwen3Tts, ItClonesNoVoiceAndATranscriptAloneChangesNothing) {
-    bool supported = true;
-    ASSERT_EQ(jllama_tts_supports_speaker_reference(tts(), &supported), JLLAMA_STATUS_OK);
-    EXPECT_FALSE(supported) << "the mmproj has no speaker encoder";
-    char **names = nullptr;
-    size_t count = 7;
-    ASSERT_EQ(jllama_tts_voices(tts(), &names, &count), JLLAMA_STATUS_OK);
-    EXPECT_EQ(count, 0u);
-    jllama_strings_free(names, count);
+    ASSERT_NO_FATAL_FAILURE(expect_clones(tts(), false, "the mmproj has no speaker encoder"));
+    std::vector<std::string> names;
+    ASSERT_NO_FATAL_FAILURE(tts_voices(tts(), names));
+    EXPECT_EQ(names.size(), 0u);
     // the transcript of b12491 (#32438) continues a reference; without one it is not used
     std::vector<unsigned char> own;
     ASSERT_EQ(speak("hello world", &own), JLLAMA_STATUS_OK) << jllama_last_error();
@@ -15012,19 +14978,9 @@ TEST(CApiQwen3TtsClone, AReferenceClipClonesTheVoice) {
     const std::string mmproj = jllama_test::write_tiny_qwen3tts_mmproj_gguf("jllama-qwen3tts-clone-mmproj", true);
     jllama_tts_model *tts = nullptr;
     ASSERT_EQ(jllama_tts_load(backbone.c_str(), mmproj.c_str(), 0, 2, &tts), JLLAMA_STATUS_OK) << jllama_last_error();
-    bool supported = false;
-    ASSERT_EQ(jllama_tts_supports_speaker_reference(tts, &supported), JLLAMA_STATUS_OK);
-    EXPECT_TRUE(supported);
-    const auto clip = [](float hz) {
-        const std::string path = (jllama_test::test_temp_directory() /
-                                  ("jllama-qwen3tts-ref-" + std::to_string(static_cast<int>(hz)) + ".wav"))
-                                     .string();
-        const std::vector<uint8_t> wav = sine_wav(24000, hz, 24000, 0.4f);
-        std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char *>(wav.data()), wav.size());
-        return path;
-    };
-    const std::string low = clip(220.0f);
-    const std::string high = clip(880.0f);
+    ASSERT_NO_FATAL_FAILURE(expect_clones(tts, true));
+    const std::string low = reference_clip("jllama-qwen3tts-ref-", 220.0f, 24000);
+    const std::string high = reference_clip("jllama-qwen3tts-ref-", 880.0f, 24000);
     const auto speak = [&](const char *reference, std::vector<unsigned char> *wav, const char *transcript = nullptr) {
         jllama_tts_options options = tts_options(7);
         // greedy over 30 frames: a random backbone of two layers moves its sampling distribution only a
@@ -15095,8 +15051,7 @@ TEST_F(CApiLfm3Tts, AFrameIs1920SamplesAt24kHzAcrossTheDecoderWindow) {
         std::vector<unsigned char> wav;
         ASSERT_EQ(speak("hello world", &wav, frames, 7, nullptr, nullptr, 0.0f), JLLAMA_STATUS_OK)
             << jllama_last_error();
-        EXPECT_EQ(wav_u32(wav, 24), 24000u);
-        EXPECT_EQ(wav[22] | wav[23] << 8, 1) << "mono";
+        ASSERT_NO_FATAL_FAILURE(expect_wav_header(wav, 24000, 1, "mono"));
         EXPECT_EQ(wav_samples(wav), static_cast<size_t>(frames) * 1920u) << frames;
     }
     // the decoder carries its window and the ISTFT its overlap: a frame's samples are final once the
@@ -15132,13 +15087,11 @@ TEST_F(CApiLfm3Tts, TheSeedAndTheTemperatureDecideTheCodes) {
 TEST_F(CApiLfm3Tts, TheTemplateNamesTheLanguageAndTheVoice) {
     // the model has the two voices of its template as predefined voices (llama.cpp hardcodes them):
     // no voice is the first, female; male renders another system turn; another name is refused
-    char **names = nullptr;
-    size_t count = 0;
-    ASSERT_EQ(jllama_tts_voices(tts(), &names, &count), JLLAMA_STATUS_OK);
-    ASSERT_EQ(count, 2u);
-    EXPECT_STREQ(names[0], "female");
-    EXPECT_STREQ(names[1], "male");
-    jllama_strings_free(names, count);
+    std::vector<std::string> names;
+    ASSERT_NO_FATAL_FAILURE(tts_voices(tts(), names));
+    ASSERT_EQ(names.size(), 2u);
+    EXPECT_EQ(names[0], "female");
+    EXPECT_EQ(names[1], "male");
     std::vector<unsigned char> own;
     std::vector<unsigned char> female;
     std::vector<unsigned char> male;
@@ -15152,9 +15105,7 @@ TEST_F(CApiLfm3Tts, TheTemplateNamesTheLanguageAndTheVoice) {
     EXPECT_NE(german, own) << "another language in the system turn";
     EXPECT_EQ(speak("hello world", nullptr, 10, 7, nullptr, "robot"), JLLAMA_STATUS_INVALID_REQUEST);
     EXPECT_NE(std::string(jllama_last_error()).find("male"), std::string::npos) << jllama_last_error();
-    bool supported = true;
-    ASSERT_EQ(jllama_tts_supports_speaker_reference(tts(), &supported), JLLAMA_STATUS_OK);
-    EXPECT_FALSE(supported);
+    ASSERT_NO_FATAL_FAILURE(expect_clones(tts(), false));
 }
 
 TEST_F(CApiLfm3Tts, ARawPromptSkipsTheTemplate) {
@@ -16494,15 +16445,10 @@ const char *const TINY_VOCA_HELLO = "h \xC9\x99 l o\xCA\x8A"; // h ə l oʊ, fou
 TEST(CApiTinyVoca, ItsVoicesAreListedTheDefaultFirstAndItClonesNone) {
     TinyVocaPair pair("", 3, 1.0f, 0);
     ASSERT_NE(pair.tts, nullptr);
-    char **voices = nullptr;
-    size_t count = 0;
-    ASSERT_EQ(jllama_tts_voices(pair.tts, &voices, &count), JLLAMA_STATUS_OK) << jllama_last_error();
-    std::vector<std::string> names(voices, voices + count);
-    jllama_strings_free(voices, count);
+    std::vector<std::string> names;
+    ASSERT_NO_FATAL_FAILURE(tts_voices(pair.tts, names));
     EXPECT_EQ(names, (std::vector<std::string>{"M2", "F2"})) << "clip.gen.audio.default_voice goes first";
-    bool clones = true;
-    ASSERT_EQ(jllama_tts_supports_speaker_reference(pair.tts, &clones), JLLAMA_STATUS_OK);
-    EXPECT_FALSE(clones);
+    ASSERT_NO_FATAL_FAILURE(expect_clones(pair.tts, false));
 }
 
 TEST(CApiTinyVoca, EveryTokenLastsItsFramesOf256SamplesAt24kHz) {
@@ -16799,15 +16745,11 @@ TEST_F(CApiZonos3, AModelLoadedWithItsSpeechProjectorRefusesCompletionsAsUpstrea
 }
 
 TEST_F(CApiZonos3, ItsVoiceIsListedAndItClonesNone) {
-    char **names = nullptr;
-    size_t count = 0;
-    ASSERT_EQ(jllama_tts_voices(tts(), &names, &count), JLLAMA_STATUS_OK);
-    ASSERT_EQ(count, 1u);
-    EXPECT_STREQ(names[0], "test");
-    jllama_strings_free(names, count);
-    bool supported = true;
-    ASSERT_EQ(jllama_tts_supports_speaker_reference(tts(), &supported), JLLAMA_STATUS_OK);
-    EXPECT_FALSE(supported) << "the mmproj has no speaker encoder";
+    std::vector<std::string> names;
+    ASSERT_NO_FATAL_FAILURE(tts_voices(tts(), names));
+    ASSERT_EQ(names.size(), 1u);
+    EXPECT_EQ(names[0], "test");
+    ASSERT_NO_FATAL_FAILURE(expect_clones(tts(), false, "the mmproj has no speaker encoder"));
     // its voice speaks, by name and as the default; another name is the request's fault
     jllama_tts_options options;
     jllama_tts_options_init(&options);
@@ -16828,12 +16770,9 @@ TEST_F(CApiZonos3, ItsVoiceIsListedAndItClonesNone) {
 TEST_F(CApiZonos3, ASynthesisIsAWavAtTheCodecsRate) {
     std::vector<unsigned char> wav;
     ASSERT_EQ(speak(1.0f, 0.0f, &wav), JLLAMA_STATUS_OK) << jllama_last_error();
-    ASSERT_GT(wav.size(), 44u);
-    EXPECT_EQ(std::string(wav.begin(), wav.begin() + 4), "RIFF");
-    EXPECT_EQ(std::string(wav.begin() + 8, wav.begin() + 12), "WAVE");
-    EXPECT_EQ(wav_u32(wav, 24), 44100u) << "ZONOS3's ZAC codec resamples to 44.1 kHz";
-    EXPECT_EQ(wav[22] | wav[23] << 8, 1)
-        << "ZONOS3 is mono (b12459: the header follows mtmd_gen_audio_info::n_channels)";
+    ASSERT_NO_FATAL_FAILURE(expect_wav_header(wav, 44100, 1,
+                                              "ZONOS3's ZAC codec resamples to 44.1 kHz; ZONOS3 is mono (b12459: the "
+                                              "header follows mtmd_gen_audio_info::n_channels)"));
     std::vector<unsigned char> again;
     ASSERT_EQ(speak(1.0f, 0.0f, &again), JLLAMA_STATUS_OK) << jllama_last_error();
     EXPECT_EQ(wav, again) << "the same seed gives the same audio";
@@ -16972,11 +16911,8 @@ class CApiMusic3 : public jllama_test::SharedTts<CApiMusic3> {
 TEST_F(CApiMusic3, ASongIsAStereoWavAt44100Hz) {
     std::vector<unsigned char> wav;
     ASSERT_EQ(sing("la la la", 0.0f, 2, &wav), JLLAMA_STATUS_OK) << jllama_last_error();
-    ASSERT_GT(wav.size(), 44u);
-    EXPECT_EQ(std::string(wav.begin(), wav.begin() + 4), "RIFF");
-    EXPECT_EQ(std::string(wav.begin() + 8, wav.begin() + 12), "WAVE");
-    EXPECT_EQ(wav_u32(wav, 24), 44100u) << "the DAC vocoder's rate";
-    EXPECT_EQ(wav[22] | wav[23] << 8, 2) << "MiniMax Music 3 is stereo (mtmd_gen_audio_info::n_channels)";
+    ASSERT_NO_FATAL_FAILURE(expect_wav_header(
+        wav, 44100, 2, "the DAC vocoder's rate; MiniMax Music 3 is stereo (mtmd_gen_audio_info::n_channels)"));
     // 16-bit stereo, and every latent frame is 512 samples per channel
     const size_t samples = wav_samples(wav, 2);
     EXPECT_EQ(samples % 512, 0u) << samples;
@@ -17118,13 +17054,8 @@ TEST_F(CApiYuE2, TheProjectorLoadsWithoutTheRerankingHead) {
 TEST_F(CApiYuE2, ASongIsAStereoWavAt48kHzOfWholeLatentFrames) {
     std::vector<unsigned char> wav;
     ASSERT_EQ(sing(LYRICS, song{}, &wav), JLLAMA_STATUS_OK) << jllama_last_error();
-    ASSERT_GT(wav.size(), 44u);
-    EXPECT_EQ(std::string(wav.begin(), wav.begin() + 4), "RIFF");
-    EXPECT_EQ(std::string(wav.begin() + 8, wav.begin() + 12), "WAVE");
-    const uint32_t rate =
-        uint32_t(wav[24]) | uint32_t(wav[25]) << 8 | uint32_t(wav[26]) << 16 | uint32_t(wav[27]) << 24;
-    EXPECT_EQ(rate, 48000u) << "the VAE's rate";
-    EXPECT_EQ(wav[22] | wav[23] << 8, 2) << "YuE2 is stereo (mtmd_gen_audio_info::n_channels)";
+    ASSERT_NO_FATAL_FAILURE(
+        expect_wav_header(wav, 48000, 2, "the VAE's rate; YuE2 is stereo (mtmd_gen_audio_info::n_channels)"));
     // the "off" mode renders <abc></abc><|music_start|>: every one of the 12 steps is a code
     EXPECT_EQ(samples_per_channel(wav), song_of(12));
     std::vector<unsigned char> again;
@@ -17257,14 +17188,10 @@ TEST_F(CApiYuE2, ALongSongIsDecodedInVaeTilesOfWholeFrames) {
 }
 
 TEST_F(CApiYuE2, ItClonesNoVoiceAndHasNoPredefinedOnes) {
-    bool supported = true;
-    ASSERT_EQ(jllama_tts_supports_speaker_reference(tts(), &supported), JLLAMA_STATUS_OK);
-    EXPECT_FALSE(supported) << "YuE2 reads no reference clip";
-    char **names = nullptr;
-    size_t count = 7;
-    ASSERT_EQ(jllama_tts_voices(tts(), &names, &count), JLLAMA_STATUS_OK);
-    EXPECT_EQ(count, 0u) << "its voice is the template's mode";
-    jllama_strings_free(names, count);
+    ASSERT_NO_FATAL_FAILURE(expect_clones(tts(), false, "YuE2 reads no reference clip"));
+    std::vector<std::string> names;
+    ASSERT_NO_FATAL_FAILURE(tts_voices(tts(), names));
+    EXPECT_EQ(names.size(), 0u) << "its voice is the template's mode";
     song cloned;
     cloned.speaker_reference = "/nonexistent/yue2-reference.wav";
     EXPECT_EQ(sing(LYRICS, cloned, nullptr), JLLAMA_STATUS_INVALID_REQUEST);
@@ -17321,21 +17248,15 @@ std::string fish_codec_name(const ::testing::TestParamInfo<bool> &info) { return
 TEST_P(CApiFishCodec, SpeaksWholeFramesOfTheFishDacAt44100Hz) {
     FishPair pair(GetParam());
     ASSERT_NE(pair.tts, nullptr);
-    char **names = nullptr;
-    size_t count = 0;
-    ASSERT_EQ(jllama_tts_voices(pair.tts, &names, &count), JLLAMA_STATUS_OK);
-    EXPECT_EQ(count, 0u) << "no predefined voices";
-    jllama_strings_free(names, count);
-    bool clones = true;
-    ASSERT_EQ(jllama_tts_supports_speaker_reference(pair.tts, &clones), JLLAMA_STATUS_OK);
-    EXPECT_FALSE(clones) << "the mmproj has no codec encoder";
+    std::vector<std::string> names;
+    ASSERT_NO_FATAL_FAILURE(tts_voices(pair.tts, names));
+    EXPECT_EQ(names.size(), 0u) << "no predefined voices";
+    ASSERT_NO_FATAL_FAILURE(expect_clones(pair.tts, false, "the mmproj has no codec encoder"));
     for (int frames : {1, 3, 8}) {
         SCOPED_TRACE(frames);
         std::vector<unsigned char> wav;
         ASSERT_EQ(pair.speak("Hello there.", frames, &wav), JLLAMA_STATUS_OK) << jllama_last_error();
-        EXPECT_EQ(wav_rate(wav), 44100u);
-        ASSERT_GE(wav.size(), 44u);
-        EXPECT_EQ(wav[22], 1) << "mono";
+        ASSERT_NO_FATAL_FAILURE(expect_wav_header(wav, 44100, 1, "mono"));
         EXPECT_EQ(wav_samples(wav), static_cast<size_t>(frames) * jllama_test::TINY_FISH_FRAME);
     }
 }
@@ -17409,21 +17330,11 @@ TEST_P(CApiFishCodec, TheCodecEncoderClonesAVoiceFromAClipAndItsTranscript) {
     const bool drama3 = GetParam();
     FishPair pair(drama3, -10.0f, true);
     ASSERT_NE(pair.tts, nullptr);
-    bool clones = false;
-    ASSERT_EQ(jllama_tts_supports_speaker_reference(pair.tts, &clones), JLLAMA_STATUS_OK);
-    EXPECT_TRUE(clones);
+    ASSERT_NO_FATAL_FAILURE(expect_clones(pair.tts, true));
     // named by the pipeline too: ctest may run the two instances at once, and one removed the other's clip
-    const auto clip = [drama3](float hz) {
-        const std::string path =
-            (jllama_test::test_temp_directory() / (std::string("jllama-fish-ref-") + (drama3 ? "drama3-" : "fish-s2-") +
-                                                   std::to_string(static_cast<int>(hz)) + ".wav"))
-                .string();
-        const std::vector<uint8_t> wav = sine_wav(44100, hz, 44100, 0.4f);
-        std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char *>(wav.data()), wav.size());
-        return path;
-    };
-    const std::string low = clip(220.0f);
-    const std::string high = clip(880.0f);
+    const std::string clip_prefix = std::string("jllama-fish-ref-") + (drama3 ? "drama3-" : "fish-s2-");
+    const std::string low = reference_clip(clip_prefix, 220.0f, 44100);
+    const std::string high = reference_clip(clip_prefix, 880.0f, 44100);
     std::vector<unsigned char> own, cloned, again, other_clip, transcribed;
     ASSERT_EQ(pair.speak("Hello there.", 30, &own), JLLAMA_STATUS_OK) << jllama_last_error();
     ASSERT_EQ(pair.speak("Hello there.", 30, &cloned, 7, low.c_str()), JLLAMA_STATUS_OK) << jllama_last_error();
@@ -17531,14 +17442,10 @@ class CApiVoxCpm2 : public ::testing::Test {
 };
 
 TEST_F(CApiVoxCpm2, ItHasNoPredefinedVoicesAndWithoutItsEncoderClonesNone) {
-    char **names = nullptr;
-    size_t count = 7;
-    ASSERT_EQ(jllama_tts_voices(eos_tts(), &names, &count), JLLAMA_STATUS_OK);
-    EXPECT_EQ(count, 0u) << "a voice is designed in the text or cloned, the mmproj ships none";
-    jllama_strings_free(names, count);
-    bool supported = true;
-    ASSERT_EQ(jllama_tts_supports_speaker_reference(eos_tts(), &supported), JLLAMA_STATUS_OK);
-    EXPECT_FALSE(supported) << "the mmproj has no AudioVAE encoder";
+    std::vector<std::string> names;
+    ASSERT_NO_FATAL_FAILURE(tts_voices(eos_tts(), names));
+    EXPECT_EQ(names.size(), 0u) << "a voice is designed in the text or cloned, the mmproj ships none";
+    ASSERT_NO_FATAL_FAILURE(expect_clones(eos_tts(), false, "the mmproj has no AudioVAE encoder"));
     // the reference is refused by name before the model is touched, and the model answers the next request
     EXPECT_EQ(speak(eos_tts(), "Hi", nullptr,
                     [](jllama_tts_options &o) { o.speaker_reference_path = "/nonexistent/voxcpm2-reference.wav"; }),
@@ -17552,11 +17459,7 @@ TEST_F(CApiVoxCpm2, ItHasNoPredefinedVoicesAndWithoutItsEncoderClonesNone) {
 TEST_F(CApiVoxCpm2, ASynthesisIsAMonoWavOfWholeFramesAt48kHz) {
     std::vector<unsigned char> wav;
     ASSERT_EQ(speak(eos_tts(), "Hi", &wav), JLLAMA_STATUS_OK) << jllama_last_error();
-    ASSERT_GT(wav.size(), 44u);
-    EXPECT_EQ(std::string(wav.begin(), wav.begin() + 4), "RIFF");
-    EXPECT_EQ(std::string(wav.begin() + 8, wav.begin() + 12), "WAVE");
-    EXPECT_EQ(wav_u32(wav, 24), 48000u) << "the AudioVAE decoder's rate";
-    EXPECT_EQ(wav[22] | wav[23] << 8, 1) << "mono";
+    ASSERT_NO_FATAL_FAILURE(expect_wav_header(wav, 48000, 1, "the AudioVAE decoder's rate; mono"));
     EXPECT_EQ(wav_u32(wav, 40), wav.size() - 44) << "the data chunk holds every sample";
     // a stop at the first frame is held back to 4 frames (n_frames > min_len + 1), 0.64 s
     EXPECT_EQ(frames_of(wav), 4) << wav.size();
@@ -17783,24 +17686,14 @@ TEST(CApiVoxCpm2Clone, TheEncoderClonesAVoiceThroughTheCApiAndThePipeline) {
     const std::string mmproj = jllama_test::write_tiny_voxcpm2_mmproj_gguf("jllama-voxcpm2-clone-mmproj", 100.0f, true);
     ASSERT_FALSE(backbone.empty());
     ASSERT_FALSE(mmproj.empty());
-    const auto clip = [](float hz) {
-        const std::string path = (jllama_test::test_temp_directory() /
-                                  ("jllama-voxcpm2-ref-" + std::to_string(static_cast<int>(hz)) + ".wav"))
-                                     .string();
-        // one second at the encoder's 16 kHz: 7 rows of 2560 samples
-        const std::vector<uint8_t> wav = sine_wav(16000, hz, 16000, 0.4f);
-        std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char *>(wav.data()), wav.size());
-        return path;
-    };
-    const std::string low = clip(220.0f);
-    const std::string high = clip(880.0f);
+    // one second at the encoder's 16 kHz: 7 rows of 2560 samples
+    const std::string low = reference_clip("jllama-voxcpm2-ref-", 220.0f, 16000);
+    const std::string high = reference_clip("jllama-voxcpm2-ref-", 880.0f, 16000);
 
     jllama_tts_model *tts = nullptr;
     ASSERT_EQ(jllama_tts_load(backbone.c_str(), mmproj.c_str(), 0, 2, &tts), JLLAMA_STATUS_OK) << jllama_last_error();
-    bool supported = false;
-    ASSERT_EQ(jllama_tts_supports_speaker_reference(tts, &supported), JLLAMA_STATUS_OK);
     // llama.cpp's audio_gen_spk_ref does not name VoxCPM2 (unchanged at b12543); the engine's own rule does
-    EXPECT_TRUE(supported);
+    ASSERT_NO_FATAL_FAILURE(expect_clones(tts, true));
     // the WAV of "Hi" with seed 7, cloned from the clip at `reference` (null: none); empty on a failure
     const auto synthesize = [&](const char *reference) -> std::vector<uint8_t> {
         jllama_tts_options options = tts_options(7);
@@ -24366,45 +24259,55 @@ TEST(CApiTokenizers, ABpeVocabularyAppliesItsMergesAndTheByteVocabularyHasNone) 
     std::filesystem::remove(bytes_path, ec);
 }
 
-TEST(CApiTokenizers, AnInkling2VocabularyTakesAWholeWordItHasAsOneTokenWithoutMerges) {
-    // b12641 (#32799) gives the "inkling2" pre-tokenizer ignore_merges, as Inkling 2's tokenizer.json
-    // says: a pre-tokenized word that is a token of the vocabulary is that token, whether or not a merge
-    // builds it. Here no merge does -- the bytes, then "hello" and "Ġworld" -- so "gpt-4o", the same
-    // regex without the flag, spells both words out byte by byte, as inkling2 did before.
-    const auto load_with_pre = [](const char *pre, const char *prefix) {
+namespace {
+// A pre-tokenizer whose flag ignore_merges takes a pre-tokenized word that is a token of the vocabulary whole, against
+// the same regex without the flag: the vocabulary has "hello" and "Ġworld" (GPT-2's byte-level space) after its
+// bytes and no merge that builds them, so without the flag both words are spelled out byte by byte. A word the
+// vocabulary does not have stays bytes, and a word that holds one is looked up whole, not by its parts.
+void expect_ignore_merges_takes_the_word_whole(const char *flagged_pre, const char *plain_pre, const char *prefix) {
+    const auto write_with_pre = [prefix](const char *pre) {
         tiny_model_spec spec;
-        spec.prefix = prefix;
+        spec.prefix = std::string(prefix) + "-" + pre;
         spec.pre_tokenizer = pre;
         spec.unmerged_tokens = {"hello", "\xC4\xA0world"}; // Ġ: GPT-2's byte-level space
         return write_tiny_llama_gguf(spec);
     };
-    const std::string inkling_path = load_with_pre("inkling2", "jllama-bpe-inkling2");
-    const std::string gpt4o_path = load_with_pre("gpt-4o", "jllama-bpe-gpt4o");
-    jllama_model *inkling = load_tiny(inkling_path, {});
-    jllama_model *gpt4o = load_tiny(gpt4o_path, {});
-    ASSERT_NE(inkling, nullptr) << jllama_last_error();
-    ASSERT_NE(gpt4o, nullptr) << jllama_last_error();
+    const std::string flagged_path = write_with_pre(flagged_pre);
+    const std::string plain_path = write_with_pre(plain_pre);
+    jllama_model *flagged = load_tiny(flagged_path, {});
+    ASSERT_NE(flagged, nullptr) << jllama_last_error();
+    jllama_model *plain = load_tiny(plain_path, {});
+    ASSERT_NE(plain, nullptr) << jllama_last_error();
 
     const int hello = 256;
     const int world = 257;
     const std::string text = "hello world";
-    EXPECT_EQ(token_ids(inkling, text), (std::vector<int>{hello, world}));
-    EXPECT_EQ(token_ids(gpt4o, text).size(), text.size()) << "without the flag a word no merge builds is bytes";
+    EXPECT_EQ(token_ids(flagged, text), (std::vector<int>{hello, world}));
+    EXPECT_EQ(token_ids(plain, text).size(), text.size()) << "without the flag a word no merge builds is bytes";
     // a word the vocabulary does not have stays bytes; " there" is one pre-tokenized word of six bytes
-    EXPECT_EQ(token_ids(inkling, "hello there"), (std::vector<int>{hello, ' ', 't', 'h', 'e', 'r', 'e'}));
+    EXPECT_EQ(token_ids(flagged, "hello there"), (std::vector<int>{hello, ' ', 't', 'h', 'e', 'r', 'e'}));
     // "helloworld" is one word, not "hello" + "world": the whole word is looked up, not its parts
-    EXPECT_EQ(token_ids(inkling, "helloworld").size(), 10u);
-    for (jllama_model *model : {inkling, gpt4o}) {
+    EXPECT_EQ(token_ids(flagged, "helloworld").size(), 10u);
+    for (jllama_model *model : {flagged, plain}) {
         for (const std::string &round_trip : {text, std::string("hello there"), std::string("Hello, World!")}) {
             EXPECT_EQ(detokenized(model, token_ids(model, round_trip)), round_trip);
         }
         EXPECT_FALSE(greedy_answer(model, 4).empty());
     }
-    jllama_model_free(inkling);
-    jllama_model_free(gpt4o);
+    jllama_model_free(flagged);
+    jllama_model_free(plain);
     std::error_code ec;
-    std::filesystem::remove(inkling_path, ec);
-    std::filesystem::remove(gpt4o_path, ec);
+    std::filesystem::remove(flagged_path, ec);
+    std::filesystem::remove(plain_path, ec);
+}
+} // namespace
+
+TEST(CApiTokenizers, AnInkling2VocabularyTakesAWholeWordItHasAsOneTokenWithoutMerges) {
+    // b12641 (#32799) gives the "inkling2" pre-tokenizer ignore_merges, as Inkling 2's tokenizer.json
+    // says: a pre-tokenized word that is a token of the vocabulary is that token, whether or not a merge
+    // builds it. Here no merge does -- the bytes, then "hello" and "Ġworld" -- so "gpt-4o", the same
+    // regex without the flag, spells both words out byte by byte, as inkling2 did before.
+    expect_ignore_merges_takes_the_word_whole("inkling2", "gpt-4o", "jllama-bpe-ignore-merges");
 }
 
 TEST(CApiTokenizers, AQwen4VocabularyTakesAWholeWordItHasAsOneTokenWithoutMerges) {
@@ -24412,83 +24315,7 @@ TEST(CApiTokenizers, AQwen4VocabularyTakesAWholeWordItHasAsOneTokenWithoutMerges
     // tiktoken-encoded tokenizer.json says; until b12968 it was unknown and the vocabulary did not load.
     // No merge builds "hello" or "Ġworld", so "qwen35", the same regex without the flag, spells both
     // words out byte by byte.
-    const auto write_with_pre = [](const char *pre, const char *prefix) {
-        tiny_model_spec spec;
-        spec.prefix = prefix;
-        spec.pre_tokenizer = pre;
-        spec.unmerged_tokens = {"hello", "\xC4\xA0world"}; // Ġ: GPT-2's byte-level space
-        return write_tiny_llama_gguf(spec);
-    };
-    const std::string qwen4_path = write_with_pre("qwen4", "jllama-bpe-qwen4");
-    const std::string qwen35_path = write_with_pre("qwen35", "jllama-bpe-qwen35");
-    jllama_model *qwen4 = load_tiny(qwen4_path, {});
-    ASSERT_NE(qwen4, nullptr) << jllama_last_error();
-    jllama_model *qwen35 = load_tiny(qwen35_path, {});
-    ASSERT_NE(qwen35, nullptr) << jllama_last_error();
-
-    const std::string text = "hello world";
-    EXPECT_EQ(token_ids(qwen4, text), (std::vector<int>{256, 257}));
-    EXPECT_EQ(token_ids(qwen35, text).size(), text.size()) << "without the flag a word no merge builds is bytes";
-    for (jllama_model *model : {qwen4, qwen35}) {
-        for (const std::string &round_trip : {text, std::string("hello there"), std::string("Hello, World!")}) {
-            EXPECT_EQ(detokenized(model, token_ids(model, round_trip)), round_trip);
-        }
-    }
-    jllama_model_free(qwen4);
-    jllama_model_free(qwen35);
-    std::error_code ec;
-    std::filesystem::remove(qwen4_path, ec);
-    std::filesystem::remove(qwen35_path, ec);
-}
-
-TEST(CApiTokenizers, ABilgeVocabularyKeepsATurkishSuffixAfterAnApostropheWhole) {
-    // b13192 (#34408): the pre-tokenizer "bilge" is llama3's regex without the English contractions, so "'dan" of
-    // "Ankara'dan" is one pre-token, where llama3 splits off "'d"; until b13191 the vocabulary did not load. The
-    // merges below build "'dan", which only a pre-token that holds it can use.
-    const auto write_with_pre = [](const char *pre, const char *prefix) {
-        tiny_model_spec spec;
-        spec.prefix = prefix;
-        spec.pre_tokenizer = pre;
-        spec.extra_merges = {"' d", "'d a", "'da n"};
-        return write_tiny_llama_gguf(spec);
-    };
-    const std::string bilge_path = write_with_pre("bilge", "jllama-bpe-bilge");
-    const std::string llama3_path = write_with_pre("llama-bpe", "jllama-bpe-bilge-llama3");
-    jllama_model *bilge = load_tiny(bilge_path, {});
-    ASSERT_NE(bilge, nullptr) << jllama_last_error();
-    jllama_model *llama3 = load_tiny(llama3_path, {});
-    ASSERT_NE(llama3, nullptr) << jllama_last_error();
-
-    EXPECT_EQ(token_pieces(bilge, "x'dan"), (std::vector<std::string>{"x", "'dan"}));
-    EXPECT_EQ(token_pieces(llama3, "x'dan"), (std::vector<std::string>{"x", "'d", "a", "n"}));
-    EXPECT_EQ(detokenized(bilge, token_ids(bilge, "Ankara'dan geldi")), "Ankara'dan geldi");
-    jllama_model_free(bilge);
-    jllama_model_free(llama3);
-    std::error_code ec;
-    std::filesystem::remove(bilge_path, ec);
-    std::filesystem::remove(llama3_path, ec);
-}
-
-TEST(CApiTokenizers, AGpt4oVocabularySplitsALowercaseLetterFromAnUppercaseOrTitlecaseOne) {
-    // b13531 (#35163): GPT-4o's pre-tokenizer (and TEKKEN's) starts a word at an uppercase or titlecase letter after a
-    // lowercase one, as its reference does: "a\u00c0" is "a" "\u00c0", "a\u01c5" (a titlecase letter) "a" "\u01c5".
-    // From b13495 to b13530 the engine kept both whole. The merges build "a\u00c0" and "a\u01c5" (byte-level
-    // "a\u00c3\u0122", "a\u00c7\u0127"), which only a pre-token that holds them can use; the letters themselves
-    // stay two bytes each.
-    tiny_model_spec spec;
-    spec.prefix = "jllama-bpe-gpt4o-case";
-    spec.pre_tokenizer = "gpt-4o";
-    spec.extra_merges = {"a \u00c3", "a\u00c3 \u0122", "a \u00c7", "a\u00c7 \u0127"};
-    const std::string path = write_tiny_llama_gguf(spec);
-    jllama_model *model = load_tiny(path, {});
-    ASSERT_NE(model, nullptr) << jllama_last_error();
-    EXPECT_EQ(token_pieces(model, "a\u00c0"), (std::vector<std::string>{"a", "\xc3", "\x80"}));
-    EXPECT_EQ(token_pieces(model, "a\u01c5"), (std::vector<std::string>{"a", "\xc7", "\x85"}));
-    EXPECT_EQ(token_pieces(model, "a\u00c0b"), (std::vector<std::string>{"a", "\xc3", "\x80", "b"}));
-    EXPECT_EQ(detokenized(model, token_ids(model, "a\u00c0b a\u01c5")), "a\u00c0b a\u01c5");
-    jllama_model_free(model);
-    std::error_code ec;
-    std::filesystem::remove(path, ec);
+    expect_ignore_merges_takes_the_word_whole("qwen4", "qwen35", "jllama-bpe-ignore-merges");
 }
 
 namespace {
@@ -24502,6 +24329,7 @@ struct pre_tokenizer_split {
     std::vector<std::string> merges;
     std::string text;
     std::vector<std::string> pieces;
+    std::string round_trip = {}; // the text that must detokenize back to itself, `text` when empty
 };
 
 const std::vector<pre_tokenizer_split> PRE_TOKENIZER_SPLITS = {
@@ -24542,6 +24370,55 @@ const std::vector<pre_tokenizer_split> PRE_TOKENIZER_SPLITS = {
     // coverage: the control for the row above, the same merges under llama.cpp's default pre-tokenizer, which keeps
     // three digits together -- the merges do apply where a pre-token holds them
     {"DefaultKeepsThreeDigitsTogether", "default", {"1 2", "12 3"}, "a123", {"a", "123"}},
+    // b13531 (#35163): GPT-4o's pre-tokenizer (and TEKKEN's) starts a word at an uppercase or titlecase letter after
+    // a lowercase one, as its reference does: "a\u00c0" is "a" "\u00c0", "a\u01c5" (a titlecase letter) "a"
+    // "\u01c5". From b13495 to b13530 the engine kept both whole. The merges build "a\u00c0" and "a\u01c5" (byte-level
+    // "a\u00c3\u0122", "a\u00c7\u0127"), which only a pre-token that holds them can use; the letters themselves stay
+    // two bytes each.
+    {"Gpt4oSplitsALowercaseLetterFromAnUppercaseOne",
+     "gpt-4o",
+     {"a \u00c3", "a\u00c3 \u0122", "a \u00c7", "a\u00c7 \u0127"},
+     "a\u00c0",
+     {"a", "\xc3", "\x80"}},
+    {"Gpt4oSplitsALowercaseLetterFromATitlecaseOne",
+     "gpt-4o",
+     {"a \u00c3", "a\u00c3 \u0122", "a \u00c7", "a\u00c7 \u0127"},
+     "a\u01c5",
+     {"a", "\xc7", "\x85"}},
+    {"Gpt4oSplitsALowercaseLetterFromAnUppercaseOneInsideAWord",
+     "gpt-4o",
+     {"a \u00c3", "a\u00c3 \u0122", "a \u00c7", "a\u00c7 \u0127"},
+     "a\u00c0b",
+     {"a", "\xc3", "\x80", "b"},
+     "a\u00c0b a\u01c5"},
+    // b13192 (#34408): the pre-tokenizer "bilge" is llama3's regex without the English contractions, so "'dan" of
+    // "Ankara'dan" is one pre-token, where llama3 splits off "'d"; until b13191 the vocabulary did not load. The
+    // merges build "'dan", which only a pre-token that holds it can use.
+    {"BilgeKeepsATurkishSuffixAfterAnApostropheWhole",
+     "bilge",
+     {"' d", "'d a", "'da n"},
+     "x'dan",
+     {"x", "'dan"},
+     "Ankara'dan geldi"},
+    {"Llama3SplitsTheContractionOffATurkishSuffix",
+     "llama-bpe",
+     {"' d", "'d a", "'da n"},
+     "x'dan",
+     {"x", "'d", "a", "n"}},
+    // b12406 (#32176): the pre-tokenizer "raon" (Raon-1 mini) splits a number into groups of three from the right,
+    // 1|234|567, as the HF tokenizer does. The merges build "123", "234" and "567"; llama.cpp's default pre-tokenizer
+    // groups digits by three from the left, 123|456|7, which those merges spell 123|4|56|7. Coverage of upstream's
+    // tokenizer (TODO UP4), measured working when it came.
+    {"RaonGroupsDigitsFromTheRight",
+     "raon",
+     {"1 2", "12 3", "2 3", "23 4", "5 6", "56 7"},
+     "1234567",
+     {"1", "234", "567"}},
+    {"DefaultGroupsDigitsFromTheLeft",
+     "default",
+     {"1 2", "12 3", "2 3", "23 4", "5 6", "56 7"},
+     "1234567",
+     {"123", "4", "56", "7"}},
 };
 
 // A failure names the row, not the bytes of the struct.
@@ -24556,7 +24433,7 @@ TEST_P(CApiPreTokenizerSplits, TheTokensShowWhereThePreTokenizerSplits) {
     // so these rows run unchanged under qemu on s390x.
     const pre_tokenizer_split &row = GetParam();
     tiny_model_spec spec;
-    spec.prefix = std::string("jllama-bpe-split-") + row.pre;
+    spec.prefix = std::string("jllama-bpe-split-") + row.name;
     spec.pre_tokenizer = row.pre;
     spec.extra_merges = row.merges;
     const std::string path = write_tiny_llama_gguf(spec);
@@ -24564,7 +24441,8 @@ TEST_P(CApiPreTokenizerSplits, TheTokensShowWhereThePreTokenizerSplits) {
     jllama_model *model = load_tiny(path, {});
     ASSERT_NE(model, nullptr) << jllama_last_error();
     EXPECT_EQ(token_pieces(model, row.text), row.pieces);
-    EXPECT_EQ(detokenized(model, token_ids(model, row.text)), row.text);
+    const std::string &round_trip = row.round_trip.empty() ? row.text : row.round_trip;
+    EXPECT_EQ(detokenized(model, token_ids(model, round_trip)), round_trip);
     jllama_model_free(model);
     std::error_code ec;
     std::filesystem::remove(path, ec);
@@ -24575,12 +24453,11 @@ INSTANTIATE_TEST_SUITE_P(PreTokenizers, CApiPreTokenizerSplits, ::testing::Value
                              return std::string(info.param.name);
                          });
 
-TEST(CApiTokenizers, ARaonVocabularyGroupsDigitsFromTheRightAndComposesAccents) {
-    // b12406 (#32176): the pre-tokenizer "raon" (Raon-1 mini) splits a number into groups of three from
-    // the right, 1|234|567, and normalizes the text to NFC before it splits, as the HF tokenizer does. The
-    // merges below build "123", "234" and "567"; llama.cpp's default pre-tokenizer groups digits by three
-    // from the left, 123|456|7, which those merges spell 123|4|56|7. Coverage of upstream's tokenizer
-    // (TODO UP4), measured working when it came.
+TEST(CApiTokenizers, ARaonVocabularyComposesAccentsBeforeItSplits) {
+    // b12406 (#32176): the pre-tokenizer "raon" (Raon-1 mini) normalizes the text to NFC before it splits, as the
+    // HF tokenizer does; llama.cpp's default pre-tokenizer does not. Its digit groups are rows of
+    // CApiPreTokenizerSplits (RaonGroupsDigitsFromTheRight). Coverage of upstream's tokenizer (TODO UP4), measured
+    // working when it came.
     const auto write_with_pre = [](const char *pre, const char *prefix) {
         tiny_model_spec spec;
         spec.prefix = prefix;
@@ -24595,8 +24472,6 @@ TEST(CApiTokenizers, ARaonVocabularyGroupsDigitsFromTheRightAndComposesAccents) 
     jllama_model *plain = load_tiny(plain_path, {});
     ASSERT_NE(plain, nullptr) << jllama_last_error();
 
-    EXPECT_EQ(token_pieces(raon, "1234567"), (std::vector<std::string>{"1", "234", "567"}));
-    EXPECT_EQ(token_pieces(plain, "1234567"), (std::vector<std::string>{"123", "4", "56", "7"}));
     const std::string composed = "caf\xC3\xA9";    // é, U+00E9
     const std::string decomposed = "cafe\xCC\x81"; // e and U+0301, the combining acute accent
     EXPECT_EQ(token_ids(raon, decomposed), token_ids(raon, composed));
@@ -29062,6 +28937,32 @@ TEST_F(CApiZonos3, AnEmptyTextIsTheCallersMistake) {
     EXPECT_EQ(speak(1.0f, 0.0f, &wav), JLLAMA_STATUS_OK) << jllama_last_error();
 }
 
+namespace {
+// The options the cloning Qwen3-TTS pair synthesizes "hello" with in the tests below: the defaults, 10 frames.
+jllama_tts_options cloning_qwen3tts_options() {
+    jllama_tts_options options;
+    jllama_tts_options_init(&options);
+    options.max_frames = 10;
+    return options;
+}
+
+// `bytes`, written to `clip` and named as the speaker reference of a synthesis of "hello", are the caller's mistake:
+// JLLAMA_STATUS_INVALID_REQUEST with `needle` in the error, and no WAV.
+void expect_reference_refused(jllama_tts_model *tts, const std::string &clip, const std::vector<uint8_t> &bytes,
+                              const char *needle) {
+    write_bytes(clip, std::string(bytes.begin(), bytes.end()));
+    jllama_tts_options options = cloning_qwen3tts_options();
+    options.speaker_reference_path = clip.c_str();
+    unsigned char *wav = nullptr;
+    size_t length = 0;
+    EXPECT_EQ(jllama_tts_synthesize_options(tts, "hello", &options, &wav, &length), JLLAMA_STATUS_INVALID_REQUEST)
+        << jllama_last_error();
+    EXPECT_NE(std::string(jllama_last_error()).find(needle), std::string::npos) << jllama_last_error();
+    EXPECT_EQ(wav, nullptr);
+    jllama_bytes_free(wav);
+}
+} // namespace
+
 TEST(CApiQwen3TtsClone, AnImageAsTheSpeakerReferenceIsTheCallersMistake) {
     // mtmd's helper reads images too: a picture named as the reference reached set_input, which refused it
     // as "failed to set TTS input (prompt/speaker-reference/lang rejected)", a server error
@@ -29070,17 +28971,10 @@ TEST(CApiQwen3TtsClone, AnImageAsTheSpeakerReferenceIsTheCallersMistake) {
     jllama_tts_model *tts = nullptr;
     ASSERT_EQ(jllama_tts_load(backbone.c_str(), mmproj.c_str(), 0, 2, &tts), JLLAMA_STATUS_OK) << jllama_last_error();
     const std::string png = (jllama_test::test_temp_directory() / "jllama-qwen3tts-reference.png").string();
-    const std::vector<uint8_t> bytes = base64_bytes(TINY_PNG_BASE64);
-    write_bytes(png, std::string(bytes.begin(), bytes.end()));
-    jllama_tts_options options;
-    jllama_tts_options_init(&options);
-    options.max_frames = 10;
-    options.speaker_reference_path = png.c_str();
+    expect_reference_refused(tts, png, base64_bytes(TINY_PNG_BASE64), "is no audio");
+    jllama_tts_options options = cloning_qwen3tts_options();
     unsigned char *wav = nullptr;
     size_t length = 0;
-    EXPECT_EQ(jllama_tts_synthesize_options(tts, "hello", &options, &wav, &length), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("is no audio"), std::string::npos) << jllama_last_error();
-    options.speaker_reference_path = nullptr;
     ASSERT_EQ(jllama_tts_synthesize_options(tts, "hello", &options, &wav, &length), JLLAMA_STATUS_OK)
         << jllama_last_error();
     jllama_bytes_free(wav);
@@ -29099,18 +28993,11 @@ TEST(CApiQwen3TtsClone, AReferenceClipOfOneSampleIsTheCallersMistakeAndTheModelG
     jllama_tts_model *tts = nullptr;
     ASSERT_EQ(jllama_tts_load(backbone.c_str(), mmproj.c_str(), 0, 2, &tts), JLLAMA_STATUS_OK) << jllama_last_error();
     const std::string clip = (jllama_test::test_temp_directory() / "jllama-qwen3tts-one-sample.wav").string();
-    const std::vector<uint8_t> one_sample = jllama_tts::pcm_to_wav16_bytes(std::vector<float>{0.25f}, 16000);
-    write_bytes(clip, std::string(one_sample.begin(), one_sample.end()));
-    jllama_tts_options options;
-    jllama_tts_options_init(&options);
-    options.max_frames = 10;
-    options.speaker_reference_path = clip.c_str();
+    expect_reference_refused(tts, clip, jllama_tts::pcm_to_wav16_bytes(std::vector<float>{0.25f}, 16000),
+                             "speaker reference");
+    jllama_tts_options options = cloning_qwen3tts_options();
     unsigned char *wav = nullptr;
     size_t length = 0;
-    EXPECT_EQ(jllama_tts_synthesize_options(tts, "hello", &options, &wav, &length), JLLAMA_STATUS_INVALID_REQUEST)
-        << jllama_last_error();
-    EXPECT_NE(std::string(jllama_last_error()).find("speaker reference"), std::string::npos) << jllama_last_error();
-    options.speaker_reference_path = nullptr;
     ASSERT_EQ(jllama_tts_synthesize_options(tts, "hello", &options, &wav, &length), JLLAMA_STATUS_OK)
         << jllama_last_error();
     jllama_bytes_free(wav);
@@ -29130,22 +29017,14 @@ TEST(CApiQwen3TtsClone, AReferenceClipTooShortForTheSpeakerEncoderIsTheCallersMi
     jllama_tts_model *tts = nullptr;
     ASSERT_EQ(jllama_tts_load(backbone.c_str(), mmproj.c_str(), 0, 2, &tts), JLLAMA_STATUS_OK) << jllama_last_error();
     const std::string clip = (jllama_test::test_temp_directory() / "jllama-qwen3tts-short.wav").string();
-    jllama_tts_options options;
-    jllama_tts_options_init(&options);
-    options.max_frames = 10;
-    unsigned char *wav = nullptr;
-    size_t length = 0;
     for (const size_t samples : {2, 3}) {
         SCOPED_TRACE(std::to_string(samples) + " samples");
-        const std::vector<uint8_t> bytes = jllama_tts::pcm_to_wav16_bytes(std::vector<float>(samples, 0.25f), 16000);
-        write_bytes(clip, std::string(bytes.begin(), bytes.end()));
-        options.speaker_reference_path = clip.c_str();
-        EXPECT_EQ(jllama_tts_synthesize_options(tts, "hello", &options, &wav, &length), JLLAMA_STATUS_INVALID_REQUEST)
-            << jllama_last_error();
-        EXPECT_NE(std::string(jllama_last_error()).find("speaker reference"), std::string::npos) << jllama_last_error();
-        EXPECT_EQ(wav, nullptr);
+        expect_reference_refused(tts, clip, jllama_tts::pcm_to_wav16_bytes(std::vector<float>(samples, 0.25f), 16000),
+                                 "speaker reference");
     }
-    options.speaker_reference_path = nullptr;
+    jllama_tts_options options = cloning_qwen3tts_options();
+    unsigned char *wav = nullptr;
+    size_t length = 0;
     ASSERT_EQ(jllama_tts_synthesize_options(tts, "hello", &options, &wav, &length), JLLAMA_STATUS_OK)
         << jllama_last_error();
     jllama_bytes_free(wav);
@@ -29164,11 +29043,6 @@ void a_reference_of_a_few_mel_frames_is_the_callers_mistake() {
     jllama_tts_model *tts = nullptr;
     ASSERT_EQ(jllama_tts_load(backbone.c_str(), mmproj.c_str(), 0, 2, &tts), JLLAMA_STATUS_OK) << jllama_last_error();
     const std::string clip = (jllama_test::test_temp_directory() / "jllama-qwen3tts-frames.wav").string();
-    jllama_tts_options options;
-    jllama_tts_options_init(&options);
-    options.max_frames = 10;
-    unsigned char *wav = nullptr;
-    size_t length = 0;
     // at 24 kHz, the pipeline's rate: a mel frame per 256 samples of a 1024-sample window, so 400, 600 and 1279
     // samples are one, two and four frames, which the ECAPA encoder's dilated convolutions pad past their ends
     for (const size_t samples : {400, 600, 1279}) {
@@ -29177,14 +29051,11 @@ void a_reference_of_a_few_mel_frames_is_the_callers_mistake() {
         for (size_t i = 0; i < samples; ++i) {
             pcm[i] = 0.25f * std::sin(0.05f * static_cast<float>(i));
         }
-        const std::vector<uint8_t> bytes = jllama_tts::pcm_to_wav16_bytes(pcm, 24000);
-        write_bytes(clip, std::string(bytes.begin(), bytes.end()));
-        options.speaker_reference_path = clip.c_str();
-        EXPECT_EQ(jllama_tts_synthesize_options(tts, "hello", &options, &wav, &length), JLLAMA_STATUS_INVALID_REQUEST)
-            << jllama_last_error();
-        EXPECT_NE(std::string(jllama_last_error()).find("speaker reference"), std::string::npos) << jllama_last_error();
-        EXPECT_EQ(wav, nullptr);
+        expect_reference_refused(tts, clip, jllama_tts::pcm_to_wav16_bytes(pcm, 24000), "speaker reference");
     }
+    jllama_tts_options options = cloning_qwen3tts_options();
+    unsigned char *wav = nullptr;
+    size_t length = 0;
     // five frames are enough
     std::vector<float> pcm(1280);
     for (size_t i = 0; i < pcm.size(); ++i) {

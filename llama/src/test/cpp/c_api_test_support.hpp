@@ -342,6 +342,17 @@ template <class Bytes> std::string four_cc(const Bytes &b, size_t at) {
 // The sample rate of a WAV, 0 for fewer bytes than the field.
 template <class Bytes> uint32_t wav_rate(const Bytes &b) { return b.size() < 28 ? 0 : wav_u32(b, 24); }
 
+// A WAV's header: more bytes than its 44, the tags RIFF and WAVE, `rate` samples a second and `channels` channels;
+// `why` goes with every failure. A failure of the size is fatal: call it under ASSERT_NO_FATAL_FAILURE.
+inline void expect_wav_header(const std::vector<unsigned char> &wav, uint32_t rate, uint16_t channels,
+                              const char *why = "") {
+    ASSERT_GT(wav.size(), 44u) << why;
+    EXPECT_EQ(four_cc(wav, 0), "RIFF") << why;
+    EXPECT_EQ(four_cc(wav, 8), "WAVE") << why;
+    EXPECT_EQ(wav_rate(wav), rate) << why;
+    EXPECT_EQ(wav_u16(wav, 22), channels) << why;
+}
+
 // The 16-bit samples per channel behind a WAV's 44-byte header, 0 for fewer bytes than a header.
 template <class Bytes> size_t wav_samples(const Bytes &b, size_t channels = 1) {
     return b.size() < 44 ? 0 : (b.size() - 44) / (2 * channels);
@@ -369,6 +380,16 @@ inline std::vector<float> sine(size_t samples, float hz = 440.0f, int rate = 160
 // The same sine as a 16-bit WAV.
 inline std::vector<uint8_t> sine_wav(size_t samples, float hz = 440.0f, int rate = 16000, float amplitude = 0.5f) {
     return jllama_tts::pcm_to_wav16_bytes(sine(samples, hz, rate, amplitude), rate);
+}
+
+// One second of a sine of `hz` at `rate`, amplitude 0.4, as a WAV below test_temp_directory() named `name_prefix`
+// followed by the frequency and ".wav": a speaker reference. The path.
+inline std::string reference_clip(const std::string &name_prefix, float hz, int rate) {
+    const std::string path =
+        (test_temp_directory() / (name_prefix + std::to_string(static_cast<int>(hz)) + ".wav")).string();
+    const std::vector<uint8_t> wav = sine_wav(static_cast<size_t>(rate), hz, rate, 0.4f);
+    write_bytes(path, std::string(wav.begin(), wav.end()));
+    return path;
 }
 
 // The same sine as PCM16 the way the wire carries it: little-endian on every host (TODO X2-2), `peak` the amplitude.
@@ -402,6 +423,25 @@ inline jllama_status tts_synthesize(jllama_tts_model *tts, const char *text, con
     }
     jllama_bytes_free(bytes);
     return status;
+}
+
+// The predefined voices of a speech model into `names`. The count starts at 7, so a call that writes none cannot pass
+// as a model without voices. A refusal is fatal: call it under ASSERT_NO_FATAL_FAILURE.
+inline void tts_voices(const jllama_tts_model *tts, std::vector<std::string> &names) {
+    char **voices = nullptr;
+    size_t count = 7;
+    ASSERT_EQ(jllama_tts_voices(tts, &voices, &count), JLLAMA_STATUS_OK) << jllama_last_error();
+    names.assign(voices, voices + count);
+    jllama_strings_free(voices, count);
+}
+
+// Whether a speech model clones a voice from a speaker reference is `expected`; `why` goes with the failure. The
+// answer starts at the other value, so a call that writes none fails. A refusal is fatal: call it under
+// ASSERT_NO_FATAL_FAILURE.
+inline void expect_clones(const jllama_tts_model *tts, bool expected, const char *why = "") {
+    bool supported = !expected;
+    ASSERT_EQ(jllama_tts_supports_speaker_reference(tts, &supported), JLLAMA_STATUS_OK) << jllama_last_error();
+    EXPECT_EQ(supported, expected) << why;
 }
 
 // A backbone and a projector loaded as one speech model by the object, which frees it and removes both files. The
