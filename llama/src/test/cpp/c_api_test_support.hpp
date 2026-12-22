@@ -259,6 +259,21 @@ inline void write_bytes(const std::filesystem::path &path, const std::string &by
     out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
 }
 
+// Writes `bytes` as the whole content of a file, binary.
+inline void write_bytes(const std::filesystem::path &path, const std::vector<uint8_t> &bytes) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+}
+
+// A call refused: it answered `expected`, and the error it left names `needle`. `context` -- anything a stream
+// takes -- goes into both messages. Pass the call itself as `got`: it runs before the error is read.
+template <class Context = const char *>
+void expect_refused(jllama_status got, jllama_status expected, const std::string &needle, const Context &context = "") {
+    EXPECT_EQ(got, expected) << context << ": " << jllama_last_error();
+    const std::string error = jllama_last_error();
+    EXPECT_NE(error.find(needle), std::string::npos) << context << ": " << error;
+}
+
 // A new directory below test_temp_directory() that no other test takes.
 inline std::filesystem::path fresh_dir(const std::string &prefix) {
     const std::filesystem::path dir = unique_temp_path(prefix);

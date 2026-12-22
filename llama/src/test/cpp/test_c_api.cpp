@@ -121,6 +121,8 @@ using namespace jllama_test;
 
 } // namespace
 
+std::string base64_of(const std::vector<uint8_t> &bytes); // defined with the audio tests below
+
 // An AddressSanitizer build of the tests (the test-cpp-linux-x86_64-asan job): GCC says so with __SANITIZE_ADDRESS__,
 // clang with __has_feature.
 #if defined(__SANITIZE_ADDRESS__)
@@ -219,6 +221,13 @@ json completion_of(jllama_model *model, const std::string &request) {
     return completion.s != nullptr ? json::parse(completion.str()) : json::object();
 }
 
+// The whole chat answer of `model` to `request`, an empty object when the chat completion failed.
+json chat_completion_of(jllama_model *model, const std::string &request) {
+    Owned response;
+    EXPECT_EQ(jllama_chat_completions(model, request.c_str(), &response.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    return response.s != nullptr ? json::parse(response.str()) : json::object();
+}
+
 // The merged metrics of `model` (jllama_metrics), an empty object when the call failed; `expect_ok` false for a
 // caller that polls and takes a failure as "not yet".
 json metrics_of(jllama_model *model, bool expect_ok = true) {
@@ -247,6 +256,24 @@ std::string media_marker_of(jllama_model *model) { return model_meta(model).valu
 // Upstream's raw multimodal prompt object: the text with a media marker per file, and the files in base64.
 json media_prompt(const std::string &prompt_string, const json &multimodal_data) {
     return json{{"prompt_string", prompt_string}, {"multimodal_data", multimodal_data}};
+}
+
+// A raw request of one token, without the prompt cache, whose prompt carries the media files `files` (base64)
+// between "<verb> " and " now"; with n_probs above 0 it asks for that many probabilities.
+json one_token_media_request(const std::string &marker, const char *verb, const json &files, int n_probs = 0) {
+    json request = {{"prompt", media_prompt(std::string(verb) + " " + marker + " now", files)},
+                    {"n_predict", 1},
+                    {"temperature", 0},
+                    {"cache_prompt", false}};
+    if (n_probs > 0) {
+        request["n_probs"] = n_probs;
+    }
+    return request;
+}
+
+// A raw request whose prompt carries one media file between two words.
+std::string media_prompt_request(jllama_model *model, const std::vector<uint8_t> &media) {
+    return one_token_media_request(media_marker_of(model), "look", json::array({base64_of(media)})).dump();
 }
 
 // The prompt tokens a raw completion evaluated (tokens_evaluated), -1 when it failed.
@@ -453,9 +480,8 @@ TEST_F(CApi, TheAdaptivePSamplerAnswersWhenTheChainNamesItAndItsDecayIsRangeChec
                         {"samplers", json::array({"adaptive_p"})},
                         {"adaptive_decay", decay}};
         Owned response;
-        EXPECT_EQ(jllama_completions(model_, request.dump().c_str(), &response.s), JLLAMA_STATUS_INVALID_REQUEST)
-            << decay;
-        EXPECT_NE(std::string(jllama_last_error()).find("adaptive_decay"), std::string::npos) << jllama_last_error();
+        expect_refused(jllama_completions(model_, request.dump().c_str(), &response.s), JLLAMA_STATUS_INVALID_REQUEST,
+                       "adaptive_decay", decay);
     }
 }
 
@@ -577,9 +603,7 @@ namespace {
 void expect_refused_on_every_path(jllama_model *model, const json &raw_extra, const json &chat_extra,
                                   const std::string &reason) {
     const auto refused = [&reason](jllama_status status, const char *path) {
-        EXPECT_EQ(status, JLLAMA_STATUS_INVALID_REQUEST) << path << ": " << jllama_last_error();
-        EXPECT_NE(std::string(jllama_last_error()).find(reason), std::string::npos)
-            << path << ": " << jllama_last_error();
+        expect_refused(status, JLLAMA_STATUS_INVALID_REQUEST, reason, path);
     };
     json raw = {{"n_predict", 2}, {"temperature", 0}};
     raw.update(raw_extra);
@@ -768,8 +792,8 @@ TEST_F(CApi, AGrammarTriggerOfAnUnknownTypeIsTheCallersFault) {
         {"temperature", 0},     {"grammar", "root ::= \"a\""},
         {"grammar_lazy", true}, {"grammar_triggers", json::array({json{{"type", 99}, {"value", "a"}}})}};
     Owned response;
-    EXPECT_EQ(jllama_completions(model_, request.dump().c_str(), &response.s), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("grammar trigger type"), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_completions(model_, request.dump().c_str(), &response.s), JLLAMA_STATUS_INVALID_REQUEST,
+                   "grammar trigger type");
     // The model is unharmed and answers the next request.
     ASSERT_EQ(jllama_completions(model_, R"({"prompt":"Hi","n_predict":2,"temperature":0})", &response.s),
               JLLAMA_STATUS_OK)
@@ -783,10 +807,8 @@ TEST_F(CApi, IgnoreEosNextToAGrammarIsTheCallersFault) {
     // server answers it as an invalid request, so this library throws InvalidRequestException.
     const auto refused = [this](const json &request) {
         Owned response;
-        EXPECT_EQ(jllama_completions(model_, request.dump().c_str(), &response.s), JLLAMA_STATUS_INVALID_REQUEST)
-            << request.dump();
-        EXPECT_NE(std::string(jllama_last_error()).find("EOG tokens cannot be banned"), std::string::npos)
-            << jllama_last_error();
+        expect_refused(jllama_completions(model_, request.dump().c_str(), &response.s), JLLAMA_STATUS_INVALID_REQUEST,
+                       "EOG tokens cannot be banned", request.dump());
     };
     const json base = {{"prompt", "Hi"}, {"n_predict", 2}, {"temperature", 0}};
     json grammar = base;
@@ -978,9 +1000,8 @@ TEST_F(CApi, OpenAiAnswersCarryAnIdAndTheModelName) {
 // (F184). They are refused instead; a token array is one prompt and stays accepted.
 TEST_F(CApi, SeveralPromptsInOneRequestAreRefusedNotDropped) {
     Owned response;
-    EXPECT_EQ(jllama_completions_oai(model_, R"({"prompt":["Hi","Ho"],"max_tokens":2})", &response.s),
-              JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("2 prompts"), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_completions_oai(model_, R"({"prompt":["Hi","Ho"],"max_tokens":2})", &response.s),
+                   JLLAMA_STATUS_INVALID_REQUEST, "2 prompts");
     EXPECT_EQ(jllama_completions(model_, R"({"prompt":["Hi","Ho"],"n_predict":2})", &response.s),
               JLLAMA_STATUS_INVALID_REQUEST);
     int task = -1;
@@ -1008,9 +1029,8 @@ TEST_F(CApi, SeveralCompletionsInOneRequestAreRefusedNotDropped) {
     ASSERT_EQ(load_args(args, &two_slots), JLLAMA_STATUS_OK) << jllama_last_error();
 
     Owned response;
-    EXPECT_EQ(jllama_completions_oai(two_slots, R"({"prompt":"Hi","n":2,"max_tokens":2})", &response.s),
-              JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("'n'"), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_completions_oai(two_slots, R"({"prompt":"Hi","n":2,"max_tokens":2})", &response.s),
+                   JLLAMA_STATUS_INVALID_REQUEST, "'n'");
     EXPECT_EQ(jllama_completions(two_slots, R"({"prompt":"Hi","n_cmpl":2,"n_predict":2})", &response.s),
               JLLAMA_STATUS_INVALID_REQUEST);
     int task = -1;
@@ -1132,9 +1152,8 @@ TEST_F(CApi, AFinalAssistantMessageIsContinuedAndTheContinuationFieldsAreChecked
     EXPECT_EQ(rendered, opening.str() + "Once upon");
     const auto refused = [&](const json &body, const char *reason) {
         Owned out;
-        EXPECT_EQ(jllama_chat_completions(model_, body.dump().c_str(), &out.s), JLLAMA_STATUS_INVALID_REQUEST)
-            << body.dump();
-        EXPECT_NE(std::string(jllama_last_error()).find(reason), std::string::npos) << jllama_last_error();
+        expect_refused(jllama_chat_completions(model_, body.dump().c_str(), &out.s), JLLAMA_STATUS_INVALID_REQUEST,
+                       reason, body.dump());
     };
     refused(json{{"messages", messages}, {"continue_final_message", true}, {"add_generation_prompt", true}},
             "Cannot set both");
@@ -1183,17 +1202,17 @@ TEST_F(CApi, ATokenIdOutsideTheVocabularyIsTheCallersFaultAndTheModelGoesOn) {
         const int ids[] = {'H', id};
         Owned text;
         size_t length = 0;
-        EXPECT_EQ(jllama_detokenize(model_, ids, 2, &text.s, &length), JLLAMA_STATUS_INVALID_REQUEST);
-        EXPECT_NE(std::string(jllama_last_error()).find(std::to_string(id)), std::string::npos) << jllama_last_error();
+        expect_refused(jllama_detokenize(model_, ids, 2, &text.s, &length), JLLAMA_STATUS_INVALID_REQUEST,
+                       std::to_string(id));
         EXPECT_EQ(text.s, nullptr);
         Owned detokenized;
         EXPECT_EQ(jllama_detokenize_json(model_, ids, 2, &detokenized.s), JLLAMA_STATUS_INVALID_REQUEST);
 
         const json prompt = json::array({'H', id});
         Owned response;
-        EXPECT_EQ(jllama_completions(model_, json{{"prompt", prompt}, {"n_predict", 2}}.dump().c_str(), &response.s),
-                  JLLAMA_STATUS_INVALID_REQUEST);
-        EXPECT_NE(std::string(jllama_last_error()).find("invalid tokens"), std::string::npos) << jllama_last_error();
+        expect_refused(
+            jllama_completions(model_, json{{"prompt", prompt}, {"n_predict", 2}}.dump().c_str(), &response.s),
+            JLLAMA_STATUS_INVALID_REQUEST, "invalid tokens");
         EXPECT_EQ(
             jllama_completions_oai(model_, json{{"prompt", prompt}, {"max_tokens", 2}}.dump().c_str(), &response.s),
             JLLAMA_STATUS_INVALID_REQUEST);
@@ -1565,11 +1584,7 @@ TEST(CApiSlotFiles, ASlotFileCutInsideItsStateIsRefusedAndTheModelGoesOn) {
     ASSERT_EQ(load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
     const char *request =
         R"({"prompt":"Hello there, a prompt of some tokens","n_predict":4,"temperature":0,"cache_prompt":true})";
-    const auto complete = [&]() {
-        Owned completion;
-        EXPECT_EQ(jllama_completions(model, request, &completion.s), JLLAMA_STATUS_OK) << jllama_last_error();
-        return completion.s != nullptr ? json::parse(completion.str()) : json::object();
-    };
+    const auto complete = [&]() { return completion_of(model, request); };
     complete();
     Owned saved;
     ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 0, "whole.bin", &saved.s), JLLAMA_STATUS_OK)
@@ -1594,10 +1609,8 @@ TEST(CApiSlotFiles, ASlotFileCutInsideItsStateIsRefusedAndTheModelGoesOn) {
         ASSERT_FALSE(ec) << ec.message();
         Owned refused;
         LogCapture log;
-        EXPECT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "cut.bin", &refused.s),
-                  JLLAMA_STATUS_INVALID_REQUEST);
-        EXPECT_NE(std::string(jllama_last_error()).find("invalid slot save file"), std::string::npos)
-            << jllama_last_error();
+        expect_refused(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "cut.bin", &refused.s),
+                       JLLAMA_STATUS_INVALID_REQUEST, "invalid slot save file");
         log.drain();
         // refused at the end of the file, not after reading on: llama_file's buffered read past the end
         // left its destination as it was, and the restore went on with those values -- a token count, a
@@ -1679,18 +1692,15 @@ TEST_F(CApi, OperationsTheModelWasNotLoadedForAreServerErrors) {
     Owned response;
     EXPECT_EQ(jllama_embeddings(model_, R"({"content":"Hi"})", false, &response.s), JLLAMA_STATUS_ERROR);
     const char *docs[] = {"a", "b"};
-    EXPECT_EQ(jllama_rerank(model_, "q", 2, docs, &response.s), JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("reranking"), std::string::npos);
-    EXPECT_EQ(jllama_infill(model_, R"({"input_prefix":"a","input_suffix":"b"})", &response.s), JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("fill-in-the-middle"), std::string::npos);
+    expect_refused(jllama_rerank(model_, "q", 2, docs, &response.s), JLLAMA_STATUS_ERROR, "reranking");
+    expect_refused(jllama_infill(model_, R"({"input_prefix":"a","input_suffix":"b"})", &response.s),
+                   JLLAMA_STATUS_ERROR, "fill-in-the-middle");
     // The infill fields on the completion paths are refused the same way instead of being dropped.
-    EXPECT_EQ(jllama_completions(model_, R"({"input_prefix":"a","input_suffix":"b"})", &response.s),
-              JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("fill-in-the-middle"), std::string::npos);
+    expect_refused(jllama_completions(model_, R"({"input_prefix":"a","input_suffix":"b"})", &response.s),
+                   JLLAMA_STATUS_ERROR, "fill-in-the-middle");
     int task = -1;
-    EXPECT_EQ(jllama_completions_stream_request(model_, R"({"input_prefix":"a","input_suffix":"b"})", &task),
-              JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("fill-in-the-middle"), std::string::npos);
+    expect_refused(jllama_completions_stream_request(model_, R"({"input_prefix":"a","input_suffix":"b"})", &task),
+                   JLLAMA_STATUS_ERROR, "fill-in-the-middle");
     EXPECT_NE(jllama_systemone(model_, R"({"state":"x","questions":[]})", &response.s), JLLAMA_STATUS_OK);
     EXPECT_EQ(response.s, nullptr);
     EXPECT_NE(std::strlen(jllama_last_error()), 0u);
@@ -1737,12 +1747,10 @@ TEST_F(CApiFim, ARawCompletionWithInfillFieldsEvaluatesTheInfillPrompt) {
 TEST_F(CApiFim, ARawCompletionWithOnlyOneInfillFieldIsRefused) {
     Owned response;
     int task = -1;
-    EXPECT_EQ(jllama_completions(model_, R"({"input_prefix":"abc","n_predict":1})", &response.s),
-              JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("input_suffix"), std::string::npos) << jllama_last_error();
-    EXPECT_EQ(jllama_completions_stream_request(model_, R"({"input_suffix":"abc","n_predict":1})", &task),
-              JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("input_prefix"), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_completions(model_, R"({"input_prefix":"abc","n_predict":1})", &response.s),
+                   JLLAMA_STATUS_INVALID_REQUEST, "input_suffix");
+    expect_refused(jllama_completions_stream_request(model_, R"({"input_suffix":"abc","n_predict":1})", &task),
+                   JLLAMA_STATUS_INVALID_REQUEST, "input_prefix");
 }
 
 namespace {
@@ -1849,8 +1857,8 @@ TEST_F(CApiVision, AMultimodalPromptInAnArrayOfOneIsTheSamePrompt) {
 
     request["prompt"] = json::array({prompt, prompt});
     Owned several;
-    EXPECT_EQ(jllama_completions(model_, request.dump().c_str(), &several.s), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("one prompt"), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_completions(model_, request.dump().c_str(), &several.s), JLLAMA_STATUS_INVALID_REQUEST,
+                   "one prompt");
 }
 
 TEST_F(CApiVision, AMultimodalPromptWhoseMarkersDoNotMatchItsImagesIsRefused) {
@@ -1970,9 +1978,8 @@ TEST_F(CApiVision, TheMarkerTypedIntoAChatMessageIsText) {
 TEST_F(CApi, AMultimodalPromptObjectOnAModelWithoutAProjectorIsTheCallersFault) {
     Owned response;
     const std::string request = multimodal_prompt_request("look <__media__> now", 1, "n_predict");
-    EXPECT_EQ(jllama_completions(model_, request.c_str(), &response.s), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("does not support multimodal"), std::string::npos)
-        << jllama_last_error();
+    expect_refused(jllama_completions(model_, request.c_str(), &response.s), JLLAMA_STATUS_INVALID_REQUEST,
+                   "does not support multimodal");
 }
 
 TEST_F(CApi, ARawCompletionWithMessagesCompletesThePromptTheChatTemplateRenders) {
@@ -2011,14 +2018,13 @@ TEST_F(CApi, ARawCompletionWithMessagesCompletesThePromptTheChatTemplateRenders)
 TEST_F(CApi, ARawCompletionWithMessagesAndAPromptOrInfillFieldsIsRefused) {
     Owned response;
     int task = -1;
-    EXPECT_EQ(jllama_completions(model_, R"({"messages":[{"role":"user","content":"Hi"}],"prompt":"x"})", &response.s),
-              JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("'prompt'"), std::string::npos) << jllama_last_error();
-    EXPECT_EQ(
+    expect_refused(
+        jllama_completions(model_, R"({"messages":[{"role":"user","content":"Hi"}],"prompt":"x"})", &response.s),
+        JLLAMA_STATUS_INVALID_REQUEST, "'prompt'");
+    expect_refused(
         jllama_completions_stream_request(
             model_, R"({"messages":[{"role":"user","content":"Hi"}],"input_prefix":"a","input_suffix":"b"})", &task),
-        JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("input_prefix"), std::string::npos) << jllama_last_error();
+        JLLAMA_STATUS_INVALID_REQUEST, "input_prefix");
     EXPECT_EQ(jllama_completions(model_, R"({"messages":"no"})", &response.s), JLLAMA_STATUS_INVALID_REQUEST);
 }
 
@@ -2046,16 +2052,11 @@ TEST_F(CApi, ARawCompletionWithMessagesRefusesTheChatOnlyFields) {
             request["logprobs"] = true; // without it the chat parser refuses top_logprobs itself
         }
         Owned response;
-        EXPECT_EQ(jllama_completions(model_, request.dump().c_str(), &response.s), JLLAMA_STATUS_INVALID_REQUEST)
-            << field.first;
-        EXPECT_NE(std::string(jllama_last_error()).find("'" + field.first + "'"), std::string::npos)
-            << jllama_last_error();
+        expect_refused(jllama_completions(model_, request.dump().c_str(), &response.s), JLLAMA_STATUS_INVALID_REQUEST,
+                       "'" + field.first + "'", field.first);
         int task = -1;
-        EXPECT_EQ(jllama_completions_stream_request(model_, request.dump().c_str(), &task),
-                  JLLAMA_STATUS_INVALID_REQUEST)
-            << field.first;
-        EXPECT_NE(std::string(jllama_last_error()).find("'" + field.first + "'"), std::string::npos)
-            << jllama_last_error();
+        expect_refused(jllama_completions_stream_request(model_, request.dump().c_str(), &task),
+                       JLLAMA_STATUS_INVALID_REQUEST, "'" + field.first + "'", field.first);
         if (task >= 0) {
             jllama_task_release(model_, task);
         }
@@ -2098,10 +2099,8 @@ TEST_F(CApi, ARawCompletionWithMessagesTakesLogprobsAsTheChatPathDoesAndRefusesT
         json request = {{"messages", messages}, {"n_predict", 1}, {"temperature", 0}};
         request[field.first] = field.second;
         Owned response;
-        EXPECT_EQ(jllama_completions(model_, request.dump().c_str(), &response.s), JLLAMA_STATUS_INVALID_REQUEST)
-            << field.first;
-        EXPECT_NE(std::string(jllama_last_error()).find("'" + field.first + "'"), std::string::npos)
-            << jllama_last_error();
+        expect_refused(jllama_completions(model_, request.dump().c_str(), &response.s), JLLAMA_STATUS_INVALID_REQUEST,
+                       "'" + field.first + "'", field.first);
     }
     json quiet = {{"messages", messages}, {"n_predict", 1}, {"temperature", 0}, {"echo", false}};
     Owned response;
@@ -2122,6 +2121,19 @@ jllama_model *load_with_chat_template(const std::string &path, const std::string
 // The request most template tests render: one user message "x".
 constexpr const char *ONE_USER_MESSAGE_X = R"({"messages":[{"role":"user","content":"x"}]})";
 
+// The prompt `model`'s chat template renders for `request` (jllama_apply_template), empty when the call failed.
+std::string rendered(jllama_model *model, const std::string &request) {
+    Owned prompt;
+    EXPECT_EQ(jllama_apply_template(model, request.c_str(), &prompt.s), JLLAMA_STATUS_OK)
+        << request << ": " << jllama_last_error();
+    return prompt.str();
+}
+
+// A chat request of one user message "Hi" at a reasoning effort.
+json effort_request(const char *effort) {
+    return json{{"messages", json::array({{{"role", "user"}, {"content", "Hi"}}})}, {"reasoning_effort", effort}};
+}
+
 // What `tmpl` renders for `request` on the tiny model written under `prefix`, which is freed and removed again;
 // empty when a step fails (each failure an EXPECT of its own).
 std::string rendered_by_template(const std::string &prefix, const std::string &tmpl,
@@ -2134,9 +2146,7 @@ std::string rendered_by_template(const std::string &prefix, const std::string &t
     std::string text;
     jllama_model *model = load_with_chat_template(path, tmpl);
     if (model != nullptr) {
-        Owned rendered;
-        EXPECT_EQ(jllama_apply_template(model, request.c_str(), &rendered.s), JLLAMA_STATUS_OK) << jllama_last_error();
-        text = rendered.str();
+        text = rendered(model, request);
         jllama_model_free(model);
     }
     std::error_code ignored;
@@ -2200,10 +2210,8 @@ TEST(CApiTemplate, AToolCallWhoseArgumentsWereCutOffIsTheCallersFaultAndTheHisto
         SCOPED_TRACE(std::string("arguments ") + cut);
         const std::string request = history(cut, true).dump();
         Owned prompt;
-        EXPECT_EQ(jllama_apply_template(model, request.c_str(), &prompt.s), JLLAMA_STATUS_INVALID_REQUEST);
-        EXPECT_NE(std::string(jllama_last_error()).find("Failed to parse tool call arguments as JSON"),
-                  std::string::npos)
-            << jllama_last_error();
+        expect_refused(jllama_apply_template(model, request.c_str(), &prompt.s), JLLAMA_STATUS_INVALID_REQUEST,
+                       "Failed to parse tool call arguments as JSON");
         Owned answer;
         EXPECT_EQ(jllama_chat_completions(model, request.c_str(), &answer.s), JLLAMA_STATUS_INVALID_REQUEST);
     }
@@ -2491,12 +2499,7 @@ TEST(CApiTemplate, AReasoningEffortOfNoneReachesATemplateThatRendersIt) {
         return json::parse(meta.str()).at("chat_template_caps").at("reasoning_effort_levels");
     };
     const auto render = [](jllama_model *model, const char *effort) {
-        const json request = {{"messages", json::array({{{"role", "user"}, {"content", "Hi"}}})},
-                              {"reasoning_effort", effort}};
-        Owned prompt;
-        EXPECT_EQ(jllama_apply_template(model, request.dump().c_str(), &prompt.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        return prompt.s != nullptr ? prompt.str() : std::string();
+        return rendered(model, effort_request(effort).dump());
     };
     const std::string body = "{%- for message in messages -%}"
                              "<{{ message.role }}>{{ message.content }}</{{ message.role }}>"
@@ -2538,14 +2541,7 @@ TEST(CApiTemplate, AReasoningEffortOfOffTurnsThinkingOffLikeNone) {
     ASSERT_FALSE(path.empty());
     jllama_model *model = load_with_chat_template(path, tmpl);
     ASSERT_NE(model, nullptr) << jllama_last_error();
-    const auto render = [&](const char *effort) {
-        const json request = {{"messages", json::array({{{"role", "user"}, {"content", "Hi"}}})},
-                              {"reasoning_effort", effort}};
-        Owned prompt;
-        EXPECT_EQ(jllama_apply_template(model, request.dump().c_str(), &prompt.s), JLLAMA_STATUS_OK)
-            << effort << ": " << jllama_last_error();
-        return prompt.s != nullptr ? prompt.str() : std::string();
-    };
+    const auto render = [&](const char *effort) { return rendered(model, effort_request(effort).dump()); };
     const auto ends_with = [](const std::string &text, const std::string &suffix) {
         return text.size() >= suffix.size() && text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
     };
@@ -2701,10 +2697,7 @@ TEST_F(CApi, AnEditedPromptTakesTheSharedPrefixFromTheCacheAndEvaluatesTheRest) 
         if (!cache) {
             request = without_prompt_cache(request);
         }
-        Owned response;
-        EXPECT_EQ(jllama_completions(model_, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        return json::parse(response.str());
+        return completion_of(model_, request.dump());
     };
     const auto expect_prefix_reused = [](const json &result, size_t cached, size_t prompt_tokens) {
         EXPECT_EQ(result.at("timings").at("cache_n").get<size_t>(), cached) << result.dump();
@@ -3073,6 +3066,42 @@ TEST(CApiStatic, JsonSchemaToGrammarNeedsNoModel) {
     EXPECT_EQ(jllama_json_schema_to_grammar(nullptr, &grammar.s), JLLAMA_STATUS_INVALID_ARGUMENT);
 }
 
+namespace {
+
+// The grammar the converter writes for a schema it takes.
+std::string grammar_of(const char *schema) {
+    Owned grammar;
+    EXPECT_EQ(jllama_json_schema_to_grammar(schema, &grammar.s), JLLAMA_STATUS_OK)
+        << schema << ": " << jllama_last_error();
+    return grammar.str();
+}
+
+// A schema the converter refuses: no grammar, and the error names the reason.
+void expect_schema_refused(const char *schema, const char *reason) {
+    Owned grammar;
+    EXPECT_EQ(jllama_json_schema_to_grammar(schema, &grammar.s), JLLAMA_STATUS_ERROR) << schema << "\n"
+                                                                                      << grammar.str();
+    EXPECT_EQ(grammar.s, nullptr) << schema;
+    EXPECT_NE(std::string(jllama_last_error()).find(reason), std::string::npos)
+        << schema << ": " << jllama_last_error();
+}
+
+// A schema the converter takes, whose grammar holds every part (and not `absent`, when given). Fatal when
+// the schema is refused: call it inside ASSERT_NO_FATAL_FAILURE where the test stops there.
+void expect_grammar_contains(const char *schema, const std::vector<std::string> &parts, const char *absent = nullptr) {
+    Owned grammar;
+    ASSERT_EQ(jllama_json_schema_to_grammar(schema, &grammar.s), JLLAMA_STATUS_OK)
+        << schema << ": " << jllama_last_error();
+    if (absent != nullptr) {
+        EXPECT_EQ(grammar.str().find(absent), std::string::npos) << schema << "\n" << grammar.str();
+    }
+    for (const std::string &part : parts) {
+        EXPECT_NE(grammar.str().find(part), std::string::npos) << schema << " lacks " << part << "\n" << grammar.str();
+    }
+}
+
+} // namespace
+
 TEST(CApiStatic, AnAllOfOverNumbersIsOneRangeAndAnEmptyOneIsRefused) {
     // Upstream #31834 (b12233..b12283): allOf over number or integer schemas is merged into one range.
     // Before, the merge took them for objects and the grammar asked for "{...}", which no number is.
@@ -3083,10 +3112,8 @@ TEST(CApiStatic, AnAllOfOverNumbersIsOneRangeAndAnEmptyOneIsRefused) {
         << jllama_last_error();
     EXPECT_EQ(grammar.str().find("\"{\""), std::string::npos) << grammar.str();
     EXPECT_NE(grammar.str().find("[1-5]"), std::string::npos) << grammar.str();
-    EXPECT_EQ(jllama_json_schema_to_grammar(
-                  R"({"allOf":[{"type":"integer","minimum":6},{"type":"integer","maximum":5}]})", &grammar.s),
-              JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("empty numeric range"), std::string::npos) << jllama_last_error();
+    expect_schema_refused(R"({"allOf":[{"type":"integer","minimum":6},{"type":"integer","maximum":5}]})",
+                          "empty numeric range");
 }
 
 // patches/0042: a schema whose bounds admit no value is refused while it is read, naming the bound. The
@@ -3109,12 +3136,12 @@ TEST(CApiStatic, PropertiesNextToOneOfOrAnyOfKeepTheObject) {
         {R"({"properties": {"a_field": {"type": "string"}}, "anyOf": [{"required": ["a_field"]}]})", {"a_field"}},
     };
     for (const auto &c : cases) {
-        Owned grammar;
-        ASSERT_EQ(jllama_json_schema_to_grammar(c.schema, &grammar.s), JLLAMA_STATUS_OK) << jllama_last_error();
+        // a property name appears in the grammar as a quoted JSON string literal
+        std::vector<std::string> quoted;
         for (const std::string &key : c.keys) {
-            // a property name appears in the grammar as a quoted JSON string literal
-            EXPECT_NE(grammar.str().find("\\\"" + key + "\\\""), std::string::npos) << key << "\n" << grammar.str();
+            quoted.push_back("\\\"" + key + "\\\"");
         }
+        ASSERT_NO_FATAL_FAILURE(expect_grammar_contains(c.schema, quoted));
     }
 }
 
@@ -3146,10 +3173,7 @@ TEST(CApiStatic, ASchemaWhoseBoundsAdmitNoValueIsRefused) {
          "no integer"},
     };
     for (const auto &c : refused) {
-        Owned grammar;
-        EXPECT_EQ(jllama_json_schema_to_grammar(c.schema, &grammar.s), JLLAMA_STATUS_ERROR) << c.schema;
-        EXPECT_EQ(grammar.s, nullptr) << c.schema;
-        EXPECT_NE(std::string(jllama_last_error()).find(c.reason), std::string::npos) << jllama_last_error();
+        expect_schema_refused(c.schema, c.reason);
     }
     const struct {
         const char *schema;
@@ -3163,10 +3187,7 @@ TEST(CApiStatic, ASchemaWhoseBoundsAdmitNoValueIsRefused) {
         {R"({"type":"number","minimum":6,"maximum":5})", "integral-part"},
     };
     for (const auto &c : kept) {
-        Owned grammar;
-        ASSERT_EQ(jllama_json_schema_to_grammar(c.schema, &grammar.s), JLLAMA_STATUS_OK)
-            << c.schema << ": " << jllama_last_error();
-        EXPECT_NE(grammar.str().find(c.rule), std::string::npos) << c.schema << "\n" << grammar.str();
+        ASSERT_NO_FATAL_FAILURE(expect_grammar_contains(c.schema, {c.rule}));
     }
 }
 
@@ -3193,14 +3214,7 @@ TEST(CApiStatic, AnAllOfMergesItsStringAndArrayPartsAndRefusesAContradiction) {
         {R"({"allOf":[{"const":"a"},{"type":"string"}]})", {R"(("\"a\""))"}},
     };
     for (const auto &c : kept) {
-        Owned grammar;
-        ASSERT_EQ(jllama_json_schema_to_grammar(c.schema, &grammar.s), JLLAMA_STATUS_OK)
-            << c.schema << ": " << jllama_last_error();
-        EXPECT_EQ(grammar.str().find(R"("{" space "}")"), std::string::npos) << c.schema << "\n" << grammar.str();
-        for (const char *part : c.rule) {
-            EXPECT_NE(grammar.str().find(part), std::string::npos) << c.schema << " lacks " << part << "\n"
-                                                                   << grammar.str();
-        }
+        ASSERT_NO_FATAL_FAILURE(expect_grammar_contains(c.schema, {c.rule.begin(), c.rule.end()}, R"("{" space "}")"));
     }
     const struct {
         const char *schema;
@@ -3219,12 +3233,7 @@ TEST(CApiStatic, AnAllOfMergesItsStringAndArrayPartsAndRefusesAContradiction) {
          "items"},
     };
     for (const auto &c : refused) {
-        Owned grammar;
-        EXPECT_EQ(jllama_json_schema_to_grammar(c.schema, &grammar.s), JLLAMA_STATUS_ERROR) << c.schema << "\n"
-                                                                                            << grammar.str();
-        EXPECT_EQ(grammar.s, nullptr) << c.schema;
-        EXPECT_NE(std::string(jllama_last_error()).find(c.reason), std::string::npos)
-            << c.schema << ": " << jllama_last_error();
+        expect_schema_refused(c.schema, c.reason);
         EXPECT_NE(std::string(jllama_last_error()).find("allOf"), std::string::npos) << jllama_last_error();
     }
 }
@@ -3235,21 +3244,15 @@ TEST(CApiStatic, ATuplesItemCountsAreHeld) {
     // schema allows; it keeps the first items now, a shorter tuple being valid. A minItems above the length
     // needs items after the tuple, which the converter does not write: refused as unsupported instead of a
     // grammar that admits no valid array. minItems above maxItems admits no value (patches/0091).
-    const auto convert = [](const char *schema) {
-        Owned grammar;
-        EXPECT_EQ(jllama_json_schema_to_grammar(schema, &grammar.s), JLLAMA_STATUS_OK)
-            << schema << ": " << jllama_last_error();
-        return grammar.str();
-    };
-    const std::string all = convert(R"({"prefixItems":[{"type":"integer"},{"type":"string"},{"type":"boolean"}]})");
+    const std::string all = grammar_of(R"({"prefixItems":[{"type":"integer"},{"type":"string"},{"type":"boolean"}]})");
     EXPECT_NE(all.find("boolean"), std::string::npos) << all;
     const std::string two =
-        convert(R"({"prefixItems":[{"type":"integer"},{"type":"string"},{"type":"boolean"}],"maxItems":2})");
+        grammar_of(R"({"prefixItems":[{"type":"integer"},{"type":"string"},{"type":"boolean"}],"maxItems":2})");
     EXPECT_NE(two.find("integer"), std::string::npos) << two;
     EXPECT_NE(two.find("string"), std::string::npos) << two;
     EXPECT_EQ(two.find("boolean"), std::string::npos) << "a third item beyond maxItems 2:\n" << two;
     const std::string kept =
-        convert(R"({"type":"array","items":[{"type":"integer"},{"type":"boolean"}],"minItems":2,"maxItems":5})");
+        grammar_of(R"({"type":"array","items":[{"type":"integer"},{"type":"boolean"}],"minItems":2,"maxItems":5})");
     EXPECT_NE(kept.find("boolean"), std::string::npos) << kept;
     const struct {
         const char *schema;
@@ -3259,11 +3262,7 @@ TEST(CApiStatic, ATuplesItemCountsAreHeld) {
         {R"({"prefixItems":[{"type":"integer"},{"type":"string"}],"minItems":3,"maxItems":2})", "minItems"},
     };
     for (const auto &c : refused) {
-        Owned grammar;
-        EXPECT_EQ(jllama_json_schema_to_grammar(c.schema, &grammar.s), JLLAMA_STATUS_ERROR) << c.schema << "\n"
-                                                                                            << grammar.str();
-        EXPECT_NE(std::string(jllama_last_error()).find(c.reason), std::string::npos)
-            << c.schema << ": " << jllama_last_error();
+        expect_schema_refused(c.schema, c.reason);
     }
 }
 
@@ -3272,47 +3271,42 @@ TEST(CApiStatic, ASchemaWhoseEmptyPartOtherValuesAvoidIsConverted) {
     // the other alternative of a type list or an anyOf, an optional property left out, an array left
     // empty, additional properties not written. patches/0042 refused each of these until 2026-12-06
     // (TODO M1); the grammar holds the values that remain and nothing of the empty part.
-    const auto convert = [](const char *schema) {
-        Owned grammar;
-        EXPECT_EQ(jllama_json_schema_to_grammar(schema, &grammar.s), JLLAMA_STATUS_OK)
-            << schema << ": " << jllama_last_error();
-        return grammar.str();
-    };
     const auto mentions_an_integer = [](const std::string &grammar) {
         return grammar.find("integral-part") != std::string::npos || grammar.find("[6-5]") != std::string::npos ||
                grammar.find("[0-9]") != std::string::npos;
     };
 
     // a nullable integer whose range is empty is null
-    const std::string nullable = convert(R"({"type":["integer","null"],"minimum":6,"maximum":5})");
-    EXPECT_EQ(nullable, convert(R"({"type":["null"]})"));
+    const std::string nullable = grammar_of(R"({"type":["integer","null"],"minimum":6,"maximum":5})");
+    EXPECT_EQ(nullable, grammar_of(R"({"type":["null"]})"));
     EXPECT_FALSE(mentions_an_integer(nullable)) << nullable;
 
     // the other alternative of an anyOf
-    EXPECT_EQ(convert(R"({"anyOf":[{"type":"string","minLength":5,"maxLength":2},{"type":"boolean"}]})"),
-              convert(R"({"anyOf":[{"type":"boolean"}]})"));
+    EXPECT_EQ(grammar_of(R"({"anyOf":[{"type":"string","minLength":5,"maxLength":2},{"type":"boolean"}]})"),
+              grammar_of(R"({"anyOf":[{"type":"boolean"}]})"));
     // a type list whose string part is empty is an array
-    EXPECT_EQ(convert(R"({"type":["array","string"],"minLength":3,"maxLength":1})"),
-              convert(R"({"type":["array"],"minLength":3,"maxLength":1})"));
+    EXPECT_EQ(grammar_of(R"({"type":["array","string"],"minLength":3,"maxLength":1})"),
+              grammar_of(R"({"type":["array"],"minLength":3,"maxLength":1})"));
 
     // an optional property that cannot hold a value is left out, also through a $ref
-    const std::string without = convert(R"({"type":"object","properties":{"b":{"type":"boolean"}}})");
-    EXPECT_EQ(convert(R"({"type":"object","properties":{"a":{"type":"integer","minimum":6,"maximum":5},)"
-                      R"("b":{"type":"boolean"}}})"),
+    const std::string without = grammar_of(R"({"type":"object","properties":{"b":{"type":"boolean"}}})");
+    EXPECT_EQ(grammar_of(R"({"type":"object","properties":{"a":{"type":"integer","minimum":6,"maximum":5},)"
+                         R"("b":{"type":"boolean"}}})"),
               without);
-    EXPECT_EQ(convert(R"({"type":"object","properties":{"a":{"$ref":"#/$defs/e"},"b":{"type":"boolean"}},)"
-                      R"("$defs":{"e":{"type":"integer","minimum":6,"maximum":5}}})"),
+    EXPECT_EQ(grammar_of(R"({"type":"object","properties":{"a":{"$ref":"#/$defs/e"},"b":{"type":"boolean"}},)"
+                         R"("$defs":{"e":{"type":"integer","minimum":6,"maximum":5}}})"),
               without);
 
     // an array whose items cannot hold a value is empty, its unused item rule null's rather than the
     // empty part's (the converter writes it for an array of no items too)
-    const std::string empty_array = convert(R"({"type":"array","items":{"type":"integer","minimum":6,"maximum":5}})");
-    EXPECT_EQ(empty_array, convert(R"({"type":"array","items":{"type":"null"},"maxItems":0})"));
+    const std::string empty_array =
+        grammar_of(R"({"type":"array","items":{"type":"integer","minimum":6,"maximum":5}})");
+    EXPECT_EQ(empty_array, grammar_of(R"({"type":"array","items":{"type":"null"},"maxItems":0})"));
     EXPECT_FALSE(mentions_an_integer(empty_array)) << empty_array;
 
     // additional properties that cannot hold a value are not written
-    EXPECT_EQ(convert(R"({"type":"object","properties":{"b":{"type":"boolean"}},)"
-                      R"("additionalProperties":{"type":"string","minLength":2,"maxLength":1}})"),
+    EXPECT_EQ(grammar_of(R"({"type":"object","properties":{"b":{"type":"boolean"}},)"
+                         R"("additionalProperties":{"type":"string","minLength":2,"maxLength":1}})"),
               without);
 }
 
@@ -3321,24 +3315,16 @@ TEST(CApiStatic, AnIntegersBoundsAreReadWholeAndSaturated) {
     // exclusive one was ignored next to the other); a bound beyond int64_t is the nearest int64_t (the
     // cast of floor(1e30) was undefined, INT64_MIN on x86, so "minimum 1e30" admitted every integer);
     // and an exclusive bound at the end of the range admits nothing (INT64_MAX + 1 overflowed).
-    const auto convert = [](const char *schema) {
-        Owned grammar;
-        EXPECT_EQ(jllama_json_schema_to_grammar(schema, &grammar.s), JLLAMA_STATUS_OK)
-            << schema << ": " << jllama_last_error();
-        return grammar.str();
-    };
-    EXPECT_EQ(convert(R"({"type":"integer","minimum":1,"exclusiveMinimum":5,"maximum":7})"),
-              convert(R"({"type":"integer","minimum":6,"maximum":7})"));
-    EXPECT_EQ(convert(R"({"type":"integer","minimum":1,"maximum":9,"exclusiveMaximum":4})"),
-              convert(R"({"type":"integer","minimum":1,"maximum":3})"));
-    EXPECT_EQ(convert(R"({"type":"integer","minimum":1e30})"),
-              convert(R"({"type":"integer","minimum":9223372036854775807})"));
-    EXPECT_EQ(convert(R"({"type":"integer","maximum":1e30})"), convert(R"({"type":"integer"})"));
+    EXPECT_EQ(grammar_of(R"({"type":"integer","minimum":1,"exclusiveMinimum":5,"maximum":7})"),
+              grammar_of(R"({"type":"integer","minimum":6,"maximum":7})"));
+    EXPECT_EQ(grammar_of(R"({"type":"integer","minimum":1,"maximum":9,"exclusiveMaximum":4})"),
+              grammar_of(R"({"type":"integer","minimum":1,"maximum":3})"));
+    EXPECT_EQ(grammar_of(R"({"type":"integer","minimum":1e30})"),
+              grammar_of(R"({"type":"integer","minimum":9223372036854775807})"));
+    EXPECT_EQ(grammar_of(R"({"type":"integer","maximum":1e30})"), grammar_of(R"({"type":"integer"})"));
     for (const char *schema : {R"({"type":"integer","exclusiveMinimum":9223372036854775807})",
                                R"({"type":"integer","exclusiveMaximum":-9223372036854775808})"}) {
-        Owned grammar;
-        EXPECT_EQ(jllama_json_schema_to_grammar(schema, &grammar.s), JLLAMA_STATUS_ERROR) << schema;
-        EXPECT_NE(std::string(jllama_last_error()).find("no integer"), std::string::npos) << jllama_last_error();
+        expect_schema_refused(schema, "no integer");
     }
 }
 
@@ -3347,22 +3333,13 @@ TEST(CApiStatic, ABooleanTrueSchemaIsAnyValueAndFalseIsRefused) {
     // RAGFlow send it for a property of any type. It converts to the grammar of {}, at the top level
     // and as a property; `false`, which no value satisfies, is refused by name (the grammar has no
     // way to say "nothing"). Until b12728 both were "schema must be an object".
-    const auto convert = [](const char *schema) {
-        Owned grammar;
-        EXPECT_EQ(jllama_json_schema_to_grammar(schema, &grammar.s), JLLAMA_STATUS_OK)
-            << schema << ": " << jllama_last_error();
-        return grammar.str();
-    };
-    EXPECT_EQ(convert("true"), convert("{}"));
-    EXPECT_EQ(convert(R"({"type":"object","properties":{"a":true},"required":["a"]})"),
-              convert(R"({"type":"object","properties":{"a":{}},"required":["a"]})"));
-    EXPECT_NE(convert(R"({"type":"object","properties":{"a":true},"required":["a"]})"),
-              convert(R"({"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]})"));
+    EXPECT_EQ(grammar_of("true"), grammar_of("{}"));
+    EXPECT_EQ(grammar_of(R"({"type":"object","properties":{"a":true},"required":["a"]})"),
+              grammar_of(R"({"type":"object","properties":{"a":{}},"required":["a"]})"));
+    EXPECT_NE(grammar_of(R"({"type":"object","properties":{"a":true},"required":["a"]})"),
+              grammar_of(R"({"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]})"));
     for (const char *schema : {"false", R"({"type":"object","properties":{"a":false},"required":["a"]})"}) {
-        Owned grammar;
-        EXPECT_EQ(jllama_json_schema_to_grammar(schema, &grammar.s), JLLAMA_STATUS_ERROR) << schema;
-        EXPECT_EQ(grammar.s, nullptr) << schema;
-        EXPECT_NE(std::string(jllama_last_error()).find("false schema"), std::string::npos) << jllama_last_error();
+        expect_schema_refused(schema, "false schema");
     }
 }
 
@@ -3979,10 +3956,7 @@ TEST(CApiVisionTemplate, AContinuedMessageWithMediaIsRefusedByItsCause) {
                      json{{"role", "assistant"}, {"content", json::array({text_part, image_part})}}});
     const json request = {{"messages", continued}, {"n_predict", 2}, {"temperature", 0}};
     const auto refused_by_its_cause = [](jllama_status status) {
-        EXPECT_EQ(status, JLLAMA_STATUS_INVALID_REQUEST);
-        EXPECT_NE(std::string(jllama_last_error()).find("Cannot continue a message that contains media"),
-                  std::string::npos)
-            << jllama_last_error();
+        expect_refused(status, JLLAMA_STATUS_INVALID_REQUEST, "Cannot continue a message that contains media");
     };
     Owned chat;
     refused_by_its_cause(jllama_chat_completions(model, request.dump().c_str(), &chat.s));
@@ -4093,8 +4067,8 @@ TEST(CApiVisionTemplate, AChatPromptThatEndsWithItsMediaIsRefusedAndTheModelGoes
         {json{{"role", "user"}, {"content", json::array({json{{"type", "text"}, {"text", "look"}}, image_part})}}});
     const json request = {{"messages", ends_with_image}, {"n_predict", 2}, {"temperature", 0}};
     Owned chat;
-    EXPECT_EQ(jllama_chat_completions(model, request.dump().c_str(), &chat.s), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("after its last media"), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_chat_completions(model, request.dump().c_str(), &chat.s), JLLAMA_STATUS_INVALID_REQUEST,
+                   "after its last media");
     Owned raw;
     EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &raw.s), JLLAMA_STATUS_INVALID_REQUEST);
     int task = -1;
@@ -4126,8 +4100,7 @@ TEST_F(CApi, TheQuantizerRefusesToWriteOverItsInput) {
     std::filesystem::copy_file(path_, in, std::filesystem::copy_options::overwrite_existing, ec);
     ASSERT_FALSE(ec) << ec.message();
     const std::string before = file_contents(in);
-    EXPECT_EQ(jllama_quantize(in.c_str(), in.c_str(), /*Q8_0*/ 7, 1, false), JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("is its input"), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_quantize(in.c_str(), in.c_str(), /*Q8_0*/ 7, 1, false), JLLAMA_STATUS_ERROR, "is its input");
     EXPECT_EQ(file_contents(in), before) << "the input was changed";
     // the same file under another name (a hard link) is the same file
     const std::string link = path_ + ".same-link.gguf";
@@ -4225,17 +4198,11 @@ TEST_F(CApi, AnOutputNameOfTheFileSystemsLengthIsWritten) {
     ASSERT_EQ(umlauts.size(), 255u);
     for (const std::string &name : {ascii, umlauts}) {
         const std::filesystem::path out = dir / std::filesystem::u8path(name);
-        const auto u8 = out.u8string();
-        ASSERT_EQ(jllama_quantize(path_.c_str(), std::string(u8.begin(), u8.end()).c_str(), /*Q8_0*/ 7, 1, false),
-                  JLLAMA_STATUS_OK)
+        ASSERT_EQ(jllama_quantize(path_.c_str(), utf8_string(out).c_str(), /*Q8_0*/ 7, 1, false), JLLAMA_STATUS_OK)
             << jllama_last_error();
         EXPECT_GT(std::filesystem::file_size(out, ec), 1000u) << ec.message();
     }
-    std::vector<std::string> names;
-    for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
-        const auto u8 = entry.path().filename().u8string();
-        names.emplace_back(u8.begin(), u8.end());
-    }
+    std::vector<std::string> names = utf8_file_names(dir);
     std::sort(names.begin(), names.end());
     std::vector<std::string> expected = {ascii, umlauts};
     std::sort(expected.begin(), expected.end());
@@ -4248,9 +4215,7 @@ TEST_F(CApi, AnOutputNameOfTheFileSystemsLengthIsWritten) {
 // units), which the suffix could push the staged path past.
 TEST(StagedOutput, TheStagedNameFitsTheFileSystemAndEndsAtACharacter) {
     const auto staged_name = [](const jllama::staged_output &staged) {
-        const std::filesystem::path path = std::filesystem::u8path(staged.path());
-        const auto u8 = path.filename().u8string();
-        return std::string(u8.begin(), u8.end());
+        return utf8_string(std::filesystem::u8path(staged.path()).filename());
     };
     const auto whole_characters = [](const std::string &s) {
         // valid UTF-8 of one- to four-byte sequences
@@ -4270,8 +4235,7 @@ TEST(StagedOutput, TheStagedNameFitsTheFileSystemAndEndsAtACharacter) {
         return true;
     };
     const std::filesystem::path dir = jllama_test::test_temp_directory();
-    const auto dir_u8 = dir.u8string();
-    const std::string dir_text(dir_u8.begin(), dir_u8.end());
+    const std::string dir_text = utf8_string(dir);
     // a short name keeps its whole name in front
     {
         jllama::staged_output staged(dir_text + "/short.gguf");
@@ -4529,8 +4493,7 @@ TEST(CApiPromptCache, APromptCacheOnDiskKeepsAPromptForTheNextLoadAndCountsItInT
     ASSERT_FALSE(path.empty());
     const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-cache-disk");
     ASSERT_TRUE(std::filesystem::create_directories(dir));
-    const auto dir_u8 = dir.u8string();
-    const std::string dir_arg(dir_u8.begin(), dir_u8.end());
+    const std::string dir_arg = utf8_string(dir);
     const std::vector<std::string> args = {"-c", "2048", "-np", "1", "--cache-disk", dir_arg, "--cache-disk-min-tokens",
                                            "0"};
     const auto cache_files = [&dir] {
@@ -5410,8 +5373,6 @@ INSTANTIATE_TEST_SUITE_P(Architectures, CApiEveryTensor,
                                            sweep_case{"lfm2"}, sweep_case{"quark"}),
                          sweep_case_name);
 
-std::string base64_of(const std::vector<uint8_t> &bytes); // defined with the audio tests below
-
 namespace {
 // A projector of the generator for the sweep below: its text model, the projector, the load options and the media
 // a request sends (base64).
@@ -5831,7 +5792,7 @@ TEST(CApiStatic, AGgufWithATypeIdOutsideItsEnumIsRefusedAndTheProcessGoesOn) {
     const std::string bytes = file_contents(good);
     const auto copy = [&](const char *name) {
         const std::string path = good + "." + name + ".gguf";
-        std::ofstream(path, std::ios::binary) << bytes;
+        write_bytes(path, bytes);
         return path;
     };
 
@@ -5940,7 +5901,7 @@ TEST(CApiStatic, AGgufWhoseKeyOrTensorNameHoldsANulByteIsRefusedAndTheProcessGoe
         }
         copy[where + 8 + at] = '\0';
         const std::string path = good + "." + suffix + ".gguf";
-        std::ofstream(path, std::ios::binary) << copy;
+        write_bytes(path, copy);
         return path;
     };
     // an extra key llama.cpp does not read, so that only the NUL can refuse the file
@@ -6032,10 +5993,6 @@ TEST(CApiShard, AModelSplitByGgufSplitLoadsFromItsFirstFile) {
     ASSERT_FALSE(expected.empty());
 
     const std::filesystem::path base = jllama_test::unique_temp_path("jllama-c-api-gguf-split");
-    const auto utf8 = [](const std::filesystem::path &p) {
-        const auto u8 = p.u8string();
-        return std::string(u8.begin(), u8.end());
-    };
     // Fewer than 260 characters, more than 260 bytes of UTF-8: until b12540 the loader built the split
     // names in a buffer of PATH_MAX bytes, which is MAX_PATH (260) on Windows, so this directory failed
     // there while the file system took it (MAX_PATH counts UTF-16 units). Linux's PATH_MAX is 4096.
@@ -6045,12 +6002,12 @@ TEST(CApiShard, AModelSplitByGgufSplitLoadsFromItsFirstFile) {
     }
     const std::filesystem::path deep = base / std::filesystem::u8path("d-\xC3\xA4-\xE6\x97\xA5") /
                                        std::filesystem::u8path(cjk_40) / std::filesystem::u8path(cjk_40);
-    ASSERT_GT(utf8(deep / "jllama-c-api-gguf-split-00001-of-00002.gguf").size(), 260u);
+    ASSERT_GT(utf8_string(deep / "jllama-c-api-gguf-split-00001-of-00002.gguf").size(), 260u);
     for (const std::filesystem::path &dir : {base / "plain", deep}) {
-        SCOPED_TRACE(utf8(dir));
+        SCOPED_TRACE(utf8_string(dir));
         tiny_model_spec spec;
         spec.prefix = "jllama-c-api-gguf-split";
-        spec.split_dir = utf8(dir);
+        spec.split_dir = utf8_string(dir);
         const std::string first = write_tiny_llama_gguf(spec);
         ASSERT_FALSE(first.empty());
         const std::filesystem::path second = dir / "jllama-c-api-gguf-split-00002-of-00002.gguf";
@@ -6062,7 +6019,7 @@ TEST(CApiShard, AModelSplitByGgufSplitLoadsFromItsFirstFile) {
         jllama_model_free(split);
 
         // llama.cpp's reason ("model must be loaded with the first split") reaches the log only
-        EXPECT_EQ(load_tiny(utf8(second), {}), nullptr) << "a model is loaded from its first split";
+        EXPECT_EQ(load_tiny(utf8_string(second), {}), nullptr) << "a model is loaded from its first split";
 
         // the second file elsewhere: missing where the first file's name says, found where --shard says
         const std::filesystem::path elsewhere = base / "elsewhere";
@@ -6070,15 +6027,15 @@ TEST(CApiShard, AModelSplitByGgufSplitLoadsFromItsFirstFile) {
         const std::filesystem::path moved = elsewhere / second.filename();
         std::filesystem::rename(second, moved);
         EXPECT_EQ(load_tiny(first, {}), nullptr) << "the model without its second split must not load";
-        jllama_model *relocated = load_tiny(first, {"--shard", utf8(moved)});
+        jllama_model *relocated = load_tiny(first, {"--shard", utf8_string(moved)});
         ASSERT_NE(relocated, nullptr) << jllama_last_error();
         EXPECT_EQ(greedy_answer(relocated), expected);
         jllama_model_free(relocated);
         std::filesystem::rename(moved, second);
     }
     // the quantizer reads every split and writes one file
-    const std::string first = utf8(base / "plain" / "jllama-c-api-gguf-split-00001-of-00002.gguf");
-    const std::string quantized = utf8(base / "quantized-q8_0.gguf");
+    const std::string first = utf8_string(base / "plain" / "jllama-c-api-gguf-split-00001-of-00002.gguf");
+    const std::string quantized = utf8_string(base / "quantized-q8_0.gguf");
     ASSERT_EQ(jllama_quantize(first.c_str(), quantized.c_str(), 7, 2, false), JLLAMA_STATUS_OK) << jllama_last_error();
     jllama_model *q8 = load_tiny(quantized, {});
     ASSERT_NE(q8, nullptr) << jllama_last_error();
@@ -6806,11 +6763,7 @@ void expect_slot_file_round_trip(jllama_model *model, const std::filesystem::pat
         << jllama_last_error();
     const json saved_json = json::parse(saved.str());
     if (only_file) {
-        std::vector<std::string> files;
-        for (const auto &entry : std::filesystem::directory_iterator(dir)) {
-            const auto u8 = entry.path().filename().u8string();
-            files.emplace_back(u8.begin(), u8.end());
-        }
+        const std::vector<std::string> files = utf8_file_names(dir);
         ASSERT_EQ(files.size(), 1u) << "the slot file and its appendix must be one file";
         EXPECT_EQ(files[0], name_utf8);
     }
@@ -6850,8 +6803,7 @@ TEST(CApiSlotFiles, ASlotDirectoryWithNonAsciiCharactersHoldsTheWholeSlotFile) {
     const std::filesystem::path dir = jllama_test::test_temp_directory() / std::filesystem::u8path(leaf);
     ASSERT_TRUE(std::filesystem::create_directories(dir));
     // the directory as UTF-8, which is what the C API takes on every platform
-    const auto dir_u8 = dir.u8string();
-    const std::string dir_arg(dir_u8.begin(), dir_u8.end());
+    const std::string dir_arg = utf8_string(dir);
 
     for (const bool with_draft : {false, true}) {
         SCOPED_TRACE(with_draft ? "with a draft model" : "without a draft model");
@@ -6983,11 +6935,8 @@ TEST(CApiSlotFiles, ASlotIdOutOfRangeWrapsAroundAsUpstreamsServerDoesAndANegativ
         // a negative id is no slot: refused by every action, before the file is looked at
         for (const jllama_slot_op op : {JLLAMA_SLOT_SAVE, JLLAMA_SLOT_RESTORE, JLLAMA_SLOT_ERASE}) {
             Owned refused;
-            EXPECT_EQ(jllama_slot_action(model, op, -1, op == JLLAMA_SLOT_ERASE ? nullptr : "one.bin", &refused.s),
-                      JLLAMA_STATUS_INVALID_REQUEST)
-                << op;
-            EXPECT_NE(std::string(jllama_last_error()).find("Invalid slot ID -1"), std::string::npos)
-                << jllama_last_error();
+            expect_refused(jllama_slot_action(model, op, -1, op == JLLAMA_SLOT_ERASE ? nullptr : "one.bin", &refused.s),
+                           JLLAMA_STATUS_INVALID_REQUEST, "Invalid slot ID -1", op);
         }
         jllama_model_free(model);
     }
@@ -7069,9 +7018,8 @@ TEST(CApiSlotFiles, ASlotFileThatDoesNotFitTheModelIsRefusedAndTheModelGoesOn) {
         ASSERT_NE(target, nullptr) << jllama_last_error();
         const char *name = r.name;
         Owned refused;
-        EXPECT_EQ(jllama_slot_action(target, JLLAMA_SLOT_RESTORE, 0, name, &refused.s), JLLAMA_STATUS_INVALID_REQUEST);
-        EXPECT_NE(std::string(jllama_last_error()).find("Unable to restore slot"), std::string::npos)
-            << jllama_last_error();
+        expect_refused(jllama_slot_action(target, JLLAMA_SLOT_RESTORE, 0, name, &refused.s),
+                       JLLAMA_STATUS_INVALID_REQUEST, "Unable to restore slot");
         Owned next;
         ASSERT_EQ(jllama_completions(target, R"({"prompt":"Hi","n_predict":2,"temperature":0})", &next.s),
                   JLLAMA_STATUS_OK)
@@ -7160,12 +7108,8 @@ TEST(CApiAudio, AClipOfThirtySecondsIsOneChunkAndOneSampleMoreIsTwo) {
         << jllama_last_error();
     const int text_tokens = json::parse(text_only.str()).at("tokens_evaluated").get<int>();
     const auto evaluated = [&](size_t samples) {
-        const json request = {
-            {"prompt", media_prompt("hear " + marker + " now", json::array({base64_of(sine_wav(samples))}))},
-            {"n_predict", 1},
-            {"temperature", 0},
-            {"cache_prompt", false}};
-        return tokens_evaluated(model, request.dump());
+        return tokens_evaluated(
+            model, one_token_media_request(marker, "hear", json::array({base64_of(sine_wav(samples))})).dump());
     };
     EXPECT_EQ(evaluated(479999), text_tokens + 375);
     EXPECT_EQ(evaluated(480000), text_tokens + 375);
@@ -7367,11 +7311,7 @@ TEST_F(CApiVision, ATopDownBmpIsTheSamePictureAsABottomUpOne) {
     const std::array<uint8_t, 3> blue = {0, 0, 255};
     // the probabilities of the first token after the picture
     const auto seen = [&](const std::vector<uint8_t> &image) {
-        const json request = {{"prompt", media_prompt("look " + marker + " now", json::array({base64_of(image)}))},
-                              {"n_predict", 1},
-                              {"n_probs", 8},
-                              {"temperature", 0},
-                              {"cache_prompt", false}};
+        const json request = one_token_media_request(marker, "look", json::array({base64_of(image)}), 8);
         Owned completion;
         if (jllama_completions(model, request.dump().c_str(), &completion.s) != JLLAMA_STATUS_OK) {
             ADD_FAILURE() << jllama_last_error();
@@ -7419,12 +7359,8 @@ TEST(CApiQwen3Audio, AClipCostsTheEmbeddingsOfItsFramesWithoutThePaddingOfItsLas
     ASSERT_FALSE(marker.empty());
     const auto evaluated = [&](size_t samples) {
         SCOPED_TRACE(std::to_string(samples) + " samples");
-        const json request = {
-            {"prompt", media_prompt("hear " + marker + " now", json::array({base64_of(sine_wav(samples))}))},
-            {"n_predict", 1},
-            {"temperature", 0},
-            {"cache_prompt", false}};
-        return tokens_evaluated(model, request.dump());
+        return tokens_evaluated(
+            model, one_token_media_request(marker, "hear", json::array({base64_of(sine_wav(samples))})).dump());
     };
     // the embeddings of n frames, as upstream counts them: 13 per full chunk, ceil^3 of the rest
     const auto tokens_of_frames = [](int frames) {
@@ -7493,11 +7429,7 @@ TEST(CApiQwen3Omni, AnOmniProjectorPadsItsAudioRowsToTheDeepstackVisionWidth) {
     const std::string clip = base64_of(sine_wav(16000));
     // the probabilities of the first token after the clip
     const auto heard = [&](jllama_model *model) {
-        const json request = {{"prompt", media_prompt("hear " + marker + " now", json::array({clip}))},
-                              {"n_predict", 1},
-                              {"n_probs", 8},
-                              {"temperature", 0},
-                              {"cache_prompt", false}};
+        const json request = one_token_media_request(marker, "hear", json::array({clip}), 8);
         Owned completion;
         EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &completion.s), JLLAMA_STATUS_OK)
             << jllama_last_error();
@@ -7519,14 +7451,7 @@ TEST(CApiQwen3Omni, AnOmniProjectorPadsItsAudioRowsToTheDeepstackVisionWidth) {
 
     // the vision encoder answers too: an image costs its merged patches
     const auto evaluated = [&](const json &data) {
-        const json request = {{"prompt", media_prompt("look " + marker + " now", data)},
-                              {"n_predict", 1},
-                              {"temperature", 0},
-                              {"cache_prompt", false}};
-        Owned completion;
-        EXPECT_EQ(jllama_completions(omni, request.dump().c_str(), &completion.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        return completion.s != nullptr ? json::parse(completion.str()).at("tokens_evaluated").get<int>() : -1;
+        return tokens_evaluated(omni, one_token_media_request(marker, "look", data).dump());
     };
     const int with_image = evaluated(json::array({TINY_PNG_BASE64}));
     EXPECT_GT(with_image, a.at("tokens_evaluated").get<int>() - 13) << "an image of at least eight merged patches";
@@ -7564,11 +7489,7 @@ TEST(CApiImageCap, AQwenVlImageIsCappedAtTheDefaultTokensUnlessTheOptionRaisesIt
             return -1;
         }
         const std::string marker = media_marker_of(model);
-        const json request = {{"prompt", media_prompt("look " + marker + " now", json::array({picture}))},
-                              {"n_predict", 1},
-                              {"temperature", 0},
-                              {"cache_prompt", false}};
-        const int n = tokens_evaluated(model, request.dump());
+        const int n = tokens_evaluated(model, one_token_media_request(marker, "look", json::array({picture})).dump());
         jllama_model_free(model);
         return n;
     };
@@ -8003,10 +7924,7 @@ TEST(CApiRecurrent, AStateThatOverflowedDoesNotReachTheNextSequence) {
     const auto ask = [](jllama_model *model, const std::string &prompt) {
         const json request = {{"prompt", prompt}, {"n_predict", 4},        {"temperature", 0},
                               {"n_probs", 3},     {"cache_prompt", false}, {"id_slot", 0}};
-        Owned response;
-        EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        return response.s != nullptr ? json::parse(response.str()) : json::object();
+        return completion_of(model, request.dump());
     };
     const std::string short_prompt = "Hi";
     jllama_model *fresh = load_tiny(path, {"--cache-ram", "0", "-c", "256"});
@@ -10265,16 +10183,18 @@ TEST(CApiLoadErrors, APoolingTypeSavedAsUnspecifiedLoadsAndOneOutOfRangeIsRefuse
     }
 }
 
+namespace {
+// A file named like a model that is no GGUF, long enough to have a header.
+const char *const NOT_A_GGUF = "this is no GGUF file, only text that is long enough to have a header";
+} // namespace
+
 TEST(CApiLoadErrors, AFailedLoadNamesTheLoadersReason) {
     // llama_model_load() catches the loader's exception and only logs its message, so a failed load was
     // "could not load model from given file path" whatever the file was; the engine keeps the reason the
     // loader logged on the loading thread and appends it (jllama_last_error, a Java LlamaException).
     const std::filesystem::path dir = fresh_dir("jllama-c-api-load-errors");
     const std::string not_gguf = (dir / "not-a-model.gguf").string();
-    {
-        std::ofstream out(not_gguf, std::ios::binary);
-        out << "this is no GGUF file, only text that is long enough to have a header";
-    }
+    write_bytes(not_gguf, NOT_A_GGUF);
     for (const bool vocab_only : {false, true}) {
         SCOPED_TRACE(vocab_only ? "vocab only" : "model");
         std::vector<std::string> extra;
@@ -10292,10 +10212,7 @@ TEST(CApiLoadErrors, AFailedLoadNamesTheLoadersReason) {
     // the reason of one load is not the next one's: another file that does not load names its own reason,
     // and a model that loads after a failure has no error
     const std::string other = (dir / "another-file.gguf").string();
-    {
-        std::ofstream out(other, std::ios::binary);
-        out << "neither is this one, and it is long enough to have a header too";
-    }
+    write_bytes(other, "neither is this one, and it is long enough to have a header too");
     EXPECT_EQ(load_tiny(other, {}), nullptr);
     const std::string other_error = jllama_last_error();
     EXPECT_NE(other_error.find("another-file.gguf"), std::string::npos) << other_error;
@@ -10314,10 +10231,7 @@ TEST(CApiLoadErrors, AFailedLoadNamesTheLoadersReason) {
 TEST(CApiLoadErrors, EveryEngineNamesTheLoadersReason) {
     const std::filesystem::path dir = fresh_dir("jllama-c-api-engine-load-errors");
     const std::string not_gguf = (dir / "not-a-model.gguf").string();
-    {
-        std::ofstream out(not_gguf, std::ios::binary);
-        out << "this is no GGUF file, only text that is long enough to have a header";
-    }
+    write_bytes(not_gguf, NOT_A_GGUF);
     // the reason jllama_model_load gives for the file: what follows the engine's own message
     EXPECT_EQ(load_tiny(not_gguf, {}), nullptr);
     const std::string model_error = jllama_last_error();
@@ -10328,8 +10242,7 @@ TEST(CApiLoadErrors, EveryEngineNamesTheLoadersReason) {
 
     const std::string mmproj = jllama_test::write_tiny_qwen3tts_mmproj_gguf("jllama-c-api-engine-load-errors-mmproj");
     jllama_tts_model *tts = nullptr;
-    EXPECT_EQ(jllama_tts_load(not_gguf.c_str(), mmproj.c_str(), 0, 2, &tts), JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find(reason), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_tts_load(not_gguf.c_str(), mmproj.c_str(), 0, 2, &tts), JLLAMA_STATUS_ERROR, reason);
 
     const std::string text = (dir / "text.txt").string();
     write_bytes(text, std::string(4096, 'a'));
@@ -10394,10 +10307,7 @@ TEST(CApiLoadErrors, AFailedLoadNamesItsReasonWhileAnotherThreadLoads) {
     // log scope, which saves and restores the logger) -- while this one fails to load a file that is no GGUF.
     const std::filesystem::path dir = fresh_dir("jllama-c-api-load-errors-threads");
     const std::string not_gguf = (dir / "not-a-model.gguf").string();
-    {
-        std::ofstream out(not_gguf, std::ios::binary);
-        out << "this is no GGUF file, only text that is long enough to have a header";
-    }
+    write_bytes(not_gguf, NOT_A_GGUF);
     const std::string missing = (dir / "missing.gguf").string();
     const std::string path = write_tiny_llama_gguf("jllama-c-api-load-errors-threads");
     ASSERT_FALSE(path.empty());
@@ -10794,10 +10704,13 @@ struct BatchAnswer {
     std::string error;
 };
 
-BatchAnswer batch_answer(jllama_model *model) {
+// The prompt of batch_answer, unless a caller names another.
+const char *const BATCH_ANSWER_REQUEST =
+    R"({"prompt":"Hello there","temperature":0,"n_predict":16,"cache_prompt":false})";
+
+BatchAnswer batch_answer(jllama_model *model, const char *request = BATCH_ANSWER_REQUEST) {
     BatchAnswer a;
     Owned completion;
-    const char *request = R"({"prompt":"Hello there","temperature":0,"n_predict":16,"cache_prompt":false})";
     if (jllama_completions(model, request, &completion.s) == JLLAMA_STATUS_OK) {
         const json j = json::parse(completion.str());
         a.content = j.at("content").get<std::string>();
@@ -10961,9 +10874,8 @@ TEST(CApiBatchSize, AnEmbeddingContextWithAUbatchOfOneTokenLoads) {
     ASSERT_NE(encoder, nullptr) << jllama_last_error();
     Owned refused;
     // the caller's fault since b13386 (#34579; a server error before)
-    EXPECT_EQ(jllama_embeddings(encoder, R"({"content":"hello there"})", false, &refused.s),
-              JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("too large to process"), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_embeddings(encoder, R"({"content":"hello there"})", false, &refused.s),
+                   JLLAMA_STATUS_INVALID_REQUEST, "too large to process");
     jllama_model_free(encoder);
     std::error_code ignored;
     std::filesystem::remove(llama, ignored);
@@ -11420,10 +11332,7 @@ TEST(CApiVisionCheckpoints, AMultimodalChatKeepsACheckpointAtTheStartOfItsLastUs
                           {{"role", "user"}, {"content", last}}})},
             {"max_tokens", 1},
             {"temperature", 0}};
-        Owned response;
-        EXPECT_EQ(jllama_chat_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        return response.s == nullptr ? json::object() : json::parse(response.str());
+        return chat_completion_of(model, request.dump());
     };
     // a last user message longer than that cache too: the positions before it are gone once it is
     // evaluated, so the sliding-window layer can go back to its start only from a checkpoint there
@@ -12114,10 +12023,8 @@ TEST(CApiSystemOne, ANemotronDecisionAnswersAtItsMaskToken) {
                                    {"instructions", "Pick one"},
                                    {"criteria", {{"a", "1"}, {"b", "2"}, {"c", "3"}, {"d", "4"}, {"e", "5"}}}}}}}};
     EXPECT_EQ(jllama_systemone(model, five_options.dump().c_str(), &refused.s), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_EQ(jllama_systemone(model, nemotron_request("x", R"({"images": []})").c_str(), &refused.s),
-              JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("unsupported field for text decisions"), std::string::npos)
-        << jllama_last_error();
+    expect_refused(jllama_systemone(model, nemotron_request("x", R"({"images": []})").c_str(), &refused.s),
+                   JLLAMA_STATUS_INVALID_REQUEST, "unsupported field for text decisions");
     Owned with_assets;
     EXPECT_EQ(jllama_systemone(model, nemotron_request("x", R"({"assets": {}})").c_str(), &with_assets.s),
               JLLAMA_STATUS_OK)
@@ -12216,6 +12123,16 @@ TEST(CApiSystemOne, AnLfm2D1OmniDecisionTakesAnImage) {
     std::filesystem::remove(mmproj, ignored);
 }
 
+namespace {
+// The answer of an lfm3-d1 model to `questions` about the state of the lfm3-d1 tests, null without one.
+json decision_of(jllama_model *model, const json &questions, jllama_status expected = JLLAMA_STATUS_OK) {
+    const json request = {{"state", "The order arrived broken and late."}, {"questions", questions}};
+    Owned response;
+    EXPECT_EQ(jllama_systemone(model, request.dump().c_str(), &response.s), expected) << jllama_last_error();
+    return response.s != nullptr ? json::parse(response.str()) : json();
+}
+} // namespace
+
 TEST(CApiSystemOne, AnLfm3D1SetKeepsItsQuestionsApartInTheMask) {
     // b12523 (#32553): lfm3-d1 packs up to 16 questions of a request into one pass -- the head and the state
     // once, then each question's span -- and gives every span a scope of its own, which the attention mask keeps
@@ -12232,22 +12149,9 @@ TEST(CApiSystemOne, AnLfm3D1SetKeepsItsQuestionsApartInTheMask) {
     const json criteria = {{"yes", nullptr}, {"no", nullptr}};
     const json first_question = {
         {"type", "choice"}, {"instructions", "Does the customer want a refund?"}, {"criteria", criteria}};
-    const auto ask_questions = [&](const json &questions) {
-        const json request = {{"state", "The order arrived broken and late."}, {"questions", questions}};
-        Owned response;
-        EXPECT_EQ(jllama_systemone(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        return response.s != nullptr ? json::parse(response.str()) : json();
-    };
     const auto ask = [&](const std::string &second) {
-        const json request = {{"state", "The order arrived broken and late."},
-                              {"questions",
-                               {{"first", first_question},
-                                {"second", {{"type", "choice"}, {"instructions", second}, {"criteria", criteria}}}}}};
-        Owned response;
-        EXPECT_EQ(jllama_systemone(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        return response.s != nullptr ? json::parse(response.str()) : json();
+        return decision_of(model, {{"first", first_question},
+                                   {"second", {{"type", "choice"}, {"instructions", second}, {"criteria", criteria}}}});
     };
     const json angry = ask("Is the customer angry?");
     const json sorry = ask("Is the customer sorry?"); // the same number of tokens
@@ -12271,9 +12175,9 @@ TEST(CApiSystemOne, AnLfm3D1SetKeepsItsQuestionsApartInTheMask) {
     // Packed: the head and the state are evaluated once for both questions, so the set costs fewer input tokens
     // than the two questions asked alone; and the first question, asked alone, gets the answer it gets in the set
     // (its span follows the state at the same positions either way; another batch shape, so within rounding).
-    const json alone_first = ask_questions({{"first", first_question}});
-    const json alone_second = ask_questions(
-        {{"second", {{"type", "choice"}, {"instructions", "Is the customer angry?"}, {"criteria", criteria}}}});
+    const json alone_first = decision_of(model, {{"first", first_question}});
+    const json alone_second = decision_of(
+        model, {{"second", {{"type", "choice"}, {"instructions", "Is the customer angry?"}, {"criteria", criteria}}}});
     ASSERT_TRUE(alone_first.contains("usage")) << alone_first.dump();
     ASSERT_TRUE(alone_second.contains("usage")) << alone_second.dump();
     EXPECT_LT(angry.at("usage").at("input_tokens").get<int>(),
@@ -12302,17 +12206,11 @@ TEST(CApiSystemOne, AnLfm3D1SetLargerThanTheUbatchIsSplitAndAQuestionLargerThanI
     const json first = {
         {"type", "choice"}, {"instructions", "Does the customer want a refund?"}, {"criteria", criteria}};
     const json second = {{"type", "choice"}, {"instructions", "Is the customer angry?"}, {"criteria", criteria}};
-    const auto ask = [](jllama_model *model, const json &questions, jllama_status expected) {
-        const json request = {{"state", "The order arrived broken and late."}, {"questions", questions}};
-        Owned response;
-        EXPECT_EQ(jllama_systemone(model, request.dump().c_str(), &response.s), expected) << jllama_last_error();
-        return response.s != nullptr ? json::parse(response.str()) : json();
-    };
     jllama_model *model = load_tiny(path, {"-c", "1024"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
-    const json alone_first = ask(model, {{"first", first}}, JLLAMA_STATUS_OK);
-    const json alone_second = ask(model, {{"second", second}}, JLLAMA_STATUS_OK);
-    const json packed = ask(model, {{"first", first}, {"second", second}}, JLLAMA_STATUS_OK);
+    const json alone_first = decision_of(model, {{"first", first}}, JLLAMA_STATUS_OK);
+    const json alone_second = decision_of(model, {{"second", second}}, JLLAMA_STATUS_OK);
+    const json packed = decision_of(model, {{"first", first}, {"second", second}}, JLLAMA_STATUS_OK);
     jllama_model_free(model);
     ASSERT_TRUE(alone_first.contains("usage") && alone_second.contains("usage") && packed.contains("usage"));
     const int a = alone_first.at("usage").at("input_tokens").get<int>();
@@ -12323,7 +12221,7 @@ TEST(CApiSystemOne, AnLfm3D1SetLargerThanTheUbatchIsSplitAndAQuestionLargerThanI
     // a ubatch that holds each question with the head and the state, not both
     model = load_tiny(path, {"-c", "1024", "-ub", std::to_string(std::max(a, b))});
     ASSERT_NE(model, nullptr) << jllama_last_error();
-    const json split = ask(model, {{"first", first}, {"second", second}}, JLLAMA_STATUS_OK);
+    const json split = decision_of(model, {{"first", first}, {"second", second}}, JLLAMA_STATUS_OK);
     ASSERT_TRUE(split.contains("answers")) << split.dump();
     EXPECT_EQ(split.at("usage").at("input_tokens").get<int>(), a + b) << "two sets of one question each";
     for (const auto &[name, alone] :
@@ -12339,7 +12237,7 @@ TEST(CApiSystemOne, AnLfm3D1SetLargerThanTheUbatchIsSplitAndAQuestionLargerThanI
     // a ubatch smaller than one question with the head and the state
     model = load_tiny(path, {"-c", "1024", "-ub", std::to_string(std::min(a, b) - 8)});
     ASSERT_NE(model, nullptr) << jllama_last_error();
-    ask(model, {{"first", first}}, JLLAMA_STATUS_INVALID_REQUEST);
+    decision_of(model, {{"first", first}}, JLLAMA_STATUS_INVALID_REQUEST);
     EXPECT_NE(std::string(jllama_last_error()).find("too large to process"), std::string::npos) << jllama_last_error();
     jllama_model_free(model);
     std::error_code ignored;
@@ -12389,10 +12287,8 @@ TEST(CApiSystemOne, TheLfm3D1RequestOptionsAreReadAndRefusedByEveryOtherDecision
     ASSERT_NE(model, nullptr) << jllama_last_error();
     for (const json &option : {json{{"set_size", 1}}, json{{"score_readout", "mean"}}, json{{"abstain_below", 0.5}}}) {
         Owned refused;
-        EXPECT_EQ(jllama_systemone(model, request(option).c_str(), &refused.s), JLLAMA_STATUS_INVALID_REQUEST)
-            << option.dump() << ": " << jllama_last_error();
-        EXPECT_NE(std::string(jllama_last_error()).find(option.begin().key()), std::string::npos)
-            << jllama_last_error();
+        expect_refused(jllama_systemone(model, request(option).c_str(), &refused.s), JLLAMA_STATUS_INVALID_REQUEST,
+                       option.begin().key(), option.dump());
     }
     Owned answered;
     EXPECT_EQ(jllama_systemone(model, request(json::object()).c_str(), &answered.s), JLLAMA_STATUS_OK)
@@ -12774,10 +12670,7 @@ TEST(CApiServer, AServerWhoseModelFailsToLoadEndsAndTheNextServerStarts) {
     // at once, and the process can start the next server (one server per process, so the first must
     // really be gone).
     const std::filesystem::path broken = jllama_test::unique_temp_path("jllama-c-api-broken", ".gguf");
-    {
-        std::ofstream out(broken, std::ios::binary);
-        out << "this is no gguf file";
-    }
+    write_bytes(broken, "this is no gguf file");
     const std::string broken_path = broken.string();
     const char *argv[] = {"llama-server", "--host", "127.0.0.1", "--port", "0", "-m", broken_path.c_str(), "-ngl", "0"};
     jllama_server *server = nullptr;
@@ -13210,20 +13103,17 @@ void a_prediction_route_that_is_taken_fails_the_server_start() {
     const auto every_start_fails = [&](const std::string &expected) {
         SCOPED_TRACE(expected);
         jllama_server *server = nullptr;
-        EXPECT_EQ(attach(&server), JLLAMA_STATUS_ERROR) << "attached";
-        EXPECT_NE(std::string(jllama_last_error()).find(expected), std::string::npos) << jllama_last_error();
+        expect_refused(attach(&server), JLLAMA_STATUS_ERROR, expected, "attached");
         if (server != nullptr) {
             jllama_server_stop(server);
             server = nullptr;
         }
-        EXPECT_EQ(start(router_args, &server), JLLAMA_STATUS_ERROR) << "router";
-        EXPECT_NE(std::string(jllama_last_error()).find(expected), std::string::npos) << jllama_last_error();
+        expect_refused(start(router_args, &server), JLLAMA_STATUS_ERROR, expected, "router");
         if (server != nullptr) {
             jllama_server_stop(server);
             server = nullptr;
         }
-        EXPECT_EQ(start(instance_args, &server), JLLAMA_STATUS_ERROR) << "instance";
-        EXPECT_NE(std::string(jllama_last_error()).find(expected), std::string::npos) << jllama_last_error();
+        expect_refused(start(instance_args, &server), JLLAMA_STATUS_ERROR, expected, "instance");
         if (server != nullptr) {
             jllama_server_stop(server);
         }
@@ -14307,8 +14197,8 @@ TEST(CApiTts, TheOptionsAreCheckedBeforeTheModel) {
     jllama_tts_options options;
     jllama_tts_options_init(&options);
     options.struct_size = 4;
-    EXPECT_EQ(jllama_tts_synthesize_options(tts, "Hi", &options, &wav, &length), JLLAMA_STATUS_INVALID_ARGUMENT);
-    EXPECT_NE(std::string(jllama_last_error()).find("struct_size"), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_tts_synthesize_options(tts, "Hi", &options, &wav, &length), JLLAMA_STATUS_INVALID_ARGUMENT,
+                   "struct_size");
     EXPECT_EQ(wav, &sentinel);
     EXPECT_EQ(length, 7u);
     // a size between the sizes of the header's versions cuts a field: half of the transcript's pointer
@@ -14321,31 +14211,31 @@ TEST(CApiTts, TheOptionsAreCheckedBeforeTheModel) {
         EXPECT_EQ(wav, &sentinel);
     }
 
-    const auto expect_refused = [&](const jllama_tts_options &o, const char *name) {
+    const auto options_refused = [&](const jllama_tts_options &o, const char *name) {
         unsigned char *out = nullptr;
         size_t n = 0;
-        EXPECT_EQ(jllama_tts_synthesize_options(tts, "Hi", &o, &out, &n), JLLAMA_STATUS_INVALID_REQUEST) << name;
-        EXPECT_NE(std::string(jllama_last_error()).find(name), std::string::npos) << jllama_last_error();
+        expect_refused(jllama_tts_synthesize_options(tts, "Hi", &o, &out, &n), JLLAMA_STATUS_INVALID_REQUEST, name,
+                       name);
         EXPECT_EQ(out, nullptr);
     };
     jllama_tts_options_init(&options);
     options.speed = 0.0f;
-    expect_refused(options, "speed");
+    options_refused(options, "speed");
     jllama_tts_options_init(&options);
     options.loudness = 3.0f;
-    expect_refused(options, "loudness");
+    options_refused(options, "loudness");
     jllama_tts_options_init(&options);
     options.top_p = 2.0f;
-    expect_refused(options, "top_p");
+    options_refused(options, "top_p");
     jllama_tts_options_init(&options);
     options.repeat_penalty = -1.0f;
-    expect_refused(options, "repeat_penalty");
+    options_refused(options, "repeat_penalty");
     jllama_tts_options_init(&options);
     options.cfg_scale = -1.0f;
-    expect_refused(options, "cfg_scale");
+    options_refused(options, "cfg_scale");
     jllama_tts_options_init(&options);
     options.flow_steps = 2000;
-    expect_refused(options, "flow_steps");
+    options_refused(options, "flow_steps");
 }
 
 TEST(CApiTts, TextToSpeechRefusesMissingModelsAndNullHandles) {
@@ -14706,8 +14596,7 @@ TEST_F(CApiPocketTts, AVoiceChangesTheAudioAndTheFirstIsTheDefault) {
     ASSERT_EQ(speak(budget_tts(), "Hi.", &marius, "marius"), JLLAMA_STATUS_OK) << jllama_last_error();
     EXPECT_EQ(own, alba) << "without a voice the first predefined one speaks";
     EXPECT_NE(alba, marius);
-    EXPECT_EQ(speak(budget_tts(), "Hi.", nullptr, "nobody"), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("marius"), std::string::npos) << jllama_last_error();
+    expect_refused(speak(budget_tts(), "Hi.", nullptr, "nobody"), JLLAMA_STATUS_INVALID_REQUEST, "marius");
     EXPECT_EQ(speak(budget_tts(), "Hi.", nullptr), JLLAMA_STATUS_OK) << jllama_last_error();
 }
 
@@ -14931,7 +14820,7 @@ TEST(CApiQwen3TtsClone, ATranscriptContinuesTheReferenceSpeechWithTheTokenizersE
         jllama_test::write_tiny_qwen3tts_mmproj_gguf("jllama-qwen3tts-icl-plain-mmproj", true, false);
     const std::string clip = (jllama_test::test_temp_directory() / "jllama-qwen3tts-icl-ref.wav").string();
     const std::vector<uint8_t> clip_wav = sine_wav(24000, 220.0f, 24000, 0.4f);
-    std::ofstream(clip, std::ios::binary).write(reinterpret_cast<const char *>(clip_wav.data()), clip_wav.size());
+    write_bytes(clip, clip_wav);
     const auto synthesize = [&](const std::string &mmproj, const char *transcript) {
         jllama_tts_model *tts = nullptr;
         EXPECT_EQ(jllama_tts_load(backbone.c_str(), mmproj.c_str(), 0, 1, &tts), JLLAMA_STATUS_OK)
@@ -15010,8 +14899,7 @@ TEST(CApiQwen3TtsClone, AReferenceClipClonesTheVoice) {
     ASSERT_EQ(speak(low.c_str(), &with_transcript, "what the clip says"), JLLAMA_STATUS_OK) << jllama_last_error();
     EXPECT_EQ(with_transcript, cloned_low);
     // a file that is no audio is the request's fault, and the model answers the next one
-    EXPECT_EQ(speak(backbone.c_str(), nullptr), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("speaker reference"), std::string::npos) << jllama_last_error();
+    expect_refused(speak(backbone.c_str(), nullptr), JLLAMA_STATUS_INVALID_REQUEST, "speaker reference");
     EXPECT_EQ(speak(nullptr, nullptr), JLLAMA_STATUS_OK) << jllama_last_error();
     jllama_tts_free(tts);
     for (const std::string &p : {backbone, mmproj, low, high}) {
@@ -15103,8 +14991,7 @@ TEST_F(CApiLfm3Tts, TheTemplateNamesTheLanguageAndTheVoice) {
     EXPECT_EQ(own, female);
     EXPECT_NE(male, female);
     EXPECT_NE(german, own) << "another language in the system turn";
-    EXPECT_EQ(speak("hello world", nullptr, 10, 7, nullptr, "robot"), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("male"), std::string::npos) << jllama_last_error();
+    expect_refused(speak("hello world", nullptr, 10, 7, nullptr, "robot"), JLLAMA_STATUS_INVALID_REQUEST, "male");
     ASSERT_NO_FATAL_FAILURE(expect_clones(tts(), false));
 }
 
@@ -15148,8 +15035,8 @@ TEST(CApiLfm3TtsEnd, TheEndOfAudioAtTheFirstFrameLeavesNoAudio) {
     unsigned char *bytes = nullptr;
     size_t length = 0;
     // an end of audio is no frame: the first one leaves nothing to return, which the engine reports
-    EXPECT_EQ(jllama_tts_synthesize_options(tts, "hello world", &options, &bytes, &length), JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("no audio"), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_tts_synthesize_options(tts, "hello world", &options, &bytes, &length), JLLAMA_STATUS_ERROR,
+                   "no audio");
     EXPECT_EQ(bytes, nullptr);
     jllama_tts_free(tts);
     std::remove(backbone.c_str());
@@ -15210,10 +15097,7 @@ class CApiLfm3Audio : public ::testing::Test {
                               // letter, and the probabilities stay the model's own softmax (post_sampling_probs is off)
                               {"grammar", "root ::= [a-z]"},
                               {"cache_prompt", false}};
-        Owned response;
-        EXPECT_EQ(jllama_completions(model(), request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        return response.s != nullptr ? json::parse(response.str()) : json::object();
+        return completion_of(model(), request.dump());
     }
     static int embeddings_of(size_t samples) {
         const size_t win = 400, hop = 160;
@@ -15344,9 +15228,8 @@ TEST_F(CApiLfm3Audio, ATranscriptionIsTheChatAnswerToTheAsrPresetOfTheTemplate) 
     // what upstream's route refuses is the caller's fault
     const auto refused = [&](const unsigned char *audio, size_t length, const char *body, const char *reason) {
         Owned out;
-        EXPECT_EQ(jllama_transcriptions(model(), audio, length, body, &out.s), JLLAMA_STATUS_INVALID_REQUEST)
-            << (body == nullptr ? "(no body)" : body);
-        EXPECT_NE(std::string(jllama_last_error()).find(reason), std::string::npos) << jllama_last_error();
+        expect_refused(jllama_transcriptions(model(), audio, length, body, &out.s), JLLAMA_STATUS_INVALID_REQUEST,
+                       reason, (body == nullptr ? "(no body)" : body));
         EXPECT_EQ(out.s, nullptr);
     };
     refused(wav.data(), wav.size(), R"({"response_format":"srt"})", "json");
@@ -15430,10 +15313,8 @@ TEST_F(CApiLfm3Audio, AStreamedTranscriptionSendsTheTextAsDeltasAndEndsWithTheDo
     // the refusals are the blocking call's, and a refused request starts no task
     const auto refused = [&](const unsigned char *audio, size_t length, const char *request, const char *reason) {
         int task = 7;
-        EXPECT_EQ(jllama_transcriptions_stream_request(model(), audio, length, request, &task),
-                  JLLAMA_STATUS_INVALID_REQUEST)
-            << (request == nullptr ? "(no body)" : request);
-        EXPECT_NE(std::string(jllama_last_error()).find(reason), std::string::npos) << jllama_last_error();
+        expect_refused(jllama_transcriptions_stream_request(model(), audio, length, request, &task),
+                       JLLAMA_STATUS_INVALID_REQUEST, reason, (request == nullptr ? "(no body)" : request));
         EXPECT_EQ(task, -1);
     };
     refused(wav.data(), wav.size(), R"({"response_format":"srt"})", "json");
@@ -15454,16 +15335,13 @@ TEST_F(CApi, ATranscriptionNeedsAModelThatHears) {
     // TODO AB8: a model without an audio projector cannot transcribe, as upstream's route answers (501 there)
     const std::vector<uint8_t> wav = jllama_tts::pcm_to_wav16_bytes(std::vector<float>(1600, 0.25f), 16000);
     Owned out;
-    EXPECT_EQ(jllama_transcriptions(model_, wav.data(), wav.size(), nullptr, &out.s), JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("does not support audio input"), std::string::npos)
-        << jllama_last_error();
+    expect_refused(jllama_transcriptions(model_, wav.data(), wav.size(), nullptr, &out.s), JLLAMA_STATUS_ERROR,
+                   "does not support audio input");
     EXPECT_EQ(out.s, nullptr);
     // the same for a streamed transcription, which starts no task
     int task = 7;
-    EXPECT_EQ(jllama_transcriptions_stream_request(model_, wav.data(), wav.size(), nullptr, &task),
-              JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("does not support audio input"), std::string::npos)
-        << jllama_last_error();
+    expect_refused(jllama_transcriptions_stream_request(model_, wav.data(), wav.size(), nullptr, &task),
+                   JLLAMA_STATUS_ERROR, "does not support audio input");
     EXPECT_EQ(task, -1);
 }
 
@@ -15578,12 +15456,10 @@ AsrAnswer qwen3_asr_chat(jllama_model *model, json messages, const std::string &
         body["reasoning_format"] = "auto";
     }
     body["messages"] = messages;
-    Owned answer;
-    EXPECT_EQ(jllama_chat_completions(model, body.dump().c_str(), &answer.s), JLLAMA_STATUS_OK) << jllama_last_error();
-    if (answer.s == nullptr) {
+    const json j = chat_completion_of(model, body.dump());
+    if (j.empty()) {
         return {};
     }
-    const json j = json::parse(answer.str());
     const json &message = j.at("choices").at(0).at("message");
     AsrAnswer result;
     result.text = without_leading_space(message.value("content", std::string()));
@@ -15791,14 +15667,11 @@ class CApiCohereAsr : public ::testing::Test {
         const json body = {{"messages", messages},        {"temperature", 0}, {"max_tokens", 4},
                            {"cache_prompt", false},       {"logprobs", true}, {"top_logprobs", 3},
                            {"grammar", "root ::= [a-z]+"}};
-        Owned out;
         answer a;
-        EXPECT_EQ(jllama_chat_completions(model_, body.dump().c_str(), &out.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        if (out.s == nullptr) {
+        const json j = chat_completion_of(model_, body.dump());
+        if (j.empty()) {
             return a;
         }
-        const json j = json::parse(out.str());
         a.text = j.at("choices").at(0).at("message").at("content").get<std::string>();
         a.prompt_tokens = j.at("usage").at("prompt_tokens").get<int>();
         a.first_step = j.at("choices").at(0).at("logprobs").at("content").at(0).at("top_logprobs");
@@ -15855,12 +15728,8 @@ TEST_F(CApiCohereAsr, TheTranscriptionRouteAsksForTheLanguageInTheSystemTurn) {
             {"temperature", 0},
             {"max_tokens", 4},
             {"cache_prompt", false}};
-        Owned out;
-        EXPECT_EQ(jllama_chat_completions(model_, body.dump().c_str(), &out.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        return out.s == nullptr
-                   ? std::string()
-                   : json::parse(out.str()).at("choices").at(0).at("message").at("content").get<std::string>();
+        const json out = chat_completion_of(model_, body.dump());
+        return out.empty() ? std::string() : out.at("choices").at(0).at("message").at("content").get<std::string>();
     };
     std::string de;
     std::string unknown;
@@ -16587,8 +16456,7 @@ TEST(CApiTinyVoca, AVoiceChangesTheAudioAndAnUnknownOneIsRefused) {
     ASSERT_EQ(pair.speak(TINY_VOCA_HELLO, &f2, 1.0f, "F2"), JLLAMA_STATUS_OK) << jllama_last_error();
     EXPECT_EQ(none, m2) << "no voice is the default voice";
     EXPECT_NE(f2, m2);
-    EXPECT_EQ(pair.speak(TINY_VOCA_HELLO, &m2, 1.0f, "robot"), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("F2"), std::string::npos) << jllama_last_error();
+    expect_refused(pair.speak(TINY_VOCA_HELLO, &m2, 1.0f, "robot"), JLLAMA_STATUS_INVALID_REQUEST, "F2");
 }
 
 TEST(CApiTinyVoca, TheTemplateAsksTheProjectorsLetterToSoundModel) {
@@ -16712,9 +16580,7 @@ TEST_F(CApiZonos3, AModelLoadedWithItsSpeechProjectorRefusesCompletionsAsUpstrea
     ASSERT_EQ(capabilities.at("chat").dump(), "false") << meta.str();
     ASSERT_EQ(capabilities.at("audio_gen").dump(), "true") << meta.str();
     const auto refused = [](jllama_status status, const char *what) {
-        EXPECT_EQ(status, JLLAMA_STATUS_ERROR) << what;
-        EXPECT_NE(std::string(jllama_last_error()).find("does not support chat/completions"), std::string::npos)
-            << what << ": " << jllama_last_error();
+        expect_refused(status, JLLAMA_STATUS_ERROR, "does not support chat/completions", what);
     };
     {
         Owned out;
@@ -16762,8 +16628,8 @@ TEST_F(CApiZonos3, ItsVoiceIsListedAndItClonesNone) {
     jllama_bytes_free(wav);
     wav = nullptr;
     options.voice = "nobody";
-    EXPECT_EQ(jllama_tts_synthesize_options(tts(), "Hello.", &options, &wav, &length), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("test"), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_tts_synthesize_options(tts(), "Hello.", &options, &wav, &length),
+                   JLLAMA_STATUS_INVALID_REQUEST, "test");
     EXPECT_EQ(wav, nullptr);
 }
 
@@ -16821,10 +16687,8 @@ TEST_F(CApiZonos3, AnOlderHeadersOptionsAndATranscriptTheModelDoesNotUseLeaveThe
 }
 
 TEST_F(CApiZonos3, ADeliveryNoModelCanTakeIsRefusedAndTheModelAnswersTheNext) {
-    EXPECT_EQ(speak(0.0f, 0.0f, nullptr), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("speed"), std::string::npos) << jllama_last_error();
-    EXPECT_EQ(speak(1.0f, 3.0f, nullptr), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("loudness"), std::string::npos) << jllama_last_error();
+    expect_refused(speak(0.0f, 0.0f, nullptr), JLLAMA_STATUS_INVALID_REQUEST, "speed");
+    expect_refused(speak(1.0f, 3.0f, nullptr), JLLAMA_STATUS_INVALID_REQUEST, "loudness");
     EXPECT_EQ(speak(1.0f, 0.0f, nullptr), JLLAMA_STATUS_OK) << jllama_last_error();
 }
 
@@ -16853,12 +16717,8 @@ TEST_F(CApiZonos3, GuidanceAndSolverStepsAreRefusedByAModelWithoutThem) {
         options.flow_steps = flow_steps;
         return tts_synthesize(tts(), "Hello.", options, nullptr);
     };
-    EXPECT_EQ(speak_with(1.5f, 0), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("cfg_scale or flow_steps"), std::string::npos)
-        << jllama_last_error();
-    EXPECT_EQ(speak_with(0.0f, 8), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("cfg_scale or flow_steps"), std::string::npos)
-        << jllama_last_error();
+    expect_refused(speak_with(1.5f, 0), JLLAMA_STATUS_INVALID_REQUEST, "cfg_scale or flow_steps");
+    expect_refused(speak_with(0.0f, 8), JLLAMA_STATUS_INVALID_REQUEST, "cfg_scale or flow_steps");
     EXPECT_EQ(speak_with(0.0f, 0), JLLAMA_STATUS_OK) << jllama_last_error();
 }
 
@@ -17194,8 +17054,7 @@ TEST_F(CApiYuE2, ItClonesNoVoiceAndHasNoPredefinedOnes) {
     EXPECT_EQ(names.size(), 0u) << "its voice is the template's mode";
     song cloned;
     cloned.speaker_reference = "/nonexistent/yue2-reference.wav";
-    EXPECT_EQ(sing(LYRICS, cloned, nullptr), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("no voice cloning"), std::string::npos) << jllama_last_error();
+    expect_refused(sing(LYRICS, cloned, nullptr), JLLAMA_STATUS_INVALID_REQUEST, "no voice cloning");
 }
 
 TEST_F(CApiYuE2, ARawPromptMustBeThePromptOfItsTemplate) {
@@ -17316,8 +17175,7 @@ TEST_P(CApiFishCodec, AnEndOfSpeechAtTheFirstFrameIsNoAudio) {
     FishPair pair(GetParam(), 10.0f);
     ASSERT_NE(pair.tts, nullptr);
     std::vector<unsigned char> wav;
-    EXPECT_EQ(pair.speak("Hello there.", 8, &wav), JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("no audio"), std::string::npos) << jllama_last_error();
+    expect_refused(pair.speak("Hello there.", 8, &wav), JLLAMA_STATUS_ERROR, "no audio");
 }
 
 TEST_P(CApiFishCodec, TheCodecEncoderClonesAVoiceFromAClipAndItsTranscript) {
@@ -17447,11 +17305,10 @@ TEST_F(CApiVoxCpm2, ItHasNoPredefinedVoicesAndWithoutItsEncoderClonesNone) {
     EXPECT_EQ(names.size(), 0u) << "a voice is designed in the text or cloned, the mmproj ships none";
     ASSERT_NO_FATAL_FAILURE(expect_clones(eos_tts(), false, "the mmproj has no AudioVAE encoder"));
     // the reference is refused by name before the model is touched, and the model answers the next request
-    EXPECT_EQ(speak(eos_tts(), "Hi", nullptr,
-                    [](jllama_tts_options &o) { o.speaker_reference_path = "/nonexistent/voxcpm2-reference.wav"; }),
-              JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("does not accept a speaker reference"), std::string::npos)
-        << jllama_last_error();
+    expect_refused(
+        speak(eos_tts(), "Hi", nullptr,
+              [](jllama_tts_options &o) { o.speaker_reference_path = "/nonexistent/voxcpm2-reference.wav"; }),
+        JLLAMA_STATUS_INVALID_REQUEST, "does not accept a speaker reference");
     EXPECT_NE(std::string(jllama_last_error()).find("voxcpm2-reference.wav"), std::string::npos) << jllama_last_error();
     EXPECT_EQ(speak(eos_tts(), "Hi", nullptr), JLLAMA_STATUS_OK) << jllama_last_error();
 }
@@ -17628,17 +17485,12 @@ TEST_F(CApiVoxCpm2, SolverStepsAndAGuidanceOutsideTheirRangeAreRefused) {
     // VoxCPM2's own range, 2 to 32 (its flow graph unrolls the steps, the first is skipped by CFG-Zero*):
     // set_input answers 2, which the engine reports as the request's fault: the message names the model's
     // own range as the other cause ("or not these values"), llama.cpp's log line the range itself
-    EXPECT_EQ(status_of(0.0f, 1), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("flow_steps"), std::string::npos) << jllama_last_error();
-    EXPECT_EQ(status_of(0.0f, 33), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("flow_steps"), std::string::npos) << jllama_last_error();
+    expect_refused(status_of(0.0f, 1), JLLAMA_STATUS_INVALID_REQUEST, "flow_steps");
+    expect_refused(status_of(0.0f, 33), JLLAMA_STATUS_INVALID_REQUEST, "flow_steps");
     // the engine's own range, before the model is touched
-    EXPECT_EQ(status_of(0.0f, -1), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("flow_steps must be between"), std::string::npos)
-        << jllama_last_error();
+    expect_refused(status_of(0.0f, -1), JLLAMA_STATUS_INVALID_REQUEST, "flow_steps must be between");
     EXPECT_EQ(status_of(0.0f, 1025), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_EQ(status_of(-1.0f, 0), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("cfg_scale must be"), std::string::npos) << jllama_last_error();
+    expect_refused(status_of(-1.0f, 0), JLLAMA_STATUS_INVALID_REQUEST, "cfg_scale must be");
     EXPECT_EQ(status_of(std::nanf(""), 0), JLLAMA_STATUS_INVALID_REQUEST);
     EXPECT_EQ(status_of(0.0f, 0), JLLAMA_STATUS_OK) << jllama_last_error();
 }
@@ -17665,10 +17517,8 @@ TEST_F(CApiVoxCpm2, TheOptionsItDoesNotReadLeaveTheAudioAsIs) {
             << option.first << ": " << jllama_last_error();
         EXPECT_EQ(wav, own) << option.first;
     }
-    EXPECT_EQ(speak(eos_tts(), "Hi", nullptr, [](jllama_tts_options &o) { o.speed = 2.0f; }),
-              JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("does not support speed"), std::string::npos)
-        << jllama_last_error();
+    expect_refused(speak(eos_tts(), "Hi", nullptr, [](jllama_tts_options &o) { o.speed = 2.0f; }),
+                   JLLAMA_STATUS_INVALID_REQUEST, "does not support speed");
     EXPECT_EQ(speak(eos_tts(), "Hi", nullptr, [](jllama_tts_options &o) { o.loudness = -20.0f; }),
               JLLAMA_STATUS_INVALID_REQUEST);
     EXPECT_EQ(speak(eos_tts(), "Hi", nullptr), JLLAMA_STATUS_OK) << jllama_last_error();
@@ -17917,9 +17767,37 @@ TEST_F(CApiTtsDict, TheDictionaryArraysAreKeptAndNoOtherArray) {
     llama_model_free(model);
 }
 
+namespace {
+
+// A corpus of words over the printable ASCII the model knows.
+std::string training_corpus(int sentences) {
+    std::string corpus;
+    for (int i = 0; i < sentences; ++i) {
+        corpus += "the quick brown fox jumps over the lazy dog. ";
+    }
+    return corpus;
+}
+
+// A fine-tuning configuration of one epoch over `text` in a context of 64 tokens, on the CPU and without a
+// validation split. A key of `changes` replaces the configuration's value; a null value removes the key.
+json finetune_config(const std::string &model, const std::string &out, const std::string &text = training_corpus(24),
+                     json changes = json::object()) {
+    json config = {{"model_path", model},   {"training_text", text}, {"output_path", out}, {"epochs", 1},
+                   {"learning_rate", 1e-4}, {"n_ctx", 64},           {"n_gpu_layers", 0},  {"val_split", 0.0}};
+    for (auto it = changes.begin(); it != changes.end(); ++it) {
+        if (it.value().is_null()) {
+            config.erase(it.key());
+        } else {
+            config[it.key()] = it.value();
+        }
+    }
+    return config;
+}
+
+} // namespace
+
 TEST_F(CApi, FinetuneTrainsTheRandomModelAndRefusesABadConfig) {
-    EXPECT_EQ(jllama_finetune("{not json"), JLLAMA_STATUS_INVALID_ARGUMENT);
-    EXPECT_NE(std::string(jllama_last_error()).find("invalid training config"), std::string::npos);
+    expect_refused(jllama_finetune("{not json"), JLLAMA_STATUS_INVALID_ARGUMENT, "invalid training config");
     EXPECT_EQ(jllama_finetune(nullptr), JLLAMA_STATUS_INVALID_ARGUMENT);
     // The output is a writable path, so that the refusal is the model's on every platform ("/dev/null" is a
     // directory that does not exist on Windows, which refused the output instead).
@@ -17928,18 +17806,11 @@ TEST_F(CApi, FinetuneTrainsTheRandomModelAndRefusesABadConfig) {
     std::filesystem::remove(out, ec);
     const json missing_model = {
         {"model_path", path_ + ".nonexistent.gguf"}, {"training_text", "abc"}, {"output_path", out}};
-    EXPECT_EQ(jllama_finetune(missing_model.dump().c_str()), JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("failed to load model for training: "), std::string::npos)
-        << jllama_last_error();
+    expect_refused(jllama_finetune(missing_model.dump().c_str()), JLLAMA_STATUS_ERROR,
+                   "failed to load model for training: ");
     EXPECT_FALSE(std::filesystem::exists(out));
 
-    std::string corpus;
-    for (int i = 0; i < 16; ++i) {
-        corpus += "the quick brown fox jumps over the lazy dog. ";
-    }
-    const json config = {{"model_path", path_}, {"training_text", corpus}, {"output_path", out},
-                         {"epochs", 1},         {"learning_rate", 1e-4},   {"n_ctx", 64},
-                         {"n_gpu_layers", 0},   {"val_split", 0.0}};
+    const json config = finetune_config(path_, out, training_corpus(16));
     ASSERT_EQ(jllama_finetune(config.dump().c_str()), JLLAMA_STATUS_OK) << jllama_last_error();
     EXPECT_GT(std::filesystem::file_size(out, ec), 0u);
     std::filesystem::remove(out, ec);
@@ -17954,16 +17825,9 @@ TEST_F(CApi, FinetuneRefusesToWriteOverTheModelItTrainsAndOverItsCorpus) {
     std::filesystem::copy_file(path_, model, std::filesystem::copy_options::overwrite_existing, ec);
     ASSERT_FALSE(ec) << ec.message();
     const std::string before = file_contents(model);
-    std::string corpus;
-    for (int i = 0; i < 16; ++i) {
-        corpus += "the quick brown fox jumps over the lazy dog. ";
-    }
-    const json config = {{"model_path", model}, {"training_text", corpus}, {"output_path", model},
-                         {"epochs", 1},         {"learning_rate", 1e-4},   {"n_ctx", 64},
-                         {"n_gpu_layers", 0},   {"val_split", 0.0}};
-    EXPECT_EQ(jllama_finetune(config.dump().c_str()), JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("is the model being trained"), std::string::npos)
-        << jllama_last_error();
+    const std::string corpus = training_corpus(16);
+    const json config = finetune_config(model, model, corpus);
+    expect_refused(jllama_finetune(config.dump().c_str()), JLLAMA_STATUS_ERROR, "is the model being trained");
     EXPECT_EQ(file_contents(model), before) << "the base model was changed";
     const std::string text = path_ + ".train-same.txt";
     write_bytes(text, corpus);
@@ -17971,8 +17835,7 @@ TEST_F(CApi, FinetuneRefusesToWriteOverTheModelItTrainsAndOverItsCorpus) {
     from_file.erase("training_text");
     from_file["training_file"] = text;
     from_file["output_path"] = text;
-    EXPECT_EQ(jllama_finetune(from_file.dump().c_str()), JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("is the training file"), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_finetune(from_file.dump().c_str()), JLLAMA_STATUS_ERROR, "is the training file");
     EXPECT_EQ(file_contents(text), corpus) << "the corpus was changed";
     std::filesystem::remove(model, ec);
     std::filesystem::remove(text, ec);
@@ -18065,14 +17928,7 @@ TEST_F(CApi, ATrainedModelTheFileSystemCutsShortFailsTheRunAndKeepsTheOldFile) {
     }
     const std::string out = path_ + ".fsize-trained.gguf";
     write_bytes(out, "an older file of that name");
-    std::string corpus;
-    for (int i = 0; i < 16; ++i) {
-        corpus += "the quick brown fox jumps over the lazy dog. ";
-    }
-    const json config = {{"model_path", path_}, {"training_text", corpus}, {"output_path", out},
-                         {"epochs", 1},         {"learning_rate", 1e-4},   {"n_ctx", 64},
-                         {"n_gpu_layers", 0},   {"val_split", 0.0}};
-    const std::string config_text = config.dump();
+    const std::string config_text = finetune_config(path_, out, training_corpus(16)).dump();
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
     expect_cut_short_run_keeps_old_file(
         limit, "finetune", out, "an older file of that name", false,
@@ -18189,15 +18045,6 @@ std::map<std::string, std::vector<uint8_t>> gguf_tensor_bytes(const std::string 
     return tensors;
 }
 
-// A corpus of words over the printable ASCII the model knows.
-std::string training_corpus(int sentences) {
-    std::string corpus;
-    for (int i = 0; i < sentences; ++i) {
-        corpus += "the quick brown fox jumps over the lazy dog. ";
-    }
-    return corpus;
-}
-
 } // namespace
 
 TEST_F(CApi, FinetuneChangesTheWeightsWithEitherOptimizerAndWithAValidationSplit) {
@@ -18216,15 +18063,9 @@ TEST_F(CApi, FinetuneChangesTheWeightsWithEitherOptimizerAndWithAValidationSplit
          {run{"AdamW", 0, 1e-4, 0.0}, run{"SGD", 1, 1e-3, 0.0}, run{"AdamW, validation", 0, 1e-4, 0.25}}) {
         SCOPED_TRACE(r.what);
         const std::string out = path_ + ".trained.gguf";
-        const json config = {{"model_path", path_},
-                             {"training_text", training_corpus(24)},
-                             {"output_path", out},
-                             {"epochs", 1},
-                             {"learning_rate", r.learning_rate},
-                             {"optimizer", r.optimizer},
-                             {"n_ctx", 64},
-                             {"n_gpu_layers", 0},
-                             {"val_split", r.val_split}};
+        const json config = finetune_config(
+            path_, out, training_corpus(24),
+            {{"learning_rate", r.learning_rate}, {"optimizer", r.optimizer}, {"val_split", r.val_split}});
         ASSERT_EQ(jllama_finetune(config.dump().c_str()), JLLAMA_STATUS_OK) << jllama_last_error();
         const auto output = gguf_tensor_bytes(out);
         ASSERT_EQ(output.size(), input.size());
@@ -18336,10 +18177,7 @@ TEST_F(CApi, FinetuneKeepsTheModelsContextLength) {
     for (const int n_ctx : {64, 0}) {
         SCOPED_TRACE(n_ctx);
         const std::string out = path_ + ".context-length.gguf";
-        const json config = {{"model_path", path_},   {"training_text", training_corpus(24)},
-                             {"output_path", out},    {"epochs", 1},
-                             {"learning_rate", 1e-4}, {"n_ctx", n_ctx},
-                             {"n_gpu_layers", 0},     {"val_split", 0.0}};
+        const json config = finetune_config(path_, out, training_corpus(24), {{"n_ctx", n_ctx}});
         ASSERT_EQ(jllama_finetune(config.dump().c_str()), JLLAMA_STATUS_OK) << jllama_last_error();
         EXPECT_EQ(context_length(out), input);
         std::error_code ec;
@@ -18352,10 +18190,7 @@ TEST_F(CApi, FinetuneWritesNoPoolingTypeForAModelWithoutOneAndTheOutputLoads) {
     // of a model without one wrote 0xFFFFFFFF, which the loader of b13528 refuses (llama/patches/0112 reads it
     // again). The output of a run over the generator's model, which declares none, carries no key and loads.
     const std::string out = path_ + ".pooling.gguf";
-    const json config = {{"model_path", path_},   {"training_text", training_corpus(24)},
-                         {"output_path", out},    {"epochs", 1},
-                         {"learning_rate", 1e-4}, {"n_ctx", 64},
-                         {"n_gpu_layers", 0},     {"val_split", 0.0}};
+    const json config = finetune_config(path_, out);
     ASSERT_EQ(jllama_finetune(config.dump().c_str()), JLLAMA_STATUS_OK) << jllama_last_error();
     gguf_init_params params = {/*no_alloc =*/true, /*ctx =*/nullptr};
     gguf_context *ctx = gguf_init_from_file(out.c_str(), params);
@@ -18376,17 +18211,11 @@ TEST_F(CApi, FinetuneRefusesABatchThatDoesNotDivideTheContextAndTheProcessGoesOn
     std::error_code ec;
     std::filesystem::remove(out, ec);
     const auto finetune = [&out](int n_ctx, int n_batch, int n_ubatch) {
-        const json config = {{"model_path", path_},   {"training_text", training_corpus(24)},
-                             {"output_path", out},    {"epochs", 1},
-                             {"learning_rate", 1e-4}, {"n_ctx", n_ctx},
-                             {"n_batch", n_batch},    {"n_ubatch", n_ubatch},
-                             {"n_gpu_layers", 0},     {"val_split", 0.0}};
+        const json config = finetune_config(path_, out, training_corpus(24),
+                                            {{"n_ctx", n_ctx}, {"n_batch", n_batch}, {"n_ubatch", n_ubatch}});
         return jllama_finetune(config.dump().c_str());
     };
-    EXPECT_EQ(finetune(256, 100, 0), JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("n_batch 100 must divide the training context of 256"),
-              std::string::npos)
-        << jllama_last_error();
+    expect_refused(finetune(256, 100, 0), JLLAMA_STATUS_ERROR, "n_batch 100 must divide the training context of 256");
     EXPECT_FALSE(std::filesystem::exists(out));
     EXPECT_EQ(finetune(64, 0, 48), JLLAMA_STATUS_ERROR); // the context and the batch are 256
     EXPECT_NE(std::string(jllama_last_error()).find("n_ubatch 48 must divide n_batch 256"), std::string::npos)
@@ -18407,22 +18236,9 @@ TEST_F(CApi, FinetuneRefusesAConfigurationItCannotRunAndTheProcessGoesOn) {
     std::error_code ec;
     std::filesystem::remove(out, ec);
     const std::filesystem::path corpus_file = std::filesystem::path(path_ + ".corpus.txt");
-    {
-        std::ofstream f(corpus_file, std::ios::binary);
-        f << training_corpus(24);
-    }
+    write_bytes(corpus_file, training_corpus(24));
     const auto finetune = [&out](json changes) {
-        json config = {{"model_path", path_},   {"training_text", training_corpus(24)},
-                       {"output_path", out},    {"epochs", 1},
-                       {"learning_rate", 1e-4}, {"n_ctx", 64},
-                       {"n_gpu_layers", 0},     {"val_split", 0.0}};
-        for (auto it = changes.begin(); it != changes.end(); ++it) {
-            if (it.value().is_null()) {
-                config.erase(it.key());
-            } else {
-                config[it.key()] = it.value();
-            }
-        }
+        const json config = finetune_config(path_, out, training_corpus(24), std::move(changes));
         const jllama_status status = jllama_finetune(config.dump().c_str());
         return std::make_pair(status, std::string(status == JLLAMA_STATUS_OK ? "" : jllama_last_error()));
     };
@@ -18505,15 +18321,12 @@ TEST_F(CApi, FinetuneRefusesACorpusShorterThanOneTrainingWindowAndASplitWithoutT
     std::error_code ec;
     std::filesystem::remove(out, ec);
     const auto finetune = [&out](const std::string &text, double val_split) {
-        const json config = {{"model_path", path_}, {"training_text", text}, {"output_path", out},
-                             {"epochs", 1},         {"learning_rate", 1e-4}, {"n_ctx", 64},
-                             {"n_gpu_layers", 0},   {"val_split", val_split}};
+        const json config = finetune_config(path_, out, text, {{"val_split", val_split}});
         return jllama_finetune(config.dump().c_str());
     };
     for (const std::string &text : {std::string("abc"), std::string(300, 'a')}) {
         SCOPED_TRACE(text.size());
-        EXPECT_EQ(finetune(text, 0.0), JLLAMA_STATUS_ERROR);
-        EXPECT_NE(std::string(jllama_last_error()).find("too few tokens"), std::string::npos) << jllama_last_error();
+        expect_refused(finetune(text, 0.0), JLLAMA_STATUS_ERROR, "too few tokens");
         EXPECT_FALSE(std::filesystem::exists(out));
     }
     // the shortest corpus that trains is the one the refusal names: one window and one stride
@@ -18528,16 +18341,13 @@ TEST_F(CApi, FinetuneRefusesACorpusShorterThanOneTrainingWindowAndASplitWithoutT
     const std::string exact(minimum - specials, 'a');
     ASSERT_EQ(tokens_of(exact), minimum);
     const std::string one_short(minimum - specials - 1, 'a');
-    EXPECT_EQ(finetune(one_short, 0.0), JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("too few tokens"), std::string::npos) << jllama_last_error();
+    expect_refused(finetune(one_short, 0.0), JLLAMA_STATUS_ERROR, "too few tokens");
     // one window: a split holds it out and leaves nothing to train on
-    EXPECT_EQ(finetune(exact, 0.5), JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("val_split"), std::string::npos) << jllama_last_error();
+    expect_refused(finetune(exact, 0.5), JLLAMA_STATUS_ERROR, "val_split");
     EXPECT_FALSE(std::filesystem::exists(out));
     for (const double val_split : {-0.5, 1.0, 1.5}) {
         SCOPED_TRACE(val_split);
-        EXPECT_EQ(finetune(training_corpus(24), val_split), JLLAMA_STATUS_INVALID_ARGUMENT);
-        EXPECT_NE(std::string(jllama_last_error()).find("val_split"), std::string::npos) << jllama_last_error();
+        expect_refused(finetune(training_corpus(24), val_split), JLLAMA_STATUS_INVALID_ARGUMENT, "val_split");
         EXPECT_FALSE(std::filesystem::exists(out));
     }
     // and the window itself trains
@@ -18556,8 +18366,8 @@ TEST_F(CApi, FinetuneRefusesACorpusShorterThanOneTrainingWindowAndASplitWithoutT
             << split_message;
         const size_t split_minimum = std::stoul(split_need[1].str());
         EXPECT_GT(split_minimum, minimum);
-        EXPECT_EQ(finetune(std::string(split_minimum - specials - 1, 'a'), val_split), JLLAMA_STATUS_ERROR);
-        EXPECT_NE(std::string(jllama_last_error()).find("too few tokens"), std::string::npos) << jllama_last_error();
+        expect_refused(finetune(std::string(split_minimum - specials - 1, 'a'), val_split), JLLAMA_STATUS_ERROR,
+                       "too few tokens");
         EXPECT_FALSE(std::filesystem::exists(out));
         EXPECT_EQ(finetune(std::string(split_minimum - specials, 'a'), val_split), JLLAMA_STATUS_OK)
             << jllama_last_error();
@@ -18574,10 +18384,8 @@ TEST_F(CApi, FinetuneReadsEveryConfigValueAsItsTypeAndNamesTheKeyOfOneThatIsNot)
     std::error_code ec;
     std::filesystem::remove(out, ec);
     const auto finetune = [&out](json changes) {
-        json config = {{"model_path", path_},   {"training_text", training_corpus(24)},
-                       {"output_path", out},    {"epochs", 1},
-                       {"learning_rate", 1e-4}, {"n_ctx", 64},
-                       {"n_gpu_layers", 0},     {"val_split", 0.0}};
+        // a null value of `changes` is sent as null here, which the trainer reads as unset
+        json config = finetune_config(path_, out);
         for (auto it = changes.begin(); it != changes.end(); ++it) {
             config[it.key()] = it.value();
         }
@@ -18703,9 +18511,7 @@ TEST_F(CApiEnumSweep, EveryQuantizationTypeOfTheJavaEnumGivesAModelThatLoadsAndA
                                                                     with_imatrix ? imatrix_.c_str() : nullptr);
             std::error_code ec;
             if (!with_imatrix && needs_imatrix(ftype)) {
-                EXPECT_EQ(quantized, JLLAMA_STATUS_ERROR);
-                EXPECT_NE(std::string(jllama_last_error()).find("importance matrix"), std::string::npos)
-                    << jllama_last_error();
+                expect_refused(quantized, JLLAMA_STATUS_ERROR, "importance matrix");
                 ++refused_without;
                 std::filesystem::remove(out, ec);
                 continue;
@@ -18796,9 +18602,8 @@ TEST_F(CApiEnumSweep, AnOutputThatIsTheImportanceMatrixIsRefusedAndTheMatrixKept
     std::filesystem::copy_file(imatrix_, own, std::filesystem::copy_options::overwrite_existing, ec);
     ASSERT_FALSE(ec) << ec.message();
     const std::string before = file_contents(own);
-    EXPECT_EQ(jllama_quantize_imatrix(path_.c_str(), own.c_str(), 15, 1, false, own.c_str()), JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("is its importance matrix"), std::string::npos)
-        << jllama_last_error();
+    expect_refused(jllama_quantize_imatrix(path_.c_str(), own.c_str(), 15, 1, false, own.c_str()), JLLAMA_STATUS_ERROR,
+                   "is its importance matrix");
     EXPECT_EQ(file_contents(own), before) << "the matrix was changed";
     EXPECT_EQ(leftovers_of(own), std::vector<std::string>());
     std::filesystem::remove(own, ec);
@@ -18946,8 +18751,8 @@ TEST_F(CApiEnumSweep, AnImportanceMatrixThatCannotBeUsedIsRefusedByName) {
     const std::string out = path_ + ".bad-imatrix.gguf";
     // a missing file, and a GGUF that is no importance matrix (the model itself)
     for (const std::string &bad : {std::string("/nonexistent/imatrix.gguf"), path_}) {
-        EXPECT_EQ(jllama_quantize_imatrix(path_.c_str(), out.c_str(), 15, 1, false, bad.c_str()), JLLAMA_STATUS_ERROR);
-        EXPECT_NE(std::string(jllama_last_error()).find("importance matrix"), std::string::npos) << jllama_last_error();
+        expect_refused(jllama_quantize_imatrix(path_.c_str(), out.c_str(), 15, 1, false, bad.c_str()),
+                       JLLAMA_STATUS_ERROR, "importance matrix");
         std::error_code ec;
         EXPECT_FALSE(std::filesystem::exists(out, ec));
         std::filesystem::remove(out, ec);
@@ -19074,18 +18879,16 @@ TEST_F(CApiEnumSweep, ATargetThatCannotBeQuantizedToIsRefusedWithItsReason) {
           refused{nullptr, 4.0, -1, "needs an importance matrix"},
           refused{"", -1.0, 1000, "needs an importance matrix"}}) {
         SCOPED_TRACE(r.reason);
-        EXPECT_EQ(jllama_quantize_target(path_.c_str(), out.c_str(), 1, false, r.imatrix, r.bpw, r.size),
-                  JLLAMA_STATUS_INVALID_ARGUMENT);
-        EXPECT_NE(std::string(jllama_last_error()).find(r.reason), std::string::npos) << jllama_last_error();
+        expect_refused(jllama_quantize_target(path_.c_str(), out.c_str(), 1, false, r.imatrix, r.bpw, r.size),
+                       JLLAMA_STATUS_INVALID_ARGUMENT, r.reason);
         std::error_code ec;
         EXPECT_FALSE(std::filesystem::exists(out, ec));
     }
     EXPECT_EQ(jllama_quantize_target(nullptr, out.c_str(), 1, false, imatrix_.c_str(), 4.0, -1),
               JLLAMA_STATUS_INVALID_ARGUMENT);
     // a matrix that cannot be read is the quantizer's error, as for a file type
-    EXPECT_EQ(jllama_quantize_target(path_.c_str(), out.c_str(), 1, false, "/nonexistent/imatrix.gguf", 4.0, -1),
-              JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("importance matrix"), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_quantize_target(path_.c_str(), out.c_str(), 1, false, "/nonexistent/imatrix.gguf", 4.0, -1),
+                   JLLAMA_STATUS_ERROR, "importance matrix");
     std::error_code ec;
     std::filesystem::remove(out, ec);
 }
@@ -19210,15 +19013,6 @@ std::vector<uint8_t> ffmpeg_test_clip(int seconds, int fps, const char *extensio
     return bytes;
 }
 
-// A raw request whose prompt carries one media file between two words.
-std::string media_prompt_request(jllama_model *model, const std::vector<uint8_t> &media) {
-    return json{{"prompt", media_prompt("look " + media_marker_of(model) + " now", json::array({base64_of(media)}))},
-                {"n_predict", 1},
-                {"temperature", 0},
-                {"cache_prompt", false}}
-        .dump();
-}
-
 TEST(CApiMediaUrls, AnImageUrlOnAPrivateAddressIsRefusedUnlessTheModelAllowsIt) {
     // Upstream #32115 (b12309..b12387): the server fetches an http(s) media URL only from a public
     // address -- loopback, RFC 1918, link-local and CGNAT are refused, every redirect checked again --
@@ -19262,8 +19056,8 @@ TEST(CApiMediaUrls, AnImageUrlOnAPrivateAddressIsRefusedUnlessTheModelAllowsIt) 
     jllama_model *strict = load(false);
     ASSERT_NE(strict, nullptr);
     Owned refused;
-    EXPECT_EQ(jllama_chat_completions(strict, chat(url).c_str(), &refused.s), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("not a public address"), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_chat_completions(strict, chat(url).c_str(), &refused.s), JLLAMA_STATUS_INVALID_REQUEST,
+                   "not a public address");
     // the same image inline is no URL and answers
     Owned inline_image;
     ASSERT_EQ(jllama_chat_completions(strict, chat(data_url).c_str(), &inline_image.s), JLLAMA_STATUS_OK)
@@ -19895,9 +19689,8 @@ TEST_F(CApiVideoDecoder, TheDecoderIsReleasedOnceAlsoWhenTheLoadFails) {
     // a decoder without its required functions is refused by name, and released
     c_decoder.read_frame = nullptr;
     const std::vector<std::string> args = {"jllama", "-m", path_, "--mmproj", mmproj_, "-ngl", "0"};
-    EXPECT_EQ(load_video_args(args, &c_decoder, &model), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("open, read_frame and close"), std::string::npos)
-        << jllama_last_error();
+    expect_refused(load_video_args(args, &c_decoder, &model), JLLAMA_STATUS_INVALID_REQUEST,
+                   "open, read_frame and close");
     EXPECT_EQ(decoder.released.load(), 4);
 }
 
@@ -19912,8 +19705,7 @@ TEST_F(CApiVideoDecoder, TheStructSizeDecidesHowMuchOfTheDecoderIsRead) {
         jllama_video_decoder c_decoder = decoder.c_decoder();
         c_decoder.struct_size = size;
         jllama_model *model = reinterpret_cast<jllama_model *>(&decoder); // not null: the load must clear it
-        EXPECT_EQ(load_video_args(args, &c_decoder, &model), JLLAMA_STATUS_INVALID_ARGUMENT);
-        EXPECT_NE(std::string(jllama_last_error()).find("struct_size"), std::string::npos) << jllama_last_error();
+        expect_refused(load_video_args(args, &c_decoder, &model), JLLAMA_STATUS_INVALID_ARGUMENT, "struct_size");
         EXPECT_EQ(model, nullptr);
         EXPECT_EQ(decoder.released.load(), 0) << "released through a struct of an unknown layout";
     }
@@ -20037,9 +19829,9 @@ TEST_F(CApiVideoDecoder, AVideoLongerThanTheContextIsNotReadToItsEnd) {
     ASSERT_NE(model, nullptr) << jllama_last_error();
 
     Owned refused;
-    EXPECT_EQ(jllama_completions(model, media_prompt_request(model, fake_video(255, 32, 32, 4)).c_str(), &refused.s),
-              JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("context"), std::string::npos) << jllama_last_error();
+    expect_refused(
+        jllama_completions(model, media_prompt_request(model, fake_video(255, 32, 32, 4)).c_str(), &refused.s),
+        JLLAMA_STATUS_INVALID_REQUEST, "context");
     EXPECT_LE(decoder.frames_read.load(), 2 * n_ctx + 2) << "frames past twice the context were read";
     EXPECT_EQ(decoder.closed.load(), decoder.opened.load());
 
@@ -20261,6 +20053,20 @@ TEST(CApiQwen3VlVideo, AVideoIsSampledAtTwoFramesASecondAndMergedInPairsWithoutI
     std::remove(mmproj.c_str());
 }
 
+namespace {
+// The probabilities of the first token the model answers a media prompt with.
+json first_step_of_media(jllama_model *model, const std::vector<uint8_t> &media) {
+    json request = json::parse(media_prompt_request(model, media));
+    request["n_probs"] = 4;
+    Owned completion;
+    EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &completion.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    return completion.s != nullptr ? json::parse(completion.str()).at("completion_probabilities").at(0)
+                                   : json::object();
+}
+
+} // namespace
+
 TEST(CApiQwen3VlVideo, AVideoWithoutAFrameCountIsSampledByTheFramesItsDurationHolds) {
     // b13489 (#35153): a decoder that reports no frame count but a duration and a frame rate -- a WebM, an MP4
     // without nb_frames -- gets its frame count estimated (round(duration * fps)), so Qwen3-VL's template samples it
@@ -20282,15 +20088,7 @@ TEST(CApiQwen3VlVideo, AVideoWithoutAFrameCountIsSampledByTheFramesItsDurationHo
                                            "2048",   "-ngl", "0",  "--no-warmup", "-t",   "2"};
     jllama_model *model = nullptr;
     ASSERT_EQ(load_video_args(args, &c_decoder, &model), JLLAMA_STATUS_OK) << jllama_last_error();
-    const auto first_logprobs = [&]() {
-        json request = json::parse(media_prompt_request(model, fake_video(8, 32, 32, 4)));
-        request["n_probs"] = 4;
-        Owned completion;
-        EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &completion.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        return completion.s != nullptr ? json::parse(completion.str()).at("completion_probabilities").at(0)
-                                       : json::object();
-    };
+    const auto first_logprobs = [&]() { return first_step_of_media(model, fake_video(8, 32, 32, 4)); };
     const json counted = first_logprobs();
     EXPECT_EQ(decoder.frames_read.load(), 4);
     decoder.hides_frame_count = true;
@@ -20332,17 +20130,6 @@ void remove_glimmer(const glimmer_files &files) {
     std::filesystem::remove(files.mmproj, ignored);
 }
 
-// The probabilities of the first token the model answers a media prompt with.
-json glimmer_first_step(jllama_model *model, const std::vector<uint8_t> &media) {
-    json request = json::parse(media_prompt_request(model, media));
-    request["n_probs"] = 4;
-    Owned completion;
-    EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &completion.s), JLLAMA_STATUS_OK)
-        << jllama_last_error();
-    return completion.s != nullptr ? json::parse(completion.str()).at("completion_probabilities").at(0)
-                                   : json::object();
-}
-
 double glimmer_difference(const json &a, const json &b) {
     double d = a.at("top_logprobs").size() == b.at("top_logprobs").size() ? 0.0 : 1e9;
     for (size_t i = 0; i < a.at("top_logprobs").size() && i < b.at("top_logprobs").size(); ++i) {
@@ -20382,8 +20169,8 @@ TEST(CApiMuseGlimmer, Version15And10ReadThePositionTableOfANonSquareGridOtherwis
     for (const glimmer_files *files : {&v15, &v10}) {
         jllama_model *model = load_glimmer(*files, nullptr);
         ASSERT_NE(model, nullptr) << jllama_last_error();
-        square.push_back(glimmer_first_step(model, bmp_solid(64, 64, {200, 40, 90})));
-        wide.push_back(glimmer_first_step(model, bmp_solid(64, 32, {200, 40, 90})));
+        square.push_back(first_step_of_media(model, bmp_solid(64, 64, {200, 40, 90})));
+        wide.push_back(first_step_of_media(model, bmp_solid(64, 32, {200, 40, 90})));
         jllama_model_free(model);
     }
     EXPECT_EQ(square[0].dump(), square[1].dump());
@@ -20411,8 +20198,8 @@ TEST(CApiMuseGlimmer, TheTwoSlabsOfTheTemporalPatchEmbeddingAreAppliedAsTheConve
         const jllama_video_decoder c_decoder = decoder.c_decoder();
         jllama_model *model = load_glimmer(*files, &c_decoder);
         ASSERT_NE(model, nullptr) << jllama_last_error();
-        image.push_back(glimmer_first_step(model, bmp_solid(64, 64, {200, 40, 90})));
-        video.push_back(glimmer_first_step(model, fake_video(2, 64, 64, 4)));
+        image.push_back(first_step_of_media(model, bmp_solid(64, 64, {200, 40, 90})));
+        video.push_back(first_step_of_media(model, fake_video(2, 64, 64, 4)));
         jllama_model_free(model);
     }
     EXPECT_LT(glimmer_difference(image[0], image[1]), 1e-3) << "the two slabs and their sum see an image otherwise";
@@ -20427,9 +20214,9 @@ TEST(CApiMuseGlimmer, TheTwoSlabsOfTheTemporalPatchEmbeddingAreAppliedAsTheConve
         const jllama_video_decoder c_decoder = decoder.c_decoder();
         jllama_model *model = load_glimmer(files, &c_decoder);
         ASSERT_NE(model, nullptr) << jllama_last_error();
-        const json as_drawn = glimmer_first_step(model, fake_video(2, 64, 64, 4));
+        const json as_drawn = first_step_of_media(model, fake_video(2, 64, 64, 4));
         decoder.first_frame_colour = 200;
-        const json other_first_frame = glimmer_first_step(model, fake_video(2, 64, 64, 4));
+        const json other_first_frame = first_step_of_media(model, fake_video(2, 64, 64, 4));
         jllama_model_free(model);
         if (zero_slab == 2) {
             EXPECT_GT(glimmer_difference(as_drawn, other_first_frame), 1e-3) << "the first frame is not seen";
@@ -20738,12 +20525,10 @@ TEST(CApiSleep, ARefusedEmbedOrRerankDoesNotWakeTheModel) {
     ASSERT_EQ(log.count(SLEEPING_LINE), 1) << "the model did not sleep after its load";
     float *values = nullptr;
     size_t count = 0;
-    EXPECT_EQ(jllama_embed(model, "hello there", &values, &count), JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("embedding"), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_embed(model, "hello there", &values, &count), JLLAMA_STATUS_ERROR, "embedding");
     const char *documents[] = {"berlin"};
     Owned ranked;
-    EXPECT_EQ(jllama_rerank(model, "the capital", 1, documents, &ranked.s), JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("reranking"), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_rerank(model, "the capital", 1, documents, &ranked.s), JLLAMA_STATUS_ERROR, "reranking");
     Owned embedded;
     EXPECT_EQ(jllama_embeddings(model, R"({"content":"hello"})", false, &embedded.s), JLLAMA_STATUS_ERROR);
     jllama_model_free(model);
@@ -20927,9 +20712,8 @@ TEST(CApiBert, TheNormalisationOfTheLoadReachesEverySingleEmbedding) {
             EXPECT_NEAR(row.at(j).get<float>(), by_norm["1"][j], 1e-6) << "column " << j;
         }
         Owned refused;
-        EXPECT_EQ(jllama_embeddings(model, R"({"content":"hello","embd_normalize":"one"})", false, &refused.s),
-                  JLLAMA_STATUS_INVALID_REQUEST);
-        EXPECT_NE(std::string(jllama_last_error()).find("embd_normalize"), std::string::npos) << jllama_last_error();
+        expect_refused(jllama_embeddings(model, R"({"content":"hello","embd_normalize":"one"})", false, &refused.s),
+                       JLLAMA_STATUS_INVALID_REQUEST, "embd_normalize");
     }
     jllama_model_free(model);
     std::error_code ec;
@@ -21030,8 +20814,8 @@ TEST(CApiBert, AnInputLongerThanTheUbatchIsRefusedAndTheEncoderGoesOn) {
     Owned refused;
     const std::string long_text = json{{"content", "hello there world hello there world hello there world"}}.dump();
     // the caller's fault since b13386 (#34579; a server error before)
-    EXPECT_EQ(jllama_embeddings(model, long_text.c_str(), false, &refused.s), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("too large to process"), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_embeddings(model, long_text.c_str(), false, &refused.s), JLLAMA_STATUS_INVALID_REQUEST,
+                   "too large to process");
     EXPECT_EQ(embedding_rows(model, "hello there world", 32).size(), 1u);
     jllama_model_free(model);
     std::error_code ec;
@@ -21128,10 +20912,8 @@ TEST(CApiBert, TheOpenAiEmbeddingsAnswerKeepsTheOrderOfItsInputsAndDecodesFromBa
     // one row per token has no OpenAI shape
     jllama_model *unpooled = load_tiny(path, {"--embedding", "--pooling", "none"});
     ASSERT_NE(unpooled, nullptr) << jllama_last_error();
-    EXPECT_EQ(jllama_embeddings(unpooled, R"({"input":"hello there"})", true, &refused.s),
-              JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("Pooling type 'none' is not OAI compatible"), std::string::npos)
-        << jllama_last_error();
+    expect_refused(jllama_embeddings(unpooled, R"({"input":"hello there"})", true, &refused.s),
+                   JLLAMA_STATUS_INVALID_REQUEST, "Pooling type 'none' is not OAI compatible");
     EXPECT_EQ(embedding_rows(unpooled, "hello there", 32).size(), 4u) << "the native shape still answers";
     jllama_model_free(unpooled);
     std::error_code ec;
@@ -21201,8 +20983,8 @@ TEST(CApiBert, ARerankerScoresEveryDocumentByItselfAndTheQuery) {
 
     // a reranking context computes no logits, so a completion is refused, not answered with noise
     Owned completion;
-    EXPECT_EQ(jllama_completions(model, R"({"prompt":"hello","n_predict":2})", &completion.s), JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("logits"), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_completions(model, R"({"prompt":"hello","n_predict":2})", &completion.s), JLLAMA_STATUS_ERROR,
+                   "logits");
     // and the model still reranks afterwards
     EXPECT_EQ(scores(query, {"berlin"}).at("berlin"), alone.at("berlin"));
     jllama_model_free(model);
@@ -21626,18 +21408,15 @@ TEST(CApiImatrix, ACraftedMatrixIsRefusedByNameOnTheMergeAndTheQuantizer) {
         const std::string out = f.path + ".merged.gguf";
         for (const bool legacy : {false, true}) {
             const char *inputs[] = {f.path.c_str()};
-            EXPECT_EQ(jllama_imatrix_merge(inputs, 1, out.c_str(), legacy, nullptr), JLLAMA_STATUS_ERROR) << f.what;
-            EXPECT_NE(std::string(jllama_last_error()).find(f.reason), std::string::npos)
-                << f.what << ": " << jllama_last_error();
+            expect_refused(jllama_imatrix_merge(inputs, 1, out.c_str(), legacy, nullptr), JLLAMA_STATUS_ERROR, f.reason,
+                           f.what);
             std::error_code ec;
             EXPECT_FALSE(std::filesystem::exists(out, ec)) << f.what;
         }
         const std::string quantized = f.path + ".q4.gguf";
-        EXPECT_EQ(jllama_quantize_imatrix(model.c_str(), quantized.c_str(), /*Q4_K_M*/ 15, 1, false, f.path.c_str()),
-                  JLLAMA_STATUS_ERROR)
-            << f.what;
-        EXPECT_NE(std::string(jllama_last_error()).find(f.reason), std::string::npos)
-            << f.what << ": " << jllama_last_error();
+        expect_refused(
+            jllama_quantize_imatrix(model.c_str(), quantized.c_str(), /*Q4_K_M*/ 15, 1, false, f.path.c_str()),
+            JLLAMA_STATUS_ERROR, f.reason, f.what);
         std::error_code ec;
         std::filesystem::remove(quantized, ec);
         std::filesystem::remove(f.path, ec);
@@ -21656,14 +21435,11 @@ TEST(CApiImatrix, TheOutputIsNeitherTheModelNorTheTextAndAFailedRunKeepsTheOldFi
     const std::string text = write_calibration_text("jllama-imatrix-same", 200);
     const std::string model_bytes = file_contents(model);
     const std::string text_bytes = file_contents(text);
-    EXPECT_EQ(jllama_imatrix(model.c_str(), text.c_str(), model.c_str(), 32, 0, 2, 0, nullptr, nullptr, nullptr),
-              JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("is the model"), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_imatrix(model.c_str(), text.c_str(), model.c_str(), 32, 0, 2, 0, nullptr, nullptr, nullptr),
+                   JLLAMA_STATUS_ERROR, "is the model");
     EXPECT_EQ(file_contents(model), model_bytes) << "the model was changed";
-    EXPECT_EQ(jllama_imatrix(model.c_str(), text.c_str(), text.c_str(), 32, 0, 2, 0, nullptr, nullptr, nullptr),
-              JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("is the calibration text"), std::string::npos)
-        << jllama_last_error();
+    expect_refused(jllama_imatrix(model.c_str(), text.c_str(), text.c_str(), 32, 0, 2, 0, nullptr, nullptr, nullptr),
+                   JLLAMA_STATUS_ERROR, "is the calibration text");
     EXPECT_EQ(file_contents(text), text_bytes) << "the calibration text was changed";
     // a run cancelled after its first chunk leaves the matrix that was there
     const std::string out = model + ".old-imatrix.gguf";
@@ -21776,10 +21552,8 @@ TEST(CApiImatrix, AComputedImportanceMatrixCoversEveryLayerMatrixAndQuantizesThe
     int calls = 0;
     const auto cancel = [](float, void *user_data) { return ++*static_cast<int *>(user_data) < 2; };
     const std::string cancelled = model + ".imatrix-cancelled.gguf";
-    EXPECT_EQ(jllama_imatrix(model.c_str(), text.c_str(), cancelled.c_str(), 32, 0, 2, 0, cancel, &calls, nullptr),
-              JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("cancelled after chunk 2 of 6"), std::string::npos)
-        << jllama_last_error();
+    expect_refused(jllama_imatrix(model.c_str(), text.c_str(), cancelled.c_str(), 32, 0, 2, 0, cancel, &calls, nullptr),
+                   JLLAMA_STATUS_ERROR, "cancelled after chunk 2 of 6");
     EXPECT_EQ(calls, 2);
     std::error_code no_file;
     EXPECT_FALSE(std::filesystem::exists(cancelled, no_file));
@@ -21968,15 +21742,15 @@ TEST(CApiImatrix, MatricesOfOneModelAddUpAndTheLegacyFormatRoundTrips) {
     EXPECT_EQ(jllama_imatrix_merge(both, 2, nullptr, false, nullptr), JLLAMA_STATUS_INVALID_ARGUMENT);
     const std::string missing = model + ".missing.imatrix.gguf";
     const char *with_missing[] = {a.c_str(), missing.c_str()};
-    EXPECT_EQ(jllama_imatrix_merge(with_missing, 2, refused.c_str(), false, nullptr), JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find(missing), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_imatrix_merge(with_missing, 2, refused.c_str(), false, nullptr), JLLAMA_STATUS_ERROR,
+                   missing);
     const std::string other_size = model + ".c.imatrix.gguf";
     ASSERT_EQ(jllama_imatrix(model.c_str(), text_b.c_str(), other_size.c_str(), 64, 0, 2, 0, nullptr, nullptr, nullptr),
               JLLAMA_STATUS_OK)
         << jllama_last_error();
     const char *two_sizes[] = {a.c_str(), other_size.c_str()};
-    EXPECT_EQ(jllama_imatrix_merge(two_sizes, 2, refused.c_str(), false, nullptr), JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("different chunk sizes"), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_imatrix_merge(two_sizes, 2, refused.c_str(), false, nullptr), JLLAMA_STATUS_ERROR,
+                   "different chunk sizes");
     tiny_model_spec narrow = tiny_model_spec::wide(128, "jllama-imatrix-merge-other");
     narrow.n_layer = 1;
     const std::string other_model = write_tiny_llama_gguf(narrow);
@@ -21986,8 +21760,8 @@ TEST(CApiImatrix, MatricesOfOneModelAddUpAndTheLegacyFormatRoundTrips) {
         JLLAMA_STATUS_OK)
         << jllama_last_error();
     const char *two_models[] = {a.c_str(), other.c_str()};
-    EXPECT_EQ(jllama_imatrix_merge(two_models, 2, refused.c_str(), false, nullptr), JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("not of the same model"), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_imatrix_merge(two_models, 2, refused.c_str(), false, nullptr), JLLAMA_STATUS_ERROR,
+                   "not of the same model");
     EXPECT_FALSE(std::filesystem::exists(refused));
 
     std::error_code ec;
@@ -22187,10 +21961,9 @@ TEST(CApiImatrix, WhatCannotBeComputedIsRefusedByName) {
     const std::string text = write_calibration_text("jllama-imatrix-refused", 40);
     const std::string out = model + ".imatrix.gguf";
     const auto refused = [&](const char *model_path, const char *text_path, int chunk_size, const char *what) {
-        EXPECT_EQ(jllama_imatrix(model_path, text_path, out.c_str(), chunk_size, 0, 1, 0, nullptr, nullptr, nullptr),
-                  JLLAMA_STATUS_ERROR)
-            << what;
-        EXPECT_NE(std::string(jllama_last_error()).find(what), std::string::npos) << jllama_last_error();
+        expect_refused(
+            jllama_imatrix(model_path, text_path, out.c_str(), chunk_size, 0, 1, 0, nullptr, nullptr, nullptr),
+            JLLAMA_STATUS_ERROR, what, what);
         std::error_code ec;
         EXPECT_FALSE(std::filesystem::exists(out, ec)) << what;
     };
@@ -22230,14 +22003,8 @@ TEST(CApiRpc, TheImportanceMatrixAndTheTrainerRunAfterAnRpcServerWentAway) {
         << jllama_last_error();
     EXPECT_GT(chunks, 0);
 
-    std::string corpus;
-    for (int i = 0; i < 16; ++i) {
-        corpus += "the quick brown fox jumps over the lazy dog. ";
-    }
     const std::string out = path + ".finetuned.gguf";
-    const json config = {{"model_path", path}, {"training_text", corpus}, {"output_path", out},
-                         {"epochs", 1},        {"learning_rate", 1e-4},   {"n_ctx", 64},
-                         {"n_gpu_layers", 0},  {"val_split", 0.0}};
+    const json config = finetune_config(path, out, training_corpus(16));
     EXPECT_EQ(jllama_finetune(config.dump().c_str()), JLLAMA_STATUS_OK) << jllama_last_error();
     std::error_code ec;
     EXPECT_GT(std::filesystem::file_size(out, ec), 0u);
@@ -22317,21 +22084,19 @@ TEST(CApiRpc, APortOutOfRangeIsRefusedAndAServerThatNeverListenedIsAnError) {
     // tell from a stop (TODO C2, C3).
     for (const int port : {-1, 65536, 112659}) {
         SCOPED_TRACE(port);
-        EXPECT_EQ(jllama_rpc_server_serve("127.0.0.1", port, 1, nullptr, "CPU"), JLLAMA_STATUS_INVALID_ARGUMENT);
-        EXPECT_NE(std::string(jllama_last_error()).find(std::to_string(port)), std::string::npos)
-            << jllama_last_error();
+        expect_refused(jllama_rpc_server_serve("127.0.0.1", port, 1, nullptr, "CPU"), JLLAMA_STATUS_INVALID_ARGUMENT,
+                       std::to_string(port));
     }
     // ggml-rpc binds with inet_addr: a host name or a malformed address returned at once, as a server that never
     // listened, where RpcServer refuses it as the caller's mistake (TODO R9)
     for (const char *host : {"localhost", "999.1.1.1", "127.1", ""}) {
         SCOPED_TRACE(host);
-        EXPECT_EQ(jllama_rpc_server_serve(host, 0, 1, nullptr, "CPU"), JLLAMA_STATUS_INVALID_ARGUMENT);
-        EXPECT_NE(std::string(jllama_last_error()).find("not an IPv4 literal"), std::string::npos)
-            << jllama_last_error();
+        expect_refused(jllama_rpc_server_serve(host, 0, 1, nullptr, "CPU"), JLLAMA_STATUS_INVALID_ARGUMENT,
+                       "not an IPv4 literal");
     }
     // a literal inet_addr cannot tell from its error value
-    EXPECT_EQ(jllama_rpc_server_serve("255.255.255.255", 0, 1, nullptr, "CPU"), JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("did not listen"), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_rpc_server_serve("255.255.255.255", 0, 1, nullptr, "CPU"), JLLAMA_STATUS_ERROR,
+                   "did not listen");
     // a port another socket listens on
     httplib::Server taken;
 #ifdef _WIN32
@@ -22346,9 +22111,8 @@ TEST(CApiRpc, APortOutOfRangeIsRefusedAndAServerThatNeverListenedIsAnError) {
     const int port = taken.bind_to_any_port("127.0.0.1");
     ASSERT_GT(port, 0);
     std::thread listening([&taken]() { taken.listen_after_bind(); });
-    EXPECT_EQ(jllama_rpc_server_serve("127.0.0.1", port, 1, nullptr, "CPU"), JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("127.0.0.1:" + std::to_string(port)), std::string::npos)
-        << jllama_last_error();
+    expect_refused(jllama_rpc_server_serve("127.0.0.1", port, 1, nullptr, "CPU"), JLLAMA_STATUS_ERROR,
+                   "127.0.0.1:" + std::to_string(port));
     taken.stop();
     listening.join();
     // and a server that listened and was stopped still returns OK
@@ -22495,9 +22259,8 @@ TEST(CApiRpc, AModelWhoseRpcServerWentAwayWhileItSleptIsNotWokenAndTheProcessGoe
     ASSERT_TRUE(wait_for_sleeps(sleeps, 1));
     server.reset();
     Owned refused;
-    EXPECT_EQ(jllama_completions(model, R"({"prompt":"Hello there","temperature":0,"n_predict":8})", &refused.s),
-              JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("cannot be woken"), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_completions(model, R"({"prompt":"Hello there","temperature":0,"n_predict":8})", &refused.s),
+                   JLLAMA_STATUS_ERROR, "cannot be woken");
     EXPECT_NE(std::string(jllama_last_error()).find(endpoint), std::string::npos) << jllama_last_error();
     jllama_model_free(model);
     std::remove(path.c_str());
@@ -22540,12 +22303,7 @@ TEST(CApiMtp, ASlotOfAModelDraftingWithItsMtpBlockIsSavedAndRestoredWhole) {
         ASSERT_NE(model, nullptr) << jllama_last_error();
         const bool drafts = std::string(type) == "draft-mtp";
         const auto answer = [model]() {
-            Owned completion;
-            EXPECT_EQ(
-                jllama_completions(model, R"({"prompt":"Hello there","temperature":0,"n_predict":48})", &completion.s),
-                JLLAMA_STATUS_OK)
-                << jllama_last_error();
-            return completion.s != nullptr ? json::parse(completion.str()) : json::object();
+            return completion_of(model, R"({"prompt":"Hello there","temperature":0,"n_predict":48})");
         };
         const auto timing = [](const json &response, const char *key) { return response.at("timings").value(key, 0); };
         EXPECT_FALSE(answer().at("content").get<std::string>().empty());
@@ -24717,10 +24475,8 @@ TEST(CApiTokenizers, ASentencePieceVocabularyWithBytePiecesSpellsOutWhatItHasNoP
         json request = {{"prompt", "hello"}, {"n_predict", 2}, {"temperature", 0}};
         request.update(fields);
         Owned response;
-        EXPECT_EQ(jllama_completions(without, request.dump().c_str(), &response.s), JLLAMA_STATUS_INVALID_REQUEST)
-            << fields.dump();
-        EXPECT_NE(std::string(jllama_last_error()).find(gap), std::string::npos)
-            << fields.dump() << ": " << jllama_last_error();
+        expect_refused(jllama_completions(without, request.dump().c_str(), &response.s), JLLAMA_STATUS_INVALID_REQUEST,
+                       gap, fields.dump());
     }
     // an entry of the logit bias whose value is neither a number nor false is skipped by the schema before it
     // tokenizes the text, so its text is no cause to refuse the request (the review of 2026-12-08: the check before
@@ -24963,9 +24719,8 @@ TEST_F(CApiStructured, AJsonObjectAnswerIsAnObjectASchemaNextToAGrammarIsRefused
     Owned refused;
     const std::string both = std::string(R"({"messages":[{"role":"user","content":"Answer."}],"max_tokens":8,)") +
                              R"("json_schema":{"enum":["yes","no"]},"grammar":"root ::= \"a\""})";
-    EXPECT_EQ(jllama_chat_completions(model_, both.c_str(), &refused.s), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("Cannot use both json_schema and grammar"), std::string::npos)
-        << jllama_last_error();
+    expect_refused(jllama_chat_completions(model_, both.c_str(), &refused.s), JLLAMA_STATUS_INVALID_REQUEST,
+                   "Cannot use both json_schema and grammar");
     EXPECT_TRUE(is_yes_or_no(chat_content(model_, YES_NO_NESTED)));
 
     int task = -1;
@@ -25220,11 +24975,6 @@ std::filesystem::path in_place(const non_ascii_place &p, const std::string &suff
     return p.dir / std::filesystem::u8path(p.stem + suffix);
 }
 
-std::string utf8(const std::filesystem::path &p) {
-    const auto u8 = p.u8string();
-    return std::string(u8.begin(), u8.end());
-}
-
 // A LoRA adapter for write_tiny_llama_gguf()'s model (rank 4 on attn_k and attn_v).
 std::string write_tiny_lora_for_paths() {
     jllama_test::tiny_lora lora("llama", 7, 4.0f, 4u * 1024 * 1024);
@@ -25260,19 +25010,20 @@ TEST(CApiNonAsciiPaths, TheTestsWriteToADirectoryWhoseNarrowNameIsItsUtf8) {
     // this test also holds that the temporary directory there is one the plain narrow string gets wrong: what every
     // test of that job would fail on without the helper.
     const std::filesystem::path &dir = jllama_test::test_temp_directory();
-    EXPECT_EQ(dir.string(), utf8(dir));
+    EXPECT_EQ(dir.string(), utf8_string(dir));
     const std::filesystem::path probe = dir / ("jllama-temp-probe-" + std::to_string(std::random_device{}()));
     FILE *f = ggml_fopen(probe.string().c_str(), "wb");
-    ASSERT_NE(f, nullptr) << utf8(probe);
+    ASSERT_NE(f, nullptr) << utf8_string(probe);
     std::fclose(f);
     std::error_code ec;
-    EXPECT_TRUE(std::filesystem::exists(probe, ec)) << utf8(probe);
+    EXPECT_TRUE(std::filesystem::exists(probe, ec)) << utf8_string(probe);
     std::filesystem::remove(probe, ec);
     if (std::getenv("JLLAMA_REQUIRE_NON_ASCII_TEMP") != nullptr) {
         const std::filesystem::path temp = std::filesystem::temp_directory_path(); // jllama-env-temp: on purpose
-        EXPECT_FALSE(jllama_test::path_is_ascii(temp)) << utf8(temp);
+        EXPECT_FALSE(jllama_test::path_is_ascii(temp)) << utf8_string(temp);
 #ifdef _WIN32
-        EXPECT_NE(temp.string(), utf8(temp)) << "the narrow string of %TEMP% is UTF-8 here: nothing is exercised";
+        EXPECT_NE(temp.string(), utf8_string(temp))
+            << "the narrow string of %TEMP% is UTF-8 here: nothing is exercised";
 #endif
     }
 }
@@ -25418,9 +25169,9 @@ TEST(CApiNonAsciiPaths, TheModelFilesAreReadUnderANonAsciiPath) {
             std::string model;
             std::vector<std::string> extra;
         };
-        for (const row &r :
-             {row{"-m", utf8(m), {}}, row{"--shard", split, {"--shard", utf8(s)}},
-              row{"--mmproj", model, {"-c", "128", "--mmproj", utf8(v)}}, row{"--lora", model, {"--lora", utf8(a)}}}) {
+        for (const row &r : {row{"-m", utf8_string(m), {}}, row{"--shard", split, {"--shard", utf8_string(s)}},
+                             row{"--mmproj", model, {"-c", "128", "--mmproj", utf8_string(v)}},
+                             row{"--lora", model, {"--lora", utf8_string(a)}}}) {
             SCOPED_TRACE(r.option);
             jllama_model *loaded = load_tiny(r.model, r.extra);
             ASSERT_NE(loaded, nullptr) << jllama_last_error();
@@ -25451,7 +25202,7 @@ TEST(CApiNonAsciiPaths, PromptsAreLoggedUnderANonAsciiDirectory) {
         jllama_test::test_temp_directory() /
         std::filesystem::u8path("jllama-prompts-\xC3\xA4-\xE6\x97\xA5-" + std::to_string(std::random_device{}())) /
         std::filesystem::u8path("log"); // not there yet: the option creates it
-    jllama_model *loaded = load_tiny(model, {"--log-prompts-dir", utf8(dir)});
+    jllama_model *loaded = load_tiny(model, {"--log-prompts-dir", utf8_string(dir)});
     ASSERT_NE(loaded, nullptr) << jllama_last_error();
     EXPECT_TRUE(std::filesystem::is_directory(dir));
     {
@@ -25493,7 +25244,7 @@ TEST(CApiNonAsciiPaths, TheMediaDirectoryIsCheckedAsUtf8) {
         png.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
         ASSERT_TRUE(png.good());
     }
-    jllama_model *loaded = load_tiny(model, {"--media-path", utf8(dir), "--mmproj", mmproj});
+    jllama_model *loaded = load_tiny(model, {"--media-path", utf8_string(dir), "--mmproj", mmproj});
     ASSERT_NE(loaded, nullptr) << jllama_last_error();
     EXPECT_FALSE(greedy_answer(loaded).empty());
     const auto look_at = [](const std::string &url) {
@@ -25528,7 +25279,7 @@ TEST(CApiNonAsciiPaths, TheMediaDirectoryIsCheckedAsUtf8) {
         << "a file that is not in the media directory was read from somewhere";
     jllama_model_free(loaded);
 
-    jllama_model *refused = load_tiny(model, {"--media-path", utf8(dir / "missing")});
+    jllama_model *refused = load_tiny(model, {"--media-path", utf8_string(dir / "missing")});
     EXPECT_EQ(refused, nullptr) << "a media directory that does not exist was accepted";
     jllama_model_free(refused);
 
@@ -25550,7 +25301,7 @@ TEST(CApiNonAsciiPaths, AnOptionFromTheEnvironmentIsReadAsUtf8) {
         std::filesystem::u8path("jllama-env-\xC3\xA4-\xE6\x97\xA5-" + std::to_string(std::random_device{}()));
     ASSERT_TRUE(std::filesystem::create_directories(dir));
 
-    set_env_utf8("LLAMA_ARG_SLOT_SAVE_PATH", utf8(dir).c_str());
+    set_env_utf8("LLAMA_ARG_SLOT_SAVE_PATH", utf8_string(dir).c_str());
     jllama_model *loaded = load_tiny(model, {});
     set_env_utf8("LLAMA_ARG_SLOT_SAVE_PATH", nullptr);
     ASSERT_NE(loaded, nullptr) << jllama_last_error();
@@ -25611,8 +25362,8 @@ TEST(CApiNonAsciiPaths, AFileOptionFromTheEnvironmentIsReadAsUtf8BeforeTheParse)
                                                  "{%- endfor -%}";
         std::ofstream(key, std::ios::binary) << "env-key\n";
     }
-    set_env_utf8("LLAMA_ARG_CHAT_TEMPLATE_FILE", utf8(tmpl).c_str());
-    set_env_utf8("LLAMA_ARG_API_KEY_FILE", utf8(key).c_str());
+    set_env_utf8("LLAMA_ARG_CHAT_TEMPLATE_FILE", utf8_string(tmpl).c_str());
+    set_env_utf8("LLAMA_ARG_API_KEY_FILE", utf8_string(key).c_str());
     jllama_model *loaded = load_tiny(model, {});
     set_env_utf8("LLAMA_ARG_CHAT_TEMPLATE_FILE", nullptr);
     set_env_utf8("LLAMA_ARG_API_KEY_FILE", nullptr);
@@ -25637,7 +25388,7 @@ TEST(CApiNonAsciiPaths, TheLogFileIsWrittenUnderItsNonAsciiName) {
     for (const auto &place : non_ascii_places("jllama-c-api-utf8-log")) {
         SCOPED_TRACE(place.what);
         const auto log = in_place(place, ".log");
-        jllama_model *loaded = load_tiny(model, {"--log-file", utf8(log)});
+        jllama_model *loaded = load_tiny(model, {"--log-file", utf8_string(log)});
         ASSERT_NE(loaded, nullptr) << jllama_last_error();
         EXPECT_FALSE(greedy_answer(loaded).empty());
         jllama_model_free(loaded); // closes the file the load opened
@@ -26543,10 +26294,7 @@ TEST(CApiNonAsciiPaths, TheImatrixQuantizerAndTrainerReadAndWriteUnderANonAsciiP
     const std::string model = write_tiny_llama_gguf(spec);
     ASSERT_FALSE(model.empty());
     const std::string text = write_calibration_text("jllama-c-api-utf8-tools", 200);
-    std::string corpus;
-    for (int i = 0; i < 16; ++i) {
-        corpus += "the quick brown fox jumps over the lazy dog. ";
-    }
+    const std::string corpus = training_corpus(16);
     for (const auto &place : non_ascii_places("jllama-c-api-utf8-tools")) {
         SCOPED_TRACE(place.what);
         const auto in = in_place(place, ".gguf");
@@ -26557,27 +26305,24 @@ TEST(CApiNonAsciiPaths, TheImatrixQuantizerAndTrainerReadAndWriteUnderANonAsciiP
         const auto legacy = in_place(place, ".imatrix.dat");
         std::filesystem::copy_file(model, in);
         std::filesystem::copy_file(text, text_here);
-        {
-            std::ofstream out(corpus_here, std::ios::binary);
-            out << corpus;
-        }
-        ASSERT_EQ(jllama_imatrix(utf8(in).c_str(), utf8(text_here).c_str(), utf8(imatrix).c_str(), 32, 0, 2, 0, nullptr,
-                                 nullptr, nullptr),
+        write_bytes(corpus_here, corpus);
+        ASSERT_EQ(jllama_imatrix(utf8_string(in).c_str(), utf8_string(text_here).c_str(), utf8_string(imatrix).c_str(),
+                                 32, 0, 2, 0, nullptr, nullptr, nullptr),
                   JLLAMA_STATUS_OK)
             << jllama_last_error();
         std::error_code ec;
         EXPECT_GT(std::filesystem::file_size(imatrix, ec), 0u) << ec.message();
 
         // the legacy format is written by this library, under the path's real name
-        const std::string imatrix_u8 = utf8(imatrix);
+        const std::string imatrix_u8 = utf8_string(imatrix);
         const char *one[] = {imatrix_u8.c_str()};
         int chunks = 0;
-        ASSERT_EQ(jllama_imatrix_merge(one, 1, utf8(legacy).c_str(), true, &chunks), JLLAMA_STATUS_OK)
+        ASSERT_EQ(jllama_imatrix_merge(one, 1, utf8_string(legacy).c_str(), true, &chunks), JLLAMA_STATUS_OK)
             << jllama_last_error();
         EXPECT_GT(std::filesystem::file_size(legacy, ec), 0u) << ec.message();
 
         // ... and read back from there (patches/0026: upstream's legacy reader took the narrow path)
-        const std::string legacy_u8 = utf8(legacy);
+        const std::string legacy_u8 = utf8_string(legacy);
         const char *one_legacy[] = {legacy_u8.c_str()};
         const std::string back = model + ".utf8-legacy-back.imatrix.gguf";
         int chunks_back = 0;
@@ -26594,21 +26339,15 @@ TEST(CApiNonAsciiPaths, TheImatrixQuantizerAndTrainerReadAndWriteUnderANonAsciiP
 
         // the quantizer's output too (patches/0028: a narrow std::ofstream in llama.cpp before)
         const auto quantized = in_place(place, ".q4.gguf");
-        ASSERT_EQ(
-            jllama_quantize_imatrix(utf8(in).c_str(), utf8(quantized).c_str(), 15, 1, false, utf8(imatrix).c_str()),
-            JLLAMA_STATUS_OK)
+        ASSERT_EQ(jllama_quantize_imatrix(utf8_string(in).c_str(), utf8_string(quantized).c_str(), 15, 1, false,
+                                          utf8_string(imatrix).c_str()),
+                  JLLAMA_STATUS_OK)
             << jllama_last_error();
         EXPECT_GT(std::filesystem::file_size(quantized, ec), 0u) << ec.message();
         std::filesystem::remove(quantized, ec);
 
-        const json config = {{"model_path", utf8(in)},
-                             {"training_file", utf8(corpus_here)},
-                             {"output_path", utf8(trained)},
-                             {"epochs", 1},
-                             {"learning_rate", 1e-4},
-                             {"n_ctx", 64},
-                             {"n_gpu_layers", 0},
-                             {"val_split", 0.0}};
+        const json config = finetune_config(utf8_string(in), utf8_string(trained), training_corpus(24),
+                                            {{"training_text", nullptr}, {"training_file", utf8_string(corpus_here)}});
         ASSERT_EQ(jllama_finetune(config.dump().c_str()), JLLAMA_STATUS_OK) << jllama_last_error();
         EXPECT_GT(std::filesystem::file_size(trained, ec), 0u) << ec.message();
         for (const auto &f : {in, imatrix, trained, text_here, corpus_here, legacy}) {
@@ -26673,14 +26412,14 @@ TEST(CApiNonAsciiPaths, ArgumentFilesAreReadUnderNonAsciiNames) {
 
         {
             SCOPED_TRACE("--grammar-file");
-            jllama_model *loaded = load_tiny(model, {"--grammar-file", utf8(grammar)});
+            jllama_model *loaded = load_tiny(model, {"--grammar-file", utf8_string(grammar)});
             ASSERT_NE(loaded, nullptr) << jllama_last_error();
             EXPECT_EQ(raw_content(loaded, 4), "a") << "the grammar of the file is every request's";
             jllama_model_free(loaded);
         }
         {
             SCOPED_TRACE("--json-schema-file");
-            jllama_model *loaded = load_tiny(model, {"--json-schema-file", utf8(schema)});
+            jllama_model *loaded = load_tiny(model, {"--json-schema-file", utf8_string(schema)});
             ASSERT_NE(loaded, nullptr) << jllama_last_error();
             const std::string answer = raw_content(loaded, 4);
             ASSERT_FALSE(answer.empty());
@@ -26689,7 +26428,7 @@ TEST(CApiNonAsciiPaths, ArgumentFilesAreReadUnderNonAsciiNames) {
         }
         {
             SCOPED_TRACE("--chat-template-file");
-            jllama_model *loaded = load_tiny(model, {"--jinja", "--chat-template-file", utf8(chat_template)});
+            jllama_model *loaded = load_tiny(model, {"--jinja", "--chat-template-file", utf8_string(chat_template)});
             ASSERT_NE(loaded, nullptr) << jllama_last_error();
             Owned prompt;
             ASSERT_EQ(jllama_apply_template(loaded, R"({"messages":[{"role":"user","content":"Hi"}]})", &prompt.s),
@@ -26700,13 +26439,13 @@ TEST(CApiNonAsciiPaths, ArgumentFilesAreReadUnderNonAsciiNames) {
         }
         {
             SCOPED_TRACE("--api-key-file");
-            jllama_model *loaded = load_tiny(model, {"--api-key-file", utf8(keys)});
+            jllama_model *loaded = load_tiny(model, {"--api-key-file", utf8_string(keys)});
             ASSERT_NE(loaded, nullptr) << jllama_last_error();
 #ifdef JLLAMA_HAS_NATIVE_SERVER
             // the keys configure an HTTP frontend: the attach argv reads the same option, and the
             // server it starts asks for the key of the file
             {
-                AttachedServer attached(loaded, {"--api-key-file", utf8(keys)});
+                AttachedServer attached(loaded, {"--api-key-file", utf8_string(keys)});
                 ASSERT_NE(attached.server, nullptr);
                 httplib::Client client = attached.client();
                 EXPECT_EQ(status_of(client.Get("/v1/models")), 401);
@@ -26742,7 +26481,7 @@ TEST(CApiNonAsciiPaths, LookupCachesAreReadAndWrittenUnderNonAsciiNames) {
         const auto cache = in_place(place, ".lookup.bin");
         const auto cache_tmp = in_place(place, ".lookup.bin.tmp");
         {
-            jllama_model *loaded = load_tiny(model, {"--spec-type", "ngram-cache", "-lcd", utf8(cache)});
+            jllama_model *loaded = load_tiny(model, {"--spec-type", "ngram-cache", "-lcd", utf8_string(cache)});
             ASSERT_NE(loaded, nullptr) << jllama_last_error();
             EXPECT_FALSE(greedy_answer(loaded, 16).empty());
             jllama_model_free(loaded); // writes the dynamic cache
@@ -26755,7 +26494,7 @@ TEST(CApiNonAsciiPaths, LookupCachesAreReadAndWrittenUnderNonAsciiNames) {
         // read back as the static cache: the speculative type starts with it
         const auto load_static = [&model](const std::filesystem::path &file) {
             LogCapture log;
-            jllama_model *loaded = load_tiny(model, {"--spec-type", "ngram-cache", "-lcs", utf8(file)});
+            jllama_model *loaded = load_tiny(model, {"--spec-type", "ngram-cache", "-lcs", utf8_string(file)});
             EXPECT_NE(loaded, nullptr) << jllama_last_error();
             if (loaded != nullptr) {
                 EXPECT_FALSE(greedy_answer(loaded, 8).empty());
@@ -26808,22 +26547,24 @@ TEST(CApiNonAsciiPaths, TheDraftModelControlVectorAndSpeechFilesTakeNonAsciiPath
         std::filesystem::copy_file(cvec, vector);
         std::filesystem::copy_file(backbone, tts_backbone);
         std::filesystem::copy_file(mmproj, tts_mmproj);
-        std::ofstream(reference, std::ios::binary).write(reinterpret_cast<const char *>(wav.data()), wav.size());
+        write_bytes(reference, wav);
 
-        jllama_model *loaded = load_tiny(utf8(in), {"--spec-draft-model", utf8(draft), "--spec-draft-ngl", "0",
-                                                    "--spec-type", "draft-simple", "--control-vector", utf8(vector)});
+        jllama_model *loaded =
+            load_tiny(utf8_string(in), {"--spec-draft-model", utf8_string(draft), "--spec-draft-ngl", "0",
+                                        "--spec-type", "draft-simple", "--control-vector", utf8_string(vector)});
         ASSERT_NE(loaded, nullptr) << jllama_last_error();
         EXPECT_FALSE(greedy_answer(loaded, 8).empty());
         jllama_model_free(loaded);
 
         jllama_tts_model *tts = nullptr;
-        ASSERT_EQ(jllama_tts_load(utf8(tts_backbone).c_str(), utf8(tts_mmproj).c_str(), 0, 2, &tts), JLLAMA_STATUS_OK)
+        ASSERT_EQ(jllama_tts_load(utf8_string(tts_backbone).c_str(), utf8_string(tts_mmproj).c_str(), 0, 2, &tts),
+                  JLLAMA_STATUS_OK)
             << jllama_last_error();
         jllama_tts_options options;
         jllama_tts_options_init(&options);
         options.max_frames = 4;
         options.top_k = 1;
-        const std::string reference_u8 = utf8(reference);
+        const std::string reference_u8 = utf8_string(reference);
         options.speaker_reference_path = reference_u8.c_str();
         unsigned char *speech = nullptr;
         size_t length = 0;
@@ -27043,15 +26784,12 @@ TEST(CApiServerRoutes, ARerankerAnswersNoEmbeddingsOnAnyPath) {
     const std::string message = "Pooling type 'rank' does not produce embeddings";
     float *values = nullptr;
     size_t count = 0;
-    EXPECT_EQ(jllama_embed(model, "hello there", &values, &count), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find(message), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_embed(model, "hello there", &values, &count), JLLAMA_STATUS_INVALID_REQUEST, message);
     EXPECT_EQ(values, nullptr);
     for (const bool oai : {false, true}) {
         Owned refused;
-        EXPECT_EQ(jllama_embeddings(model, R"({"input":"hello there"})", oai, &refused.s),
-                  JLLAMA_STATUS_INVALID_REQUEST)
-            << oai;
-        EXPECT_NE(std::string(jllama_last_error()).find(message), std::string::npos) << jllama_last_error();
+        expect_refused(jllama_embeddings(model, R"({"input":"hello there"})", oai, &refused.s),
+                       JLLAMA_STATUS_INVALID_REQUEST, message, oai);
     }
     {
         AttachedServer attached(model);
@@ -27434,8 +27172,7 @@ TEST(CApiEmbed, AnEmptyEmbeddingInputIsTheCallersMistake) {
     ASSERT_NE(model, nullptr) << jllama_last_error();
     float *values = nullptr;
     size_t count = 0;
-    EXPECT_EQ(jllama_embed(model, "", &values, &count), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("cannot be empty"), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_embed(model, "", &values, &count), JLLAMA_STATUS_INVALID_REQUEST, "cannot be empty");
     Owned oai;
     EXPECT_EQ(jllama_embeddings(model, R"({"input":""})", false, &oai.s), JLLAMA_STATUS_INVALID_REQUEST);
     // and the model answers the next one
@@ -27450,8 +27187,7 @@ TEST_F(CApi, ALoraListThatIsNoArrayIsTheCallersMistake) {
     // upstream's POST /lora-adapters answers a body that is no array with 400; the engine threw a
     // server error for it
     Owned response;
-    EXPECT_EQ(jllama_set_lora_adapters(model_, "{}", &response.s), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("JSON array"), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_set_lora_adapters(model_, "{}", &response.s), JLLAMA_STATUS_INVALID_REQUEST, "JSON array");
     EXPECT_EQ(jllama_set_lora_adapters(model_, "[]", &response.s), JLLAMA_STATUS_OK) << jllama_last_error();
 }
 
@@ -27470,8 +27206,7 @@ TEST_F(CApiFim, MalformedInfillFieldsAreRefusedAsUpstreamRefusesThem) {
     for (const auto &[body, message] : cases) {
         SCOPED_TRACE(body);
         Owned infill;
-        EXPECT_EQ(jllama_infill(model_, body, &infill.s), JLLAMA_STATUS_INVALID_REQUEST);
-        EXPECT_NE(std::string(jllama_last_error()).find(message), std::string::npos) << jllama_last_error();
+        expect_refused(jllama_infill(model_, body, &infill.s), JLLAMA_STATUS_INVALID_REQUEST, message);
         Owned raw;
         EXPECT_EQ(jllama_completions(model_, body, &raw.s), JLLAMA_STATUS_INVALID_REQUEST);
     }
@@ -27491,16 +27226,10 @@ TEST(CApiTrainer, AnOutputThatCannotBeWrittenAndAConfigItWouldChangeAreRefused) 
     const std::string path = write_tiny_llama_gguf("jllama-c-api-trainer-refusals");
     ASSERT_FALSE(path.empty());
     const std::filesystem::path dir = fresh_dir("jllama-c-api-trainer-refusals");
-    const auto config = [&](const std::string &out) {
-        return json{{"model_path", path},    {"training_text", training_corpus(24)},
-                    {"output_path", out},    {"epochs", 1},
-                    {"learning_rate", 1e-4}, {"n_ctx", 64},
-                    {"n_gpu_layers", 0},     {"val_split", 0.0}};
-    };
+    const auto config = [&](const std::string &out) { return finetune_config(path, out); };
     // what the configuration refuses is the caller's argument, what the file system refuses an error (TODO T7)
     const auto refused = [](const json &cfg, jllama_status status, const char *message) {
-        EXPECT_EQ(jllama_finetune(cfg.dump().c_str()), status) << cfg.dump();
-        EXPECT_NE(std::string(jllama_last_error()).find(message), std::string::npos) << jllama_last_error();
+        expect_refused(jllama_finetune(cfg.dump().c_str()), status, message, cfg.dump());
     };
     const auto nowhere = dir / "no-such-dir" / "out.gguf";
     refused(config(nowhere.string()), JLLAMA_STATUS_ERROR, "cannot write the output file");
@@ -27537,10 +27266,7 @@ jllama_status finetune_spec(const tiny_model_spec &spec, const std::filesystem::
     if (path.empty()) {
         return JLLAMA_STATUS_ERROR;
     }
-    const json cfg = {{"model_path", path},          {"training_text", training_corpus(24)},
-                      {"output_path", out.string()}, {"epochs", 1},
-                      {"learning_rate", 1e-4},       {"n_ctx", 64},
-                      {"n_gpu_layers", 0},           {"val_split", 0.0}};
+    const json cfg = finetune_config(path, out.string());
     const jllama_status status = jllama_finetune(cfg.dump().c_str());
     std::error_code ec;
     std::filesystem::remove(path, ec);
@@ -27717,10 +27443,7 @@ TEST(CApiTrainer, ADeepseek2WithoutRoutedExpertsTrainsItsLatentAttention) {
     ASSERT_EQ(input.count("blk.1.ffn_gate_exps.weight"), 0u);
     ASSERT_EQ(input.count("blk.1.ffn_gate.weight"), 1u);
     const std::filesystem::path out = std::filesystem::path(model + ".trained.gguf");
-    const json cfg = {{"model_path", model},         {"training_text", training_corpus(24)},
-                      {"output_path", out.string()}, {"epochs", 1},
-                      {"learning_rate", 1e-3},       {"n_ctx", 64},
-                      {"n_gpu_layers", 0},           {"val_split", 0.0}};
+    const json cfg = finetune_config(model, out.string(), training_corpus(24), {{"learning_rate", 1e-3}});
     ASSERT_EQ(jllama_finetune(cfg.dump().c_str()), JLLAMA_STATUS_OK) << jllama_last_error();
     const auto output = gguf_tensor_bytes(out.string());
     for (int il = 0; il < spec.n_layer; ++il) {
@@ -27749,10 +27472,7 @@ TEST(CApiTrainer, AModelWithAFusedQkvWeightTrainsItsProjections) {
     const auto input = gguf_tensor_bytes(model);
     ASSERT_EQ(input.count("blk.0.attn_qkv.weight"), 1u);
     const std::filesystem::path out = std::filesystem::path(model + ".trained.gguf");
-    const json cfg = {{"model_path", model},         {"training_text", training_corpus(24)},
-                      {"output_path", out.string()}, {"epochs", 1},
-                      {"learning_rate", 1e-3},       {"n_ctx", 64},
-                      {"n_gpu_layers", 0},           {"val_split", 0.0}};
+    const json cfg = finetune_config(model, out.string(), training_corpus(24), {{"learning_rate", 1e-3}});
     ASSERT_EQ(jllama_finetune(cfg.dump().c_str()), JLLAMA_STATUS_OK) << jllama_last_error();
     const auto output = gguf_tensor_bytes(out.string());
     const size_t row = static_cast<size_t>(spec.n_embd) * sizeof(float);
@@ -27819,13 +27539,8 @@ TEST(CApiTrainer, AnEncoderIsRefusedAndTheProcessGoesOn) {
     const std::filesystem::path out = std::filesystem::path(encoder + ".trained.gguf");
     std::error_code ec;
     std::filesystem::remove(out, ec);
-    const json cfg = {{"model_path", encoder},       {"training_text", training_corpus(48)},
-                      {"output_path", out.string()}, {"epochs", 1},
-                      {"learning_rate", 1e-4},       {"n_ctx", 64},
-                      {"n_gpu_layers", 0},           {"val_split", 0.0}};
-    EXPECT_EQ(jllama_finetune(cfg.dump().c_str()), JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("it keeps no KV cache (an encoder)"), std::string::npos)
-        << jllama_last_error();
+    const json cfg = finetune_config(encoder, out.string(), training_corpus(48));
+    expect_refused(jllama_finetune(cfg.dump().c_str()), JLLAMA_STATUS_ERROR, "it keeps no KV cache (an encoder)");
     EXPECT_FALSE(std::filesystem::exists(out));
     std::filesystem::remove(encoder, ec);
     // and a decoder trains in the same process
@@ -28015,9 +27730,7 @@ TEST(CApiTrainer, ATrainingStepThatDoesNotFitInMemoryFailsTheRun) {
     while (corpus.size() < 20000) {
         corpus += training_corpus(24);
     }
-    const json cfg = {{"model_path", model}, {"training_text", corpus}, {"output_path", model + ".trained.gguf"},
-                      {"epochs", 1},         {"learning_rate", 1e-4},   {"n_ctx", 0},
-                      {"n_gpu_layers", 0},   {"val_split", 0.0}};
+    const json cfg = finetune_config(model, model + ".trained.gguf", corpus, {{"n_ctx", 0}});
     expect_finetune_fails_under_a_limit(
         cfg.dump(), [](size_t) { return static_cast<memory_limit_t>(6ull << 30); },
         "not enough memory for the compute buffers of a training step of 12288 tokens");
@@ -28048,9 +27761,7 @@ TEST(CApiTrainer, ATrainingGraphOrContextThatDoesNotFitInMemoryFailsTheRunByName
     const auto limit = [stacks](size_t in_use) { return static_cast<memory_limit_t>(in_use + stacks + (1ull << 30)); };
     for (const int64_t n_ctx : {int64_t{0}, int64_t{8388608}}) {
         SCOPED_TRACE(n_ctx);
-        const json cfg = {{"model_path", model}, {"training_text", corpus}, {"output_path", model + ".trained.gguf"},
-                          {"epochs", 1},         {"learning_rate", 1e-4},   {"n_ctx", n_ctx},
-                          {"n_gpu_layers", 0},   {"val_split", 0.0}};
+        const json cfg = finetune_config(model, model + ".trained.gguf", corpus, {{"n_ctx", n_ctx}});
         expect_finetune_fails_under_a_limit(
             cfg.dump(), limit,
             n_ctx == 0 ? "fine-tuning failed: could not prepare the training graph of 12288 tokens"
@@ -28080,14 +27791,7 @@ TEST(CApiTrainer, AnOptimizerStateThatDoesNotFitInMemoryFailsTheRun) {
         remove_death_test_model(model);
         GTEST_SKIP() << "an address-space limit does not take here (qemu-user ignores RLIMIT_AS)";
     }
-    const json cfg = {{"model_path", model},
-                      {"training_text", training_corpus(48)},
-                      {"output_path", model + ".trained.gguf"},
-                      {"epochs", 1},
-                      {"learning_rate", 1e-4},
-                      {"n_ctx", 64},
-                      {"n_gpu_layers", 0},
-                      {"val_split", 0.0}};
+    const json cfg = finetune_config(model, model + ".trained.gguf", training_corpus(48));
     expect_finetune_fails_under_a_limit(
         cfg.dump(),
         [model_size, stacks](size_t in_use) { return static_cast<memory_limit_t>(in_use + 3 * model_size + stacks); },
@@ -28848,9 +28552,8 @@ TEST(CApiSleep, ASleepingModelWhoseFileIsGoneIsNotWokenAndAnswersWhenItIsBack) {
     const std::string moved = path + ".moved";
     std::filesystem::rename(path, moved);
     Owned refused;
-    EXPECT_EQ(jllama_completions(model, R"({"prompt":"Hello there","temperature":0,"n_predict":8})", &refused.s),
-              JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("cannot be woken"), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_completions(model, R"({"prompt":"Hello there","temperature":0,"n_predict":8})", &refused.s),
+                   JLLAMA_STATUS_ERROR, "cannot be woken");
     EXPECT_NE(std::string(jllama_last_error()).find(path), std::string::npos) << jllama_last_error();
     Owned meta;
     EXPECT_EQ(jllama_model_meta(model, &meta.s), JLLAMA_STATUS_ERROR);
@@ -28859,8 +28562,7 @@ TEST(CApiSleep, ASleepingModelWhoseFileIsGoneIsNotWokenAndAnswersWhenItIsBack) {
     const char *const chat = R"({"messages":[{"role":"user","content":"Hello"}],"max_tokens":4})";
     const char *const raw_chat = R"({"messages":[{"role":"user","content":"Hello"}],"n_predict":4})";
     Owned chat_refused;
-    EXPECT_EQ(jllama_chat_completions(model, chat, &chat_refused.s), JLLAMA_STATUS_ERROR) << jllama_last_error();
-    EXPECT_NE(std::string(jllama_last_error()).find(path), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_chat_completions(model, chat, &chat_refused.s), JLLAMA_STATUS_ERROR, path);
     int task = -1;
     EXPECT_EQ(jllama_chat_completions_stream_request(model, chat, &task), JLLAMA_STATUS_ERROR) << jllama_last_error();
     EXPECT_EQ(jllama_chat_completions_request(model, chat, &task), JLLAMA_STATUS_ERROR) << jllama_last_error();
@@ -28929,8 +28631,8 @@ TEST_F(CApiZonos3, AnEmptyTextIsTheCallersMistake) {
         jllama_tts_options_init(&options);
         unsigned char *bytes = nullptr;
         size_t length = 0;
-        EXPECT_EQ(jllama_tts_synthesize_options(tts(), text, &options, &bytes, &length), JLLAMA_STATUS_INVALID_REQUEST);
-        EXPECT_NE(std::string(jllama_last_error()).find("nothing to speak"), std::string::npos) << jllama_last_error();
+        expect_refused(jllama_tts_synthesize_options(tts(), text, &options, &bytes, &length),
+                       JLLAMA_STATUS_INVALID_REQUEST, "nothing to speak");
         EXPECT_EQ(bytes, nullptr);
     }
     std::vector<unsigned char> wav;
@@ -28955,9 +28657,8 @@ void expect_reference_refused(jllama_tts_model *tts, const std::string &clip, co
     options.speaker_reference_path = clip.c_str();
     unsigned char *wav = nullptr;
     size_t length = 0;
-    EXPECT_EQ(jllama_tts_synthesize_options(tts, "hello", &options, &wav, &length), JLLAMA_STATUS_INVALID_REQUEST)
-        << jllama_last_error();
-    EXPECT_NE(std::string(jllama_last_error()).find(needle), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_tts_synthesize_options(tts, "hello", &options, &wav, &length), JLLAMA_STATUS_INVALID_REQUEST,
+                   needle);
     EXPECT_EQ(wav, nullptr);
     jllama_bytes_free(wav);
 }
@@ -29123,8 +28824,8 @@ TEST(CApiQwen3TtsClone, AVideoAsTheSpeakerReferenceIsRefusedAndLeavesNoDecoderRu
     for (int i = 0; i < 3; ++i) {
         unsigned char *wav = nullptr;
         size_t length = 0;
-        EXPECT_EQ(jllama_tts_synthesize_options(tts, "hello", &options, &wav, &length), JLLAMA_STATUS_INVALID_REQUEST);
-        EXPECT_NE(std::string(jllama_last_error()).find("is no audio"), std::string::npos) << jllama_last_error();
+        expect_refused(jllama_tts_synthesize_options(tts, "hello", &options, &wav, &length),
+                       JLLAMA_STATUS_INVALID_REQUEST, "is no audio");
     }
     // a child the decoder's close ends is reaped there; give a slow machine a moment
     eventually([&] { return child_processes() <= before; }, std::chrono::seconds(5), std::chrono::milliseconds(50));
@@ -29163,8 +28864,8 @@ TEST(CApiQwen3TtsClone, AReferenceThatIsNoAudioIsRefusedWithoutStartingADecoder)
     options.speaker_reference_path = reference.c_str();
     unsigned char *wav = nullptr;
     size_t length = 0;
-    EXPECT_EQ(jllama_tts_synthesize_options(tts, "hello", &options, &wav, &length), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("is no audio"), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_tts_synthesize_options(tts, "hello", &options, &wav, &length), JLLAMA_STATUS_INVALID_REQUEST,
+                   "is no audio");
     EXPECT_FALSE(std::filesystem::exists(marker)) << "ffmpeg or ffprobe ran on the reference";
     jllama_tts_free(tts);
     std::error_code ec;
@@ -29483,8 +29184,7 @@ TEST(CApiServer, ASecondEmbeddedServerIsRefusedWhileOneRuns) {
     jllama_server *first = nullptr;
     ASSERT_EQ(server_start_args(args, &first), JLLAMA_STATUS_OK) << jllama_last_error();
     jllama_server *second = nullptr;
-    EXPECT_EQ(server_start_args(args, &second), JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("already running"), std::string::npos) << jllama_last_error();
+    expect_refused(server_start_args(args, &second), JLLAMA_STATUS_ERROR, "already running");
     EXPECT_EQ(second, nullptr);
     const std::string model_path = write_tiny_llama_gguf("jllama-c-api-two-servers-model");
     jllama_model *model = load_tiny(model_path, {});
@@ -29930,11 +29630,9 @@ static void a_router_relays_the_download_of_an_instance() {
     const std::string url = "http://127.0.0.1:" + std::to_string(held.port) + "/model.gguf";
     const std::filesystem::path cache = fresh_dir("jllama-c-api-router-instance-download-cache");
     const std::filesystem::path preset = cache / "presets.ini";
-    {
-        std::ofstream out(preset, std::ios::binary);
-        out << "[instance-dl]\nmodel-url = " << url << "\n\n"
-            << "[instance-dl-fail]\nmodel-url = http://127.0.0.1:" << held.port << "/missing.gguf\n";
-    }
+    write_bytes(preset, "[instance-dl]\nmodel-url = " + url + "\n\n" +
+                            "[instance-dl-fail]\nmodel-url = http://127.0.0.1:" + std::to_string(held.port) +
+                            "/missing.gguf\n");
     const scoped_env hf_home("HF_HOME", cache.string().c_str());
     const scoped_env llama_cache("LLAMA_CACHE", cache.string().c_str());
     // as in the test above (the failing instance's exit code alone says nothing about a leak)
@@ -30074,10 +29772,7 @@ TEST(CApiServer, ARouterUnloadThatWaitsAnswersOnceTheWorkerEnded) {
     ASSERT_FALSE(tiny.empty());
     const std::filesystem::path dir = fresh_dir("jllama-c-api-router-unload-wait");
     const std::filesystem::path preset = dir / "models.ini";
-    {
-        std::ofstream out(preset, std::ios::binary);
-        out << "[first]\nmodel = " << tiny << "\n\n[second]\nmodel = " << tiny << "\n";
-    }
+    write_bytes(preset, "[first]\nmodel = " + tiny + "\n\n[second]\nmodel = " + tiny + "\n");
     const scoped_worker_argv worker({JLLAMA_SERVER_MAIN});
     ASSERT_EQ(worker.status, JLLAMA_STATUS_OK) << jllama_last_error();
     const at_scope_exit remove_files([&]() {
@@ -30135,10 +29830,7 @@ static void a_router_refuses_a_request_without_autoload_to_a_model_whose_stop_is
     }
     std::filesystem::permissions(script, std::filesystem::perms::owner_all);
     const std::filesystem::path preset = dir / "models.ini";
-    {
-        std::ofstream out(preset, std::ios::binary);
-        out << "[tiny]\nmodel = " << tiny << "\nstop-timeout = 60\n";
-    }
+    write_bytes(preset, "[tiny]\nmodel = " + tiny + "\nstop-timeout = 60\n");
     const std::string script_path = script.string();
     const char *worker[] = {script_path.c_str()};
     ASSERT_EQ(jllama_server_set_worker_argv(1, worker), JLLAMA_STATUS_OK) << jllama_last_error();
@@ -30259,11 +29951,8 @@ static void a_router_that_fails_while_it_is_created_leaves_no_measure_worker_beh
     ASSERT_TRUE(std::filesystem::create_directories(models));
     std::filesystem::copy_file(tiny, models / "tiny.gguf");
     const std::filesystem::path preset = models / "preset.ini";
-    {
-        std::ofstream out(preset, std::ios::binary);
-        out << "[first]\nmodel = " << tiny << "\nload-on-startup = true\n[second]\nmodel = " << tiny
-            << "\nload-on-startup = true\n";
-    }
+    write_bytes(preset, "[first]\nmodel = " + tiny + "\nload-on-startup = true\n[second]\nmodel = " + tiny +
+                            "\nload-on-startup = true\n");
     std::unique_ptr<scoped_worker_argv> worker(new scoped_worker_argv({JLLAMA_SERVER_MAIN}));
     ASSERT_EQ(worker->status, JLLAMA_STATUS_OK) << jllama_last_error();
     const std::string models_dir = models.string();
@@ -30384,10 +30073,7 @@ void a_lease_that_ends_while_the_router_stops_does_not_outlive_it() {
     const std::string tiny = write_tiny_llama_gguf("jllama-c-api-service-lease");
     ASSERT_FALSE(tiny.empty());
     const std::filesystem::path preset = dirs.dir / "models.ini";
-    {
-        std::ofstream out(preset, std::ios::binary);
-        out << "[first]\nmodel = " << tiny << "\n";
-    }
+    write_bytes(preset, "[first]\nmodel = " + tiny + "\n");
     std::unique_ptr<scoped_worker_argv> worker(new scoped_worker_argv({JLLAMA_SERVER_MAIN}));
     ASSERT_EQ(worker->status, JLLAMA_STATUS_OK) << jllama_last_error();
     server_service_set_lease_end_hook_for_testing(&wait_for_the_router_to_be_gone);
@@ -31115,10 +30801,7 @@ TEST(CApiLogFile, AServerThatListenedKeepsTheFileItTookOverWhicheverThreadComesF
     const std::string model = write_tiny_llama_gguf("jllama-c-api-log-server-race");
     ASSERT_FALSE(model.empty());
     const std::filesystem::path broken = jllama_test::unique_temp_path("jllama-log-server-race", ".gguf");
-    {
-        std::ofstream out(broken, std::ios::binary);
-        out << "this is no GGUF file";
-    }
+    write_bytes(broken, "this is no GGUF file");
     const auto a = log_file_path("jllama-c-api-log-server-race-a");
     const auto b = log_file_path("jllama-c-api-log-server-race-b");
     std::error_code ec;
@@ -32678,8 +32361,7 @@ TEST(CApiSleep, ADecisionOnASleepingModelWhoseFileIsGoneIsRefusedAndTheProcessGo
     const std::string moved = path + ".moved";
     std::filesystem::rename(path, moved);
     Owned refused;
-    EXPECT_EQ(jllama_systemone(model, SYSTEMONE_REQUEST, &refused.s), JLLAMA_STATUS_ERROR);
-    EXPECT_NE(std::string(jllama_last_error()).find("cannot be woken"), std::string::npos) << jllama_last_error();
+    expect_refused(jllama_systemone(model, SYSTEMONE_REQUEST, &refused.s), JLLAMA_STATUS_ERROR, "cannot be woken");
     std::filesystem::rename(moved, path);
     Owned response;
     ASSERT_EQ(jllama_systemone(model, SYSTEMONE_REQUEST, &response.s), JLLAMA_STATUS_OK) << jllama_last_error();
@@ -32700,11 +32382,7 @@ TEST(CApiSlotFiles, RestoringAFileThatWasNeverSavedEmptiesTheSlotAndTheModelGoes
     jllama_model *model = load_tiny(path, {"-c", "128", "--slot-save-path", dir.string()});
     ASSERT_NE(model, nullptr) << jllama_last_error();
     const char *request = R"({"prompt":"Hello there, a prompt of some tokens","n_predict":2,"temperature":0})";
-    const auto complete = [&]() {
-        Owned completion;
-        EXPECT_EQ(jllama_completions(model, request, &completion.s), JLLAMA_STATUS_OK) << jllama_last_error();
-        return completion.s != nullptr ? json::parse(completion.str()) : json::object();
-    };
+    const auto complete = [&]() { return completion_of(model, request); };
     complete();
     // the slot holds the prompt: the same request takes it from the cache
     ASSERT_GT(complete().at("timings").at("cache_n").get<int>(), 0);
@@ -32771,9 +32449,8 @@ TEST(CApiSlotFiles, ASlotSavedWithALargerContextIsRefusedByASmallerOne) {
         ASSERT_NE(model, nullptr);
         ASSERT_LT(slot_context(model), saved_tokens) << "the slot holds the saved prompt";
         Owned response;
-        EXPECT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "large.bin", &response.s),
-                  JLLAMA_STATUS_INVALID_REQUEST);
-        EXPECT_NE(std::string(jllama_last_error()).find(reason), std::string::npos) << jllama_last_error();
+        expect_refused(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "large.bin", &response.s),
+                       JLLAMA_STATUS_INVALID_REQUEST, reason);
         Owned completion;
         ASSERT_EQ(jllama_completions(model, R"({"prompt":"Hello","n_predict":2,"temperature":0})", &completion.s),
                   JLLAMA_STATUS_OK)
@@ -32967,9 +32644,7 @@ TEST(CApiImatrix, AnOutputInADirectoryThatDoesNotExistIsRefusedByItsPath) {
     const std::filesystem::path missing_dir = jllama_test::unique_temp_path("jllama-imatrix-no-such-dir");
     ASSERT_FALSE(std::filesystem::exists(missing_dir));
     const auto refused = [](jllama_status status, const std::string &output, const char *what) {
-        EXPECT_EQ(status, JLLAMA_STATUS_ERROR) << what;
-        EXPECT_NE(std::string(jllama_last_error()).find(output), std::string::npos)
-            << what << ": " << jllama_last_error();
+        expect_refused(status, JLLAMA_STATUS_ERROR, output, what);
     };
     const std::string computed = (missing_dir / "computed.imatrix.gguf").string();
     refused(jllama_imatrix(model.c_str(), text.c_str(), computed.c_str(), 32, 0, 2, 0, nullptr, nullptr, nullptr),
@@ -33512,17 +33187,8 @@ TEST(CApiLifecycle, AFreeRightAfterTheLoadStopsALoopThatHasNotStartedYet) {
 
 namespace {
 
-BatchAnswer short_prompt_answer(jllama_model *model) {
-    BatchAnswer a;
-    Owned completion;
-    const char *request = R"({"prompt":"H","temperature":0,"n_predict":12,"cache_prompt":false})";
-    if (jllama_completions(model, request, &completion.s) == JLLAMA_STATUS_OK) {
-        a.content = json::parse(completion.str()).at("content").get<std::string>();
-    } else {
-        a.error = jllama_last_error();
-    }
-    return a;
-}
+// A short prompt, which two slots evaluate in one batch.
+const char *const SHORT_PROMPT_REQUEST = R"({"prompt":"H","temperature":0,"n_predict":12,"cache_prompt":false})";
 
 } // namespace
 
@@ -33538,7 +33204,7 @@ TEST(CApiBatchSize, TwoSlotsThatDraftAtTheSameStepShareTheBatch) {
     ASSERT_FALSE(path.empty());
     jllama_model *alone = load_tiny(path, {"-b", "64", "-np", "2"});
     ASSERT_NE(alone, nullptr) << jllama_last_error();
-    const BatchAnswer reference = short_prompt_answer(alone);
+    const BatchAnswer reference = batch_answer(alone, SHORT_PROMPT_REQUEST);
     jllama_model_free(alone);
     ASSERT_TRUE(reference.error.empty()) << reference.error;
     ASSERT_FALSE(reference.content.empty());
@@ -33550,7 +33216,7 @@ TEST(CApiBatchSize, TwoSlotsThatDraftAtTheSameStepShareTheBatch) {
     std::vector<BatchAnswer> answers(2);
     std::vector<std::thread> callers;
     for (size_t i = 0; i < answers.size(); ++i) {
-        callers.emplace_back([&answers, i, model]() { answers[i] = short_prompt_answer(model); });
+        callers.emplace_back([&answers, i, model]() { answers[i] = batch_answer(model, SHORT_PROMPT_REQUEST); });
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(300)); // both requests wait in the queue
     loop.open();
@@ -33737,9 +33403,8 @@ TEST(CApiKvUnified, APerSlotLimitIsTheContextOfEverySlotOfAUnifiedCache) {
     ASSERT_NE(capped, nullptr) << jllama_last_error();
     EXPECT_EQ(slot_contexts(capped), (std::vector<int>{64, 64}));
     Owned refused;
-    EXPECT_EQ(jllama_completions(capped, long_prompt.dump().c_str(), &refused.s), JLLAMA_STATUS_INVALID_REQUEST);
-    EXPECT_NE(std::string(jllama_last_error()).find("exceeds the available context size"), std::string::npos)
-        << jllama_last_error();
+    expect_refused(jllama_completions(capped, long_prompt.dump().c_str(), &refused.s), JLLAMA_STATUS_INVALID_REQUEST,
+                   "exceeds the available context size");
     jllama_model_free(capped);
 
     jllama_model *uncapped = load_tiny(path, {"-np", "2", "--kv-unified", "-c", "256"});
@@ -33955,10 +33620,8 @@ TEST(CApiChatTokens, AThinkingTagEndsTheReasoningOnlyAsItsTokenNotSpelledOut) {
                               {"temperature", 0},
                               {"n_predict", 30},
                               {"grammar", grammar}};
-        Owned response;
-        EXPECT_EQ(jllama_chat_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        return response.s != nullptr ? json::parse(response.str()).at("choices").at(0).at("message") : json();
+        const json response = chat_completion_of(model, request.dump());
+        return !response.empty() ? response.at("choices").at(0).at("message") : json();
     };
     const json tokens =
         chat("root ::= <[" + std::to_string(think) + "]> \"plan\" <[" + std::to_string(end_think) + "]> \"answer\"");
@@ -34173,6 +33836,117 @@ std::string write_named_tool_model(const std::string &prefix) {
     spec.n_ctx_train = 2048;
     return write_tiny_llama_gguf(spec);
 }
+
+// The flag tool in the shape of the /v1/responses route: the chat tool's function with its type.
+json responses_tool(const char *name) {
+    json tool = flag_tool(name).at("function");
+    tool["type"] = "function";
+    return tool;
+}
+
+// The flag tool in the shape of the /v1/messages route (Anthropic's).
+json anthropic_tool(const char *name) {
+    const json function = flag_tool(name).at("function");
+    return json{
+        {"name", name}, {"description", function.at("description")}, {"input_schema", function.at("parameters")}};
+}
+
+// A tool choice that names one function.
+json named_tool(const char *name) { return json{{"type", "function"}, {"function", {{"name", name}}}}; }
+
+// A tool choice of the allowed functions `names`, in a mode.
+json allowed_tools(const char *mode, const json &names) {
+    json tools = json::array();
+    for (const auto &name : names) {
+        tools.push_back({{"type", "function"}, {"function", {{"name", name}}}});
+    }
+    return json{{"type", "allowed_tools"}, {"allowed_tools", {{"mode", mode}, {"tools", tools}}}};
+}
+
+// A chat request that continues an assistant message opening a call ("<tool_call>\n") after a "Hi", with
+// `tools` and the fields of `extra`.
+json hermes_continuation(const json &tools, json extra) {
+    extra["messages"] = json::array(
+        {json{{"role", "user"}, {"content", "Hi"}}, json{{"role", "assistant"}, {"content", "<tool_call>\n"}}});
+    extra["tools"] = tools;
+    return extra;
+}
+
+// The tool every call of a chat answer names (a random model may call it more than once), the answer when the
+// calls name none or several, "no response" without an answer.
+std::string chat_tool_names(jllama_model *model, const std::string &request) {
+    Owned response;
+    EXPECT_EQ(jllama_chat_completions(model, request.c_str(), &response.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    if (response.s == nullptr) {
+        return std::string("no response");
+    }
+    const json calls = json::parse(response.str()).at("choices").at(0).at("message").value("tool_calls", json());
+    std::set<std::string> names;
+    for (const auto &call : calls.is_array() ? calls : json::array()) {
+        names.insert(call.at("function").value("name", std::string()));
+    }
+    return names.size() == 1 ? *names.begin() : response.str();
+}
+
+// A tool call of a streamed chat answer: a delta with an id opens one. The index of each of its deltas (-1
+// without one), its name and its arguments, as their pieces add up.
+struct streamed_call {
+    bool opened = false;
+    std::string id;
+    std::vector<int> indices;
+    std::string name;
+    std::string arguments;
+};
+
+// The tool calls of a streamed chat answer, received to its end, and its last finish_reason. `error` names a
+// receive that failed, which ends the stream there.
+struct streamed_answer {
+    std::vector<streamed_call> calls;
+    std::string finish_reason;
+    std::string error;
+};
+
+streamed_answer streamed_tool_calls(jllama_model *model, int task) {
+    streamed_answer answer;
+    for (bool stop = false; !stop && task >= 0;) {
+        Owned envelope;
+        if (jllama_chat_completions_stream_receive(model, task, &envelope.s, &stop) != JLLAMA_STATUS_OK) {
+            answer.error = std::string("receive failed: ") + jllama_last_error();
+            return answer;
+        }
+        const json parsed = json::parse(envelope.str()); // kept: a range-for over a member of a temporary dangles
+        for (const json &chunk : parsed.at("data")) {
+            const json &c = chunk.at("choices").at(0);
+            if (c.contains("finish_reason") && c.at("finish_reason").is_string()) {
+                answer.finish_reason = c.at("finish_reason").get<std::string>();
+            }
+            if (!c.contains("delta") || !c.at("delta").contains("tool_calls")) {
+                continue;
+            }
+            for (const json &delta : c.at("delta").at("tool_calls")) {
+                if (delta.contains("id") || answer.calls.empty()) {
+                    answer.calls.emplace_back();
+                }
+                streamed_call &call = answer.calls.back();
+                call.indices.push_back(delta.value("index", -1));
+                if (delta.contains("id")) {
+                    call.opened = true;
+                    call.id = delta.at("id").get<std::string>();
+                }
+                if (delta.contains("function")) {
+                    const json &f = delta.at("function");
+                    if (f.contains("name") && f.at("name").is_string()) {
+                        call.name += f.at("name").get<std::string>();
+                    }
+                    if (f.contains("arguments") && f.at("arguments").is_string()) {
+                        call.arguments += f.at("arguments").get<std::string>();
+                    }
+                }
+            }
+        }
+    }
+    return answer;
+}
 } // namespace
 
 TEST(CApiChatTokens, ANamedToolChoiceCallsTheToolItNames) {
@@ -34193,42 +33967,17 @@ TEST(CApiChatTokens, ANamedToolChoiceCallsTheToolItNames) {
     // the grammar is fed the prompt first, so the model writes the call itself, which the grammar
     // fixes up to the tool's name.
     const auto request = [&](const json &tool_choice) {
-        return json{{"messages", json::array({json{{"role", "user"}, {"content", "Hi"}},
-                                              json{{"role", "assistant"}, {"content", "<tool_call>\n"}}})},
-                    {"tools", json::array({flag_tool("set"), flag_tool("get")})},
-                    {"tool_choice", tool_choice},
-                    {"temperature", 0},
-                    {"n_predict", 200}}
+        return hermes_continuation(json::array({flag_tool("set"), flag_tool("get")}),
+                                   {{"tool_choice", tool_choice}, {"temperature", 0}, {"n_predict", 200}})
             .dump();
     };
-    const auto called = [&](const json &tool_choice) {
-        Owned response;
-        EXPECT_EQ(jllama_chat_completions(model, request(tool_choice).c_str(), &response.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        if (response.s == nullptr) {
-            return std::string("no response");
-        }
-        // the tool every call of the answer names (a random model may call it more than once)
-        const json calls = json::parse(response.str()).at("choices").at(0).at("message").value("tool_calls", json());
-        std::set<std::string> names;
-        for (const auto &call : calls.is_array() ? calls : json::array()) {
-            names.insert(call.at("function").value("name", std::string()));
-        }
-        return names.size() == 1 ? *names.begin() : response.str();
-    };
-    const auto named = [](const char *name) { return json{{"type", "function"}, {"function", {{"name", name}}}}; };
-    const auto allowed = [](const char *mode, const json &names) {
-        json tools = json::array();
-        for (const auto &name : names) {
-            tools.push_back({{"type", "function"}, {"function", {{"name", name}}}});
-        }
-        return json{{"type", "allowed_tools"}, {"allowed_tools", {{"mode", mode}, {"tools", tools}}}};
-    };
-    EXPECT_EQ(called(named("set")), "set");
-    EXPECT_EQ(called(named("get")), "get");
-    EXPECT_EQ(called(allowed("required", json::array({"get"}))), "get");
-    EXPECT_EQ(called(allowed("required", json::array({"set"}))), "set");
-    for (const json &refused : {named("missing"), allowed("required", json::array()),
+    // the tool every call of the answer names
+    const auto called = [&](const json &tool_choice) { return chat_tool_names(model, request(tool_choice)); };
+    EXPECT_EQ(called(named_tool("set")), "set");
+    EXPECT_EQ(called(named_tool("get")), "get");
+    EXPECT_EQ(called(allowed_tools("required", json::array({"get"}))), "get");
+    EXPECT_EQ(called(allowed_tools("required", json::array({"set"}))), "set");
+    for (const json &refused : {named_tool("missing"), allowed_tools("required", json::array()),
                                 json{{"type", "custom"}, {"custom", {{"name", "set"}}}}}) {
         SCOPED_TRACE(refused.dump());
         Owned response;
@@ -34236,7 +33985,7 @@ TEST(CApiChatTokens, ANamedToolChoiceCallsTheToolItNames) {
         EXPECT_EQ(response.s, nullptr);
     }
     // the model answers after the refusals
-    EXPECT_EQ(called(named("get")), "get");
+    EXPECT_EQ(called(named_tool("get")), "get");
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
@@ -34247,23 +33996,16 @@ TEST(CApiChatTokens, AStreamedToolCallIsTheCallOfTheBlockingAnswer) {
     // delta.tool_calls -- its id and name in the first delta of the call, the arguments in pieces -- and their
     // sum is the call the blocking answer makes, with finish_reason tool_calls on the last chunk. Both requests
     // evaluate their whole prompt (no cache), so they are the same computation.
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-streamed-call";
-    spec.eos = 4;
-    spec.eos_is_control = true;
-    spec.n_ctx_train = 2048;
-    const std::string path = write_tiny_llama_gguf(spec);
+    const std::string path = write_named_tool_model("jllama-c-api-streamed-call");
     ASSERT_FALSE(path.empty());
     jllama_model *model = load_tiny(path, {"-c", "2048", "--chat-template", hermes_tool_template()});
     ASSERT_NE(model, nullptr) << jllama_last_error();
-    const json request{{"messages", json::array({json{{"role", "user"}, {"content", "Hi"}},
-                                                 json{{"role", "assistant"}, {"content", "<tool_call>\n"}}})},
-                       {"tools", json::array({flag_tool("set"), flag_tool("get")})},
-                       {"tool_choice", "required"},
-                       {"parallel_tool_calls", false},
-                       {"temperature", 0},
-                       {"cache_prompt", false},
-                       {"n_predict", 160}};
+    const json request =
+        hermes_continuation(json::array({flag_tool("set"), flag_tool("get")}), {{"tool_choice", "required"},
+                                                                                {"parallel_tool_calls", false},
+                                                                                {"temperature", 0},
+                                                                                {"cache_prompt", false},
+                                                                                {"n_predict", 160}});
     Owned blocking;
     ASSERT_EQ(jllama_chat_completions(model, request.dump().c_str(), &blocking.s), JLLAMA_STATUS_OK)
         << jllama_last_error();
@@ -34274,47 +34016,28 @@ TEST(CApiChatTokens, AStreamedToolCallIsTheCallOfTheBlockingAnswer) {
     int task = -1;
     ASSERT_EQ(jllama_chat_completions_stream_request(model, request.dump().c_str(), &task), JLLAMA_STATUS_OK)
         << jllama_last_error();
+    const streamed_answer streamed = streamed_tool_calls(model, task);
+    ASSERT_TRUE(streamed.error.empty()) << streamed.error;
     std::string id;
     std::string name;
     std::string arguments;
-    std::string finish_reason;
     int calls_opened = 0;
-    for (bool stop = false; !stop;) {
-        Owned envelope;
-        ASSERT_EQ(jllama_chat_completions_stream_receive(model, task, &envelope.s, &stop), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        const json parsed = json::parse(envelope.str()); // kept: a range-for over a member of a temporary dangles
-        for (const json &chunk : parsed.at("data")) {
-            const json &c = chunk.at("choices").at(0);
-            if (c.contains("finish_reason") && c.at("finish_reason").is_string()) {
-                finish_reason = c.at("finish_reason").get<std::string>();
-            }
-            if (!c.contains("delta") || !c.at("delta").contains("tool_calls")) {
-                continue;
-            }
-            for (const json &delta : c.at("delta").at("tool_calls")) {
-                EXPECT_EQ(delta.value("index", -1), 0) << delta.dump();
-                if (delta.contains("id")) {
-                    id = delta.at("id").get<std::string>();
-                    ++calls_opened;
-                }
-                if (delta.contains("function")) {
-                    const json &f = delta.at("function");
-                    if (f.contains("name") && f.at("name").is_string()) {
-                        name += f.at("name").get<std::string>();
-                    }
-                    if (f.contains("arguments") && f.at("arguments").is_string()) {
-                        arguments += f.at("arguments").get<std::string>();
-                    }
-                }
-            }
+    for (const streamed_call &delta_call : streamed.calls) {
+        for (const int index : delta_call.indices) {
+            EXPECT_EQ(index, 0) << delta_call.name;
         }
+        if (delta_call.opened) {
+            id = delta_call.id;
+            ++calls_opened;
+        }
+        name += delta_call.name;
+        arguments += delta_call.arguments;
     }
     EXPECT_EQ(calls_opened, 1);
     EXPECT_FALSE(id.empty());
     EXPECT_EQ(name, call.at("function").at("name").get<std::string>());
     EXPECT_EQ(json::parse(arguments), json::parse(call.at("function").at("arguments").get<std::string>())) << arguments;
-    EXPECT_EQ(finish_reason, "tool_calls");
+    EXPECT_EQ(streamed.finish_reason, "tool_calls");
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
@@ -34328,31 +34051,22 @@ TEST(CApiChatTokens, AJsonCallFormatMakesOneCallWithoutParallelToolCalls) {
     // and a logit bias on "<" makes the random model open another <tool_call> wherever the grammar
     // lets it: without parallel calls it may not, and the answer ends after the first call -- with the
     // end of generation, a control token here, so that its byte is no text after the call.
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-one-call";
-    spec.eos = 4;
-    spec.eos_is_control = true;
-    spec.n_ctx_train = 2048;
-    const std::string path = write_tiny_llama_gguf(spec);
+    const std::string path = write_named_tool_model("jllama-c-api-one-call");
     ASSERT_FALSE(path.empty());
     jllama_model *model = load_tiny(path, {"-c", "2048", "--chat-template", hermes_tool_template()});
     ASSERT_NE(model, nullptr) << jllama_last_error();
     const auto calls = [&](bool parallel) {
-        const json request{{"messages", json::array({json{{"role", "user"}, {"content", "Hi"}},
-                                                     json{{"role", "assistant"}, {"content", "<tool_call>\n"}}})},
-                           {"tools", json::array({flag_tool("set"), flag_tool("get")})},
-                           {"tool_choice", "required"},
-                           {"parallel_tool_calls", parallel},
-                           {"logit_bias", json::array({json::array({"<", 20})})},
-                           {"temperature", 0},
-                           {"n_predict", 160}};
-        Owned response;
-        EXPECT_EQ(jllama_chat_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        if (response.s == nullptr) {
+        const json request = hermes_continuation(json::array({flag_tool("set"), flag_tool("get")}),
+                                                 {{"tool_choice", "required"},
+                                                  {"parallel_tool_calls", parallel},
+                                                  {"logit_bias", json::array({json::array({"<", 20})})},
+                                                  {"temperature", 0},
+                                                  {"n_predict", 160}});
+        const json response = chat_completion_of(model, request.dump());
+        if (response.empty()) {
             return json();
         }
-        return json::parse(response.str()).at("choices").at(0);
+        return response.at("choices").at(0);
     };
     const json one = calls(false);
     ASSERT_TRUE(one.at("message").contains("tool_calls")) << one.dump();
@@ -34402,28 +34116,11 @@ TEST(CApiChatTokens, ANamedToolChoiceHoldsForASpecializedParser) {
                               {"n_predict", 200},
                               {"logit_bias", json::array({json::array({tool_call, 100}), json::array({tool_close, 50}),
                                                           json::array({eos, 100})})}};
-        Owned response;
-        EXPECT_EQ(jllama_chat_completions(model, request.dump().c_str(), &response.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        if (response.s == nullptr) {
-            return std::string("no response");
-        }
-        const json calls = json::parse(response.str()).at("choices").at(0).at("message").value("tool_calls", json());
-        std::set<std::string> names;
-        for (const auto &call : calls.is_array() ? calls : json::array()) {
-            names.insert(call.at("function").value("name", std::string()));
-        }
-        return names.size() == 1 ? *names.begin() : response.str();
+        return chat_tool_names(model, request.dump());
     };
-    const auto named = [](const char *name) { return json{{"type", "function"}, {"function", {{"name", name}}}}; };
-    const auto allowed = [](const char *name) {
-        return json{
-            {"type", "allowed_tools"},
-            {"allowed_tools",
-             {{"mode", "required"}, {"tools", json::array({{{"type", "function"}, {"function", {{"name", name}}}}})}}}};
-    };
-    EXPECT_EQ(called(named("set")), "set");
-    EXPECT_EQ(called(named("get")), "get");
+    const auto allowed = [](const char *name) { return allowed_tools("required", json::array({name})); };
+    EXPECT_EQ(called(named_tool("set")), "set");
+    EXPECT_EQ(called(named_tool("get")), "get");
     EXPECT_EQ(called(allowed("set")), "set");
     EXPECT_EQ(called(allowed("get")), "get");
     // the same through the stream (TODO CT8, coverage): the names of the delta.tool_calls are the named tool's
@@ -34439,38 +34136,20 @@ TEST(CApiChatTokens, ANamedToolChoiceHoldsForASpecializedParser) {
         int task = -1;
         EXPECT_EQ(jllama_chat_completions_stream_request(model, request.dump().c_str(), &task), JLLAMA_STATUS_OK)
             << jllama_last_error();
-        std::set<std::string> names;
-        std::string current;
-        for (bool stop = false; !stop && task >= 0;) {
-            Owned envelope;
-            if (jllama_chat_completions_stream_receive(model, task, &envelope.s, &stop) != JLLAMA_STATUS_OK) {
-                return std::string("receive failed: ") + jllama_last_error();
-            }
-            const json parsed = json::parse(envelope.str());
-            for (const json &chunk : parsed.at("data")) {
-                const json &c = chunk.at("choices").at(0);
-                if (!c.contains("delta") || !c.at("delta").contains("tool_calls")) {
-                    continue;
-                }
-                for (const json &delta : c.at("delta").at("tool_calls")) {
-                    if (delta.contains("id") && !current.empty()) {
-                        names.insert(current);
-                        current.clear();
-                    }
-                    if (delta.contains("function") && delta.at("function").contains("name") &&
-                        delta.at("function").at("name").is_string()) {
-                        current += delta.at("function").at("name").get<std::string>();
-                    }
-                }
-            }
+        const streamed_answer answer = streamed_tool_calls(model, task);
+        if (!answer.error.empty()) {
+            return answer.error;
         }
-        if (!current.empty()) {
-            names.insert(current);
+        std::set<std::string> names;
+        for (const streamed_call &call : answer.calls) {
+            if (!call.name.empty()) {
+                names.insert(call.name);
+            }
         }
         return names.size() == 1 ? *names.begin() : std::to_string(names.size()) + " names";
     };
-    EXPECT_EQ(streamed(named("set")), "set");
-    EXPECT_EQ(streamed(named("get")), "get");
+    EXPECT_EQ(streamed(named_tool("set")), "set");
+    EXPECT_EQ(streamed(named_tool("get")), "get");
     EXPECT_EQ(streamed(allowed("get")), "get");
     jllama_model_free(model);
     std::error_code ignored;
@@ -34517,6 +34196,37 @@ TEST(CApiChatTokens, ANamedToolChoiceKeepsEveryToolInThePromptAndTheCachedPrefix
 }
 
 #ifdef JLLAMA_HAS_NATIVE_SERVER
+namespace {
+// The one name the items of type `type` in the list `list` of a route's answer give, the answer when they
+// give none or several; the status and the body when the route did not answer 200, "no response: <error>"
+// without an answer.
+std::string route_call_names(const httplib::Result &result, const char *list, const char *type) {
+    if (!result) {
+        return std::string("no response: ") + httplib::to_string(result.error());
+    }
+    if (result->status != 200) {
+        return std::to_string(result->status) + " " + result->body;
+    }
+    std::set<std::string> names;
+    for (const auto &item : json::parse(result->body).value(list, json::array())) {
+        if (item.value("type", std::string()) == type) {
+            names.insert(item.value("name", std::string()));
+        }
+    }
+    return names.size() == 1 ? *names.begin() : result->body;
+}
+
+// The function a /v1/responses answer calls.
+std::string responses_call_names(const httplib::Result &result) {
+    return route_call_names(result, "output", "function_call");
+}
+
+// The tool a /v1/messages answer uses.
+std::string messages_tool_use_names(const httplib::Result &result) {
+    return route_call_names(result, "content", "tool_use");
+}
+} // namespace
+
 TEST(CApiChatTokens, TheServerRoutesHonourANamedToolChoice) {
     // The attached server's two routes that name a tool in another shape than the chat API
     // (patches/0048): /v1/responses ({"type":"function","name":...} and allowed_tools with "mode" and
@@ -34533,11 +34243,6 @@ TEST(CApiChatTokens, TheServerRoutesHonourANamedToolChoice) {
         ASSERT_NE(attached.server, nullptr);
         httplib::Client client = attached.client();
         client.set_read_timeout(60, 0);
-        const auto responses_tool = [](const char *name) {
-            json tool = flag_tool(name).at("function");
-            tool["type"] = "function";
-            return tool;
-        };
         const auto responses = [&](const json &tool_choice) {
             const json body = {
                 {"input",
@@ -34547,20 +34252,7 @@ TEST(CApiChatTokens, TheServerRoutesHonourANamedToolChoice) {
                 {"tool_choice", tool_choice},
                 {"temperature", 0},
                 {"max_output_tokens", 200}};
-            const auto result = client.Post("/v1/responses", body.dump(), "application/json");
-            if (!result) {
-                return std::string("no response: ") + httplib::to_string(result.error());
-            }
-            if (result->status != 200) {
-                return std::to_string(result->status) + " " + result->body;
-            }
-            std::set<std::string> names;
-            for (const auto &item : json::parse(result->body).value("output", json::array())) {
-                if (item.value("type", std::string()) == "function_call") {
-                    names.insert(item.value("name", std::string()));
-                }
-            }
-            return names.size() == 1 ? *names.begin() : result->body;
+            return responses_call_names(client.Post("/v1/responses", body.dump(), "application/json"));
         };
         EXPECT_EQ(responses({{"type", "function"}, {"name", "get"}}), "get");
         EXPECT_EQ(responses({{"type", "function"}, {"name", "set"}}), "set");
@@ -34569,47 +34261,20 @@ TEST(CApiChatTokens, TheServerRoutesHonourANamedToolChoice) {
                              {"tools", json::array({{{"type", "function"}, {"name", "get"}}})}}),
                   "get");
 
-        const auto anthropic_tool = [](const char *name) {
-            const json function = flag_tool(name).at("function");
-            return json{{"name", name},
-                        {"description", function.at("description")},
-                        {"input_schema", function.at("parameters")}};
-        };
         const auto messages = [&](const json &tool_choice) {
-            const json body = {{"model", "tiny"},
-                               {"max_tokens", 200},
-                               {"temperature", 0},
-                               {"messages", json::array({json{{"role", "user"}, {"content", "Hi"}},
-                                                         json{{"role", "assistant"}, {"content", "<tool_call>\n"}}})},
-                               {"tools", json::array({anthropic_tool("set"), anthropic_tool("get")})},
-                               {"tool_choice", tool_choice}};
-            const auto result = client.Post("/v1/messages", body.dump(), "application/json");
-            if (!result) {
-                return std::string("no response: ") + httplib::to_string(result.error());
-            }
-            if (result->status != 200) {
-                return std::to_string(result->status) + " " + result->body;
-            }
-            std::set<std::string> names;
-            for (const auto &block : json::parse(result->body).value("content", json::array())) {
-                if (block.value("type", std::string()) == "tool_use") {
-                    names.insert(block.value("name", std::string()));
-                }
-            }
-            return names.size() == 1 ? *names.begin() : result->body;
+            const json body = hermes_continuation(
+                json::array({anthropic_tool("set"), anthropic_tool("get")}),
+                {{"model", "tiny"}, {"max_tokens", 200}, {"temperature", 0}, {"tool_choice", tool_choice}});
+            return messages_tool_use_names(client.Post("/v1/messages", body.dump(), "application/json"));
         };
         EXPECT_EQ(messages({{"type", "tool"}, {"name", "get"}}), "get");
         EXPECT_EQ(messages({{"type", "tool"}, {"name", "set"}}), "set");
 
         // Anthropic's {"type":"none"} is OpenAI's "none" (patches/0048; upstream dropped it, so the
         // model could call a tool): the answer continues the opened call as text, no tool_use block
-        const json none_body = {{"model", "tiny"},
-                                {"max_tokens", 40},
-                                {"temperature", 0},
-                                {"messages", json::array({json{{"role", "user"}, {"content", "Hi"}},
-                                                          json{{"role", "assistant"}, {"content", "<tool_call>\n"}}})},
-                                {"tools", json::array({anthropic_tool("set"), anthropic_tool("get")})},
-                                {"tool_choice", {{"type", "none"}}}};
+        const json none_body = hermes_continuation(
+            json::array({anthropic_tool("set"), anthropic_tool("get")}),
+            {{"model", "tiny"}, {"max_tokens", 40}, {"temperature", 0}, {"tool_choice", {{"type", "none"}}}});
         const auto none = client.Post("/v1/messages", none_body.dump(), "application/json");
         ASSERT_TRUE(none) << httplib::to_string(none.error());
         EXPECT_EQ(none->status, 200) << none->body;
@@ -34649,12 +34314,7 @@ TEST(CApiChatTokens, TheMessagesRouteMakesOneCallWhenParallelToolUseIsOff) {
     // format between per-call tags honours since patches/0065. The model of
     // AJsonCallFormatMakesOneCallWithoutParallelToolCalls, its logit bias on "<" passed in extra_params:
     // one call with the flag, more without it.
-    tiny_model_spec spec;
-    spec.prefix = "jllama-c-api-messages-one-call";
-    spec.eos = 4;
-    spec.eos_is_control = true;
-    spec.n_ctx_train = 2048;
-    const std::string path = write_tiny_llama_gguf(spec);
+    const std::string path = write_named_tool_model("jllama-c-api-messages-one-call");
     ASSERT_FALSE(path.empty());
     jllama_model *model = load_tiny(path, {"-c", "2048", "--chat-template", hermes_tool_template()});
     ASSERT_NE(model, nullptr) << jllama_last_error();
@@ -34663,21 +34323,14 @@ TEST(CApiChatTokens, TheMessagesRouteMakesOneCallWhenParallelToolUseIsOff) {
         ASSERT_NE(attached.server, nullptr);
         httplib::Client client = attached.client();
         client.set_read_timeout(60, 0);
-        const auto anthropic_tool = [](const char *name) {
-            const json function = flag_tool(name).at("function");
-            return json{{"name", name},
-                        {"description", function.at("description")},
-                        {"input_schema", function.at("parameters")}};
-        };
         const auto tool_uses = [&](bool disable_parallel) {
-            const json body = {{"model", "tiny"},
-                               {"max_tokens", 160},
-                               {"temperature", 0},
-                               {"messages", json::array({json{{"role", "user"}, {"content", "Hi"}},
-                                                         json{{"role", "assistant"}, {"content", "<tool_call>\n"}}})},
-                               {"tools", json::array({anthropic_tool("set"), anthropic_tool("get")})},
-                               {"tool_choice", {{"type", "any"}, {"disable_parallel_tool_use", disable_parallel}}},
-                               {"extra_params", {{"logit_bias", json::array({json::array({"<", 20})})}}}};
+            const json body = hermes_continuation(
+                json::array({anthropic_tool("set"), anthropic_tool("get")}),
+                {{"model", "tiny"},
+                 {"max_tokens", 160},
+                 {"temperature", 0},
+                 {"tool_choice", {{"type", "any"}, {"disable_parallel_tool_use", disable_parallel}}},
+                 {"extra_params", {{"logit_bias", json::array({json::array({"<", 20})})}}}});
             const auto result = client.Post("/v1/messages", body.dump(), "application/json");
             if (!result || result->status != 200) {
                 ADD_FAILURE() << (result ? std::to_string(result->status) + " " + result->body
@@ -35414,7 +35067,7 @@ TEST_P(CApiEverySpeechTensor, ChangesTheAudioWhenItChanges) {
         clip = (jllama_test::test_temp_directory() / ("jllama-c-api-every-speech-tensor-" + param + ".wav")).string();
         const std::vector<uint8_t> wav = sine_wav(static_cast<size_t>(found->clone_rate),
                                                   static_cast<float>(found->clone_hz), found->clone_rate, 0.4f);
-        std::ofstream(clip, std::ios::binary).write(reinterpret_cast<const char *>(wav.data()), wav.size());
+        write_bytes(clip, wav);
     }
     const auto audio = [&](const std::string &projector) {
         jllama_tts_model *tts = nullptr;

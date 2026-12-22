@@ -770,8 +770,7 @@ TEST(LoraCacheFiles, ASlotFileWithCheckpointsADraftStateAndAConfigRoundTripsAndR
     const std::string leaf = "jllama-lora-cache-\xC3\xA4-\xE6\x97\xA5-" + std::to_string(std::random_device{}());
     const std::filesystem::path dir = jllama_test::test_temp_directory() / std::filesystem::u8path(leaf);
     ASSERT_TRUE(std::filesystem::create_directories(dir));
-    const auto dir_u8 = dir.u8string();
-    const std::string dir_arg(dir_u8.begin(), dir_u8.end());
+    const std::string dir_arg = utf8_string(dir);
 
     LogCapture lines;
     ASSERT_TRUE(lines.started());

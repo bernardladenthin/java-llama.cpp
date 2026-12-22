@@ -1479,12 +1479,8 @@ class decoder_writer {
         const std::filesystem::path dir = std::filesystem::u8path(spec.split_dir);
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
-        const auto utf8 = [](const std::filesystem::path &p) {
-            const auto u8 = p.u8string(); // std::u8string from C++20 on
-            return std::string(u8.begin(), u8.end());
-        };
-        const std::string first = utf8(dir / std::filesystem::u8path(spec.prefix + "-00001-of-00002.gguf"));
-        const std::string second = utf8(dir / std::filesystem::u8path(spec.prefix + "-00002-of-00002.gguf"));
+        const std::string first = utf8_string(dir / std::filesystem::u8path(spec.prefix + "-00001-of-00002.gguf"));
+        const std::string second = utf8_string(dir / std::filesystem::u8path(spec.prefix + "-00002-of-00002.gguf"));
         // gguf_write_to_file opens through ggml_fopen, which reads the path as UTF-8 on Windows
         const bool written = !ec && write_gguf_whole(f.g, first) && write_gguf_whole(shard_, second);
         gguf_free(shard_);
