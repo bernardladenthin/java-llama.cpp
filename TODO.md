@@ -343,7 +343,10 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
-- **From the b13598-b13609 bumps (2026-12-22)** -- what no CI job reaches:
+- **From the b13598-b13610 bumps (2026-12-22)** -- what no CI job reaches:
+  - **The meta backend's rotation of source-only buffers** (b13610, #35486): with `--split-mode tensor` over several
+    GPUs every graph allocation leaked compute views of the weights until ggml ran out of object space. No runner has
+    two GPUs, and the meta backend is not reached on the CPU; not measured.
   - **The SVE i8mm Q8_0 dot product for two rows** (b13606, #33545) runs in the Linux aarch64 jar's SVE modules
     (Graviton 3/4, Neoverse V1/V2/N2) and in no CI job: `test-cpp-linux-aarch64` builds `armv8.2-a+dotprod+fp16`, and
     nothing model-backed runs on an aarch64 runner. Checked on 2026-12-22 with upstream's own `test-quantize-fns`,
