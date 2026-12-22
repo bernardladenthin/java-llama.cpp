@@ -472,6 +472,19 @@ public class ModelParametersExtendedTest {
     }
 
     @Test
+    public void testSetKvOffloadDir() {
+        ModelParameters p = new ModelParameters().setKvOffloadDir("/var/cache/kv");
+        assertThat(p.parameters.get("--kv-offload-dir"), is("/var/cache/kv"));
+    }
+
+    @Test
+    public void testSetKvOffloadDirRefusesAnEmptyDirectory() {
+        ModelParameters p = new ModelParameters();
+        assertThrows(IllegalArgumentException.class, () -> p.setKvOffloadDir(""));
+        assertThat(p.parameters, not(hasKey("--kv-offload-dir")));
+    }
+
+    @Test
     public void testSetCacheDiskMaxSizeMib() {
         assertThat(new ModelParameters().setCacheDiskMaxSizeMib(1).parameters.get("--cache-disk-max-size"), is("1"));
         assertThat(new ModelParameters().setCacheDiskMaxSizeMib(-1).parameters.get("--cache-disk-max-size"), is("-1"));

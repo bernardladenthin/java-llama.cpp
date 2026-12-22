@@ -10073,6 +10073,161 @@ TEST(CApiNemoChonk, AConfigurationLlamaCppDoesNotRunIsRefusedAndTheProcessGoesOn
     std::filesystem::remove(path, ignored);
 }
 
+// --kv-offload-dir (b13576, #34174): the K/V of the sparse attention layers -- those behind an indexer -- in one file
+// of the directory, mapped to host memory: created under a name of its own, unlinked at once, sparse. The generated
+// NemoChonk has one such layer (layer 1). On Windows every load with the option is refused.
+namespace {
+
+const char *const KV_FILE_LINE = "file-backed in ";
+
+#ifdef _WIN32
+const char *const KV_OFFLOAD_REFUSAL = "kv_offload_dir is only supported on Linux and macOS";
+#endif
+
+// Loads `path` with `extra` and --kv-offload-dir `dir` at -lv 4 (the cache's INFO lines), counting the
+// "file-backed in <dir>" lines of the load into `file_lines`. Null when the load failed, with its reason in `error`
+// (read before the capture ends: setting the log callback clears the thread's last error).
+jllama_model *load_with_kv_file(const std::string &path, std::vector<std::string> extra,
+                                const std::filesystem::path &dir, int &file_lines, std::string &error) {
+    extra.insert(extra.end(), {"--kv-offload-dir", dir.string(), "-lv", "4"});
+    LogCapture sink;
+    jllama_model *model = load_tiny(path, extra);
+    error = jllama_last_error();
+    EXPECT_EQ(sink.stop(), JLLAMA_STATUS_OK); // flushes
+    file_lines = sink.count(KV_FILE_LINE + dir.string());
+    return model;
+}
+
+} // namespace
+
+TEST(CApiKvOffloadDir, ANemoChonkKeepsItsAttentionKvInTheFileAndAnswersAsWithout) {
+    // The load names the file's one layer, the directory stays empty (the file is unlinked), and the model answers
+    // as without the option -- on one backend bitwise, since only the place of the rows changes; with a second
+    // backend (Metal) llama.cpp gathers the indexer's rows from the file, the same values. A slot saved from the
+    // mapped rows, erased and restored into them answers as the cached prompt.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::nemochonk("jllama-c-api-kvo-nemochonk"));
+    ASSERT_FALSE(path.empty());
+    const std::filesystem::path dir = fresh_dir("jllama-kvo");
+    const std::filesystem::path slots = fresh_dir("jllama-kvo-slots");
+    const std::string probe = probe_request("Hello there, how are you", 1);
+
+    jllama_model *plain = load_tiny(path, {"-fa", "on"});
+    ASSERT_NE(plain, nullptr) << jllama_last_error();
+    const json expected = greedy_completion(plain, 16);
+    const std::vector<double> first = top_logprobs_of(completion_of(plain, probe));
+    jllama_model_free(plain);
+
+    int file_lines = 0;
+    std::string error;
+    jllama_model *filed =
+        load_with_kv_file(path, {"-fa", "on", "--slot-save-path", slots.string()}, dir, file_lines, error);
+#ifdef _WIN32
+    EXPECT_EQ(filed, nullptr);
+    EXPECT_NE(error.find(KV_OFFLOAD_REFUSAL), std::string::npos) << error;
+    jllama_model_free(filed);
+#else
+    ASSERT_NE(filed, nullptr) << error;
+    EXPECT_EQ(file_lines, 1) << "the attention layer's K/V are not in the file";
+    EXPECT_TRUE(std::filesystem::is_empty(dir)) << "the file keeps a name in the directory";
+    expect_same_greedy_answer(expected, greedy_completion(filed, 16));
+    EXPECT_LT(max_difference(first, top_logprobs_of(completion_of(filed, probe))), 1e-4);
+
+    json second, third;
+    answer_over_the_cached_prompt(filed, GREEDY_16_REQUEST, {"cache_n"}, second, third);
+    json saved, restored;
+    ASSERT_NO_FATAL_FAILURE(save_erase_restore(filed, "kvo.bin", saved, restored));
+    expect_read_whole(saved, restored);
+    const json after_restore = completion_of(filed, GREEDY_16_REQUEST);
+    expect_same_timings(third, after_restore, {"cache_n", "prompt_n"});
+    EXPECT_EQ(after_restore.at("content"), third.at("content"));
+    jllama_model_free(filed);
+    EXPECT_TRUE(std::filesystem::is_empty(dir));
+#endif
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove_all(dir, ignored);
+    std::filesystem::remove_all(slots, ignored);
+}
+
+TEST(CApiKvOffloadDir, AnMtpDraftKeepsItsKvInTheFileAndASidecarDraftDoesNot) {
+    // A model drafting with its own MTP block hands the option to the MTP context too, whose memory keeps the
+    // block's attention layer in a file of its own; a draft model given with -md gets no file
+    // (common_base_params_to_speculative clears the directory for it). Either way the target answers greedily as it
+    // does alone, and the block drafts.
+    const std::string with_mtp = write_tiny_llama_gguf(tiny_model_spec::nemochonk("jllama-c-api-kvo-mtp", 1));
+    const std::string target = write_tiny_llama_gguf(tiny_model_spec::nemochonk("jllama-c-api-kvo-target"));
+    tiny_model_spec sidecar = tiny_model_spec::nemochonk("jllama-c-api-kvo-sidecar", 1);
+    sidecar.mtp_only = true;
+    const std::string mtp = write_tiny_llama_gguf(sidecar);
+    ASSERT_FALSE(with_mtp.empty());
+    ASSERT_FALSE(target.empty());
+    ASSERT_FALSE(mtp.empty());
+    const std::filesystem::path dir = fresh_dir("jllama-kvo-mtp");
+    struct draft_case {
+        const char *what;
+        std::string path;
+        std::vector<std::string> args;
+        int file_lines;
+    };
+    const std::vector<draft_case> cases = {
+        {"its own MTP block", with_mtp, {"--spec-type", "draft-mtp"}, 2},
+        {"an MTP sidecar", target, {"-md", mtp, "--spec-type", "draft-mtp"}, 1},
+    };
+    for (const draft_case &c : cases) {
+        SCOPED_TRACE(c.what);
+        jllama_model *alone = load_tiny(c.path, {"-fa", "on"});
+        ASSERT_NE(alone, nullptr) << jllama_last_error();
+        const json expected = greedy_completion(alone, 32);
+        jllama_model_free(alone);
+        std::vector<std::string> args = {"-fa", "on"};
+        args.insert(args.end(), c.args.begin(), c.args.end());
+        int file_lines = 0;
+        std::string error;
+        jllama_model *drafted = load_with_kv_file(c.path, args, dir, file_lines, error);
+#ifdef _WIN32
+        EXPECT_EQ(drafted, nullptr);
+        EXPECT_NE(error.find(KV_OFFLOAD_REFUSAL), std::string::npos) << error;
+        jllama_model_free(drafted);
+#else
+        ASSERT_NE(drafted, nullptr) << error;
+        EXPECT_EQ(file_lines, c.file_lines);
+        expect_same_greedy_answer(expected, greedy_completion(drafted, 32));
+        EXPECT_GT(drafted_tokens(drafted), 0);
+        jllama_model_free(drafted);
+        EXPECT_TRUE(std::filesystem::is_empty(dir));
+#endif
+    }
+    std::error_code ignored;
+    std::filesystem::remove(with_mtp, ignored);
+    std::filesystem::remove(target, ignored);
+    std::filesystem::remove(mtp, ignored);
+    std::filesystem::remove_all(dir, ignored);
+}
+
+TEST(CApiKvOffloadDir, ADirectoryThatDoesNotExistFailsTheLoadByName) {
+    // The file cannot be created: the load is refused naming it, and the process loads the model afterwards.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::nemochonk("jllama-c-api-kvo-no-dir"));
+    ASSERT_FALSE(path.empty());
+    const std::filesystem::path missing = jllama_test::unique_temp_path("jllama-kvo-missing");
+    int file_lines = 0;
+    std::string error;
+    jllama_model *model = load_with_kv_file(path, {}, missing, file_lines, error);
+    EXPECT_EQ(model, nullptr);
+    jllama_model_free(model);
+#ifdef _WIN32
+    EXPECT_NE(error.find(KV_OFFLOAD_REFUSAL), std::string::npos) << error;
+#else
+    EXPECT_NE(error.find("kv_offload_dir: cannot create " + missing.string()), std::string::npos) << error;
+#endif
+    EXPECT_FALSE(std::filesystem::exists(missing));
+    jllama_model *next = load_tiny(path, {});
+    ASSERT_NE(next, nullptr) << jllama_last_error();
+    EXPECT_FALSE(greedy_answer(next, 8).empty());
+    jllama_model_free(next);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiGptNeox, TheFilesHiddenActivationIsTheFeedForwardsAndExactGeluWithoutOne) {
     // b13549 (#33441): GPT-NeoX reads its activation from <arch>.hidden_activation, which the converter writes
     // since, and takes exact (erf) GELU without one -- the activation of every Pythia; until b13548 every GPT-NeoX
@@ -10300,11 +10455,19 @@ TEST(CApiLoadErrors, EveryEngineNamesTheLoadersReason) {
 TEST(CApiLoadErrors, AContextLlamaCppRefusesNamesItsReason) {
     const std::string path = write_tiny_llama_gguf("jllama-c-api-context-refused");
     ASSERT_FALSE(path.empty());
+    const std::filesystem::path kv_dir = fresh_dir("jllama-c-api-context-refused-kv");
     const std::vector<std::pair<std::vector<std::string>, std::string>> cases = {
         {{"-np", "300"}, "n_seq_max"},
         {{"-ctv", "q4_0", "-fa", "off"}, "quantized V cache requires flash_attn"},
         {{"--embedding", "-ub", "0"}, "n_batch and n_ubatch cannot both be zero"},
         {{"-c", "-1"}, "n_ctx_seq == 0"},
+        // b13576 (#34174): the llama model keeps no layer in a --kv-offload-dir file; on Windows no model does
+        {{"--kv-offload-dir", kv_dir.string()},
+#ifdef _WIN32
+         "kv_offload_dir is only supported on Linux and macOS"},
+#else
+         "kv_offload_dir is not supported for llama"},
+#endif
     };
     for (const auto &[extra, reason] : cases) {
         SCOPED_TRACE(extra.front() + " " + extra.at(1));
@@ -10320,6 +10483,7 @@ TEST(CApiLoadErrors, AContextLlamaCppRefusesNamesItsReason) {
     jllama_model_free(next);
     std::error_code ec;
     std::filesystem::remove(path, ec);
+    std::filesystem::remove_all(kv_dir, ec);
 }
 
 TEST(CApiLoadErrors, AFailedLoadNamesItsReasonWhileAnotherThreadLoads) {

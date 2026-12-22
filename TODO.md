@@ -576,6 +576,25 @@ Two checks outside the pipeline were red on this branch, none of them a required
   - **DeepSeek-V4.1 (`deepseek41`) has no generator** (b13145, #33578: its prompt processing, a multi-ubatch
     SWA mask, the rollback margin and the DSpark draft's stale KV). A generator of its hyper-connections,
     compressed KV cache and indexer is large; until then nothing here runs the architecture.
+  - **`--kv-offload-dir` can end the process twice** (b13576, #34174, `ModelParameters.setKvOffloadDir`). The file
+    is sparse and mapped `MAP_SHARED`: a write into the mapping that a full or quota-limited file system cannot back
+    raises `SIGBUS` in native code, and the JVM ends without an exception. `RLIMIT_FSIZE` cannot reproduce it (the
+    load's `ftruncate` set the size first, a page fault inside it is not counted). And `llama_kv_cache::clear`
+    (`src/llama-kv-cache.cpp`) drops the file's pages with `ftruncate` to 0 and back and asserts that both succeeded
+    (`GGML_ASSERT(ok && "kv_offload_dir: ftruncate failed")`): the server's memory probe (`patches/0032`, `0115`), the
+    warmup and every `llama_memory_clear` reach it, so an `ftruncate` that fails after the load (EIO on the mount, a
+    file-size limit lowered meanwhile) ends the process. Every failure of the load itself (`mkstemp`, the first
+    `ftruncate`, `mmap`) throws and is refused by name (`CApiKvOffloadDir`). To decide: a patch that throws from
+    `clear()` (its callers do not expect an exception either), `posix_fallocate` at load on Linux (which gives up the
+    sparse file upstream wants), or leave it to the Javadoc, which says so now.
+  - **The DSA family, Kimi K3.1 and Qwen4 Exp have no generator**, so the other half of #34174 runs nowhere here:
+    `llama_kv_cache_dsa` with the file (DeepSeek-V3.2, GLM-DSA, Mistral Large 4, HY-V4, dots3note), the DSA
+    `build_attn` whose K copy moved after the top-k selection, and the MLA branch of the row gather
+    (`build_attn_gather_file_kv`, V a view of the gathered K). The gather itself needs a second backend
+    (`ggml_backend_sched_get_n_backends > 1`), so on a CPU-only host the generated NemoChonk keeps its K/V in the
+    file and attends over the top-k mask as before; whether the macOS Metal ctest job, or a loopback RPC device next
+    to the CPU, builds it was not measured. A `deepseek32` writer over `deepseek2_writer` with the indexer tensors of
+    `src/models/deepseek32.cpp` would reach the first two.
   - **The MoE cache's lookup within the CUDA graph** (b13146, #33963): with host experts in pinned memory
     (`-lm none|mlock|dio`) and batches of up to 8 tokens, the CUDA module looks up the cache and copies the
     missing experts on the device (`LLAMA_MOE_CACHE_IN_GRAPH=0` turns it off). The cache needs a GPU backend
@@ -965,6 +984,12 @@ the log lock)
   predictor and text width at 512 (`KOKORO_N_HIDDEN`), 9 harmonics, an ISTFT of 20/5 and 300 samples
   per F0 step, so a random pair could not be small, and the host reads its LSTMs itself (about 120
   coupled tensors). The real pair covers the pipeline in CI.
+- **The MoE cache's warmup at load** (b13563, #35301) needs a GPU backend like the cache: a test would load a
+  mixture of experts with `-cmoe --moe-cache-mib`, require the `warmup: populated` line, and compare the hit count of
+  the first request with that of a load under `LLAMA_MOE_CACHE_WARMUP=0` (in a process of its own). No runner here
+  hosts the cache; whether the macOS Metal job does is not measured. The same for the Apple memory estimate of
+  b13583 (#34961), which decides when the cache reads the experts with direct I/O and depends on the host's memory
+  statistics (`LLAMA_MOE_CACHE_DIRECT_IO` forces either way).
 - **The MoE cache's pinned host experts and direct-I/O reads** (b13024 #33698, b13042 #33612, b13068 #33966)
   need a GPU backend with a pinned host buffer: the cache refuses a CPU-only build ("MoE cache requires a GPU
   backend"), and an RPC device has no host buffer type. Not measured.

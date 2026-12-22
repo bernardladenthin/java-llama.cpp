@@ -1195,6 +1195,20 @@ public final class ModelParameters extends CliParameters {
      * {@code llama_moe_cache: ... hits = ..., misses = ..., hit rate = ...%}, see
      * {@code LlamaModel.setLogger}); there is no counter in {@code getMetrics()}.</p>
      *
+     * <p>Since llama.cpp b13563 (#35301) the cache is filled when the model loads, with whole layers from
+     * the first on, up to its size (INFO line {@code warmup: populated N/M MoE cache slots ...}): the load
+     * takes longer and uploads the experts, and the first request misses less; the answers do not change.
+     * A wake from the idle sleep ({@link #setSleepIdleSeconds(int)}) fills it again. The environment of the
+     * process turns that and other behaviour of the cache off; the JVM cannot change its own environment, so
+     * it is set where the JVM (or a router worker) is started -- upstream's {@code docs/moe-cache.md},
+     * "Environment variables": {@code LLAMA_MOE_CACHE_WARMUP=0} fills nothing at load;
+     * {@code LLAMA_MOE_CACHE_IN_GRAPH=0} looks the cache up on the host for every ubatch;
+     * {@code LLAMA_MOE_CACHE_DIRECT_IO=0} / {@code 1} reads the experts kept on the CPU through the mapping
+     * or with direct I/O always, instead of by the model's size against the free memory (which llama.cpp
+     * counts with one page kind less on macOS since b13583, #34961, so it chooses direct I/O there
+     * earlier); {@code LLAMA_MOE_CACHE_TRACE=<file>} writes a routing trace for upstream's
+     * {@code scripts/moe-cache-tune.py} and turns the lookup in the graph off.</p>
+     *
      * @param mib the cache size in MiB, {@code 0} to disable
      * @return this builder
      * @throws IllegalArgumentException if {@code mib} is negative (upstream rejects it as well)
@@ -1213,6 +1227,8 @@ public final class ModelParameters extends CliParameters {
      * argument the caller set is kept. It acts once, when the model loads; on a host without a GPU it
      * changes nothing (llama.cpp logs "no device to offload to, nothing is changed"), and with
      * {@code --split-mode tensor} neither.
+     * The cache it sizes is filled when the model loads, unless {@code LLAMA_MOE_CACHE_WARMUP=0} is in
+     * the environment of the process (see {@link #setMoeCacheMib(int)}).
      *
      * @return this builder
      */
@@ -2557,6 +2573,39 @@ public final class ModelParameters extends CliParameters {
         setFlag(kvUnified ? ModelFlag.KV_UNIFIED : ModelFlag.NO_KV_UNIFIED);
         clearFlag(kvUnified ? ModelFlag.NO_KV_UNIFIED : ModelFlag.KV_UNIFIED);
         return this;
+    }
+
+    /**
+     * Keep the K/V of the sparse attention layers in a file in {@code directory}, mapped to host memory,
+     * instead of in a buffer of the device or of RAM ({@code --kv-offload-dir}, llama.cpp b13576, #34174).
+     *
+     * <p>Only the architectures whose attention picks its keys through an indexer take it: NemoChonk,
+     * Kimi K3.1 and Qwen4 Exp (their attention layers; Qwen4 Exp its compressed ones), and the DSA family
+     * -- DeepSeek-V3.2, GLM-DSA, Mistral Large 4, HY-V4 and dots3note. Every other model does not load with
+     * it ("kv_offload_dir is not supported for &lt;arch&gt;"), and neither does any model on Windows: the
+     * file is a POSIX mapping ("kv_offload_dir is only supported on Linux and macOS"). The same holds for
+     * the variable {@code LLAMA_ARG_KV_OFFLOAD_DIR} in the JVM's environment, which every load reads. A
+     * draft model ({@link #setModelDraft}) never uses the file; the MTP head of a model drafting with
+     * itself does.</p>
+     *
+     * <p>llama.cpp creates the file with a name of its own and removes its directory entry at once, so the
+     * directory stays empty and the file goes with the model. The file is sparse: it takes disk space only
+     * for what is written into it. <strong>A file system that fills up ends the process</strong>: a write
+     * into the mapping that the file system cannot back raises {@code SIGBUS}, for which llama.cpp has no
+     * error path, and the JVM ends without an exception. A directory on a file system with room for the
+     * whole cache -- its size is in the load's log, "file-backed in" -- avoids it. A directory that does
+     * not exist, or a file that cannot be sized or mapped, fails the load by name.</p>
+     *
+     * @param directory the directory of the file
+     * @return this builder
+     * @throws IllegalArgumentException if {@code directory} is empty
+     */
+    public ModelParameters setKvOffloadDir(String directory) {
+        if (directory.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "Invalid kv-offload-dir directory: \"" + directory + "\" (must not be empty)");
+        }
+        return putString(ModelOption.KV_OFFLOAD_DIR, directory);
     }
 
     /**

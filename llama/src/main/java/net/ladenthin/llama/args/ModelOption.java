@@ -164,6 +164,12 @@ public enum ModelOption {
     /** CLI option {@code --keep}. */
     KEEP("--keep"),
 
+    /**
+     * CLI option {@code --kv-offload-dir}, the directory of the file that holds the K/V of the sparse
+     * attention layers (llama.cpp b13576).
+     */
+    KV_OFFLOAD_DIR("--kv-offload-dir"),
+
     /** CLI option {@code --kv-unified-per-slot}. */
     KV_UNIFIED_PER_SLOT("--kv-unified-per-slot"),
 

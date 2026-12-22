@@ -10,6 +10,25 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **`ModelParameters.setKvOffloadDir(String)`** (llama.cpp b13576, #34174, `--kv-offload-dir`, the variable
+  `LLAMA_ARG_KV_OFFLOAD_DIR`): the K/V of the sparse attention layers -- those whose keys an indexer picks -- are
+  kept in a file of the directory, mapped to host memory, instead of in a device or RAM buffer. llama.cpp creates the
+  file under a name of its own and unlinks it at once, and keeps it sparse. NemoChonk, Kimi K3.1, Qwen4 Exp and the
+  DSA family (DeepSeek-V3.2, GLM-DSA, Mistral Large 4, HY-V4, dots3note) take it, every other model fails to load
+  with it ("kv_offload_dir is not supported for <arch>"), and on Windows every model does. A full file system ends
+  the process (`SIGBUS` on a write into the mapping; llama.cpp has no error path, TODO.md), which the Javadoc says.
+  An empty directory is refused. Tests: `CApiKvOffloadDir` (the generated NemoChonk keeps its attention layer in the
+  file and answers as without, a slot round trip included; its own MTP block keeps a second file, a sidecar draft
+  none; a directory that does not exist fails the load by name), the llama model's refusal in
+  `CApiLoadErrors.AContextLlamaCppRefusesNamesItsReason`, `ModelParametersExtendedTest` and the reachability of the
+  constant in `WireNameRegistryTest`, each red with its half taken out.
+- **The MoE expert cache is filled when the model loads** (llama.cpp b13563, #35301): with `setMoeCacheMib` /
+  `enableMoeCacheFit` the load uploads whole layers of experts, from the first on, up to the cache's size, which
+  costs load time and saves misses on the first requests; `LLAMA_MOE_CACHE_WARMUP=0` in the environment of the
+  process turns it off. The Javadoc of `setMoeCacheMib` names it and the other variables of upstream's
+  `docs/moe-cache.md` (#35385); on macOS the cache counts the free memory without the speculative pages twice
+  (b13583, #34961), so it reads the experts with direct I/O earlier. The cache needs a GPU, so no test here runs it
+  (TODO.md).
 - **A generated Quark for the C++ tests** (`tiny_model_spec::quark()`, `CApiQuark`, llama.cpp b13559, #34041): three
   local layers -- a sliding-window attention with a sink per head next to LFM2's gated short convolution, blended by
   `local_mix` -- and a global one, the value residual from layer 0's values, the hybrid iSWA memory. It answers and
