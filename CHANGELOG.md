@@ -554,6 +554,14 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `jllama_model_load` / `jllama_completions`, so each library jar is proven to load and generate from
   plain C before any Java runs; the model is written by a small helper against the shipped `ggml-base`
   (ctest fixture `c_abi_model`), no download.
+- **logback-classic 1.6.10 and Project Reactor 3.9.1 (both test scope), pitest-maven 1.31.1,
+  maven-source-plugin 3.5.0, git-commit-id-maven-plugin 10.1.1 and `codecov/codecov-action` v7.2.0**, in step
+  with the sibling repositories;
+  in the standalone `llama-atmosphere-agent` **Atmosphere 4.0.81, Jetty 12.1.16 and the ACP SDK 0.84.0** (no
+  production code change needed), maven-source-plugin 3.5.0 and maven-surefire-plugin 3.7.0; exec-maven-plugin 3.8.0
+  there and in `examples/server`. The two standalone poms had stayed behind the reactor's surefire and exec
+  plugins, since Dependabot reads only the root pom and its modules. The agent also takes **JLine 4.7.1**, whose
+  `Terminal` has a public `describe()` now; the test harness's method of that name is `screenDump()`.
 - **logback-classic 1.6.8 (test scope), Project Reactor 3.9.0 (test scope, `ReactorIntegrationTest`),
   spotless-maven-plugin 3.12.0 (the core and the standalone `llama-atmosphere-agent`), Gradle 9.9.2
   (`GRADLE_VERSION`), the Android Gradle Plugin 9.5.2 (`android-llmservice` and the AAR consumer
