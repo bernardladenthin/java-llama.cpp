@@ -1005,8 +1005,9 @@ tee the output to match an error signature the way `build.sh` does), so a genuin
 one extra uncached attempt before it fails. Every configure also passes `-DGGML_CCACHE=OFF`: without
 it ggml self-enables any sccache it finds on `PATH` whenever no launcher is set — exactly the
 probe-failed and retry cases — and the "uncached" build silently goes through sccache after all (the
-same trap `build.sh`'s retry hit with nvcc). `build.bat` uses no `goto`/labels on purpose: it is
-checked out with LF line endings, where cmd's label search is unreliable.
+same trap `build.sh`'s retry hit with nvcc). `build.bat` uses no `goto`/labels on purpose:
+cmd's label search is unreliable with LF line endings. `.gitattributes` checks batch files out with CRLF,
+but a copy made without git may not have them.
 
 **Local sanity builds** (need MSVC + Ninja on PATH; sccache optional; GPU builds also need the matching SDK):
 ```bat

@@ -68,8 +68,8 @@ REM incompatibility ends green and uncached, never red.
 REM -DGGML_CCACHE=OFF on every configure: ggml otherwise self-enables any ccache/sccache it
 REM finds on PATH when no launcher is set -- i.e. exactly in the probe-failed and retry
 REM cases -- via the global RULE_LAUNCH_COMPILE, silently re-caching the uncached build.
-REM No goto/labels on purpose: this file is checked out with LF line endings
-REM (.gitattributes eol=lf), and cmd's label search is unreliable in LF-only scripts.
+REM No goto/labels on purpose: cmd's label search is unreliable in a script with LF line
+REM endings. .gitattributes checks this file out with CRLF, but a copy made without git may not.
 set "RETRY="
 mkdir build
 REM Under GitHub Actions llama.cpp is fetched by commit only (JLLAMA_REQUIRE_COMMIT refuses the
