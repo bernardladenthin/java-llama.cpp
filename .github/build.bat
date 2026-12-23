@@ -51,7 +51,7 @@ REM nvcc goes through sccache too in a CUDA build (since 2026-12-08), as in buil
 REM the per-arch .cu device passes are nearly all of the Windows CUDA job (96 min uncached
 REM in run 40217818548). sccache once failed every .cu compile here (`sccache: error:
 REM Could not parse shell line`, mozilla/sccache#2470, fixed by #2811 in 0.18.0; the
-REM pinned version is 0.20.0); should a .cu compile fail through it again, the retry
+REM pinned version is 0.23.0); should a .cu compile fail through it again, the retry
 REM below builds once more without any launcher. SCCACHE_WRAP_NVCC=false opts out.
 set "WRAP_NVCC="
 if defined LAUNCH if /I not "%SCCACHE_WRAP_NVCC%"=="false" echo %* | findstr /I /C:"-DGGML_CUDA=ON" >nul && set "WRAP_NVCC=1"

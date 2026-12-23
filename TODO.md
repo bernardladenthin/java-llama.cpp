@@ -1177,14 +1177,12 @@ aarch64 (CI builds and runs it); the OpenCL changes of b13590-b13596 (contiguous
    already tries `libggml-vulkan.so` by soname, so it is one more module-only dockcross job plus the
    natives-jar wiring and an AAR flavor -- if anyone asks.
 
-### sccache — optional upstream and nvcc follow-ups
+### sccache — optional upstream follow-up
 
 - **After the release:** propose support for `-Xclang -flto-visibility-public-std` in sccache
   (`src/compiler/clang.rs`, `PassThroughFlag`, with a test of CMake's full sequence). The Windows
   workaround in `llama/cmake/msvc-runtime-gnu-clang.cmake` already permits caching; see CLAUDE.md
-  "sccache on every Windows Ninja job". This is independent of the nvcc issue below.
-- **Upstream sccache, open on their side:** mozilla/sccache#2809 (the `-virtual` arch fix, not ours;
-  not in 0.20.0).
+  "sccache on every Windows Ninja job".
 
 ### RPC backend — follow-ups
 
@@ -1369,7 +1367,7 @@ bump checklist once the pin is bumped past it.
 - **An upstream-only defect worth an issue on that day, no patch here:** a lost RPC server
   mid-inference still aborts the process (the ggml backend interface has no error return for a lost
   device; under "RPC backend" above). The separate sccache flag proposal is
-  listed under "sccache — optional upstream and nvcc follow-ups"; the local workaround already
+  listed under "sccache — optional upstream follow-up"; the local workaround already
   permits plain-clang Windows caching.
 - **Measured 2026-10-11 and again 2026-10-12: the Windows HIP build produces 83,362
   compiler warnings, and the Linux one produces 9.** The full measurement came from run
