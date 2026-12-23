@@ -191,6 +191,9 @@ public final class InferenceParameters extends JsonParameters {
      * for deterministic multi-turn KV reuse and for matching inference with
      * {@code saveSlot}/{@code restoreSlot} operations.
      *
+     * <p>llama.cpp takes an id at or above the model's slot count modulo the count, while the slot operations
+     * refuse it.</p>
+     *
      * @param slotId non-negative slot identifier
      * @return a new instance; this instance is unchanged
      */

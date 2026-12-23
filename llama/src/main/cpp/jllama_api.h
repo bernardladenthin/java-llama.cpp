@@ -499,9 +499,9 @@ typedef enum jllama_slot_op {
  * A slot save/restore/erase; *response_json is the server's result object. As upstream's
  * `POST /slots/:id?action=save|restore`, `filename` is a file name, not a path: one with a directory
  * part (`/` or `\`), with `..`, or an empty one is JLLAMA_STATUS_INVALID_REQUEST, and saving or
- * restoring on a model loaded without `--slot-save-path` is JLLAMA_STATUS_ERROR. `slot_id` is taken
- * modulo the slot count, as upstream's slots route takes it (an id at or above the count names a slot
- * below it), and a negative one is JLLAMA_STATUS_INVALID_REQUEST. A file the restore refuses (no slot
+ * restoring on a model loaded without `--slot-save-path` is JLLAMA_STATUS_ERROR. A `slot_id`
+ * that is negative or not below the slot count (`--parallel`) is JLLAMA_STATUS_INVALID_REQUEST, as
+ * upstream's slots route answers it. A file the restore refuses (no slot
  * file, one of a model of another shape, vocabulary or longer context, cut, saved under a LoRA adapter
  * this model has not loaded) is JLLAMA_STATUS_INVALID_REQUEST and leaves the slot empty. A slot file
  * names no model: one of another model of the same shape is restored, and its state is then wrong for

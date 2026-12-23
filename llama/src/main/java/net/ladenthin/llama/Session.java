@@ -66,7 +66,8 @@ public final class Session implements AutoCloseable {
      * applied to every {@link #send(String)} call.
      *
      * @param model the underlying model
-     * @param slotId the slot id used by {@link #save(String)} / {@link #restore(String)}
+     * @param slotId the slot id used by {@link #save(String)} / {@link #restore(String)}, below the model's
+     *     slot count
      * @param systemMessage optional system prompt (may be {@code null} or empty)
      */
     public Session(LlamaModel model, int slotId, @Nullable String systemMessage) {
@@ -78,6 +79,13 @@ public final class Session implements AutoCloseable {
      * {@link net.ladenthin.llama.parameters.InferenceParameters} for every call (e.g. {@code p -> p.withTemperature(0.7f).withNPredict(64)}).
      * Because {@link net.ladenthin.llama.parameters.InferenceParameters} is immutable, the customiser must return
      * the transformed instance — it cannot mutate the input.
+     *
+     * <p>Keep {@code slotId} below the model's slot count
+     * ({@link net.ladenthin.llama.parameters.ModelParameters#setParallel(int)}). It is not checked here: llama.cpp
+     * answers a request for a higher id on a slot below the count, while everything that acts on the
+     * slot itself ({@link #save(String)}, {@link #restore(String)}, {@link #checkpoint(String)},
+     * {@link #rewind(SessionCheckpoint)}, {@link #fork(int, String)} and {@link #close()}) throws an
+     * {@link net.ladenthin.llama.exception.InvalidRequestException} for it.</p>
      *
      * @param model the underlying model
      * @param slotId the slot id; must be non-negative (a session is pinned to one concrete slot
@@ -239,9 +247,7 @@ public final class Session implements AutoCloseable {
      * <p>
      * {@code newSlotId} must be a different slot served by the same model — load the model
      * with {@link net.ladenthin.llama.parameters.ModelParameters#setParallel(int)} &ge; 2 to have one available,
-     * and keep the id below the slot count: llama.cpp takes a slot id modulo the count, so
-     * {@code slotId + parallel} is this session's own slot again, and the fork would overwrite it. The
-     * checkpoint file's lifecycle is caller-managed and may be deleted once the fork returns.
+     * and keep the id below the slot count. The checkpoint file's lifecycle is caller-managed and may be deleted once the fork returns.
      * </p>
      *
      * @param newSlotId the slot the forked session is bound to (must differ from this session's)
@@ -249,6 +255,8 @@ public final class Session implements AutoCloseable {
      * @return the forked session, positioned at this session's current state
      * @throws IllegalArgumentException if {@code newSlotId} is negative or equals this session's slot id
      * @throws IllegalStateException if a stream is in progress
+     * @throws net.ladenthin.llama.exception.InvalidRequestException if the model has no slot {@code newSlotId};
+     *     this session goes on
      */
     public Session fork(int newSlotId, String filename) {
         // Before any model call: the constructor below would reject it too, but only after the slot

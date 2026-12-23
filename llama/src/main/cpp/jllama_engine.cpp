@@ -3632,8 +3632,8 @@ std::string metrics(jllama_context *jctx) {
 // the directory had no effect and a file could be written anywhere the process may write. Erasing
 // needs no file and stays available.
 std::string slot_action(jllama_context *jctx, slot_op op, int id_slot, const std::string &filename) {
-    // Upstream takes the id modulo the slot count in size_t: -1 named some slot (slot 1 of two), and its
-    // "Invalid slot ID" was unreachable. An id at or above the count wraps around on purpose.
+    // The server's loop refuses an id at or above the slot count ("Invalid slot ID"); a negative one is
+    // refused here, before the call looks at the file or wakes a sleeping model.
     if (id_slot < 0) {
         throw jllama_invalid_request("Invalid slot ID " + std::to_string(id_slot) + ": a slot id is not negative");
     }

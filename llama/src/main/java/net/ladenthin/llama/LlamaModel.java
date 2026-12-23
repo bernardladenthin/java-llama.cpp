@@ -1293,13 +1293,10 @@ public class LlamaModel implements AutoCloseable {
     /**
      * Erase the KV cache for a specific slot.
      *
-     * <p>A slot id is taken modulo the model's slot count ({@code --parallel}), as llama.cpp's slots
-     * route takes it: an id at or above the count names a slot below it. A negative id throws an
-     * {@link net.ladenthin.llama.exception.InvalidRequestException}. The same holds for
-     * {@link #saveSlot(int, String)} and {@link #restoreSlot(int, String)}.</p>
-     *
-     * @param slotId the slot ID to erase
+     * @param slotId the slot ID to erase, from 0 to below the model's slot count
+     *     ({@link net.ladenthin.llama.parameters.ModelParameters#setParallel(int)})
      * @return JSON with erase result
+     * @throws net.ladenthin.llama.exception.InvalidRequestException if the model has no slot {@code slotId}
      */
     public String eraseSlot(int slotId) {
         return handleSlotAction(3, slotId, null);
@@ -1329,11 +1326,11 @@ public class LlamaModel implements AutoCloseable {
      * upstream's wrapped form, {@code "Unable to restore slot: No available space in KV cache or invalid slot
      * save file"} — it does not name the version mismatch as the cause.</p>
      *
-     * @param slotId the slot ID to save
+     * @param slotId the slot ID to save, from 0 to below the model's slot count
      * @param filename the name of the file inside the slot directory
      * @return JSON with save result
-     * @throws net.ladenthin.llama.exception.InvalidRequestException if {@code filename} is not a plain
-     *     file name or contains a NUL character
+     * @throws net.ladenthin.llama.exception.InvalidRequestException if the model has no slot
+     *     {@code slotId}, or if {@code filename} is not a plain file name or contains a NUL character
      * @throws net.ladenthin.llama.exception.LlamaException if the model has no slot directory or the
      *     save fails
      */
@@ -1353,13 +1350,13 @@ public class LlamaModel implements AutoCloseable {
      * refused, but one of another model of the same shape is restored, and its state is then wrong for
      * this model: keep a slot directory per model.</p>
      *
-     * @param slotId the slot ID to restore
+     * @param slotId the slot ID to restore, from 0 to below the model's slot count
      * @param filename the name of the file inside the slot directory
      * @return JSON with restore result
-     * @throws net.ladenthin.llama.exception.InvalidRequestException if {@code slotId} is negative, if
-     *     {@code filename} is not a plain file name or contains a NUL character, if the file is not a slot
-     *     file of this model (another llama.cpp state version, cut,
-     *     or its LoRA section cannot be read), or if its state was computed under a LoRA adapter at a
+     * @throws net.ladenthin.llama.exception.InvalidRequestException if the model has no slot
+     *     {@code slotId}, if {@code filename} is not a plain file name or contains a NUL character, if the
+     *     file is not a slot file of this model (another llama.cpp state version, cut, or its LoRA section
+     *     cannot be read), or if its state was computed under a LoRA adapter at a
      *     scale other than 0 that this model has not loaded ({@code patches/0021}; the message names
      *     the adapter's path)
      * @throws net.ladenthin.llama.exception.LlamaException if the model has no slot directory or the

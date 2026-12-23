@@ -12,7 +12,7 @@
 **Build:**  
 ![Java 8+](https://img.shields.io/badge/Java-8%2B-informational)  
 ![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Android-lightgrey)  
-[![llama.cpp b13638](https://img.shields.io/badge/llama.cpp-%23b13638-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b13638)  
+[![llama.cpp b13646](https://img.shields.io/badge/llama.cpp-%23b13646-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b13646)  
 [![JPMS](https://img.shields.io/badge/JPMS-modular%20JAR-25A162)](https://openjdk.org/projects/jigsaw/)  
 ![JUnit](https://img.shields.io/badge/tested%20with-JUnit6-25A162)  
 [![JSpecify](https://img.shields.io/badge/JSpecify-1.0.1%20%40NullMarked-25A162)](https://jspecify.dev)  
@@ -340,7 +340,7 @@ iGPU, the example being a Core Ultra 7 165U).
 > loader says so on stderr.
 >
 > **The OpenCL modules keep compiled programs on disk.** ggml-opencl caches every OpenCL program it
-> builds, the flash-attention ones too since llama.cpp b13591 (upstream #31484), so the next start
+> builds, the last flash-attention ones too since llama.cpp b13641 (upstream #35535), so the next start
 > skips the driver's compile: under `%LOCALAPPDATA%\llama.cpp\cl-cache` on Windows (else `%APPDATA%`,
 > then `%TEMP%`), and below the temporary directory on Android (`<tmp>/llama.cpp/cl-cache`, no cache
 > when there is none). `GGML_OPENCL_KERNEL_CACHE_DIR` names another directory, and `0`, `off`, `none`,

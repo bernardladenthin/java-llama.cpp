@@ -7074,71 +7074,58 @@ TEST(CApiSlotFiles, ASlotFileNameWithNonAsciiCharactersIsOneFileThatRestoresWhol
     std::filesystem::remove_all(dir, ignored);
 }
 
-TEST(CApiSlotFiles, ASlotIdOutOfRangeWrapsAroundAsUpstreamsServerDoesAndANegativeOneIsRefused) {
-    // llama.cpp's server takes a slot id modulo the slot count ("allow id_slot to be out of bounds
-    // (wrap around)", server_context::get_slot_by_id), deliberately, for the slots route and a
-    // request's id_slot alike: slot 3 of two slots is slot 1, slot 5 of one slot is slot 0. A negative
-    // id is refused by the engine: upstream takes the modulo in size_t, so -1 named some slot as well
-    // (slot 1 of two) and its "Invalid slot ID" branch was unreachable.
+TEST(CApiSlotFiles, ASlotActionOfAnIdOutOfRangeIsRefusedAndARequestsIdWrapsAround) {
+    // Since b13643 (#34531) llama.cpp's slot actions refuse an id at or above the slot count; before, the id
+    // was taken modulo the count, so slot 3 of two slots saved or erased slot 1 under the name 3. A request's
+    // id_slot still wraps around ("allow id_slot to be out of bounds", server_slot_sched), on purpose. A
+    // negative id is refused by the engine, before the file is looked at or a sleeping model is woken.
     const std::string path = write_tiny_llama_gguf("jllama-c-api-slot-ids");
     ASSERT_FALSE(path.empty());
     const std::filesystem::path dir = jllama_test::unique_temp_path("jllama-c-api-slot-ids");
     ASSERT_TRUE(std::filesystem::create_directories(dir));
-    const json request = {
-        {"prompt", "Hello there, a prompt of some length"}, {"n_predict", 2}, {"temperature", 0}, {"id_slot", 1}};
-    {
-        jllama_model *model = load_tiny(path, {"-c", "256", "-np", "2", "--slot-save-path", dir.string()});
-        ASSERT_NE(model, nullptr) << jllama_last_error();
-        Owned answer;
-        ASSERT_EQ(jllama_completions(model, request.dump().c_str(), &answer.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        // slot 3 is slot 1, which holds the prompt; slot 0 holds nothing
-        Owned saved;
-        ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 3, "wrapped.bin", &saved.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        EXPECT_EQ(json::parse(saved.str()).at("id_slot").get<int>(), 3) << saved.str();
-        EXPECT_GT(json::parse(saved.str()).at("n_saved").get<int>(), 0) << "slot 3 was not slot 1: " << saved.str();
-        Owned empty;
-        ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 2, "empty.bin", &empty.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        EXPECT_EQ(json::parse(empty.str()).at("n_saved").get<int>(), 0) << "slot 2 was not slot 0: " << empty.str();
-        Owned erased;
-        EXPECT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 3, nullptr, &erased.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        jllama_model_free(model);
-    }
-    {
-        // one slot: every id is slot 0 -- slot 5 saves it, slot 7 erases it, and the file restores
-        // into slot 0, from which the next request takes its prompt
-        // no host-memory prompt cache, which could hand the erased state back
-        jllama_model *model = load_tiny(path, {"-c", "256", "--cache-ram", "0", "--slot-save-path", dir.string()});
-        ASSERT_NE(model, nullptr) << jllama_last_error();
-        json again = request;
-        again.erase("id_slot");
-        Owned answer;
-        ASSERT_EQ(jllama_completions(model, again.dump().c_str(), &answer.s), JLLAMA_STATUS_OK) << jllama_last_error();
-        Owned saved;
-        ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, 5, "one.bin", &saved.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        EXPECT_GT(json::parse(saved.str()).at("n_saved").get<int>(), 0) << "slot 5 was not slot 0: " << saved.str();
-        Owned erased;
-        ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_ERASE, 7, nullptr, &erased.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        Owned emptied;
-        ASSERT_EQ(jllama_completions(model, again.dump().c_str(), &emptied.s), JLLAMA_STATUS_OK) << jllama_last_error();
-        EXPECT_EQ(json::parse(emptied.str()).at("timings").at("cache_n").get<int>(), 0)
-            << "slot 7 did not erase slot 0: " << emptied.str();
-        Owned restored;
-        ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_RESTORE, 0, "one.bin", &restored.s), JLLAMA_STATUS_OK)
-            << jllama_last_error();
-        Owned kept;
-        ASSERT_EQ(jllama_completions(model, again.dump().c_str(), &kept.s), JLLAMA_STATUS_OK) << jllama_last_error();
-        EXPECT_GT(json::parse(kept.str()).at("timings").at("cache_n").get<int>(), 0) << kept.str();
-        // a negative id is no slot: refused by every action, before the file is looked at
+    const auto expect_every_action_refused = [](jllama_model *model, int id, const std::string &reason) {
         for (const jllama_slot_op op : {JLLAMA_SLOT_SAVE, JLLAMA_SLOT_RESTORE, JLLAMA_SLOT_ERASE}) {
+            SCOPED_TRACE("slot " + std::to_string(id));
             Owned refused;
-            expect_refused(jllama_slot_action(model, op, -1, op == JLLAMA_SLOT_ERASE ? nullptr : "one.bin", &refused.s),
-                           JLLAMA_STATUS_INVALID_REQUEST, "Invalid slot ID -1", op);
+            expect_refused(
+                jllama_slot_action(model, op, id, op == JLLAMA_SLOT_ERASE ? nullptr : "refused.bin", &refused.s),
+                JLLAMA_STATUS_INVALID_REQUEST, reason, op);
+        }
+    };
+    for (const int n_slots : {1, 2}) {
+        SCOPED_TRACE(std::to_string(n_slots) + " slot(s)");
+        // no host-memory prompt cache, which could hand an erased state back
+        jllama_model *model = load_tiny(
+            path, {"-c", "256", "-np", std::to_string(n_slots), "--cache-ram", "0", "--slot-save-path", dir.string()});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        const int last = n_slots - 1;
+        // the request names the last slot by an id one round above it
+        const json request = {{"prompt", "Hello there, a prompt of some length"},
+                              {"n_predict", 2},
+                              {"temperature", 0},
+                              {"id_slot", last + n_slots}};
+        const auto cached = [&]() {
+            Owned answer;
+            EXPECT_EQ(jllama_completions(model, request.dump().c_str(), &answer.s), JLLAMA_STATUS_OK)
+                << jllama_last_error();
+            return answer.s == nullptr ? -1 : json::parse(answer.str()).at("timings").at("cache_n").get<int>();
+        };
+        EXPECT_EQ(cached(), 0);
+
+        expect_every_action_refused(model, n_slots, "Invalid slot ID");
+        expect_every_action_refused(model, last + n_slots, "Invalid slot ID");
+        expect_every_action_refused(model, -1, "Invalid slot ID -1");
+        EXPECT_FALSE(std::filesystem::exists(dir / "refused.bin"));
+
+        // the refused erase left the slot as it was, and the request reached the last slot
+        EXPECT_GT(cached(), 0) << "a refused action erased the slot";
+        for (int id = 0; id < n_slots; ++id) {
+            Owned saved;
+            ASSERT_EQ(jllama_slot_action(model, JLLAMA_SLOT_SAVE, id, "slot.bin", &saved.s), JLLAMA_STATUS_OK)
+                << jllama_last_error();
+            const json result = json::parse(saved.str());
+            EXPECT_EQ(result.at("id_slot").get<int>(), id) << saved.str();
+            EXPECT_EQ(result.at("n_saved").get<int>() > 0, id == last) << saved.str();
         }
         jllama_model_free(model);
     }

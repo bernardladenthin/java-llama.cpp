@@ -228,6 +228,26 @@ TEST(RpcSupport, TensorSplitTakesEveryDeviceWithBuffersOfItsOwn) {
                                    {"b:2"}),
               (std::vector<std::string>{"CUDA0", "Vulkan0", "iGPU0", "RPC1"}));
     EXPECT_TRUE(tensor_split_devices({cpu(), rpc_dev("RPC0", "a:1")}, {}).empty());
+    // OpenVINO names every device it finds an integrated GPU, and the ones it does not run on have the CPU's
+    // buffers (b13646, #35655): llama.cpp skips those by their buffer type
+    device_info unselected = igpu("OPENVINO1", "OPENVINO");
+    unselected.cpu_buffers = true;
+    EXPECT_EQ(tensor_split_devices({igpu("OPENVINO0", "OPENVINO"), unselected, cpu()}, {}),
+              (std::vector<std::string>{"OPENVINO0"}));
+}
+
+TEST(RpcSupport, TheRegistryTellsWhichDevicesHaveTheCpusBuffersWhenAsked) {
+    const auto of_the_cpu = [](bool asked) {
+        for (const auto &device : jllama::rpc::registered_devices(asked)) {
+            if (device.name == "CPU") {
+                return device.cpu_buffers;
+            }
+        }
+        ADD_FAILURE() << "no CPU device is registered";
+        return false;
+    };
+    EXPECT_TRUE(of_the_cpu(true));
+    EXPECT_FALSE(of_the_cpu(false)) << "read without a tensor split to need it";
 }
 
 TEST(RpcSupport, MmprojDeviceIsLeftAloneWithoutAStaleRpcDevice) {

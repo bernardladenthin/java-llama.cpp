@@ -299,7 +299,9 @@ Two checks outside the pipeline were red on this branch, none of them a required
   (bernardladenthin/actions) is green. Either turn the automatic submission off in the repository settings (Code
   security, Dependency graph) or keep the profile from failing without a toolchain.
 - [ ] **"Claude Code Review"** ends with `is_error: true` (after 14 s, no permission denial) on most pushes of this
-  branch since 2026-12-12 (af2018d, 0691abf to 212a8d3; d20aca7 passed): most likely the size of PR #642. Read the action's output when it reviews a small pull request.
+  branch since 2026-12-12 (af2018d, 0691abf to 212a8d3; d20aca7 passed). The size of the pull request is not the
+  reason: the runs of PR #647 looked at on 2026-12-22 ended after 0.24 to 0.5 s of session time, at no cost and with an
+  empty `modelUsage`, so no model was called. Check the `ANTHROPIC_API_KEY` secret and its credit.
 
 ## Open — jllama-specific
 
@@ -343,6 +345,10 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13638-b13646 bump (2026-12-23)**: the GPU changes are not measured -- OpenVINO (#35655, a large one:
+  MoE fusion, `--split-mode tensor`, recurrent replay, NPU requantization; whether its CPU plugin is still 17x/172x
+  slower than the CPU modules, the reason the module is opt-in, was measured with runtime 2026.4.1 only), Vulkan on
+  Adreno (#35596, #35601), OpenCL (#35542, #35030, #35535) and the ROCm module's FP8 decode (#33149).
 - **From the b13610-b13638 bump (2026-12-22)** -- what the bump's tests could not reach or leave open:
   - **Inkling 2's depth mix without OUT_PROD** (b13638, #35255): where the layer's device does not run the op, the
     model falls back to the matmul over a transposed copy. The CPU runs it, so no test takes the fallback.

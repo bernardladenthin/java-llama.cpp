@@ -596,12 +596,12 @@ public final class FfmLlamaModel implements AutoCloseable {
      * file name inside the directory the model was loaded with ({@code --slot-save-path}), not a path.
      *
      * @param op the operation
-     * @param slotId the slot
+     * @param slotId the slot, from 0 to below the model's slot count
      * @param filename the name of the file inside the slot directory for {@link SlotOp#SAVE} and
      *     {@link SlotOp#RESTORE}; ignored for erase
      * @return the server's result object
-     * @throws InvalidRequestException if {@code filename} has a directory part, contains {@code ..} or
-     *     a NUL character, or is empty
+     * @throws InvalidRequestException if the model has no slot {@code slotId}, or if {@code filename} has a
+     *     directory part, contains {@code ..} or a NUL character, or is empty
      * @throws LlamaException if the model was loaded without {@code --slot-save-path}, or the action fails
      */
     public String slotAction(SlotOp op, int slotId, String filename) {

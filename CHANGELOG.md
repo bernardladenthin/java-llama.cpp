@@ -730,6 +730,20 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13646** (from b13638, 8 upstream commits, upstream master of 2026-12-23, pinned by its commit). The
+  slot operations refuse a slot id the model does not have (next entry). The rest is GPU backends: OpenVINO (gpt-oss'
+  experts on the GPU, `--split-mode tensor`, audio input, Qwen3.5's recurrent replay, Q3_K on the NPU, #35655; a tensor split
+  leaves out the devices OpenVINO does not run on, here too, where the load names its devices itself), Vulkan
+  on Adreno (shorter submissions, which ended in a lost device before, and MoE matmuls on the GPU with cooperative
+  matrices, #35596, #35601), OpenCL (`COL2IM_1D`, the KV cache shift into Q8_0 and Q4_0, every program cached on disk,
+  #35542, #35030, #35535) and the FP8 decode of the ROCm module (#33149).
+- **A slot save, restore or erase of an id the model has no slot for is refused** (`InvalidRequestException`,
+  `JLLAMA_STATUS_INVALID_REQUEST`, HTTP 400 on the slots route; llama.cpp b13643, #34531). The id was taken modulo the
+  slot count: `eraseSlot(3)` on a model with two slots erased slot 1, and `Session.fork(2, ...)` from slot 0 restored
+  into the session's own slot. A request's `id_slot` (`InferenceParameters.withSlotId`) still wraps around, so a `Session`
+  on an id at or above the slot count (one, unless `setParallel` says otherwise) answers its messages as before and
+  now throws in `save`, `restore`, `checkpoint`, `rewind`, `fork` and `close()`: keep its id below the count. Test:
+  `CApiSlotFiles.ASlotActionOfAnIdOutOfRangeIsRefusedAndARequestsIdWrapsAround` (red at b13638).
 - **llama.cpp b13638** (from b13610, 28 upstream commits, upstream master of 2026-12-22, pinned by its commit). A chat
   prompt says what its `tool_choice` allows (#33394, see "Added"); Kimi K2 answers are held to a `response_format` or
   `json_schema`, which got no grammar before (#35194); the WebUI of a `NativeServer` whose
@@ -3542,8 +3556,8 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   - A synthesis asking for a delivery and for guidance from a model that refuses either was refused
     as if the guidance alone were the cause; the message names both.
   - A negative slot id named some slot (upstream takes the id modulo the slot count in `size_t`); a
-    slot action refuses it (`JLLAMA_STATUS_INVALID_REQUEST`). An id at or above the slot count still
-    wraps around, as upstream's server does.
+    slot action refuses it (`JLLAMA_STATUS_INVALID_REQUEST`). An id at or above the slot count is
+    refused since llama.cpp b13643 (see "Changed").
 - **`ModelParameters.setControlVectorLayerRange` failed every load.** It wrote `"START,END"` as one
   argument, while llama.cpp reads `--control-vector-layer-range START END` as two: the parser took
   the next argument as END. The builder renders the two values as two arguments now (`putValues`);
