@@ -730,6 +730,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13652** (from b13646, 6 upstream commits, upstream master of 2026-12-23, pinned by its commit). The
+  Metal library no longer loads a misaligned matrix in its matrix multiplication (#35659), and the CUDA module
+  multiplies a batch whose matrices are not 16-byte aligned one by one: the batched call silently corrupted the result
+  on GPUs whose kernels need the alignment, Blackwell among them (#35567, #35572). In the WebUI's model selector a
+  running download has a row in the list instead of a section of its own (#35665). The patch series applies unchanged;
+  no source of this project changed.
 - **llama.cpp b13646** (from b13638, 8 upstream commits, upstream master of 2026-12-23, pinned by its commit). The
   slot operations refuse a slot id the model does not have (next entry). The rest is GPU backends: OpenVINO (gpt-oss'
   experts on the GPU, `--split-mode tensor`, audio input, Qwen3.5's recurrent replay, Q3_K on the NPU, #35655; a tensor split

@@ -298,6 +298,12 @@ Two checks outside the pipeline were red on this branch, none of them a required
   and `llama-ffm`'s `toolchain-jdk22` profile finds no JDK 22 toolchain. The repository's own `dependency-submission.yml`
   (bernardladenthin/actions) is green. Either turn the automatic submission off in the repository settings (Code
   security, Dependency graph) or keep the profile from failing without a toolchain.
+- [ ] **The Maven jobs download their dependencies from Maven Central on every run.** Only the `vmlens` job of
+  `publish.yml` has `cache: maven`; every other job that calls Maven starts with an empty repository. On 2026-12-23 the
+  agent's integration job (run 51281275054) got HTTP 429 from Central for `jackson-bom` on four attempts in five
+  minutes and failed before a test ran. `setup-java`'s `cache: maven` in every such job (one key per POM set, so they
+  share it) would cover it; read the repository's 10 GB cache limit first, and keep the release build's own rule (no
+  shared cache on a `v*` tag) in mind.
 - [ ] **"Claude Code Review"** ends with `is_error: true` (after 14 s, no permission denial) on most pushes of this
   branch since 2026-12-12 (af2018d, 0691abf to 212a8d3; d20aca7 passed). The size of the pull request is not the
   reason: the runs of PR #647 looked at on 2026-12-22 ended after 0.24 to 0.5 s of session time, at no cost and with an
@@ -345,6 +351,10 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13646-b13652 bump (2026-12-23)**: the GPU changes are not measured -- the CUDA module's batched matmul and
+  OUT_PROD over matrices that are not 16-byte aligned (#35567, #35572; upstream names Blackwell) and Metal's matmul over
+  misaligned sources (#35659). Upstream's `test-backend-ops` has cases for all three; run it on such a GPU. The macOS
+  runners' paravirtual GPU has no `MUL_MAT`, so no job of ours reaches the Metal one.
 - **From the b13638-b13646 bump (2026-12-23)**: the GPU changes are not measured -- OpenVINO (#35655, a large one:
   MoE fusion, `--split-mode tensor`, recurrent replay, NPU requantization; whether its CPU plugin is still 17x/172x
   slower than the CPU modules, the reason the module is opt-in, was measured with runtime 2026.4.1 only), Vulkan on
