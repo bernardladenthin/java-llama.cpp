@@ -554,6 +554,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `jllama_model_load` / `jllama_completions`, so each library jar is proven to load and generate from
   plain C before any Java runs; the model is written by a small helper against the shipped `ggml-base`
   (ctest fixture `c_abi_model`), no download.
+- **Gradle 9.9.4 (`GRADLE_VERSION`), the Android Gradle Plugin 9.5.3 (`android-llmservice` and the AAR consumer
+  fixture), the Compose BOM 2026.12.00 and activity-compose 1.13.1 (`android-llmservice`), OpenCL-Headers and
+  OpenCL-ICD-Loader v2026.12.21 (the OpenCL modules' build), jsign 7.7 (the Windows signing step) and
+  clang-format 23.1.8** (no source reformatted).
 - **logback-classic 1.6.10 and Project Reactor 3.9.1 (both test scope), pitest-maven 1.31.1,
   maven-source-plugin 3.5.0, git-commit-id-maven-plugin 10.1.1 and `codecov/codecov-action` v7.2.0**, in step
   with the sibling repositories;

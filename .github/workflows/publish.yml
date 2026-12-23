@@ -28,9 +28,8 @@ env:
 
   # The Gradle builds (Android AAR, the consumer fixture, the llmservice app, the signing self-test).
   # AGP 9.5.x needs Gradle >= 9.6.0 (android-llmservice/CLAUDE.md). Not seen by Dependabot: bump by hand,
-  # together with the literal in verify-signing-key-gradle (a job kept identical in all four sibling
-  # repositories, so it names its version itself).
-  GRADLE_VERSION: '9.9.2'
+  # together with the default of java/verify-signing-key-gradle in bernardladenthin/actions.
+  GRADLE_VERSION: '9.9.4'
   # The sccache/Depot compiler cache (CLAUDE.md, "CI build cache"). Inert without the token, which
   # only the build step of a build job sees (SCCACHE_WEBDAV_TOKEN in the step's env; the job carries
   # the non-secret SCCACHE_TOKEN_SET that gates its install step): at workflow or job level it would
@@ -1228,7 +1227,7 @@ jobs:
           distribution: temurin
       - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
         with:
-          # AGP 9.4.0 (the .github/android-consumer-test fixture) requires Gradle >= 9.6.0.
+          # AGP 9.5.x (the .github/android-consumer-test fixture) requires Gradle >= 9.6.0.
           gradle-version: ${{ env.GRADLE_VERSION }}
       - name: Build core jar (byte-identical classes payload for the AAR)
         uses: ./.github/actions/build-core
@@ -1358,7 +1357,7 @@ jobs:
           distribution: temurin
       - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
         with:
-          # AGP 9.4.0 (the .github/android-consumer-test fixture) requires Gradle >= 9.6.0.
+          # AGP 9.5.x (the .github/android-consumer-test fixture) requires Gradle >= 9.6.0.
           gradle-version: ${{ env.GRADLE_VERSION }}
       - name: Enable KVM group permissions (GitHub-hosted runner)
         run: |
@@ -1490,9 +1489,8 @@ jobs:
           distribution: temurin
       - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
         with:
-          # AGP 9.4.0 (android-llmservice) requires Gradle >= 9.6.0; also satisfies Kotlin
-          # 2.4's Gradle-plugin floor. The AAR/lib-only jobs stay on an older Gradle since
-          # they build no AGP project.
+          # AGP 9.5.x (android-llmservice) requires Gradle >= 9.6.0; also satisfies Kotlin
+          # 2.4's Gradle-plugin floor.
           gradle-version: ${{ env.GRADLE_VERSION }}
       - name: Build core jar + install llama-kotlin facade to mavenLocal
         # install (not package) so the app's Gradle build resolves llama-kotlin +
@@ -1572,7 +1570,7 @@ jobs:
           distribution: temurin
       - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
         with:
-          # AGP 9.4.0 (android-llmservice) requires Gradle >= 9.6.0.
+          # AGP 9.5.x (android-llmservice) requires Gradle >= 9.6.0.
           gradle-version: ${{ env.GRADLE_VERSION }}
       - name: Enable KVM group permissions (GitHub-hosted runner)
         run: |

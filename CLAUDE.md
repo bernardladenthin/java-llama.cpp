@@ -2618,12 +2618,12 @@ not track the loader's own Java package; no leading slash, it is resolved throug
 ### Code Formatting
 
 C++ formatting is **enforced in CI** (`.github/workflows/clang-format.yml`) with a **pinned**
-clang-format — currently **23.1.5**, installed via `pip install clang-format==23.1.5`. Format with
+clang-format — currently **23.1.8**, installed via `pip install clang-format==23.1.8`. Format with
 that exact version before committing; a different clang-format version reflows code differently and
 will fail the check.
 
 ```bash
-pip install "clang-format==23.1.5"
+pip install "clang-format==23.1.8"
 clang-format -i src/main/cpp/*.cpp src/main/cpp/*.hpp src/main/cpp/*.h src/test/cpp/*.cpp src/test/cpp/*.hpp \
     src/test/c/*.c src/test/c/*.h   # then put back src/main/cpp/jllama.h: git checkout -- src/main/cpp/jllama.h
 ```
@@ -3915,7 +3915,7 @@ certificate and the secrets exist.
   report and both publish jobs skipped -- and so did every run since, until this was corrected on
   2026-10-22 (the fix had sat on the unmerged branch `claude/jolly-brahmagupta-0ydzby` since
   2026-10-16). A job that other jobs depend on must run or fail, never skip.
-- **How**: `.github/sign-windows-natives.sh` -- **jsign** (`net.jsign:jsign:7.6` from Maven Central,
+- **How**: `.github/sign-windows-natives.sh` -- **jsign** (`net.jsign:jsign:7.7` from Maven Central,
   pinned by version and SHA-256; Java, runs on the Linux runner, no signtool) with
   `--storetype ESIGNER --keystore <endpoint> --storepass "<username>|<password>" --alias
   <credential id> --keypass <TOTP secret>` (read from jsign's `KeyStoreType`: the store password must

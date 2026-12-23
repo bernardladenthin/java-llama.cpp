@@ -626,7 +626,7 @@ public class LlamaModel implements AutoCloseable {
      * a half-built model.
      * <p>
      * {@link Object#finalize()} is deprecated since JDK 9 and marked for
-     * removal, but is still present in JDK 21 (the current build JDK). When
+     * removal, but is still present in JDK 25 (the current build JDK). When
      * the language eventually removes the mechanism this override can be
      * deleted, since the attack vector disappears together with finalization.
      * </p>
