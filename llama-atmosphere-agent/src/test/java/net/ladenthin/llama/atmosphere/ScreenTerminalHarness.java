@@ -228,7 +228,7 @@ class ScreenTerminalHarness extends LineDisciplineTerminal {
      *
      * @return the screen, ready to print
      */
-    String describe() {
+    String screenDump() {
         StringBuilder text = new StringBuilder();
         String[] rows = rows();
         for (int row = 0; row < rows.length; row++) {

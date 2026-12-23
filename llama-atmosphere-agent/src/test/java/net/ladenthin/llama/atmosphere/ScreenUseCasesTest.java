@@ -203,7 +203,7 @@ class ScreenUseCasesTest {
      */
     private void assertBlockIsIntact(ScreenTerminalHarness terminal, int blockRows) {
         String[] rows = terminal.rows();
-        String screen = terminal.describe();
+        String screen = terminal.screenDump();
 
         for (int row = 0; row < rows.length; row++) {
             for (String tail : ESCAPE_TAILS) {
@@ -250,7 +250,7 @@ class ScreenUseCasesTest {
 
             resizeOnce(terminal, console, WIDE);
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             assertThat(
                     "the prompt and what was typed are on screen once:\n" + screen,
                     count(terminal.rows(), row -> row.contains("> Hallo")),
@@ -289,7 +289,7 @@ class ScreenUseCasesTest {
 
             resizeOnce(terminal, console, NARROW);
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             assertThat(
                     "what was typed is still visible:\n" + screen,
                     count(terminal.rows(), row -> row.contains("> Hallo")),
@@ -367,7 +367,7 @@ class ScreenUseCasesTest {
 
             resizeOnce(terminal, console, WIDE);
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             String[] rows = terminal.rows();
             assertThat("the state row is on screen once:\n" + screen, count(rows, row -> row.contains("[dir]")), is(1));
             assertThat("the rule is on screen once:\n" + screen, count(rows, this::isRule), is(1));
@@ -391,7 +391,7 @@ class ScreenUseCasesTest {
 
             resizeOnce(terminal, console, WIDE);
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             String[] rows = terminal.rows();
             assertThat("the state row is on screen once:\n" + screen, realStateRows(rows), is(1));
             assertThat("the rule is on screen once:\n" + screen, count(rows, this::isRule), is(1));
@@ -410,7 +410,7 @@ class ScreenUseCasesTest {
 
             resizeOnce(terminal, console, NARROW);
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             String[] rows = terminal.rows();
             assertThat("the state row is on screen once:\n" + screen, realStateRows(rows), is(1));
             assertThat("the rule is on screen once:\n" + screen, count(rows, this::isRule), is(1));
@@ -432,7 +432,7 @@ class ScreenUseCasesTest {
             console.clearScreen();
             Thread.sleep(400);
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             String[] rows = terminal.rows();
             assertThat("the state row is on screen once:\n" + screen, realStateRows(rows), is(1));
             assertThat("the state row is the bottom row:\n" + screen, rows[ROWS - 1].contains("📁"), is(true));
@@ -453,7 +453,7 @@ class ScreenUseCasesTest {
 
             resizeOnce(terminal, console, NARROW);
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             String[] rows = terminal.rows();
             // A wrapped row shows up as the SAME row content continuing on the next screen line, so the
             // direct check is that no row above the block carries rule characters: the rule belongs on
@@ -479,7 +479,7 @@ class ScreenUseCasesTest {
         try (JLineTerminal console = start(terminal, realBlockWithBasicPlaneIcons())) {
             resizeOnce(terminal, console, NARROW);
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             long dashes = terminal.rows()[ROWS - 3]
                     .chars()
                     .filter(character -> character == '─' || character == 'q')
@@ -529,7 +529,7 @@ class ScreenUseCasesTest {
                 Thread.sleep(100);
             }
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             long dashes = terminal.rows()[ROWS - 3]
                     .chars()
                     .filter(character -> character == '─' || character == 'q')
@@ -564,7 +564,7 @@ class ScreenUseCasesTest {
         try (JLineTerminal console = start(terminal, List.of("x 📁 x", STATE))) {
             resizeOnce(terminal, console, NARROW);
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             assertThat(
                     "with one emoji in the block, the state row is still on screen once" + NEWLINE + screen,
                     count(terminal.rows(), row -> row.contains(STATE)),
@@ -579,7 +579,7 @@ class ScreenUseCasesTest {
         try (JLineTerminal console = start(terminal, List.of("x ⏸ x", STATE))) {
             resizeOnce(terminal, console, NARROW);
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             assertThat(
                     "with one transport glyph in the block, the state row is still on screen once" + NEWLINE + screen,
                     count(terminal.rows(), row -> row.contains(STATE)),
@@ -600,7 +600,7 @@ class ScreenUseCasesTest {
 
             resizeOnce(terminal, console, WIDE);
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             String[] rows = terminal.rows();
             for (int row = 0; row < rows.length; row++) {
                 boolean carriesBoth = rows[row].contains("Hallo") && isRule(rows[row]);
@@ -638,7 +638,7 @@ class ScreenUseCasesTest {
             console.clearScreen();
             Thread.sleep(400);
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             String[] rows = terminal.rows();
             assertThat(
                     "nothing from before the wipe is left" + NEWLINE + screen,
@@ -719,7 +719,7 @@ class ScreenUseCasesTest {
             }
 
             assertThat(
-                    "a block refresh raced the reader and threw: " + escaped + NEWLINE + terminal.describe(),
+                    "a block refresh raced the reader and threw: " + escaped + NEWLINE + terminal.screenDump(),
                     escaped.isEmpty(),
                     is(true));
         }
@@ -755,7 +755,7 @@ class ScreenUseCasesTest {
             console.refreshBlockForCurrentSize();
             Thread.sleep(300);
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             String[] rows = terminal.rows();
             assertThat("the rule is on screen once" + NEWLINE + screen, count(rows, this::isRule), is(1));
             // Counted by its LEADING glyph, not its tail: a narrow window cuts the row and ends it in an
@@ -796,7 +796,7 @@ class ScreenUseCasesTest {
             Thread.sleep(300);
 
             String[] screenRows = terminal.rows();
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             for (int row = 0; row < screenRows.length; row++) {
                 assertThat(
                         "row " + row + " carries the prompt AND the rule" + NEWLINE + screen,
@@ -849,7 +849,7 @@ class ScreenUseCasesTest {
 
             assertThat(
                     "the cursor is still on row " + expected + " of a " + rows + "-row window with a " + blockRows
-                            + "-row block" + NEWLINE + terminal.describe(),
+                            + "-row block" + NEWLINE + terminal.screenDump(),
                     terminal.cursorRow(),
                     is(expected));
         }
@@ -889,7 +889,7 @@ class ScreenUseCasesTest {
                         .count());
             }
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             assertThat(
                     "the rule is the same length every time it comes back to " + wide + " columns: " + lengths + NEWLINE
                             + screen,
@@ -936,7 +936,7 @@ class ScreenUseCasesTest {
             console.refreshBlockForCurrentSize();
             Thread.sleep(300);
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             String[] screenRows = terminal.rows();
             assertThat("the rule is on screen once" + NEWLINE + screen, count(screenRows, this::isRule), is(1));
             for (int row = 0; row < screenRows.length; row++) {
@@ -975,7 +975,7 @@ class ScreenUseCasesTest {
             console.status(realBlockWithBasicPlaneIcons());
             Thread.sleep(200);
             assertThat(
-                    "the prompt is on screen before any resize" + NEWLINE + terminal.describe(),
+                    "the prompt is on screen before any resize" + NEWLINE + terminal.screenDump(),
                     count(terminal.rows(), row -> row.contains(">")),
                     is(1));
 
@@ -992,7 +992,7 @@ class ScreenUseCasesTest {
             console.refreshBlockForCurrentSize();
             Thread.sleep(300);
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             assertThat(
                     "the prompt is still on screen after the resizes" + NEWLINE + screen,
                     count(terminal.rows(), row -> row.contains(">")),
@@ -1041,7 +1041,7 @@ class ScreenUseCasesTest {
             console.refreshBlockForCurrentSize();
             Thread.sleep(300);
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             String[] screenRows = terminal.rows();
             int columns = terminal.getSize().getColumns();
 
@@ -1092,7 +1092,7 @@ class ScreenUseCasesTest {
                 cursorRows.add(terminal.cursorRow());
             }
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             assertThat(
                     "the cursor stays on row " + expected + " through every step, saw " + cursorRows + NEWLINE + screen,
                     cursorRows.stream().distinct().toList(),
@@ -1111,7 +1111,7 @@ class ScreenUseCasesTest {
         List<String> block = new ArrayList<>(Arrays.asList("... waiting ...", "state " + badge));
         ScreenTerminalHarness terminal = terminal(WIDE);
         try (JLineTerminal console = start(terminal, block)) {
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             assertThat(
                     "the bottom row shows the badge with its space, expected: " + badge + "\n" + screen,
                     terminal.rows()[ROWS - 1].contains(badge),
@@ -1125,7 +1125,7 @@ class ScreenUseCasesTest {
         List<String> block = new ArrayList<>(Arrays.asList("... waiting ...", "state " + badge));
         ScreenTerminalHarness terminal = terminal(WIDE);
         try (JLineTerminal console = start(terminal, block)) {
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             assertThat(
                     "the bottom row shows the badge with its space, expected: " + badge + "\n" + screen,
                     terminal.rows()[ROWS - 1].contains(badge),
@@ -1163,7 +1163,7 @@ class ScreenUseCasesTest {
             Thread.sleep(400);
 
             String[] rows = terminal.rows();
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             assertThat(
                     "what was written before the wipe is gone:\n" + screen,
                     count(rows, row -> row.contains("something written earlier")),
@@ -1212,7 +1212,7 @@ class ScreenUseCasesTest {
             Thread.sleep(400);
 
             String[] rows = terminal.rows();
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             assertThat(
                     "the cursor is on the row the block leaves for the prompt, not at the top:\n" + screen,
                     terminal.cursorRow(),
@@ -1243,7 +1243,7 @@ class ScreenUseCasesTest {
             console.clearScreen();
             Thread.sleep(400);
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             assertThat(
                     "the cursor is on the row a three-row block leaves for the prompt:\n" + screen,
                     terminal.cursorRow(),
@@ -1271,7 +1271,7 @@ class ScreenUseCasesTest {
             Thread.sleep(400);
 
             String[] rows = terminal.rows();
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             int promptRow = ROWS - 1 - 2;
             for (int row = 0; row < promptRow; row++) {
                 assertThat(
@@ -1300,7 +1300,7 @@ class ScreenUseCasesTest {
             Thread.sleep(400);
 
             String[] rows = terminal.rows();
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             assertThat(
                     "Ctrl-L cleared the screen:\n" + screen,
                     count(rows, row -> row.contains("something written earlier")),
@@ -1346,7 +1346,7 @@ class ScreenUseCasesTest {
      */
     private void assertBlockIsIntactAt(ScreenTerminalHarness terminal, int rows, int blockRows) {
         String[] screenRows = terminal.rows();
-        String screen = terminal.describe();
+        String screen = terminal.screenDump();
         for (int row = 0; row < screenRows.length; row++) {
             for (String tail : ESCAPE_TAILS) {
                 assertThat(
@@ -1512,7 +1512,7 @@ class ScreenUseCasesTest {
             console.refreshBlockForCurrentSize();
             Thread.sleep(300);
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             String[] screenRows = terminal.rows();
             assertThat(
                     "no row carries the rule AND the activity row" + NEWLINE + screen,
@@ -1664,7 +1664,7 @@ class ScreenUseCasesTest {
             Thread.sleep(400);
 
             String[] screenRows = terminal.rows();
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             for (int row = 0; row < screenRows.length; row++) {
                 assertThat(
                         "row " + row + " still carries what the console left behind" + NEWLINE + screen,
@@ -1720,7 +1720,7 @@ class ScreenUseCasesTest {
             console.clearScreen();
             Thread.sleep(400);
             assertThat(
-                    "a clear leaves the cursor on its row" + NEWLINE + terminal.describe(),
+                    "a clear leaves the cursor on its row" + NEWLINE + terminal.screenDump(),
                     terminal.cursorRow(),
                     is(rows - 1 - blockRows));
 
@@ -1732,7 +1732,7 @@ class ScreenUseCasesTest {
             // while the console was not.
             assertBlockIsIntactAt(terminal, grown, blockRows);
             assertThat(
-                    "the cursor is on the row the block leaves for the prompt" + NEWLINE + terminal.describe(),
+                    "the cursor is on the row the block leaves for the prompt" + NEWLINE + terminal.screenDump(),
                     terminal.cursorRow(),
                     is(grown - 1 - blockRows));
         }
@@ -1764,7 +1764,7 @@ class ScreenUseCasesTest {
                 growOnce(terminal, console, 80 + 20 * (step + 1), grown);
             }
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             String[] screenRows = terminal.rows();
             assertThat("exactly one rule is on screen" + NEWLINE + screen, count(screenRows, this::isRule), is(1));
             assertThat(
@@ -1805,7 +1805,7 @@ class ScreenUseCasesTest {
             Thread.sleep(300);
 
             String[] rows = terminal.rows();
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             for (int row = 0; row < rows.length; row++) {
                 assertThat(
                         "row " + row + " reaches the last column, so the console wrapped it" + NEWLINE + screen,
@@ -1835,7 +1835,7 @@ class ScreenUseCasesTest {
             Thread.sleep(300);
 
             String[] rows = terminal.rows();
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             for (int row = 0; row < rows.length; row++) {
                 assertThat(
                         "row " + row + " reaches the last column" + NEWLINE + screen,
@@ -1864,7 +1864,7 @@ class ScreenUseCasesTest {
 
             growOnce(terminal, console, 150, rows);
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             assertThat("the prompt is on its row" + NEWLINE + screen, terminal.cursorRow(), is(rows - 1 - blockRows));
             assertBlockIsIntactAt(terminal, rows, blockRows);
             assertThat(
@@ -1903,7 +1903,7 @@ class ScreenUseCasesTest {
 
             assertBlockIsIntactAt(terminal, shrunk, blockRows);
             assertThat(
-                    "the prompt is on the row the block leaves for it" + NEWLINE + terminal.describe(),
+                    "the prompt is on the row the block leaves for it" + NEWLINE + terminal.screenDump(),
                     terminal.cursorRow(),
                     is(shrunk - 1 - blockRows));
         }
@@ -1952,7 +1952,7 @@ class ScreenUseCasesTest {
             console.refreshBlockForCurrentSize();
             Thread.sleep(800);
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             String[] screenRows = terminal.rows();
             assertThat("exactly one rule is on screen" + NEWLINE + screen, count(screenRows, this::isRule), is(1));
             assertThat(
@@ -2014,7 +2014,7 @@ class ScreenUseCasesTest {
                 Thread.sleep(200);
             }
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             String[] screenRows = terminal.rows();
             assertThat("exactly one rule is on screen" + NEWLINE + screen, count(screenRows, this::isRule), is(1));
             assertThat(
@@ -2061,7 +2061,7 @@ class ScreenUseCasesTest {
             console.refreshBlockForCurrentSize();
             Thread.sleep(300);
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             String[] screenRows = terminal.rows();
             assertThat(
                     "no row was cut with an ellipsis, which is what a row too wide for the region looks like" + NEWLINE
@@ -2096,7 +2096,7 @@ class ScreenUseCasesTest {
 
             resizeOnceAt(terminal, console, wide / 2, rows);
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             assertBlockIsIntactAt(terminal, rows, 3);
             assertThat(
                     "the input is on the row the block leaves for it" + NEWLINE + screen,
@@ -2137,7 +2137,7 @@ class ScreenUseCasesTest {
 
             resizeOnceAt(terminal, console, 150, rows);
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             String[] screenRows = terminal.rows();
             for (String answer : List.of("ANSWER-ONE", "ANSWER-TWO", "ANSWER-THREE")) {
                 assertThat(
@@ -2163,7 +2163,7 @@ class ScreenUseCasesTest {
             console.line(longAnswer);
             Thread.sleep(300);
             assertThat(
-                    "at the narrow width it needed two rows" + NEWLINE + terminal.describe(),
+                    "at the narrow width it needed two rows" + NEWLINE + terminal.screenDump(),
                     count(terminal.rows(), row -> row.contains("A-LONG-ANSWER")) == 1
                             && count(terminal.rows(), row -> row.contains("END-OF-THE-ANSWER")) == 1
                             && count(terminal.rows(), row -> row.contains("A-LONG-ANSWER") && row.contains("END-OF"))
@@ -2172,7 +2172,7 @@ class ScreenUseCasesTest {
 
             resizeOnceAt(terminal, console, 140, rows);
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             assertThat(
                     "and after widening it is one row again" + NEWLINE + screen,
                     count(terminal.rows(), row -> row.contains("A-LONG-ANSWER") && row.contains("END-OF-THE-ANSWER")),
@@ -2201,7 +2201,7 @@ class ScreenUseCasesTest {
             resizeOnceAt(terminal, console, 110, rows);
             resizeOnceAt(terminal, console, 140, rows);
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             String[] screenRows = terminal.rows();
             assertThat(
                     "the question is on screen once, not once per drag" + NEWLINE + screen,

@@ -62,10 +62,10 @@ class ReflowingScreenHarnessTest {
         terminal.writeBehindTheApplicationsBack("\u001b[1;1H" + wide(1, NARROW));
 
         // At the narrow width the line has wrapped: its head and its tail are on DIFFERENT rows.
-        assertThat("the head is on one row" + terminal.describe(), rowsCarrying(terminal, "W1 "), is(1));
-        assertThat("the tail on another" + terminal.describe(), rowsCarrying(terminal, "=END"), is(1));
+        assertThat("the head is on one row" + terminal.screenDump(), rowsCarrying(terminal, "W1 "), is(1));
+        assertThat("the tail on another" + terminal.screenDump(), rowsCarrying(terminal, "=END"), is(1));
         assertThat(
-                "and not on the same one" + terminal.describe(),
+                "and not on the same one" + terminal.screenDump(),
                 rowsCarrying(terminal, "W1 ") == 1 && terminal.rows()[0].contains("=END"),
                 is(false));
 
@@ -79,7 +79,7 @@ class ReflowingScreenHarnessTest {
                 carrying++;
             }
         }
-        assertThat("the line is joined again" + terminal.describe(), carrying, is(1));
+        assertThat("the line is joined again" + terminal.screenDump(), carrying, is(1));
     }
 
     @Test
@@ -91,9 +91,9 @@ class ReflowingScreenHarnessTest {
 
         terminal.resize(NARROW, ROWS);
 
-        assertThat("SHORT1 is on exactly one row" + terminal.describe(), rowsCarrying(terminal, "SHORT1"), is(1));
-        assertThat("SHORT2 is on exactly one row" + terminal.describe(), rowsCarrying(terminal, "SHORT2"), is(1));
-        assertThat("and they are still whole" + terminal.describe(), rowsCarrying(terminal, "SHORT1 =END"), is(1));
+        assertThat("SHORT1 is on exactly one row" + terminal.screenDump(), rowsCarrying(terminal, "SHORT1"), is(1));
+        assertThat("SHORT2 is on exactly one row" + terminal.screenDump(), rowsCarrying(terminal, "SHORT2"), is(1));
+        assertThat("and they are still whole" + terminal.screenDump(), rowsCarrying(terminal, "SHORT1 =END"), is(1));
     }
 
     @Test

@@ -114,7 +114,7 @@ class ReflowResizeTest {
             resizeAndSettle(terminal, console, NARROW, ROWS);
             resizeAndSettle(terminal, console, WIDE, ROWS);
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             String[] rows = terminal.rows();
             assertThat(
                     "exactly one rule is on screen" + System.lineSeparator() + screen,
@@ -149,7 +149,7 @@ class ReflowResizeTest {
                 resizeAndSettle(terminal, console, WIDE, ROWS);
             }
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             String[] rows = terminal.rows();
             assertThat(
                     "exactly one rule is on screen" + System.lineSeparator() + screen,
@@ -186,7 +186,7 @@ class ReflowResizeTest {
 
             resizeAndSettle(terminal, console, narrow, ROWS);
 
-            String screen = terminal.describe();
+            String screen = terminal.screenDump();
             String[] rows = terminal.rows();
             assertThat(
                     "exactly one rule is on screen" + System.lineSeparator() + screen,

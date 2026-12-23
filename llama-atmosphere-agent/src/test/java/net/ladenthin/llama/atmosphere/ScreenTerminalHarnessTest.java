@@ -26,16 +26,16 @@ class ScreenTerminalHarnessTest {
         terminal.writer().println("a line written before the resize");
         terminal.writer().flush();
         assertThat(
-                "the line is on screen to begin with" + System.lineSeparator() + terminal.describe(),
-                terminal.describe().contains("before the resize"),
+                "the line is on screen to begin with" + System.lineSeparator() + terminal.screenDump(),
+                terminal.screenDump().contains("before the resize"),
                 is(true));
 
         terminal.resize(100, 12);
         Thread.sleep(100);
 
         assertThat(
-                "and it is still there after the resize" + System.lineSeparator() + terminal.describe(),
-                terminal.describe().contains("before the resize"),
+                "and it is still there after the resize" + System.lineSeparator() + terminal.screenDump(),
+                terminal.screenDump().contains("before the resize"),
                 is(true));
     }
 
@@ -51,8 +51,8 @@ class ScreenTerminalHarnessTest {
         }
 
         assertThat(
-                "the line survived them all" + System.lineSeparator() + terminal.describe(),
-                terminal.describe().contains("before the resizes"),
+                "the line survived them all" + System.lineSeparator() + terminal.screenDump(),
+                terminal.screenDump().contains("before the resizes"),
                 is(true));
     }
 }

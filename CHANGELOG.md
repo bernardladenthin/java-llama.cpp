@@ -554,6 +554,14 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `jllama_model_load` / `jllama_completions`, so each library jar is proven to load and generate from
   plain C before any Java runs; the model is written by a small helper against the shipped `ggml-base`
   (ctest fixture `c_abi_model`), no download.
+- **logback-classic 1.6.10 and Project Reactor 3.9.1 (both test scope), pitest-maven 1.31.1,
+  maven-source-plugin 3.5.0, git-commit-id-maven-plugin 10.1.1 and `codecov/codecov-action` v7.2.0**, in step
+  with the sibling repositories;
+  in the standalone `llama-atmosphere-agent` **Atmosphere 4.0.81, Jetty 12.1.16 and the ACP SDK 0.84.0** (no
+  production code change needed), maven-source-plugin 3.5.0 and maven-surefire-plugin 3.7.0; exec-maven-plugin 3.8.0
+  there and in `examples/server`. The two standalone poms had stayed behind the reactor's surefire and exec
+  plugins, since Dependabot reads only the root pom and its modules. The agent also takes **JLine 4.7.1**, whose
+  `Terminal` has a public `describe()` now; the test harness's method of that name is `screenDump()`.
 - **logback-classic 1.6.8 (test scope), Project Reactor 3.9.0 (test scope, `ReactorIntegrationTest`),
   spotless-maven-plugin 3.12.0 (the core and the standalone `llama-atmosphere-agent`), Gradle 9.9.2
   (`GRADLE_VERSION`), the Android Gradle Plugin 9.5.2 (`android-llmservice` and the AAR consumer
@@ -604,6 +612,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   stays a pull request of its own), on Saturday, so a week of updates is one merge and one run of
   the pipeline on `main`. `common/check-dependabot` in `repository-checks` holds the file to that
   rule, and every action and reusable workflow of bernardladenthin/actions is pinned at v1.2.1.
+- **bernardladenthin/actions v1.2.5.** Its reusable CodeQL workflow runs `github/codeql-action` v4.39.7, which
+  fixes GHSA-r4rr-x8p7-qv2x (tokens given to `codeql-action/init` could leak; none are given here), and its
+  OSV-Scanner, Gradle and release actions are current.
 - **bernardladenthin/actions v1.2.4.** Every action and reusable workflow of it is pinned at v1.2.4
   (from v1.2.3). Its `.gitattributes` template checks batch files (`*.bat`, `*.cmd`) out with CRLF, because
   cmd.exe can miss a label in a file with LF line ends; the repository still stores them with LF.
