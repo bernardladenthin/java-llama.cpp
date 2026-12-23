@@ -437,7 +437,7 @@ rejects anything else loudly.
 | `common/check-release-gate` | `repository-checks` | every job gates **both** publish jobs, unless `.github/release-gate-exemptions.txt` names it with a reason |
 | `common/check-run-scripts` | `repository-checks` | every bash `run:` script of the workflows and local actions parses (`bash -n`) |
 | `common/check-artifact-timeouts` | `repository-checks` | every `upload-artifact` / `download-artifact` step carries `timeout-minutes: ${{ fromJSON(env.ARTIFACT_TIMEOUT_MINUTES) }}`, and its workflow's top-level `env` reads the repository variable `ARTIFACT_TIMEOUT_MINUTES` with the default 20 ([`../workspace/policies/ci-artifact-timeouts.md`](../workspace/policies/ci-artifact-timeouts.md)): in Publish run 42675444364 an upload hung for hours, with GitHub's 360 minutes the only limit, while the longest transfer measured over two complete runs took 18 s |
-| `common/check-dependabot` | `repository-checks` | every entry of `.github/dependabot.yml` runs `weekly` on `day: saturday` and has a group (the template's `maven` / `github-actions` groups: minor and patch together, a major update stays a pull request of its own), so a week of updates is one merge and one run of this pipeline on `main` |
+| `common/check-dependabot` | `repository-checks` | every entry of `.github/dependabot.yml` runs `weekly` on `day: saturday` and has a group (the groups `maven`, `gradle` and `github-actions`: minor and patch together, a major update stays a pull request of its own), so a week of updates is one merge and one run of this pipeline on `main` |
 | `java/check-maven-versions` | `repository-checks` | **warns** where a Maven dependency or plugin is used in another version than in a sibling repo |
 | `java/check-publication` | `repository-checks` | the publication jobs are wired as documented; a dry run of `.github/release-assets.json` collects what it promises |
 | `java/check-release-ref`, `java/finalize-publication`, `java/publish-central`, `java/publish-github`, `java/attest-publication` | `check-snapshot` / `check-tag`, the publish jobs, the six consumers | the signed publication (see "Signed publication") |
@@ -462,13 +462,18 @@ name). Introducing it found `vmlens` gating nothing in all four repos; it now ga
 
 **The files every repository carries (templates).** Community files, `LICENSES/{MIT,Apache-2.0}.txt`,
 `.editorconfig`, `.gitattributes`, `.java-version`, `.mvn/jvm.config`, `lombok.config` (here
-`llama/lombok.config`, the `relocate` entry), Dependabot, `scorecard.yml`, `claude.yml`,
+`llama/lombok.config`, the `relocate` entry), `scorecard.yml`, `claude.yml`,
 `claude-code-review.yml` and the callers of the reusable workflows (`codeql.yml`,
 `dependency-submission.yml`, `reuse.yml`, `osv-scanner.yml`) are templates in bernardladenthin/actions;
 `common/check-templates` fails when a copy here differs (up to the repository name and the action
 pins, which Dependabot moves per repository). To change one, change the template there and run
 `python3 -m actionlib.common.templates --write` here (with its `lib/` on `PYTHONPATH`). This repository
-excludes `sonarqube.yml` (its analysis is its own), `.mvn/settings.xml` and `CITATION.cff`.
+excludes `sonarqube.yml` (its analysis is its own), `.mvn/settings.xml`, `CITATION.cff` and
+`dependabot.yml`: the template reads the root POM only, and this repository's own file also names the
+standalone Maven projects (`/llama-atmosphere-agent`, `/examples/server`), the Gradle builds
+(`/android-llmservice`, `/.github/android-consumer-test`) and the composite actions, and ignores Kotlin
+from 2.4.30 on, which CodeQL cannot extract. `GRADLE_VERSION` in `publish.yml`, the native tools' pins and
+the models stay unseen by Dependabot.
 
 **Maven versions across the four repos.** They pin the same build tooling and Dependabot bumps each
 repo on its own, so the versions drift one pull request at a time; `java/check-maven-versions`
@@ -482,9 +487,9 @@ of this repository is `maven-versions.poms` in `.github/actions-config.json`** -
 goes there, and only there: a sibling reads it from this repository's configuration (here also
 `examples/server/pom.xml`, whose `exec-maven-plugin` sat two patch releases behind the reactor's unseen
 until it was listed). It also compares the Kotlin Gradle plugins of every `*.gradle.kts` with the Kotlin
-the POMs use (`org.jetbrains.kotlin:*`): Dependabot's maven ecosystem bumps `kotlin.version` and never
-sees the Gradle files, which is how the Compose compiler plugin stayed at 2.4.20 while the POMs went to
-2.4.21.
+the POMs use (`org.jetbrains.kotlin:*`): Dependabot's maven and gradle
+ecosystems propose the two in pull requests of their own (until 2026-12-23 it did not read the Gradle files
+at all, which is how the Compose compiler plugin stayed at 2.4.20 while the POMs went to 2.4.21).
 
 **Run scripts parse.** A cleanup once lost the trailing ` \` of six continued lines in `publish.yml`
 -- each left a line starting with `||`/`&&`, a syntax error in a step only a native build, the AAR job

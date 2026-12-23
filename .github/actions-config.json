@@ -9,6 +9,7 @@
       "lombok.config": "llama/lombok.config"
     },
     "exclude": [
+      ".github/dependabot.yml",
       ".github/workflows/sonarqube.yml",
       ".mvn/settings.xml",
       "CITATION.cff"

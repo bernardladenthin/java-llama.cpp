@@ -27,7 +27,7 @@ env:
   # reusable workflows read the same one without an input.
 
   # The Gradle builds (Android AAR, the consumer fixture, the llmservice app, the signing self-test).
-  # AGP 9.5.x needs Gradle >= 9.6.0 (android-llmservice/CLAUDE.md). Not seen by Dependabot: bump by hand,
+  # AGP 9.5.x needs Gradle >= 9.6.0 (android-llmservice/CLAUDE.md). This version is not seen by Dependabot: bump by hand,
   # together with the default of java/verify-signing-key-gradle in bernardladenthin/actions.
   GRADLE_VERSION: '9.9.4'
   # The sccache/Depot compiler cache (CLAUDE.md, "CI build cache"). Inert without the token, which

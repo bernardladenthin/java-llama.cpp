@@ -776,12 +776,12 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 - **From the CI run of 2026-12-05 (bernardladenthin/java-llama.cpp#642)**:
   - **Kotlin stays at 2.4.21 until CodeQL can extract 2.5**: CodeQL 2.27.6 refuses Kotlin 2.5.0 ("too
-    recent ... supports versions below 2.4.30") and fails the whole Java analysis. Dependabot's weekly
-    `maven` group will propose `kotlin-stdlib` / `kotlin-maven-plugin` 2.5.x again; leave it unmerged (or
-    take it together with a CodeQL release whose changelog names Kotlin 2.5) -- `llama-kotlin/pom.xml`
+    recent ... supports versions below 2.4.30") and fails the whole Java analysis. Take 2.5 together
+    with a CodeQL release whose changelog names it -- `llama-kotlin/pom.xml`
     says the same next to the version. It came back with the group merge of 2026-12-20 (bernardladenthin/java-llama.cpp#646, CodeQL red on `main`) and
-    was set back to 2.4.21 a second time; an `ignore` for `org.jetbrains.kotlin:*` >= 2.5 would need the template of
-    bernardladenthin/actions, or `.github/dependabot.yml` taken out of the templates here. The CodeQL workflow is the reusable one of bernardladenthin/actions.
+    was set back to 2.4.21 a second time; since 2026-12-23 `.github/dependabot.yml` (this repository's own file now)
+    ignores Kotlin from 2.4.30 on, for the POMs and the Compose compiler plugin -- remove both entries with the
+    bump. The CodeQL workflow is the reusable one of bernardladenthin/actions.
   - **GCC 15 drops stores before a throwing `new`** (`-fassume-sane-operators-new-delete`, its default):
     `patches/0051` relied on that and did nothing in a GCC 15 build, found on the `ubuntu-26.04` runner
     image. No other place of ours resets state before a throwing allocation on purpose (the review round
