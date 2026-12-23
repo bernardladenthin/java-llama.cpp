@@ -2447,6 +2447,15 @@ TEST(CApiTemplate, ANumberAfterADotIsAMemberAndDictsortGivesTuples) {
     EXPECT_EQ(rendered_by_template("jllama-c-api-jinja-member-numerics", tmpl), "x|c|1.5|a33|amz|ba");
 }
 
+TEST(CApiTemplate, IsalnumIsTrueForLettersAndDigitsOnly) {
+    // Jinja of b13655 (#35654): str.isalnum(), which Relic-Y2K's template calls on the keys of a tool's schema; the
+    // method did not exist and the load failed. ASCII only upstream; an empty string is no alphanumeric one.
+    const std::string tmpl = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}|"
+                             "{%- for s in ['abc123', 'Z', '0', 'a_b', 'a b', '-', ''] -%}"
+                             "{{ 'y' if s.isalnum() else 'n' }}{%- endfor -%}";
+    EXPECT_EQ(rendered_by_template("jllama-c-api-jinja-isalnum", tmpl), "x|yyynnnn");
+}
+
 TEST(CApiTemplate, TheIntFilterParsesAStringAsJinja2Does) {
     // Jinja of b13133 (#33880): |int read a string with std::stoi, so a number beyond 32 bits was the default 0,
     // "1e3" was 1, "12abc" was 12 and "0o17" in base 0 was 0. It reads the whole string now, as jinja2 does: 64

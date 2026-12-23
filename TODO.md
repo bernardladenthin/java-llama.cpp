@@ -351,6 +351,12 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13652-b13666 bump (2026-12-23)**: the GPU changes are not measured -- CUDA's CUMSUM over long rows (#35545),
+  its and HIP's argsort of rows wider than the shared memory (#35468), cuBLAS instead of MMQ on sm_80 (#35247: an A100
+  sweep at `-ub 512` against the b13652 module would show it), HIP's NVFP4 decode (#35594), Vulkan's workgroups on
+  RDNA3 (#35000) and Metal's tensor kernels without BF16 (#35077). And `str.isalnum()` is ASCII only upstream (#35654,
+  its own FIXME; Python's takes every letter), so a template that asks it about `name_ä` goes another way than in
+  Python: worth an upstream patch only when a template that asks it about user text turns up.
 - **From the b13646-b13652 bump (2026-12-23)**: the GPU changes are not measured -- the CUDA module's batched matmul and
   OUT_PROD over matrices that are not 16-byte aligned (#35567, #35572; upstream names Blackwell) and Metal's matmul over
   misaligned sources (#35659). Upstream's `test-backend-ops` has cases for all three; run it on such a GPU. The macOS

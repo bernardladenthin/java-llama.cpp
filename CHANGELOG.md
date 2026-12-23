@@ -752,6 +752,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13666** (from b13652, 14 upstream commits). A chat template may call `isalnum()` on a string (#35654),
+  as Relic-Y2K's does on the keys of a tool's schema; it failed the load or the request before. The CUDA module
+  computes a cumulative sum over a long row in segments (#35545), sorts a row that does not fit a GPU's shared memory
+  (#35468) and leaves the large quantized matmuls of an A100 to cuBLAS (#35247); the ROCm module reuses the decoded
+  NVFP4 weights of a matmul's columns (#35594), the Vulkan module takes larger workgroups on RDNA3 (#35000), and the
+  Metal library loads on a device without BF16 that has the tensor API (#35077). The WebUI's reasoning and microphone
+  controls are simpler (#35675). The patch series applies unchanged; no source of this project changed.
 - **llama.cpp b13652** (from b13646, 6 upstream commits, upstream master of 2026-12-23, pinned by its commit). The
   Metal library no longer loads a misaligned matrix in its matrix multiplication (#35659), and the CUDA module
   multiplies a batch whose matrices are not 16-byte aligned one by one: the batched call silently corrupted the result
