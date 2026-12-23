@@ -44,6 +44,8 @@
 #include "jllama_java_cli_flags.h"
 #include "jllama_java_enum_values.h"
 
+#include "wire_contract_support.hpp"
+
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -60,7 +62,7 @@ namespace {
 // owns its model directly and never starts a server_context. Marking a constant PROJECT_PSEUDO is
 // a deliberate statement that some project code removes it from argv -- never a way to silence
 // this test for a name that is simply dead.
-bool is_project_pseudo(int index) { return std::string(JLLAMA_JAVA_CLI_CONTRACTS[index]) == "PROJECT_PSEUDO"; }
+constexpr const char *PROJECT_PSEUDO = "PROJECT_PSEUDO";
 
 // Every option string the server example registers, positive and negated forms alike.
 std::set<std::string> server_registered_flags() {
@@ -106,21 +108,9 @@ TEST(JavaCliFlagContract, ServerOptionTableIsPopulated) {
 TEST(JavaCliFlagContract, EveryJavaEmittedFlagIsAcceptedByTheServerParser) {
     const std::set<std::string> registered = server_registered_flags();
 
-    std::vector<std::string> rejected;
-    for (int i = 0; i < JLLAMA_JAVA_CLI_COUNT; ++i) {
-        const std::string flag = JLLAMA_JAVA_CLI_NAMES[i];
-        if (is_project_pseudo(i)) {
-            continue;
-        }
-        if (registered.count(flag) == 0) {
-            rejected.push_back(flag);
-        }
-    }
-
-    std::string message;
-    for (const auto &flag : rejected) {
-        message += "\n  " + flag;
-    }
+    const std::vector<std::string> rejected = jllama_test::names_outside(
+        JLLAMA_JAVA_CLI_NAMES, JLLAMA_JAVA_CLI_CONTRACTS, JLLAMA_JAVA_CLI_COUNT, PROJECT_PSEUDO, registered, false);
+    const std::string message = jllama_test::bullet_list(rejected);
     EXPECT_TRUE(rejected.empty())
         << "The Java layer emits " << rejected.size()
         << " flag(s) that llama.cpp's server arg parser does not register. Every caller of the "
@@ -139,13 +129,11 @@ TEST(JavaCliFlagContract, EveryJavaEmittedFlagIsAcceptedByTheServerParser) {
 TEST(JavaCliFlagContract, ProjectPseudoFlagsAreStillUnknownToTheServerParser) {
     const std::set<std::string> registered = server_registered_flags();
 
-    int pseudo_count = 0;
-    for (int i = 0; i < JLLAMA_JAVA_CLI_COUNT; ++i) {
-        if (!is_project_pseudo(i)) {
-            continue;
-        }
-        ++pseudo_count;
-        const std::string flag = JLLAMA_JAVA_CLI_NAMES[i];
+    // every PROJECT_PSEUDO name: none is held by an empty oracle
+    const std::vector<std::string> pseudo = jllama_test::names_outside(JLLAMA_JAVA_CLI_NAMES, JLLAMA_JAVA_CLI_CONTRACTS,
+                                                                       JLLAMA_JAVA_CLI_COUNT, PROJECT_PSEUDO, {}, true);
+    const int pseudo_count = static_cast<int>(pseudo.size());
+    for (const std::string &flag : pseudo) {
         EXPECT_EQ(registered.count(flag), 0u)
             << flag
             << " is declared PROJECT_PSEUDO but llama.cpp's server parser now registers it -- "
@@ -166,13 +154,17 @@ TEST(JavaCliFlagContract, ProjectPseudoFlagsAreStillUnknownToTheServerParser) {
 
 namespace {
 
-bool server_parser_accepts(const std::string &option, const std::string &value, common_params &params) {
-    std::vector<std::string> args = {"jllama", option, value};
+// args (with the program name) parsed into params by the real server parser
+bool server_parse(std::vector<std::string> args, common_params &params) {
     std::vector<char *> argv;
     for (auto &arg : args) {
         argv.push_back(arg.data());
     }
     return common_params_parse(static_cast<int>(argv.size()), argv.data(), params, LLAMA_EXAMPLE_SERVER);
+}
+
+bool server_parser_accepts(const std::string &option, const std::string &value, common_params &params) {
+    return server_parse({"jllama", option, value}, params);
 }
 
 } // namespace
@@ -193,17 +185,18 @@ TEST(JavaCliEnumContract, TheParserRefusesAValueNoEnumHas) {
 }
 
 TEST(JavaCliEnumContract, EveryEnumConstantIsAValueTheServerParserAccepts) {
-    std::string rejected;
+    std::vector<std::string> rejected;
     for (int i = 0; i < JLLAMA_JAVA_ENUM_COUNT; ++i) {
         common_params params;
         if (!server_parser_accepts(JLLAMA_JAVA_ENUM_OPTIONS[i], JLLAMA_JAVA_ENUM_VALUES[i], params)) {
-            rejected += std::string("\n  ") + JLLAMA_JAVA_ENUM_OPTIONS[i] + " " + JLLAMA_JAVA_ENUM_VALUES[i];
+            rejected.push_back(std::string(JLLAMA_JAVA_ENUM_OPTIONS[i]) + " " + JLLAMA_JAVA_ENUM_VALUES[i]);
         }
     }
     EXPECT_TRUE(rejected.empty())
         << "llama.cpp's server parser refuses these values of a Java enum; a model configured with "
            "the matching constant does not load ('Failed to parse model parameters'):"
-        << rejected << "\nRemove the constant, or repoint it at the value upstream takes now.";
+        << jllama_test::bullet_list(rejected)
+        << "\nRemove the constant, or repoint it at the value upstream takes now.";
 }
 
 TEST(JavaCliEnumContract, EverySamplerConstantNamesASamplerUpstreamKnows) {
@@ -312,12 +305,8 @@ TEST(DrySequenceBreakers, EveryParseReplacesTheDefaultsWithTheBreakersItNames) {
             args.push_back("--dry-sequence-breaker");
             args.push_back(value);
         }
-        std::vector<char *> argv;
-        for (auto &arg : args) {
-            argv.push_back(arg.data());
-        }
         common_params params;
-        EXPECT_TRUE(common_params_parse(static_cast<int>(argv.size()), argv.data(), params, LLAMA_EXAMPLE_SERVER));
+        EXPECT_TRUE(server_parse(args, params));
         return params.sampling.dry_sequence_breakers;
     };
     const std::vector<std::string> defaults = common_params().sampling.dry_sequence_breakers;

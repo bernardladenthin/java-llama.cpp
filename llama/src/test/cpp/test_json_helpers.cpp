@@ -42,42 +42,42 @@
 
 namespace {
 
+// An error result of a given type: to_json() → format_error_response() maps the type to the code.
+static server_task_result_ptr make_error_of_type(int id_, const std::string &msg, error_type type) {
+    auto r = std::make_unique<server_task_result_error>();
+    r->id = id_;
+    r->err_msg = msg;
+    r->err_type = type;
+    return r;
+}
+
 // Error result — reuses the real server_task_result_error so that
 // to_json() → format_error_response() → {"message": msg, ...} matches the
 // exact JSON key that get_result_error_message reads.
 static server_task_result_ptr make_error(int id_, const std::string &msg) {
-    auto r = std::make_unique<server_task_result_error>();
-    r->id = id_;
-    r->err_msg = msg;
-    r->err_type = ERROR_TYPE_SERVER;
-    return r;
+    return make_error_of_type(id_, msg, ERROR_TYPE_SERVER);
+}
+
+// A success result of task id id_ whose to_json() returns value.
+struct fixed_json_result : server_task_result {
+    json value;
+    fixed_json_result(int id_, json v) : value(std::move(v)) { id = id_; }
+    json to_json() override { return value; }
+};
+
+static server_task_result_ptr fixed_json(int id_, json value) {
+    return std::make_unique<fixed_json_result>(id_, std::move(value));
 }
 
 // Generic success result: to_json() returns {"content": msg}.
-struct fake_ok_result : server_task_result {
-    std::string msg;
-    explicit fake_ok_result(int id_, std::string m) : msg(std::move(m)) { id = id_; }
-    json to_json() override { return {{"content", msg}}; }
-};
-
 static server_task_result_ptr make_ok(int id_, const std::string &msg = "ok") {
-    return std::make_unique<fake_ok_result>(id_, msg);
+    return fixed_json(id_, {{"content", msg}});
 }
 
 // Embedding result: to_json() returns the shape expected by
 // format_embeddings_response_oaicompat.
-struct fake_embedding_result : server_task_result {
-    std::vector<float> vec;
-    int tokens_evaluated;
-    explicit fake_embedding_result(int id_, std::vector<float> v, int tok = 4)
-        : vec(std::move(v)), tokens_evaluated(tok) {
-        id = id_;
-    }
-    json to_json() override { return {{"embedding", vec}, {"tokens_evaluated", tokens_evaluated}}; }
-};
-
 static server_task_result_ptr make_embedding(int id_, std::vector<float> v = {0.1f, 0.2f, 0.3f}) {
-    return std::make_unique<fake_embedding_result>(id_, std::move(v));
+    return fixed_json(id_, {{"embedding", v}, {"tokens_evaluated", 4}});
 }
 
 } // namespace
@@ -162,14 +162,8 @@ TEST(ResultsToJson, SingleErrorResult_ReturnsObjectDirectly) {
 // ============================================================
 
 namespace {
-struct fake_rerank_result : server_task_result {
-    int index;
-    float score;
-    fake_rerank_result(int id_, int idx, float sc) : index(idx), score(sc) { id = id_; }
-    json to_json() override { return {{"index", index}, {"score", score}}; }
-};
 static server_task_result_ptr make_rerank(int id_, int idx, float sc) {
-    return std::make_unique<fake_rerank_result>(id_, idx, sc);
+    return fixed_json(id_, {{"index", idx}, {"score", sc}});
 }
 } // namespace
 
@@ -189,22 +183,12 @@ TEST(RerankResultsToJson, TwoResults_CorrectShape) {
     EXPECT_EQ(out[1].value("document", ""), "doc B");
 }
 
-namespace {
-// The shape upstream's server_task_result_rerank::to_json emits, with the evaluated tokens.
-struct fake_rerank_result_with_tokens : server_task_result {
-    int index;
-    float score;
-    int n_tokens;
-    fake_rerank_result_with_tokens(int idx, float sc, int n) : index(idx), score(sc), n_tokens(n) {}
-    json to_json() override { return {{"index", index}, {"score", score}, {"tokens_evaluated", n_tokens}}; }
-};
-} // namespace
-
 TEST(RerankResultsToJson, TokensEvaluatedArePassedOnAndDefaultToZero) {
     // The OpenAI-shaped /v1/rerank answer carries usage (prompt_tokens = the sum of the evaluated
     // tokens, as upstream's format_response_rerank computes it), so the array has to carry them.
     std::vector<server_task_result_ptr> results;
-    results.push_back(std::make_unique<fake_rerank_result_with_tokens>(0, 0.9f, 7));
+    // the shape upstream's server_task_result_rerank::to_json emits, with the evaluated tokens; -1 is the default id
+    results.push_back(fixed_json(-1, {{"index", 0}, {"score", 0.9f}, {"tokens_evaluated", 7}}));
     results.push_back(make_rerank(2, 1, 0.4f)); // a result without the field
     std::vector<std::string> docs = {"doc A", "doc B"};
 
@@ -269,15 +253,7 @@ TEST(RerankResultsToJson, PreservesInputOrder) {
 // A rerank result whose to_json() omits the "index" field entirely. The real
 // upstream formatter always emits it, but a malformed/future result may not, and
 // rerank_results_to_json must reject it rather than throw json::type_error.
-struct fake_rerank_result_no_index : server_task_result {
-    float score;
-    explicit fake_rerank_result_no_index(int id_, float sc) : score(sc) { id = id_; }
-    json to_json() override { return {{"score", score}}; }
-};
-
-static server_task_result_ptr make_rerank_no_index(int id_, float sc) {
-    return std::make_unique<fake_rerank_result_no_index>(id_, sc);
-}
+static server_task_result_ptr make_rerank_no_index(int id_, float sc) { return fixed_json(id_, {{"score", sc}}); }
 
 TEST(RerankResultsToJson, MissingIndex_ThrowsInvalidArgument) {
     std::vector<server_task_result_ptr> results;
@@ -597,6 +573,20 @@ server_task_result_metrics make_metrics_half() {
     m.metrics.n_draft_accepted = 21;
     m.metrics.n_draft_verif_steps = 7;
     m.metrics.n_accepted_per_pos = {5, 3, 1};
+    m.metrics.n_kv_preempted = 6;
+    m.metrics.n_kv_preempted_tokens = 640;
+    m.cache_disk.n_saves = 11;
+    m.cache_disk.n_loads = 12;
+    m.cache_disk.n_evictions = 13;
+    m.cache_disk.n_skips_lora = 14;
+    m.cache_disk.n_skips_min_tokens = 15;
+    m.cache_disk.n_skips_quota = 16;
+    m.cache_disk.size_saved = 17000;
+    m.cache_disk.size_loaded = 18000;
+    m.cache_disk.t_save = 2500;   // us -> 2.5 ms
+    m.cache_disk.t_load = 125000; // us -> 125 ms
+    m.cache_disk.n_files = 19;
+    m.cache_disk.size = 20000;
     return m;
 }
 
@@ -655,6 +645,33 @@ TEST(ServerMetricsToJson, CarriesCacheAndSpeculativeDecodingCounters) {
     EXPECT_EQ(per_pos.at(2).get<int64_t>(), 1);
 }
 
+TEST(ServerMetricsToJson, CarriesTheKvPreemptionCounters) {
+    // b13482 (#33562): upstream emits them only as Prometheus counters.
+    const json j = server_metrics_to_json(make_metrics_half(), make_slots_half());
+    EXPECT_EQ(j.at("n_kv_preempted_total").get<int64_t>(), 6);
+    EXPECT_EQ(j.at("n_kv_preempted_tokens_total").get<int64_t>(), 640);
+}
+
+TEST(ServerMetricsToJson, CarriesThePromptCacheOnDisk) {
+    // --cache-disk (b13372, #32303): upstream's prompt_cache_disk_* Prometheus series as one object.
+    const json j = server_metrics_to_json(make_metrics_half(), make_slots_half());
+    const json d = j.at("prompt_cache_disk");
+    ASSERT_TRUE(d.is_object());
+    EXPECT_EQ(d.at("n_saves_total").get<int64_t>(), 11);
+    EXPECT_EQ(d.at("n_loads_total").get<int64_t>(), 12);
+    EXPECT_EQ(d.at("n_evictions_total").get<int64_t>(), 13);
+    EXPECT_EQ(d.at("n_skips_lora_total").get<int64_t>(), 14);
+    EXPECT_EQ(d.at("n_skips_min_tokens_total").get<int64_t>(), 15);
+    EXPECT_EQ(d.at("n_skips_quota_total").get<int64_t>(), 16);
+    EXPECT_EQ(d.at("bytes_saved_total").get<int64_t>(), 17000);
+    EXPECT_EQ(d.at("bytes_loaded_total").get<int64_t>(), 18000);
+    EXPECT_DOUBLE_EQ(d.at("t_save_total").get<double>(), 2.5);
+    EXPECT_DOUBLE_EQ(d.at("t_load_total").get<double>(), 125.0);
+    EXPECT_EQ(d.at("n_files").get<int64_t>(), 19);
+    EXPECT_EQ(d.at("bytes").get<int64_t>(), 20000);
+    EXPECT_EQ(d.size(), 12u);
+}
+
 TEST(ServerMetricsToJson, EmbedsTheSlotArrayVerbatimUnderSlots) {
     const json j = server_metrics_to_json(make_metrics_half(), make_slots_half());
     const json slots = j.at("slots");
@@ -672,6 +689,8 @@ TEST(ServerMetricsToJson, DefaultConstructedHalvesProduceZeroesAndAnEmptySlotArr
     ASSERT_TRUE(j.at("slots").is_array());
     EXPECT_EQ(j.at("slots").size(), 0u);
     EXPECT_TRUE(j.at("n_accepted_per_pos_total").is_array());
+    EXPECT_EQ(j.at("n_kv_preempted_total").get<int64_t>(), 0);
+    EXPECT_EQ(j.at("prompt_cache_disk").at("n_saves_total").get<int64_t>(), 0);
 }
 
 TEST(ServerMetricsToJson, CountersAreNumbersNotBooleans) {
@@ -680,7 +699,7 @@ TEST(ServerMetricsToJson, CountersAreNumbersNotBooleans) {
     // counter here must arrive as a number.
     const json j = server_metrics_to_json(make_metrics_half(), make_slots_half());
     for (const char *key : {"idle", "processing", "deferred", "t_start", "n_decode_total", "n_busy_slots_total",
-                            "n_prompt_tokens_cached_total"}) {
+                            "n_prompt_tokens_cached_total", "n_kv_preempted_total", "n_kv_preempted_tokens_total"}) {
         EXPECT_FALSE(j.at(key).is_boolean()) << "key serialised as a boolean: " << key;
         EXPECT_TRUE(j.at(key).is_number()) << "key is not a number: " << key;
     }
@@ -711,19 +730,6 @@ TEST(RouteErrorMessage, ReturnsJsonWithoutAnErrorMessageUnchanged) {
 // ============================================================
 // get_result_error_code
 // ============================================================
-
-namespace {
-
-// An error result of a given type: to_json() → format_error_response() maps the type to the code.
-static server_task_result_ptr make_error_of_type(int id_, const std::string &msg, error_type type) {
-    auto r = std::make_unique<server_task_result_error>();
-    r->id = id_;
-    r->err_msg = msg;
-    r->err_type = type;
-    return r;
-}
-
-} // namespace
 
 TEST(GetResultErrorCode, AServerErrorIs500) { EXPECT_EQ(get_result_error_code(make_error(1, "boom")), 500); }
 

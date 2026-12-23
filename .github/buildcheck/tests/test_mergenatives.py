@@ -46,10 +46,16 @@ def build_info(classifier):
     ])
 
 
-def sbom(classifier):
-    cccl = ', {"name": "cccl", "version": "v3.5.0"}' if classifier.startswith("cuda") else ""
+SHADERC_DEPS = ("shaderc", "glslang", "spirv-tools", "spirv-headers")
+
+
+def sbom(classifier, without=None):
+    extra = ', {"name": "cccl", "version": "v3.5.0"}' if classifier.startswith("cuda") else ""
+    if classifier.startswith("vulkan"):
+        # the Vulkan module links Shaderc and its three dependencies statically since llama.cpp b13265
+        extra += "".join(', {"name": "%s", "version": "%s"}' % (dep, "a" * 40) for dep in SHADERC_DEPS if dep != without)
     return ('{"bomFormat": "CycloneDX", "metadata": {"component": {"purl": '
-            '"pkg:maven/net.ladenthin/llama@1.0.0?classifier=%s"}}, "components": [{}%s]}' % (classifier, cccl))
+            '"pkg:maven/net.ladenthin/llama@1.0.0?classifier=%s"}}, "components": [{}%s]}' % (classifier, extra))
 
 
 @unittest.skipUnless(BASH, "needs bash")
@@ -94,6 +100,16 @@ class MergeNativeArtifactsTest(unittest.TestCase):
         result = self.merge()
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("is a module jar", result.stderr)
+
+    def test_a_vulkan_module_whose_bom_does_not_name_a_shaderc_component_is_refused(self):
+        row = next(row for row in rows() if row["classifier"].startswith("vulkan"))
+        for dep in SHADERC_DEPS:
+            with self.subTest(dep=dep):
+                write(os.path.join(self.staging, "natives-" + row["classifier"], row["directory"], "jllama-sbom.json"),
+                      sbom(row["classifier"], without=dep))
+                result = self.merge()
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("names no %s component" % dep, result.stderr)
 
 
 if __name__ == "__main__":

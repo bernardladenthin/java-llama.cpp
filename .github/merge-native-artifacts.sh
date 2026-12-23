@@ -108,6 +108,15 @@ while IFS=, read -r classifier dir lib _platform kind _optin; do
       echo "::error::artifact '$a': $dir/jllama-sbom.json names no CCCL component with a version (jllama_bundled_cccl_version found no cuda/std/__cccl/version.h in the toolkit?)" >&2
       exit 1
     fi ;;
+  vulkan*)
+    # since llama.cpp b13265 the Vulkan module links Shaderc, glslang, SPIRV-Tools and SPIRV-Headers
+    # statically, built from the commits ggml-vulkan's sources.json pins (jllama-build-info.cmake)
+    for dep in shaderc glslang spirv-tools spirv-headers; do
+      if ! grep -q "\"name\": \"$dep\", \"version\": \"[0-9a-f]\{40\}\"" "$STAGING/$a/$dir/jllama-sbom.json"; then
+        echo "::error::artifact '$a': $dir/jllama-sbom.json names no $dep component with its commit (ggml-vulkan's cmake/shaderc/sources.json)" >&2
+        exit 1
+      fi
+    done ;;
   esac
   if [ "$kind" = "module" ]; then
     # a GPU jar is its module and the two list files, nothing else: no second library, no CPU set

@@ -19,48 +19,37 @@ Drop-check on every bump: read handle_sleeping_state() in tools/server/server-co
 branch of server_queue::start_loop() -- once a failed reload no longer aborts, drop the patch and keep the
 test.
 
-diff --git a/tools/server/server-queue.h b/tools/server/server-queue.h
---- a/tools/server/server-queue.h
-+++ b/tools/server/server-queue.h
-@@ -20,6 +20,8 @@
-     bool req_stop_sleeping = false;
-     int64_t time_last_task = 0;
-     int n_inflight = 0; // requests that keep the server awake, see wait_until_no_sleep()
-+    bool wake_failed = false;     // set by a sleeping-state callback through fail_wake()
-+    uint64_t n_failed_wakes = 0;  // how often a wake failed, see wait_until_no_sleep()
- 
-     // queues
-     std::deque<server_task> queue_tasks;
-@@ -69,8 +71,17 @@
-     // if sleeping, request exiting sleep state and wait until it is done
-     // returns immediately if not sleeping
-     // the server then stays awake until the caller calls release_inflight()
-+    // throws std::runtime_error when the wake failed (fail_wake()) or the queue terminated; the server
-+    // stays asleep then, and the next call tries again
-     void wait_until_no_sleep();
- 
-+    // for a sleeping-state callback (false) whose part of the wake failed, e.g. a model that cannot be
-+    // loaded again: the queue stays asleep and refuses the callers waiting in wait_until_no_sleep().
-+    // Called on the queue's thread, inside the callback (the queue's lock is held there)
-+    void fail_wake() {
-+        wake_failed = true;
-+    }
-+
-     // let the server sleep again once the caller no longer uses the server state
-     void release_inflight();
- 
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index b1d341b64..958c079eb 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1284,7 +1284,12 @@ private:
+         } else {
+             SRV_INF("%s", "server is exiting sleeping state\n");
+             if (!load_model(params_base)) {
+-                GGML_ABORT("failed to reload model after sleeping");
++                // an embedding host's model file may have gone while it slept: stay asleep and refuse the
++                // requests waiting for the wake, instead of ending the process; the next request tries again
++                SRV_ERR("%s", "failed to reload model after sleeping, staying in the sleeping state\n");
++                destroy();
++                queue_tasks.fail_wake();
++                return;
+             }
+         }
+         sleeping = new_state;
 diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
+index 1275b8ba9..0643e14ca 100644
 --- a/tools/server/server-queue.cpp
 +++ b/tools/server/server-queue.cpp
-@@ -5,6 +5,7 @@
- 
+@@ -6,6 +6,7 @@
  #include <algorithm>
  #include <chrono>
+ #include <iterator>
 +#include <stdexcept>
  #include <thread>
  
  #define QUE_INF(fmt, ...) LOG_INF("que  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
-@@ -121,9 +122,14 @@
+@@ -117,9 +118,14 @@ void server_queue::wait_until_no_sleep() {
              condition_tasks.notify_one(); // only main thread is waiting on this
          }
          QUE_DBG("%s", "waiting until no sleep\n");
@@ -76,7 +65,7 @@ diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
      }
      n_inflight++;
  }
-@@ -337,18 +343,33 @@
+@@ -332,18 +338,33 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                      cb(true);
                  }
                  req_stop_sleeping = false;
@@ -121,20 +110,34 @@ diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
                  }
                  sleeping = false;
                  time_last_task = ggml_time_ms();
-diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
---- a/tools/server/server-context.cpp
-+++ b/tools/server/server-context.cpp
-@@ -1197,7 +1197,12 @@
-         } else {
-             SRV_INF("%s", "server is exiting sleeping state\n");
-             if (!load_model(params_base)) {
--                GGML_ABORT("failed to reload model after sleeping");
-+                // an embedding host's model file may have gone while it slept: stay asleep and refuse the
-+                // requests waiting for the wake, instead of ending the process; the next request tries again
-+                SRV_ERR("%s", "failed to reload model after sleeping, staying in the sleeping state\n");
-+                destroy();
-+                queue_tasks.fail_wake();
-+                return;
-             }
-         }
-         sleeping = new_state;
+diff --git a/tools/server/server-queue.h b/tools/server/server-queue.h
+index 2e3f628b9..ab4bda023 100644
+--- a/tools/server/server-queue.h
++++ b/tools/server/server-queue.h
+@@ -20,6 +20,8 @@ private:
+     bool req_stop_sleeping = false;
+     int64_t time_last_task = 0;
+     int n_inflight = 0; // requests that keep the server awake, see wait_until_no_sleep()
++    bool wake_failed = false;     // set by a sleeping-state callback through fail_wake()
++    uint64_t n_failed_wakes = 0;  // how often a wake failed, see wait_until_no_sleep()
+ 
+     // queues
+     std::deque<server_task> queue_tasks;
+@@ -70,8 +72,17 @@ public:
+     // if sleeping, request exiting sleep state and wait until it is done
+     // returns immediately if not sleeping
+     // the server then stays awake until the caller calls release_inflight()
++    // throws std::runtime_error when the wake failed (fail_wake()) or the queue terminated; the server
++    // stays asleep then, and the next call tries again
+     void wait_until_no_sleep();
+ 
++    // for a sleeping-state callback (false) whose part of the wake failed, e.g. a model that cannot be
++    // loaded again: the queue stays asleep and refuses the callers waiting in wait_until_no_sleep().
++    // Called on the queue's thread, inside the callback (the queue's lock is held there)
++    void fail_wake() {
++        wake_failed = true;
++    }
++
+     // let the server sleep again once the caller no longer uses the server state
+     void release_inflight();
+ 

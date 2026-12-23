@@ -29,6 +29,15 @@ public enum ModelOption {
     /** CLI option {@code --cache-ram}. */
     CACHE_RAM("--cache-ram"),
 
+    /** CLI option {@code --cache-disk}, the directory of the prompt cache on disk (llama.cpp b13372). */
+    CACHE_DISK("--cache-disk"),
+
+    /** CLI option {@code --cache-disk-max-size}, the size limit of the prompt cache on disk in MiB. */
+    CACHE_DISK_MAX_SIZE("--cache-disk-max-size"),
+
+    /** CLI option {@code --cache-disk-min-tokens}, the shortest prompt the disk cache saves. */
+    CACHE_DISK_MIN_TOKENS("--cache-disk-min-tokens"),
+
     /** CLI option {@code --cache-reuse}. */
     CACHE_REUSE("--cache-reuse"),
 
@@ -155,6 +164,12 @@ public enum ModelOption {
     /** CLI option {@code --keep}. */
     KEEP("--keep"),
 
+    /**
+     * CLI option {@code --kv-offload-dir}, the directory of the file that holds the K/V of the sparse
+     * attention layers (llama.cpp b13576).
+     */
+    KV_OFFLOAD_DIR("--kv-offload-dir"),
+
     /** CLI option {@code --kv-unified-per-slot}. */
     KV_UNIFIED_PER_SLOT("--kv-unified-per-slot"),
 
@@ -268,6 +283,9 @@ public enum ModelOption {
 
     /** CLI option {@code --prio-batch}. */
     PRIO_BATCH("--prio-batch"),
+
+    /** CLI option {@code --prompt-hints}: whether a chat prompt says which tools it may call ({@code on}, {@code off}). */
+    PROMPT_HINTS("--prompt-hints"),
 
     /** CLI option {@code --reasoning}: whether the chat thinks ({@code on}, {@code off}, {@code auto}). */
     REASONING("--reasoning"),

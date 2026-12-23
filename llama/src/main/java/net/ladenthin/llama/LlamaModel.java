@@ -739,6 +739,19 @@ public class LlamaModel implements AutoCloseable {
      * probabilities, the expected level, or the probability of {@code true}) and reports
      * {@code "usage"}. The full description is upstream's {@code tools/server/README.md}.</p>
      *
+     * <p>LFM3 d1 and d1-omni (llama.cpp b13376) also answer questions of the types {@code "number"}
+     * (an estimate on the values of {@code "range"}, {@code "step"} apart, with an optional
+     * {@code "unit"}), {@code "box"} and {@code "boxes"} (one bounding box, or up to {@code "max"}
+     * instances, of the one image the request must carry), and a {@code "choice"} with
+     * {@code "multiple": true} (yes or no for each option); their answers go through calibration tables
+     * in the model file. Three request fields are theirs too: {@code "set_size"} (how many questions one
+     * pass reads, 16 by default), {@code "score_readout"} ({@code "median"}, {@code "mean"} or
+     * {@code "argmax"}: how a {@code "score"} is read) and {@code "abstain_below"} (a share above 0 at
+     * which a choice with an "I don't know" option picks it); every other decision type refuses them by
+     * name, as an invalid request. A question that does not fit the ubatch
+     * ({@link net.ladenthin.llama.parameters.ModelParameters#setUbatchSize(int)}) is an invalid request
+     * as well.</p>
+     *
      * <p>Needs a decision model: laya, julia-1, lev, openjev, kev, and since llama.cpp b11954 also
      * MiniCPM-OCR-Jev and LiquidAI's LFM3 d1 / d1-omni (upstream's {@code COMMON_DECISION_TYPE_*}
      * names every type it reads); any other model fails with a {@link LlamaException} saying it is not
@@ -1280,13 +1293,10 @@ public class LlamaModel implements AutoCloseable {
     /**
      * Erase the KV cache for a specific slot.
      *
-     * <p>A slot id is taken modulo the model's slot count ({@code --parallel}), as llama.cpp's slots
-     * route takes it: an id at or above the count names a slot below it. A negative id throws an
-     * {@link net.ladenthin.llama.exception.InvalidRequestException}. The same holds for
-     * {@link #saveSlot(int, String)} and {@link #restoreSlot(int, String)}.</p>
-     *
-     * @param slotId the slot ID to erase
+     * @param slotId the slot ID to erase, from 0 to below the model's slot count
+     *     ({@link net.ladenthin.llama.parameters.ModelParameters#setParallel(int)})
      * @return JSON with erase result
+     * @throws net.ladenthin.llama.exception.InvalidRequestException if the model has no slot {@code slotId}
      */
     public String eraseSlot(int slotId) {
         return handleSlotAction(3, slotId, null);
@@ -1316,11 +1326,11 @@ public class LlamaModel implements AutoCloseable {
      * upstream's wrapped form, {@code "Unable to restore slot: No available space in KV cache or invalid slot
      * save file"} — it does not name the version mismatch as the cause.</p>
      *
-     * @param slotId the slot ID to save
+     * @param slotId the slot ID to save, from 0 to below the model's slot count
      * @param filename the name of the file inside the slot directory
      * @return JSON with save result
-     * @throws net.ladenthin.llama.exception.InvalidRequestException if {@code filename} is not a plain
-     *     file name or contains a NUL character
+     * @throws net.ladenthin.llama.exception.InvalidRequestException if the model has no slot
+     *     {@code slotId}, or if {@code filename} is not a plain file name or contains a NUL character
      * @throws net.ladenthin.llama.exception.LlamaException if the model has no slot directory or the
      *     save fails
      */
@@ -1340,13 +1350,13 @@ public class LlamaModel implements AutoCloseable {
      * refused, but one of another model of the same shape is restored, and its state is then wrong for
      * this model: keep a slot directory per model.</p>
      *
-     * @param slotId the slot ID to restore
+     * @param slotId the slot ID to restore, from 0 to below the model's slot count
      * @param filename the name of the file inside the slot directory
      * @return JSON with restore result
-     * @throws net.ladenthin.llama.exception.InvalidRequestException if {@code slotId} is negative, if
-     *     {@code filename} is not a plain file name or contains a NUL character, if the file is not a slot
-     *     file of this model (another llama.cpp state version, cut,
-     *     or its LoRA section cannot be read), or if its state was computed under a LoRA adapter at a
+     * @throws net.ladenthin.llama.exception.InvalidRequestException if the model has no slot
+     *     {@code slotId}, if {@code filename} is not a plain file name or contains a NUL character, if the
+     *     file is not a slot file of this model (another llama.cpp state version, cut, or its LoRA section
+     *     cannot be read), or if its state was computed under a LoRA adapter at a
      *     scale other than 0 that this model has not loaded ({@code patches/0021}; the message names
      *     the adapter's path)
      * @throws net.ladenthin.llama.exception.LlamaException if the model has no slot directory or the
@@ -1482,9 +1492,10 @@ public class LlamaModel implements AutoCloseable {
     /**
      * Transcribes an audio clip (mirrors the {@code /v1/audio/transcriptions} endpoint of llama.cpp's server,
      * without HTTP): the model's chat template decides the prompt (its ASR preset, e.g. LFM3's "Perform ASR in
-     * German." or Qwen3-ASR's context turn), and the answer is upstream's transcript object, {@code {"type":
-     * "transcript.text.done", "text": ..., "usage": {...}}}. Needs a model loaded with an audio projector
-     * ({@link #supportsAudio()}).
+     * German." or Qwen3-ASR's context turn, where a known {@code language} is the start of the answer, {@code
+     * "language German<asr_text>"}, which the prompt continues and the text leaves out), and the answer is
+     * upstream's transcript object, {@code {"type": "transcript.text.done", "text": ..., "usage": {...}}}. Needs a
+     * model loaded with an audio projector ({@link #supportsAudio()}).
      *
      * @param audio the clip's bytes (WAV, MP3 or FLAC)
      * @param requestJson the route's form fields as a JSON object, {@code null} for none: {@code language},

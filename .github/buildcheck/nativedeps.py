@@ -111,7 +111,7 @@ ALLOWED = {
     "Mac/aarch64/metal": {"/usr/lib/libc++.1.dylib", "/usr/lib/libSystem.B.dylib",
                     "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
                     "/System/Library/Frameworks/Metal.framework/Versions/A/Metal",
-                    "/System/Library/Frameworks/MetalKit.framework/Versions/A/MetalKit",
+                    # (no MetalKit: ggml-metal stopped linking it at b13598, #34287)
                     "/System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate",
                     "/usr/lib/libobjc.A.dylib",
                     "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",

@@ -1,0 +1,1 @@
+LICENSE.txt: verbatim copy of https://github.com/KhronosGroup/glslang/blob/e1b562a8bed273a02f30b59b66a5d499793cede5/LICENSE.txt (the commit ggml-vulkan builds, ggml/src/ggml-vulkan/cmake/shaderc/sources.json at llama.cpp b13265)

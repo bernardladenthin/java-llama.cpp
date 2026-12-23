@@ -10,6 +10,74 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **`ModelParameters.setPromptHints(boolean)` and `InferenceParameters.withPromptHints(boolean)`** (llama.cpp
+  b13625, #33394, `--prompt-hints`, the request field `prompt_hints`, which `OpenAiCompatServer` forwards): whether
+  the prompt tells the model what `tool_choice` allows. On by default: with `none`, a named function or
+  `allowed_tools` the last user message ends with a sentence naming it; plain `auto` and `required` leave the prompt
+  as it was. The sentence is not part of the conversation the client sends back, so the next turn evaluates the prompt
+  again from that message on; without the hints it takes everything before its new message from the cache. Tests: `CApiChatTokens.APromptHintSaysWhatTheToolChoiceAllowsUnlessTheRequestOrTheLoadTurnsItOff` and the
+  builders' and mapper's unit tests.
+- **`ModelParameters.setKvOffloadDir(String)`** (llama.cpp b13576, #34174, `--kv-offload-dir`, the variable
+  `LLAMA_ARG_KV_OFFLOAD_DIR`): the K/V of the sparse attention layers -- those whose keys an indexer picks -- are
+  kept in a file of the directory, mapped to host memory, instead of in a device or RAM buffer. llama.cpp creates the
+  file under a name of its own and unlinks it at once, and keeps it sparse. NemoChonk, Kimi K3.1, Qwen4 Exp and the
+  DSA family (DeepSeek-V3.2, GLM-DSA, Mistral Large 4, HY-V4, dots3note) take it, every other model fails to load
+  with it ("kv_offload_dir is not supported for <arch>"), and on Windows every model does. A full file system ends
+  the process (`SIGBUS` on a write into the mapping; llama.cpp has no error path, TODO.md), which the Javadoc says.
+  An empty directory is refused. Tests: `CApiKvOffloadDir` (the generated NemoChonk keeps its attention layer in the
+  file and answers as without, a slot round trip included; its own MTP block keeps a second file, a sidecar draft
+  none; a directory that does not exist fails the load by name), the llama model's refusal in
+  `CApiLoadErrors.AContextLlamaCppRefusesNamesItsReason`, `ModelParametersExtendedTest` and the reachability of the
+  constant in `WireNameRegistryTest`, each red with its half taken out.
+- **The MoE expert cache is filled when the model loads** (llama.cpp b13563, #35301): with `setMoeCacheMib` /
+  `enableMoeCacheFit` the load uploads whole layers of experts, from the first on, up to the cache's size, which
+  costs load time and saves misses on the first requests; `LLAMA_MOE_CACHE_WARMUP=0` in the environment of the
+  process turns it off. The Javadoc of `setMoeCacheMib` names it and the other variables of upstream's
+  `docs/moe-cache.md` (#35385); on macOS the cache counts the free memory without the speculative pages twice
+  (b13583, #34961), so it reads the experts with direct I/O earlier. The cache needs a GPU, so no test here runs it
+  (TODO.md).
+- **A generated Quark for the C++ tests** (`tiny_model_spec::quark()`, `CApiQuark`, llama.cpp b13559, #34041): three
+  local layers -- a sliding-window attention with a sink per head next to LFM2's gated short convolution, blended by
+  `local_mix` -- and a global one, the value residual from layer 0's values, the hybrid iSWA memory. It answers and
+  restores its slot, `-ub 1` and both attention paths answer alike, two slots answer as each alone, the window bounds
+  the local layers, `local_mix` is the share of the attention, each layer type rotates with its own RoPE parameters
+  (the local layers with plain RoPE whatever the file's scaling, the global one through `rope_freqs` without the
+  file's frequency scale, and with it where the file has no factors), a GGUF whose local heads have another size is
+  refused by name, and the quantizer keeps the value residual F32. Red against the reverted line where upstream has
+  one: the sliding-window type, the blend, each of the three RoPE branches, the head-size check and the quantizer's
+  rule. Every tensor read (`CApiEveryTensor`), the weight scales applied, fine-tuning refused for its short
+  convolution (`SSM_CONV`).
+- **Generated Cohere Transcribe 2.0 and Reverb-TTS pairs for the C++ tests** (`CApiCohereAsr`,
+  `CApiReverbTts`, llama.cpp b13189 and b13289): the encoder-decoder transcription model with its conformer
+  projector (rows per clip, the task tags of the system turn, the transcription route's language), and the
+  masked-diffusion speech pair with two predefined voices (the length the text is estimated at, the speed, the
+  flow steps, the voice and the language).
+- **A generated LFM2 for the C++ tests** (`write_tiny_lfm2_gguf`, `test_lfm2.cpp`, llama.cpp b13193): an
+  embeddings context without pooling keeps its logits, and with LFM2-ColBERT's dense module the rows are the
+  projected hidden states and no LM head is computed; each red with its half of the upstream change reverted. LFM2
+  joins the tensor sweep.
+- **A generated Nemotron 3.5 Decision for the C++ tests** (`tiny_model_spec::nemotron_decision()`, b13205): the
+  decoder without causal attention, read at its mask token over the label tokens of the GGUF; a distribution per
+  question, the same answer twice, the type's refusals, and a request that spells the mask or the state-end token in
+  its state answered (upstream tokenizes those spellings as text; red with that reverted).
+- **A generated Llama 4 for the C++ tests** (`tiny_model_spec::llama4()`, `CApiLlama4`): dense and mixture-of-experts
+  layers in turn with a shared expert, the real models' layout (the last of four layers without RoPE) or
+  `sliding_window` 0 and a `rope_pattern` (llama.cpp b13219): a file without a window answers as the one whose pattern
+  rotates every layer, otherwise than the one with a NoPE layer, and each the same with `-ub 1`; red with either half
+  of b13219 reverted. Every tensor read (`CApiEveryTensor`), fine-tuning refused for its experts.
+- **llama.cpp's new server options and counters reach the Java API.** `ModelParameters.setCacheDiskPath`,
+  `setCacheDiskMaxSizeMib` and `setCacheDiskMinTokens` (the prompt cache on disk, `--cache-disk` & co., b13372),
+  `setKvUnifiedPreempt` (`--kv-unified-preempt` / `--no-kv-unified-preempt`, b13482) and `enableMoeCacheFit`
+  (`--moe-cache-fit`, b13435), each a constant `test_model_flags.cpp` holds to the server parser. `getMetrics()`
+  carries the KV preemption counters (`n_kv_preempted_total`, `n_kv_preempted_tokens_total`;
+  `ServerMetrics.getKvPreemptionsTotal()` / `getKvPreemptedTokensTotal()`) and the disk cache's
+  (`prompt_cache_disk`, `ServerMetrics.getPromptCacheDisk()`), which upstream emits only as Prometheus text.
+  `RouterModel.isEvicted()` reads `/models`' `status.evicted` (b13446), a model the router unloaded to make room.
+  Tests: a prompt saved to disk when the model is freed and loaded by the next load, its counters in the metrics
+  (`CApiPromptCache`); the preemption counters of `CApiPreemption`'s full cache, 0 with preemption off;
+  `--moe-cache-fit` on a host without a GPU (coverage). The README, `setParallel`'s Javadoc (prompt sharing across
+  slots, b13445, and how to turn it off), `setModelDraft`'s (`LLAMA_SHARE_COMPUTE_BUFFERS=0`) and
+  `handleSystemOne`'s (lfm3-d1's answer types and request options, b13376) describe what they did not.
 - **`-DJLLAMA_NATIVES_DIR=<dir>`: a second build tree of one checkout writes into a natives root of its own**
   (`llama/cmake/jllama-natives-dir.cmake`). Every configure wrote its `jllama-build.txt` and `jllama-sbom.json`, and
   every build its libraries, into the checkout's `src/main/natives/`, so a counter-check build with one patch moved
@@ -24,6 +92,16 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   macros knows more of them (`IN`, `OUT`, `OPTIONAL`, `ERROR`, ... read from mingw-w64's headers) and an enumerator
   too (`enum class side { IN, OUT };`) -- `OUT`, the second name of run 47566190992's Windows failure (renamed in
   ad057fa), passed it.
+- **Generated NemoChonk and Muse Glimmer models for the C++ tests** (`tiny_model_spec::nemochonk()`, `CApiNemoChonk`;
+  `write_tiny_muse_glimmer_mmproj_gguf()`, `CApiMuseGlimmer`), the two architectures the b13197-b13548 bumps could not
+  reach. NemoChonk: slot restore, `-ub 1`, two slots with a cache per sequence and a unified one, the lightning
+  indexer's top-k, the MTP block in the model's file (b13448), the rollback of a rejected draft's gated delta product
+  (b13518: `n_rs_seq` and `rs_replay`, and red with the replay stride reverted), the router's bias space and the decay
+  bound; every tensor of the trunk read. Glimmer 1.5: the image cells, the position table of a non-square grid read
+  otherwise by 1.5 and 1.0,
+  the two slabs of the temporal patch embedding and which frame of a pair goes through which, the video template with its stamps and separators, the 2 x 2 video
+  pooling of 1.5, and the frame indices of b13489 and b13509; every projector tensor read. Each red against the
+  upstream change it holds.
 - **A generated Qwen (v1) for the C++ tests** (`tiny_model_spec::qwen1()`, `CApiQwen1`): its file with the RMS
   norm's epsilon under the LayerNorm key loads and answers as the one with the RMS key (llama.cpp b12990), the half of
   that change no test reached; every tensor read (`CApiEveryTensor`), its weight scales applied.
@@ -374,6 +452,27 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   Tests now feed every enum value to llama.cpp's parser and run it against a model.
 
 ### Changed
+- **`llama-langchain4j` over langchain4j 1.25.0**: an exception the handler's `onError` throws comes out of
+  `JllamaStreamingChatModel.chat()` once the stream is over, langchain4j's own contract since 1.25.0 (it was logged and
+  dropped); the stream still goes on after it.
+- **The C++ tests' model generator shares its file handling** (`tiny_llama_gguf.hpp`): one path helper for the
+  34 copies of the path code, a `gguf_file` that 28 of the standalone generators write through, and one snake VAE
+  writer for MiniMax Music 3, YuE2 and Reverb; and the decoder generator, one function of 22 architecture switches,
+  is a class per architecture now: `decoder_writer` writes the keys, the vocabulary, the global tensors and the
+  layers of the plain llama decoder, and each architecture overrides the steps it changes; BERT, the importance
+  matrix, Inkling 2 and its DSpark draft and the Fish backbone write through the same helpers, and the eleven
+  GPT-2 byte vocabularies through one vocabulary helper; and the tests' GGUF rewriters copy a model through one class. Every file a test writes
+  is byte for byte what it was (TODO.md, GN-R, for the stages left). The C++ tests share their common logic too:
+  `c_api_test_support.hpp` (owned strings, scope guards, argv loads, files, environment, polling, the log capture,
+  answer comparisons, the suites over one shared model, speech pairs and WAV readers, server health waits and stop
+  harnesses, meta, tokenize, stream and metrics helpers), `llama_direct_support.hpp` (CPU loads, batch decodes and
+  reference math of the tests that call llama.h directly), `upstream_templates.hpp`, and one temporary-path helper,
+  LoRA writer and set of small GGUF builders; 3,369 lines fewer, with every test asserting what it asserted. A
+  second pass wrote once what differed only in its values: the per-architecture "answers and restores its slot"
+  scenarios, the load-a-file-and-compute-one-thing helpers, the drafting, load-refusal, router, RPC and
+  refusal-with-its-reason checks, the request builders, tables (`TEST_P`) for the UTF-8, error-type, task-type
+  and stop-string cases of the small suites, and the generator's shared blocks (every file byte-identical);
+  2,081 lines fewer again.
 - **`OSInfo.isAndroid()` starts `uname -o` once** (TODO Ld13): whether this is Termux cannot change while the
   JVM runs, and every call -- the loader, every `NativeServer`, the natives folder lookup -- spawned the
   process again; the answer is kept per process runner -- also the answer of a `uname` that could not be started
@@ -631,6 +730,288 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13652** (from b13646, 6 upstream commits, upstream master of 2026-12-23, pinned by its commit). The
+  Metal library no longer loads a misaligned matrix in its matrix multiplication (#35659), and the CUDA module
+  multiplies a batch whose matrices are not 16-byte aligned one by one: the batched call silently corrupted the result
+  on GPUs whose kernels need the alignment, Blackwell among them (#35567, #35572). In the WebUI's model selector a
+  running download has a row in the list instead of a section of its own (#35665). The patch series applies unchanged;
+  no source of this project changed.
+- **llama.cpp b13646** (from b13638, 8 upstream commits, upstream master of 2026-12-23, pinned by its commit). The
+  slot operations refuse a slot id the model does not have (next entry). The rest is GPU backends: OpenVINO (gpt-oss'
+  experts on the GPU, `--split-mode tensor`, audio input, Qwen3.5's recurrent replay, Q3_K on the NPU, #35655; a tensor split
+  leaves out the devices OpenVINO does not run on, here too, where the load names its devices itself), Vulkan
+  on Adreno (shorter submissions, which ended in a lost device before, and MoE matmuls on the GPU with cooperative
+  matrices, #35596, #35601), OpenCL (`COL2IM_1D`, the KV cache shift into Q8_0 and Q4_0, every program cached on disk,
+  #35542, #35030, #35535) and the FP8 decode of the ROCm module (#33149).
+- **A slot save, restore or erase of an id the model has no slot for is refused** (`InvalidRequestException`,
+  `JLLAMA_STATUS_INVALID_REQUEST`, HTTP 400 on the slots route; llama.cpp b13643, #34531). The id was taken modulo the
+  slot count: `eraseSlot(3)` on a model with two slots erased slot 1, and `Session.fork(2, ...)` from slot 0 restored
+  into the session's own slot. A request's `id_slot` (`InferenceParameters.withSlotId`) still wraps around, so a `Session`
+  on an id at or above the slot count (one, unless `setParallel` says otherwise) answers its messages as before and
+  now throws in `save`, `restore`, `checkpoint`, `rewind`, `fork` and `close()`: keep its id below the count. Test:
+  `CApiSlotFiles.ASlotActionOfAnIdOutOfRangeIsRefusedAndARequestsIdWrapsAround` (red at b13638).
+- **llama.cpp b13638** (from b13610, 28 upstream commits, upstream master of 2026-12-22, pinned by its commit). A chat
+  prompt says what its `tool_choice` allows (#33394, see "Added"); Kimi K2 answers are held to a `response_format` or
+  `json_schema`, which got no grammar before (#35194); the WebUI of a `NativeServer` whose
+  origins are restricted -- `--cors-origins` other than `*`, which `--tools`, MCP servers and `--ui-mcp-proxy` also set --
+  and that listens on a loopback address or has an API key keeps its settings in `~/.config/llama/ui.json`, shared by
+  every browser (#34711); a server without these and an attached one write nothing, and `patches/0007` answers the route
+  on the latter; cpp-httplib 0.72.0;
+  Inkling 2 mixes its depth stacks with one outer product (#35255). The rest is GPU backends (Vulkan, OpenCL, CUDA,
+  HIP, SYCL), the converters and upstream's tools.
+- **llama.cpp b13610** (from b13609, 1 upstream commit, upstream master of 2026-12-22, pinned by its commit). The
+  meta backend of `--split-mode tensor` rotates the compute views of a buffer whose tensors are only sources of the
+  graph, the weights, so a graph allocation no longer leaks them until ggml runs out of object space (#35486); a
+  multi-GPU concern, not reachable on a host without one.
+- **llama.cpp b13609** (from b13602, 7 upstream commits, upstream master of 2026-12-22, pinned by its commit). A
+  MiniMax-01 GGUF with a `full_attention_interval` of 0 fails its load by name, where it ended the process
+  (`SIGFPE`), and a Nemotron-H one with an `ssm.group_count` of 0 likewise (#35489, #35492); the Linux aarch64 jar's
+  SVE modules compute the Q8_0 dot product with i8mm (#33545); `--fit` and `--moe-cache-fit` measure a DFlash,
+  EAGLE-3 or Gemma 4 assistant draft with its target (#35189, a GPU host's concern); the rest changes the CUDA and
+  Vulkan backends.
+- **llama.cpp b13602** (from b13598, 4 upstream commits, upstream master of 2026-12-22). A fused op of a CPU layer --
+  flash attention among them -- stays on when an accelerator device (ggml-blas, ggml-zdnn, ggml-zendnn) runs it
+  (#35519); before, llama.cpp turned it off wherever such a device was registered. No shipped jar has one;
+  `CApiAccelDevice` registers an accelerator of its own. The other commits change the Vulkan backend and the
+  converter.
+- **llama.cpp b13598** (from b13584, 14 upstream commits, upstream master of 2026-12-22, pinned by its commit).
+  Four chat templates take only the `reasoning_effort` levels their dialect names since b13586 (#35332): gpt-oss and
+  llm-jp low, medium and high, Olala none, low, medium and high, Muse Glimmer 1.0 low, medium, high and xhigh. The
+  other candidates (minimal and max, and for all but Glimmer xhigh) are refused as the caller's fault naming the levels
+  (`InvalidRequestException`, HTTP 400), also where it comes from Ollama's, Anthropic's or the Responses API's
+  effort; a "none" their levels lack -- Ollama's `think: false` -- renders the template's default, medium or, for
+  Glimmer, high (TODO.md). Since b13588 (#35229) llama.cpp reads the user's config file from
+  `~/.config/llama/config.ini` (`%APPDATA%\llama`), and `/etc/llama/config.ini` next to `/etc/llama.cpp`; the
+  legacy `~/.config/llama.cpp/config.ini` is read while the new one does not exist. Upstream moves the legacy file
+  into the new directory at every parse; a load of this library does not (`patches/0116`), so an older llama.cpp
+  beside it keeps its config. A `NativeServer` router with `--service-sock` keeps `service.json` (mode 0600) and
+  `service.lock` in `$LLAMA_HOME`, else `~/.llama` (`%LOCALAPPDATA%\llama`). The OpenCL modules keep the
+  flash-attention programs in their on-disk program cache too (b13591, #31484; README); the other commits change
+  the OpenCL, CUDA and WebGPU backends, and ggml-metal no longer links MetalKit (b13598, #34287), which left the
+  macOS allowlist of `verify-native-deps.py`. `patches/0104` is refreshed, the other patches apply unchanged.
+- **llama.cpp b13584** (from b13556, 28 upstream commits, the last of 2026-12-21). A `NativeServer` router
+  refuses a request without autoload to a model whose unload is under way (400, "model name=... is not running";
+  it was proxied to the stopping worker) and takes a request's hold on a worker under the lock of its readiness
+  check, so the model cannot be evicted in between (#35268; `patches/0105` refreshed). `--moe-cache-fit` keeps the
+  projector's memory free with `--fit off` too (#35356). A host weight copied for a split is named
+  `<backend>#<weight>#s<split>`, as every other scheduler copy (#34482). A transcription of a Qwen3-ASR model
+  (`LlamaModel.handleTranscriptions`, `jllama_transcriptions`, the `/v1/audio/transcriptions` route of
+  `OpenAiCompatServer` and `NativeServer`) takes a known `language` of the request (a code, a code with a region or
+  the language's name) as the start of the answer, `language German<asr_text>`, which the prompt continues and the
+  text leaves out; an unknown language, or a model loaded with `--skip-chat-parsing`, leaves it to the model as before
+  (#34309; the engine passes `--skip-chat-parsing` on as upstream's route does). Tests:
+  `CApiServer.ARouterRefusesARequestWithoutAutoloadToAModelWhoseStopIsUnderWay`,
+  `CApiMoe.MoeCacheFitWithFitOffKeepsTheProjectorsMemoryAsItsMargin`, the copies' names in
+  `RpcLoopback.AHostWeightReadBySeveralSplitsIsCopiedInEachSplit` and
+  `CApiQwen3Asr.AKnownLanguageStartsTheAnswerAndSkipChatParsingLeavesItToTheModel`, each red with its change
+  reverted; `CApiQwen3Asr.TheTranscriptionRoutePutsTheContextIntoTheSystemTurnAndTheClipAloneIntoTheUserTurn` takes
+  upstream's Qwen3-ASR template and the continued prefix (its own template wrote the prefix into the generation
+  prompt, which became part of the transcript).
+  The pre-tokenizers of AFMOE (Arcee's Trinity), Tiny Aya / Cohere2 MoE, SuperBPE and Laguna split as their
+  references (#35303: `\d` is `\p{Nd}`; AFMOE splits a run of numbers first and keeps Hangul, CJK and Thai apart
+  from each other and from Latin, Tiny Aya groups digits from the left, Laguna keeps a run of line breaks together),
+  and DeepSeek LLM's splits every digit (#35304), so a vocabulary of one of them tokenizes such texts into other
+  tokens than before. Muse Glimmer 1.0, Muse Glimmer 1.5 and Muse Spark share one chat parser (#35283): it declares
+  the thinking tags, so a reasoning budget (`reasoning_budget_tokens`, `--reasoning-budget`) applies to them now and
+  forces `<|eom|>`; Glimmer reads a commentary message as content, a required tool call follows at most one
+  reasoning message, and Spark's grammar holds from the first token and takes the tool's name from the message
+  header. Tests: `CApiPreTokenizerSplits` (a row per pre-tokenizer change, and a control row),
+  `MuseToolCalls` and `CApiReasoningBudget.TheBudgetEndsAMuseGlimmerThoughtWithEom`, each red with its change
+  reverted.
+  A Quark model (`QuarkForCausalLM`, #34041) loads, its value residual kept F32 by the quantizer; the generated
+  Quark of the C++ tests is under "Added", as are `ModelParameters.setKvOffloadDir` (#34174) and the MoE cache's
+  warmup at load (#35301). The `cuda13` modules no longer abort the process in the MoE cache's host call with a
+  CUDA 13.0 driver next to the 13.5 runtime (#35378), and their nvcc host pass no longer reads GCC's AMX headers
+  (#34991). Not measured, as no runner has the GPU: the OpenCL kernels for Adreno (#30183, #35324, #35278, #34622,
+  #35326), the CUDA `mul_mat` path for very small K (#35314), the Vulkan BF16 matmul fixes (#35244) and
+  `--split-mode tensor` across two GPUs (#35367).
+- **llama.cpp b13556** (from b13549, 7 upstream commits; upstream master of 2026-12-20). CUDA (simplified MMVQ
+  launches, IQ2_S re-quantized to Q8_0 on load in MMQ), OpenCL (a residual add fused into the following RMS norm,
+  Adreno 850 detection, Q4_0 bin-kernel weights restored with a 32-bit transpose) and Hexagon only; nothing changes
+  in the CPU build or the C API. Not measured on a GPU.
+- **llama.cpp b13549** (from b13548, 1 upstream commit; upstream master of 2026-12-20). GPT-NeoX reads its activation from
+  the file and runs exact GELU without one (#33441); until b13548 every GPT-NeoX ran tanh GELU, so a Pythia answers
+  slightly differently now.
+- **llama.cpp b13548** (from b13546, 2 upstream commits, both CUDA). The CUDA and ROCm modules re-quantize IQ2_XS
+  weights to Q8_0 for their MMQ kernels on load (b13548, #35243); not measured on a GPU.
+- **llama.cpp b13546** (from b13534, 12 upstream commits; upstream master of 2026-12-20, pinned by commit). mtmd
+  hands encoded image and audio embeddings to the decode batch directly (b13535, #35055); no behaviour change here.
+- **llama.cpp b13534** (from b13495, 39 upstream commits; pinned by commit, a number upstream has not tagged). The
+  loader of b13528 (#35171) refuses a pooling type it does not know and the saver no longer writes an unspecified
+  one; a model fine-tuned with this library before (whose file says pooling type `0xFFFFFFFF`), and a quantization
+  of it, still loads (`patches/0112`). The router's model listing reports as `context_length` the context a request
+  to the model may use -- its slot context -- instead of the trained one (b13515, #34276), which
+  `RouterModel.getContextLength()` returns. GPT-4o's and TEKKEN's pre-tokenizers split a word at an uppercase or
+  titlecase letter after a lowercase one, as their reference tokenizers do (b13531, #35163). The exact GELU is
+  right in its negative tail (b13525, #35117). On Windows the router's and the service's paths outside ASCII are
+  read as UTF-8 again (`patches/0111`, after #35218 removed it upstream).
+- **llama.cpp b13495** (from b13486, 9 upstream commits). A pre-tokenizer regex engine of llama.cpp's own replaces
+  `std::regex` (b13495, #35021): the text splits of several BPE vocabularies (llama3's family, DeepSeek, GPT-4o,
+  MiniMax M2, Youtu, Tiny Aya, SuperBPE) match the reference tokenizers in more cases, so a few rare inputs tokenize
+  differently. A video whose container names no frame count is sampled by the frames its duration holds (b13489,
+  #35153), as one that names it; that commit also adds the Glimmer 1.5 projector.
+- **llama.cpp b13486** (from b13479, 7 upstream commits; pinned by commit, a number upstream has not tagged).
+  When a unified KV cache is full, the server pauses the newest request and recomputes it later instead of failing
+  the requests (b13482, #33562); on by default for every model with a unified cache (`--no-kv-unified-preempt` keeps
+  the old behaviour). A new request waits while one is paused.
+- **llama.cpp b13479** (from b13462, 17 upstream commits; pinned by commit, a number upstream has not tagged).
+  Chat templates: `x.1.0` indexes twice and `dictsort` gives (key, value) pairs, as in jinja2 (b13475, #35114;
+  b13468, #35099).
+- **llama.cpp b13462** (from b13445, 17 upstream commits; pinned by commit, a number upstream has not tagged).
+  A Unigram (T5) vocabulary with byte pieces spells a character it has no piece for in bytes instead of `<unk>`
+  (b13461, #34983). An embedded router's `service.json` names its URL instead of its host, and its
+  `/service/spawn` can check the router options (b13446, #34350).
+- **llama.cpp b13445** (from b13431, 14 upstream commits). Concurrent requests that share a long prompt prefix
+  (256 tokens or more) on a model with several slots, a unified KV cache and flash attention on the CPU -- the default
+  for most models -- copy the prefix from the slot that is evaluating it instead of evaluating it again (b13445,
+  #32358); the second request waits for the first to get that far. Flash attention reads a sequence's KV cells in
+  the order of their positions, so its answers no longer depend on where in the cache its cells landed.
+- **llama.cpp b13431** (from b13418, 13 upstream commits; pinned by commit, a number upstream has not tagged).
+  cpp-httplib 0.71.0. A Qwen3-TTS speaker reference too short for the speaker encoder is refused as the caller's
+  mistake instead of ending the process (b13426, #34993); a LoRA adapter whose expert count differs from the model's
+  is refused at load (b13419, #29144); a chat template may test whether a list is in a list of lists (b13430, #34995).
+- **llama.cpp b13418** (from b13378, 40 upstream commits). A server bound to `127.0.0.1` or `::1` names itself
+  `localhost` in `NativeServer.getListeningAddresses()` (and the C and FFM equivalents) when that name resolves to its
+  address (b13406, #34847). An input longer than the physical batch -- an encoder's text, an image a non-causal
+  projector reads at once (`patches/0096`) -- is the caller's mistake (`InvalidRequestException`; a `LlamaException`
+  before; b13386, #34579). A DFlash draft trained on Qwen4's attention input is refused for any other target, and
+  the model runs without it (b13382, #33695).
+- **llama.cpp b13378** (from b13355, 23 upstream commits). lfm3-d1 decision models answer typed questions (number,
+  box, boxes, multiple choice) and take the request options `set_size`, `score_readout` and `abstain_below`, which
+  every other decision type refuses; a set of questions too large for the physical batch is split instead of failing,
+  and a single question too large is the caller's mistake (`InvalidRequestException`) (b13376, #33987). llama.cpp's
+  server can keep its prompt cache on disk (`--cache-disk`, b13372, #32303); `ModelParameters` has no setter for it
+  yet, the option goes through the argv.
+- **llama.cpp b13355** (from b13330, 25 upstream commits). The RPC protocol is 12.0.0 (b13331, #34414): an
+  `RpcServer` of an older jar and a `--rpc` client of this one, or the reverse, refuse each other. A server no longer
+  ends its client after 1024 graphs once a buffer was freed (b13350, #34669). Every GGUF this library writes stores all
+  four dimensions of each tensor (b13341, #31845). On the CPU, quantized and asymmetric KV caches with flash attention
+  take the tiled kernel from 64 prompt tokens on (b13355, #33664), faster and closer to F32 than before; answers with
+  such caches can move slightly. A draft, MTP, EAGLE-3 or DFlash context shares its target's compute buffers
+  (b13338, #34202), so speculative decoding needs less memory; `LLAMA_SHARE_COMPUTE_BUFFERS=0` turns it off.
+- **llama.cpp b13330** (from b13293, 37 upstream commits; pinned by commit, a number upstream has not tagged).
+  A realtime conversation takes a chat template that renders a past assistant turn without the think block its
+  last turn has (Qwen3.5's shape; b13319, #34738), where the session was refused at its start. Circular padding
+  (`ggml_pad_ext_circular`) wraps a padding wider than its dimension (b13314, #33624).
+- **llama.cpp b13293** (from b13269, 24 upstream commits; pinned by commit, a number upstream has not tagged).
+  `QuantizationType.PTQ1_0`, a ternary type at groups of 128 (b13279, #29672). Reverb-TTS is supported (b13289,
+  #34638); it clones a voice from a clip together with the clip's transcript, and a reference clip without one is
+  refused as the caller's mistake. A chat template that rewrites a user's text with `split`, `join` or `tojson`
+  keeps it the user's (b13270, #33388), so `disableChatInputSpecial()` holds for it too.
+- **llama.cpp b13269** (from b13232, 37 upstream commits). A speculative draft built for another target (an
+  EAGLE-3 or DFlash draft naming layers the target does not have, or of another width) now fails the model load
+  naming the layer (b13234, #29286); `patches/0082`, which let the model run without such a draft, is dropped. The
+  Vulkan module compiles its shaders at run time with Shaderc, which it links statically with glslang and
+  SPIRV-Tools (b13265, #33639; the natives carry their license texts and the SBOM names them); the first use of
+  each shader compiles it. Upstream's `/v1/responses` reports why an answer was cut off (b13236, #31638), Phonon
+  TTS packs are read (b13241, #34439), and a clip too short to tokenize is an error instead of an assertion in
+  mtmd (b13243, #34578).
+- **llama.cpp b13232** (from b13206, 26 upstream commits; pinned by commit, a number upstream has not tagged).
+  `ModelParameters.disableChatInputSpecial()` (`--no-chat-input-special`, b13229, #32033): the special tokens a user
+  writes in a chat are tokenized as text -- experimental upstream, refused with `--no-jinja`. The library now
+  tokenizes every prompt a chat template rendered the way upstream's chat route does (the template's parts and the
+  user's input apart); with the default nothing changes. The Jinja `indent` filter keeps leading blank lines
+  (b13230, #33769), PNM and TGA images are read again (b13232, #34512), and the OpenCL module indexes its MoE
+  activation reorder with 32 bits (b13227, #34505).
+- **llama.cpp b13206** (from b13205, one upstream commit; pinned by commit, a number upstream has not tagged).
+  mtmd decodes images with Wuffs instead of stb_image (#34268): BMP, GIF, JPEG and PNG (WebP through the video
+  decoder as before; TGA, PNM, PSD, HDR and PIC no longer at this number). `patches/0061` is gone with stb_image
+  (Wuffs reads a top-down BMP), and `patches/0110` keeps a JPEG frame without a scan from becoming a picture of
+  heap content: Wuffs left its pixels unwritten, so a request's picture could be the previous request's image; it
+  is black now. The natives carry Wuffs' license instead of stb_image's.
+- **llama.cpp b13205** (from b13197, eight upstream commits; pinned by commit, a number upstream has not tagged).
+  A model with rank pooling gives no embedding: upstream's `/embeddings` routes refuse it (b13200, #30068), and so do
+  `LlamaModel.embed` / `jllama_embed` and `jllama_embeddings` now (`InvalidRequestException` /
+  `JLLAMA_STATUS_INVALID_REQUEST`), which answered the reranker's scores as an embedding. The decision type
+  `nvidia-nemotron-decision` (b13205, #33620) is supported.
+- **llama.cpp b13197** (from b13196, one upstream commit; pinned by commit, a number upstream has not tagged).
+  The OpenVINO module jars build against OpenVINO 2026.5.1, as upstream's release does (b13197, #34374), with
+  upstream's GPU and NPU improvements and an MXFP4 matmul pass.
+- **llama.cpp b13196** (from b13190, six upstream commits; pinned by commit, a number upstream has not tagged).
+  A chat template may write empty and trailing-comma tuple literals (b13194, #34382). The `bilge` pre-tokenizer
+  (b13192, #34408) keeps Turkish suffixes after an apostrophe whole. Chatterbox's projector no longer overwrites
+  the heap while it reads tensors back (b13196, #33812), LFM3's audio generation indexes its code tables per
+  codebook (b13191, #34349), and an LFM2 model computes logits in embeddings mode (b13193, #34407).
+- **llama.cpp b13190** (from b13186, four upstream commits; pinned by commit). A router's
+  `POST /models/unload?wait=1` answers once the model's process has ended, so a load right after it does not meet
+  `--models-max` (b13188, #34351). Cohere Transcribe 2.0 is supported (b13189, #34034).
+- **llama.cpp b13186** (from b13178, eight upstream commits; pinned by commit). An lfm3-d1 decision model prepares
+  images, video frames and audio as its reference implementation does (b13184, #33985), MiniCPM-V 4.7 puts its
+  image separators where the model expects them (b13182, #32995), and a router's service mode respects
+  `--models-max` and `--models-memory-margin` (b13183, #34328).
+- **llama.cpp b13178** (from b13176, two upstream commits; pinned by commit). A router `NativeServer` started
+  with `--service-sock <path>.sock` also serves its API on that UNIX socket for upstream's `llama service`
+  (b13177, #31489). DSpark Spark2.5 drafts load (b13178, #34316).
+
+- **llama.cpp b13176** (from b13170, six upstream commits; pinned by commit). Kolibri-1 is called Bienenelfe-1
+  upstream (b13172, #34301): GGUFs of the architecture `bienenelfe1` load, and those of `kolibri1` load as before.
+  A DFlash draft may carry attention biases (b13174, #34254), which failed its load before.
+- **llama.cpp b13170** (from b13159, eleven upstream commits; pinned by commit). An RPC server no longer runs a
+  custom op, whose parameters are pointers of the client (b13170, #34302): the client keeps such an op on another
+  backend, and the server refuses it. The Vulkan module balances sliding-window attention over its workgroups and
+  reads a Q4_0 KV cache faster in flash attention (b13164, b13165).
+- **llama.cpp b13159** (from b13154, five upstream commits; pinned by commit). Qwen4 Exp attends to its QSA
+  selection through lists of K/V rows instead of a mask over the whole cache (b13159, #33007).
+- **llama.cpp b13154** (from b13146, eight upstream commits; pinned by commit). The CPU computes the direct
+  depthwise convolution over a BF16 kernel, which Qwen4 Exp's per-layer-embedding conv uses now (b13154, #34164).
+  On Android phones with slow and fast cores, the OpenCL module keeps the GPU driver's submission threads on the
+  fast ones (b13147, #26437; upstream measured 3.8 -> 15.2 tokens per second on an Adreno 850,
+  `GGML_OPENCL_PIN_DRIVER_CORES=0` turns it off).
+- **llama.cpp b13146** (from b13145, one upstream commit; pinned by commit). With the CUDA module, the MoE cache
+  looks up and copies the missing experts within the graph for batches of up to 8 tokens when the host experts
+  are in pinned memory (b13146, #33963).
+- **llama.cpp b13145** (from b13144, one upstream commit; pinned by commit). DeepSeek-V4.1 evaluates prompts
+  faster, masks its sliding window right across ubatches and runs its DSpark draft without stale KV (b13145,
+  #33578); `llama.h` gains `llama_model_n_layer_swa()`, the count of a model's sliding-window layers.
+- **llama.cpp b13144** (from b13133, 11 upstream commits; pinned by commit). The scheduler copies a host weight
+  read by several splits on another backend into each split and frees the copy after it (b13141, #33256), so a
+  looped layer's compute buffer does not grow with its passes. DeepSeek-V4's hyper-connection ops take BF16
+  (b13144, #34062). The WebUI starts with MCP off in a fresh browser profile unless the server offers MCP
+  tools (b13135, #34188).
+- **llama.cpp b13133** (from b13129, four upstream commits; pinned by commit). BoringSSL 0.20261208.0 is linked
+  into the desktop library jars (b13130, #34162). A chat template's `|int` reads a string as jinja2 does
+  (b13133, #33880): 64-bit numbers, float strings ("1e3" is 1000), the 0x/0o/0b prefixes in base 0, and the
+  default for a string with trailing garbage. `build-webui` fails when the bundle carries the Hugging Face
+  sharing it turns off.
+- **llama.cpp b13129** (from b13119, ten upstream commits; pinned by commit). Upstream's WebUI has sharing
+  conversations to Hugging Face in every build unless it is turned off (b13125, #34178); the embedded WebUI
+  keeps it off, as before (`build-webui` sets `VITE_PUBLIC_HUGGING_FACE=false`). The WebUI attaches the files
+  picked with @ mentions (b13123, #33146), and CUDA fuses Inkling 2's relative-position bias and the
+  hyper-connection weights (b13129, #33726; b13124, #34052; not measured on a GPU).
+- **llama.cpp b13119** (from b13115, four upstream commits; pinned by commit). The OpenVINO module fuses the
+  paged gated delta net on GPUs and replaces `GGML_OPENVINO_COMPILE_MEM_SPILL` with
+  `GGML_OPENVINO_COMPILE_MEM_SPILL_DIR` (b13119, #34158), and the SYCL module decodes NVFP4's scales faster
+  (b13117, #32981); neither measured on a GPU.
+- **llama.cpp b13115** (from b13101, 14 upstream commits; pinned by commit). `--ui-agent` has no effect any more
+  and `GET /props` reports no `ui_agent` (b13110, #34107): every chat of the WebUI offers the tools that run in
+  the browser, a server's own tools come with `--agent`; `ModelParameters.enableUiAgent()` still passes the
+  option, which llama.cpp accepts and ignores. An attached server's `/props` (`patches/0084`) follows. An
+  Anthropic message of one text block is rendered as its plain text, so the cached prompt prefix holds between
+  requests that add `cache_control` (b13112, #33948). Qwen2-VL reads its RMS norm epsilon again (b13114,
+  #34008; it normalized with 0). Qwen4 Exp takes a fused QKV weight (b13111, #33853), and Metal no longer fuses a
+  norm whose intermediate another node reads (b13103, #34108; not measured on a GPU).
+- **llama.cpp b13101** (from b13099, two upstream commits; pinned by commit). A slot thins its context
+  checkpoints by `--checkpoint-min-step` on every new one (b13101, #34101): before the last span it keeps the
+  newest checkpoint of each span, the oldest and the current request's, and a full list now keeps its newest
+  checkpoints instead of the oldest and the current request's -- on a sliding-window, recurrent or hybrid model
+  an edit near the start of a long conversation is evaluated from the start. The WebUI's MCP client moved into
+  a package of its own (b13100, #34091), which `build-webui` checks out; its SDK changed, so the npm license
+  texts were regenerated (205 packages, was 281; the MCP SDK is Apache-2.0 now).
+- **llama.cpp b13099** (from b13093, six upstream commits; pinned by commit). An RPC client forgets its cached
+  graphs when it frees a buffer, as its server does (b13095, #34054): two models on one `--rpc` endpoint, one
+  generating while the other is freed or falls asleep, ended the process before. Argmax on Metal gives an index
+  for a row of only -inf (b13099, #33974; not measured on a GPU), and the WebUI chains the tool results of one
+  agentic turn (b13094, #33750).
+- **llama.cpp b13093** (from b13091, two upstream commits; pinned by commit). The SYCL modules take every weight
+  format in their grouped XMX expert matmuls and keep BF16 weights out of FP16 operands (b13092, #32730; not
+  measured on a GPU). No other change of what this project ships.
+- **llama.cpp b13091** (from b13085, six upstream commits; pinned by commit). A stop of a server that runs its own
+  model, made while the model loads, is kept and ends the server right after the load (b13091, #33901: the queue
+  keeps a terminate made before its loop, and the shutdown handler is installed before the download and the load).
+  `patches/0079`, which ends a download on a stop, adds its flag to that handler now; its own handler for the
+  download would otherwise have stayed installed for the server's life and no stop would have ended it.
+  `patches/0006`, `0046` and `0053` were refreshed around the moved handler. On the aarch64 CPU modules with i8mm
+  a matmul's chunks are padded to the two rows its kernel takes (b13090, #33541).
 - **llama.cpp b13085** (from b13068, 17 upstream commits; pinned by commit). A router's instance that downloads
   its model while it loads reports the download to its router, which passes `download_progress`,
   `download_finished` and a failed download on over `/models/sse` (b13084, #33835; `patches/0046`, `0075` and
@@ -1693,7 +2074,28 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **The modular Windows natives link again**: since llama.cpp b13372 the server's prompt cache on disk calls
+  `hash_sha256`, which `jllama.dll` got only where mtmd is linked statically; `jllama` links it itself. An undefined
+  symbol now fails the link on Linux and Android too (`-z defs`), where a library carried it silently; `dladdr` was such a symbol on glibc 2.28, resolved only because another library
+  of the directory loads libdl, and `jllama` links libdl itself now.
+- **CodeQL reads the Kotlin module again**: Kotlin is back at 2.4.21, since CodeQL refuses 2.5.0.
+- **An encoder-decoder model loads without the warmup** (`patches/0115`): with `--no-warmup`
+  (`ModelParameters.disableWarmup`) a Cohere Transcribe or T5 model ended the process at its load, since the
+  server's memory probe decoded before the model was encoded.
+- **Two ends of the JVM through llama.cpp's server and speculative decoding.** A DFlash draft with
+  `dflash.hyper_connection.count` and a full-attention layer ended the process at the server's speculative set-up
+  (an assertion); the model loads without the draft now (`patches/0113`). And an embedded router with
+  `--service-sock` let two detached threads outlive it: the one that unloads a model when its last log lease ends
+  used the freed models manager when the lease ended with a stop of the router, and the delayed stop of
+  `POST /service/stop` stopped the next router a host started within 200 ms; the service joins and cancels them
+  when it shuts down (`patches/0114`; a finished lease thread is joined when the next one starts, and the service's
+  destructor stops its listener first should an exception skip the shutdown). Each red without its patch.
 
+- **A router `NativeServer` with the service socket keeps its shutdown safe** (b13177, `patches/0006`): the
+  router's shutdown handler stops the service socket, which upstream declares after the object that clears the
+  handler, so a stop in that window ran the handler over a destroyed service; the patch declares it before. And
+  `llama_server_terminate()`, which `/service/stop` calls from a thread of its own 200 ms after its answer, takes
+  the handler's mutex as every other use of the handler does.
 - **`OpenAiCompatServer` answers a refusal whose message reads like a context overflow with a huge count**: a
   refusal that quotes the request (an unknown `/v1/responses` input item's type) let a client put
   `request (99999999999999999999 tokens) exceeds the available context size (8 tokens)` into the message, and the
@@ -3160,8 +3562,8 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   - A synthesis asking for a delivery and for guidance from a model that refuses either was refused
     as if the guidance alone were the cause; the message names both.
   - A negative slot id named some slot (upstream takes the id modulo the slot count in `size_t`); a
-    slot action refuses it (`JLLAMA_STATUS_INVALID_REQUEST`). An id at or above the slot count still
-    wraps around, as upstream's server does.
+    slot action refuses it (`JLLAMA_STATUS_INVALID_REQUEST`). An id at or above the slot count is
+    refused since llama.cpp b13643 (see "Changed").
 - **`ModelParameters.setControlVectorLayerRange` failed every load.** It wrote `"START,END"` as one
   argument, while llama.cpp reads `--control-vector-layer-range START END` as two: the parser took
   the next argument as END. The builder renders the two values as two arguments now (`putValues`);

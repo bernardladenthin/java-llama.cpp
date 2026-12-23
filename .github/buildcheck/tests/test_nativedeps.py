@@ -614,6 +614,17 @@ class MainTest(unittest.TestCase):
         self.assertEqual(nativedeps.violations("x/Mac/aarch64/metal/libjllama.dylib",
                                                ["/usr/lib/libSystem.B.dylib"]), [])
 
+    def test_a_metal_library_that_links_metalkit_again_is_a_violation(self):
+        # ggml-metal stopped linking MetalKit at b13598 (#34287), so the framework left the list: a stale entry is
+        # silent, since only a dependency outside the list is reported
+        allowed = sorted(nativedeps.ALLOWED["Mac/aarch64/metal"])
+        self.assertEqual(nativedeps.violations("x/Mac/aarch64/metal/libjllama.dylib", allowed), [])
+        metalkit = "/System/Library/Frameworks/MetalKit.framework/Versions/A/MetalKit"
+        found = nativedeps.violations("x/Mac/aarch64/metal/libjllama.dylib", allowed + [metalkit])
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("MetalKit", found[0])
+        self.assertIn("which it did not need before", found[0])
+
     def test_any_ucrt_forwarder_is_allowed_not_an_enumerated_eleven(self):
         # Which forwarders a library imports depends on the CRT functions it happens to use, so it
         # differs between architectures and compilers. Only "the UCRT is dynamic" is the invariant.

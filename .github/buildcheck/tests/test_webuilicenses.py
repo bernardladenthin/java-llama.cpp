@@ -185,6 +185,27 @@ class WebuiLicensesTest(unittest.TestCase):
         names = [p["name"] for p in webuilicenses.closure(lock, webuilicenses.imports(app))]
         self.assertEqual(names, ["alpha", "beta", "svelte", "testonly"])
 
+    def test_the_llama_mcp_sources_next_to_the_app_are_imports_too(self):
+        # b13100: ui/apps/chat compiles ui/lib/mcp/src (the MCP client) through a vite alias; it imports the
+        # MCP SDK, which resolves from the app's node_modules, and the folder comes last.
+        app = Path(self.temp.name) / "ui" / "apps" / "chat"
+        lib = Path(self.temp.name) / "ui" / "lib"
+        huggingface = lib / "huggingface" / "src"
+        mcp = lib / "mcp" / "src"
+        (app / "src").mkdir(parents=True)
+        huggingface.mkdir(parents=True)
+        (mcp / "oauth").mkdir(parents=True)
+        (app / "package-lock.json").write_text((self.ui / "package-lock.json").read_text())
+        (app / "src/app.ts").write_text("import { a } from 'alpha';\n")
+        (huggingface / "index.ts").write_text("export const share = 1;\n")
+        (mcp / "index.ts").write_text("export { connect } from './client';\n")
+        (mcp / "oauth" / "flow.ts").write_text("import { t } from 'testonly';\n")
+        (mcp / "client.test.ts").write_text("import { x } from 'typesonly';\n")
+        self.assertEqual(webuilicenses.source_dirs(app), [app / "src", huggingface, mcp])
+        lock = json.loads((app / "package-lock.json").read_text())
+        names = [p["name"] for p in webuilicenses.closure(lock, webuilicenses.imports(app))]
+        self.assertEqual(names, ["alpha", "beta", "svelte", "testonly"])
+
     def test_check_reports_a_listed_file_without_its_section(self):
         self.generated()
         path = self.out / "THIRD-PARTY-LICENSES.txt"

@@ -33,16 +33,14 @@
 #include "llama.h"
 #include "gguf.h"
 #include "ggml.h"
-#include "test_temp_dir.hpp"
+#include "llama_direct_support.hpp"
+#include "tiny_llama_gguf.hpp"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
-#include <filesystem>
 #include <numeric>
 #include <random>
 #include <string>
@@ -133,36 +131,17 @@ Weights make_weights(uint32_t seed, bool tied_output) {
 
 enum class Router { KOLIBRI, DEEPSEEK };
 
-using Vec = std::vector<double>;
+using jllama_test::max_abs;
+using jllama_test::max_abs_diff;
+using jllama_test::ref::sigmoid;
+using jllama_test::ref::silu;
+using Vec = jllama_test::ref::Vec;
 
-Vec matvec(const Mat &m, const Vec &x, int rows, int cols) {
-    Vec y(rows, 0.0);
-    for (int r = 0; r < rows; ++r) {
-        for (int c = 0; c < cols; ++c) {
-            y[r] += (double)m[(size_t)r * cols + c] * x[c];
-        }
-    }
-    return y;
-}
+Vec matvec(const Mat &m, const Vec &x, int rows, int cols) { return jllama_test::ref::matvec(m.data(), cols, rows, x); }
 
 Vec rms_norm(const Vec &x, const Mat &w, size_t off = 0, size_t n = 0) {
-    if (n == 0) {
-        n = x.size();
-    }
-    double ss = 0.0;
-    for (size_t i = 0; i < n; ++i) {
-        ss += x[off + i] * x[off + i];
-    }
-    const double scale = 1.0 / std::sqrt(ss / (double)n + (double)RMS_EPS);
-    Vec y(n);
-    for (size_t i = 0; i < n; ++i) {
-        y[i] = x[off + i] * scale * (double)w[i];
-    }
-    return y;
+    return jllama_test::ref::rms_norm(x.data() + off, n == 0 ? x.size() : n, w.data(), (double)RMS_EPS);
 }
-
-double silu(double v) { return v / (1.0 + std::exp(-v)); }
-double sigmoid(double v) { return 1.0 / (1.0 + std::exp(-v)); }
 
 // NEOX rotary embedding over one head: dimension i pairs with i + HEAD_DIM/2
 void rope_neox(Vec &h, int pos) {
@@ -244,22 +223,16 @@ std::vector<Vec> reference(const Weights &w, const std::vector<llama_token> &tok
                 const int kvh = hd / group;
                 const int first = IS_SWA[il] ? std::max(0, t - N_SWA + 1) : 0;
                 std::vector<double> s;
-                double mx = -1e300;
                 for (int p = first; p <= t; ++p) {
                     double d = 0.0;
                     for (int i = 0; i < HEAD_DIM; ++i) {
                         d += q[t][(size_t)hd * HEAD_DIM + i] * k[p][(size_t)kvh * HEAD_DIM + i];
                     }
                     s.push_back(d / std::sqrt((double)HEAD_DIM));
-                    mx = std::max(mx, s.back());
                 }
-                double sum = 0.0;
-                for (double &e : s) {
-                    e = std::exp(e - mx);
-                    sum += e;
-                }
+                jllama_test::ref::softmax_in_place(s);
                 for (int p = first; p <= t; ++p) {
-                    const double pr = s[p - first] / sum;
+                    const double pr = s[p - first];
                     for (int i = 0; i < HEAD_DIM; ++i) {
                         attn[(size_t)hd * HEAD_DIM + i] += pr * v[p][(size_t)kvh * HEAD_DIM + i];
                     }
@@ -314,56 +287,8 @@ struct Dialect {
     bool write_weights_norm;
     bool renorm;
     bool tied_output;
+    const char *arch = "kolibri1"; // the name until b13171; upstream calls the model Bienenelfe-1 since b13172
 };
-
-// The 256 printable code points GPT-2's byte-level BPE maps the bytes to, as UTF-8.
-std::vector<std::string> byte_tokens() {
-    std::vector<int> bs;
-    for (int b = '!'; b <= '~'; ++b)
-        bs.push_back(b);
-    for (int b = 0xA1; b <= 0xAC; ++b)
-        bs.push_back(b);
-    for (int b = 0xAE; b <= 0xFF; ++b)
-        bs.push_back(b);
-    std::vector<int> cs = bs;
-    int extra = 0;
-    for (int b = 0; b < 256; ++b) {
-        if (std::find(bs.begin(), bs.end(), b) == bs.end()) {
-            bs.push_back(b);
-            cs.push_back(256 + extra++);
-        }
-    }
-    std::vector<std::string> tokens(256);
-    for (size_t i = 0; i < bs.size(); ++i) {
-        const int cp = cs[i];
-        std::string s;
-        if (cp < 0x80) {
-            s += (char)cp;
-        } else {
-            s += (char)(0xC0 | (cp >> 6));
-            s += (char)(0x80 | (cp & 0x3F));
-        }
-        tokens[bs[i]] = s;
-    }
-    return tokens;
-}
-
-void add_tensor(gguf_context *g, ggml_context *ctx, const std::string &name, const Mat &data,
-                std::initializer_list<int64_t> ne) {
-    ggml_tensor *t = nullptr;
-    const std::vector<int64_t> d(ne);
-    if (d.size() == 1) {
-        t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d[0]);
-    } else if (d.size() == 2) {
-        t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d[0], d[1]);
-    } else {
-        t = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d[0], d[1], d[2]);
-    }
-    ASSERT_EQ((size_t)ggml_nelements(t), data.size()) << name;
-    std::copy(data.begin(), data.end(), (float *)t->data);
-    ggml_set_name(t, name.c_str());
-    gguf_add_tensor(g, t);
-}
 
 Mat concat(const std::vector<Mat> &parts) {
     Mat m;
@@ -374,216 +299,77 @@ Mat concat(const std::vector<Mat> &parts) {
 }
 
 std::string write_gguf(const Weights &w, const Dialect &d) {
-    static std::atomic<int> counter{0};
-    static const unsigned run_id = std::random_device{}();
-    const std::string path = (jllama_test::test_temp_directory() /
-                              ("jllama-kolibri1-" + std::to_string(run_id) + "-" + std::to_string(counter++) + ".gguf"))
-                                 .string();
-
-    gguf_context *g = gguf_init_empty();
-    const std::string a = "kolibri1";
-    gguf_set_val_str(g, "general.architecture", a.c_str());
-    gguf_set_val_u32(g, (a + ".context_length").c_str(), N_CTX_TRAIN);
-    gguf_set_val_u32(g, (a + ".embedding_length").c_str(), N_EMBD);
-    gguf_set_val_u32(g, (a + ".block_count").c_str(), N_LAYER);
-    gguf_set_val_u32(g, (a + ".feed_forward_length").c_str(), N_FF_EXP);
-    gguf_set_val_u32(g, (a + ".attention.head_count").c_str(), N_HEAD);
-    gguf_set_val_u32(g, (a + ".attention.head_count_kv").c_str(), N_HEAD_KV);
-    gguf_set_val_u32(g, (a + ".attention.key_length").c_str(), HEAD_DIM);
-    gguf_set_val_u32(g, (a + ".attention.value_length").c_str(), HEAD_DIM);
-    gguf_set_val_f32(g, (a + ".attention.layer_norm_rms_epsilon").c_str(), RMS_EPS);
-    gguf_set_val_u32(g, (a + ".attention.sliding_window").c_str(), N_SWA);
+    jllama_test::gguf_file f(d.arch, 0, 64u * 1024 * 1024);
+    f.decoder_dims(N_CTX_TRAIN, N_EMBD, N_LAYER, N_FF_EXP, N_HEAD, N_HEAD_KV);
+    f.head_length(HEAD_DIM);
+    f.f32(f.key("attention.layer_norm_rms_epsilon"), RMS_EPS);
+    f.u32(f.key("attention.sliding_window"), N_SWA);
     std::vector<int8_t> pattern(IS_SWA.begin(), IS_SWA.end()); // gguf bool is one byte
-    gguf_set_arr_data(g, (a + ".attention.sliding_window_pattern").c_str(), GGUF_TYPE_BOOL, pattern.data(),
+    gguf_set_arr_data(f.g, f.key("attention.sliding_window_pattern").c_str(), GGUF_TYPE_BOOL, pattern.data(),
                       pattern.size());
-    gguf_set_val_u32(g, (a + ".rope.dimension_count").c_str(), HEAD_DIM);
-    gguf_set_val_f32(g, (a + ".rope.freq_base").c_str(), ROPE_BASE);
-    gguf_set_val_u32(g, (a + ".expert_count").c_str(), N_EXPERT);
-    gguf_set_val_u32(g, (a + ".expert_used_count").c_str(), N_EXPERT_USED);
-    gguf_set_val_u32(g, (a + ".expert_feed_forward_length").c_str(), N_FF_EXP);
-    gguf_set_val_u32(g, (a + ".expert_shared_feed_forward_length").c_str(), N_FF_SHEXP);
-    gguf_set_val_u32(g, (a + ".expert_shared_count").c_str(), 1);
+    f.u32(f.key("rope.dimension_count"), HEAD_DIM);
+    f.f32(f.key("rope.freq_base"), ROPE_BASE);
+    f.u32(f.key("expert_count"), N_EXPERT);
+    f.u32(f.key("expert_used_count"), N_EXPERT_USED);
+    f.u32(f.key("expert_feed_forward_length"), N_FF_EXP);
+    f.u32(f.key("expert_shared_feed_forward_length"), N_FF_SHEXP);
+    f.u32(f.key("expert_shared_count"), 1);
     if (d.write_weights_norm) {
-        gguf_set_val_bool(g, (a + ".expert_weights_norm").c_str(), d.renorm);
+        f.flag(f.key("expert_weights_norm"), d.renorm);
     }
     if (d.gating_func != 0) {
-        gguf_set_val_u32(g, (a + ".expert_gating_func").c_str(), d.gating_func);
+        f.u32(f.key("expert_gating_func"), d.gating_func);
     }
+    jllama_test::tiny_vocabulary::bytes().write_gpt2(f, d.pre);
 
-    const std::vector<std::string> tokens = byte_tokens();
-    std::vector<const char *> token_ptrs;
-    for (const std::string &s : tokens) {
-        token_ptrs.push_back(s.c_str());
-    }
-    std::vector<int32_t> token_types(N_VOCAB, 1); // LLAMA_TOKEN_TYPE_NORMAL
-    const char *no_merges[] = {"Ġ Ġ"};
-    gguf_set_val_str(g, "tokenizer.ggml.model", "gpt2");
-    gguf_set_val_str(g, "tokenizer.ggml.pre", d.pre);
-    gguf_set_arr_str(g, "tokenizer.ggml.tokens", token_ptrs.data(), token_ptrs.size());
-    gguf_set_arr_data(g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types.data(), token_types.size());
-    gguf_set_arr_str(g, "tokenizer.ggml.merges", no_merges, 1);
-
-    ggml_init_params ip = {64u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
-    add_tensor(g, ctx, "token_embd.weight", w.tok_embd, {N_EMBD, N_VOCAB});
-    add_tensor(g, ctx, "output_norm.weight", w.output_norm, {N_EMBD});
+    f.fixed("token_embd.weight", {N_EMBD, N_VOCAB}, w.tok_embd);
+    f.fixed("output_norm.weight", {N_EMBD}, w.output_norm);
     if (!w.output.empty()) {
-        add_tensor(g, ctx, "output.weight", w.output, {N_EMBD, N_VOCAB});
+        f.fixed("output.weight", {N_EMBD, N_VOCAB}, w.output);
     }
     for (int il = 0; il < N_LAYER; ++il) {
         const Layer &l = w.layers[il];
         const std::string p = "blk." + std::to_string(il) + ".";
-        add_tensor(g, ctx, p + "attn_norm.weight", l.attn_norm, {N_EMBD});
-        add_tensor(g, ctx, p + "post_attention_norm.weight", l.attn_post_norm, {N_EMBD});
-        add_tensor(g, ctx, p + "attn_q.weight", l.wq, {N_EMBD, N_HEAD * HEAD_DIM});
-        add_tensor(g, ctx, p + "attn_k.weight", l.wk, {N_EMBD, N_HEAD_KV * HEAD_DIM});
-        add_tensor(g, ctx, p + "attn_v.weight", l.wv, {N_EMBD, N_HEAD_KV * HEAD_DIM});
-        add_tensor(g, ctx, p + "attn_output.weight", l.wo, {N_HEAD * HEAD_DIM, N_EMBD});
-        add_tensor(g, ctx, p + "attn_q_norm.weight", l.q_norm, {HEAD_DIM});
-        add_tensor(g, ctx, p + "attn_k_norm.weight", l.k_norm, {HEAD_DIM});
-        add_tensor(g, ctx, p + "ffn_norm.weight", l.ffn_norm, {N_EMBD});
-        add_tensor(g, ctx, p + "post_ffw_norm.weight", l.ffn_post_norm, {N_EMBD});
-        add_tensor(g, ctx, p + "ffn_gate_inp.weight", l.gate_inp, {N_EMBD, N_EXPERT});
-        add_tensor(g, ctx, p + "exp_probs_b.bias", l.exp_bias, {N_EXPERT});
-        add_tensor(g, ctx, p + "ffn_gate_exps.weight", concat(l.exp_gate), {N_EMBD, N_FF_EXP, N_EXPERT});
-        add_tensor(g, ctx, p + "ffn_up_exps.weight", concat(l.exp_up), {N_EMBD, N_FF_EXP, N_EXPERT});
-        add_tensor(g, ctx, p + "ffn_down_exps.weight", concat(l.exp_down), {N_FF_EXP, N_EMBD, N_EXPERT});
-        add_tensor(g, ctx, p + "ffn_gate_shexp.weight", l.sh_gate, {N_EMBD, N_FF_SHEXP});
-        add_tensor(g, ctx, p + "ffn_up_shexp.weight", l.sh_up, {N_EMBD, N_FF_SHEXP});
-        add_tensor(g, ctx, p + "ffn_down_shexp.weight", l.sh_down, {N_FF_SHEXP, N_EMBD});
+        f.fixed(p + "attn_norm.weight", {N_EMBD}, l.attn_norm);
+        f.fixed(p + "post_attention_norm.weight", {N_EMBD}, l.attn_post_norm);
+        f.fixed(p + "attn_q.weight", {N_EMBD, N_HEAD * HEAD_DIM}, l.wq);
+        f.fixed(p + "attn_k.weight", {N_EMBD, N_HEAD_KV * HEAD_DIM}, l.wk);
+        f.fixed(p + "attn_v.weight", {N_EMBD, N_HEAD_KV * HEAD_DIM}, l.wv);
+        f.fixed(p + "attn_output.weight", {N_HEAD * HEAD_DIM, N_EMBD}, l.wo);
+        f.fixed(p + "attn_q_norm.weight", {HEAD_DIM}, l.q_norm);
+        f.fixed(p + "attn_k_norm.weight", {HEAD_DIM}, l.k_norm);
+        f.fixed(p + "ffn_norm.weight", {N_EMBD}, l.ffn_norm);
+        f.fixed(p + "post_ffw_norm.weight", {N_EMBD}, l.ffn_post_norm);
+        f.fixed(p + "ffn_gate_inp.weight", {N_EMBD, N_EXPERT}, l.gate_inp);
+        f.fixed(p + "exp_probs_b.bias", {N_EXPERT}, l.exp_bias);
+        f.fixed(p + "ffn_gate_exps.weight", {N_EMBD, N_FF_EXP, N_EXPERT}, concat(l.exp_gate));
+        f.fixed(p + "ffn_up_exps.weight", {N_EMBD, N_FF_EXP, N_EXPERT}, concat(l.exp_up));
+        f.fixed(p + "ffn_down_exps.weight", {N_FF_EXP, N_EMBD, N_EXPERT}, concat(l.exp_down));
+        f.fixed(p + "ffn_gate_shexp.weight", {N_EMBD, N_FF_SHEXP}, l.sh_gate);
+        f.fixed(p + "ffn_up_shexp.weight", {N_EMBD, N_FF_SHEXP}, l.sh_up);
+        f.fixed(p + "ffn_down_shexp.weight", {N_FF_SHEXP, N_EMBD}, l.sh_down);
     }
-    const bool ok = gguf_write_to_file(g, path.c_str(), false);
-    gguf_free(g);
-    ggml_free(ctx);
-    return ok ? path : std::string();
+    return f.write("jllama-kolibri1");
 }
 
 // ---------------------------------------------------------------------------------------------
 // Running the library
 // ---------------------------------------------------------------------------------------------
 
-struct Loaded {
-    llama_model *model = nullptr;
-    llama_context *ctx = nullptr;
-    ~Loaded() {
-        if (ctx)
-            llama_free(ctx);
-        if (model)
-            llama_model_free(model);
-    }
-};
-
-void quiet_log(ggml_log_level, const char *, void *) {}
-
-bool load(const std::string &path, Loaded &out) {
-    llama_backend_init();
-    llama_log_set(quiet_log, nullptr);
-    llama_model_params mp = llama_model_default_params();
-    mp.n_gpu_layers = 0;
-    // the CPU alone: an RPC server another test of the same process registered stays a device
-    static ggml_backend_dev_t no_devices[] = {nullptr};
-    mp.devices = no_devices;
-    out.model = llama_model_load_from_file(path.c_str(), mp);
-    llama_log_set(nullptr, nullptr);
-    if (out.model == nullptr) {
-        return false;
-    }
-    llama_context_params cp = llama_context_default_params();
-    cp.n_ctx = 64;
-    cp.n_batch = 64;
-    cp.n_ubatch = 64;
-    cp.n_seq_max = 1;
-    cp.n_threads = 2;
-    cp.n_threads_batch = 2;
-    // F32 KV cache and no flash attention: the reference is double precision, and the default F16
-    // cache with F16 flash attention rounds by up to ~1e-3 relative (0.0055 against a 0.0065
-    // tolerance on x86-64, over it on Apple silicon). This test is about the graph's math, not the
-    // cache's precision.
-    cp.type_k = GGML_TYPE_F32;
-    cp.type_v = GGML_TYPE_F32;
-    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
-    cp.op_offload = false; // a GPU build (Metal) must not take over an op: CPU only, as the reference
-    out.ctx = llama_init_from_model(out.model, cp);
-    return out.ctx != nullptr;
-}
-
-// llama.h's batch of the given tokens of sequence 0 at positions first.., each with its logits
-llama_batch_ext *make_batch(llama_context *ctx, const llama_token *tokens, size_t n, llama_pos first) {
-    llama_batch_ext *batch = llama_batch_ext_init(ctx);
-    for (size_t i = 0; i < n; ++i) {
-        const int32_t idx = llama_batch_ext_add_token(batch, 0, tokens[i]);
-        const llama_pos pos = first + (llama_pos)i;
-        if (idx < 0 || !llama_batch_ext_set_pos(batch, idx, &pos) ||
-            !llama_batch_ext_set_output_logits(batch, idx, true)) {
-            llama_batch_ext_free(batch);
-            return nullptr;
-        }
-    }
-    return batch;
-}
-
-// logits of every position, decoding the whole sequence in one batch
-std::vector<std::vector<float>> run_batch(Loaded &m, const std::vector<llama_token> &tokens) {
-    std::vector<std::vector<float>> res;
-    llama_batch_ext *batch = make_batch(m.ctx, tokens.data(), tokens.size(), 0);
-    if (batch != nullptr && llama_process(m.ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0) {
-        for (size_t i = 0; i < tokens.size(); ++i) {
-            const float *l = llama_get_logits_ith(m.ctx, (int32_t)i);
-            res.emplace_back(l, l + N_VOCAB);
-        }
-    }
-    llama_batch_ext_free(batch);
-    return res;
-}
-
-// logits of every position, decoding token by token through the KV cache
-std::vector<std::vector<float>> run_incremental(Loaded &m, const std::vector<llama_token> &tokens) {
-    llama_memory_clear(llama_get_memory(m.ctx), true);
-    std::vector<std::vector<float>> res;
-    for (size_t i = 0; i < tokens.size(); ++i) {
-        llama_batch_ext *batch = make_batch(m.ctx, &tokens[i], 1, (llama_pos)i);
-        const bool ok = batch != nullptr && llama_process(m.ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0;
-        llama_batch_ext_free(batch);
-        if (!ok) {
-            res.clear();
-            break;
-        }
-        const float *l = llama_get_logits_ith(m.ctx, 0);
-        res.emplace_back(l, l + N_VOCAB);
-    }
-    return res;
-}
-
-double max_abs_diff(const std::vector<std::vector<float>> &got, const std::vector<Vec> &want) {
-    double d = 0.0;
-    for (size_t t = 0; t < want.size(); ++t) {
-        for (int i = 0; i < N_VOCAB; ++i) {
-            d = std::max(d, std::fabs((double)got[t][i] - want[t][i]));
-        }
-    }
-    return d;
-}
-
-double max_abs(const std::vector<Vec> &v) {
-    double m = 0.0;
-    for (const Vec &r : v) {
-        for (double x : r) {
-            m = std::max(m, std::fabs(x));
-        }
-    }
-    return m;
-}
-
 const std::vector<llama_token> TOKENS = {3, 141, 59, 26, 53, 58, 97, 93, 238, 46, 26, 43}; // 12 > N_SWA
 
 void expect_matches_reference(const Dialect &d, uint32_t seed) {
     const Weights w = make_weights(seed, d.tied_output);
-    const std::string path = write_gguf(w, d);
-    ASSERT_FALSE(path.empty());
+    const jllama_test::cpu_model m(write_gguf(w, d));
+    ASSERT_FALSE(m.path.empty());
     {
-        Loaded m;
-        ASSERT_TRUE(load(path, m)) << "the library did not load the kolibri1 GGUF (pre=" << d.pre
-                                   << ", gating_func=" << d.gating_func << ")";
+        // F32 KV cache and no flash attention: the reference is double precision, and the default F16 cache with
+        // F16 flash attention rounds by up to ~1e-3 relative (0.0055 against a 0.0065 tolerance on x86-64, over it
+        // on Apple silicon). This test is about the graph's math, not the cache's precision.
+        const jllama_test::context_ptr ctx(jllama_test::init_quietly(
+            m.model, jllama_test::with_f32_cache(jllama_test::cpu_context_params(64, 64, 64))));
+        ASSERT_NE(ctx, nullptr) << "the library did not load the kolibri1 GGUF (pre=" << d.pre
+                                << ", gating_func=" << d.gating_func << ")";
 
         const std::vector<Vec> want = reference(w, TOKENS, d.renorm);
         // With an F32 cache the library matches the double reference to under 1e-6 relative (measured
@@ -591,15 +377,14 @@ void expect_matches_reference(const Dialect &d, uint32_t seed) {
         // rope gives.
         const double tol = 1e-4 * std::max(1.0, max_abs(want));
 
-        const auto batch = run_batch(m, TOKENS);
+        const auto batch = jllama_test::logits_of_every_token(ctx.get(), TOKENS, N_VOCAB);
         ASSERT_EQ(batch.size(), TOKENS.size());
         EXPECT_LT(max_abs_diff(batch, want), tol) << "batch decode";
 
-        const auto inc = run_incremental(m, TOKENS);
+        const auto inc = jllama_test::logits_token_by_token(ctx.get(), TOKENS, N_VOCAB);
         ASSERT_EQ(inc.size(), TOKENS.size());
         EXPECT_LT(max_abs_diff(inc, want), tol) << "token-by-token decode through the iSWA KV cache";
     }
-    std::remove(path.c_str());
 }
 
 } // namespace
@@ -613,6 +398,12 @@ TEST(Kolibri1, UpstreamConverterFormatMatchesTheReference) {
 // norm_topk_prob = true renormalizes the selected sigmoid weights (Kolibri-1 itself ships it off).
 TEST(Kolibri1, RenormalizedRoutingMatchesTheReference) { expect_matches_reference({2, "qwen2", true, true, false}, 3); }
 
+// b13172 (#34301) renamed the model to Bienenelfe-1: the converter writes "bienenelfe1" and its keys, and a GGUF of
+// the old name ("kolibri1", the cases above) still loads as the same model.
+TEST(Kolibri1, TheNewArchitectureNameBienenelfe1MatchesTheReference) {
+    expect_matches_reference({2, "qwen2", true, false, false, "bienenelfe1"}, 1);
+}
+
 // Keeps the comparisons above honest: with these biases DeepSeek-V3's router (top-k on
 // sigmoid(logits) + bias) gives a different model, so a graph that used it would fail them.
 // Both configurations the comparisons use: seed 1 without renormalization, seed 3 with it.
@@ -621,12 +412,7 @@ TEST(Kolibri1, TheDeepSeekRouterWouldGiveDifferentLogits) {
         const Weights w = make_weights(config.first, false);
         const std::vector<Vec> kolibri = reference(w, TOKENS, config.second, Router::KOLIBRI);
         const std::vector<Vec> deepseek = reference(w, TOKENS, config.second, Router::DEEPSEEK);
-        double d = 0.0;
-        for (size_t t = 0; t < kolibri.size(); ++t) {
-            for (int i = 0; i < N_VOCAB; ++i) {
-                d = std::max(d, std::fabs(kolibri[t][i] - deepseek[t][i]));
-            }
-        }
+        const double d = max_abs_diff(kolibri, deepseek);
         EXPECT_GT(d, 1e-1 * std::max(1.0, max_abs(kolibri)))
             << "seed " << config.first << (config.second ? ", renormalized" : "");
     }

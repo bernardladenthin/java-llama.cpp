@@ -64,6 +64,19 @@ public class RouterModelsResponseParserTest {
     }
 
     @Test
+    public void parsesTheEvictionMarker() {
+        // llama.cpp b13446: a model the scheduler unloaded to make room carries status.evicted
+        String json = "{\"data\":[{\"id\":\"pushed-out\",\"status\":{\"value\":\"unloaded\",\"evicted\":true}},"
+                + "{\"id\":\"asked-out\",\"status\":{\"value\":\"unloaded\"}}]}";
+
+        List<RouterModel> models = parser.parse(json);
+
+        assertThat(models.get(0).isEvicted(), is(true));
+        assertThat(models.get(0).isFailed(), is(false));
+        assertThat(models.get(1).isEvicted(), is(false));
+    }
+
+    @Test
     public void fallsBackToModelsArrayAndNameField() {
         // Alternate shape tolerance: "models" array with "name" identifiers.
         String json = "{\"models\":[{\"name\":\"by-name\",\"status\":{\"value\":\"loading\"}}]}";

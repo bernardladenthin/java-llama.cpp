@@ -34,23 +34,40 @@ each red without the patch; and the prompt that keeps every tool, so that the ne
 the cache (CApiChatTokens.ANamedToolChoiceKeepsEveryToolInThePromptAndTheCachedPrefix, red with the
 server's filter).
 
+Refreshed at the b13232 bump: b13229 (#32033) marks the text of a continued final message in the prompt
+(chat_mark_continuation) after the Jinja render; the patch's apply lambda does it for each render, so the
+prompt it takes from the render with every tool is marked as upstream's.
+
 Drop-check on every bump: read common_chat_templates_apply() in common/chat.cpp and the
 tool_choice handling of server_chat_convert_responses_to_chatcmpl() and server_chat_convert_anthropic_to_oai()
 in tools/server/server-chat.cpp -- once every parser honours the allowed tools and both routes convert their
 named shapes, drop the patch.
 
 diff --git a/common/chat.cpp b/common/chat.cpp
-index a315a5260..9c2074729 100644
+index 38e835982..675e1f49b 100644
 --- a/common/chat.cpp
 +++ b/common/chat.cpp
-@@ -1893,8 +1893,34 @@ static common_chat_params common_chat_templates_apply_legacy(const struct common
+@@ -1949,14 +1949,41 @@ static void chat_mark_continuation(common_chat_prompt & prompt, const std::strin
  common_chat_params common_chat_templates_apply(const struct common_chat_templates *        tmpls,
                                                 const struct common_chat_templates_inputs & inputs) {
      GGML_ASSERT(tmpls != nullptr);
--    return inputs.use_jinja ? common_chat_templates_apply_jinja(tmpls, inputs) :
--                              common_chat_templates_apply_legacy(tmpls, inputs);
+-    if (!inputs.use_jinja) {
+-        return common_chat_templates_apply_legacy(tmpls, inputs);
+-    }
+-    auto params = common_chat_templates_apply_jinja(tmpls, inputs);
+-    if (inputs.continue_final_message != COMMON_CHAT_CONTINUATION_NONE && !inputs.messages.empty()) {
+-        chat_mark_continuation(params.prompt, params.generation_prompt, inputs.messages.back());
+-    }
+-    return params;
 +    const auto apply = [&](const common_chat_templates_inputs & in) {
-+        return in.use_jinja ? common_chat_templates_apply_jinja(tmpls, in) : common_chat_templates_apply_legacy(tmpls, in);
++        if (!in.use_jinja) {
++            return common_chat_templates_apply_legacy(tmpls, in);
++        }
++        auto params = common_chat_templates_apply_jinja(tmpls, in);
++        if (in.continue_final_message != COMMON_CHAT_CONTINUATION_NONE && !in.messages.empty()) {
++            chat_mark_continuation(params.prompt, params.generation_prompt, in.messages.back());
++        }
++        return params;
 +    };
 +    // [jllama] a named function or allowed_tools: the automatic parser's grammar admits only the tools they name
 +    // (common_chat_foreach_tool), but the specialized parsers (the Harmony formats, Gemma 4, MiniCPM5, ...) build
@@ -81,7 +98,7 @@ index a315a5260..9c2074729 100644
  
  std::string common_chat_prompt::str() const {
 diff --git a/tools/server/server-chat.cpp b/tools/server/server-chat.cpp
-index e258cffa7..42c7d949d 100644
+index 1aff578e8..9b2a3d3be 100644
 --- a/tools/server/server-chat.cpp
 +++ b/tools/server/server-chat.cpp
 @@ -297,6 +297,34 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
@@ -119,7 +136,7 @@ index e258cffa7..42c7d949d 100644
      if (response_body.contains("max_output_tokens")) {
          chatcmpl_body.erase("max_output_tokens");
          chatcmpl_body["max_tokens"] = response_body["max_output_tokens"];
-@@ -631,6 +659,12 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
+@@ -633,6 +661,12 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
                  };
              } else if (type == "any") {
                  oai_body["tool_choice"] = "required";

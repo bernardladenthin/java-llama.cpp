@@ -207,10 +207,10 @@ SPDX-FileCopyrightText = "Steve Reid"
 SPDX-License-Identifier = "LicenseRef-public-domain"
 
 [[annotations]]
-path = "llama/legal/natives/stb_image/**"
+path = "llama/legal/natives/wuffs/**"
 precedence = "override"
-SPDX-FileCopyrightText = "2017 Sean Barrett"
-SPDX-License-Identifier = "MIT OR Unlicense"
+SPDX-FileCopyrightText = "2023 The Wuffs Authors"
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
 
 [[annotations]]
 path = "llama/legal/natives/miniaudio/**"

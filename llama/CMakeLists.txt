@@ -360,8 +360,9 @@ set(GGML_RPC      ON  CACHE BOOL "" FORCE)
 set(GGML_RPC_RDMA OFF CACHE BOOL "" FORCE)
 # OpenCL: no download of Qualcomm's Adreno binary kernel library at configure time. Since b12674
 # (#31759) ggml-opencl fetches adreno-opencl-kernels.dll from the Qualcomm Software Center on every
-# Windows ARM64 configure (GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH, default ON) and copies it with its
-# license next to the executables. It is a proprietary binary under Qualcomm's own license, which
+# Windows ARM64 configure (GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH, default ON), and since b13400 (#34530)
+# libadreno-opencl-kernels.so on every Android ARM64 one, and copies it with its license next to the
+# executables. It is a proprietary binary under Qualcomm's own license, which
 # no natives jar ships (a module directory holds its one module, merge-native-artifacts.sh refuses
 # anything else); a configure must not reach the network for it, and upstream's own opencl-adreno
 # release job turns the fetch off too. GGML_OPENCL_USE_ADRENO_BIN_KERNELS stays at upstream's ON:
@@ -394,10 +395,11 @@ endif()
 # upstream has pushed the tag yet. That is what JLLAMA_GIT_COMMIT is for: while the tag is not
 # published, set it to that commit's full hash (a "virtual" b-number) -- the fetch below takes the
 # hash, every other consumer keeps the number, and the pin check after FetchContent_MakeAvailable
-# asserts that the fetched commit's count IS the number. Clear it once the tag exists;
-# `llama-next-version.sh` says when, and `llama-next-version.sh --resolve b<nnnn>` prints the hash.
-set(JLLAMA_GIT_TAG    b13085)
-set(JLLAMA_GIT_COMMIT "aa16847d7c49c1094d076dc8e1cdd2413b485a98")   # the commit the number b13085 names (the commit stays the pin)
+# asserts that the fetched commit's count IS the number. Keep it once the tag exists: a tag is a moving
+# reference, the commit is the pin (CI refuses a fetch by name, JLLAMA_REQUIRE_COMMIT);
+# `llama-next-version.sh --resolve b<nnnn>` prints the hash.
+set(JLLAMA_GIT_TAG    b13652)
+set(JLLAMA_GIT_COMMIT "d483d45c1a11b2ae4e98d3ba1c01ee96dc211ce1")   # the commit the number b13652 names (the commit stays the pin)
 if(NOT JLLAMA_GIT_TAG MATCHES "^b[0-9]+$")
     message(FATAL_ERROR "JLLAMA_GIT_TAG must be a llama.cpp release number b<nnnn>, got '${JLLAMA_GIT_TAG}'")
 endif()
@@ -796,7 +798,8 @@ endif()
 # when the module is loaded. Scoped to the ggml-hip target (the only one with device code):
 # its sources are LANGUAGE HIP on Linux and CXX on Windows (upstream compiles HIP as C++ there).
 # CI (.github/verify-hip-offload-compressed.py) fails the ROCm jobs if an uncompressed bundle
-# ever reappears.
+# ever reappears. Upstream compressed it too from b13465 (#35094, GGML_HIP_OFFLOAD_COMPRESS) and
+# reverted that at b13487 (#35140) over a ccache issue of its Ubuntu ROCm release; this line stays.
 if(TARGET ggml-hip)
     target_compile_options(ggml-hip PRIVATE $<$<COMPILE_LANGUAGE:HIP,CXX>:--offload-compress>)
     # And silence one warning class on this target only, because on Windows it is not a warning but a
@@ -1102,12 +1105,14 @@ target_sources(jllama PRIVATE
     ${llama.cpp_SOURCE_DIR}/tools/server/server-realtime.cpp
     ${llama.cpp_SOURCE_DIR}/tools/server/server-slot-sched.cpp
 )
-# server-slot-sched.cpp (b12416, #32154) picks the slot for a task (server_slot_sched, the prompt
-# running hash); server-context.cpp calls it for every task, so it is mandatory too, and
-# platform-neutral. Since the same change server-common.cpp hashes media with hash_sha256() from
-# vendor::hash, which upstream's server library links PRIVATE: jllama compiles server-common.cpp
-# itself, so it links the target too (mtmd's copy is inside the shared libmtmd on the modular
-# platforms, where its symbols are hidden).
+# server-slot-sched.cpp (b12416, #32154) picks the slot for a task (server_slot_sched);
+# server-context.cpp calls it for every task, so it is mandatory too, and platform-neutral.
+#
+# vendor::hash: server_tokens::get_hash (server-common.cpp) and the prompt cache on disk
+# (server-slot-sched.cpp, b13372) call hash_sha256, as upstream's server target links it itself. mtmd
+# links it too, which is enough where mtmd is static; where mtmd is a shared library (JLLAMA_BACKEND_DL)
+# nothing passes it on: mtmd.dll does not export the function, so jllama.dll did not link, while
+# libmtmd.so exports every symbol and libjllama.so took it from there.
 target_link_libraries(jllama PRIVATE vendor::hash)
 #
 # server-models-sched.cpp (b11930, #21231) is the router's request queue and device-memory
@@ -1147,6 +1152,13 @@ if(NOT ANDROID_ABI AND NOT OS_NAME MATCHES "Android")
         # a message; a build without subprocess support (Android, where server.cpp is not compiled
         # anyway) answers "subprocess support disabled".
         ${llama.cpp_SOURCE_DIR}/tools/server/server-connect.cpp
+        # server-service.cpp (b13177, #31489): a router started with --service-sock also listens on a UNIX
+        # socket for upstream's 'llama service' client; server.cpp references the class unconditionally, so
+        # the unit is a link requirement of server.cpp.
+        ${llama.cpp_SOURCE_DIR}/tools/server/server-service.cpp
+        # server-storage.cpp (b13630, #34711): the WebUI's settings file of the user's config directory and
+        # its /storage/settings routes, which server.cpp registers.
+        ${llama.cpp_SOURCE_DIR}/tools/server/server-storage.cpp
         ${CMAKE_SOURCE_DIR}/src/main/cpp/native_server_engine.cpp
         ${CMAKE_SOURCE_DIR}/src/main/cpp/native_server.cpp
     )
@@ -1239,6 +1251,13 @@ if(APPLE)
 elseif(NOT WIN32)
     target_link_options(jllama PRIVATE "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/jllama-exports.map")
     set_property(TARGET jllama APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/cmake/jllama-exports.map)
+    # An undefined symbol fails the link here as it does with ld64 and on Windows. An ELF linker lets a shared
+    # library carry one, so a missing source file or library of upstream's server was red in the macOS and
+    # Windows jobs only (server-mcp.cpp at b10154).
+    target_link_options(jllama PRIVATE "LINKER:-z,defs")
+    # dladdr (backend_modules.cpp) is libdl's on the glibc 2.28 the Linux jars are built against (libc's only since
+    # 2.34); a static ggml passes libdl on, the shared one of JLLAMA_BACKEND_DL does not
+    target_link_libraries(jllama PRIVATE ${CMAKE_DL_LIBS})
 endif()
 target_include_directories(jllama PRIVATE
     src/main/cpp
@@ -1628,6 +1647,7 @@ if(BUILD_TESTING)
         src/test/cpp/test_kolibri1.cpp
         src/test/cpp/test_gemma4.cpp
         src/test/cpp/test_kv_swa_cells.cpp
+        src/test/cpp/test_lfm2.cpp
         src/test/cpp/test_deepseek2.cpp
         src/test/cpp/test_model_flags.cpp
         src/test/cpp/test_wire_contracts.cpp
@@ -1640,6 +1660,13 @@ if(BUILD_TESTING)
         src/test/cpp/test_scaled_matmul.cpp
         src/test/cpp/test_wkv7.cpp
         src/test/cpp/test_flash_attn.cpp
+        src/test/cpp/test_dsv4_hc.cpp
+        src/test/cpp/test_conv_2d_dw.cpp
+        src/test/cpp/test_pad_circular.cpp
+        src/test/cpp/test_graph_plan.cpp
+        src/test/cpp/test_cross_entropy_loss.cpp
+        src/test/cpp/test_kv_rows_order.cpp
+        src/test/cpp/test_gelu_erf.cpp
         ${llama.cpp_SOURCE_DIR}/tools/server/server-common.cpp
         ${llama.cpp_SOURCE_DIR}/tools/server/server-chat.cpp
         ${llama.cpp_SOURCE_DIR}/tools/server/server-context.cpp
@@ -1686,6 +1713,8 @@ if(BUILD_TESTING)
             src/main/cpp/native_server_engine.cpp
             ${llama.cpp_SOURCE_DIR}/tools/server/server.cpp
             ${llama.cpp_SOURCE_DIR}/tools/server/server-connect.cpp
+            ${llama.cpp_SOURCE_DIR}/tools/server/server-service.cpp
+            ${llama.cpp_SOURCE_DIR}/tools/server/server-storage.cpp
             ${llama.cpp_SOURCE_DIR}/tools/server/server-tools.cpp
             ${llama.cpp_SOURCE_DIR}/tools/server/server-mcp.cpp
             ${llama.cpp_SOURCE_DIR}/tools/server/server-http.cpp

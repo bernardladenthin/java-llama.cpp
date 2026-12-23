@@ -558,6 +558,16 @@ public class OpenAiRequestMapperTest {
     }
 
     @Test
+    public void promptHintsForwardedAsABoolean() throws IOException {
+        // llama.cpp b13625: the request's own prompt_hints, read next to the tools it speaks of
+        String tools = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+                + "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}],\"prompt_hints\":";
+        assertThat(mapAndSerialize(tools + "false}").path("prompt_hints").asBoolean(true), is(false));
+        assertThat(mapAndSerialize(tools + "true}").path("prompt_hints").asBoolean(false), is(true));
+        assertThat(mapAndSerialize(tools + "null}").has("prompt_hints"), is(false));
+    }
+
+    @Test
     public void parallelToolCallsForwarded() throws IOException {
         JsonNode out = mapAndSerialize("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],"
                 + "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"a\"}}],"

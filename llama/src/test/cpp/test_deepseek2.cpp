@@ -32,6 +32,7 @@
 #include "ggml.h"
 #include "gguf.h"
 
+#include "llama_direct_support.hpp"
 #include "tiny_llama_gguf.hpp"
 
 #include <gtest/gtest.h>
@@ -51,7 +52,9 @@ using namespace jllama_test;
 
 namespace {
 
-using Vec = std::vector<double>;
+using ref::sigmoid;
+using ref::silu;
+using Vec = ref::Vec;
 
 constexpr double RMS_EPS = 1e-5;              // what the generator writes
 constexpr double ROPE_BASE = 10000.0;         // llama.cpp's default, the generator writes no rope.freq_base
@@ -60,26 +63,10 @@ constexpr double PI = 3.14159265358979323846; // M_PI needs _USE_MATH_DEFINES on
 
 // the weights of a GGUF file, read back
 struct Gguf {
-    ggml_context *ctx = nullptr;
-    gguf_context *g = nullptr;
-    Gguf() = default;
-    Gguf(const Gguf &) = delete;
-    Gguf &operator=(const Gguf &) = delete;
-    ~Gguf() {
-        if (g != nullptr) {
-            gguf_free(g);
-        }
-        if (ctx != nullptr) {
-            ggml_free(ctx);
-        }
-    }
-    bool open(const std::string &path) {
-        gguf_init_params params = {false, &ctx};
-        g = gguf_init_from_file(path.c_str(), params);
-        return g != nullptr && ctx != nullptr;
-    }
+    gguf_reader file;
+    explicit Gguf(const std::string &path) : file(path) {}
     const ggml_tensor *t(const std::string &name) const {
-        const ggml_tensor *t = ggml_get_tensor(ctx, name.c_str());
+        const ggml_tensor *t = file.tensor(name);
         EXPECT_NE(t, nullptr) << name;
         if (t != nullptr) {
             EXPECT_EQ(t->type, GGML_TYPE_F32) << name;
@@ -87,9 +74,9 @@ struct Gguf {
         return t;
     }
     uint32_t u32(const std::string &key) const {
-        const int64_t id = gguf_find_key(g, key.c_str());
+        const int64_t id = file.key_id(key);
         EXPECT_GE(id, 0) << key;
-        return id < 0 ? 0 : gguf_get_val_u32(g, id);
+        return id < 0 ? 0 : gguf_get_val_u32(file.in, id);
     }
 };
 
@@ -99,33 +86,12 @@ double at(const ggml_tensor *t, int64_t i) { return static_cast<const float *>(t
 Vec matvec(const ggml_tensor *w, const Vec &x, int64_t slice = 0) {
     const int64_t in = w->ne[0], out = w->ne[1];
     EXPECT_EQ(static_cast<int64_t>(x.size()), in) << ggml_get_name(w);
-    Vec y(static_cast<size_t>(out), 0.0);
-    const int64_t base = slice * in * out;
-    for (int64_t o = 0; o < out; ++o) {
-        double s = 0.0;
-        for (int64_t i = 0; i < in; ++i) {
-            s += at(w, base + i + in * o) * x[static_cast<size_t>(i)];
-        }
-        y[static_cast<size_t>(o)] = s;
-    }
-    return y;
+    return ref::matvec(static_cast<const float *>(w->data) + slice * in * out, in, out, x);
 }
 
 Vec rms_norm(const Vec &x, const ggml_tensor *w) {
-    double ss = 0.0;
-    for (double v : x) {
-        ss += v * v;
-    }
-    const double r = 1.0 / std::sqrt(ss / static_cast<double>(x.size()) + RMS_EPS);
-    Vec y(x.size());
-    for (size_t i = 0; i < x.size(); ++i) {
-        y[i] = x[i] * r * at(w, static_cast<int64_t>(i));
-    }
-    return y;
+    return ref::rms_norm(x.data(), x.size(), static_cast<const float *>(w->data), RMS_EPS);
 }
-
-double silu(double x) { return x / (1.0 + std::exp(-x)); }
-double sigmoid(double x) { return 1.0 / (1.0 + std::exp(-x)); }
 
 // down(silu(gate x) * up x) -- with `slice` an expert of the stacked tensors
 Vec swiglu(const ggml_tensor *gate, const ggml_tensor *up, const ggml_tensor *down, const Vec &x, int64_t slice = 0) {
@@ -259,16 +225,10 @@ std::vector<Vec> reference(const Gguf &m, const std::vector<llama_token> &tokens
                     }
                     score[s] = d * scale;
                 }
-                const double mx = *std::max_element(score.begin(), score.end());
-                double sum = 0.0;
-                for (double &e : score) {
-                    e = std::exp(e - mx);
-                    sum += e;
-                }
+                ref::softmax_in_place(score);
                 for (size_t s = 0; s <= t; ++s) {
                     for (int j = 0; j < v_dim; ++j) {
-                        o[static_cast<size_t>(hd * v_dim + j)] +=
-                            score[s] / sum * v[s][static_cast<size_t>(hd * v_dim + j)];
+                        o[static_cast<size_t>(hd * v_dim + j)] += score[s] * v[s][static_cast<size_t>(hd * v_dim + j)];
                     }
                 }
             }
@@ -325,170 +285,26 @@ std::vector<Vec> reference(const Gguf &m, const std::vector<llama_token> &tokens
     return logits;
 }
 
-struct Loaded {
-    llama_model *model = nullptr;
-    llama_context *ctx = nullptr;
-    Loaded() = default;
-    Loaded(const Loaded &) = delete;
-    Loaded &operator=(const Loaded &) = delete;
-    ~Loaded() {
-        if (ctx != nullptr) {
-            llama_free(ctx);
-        }
-        if (model != nullptr) {
-            llama_model_free(model);
-        }
-    }
-};
-
-void quiet_log(ggml_log_level, const char *, void *) {}
-
-bool load(const std::string &path, int yarn_orig_ctx, Loaded &out) {
-    llama_backend_init();
-    llama_log_set(quiet_log, nullptr);
-    llama_model_params mp = llama_model_default_params();
-    mp.n_gpu_layers = 0;
-    // the CPU alone: an RPC server another test of the same process registered stays a device
-    static ggml_backend_dev_t no_devices[] = {nullptr};
-    mp.devices = no_devices;
-    out.model = llama_model_load_from_file(path.c_str(), mp);
-    llama_log_set(nullptr, nullptr);
-    if (out.model == nullptr) {
-        return false;
-    }
-    llama_context_params cp = llama_context_default_params();
-    cp.n_ctx = 64;
-    cp.n_batch = 64;
-    cp.n_ubatch = 64;
-    cp.n_seq_max = 1;
-    cp.n_threads = 2;
-    cp.n_threads_batch = 2;
-    cp.yarn_orig_ctx = static_cast<uint32_t>(yarn_orig_ctx);
-    // an F32 cache and no flash attention: the reference is double precision (see test_kolibri1.cpp)
-    cp.type_k = GGML_TYPE_F32;
-    cp.type_v = GGML_TYPE_F32;
-    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
-    cp.op_offload = false;
-    out.ctx = llama_init_from_model(out.model, cp);
-    return out.ctx != nullptr;
-}
-
-llama_batch_ext *make_batch(llama_context *ctx, const llama_token *tokens, size_t n, llama_pos first) {
-    llama_batch_ext *batch = llama_batch_ext_init(ctx);
-    for (size_t i = 0; i < n; ++i) {
-        const int32_t idx = llama_batch_ext_add_token(batch, 0, tokens[i]);
-        const llama_pos pos = first + static_cast<llama_pos>(i);
-        if (idx < 0 || !llama_batch_ext_set_pos(batch, idx, &pos) ||
-            !llama_batch_ext_set_output_logits(batch, idx, true)) {
-            llama_batch_ext_free(batch);
-            return nullptr;
-        }
-    }
-    return batch;
-}
-
-int n_vocab(const Loaded &m) { return llama_vocab_n_tokens(llama_model_get_vocab(m.model)); }
-
-// the logits of every position: the whole sequence in one batch
-std::vector<std::vector<float>> run_batch(Loaded &m, const std::vector<llama_token> &tokens) {
-    std::vector<std::vector<float>> res;
-    llama_batch_ext *batch = make_batch(m.ctx, tokens.data(), tokens.size(), 0);
-    if (batch != nullptr && llama_process(m.ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0) {
-        for (size_t i = 0; i < tokens.size(); ++i) {
-            const float *l = llama_get_logits_ith(m.ctx, static_cast<int32_t>(i));
-            res.emplace_back(l, l + n_vocab(m));
-        }
-    }
-    llama_batch_ext_free(batch);
-    return res;
-}
-
-// the logits of every position: token by token through the latent cache
-std::vector<std::vector<float>> run_incremental(Loaded &m, const std::vector<llama_token> &tokens) {
-    llama_memory_clear(llama_get_memory(m.ctx), true);
-    std::vector<std::vector<float>> res;
-    for (size_t i = 0; i < tokens.size(); ++i) {
-        llama_batch_ext *batch = make_batch(m.ctx, &tokens[i], 1, static_cast<llama_pos>(i));
-        const bool ok = batch != nullptr && llama_process(m.ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0;
-        llama_batch_ext_free(batch);
-        if (!ok) {
-            res.clear();
-            break;
-        }
-        const float *l = llama_get_logits_ith(m.ctx, 0);
-        res.emplace_back(l, l + n_vocab(m));
-    }
-    return res;
-}
-
-double max_abs_diff(const std::vector<std::vector<float>> &got, const std::vector<Vec> &want) {
-    double d = 0.0;
-    for (size_t t = 0; t < want.size(); ++t) {
-        for (size_t i = 0; i < want[t].size(); ++i) {
-            d = std::max(d, std::fabs(static_cast<double>(got[t][i]) - want[t][i]));
-        }
-    }
-    return d;
-}
-
-double max_abs_diff(const std::vector<Vec> &a, const std::vector<Vec> &b) {
-    double d = 0.0;
-    for (size_t t = 0; t < a.size(); ++t) {
-        for (size_t i = 0; i < a[t].size(); ++i) {
-            d = std::max(d, std::fabs(a[t][i] - b[t][i]));
-        }
-    }
-    return d;
-}
-
-double max_abs(const std::vector<Vec> &v) {
-    double m = 0.0;
-    for (const Vec &r : v) {
-        for (double x : r) {
-            m = std::max(m, std::fabs(x));
-        }
-    }
-    return m;
-}
-
 // 20 positions: past the window of the generator's other tests, and every pair of the rope part turns
 const std::vector<llama_token> TOKENS = {3,  141, 59, 26,  53,  58,  97,  93, 238, 46,
                                          26, 43,  72, 101, 108, 108, 111, 44, 32,  87};
 
-// the generator's deepseek2 with YaRN when factor > 1
 // Every norm weight of the file 1 + N(0, 0.5): the generator writes the 1-D tensors as ones, which leave a norm
 // weight read for another place, or not at all, unseen. Returns the new file and removes the old one.
-std::string with_noisy_norms(const std::string &src) {
-    ggml_context *data = nullptr;
-    gguf_init_params params = {false, &data};
-    gguf_context *in = gguf_init_from_file(src.c_str(), params);
-    if (in == nullptr) {
-        return std::string();
-    }
+std::string with_noisy_norms(const std::string &src, const std::string &prefix) {
     std::mt19937 rng(23);
     portable_normal dist(1.0f, 0.5f);
-    const std::string suffix = "norm.weight";
-    gguf_context *out = gguf_init_empty();
-    gguf_set_kv(out, in);
-    for (int64_t i = 0; i < gguf_get_n_tensors(in); ++i) {
-        const std::string name = gguf_get_tensor_name(in, i);
-        ggml_tensor *t = ggml_get_tensor(data, name.c_str());
-        if (name.size() >= suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
+    const std::string dst = with_tensors_rewritten(src, prefix, [&](const std::string &name, ggml_tensor *t) {
+        if (name_ends_with(name, "norm.weight")) {
             float *w = static_cast<float *>(t->data);
             for (int64_t j = 0; j < ggml_nelements(t); ++j) {
                 w[j] = dist(rng);
             }
         }
-        gguf_add_tensor(out, t);
-    }
-    const std::string dst = src + ".norms.gguf";
-    const bool written = gguf_write_to_file(out, dst.c_str(), false);
-    gguf_free(out);
-    gguf_free(in);
-    ggml_free(data);
+    });
     std::error_code ignored;
     std::filesystem::remove(src, ignored);
-    return written ? dst : std::string();
+    return dst;
 }
 
 // the generator's deepseek2 with a selection bias that chooses (a bias of ones, the generator's default, biases
@@ -501,38 +317,40 @@ std::string write_model(const Yarn &yarn, const std::string &prefix) {
         spec.extra_f32 = {{"rope.scaling.factor", static_cast<float>(yarn.factor)},
                           {"rope.scaling.yarn_log_multiplier", static_cast<float>(0.1 * yarn.mscale_all)}};
     }
-    return with_noisy_norms(write_tiny_llama_gguf(spec));
+    return with_noisy_norms(write_tiny_llama_gguf(spec), prefix + "-norms");
 }
 
 void expect_matches_reference(const Yarn &yarn, const std::string &prefix) {
     const std::string path = write_model(yarn, prefix);
     ASSERT_FALSE(path.empty());
     {
-        Gguf weights;
-        ASSERT_TRUE(weights.open(path));
+        const Gguf weights(path);
+        ASSERT_TRUE(weights.file.ok());
         const std::vector<Vec> want = reference(weights, TOKENS, yarn);
         if (yarn.factor > 1.0) {
             // the comparison could pass with the scaling ignored on both sides: the reference's YaRN is far
             // from the plain RoPE of the same weights
             EXPECT_GT(max_abs_diff(want, reference(weights, TOKENS, Yarn{})), 1e-2 * std::max(1.0, max_abs(want)));
         }
-        Loaded m;
-        ASSERT_TRUE(load(path, static_cast<int>(yarn.orig_ctx), m)) << "the library did not load the deepseek2 GGUF";
-        ASSERT_EQ(static_cast<size_t>(n_vocab(m)), want[0].size());
+        const cpu_model m(path);
+        // an F32 cache and no flash attention: the reference is double precision (see test_kolibri1.cpp)
+        llama_context_params cp = with_f32_cache(cpu_context_params(64, 64, 64));
+        cp.yarn_orig_ctx = static_cast<uint32_t>(yarn.orig_ctx);
+        const context_ptr ctx(init_quietly(m.model, cp));
+        ASSERT_NE(ctx, nullptr) << "the library did not load the deepseek2 GGUF";
+        ASSERT_EQ(static_cast<size_t>(m.n_vocab()), want[0].size());
         // With an F32 cache the library matches the double reference to ~1e-6 relative; 1e-4 keeps a wide
         // margin and stays far below a wrong scale, rope or router.
         const double tol = 1e-4 * std::max(1.0, max_abs(want));
-        const auto batch = run_batch(m, TOKENS);
+        const auto batch = logits_of_every_token(ctx.get(), TOKENS, m.n_vocab());
         ASSERT_EQ(batch.size(), TOKENS.size());
         std::printf("deepseek2 (factor %.0f): one batch %.3g, token by token ", yarn.factor, max_abs_diff(batch, want));
         EXPECT_LT(max_abs_diff(batch, want), tol) << "one batch";
-        const auto inc = run_incremental(m, TOKENS);
+        const auto inc = logits_token_by_token(ctx.get(), TOKENS, m.n_vocab());
         ASSERT_EQ(inc.size(), TOKENS.size());
         std::printf("%.3g (tolerance %.3g)\n", max_abs_diff(inc, want), tol);
         EXPECT_LT(max_abs_diff(inc, want), tol) << "token by token through the latent cache";
     }
-    std::error_code ignored;
-    std::filesystem::remove(path, ignored);
 }
 
 } // namespace

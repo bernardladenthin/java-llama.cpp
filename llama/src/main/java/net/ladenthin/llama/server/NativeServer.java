@@ -299,8 +299,8 @@ public final class NativeServer implements AutoCloseable {
      * {@code enablePropsEndpoint()}, {@code enableSlotsEndpoint()} / {@code disableSlotsEndpoint()}),
      * {@code --slot-save-path}, the slot count and the sampling defaults; such a flag in the attach
      * arguments is parsed and ignored. What {@code /props} tells the WebUI is this frontend's:
-     * {@code --no-ui}, {@code --ui-agent} and {@code --ui-config} of the attach arguments (the model's
-     * {@code --ui-agent} and {@code --ui-config} where they name none), and no CORS proxy, which attach
+     * {@code --no-ui} and {@code --ui-config} of the attach arguments (the model's {@code --ui-config}
+     * where they name none), and no CORS proxy, which attach
      * mode does not serve. Because the model is already loaded, the server reports
      * ready on {@code GET /health} as soon as the socket is up.</p>
      *
@@ -391,7 +391,9 @@ public final class NativeServer implements AutoCloseable {
 
     /**
      * Where the running server listens, as llama-server prints it: {@code http://<host>:<port>}
-     * ({@code https://} behind TLS) or {@code unix://<path>}, one per address of {@code --host}. Unlike
+     * ({@code https://} behind TLS) or {@code unix://<path>}, one per address of {@code --host}; a server
+     * bound to {@code 127.0.0.1} or {@code ::1} names itself {@code localhost} when that name resolves to
+     * its address (llama.cpp b13406 and later). Unlike
      * {@link #getPort()}, which reads the arguments, this is the port the server bound -- the one the
      * system picked for {@code --port 0}, so a caller need not probe for a free port first, which another
      * program could take before the server binds it.

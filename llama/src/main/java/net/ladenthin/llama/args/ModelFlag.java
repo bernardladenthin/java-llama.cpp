@@ -129,6 +129,9 @@ public enum ModelFlag {
     /** Treat a last assistant message as a full message instead of the start of the answer. */
     NO_PREFILL_ASSISTANT("--no-prefill-assistant"),
 
+    /** Tokenize special tokens in a chat's user input as plain text (llama.cpp b13229; needs Jinja templates). */
+    NO_CHAT_INPUT_SPECIAL("--no-chat-input-special"),
+
     /** Only load the vocabulary for tokenization; no weights are loaded. */
     VOCAB_ONLY("--vocab-only", CliContract.PROJECT_PSEUDO),
 
@@ -137,6 +140,12 @@ public enum ModelFlag {
 
     /** Disable the unified KV buffer. */
     NO_KV_UNIFIED("--no-kv-unified"),
+
+    /** Pause the newest request when the unified KV cache is full and recompute it later (llama.cpp b13482). */
+    KV_UNIFIED_PREEMPT("--kv-unified-preempt"),
+
+    /** Fail the request instead when the unified KV cache is full. */
+    NO_KV_UNIFIED_PREEMPT("--no-kv-unified-preempt"),
 
     /** Enable saving and clearing idle slots when a new task starts. */
     CLEAR_IDLE("--cache-idle-slots"),
@@ -166,9 +175,9 @@ public enum ModelFlag {
     ALLOW_UNAUTHENTICATED_TOOLS("--allow-unauthenticated-tools"),
 
     /**
-     * Agent mode in the WebUI with nothing enabled on the server: the tools that run in the browser and
-     * the MCP servers the browser reaches itself, no server tools and no MCP proxy (llama.cpp b12724).
-     * {@code GET /props} reports it as {@code ui_agent}.
+     * Agent mode in the WebUI with nothing enabled on the server (llama.cpp b12724). Since b13110 the
+     * option is accepted and has no effect: every chat offers the tools that run in the browser, and
+     * {@code GET /props} has no {@code ui_agent} any more.
      */
     UI_AGENT("--ui-agent"),
 
@@ -211,6 +220,9 @@ public enum ModelFlag {
 
     /** Keep every Mixture-of-Experts weight of the model in host memory. */
     CPU_MOE("--cpu-moe"),
+
+    /** Choose the MoE cache arguments not given from the free memory (llama.cpp b13435). */
+    MOE_CACHE_FIT("--moe-cache-fit"),
 
     /** Keep every Mixture-of-Experts weight of the draft model in host memory. */
     SPEC_DRAFT_CPU_MOE("--spec-draft-cpu-moe"),

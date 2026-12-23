@@ -12,7 +12,7 @@
 **Build:**  
 ![Java 8+](https://img.shields.io/badge/Java-8%2B-informational)  
 ![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Android-lightgrey)  
-[![llama.cpp b13085](https://img.shields.io/badge/llama.cpp-%23b13085-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b13085)  
+[![llama.cpp b13652](https://img.shields.io/badge/llama.cpp-%23b13652-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b13652)  
 [![JPMS](https://img.shields.io/badge/JPMS-modular%20JAR-25A162)](https://openjdk.org/projects/jigsaw/)  
 ![JUnit](https://img.shields.io/badge/tested%20with-JUnit6-25A162)  
 [![JSpecify](https://img.shields.io/badge/JSpecify-1.0.1%20%40NullMarked-25A162)](https://jspecify.dev)  
@@ -338,6 +338,14 @@ iGPU, the example being a Core Ultra 7 165U).
 > (`libOpenCL.so.1`, package `ocl-icd-libopencl1`), which its own runtime archive does not include.
 > So its jar on the classpath does nothing until `net.ladenthin.llama.backend` names it, and the
 > loader says so on stderr.
+>
+> **The OpenCL modules keep compiled programs on disk.** ggml-opencl caches every OpenCL program it
+> builds, the last flash-attention ones too since llama.cpp b13641 (upstream #35535), so the next start
+> skips the driver's compile: under `%LOCALAPPDATA%\llama.cpp\cl-cache` on Windows (else `%APPDATA%`,
+> then `%TEMP%`), and below the temporary directory on Android (`<tmp>/llama.cpp/cl-cache`, no cache
+> when there is none). `GGML_OPENCL_KERNEL_CACHE_DIR` names another directory, and `0`, `off`, `none`,
+> `disable` or `disabled` turn the cache off. It concerns `opencl-windows-x86-64`,
+> `opencl-windows-aarch64`, `opencl-android-aarch64` and the `llama-android-opencl` AAR.
 >
 > **Vulkan is the one that behaves exactly as designed** and is the recommended portable choice:
 > without an ICD it is skipped, with throughput identical to the CPU baseline (201.8/24.1 against
@@ -796,8 +804,8 @@ try (LlamaModel model = new LlamaModel(modelParams)) {
   `setVideoTimestampInterval(long)` is how often a `[1m05.00s]` timestamp is put between them. A minute
   at the default is 240 images -- size the context for it or lower the rate.
 - **An image the image reader refuses goes to `ffmpeg` too.** llama.cpp hands every media file that is
-  neither audio nor an image stb_image reads to the video decoder, so on a machine with `ffmpeg` a corrupt
-  or exotic image (a GIF stb refuses, say) is read after all, as a video of one frame, and `ffmpeg` parses
+  neither audio nor an image mtmd's image decoder (Wuffs since b13206, stb_image before) reads to the video decoder, so on a machine with `ffmpeg` a corrupt
+  or exotic image (a GIF the decoder refuses, say) is read after all, as a video of one frame, and `ffmpeg` parses
   whatever bytes a client sent. A server that should take images only can name an empty directory with
   `setVideoFfmpegDir(String)` (`--video-ffmpeg-dir`): a refused image then stays refused.
 - The part is sent as `{"type":"video_url","video_url":{"url":...}}`; llama.cpp reads its own
@@ -852,7 +860,10 @@ something. Since b12624 `none` is one of them when the template renders it, and 
 `reasoning_effort: none` then passes it to the template; otherwise `none` only turns thinking off.
 `InferenceParameters.withReasoningEffort(String)` sets the level of a request, and `OpenAiCompatServer`
 forwards an OpenAI request's `reasoning_effort` the same way; a level the template raises on is refused
-as an `InvalidRequestException` naming the levels it supports.
+as an `InvalidRequestException` naming the levels it supports. Since llama.cpp b13586 four chat formats
+name their levels themselves although their templates render any level: gpt-oss and llm-jp low, medium and
+high, Muse Glimmer 1.0 low to xhigh, Olala none to high; another level is refused the same way, and a
+`none` they do not name renders the template's default level.
 
 ### Tool Calling
 
@@ -937,7 +948,9 @@ pre-tokenizer name upstream does not know (`kolibri1`) and a tied output, both r
 gating-function value is not checked there; on its own it would abort the process when the context is
 created); [Eliasfpv28/Kolibri-1-Q3_K_S-GGUF](https://huggingface.co/Eliasfpv28/Kolibri-1-Q3_K_S-GGUF) uses
 upstream's gating value and pre-tokenizer and loads only if it carries every key upstream requires (not
-verified here). The embedded chat template handles reasoning and
+verified here). Since b13172 ([ggml-org/llama.cpp#34301](https://github.com/ggml-org/llama.cpp/pull/34301))
+upstream calls the model Bienenelfe-1: its converter writes the architecture `bienenelfe1`, and GGUFs of the old
+name `kolibri1` load as before. The embedded chat template handles reasoning and
 Hermes-style tool calls; for a split GGUF, point the model path at the first part.
 
 ```java
@@ -1248,6 +1261,21 @@ speculative-decoding tallies (`getDraftTokensTotal()`, `getDraftAcceptedTotal()`
 `getDraftVerifyStepsTotal()`, `getDraftAcceptedPerPosition()`, plus the derived
 `getDraftAcceptanceRate()`), which upstream otherwise exposes only as Prometheus text.
 
+The prompt cache in host memory (`ModelParameters.setCacheRamMib`) can also keep its prompts on disk
+(`setCacheDiskPath`, `setCacheDiskMaxSizeMib`, `setCacheDiskMinTokens`; llama.cpp's experimental
+`--cache-disk`): the prompts it drops, and the idle slots when the model is closed, are saved into a
+directory and loaded back by a later request, also of a later load of the same model. Its counters are
+`ServerMetrics.getPromptCacheDisk()`. With several slots, a unified KV cache and flash attention, a request
+copies the prompt prefix it shares with another slot's request instead of evaluating it again, and a full
+unified cache pauses the newest request and evaluates it again later instead of failing it
+(`setKvUnifiedPreempt`, on by default; counted by `getKvPreemptionsTotal()` and
+`getKvPreemptedTokensTotal()`). A draft context (a draft model, MTP, EAGLE-3, DFlash) shares the compute
+buffers of its target since llama.cpp b13338; `LLAMA_SHARE_COMPUTE_BUFFERS=0` in the environment gives every
+context buffers of its own again. A model whose attention layers pick their keys with an indexer (NemoChonk, Kimi K3.1, Qwen4 Exp,
+DeepSeek-V3.2 and the other DSA models) can keep the K/V of those layers in a file mapped to host memory
+(`setKvOffloadDir`, llama.cpp's `--kv-offload-dir`, Linux and macOS only); every other model refuses the option,
+and a file system that runs full ends the process.
+
 `OpenAiCompatServer` exposes the same JSON at `GET /metrics` (behind the API key when one is
 configured), with the slot array alone at `GET /slots`; `NativeServer` serves upstream's routes
 instead, where `GET /metrics` is Prometheus text and needs `--metrics`
@@ -1506,7 +1534,7 @@ In attach mode the arguments carry only the HTTP-side flags (`--host`, `--port`,
 endpoint toggles `--metrics` / `--props` / `--slots`, `--slot-save-path`, the slot count — are set on
 the model's `ModelParameters` (`enableMetricsEndpoint()`, `enablePropsEndpoint()`,
 `enableSlotsEndpoint()` / `disableSlotsEndpoint()`), not in the attach arguments. What `/props` tells
-the WebUI follows the attach arguments (`--no-ui`, `--ui-agent`, `--ui-config`, the model's where they
+the WebUI follows the attach arguments (`--no-ui`, `--ui-config`, the model's where they
 name none), and it reports no CORS proxy, which attach mode does not serve. The server reports
 healthy immediately (the model is already loaded; `/models/sse`, a report of the download and load,
 is not served there), and the **caller keeps ownership of the model** —

@@ -21,8 +21,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <fstream>
-#include <sstream>
 #include <regex>
 
 // Pull in all utils.hpp definitions.  No JNI headers needed.
@@ -30,6 +28,7 @@
 #include "base64.hpp"
 
 #include "k2_horizon_template.hpp"
+#include "upstream_templates.hpp"
 
 // ============================================================
 // server_grammar_trigger
@@ -54,55 +53,35 @@ TEST(ServerGrammarTrigger, ConstructFromTrigger) {
     EXPECT_EQ(sgt.value.value, "tool_call");
 }
 
-TEST(ServerGrammarTrigger, WordType_RoundTrip) {
-    common_grammar_trigger t;
-    t.type = COMMON_GRAMMAR_TRIGGER_TYPE_WORD;
-    t.value = "```json";
+TEST(ServerGrammarTrigger, WordAndPatternTypesRoundTripWithoutATokenField) {
+    struct trigger_case {
+        common_grammar_trigger_type type;
+        const char *value;
+    };
+    const trigger_case cases[] = {
+        {COMMON_GRAMMAR_TRIGGER_TYPE_WORD, "```json"},
+        {COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN, "^\\{"},
+        {COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN_FULL, ".*<tool_call>.*"},
+    };
+    for (const trigger_case &c : cases) {
+        SCOPED_TRACE(c.value);
+        common_grammar_trigger t;
+        t.type = c.type;
+        t.value = c.value;
 
-    json j = server_grammar_trigger(t).to_json();
+        json j = server_grammar_trigger(t).to_json();
 
-    EXPECT_TRUE(j.contains("type"));
-    EXPECT_TRUE(j.contains("value"));
-    EXPECT_FALSE(j.contains("token")); // "token" field is TOKEN-type only
+        EXPECT_TRUE(j.contains("type"));
+        EXPECT_TRUE(j.contains("value"));
+        EXPECT_FALSE(j.contains("token")); // "token" field is TOKEN-type only
 
-    EXPECT_EQ(j.at("type").get<int>(), static_cast<int>(COMMON_GRAMMAR_TRIGGER_TYPE_WORD));
-    EXPECT_EQ(j.at("value").get<std::string>(), "```json");
+        EXPECT_EQ(j.at("type").get<int>(), static_cast<int>(c.type));
+        EXPECT_EQ(j.at("value").get<std::string>(), c.value);
 
-    server_grammar_trigger restored(j);
-    EXPECT_EQ(restored.value.type, COMMON_GRAMMAR_TRIGGER_TYPE_WORD);
-    EXPECT_EQ(restored.value.value, "```json");
-}
-
-TEST(ServerGrammarTrigger, PatternType_RoundTrip) {
-    common_grammar_trigger t;
-    t.type = COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN;
-    t.value = "^\\{";
-
-    json j = server_grammar_trigger(t).to_json();
-
-    EXPECT_EQ(j.at("type").get<int>(), static_cast<int>(COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN));
-    EXPECT_EQ(j.at("value").get<std::string>(), "^\\{");
-    EXPECT_FALSE(j.contains("token"));
-
-    server_grammar_trigger restored(j);
-    EXPECT_EQ(restored.value.type, COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN);
-    EXPECT_EQ(restored.value.value, "^\\{");
-}
-
-TEST(ServerGrammarTrigger, PatternFullType_RoundTrip) {
-    common_grammar_trigger t;
-    t.type = COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN_FULL;
-    t.value = ".*<tool_call>.*";
-
-    json j = server_grammar_trigger(t).to_json();
-
-    EXPECT_EQ(j.at("type").get<int>(), static_cast<int>(COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN_FULL));
-    EXPECT_EQ(j.at("value").get<std::string>(), ".*<tool_call>.*");
-    EXPECT_FALSE(j.contains("token"));
-
-    server_grammar_trigger restored(j);
-    EXPECT_EQ(restored.value.type, COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN_FULL);
-    EXPECT_EQ(restored.value.value, ".*<tool_call>.*");
+        server_grammar_trigger restored(j);
+        EXPECT_EQ(restored.value.type, c.type);
+        EXPECT_EQ(restored.value.value, c.value);
+    }
 }
 
 TEST(ServerGrammarTrigger, TokenType_IncludesTokenField) {
@@ -698,90 +677,68 @@ TEST(JsonArrayChecks, EmptyArray_NotContainsNumbers) {
 TEST(JsonArrayChecks, NonArray_NotContainsNumbers) { EXPECT_FALSE(json_is_array_and_contains_numbers(json(42))); }
 
 // ============================================================
-// validate_utf8 — pure logic, no llama.cpp deps
+// validate_utf8, is_valid_utf8 and token_piece_value over one set of inputs
+//   validate_utf8 and is_valid_utf8 are pure logic, no llama.cpp deps;
+//   token_piece_value builds the "piece" field in handleTokenize:
+//   valid UTF-8 → JSON string; invalid UTF-8 → JSON byte array.
 // ============================================================
 
-TEST(ValidateUtf8, AsciiOnly_ReturnsFullLength) {
-    const std::string s = "hello";
-    EXPECT_EQ(validate_utf8(s), s.size());
+namespace {
+
+struct utf8_case {
+    const char *name;
+    const char *bytes;
+    bool valid;
+    long valid_prefix; // what validate_utf8 answers, -1 = not asserted
+    bool cut_off;      // validate_utf8 answers less than the whole input
+};
+
+const utf8_case UTF8_CASES[] = {
+    {"Ascii", "hello", true, 5, false},
+    {"Empty", "", true, 0, false},
+    {"TwoByte", "\xC3\xA9", true, 2, false},                                // "é"
+    {"TruncatedTwoByteAfterAscii", "ab\xC3", false, -1, true},              // only the lead byte of "é"
+    {"ThreeByte", "\xE2\x82\xAC", true, 3, false},                          // "€"
+    {"FourByte", "\xF0\x9F\x98\x80", true, 4, false},                       // 😀
+    {"TruncatedFourByte", "\xF0\x9F\x98", false, -1, true},                 // missing the last continuation byte
+    {"MixedAsciiAndMultiByte", "a\xC3\xA9", true, 3, false},                // "aé"
+    {"AsciiWithPunctuation", "Hello, World!", true, -1, false},             //
+    {"InvalidLeadBytes", "\xFF\xFF", false, -1, false},                     // 0xFF is never valid in UTF-8
+    {"TruncatedTwoByte", "\xC3", false, -1, false},                         // missing continuation byte
+    {"TruncatedThreeByte", "\xE2\x82", false, -1, false},                   // missing final byte
+    {"MixedAsciiAndMultiByteSentence", "Hello \xC3\xA9!", true, -1, false}, // "Hello é!"
+    {"InvalidLeadByte", "\xFF", false, -1, false},                          //
+};
+
+class Utf8Input : public ::testing::TestWithParam<utf8_case> {};
+
+} // namespace
+
+TEST_P(Utf8Input, IsValidValidatePrefixAndTokenPieceAgree) {
+    const utf8_case &c = GetParam();
+    const std::string s = c.bytes;
+    EXPECT_EQ(is_valid_utf8(s), c.valid);
+    if (c.valid_prefix >= 0) {
+        EXPECT_EQ(validate_utf8(s), static_cast<size_t>(c.valid_prefix));
+    }
+    if (c.cut_off) {
+        EXPECT_LT(validate_utf8(s), s.size());
+    }
+    const json j = token_piece_value(s);
+    if (c.valid) {
+        EXPECT_TRUE(j.is_string());
+        EXPECT_EQ(j.get<std::string>(), s);
+    } else {
+        EXPECT_TRUE(j.is_array());
+        ASSERT_EQ(j.size(), s.size());
+        for (size_t i = 0; i < s.size(); i++) {
+            EXPECT_EQ(j[i].get<int>(), static_cast<unsigned char>(s[i])) << "byte " << i;
+        }
+    }
 }
 
-TEST(ValidateUtf8, EmptyString_ReturnsZero) { EXPECT_EQ(validate_utf8(""), 0u); }
-
-TEST(ValidateUtf8, ValidTwoByteSequence_FullLength) {
-    // "é" = 0xC3 0xA9
-    const std::string s = "\xC3\xA9";
-    EXPECT_EQ(validate_utf8(s), 2u);
-}
-
-TEST(ValidateUtf8, TruncatedTwoByte_ReturnsShorter) {
-    // Only the lead byte of a 2-byte sequence — cut off
-    const std::string s = "ab\xC3";
-    EXPECT_LT(validate_utf8(s), s.size());
-}
-
-TEST(ValidateUtf8, ValidThreeByteSequence_FullLength) {
-    // "€" = 0xE2 0x82 0xAC
-    const std::string s = "\xE2\x82\xAC";
-    EXPECT_EQ(validate_utf8(s), 3u);
-}
-
-TEST(ValidateUtf8, ValidFourByteSequence_FullLength) {
-    // 😀 = 0xF0 0x9F 0x98 0x80
-    const std::string s = "\xF0\x9F\x98\x80";
-    EXPECT_EQ(validate_utf8(s), 4u);
-}
-
-TEST(ValidateUtf8, TruncatedFourByte_ReturnsShorter) {
-    // Lead byte 0xF0 + two continuation bytes — missing the last
-    const std::string s = "\xF0\x9F\x98";
-    EXPECT_LT(validate_utf8(s), s.size());
-}
-
-TEST(ValidateUtf8, MixedAsciiAndMultiByte_ReturnsFullLength) {
-    // "aé" = 0x61 0xC3 0xA9 — all valid
-    const std::string s = "a\xC3\xA9";
-    EXPECT_EQ(validate_utf8(s), 3u);
-}
-
-// ============================================================
-// is_valid_utf8 — pure logic, no llama.cpp deps
-// ============================================================
-
-TEST(IsValidUtf8, PlainAscii_Valid) { EXPECT_TRUE(is_valid_utf8("Hello, World!")); }
-
-TEST(IsValidUtf8, EmptyString_Valid) { EXPECT_TRUE(is_valid_utf8("")); }
-
-TEST(IsValidUtf8, TwoByteChar_Valid) {
-    EXPECT_TRUE(is_valid_utf8("\xC3\xA9")); // é
-}
-
-TEST(IsValidUtf8, ThreeByteChar_Valid) {
-    EXPECT_TRUE(is_valid_utf8("\xE2\x82\xAC")); // €
-}
-
-TEST(IsValidUtf8, FourByteChar_Valid) {
-    // 😀 = 0xF0 0x9F 0x98 0x80
-    EXPECT_TRUE(is_valid_utf8("\xF0\x9F\x98\x80"));
-}
-
-TEST(IsValidUtf8, InvalidLeadByte_Invalid) { EXPECT_FALSE(is_valid_utf8("\xFF\xFF")); }
-
-TEST(IsValidUtf8, TruncatedTwoByte_Invalid) {
-    EXPECT_FALSE(is_valid_utf8("\xC3")); // missing continuation byte
-}
-
-TEST(IsValidUtf8, TruncatedThreeByte_Invalid) {
-    EXPECT_FALSE(is_valid_utf8("\xE2\x82")); // missing final byte
-}
-
-TEST(IsValidUtf8, TruncatedFourByte_Invalid) {
-    EXPECT_FALSE(is_valid_utf8("\xF0\x9F\x98")); // missing last continuation
-}
-
-TEST(IsValidUtf8, MixedAsciiAndMultiByte_Valid) {
-    EXPECT_TRUE(is_valid_utf8("Hello \xC3\xA9!")); // "Hello é!"
-}
+INSTANTIATE_TEST_SUITE_P(Utf8, Utf8Input, ::testing::ValuesIn(UTF8_CASES),
+                         [](const ::testing::TestParamInfo<utf8_case> &info) { return std::string(info.param.name); });
 
 // ============================================================
 // json_get_nested_values
@@ -1028,9 +985,6 @@ TEST(SafeJsonToStr, InvalidUtf8InString_DoesNotThrow) {
 // ============================================================
 
 namespace {
-// Minimal helper: build body + options + out_files for early-throw tests
-std::vector<raw_buffer> g_out_files;
-
 // The new signature with a throwaway session and no vocab -- every test below throws before
 // either is touched.
 json parse_chat_params(json &body, const server_chat_params &opt, std::vector<raw_buffer> &files) {
@@ -1038,87 +992,70 @@ json parse_chat_params(json &body, const server_chat_params &opt, std::vector<ra
     return oaicompat_chat_params_parse(nullptr, body, opt, files, session);
 }
 
-json make_chat_body_with_messages(const json &messages_override = json::array({{{"role", "user"},
-                                                                                {"content", "hello"}}})) {
-    return json{{"messages", messages_override}};
-}
-
 server_chat_params make_no_jinja_opts() {
-    server_chat_params opt;
+    server_chat_params opt{}; // the bool members without a default are read by the parse
     opt.use_jinja = false;
     // tmpls: shared_ptr default-constructs to nullptr — no explicit set needed
     return opt;
+}
+
+// The parse of `body` under `opt` is refused before the chat session is built.
+void expect_refused(json body, const server_chat_params &opt = make_no_jinja_opts()) {
+    std::vector<raw_buffer> files;
+    EXPECT_THROW(parse_chat_params(body, opt, files), std::exception);
 }
 } // namespace
 
 TEST(OaicompatChatParams, MissingMessages_Throws) {
     json body = {{"model", "x"}};
-    server_chat_params opt = make_no_jinja_opts();
-    std::vector<raw_buffer> files;
-    EXPECT_THROW(parse_chat_params(body, opt, files), std::exception);
+    expect_refused(body);
 }
 
 TEST(OaicompatChatParams, MessagesNotArray_Throws) {
     json body = {{"messages", "not-an-array"}};
-    server_chat_params opt = make_no_jinja_opts();
-    std::vector<raw_buffer> files;
-    EXPECT_THROW(parse_chat_params(body, opt, files), std::exception);
+    expect_refused(body);
 }
 
 TEST(OaicompatChatParams, NonAssistantMissingContent_Throws) {
     // user message with no "content" field
     json body = {{"messages", json::array({{{"role", "user"}}})}};
-    server_chat_params opt = make_no_jinja_opts();
-    std::vector<raw_buffer> files;
-    EXPECT_THROW(parse_chat_params(body, opt, files), std::exception);
+    expect_refused(body);
 }
 
 TEST(OaicompatChatParams, AssistantMissingBothContentAndToolCalls_Throws) {
     // assistant message must have content OR tool_calls
     json body = {{"messages", json::array({{{"role", "assistant"}}})}};
-    server_chat_params opt = make_no_jinja_opts();
-    std::vector<raw_buffer> files;
-    EXPECT_THROW(parse_chat_params(body, opt, files), std::exception);
+    expect_refused(body);
 }
 
 TEST(OaicompatChatParams, ToolsWithoutJinja_Throws) {
     json body = {{"messages", json::array({{{"role", "user"}, {"content", "hi"}}})},
                  {"tools", json::array({{{"type", "function"}}})}};
-    server_chat_params opt = make_no_jinja_opts();
-    std::vector<raw_buffer> files;
-    EXPECT_THROW(parse_chat_params(body, opt, files), std::exception);
+    expect_refused(body);
 }
 
 TEST(OaicompatChatParams, NonAutoToolChoiceWithoutJinja_Throws) {
     json body = {{"messages", json::array({{{"role", "user"}, {"content", "hi"}}})}, {"tool_choice", "none"}};
-    server_chat_params opt = make_no_jinja_opts();
-    std::vector<raw_buffer> files;
-    EXPECT_THROW(parse_chat_params(body, opt, files), std::exception);
+    expect_refused(body);
 }
 
 TEST(OaicompatChatParams, GrammarAndJsonSchema_Throws) {
     json body = {{"messages", json::array({{{"role", "user"}, {"content", "hi"}}})},
                  {"grammar", "root ::= [a-z]+"},
                  {"json_schema", {{"type", "object"}}}};
-    server_chat_params opt = make_no_jinja_opts();
-    std::vector<raw_buffer> files;
-    EXPECT_THROW(parse_chat_params(body, opt, files), std::exception);
+    expect_refused(body);
 }
 
 TEST(OaicompatChatParams, InvalidResponseFormatType_Throws) {
     json body = {{"messages", json::array({{{"role", "user"}, {"content", "hi"}}})},
                  {"response_format", {{"type", "invalid_type"}}}};
-    server_chat_params opt = make_no_jinja_opts();
-    std::vector<raw_buffer> files;
-    EXPECT_THROW(parse_chat_params(body, opt, files), std::exception);
+    expect_refused(body);
 }
 
 TEST(OaicompatChatParams, ContentPartTypeUnsupported_Throws) {
     json body = {{"messages", json::array({{{"role", "user"},
                                             {"content", json::array({{{"type", "video_url"}, {"url", "x"}}})}}})}};
-    server_chat_params opt = make_no_jinja_opts();
-    std::vector<raw_buffer> files;
-    EXPECT_THROW(parse_chat_params(body, opt, files), std::exception);
+    expect_refused(body);
 }
 
 TEST(OaicompatChatParams, ImageUrlWithoutAllowImage_Throws) {
@@ -1129,16 +1066,13 @@ TEST(OaicompatChatParams, ImageUrlWithoutAllowImage_Throws) {
                                                  {"image_url", {{"url", "data:image/png;base64,abc"}}}}})}}})}};
     server_chat_params opt = make_no_jinja_opts();
     opt.allow_image = false;
-    std::vector<raw_buffer> files;
-    EXPECT_THROW(parse_chat_params(body, opt, files), std::exception);
+    expect_refused(body, opt);
 }
 
 TEST(OaicompatChatParams, ContentNotStringOrArray_Throws) {
     // content is an integer — not allowed
     json body = {{"messages", json::array({{{"role", "user"}, {"content", 42}}})}};
-    server_chat_params opt = make_no_jinja_opts();
-    std::vector<raw_buffer> files;
-    EXPECT_THROW(parse_chat_params(body, opt, files), std::exception);
+    expect_refused(body);
 }
 
 // ============================================================
@@ -1224,53 +1158,6 @@ TEST(ParseLoraRequest, DuplicateId_LastWins) {
     const auto result = parse_lora_request(body);
     ASSERT_EQ(result.size(), 1u);
     EXPECT_FLOAT_EQ(result.at(0), 0.9f);
-}
-
-// ============================================================
-// token_piece_value
-//   Used in handleTokenize to build the "piece" field.
-//   Valid UTF-8 → JSON string; invalid UTF-8 → JSON byte array.
-// ============================================================
-
-TEST(TokenPieceValue, ValidAscii_ReturnsString) {
-    const json j = token_piece_value("hello");
-    EXPECT_TRUE(j.is_string());
-    EXPECT_EQ(j.get<std::string>(), "hello");
-}
-
-TEST(TokenPieceValue, ValidMultiByte_ReturnsString) {
-    // "é" = 0xC3 0xA9 — valid two-byte UTF-8
-    const json j = token_piece_value("\xC3\xA9");
-    EXPECT_TRUE(j.is_string());
-    EXPECT_EQ(j.get<std::string>(), "\xC3\xA9");
-}
-
-TEST(TokenPieceValue, InvalidUtf8_ReturnsByteArray) {
-    // 0xFF is never valid in UTF-8
-    const json j = token_piece_value("\xFF");
-    EXPECT_TRUE(j.is_array());
-    ASSERT_EQ(j.size(), 1u);
-    EXPECT_EQ(j[0].get<int>(), 0xFF);
-}
-
-TEST(TokenPieceValue, TruncatedMultiByte_ReturnsByteArray) {
-    // Lead byte 0xC3 without continuation — invalid
-    const json j = token_piece_value("\xC3");
-    EXPECT_TRUE(j.is_array());
-    ASSERT_EQ(j.size(), 1u);
-    EXPECT_EQ(j[0].get<int>(), 0xC3);
-}
-
-TEST(TokenPieceValue, EmptyString_ReturnsEmptyString) {
-    const json j = token_piece_value("");
-    EXPECT_TRUE(j.is_string());
-    EXPECT_EQ(j.get<std::string>(), "");
-}
-
-TEST(TokenPieceValue, ValidThreeByteChar_ReturnsString) {
-    // "€" = 0xE2 0x82 0xAC
-    const json j = token_piece_value("\xE2\x82\xAC");
-    EXPECT_TRUE(j.is_string());
 }
 
 // ============================================================
@@ -1442,77 +1329,105 @@ TEST(ContentOnlyParseUtf8, IncompleteTrailingSequence_DroppedNotReplaced) {
 }
 
 // ============================================================
+// Chat-template inputs shared by the tool-call parser tests below
+// ============================================================
+
+namespace {
+
+// A tool of the name `name` with one argument `arg` of the JSON type `type`.
+common_chat_tool tool_with_one_argument(const std::string &name, const std::string &arg, const std::string &type) {
+    common_chat_tool tool;
+    tool.name = name;
+    tool.description = "a test tool";
+    tool.parameters =
+        R"({"type":"object","properties":{")" + arg + R"(":{"type":")" + type + R"("}},"required":[")" + arg + R"("]})";
+    return tool;
+}
+
+// The inputs of a request with one user message `text` and `tools` under `choice`, rendered with jinja and the
+// generation prompt; a caller sets what else its request carries.
+common_chat_templates_inputs one_user_message(const std::vector<common_chat_tool> &tools,
+                                              common_chat_tool_choice choice = COMMON_CHAT_TOOL_CHOICE_AUTO,
+                                              const std::string &text = "Hey") {
+    common_chat_msg user;
+    user.role = "user";
+    user.content = text;
+    common_chat_templates_inputs inputs;
+    inputs.messages = {user};
+    inputs.tools = tools;
+    inputs.tool_choice = choice;
+    inputs.add_generation_prompt = true;
+    inputs.use_jinja = true;
+    return inputs;
+}
+
+// The chat parameters `tmpl` (with `bos`) renders for `inputs`.
+common_chat_params apply_inputs(const std::string &tmpl, const std::string &bos,
+                                const common_chat_templates_inputs &inputs) {
+    common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, tmpl, bos);
+    return common_chat_templates_apply(tmpls.get(), inputs);
+}
+
+// The chat parameters of a request with one user message and `tools` under `choice`.
+common_chat_params params_with_tools(const std::string &tmpl, const std::string &bos,
+                                     const std::vector<common_chat_tool> &tools, common_chat_tool_choice choice) {
+    return apply_inputs(tmpl, bos, one_user_message(tools, choice));
+}
+
+// Parses `output` the way the server parses a finished answer under `params`.
+common_chat_msg parse_answer(const common_chat_params &params, const std::string &output) {
+    common_chat_parser_params parser_params(params);
+    parser_params.parser = params.parser;
+    return common_chat_parse(common_chat_input(output), /*is_partial=*/false, parser_params);
+}
+
+// The one tool call of `msg`, named `name` and, when `arguments` is given, with these arguments (compared as JSON);
+// nullptr after the (fatal) failure that `msg` holds another number of calls.
+const common_chat_tool_call *expect_one_call(const common_chat_msg &msg, const std::string &name,
+                                             const char *arguments = nullptr) {
+    bool one = false;
+    [&] {
+        ASSERT_EQ(msg.tool_calls.size(), 1u) << "content: " << msg.content;
+        one = true;
+    }();
+    if (!one) {
+        return nullptr;
+    }
+    const common_chat_tool_call &call = msg.tool_calls[0];
+    EXPECT_EQ(call.name, name);
+    if (arguments != nullptr) {
+        EXPECT_EQ(json::parse(call.arguments), json::parse(arguments)) << call.arguments;
+    }
+    return &call;
+}
+
+} // namespace
+
+// ============================================================
 // Pythonic tool arguments with control characters (upstream #31937, b12480..b12490)
 //
 //   LFM2-style models write a tool call as Python, `[python(code='a<LF>b')]`, and
 //   upstream converts the arguments to JSON (normalize_quotes_to_json). Until #31937
 //   a raw control character inside a quoted argument was copied verbatim, so the
 //   `arguments` string returned to the client was not JSON, and a request that sent
-//   that history back failed. The template is LFM2-8B-A1B's chat template, verbatim
-//   from upstream's models/templates (the one upstream's own test uses).
+//   that history back failed. The template is LFM2-8B-A1B's chat template, read from the
+//   fetched llama.cpp tree (models/templates/LFM2-8B-A1B.jinja, the one upstream's own test uses).
 // ============================================================
 
 namespace {
 
-constexpr const char *LFM2_TEMPLATE = R"TMPL({{- bos_token -}}
-{%- set system_prompt = "" -%}
-{%- set ns = namespace(system_prompt="") -%}
-{%- if messages[0]["role"] == "system" -%}
-	{%- set ns.system_prompt = messages[0]["content"] -%}
-	{%- set messages = messages[1:] -%}
-{%- endif -%}
-{%- if tools -%}
-	{%- set ns.system_prompt = ns.system_prompt + ("\n" if ns.system_prompt else "") + "List of tools: <|tool_list_start|>[" -%}
-	{%- for tool in tools -%}
-		{%- if tool is not string -%}
-			{%- set tool = tool | tojson -%}
-		{%- endif -%}
-		{%- set ns.system_prompt = ns.system_prompt + tool -%}
-		{%- if not loop.last -%}
-			{%- set ns.system_prompt = ns.system_prompt + ", " -%}
-		{%- endif -%}
-	{%- endfor -%}
-	{%- set ns.system_prompt = ns.system_prompt + "]<|tool_list_end|>" -%}
-{%- endif -%}
-{%- if ns.system_prompt -%}
-	{{- "<|im_start|>system\n" + ns.system_prompt + "<|im_end|>\n" -}}
-{%- endif -%}
-{%- for message in messages -%}
-	{{- "<|im_start|>" + message["role"] + "\n" -}}
-	{%- set content = message["content"] -%}
-	{%- if content is not string -%}
-		{%- set content = content | tojson -%}
-	{%- endif -%}
-	{%- if message["role"] == "tool" -%}
-		{%- set content = "<|tool_response_start|>" + content + "<|tool_response_end|>" -%}
-	{%- endif -%}
-	{{- content + "<|im_end|>\n" -}}
-{%- endfor -%}
-{%- if add_generation_prompt -%}
-	{{- "<|im_start|>assistant\n" -}}
-{%- endif -%}
-)TMPL";
-
 // Parses `output` the way the server parses a finished answer of an LFM2 model that was
 // given the tool `python(code: string)`.
 common_chat_msg parse_lfm2_answer(const std::string &output) {
-    common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, LFM2_TEMPLATE, "<|startoftext|>");
     common_chat_tool python;
     python.name = "python";
     python.description = "an ipython interpreter";
     python.parameters = R"({"type":"object","properties":{"code":{"type":"string"}},"required":["code"]})";
-    common_chat_msg user;
-    user.role = "user";
-    user.content = "run it";
-    common_chat_templates_inputs inputs;
-    inputs.messages = {user};
-    inputs.tools = {python};
-    inputs.add_generation_prompt = true;
-    inputs.use_jinja = true;
-    const common_chat_params params = common_chat_templates_apply(tmpls.get(), inputs);
-    common_chat_parser_params parser_params(params);
-    parser_params.parser = params.parser;
-    return common_chat_parse(common_chat_input(output), /*is_partial=*/false, parser_params);
+    const std::string tmpl = jllama_test::upstream_template("LFM2-8B-A1B.jinja");
+    EXPECT_FALSE(tmpl.empty()) << "the LFM2 template is not in the fetched llama.cpp tree";
+    return parse_answer(
+        apply_inputs(tmpl, "<|startoftext|>", one_user_message({python}, COMMON_CHAT_TOOL_CHOICE_AUTO, "run it")),
+        output);
 }
 
 } // namespace
@@ -1550,121 +1465,18 @@ TEST(PythonicToolArguments, RawControlCharactersInAQuotedArgumentAreEscapedIntoV
 
 namespace {
 
-// Llama 3.2's template, copied from upstream's models/templates/meta-llama-Llama-3.2-3B-Instruct.jinja
-// (the one upstream's own test uses). Its tool calls are a bare {"name": ..., "parameters": ...}
-// object: no start marker for a lazy grammar to wait for.
-const char *const LLAMA32_TEMPLATE = R"LLAMA32({{- bos_token }}
-{%- if custom_tools is defined %}
-    {%- set tools = custom_tools %}
-{%- endif %}
-{%- if not tools_in_user_message is defined %}
-    {%- set tools_in_user_message = true %}
-{%- endif %}
-{%- if not date_string is defined %}
-    {%- if strftime_now is defined %}
-        {%- set date_string = strftime_now("%d %b %Y") %}
-    {%- else %}
-        {%- set date_string = "26 Jul 2024" %}
-    {%- endif %}
-{%- endif %}
-{%- if not tools is defined %}
-    {%- set tools = none %}
-{%- endif %}
-
-{#- This block extracts the system message, so we can slot it into the right place. #}
-{%- if messages[0]['role'] == 'system' %}
-    {%- set system_message = messages[0]['content']|trim %}
-    {%- set messages = messages[1:] %}
-{%- else %}
-    {%- set system_message = "" %}
-{%- endif %}
-
-{#- System message #}
-{{- "<|start_header_id|>system<|end_header_id|>\n\n" }}
-{%- if tools is not none %}
-    {{- "Environment: ipython\n" }}
-{%- endif %}
-{{- "Cutting Knowledge Date: December 2023\n" }}
-{{- "Today Date: " + date_string + "\n\n" }}
-{%- if tools is not none and not tools_in_user_message %}
-    {{- "You have access to the following functions. To call a function, please respond with JSON for a function call." }}
-    {{- 'Respond in the format {"name": function name, "parameters": dictionary of argument name and its value}.' }}
-    {{- "Do not use variables.\n\n" }}
-    {%- for t in tools %}
-        {{- t | tojson(indent=4) }}
-        {{- "\n\n" }}
-    {%- endfor %}
-{%- endif %}
-{{- system_message }}
-{{- "<|eot_id|>" }}
-
-{#- Custom tools are passed in a user message with some extra guidance #}
-{%- if tools_in_user_message and not tools is none %}
-    {#- Extract the first user message so we can plug it in here #}
-    {%- if messages | length != 0 %}
-        {%- set first_user_message = messages[0]['content']|trim %}
-        {%- set messages = messages[1:] %}
-    {%- else %}
-        {{- raise_exception("Cannot put tools in the first user message when there's no first user message!") }}
-{%- endif %}
-    {{- '<|start_header_id|>user<|end_header_id|>\n\n' -}}
-    {{- "Given the following functions, please respond with a JSON for a function call " }}
-    {{- "with its proper arguments that best answers the given prompt.\n\n" }}
-    {{- 'Respond in the format {"name": function name, "parameters": dictionary of argument name and its value}.' }}
-    {{- "Do not use variables.\n\n" }}
-    {%- for t in tools %}
-        {{- t | tojson(indent=4) }}
-        {{- "\n\n" }}
-    {%- endfor %}
-    {{- first_user_message + "<|eot_id|>"}}
-{%- endif %}
-
-{%- for message in messages %}
-    {%- if not (message.role == 'ipython' or message.role == 'tool' or 'tool_calls' in message) %}
-        {{- '<|start_header_id|>' + message['role'] + '<|end_header_id|>\n\n'+ message['content'] | trim + '<|eot_id|>' }}
-    {%- elif 'tool_calls' in message %}
-        {%- if not message.tool_calls|length == 1 %}
-            {{- raise_exception("This model only supports single tool-calls at once!") }}
-        {%- endif %}
-        {%- set tool_call = message.tool_calls[0].function %}
-        {{- '<|start_header_id|>assistant<|end_header_id|>\n\n' -}}
-        {{- '{"name": "' + tool_call.name + '", ' }}
-        {{- '"parameters": ' }}
-        {{- tool_call.arguments | tojson }}
-        {{- "}" }}
-        {{- "<|eot_id|>" }}
-    {%- elif message.role == "tool" or message.role == "ipython" %}
-        {{- "<|start_header_id|>ipython<|end_header_id|>\n\n" }}
-        {%- if message.content is mapping or message.content is iterable %}
-            {{- message.content | tojson }}
-        {%- else %}
-            {{- message.content }}
-        {%- endif %}
-        {{- "<|eot_id|>" }}
-    {%- endif %}
-{%- endfor %}
-{%- if add_generation_prompt %}
-    {{- '<|start_header_id|>assistant<|end_header_id|>\n\n' }}
-{%- endif %}
-)LLAMA32";
-
-// The chat parameters of a Llama 3.2 request that offers the tool `special_function(arg1: integer)`.
+// The chat parameters of a Llama 3.2 request that offers the tool `special_function(arg1: integer)`. The template
+// is read from the fetched llama.cpp tree (models/templates/meta-llama-Llama-3.2-3B-Instruct.jinja, the one
+// upstream's own test uses). Its tool calls are a bare {"name": ..., "parameters": ...} object: no start marker
+// for a lazy grammar to wait for.
 common_chat_params llama32_params_with_a_tool(common_chat_tool_choice choice) {
-    common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, LLAMA32_TEMPLATE, "<|begin_of_text|>");
     common_chat_tool tool;
     tool.name = "special_function";
     tool.description = "I'm special";
     tool.parameters = R"({"type":"object","properties":{"arg1":{"type":"integer"}},"required":["arg1"]})";
-    common_chat_msg user;
-    user.role = "user";
-    user.content = "Hey";
-    common_chat_templates_inputs inputs;
-    inputs.messages = {user};
-    inputs.tools = {tool};
-    inputs.tool_choice = choice;
-    inputs.add_generation_prompt = true;
-    inputs.use_jinja = true;
-    return common_chat_templates_apply(tmpls.get(), inputs);
+    const std::string tmpl = jllama_test::upstream_template("meta-llama-Llama-3.2-3B-Instruct.jinja");
+    EXPECT_FALSE(tmpl.empty()) << "the Llama 3.2 template is not in the fetched llama.cpp tree";
+    return params_with_tools(tmpl, "<|begin_of_text|>", {tool}, choice);
 }
 
 } // namespace
@@ -1691,14 +1503,11 @@ TEST(LazyToolGrammar, BareJsonToolCallsGetALazyGrammarUnderToolChoiceAuto) {
 
 TEST(LazyToolGrammar, BareJsonToolCallsAreStillParsed) {
     // The parser half was there before: the call is read from the bare object.
-    const common_chat_params params = llama32_params_with_a_tool(COMMON_CHAT_TOOL_CHOICE_AUTO);
-    common_chat_parser_params parser_params(params);
-    parser_params.parser = params.parser;
-    const common_chat_msg msg = common_chat_parse(
-        common_chat_input(R"({"name": "special_function", "parameters": {"arg1": 1}})"), false, parser_params);
-    ASSERT_EQ(msg.tool_calls.size(), 1u);
-    EXPECT_EQ(msg.tool_calls[0].name, "special_function");
-    EXPECT_EQ(json::parse(msg.tool_calls[0].arguments).at("arg1").get<int>(), 1);
+    const common_chat_msg msg = parse_answer(llama32_params_with_a_tool(COMMON_CHAT_TOOL_CHOICE_AUTO),
+                                             R"({"name": "special_function", "parameters": {"arg1": 1}})");
+    const common_chat_tool_call *call = expect_one_call(msg, "special_function");
+    ASSERT_NE(call, nullptr);
+    EXPECT_EQ(json::parse(call->arguments).at("arg1").get<int>(), 1);
 }
 
 TEST(LazyToolGrammar, ToolChoiceNoneGetsNoGrammar) {
@@ -1712,141 +1521,16 @@ TEST(LazyToolGrammar, ToolChoiceNoneGetsNoGrammar) {
 //   LFM2.5-VL's template lists the tools as `"List of tools: " + (tools | tojson)`, while the
 //   detection of LFM2.5's parser looked for the text `List of tools: [`, so the template got
 //   the generic parser, which neither reads Python literals (`True`, `None`) as JSON nor knows
-//   the call markers. The template is LFM2.5-VL's, verbatim from upstream's
-//   models/templates/LFM2.5-VL.jinja (the one upstream's own test uses).
+//   the call markers. The template is LFM2.5-VL's, read from the fetched llama.cpp tree
+//   (models/templates/LFM2.5-VL.jinja, the one upstream's own test uses).
 // ============================================================
 
 namespace {
 
-constexpr const char *LFM25_VL_TEMPLATE = R"LFM25VL({{- bos_token -}}
-{%- set keep_past_thinking = keep_past_thinking | default(false) -%}
-
-{%- macro format_arg_value(arg_value) -%}
-    {%- if arg_value is string -%}
-        {{- '"' + arg_value + '"' -}}
-    {%- elif arg_value is mapping -%}
-        {{- arg_value | tojson -}}
-    {%- else -%}
-        {{- arg_value | string -}}
-    {%- endif -%}
-{%- endmacro -%}
-
-{%- macro parse_content(content) -%}
-    {%- if content is string -%}
-        {{- content -}}
-    {%- else -%}
-        {%- set _ns = namespace(result="") -%}
-        {%- for item in content -%}
-            {%- if item.type == "image" -%}
-                {%- set _ns.result = _ns.result + "<image>" -%}
-            {%- elif item.type == "text" -%}
-                {%- set _ns.result = _ns.result + item.text -%}
-            {%- else -%}
-                {%- set _ns.result = _ns.result + item | tojson -%}
-            {%- endif -%}
-        {%- endfor -%}
-        {{- _ns.result -}}
-    {%- endif -%}
-{%- endmacro -%}
-
-{%- macro render_tool_calls(tool_calls) -%}
-    {%- set tool_calls_ns = namespace(tool_calls=[]) -%}
-    {%- for tool_call in tool_calls -%}
-        {%- set func_name = tool_call.function.name -%}
-        {%- set func_args = tool_call.function.arguments -%}
-        {%- set args_ns = namespace(arg_strings=[]) -%}
-        {%- for arg_name, arg_value in func_args.items() -%}
-            {%- set args_ns.arg_strings = args_ns.arg_strings + [arg_name + "=" + format_arg_value(arg_value)] -%}
-        {%- endfor -%}
-        {%- set tool_calls_ns.tool_calls = tool_calls_ns.tool_calls + [func_name + "(" + (args_ns.arg_strings | join(", ")) + ")"] -%}
-    {%- endfor -%}
-    {{- "<|tool_call_start|>[" + (tool_calls_ns.tool_calls | join(", ")) + "]<|tool_call_end|>" -}}
-{%- endmacro -%}
-
-{%- set ns = namespace(system_prompt="", last_assistant_index=-1) -%}
-{%- if messages[0].role == "system" -%}
-    {%- if messages[0].content is defined -%}
-        {%- set ns.system_prompt = parse_content(messages[0].content) -%}
-    {%- endif -%}
-    {%- set messages = messages[1:] -%}
-{%- endif -%}
-{%- if tools -%}
-    {%- set ns.system_prompt = ns.system_prompt + ("\n\n" if ns.system_prompt else "") + "Today's date: " + strftime_now("%Y-%m-%d") + "\n\nList of tools: " + (tools | tojson) -%}
-{%- endif -%}
-{%- if ns.system_prompt -%}
-    {{- "<|im_start|>system\n" + ns.system_prompt + "<|im_end|>\n" -}}
-{%- endif -%}
-{%- for message in messages -%}
-    {%- if message.role == "assistant" -%}
-        {%- set ns.last_assistant_index = loop.index0 -%}
-    {%- endif -%}
-{%- endfor -%}
-{%- for message in messages -%}
-    {{- "<|im_start|>" + message.role + "\n" -}}
-    {%- if message.role == "assistant" -%}
-        {%- generation -%}
-        {%- if message.thinking is defined and (keep_past_thinking or loop.index0 == ns.last_assistant_index) -%}
-            {{- "<think>" + message.thinking + "</think>" -}}
-        {%- endif -%}
-        {%- if message.tool_calls is defined -%}
-            {{- render_tool_calls(message.tool_calls) -}}
-        {%- endif -%}
-        {%- if message.content is defined -%}
-            {%- set content = parse_content(message.content) -%}
-            {%- if not keep_past_thinking and loop.index0 != ns.last_assistant_index -%}
-                {%- if "</think>" in content -%}
-                    {%- set content = content.split("</think>")[-1] | trim -%}
-                {%- endif -%}
-            {%- endif -%}
-            {{- content + ("" if (continue_final_message and loop.last) else "<|im_end|>\n") -}}
-        {%- endif -%}
-        {%- endgeneration -%}
-    {%- else %}
-        {%- if message.content is defined -%}
-            {{- parse_content(message.content) + "<|im_end|>\n" -}}
-        {%- endif -%}
-    {%- endif %}
-{%- endfor -%}
-{%- if add_generation_prompt -%}
-    {{- "<|im_start|>assistant\n" -}}
-{%- endif -%}
-)LFM25VL";
-
-// A tool of the name `name` with one argument `arg` of the JSON type `type`.
-common_chat_tool tool_with_one_argument(const std::string &name, const std::string &arg, const std::string &type) {
-    common_chat_tool tool;
-    tool.name = name;
-    tool.description = "a test tool";
-    tool.parameters =
-        R"({"type":"object","properties":{")" + arg + R"(":{"type":")" + type + R"("}},"required":[")" + arg + R"("]})";
-    return tool;
-}
-
-// The chat parameters of a request with one user message and `tools` under `choice`.
-common_chat_params params_with_tools(const char *tmpl, const char *bos, const std::vector<common_chat_tool> &tools,
-                                     common_chat_tool_choice choice) {
-    common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, tmpl, bos);
-    common_chat_msg user;
-    user.role = "user";
-    user.content = "Hey";
-    common_chat_templates_inputs inputs;
-    inputs.messages = {user};
-    inputs.tools = tools;
-    inputs.tool_choice = choice;
-    inputs.add_generation_prompt = true;
-    inputs.use_jinja = true;
-    return common_chat_templates_apply(tmpls.get(), inputs);
-}
-
-// Parses `output` the way the server parses a finished answer under `params`.
-common_chat_msg parse_answer(const common_chat_params &params, const std::string &output) {
-    common_chat_parser_params parser_params(params);
-    parser_params.parser = params.parser;
-    return common_chat_parse(common_chat_input(output), /*is_partial=*/false, parser_params);
-}
-
 common_chat_params lfm25_vl_params() {
-    return params_with_tools(LFM25_VL_TEMPLATE, "<|startoftext|>",
+    const std::string tmpl = jllama_test::upstream_template("LFM2.5-VL.jinja");
+    EXPECT_FALSE(tmpl.empty()) << "the LFM2.5-VL template is not in the fetched llama.cpp tree";
+    return params_with_tools(tmpl, "<|startoftext|>",
                              {tool_with_one_argument("toggle", "enabled", "boolean"),
                               tool_with_one_argument("set_config", "config", "object")},
                              COMMON_CHAT_TOOL_CHOICE_AUTO);
@@ -1859,17 +1543,12 @@ TEST(Lfm25VlToolCalls, APythonicCallIsReadWithItsPythonLiteralsAsJson) {
     EXPECT_EQ(params.generation_prompt, "<|im_start|>assistant\n");
 
     const common_chat_msg toggle = parse_answer(params, "<|tool_call_start|>[toggle(enabled=True)]<|tool_call_end|>");
-    ASSERT_EQ(toggle.tool_calls.size(), 1u) << "content: " << toggle.content;
-    EXPECT_EQ(toggle.tool_calls[0].name, "toggle");
-    EXPECT_EQ(json::parse(toggle.tool_calls[0].arguments), json::parse(R"({"enabled": true})"));
+    ASSERT_NE(expect_one_call(toggle, "toggle", R"({"enabled": true})"), nullptr);
     EXPECT_EQ(toggle.content, "");
 
     const common_chat_msg config = parse_answer(
         params, R"(<|tool_call_start|>[set_config(config={"enabled": True, "note": None})]<|tool_call_end|>)");
-    ASSERT_EQ(config.tool_calls.size(), 1u) << "content: " << config.content;
-    EXPECT_EQ(config.tool_calls[0].name, "set_config");
-    EXPECT_EQ(json::parse(config.tool_calls[0].arguments),
-              json::parse(R"({"config": {"enabled": true, "note": null}})"));
+    ASSERT_NE(expect_one_call(config, "set_config", R"({"config": {"enabled": true, "note": null}})"), nullptr);
 }
 
 TEST(Lfm25VlToolCalls, AMarkdownLinkStaysContent) {
@@ -1888,158 +1567,20 @@ TEST(Lfm25VlToolCalls, AMarkdownLinkStaysContent) {
 //   the token to be the name of an offered tool and the JSON to start with exactly that name,
 //   so a call the research model writes without NAME, a NAME that differs from the JSON's, a
 //   tool that was not offered and JSON with spaces were not read as calls. Now the call takes
-//   the name in the JSON. The template is Inkling 2 Small's, verbatim from upstream's
-//   models/templates/thinkingmachines-Inkling-2-Small.jinja (the one upstream's own test uses);
+//   the name in the JSON. The template is Inkling 2 Small's, read from the fetched llama.cpp tree
+//   (models/templates/thinkingmachines-Inkling-2-Small.jinja, the one upstream's own test uses);
 //   the model writes the first header itself.
 // ============================================================
 
 namespace {
 
-constexpr const char *INKLING2_TEMPLATE =
-    R"INKLING2({%- set effort_map = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "xhigh": 0.99, "max": 0.99} -%}
-{%- set role_token = {"user": "<|message_user|>", "assistant": "<|message_model|>", "system": "<|message_system|>", "tool": "<|message_tool|>"} -%}
-
-{%- macro emit_thinking_effort() -%}
-    {%- set eff = reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 0.9 -%}
-    {%- if eff is string -%}
-        {%- set key = eff | trim -%}
-        {%- if key not in effort_map -%}
-            {{- raise_exception("Unknown reasoning_effort: " ~ eff) -}}
-        {%- endif -%}
-        {%- set num = effort_map[key] -%}
-    {%- else -%}
-        {%- set num = eff | float -%}
-    {%- endif -%}
-    {%- if num < 0.0 or num > 0.99 -%}
-        {{- raise_exception("reasoning_effort must be in [0.0, 0.99]") -}}
-    {%- endif -%}
-    {{- "<|message_system|><|content_text|>Thinking effort level: " -}}
-    {%- if num == 0.0 -%}0{%- else -%}{{ num }}{%- endif -%}
-    {{- "<|end_message|>" -}}
-{%- endmacro -%}
-
-{%- if tools -%}
-    {%- set tool_state = namespace(specs=[]) -%}
-    {%- for tool in tools -%}
-        {%- set fn = tool.function if tool.function is defined else tool -%}
-        {%- set spec = {
-            "description": (fn.description if fn.description is defined and fn.description else ""),
-            "name": fn.name,
-            "parameters": (fn.parameters if fn.parameters is defined and fn.parameters else {}),
-            "type": (tool.type if tool.type is defined and tool.type else "function"),
-        } -%}
-        {%- set tool_state.specs = tool_state.specs + [spec] -%}
-    {%- endfor -%}
-    {{- "<|message_system|>tool_declare<|content_xml|>" -}}
-    {{- tool_state.specs | tojson(sort_keys=true, separators=(",", ":")) -}}
-    {{- "<|end_message|>" -}}
-{%- endif -%}
-
-{%- set state = namespace(effort_emitted=false) -%}
-{%- for message in messages -%}
-    {%- if message.role not in role_token -%}
-        {{- raise_exception("Unknown message role: " ~ message.role) -}}
-    {%- endif -%}
-    {%- if not state.effort_emitted and message.role != "system" -%}
-        {{- emit_thinking_effort() -}}
-        {%- set state.effort_emitted = true -%}
-    {%- endif -%}
-
-    {%- set header = namespace(text=role_token[message.role]) -%}
-    {%- if message.role == "tool" -%}
-        {%- if message.name is defined and message.name -%}
-            {%- set header.text = header.text ~ message.name -%}
-        {%- elif message.tool_call_id is defined and message.tool_call_id -%}
-            {%- for prev in messages -%}
-                {%- if prev.role == "assistant" and prev.tool_calls -%}
-                    {%- for tc in prev.tool_calls -%}
-                        {%- if tc.id is defined and tc.id == message.tool_call_id and tc.function.name is defined -%}
-                            {%- set header.text = header.text ~ tc.function.name -%}
-                        {%- endif -%}
-                    {%- endfor -%}
-                {%- endif -%}
-            {%- endfor -%}
-        {%- endif -%}
-    {%- elif message.role == "assistant" and message.name is defined and message.name -%}
-        {%- set header.text = header.text ~ message.name -%}
-    {%- endif -%}
-    {%- set rtok = header.text -%}
-
-    {%- if message.role == "assistant" and message.reasoning_content is defined and message.reasoning_content -%}
-        {{- rtok ~ "<|content_thinking|>" ~ message.reasoning_content ~ "<|end_message|>" -}}
-    {%- endif -%}
-
-    {%- if message.content is string and (message.content or not (message.role == "assistant" and (message.tool_calls or message.reasoning_content))) -%}
-        {{- rtok ~ "<|content_text|>" ~ message.content ~ "<|end_message|>" -}}
-    {%- elif message.content -%}
-        {%- for part in message.content -%}
-            {%- if part is string -%}
-                {{- rtok ~ "<|content_text|>" ~ part ~ "<|end_message|>" -}}
-            {%- elif part.type is not defined or part.type in ("text", "input_text") -%}
-                {%- set text_part = (part.text if part.text is defined and part.text is string else "") -%}
-                {{- rtok ~ "<|content_text|>" ~ text_part ~ "<|end_message|>" -}}
-            {%- elif part.type in ("image", "input_image", "image_url") -%}
-                {%- if message.role not in ("user", "tool") -%}
-                    {{- raise_exception("Image content is only supported for user and tool messages") -}}
-                {%- endif -%}
-                {{- rtok ~ "<|content_image|><|unused_200054|><|end_message|>" -}}
-            {%- elif part.type in ("audio", "input_audio", "audio_url") -%}
-                {{- raise_exception("Inkling 2 does not accept audio input") -}}
-            {%- else -%}
-                {{- raise_exception("Unsupported content part type: " ~ part.type) -}}
-            {%- endif -%}
-        {%- endfor -%}
-    {%- endif -%}
-
-    {%- if message.role == "assistant" and message.tool_calls -%}
-        {%- for tc in message.tool_calls -%}
-            {%- set fn = tc.function -%}
-            {%- if fn.name is not defined or fn.name is not string -%}
-                {{- raise_exception("tool call function name must be a string") -}}
-            {%- endif -%}
-            {%- if message.name is defined and message.name and message.name != fn.name -%}
-                {{- raise_exception("assistant name " ~ message.name ~ " does not match its tool call " ~ fn.name) -}}
-            {%- endif -%}
-            {%- set args = fn.arguments if fn.arguments is defined and fn.arguments else {} -%}
-            {%- if args is string -%}
-                {{- raise_exception("tool call arguments must be a parsed object, not a JSON string; canonicalize upstream") -}}
-            {%- endif -%}
-            {%- if args is not mapping -%}
-                {{- raise_exception("tool call arguments must be an object") -}}
-            {%- endif -%}
-            {{- "<|message_model|>" ~ fn.name ~ "<|content_invoke_tool_json|>" -}}
-            {{- '{"name":' ~ (fn.name | tojson(sort_keys=true, separators=(",", ":"))) ~ ',"args":' -}}
-            {{- "{" -}}
-            {%- for key, value in args | dictsort(case_sensitive=true) -%}
-                {{- (key | tojson) ~ ":" ~ (value | tojson(separators=(",", ":"))) -}}
-                {%- if not loop.last -%},{%- endif -%}
-            {%- endfor -%}
-            {{- "}}<|end_message|>" -}}
-        {%- endfor -%}
-    {%- endif -%}
-
-    {%- if message.role == "assistant" -%}
-        {{- "<|content_model_end_sampling|>" -}}
-    {%- endif -%}
-{%- endfor -%}
-
-{%- if not state.effort_emitted -%}
-    {{- emit_thinking_effort() -}}
-{%- endif -%}
-)INKLING2";
-
 const std::string INKLING_HEADER = "<|message_model|>";
 const std::string INKLING_END = "<|end_message|>";
 
 common_chat_params inkling_params(common_chat_tool_choice choice) {
-    return params_with_tools(INKLING2_TEMPLATE, "", {tool_with_one_argument("special_function", "arg1", "integer")},
-                             choice);
-}
-
-void expect_one_call(const common_chat_msg &msg, const std::string &name, const std::string &arguments) {
-    ASSERT_EQ(msg.tool_calls.size(), 1u) << "content: " << msg.content;
-    EXPECT_EQ(msg.tool_calls[0].name, name);
-    EXPECT_EQ(json::parse(msg.tool_calls[0].arguments), json::parse(arguments));
+    const std::string tmpl = jllama_test::upstream_template("thinkingmachines-Inkling-2-Small.jinja");
+    EXPECT_FALSE(tmpl.empty()) << "the Inkling 2 template is not in the fetched llama.cpp tree";
+    return params_with_tools(tmpl, "", {tool_with_one_argument("special_function", "arg1", "integer")}, choice);
 }
 
 } // namespace
@@ -2104,31 +1645,15 @@ TEST(InklingToolCalls, ACallOfAToolThatWasNotOfferedIsReadWithSpacesInItsJson) {
 
 namespace {
 
-std::string olala_template() {
-    std::ifstream in(std::string(JLLAMA_LLAMA_CPP_SOURCE_DIR) + "/models/templates/OVHaiLLM-Olala-v1.0-mini.jinja",
-                     std::ios::binary);
-    std::stringstream text;
-    text << in.rdbuf();
-    return text.str();
-}
-
 common_chat_params olala_params(bool parallel) {
-    const std::string tmpl = olala_template();
+    const std::string tmpl = jllama_test::upstream_template("OVHaiLLM-Olala-v1.0-mini.jinja");
     EXPECT_FALSE(tmpl.empty()) << "the Olala template is not in the fetched llama.cpp tree";
-    common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, tmpl, "");
-    common_chat_msg user;
-    user.role = "user";
-    user.content = "Hey";
-    common_chat_templates_inputs inputs;
-    inputs.messages = {user};
-    inputs.tools = {tool_with_one_argument("special_function", "arg1", "integer"),
-                    tool_with_one_argument("other_function", "arg1", "integer")};
-    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    common_chat_templates_inputs inputs =
+        one_user_message({tool_with_one_argument("special_function", "arg1", "integer"),
+                          tool_with_one_argument("other_function", "arg1", "integer")});
     inputs.parallel_tool_calls = parallel;
     inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
-    inputs.add_generation_prompt = true;
-    inputs.use_jinja = true;
-    return common_chat_templates_apply(tmpls.get(), inputs);
+    return apply_inputs(tmpl, "", inputs);
 }
 
 } // namespace
@@ -2141,10 +1666,9 @@ TEST(OlalaToolCalls, ACallInTheToolsChannelIsReadWithItsId) {
                              "<|channel_start|>tools<|content|><toolcalls><call id=\"call_0\"><name>special_function"
                              "</name><arguments>{\"arg1\": 1}</arguments></call></toolcalls><|channel_end|>");
     EXPECT_EQ(msg.reasoning_content, "I'm thinking");
-    ASSERT_EQ(msg.tool_calls.size(), 1u) << "content: " << msg.content;
-    EXPECT_EQ(msg.tool_calls[0].name, "special_function");
-    EXPECT_EQ(msg.tool_calls[0].id, "call_0");
-    EXPECT_EQ(json::parse(msg.tool_calls[0].arguments), json::parse(R"({"arg1": 1})"));
+    const common_chat_tool_call *call = expect_one_call(msg, "special_function", R"({"arg1": 1})");
+    ASSERT_NE(call, nullptr);
+    EXPECT_EQ(call->id, "call_0");
 }
 
 TEST(OlalaToolCalls, ParallelCallsOverSeveralLinesAndToolMarkupInTheAnswerIsText) {
@@ -2178,29 +1702,17 @@ TEST(OlalaToolCalls, ParallelCallsOverSeveralLinesAndToolMarkupInTheAnswerIsText
 // ============================================================
 
 TEST(Qwen3CoderToolCalls, AnEmptyStringArgumentDoesNotSwallowTheNextOne) {
-    std::ifstream in(std::string(JLLAMA_LLAMA_CPP_SOURCE_DIR) + "/models/templates/Qwen3-Coder.jinja",
-                     std::ios::binary);
-    std::stringstream text;
-    text << in.rdbuf();
-    ASSERT_FALSE(text.str().empty()) << "the Qwen3-Coder template is not in the fetched llama.cpp tree";
-    common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, text.str(), "");
+    const std::string tmpl = jllama_test::upstream_template("Qwen3-Coder.jinja");
+    ASSERT_FALSE(tmpl.empty()) << "the Qwen3-Coder template is not in the fetched llama.cpp tree";
     common_chat_tool edit;
     edit.name = "edit";
     edit.description = "Edit file";
     edit.parameters = R"({"type":"object","properties":{"filename":{"type":"string"},"oldString":{"type":"string"},)"
                       R"("newString":{"type":"string"}},"required":["filename","oldString","newString"]})";
-    common_chat_msg user;
-    user.role = "user";
-    user.content = "Hey";
-    common_chat_templates_inputs inputs;
-    inputs.messages = {user};
-    inputs.tools = {edit};
-    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    common_chat_templates_inputs inputs = one_user_message({edit});
     inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
     inputs.enable_thinking = false;
-    inputs.add_generation_prompt = true;
-    inputs.use_jinja = true;
-    const common_chat_params params = common_chat_templates_apply(tmpls.get(), inputs);
+    const common_chat_params params = apply_inputs(tmpl, "", inputs);
     for (const std::string empty : {"\n", "\n\n"}) {
         const common_chat_msg msg = parse_answer(params, "<tool_call>\n<function=edit>\n"
                                                          "<parameter=filename>\nfoo.cpp\n</parameter>\n"
@@ -2209,12 +1721,34 @@ TEST(Qwen3CoderToolCalls, AnEmptyStringArgumentDoesNotSwallowTheNextOne) {
                                                              "</parameter>\n"
                                                              "<parameter=oldString>\nfoo\n</parameter>\n"
                                                              "</function>\n</tool_call>");
-        ASSERT_EQ(msg.tool_calls.size(), 1u) << "content: " << msg.content;
-        EXPECT_EQ(msg.tool_calls[0].name, "edit");
-        EXPECT_EQ(json::parse(msg.tool_calls[0].arguments),
-                  json::parse(R"({"filename": "foo.cpp", "newString": "", "oldString": "foo"})"))
-            << msg.tool_calls[0].arguments;
+        ASSERT_NE(expect_one_call(msg, "edit", R"({"filename": "foo.cpp", "newString": "", "oldString": "foo"})"),
+                  nullptr);
     }
+}
+
+// ============================================================
+// Kimi K2: a JSON schema holds the answer (b13626, #35194)
+//
+//   Kimi K2's parser writes a grammar of its own, and until b13625 only for tool calls: a request with a
+//   response_format or json_schema got no grammar at all, so the answer was not held to the schema. The
+//   template is upstream's own, read from the fetched llama.cpp tree
+//   (models/templates/Kimi-K2-Thinking.jinja).
+// ============================================================
+
+TEST(KimiK2ResponseFormat, ASchemaWritesAGrammarAndTheThoughtBeforeTheAnswerIsReasoning) {
+    const std::string tmpl = jllama_test::upstream_template("Kimi-K2-Thinking.jinja");
+    ASSERT_FALSE(tmpl.empty()) << "the Kimi K2 template is not in the fetched llama.cpp tree";
+    common_chat_templates_inputs inputs = one_user_message({});
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+    inputs.json_schema = R"({"type":"object","properties":{"jllama_n":{"type":"integer"}},"required":["jllama_n"]})";
+    const common_chat_params params = apply_inputs(tmpl, "", inputs);
+    EXPECT_NE(params.grammar.find("jllama_n"), std::string::npos) << "no grammar for the schema: " << params.grammar;
+    EXPECT_FALSE(params.grammar_lazy) << "the schema holds the answer from its start";
+    const std::string answer = R"({"jllama_n": 42})";
+    const common_chat_msg thought = parse_answer(params, "<think>Count.</think>\n" + answer);
+    EXPECT_EQ(thought.reasoning_content, "Count.");
+    EXPECT_EQ(thought.content, answer);
+    EXPECT_EQ(parse_answer(params, answer).content, answer);
 }
 
 // ============================================================
@@ -2231,30 +1765,14 @@ TEST(Qwen3CoderToolCalls, AnEmptyStringArgumentDoesNotSwallowTheNextOne) {
 
 namespace {
 
-std::string qwen4_template() {
-    std::ifstream in(std::string(JLLAMA_LLAMA_CPP_SOURCE_DIR) + "/models/templates/Qwen4-35B-A3B.jinja",
-                     std::ios::binary);
-    std::stringstream text;
-    text << in.rdbuf();
-    return text.str();
-}
-
 common_chat_params qwen4_params(bool enable_thinking) {
-    const std::string tmpl = qwen4_template();
+    const std::string tmpl = jllama_test::upstream_template("Qwen4-35B-A3B.jinja");
     EXPECT_FALSE(tmpl.empty()) << "the Qwen4 template is not in the fetched llama.cpp tree";
-    common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, tmpl, "");
-    common_chat_msg user;
-    user.role = "user";
-    user.content = "Hey";
-    common_chat_templates_inputs inputs;
-    inputs.messages = {user};
-    inputs.tools = {tool_with_one_argument("special_function", "arg1", "integer")};
-    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    common_chat_templates_inputs inputs =
+        one_user_message({tool_with_one_argument("special_function", "arg1", "integer")});
     inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
     inputs.enable_thinking = enable_thinking;
-    inputs.add_generation_prompt = true;
-    inputs.use_jinja = true;
-    return common_chat_templates_apply(tmpls.get(), inputs);
+    return apply_inputs(tmpl, "", inputs);
 }
 
 bool ends_with(const std::string &text, const std::string &suffix) {
@@ -2275,9 +1793,93 @@ TEST(Qwen4ToolCalls, TheThoughtOpensAndClosesWithoutANewline) {
                                                      "</function>\n</tool_call>");
     EXPECT_EQ(msg.reasoning_content, "I'm\nthinking");
     EXPECT_EQ(msg.content, "Let me check.");
-    ASSERT_EQ(msg.tool_calls.size(), 1u) << "content: " << msg.content;
-    EXPECT_EQ(msg.tool_calls[0].name, "special_function");
-    EXPECT_EQ(json::parse(msg.tool_calls[0].arguments), json::parse(R"({"arg1": 1})"));
+    ASSERT_NE(expect_one_call(msg, "special_function", R"({"arg1": 1})"), nullptr);
+}
+
+// ============================================================
+// Muse Glimmer and Muse Spark: one token-aware parser (b13580, #35283)
+//
+//   An assistant turn is a list of messages "<|start|>assistant to=RECIPIENT<|message|>...<|eom|>", the
+//   recipient self (reasoning), commentary (a preamble for the user), user (the answer) or a tool. Until
+//   b13579 Glimmer and Spark had a parser each: neither declared the thinking tags (so no reasoning budget
+//   applied), Glimmer refused a commentary message, a required call followed any number of reasoning
+//   messages, and Spark's grammar was lazy and took any recipient as the call's header. One parser
+//   (common/parsers/muse.cpp) reads all three of upstream's templates now, Glimmer 1.5 (new) included. The
+//   templates are upstream's, read from the fetched llama.cpp tree.
+// ============================================================
+
+namespace {
+
+const std::string MUSE_CALL = "<atem:function_calls>\n"
+                              "<atem:invoke name=\"special_function\">\n"
+                              "<atem:parameter name=\"arg1\">1</atem:parameter>\n"
+                              "</atem:invoke>\n"
+                              "</atem:function_calls>";
+
+common_chat_params muse_params(const std::string &file, common_chat_tool_choice choice, bool with_tool) {
+    const std::string tmpl = jllama_test::upstream_template(file);
+    EXPECT_FALSE(tmpl.empty()) << file << " is not in the fetched llama.cpp tree";
+    std::vector<common_chat_tool> tools;
+    if (with_tool) {
+        tools.push_back(tool_with_one_argument("special_function", "arg1", "integer"));
+    }
+    common_chat_templates_inputs inputs = one_user_message(tools, choice);
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+    return apply_inputs(tmpl, "", inputs);
+}
+
+} // namespace
+
+TEST(MuseToolCalls, GlimmerAndSparkShareOneParserWithTheThinkingTags) {
+    for (const std::string file : {"muse-glimmer.jinja", "muse-glimmer-1.5.jinja", "muse-spark.jinja"}) {
+        SCOPED_TRACE(file);
+        const common_chat_params params = muse_params(file, COMMON_CHAT_TOOL_CHOICE_AUTO, false);
+        EXPECT_EQ(params.generation_prompt, "<|start|>assistant");
+        EXPECT_EQ(params.thinking_start_tag, "<|start|>assistant to=self<|message|>");
+        EXPECT_EQ(params.thinking_end_tags, (std::vector<std::string>{"<|eom|>"}));
+        const common_chat_msg msg =
+            parse_answer(params, " to=self<|message|>I'm\nthinking<|eom|><|start|>assistant to=user<|message|>Done!");
+        EXPECT_EQ(msg.reasoning_content, "I'm\nthinking");
+        EXPECT_EQ(msg.content, "Done!");
+    }
+}
+
+TEST(MuseToolCalls, AGlimmerAnswerMayCarryACommentaryPreamble) {
+    const common_chat_msg text =
+        parse_answer(muse_params("muse-glimmer.jinja", COMMON_CHAT_TOOL_CHOICE_AUTO, false),
+                     " to=self<|message|>I'm\nthinking<|eom|><|start|>assistant to=commentary<|message|>Let me look "
+                     "that up.<|eom|><|start|>assistant to=user<|message|>Done!");
+    EXPECT_EQ(text.reasoning_content, "I'm\nthinking");
+    EXPECT_EQ(text.content, "Let me look that up.Done!");
+
+    const common_chat_msg call =
+        parse_answer(muse_params("muse-glimmer.jinja", COMMON_CHAT_TOOL_CHOICE_AUTO, true),
+                     " to=commentary<|message|>Let me look that up.<|eom|><|start|>assistant to=special_function"
+                     "<|message|>" +
+                         MUSE_CALL);
+    EXPECT_EQ(call.content, "Let me look that up.");
+    ASSERT_NE(expect_one_call(call, "special_function", R"({"arg1": 1})"), nullptr);
+}
+
+TEST(MuseToolCalls, ARequiredCallFollowsOneReasoningMessageAtMostAndSparkNamesItsTool) {
+    const common_chat_params required = muse_params("muse-glimmer.jinja", COMMON_CHAT_TOOL_CHOICE_REQUIRED, true);
+    const std::string analysis = " to=self<|message|>I'm\nthinking<|eom|>";
+    const std::string header = "<|start|>assistant to=special_function<|message|>";
+    const common_chat_msg one = parse_answer(required, analysis + header + MUSE_CALL);
+    EXPECT_EQ(one.reasoning_content, "I'm\nthinking");
+    ASSERT_NE(expect_one_call(one, "special_function"), nullptr);
+    EXPECT_THROW(parse_answer(required, analysis + "<|start|>assistant" + analysis + header + MUSE_CALL),
+                 std::runtime_error);
+
+    // Every message starts with its recipient, so Spark's grammar is not lazy: it holds from the first token, and
+    // a header that names another recipient is no call to the tool the markup names.
+    const common_chat_params spark = muse_params("muse-spark.jinja", COMMON_CHAT_TOOL_CHOICE_AUTO, true);
+    EXPECT_FALSE(spark.grammar.empty());
+    EXPECT_FALSE(spark.grammar_lazy);
+    EXPECT_TRUE(spark.grammar_triggers.empty());
+    const common_chat_msg named = parse_answer(spark, " to=special_function<|message|>" + MUSE_CALL);
+    ASSERT_NE(expect_one_call(named, "special_function"), nullptr);
+    EXPECT_THROW(parse_answer(spark, " to=other<|message|>" + MUSE_CALL), std::runtime_error);
 }
 
 // ============================================================
@@ -2301,23 +1903,15 @@ namespace {
 using jllama_test::K2_HORIZON_TEMPLATE;
 
 common_chat_templates_inputs k2_horizon_inputs(const std::string &effort) {
-    common_chat_msg user;
-    user.role = "user";
-    user.content = "Hey";
-    common_chat_templates_inputs inputs;
-    inputs.messages = {user};
-    inputs.tools = {tool_with_one_argument("special_function", "arg1", "integer")};
-    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    common_chat_templates_inputs inputs =
+        one_user_message({tool_with_one_argument("special_function", "arg1", "integer")});
     inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
     inputs.chat_template_kwargs["reasoning_effort"] = "\"" + effort + "\"";
-    inputs.add_generation_prompt = true;
-    inputs.use_jinja = true;
     return inputs;
 }
 
 common_chat_params k2_horizon_params(const std::string &effort) {
-    common_chat_templates_ptr tmpls = common_chat_templates_init(nullptr, K2_HORIZON_TEMPLATE, "");
-    return common_chat_templates_apply(tmpls.get(), k2_horizon_inputs(effort));
+    return apply_inputs(K2_HORIZON_TEMPLATE, "", k2_horizon_inputs(effort));
 }
 
 // The K2 Horizon parser was chosen, not the automatic one: the think tag of `effort` and its end tags in
@@ -2470,18 +2064,16 @@ TEST(NamedToolChoiceEveryTemplate, TheGrammarNamesOnlyTheNamedToolAndThePromptKe
     std::vector<std::string> unapplied;
     for (const auto &file : files) {
         SCOPED_TRACE(file.filename().string());
-        std::ifstream in(file, std::ios::binary);
-        std::stringstream text;
-        text << in.rdbuf();
+        const std::string text = jllama_test::upstream_template(file.filename().string());
         common_chat_params required;
         common_chat_params only_get;
         common_chat_params automatic;
         try {
-            required = params_with_tools(text.str().c_str(), "", tools, COMMON_CHAT_TOOL_CHOICE_REQUIRED);
+            required = params_with_tools(text.c_str(), "", tools, COMMON_CHAT_TOOL_CHOICE_REQUIRED);
             only_get =
-                params_with_tools(text.str().c_str(), "", tools,
+                params_with_tools(text.c_str(), "", tools,
                                   common_chat_tool_choice_parse_oaicompat(common_json::parse(named.dump()), tools));
-            automatic = params_with_tools(text.str().c_str(), "", tools, COMMON_CHAT_TOOL_CHOICE_AUTO);
+            automatic = params_with_tools(text.c_str(), "", tools, COMMON_CHAT_TOOL_CHOICE_AUTO);
         } catch (const std::exception &e) {
             unapplied.push_back(file.filename().string() + ": " + e.what());
             continue;

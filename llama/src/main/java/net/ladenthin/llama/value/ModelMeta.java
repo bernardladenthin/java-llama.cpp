@@ -220,12 +220,14 @@ public final class ModelMeta {
      * {@code none}, {@code minimal}, {@code low}, {@code medium}, {@code high}, {@code xhigh} and
      * {@code max} (llama.cpp b11944, #31271; {@code none} since b12624, #32763). A level the template
      * ignores is left out, and of levels that render the same only the highest is kept, so each entry is
-     * a distinct setting worth offering.
+     * a distinct setting worth offering. Since llama.cpp b13586 (#35332) some chat formats name their
+     * levels themselves instead: gpt-oss and llm-jp low, medium and high, Muse Glimmer 1.0 low to xhigh,
+     * Olala none to high -- although their templates render any level as given.
      *
      * <p>A {@code reasoning_effort} of {@code none} also turns thinking off, and so does {@code off}
      * (b12969, Qwen4's word for it): it reaches the template only when this list names it, and is dropped
-     * otherwise. Another level the template raises on is refused
-     * as an invalid request naming these levels (b12431).</p>
+     * otherwise. Another level the template raises on, or one such a chat format does not name, is refused
+     * as an invalid request naming these levels (b12431, b13586).</p>
      *
      * <p>Empty when the template has no reasoning effort ({@link #supportsReasoningEffort()} is
      * {@code false}), and for metadata from a vocab-only load or from a build before llama.cpp

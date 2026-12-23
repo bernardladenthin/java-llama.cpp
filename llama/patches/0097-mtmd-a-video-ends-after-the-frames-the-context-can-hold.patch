@@ -26,9 +26,10 @@ in tools/server/server-context.cpp -- once a video is not decoded beyond what th
 the patch.
 
 diff --git a/tools/mtmd/mtmd-helper.cpp b/tools/mtmd/mtmd-helper.cpp
+index 52f5fe6fa..32088f454 100644
 --- a/tools/mtmd/mtmd-helper.cpp
 +++ b/tools/mtmd/mtmd-helper.cpp
-@@ -691,6 +691,14 @@
+@@ -777,6 +777,14 @@ mtmd_bitmap * mtmd_helper_video_seq::soundtrack_slice(int32_t idx) const {
  mtmd_bitmap * mtmd_helper_video_seq::read_next_frame() {
      if (!src_alive) return nullptr;
  
@@ -43,7 +44,7 @@ diff --git a/tools/mtmd/mtmd-helper.cpp b/tools/mtmd/mtmd-helper.cpp
      if (!frame_indices.empty()) {
          if (next_index >= frame_indices.size()) {
              return nullptr;
-@@ -711,6 +719,7 @@
+@@ -797,6 +805,7 @@ mtmd_bitmap * mtmd_helper_video_seq::read_next_frame() {
      }
  
      LOG_DBG("%s: frame %d read OK\n", __func__, current_frame);
@@ -51,18 +52,19 @@ diff --git a/tools/mtmd/mtmd-helper.cpp b/tools/mtmd/mtmd-helper.cpp
      mtmd_bitmap * frame = mtmd_bitmap_init(info.width, info.height, frame_buf.data());
      mtmd_bitmap_set_mergeable(frame, true);
      mtmd_bitmap_set_is_video(frame, true);
-@@ -902,6 +911,7 @@
+@@ -1007,6 +1016,7 @@ static mtmd_helper_video * video_init(const mtmd_context * mctx, const char * pa
+         src.n_frames = (int32_t) std::nearbyint((double) src.duration * (double) src.fps);
      }
- 
      ctx->timestamp_interval_ms = params.timestamp_interval_ms;
 +    ctx->max_frames = mtmd_get_video_max_frames(mctx);
      ctx->configure(mtmd_get_video_config(mctx, src.width, src.height, src.n_frames, src.fps), src, params.fps_target);
      if (!ctx->start(src, ctx->frame_indices.empty() ? ctx->fps_target : 0.0f)) {
          return nullptr;
 diff --git a/tools/mtmd/mtmd-helper.h b/tools/mtmd/mtmd-helper.h
+index b4639de3b..cb593f827 100644
 --- a/tools/mtmd/mtmd-helper.h
 +++ b/tools/mtmd/mtmd-helper.h
-@@ -543,6 +543,8 @@
+@@ -548,6 +548,8 @@ struct mtmd_helper_video_seq {
      mtmd_bitmap * pending_frame = nullptr;
  
      int32_t            n_src_frames = 0;
@@ -72,9 +74,10 @@ diff --git a/tools/mtmd/mtmd-helper.h b/tools/mtmd/mtmd-helper.h
      std::vector<float> soundtrack;
      mtmd_bitmap *      pending_audio = nullptr;
 diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
+index a3e46ece9..526775b26 100644
 --- a/tools/mtmd/mtmd.cpp
 +++ b/tools/mtmd/mtmd.cpp
-@@ -853,6 +853,7 @@
+@@ -853,6 +853,7 @@ struct mtmd_context {
  
      bool print_timings;
      int n_threads;
@@ -82,7 +85,7 @@ diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
      std::string media_marker;
      const int n_embd_text = -1; // -1 means llm context not provided, skip checking this
      const llama_vocab * vocab = nullptr; // can be nullptr if text_model is not provided
-@@ -4861,6 +4862,14 @@
+@@ -5046,6 +5047,14 @@ mtmd_video_config mtmd_video_config_init(mtmd_video_template tmpl, const mtmd_im
      return cfg;
  }
  
@@ -98,9 +101,10 @@ diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
                                          int32_t src_width, int32_t src_height,
                                          int32_t src_n_frames, float src_fps) {
 diff --git a/tools/mtmd/mtmd.h b/tools/mtmd/mtmd.h
+index 974f22319..b1d1848f1 100644
 --- a/tools/mtmd/mtmd.h
 +++ b/tools/mtmd/mtmd.h
-@@ -178,6 +178,11 @@
+@@ -179,6 +179,11 @@ MTMD_API struct mtmd_video_config mtmd_get_video_config(const mtmd_context * ctx
                                                          int32_t src_width, int32_t src_height,
                                                          int32_t src_n_frames, float src_fps);
  
@@ -113,9 +117,10 @@ diff --git a/tools/mtmd/mtmd.h b/tools/mtmd/mtmd.h
  MTMD_API const char * mtmd_get_marker(const mtmd_context * ctx);
  
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 0c5ca51a3..6a78ce1e0 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -1458,6 +1458,9 @@
+@@ -1554,6 +1554,9 @@ private:
              init_opt.video_params.timestamp_interval_ms = params_base.video_timestamp_interval_ms;
              init_opt.video_params.ffmpeg_bin_dir = params_base.video_ffmpeg_bin_dir.empty()
                                  ? nullptr : params_base.video_ffmpeg_bin_dir.c_str();

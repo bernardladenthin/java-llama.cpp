@@ -191,6 +191,9 @@ public final class InferenceParameters extends JsonParameters {
      * for deterministic multi-turn KV reuse and for matching inference with
      * {@code saveSlot}/{@code restoreSlot} operations.
      *
+     * <p>llama.cpp takes an id at or above the model's slot count modulo the count, while the slot operations
+     * refuse it.</p>
+     *
      * @param slotId non-negative slot identifier
      * @return a new instance; this instance is unchanged
      */
@@ -852,6 +855,18 @@ public final class InferenceParameters extends JsonParameters {
     }
 
     /**
+     * Returns a new request with the {@code prompt_hints} flag replaced: whether llama.cpp tells the model
+     * in the prompt what a {@code tool_choice} allows (b13625), overriding
+     * {@link ModelParameters#setPromptHints(boolean)} for this chat request.
+     *
+     * @param promptHints whether the hint is added to the last user message
+     * @return a new instance; this instance is unchanged
+     */
+    public InferenceParameters withPromptHints(boolean promptHints) {
+        return withScalar(RequestField.PROMPT_HINTS, promptHints);
+    }
+
+    /**
      * Returns a new request with the top-n-sigma threshold replaced (default: -1.0, disabled).
      *
      * @param topNSigma sigma threshold (-1.0 = disabled)
@@ -949,7 +964,10 @@ public final class InferenceParameters extends JsonParameters {
      * b12969 {@code "off"}) turns thinking off and, since b12624, also reaches a template that renders it
      * as a level of its own; another
      * level becomes the template variable {@code reasoning_effort}, and a level the template raises on
-     * is refused as an {@code InvalidRequestException} naming the levels it supports (b12431).
+     * is refused as an {@code InvalidRequestException} naming the levels it supports (b12431). Since
+     * b13586 some chat formats name their levels themselves (gpt-oss and llm-jp: low, medium, high;
+     * Muse Glimmer 1.0: low to xhigh; Olala: none to high) and refuse the other levels the same way; there
+     * a {@code "none"} the format does not list renders the template's own default level.
      * {@code ModelMeta.getReasoningEffortLevels()} lists the levels a template renders differently.
      *
      * @param effort the level, e.g. {@code "none"}, {@code "low"} or {@code "high"}

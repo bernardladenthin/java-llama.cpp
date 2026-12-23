@@ -22,15 +22,20 @@ Since the review of 2026-11-18 the patch also adds llama_server_attach_parsed(pa
 entry over an argv the host has parsed already (see 0006's llama_server_parsed: one parse, so a file
 option from a pipe is read once).
 
+Since the b13638 bump the attached frontend also answers the WebUI's /storage/settings (b13630, #34711) as
+a server that keeps no settings file does: GET {"writable": false}, POST 403. The file, ui.json in the user's
+llama config directory, belongs to a llama-server the user runs, not to a model embedded in some program;
+without the routes the WebUI got a 404.
+
 Drop-check on every bump: read tools/server/server.cpp for an entry point that serves the HTTP
 routes over a server_context the caller loaded -- once upstream has one, port the attach mode to it
 and drop the patch.
 
 diff --git a/tools/server/server.cpp b/tools/server/server.cpp
-index 97ad17901..b7a5b84d1 100644
+index f33af1e09..2e4caf9fd 100644
 --- a/tools/server/server.cpp
 +++ b/tools/server/server.cpp
-@@ -100,6 +100,9 @@ int llama_server_parsed(common_params & params, int argc, char ** argv);
+@@ -113,6 +113,9 @@ int llama_server_parsed(common_params & params, int argc, char ** argv);
  
  // to be used via CLI (argc / argv are used by router mode only)
  int llama_server(common_params & params, int argc, char ** argv);
@@ -39,8 +44,8 @@ index 97ad17901..b7a5b84d1 100644
 +int llama_server_attach_parsed(common_params & params, server_context & ctx_server, server_routes & routes);
  void llama_server_terminate();
  void llama_server_terminate() {
-     if (shutdown_handler) {
-@@ -933,3 +936,107 @@ int llama_server(common_params & params, int argc, char ** argv) {
+     // [jllama] under the handler's mutex like every other use of it: the service's /service/stop calls this
+@@ -1144,3 +1147,114 @@ int llama_server(common_params & params, int argc, char ** argv) {
      server_role role;
      return server_run(params, argc, argv, role, opts);
  }
@@ -123,6 +128,13 @@ index 97ad17901..b7a5b84d1 100644
 +    ctx_http.get ("/tools/tasks/output", ex_wrapper(res_403));
 +    ctx_http.post("/tools/tasks",        ex_wrapper(res_403));
 +    ctx_http.del ("/tools/tasks",        ex_wrapper(res_403));
++
++    // the WebUI's settings file in the user's config directory is not an embedded model's to read or write: GET
++    // answers {"writable": false}, as on every server that does not keep one, and each browser keeps its settings
++    server_ui_settings ui_settings;
++    ui_settings.setup(params, /* reachable_by_owner_only = */ false);
++    ctx_http.get ("/storage/settings", ex_wrapper(ui_settings.handle_get));
++    ctx_http.post("/storage/settings", ex_wrapper(ui_settings.handle_post));
 +
 +    if (!ctx_http.start()) {
 +        SRV_ERR("%s", "exiting due to HTTP server error\n");

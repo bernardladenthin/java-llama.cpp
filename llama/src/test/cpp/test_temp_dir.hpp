@@ -15,8 +15,11 @@
 #pragma once
 
 #include <filesystem>
+#include <random>
+#include <string>
 #include <system_error>
 #include <type_traits>
+#include <vector>
 
 namespace jllama_test {
 
@@ -51,6 +54,29 @@ inline const std::filesystem::path &test_temp_directory() {
         return temp;
     }();
     return dir;
+}
+
+// A path as UTF-8, the narrow string the C API reads on every platform (path::u8string() is a std::u8string from
+// C++20 on, hence the copy).
+inline std::string utf8_string(const std::filesystem::path &path) {
+    const auto u8 = path.u8string();
+    return std::string(u8.begin(), u8.end());
+}
+
+// The names of the entries of a directory, as UTF-8 and in the order the directory lists them; none when the
+// directory cannot be read.
+inline std::vector<std::string> utf8_file_names(const std::filesystem::path &dir) {
+    std::vector<std::string> names;
+    std::error_code ec;
+    for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+        names.push_back(utf8_string(entry.path().filename()));
+    }
+    return names;
+}
+
+// A path below test_temp_directory() that no other test or run takes: <name>-<a random number><suffix>.
+inline std::filesystem::path unique_temp_path(const std::string &name, const std::string &suffix = std::string()) {
+    return test_temp_directory() / (name + "-" + std::to_string(std::random_device{}()) + suffix);
 }
 
 } // namespace jllama_test

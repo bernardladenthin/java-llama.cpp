@@ -57,12 +57,13 @@ namespace jllama::rpc {
 
 // One device as the selection rules need to see it.
 struct device_info {
-    std::string name;      // ggml_backend_dev_name(), e.g. "CUDA0", "RPC0"
-    std::string endpoint;  // for an RPC device: the host:port it lives on; empty otherwise
-    bool is_gpu = false;   // GGML_BACKEND_DEVICE_TYPE_GPU (RPC devices report GPU too)
-    bool is_igpu = false;  // GGML_BACKEND_DEVICE_TYPE_IGPU
-    std::string device_id; // ggml_backend_dev_props::device_id, used to drop duplicates; may be empty
-    std::string backend;   // ggml_backend_reg_name() of its backend, for the integrated-GPU rule
+    std::string name;         // ggml_backend_dev_name(), e.g. "CUDA0", "RPC0"
+    std::string endpoint;     // for an RPC device: the host:port it lives on; empty otherwise
+    bool is_gpu = false;      // GGML_BACKEND_DEVICE_TYPE_GPU (RPC devices report GPU too)
+    bool is_igpu = false;     // GGML_BACKEND_DEVICE_TYPE_IGPU
+    std::string device_id;    // ggml_backend_dev_props::device_id, used to drop duplicates; may be empty
+    std::string backend;      // ggml_backend_reg_name() of its backend, for the integrated-GPU rule
+    bool cpu_buffers = false; // its buffer type is the CPU's: no part of a tensor split (registered_devices)
 };
 
 // Whether `host` is a dotted IPv4 literal of four decimal parts of 0-255 (RpcServer.requireIpv4Literal):
@@ -227,7 +228,8 @@ struct device_info {
 
 // The devices llama.cpp takes for --split-mode tensor when none are named: every device with buffers
 // of its own -- the GPUs and integrated GPUs, in registry order -- minus the RPC devices of servers
-// this load did not ask for.
+// this load did not ask for. OpenVINO's devices are all integrated GPUs by type, and the ones it does
+// not run on have the CPU's buffers (b13646), which is how llama.cpp leaves them out.
 [[nodiscard]] inline std::vector<std::string> tensor_split_devices(const std::vector<device_info> &devices,
                                                                    const std::vector<std::string> &requested) {
     std::vector<std::string> chosen;
@@ -236,7 +238,7 @@ struct device_info {
         for (const auto &r : requested) {
             stale = stale && r != d.endpoint;
         }
-        if ((d.is_gpu || d.is_igpu) && !stale) {
+        if ((d.is_gpu || d.is_igpu) && !d.cpu_buffers && !stale) {
             chosen.push_back(d.name);
         }
     }
@@ -366,7 +368,9 @@ template <typename Fn> [[nodiscard]] Fn rpc_proc(const char *name) {
     return reg != nullptr && std::string(ggml_backend_reg_name(reg)) == "RPC";
 }
 
-[[nodiscard]] inline std::vector<device_info> registered_devices() {
+// `buffer_types`: read whose buffers are the CPU's too. Only a tensor split needs it, and a backend may
+// initialise a device to answer. An RPC device is not asked, which would send a command to its server.
+[[nodiscard]] inline std::vector<device_info> registered_devices(bool buffer_types = false) {
     std::lock_guard<std::recursive_mutex> lock(registry_mutex());
     std::vector<device_info> out;
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
@@ -388,6 +392,7 @@ template <typename Fn> [[nodiscard]] Fn rpc_proc(const char *name) {
             if (props.device_id != nullptr) {
                 info.device_id = props.device_id;
             }
+            info.cpu_buffers = buffer_types && ggml_backend_dev_buffer_type(dev) == ggml_backend_cpu_buffer_type();
         }
         out.push_back(info);
     }
@@ -484,7 +489,7 @@ inline void register_server(const std::string &endpoint) {
 inline void pin_devices(std::vector<ggml_backend_dev_t> &params_devices, bool tensor_split, bool &mmproj_use_gpu,
                         ggml_backend_dev_t &mmproj_device, const std::vector<std::string> &requested) {
     std::lock_guard<std::recursive_mutex> lock(registry_mutex());
-    const auto devices = registered_devices();
+    const auto devices = registered_devices(tensor_split && params_devices.empty());
     if (params_devices.empty()) {
         const auto chosen =
             tensor_split ? tensor_split_devices(devices, requested) : default_devices(devices, requested);

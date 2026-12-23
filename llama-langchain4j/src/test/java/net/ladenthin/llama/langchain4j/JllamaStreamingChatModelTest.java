@@ -10,6 +10,7 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.model.chat.request.ChatRequest;
@@ -32,7 +33,8 @@ import org.junit.jupiter.api.Test;
  * exception a handler method throws goes to {@code onError}, and the stream goes on -- what
  * langchain4j's own providers do ({@code InternalStreamingChatResponseHandlerUtils}). Until
  * 2026-11-30 an exception of {@code onCompleteResponse} escaped {@code chat()} to its caller, and one
- * of a partial callback aborted the generation.
+ * of a partial callback aborted the generation. An exception of {@code onError} itself is thrown from
+ * {@code chat()} by langchain4j since 1.25.0, after the stream.
  */
 class JllamaStreamingChatModelTest {
 
@@ -154,10 +156,21 @@ class JllamaStreamingChatModelTest {
     }
 
     @Test
-    void anExceptionOfOnErrorItselfIsDroppedAndTheStreamGoesOn() {
+    void anExceptionOfOnErrorItselfDoesNotEndTheStreamAndChatThrowsItAfterwards() {
         Handler handler = new Handler("onPartialResponse", "onError", "onCompleteResponse");
-        streaming(content("a"), content("b"), finish("stop")).chat(REQUEST, handler);
+        JllamaStreamingChatModel model = streaming(content("a"), content("b"), finish("stop"));
+        // langchain4j's contract since 1.25.0: what onError throws on the calling thread comes out of chat()
+        RuntimeException thrown = assertThrows(IllegalStateException.class, () -> model.chat(REQUEST, handler));
+        assertThat(thrown, is(sameInstance(handler.failure)));
         assertThat(handler.events, contains("text:a", "error", "text:b", "error", "done", "error"));
+    }
+
+    @Test
+    void anExceptionOfOnErrorDoesNotLeaveDoChat() {
+        Handler handler = new Handler("onPartialResponse", "onError");
+        // without the guard langchain4j puts around chat(): the adapter itself logs and drops it
+        streaming(content("a"), content("b"), finish("stop")).doChat(REQUEST, handler);
+        assertThat(handler.events, contains("text:a", "error", "text:b", "error", "done"));
     }
 
     @Test
@@ -175,12 +188,13 @@ class JllamaStreamingChatModelTest {
     }
 
     @Test
-    void aFailedStreamWhoseOnErrorThrowsDoesNotReachTheCaller() {
+    void aFailedStreamWhoseOnErrorThrowsIsReportedOnceAndChatThrowsTheHandlersException() {
         Handler handler = new Handler("onError");
-        new JllamaStreamingChatModel((parameters, sink) -> {
-                    throw new IllegalStateException("the native stream failed");
-                })
-                .chat(REQUEST, handler);
+        JllamaStreamingChatModel model = new JllamaStreamingChatModel((parameters, sink) -> {
+            throw new IllegalStateException("the native stream failed");
+        });
+        RuntimeException thrown = assertThrows(IllegalStateException.class, () -> model.chat(REQUEST, handler));
+        assertThat(thrown, is(sameInstance(handler.failure)));
         assertThat(handler.events, contains("error"));
     }
 

@@ -65,6 +65,7 @@ final class ResponsesApiSupport {
             "frequency_penalty",
             "stop",
             "chat_template_kwargs",
+            "prompt_hints",
             "response_format",
             "cache_prompt",
             "n_cache_reuse",
@@ -692,11 +693,11 @@ final class ResponsesApiSupport {
 
     /**
      * Whether a chat {@code finish_reason} is a cut-off answer: llama.cpp's {@code "length"}
-     * ({@code STOP_TYPE_LIMIT}). Besides {@code max_output_tokens} it also covers a full context without
-     * context shift and the {@code n_indent} / {@code t_max_predict_ms} limits; {@code
-     * max_output_tokens} is the closest of the reasons the Responses API defines, so the report is
-     * coarse rather than silent. Upstream's {@code to_json_oaicompat_resp} reports every answer as
-     * {@code completed}.
+     * ({@code STOP_TYPE_LIMIT_*}). Besides {@code max_output_tokens} it also covers a full context without
+     * context shift and the {@code n_indent} / {@code t_max_predict_ms} limits, which the chat answer does
+     * not tell apart; {@code max_output_tokens} is the closest of the reasons the Responses API defines, so
+     * the report is coarse rather than silent. Upstream's own {@code /v1/responses} names the four reasons
+     * since llama.cpp b13236 ({@code context_limit}, {@code indentation_limit}, {@code time_limit}).
      *
      * @param finishReason the chat {@code finish_reason}, {@code ""} if none was seen
      * @return {@code true} for a truncated answer

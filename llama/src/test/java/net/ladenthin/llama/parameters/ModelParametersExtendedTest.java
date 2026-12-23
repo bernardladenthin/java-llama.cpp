@@ -459,6 +459,72 @@ public class ModelParametersExtendedTest {
     }
 
     @Test
+    public void testSetCacheDiskPath() {
+        ModelParameters p = new ModelParameters().setCacheDiskPath("/var/cache/prompts");
+        assertThat(p.parameters.get("--cache-disk"), is("/var/cache/prompts"));
+    }
+
+    @Test
+    public void testSetCacheDiskPathRefusesAnEmptyDirectory() {
+        ModelParameters p = new ModelParameters();
+        assertThrows(IllegalArgumentException.class, () -> p.setCacheDiskPath(""));
+        assertThat(p.parameters, not(hasKey("--cache-disk")));
+    }
+
+    @Test
+    public void testSetKvOffloadDir() {
+        ModelParameters p = new ModelParameters().setKvOffloadDir("/var/cache/kv");
+        assertThat(p.parameters.get("--kv-offload-dir"), is("/var/cache/kv"));
+    }
+
+    @Test
+    public void testSetKvOffloadDirRefusesAnEmptyDirectory() {
+        ModelParameters p = new ModelParameters();
+        assertThrows(IllegalArgumentException.class, () -> p.setKvOffloadDir(""));
+        assertThat(p.parameters, not(hasKey("--kv-offload-dir")));
+    }
+
+    @Test
+    public void testSetCacheDiskMaxSizeMib() {
+        assertThat(new ModelParameters().setCacheDiskMaxSizeMib(1).parameters.get("--cache-disk-max-size"), is("1"));
+        assertThat(new ModelParameters().setCacheDiskMaxSizeMib(-1).parameters.get("--cache-disk-max-size"), is("-1"));
+    }
+
+    @Test
+    public void testSetCacheDiskMaxSizeMibRefusesZeroAndBelowMinusOne() {
+        // upstream: "cache-disk-max-size must be positive or -1 (no limit)"
+        assertThrows(IllegalArgumentException.class, () -> new ModelParameters().setCacheDiskMaxSizeMib(0));
+        assertThrows(IllegalArgumentException.class, () -> new ModelParameters().setCacheDiskMaxSizeMib(-2));
+    }
+
+    @Test
+    public void testSetCacheDiskMinTokens() {
+        assertThat(new ModelParameters().setCacheDiskMinTokens(0).parameters.get("--cache-disk-min-tokens"), is("0"));
+        assertThat(
+                new ModelParameters().setCacheDiskMinTokens(4096).parameters.get("--cache-disk-min-tokens"),
+                is("4096"));
+        assertThrows(IllegalArgumentException.class, () -> new ModelParameters().setCacheDiskMinTokens(-1));
+    }
+
+    @Test
+    public void testSetKvUnifiedPreempt() {
+        ModelParameters p = new ModelParameters().setKvUnifiedPreempt(false);
+        assertThat(p.parameters, hasKey("--no-kv-unified-preempt"));
+        assertThat(p.parameters, not(hasKey("--kv-unified-preempt")));
+        p.setKvUnifiedPreempt(true);
+        assertThat(p.parameters, hasKey("--kv-unified-preempt"));
+        assertThat(p.parameters.get("--kv-unified-preempt"), is(nullValue()));
+        assertThat(p.parameters, not(hasKey("--no-kv-unified-preempt")));
+    }
+
+    @Test
+    public void testEnableMoeCacheFit() {
+        ModelParameters p = new ModelParameters().enableMoeCacheFit();
+        assertThat(p.parameters, hasKey("--moe-cache-fit"));
+        assertThat(p.parameters.get("--moe-cache-fit"), is(nullValue()));
+    }
+
+    @Test
     public void testSetClearIdleTrue() {
         ModelParameters p = new ModelParameters().setClearIdle(true);
         assertThat(p.parameters, hasKey("--cache-idle-slots"));

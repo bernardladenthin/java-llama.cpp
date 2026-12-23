@@ -1,0 +1,1 @@
+LICENSE.txt: verbatim copy of https://github.com/ggml-org/llama.cpp/blob/442cadfdc8172caac4c84efef515c4bccd912d40/vendor/wuffs/LICENSE (the LICENSE of https://github.com/google/wuffs-mirror-release-c at c55c7ceba7ef6560f7f6154be7db1c3a181e1321)

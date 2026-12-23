@@ -16,6 +16,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.URI;
 import java.nio.file.Files;
@@ -358,8 +359,17 @@ class FfmLlamaModelIntegrationTest {
         try (FfmNativeServer server = FfmNativeServer.startAttached(model, "--host", "127.0.0.1", "--port", "0")) {
             List<String> addresses = server.getListeningAddresses();
             assertEquals(1, addresses.size(), addresses.toString());
-            assertTrue(addresses.get(0).startsWith("http://127.0.0.1:"), addresses.get(0));
-            int port = Integer.parseInt(addresses.get(0).substring("http://127.0.0.1:".length()));
+            // since llama.cpp b13406 (#34847) a server bound to 127.0.0.1 names itself localhost when localhost
+            // resolves to it
+            String host = "127.0.0.1";
+            for (InetAddress address : InetAddress.getAllByName("localhost")) {
+                if ("127.0.0.1".equals(address.getHostAddress())) {
+                    host = "localhost";
+                }
+            }
+            String prefix = "http://" + host + ":";
+            assertTrue(addresses.get(0).startsWith(prefix), addresses.get(0));
+            int port = Integer.parseInt(addresses.get(0).substring(prefix.length()));
             assertEquals(200, awaitHealth(port));
         }
     }

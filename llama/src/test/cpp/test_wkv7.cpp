@@ -25,7 +25,11 @@
 #include <random>
 #include <vector>
 
+#include "llama_direct_support.hpp"
+
 namespace {
+
+using namespace jllama_test;
 
 struct wkv7_case {
     int64_t S;      // the width of a head
@@ -47,8 +51,8 @@ class Wkv7 : public ::testing::TestWithParam<wkv7_case> {};
 TEST_P(Wkv7, TheOpComputesTheRuleForEveryWidthOfAHead) {
     const wkv7_case c = GetParam();
     const int64_t C = c.S * c.H;
-    ggml_init_params ip = {64u * 1024 * 1024, nullptr, false};
-    ggml_context *ctx = ggml_init(ip);
+    const ggml_context_ptr owner = cpu_context(64u * 1024 * 1024);
+    ggml_context *ctx = owner.get();
     ASSERT_NE(ctx, nullptr);
     std::mt19937 rng(static_cast<unsigned>(c.S * 131 + c.T * 7 + c.n_seqs));
     ggml_tensor *in[6];
@@ -69,9 +73,7 @@ TEST_P(Wkv7, TheOpComputesTheRuleForEveryWidthOfAHead) {
     // a tensor right after the output in the context's memory, which nothing may write
     ggml_tensor *guard = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4096);
     std::memset(guard->data, 0x5a, ggml_nbytes(guard));
-    ggml_cgraph *gf = ggml_new_graph(ctx);
-    ggml_build_forward_expand(gf, out);
-    ASSERT_EQ(ggml_graph_compute_with_ctx(ctx, gf, 2), GGML_STATUS_SUCCESS);
+    ASSERT_EQ(compute_on_cpu(ctx, out, 2), GGML_STATUS_SUCCESS);
 
     // the rule, in double
     const auto at = [&](const ggml_tensor *x, int64_t t, int64_t h, int64_t j) {
@@ -116,7 +118,6 @@ TEST_P(Wkv7, TheOpComputesTheRuleForEveryWidthOfAHead) {
         touched += g[i] != 0x5a;
     }
     EXPECT_EQ(touched, 0u) << "the op wrote past its output";
-    ggml_free(ctx);
 }
 
 INSTANTIATE_TEST_SUITE_P(Widths, Wkv7,

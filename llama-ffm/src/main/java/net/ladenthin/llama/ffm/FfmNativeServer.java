@@ -223,7 +223,8 @@ public final class FfmNativeServer implements AutoCloseable {
     /**
      * Where the server listens, as llama-server prints it: {@code http://<host>:<port>} ({@code https://}
      * behind TLS) or {@code unix://<path>}, one per address of {@code --host}, with the port the system
-     * picked for {@code --port 0}.
+     * picked for {@code --port 0}. A server bound to {@code 127.0.0.1} or {@code ::1} names itself
+     * {@code localhost} when that name resolves to its address (llama.cpp b13406 and later).
      *
      * @return the addresses, empty after {@link #close()}
      */

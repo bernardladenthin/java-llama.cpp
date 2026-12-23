@@ -34,16 +34,9 @@
 #include <thread>
 #include <vector>
 
-namespace {
+#include "c_api_test_support.hpp"
 
-struct SleepLines {
-    std::mutex mutex;
-    int sleeps = 0;
-    int count() {
-        std::lock_guard<std::mutex> lock(mutex);
-        return sleeps;
-    }
-};
+namespace {
 
 struct Tuning {
     int threads = 0;
@@ -51,12 +44,8 @@ struct Tuning {
     float similarity = -1.0f;
 };
 
-// The threads of the context and the scheduler's similarity, read while the call that woke the
-// server still holds it awake -- as every C API call does -- so the context cannot sleep under it.
-Tuning tuning_after_a_wake(jllama_model *model) {
-    auto *jctx = reinterpret_cast<jllama_context *>(model);
-    jllama_context_guard guard{acquire_jllama_context(jctx)};
-    jllama::engine::wake_server(jctx);
+// The threads of the context and the scheduler's similarity as they are now.
+Tuning read_tuning(jllama_context *jctx) {
     Tuning t;
     llama_context *lctx = jctx->server.get_llama_context();
     if (lctx != nullptr) {
@@ -65,6 +54,15 @@ Tuning tuning_after_a_wake(jllama_model *model) {
     }
     t.similarity = jctx->server.get_slot_prompt_similarity();
     return t;
+}
+
+// The tuning read while the call that woke the server still holds it awake -- as every C API call does -- so
+// the context cannot sleep under it.
+Tuning tuning_after_a_wake(jllama_model *model) {
+    auto *jctx = reinterpret_cast<jllama_context *>(model);
+    jllama_context_guard guard{acquire_jllama_context(jctx)};
+    jllama::engine::wake_server(jctx);
+    return read_tuning(jctx);
 }
 
 // The same, for a wake that does not go through the engine: an HTTP route of an attached server
@@ -75,13 +73,7 @@ Tuning tuning_after_a_wake_of_the_queue(jllama_model *model) {
     jllama_context_guard guard{acquire_jllama_context(jctx)};
     server_response_reader rd = jctx->server.get_response_reader();
     rd.queue_tasks.wait_until_no_sleep();
-    Tuning t;
-    llama_context *lctx = jctx->server.get_llama_context();
-    if (lctx != nullptr) {
-        t.threads = llama_n_threads(lctx);
-        t.threads_batch = llama_n_threads_batch(lctx);
-    }
-    t.similarity = jctx->server.get_slot_prompt_similarity();
+    const Tuning t = read_tuning(jctx);
     rd.queue_tasks.release_inflight();
     return t;
 }
@@ -91,18 +83,8 @@ Tuning tuning_after_a_wake_of_the_queue(jllama_model *model) {
 TEST(EngineTuning, WhatConfigureSetHoldsAfterTheIdleSleep) {
     const std::string path = jllama_test::write_tiny_llama_gguf("jllama-engine-tuning");
     ASSERT_FALSE(path.empty());
-    SleepLines lines;
-    ASSERT_EQ(jllama_set_log_callback(
-                  [](int, const char *text, void *user) {
-                      auto *sink = static_cast<SleepLines *>(user);
-                      std::lock_guard<std::mutex> lock(sink->mutex);
-                      sink->sleeps += std::string(text).find("server is entering sleeping state") != std::string::npos;
-                  },
-                  &lines),
-              JLLAMA_STATUS_OK);
-    struct LogCallbackReset {
-        ~LogCallbackReset() { jllama_set_log_callback(nullptr, nullptr); }
-    } log_callback_reset;
+    jllama_test::LogCapture lines;
+    ASSERT_TRUE(lines.started());
     const std::vector<std::string> args = {"jllama",
                                            "-m",
                                            path,
@@ -119,13 +101,8 @@ TEST(EngineTuning, WhatConfigureSetHoldsAfterTheIdleSleep) {
                                            "0.5",
                                            "--sleep-idle-seconds",
                                            "1"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
     jllama_model *model = nullptr;
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(jllama_test::load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
     const Tuning loaded = tuning_after_a_wake(model);
     EXPECT_EQ(loaded.threads, 2);
     EXPECT_FLOAT_EQ(loaded.similarity, 0.5f);
@@ -140,11 +117,8 @@ TEST(EngineTuning, WhatConfigureSetHoldsAfterTheIdleSleep) {
 
     for (int sleep = 1; sleep <= 2; ++sleep) {
         SCOPED_TRACE("after sleep " + std::to_string(sleep));
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-        while (lines.count() < sleep && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-        ASSERT_GE(lines.count(), sleep) << "the model did not sleep";
+        jllama_test::wait_for_sleeps(lines, sleep);
+        ASSERT_GE(lines.count(jllama_test::SLEEPING_LINE), sleep) << "the model did not sleep";
         // the first wake is the server's own (an HTTP request's), the second the engine's
         const Tuning woken = sleep == 1 ? tuning_after_a_wake_of_the_queue(model) : tuning_after_a_wake(model);
         EXPECT_EQ(woken.threads, 1) << "the wake built the context with the load's threads";
@@ -156,29 +130,6 @@ TEST(EngineTuning, WhatConfigureSetHoldsAfterTheIdleSleep) {
     std::filesystem::remove(path, ignored);
 }
 
-namespace {
-
-// The worker of the next load waits here, between reporting ready and entering its task loop, until the test
-// opens the gate: what a decode in progress does to a configure that waits for the loop.
-std::mutex g_gate_mutex;
-std::condition_variable g_gate_changed;
-bool g_gate_open = false;
-
-void hold_until_the_gate_opens() {
-    std::unique_lock<std::mutex> lock(g_gate_mutex);
-    g_gate_changed.wait(lock, []() { return g_gate_open; });
-}
-
-void open_the_gate() {
-    {
-        std::lock_guard<std::mutex> lock(g_gate_mutex);
-        g_gate_open = true;
-    }
-    g_gate_changed.notify_all();
-}
-
-} // namespace
-
 TEST(EngineTuning, ConfigureIsAppliedByTheInferenceThread) {
     // jllama_configure set the context's thread counts (llama_set_n_threads) and the scheduler's similarity on
     // the caller's thread, while the inference thread reads them in llama_decode and in the slot selection: a
@@ -187,31 +138,24 @@ TEST(EngineTuning, ConfigureIsAppliedByTheInferenceThread) {
     // the call returned at once, the counts changed under the held loop.
     const std::string path = jllama_test::write_tiny_llama_gguf("jllama-engine-tuning-thread");
     ASSERT_FALSE(path.empty());
-    {
-        std::lock_guard<std::mutex> lock(g_gate_mutex);
-        g_gate_open = false;
-    }
-    jllama::engine::set_worker_start_hook_for_testing(&hold_until_the_gate_opens);
+    // the worker of the next load waits before its loop until the gate opens: what a decode in progress does to a
+    // configure that waits for the loop
+    jllama_test::held_loop loop;
     jllama_model *model = nullptr;
     struct Cleanup {
         jllama_model *&model;
+        jllama_test::held_loop &loop;
         ~Cleanup() {
-            open_the_gate();
+            loop.open(); // before the free, which waits for the held loop; the hook goes with `loop` after it
             if (model != nullptr) {
                 jllama_model_free(model);
             }
-            jllama::engine::set_worker_start_hook_for_testing(nullptr);
         }
-    } cleanup{model};
+    } cleanup{model, loop};
     const std::vector<std::string> args = {
         "jllama", "-m", path, "-c", "64", "-ngl", "0", "--no-warmup", "-t", "2", "-tb", "2", "--slot-prompt-similarity",
         "0.5"};
-    std::vector<const char *> argv;
-    for (const auto &a : args) {
-        argv.push_back(a.c_str());
-    }
-    ASSERT_EQ(jllama_model_load(static_cast<int>(argv.size()), argv.data(), nullptr, nullptr, &model), JLLAMA_STATUS_OK)
-        << jllama_last_error();
+    ASSERT_EQ(jllama_test::load_args(args, &model), JLLAMA_STATUS_OK) << jllama_last_error();
     auto *jctx = reinterpret_cast<jllama_context *>(model);
     llama_context *lctx = jctx->server.get_llama_context();
     ASSERT_NE(lctx, nullptr);
@@ -229,7 +173,7 @@ TEST(EngineTuning, ConfigureIsAppliedByTheInferenceThread) {
     EXPECT_EQ(llama_n_threads_batch(lctx), 2);
     EXPECT_FLOAT_EQ(jctx->server.get_slot_prompt_similarity(), 0.5f);
 
-    open_the_gate();
+    loop.open();
     caller.join();
     EXPECT_EQ(status.load(), JLLAMA_STATUS_OK) << jllama_last_error();
     // applied by the loop before the call returned

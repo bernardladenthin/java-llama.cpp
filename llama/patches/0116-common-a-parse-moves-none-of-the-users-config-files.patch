@@ -1,0 +1,40 @@
+common: a parse moves none of the user's config files
+
+Since b13588 (#35229) the user's config file is ${XDG_CONFIG_HOME:-~/.config}/llama/config.ini (%APPDATA%\llama on
+Windows), and common_params_apply_system_config moves the legacy llama.cpp directory's config.ini there on every
+parse (migrate_legacy_config) while the new one does not exist. Inside a library a parse runs at every model load and
+server start, so the first program on the machine that loads a model through this library moved a file that belongs
+to the user and to the llama.cpp tools installed beside it: an older llama.cpp, or an older jar of this library, lost
+its config. The call is left out; upstream's own fallback then reads the legacy file where it is while the new one
+does not exist, as upstream does when the move fails (a read-only mount, another device).
+
+Guard: CApiParseErrors.TheUserConfigFilesAreReadAndNoneIsMoved (a death-test child with the user's config directory
+pointed at a temporary one: a legacy file alone is read and stays where it is, and no new directory is created;
+moved without the patch).
+
+Drop-check on every bump: read common_params_apply_system_config in common/arg.cpp -- drop the patch once upstream
+moves no file in a parse, or an embedding host can turn the move off.
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -791,7 +791,7 @@
+ 
+ // one-time move of config.ini out of the old config directory
+ // its service files stay: a service of an older build may still use them, a new one writes its own
+-static void migrate_legacy_config(const std::filesystem::path & from, const std::filesystem::path & to) {
++[[maybe_unused]] static void migrate_legacy_config(const std::filesystem::path & from, const std::filesystem::path & to) {
+     namespace fs = std::filesystem;
+     std::error_code ec;
+     if (!fs::exists(from, ec)) {
+@@ -866,7 +866,9 @@
+     try {
+         const std::filesystem::path legacy = fs_get_legacy_config_directory() / "config.ini";
+         const std::filesystem::path user   = fs_get_config_directory() / "config.ini";
+-        migrate_legacy_config(legacy, user);
++        // [jllama] a library reads the user's config and moves none of the user's files: the rename made an older
++        // llama.cpp on the machine lose its config at the first model load of any program using this library.
++        // The legacy file is read below while the new one does not exist, as upstream does when the move fails.
+         std::error_code ec;
+         if (std::filesystem::exists(user, ec)) {
+             paths.push_back(user);

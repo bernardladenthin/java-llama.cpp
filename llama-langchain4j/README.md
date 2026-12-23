@@ -161,7 +161,7 @@ Linux x86-64 natives artifact.
   default, which fails with `AsyncNotSupportedException`; for a future, use the streaming adapter with
   `StreamingChatModelHelper.chatAsync` (above).
 
-Requires Java 17+ (langchain4j 1.x baseline). Built against `langchain4j-core` 1.24 (the
+Requires Java 17+ (langchain4j 1.x baseline). Built against `langchain4j-core` 1.25 (the
 `langchain4j.version` of this module's pom).
 
 ## Logging

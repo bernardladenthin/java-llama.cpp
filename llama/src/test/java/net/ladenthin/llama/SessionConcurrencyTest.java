@@ -160,7 +160,7 @@ public class SessionConcurrencyTest {
     @Test
     public void testStreamGuardBlocksOtherOperationsUntilCommit() throws Exception {
         try (Session session =
-                new Session(model, 1, null, p -> p.withNPredict(N_PREDICT).withTemperature(0.0f))) {
+                new Session(model, 0, null, p -> p.withNPredict(N_PREDICT).withTemperature(0.0f))) {
 
             try (LlamaIterable stream = session.stream("hi")) {
                 int before = session.getMessages().size();
@@ -218,7 +218,7 @@ public class SessionConcurrencyTest {
     @Timeout(value = 30_000, unit = TimeUnit.MILLISECONDS)
     @Test
     public void testCommitStreamedReplyWithoutStreamThrows() {
-        try (Session session = new Session(model, 2, null)) {
+        try (Session session = new Session(model, 0, null)) {
             int before = session.getMessages().size();
             try {
                 session.commitStreamedReply("not allowed");
@@ -239,7 +239,7 @@ public class SessionConcurrencyTest {
     @Test
     public void testSequentialSendsAlternateRoles() {
         try (Session session =
-                new Session(model, 3, null, p -> p.withNPredict(N_PREDICT).withTemperature(0.0f))) {
+                new Session(model, 0, null, p -> p.withNPredict(N_PREDICT).withTemperature(0.0f))) {
             session.send("a");
             session.send("b");
             List<ChatMessage> messages = session.getMessages();

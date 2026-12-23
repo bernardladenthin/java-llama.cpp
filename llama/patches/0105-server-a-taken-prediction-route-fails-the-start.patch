@@ -142,7 +142,7 @@ diff --git a/tools/server/server.cpp b/tools/server/server.cpp
 diff --git a/tools/server/server-models.cpp b/tools/server/server-models.cpp
 --- a/tools/server/server-models.cpp
 +++ b/tools/server/server-models.cpp
-@@ -478,11 +478,35 @@
+@@ -556,11 +556,35 @@
      }
  
      unfinished_downloads.load();
@@ -179,4 +179,4 @@ diff --git a/tools/server/server-models.cpp b/tools/server/server-models.cpp
 +}
  
  void server_models::instance_t::request_exit() const {
-     request_child_exit(*subproc);
+     if (subproc) {

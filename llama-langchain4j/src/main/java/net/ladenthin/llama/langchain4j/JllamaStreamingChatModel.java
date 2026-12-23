@@ -31,8 +31,9 @@ import net.ladenthin.llama.parameters.InferenceParameters;
  * {@code TOOL_EXECUTION}). JSON {@code responseFormat()} and multimodal user content are
  * forwarded like in the blocking adapter. Any failure during generation is reported via
  * {@link StreamingChatResponseHandler#onError}, and so is an exception a handler method throws, as
- * langchain4j's own providers do: the stream goes on after a partial callback that threw, and an
- * exception of {@code onError} itself is logged and dropped, so {@code chat()} returns normally.
+ * langchain4j's own providers do: the stream goes on after a partial callback that threw. An exception
+ * of {@code onError} itself does not end the stream either; as the stream runs on the calling thread,
+ * langchain4j (since 1.25.0) throws the first one from {@code chat()} once the stream is over.
  *
  * <p>The model is <em>borrowed</em> (never closed here) — see {@link JllamaChatModel}.
  */

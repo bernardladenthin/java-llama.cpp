@@ -140,7 +140,7 @@ point at the first ID.
 - [ ] **G6** doc/nit: 0017's byte-wise prefetch now prefetches x[ib+1]/x[ib+2] (near, ~no effect); drop 0017 or choose a measured distance.
 #### J -- JNI (agent 12)
 
-- [ ] **J6** nit: bad_alloc into C frames. (Done 2026-12-06: the array helpers, synthesizeNative and voicesNative leave the JVM's pending OutOfMemoryError in place instead of a ThrowNew over it, parse_jstring checks GetByteArrayElements, parse_string_array clears a failed element's error; `EmbeddingToJfloatArray_AllocFailsWithTheJvmsErrorPending_LeavesItInPlace`.)
+- [ ] **J6** nit: bad_alloc into C frames. (Done 2026-12-06: the array helpers, synthesizeNative and voicesNative leave the JVM's pending OutOfMemoryError in place instead of a ThrowNew over it, parse_jstring checks GetByteArrayElements, parse_string_array clears a failed element's error; `PrimitiveArrayConversion/EmbeddingToJfloatArray.AllocFailsWithTheJvmsErrorPending_LeavesItInPlace` and its `TokensToJintArray` twin.)
 #### Ld -- Loader (agent 19)
 
 - [ ] **Ld2** The extraction directories sit directly in the shared temp directory under predictable names (`LlamaLoader.prepareExtractionDirectory`). Another user who creates one first makes this user extract into a fresh, unreused `createTempDirectory` at every start: a nuisance, no longer a takeover. A per-user parent directory, made `rwx------` and checked for owner and link like the directories in it, would end it.
@@ -182,6 +182,41 @@ point at the first ID.
 - [ ] **MT1** bug (upstream, measured on the macOS Metal runner): a model or draft offloaded to Metal with a KV cache type Metal cannot run ends the process while the context is created -- `ggml-backend.cpp:1372: pre-allocated tensor (cache_k_l0) in a buffer (MTL0) that cannot run the operation (NONE)`, in `llama_context::resolve_fused_ops` -> `graph_reserve` -> `ggml_backend_sched_split_graph` (Publish run 47854094019, `CApiEnumSweep.EveryCliEnumValueLoadsTheModelAndIsUsable`, a `--spec-draft-type-k` value with the draft on the GPU by default). The sweep keeps its draft on the CPU now (`--spec-draft-ngl 0`, as the model's `-ngl 0`). Open: which cache types Metal refuses, and a refusal at load (the engine, or a patch that turns the abort into a failed context) instead of the abort; the main model with `-ngl` > 0 and such a `--cache-type-k` likely aborts the same way (read, unmeasured).
 
 #### GN -- tiny model generator (agent 26)
+
+- [ ] **GN-R** refactor of the generators (`tiny_llama_gguf.hpp`), the stages after the first. Done 2026-12-21:
+  one `unique_gguf_path` for the 34 copies of the path code; `gguf_file`, the GGUF a generator writes (key-value
+  store, ggml context, random numbers, the three ways of filling a tensor the generators used, `write`), which 28 of
+  the standalone writers use; `add_snake_vae` for the snake VAE decoder MiniMax Music 3, YuE2 and Reverb wrote three
+  times; the same day `write_tiny_llama_gguf`, one function of 22 architecture switches, became `decoder_writer`
+  (the keys, the vocabulary, the global tensors and the plain llama layer, each a virtual step, with the shared
+  blocks -- q/k/v, gated feed-forward, router, selection bias, experts, shared expert, MTP block -- as helpers) and a
+  class per architecture overriding the steps it changes, chosen by `make_decoder_writer`; and the four writers
+  that still built their files by hand went onto them too: BERT and its shard (`gguf_file::to`, a shard written by
+  `write_model_and_shard`, which the decoder shares), the importance matrix (a `gguf_file` without an architecture),
+  Inkling 2 and its DSpark draft, and the Fish backbone, which wrote a decoder and rewrote two of its tensors in a copy
+  and is now the decoder's writer with the rewrite as its `before_write` step; and the eleven GPT-2 byte vocabularies
+  (the decoder's, Inkling 2 and its draft, EAGLE-3, Reverb, ZONOS3, MiniMax Music 3, YuE2, Qwen3-TTS, LFM3, LFM2)
+  are a `tiny_vocabulary` each, which writes them as they all did; and the eight GGUF rewriters (`with_tensors_rewritten`
+  and seven in `test_c_api.cpp`: the untied output, the pre-norm and q/k norm weights, the value heads, FP8, the
+  zeroed attention outputs, NVFP4 experts, and the importance matrix with other dataset names) are a `gguf_copy` each. Every file a test writes
+  stayed byte for byte what it was (a full `ctest` with a temporary FNV hook in `write_gguf_whole` and, from the
+  third stage on, `with_tensors_rewritten`, before and after
+  each stage). Left, in the order of their value:
+  - The dimension test's file of metadata only (`CApiStatic.AGgufKeepsEveryDimensionOfATensor`) still builds its
+    GGUF by hand; the HRM file, the two LoRA adapters (`tiny_lora`) and the crafted importance matrix went onto
+    `gguf_file` and `tiny_vocabulary` on 2026-12-21, and the C++ tests' common logic into `c_api_test_support.hpp`,
+    `llama_direct_support.hpp` and `upstream_templates.hpp` the same day. Left of that, each judged not worth a
+    shared form yet or not equivalent: about 15 GGUF read-back sites of `test_c_api.cpp` (`tensor_names`,
+    `gguf_tensor_bytes`, `read_gguf_bits`, `read_imatrix`, ...) not on `llama_direct_support.hpp`'s reader; the
+    free-and-remove pairs (about 350 frees, 190 removes, each test with its own order and files); 12 deadline
+    loops of another shape; the 37 `--models-dir` router starts, whose argv and restarts differ; the socket helpers
+    of `test_rpc_comm.cpp` and `test_c_api.cpp` (a shared header would bring `windows.h` into a common test
+    header); and the three LoRA suites' `SetUpTestSuite` bodies.
+  - The DFlash draft's attention biases (`write_tiny_inkling2_dspark_gguf`'s `attn_bias`, `attn_output_bias`) are
+    ones: the generator drew them through `add_random_tensor`, which makes any 1-D tensor ones, so the values only
+    switch them on and the random stream meant for them (`bias_rng`, dropped with the move) never drew a number.
+    `CApiInkling2.ADFlashDraftWithAttentionBiasesLoadsAndAppliesThem` holds that each kind changes the answers, which
+    ones do too; noise of the given spread (`gguf_file::noise`) would change the file and every answer of the test.
 
 - [ ] **GN1** test-gap (most serious; the pre-norm half done 2026-12-07: `CApiNormWeights.APreNormWeightScalesTheInputOfTheMatricesAfterIt` gives the llama model's attn_norm, ffn_norm and output_norm weights of 1 + N(0, 0.5) and requires the same answer with them folded into the input columns of the matrices after each norm, and another one folded into the other sublayer's, red with ffn_norm before the attention; the selection bias of a sigmoid router done the same day: `CApiMiniCpm5Moe.TheSelectionBiasChoosesTheExpertsAndLeavesTheirWeights` sets `exp_probs_b` of MiniCPM5 MoE and Ergo through `tiny_model_spec::expert_selection_bias` -- another favoured pair of experts gives another answer, a larger bias for the same pair the same answer bit for bit --, red with the bias left as ones and with the bias added to the expert weights in `llama-graph.cpp`; the query and key norms of Ergo done the same day: `CApiNormWeights.TheQueryAndKeyNormWeightsMeetInTheDotProductOfTheirHeadDimensions` gives the query norm `w` and the key norm `1/w`, one value per pair normal RoPE rotates, which leave every attention logit as it is, and requires the answer of weights all one, and another answer for either alone (red with the key-norm weight dropped in the Ergo graph; a swap of the two weights is invisible to it, the dot product being symmetric); ZAYA1's selection bias done the same day: `CApiZaya1.TheSelectionBiasChoosesTheExpertAndTheSkipAndLeavesTheWeight` (`expert_selection_bias` with the skip class last: another expert and the skip class give other answers, a larger bias for the same expert the same answer bit for bit); the q/k norms of the NeoX architectures done the same day: `CApiNormWeights.TheQueryAndKeyNormWeightsMeetInTheDotProductForTheNeoxArchitectures` (Apertus, HY-V3 with its MTP block, Qwen3-VL; w and 1/w paired as NeoX pairs dimensions, red with Apertus' key-norm weight dropped; Gemma 4 left out, its KV-shared layers read another layer's keys); the post norms done the same day: `CApiNormWeights.APostNormWeightActsOnTheOutputOfItsOwnSublayer` (Gemma 4, Domyn Edge, Ergo: with every attention silenced -- `attn_output` zero -- the weight of `post_attention_norm` sees zeros and may not change the answer, bit for bit, while `post_ffw_norm`'s must; with every feed-forward silenced the other way round; red with Domyn Edge's attention output normed with `post_ffw_norm`); and every tensor of every architecture done the same day: `Architectures/CApiEveryTensor.ChangesTheAnswerWhenItChanges` (21 generator architectures since DeepSeek-V2, GroveMoE and Qwen (v1) joined on 2026-12-08, every tensor perturbed on its own -- noise of its own size, stronger, reversed, at last NaN, which any read carries into the answer -- must change the greedy answer; read only by design are the MTP blocks of HY-V3 and Qwen3.5 and RWKV7's layer-0 `time_mix_v0/v1/v2`, which llama.cpp loads as 'actually not used'; red with Domyn Edge's `attn_post_norm` dropped from its graph; it proves that a tensor is read, not that it is read for the right place), and every tensor of four generated projectors the same day (`Projectors/CApiEveryProjectorTensor.ChangesTheAnswerToItsMediaWhenItChanges`: LLaVA, Gemma 3, Ultravox, Qwen3 audio, the answer to a prompt with an image or a clip; by design LLaVA's last encoder layer, as `tools/mtmd/models/llava.cpp` takes the second to last; red with LLaVA's `mm.2.bias` dropped from its graph), and every tensor of the generated speech projectors the same day (`SpeechPipelines/CApiEverySpeechTensor.ChangesTheAudioWhenItChanges`: ZONOS3, Pocket TTS, Qwen3-TTS, LFM3, VoxCPM2, MiniMax Music 3, tiny-voca, YuE2, the WAV of a seeded synthesis; since 2026-12-07 Drama-3, Fish Audio S2 and Fish S2's codec encoder, since 2026-12-08 Qwen3-TTS's reference encoder in ICL mode, `qwen3tts_icl`, whose test passed with every weight of the encoder zero; by design the predefined voices the synthesis does not choose and Qwen3-TTS's RVQ input projections, which only an encoder reads; tiny-voca with negative presence logits and VoxCPM2 with a stop score of +1 within twelve frames, so that `a.gen.token_class` and the stop head decide something); left: where a tensor is read, for the other biases and other architectures than llama): every 1-D tensor is 1.0 (tiny_llama_gguf.hpp:76) -> ZAYA1 exp_probs_b bias, cca_temp, DSpark ctx_mix/markov_ctx_mix (rms_norm cancels), all norm weights (q_norm vs k_norm, Domyn K-norm-with-weight), intended-noise biases unobservable. Separate rng for 1-D, noise for biases, 1+noise for norms, explicit ones(). Audit detail: the hy_v3 MTP block omits the optional nextn.shared_head_norm real checkpoints carry (hy-v3.cpp:86, fallback at 344-346), so the fallback path is always taken; with every norm weight 1, the wrong norm (q_norm/k_norm, post_attention/post_ffw, hy_v3 output_norm instead of shared_head_norm) computes the same result.
 
@@ -263,8 +298,16 @@ Two checks outside the pipeline were red on this branch, none of them a required
   and `llama-ffm`'s `toolchain-jdk22` profile finds no JDK 22 toolchain. The repository's own `dependency-submission.yml`
   (bernardladenthin/actions) is green. Either turn the automatic submission off in the repository settings (Code
   security, Dependency graph) or keep the profile from failing without a toolchain.
+- [ ] **The Maven jobs download their dependencies from Maven Central on every run.** Only the `vmlens` job of
+  `publish.yml` has `cache: maven`; every other job that calls Maven starts with an empty repository. On 2026-12-23 the
+  agent's integration job (run 51281275054) got HTTP 429 from Central for `jackson-bom` on four attempts in five
+  minutes and failed before a test ran. `setup-java`'s `cache: maven` in every such job (one key per POM set, so they
+  share it) would cover it; read the repository's 10 GB cache limit first, and keep the release build's own rule (no
+  shared cache on a `v*` tag) in mind.
 - [ ] **"Claude Code Review"** ends with `is_error: true` (after 14 s, no permission denial) on most pushes of this
-  branch since 2026-12-12 (af2018d, 0691abf to 212a8d3; d20aca7 passed): most likely the size of PR #642. Read the action's output when it reviews a small pull request.
+  branch since 2026-12-12 (af2018d, 0691abf to 212a8d3; d20aca7 passed). The size of the pull request is not the
+  reason: the runs of PR #647 looked at on 2026-12-22 ended after 0.24 to 0.5 s of session time, at no cost and with an
+  empty `modelUsage`, so no model was called. Check the `ANTHROPIC_API_KEY` secret and its credit.
 
 ## Open — jllama-specific
 
@@ -308,6 +351,356 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13646-b13652 bump (2026-12-23)**: the GPU changes are not measured -- the CUDA module's batched matmul and
+  OUT_PROD over matrices that are not 16-byte aligned (#35567, #35572; upstream names Blackwell) and Metal's matmul over
+  misaligned sources (#35659). Upstream's `test-backend-ops` has cases for all three; run it on such a GPU. The macOS
+  runners' paravirtual GPU has no `MUL_MAT`, so no job of ours reaches the Metal one.
+- **From the b13638-b13646 bump (2026-12-23)**: the GPU changes are not measured -- OpenVINO (#35655, a large one:
+  MoE fusion, `--split-mode tensor`, recurrent replay, NPU requantization; whether its CPU plugin is still 17x/172x
+  slower than the CPU modules, the reason the module is opt-in, was measured with runtime 2026.4.1 only), Vulkan on
+  Adreno (#35596, #35601), OpenCL (#35542, #35030, #35535) and the ROCm module's FP8 decode (#33149).
+- **From the b13610-b13638 bump (2026-12-22)** -- what the bump's tests could not reach or leave open:
+  - **Inkling 2's depth mix without OUT_PROD** (b13638, #35255): where the layer's device does not run the op, the
+    model falls back to the matmul over a transposed copy. The CPU runs it, so no test takes the fallback.
+    Measured once with the fallback forced: the probabilities `CApiInkling2` records differ by at most 1e-6.
+  - **`OpenAiCompatServer` sends no prompt hint for a named tool** (b13625, #33394): the Java mapper turns a named
+    `tool_choice` or `allowed_tools` into its mode with only the allowed tools forwarded (`ToolChoiceRestriction`, from
+    before `patches/0048`), so llama.cpp sees plain `required` / `auto`, writes no hint, and the prompt lists the
+    allowed tools only -- a conversation whose turns name different tools loses its cached prefix there, which
+    `patches/0048` avoids on the native routes. Forwarding the choice as it came would give both; the refusals of
+    the Java side (its messages, its unknown names) have to stay.
+  - **`ui.json` under a Windows profile outside ASCII** (b13630, #34711): `/storage/settings` answers the file's path
+    through `path.string()`, the active code page, so the WebUI shows a mangled name; and `%APPDATA%` is read with the
+    narrow `getenv` (`common_get_env`), so a profile name the code page cannot spell gives another path, which
+    Windows refuses: GET answers no settings and every POST fails. Read, not measured; class of `patches/0030`.
+  - **The GPU changes of the bump are not measured**: Vulkan (missing copy synchronisation #35202, partial KV tiles in
+    the coopmat1 flash attention #35044, FP8 KV flash attention #35377, very small K #35102, MoE density gate #27332),
+    OpenCL (one program per kernel on Adreno A6x #30185, sparse flash attention #35463, the Adreno kernel library is
+    looked for next to the backend module first #35471 -- in the loader's extraction directory here), CUDA (grouped
+    MMVQ #34307, IM2COL #35469) and HIP (staged upload chunks #35322).
+- **From the b13598-b13610 bumps (2026-12-22)** -- what no CI job reaches:
+  - **The meta backend's rotation of source-only buffers** (b13610, #35486): with `--split-mode tensor` over several
+    GPUs every graph allocation leaked compute views of the weights until ggml ran out of object space. No runner has
+    two GPUs, and the meta backend is not reached on the CPU; not measured.
+  - **The SVE i8mm Q8_0 dot product for two rows** (b13606, #33545) runs in the Linux aarch64 jar's SVE modules
+    (Graviton 3/4, Neoverse V1/V2/N2) and in no CI job: `test-cpp-linux-aarch64` builds `armv8.2-a+dotprod+fp16`, and
+    nothing model-backed runs on an aarch64 runner. Checked on 2026-12-22 with upstream's own `test-quantize-fns`,
+    cross-built at b13609 for `armv8.6-a+sve+i8mm` and run under qemu-aarch64 (`-cpu max,sve-default-vector-length=16`
+    and `32`, the kernel's two lengths): passed at both; with the scale indices of the new kernel swapped, both fail
+    (`q8_0 dot product error (nrc=2): FAILED` and four cancellation cases), so the test reaches the path. Not measured
+    on hardware.
+  - **An accelerator device in a shipped jar**: none registers one (ggml-blas, ggml-zdnn and ggml-zendnn are not
+    built), so b13602's fused-op probe (#35519) is held only by `CApiAccelDevice`'s device of its own.
+- **From the b13584-b13598 bump (2026-12-22)** -- what the bump's tests could not reach or leave open:
+  - **Muse Glimmer 1.0 renders high effort for `reasoning_effort` "none"** (upstream, b13586, #35332): its dialect's
+    levels are low, medium, high and xhigh, so the server leaves a "none" out and only turns thinking off, which
+    neither the template nor the parser reads; the template's default is "high" (`Reasoning strength: high.`), where
+    it rendered "none" before. gpt-oss and llm-jp render their default "medium" the same way. Ollama's `think: false`
+    is translated to "none" (`OllamaApiSupport`), so such a request now asks these models for medium or high effort.
+    An upstream report is worth considering; `CApiReasoningEffortCaps` holds the behaviour as it is.
+  - **A `reasoning_effort` in `chat_template_kwargs` is not checked** against the levels (only the body's field is,
+    `server-common.cpp`): it reaches the template as given (`ALevelOutsideTheCandidatesOrGivenAsATemplateKwargIsNotChecked`,
+    coverage). Upstream's behaviour, not changed.
+  - **The tests read the developer's real config files** (`~/.config/llama[.cpp]/config.ini`,
+    `/etc/llama[.cpp]/config.ini`): only the tests that point `XDG_CONFIG_HOME` / `APPDATA` at a directory of their
+    own are isolated. Since `patches/0116` no test moves such a file, but a key there (an `alias`, a `ctx-size`)
+    changes what every other test loads. A global test environment (ctest `ENVIRONMENT`, surefire
+    `environmentVariables`: `XDG_CONFIG_HOME`, `APPDATA`, `LLAMA_HOME`) would isolate them; the system file needs
+    root and stays as it is.
+  - **`service.lock` is created with mode 0664** (`common/file-lock.cpp`), inside the 0700 data directory and never
+    removed; only `service.json` is the owner's alone. Harmless inside a private directory, noted only.
+  - **The OpenCL program cache under a `%LOCALAPPDATA%` outside ASCII** (Windows, since b10121, the flash-attention
+    programs since b13591): `default_cache_dir()` builds the path from the narrow `getenv` value and
+    `make_dir_recursive` reads it through `fs::u8path`, which mis-decodes a code-page string (the class of
+    `patches/0024`-`0030`). Needs Windows and an OpenCL device; unverified.
+- **From the b13556-b13584 bump (2026-12-21)** -- what the bump's tests could not reach:
+  - **The imatrix engine never meets a split host copy** (b13584, #34482: a split's copy of a host weight is named
+    `<backend>#<weight>#s<split>` now, where `collector::weight_name` read the backend's name in
+    `s<split>#<backend>#<weight>`). Such a copy exists only where a backend other than the weights' takes an op
+    that reads them -- upstream's case is `llama-imatrix --cpu-moe` on CUDA, whose `offload_op` takes the host
+    experts' MUL_MAT_ID. `jllama_imatrix` takes no argv (no `-cmoe`, no `--rpc`) and drops every RPC device its
+    load did not ask for (`exclude_stale_devices`), and an RPC device has no `offload_op`: measured 2026-12-21 with a
+    live loopback RPC server and `GGML_SCHED_DEBUG=2`, a mixture of experts at `n_gpu_layers` 0 and 99 runs every
+    split on the CPU and the matrix holds the `blk.N.ffn_*_exps` entries. So no test here can be red; on a GPU host
+    a partial offload reaches the copies (the layers left on the CPU, offloaded op by op). Before #34482 the
+    collector's `blk.` filter skipped the misnamed MUL_MATs (missing entries, no error) while their MUL_MAT_IDs were
+    collected under the backend's name. `RpcLoopback.AHostWeightReadBySeveralSplitsIsCopiedInEachSplit` holds the
+    naming itself. Part of "Not measured on a GPU or accelerator". And since #34482 the split index is the end of
+    the name, which `ggml_format_name` cuts at `GGML_MAX_NAME - 1` characters: a weight whose name is that long
+    gives every split's copy the same name (before, the index led and survived the cut; upstream shortened the name
+    in its own test, as `RpcLoopback.AHostWeightReadBySeveralSplitsIsCopiedInEachSplit` did, so no test holds distinct
+    names under truncation). Harmless for the scheduler, which identifies a copy by its tensor; a callback that keys
+    on the name (an imatrix over such a weight) would merge two splits' copies. No real GGUF of the generator or CI
+    has a 63-character weight name.
+  - **DFlash2's graph after #35371** (b13578): strided views instead of contiguous copies, a broadcast instead of a
+    repeat. `CApiInkling2`'s DFlash2 cases pass, but they hold the target's answers and relative effects, not the
+    draft's own numbers; whether the draft computes bit for bit what it did at b13556 was not compared (the draft's
+    tokens and logits recorded on both trees).
+  - **The router's eviction guard** (b13571, #35268): of the change, the refusal of a request without autoload to a
+    model whose stop is under way has a test (`CApiServer.ARouterRefusesARequestWithoutAutoloadToAModelWhoseStopIsUnderWay`).
+    Not covered: a model evicted between the readiness check and the request's hold (the hold is taken under the
+    same lock now; a test needs a seam between the two, which upstream has not, and `LLAMA_SERVER_DEBUG_FAKE_TIMING`
+    sleeps after the hold), and a proxy that outlives a killed worker no longer decrementing the next worker's
+    request count (a second worker holding a request while an eviction is tried). Recorded rather than covered by a
+    stress test that could pass by chance.
+  - **Quark** (b13559, #34041; `tiny_model_spec::quark()`, `CApiQuark`): the tests hold which parameter reaches
+    which layer type (equivalences and changes), not the numbers. Not reached: the YaRN of a real checkpoint as the
+    converter writes it (the ramp in `rope_freqs`, `rope.scaling.attn_factor`) against the Python reference, and the
+    value residual and the depth-scaled residual against an independent double-precision reference, as
+    `test_deepseek2.cpp` holds DeepSeek-V2 -- a `test_quark.cpp` of that kind is open. The refusal of
+    `--split-mode tensor` (`llm_arch_supports_sm_tensor`) needs a GPU. And with the sliding-window type left unset at
+    load the generated model ends the process (SIGSEGV) instead of failing its load: not investigated, since no
+    file can unset it (the type is the architecture's).
+  - **Muse on the token path** (b13580, #35283): `MuseToolCalls` runs the parser over the templates alone, where no
+    vocabulary registers `<|start|>`, `<|message|>` and `<|eom|>`, so `p.token()` takes its literal fallback; only
+    `CApiReasoningBudget.TheBudgetEndsAMuseGlimmerThoughtWithEom` has them as control tokens. A real Muse GGUF (GPT-4o
+    byte BPE with the tags special) and Spark's tool grammar over it are not reached.
+  - **A reasoning budget of 0 next to a continued thought forces a cut end tag** (upstream's
+    `common/reasoning-budget.cpp`, measured 2026-12-21 with the generated model and upstream's Muse Glimmer template):
+    the sampler is primed with the generation prompt, reaches `FORCING` at the start tag and counts every token of the
+    continued thought after it as a forced position, so with a two-token thought it forced `eom|>` of a byte-spelled
+    `<|eom|>`, and nothing at all where `<|eom|>` is one control token. A budget of at least the thought's length is
+    unaffected (the test takes 2). Not ours to patch for now; an upstream report once the policy allows.
+  - **`tinylaya-for-testing` is probably a `tiny_aya` vocabulary** (b13572, #35303 changed how Tiny Aya groups
+    digits): `SystemOneIntegrationTest`'s texts carry no digits, so nothing is expected to move; read its first Java
+    run after the bump.
+  - **A later gcc-toolset for the CUDA job needs #34991** (b13569): `ggml-cuda/internal-ops.cu` included
+    `<immintrin.h>` from b13146 (#33963) to b13568, whose AMX headers nvcc's host pass cannot parse with a newer GCC;
+    it includes `<emmintrin.h>` now. The `crosscompile-linux-x86_64-cuda` job (manylinux_2_28, gcc-toolset-14) built
+    either way. When the image or `build_cuda_linux.sh` moves to gcc-toolset-15 (CUDA 13.5 takes GCC up to 15), this is
+    the change that lets it build; nothing to do at this pin.
+- **From the b13197-b13549 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
+  left to decide:
+  - **Nemotron 3.5 Decision** (b13205, #33620; `tiny_model_spec::nemotron_decision()` since 2026-12-21): not reached
+    are more than 512 questions (refused by upstream), a request without a state-end token next to a model that has
+    one, and the "full" template part's answers against the state/question split.
+  - **Llama 4** (b13219, #33758; `tiny_model_spec::llama4()` since 2026-12-21): the generator writes its dense and
+    expert layers in turn, the shared expert, and the real models' layout or `sliding_window` 0 / a `rope_pattern`.
+    Not reached: the chunked attention and the temperature tuning act from position 8192 on, past any generated
+    context, and the MobileLLM variant without experts is refused by llama.cpp at load.
+  - **A decision model the server refuses at load names no reason** (found 2026-12-21 with the generated Nemotron
+    Decision): `server_context::load_model` logs "failed to init decision model: <reason>" with `SRV_ERR`, a line of
+    `common_log`, and the engine's load keeps only llama.cpp's own log lines (`load_error_scope`), so the error is
+    "could not load model from given file path" alone (a state-end token that is the mask token, labels that are no
+    single tokens, a decision type llama.cpp does not know). The same holds for every other `SRV_ERR` refusal of
+    `load_model`. A fix would keep the first `SRV_ERR` line of the loading thread as well.
+  - **A joint decision's span cap** (b13231, #34514): a decision head reads at most 1024 spans
+    (`llama_n_spans_max`), and a clef / clef-omni request with more questions and options is refused. No generator
+    writes clef; with one, 342 yes/no questions must be refused and the model answer afterwards.
+  - **`--no-chat-input-special` and the Java server's token count** (b13229, #32033): the engine tokenizes every
+    prompt a chat session rendered through `tokenize_chat_prompt` now, so its chat, raw-`messages` and media paths
+    honour the option. `OpenAiCompatServer`'s count routes (`/v1/messages/count_tokens` & co.,
+    `OpenAiBackend.countTokens`) count `applyTemplate` + `tokenize`, which parses every special token: with the
+    option set they count the user's special-token text as one token where the generation takes its bytes. A
+    count through a session (a C API function over `tokenize_chat_prompt` with `is_placeholder`) would close it.
+  - **The Java server's Responses items after a cut-off** (b13236, #31638): upstream's `/v1/responses` marks the
+    message `incomplete` only without tool calls, the last `function_call` `incomplete` (and sends it no
+    `response.function_call_arguments.done`), sets `completed_at` null and `incomplete_details` null on a complete
+    answer. `OpenAiCompatServer`'s translator (`ResponsesApiSupport`, `ResponsesStreamTranslator`) sees only the chat
+    answer's `finish_reason` and keeps `max_output_tokens` for every limit; the item statuses and the
+    `arguments.done` rule could follow upstream's (`ResponsesApiSupportTest`).
+  - **A DFlash draft over an M-RoPE target** (b13233, #34486): a draft without rope sections gets the degenerate
+    sections `[n_rot/2, 0, 0, 0]` and follows the target's positions. A test would write a DFlash draft at the
+    width of `tiny_model_spec::qwen3vl()` with and without the sections and compare the sampled answers.
+  - **Vulkan shaders compiled at run time** (b13265, #33639): Shaderc compiles each shader on its first use, which
+    is latency at a model's first requests, not measured on a GPU. A rebuild of the Vulkan module from the release's
+    source archive without network needs Shaderc's four sources (`-DGGML_VULKAN_SHADERC_SOURCE_DIR`, a Shaderc
+    checkout with `third_party/{glslang,spirv-tools,spirv-headers}`), which the archive does not carry. The
+    module's size with Shaderc linked in is not measured either.
+  - **Phonon's other keys** (b13241, #34439): `clip.gen.audio.eos_threshold`, `clip.gen.audio.flow.time_rms_norm`
+    and the bias of the latent-to-backbone linear are read for a Phonon pack; the test covers the frame rule only.
+  - **Reverb-TTS's voice cloning and clef-2 without generators** (b13289, #34638; b13276, #34533): the generator
+    writes Reverb's backbone and its generation projector with predefined voices (`CApiReverbTts`), not the speaker
+    encoder that clones from a clip with its transcript (a codec encoder, HuBERT, the semantic encoder and the RVQ:
+    about 190 tensors more, and a warmup over 20 s of audio). clef-2's decision head over a qwen4exp trunk is
+    reached only through upstream's code. The engine's rules for Reverb (clones, needs the transcript) are
+    unit-tested in `test_tts_params.cpp`.
+  - **T5 has no generator**: `patches/0115` (an encoder-decoder model's memory probe) is held by the Cohere pair; a
+    T5 model, the other encoder-decoder architecture, is loaded by no test.
+  - **BF16 matmul results** (b13272, #33024): the CPU can write a BF16 MUL_MAT / MUL_MAT_ID result, which the
+    repack buffer refuses -- should a llama graph set that compute type, MoE matmuls leave `patches/0022`'s batched
+    path for ggml's generic one, and `patches/0044`'s walk meets BF16 results whose backward pass is unverified.
+  - **Fish Audio Realtime1** (b13319, #34738): the projector `fish_rt_a` (the Qwen3 audio stem, a streaming
+    windowed attention encoder, a log-mel with a fixed floor, `<|audio_end|><|audio_start|>` between blocks of 13
+    rows) and its realtime audio stream are reached by no generator. A variant of
+    `write_tiny_qwen3a_mmproj_gguf` with `attn_window_size`, `post_ln` and the K/V heads would reach the token count
+    and the stream.
+  - **M-RoPE audio positions in a realtime session** (b13319, #34738): `server_realtime_slot::decode` passes a
+    position per M-RoPE section for audio rows; before it read past one `llama_pos` on the stack. A test would pair
+    `tiny_model_spec::qwen3vl()` with the LFM3 audio encoder at its width and run a live transcription (red under
+    AddressSanitizer). The same single-position pattern stays upstream at `common/speculative.cpp` (an encoder
+    batch `add_embd(..., &pos, ...)`), harmless while that context has one position per token.
+  - **AVX-VNNI Q4_K repack kernel** (b13313, #33343): compiled only into the `alderlake` CPU module, which no CI
+    runner picks; `test_moe_repack`'s Q4_K cases and `c_abi`'s K-quant check never reach it. Run both on a Core
+    Ultra or under Intel SDE `-adl`.
+  - **qwen4exp, Spark 2.5 and DFlash's erf GELU** (b13323 #34647, b13322 #34431): Hadamard-folded qwen4exp weights,
+    Spark 2.5's erf GELU and a DFlash draft whose `dflash.hidden_activation` is `gelu` (erf) instead of
+    `gelu_pytorch_tanh` have no generator; a DFlash case over the existing draft generator was too weak to be red
+    (the two GELUs differ by about 1e-3 on its activations).
+  - **s390x prefetches** (b13312, #34580): performance only, unmeasured; cfarm191 (z16) against b13293.
+  - **Draft contexts share their target's compute buffers** (b13338, #34202): a draft, MTP, EAGLE-3 or DFlash
+    context is a child of its target (`ctx_other`), and the target's destructor asserts that it has no children
+    left -- any engine code that frees a target before its draft ends the process (`server_context::destroy()` frees
+    the draft first). The memory a load reports for a draft (fit, `llama_get_memory_breakdown`) no longer counts the
+    shared buffer (`LLAMA_SHARE_COMPUTE_BUFFERS=0` turns the sharing off; README and `setModelDraft`'s Javadoc).
+    No test reaches a graph reuse after the partner grew the buffers (a llama.h case with two contexts of one model,
+    the target decoding one token twice around a large draft batch, would).
+  - **The MoE cache borrows the prefill scratch** (b13353, #33473): GPU only (`--moe-cache-cpu-share` with a GPU
+    backend); `llama_test_get_moe_cache_borrow_info` is a new export of the shipped `libllama`.
+  - **The prompt cache on disk** (b13372, #32303; `ModelParameters.setCacheDiskPath` & co. and
+    `ServerMetrics.getPromptCacheDisk()` since 2026-12-20). On Windows the cache directory is a narrow string
+    (`server_prompt_cache_disk` builds its `std::filesystem::path` from it, and `common_file_lock` converts its lock
+    path through the active code page) -- the same class as `patches/0024`-`0030`, but `common_file_lock` is shared
+    with the download cache, whose callers pass code-page strings; a patch needs both sides at once. The disk cache
+    stores only states computed with the load's LoRA config, so after `setLoraAdapters` every save is skipped
+    (visible in `getPromptCacheDisk().getSkipsLoraTotal()`). One test saves and loads a prompt across two loads
+    (`CApiPromptCache.APromptCacheOnDiskKeepsAPromptForTheNextLoadAndCountsItInTheMetrics`); untested: the size
+    limit and its evictions, the minimum length, a partial prefix match, a file of another model in the directory,
+    and two processes sharing one directory (the lock).
+  - **lfm3-d1's typed answers** (b13376, #33987): number, box, boxes and multiple-choice questions, the calibration
+    tables and `score_readout` / `abstain_below` beyond their refusal are reached by no test; a box needs the
+    LFM3-Omni vision encoder next to the d1 template, and a spoken lfm3-d1-omni question in a packed set
+    (`fill_task_set`, which calls `process_mtmd_prompt` without `patches/0054`'s `media_may_end`) an lfm3-d1-omni
+    generator.
+  - **The quantizer's measured dKL scoring** (b13415, #33794): upstream's `llama-quantize` scores the search of a
+    target size by the degrade-one dKL probe rows an importance matrix can carry (`llama-imatrix --dkl-probe`,
+    `llama_model_quantize_params::dkl_probes`); `jllama_quantize_target` passes no probes, so one matrix gives
+    another type mix than upstream, and `jllama_imatrix` writes none (the probe needs a writable, unmapped model).
+    The loader now refuses a matrix whose probe arrays are partly missing or of unequal length -- untested here.
+  - **The graph allocator's zero-size free** (b13411, #34898): freeing a tensor of no elements inside a free block
+    no longer splits it; upstream's `test_free_zero_size` needs a buffer type of alignment 8, which no test here
+    has (the trainer's chunked buffer type could take it).
+  - **Thin images** (b13404, #34952): the resizers of Qwen2/2.5-VL, Pixtral, MiniCPM-V and LFM2 cap the long edge of
+    a very thin image; no generator writes one of those projectors.
+  - **Prompt sharing across slots** (b13445, #32358): on by default for a model the engine loads with several
+    slots, a unified cache and flash attention; held by one C test (two requests, one copy). Untested: a slot that
+    waits for a donor (`SLOT_STATE_WAIT_OTHER`) while `jllama_slot_action` saves, restores or erases it, or while the
+    donor's task is cancelled or interrupted; the interplay with `patches/0021`'s LoRA labels beyond upstream's own
+    check (a donor of other adapters is skipped).
+  - **`llama_model_n_embd_nextn`** (b13459, #34462): new in llama.h; qwen4exp and deepseek4 with `--embedding` no
+    longer read out of bounds at warmup, and the model meta's `n_embd_out` is their embedding width now. No generator
+    writes either.
+  - **The ROCm `--offload-compress` line** (b13465, #35094): upstream compresses the HIP device code itself
+    (`GGML_HIP_OFFLOAD_COMPRESS`, default ON) and then reverted it at b13487 (#35140) over a ccache issue of its Ubuntu
+    ROCm release; `llama/CMakeLists.txt` keeps its own line either way. Whether the issue concerns sccache over compressed
+    bundles too is unread (#35094).
+  - **KV preemption** (b13482, #33562; `setKvUnifiedPreempt` and `getKvPreemptionsTotal()` since 2026-12-20).
+    Untested: a paused request that `jllama_slot_action` saves,
+    erases or restores, one the caller interrupts or releases while paused, and `patches/0106`'s runtime tuning
+    posted while a request is paused.
+  - **Glimmer 1.5, what `CApiMuseGlimmer` (2026-12-20) does not reach:** b13514 (#35195) sets BF16 accumulation on
+    the adapter's three matmuls, which the CPU backend never reads (no test can be red on the CPU); b13509's single
+    frame of a one-frame source (one bitmap instead of the pair {0, 0}) is the same embedding through the engine,
+    only a test through mtmd's helper with an `mtmd_helper_video_decoder` of its own would see it. And a possible
+    upstream defect to check against the real checkpoint: with `v.patch_embd.weight.1` present -- what the converter
+    writes since b13489 -- the graph takes `build_inp_temporal_merge`, which adds no `v.patch_embd.bias`, while the
+    legacy still-image path (`build_inp`) does (the legacy video pair does not either); if the HF patch embedding has a
+    bias, it is dropped since b13489 (the generator writes none, so the sweep cannot see it). And which of 1.0 and 1.5
+    swaps the grid's sides for the position table is not held: the test sees only that they differ for a non-square
+    picture, which a swap of the two rules would leave green -- a reference would need a position table with a known
+    orientation and a picture whose patches differ.
+  - **`patches/0111` has no Windows guard** (b13517, #35218): the router's spawn route and the service socket are
+    reached by `CApiServer.AnEmbeddedRouterServesItsServiceSocketAndStopsThroughIt` only, which runs on POSIX; a
+    Windows port of that test, with a model under a non-ASCII name spawned through `/service/spawn`, would turn
+    the patch red there.
+  - **NemoChonk, what `CApiNemoChonk` (2026-12-20) does not reach:** llama.cpp cannot save the architecture
+    (`llama_arch_supports_save` false, and `llama_model_save_to_file` asserts on it); the trainer refuses NemoChonk
+    today before its first step (`GATED_DELTA_NET` has no backward pass), but once ggml differentiates every op of its
+    graph the trainer would end the process at the save -- it should ask whether the architecture can be written
+    before it trains, which llama.h does not expose. No `CApiWeightScales` row: the generator draws the attention at
+    scales of its own, without the helper that writes a `<matrix>.scale`. The indexer's cache in a slot file is held
+    only by the restore answering as the cached prompt, not by a revert. The generator always writes the MTP block's
+    `ffn_pre_exp_norm`, which llama.cpp loads as optional for the draft (`routed = cur` without it): that path is not
+    reached.
+  - **llama.cpp's saver drops `hidden_activation`** (b13549, #33441): GPT-NeoX and ModernBERT read their activation
+    from `<arch>.hidden_activation`, which `llama_model_save_to_file` does not write. Not reachable through this
+    library today: the trainer, the only caller of the saver here, refuses GPT-NeoX (its LayerNorm, `NORM`, has no
+    backward pass; `CApiTrainer.AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAndTheProcessGoesOn`) and
+    every encoder. Once ggml differentiates `NORM`, a GPT-NeoX with tanh GELU (`gelu_new`) fine-tuned by
+    `jllama_finetune` would come back from its own output with exact GELU, without an error. Upstream's to fix (the
+    saver would map `llm_ffn_op` back to a name).
+  - **Not reached by a generator:** the KV cache re-created when automatic flash attention resolves to disabled
+    (b13516, #26460; the CPU resolves it enabled, a GPU without flash attention reaches it).
+- **From the b13085-b13197 bumps (2026-12-19)** -- what the bumps' tests could not reach, and what is
+  left to decide:
+  - **RPC graph uids across two models on one endpoint** (b13095, #34054): `RpcLoopback.AGraphCachedBeforeABufferWasFreedIsSentAgain`
+    holds the client half with ggml calls. In this project the defect is reached when two models share one
+    `--rpc` endpoint: model A generates (graph reuse sends cached uids) while model B on the same endpoint is
+    freed or falls asleep (`--sleep-idle-seconds` frees its buffers) -- before b13095 the JVM aborted at A's
+    next reused step. A projector on the RPC device does not reach it (the scheduler gives every split a new
+    uid after a free). An end-to-end test needs a deterministic interleaving (a hook between two generation
+    steps of A), so it is not written.
+  - **`enableUiAgent()` / `ModelFlag.UI_AGENT` write a no-op** (b13110, #34107): upstream keeps `--ui-agent`
+    as a deprecated option that only logs a warning, and `/props` has no `ui_agent` any more. By rule 2 of the
+    wire-name registries a name with no effect is deleted, never deprecated -- a public API removal
+    (`ModelParameters.enableUiAgent()`, `ModelFlag.UI_AGENT`, their rows in `ModelParametersExtendedTest` and
+    `ModelFlagTest`), to decide at the consolidation, once later bumps show whether upstream drops the option.
+    The Javadoc says it has no effect since b13110. `--agent` (`enableAgent()`) is what offers a server's tools.
+  - **Qwen4 Exp with a fused `attn_qkv`** (b13111, #33853): the full-attention layers build Q, gate, K and V
+    through `build_qkv` now, so a GGUF with a fused QKV weight runs (it crashed on null weights before) and
+    separate Q/K/V files read optional biases. No generator writes `qwen4exp` (hyper-connections, the QSA indexer,
+    a gated delta net, experts); a test would compare a fused file with the separate one. Later bumps changed the
+    architecture further with nothing here to reach it: the PLE conv as a direct depthwise conv (b13152, only the
+    op is held, `test_conv_2d_dw.cpp`) and the QSA selection read through K/V row lists with the internal op
+    `ggml_internal_top_k_rows` (b13159, #33007) -- a generator would compare a prompt in one batch, with `-ub 1` and
+    with `LLAMA_KV_ROWS_DISABLE` set.
+  - **Metal's NORM fusion with a reused intermediate** (b13103, #34108): the shipped Metal library no longer fuses
+    NORM(+MUL(+ADD)) when another node reads an intermediate. A ggml-level test (`n = norm(x); m = mul(n, n)` on
+    the GPU device against the CPU, skipped without one) could run on the Metal build's ctest job; the runner's
+    paravirtual GPU is not guaranteed to take the op, so it is not written.
+  - **Hugging Face sharing in the shipped WebUI** (b13125, #34178): upstream builds the WebUI with sharing
+    conversations to Hugging Face datasets and its OAuth sign-in unless `VITE_PUBLIC_HUGGING_FACE=false`. It
+    was off in every jar so far, and `build-webui` sets the variable to `false` to keep it so (measured at
+    b13129: the default build carries "Share to Hugging Face" and `oauth/authorize`, the build with `false`
+    neither). To decide: offer it (drop the variable; data leaves only when a user shares) or keep it off.
+  - **Inkling 2's node order** (b13129, #33726): the relative-position bias and the sinks are expanded before the
+    layer's KV stores, so CUDA can fuse PAD, MUL_MAT and SUB and the attention stays with its KV cache under
+    partial offload; the CPU computes the same values. A guard would record the node order through
+    `llama_context_params.cb_eval` over the generated Inkling 2 and require each layer's bias before its
+    `SET_ROWS` into `cache_k_l<il>` -- an upstream layout detail without an effect on the CPU, so not written.
+  - **DeepSeek-V4.1 (`deepseek41`) has no generator** (b13145, #33578: its prompt processing, a multi-ubatch
+    SWA mask, the rollback margin and the DSpark draft's stale KV). A generator of its hyper-connections,
+    compressed KV cache and indexer is large; until then nothing here runs the architecture.
+  - **`--kv-offload-dir` can end the process twice** (b13576, #34174, `ModelParameters.setKvOffloadDir`). The file
+    is sparse and mapped `MAP_SHARED`: a write into the mapping that a full or quota-limited file system cannot back
+    raises `SIGBUS` in native code, and the JVM ends without an exception. `RLIMIT_FSIZE` cannot reproduce it (the
+    load's `ftruncate` set the size first, a page fault inside it is not counted). And `llama_kv_cache::clear`
+    (`src/llama-kv-cache.cpp`) drops the file's pages with `ftruncate` to 0 and back and asserts that both succeeded
+    (`GGML_ASSERT(ok && "kv_offload_dir: ftruncate failed")`): the server's memory probe (`patches/0032`, `0115`), the
+    warmup and every `llama_memory_clear` reach it, so an `ftruncate` that fails after the load (EIO on the mount, a
+    file-size limit lowered meanwhile) ends the process. Every failure of the load itself (`mkstemp`, the first
+    `ftruncate`, `mmap`) throws and is refused by name (`CApiKvOffloadDir`). To decide: a patch that throws from
+    `clear()` (its callers do not expect an exception either), `posix_fallocate` at load on Linux (which gives up the
+    sparse file upstream wants), or leave it to the Javadoc, which says so now.
+  - **The DSA family, Kimi K3.1 and Qwen4 Exp have no generator**, so the other half of #34174 runs nowhere here:
+    `llama_kv_cache_dsa` with the file (DeepSeek-V3.2, GLM-DSA, Mistral Large 4, HY-V4, dots3note), the DSA
+    `build_attn` whose K copy moved after the top-k selection, and the MLA branch of the row gather
+    (`build_attn_gather_file_kv`, V a view of the gathered K). The gather itself needs a second backend
+    (`ggml_backend_sched_get_n_backends > 1`), so on a CPU-only host the generated NemoChonk keeps its K/V in the
+    file and attends over the top-k mask as before; whether the macOS Metal ctest job, or a loopback RPC device next
+    to the CPU, builds it was not measured. A `deepseek32` writer over `deepseek2_writer` with the indexer tensors of
+    `src/models/deepseek32.cpp` would reach the first two.
+  - **The MoE cache's lookup within the CUDA graph** (b13146, #33963): with host experts in pinned memory
+    (`-lm none|mlock|dio`) and batches of up to 8 tokens, the CUDA module looks up the cache and copies the
+    missing experts on the device (`LLAMA_MOE_CACHE_IN_GRAPH=0` turns it off). The cache needs a GPU backend
+    (`CApiMoeCache` holds only the refusal without one), so nothing here runs it; upstream's
+    `test-moe-cache-ops` covers the ops on a GPU. Part of "Not measured on a GPU or accelerator".
+  - **The router's service socket in a `NativeServer`** (b13177, #31489): `--service-sock <path>.sock` makes an
+    embedded router the user's llama.cpp service -- `service.json` (mode 0600) and `service.lock` in llama's
+    data directory since b13588 (#35229: `$LLAMA_HOME`, else `~/.llama`, `%LOCALAPPDATA%\llama`; the config
+    directory `$XDG_CONFIG_HOME/llama.cpp` before, where an older build's running service is still found),
+    the router API without the API key on the socket,
+    `/service/spawn` (models started through the router's worker command, `setWorkerCommand`) and
+    `/service/logs`. `CApiServer.AnEmbeddedRouterServesItsServiceSocketAndStopsThroughIt` covers start, status
+    and stop; `/service/spawn` and `/service/logs`, Windows (AF_UNIX there) and whether `ModelParameters` / the
+    README should name the option are open. Upstream's `llama service` client is not shipped.
+  - **DSpark Spark2.5 drafts** (b13178, #34316): `src/models/dflash.cpp` reads the Spark2.5 variant; the generator
+    writes no such draft.
+  - **An lfm3-d1 decision prepares its media as the reference does** (b13184, #33985): frames at their stored size
+    (`no_pixel_aspect`), audio resampled with a windowed sinc (`audio_resample_sinc`), pictures above
+    `clip.vision.image_input_max_pixels` downscaled first. The generator writes lfm3-d1 decision models and the
+    LFM3 projectors, but no test sends a d1 decision media; a guard would hold a clip at another rate than 16 kHz
+    answering otherwise than the chat path's linear resampling, and an anamorphic video's frame count.
 - **From the b12849-b12874 bumps (2026-11-30)** -- what the bumps' tests could not reach, and what is
   left to decide:
   - **T5's dense KQ bias** (b12859, #33178, moved into the mask of the path without flash attention) is
@@ -380,7 +773,9 @@ Two checks outside the pipeline were red on this branch, none of them a required
     recent ... supports versions below 2.4.30") and fails the whole Java analysis. Dependabot's weekly
     `maven` group will propose `kotlin-stdlib` / `kotlin-maven-plugin` 2.5.x again; leave it unmerged (or
     take it together with a CodeQL release whose changelog names Kotlin 2.5) -- `llama-kotlin/pom.xml`
-    says the same next to the version. The CodeQL workflow is the reusable one of bernardladenthin/actions.
+    says the same next to the version. It came back with the group merge of 2026-12-20 (bernardladenthin/java-llama.cpp#646, CodeQL red on `main`) and
+    was set back to 2.4.21 a second time; an `ignore` for `org.jetbrains.kotlin:*` >= 2.5 would need the template of
+    bernardladenthin/actions, or `.github/dependabot.yml` taken out of the templates here. The CodeQL workflow is the reusable one of bernardladenthin/actions.
   - **GCC 15 drops stores before a throwing `new`** (`-fassume-sane-operators-new-delete`, its default):
     `patches/0051` relied on that and did nothing in a GCC 15 build, found on the `ubuntu-26.04` runner
     image. No other place of ours resets state before a throwing allocation on purpose (the review round
@@ -488,8 +883,9 @@ Two checks outside the pipeline were red on this branch, none of them a required
     only.
   - **The OpenCL backend split** (#29354, one file per operation, 81 files) is meant to change nothing; the
     three OpenCL module jobs build it, and no CI job runs an OpenCL module on a device (as before).
-  - **`patches/0061` is a fix of stb_image itself** (nothings/stb master carries the unsigned height check
-    too): worth an issue there with the two-line reproducer, not before the release (policy).
+  - **`patches/0061` was a fix of stb_image itself** (nothings/stb master carries the unsigned height check
+    too): worth an issue there with the two-line reproducer, not before the release (policy). llama.cpp no
+    longer uses stb_image since b13206 (Wuffs), so the patch is gone; the issue would be stb's alone.
 
 - **Fine-tuning does not train the token embedding** (measured at b12838, 2026-11-28): llama.cpp
   leaves `token_embd.weight` out of the trained parameters on purpose -- `llama_set_param` in
@@ -613,12 +1009,13 @@ fix every site measured, [`docs/handover/local-agent-report-windows-non-ascii-pa
 
 **Left open by the review of 2026-11-18** (two review agents over the branch; the defects they
 found are fixed, these are what is left)
-- **Keys of `/etc/llama.cpp/config.ini`** (`common_params_apply_system_config`, applied inside every
+- **Keys of llama.cpp's config files** (`/etc/llama[.cpp]/config.ini`, the user's; `common_params_apply_system_config`, applied inside every
   parse): the log keys bypass the log-file holders and the scan for `--log-disable`; an `rpc` key
   connects to its server inside the parse, under the log lock (the argv and `LLAMA_ARG_RPC` no longer
   do, see "RPC backend"), and `pin_devices`, which does not know that server, leaves its device out of
-  the load. The user's file is read too (`$XDG_CONFIG_HOME/llama.cpp/config.ini`, `%APPDATA%` on
-  Windows). The keys of the requests that print and `exit(0)` (`help`, `list-devices`, `cache-list`, ...)
+  the load. The user's file is read too (`$XDG_CONFIG_HOME/llama/config.ini`, `%APPDATA%` on Windows, since
+  b13588; the legacy `llama.cpp` directory's while that does not exist, which `patches/0116` keeps from being
+  moved), and the system's `/etc/llama/config.ini` next to the legacy one. The keys of the requests that print and `exit(0)` (`help`, `list-devices`, `cache-list`, ...)
   are dropped with a warning since 2026-12-08 (`patches/0104`; `version` was never read, the preset reader
   skips that key); the log and `rpc` keys are not handled (the review of 2026-11-19).
 - **The models handler honours its environment** (since the load runs it, 2026-11-19):
@@ -677,6 +1074,12 @@ the log lock)
   predictor and text width at 512 (`KOKORO_N_HIDDEN`), 9 harmonics, an ISTFT of 20/5 and 300 samples
   per F0 step, so a random pair could not be small, and the host reads its LSTMs itself (about 120
   coupled tensors). The real pair covers the pipeline in CI.
+- **The MoE cache's warmup at load** (b13563, #35301) needs a GPU backend like the cache: a test would load a
+  mixture of experts with `-cmoe --moe-cache-mib`, require the `warmup: populated` line, and compare the hit count of
+  the first request with that of a load under `LLAMA_MOE_CACHE_WARMUP=0` (in a process of its own). No runner here
+  hosts the cache; whether the macOS Metal job does is not measured. The same for the Apple memory estimate of
+  b13583 (#34961), which decides when the cache reads the experts with direct I/O and depends on the host's memory
+  statistics (`LLAMA_MOE_CACHE_DIRECT_IO` forces either way).
 - **The MoE cache's pinned host experts and direct-I/O reads** (b13024 #33698, b13042 #33612, b13068 #33966)
   need a GPU backend with a pinned host buffer: the cache refuses a CPU-only build ("MoE cache requires a GPU
   backend"), and an RPC device has no host buffer type. Not measured.
@@ -724,8 +1127,11 @@ stream-K tuning (b12496); the CUDA module's FP8 KV cache (#28413), flash-attenti
 (b12289) and its SM103 kernels, few-row MMQ and NVFP4 prefill (b12387; decided 2026-11-14 not to
 measure); the Vulkan flash attention for Intel; Vulkan with `VK_NV_cooperative_matrix2` (#31526); the
 OpenCL module's decomposed flash attention on an Adreno GPU (#32046) and the CUDA change #32067;
-the SYCL XMX (DPAS) code paths (b11980, #31125). Not benchmarked: the NEON 4x4 `sgemm` tile on
-aarch64 (CI builds and runs it).
+the SYCL XMX (DPAS) code paths (b11980, #31125); the CUDA and HIP MMQ path re-quantizing IQ2_XS to
+Q8_0 on load (b13548, #35243; IQ2_S since b13551, #35307), the simplified MMVQ launches (b13550, #35142), the OpenCL
+Adreno kernels of b13554-b13556 (a residual add fused into the following RMS norm, #30184; Adreno 850 with an
+unparsed compiler version, #30555; the 32-bit transpose when restoring Q4_0 weights, #35298) and the launch bounds of CUDA's RMS norm (b13547, #34667); the OpenCL kernels of b13557-b13562 (the gated delta net's chunked prefill and recurrent-cache fusions and Mamba2's `ssm_scan` row fold, #30183; int8 attention scores for 512-wide heads on an Adreno 850, #35324; the Q5 noshuffle GEMM's output offset, #35278; `MUL_MAT_ID` for the IQ expert types, #34622; the decode GEMV over the resident slots, #35326), the CUDA `mul_mat` path for K <= 8 (b13565, #35314), the CUDA module's internal host call on a driver below 13.1 (b13566, #35378: the MoE cache's host call took `cudaLaunchHostFunc_v2`, which needs a 13.1 driver, and aborted with a 13.0 driver next to the 13.5 runtime; it falls back to `cudaLaunchHostFunc` now), the Vulkan BF16 and misaligned-batch-stride matmul fixes (b13579, #35244) and `--split-mode tensor` across two GPUs with a zero-sized slice (b13568, #35367: the meta backend's `graph_optimize` forwarding and its delayed AllReduce; one device is reached by the Metal jobs' `CApiEnumSweep` row). The cache size `--moe-cache-fit` picks with a projector and `--fit off` (b13564, #35356: the projector's measured memory is its margin per device; on the CPU only the measure is checked, `CApiMoe.MoeCacheFitWithFitOffKeepsTheProjectorsMemoryAsItsMargin`), and the split host copies of a partly offloaded `jllama_imatrix` run named as b13584 names them (#34482). Not benchmarked: the NEON 4x4 `sgemm` tile on
+aarch64 (CI builds and runs it); the OpenCL changes of b13590-b13596 (contiguous f32 LEAKY_RELU, #34465; the flash-attention programs in the on-disk program cache, #31484; the Q4_K scales' address space, #35252; the MoE dp4a kernels' host side for Q4_1, Q5_0, Q5_1 and Q5_K, #33640, effective only with Qualcomm's kernel library; Q4_0 and Q8_0 views through get_tensor and MUL_MAT, #35439 and #35441; the argsort pointer casts, #35477), the CUDA ssm_conv_state fusion along the tokens of a prompt batch (b13597, #34386), the Xe flash-attention prefill path of Vulkan on Intel Alchemist dGPUs (b13599, #34423), a fused op kept on a real accelerator device (b13602, #35519; held with an accelerator of the test's own, `CApiAccelDevice`), the CUDA dp4a MMQ path in the mma data layout (b13605, #35431) and the BF16 gated-delta-net decode fusions (b13607, #34787), Vulkan's multi_add fusion without RTE fp16 (b13604, #34494), and `--fit` / `--moe-cache-fit` measuring a DFlash, EAGLE-3 or Gemma 4 assistant draft with its target context and keeping the draft's ubatch (b13608, #35189; on a host without a GPU the fit changes nothing), and that the macOS dylib no longer links MetalKit (b13598, #34287), which only `verify-native-deps.py` over the real artifact in the `package` job proves.
 
 **Compatibility notes to carry into the release notes**
 - **RPC protocol 11** (b12931, `RPC_CMD_SUPPORTS_OP`; 10 since b12387, 9 since b12217): `RpcServer` and

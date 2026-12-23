@@ -18,13 +18,13 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**95 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**100 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
 | 0002 | [`0002-server-preserve-caller-load-progress-callback.patch`](#0002-server-preserve-caller-load-progress-callbackpatch) | server: keep a load-progress callback the embedding caller installed | 1 | 1 |
 | 0003 | [`0003-pr22393-server-add-slot-prompt-similarity-getter-setter.patch`](#0003-pr22393-server-add-slot-prompt-similarity-getter-setterpatch) | Upstream PR: ggml-org/llama.cpp#22393 — "server : add slot_prompt_similarity getter/setter" | 2 | 2 |
-| 0006 | [`0006-server-embed-native-server-jni.patch`](#0006-server-embed-native-server-jnipatch) | server: make llama_server() embeddable in a host process (no signal handlers, stoppable) | 1 | 7 |
+| 0006 | [`0006-server-embed-native-server-jni.patch`](#0006-server-embed-native-server-jnipatch) | server: make llama_server() embeddable in a host process (no signal handlers, stoppable) | 1 | 9 |
 | 0007 | [`0007-server-attach-http-frontend.patch`](#0007-server-attach-http-frontendpatch) | server: let an embedding host attach the HTTP frontend to an already-loaded server_context | 1 | 2 |
 | 0008 | [`0008-server-models-worker-cmd-override.patch`](#0008-server-models-worker-cmd-overridepatch) | server: let the router spawn its model workers through a host-supplied command | 1 | 2 |
 | 0014 | [`0014-common-log-callback-sink.patch`](#0014-common-log-callback-sinkpatch) | common: add a callback sink to common_log (common_log_set_callback) | 2 | 6 |
@@ -56,21 +56,20 @@ match a binary to this page.
 | 0042 | [`0042-common-a-json-schema-whose-bounds-admit-no-value-is-refused.patch`](#0042-common-a-json-schema-whose-bounds-admit-no-value-is-refusedpatch) | common : a JSON schema whose bounds admit no value is refused | 2 | 6 |
 | 0044 | [`0044-llama-fine-tuning-refuses-a-graph-op-without-a-backward-pass.patch`](#0044-llama-fine-tuning-refuses-a-graph-op-without-a-backward-passpatch) | llama : fine-tuning refuses a graph op without a backward pass | 3 | 10 |
 | 0045 | [`0045-common-a-scaled-files-path-is-split-from-its-scale-at-the-last-colon.patch`](#0045-common-a-scaled-files-path-is-split-from-its-scale-at-the-last-colonpatch) | common : a scaled file's path is split from its scale at the last colon | 1 | 3 |
-| 0046 | [`0046-server-a-failed-download-or-load-lets-models-sse-send-its-last-event.patch`](#0046-server-a-failed-download-or-load-lets-models-sse-send-its-last-eventpatch) | server : a failed download or load lets /models/sse send its last event | 3 | 7 |
+| 0046 | [`0046-server-a-failed-download-or-load-lets-models-sse-send-its-last-event.patch`](#0046-server-a-failed-download-or-load-lets-models-sse-send-its-last-eventpatch) | server : a failed download or load lets /models/sse send its last event | 3 | 6 |
 | 0048 | [`0048-server-a-named-tool-choice-reaches-every-chat-format-and-route.patch`](#0048-server-a-named-tool-choice-reaches-every-chat-format-and-routepatch) | server : a named tool choice reaches every chat format and every route | 2 | 3 |
 | 0049 | [`0049-ggml-every-gradient-the-backward-pass-stores-is-contiguous.patch`](#0049-ggml-every-gradient-the-backward-pass-stores-is-contiguouspatch) | ggml : every gradient the backward pass stores is contiguous | 1 | 4 |
 | 0050 | [`0050-llama-a-training-step-that-fails-ends-the-epoch-with-its-reason.patch`](#0050-llama-a-training-step-that-fails-ends-the-epoch-with-its-reasonpatch) | llama : a training step that fails ends the epoch with its reason | 4 | 18 |
 | 0051 | [`0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twice.patch`](#0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twicepatch) | ggml-cpu : a work buffer that cannot be allocated is not freed twice | 1 | 2 |
 | 0052 | [`0052-mtmd-helper-an-audio-clip-of-fewer-than-two-samples-is-refused.patch`](#0052-mtmd-helper-an-audio-clip-of-fewer-than-two-samples-is-refusedpatch) | mtmd-helper : an audio clip of fewer than two samples is refused, not asserted on | 1 | 1 |
 | 0053 | [`0053-server-an-embedded-server-leaves-the-hosts-backend-alone-when-it-stops.patch`](#0053-server-an-embedded-server-leaves-the-hosts-backend-alone-when-it-stopspatch) | server : an embedded server leaves the host's backend alone when it stops | 1 | 2 |
-| 0054 | [`0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refused.patch`](#0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refusedpatch) | server : a multimodal prompt that ends with its media is refused, not asserted on | 3 | 7 |
+| 0054 | [`0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refused.patch`](#0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refusedpatch) | server : a multimodal prompt that ends with its media is refused, not asserted on | 3 | 6 |
 | 0055 | [`0055-ggml-opt-the-gradient-accumulators-of-a-graph-built-per-step-are-zeroed-every-period.patch`](#0055-ggml-opt-the-gradient-accumulators-of-a-graph-built-per-step-are-zeroed-every-periodpatch) | ggml-opt : the gradient accumulators of a graph built for every step are zeroed every period | 1 | 1 |
 | 0056 | [`0056-ggml-the-gradient-of-a-view-of-a-strided-tensor-lands-on-its-own-elements.patch`](#0056-ggml-the-gradient-of-a-view-of-a-strided-tensor-lands-on-its-own-elementspatch) | ggml : the gradient of a view of a tensor that is not contiguous lands on its own elements | 1 | 1 |
 | 0057 | [`0057-server-a-stop-cancels-the-stream-sessions-before-it-waits-for-their-workers.patch`](#0057-server-a-stop-cancels-the-stream-sessions-before-it-waits-for-their-workerspatch) | server : a stop cancels the stream sessions before it waits for their workers | 2 | 3 |
 | 0058 | [`0058-cpp-httplib-the-read-of-a-request-ends-when-the-server-stops.patch`](#0058-cpp-httplib-the-read-of-a-request-ends-when-the-server-stopspatch) | cpp-httplib : the read of a request ends when the server stops | 1 | 2 |
 | 0059 | [`0059-common-the-grammar-keeps-the-first-character-of-a-generation-prompt.patch`](#0059-common-the-grammar-keeps-the-first-character-of-a-generation-promptpatch) | common : the grammar keeps the first character of a generation prompt the vocabulary joins with its space prefix | 1 | 1 |
 | 0060 | [`0060-cpp-httplib-a-request-in-flight-sees-its-connection-closed-when-the-server-stops.patch`](#0060-cpp-httplib-a-request-in-flight-sees-its-connection-closed-when-the-server-stopspatch) | cpp-httplib : a request in flight sees its connection closed when the server stops | 1 | 1 |
-| 0061 | [`0061-vendor-stb-image-a-top-down-bmp-is-read-again.patch`](#0061-vendor-stb-image-a-top-down-bmp-is-read-againpatch) | vendor : stb_image reads a top-down BMP again | 1 | 1 |
 | 0063 | [`0063-mtmd-the-stacked-audio-frames-are-padded-by-division.patch`](#0063-mtmd-the-stacked-audio-frames-are-padded-by-divisionpatch) | mtmd : the stacked audio frames are padded by division, not by bit mask | 1 | 1 |
 | 0064 | [`0064-common-every-parse-replaces-the-default-dry-sequence-breakers.patch`](#0064-common-every-parse-replaces-the-default-dry-sequence-breakerspatch) | common : every parse replaces the default DRY sequence breakers | 2 | 2 |
 | 0065 | [`0065-common-a-json-call-format-makes-one-call-without-parallel-tool-calls.patch`](#0065-common-a-json-call-format-makes-one-call-without-parallel-tool-callspatch) | common : a JSON call format makes one call without parallel_tool_calls | 1 | 1 |
@@ -87,10 +86,9 @@ match a binary to this page.
 | 0076 | [`0076-common-block-drafts-fit-the-draft-batch.patch`](#0076-common-block-drafts-fit-the-draft-batchpatch) | common : block drafts fit the draft batch | 1 | 8 |
 | 0077 | [`0077-ggml-rpc-a-cached-tensor-is-read-by-its-hash-and-its-utf8-path.patch`](#0077-ggml-rpc-a-cached-tensor-is-read-by-its-hash-and-its-utf8-pathpatch) | ggml-rpc : a cached tensor is read by its hash and its UTF-8 path | 1 | 3 |
 | 0078 | [`0078-common-an-allof-merges-its-strings-and-arrays-and-refuses-a-contradiction.patch`](#0078-common-an-allof-merges-its-strings-and-arrays-and-refuses-a-contradictionpatch) | common : an allOf merges its strings and arrays and refuses a contradiction | 1 | 3 |
-| 0079 | [`0079-server-a-stop-during-the-models-download-ends-the-download.patch`](#0079-server-a-stop-during-the-models-download-ends-the-downloadpatch) | server : a stop during the model's download ends the download | 1 | 5 |
+| 0079 | [`0079-server-a-stop-during-the-models-download-ends-the-download.patch`](#0079-server-a-stop-during-the-models-download-ends-the-downloadpatch) | server : a stop during the model's download ends the download | 1 | 6 |
 | 0080 | [`0080-ggml-the-gradient-of-a-broadcast-second-source-of-sub-and-div-is-summed-back.patch`](#0080-ggml-the-gradient-of-a-broadcast-second-source-of-sub-and-div-is-summed-backpatch) | ggml : the gradient of a broadcast second source of SUB and DIV is summed back to its shape | 1 | 2 |
 | 0081 | [`0081-common-a-log-sink-swap-loses-no-line.patch`](#0081-common-a-log-sink-swap-loses-no-linepatch) | common : a log sink swap loses no line | 2 | 13 |
-| 0082 | [`0082-common-a-draft-for-another-target-is-refused-and-not-aborted-on.patch`](#0082-common-a-draft-for-another-target-is-refused-and-not-aborted-onpatch) | common : a draft for another target is refused and not aborted on | 1 | 2 |
 | 0083 | [`0083-server-a-boolean-json-schema-is-read-on-the-chat-path.patch`](#0083-server-a-boolean-json-schema-is-read-on-the-chat-pathpatch) | server : a boolean JSON schema is read on the chat path | 1 | 1 |
 | 0084 | [`0084-server-an-attached-servers-props-describe-its-own-frontend.patch`](#0084-server-an-attached-servers-props-describe-its-own-frontendpatch) | server : an attached server's props describe its own frontend | 1 | 2 |
 | 0085 | [`0085-server-the-media-of-a-content-array-can-be-loaded-by-an-embedding-host.patch`](#0085-server-the-media-of-a-content-array-can-be-loaded-by-an-embedding-hostpatch) | server : the media of a content array can be loaded by an embedding host | 2 | 2 |
@@ -117,6 +115,13 @@ match a binary to this page.
 | 0107 | [`0107-common-a-color-change-leaves-a-paused-log-paused.patch`](#0107-common-a-color-change-leaves-a-paused-log-pausedpatch) | common: a color change leaves a paused log paused, and a host can read the log's state | 2 | 9 |
 | 0108 | [`0108-server-an-audio-streams-rows-go-into-the-batch-a-share-at-a-time.patch`](#0108-server-an-audio-streams-rows-go-into-the-batch-a-share-at-a-timepatch) | server: an audio stream's rows go into the batch a slot's share at a time | 1 | 3 |
 | 0109 | [`0109-common-a-caller-can-apply-a-variable-of-the-parse-itself.patch`](#0109-common-a-caller-can-apply-a-variable-of-the-parse-itselfpatch) | common: a caller can apply a variable of the parse itself | 2 | 4 |
+| 0110 | [`0110-vendor-wuffs-a-picture-the-decoder-does-not-write-is-black.patch`](#0110-vendor-wuffs-a-picture-the-decoder-does-not-write-is-blackpatch) | vendor : a picture Wuffs does not write is black, not the heap's content | 1 | 1 |
+| 0111 | [`0111-server-router-and-service-paths-read-utf8.patch`](#0111-server-router-and-service-paths-read-utf8patch) | server: the router's and the service's paths are read as UTF-8 on Windows | 2 | 6 |
+| 0112 | [`0112-llama-a-pooling-type-saved-as-unspecified-reads-as-unspecified.patch`](#0112-llama-a-pooling-type-saved-as-unspecified-reads-as-unspecifiedpatch) | llama: a pooling type saved as unspecified reads as unspecified | 1 | 1 |
+| 0113 | [`0113-common-a-dflash-draft-whose-window-does-not-bound-every-layer-is-refused.patch`](#0113-common-a-dflash-draft-whose-window-does-not-bound-every-layer-is-refusedpatch) | common: a DFlash draft whose window does not bound every layer is refused, not asserted on | 1 | 1 |
+| 0114 | [`0114-server-the-service-stop-and-lease-threads-do-not-outlive-the-router.patch`](#0114-server-the-service-stop-and-lease-threads-do-not-outlive-the-routerpatch) | server: the service's stop and lease threads do not outlive the router | 2 | 8 |
+| 0115 | [`0115-common-an-encoder-decoder-contexts-memory-probe-needs-no-encoder-output.patch`](#0115-common-an-encoder-decoder-contexts-memory-probe-needs-no-encoder-outputpatch) | common: an encoder-decoder context's memory probe needs no encoder output | 1 | 1 |
+| 0116 | [`0116-common-a-parse-moves-none-of-the-users-config-files.patch`](#0116-common-a-parse-moves-none-of-the-users-config-filespatch) | common: a parse moves none of the user's config files | 1 | 2 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -227,7 +232,14 @@ common_init() at all since 2026-12-07 (it set the Windows console's code pages f
 
 Refreshed at b12637: #32398 serves /models/sse on a single-model server too, so
 server_run_instance's shutdown handler also stops the SSE clients (sse_stopping, a local declared
-before ctx_http like the others it captures); the hunk that guards it moved with it.
+before ctx_http like the others it captures); the hunk that guards it moved with it. Refreshed at
+b13091: #33901 installs that handler before the download and the load; it goes through
+llama_server_set_shutdown_handler there. Changed at b13178: #31489 (b13177) gives the router a service
+socket (--service-sock), whose std::optional<server_service> the router's shutdown handler stops; upstream
+declares it after the reset object, so the patch declares it before the reset and emplaces it where
+upstream did (declared after the reset, it was destroyed first, and a stop in that window ran the handler
+over it); and llama_server_terminate(), which the service's /service/stop calls from a thread of its own
+200 ms after its answer, takes g_shutdown_handler_mutex like every other use of the handler.
 
 Drop-check on every bump: upstream has an embedded mode by now (install_signal_handlers off,
 llama_server_terminate(), llama_server(common_params &)), checked and not enough: its shutdown_handler
@@ -267,6 +279,11 @@ it -- the helper this patch used to add, and the "verbatim copy" invariant it ha
 Since the review of 2026-11-18 the patch also adds llama_server_attach_parsed(params, ...), the attach
 entry over an argv the host has parsed already (see 0006's llama_server_parsed: one parse, so a file
 option from a pipe is read once).
+
+Since the b13638 bump the attached frontend also answers the WebUI's /storage/settings (b13630, #34711) as
+a server that keeps no settings file does: GET {"writable": false}, POST 403. The file, ui.json in the user's
+llama config directory, belongs to a llama-server the user runs, not to a model embedded in some program;
+without the routes the WebUI got a 404.
 
 Drop-check on every bump: read tools/server/server.cpp for an entry point that serves the HTTP
 routes over a server_context the caller loaded -- once upstream has one, port the attach mode to it
@@ -1702,6 +1719,7 @@ patch and green with it.
 
 Refreshed at the b13085 bump (upstream #33835: a router child reports a failed download to its router
 first, server_notify_download_result): the drain follows that report; the + lines are unchanged.
+Refreshed at b13091 (#33901 moved the shutdown handler before the drain's lambda); only context moved.
 
 Drop-check on every bump: read the two failure paths of server_run_instance() in tools/server/server.cpp
 -- once the HTTP server is stopped only after the SSE clients have their last event, drop the patch.
@@ -1749,6 +1767,10 @@ and /v1/messages with a named tool (CApiChatTokens.TheServerRoutesHonourANamedTo
 each red without the patch; and the prompt that keeps every tool, so that the next turn takes its prefix from
 the cache (CApiChatTokens.ANamedToolChoiceKeepsEveryToolInThePromptAndTheCachedPrefix, red with the
 server's filter).
+
+Refreshed at the b13232 bump: b13229 (#32033) marks the text of a continued final message in the prompt
+(chat_mark_continuation) after the Jinja render; the patch's apply lambda does it for each render, so the
+prompt it takes from the render with every tool is marked as upstream's.
 
 Drop-check on every bump: read common_chat_templates_apply() in common/chat.cpp and the
 tool_choice handling of server_chat_convert_responses_to_chatcmpl() and server_chat_convert_anthropic_to_oai()
@@ -1932,8 +1954,17 @@ Guards in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiAudio.AClipOfOneSamp
 CApiQwen3TtsClone.AReferenceClipOfOneSampleIsTheCallersMistakeAndTheModelGoesOn (the same clip as a TTS speaker
 reference).
 
-Drop-check on every bump: read the audio branch of mtmd_helper_bitmap_init_impl and the assertion in mtmd_tokenize --
-once a clip of one sample is refused there or tokenized without the assertion, drop the patch.
+Refreshed at b13186: #33985 resamples audio with a windowed sinc for an lfm3-d1 decision and marks the bitmap id
+of such a clip next to this check; only context moved.
+
+Since b13243 (#34578) mtmd_tokenize returns an error for such a clip instead of asserting, so the process no
+longer ends without the patch; the request then fails as "Failed to tokenize prompt" (std::runtime_error, a server
+error, 500). The patch stays for the cause: the clip is the caller's, an invalid request (400), as a clip that cannot
+be read is.
+
+Drop-check on every bump: read the audio branch of mtmd_helper_bitmap_init_impl and the audio check of
+mtmd_tokenize -- once a clip of one sample is refused as the caller's (an invalid argument the server answers 400),
+drop the patch.
 ```
 
 ## 0053-server-an-embedded-server-leaves-the-hosts-backend-alone-when-it-stops.patch
@@ -1959,6 +1990,8 @@ Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp:
 CApiServer.StoppingAnEmbeddedServerLeavesAQuantizationOnAnotherThreadRunning (a router server started and stopped
 while another thread quantizes to IQ2_XXS in a loop; a SIGSEGV of the test process without the patch).
 
+Refreshed at b13091 (#33901 moved the instance's shutdown handler after its clean_up); only context moved.
+
 Drop-check on every bump: the two clean_up lambdas of server_run_router and server_run_instance -- once they no
 longer free the backend (or upstream leaves that to the caller), drop the patch; it is jllama's own otherwise.
 ```
@@ -1972,8 +2005,8 @@ The patch's own header, verbatim:
 ```text
 server : a multimodal prompt that ends with its media is refused, not asserted on
 
-process_mtmd_prompt and, since b13000 (#33555), process_mtmd_chat_prompt (tools/server/server-common.cpp)
-tokenized a prompt whose last chunk is an image or a clip, and the slot then had no text token to take the logits from: update_slots asserted on the empty batch
+process_mtmd_prompt and, since b13000 (#33555), process_mtmd_chat_prompt -- merged into tokenize_chat_prompt at b13229
+(#32033) -- (tools/server/server-common.cpp) tokenized a prompt whose last chunk is an image or a clip, and the slot then had no text token to take the logits from: update_slots asserted on the empty batch
 (GGML_ASSERT(batch.size() > 0) in server-context.cpp). A chat template that renders nothing after the last
 message (a base model's, a user's own) ends the prompt of a message whose last part is an image with the
 media marker, so a chat request to the embedded server ended the process at the request of any client; the
@@ -1981,7 +2014,8 @@ raw prompt object with a marker at its end did the same. The prompt is refused a
 (std::invalid_argument, answered 400). Token counting (is_placeholder) is left as it was. java-llama.cpp's
 engine refuses such a prompt before it posts a task (jllama_engine.hpp, configure_multimodal_task_impl); this
 patch covers the server's own routes, which a NativeServer serves. Both functions call one check,
-refuse_media_at_the_end(): the chat route tokenizes through the second since b13000. The decision code
+refuse_media_at_the_end(): the chat route tokenizes through the second since b13000 (tokenize_chat_prompt since
+b13229, which also tokenizes the prompts the engine's media tokenizer hands it, patches/0094). The decision code
 (tools/server/server-decision.cpp) tokenizes the media alone and appends the text after them -- the media
 markers of an lfm2-d1-omni prompt, the head of a clef prompt -- so those two calls pass media_may_end, a
 parameter this patch adds to process_mtmd_prompt; until 2026-12-05 the check refused every decision of an
@@ -1993,7 +2027,7 @@ answers 400 to such a request and 200 to the same with text after the image; an 
 without the patch). CApiSystemOne.AnLfm2D1OmniDecisionTakesAnImage (a generated lfm2-d1-omni model with the
 random vision projector answers a decision with an image; refused before media_may_end).
 
-Drop-check on every bump: read process_mtmd_prompt, process_mtmd_chat_prompt and the GGML_ASSERT(batch.size() > 0) of update_slots --
+Drop-check on every bump: read process_mtmd_prompt, tokenize_chat_prompt and the GGML_ASSERT(batch.size() > 0) of update_slots --
 once a prompt ending with media is refused or evaluated without the assertion, drop the patch.
 ```
 
@@ -2194,33 +2228,6 @@ Drop-check on every bump: read the `is_connection_closed` lambda of Server::proc
 vendor/cpp-httplib/httplib.cpp -- once it observes the server's stop, drop the patch.
 ```
 
-## 0061-vendor-stb-image-a-top-down-bmp-is-read-again.patch
-
-**Files (1):** `vendor/stb/stb_image.h`
-
-The patch's own header, verbatim:
-
-```text
-vendor : stb_image reads a top-down BMP again
-
-A BMP whose height is negative stores its rows from the top (a top-down DIB, what Windows' clipboard and
-several screenshot tools write). stb_image 2.34 (vendored at b12861, upstream #33337) replaced the two
-"too large" checks of stbi__bmp_load() with one size check, which compares the height against
-STBI_MAX_DIMENSIONS while it is still the unsigned stbi__uint32 the header gave: a negative height is a
-number above 2^31 there, so every top-down BMP was refused as "bad size" -- an image llama.cpp read
-until b12860 (measured with the same file against both headers). stb's own master carries the same line.
-
-The height is compared as the signed number the header holds, as the second half of the same condition
-already does; a height of 0, or one beyond STBI_MAX_DIMENSIONS in either direction, is still refused.
-
-Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp: CApiVision.ATopDownBmpIsTheSamePictureAsABottomUpOne
-(red over blue stored top-down gives the model the probabilities of the same picture stored bottom-up, and a
-flipped picture others; refused without this patch).
-
-Drop-check on every bump: read the size check at the start of stbi__bmp_load() in vendor/stb/stb_image.h --
-once the height is compared signed, drop the patch.
-```
-
 ## 0063-mtmd-the-stacked-audio-frames-are-padded-by-division.patch
 
 **Files (1):** `tools/mtmd/mtmd-graph.cpp`
@@ -2347,6 +2354,10 @@ Guard in java-llama.cpp's src/test/cpp/: CApiLoadErrors.HyperparametersOutOfRang
 (test_c_api.cpp: six overrides of the generator's llama model, each refused by its key, then the model
 loads), an abort of the test process without the patch.
 
+Since b13444 (#35028) upstream throws for an invalid expert count itself ("invalid expert count: N experts,
+M used"); the patch keeps its refusal by key there and covers the expert groups, the block count, the MTP
+layers, the classifier activation and the WavTokenizer counts, which upstream still asserts.
+
 Drop-check on every bump: read the block after LLM_KV_BLOCK_COUNT in load_hparams() -- once it throws
 instead of asserting, drop the patch.
 ```
@@ -2436,7 +2447,7 @@ its own, drop the patch (and the deadline this project documents).
 
 ## 0071-server-a-model-that-cannot-be-loaded-again-after-sleeping-keeps-the-server-asleep.patch
 
-**Files (3):** `tools/server/server-queue.h`, `tools/server/server-queue.cpp`, `tools/server/server-context.cpp`
+**Files (3):** `tools/server/server-context.cpp`, `tools/server/server-queue.cpp`, `tools/server/server-queue.h`
 
 The patch's own header, verbatim:
 
@@ -2714,13 +2725,12 @@ The patch's own header, verbatim:
 server : a stop during the model's download ends the download
 
 A single-model server listens before it downloads (--model-url, -hf) and loads its model (b12637,
-#32398), and installs its shutdown handler after the load. An embedding host's stop
+#32398), and installed its shutdown handler after the load until b13091. An embedding host's stop
 (llama_server_request_shutdown, which NativeServer.stop() and jllama_server_stop() repeat until the server
 ends) therefore waited for the whole download, however long it took -- a stop of a NativeServer fetching a
 model of several gigabytes waited for all of it (TODO N3). upstream's downloader asks its progress callback
 whether to go on (common_download_callback::is_cancelled), and server_download_progress has a should_stop
-for it, which the instance did not set. It sets it now, and installs a shutdown handler for the length of the
-download that sets it: the download ends at its next progress report, the server reports the download as
+for it, which the instance did not set. It sets it now, and the shutdown handler sets the flag it reads: the download ends at its next progress report, the server reports the download as
 failed over /models/sse and ends, and the model file is not written (the download goes to a temporary file).
 A stop that comes as the download finishes skips the load. A stop during the load still waits for it.
 
@@ -2739,10 +2749,13 @@ CApiServer.AStopOfADownloadWorkerEndsTheDownload (POSIX, a process of its own th
 thread playing its router over the stdin and stdout pipes; red without the download role's hunk the same way).
 
 Refreshed at the b13085 bump (upstream #33835: an instance managed by a router downloads too and relays
-its progress, and the block's comment changed); the + lines are unchanged.
+its progress, and the block's comment changed); the + lines are unchanged. Changed at the b13091 bump
+(#33901 installs the instance's shutdown handler before the download and the load, so a stop during the load
+is kept): the patch no longer installs a handler of its own for the download, which stayed installed through
+the load and never terminated the server, but adds the flag to upstream's handler.
 
 Drop-check on every bump: read the download block of server_run_instance() in tools/server/server.cpp -- once
-a stop during the download ends it (should_stop set and a handler installed before the download), and
+a stop during the download ends it (should_stop set and read by upstream's handler), and
 server_run_download() installs a handler that sets its cancelled flag, drop the patch.
 ```
 
@@ -3031,77 +3044,6 @@ lines.
      }
 ```
 
-## 0082-common-a-draft-for-another-target-is-refused-and-not-aborted-on.patch
-
-**Files (1):** `common/speculative.cpp`
-
-The patch's own header, verbatim:
-
-```text
-common : a draft for another target is refused and not aborted on
-
-An EAGLE-3 or DFlash draft names the target layers whose inputs it reads (eagle3.target_layers,
-dflash.target_layers). A draft built for a target of more layers names layers this target does not
-have, and llama.cpp ended the process when the server set up speculative decoding: EAGLE-3's
-constructor aborts (GGML_ABORT "target layer id ... exceeds target n_layer"), DFlash's turns the
-extraction on through llama_set_embeddings_layer_inp(), which asserts lid <= n_layer. DFlash also
-asserted that the draft names any target layer.
-
-Both constructors check the ids before they set anything up and throw std::runtime_error, which the
-server catches as it does for any draft that cannot run (patches/0038): it logs "failed to initialize
-speculative decoding context: <reason>" and the model runs without speculative decoding. Applies after
-0038 and 0039 (common/speculative.cpp).
-
-Guards: CApiEagle3.ADraftForATargetOfMoreLayersIsRefusedAndTheModelAnswersWithoutIt and
-CApiInkling2.ADFlashDraftForATargetOfMoreLayersIsRefusedAndTheModelAnswersWithoutIt (death-test
-children: an abort without the patch; with it the model answers as alone, drafts nothing and the log
-names the layer).
-
-Drop-check: read the EAGLE-3 and DFlash constructors in common/speculative.cpp -- once a target layer
-id beyond the target is an error before set-up, drop the patch.
-
---- a/common/speculative.cpp
-+++ b/common/speculative.cpp
-@@ -570,6 +570,16 @@
-         n_embd_enc = (int32_t) target_layer_ids_n * n_embd_tgt;
-         n_layer_tgt = llama_model_n_layer(model_tgt);
- 
-+        // a draft built for a larger target names layers this one does not have: refused before anything
-+        // is set up, like any draft that cannot run (the loop below aborted on it)
-+        for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-+            if (target_layer_ids[k] < 0 || target_layer_ids[k] > n_layer_tgt) {
-+                throw std::runtime_error("EAGLE3: target layer id " + std::to_string(target_layer_ids[k]) +
-+                                         " exceeds target n_layer " + std::to_string(n_layer_tgt) +
-+                                         " (a draft for another target)");
-+            }
-+        }
-+
-         batch     = common_batch(ctx_dft);
-         batch_enc = common_batch(ctx_dft);
- 
-@@ -1045,7 +1055,19 @@
- 
-         target_layer_ids   = llama_model_target_layer_ids  (model_dft);
-         target_layer_ids_n = llama_model_target_layer_ids_n(model_dft);
--        GGML_ASSERT(target_layer_ids_n > 0 && "DFlash model has no target_layer_ids");
-+        if (target_layer_ids_n == 0) {
-+            throw std::runtime_error("DFlash model has no target_layer_ids");
-+        }
-+        // a draft built for a larger target names layers this one does not have: refused before anything
-+        // is set up (llama_set_embeddings_layer_inp asserted on it)
-+        const int32_t n_layer_target = llama_model_n_layer(model_tgt);
-+        for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-+            if (target_layer_ids[k] < 0 || target_layer_ids[k] > n_layer_target) {
-+                throw std::runtime_error("DFlash: target layer id " + std::to_string(target_layer_ids[k]) +
-+                                         " exceeds target n_layer " + std::to_string(n_layer_target) +
-+                                         " (a draft for another target)");
-+            }
-+        }
- 
-         n_embd_tgt    = llama_model_n_embd(model_tgt);
-         n_embd_dec    = llama_model_n_embd(model_dft);
-```
-
 ## 0083-server-a-boolean-json-schema-is-read-on-the-chat-path.patch
 
 **Files (1):** `tools/server/server-common.cpp`
@@ -3145,8 +3087,9 @@ cors_proxy_enabled was the model's --ui-mcp-proxy while attach mode answers /cor
 that serves no UI, and the WebUI offered a CORS proxy that refused every request.
 
 llama_server_attach_parsed() registers a /props that takes the model's answer and sets ui from the
-attach argv, cors_proxy_enabled to false, and ui_agent and ui_settings from the attach argv where it
-names them (the model's stay otherwise). The wrapper is put into the caller's routes only while the
+attach argv, cors_proxy_enabled to false, and ui_settings from the attach argv where it names them
+(the model's stays otherwise; until b13114 also ui_agent, which upstream removed from /props at b13110,
+#34107 -- --ui-agent is a deprecated no-op there). The wrapper is put into the caller's routes only while the
 route table is registered, which takes the handlers by value, so a later attach wraps the model's
 handler again. A --ui-config that is no JSON fails the attach, as it fails a load. Applies after
 0007, 0057 and 0075 (same function).
@@ -3390,8 +3333,10 @@ model waited for itself, and the task's message spans were computed from no toke
 got no checkpoint at the start of a user message (TODO MM3, CT2).
 
 server_context::tokenize_media_prompt() tokenizes a prompt with media on the calling thread, as the HTTP
-routes do: with a session that has a template through process_mtmd_chat_prompt() (only the session's
-marked media parts are media), else through process_mtmd_prompt(). The engine calls it while it holds the
+routes do: with a session that has a template through tokenize_chat_prompt() (process_mtmd_chat_prompt()
+until b13229, #32033: only the session's marked media parts are media, and the server's chat_input_special
+decides whether special tokens in the user's text are parsed, as on the chat route), else through
+process_mtmd_prompt(). The engine calls it while it holds the
 server awake and posts the tokens. Its CLI path (patches 0062 and 0086, which carried a session in the task
 and kept a deferred task's prompt) is not used any more and went with this patch.
 
@@ -3463,7 +3408,9 @@ process mtmd chunk", naming no cause.
 
 When a slot starts its prompt, an image chunk the model attends to at once and that is larger than the
 ubatch is refused, like the input of an encoder that cannot split ("increase the physical batch size",
-the message of upstream's check next to it): the error names the image's tokens and the batch size.
+the message of upstream's check next to it): the error names the image's tokens and the batch size. It
+is the caller's fault (ERROR_TYPE_INVALID_REQUEST), as upstream's own check next to it is since b13386
+(#34579); a server error until then.
 
 Guard: CApiVisionNonCausal.AnImageLargerThanTheUbatchOfANonCausalProjectorIsRefusedByItsCause (the
 generator's Gemma 3 projector, 16 embeddings per image: with -ub 8 the request is refused naming 16 tokens
@@ -3784,18 +3731,20 @@ The patch's own header, verbatim:
 common: a config file asks for no request of a command line
 
 Every parse applies llama.cpp's config files before the argv (common_params_apply_system_config: the system's
-/etc/llama.cpp/config.ini, %PROGRAMDATA% on Windows, and the user's ${XDG_CONFIG_HOME:-~/.config}/llama.cpp/
-config.ini, %APPDATA% on Windows), and a key there is any option of the program's parser without its dashes.
-The requests of a command line -- help, h, usage, completion-bash, list-devices, cache-list, cl -- print and
-call exit(0): a file with one of them ended every program that parses at its next parse, a library's host too (a
-JVM, at its next model load or server start), where the engine refuses the same options in an argv. (version
-cannot come from a file: the preset reader skips that key.)
+/etc/llama.cpp/config.ini and, since b13588, /etc/llama/config.ini, %PROGRAMDATA% on Windows; the user's
+${XDG_CONFIG_HOME:-~/.config}/llama/config.ini, %APPDATA% on Windows, or the legacy llama.cpp directory's while that
+does not exist), and a key there is any option of the program's parser without its dashes. The requests of a
+command line -- help, h, usage, completion-bash, list-devices, cache-list, cl -- print and call exit(0): a file with
+one of them ended every program that parses at its next parse, a library's host too (a JVM, at its next model load
+or server start), where the engine refuses the same options in an argv. (version cannot come from a file: the preset
+reader skips that key.)
 
 They are left out of the file's options with a warning; every other key applies as before.
 
 Guard: CApiParseErrors.AConfigFileThatAsksForACommandLineRequestDoesNotEndTheProcess (a death-test child with the
-user's config directory pointed at a file of one such key per load: each load answers, and a key that is no
-request, alias, still applies; the child printed and ended with status 0 at its first load without the patch).
+user's config directory pointed at a file of one such key per load, then a legacy file with one: each load answers,
+and a key that is no request, alias, still applies; the child printed and ended with status 0 at its first load
+without the patch).
 
 Drop-check on every bump: read common_params_apply_system_config in common/arg.cpp -- once a config file cannot
 ask for a request that ends the process, drop the patch.
@@ -3971,4 +3920,191 @@ by its name).
 
 Drop-check on every bump: goes when the engine no longer parses in the process of the models it loads, or
 upstream applies LLAMA_ARG_LOG_FILE only after a successful parse.
+```
+
+## 0110-vendor-wuffs-a-picture-the-decoder-does-not-write-is-black.patch
+
+**Files (1):** `vendor/wuffs/wuffs-v0.4.c`
+
+The patch's own header, verbatim:
+
+```text
+vendor : a picture Wuffs does not write is black, not the heap's content
+
+Since b13206 (#34268) mtmd decodes images with Wuffs through its stb_image drop-in
+(wuffs_drop_in__stb__load1 in vendor/wuffs/wuffs-v0.4.c), which allocates the pixel buffer with malloc
+and hands it to the decoder. Wuffs' JPEG decoder accepts a file of SOI, a frame header and EOI -- a
+frame without a scan -- and returns success without writing a pixel, so the picture was whatever the
+heap held at that address: under glibc the pixels of the image decoded before it, of another request or
+another client, which then went to the vision projector. stb_image refused such a file since 2.33
+(b12861); valgrind reports the uninitialised bytes. The buffer is allocated zeroed: such a picture is
+black, the same picture every time.
+
+Guard: MtmdImages.AJpegWithoutAScanIsABlackPictureAndNoHeapContent decodes a white 8x8 picture, frees it
+and decodes an 8x8 JPEG without a scan through mtmd_helper_bitmap_init_from_buf: 185 of its 192 bytes
+were the white picture's without the patch (glibc), every byte 0 with it.
+
+Drop-check: read wuffs_drop_in__stb__load1 in vendor/wuffs/wuffs-v0.4.c -- once the pixel buffer is
+zeroed (or the JPEG decoder refuses a frame without a scan, or mtmd's wuffs-image.c refuses it), drop
+the patch.
+```
+
+## 0111-server-router-and-service-paths-read-utf8.patch
+
+**Files (2):** `tools/server/server-models.cpp`, `tools/server/server-service.cpp`
+
+The patch's own header, verbatim:
+
+```text
+server: the router's and the service's paths are read as UTF-8 on Windows
+
+b13517 (#35218, "server: drop u8path()") turned the paths of tools/server/server-models.cpp and
+server-service.cpp back into narrow strings converted to std::filesystem::path directly: same_path()
+(which compares a preset's model, projector and draft with the router's own), check_router_options()
+and server_models::spawn() (which resolve a spawn request's relative paths against its cwd, and name a
+model by its file's stem), and the removal of the service socket. Upstream's reason is that its
+executables select UTF-8 as the process code page with an app manifest; a library loaded into java.exe
+cannot, so MSVC reads such a string in the active code page (1252 and the like) and a path outside
+ASCII names another file: the stem of a model under a non-ASCII name is mangled, two spellings of one
+model compare unequal, and a spawn's model under such a directory is not found. The patch puts back the
+u8path() calls #35218 removed, the identity where the narrow encoding is UTF-8 already. Same class as
+0024 to 0030 and 0039.
+
+Not measured on Windows: the service socket and its spawn route are reached only by
+CApiServer.AnEmbeddedRouterServesItsServiceSocketAndStopsThroughIt, which runs on POSIX, so no job can
+turn this patch red (TODO.md).
+
+Drop-check: drop this patch when the five sites no longer convert a narrow string (u8path, a wide
+conversion) or upstream's server reads paths as UTF-8 another way.
+```
+
+## 0112-llama-a-pooling-type-saved-as-unspecified-reads-as-unspecified.patch
+
+**Files (1):** `src/llama-model-loader.cpp`
+
+The patch's own header, verbatim:
+
+```text
+llama: a pooling type saved as unspecified reads as unspecified
+
+Since b13528 (#35171) the loader refuses a pooling type above LLAMA_POOLING_TYPE_RANK
+(src/llama-model-loader.cpp, "invalid pooling type %u") and the saver no longer writes an unspecified
+one. Every file llama_model_save_to_file wrote before that -- the output of a fine-tuning run
+(jllama_finetune, LlamaTrainer) of a model without a pooling type, and a quantization of such a file,
+which copies the key -- carries <arch>.pooling_type = 0xFFFFFFFF, LLAMA_POOLING_TYPE_UNSPECIFIED as a
+uint32, and stopped loading. The patch reads that one value as unspecified, as every version before
+b13528 did; any other value above RANK is still refused.
+
+Guard: CApiLoadErrors.APoolingTypeSavedAsUnspecifiedLoadsAndOneOutOfRangeIsRefused (a llama model with
+pooling_type 0xFFFFFFFF loads and answers as the model without the key; 7 is refused by name; red
+without the patch: the first load was refused).
+
+Drop-check: drop the patch when the loader reads 0xFFFFFFFF as unspecified itself.
+```
+
+## 0113-common-a-dflash-draft-whose-window-does-not-bound-every-layer-is-refused.patch
+
+**Files (1):** `common/speculative.cpp`
+
+The patch's own header, verbatim:
+
+```text
+common: a DFlash draft whose window does not bound every layer is refused, not asserted on
+
+A DFlash draft that carries dflash.hyper_connection.count (DeepSeek-V4.1's DSpark, b13145, #33578) and a
+sliding window has its drafts bounded by that window, and the DFlash driver of common/speculative.cpp asserted
+that every layer of the draft uses it (GGML_ASSERT(llama_model_n_layer == llama_model_n_layer_swa)): a GGUF
+with the key and a full-attention layer ended the process when the server set up speculative decoding -- the
+JVM of a LlamaModel or NativeServer, from a file the caller names. The set-up throws now, which the server
+answers by running without speculative decoding ("failed to initialize speculative decoding context").
+
+Guard: CApiInkling2.ADFlashDraftWithHyperConnectionsAndAFullAttentionLayerIsRefusedAndTheProcessGoesOn (the
+generated DSpark draft with dflash.hyper_connection.count = 0 and a sliding and a full layer: the model loads,
+answers what the target answers alone and drafts nothing; an abort of the test process without the patch).
+
+Drop-check: drop the patch when the DFlash driver refuses such a draft without an assertion.
+```
+
+## 0114-server-the-service-stop-and-lease-threads-do-not-outlive-the-router.patch
+
+**Files (2):** `tools/server/server-service.h`, `tools/server/server-service.cpp`
+
+The patch's own header, verbatim:
+
+```text
+server: the service's stop and lease threads do not outlive the router
+
+An embedded router with --service-sock (b13177, #31489) answers two requests with a detached thread, which can
+outlive the router in the JVM that embeds it:
+
+- GET /service/logs?follow=1&lease=1 holds a lease on the model it follows; when the last lease ends, a thread
+  unloads the model through the router's models manager (server_service_lease_end, b13446, #34350). A lease
+  ends when its log stream ends, which a stop of the router does, and the detached thread then used the models
+  manager after server_run_router() had returned and destroyed it -- a use after free in the host's process.
+- POST /service/stop answers and stops the router from a thread 200 ms later. A host that stopped the server
+  itself in that time and started another one had the new one stopped.
+
+Both threads belong to the service now: the lease threads are kept in server_service_leases (one that finished is
+joined when the next one starts, so a long-running service does not keep them) and the stop thread waits on a
+condition variable; server_service::shutdown() cancels the pending stop and joins every thread before the router
+returns, and the destructor does the same after it stopped the listener, should an exception have skipped
+shutdown(). Two test seams: server_service_set_lease_end_hook_for_testing (a
+function the lease thread calls first) and server_service_set_stop_delay_for_testing (the 200 ms).
+
+Guards: CApiServer.ALeaseThatEndsWhileTheRouterStopsDoesNotOutliveIt (POSIX, jllama_server_main as the worker:
+a lease that ends while the router stops runs while the router is still there; red without the join: the
+thread ran after the stop returned) and CApiServer.AServiceStopTheHostOvertookLeavesTheNextServerRunning
+(the delay at 1.5 s, the router stopped and started again within it: the second router keeps running; red
+without the cancel).
+
+Drop-check: drop the patch when the service joins or cancels these threads itself.
+```
+
+## 0115-common-an-encoder-decoder-contexts-memory-probe-needs-no-encoder-output.patch
+
+**Files (1):** `common/common.cpp`
+
+The patch's own header, verbatim:
+
+```text
+common: an encoder-decoder context's memory probe needs no encoder output
+
+The server's model load asks common_context_can_seq_rm() whether its context removes a part of a sequence, and the
+probe decodes two tokens to find out. An encoder-decoder model (Cohere Transcribe 2.0, b13189; T5) decodes only
+after llama_encode: its cross attention reads the encoder's output, and a decode before it asserts
+(GGML_ASSERT(!cross->seq_ids_enc.empty() && "llama_encode must be called first"), src/llama-graph.cpp). The warmup
+encodes first, so a load with the warmup worked, and one without it -- --no-warmup, ModelParameters.disableWarmup --
+ended the process. The probe answers partial removal for such a context without decoding: its decoder keeps a KV
+cache, which is what the probe answers after a warmup.
+
+Guard: CApiCohereAsrLoad.AnEncoderDecoderModelLoadsWithOneSlotOnly and the CApiCohereAsr suite (the generated
+Cohere Transcribe pair loaded without the warmup; an abort of the test process without the patch).
+
+Drop-check: drop the patch when common_context_can_seq_rm() no longer decodes before an encoder-decoder model was
+encoded.
+```
+
+## 0116-common-a-parse-moves-none-of-the-users-config-files.patch
+
+**Files (1):** `common/arg.cpp`
+
+The patch's own header, verbatim:
+
+```text
+common: a parse moves none of the user's config files
+
+Since b13588 (#35229) the user's config file is ${XDG_CONFIG_HOME:-~/.config}/llama/config.ini (%APPDATA%\llama on
+Windows), and common_params_apply_system_config moves the legacy llama.cpp directory's config.ini there on every
+parse (migrate_legacy_config) while the new one does not exist. Inside a library a parse runs at every model load and
+server start, so the first program on the machine that loads a model through this library moved a file that belongs
+to the user and to the llama.cpp tools installed beside it: an older llama.cpp, or an older jar of this library, lost
+its config. The call is left out; upstream's own fallback then reads the legacy file where it is while the new one
+does not exist, as upstream does when the move fails (a read-only mount, another device).
+
+Guard: CApiParseErrors.TheUserConfigFilesAreReadAndNoneIsMoved (a death-test child with the user's config directory
+pointed at a temporary one: a legacy file alone is read and stays where it is, and no new directory is created;
+moved without the patch).
+
+Drop-check on every bump: read common_params_apply_system_config in common/arg.cpp -- drop the patch once upstream
+moves no file in a parse, or an embedding host can turn the move off.
 ```

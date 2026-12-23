@@ -88,7 +88,12 @@ public enum QuantizationType {
     /** Mostly Q1_0 — {@code LLAMA_FTYPE_MOSTLY_Q1_0 = 40}. */
     Q1_0(40),
     /** Mostly Q2_0 — {@code LLAMA_FTYPE_MOSTLY_Q2_0 = 41}. */
-    Q2_0(41);
+    Q2_0(41),
+    /**
+     * Mostly PTQ1_0, ternary weights in groups of 128 — {@code LLAMA_FTYPE_MOSTLY_PTQ1_0 = 143} (llama.cpp
+     * b13279). A row that is no multiple of 128 falls back to Q4_0; the token embedding and the output stay Q4_K.
+     */
+    PTQ1_0(143);
 
     private final int ftypeValue;
 

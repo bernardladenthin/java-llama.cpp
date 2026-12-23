@@ -1988,6 +1988,11 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
             if (refusal.empty()) {
                 refusal = draft_length_refusal(params, true);
             }
+            if (refusal.empty() && !params.chat_input_special && !params.use_jinja) {
+                // as upstream's server_setup_features (b13229): the legacy template engine does not mark the
+                // user's input, so the option would change nothing
+                refusal = "--no-chat-input-special is not compatible with --no-jinja";
+            }
         }
         log_file_probe probe;
         if (refusal.empty()) {
@@ -2256,10 +2261,11 @@ void free(jllama_context *jctx) {
         while (!jctx->worker_ready.load()) {
             std::this_thread::yield();
         }
-        // Stop the task loop. start_loop() sets its running flag without looking at it, so a terminate()
-        // that lands between worker_ready and that store is lost and the loop runs for ever -- two calls
-        // a millisecond apart only made it unlikely, and free() then hung in the join. Terminate until
-        // the worker reports that start_loop() returned.
+        // Stop the task loop. Until b13090 start_loop() set its running flag without looking at it, so a
+        // terminate() that landed between worker_ready and that store was lost and the loop ran for ever
+        // (free() then hung in the join). Since b13091 (#33901) the flag starts true and a terminate()
+        // before the loop is kept; terminating until the worker reports that start_loop() returned stays
+        // as the guard that does not depend on it.
         while (!jctx->worker_done.load()) {
             jctx->server.terminate();
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -2477,19 +2483,29 @@ void populate_completion_task(server_task &task, jllama_context *jctx,
             throw std::logic_error("a multimodal prompt carried no media");
         }
     } else if (!configure_multimodal_task_impl(task, has_mtmd, data, files, session, media_tokenizer_of(jctx))) {
-        auto tokenized_prompts = naming_vocabulary_gaps([&]() {
-            return tokenize_input_prompts(jctx->vocab, nullptr, data.at("prompt"), true, true,
-                                          mtmd_helper_init_opt_default());
-        });
-        // A task carries one prompt. Upstream answers several prompts with one choice each; taking the
-        // first here dropped the others without a word, so they are refused instead.
-        if (tokenized_prompts.size() > 1) {
-            throw jllama_invalid_request("a request takes one prompt, this one has " +
-                                         std::to_string(tokenized_prompts.size()) +
-                                         " prompts; send them as separate requests");
-        }
-        if (!tokenized_prompts.empty()) {
-            task.tokens = std::move(tokenized_prompts[0]);
+        if (session != nullptr && session->has_template()) {
+            // as upstream's chat route since b13229 (#32033): the session's template and user-input parts, the
+            // user's special tokens parsed only with chat_input_special (--no-chat-input-special makes them
+            // text); the prompt is the session's, which oaicompat_chat_params_parse wrote into "prompt"
+            task.tokens = naming_vocabulary_gaps([&]() {
+                return tokenize_chat_prompt(jctx->vocab, nullptr, *session, {}, jctx->params.chat_input_special,
+                                            mtmd_helper_init_opt_default());
+            });
+        } else {
+            auto tokenized_prompts = naming_vocabulary_gaps([&]() {
+                return tokenize_input_prompts(jctx->vocab, nullptr, data.at("prompt"), true, true,
+                                              mtmd_helper_init_opt_default());
+            });
+            // A task carries one prompt. Upstream answers several prompts with one choice each; taking the
+            // first here dropped the others without a word, so they are refused instead.
+            if (tokenized_prompts.size() > 1) {
+                throw jllama_invalid_request("a request takes one prompt, this one has " +
+                                             std::to_string(tokenized_prompts.size()) +
+                                             " prompts; send them as separate requests");
+            }
+            if (!tokenized_prompts.empty()) {
+                task.tokens = std::move(tokenized_prompts[0]);
+            }
         }
     }
     name_vocabulary_gaps_of_schema_texts(jctx->vocab, data);
@@ -2571,13 +2587,11 @@ static void apply_raw_chat_sampling(server_task &task, const raw_chat_sampling &
     task.params.sampling.preserved_tokens.insert(raw_chat.preserved_tokens.begin(), raw_chat.preserved_tokens.end());
 }
 
-// The session whose media parts are media (process_mtmd_chat_prompt): the chat's, or the one a raw
-// completion with "messages" was rendered by. Only a request with media needs it.
-static const common_chat_session *media_session(const std::vector<raw_buffer> &files,
-                                                const common_chat_session &session, const raw_chat_sampling &raw_chat) {
-    if (files.empty()) {
-        return nullptr;
-    }
+// The session a prompt was rendered by: the chat's, or the one a raw completion with "messages" was rendered
+// by. Its media parts are media and its user-input parts are parsed for special tokens only with
+// chat_input_special (tokenize_chat_prompt, b13229); a raw prompt of the caller's has none.
+static const common_chat_session *prompt_session(const common_chat_session &session,
+                                                 const raw_chat_sampling &raw_chat) {
     if (session.has_template()) {
         return &session;
     }
@@ -2608,8 +2622,8 @@ std::vector<server_task_result_ptr> blocking_completion(jllama_context *jctx, co
     server_task task(task_type);
     task.id = rd.get_new_id();
     try {
-        const common_chat_session *with_media = media_session(files, session, raw_chat); // before files is moved
-        populate_completion_task(task, jctx, meta.logit_bias_eog, data, meta.has_mtmd, std::move(files), with_media);
+        const common_chat_session *rendered_by = prompt_session(session, raw_chat);
+        populate_completion_task(task, jctx, meta.logit_bias_eog, data, meta.has_mtmd, std::move(files), rendered_by);
     } catch (const std::exception &e) {
         throw jllama_invalid_request(e.what());
     }
@@ -2642,8 +2656,8 @@ int streaming_request(jllama_context *jctx, const json &data, server_task_type t
     try {
         server_task task(task_type);
         task.id = tid;
-        const common_chat_session *with_media = media_session(files, session, raw_chat); // before files is moved
-        populate_completion_task(task, jctx, meta.logit_bias_eog, data, meta.has_mtmd, std::move(files), with_media);
+        const common_chat_session *rendered_by = prompt_session(session, raw_chat);
+        populate_completion_task(task, jctx, meta.logit_bias_eog, data, meta.has_mtmd, std::move(files), rendered_by);
         task.apply_chat_session(session);
         apply_raw_chat_sampling(task, raw_chat);
         task.params.res_type = res_type;
@@ -2760,7 +2774,8 @@ static json prepare_transcription(jllama_context *jctx, const unsigned char *aud
     in_files["file"] = uploaded_file{raw_buffer(audio, audio + audio_len), "audio", ""};
     json data;
     try {
-        json chat = convert_transcriptions_to_chatcmpl(body, meta.chat_params.tmpls.get(), in_files, files);
+        json chat = convert_transcriptions_to_chatcmpl(body, meta.chat_params.tmpls.get(), in_files, files,
+                                                       meta.chat_params.force_pure_content);
         data = oaicompat_chat_params_parse(jctx->vocab, chat, meta.chat_params, files, session,
                                            /* allow_media_marker_parts */ true);
     } catch (const jllama_invalid_request &) {
@@ -3146,9 +3161,8 @@ static raw_chat_sampling render_messages_into_prompt(jllama_context *jctx, json 
     }
     add_template_stops(jctx, data, session.additional_stops());
     raw_chat_sampling raw_chat;
-    if (!files.empty()) {
-        raw_chat.session = std::make_shared<const common_chat_session>(session);
-    }
+    // the prompt's template and user-input parts, as the chat path tokenizes them (prompt_session)
+    raw_chat.session = std::make_shared<const common_chat_session>(session);
     common_params_sampling applied; // the session's sampler fields, as apply_chat_session takes them
     session.apply_sampling(applied);
     raw_chat.preserved_tokens = std::move(applied.preserved_tokens);
@@ -3273,6 +3287,10 @@ int embedding_normalisation(const jllama_context *jctx, const json &body) {
     return norm;
 }
 
+// upstream's message of b13200 (#30068), which its /embeddings route answers with 400
+static const char *const RANK_POOLING_HAS_NO_EMBEDDINGS =
+    "Pooling type 'rank' does not produce embeddings. Please use the /rerank endpoint instead";
+
 std::vector<float> embed(jllama_context *jctx, const std::string &prompt) {
     // refused before the wake: a model without the capability was woken (a whole load) only to refuse
     if (!jctx->params.embedding) {
@@ -3280,7 +3298,9 @@ std::vector<float> embed(jllama_context *jctx, const std::string &prompt) {
             "Model was not loaded with embedding support (--embedding, ModelParameters#enableEmbedding())");
     }
     // Idle sleep frees the model and invalidates the cached vocab; wake and re-sync first.
-    wake_server(jctx);
+    if (wake_and_get_meta(jctx).pooling_type == LLAMA_POOLING_TYPE_RANK) {
+        throw jllama_invalid_request(RANK_POOLING_HAS_NO_EMBEDDINGS);
+    }
     // no text of the input in the log: the default verbosity passes INFO lines to every log sink
     SRV_DBG("Calling embedding (%zu bytes)\n", prompt.size());
     llama_tokens tokens;
@@ -3327,6 +3347,11 @@ std::string embeddings(jllama_context *jctx, const std::string &body_text, bool 
     auto meta = wake_and_get_meta(jctx);
     if (res_type != TASK_RESPONSE_TYPE_NONE && meta.pooling_type == LLAMA_POOLING_TYPE_NONE) {
         throw jllama_invalid_request("Pooling type 'none' is not OAI compatible. Please use a different pooling type");
+    }
+    // as upstream's handle_embeddings_impl since b13200 (#30068): rank pooling gives a score per document,
+    // no embedding; this call answered the scores as one before
+    if (meta.pooling_type == LLAMA_POOLING_TYPE_RANK) {
+        throw jllama_invalid_request(RANK_POOLING_HAS_NO_EMBEDDINGS);
     }
     model_name = meta.model_name;
     const json body = parse_json_body(body_text);
@@ -3607,8 +3632,8 @@ std::string metrics(jllama_context *jctx) {
 // the directory had no effect and a file could be written anywhere the process may write. Erasing
 // needs no file and stays available.
 std::string slot_action(jllama_context *jctx, slot_op op, int id_slot, const std::string &filename) {
-    // Upstream takes the id modulo the slot count in size_t: -1 named some slot (slot 1 of two), and its
-    // "Invalid slot ID" was unreachable. An id at or above the count wraps around on purpose.
+    // The server's loop refuses an id at or above the slot count ("Invalid slot ID"); a negative one is
+    // refused here, before the call looks at the file or wakes a sleeping model.
     if (id_slot < 0) {
         throw jllama_invalid_request("Invalid slot ID " + std::to_string(id_slot) + ": a slot id is not negative");
     }

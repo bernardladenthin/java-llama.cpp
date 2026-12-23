@@ -983,6 +983,14 @@ public final class ModelParameters extends CliParameters {
     /**
      * Set the number of parallel sequences to decode (default: 1).
      *
+     * <p>With several slots, a unified KV cache ({@link #setKvUnified(boolean)}) and flash attention
+     * ({@link #setFlashAttn(FlashAttn)}), llama.cpp (b13445) lets a request copy the prompt prefix it
+     * shares with another slot's request, also while that request still runs, instead of evaluating it
+     * again; the request waits for the other slot to have evaluated the shared part. It is on by
+     * default; {@code setParallel(1)}, {@code setKvUnified(false)} or {@code setFlashAttn(FlashAttn.OFF)}
+     * turns it off. A full unified cache pauses the newest request and evaluates it again later
+     * ({@link #setKvUnifiedPreempt(boolean)}).</p>
+     *
      * @param nParallel the number of parallel sequences to decode
      * @return this builder
      */
@@ -1187,6 +1195,20 @@ public final class ModelParameters extends CliParameters {
      * {@code llama_moe_cache: ... hits = ..., misses = ..., hit rate = ...%}, see
      * {@code LlamaModel.setLogger}); there is no counter in {@code getMetrics()}.</p>
      *
+     * <p>Since llama.cpp b13563 (#35301) the cache is filled when the model loads, with whole layers from
+     * the first on, up to its size (INFO line {@code warmup: populated N/M MoE cache slots ...}): the load
+     * takes longer and uploads the experts, and the first request misses less; the answers do not change.
+     * A wake from the idle sleep ({@link #setSleepIdleSeconds(int)}) fills it again. The environment of the
+     * process turns that and other behaviour of the cache off; the JVM cannot change its own environment, so
+     * it is set where the JVM (or a router worker) is started -- upstream's {@code docs/moe-cache.md},
+     * "Environment variables": {@code LLAMA_MOE_CACHE_WARMUP=0} fills nothing at load;
+     * {@code LLAMA_MOE_CACHE_IN_GRAPH=0} looks the cache up on the host for every ubatch;
+     * {@code LLAMA_MOE_CACHE_DIRECT_IO=0} / {@code 1} reads the experts kept on the CPU through the mapping
+     * or with direct I/O always, instead of by the model's size against the free memory (which llama.cpp
+     * counts with one page kind less on macOS since b13583, #34961, so it chooses direct I/O there
+     * earlier); {@code LLAMA_MOE_CACHE_TRACE=<file>} writes a routing trace for upstream's
+     * {@code scripts/moe-cache-tune.py} and turns the lookup in the graph off.</p>
+     *
      * @param mib the cache size in MiB, {@code 0} to disable
      * @return this builder
      * @throws IllegalArgumentException if {@code mib} is negative (upstream rejects it as well)
@@ -1196,6 +1218,22 @@ public final class ModelParameters extends CliParameters {
             throw new IllegalArgumentException("Invalid moe-cache-mib value: " + mib + " (must be >= 0; 0 = disabled)");
         }
         return putScalar(ModelOption.MOE_CACHE_MIB, mib);
+    }
+
+    /**
+     * Let llama.cpp choose the MoE cache arguments that are not given from the free memory of the
+     * devices and the CPUs ({@code --moe-cache-fit}, llama.cpp b13435): the experts kept on the CPU,
+     * {@link #setMoeCacheMib(int)}, {@link #setLoadMode}, the thread counts and the batch sizes. An
+     * argument the caller set is kept. It acts once, when the model loads; on a host without a GPU it
+     * changes nothing (llama.cpp logs "no device to offload to, nothing is changed"), and with
+     * {@code --split-mode tensor} neither.
+     * The cache it sizes is filled when the model loads, unless {@code LLAMA_MOE_CACHE_WARMUP=0} is in
+     * the environment of the process (see {@link #setMoeCacheMib(int)}).
+     *
+     * @return this builder
+     */
+    public ModelParameters enableMoeCacheFit() {
+        return setFlag(ModelFlag.MOE_CACHE_FIT);
     }
 
     /**
@@ -1647,6 +1685,35 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
+     * Tokenize special tokens written in the user input of a chat as plain text ({@code --no-chat-input-special},
+     * llama.cpp b13229): the text of a token, say {@code <|im_start|>}, typed by a user is not that token. By
+     * default llama.cpp parses them as the tokens they name. The template's own parts are parsed either way; a raw
+     * completion of a prompt of the caller's is not affected. llama.cpp calls the option experimental and not a
+     * security feature (do not rely on it against prompt injection), and refuses it with {@code --no-jinja}.
+     *
+     * @return this builder
+     */
+    public ModelParameters disableChatInputSpecial() {
+        return setFlag(ModelFlag.NO_CHAT_INPUT_SPECIAL);
+    }
+
+    /**
+     * Whether llama.cpp tells the model in a chat prompt what the request's {@code tool_choice} allows
+     * ({@code --prompt-hints}, llama.cpp b13625; on by default). The grammar restricts the calls either way.
+     * With {@code none}, a named function or {@code allowed_tools}, a sentence is appended to the last user
+     * message before the template renders it; plain {@code auto} and {@code required} leave the prompt as it
+     * is. The sentence is not part of the conversation a caller sends back, so the next turn evaluates the
+     * prompt again from that message on; without the hints it is taken from the cache. A request overrides it
+     * with {@link InferenceParameters#withPromptHints(boolean)}.
+     *
+     * @param promptHints {@code false} for the prompt without the sentence
+     * @return this builder
+     */
+    public ModelParameters setPromptHints(boolean promptHints) {
+        return putString(ModelOption.PROMPT_HINTS, promptHints ? "on" : "off");
+    }
+
+    /**
      * Log the prompt of every request into a directory ({@code --log-prompts-dir}), which is created when
      * it does not exist; for debugging.
      *
@@ -1718,6 +1785,10 @@ public final class ModelParameters extends CliParameters {
      * {@link #setCtxCheckpoints(int)}). This matters most for recurrent/hybrid models
      * (e.g. Granite-4), whose state can only be rolled back to a checkpoint — with sparse
      * checkpoints a follow-up request may have to re-process most of the conversation.</p>
+     *
+     * <p>The same spacing thins the checkpoints of earlier requests (since llama.cpp b13101): before
+     * the last {@code checkpointMinStep} tokens a slot keeps only the newest checkpoint of every
+     * such span, plus its oldest one and those of the current request.</p>
      *
      * @param checkpointMinStep the minimum number of tokens between two checkpoints (must not be negative)
      * @return this builder
@@ -2025,6 +2096,11 @@ public final class ModelParameters extends CliParameters {
      * {@link SpecType#DRAFT_SIMPLE}, or, when its GGUF names the architecture {@code eagle3}, as
      * {@link SpecType#DRAFT_EAGLE3}: an EAGLE-3 draft reads the target's layer inputs, which only
      * that type hands it. {@code setSpecTypes(SpecType.NONE)} keeps the model loaded and unused.</p>
+     *
+     * <p>Since llama.cpp b13338 a draft context (a draft model, MTP, EAGLE-3, DFlash) allocates its graphs
+     * in the compute buffers of its target, which never computes at the same time, so a draft costs less
+     * memory than before; {@code LLAMA_SHARE_COMPUTE_BUFFERS=0} in the environment of the process gives
+     * every context buffers of its own again.</p>
      *
      * @param modelDraft the file path of the draft model
      * @return this builder
@@ -2343,13 +2419,10 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Turn the WebUI's agent mode on without server tools and without the MCP proxy (upstream
-     * {@code --ui-agent}, llama.cpp b12724): the chat then offers the tools that run in the browser
-     * and the MCP servers the browser reaches itself, and {@code GET /props} reports
-     * {@code "ui_agent": true}. Since b12700 the WebUI shows a plain chat for a server that lists no
-     * built-in tools and no MCP proxy, which an attached {@link net.ladenthin.llama.server.NativeServer}
-     * never does; its routes read the model's parameters, so the flag is set here and not in the
-     * attach argv. Not needed next to {@code --agent}, {@code --tools} or {@code --ui-mcp-proxy}.
+     * Pass upstream's {@code --ui-agent} (llama.cpp b12724), which turned the WebUI's agent mode on
+     * without server tools and without the MCP proxy. Since llama.cpp b13110 the option is accepted
+     * and has no effect: every chat offers the tools that run in the browser and the MCP servers the
+     * browser reaches itself, and {@code GET /props} has no {@code ui_agent} any more.
      *
      * @return this builder
      */
@@ -2519,6 +2592,39 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
+     * Keep the K/V of the sparse attention layers in a file in {@code directory}, mapped to host memory,
+     * instead of in a buffer of the device or of RAM ({@code --kv-offload-dir}, llama.cpp b13576, #34174).
+     *
+     * <p>Only the architectures whose attention picks its keys through an indexer take it: NemoChonk,
+     * Kimi K3.1 and Qwen4 Exp (their attention layers; Qwen4 Exp its compressed ones), and the DSA family
+     * -- DeepSeek-V3.2, GLM-DSA, Mistral Large 4, HY-V4 and dots3note. Every other model does not load with
+     * it ("kv_offload_dir is not supported for &lt;arch&gt;"), and neither does any model on Windows: the
+     * file is a POSIX mapping ("kv_offload_dir is only supported on Linux and macOS"). The same holds for
+     * the variable {@code LLAMA_ARG_KV_OFFLOAD_DIR} in the JVM's environment, which every load reads. A
+     * draft model ({@link #setModelDraft}) never uses the file; the MTP head of a model drafting with
+     * itself does.</p>
+     *
+     * <p>llama.cpp creates the file with a name of its own and removes its directory entry at once, so the
+     * directory stays empty and the file goes with the model. The file is sparse: it takes disk space only
+     * for what is written into it. <strong>A file system that fills up ends the process</strong>: a write
+     * into the mapping that the file system cannot back raises {@code SIGBUS}, for which llama.cpp has no
+     * error path, and the JVM ends without an exception. A directory on a file system with room for the
+     * whole cache -- its size is in the load's log, "file-backed in" -- avoids it. A directory that does
+     * not exist, or a file that cannot be sized or mapped, fails the load by name.</p>
+     *
+     * @param directory the directory of the file
+     * @return this builder
+     * @throws IllegalArgumentException if {@code directory} is empty
+     */
+    public ModelParameters setKvOffloadDir(String directory) {
+        if (directory.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "Invalid kv-offload-dir directory: \"" + directory + "\" (must not be empty)");
+        }
+        return putString(ModelOption.KV_OFFLOAD_DIR, directory);
+    }
+
+    /**
      * Cap the context each parallel slot may use, independently of the shared KV pool
      * ({@code --kv-unified-per-slot}, llama.cpp b10662).
      *
@@ -2583,6 +2689,80 @@ public final class ModelParameters extends CliParameters {
      */
     public ModelParameters setCacheRamMib(int cacheRamMib) {
         return putScalar(ModelOption.CACHE_RAM, cacheRamMib);
+    }
+
+    /**
+     * Keep the prompt cache on disk as well ({@code --cache-disk}, llama.cpp b13372, marked
+     * experimental there): the prompts the RAM cache ({@link #setCacheRamMib}) drops, and the idle
+     * slots when the model is closed, are saved into {@code directory} and loaded back when a later
+     * request -- also of a later load of the same model -- starts with one of them. Upstream warns that
+     * the behaviour and the file format may change; a file another build cannot read is ignored.
+     *
+     * <p>Needs the RAM cache (llama.cpp ignores the option with {@code setCacheRamMib(0)}). The
+     * directory must exist, or the model does not load. Its counters are under
+     * {@code prompt_cache_disk} in {@link net.ladenthin.llama.LlamaModel#getMetrics()}
+     * ({@link net.ladenthin.llama.value.ServerMetrics#getPromptCacheDisk()}).</p>
+     *
+     * @param directory the directory of the cache files
+     * @return this builder
+     * @throws IllegalArgumentException if {@code directory} is empty
+     * @see #setCacheDiskMaxSizeMib(int)
+     * @see #setCacheDiskMinTokens(int)
+     */
+    public ModelParameters setCacheDiskPath(String directory) {
+        if (directory.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "Invalid cache-disk directory: \"" + directory + "\" (must not be empty)");
+        }
+        return putString(ModelOption.CACHE_DISK, directory);
+    }
+
+    /**
+     * Limit the size of the prompt cache on disk ({@code --cache-disk-max-size}); the oldest files are
+     * removed first. The default is no limit.
+     *
+     * @param mib the size limit in MiB, or {@code -1} for no limit
+     * @return this builder
+     * @throws IllegalArgumentException if {@code mib} is {@code 0} or below {@code -1} (upstream
+     *     rejects both as well)
+     */
+    public ModelParameters setCacheDiskMaxSizeMib(int mib) {
+        if (mib == 0 || mib < -1) {
+            throw new IllegalArgumentException(
+                    "Invalid cache-disk-max-size value: " + mib + " (must be positive, or -1 for no limit)");
+        }
+        return putScalar(ModelOption.CACHE_DISK_MAX_SIZE, mib);
+    }
+
+    /**
+     * The shortest prompt the prompt cache on disk saves, and the fewest tokens a file has to save to be
+     * loaded ({@code --cache-disk-min-tokens}; upstream's default 1024): fewer tokens are evaluated
+     * again faster than they are read.
+     *
+     * @param tokens the minimum number of tokens, {@code 0} or more
+     * @return this builder
+     * @throws IllegalArgumentException if {@code tokens} is negative (upstream rejects it as well)
+     */
+    public ModelParameters setCacheDiskMinTokens(int tokens) {
+        if (tokens < 0) {
+            throw new IllegalArgumentException("Invalid cache-disk-min-tokens value: " + tokens + " (must be >= 0)");
+        }
+        return putScalar(ModelOption.CACHE_DISK_MIN_TOKENS, tokens);
+    }
+
+    /**
+     * Let a full unified KV cache pause the newest request and evaluate it again later instead of
+     * failing it ({@code --kv-unified-preempt} / {@code --no-kv-unified-preempt}, llama.cpp b13482).
+     * Upstream turns it on by default; it acts only with a unified KV cache ({@link #setKvUnified}).
+     * {@link net.ladenthin.llama.value.ServerMetrics#getKvPreemptionsTotal()} counts the pauses.
+     *
+     * @param preempt {@code true} to pause and recompute, {@code false} to fail the request
+     * @return this builder
+     */
+    public ModelParameters setKvUnifiedPreempt(boolean preempt) {
+        setFlag(preempt ? ModelFlag.KV_UNIFIED_PREEMPT : ModelFlag.NO_KV_UNIFIED_PREEMPT);
+        clearFlag(preempt ? ModelFlag.NO_KV_UNIFIED_PREEMPT : ModelFlag.KV_UNIFIED_PREEMPT);
+        return this;
     }
 
     /**

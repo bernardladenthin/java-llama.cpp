@@ -125,6 +125,43 @@ public class RouterModelTest {
     }
 
     // -------------------------------------------------------------------------
+    // status.evicted (llama.cpp b13446)
+    // -------------------------------------------------------------------------
+
+    private static RouterModel evicted(boolean evicted) {
+        return new RouterModel(
+                "pushed-out",
+                RouterModel.Status.UNLOADED,
+                "unloaded",
+                false,
+                0,
+                Collections.<String>emptyList(),
+                Collections.<String>emptyList(),
+                0,
+                Collections.<String>emptyList(),
+                evicted);
+    }
+
+    @Test
+    public void evictedIsFalseUnlessTheRouterSaysSo() {
+        assertThat(sample().isEvicted(), is(false));
+        assertThat(evicted(false).isEvicted(), is(false));
+        assertThat(evicted(true).isEvicted(), is(true));
+    }
+
+    @Test
+    public void evictedTakesPartInEquality() {
+        assertNotEquals(evicted(false), evicted(true));
+        assertEquals(evicted(true), evicted(true));
+    }
+
+    @Test
+    public void toString_evictedShape() {
+        assertThat(evicted(true).toString(), is("pushed-out [unloaded, evicted]"));
+        assertThat(evicted(false).toString(), is("pushed-out [unloaded]"));
+    }
+
+    // -------------------------------------------------------------------------
     // architecture modalities (llama.cpp b11429, #29987)
     // -------------------------------------------------------------------------
 

@@ -11,6 +11,23 @@ themselves. Moved here from `CLAUDE.md`, which lists only the patches still carr
 records why the patch went and what guard, if any, stays behind -- read the matching note before
 reintroducing a patch for the same defect.
 
+**`0082` was dropped at the b13269 bump** (the first number that carries the check is b13234). Upstream
+[#29286](https://github.com/ggml-org/llama.cpp/pull/29286) checks every target layer an EAGLE-3 or DFlash draft
+names, and the draft's encoder width, in `llama_context`'s constructor, before the speculative state is built, so
+the patch's checks in `common/speculative.cpp` could no longer be reached. The behaviour changed with it: a draft
+built for another target fails the load naming the layer ("eagle3 target layer id 6 is out of range [0, 3]")
+where the patch let the model run without it. The patch's two guards were rewritten to that contract
+(`CApiEagle3.ADraftForATargetOfMoreLayersFailsTheLoadByItsReason`,
+`CApiInkling2.ADFlashDraftForATargetOfMoreLayersFailsTheLoadByItsReason`); with upstream's check reverted the
+process ends at the abort the patch was written for.
+
+**`0061` was dropped at the b13206 bump.** llama.cpp replaced stb_image with Wuffs for mtmd's images
+([#34268](https://github.com/ggml-org/llama.cpp/pull/34268)) and deleted `vendor/stb/stb_image.h`, the file the
+patch changed (the unsigned height check of stb_image 2.34 that refused every top-down BMP). Wuffs' BMP decoder
+reads a negative height as rows stored from the top: `CApiVision.ATopDownBmpIsTheSamePictureAsABottomUpOne`, the
+patch's guard, passes unchanged without it. The same bump brought `0110`: Wuffs leaves the pixels of a JPEG frame
+without a scan unwritten, which stb_image had refused.
+
 **`0062` and `0086` were dropped on 2026-12-07, replaced by `0094`.** Both changed the server's CLI task
 path, `tokenize_cli_input()`, through which the engine handed a request's media to the inference thread:
 `0062` carried the chat session in the task (`cli_session`), so that the worker tokenized a chat prompt
