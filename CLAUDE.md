@@ -270,7 +270,7 @@ measurements behind the Windows step are in `docs/handover/local-agent-report-b1
   `llama/cmake/msvc-runtime-gnu-clang.cmake` keeps CMake's `-Xclang` runtime flags off their TUs (see
   "sccache on every Windows Ninja job"); before it every TU was a miss and the ROCm job built for
   3-4 h on every run.
-  **And the `windows-2025-vs2026` runners are a CPU lottery** (an AMD EPYC 7763 and an Intel Xeon
+  **And the `windows-2025` runners are a CPU lottery** (an AMD EPYC 7763 and an Intel Xeon
   6973P-C in two consecutive runs), so which CPU module `ggml_backend_load_best` picks in a Windows
   test or smoke job -- `haswell` on the AMD box, `sapphirerapids` with AMX on the Intel one --
   differs per run. That is how `patches/0018` (the AMX buffer freed with `free()` after
@@ -940,7 +940,8 @@ Windows-specific wiring (the rest is the natives-jar wiring, see "Natives jars" 
 2. **`.github/build_opencl_windows.bat`** — stages Khronos OpenCL-Headers + builds OpenCL-ICD-Loader
    (`OpenCL.lib`), then delegates to `build.bat` with `-DOpenCL_INCLUDE_DIR`/`-DOpenCL_LIBRARY`
    (the Windows analogue of `build_opencl_android.sh`).
-3. **`.github/workflows/publish.yml`** — build jobs (all `windows-2025-vs2026`, `ilammy/msvc-dev-cmd@v1`,
+3. **`.github/workflows/publish.yml`** — build jobs (all `windows-2025` -- the image with Visual Studio 2026,
+   whose own label `windows-2025-vs2026` GitHub deprecated on 2026-12-01 --, `ilammy/msvc-dev-cmd@v1`,
    sccache v0.20.0 zip + Depot WebDAV), each uploading `natives-<classifier>`:
    - `build-windows-x86_64` — **modular CPU, plain clang** (`-DJLLAMA_BACKEND_DL=ON
      -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++`; no `-DBUILD_TESTING` --
@@ -1098,10 +1099,10 @@ vendor runtime.
 | `rocm-linux-x86-64` | `GGML_HIP=ON -DCMAKE_HIP_COMPILER=… -DGPU_TARGETS=…` | `ubuntu-24.04` + ROCm 10 TheRock wheels (pip, `rocm-sdk path`) | `Linux/x86_64/rocm/libggml-hip.so` |
 | `rocm-windows-x86-64` | `GGML_HIP=ON` | `windows-2022` + ROCm 10 TheRock wheels (pip) | `Windows/x86_64/rocm/ggml-hip.dll` |
 | `sycl-linux-x86-64` | `GGML_SYCL=ON -DGGML_SYCL_F16=ON` (`icx`/`icpx`) | `ubuntu-24.04` + Intel Deep Learning Essentials 2026.2.0 + oneDNN 2026.1.0 (offline installers) + Level Zero 1.34.0 debs, as upstream's `ubuntu-24-sycl` | `Linux/x86_64/sycl/libggml-sycl.so` |
-| `sycl-windows-x86-64` | `GGML_SYCL=ON -DGGML_SYCL_F16=ON` (`icx`) | `windows-2025-vs2026` + Deep Learning Essentials 2026.2.0 + oneDNN 2026.1.0 (offline installers) + the Level Zero SDK 1.34.0 zip, as upstream's `windows-sycl` | `Windows/x86_64/sycl/ggml-sycl.dll` |
+| `sycl-windows-x86-64` | `GGML_SYCL=ON -DGGML_SYCL_F16=ON` (`icx`) | `windows-2025` + Deep Learning Essentials 2026.2.0 + oneDNN 2026.1.0 (offline installers) + the Level Zero SDK 1.34.0 zip, as upstream's `windows-sycl` | `Windows/x86_64/sycl/ggml-sycl.dll` |
 | `opencl-windows-aarch64` | `GGML_OPENCL=ON …ADRENO_KERNELS=ON` (clang-cl, `GGML_OPENMP=OFF`) | `windows-11-arm` (arm64 CPU job's toolchain) | `Windows/aarch64/opencl/ggml-opencl.dll` |
 | `openvino-linux-x86-64` | `GGML_OPENVINO=ON` | `ubuntu-24.04` + OpenVINO apt | `Linux/x86_64/openvino/libggml-openvino.so` |
-| `openvino-windows-x86-64` | `GGML_OPENVINO=ON` | `windows-2025-vs2026` + OpenVINO archive | `Windows/x86_64/openvino/ggml-openvino.dll` |
+| `openvino-windows-x86-64` | `GGML_OPENVINO=ON` | `windows-2025` + OpenVINO archive | `Windows/x86_64/openvino/ggml-openvino.dll` |
 
 **No OpenCL build downloads Qualcomm's Adreno binary kernel library.** Since b12674 (#31759)
 ggml-opencl fetches `adreno-opencl-kernels.dll` from the Qualcomm Software Center on every Windows
@@ -1263,7 +1264,7 @@ and the rows of `smoke-natives` to the targets `natives.csv` derives, so a new p
 unlaunched.
 
 1. **`smoke-natives`** (matrix, `fail-fast: false`; rows `linux-x86-64` on `ubuntu-latest`,
-   `linux-aarch64` on `ubuntu-24.04-arm`, `windows-x86-64` on `windows-2025-vs2026`,
+   `linux-aarch64` on `ubuntu-24.04-arm`, `windows-x86-64` on `windows-2025`,
    `windows-aarch64` on `windows-11-arm`; `needs: [package]`). Each row runs
    `java -cp '<set>/*' net.ladenthin.llama.server.ServerLauncher` (`smoke-test-natives.sh`, in
    PowerShell `smoke-test-natives.ps1`) on a GPU-less runner with the draft model: poll

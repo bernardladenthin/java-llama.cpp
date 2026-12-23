@@ -1760,7 +1760,7 @@ jobs:
     # runs the model-backed Java suite on its DLL. The artifact is named outside the natives-* glob
     # on purpose: merge-native-artifacts.sh would otherwise refuse an unlisted one.
     needs: [startgate, build-webui]
-    runs-on: windows-2025-vs2026
+    runs-on: windows-2025
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Download shared WebUI assets
@@ -1812,7 +1812,7 @@ jobs:
   build-windows-x86_64:
     name: Build Windows 2025 x86_64 (modular, CPU variants, clang, default)
     needs: [startgate, build-webui]
-    runs-on: windows-2025-vs2026
+    runs-on: windows-2025
     # sccache again since llama/cmake/msvc-runtime-gnu-clang.cmake: CMake no longer puts the
     # -Xclang runtime flags sccache refuses on these plain-clang TUs (CLAUDE.md, "sccache on every
     # Windows Ninja job").
@@ -1948,7 +1948,7 @@ jobs:
   build-windows-x86_64-cuda:
     name: Build Windows 2025 x86_64 CUDA (Ninja + sccache)
     needs: [startgate, build-webui]
-    runs-on: windows-2025-vs2026
+    runs-on: windows-2025
     env:
       # The CUDA redist manifest (redistrib_<this>.json) the archives are verified against; empty
       # takes the newest 13.5.x manifest the redist index lists (the run prints which). 13.5.0 is
@@ -2065,7 +2065,7 @@ jobs:
   build-windows-x86_64-vulkan:
     name: Build Windows 2025 x86_64 Vulkan (Ninja + sccache)
     needs: [startgate, build-webui]
-    runs-on: windows-2025-vs2026
+    runs-on: windows-2025
     env:
       SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
     steps:
@@ -2108,7 +2108,7 @@ jobs:
   build-windows-x86_64-opencl:
     name: Build Windows 2025 x86_64 OpenCL (Ninja + sccache)
     needs: [startgate, build-webui]
-    runs-on: windows-2025-vs2026
+    runs-on: windows-2025
     env:
       SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
     steps:
@@ -2227,7 +2227,7 @@ jobs:
   build-windows-x86_64-rocm:
     name: Build Windows x86_64 ROCm/HIP (AMD)
     needs: [startgate, build-webui]
-    # windows-2022 (MSVC 14.4x), NOT windows-2025-vs2026 (VS 2026 / MSVC 14.51): ROCm 7.1's
+    # windows-2022 (MSVC 14.4x), NOT windows-2025 (VS 2026 / MSVC 14.51): ROCm 7.1's
     # HIP clang headers (__clang_hip_cmath.h) cannot overload the __host__ __device__
     # isgreater/isless/... that the very new MSVC <cmath> declares via _CLANG_BUILTIN2, so the
     # device-code compile fails. Upstream llama.cpp builds win-hip on windows-2022 for the same
@@ -2432,7 +2432,7 @@ jobs:
   build-windows-x86_64-sycl:
     name: Build Windows 2025 x86_64 SYCL (Intel oneAPI, fp16)
     needs: [startgate, build-webui]
-    runs-on: windows-2025-vs2026
+    runs-on: windows-2025
     env:
       SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
       # KEEP IN SYNC WITH UPSTREAM (release.yml, windows-sycl): see the install step below.
@@ -2682,7 +2682,7 @@ jobs:
   build-windows-x86_64-openvino:
     name: Build Windows 2025 x86_64 OpenVINO (Intel)
     needs: [startgate, build-webui]
-    runs-on: windows-2025-vs2026
+    runs-on: windows-2025
     env:
       SCCACHE_TOKEN_SET: ${{ secrets.DEPOT_TOKEN != '' }}
     steps:
@@ -2934,7 +2934,7 @@ jobs:
     # clang on a windows-msvc target rejecting the typed _mm_prefetch pointer) is reachable only
     # here. No WebUI artifact (the test build uses the empty-asset stub) and no sccache (see the
     # build job: clang TUs do not cache).
-    runs-on: windows-2025-vs2026
+    runs-on: windows-2025
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Set up MSVC developer environment (x64)
@@ -3221,7 +3221,7 @@ jobs:
     secrets:
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
     with:
-      runs-on: windows-2025-vs2026
+      runs-on: windows-2025
       natives-artifact: natives-cpu-windows-x86-64
       error-artifact: windows-output
 
@@ -3236,7 +3236,7 @@ jobs:
     secrets:
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
     with:
-      runs-on: windows-2025-vs2026
+      runs-on: windows-2025
       natives-artifact: msvc-windows-x86_64
       error-artifact: windows-output-msvc
 
@@ -3664,7 +3664,7 @@ jobs:
         include:
           - { target: linux-x86-64, runner: ubuntu-latest }
           - { target: linux-aarch64, runner: ubuntu-24.04-arm }
-          - { target: windows-x86-64, runner: windows-2025-vs2026 }
+          - { target: windows-x86-64, runner: windows-2025 }
           # Temurin publishes no JDK 25 for Windows on arm64 (its 21 is the newest there), so this
           # row takes Microsoft's build of the same .java-version. JDK 21 only if that one goes too.
           - { target: windows-aarch64, runner: windows-11-arm, jdk: microsoft }
