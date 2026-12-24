@@ -2597,8 +2597,8 @@ public final class ModelParameters extends CliParameters {
      *
      * <p>Only the architectures whose attention picks its keys through an indexer take it: NemoChonk,
      * Kimi K3.1 and Qwen4 Exp (their attention layers; Qwen4 Exp its compressed ones), and the DSA family
-     * -- DeepSeek-V3.2, GLM-DSA, Mistral Large 4, HY-V4 and dots3note. Every other model does not load with
-     * it ("kv_offload_dir is not supported for &lt;arch&gt;"), and neither does any model on Windows: the
+     * -- DeepSeek-V3.2, GLM-DSA, GLM-5.4, Mistral Large 4, HY-V4 and dots3note. Every other model does not load
+     * with it ("kv_offload_dir is not supported for &lt;arch&gt;"), and neither does any model on Windows: the
      * file is a POSIX mapping ("kv_offload_dir is only supported on Linux and macOS"). The same holds for
      * the variable {@code LLAMA_ARG_KV_OFFLOAD_DIR} in the JVM's environment, which every load reads. A
      * draft model ({@link #setModelDraft}) never uses the file; the MTP head of a model drafting with

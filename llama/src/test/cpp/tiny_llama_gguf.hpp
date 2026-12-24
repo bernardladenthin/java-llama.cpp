@@ -400,7 +400,21 @@ struct tiny_model_spec {
     bool grove_mirror = false;
     float grove_experts_factor = 1.0f;
     float grove_chunk_factor = 1.0f;
-    // nemochonk: how many keys the lightning indexer keeps per query (attention.indexer.top_k); it engages only
+    // plamo2: rope.dimension_count when above 0; the converter writes none
+    uint32_t rope_dimension_count = 0;
+    // glm-dsa and glm-loop: per trunk layer, 1 scores the keys with an indexer of its own ("full"), 0 reads the keys
+    // the last full layer kept ("shared").
+    std::vector<uint32_t> indexer_types = {};
+    // glm-loop: the layers [loop_start, loop_end) run twice. Each pass is gated: the pass's output is its input plus
+    // beta times what the pass changed, beta = sigmoid(gate . rms_norm(input) + bias), one gate and bias per pass.
+    // The gates are alternating +-loop_gate_weight and draw no random numbers, so a glm-dsa of the same shape has the
+    // same weights; with loop_gate_weight 0 and the biases {40, -200} beta is exactly 1 and 0.
+    int loop_start = 0;
+    int loop_end = 0;
+    float loop_gate_weight = 0.0f;
+    std::vector<float> loop_gate_bias = {0.0f, 0.0f};
+    // glm-dsa, glm-loop and nemochonk: how many keys the lightning indexer keeps per query
+    // (attention.indexer.top_k). For nemochonk it engages only
     // where the context's cells (128 here) outnumber them, so 1 << 20 is a model whose indexer never engages.
     // router_bias_space is where the selection bias is added: to the router's logits ("logit") or to its sigmoid
     // scores ("score"). ssm_decay_min < 0 bounds the gated delta product's log decay below (ssm.decay_min).
@@ -593,6 +607,47 @@ struct tiny_model_spec {
         spec.n_layer = 3;
         spec.n_head_kv = 1; // the latent is one head (the converter writes num_key_value_heads 1)
         spec.experts(4, 2);
+        return spec;
+    }
+
+    // GLM-5.2 (arch "glm-dsa"), in the layout of upstream's converter (GlmMoeDsaModel in conversion/glm.py): the
+    // decoder of deepseek2 behind DeepSeek's sparse attention -- a lightning indexer of its own small query and key
+    // heads (indexer.attn_q_b, attn_k, a LayerNorm, a weight per head from indexer.proj) scores the cached keys, and
+    // the attention sees the indexer_top_k best only. Layers 0 and 2 have an indexer ("full"), 1, 3 and 4 share the
+    // keys the last full layer kept. With n_layer_nextn 1 an MTP block without an indexer follows.
+    static tiny_model_spec glm_dsa(const std::string &prefix = "jllama-glm-dsa", int n_layer_nextn = 0) {
+        tiny_model_spec spec = of("glm-dsa", prefix);
+        spec.n_layer = 5;
+        spec.n_head_kv = 1;
+        spec.experts(4, 2);
+        spec.indexer_types = {1, 0, 1, 0, 0};
+        spec.n_layer_nextn = n_layer_nextn;
+        return spec;
+    }
+
+    // GLM-5.4 (arch "glm-loop", b13688 #35707; GlmLoopModel in conversion/glm.py): glm_dsa whose layers 2 and 3 run
+    // twice. The second pass reads the keys its layer kept in the first one and a window of `window` positions of its
+    // own keys in one softmax, and each pass is gated (loop_gate_weight).
+    static tiny_model_spec glm_loop(int window = 8, const std::string &prefix = "jllama-glm-loop") {
+        tiny_model_spec spec = glm_dsa(prefix);
+        spec.arch = "glm-loop";
+        spec.n_swa = window;
+        spec.loop_start = 2;
+        spec.loop_end = 4;
+        spec.loop_gate_weight = 0.1f;
+        spec.loop_gate_bias = {0.5f, 1.0f};
+        return spec;
+    }
+
+    // PLaMo 2 (arch "plamo2"), in the layout of upstream's converter (Plamo2Model in conversion/plamo.py): Mamba
+    // layers (0 and 2) with a scalar decay per head and norms on dt, B and C next to an attention layer (1) with one
+    // QKV matrix and a norm per query and key head, sandwich norms, a SwiGLU from one matrix. The head counts are per
+    // layer, 0 for the Mamba layers -- the first one as in the released models --, and the file names the head's size
+    // (attention.key_length) but no rope.dimension_count.
+    static tiny_model_spec plamo2(const std::string &prefix = "jllama-plamo2") {
+        tiny_model_spec spec = of("plamo2", prefix);
+        spec.n_layer = 3;
+        spec.n_head_kv = 2;
         return spec;
     }
 
@@ -2126,6 +2181,69 @@ class deepseek2_writer : public decoder_writer {
     }
 };
 
+// GLM-5.2 (glm-dsa) and GLM-5.4 (glm-loop): the decoder of deepseek2 behind a lightning indexer, which every "full"
+// layer has and the "shared" ones after it read; glm-loop adds the gates of the two passes over its loop.
+class glm_dsa_writer : public deepseek2_writer {
+  public:
+    using deepseek2_writer::deepseek2_writer;
+
+  protected:
+    // the indexer's heads: 64 is the narrowest llama.cpp runs, the size of the smallest Hadamard matrix it rotates
+    // the indexer's queries and keys with; and 16 of them, because a score is a weighted sum of ReLUs: with two
+    // heads a quarter of the keys scored exactly 0, and which of the tied keys the top_k kept depended on their
+    // cells, so the second sequence of a unified cache was answered otherwise than alone
+    static constexpr int IDX_HEADS = 16, IDX_DIM = 64;
+    // the latent attention drawn larger than the other matrices, as for NemoChonk: at 0.1 the answer hardly depends
+    // on which keys the attention sees, and neither the indexer's choice nor the loop's window would show
+    static constexpr float ATTENTION = 5.0f;
+
+    bool loop() const { return spec.loop_end > 0; }
+
+    void arch_keys() override {
+        deepseek2_writer::arch_keys();
+        f.u32(f.key("attention.indexer.head_count"), IDX_HEADS);
+        f.u32(f.key("attention.indexer.key_length"), IDX_DIM);
+        f.u32(f.key("attention.indexer.top_k"), spec.indexer_top_k);
+        // the converter writes booleans, which the loader reads into the same array
+        std::vector<int8_t> types(spec.indexer_types.begin(), spec.indexer_types.end());
+        gguf_set_arr_data(f.g, f.key("attention.indexer.types").c_str(), GGUF_TYPE_BOOL, types.data(), types.size());
+        if (loop()) {
+            f.u32(f.key("loop.start"), static_cast<uint32_t>(spec.loop_start));
+            f.u32(f.key("loop.end"), static_cast<uint32_t>(spec.loop_end));
+            f.u32(f.key("loop.count"), 2);
+            sliding_window(static_cast<uint32_t>(spec.n_swa));
+        }
+    }
+    void global_extras() override {
+        for (int pass = 0; loop() && pass < 2; ++pass) {
+            const std::string gate = "loop_gate_" + std::to_string(pass);
+            std::vector<float> weight(spec.n_embd);
+            for (int i = 0; i < spec.n_embd; ++i) {
+                weight[i] = (i + pass) % 2 == 0 ? spec.loop_gate_weight : -spec.loop_gate_weight;
+            }
+            fixed(gate + ".weight", {spec.n_embd, 1}, weight);
+            fixed(gate + ".bias", {1}, {spec.loop_gate_bias[pass]});
+        }
+    }
+    void layer(int il, const std::string &p) override {
+        const bool trunk = il < spec.n_layer;
+        if (!trunk) {
+            nextn(p);
+            ones(p + "nextn.shared_head_norm.weight", spec.n_embd);
+        }
+        deepseek2_writer::layer(il, p);
+        scale_values(tensor(p + "attn_v_b.weight"), ATTENTION);
+        scale_values(tensor(p + "attn_output.weight"), ATTENTION);
+        if (trunk && spec.indexer_types[il] != 0) {
+            ones(p + "indexer.k_norm.weight", IDX_DIM);
+            ones(p + "indexer.k_norm.bias", IDX_DIM);
+            random(p + "indexer.proj.weight", {spec.n_embd, IDX_HEADS}, 0.5f);
+            random(p + "indexer.attn_k.weight", {spec.n_embd, IDX_DIM}, 0.5f);
+            random(p + "indexer.attn_q_b.weight", {Q_LORA, IDX_HEADS * IDX_DIM}, 0.5f);
+        }
+    }
+};
+
 // ZAYA1: CCA attention -- the queries and keys of two positions convolved, and the previous token's value as the
 // second value head, both a recurrent state --, a router MLP with one class more than experts (the skip), and
 // learned residual scales.
@@ -2223,6 +2341,69 @@ class mamba_writer : public decoder_writer {
         }
         ones(p + "ssm_d", d);
         matrix(p + "ssm_out.weight", {d, n});
+    }
+};
+
+// PLaMo 2: Mamba layers and an attention layer in turn, every layer with norms around the mixer and the feed-forward.
+class plamo2_writer : public decoder_writer {
+  public:
+    using decoder_writer::decoder_writer;
+
+  protected:
+    // the Mamba mixer: heads of head_dim, a state of 8 per channel, a convolution of four taps; llama.cpp derives
+    // the width dt is projected from (max(64, n_embd / 16))
+    static constexpr int M_HEADS = 4, STATE = 8, CONV = 4, DT_DIM = 64;
+    static bool recurrent(int il) { return il % 2 == 0; }
+
+    void arch_keys() override {
+        gguf_remove_key(f.g, f.key("rope.dimension_count").c_str());
+        if (spec.rope_dimension_count > 0) {
+            f.u32(f.key("rope.dimension_count"), spec.rope_dimension_count);
+        }
+        std::vector<uint32_t> heads, heads_kv;
+        for (int il = 0; il < n_layer_all; ++il) {
+            heads.push_back(recurrent(il) ? 0 : spec.n_head);
+            heads_kv.push_back(recurrent(il) ? 0 : spec.n_head_kv);
+        }
+        u32_array(f.key("attention.head_count"), heads);
+        u32_array(f.key("attention.head_count_kv"), heads_kv);
+        f.u32(f.key("attention.key_length"), static_cast<uint32_t>(spec.head_dim));
+        f.u32(f.key("attention.value_length"), static_cast<uint32_t>(spec.head_dim));
+        f.u32(f.key("ssm.state_size"), STATE);
+        f.u32(f.key("ssm.conv_kernel"), CONV);
+        f.u32(f.key("ssm.time_step_rank"), M_HEADS);
+        f.u32(f.key("ssm.inner_size"), static_cast<uint32_t>(M_HEADS * spec.head_dim));
+        f.u32(f.key("ssm.group_count"), 0);
+    }
+    void layer(int il, const std::string &p) override {
+        const int n = spec.n_embd, d = M_HEADS * spec.head_dim;
+        // the mixers drawn larger than the other matrices, as ZAYA1's: at 0.1 only the last token shows in the answer
+        ones(p + "attn_norm.weight", n);
+        if (recurrent(il)) {
+            random(p + "ssm_in.weight", {n, 2 * d}, 0.5f);
+            random(p + "ssm_conv1d.weight", {CONV, d}, 0.5f);
+            random(p + "ssm_x.weight", {d, DT_DIM + 2 * STATE}, 0.5f);
+            random(p + "ssm_dt.weight", {DT_DIM, M_HEADS}, 0.1f);
+            ones(p + "ssm_dt.bias", M_HEADS);
+            fixed(p + "ssm_a", {M_HEADS}, {-0.2f, -0.4f, -0.6f, -0.8f}); // -exp(A_log): the state decays
+            ones(p + "ssm_d", M_HEADS);
+            random(p + "ssm_out.weight", {d, n}, 0.5f);
+            ones(p + "ssm_dt_norm", DT_DIM);
+            ones(p + "ssm_b_norm", STATE);
+            ones(p + "ssm_c_norm", STATE);
+        } else {
+            random(p + "attn_qkv.weight", {n, (spec.n_head + 2 * spec.n_head_kv) * spec.head_dim}, 0.5f);
+            fixed(p + "attn_q_norm.weight", {spec.head_dim, spec.n_head},
+                  std::vector<float>(spec.head_dim * spec.n_head, 1.0f));
+            fixed(p + "attn_k_norm.weight", {spec.head_dim, spec.n_head_kv},
+                  std::vector<float>(spec.head_dim * spec.n_head_kv, 1.0f));
+            random(p + "attn_output.weight", {spec.n_head * spec.head_dim, n}, 0.5f);
+        }
+        ones(p + "post_attention_norm", n);
+        ones(p + "ffn_norm.weight", n);
+        matrix(p + "ffn_down.weight", {spec.n_ff, n});
+        matrix(p + "ffn_up.weight", {n, 2 * spec.n_ff});
+        ones(p + "post_ffw_norm", n);
     }
 };
 
@@ -2571,8 +2752,11 @@ inline std::unique_ptr<decoder_writer> make_decoder_writer(const tiny_model_spec
         {"ergo", &make_writer<ergo_writer>},
         {"grovemoe", &make_writer<grovemoe_writer>},
         {"deepseek2", &make_writer<deepseek2_writer>},
+        {"glm-dsa", &make_writer<glm_dsa_writer>},
+        {"glm-loop", &make_writer<glm_dsa_writer>},
         {"zaya1", &make_writer<zaya1_writer>},
         {"mamba", &make_writer<mamba_writer>},
+        {"plamo2", &make_writer<plamo2_writer>},
         {"rwkv7", &make_writer<rwkv7_writer>},
         {"rwkv6", &make_writer<rwkv6_writer>},
         {"qwen3next", &make_writer<qwen3next_writer>},

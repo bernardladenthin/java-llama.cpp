@@ -351,6 +351,10 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13685-b13689 bump (2026-12-24)**: not measured -- the Vulkan module's integer matmuls on an Intel Xe2 GPU
+  with Mesa (#35560: Arc B series, Lunar Lake); and GLM-5.4 (#35707) with a real GGUF or against its reference
+  implementation (`CApiGlmLoop` holds either pass alone to GLM-5.2; which keys the second pass drops, and the two
+  passes together, are held to nothing but themselves).
 - **From the b13673-b13683 bump (2026-12-24)**: not measured on a GPU -- the Android OpenCL module on a driver without
   the OpenCL 2.1/3.0 entry points (#35515), OpenCL's PAD_REFLECT_1D (#35692), the Q6_K matmul on an Adreno 830 (#31485)
   and its memory of failed builds (#35699), Vulkan's coopmat1 flash attention (#35717), CUDA's trimmed flash-attention
@@ -694,14 +698,17 @@ Two checks outside the pipeline were red on this branch, none of them a required
     `ftruncate`, `mmap`) throws and is refused by name (`CApiKvOffloadDir`). To decide: a patch that throws from
     `clear()` (its callers do not expect an exception either), `posix_fallocate` at load on Linux (which gives up the
     sparse file upstream wants), or leave it to the Javadoc, which says so now.
-  - **The DSA family, Kimi K3.1 and Qwen4 Exp have no generator**, so the other half of #34174 runs nowhere here:
-    `llama_kv_cache_dsa` with the file (DeepSeek-V3.2, GLM-DSA, Mistral Large 4, HY-V4, dots3note), the DSA
-    `build_attn` whose K copy moved after the top-k selection, and the MLA branch of the row gather
-    (`build_attn_gather_file_kv`, V a view of the gathered K). The gather itself needs a second backend
-    (`ggml_backend_sched_get_n_backends > 1`), so on a CPU-only host the generated NemoChonk keeps its K/V in the
-    file and attends over the top-k mask as before; whether the macOS Metal ctest job, or a loopback RPC device next
-    to the CPU, builds it was not measured. A `deepseek32` writer over `deepseek2_writer` with the indexer tensors of
-    `src/models/deepseek32.cpp` would reach the first two.
+  - **The row gather of `--kv-offload-dir` runs nowhere here** (#34174, `build_attn_gather_file_kv`, for MLA with V
+    a view of the gathered K): it needs a second backend (`ggml_backend_sched_get_n_backends > 1`), so on a CPU-only
+    host the generated NemoChonk, GLM-5.2 and GLM-5.4 keep their K/V in the file and attend over the top-k mask as
+    before; whether the macOS Metal ctest job, or a loopback RPC device next to the CPU, builds it was not measured.
+    Of the models with an indexer DeepSeek-V3.2, Mistral Large 4, HY-V4, dots3note, Kimi K3.1 and Qwen4 Exp have no
+    generator (GLM-5.2 and GLM-5.4 have one since b13688).
+  - **An indexer key length below 64 ends the process** (read and measured at b13688 while writing the GLM generator):
+    `<arch>.attention.indexer.key_length` that is no multiple of 64 fails `ggml_mul_mat`'s assertion when the graph
+    of a DSA model is first built, since the Hadamard matrix it rotates the keys with is 64 wide at least
+    (`llama_kv_cache`, `n_rot_k`). Only a crafted or damaged GGUF has one (the real models: 128). A check in
+    `load_arch_hparams` like `patches/0067`'s would refuse it by name.
   - **The MoE cache's lookup within the CUDA graph** (b13146, #33963): with host experts in pinned memory
     (`-lm none|mlock|dio`) and batches of up to 8 tokens, the CUDA module looks up the cache and copies the
     missing experts on the device (`LLAMA_MOE_CACHE_IN_GRAPH=0` turns it off). The cache needs a GPU backend
