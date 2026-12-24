@@ -1361,17 +1361,15 @@ where it does; where llama-server would drop part of a request without a word, t
   reads it as 0 or 1), and so is a mistyped `top_logprobs`, `id_slot` or reasoning budget, where
   llama-server logs a warning and uses the default.
 - `tool_choice` naming one tool (OpenAI `{"type":"function","function":{"name":…}}`, Responses
-  `{"type":"function","name":…}`, Anthropic `{"type":"tool","name":…}`) forwards that tool alone with
-  `required`, so the model can call no other, and OpenAI's `allowed_tools` (chat and Responses shapes)
-  forwards the tools it names with its mode (`auto` or `required`; an empty `auto` set is `none`); a name
-  that no tool or more than one carries is refused, also when the request carries no tools. llama-server
-  reads both chat objects itself since b12731; this project's `patches/0048` makes it hold the call to the
-  named tools for every chat format (several of its parsers allowed a call to any tool) and read
-  the Responses shape on `/v1/responses` (a 400 before), so `NativeServer`, the C API, JNI and FFM honour a
-  named tool too. Their prompt differs from this server's: it lists every tool, so that the tool list stays in
-  the cached prefix whichever tool a turn names, and carries llama.cpp's sentence about the choice (see
-  `setPromptHints` above), which a request to this server gets with `none` only. A
-  `tool_choice` object of any other type (`custom`, `mcp`, a hosted tool) is refused, as llama-server
+  `{"type":"function","name":…}`, Anthropic `{"type":"tool","name":…}`) forces a call to that tool and
+  OpenAI's `allowed_tools` (chat and Responses shapes) holds the model to the tools it names, in its mode
+  (`auto` or `required`; an empty `auto` set is `none`); a name that no tool or more than one carries is
+  refused, also when the request carries no tools. llama-server reads both chat objects itself since b12731;
+  this project's `patches/0048` makes it hold the call to the named tools for every chat format (several of
+  its parsers allowed a call to any tool) and read the Responses shape on `/v1/responses` (a 400 before), so
+  `NativeServer`, the C API, JNI and FFM honour a named tool the same way. The prompt lists every tool, so the
+  tool list stays in the cached prefix whichever tool a turn names, and carries llama.cpp's sentence about the
+  choice (see `setPromptHints` above). A `tool_choice` object of any other type (`custom`, `mcp`, a hosted tool) is refused, as llama-server
   refuses it; so is a value that is neither a string nor an object (on Anthropic, one that is no object,
   and `allowed_tools`, which the Messages API does not have).
 - `logprobs: true` on a streamed chat request with tools is refused with llama-server's own message

@@ -21,9 +21,10 @@ import org.jspecify.annotations.Nullable;
  * {@code response.content_part.added} + {@code response.output_text.delta}* +
  * {@code response.output_text.done} + {@code response.content_part.done} +
  * {@code response.output_item.done} → (per tool call) a {@code function_call} item with
- * {@code response.function_call_arguments.done} → {@code response.completed}, or {@code
+ * {@code response.function_call_arguments.delta} and {@code .done} → {@code response.completed}, or {@code
  * response.incomplete} for an answer cut off by a limit ({@code finish_reason} {@code "length"}, see
- * {@link ResponsesApiSupport#isTruncated}). Each event carries a monotonic {@code sequence_number}.
+ * {@link ResponsesApiSupport#isTruncated}); a tool call the limit cut off gets no {@code .done}, as
+ * upstream's. Each event carries a monotonic {@code sequence_number}.
  *
  * <p>Text deltas are emitted live; tool calls are reconstructed via {@link ToolCallDeltaAccumulator} and
  * emitted as whole {@code function_call} items at the end. Free of JNI / model dependencies;
@@ -131,7 +132,8 @@ final class ResponsesStreamTranslator {
     /**
      * The closing events: finish the text content part / message item, emit a {@code function_call} item
      * per accumulated tool call, then {@code response.completed} carrying the assembled output and usage
-     * ({@code response.incomplete}, with the message item {@code incomplete} too, for a cut-off answer).
+     * ({@code response.incomplete} for a cut-off answer, with the item the cut fell into {@code incomplete}
+     * too: the last tool call, else the message, else the reasoning).
      *
      * @return the framed SSE events, concatenated
      */
@@ -139,30 +141,45 @@ final class ResponsesStreamTranslator {
         boolean truncated = ResponsesApiSupport.isTruncated(finishReason);
         StringBuilder out = new StringBuilder();
         ArrayNode output = OBJECT_MAPPER.createArrayNode();
+        ArrayNode toolCalls = accumulator.toOpenAiToolCalls();
+        boolean messageCut = truncated && toolCalls.size() == 0;
+        boolean reasoningCut = messageCut && !messageOpen;
 
         // the items in the order of their output_index: the text may come before the thought
         if (reasoningOpen && messageOpen && messageOutputIndex < reasoningOutputIndex) {
-            finishMessage(out, output, truncated);
-            finishReasoning(out, output);
+            finishMessage(out, output, messageCut);
+            finishReasoning(out, output, reasoningCut);
         } else {
             if (reasoningOpen) {
-                finishReasoning(out, output);
+                finishReasoning(out, output, reasoningCut);
             }
             if (messageOpen) {
-                finishMessage(out, output, truncated);
+                finishMessage(out, output, messageCut);
             }
         }
 
-        for (JsonNode toolCall : accumulator.toOpenAiToolCalls()) {
+        for (int i = 0; i < toolCalls.size(); i++) {
+            JsonNode toolCall = toolCalls.get(i);
+            // the cut may have come after the call closed; without its boundaries it counts as open, as upstream
+            boolean callCut = truncated && i + 1 == toolCalls.size();
             int index = nextOutputIndex++;
-            ObjectNode functionCall = ResponsesApiSupport.functionCallItem(toolCall);
-            out.append(outputItemAdded(index, functionCall));
-            ObjectNode argsDone = ResponsesApiSupport.dataObject();
-            argsDone.put("item_id", functionCall.path("id").asText());
-            argsDone.put("output_index", index);
-            argsDone.put(
-                    "arguments", toolCall.path("function").path("arguments").asText(""));
-            out.append(ResponsesApiSupport.sseEvent("response.function_call_arguments.done", sequence++, argsDone));
+            ObjectNode opened = ResponsesApiSupport.functionCallItem(toolCall, "in_progress");
+            String itemId = opened.path("id").asText();
+            String arguments = opened.path("arguments").asText();
+            opened.put("arguments", "");
+            out.append(outputItemAdded(index, opened));
+            if (!arguments.isEmpty()) {
+                ObjectNode delta = functionCallEvent(itemId, index);
+                delta.put("delta", arguments);
+                out.append(ResponsesApiSupport.sseEvent("response.function_call_arguments.delta", sequence++, delta));
+            }
+            if (!callCut) {
+                ObjectNode argsDone = functionCallEvent(itemId, index);
+                argsDone.put("arguments", arguments);
+                out.append(ResponsesApiSupport.sseEvent("response.function_call_arguments.done", sequence++, argsDone));
+            }
+            ObjectNode functionCall =
+                    ResponsesApiSupport.functionCallItem(toolCall, ResponsesApiSupport.itemStatus(callCut));
             out.append(outputItemDone(index, functionCall));
             output.add(functionCall);
         }
@@ -170,9 +187,7 @@ final class ResponsesStreamTranslator {
         ObjectNode completed = ResponsesApiSupport.dataObject();
         ObjectNode response =
                 ResponsesApiSupport.newResponseShell(model, responseId, ResponsesApiSupport.STATUS_COMPLETED);
-        if (truncated) {
-            ResponsesApiSupport.markIncomplete(response);
-        }
+        ResponsesApiSupport.terminate(response, truncated);
         response.set("output", output);
         ObjectNode usage = response.putObject("usage");
         usage.put("input_tokens", inputTokens);
@@ -281,6 +296,14 @@ final class ResponsesStreamTranslator {
         return ResponsesApiSupport.sseEvent("response.output_item.done", sequence++, data);
     }
 
+    /** The data of an event about the arguments of the {@code function_call} item {@code itemId}. */
+    private static ObjectNode functionCallEvent(String itemId, int outputIndex) {
+        ObjectNode data = ResponsesApiSupport.dataObject();
+        data.put("item_id", itemId);
+        data.put("output_index", outputIndex);
+        return data;
+    }
+
     private String contentPartAdded() {
         ObjectNode data = ResponsesApiSupport.dataObject();
         data.put("item_id", messageItemId);
@@ -293,7 +316,7 @@ final class ResponsesStreamTranslator {
     }
 
     /** The done events of the reasoning item, which is added to {@code output}. */
-    private void finishReasoning(StringBuilder out, ArrayNode output) {
+    private void finishReasoning(StringBuilder out, ArrayNode output, boolean cut) {
         final String reasoningText = reasoning.toString();
         ObjectNode reasoningDone = ResponsesApiSupport.dataObject();
         reasoningDone.put("item_id", reasoningItemId);
@@ -302,13 +325,13 @@ final class ResponsesStreamTranslator {
         reasoningDone.put("text", reasoningText);
         out.append(ResponsesApiSupport.sseEvent("response.reasoning_text.done", sequence++, reasoningDone));
 
-        ObjectNode item = reasoningItem("completed", reasoningText);
+        ObjectNode item = reasoningItem(ResponsesApiSupport.itemStatus(cut), reasoningText);
         output.add(item);
         out.append(outputItemDone(reasoningOutputIndex, item));
     }
 
     /** The done events of the message item, which is added to {@code output}. */
-    private void finishMessage(StringBuilder out, ArrayNode output, boolean truncated) {
+    private void finishMessage(StringBuilder out, ArrayNode output, boolean cut) {
         final String messageText = text.toString();
         ObjectNode textDone = ResponsesApiSupport.dataObject();
         textDone.put("item_id", messageItemId);
@@ -324,8 +347,7 @@ final class ResponsesStreamTranslator {
         part.put("text", messageText);
         out.append(ResponsesApiSupport.sseEvent("response.content_part.done", sequence++, partDone));
 
-        ObjectNode messageItem = finishedMessageItem(
-                truncated ? ResponsesApiSupport.STATUS_INCOMPLETE : ResponsesApiSupport.STATUS_COMPLETED);
+        ObjectNode messageItem = finishedMessageItem(ResponsesApiSupport.itemStatus(cut));
         output.add(messageItem);
         out.append(outputItemDone(messageOutputIndex, messageItem));
     }

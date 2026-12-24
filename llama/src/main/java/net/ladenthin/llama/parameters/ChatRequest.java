@@ -236,8 +236,8 @@ public final class ChatRequest {
     /**
      * Returns a new request whose {@code tool_choice} names one function the model must call
      * ({@code {"type":"function","function":{"name":...}}}); it replaces the {@link #withToolChoice(String)}
-     * hint, as that one replaces it. llama.cpp offers the model that tool alone and refuses the request when
-     * no supplied tool, or more than one, has the name. In {@link
+     * hint, as that one replaces it. The prompt still lists every tool; llama.cpp refuses the request when no
+     * supplied tool, or more than one, has the name. In {@link
      * net.ladenthin.llama.LlamaModel#chatWithTools(ChatRequest, java.util.Map)} it holds for the first round
      * only, like the hint {@code required}: forced in every round, the model could never answer.
      *

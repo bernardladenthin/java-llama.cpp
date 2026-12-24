@@ -9,6 +9,7 @@ import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -162,7 +163,7 @@ public class ResponsesStreamTranslatorTest {
                         + "\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}")
                 + translator.end());
 
-        assertThat(events.size(), is(15));
+        assertThat(events.size(), is(16));
         List<Integer> sequence = new ArrayList<>();
         List<Integer> expected = new ArrayList<>();
         for (int i = 0; i < events.size(); i++) {
@@ -286,6 +287,65 @@ public class ResponsesStreamTranslatorTest {
         String end = translator.end();
 
         assertThat(end, containsString("event: response.completed"));
-        assertThat(end, not(containsString("incomplete")));
+        assertThat(end, not(containsString("\"status\":\"incomplete\"")));
+        assertThat(end, not(containsString("response.incomplete")));
+    }
+
+    @Test
+    public void aToolCallTheLimitCutOffIsIncompleteAndGetsNoArgumentsDone() throws IOException {
+        // As upstream since b13236 (#31638): the last call counts as open, so only it is incomplete and its
+        // arguments never "done"; the message before it is complete. A client reads what there is of the
+        // arguments from the delta and the finished item.
+        ResponsesStreamTranslator translator = new ResponsesStreamTranslator("m", "resp_1");
+        List<JsonNode> events = events(translator.begin()
+                + translator.onChunk("{\"choices\":[{\"delta\":{\"content\":\"so\"}}]}")
+                + translator.onChunk("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\","
+                        + "\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}}]}")
+                + translator.onChunk("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"c2\","
+                        + "\"function\":{\"name\":\"g\",\"arguments\":\"{\\\"a\"}}]},\"finish_reason\":\"length\"}]}")
+                + translator.end());
+
+        String[] statuses = {"completed", "completed", "incomplete"};
+        for (int index = 0; index < statuses.length; index++) {
+            assertThat(
+                    eventAt(events, "response.output_item.done", index)
+                            .path("item")
+                            .path("status")
+                            .asText(),
+                    is(statuses[index]));
+        }
+        JsonNode opened = eventAt(events, "response.output_item.added", 2).path("item");
+        assertThat(opened.path("status").asText(), is("in_progress"));
+        assertThat(opened.path("arguments").asText("absent"), is(""));
+        assertThat(
+                eventAt(events, "response.function_call_arguments.delta", 2)
+                        .path("delta")
+                        .asText(),
+                is("{\"a"));
+        assertThat(
+                eventAt(events, "response.function_call_arguments.done", 1)
+                        .path("arguments")
+                        .asText(),
+                is("{}"));
+        assertThrows(AssertionError.class, () -> eventAt(events, "response.function_call_arguments.done", 2));
+        JsonNode terminal = events.get(events.size() - 1);
+        assertThat(terminal.path("type").asText(), is("response.incomplete"));
+        assertThat(terminal.path("response").path("completed_at").isNull(), is(true));
+        assertThat(
+                terminal.path("response").path("output").path(2).path("status").asText(), is("incomplete"));
+    }
+
+    @Test
+    public void aThoughtTheLimitCutOffIsIncomplete() throws IOException {
+        ResponsesStreamTranslator translator = new ResponsesStreamTranslator("m", "resp_1");
+        List<JsonNode> events = events(translator.onChunk(
+                        "{\"choices\":[{\"delta\":{\"reasoning_content\":\"r\"},\"finish_reason\":\"length\"}]}")
+                + translator.end());
+        assertThat(
+                eventAt(events, "response.output_item.done", 0)
+                        .path("item")
+                        .path("status")
+                        .asText(),
+                is("incomplete"));
     }
 }

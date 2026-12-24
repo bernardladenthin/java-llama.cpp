@@ -160,8 +160,8 @@ final class ResponsesApiSupport {
         JsonNode tools = request.path("tools");
         if (tools.isArray() && tools.size() > 0) {
             JsonNode toolChoice = request.path("tool_choice");
-            // A named function or allowed_tools: the tools it allows are forwarded alone, with its mode
-            // (see ToolChoiceRestriction).
+            // A named function or allowed_tools: checked against the tools, and forwarded in the chat shape
+            // next to every tool (see ToolChoiceRestriction).
             ToolChoiceRestriction restriction =
                     ToolChoiceRestriction.parse(toolChoice, ToolChoiceRestriction.Shape.RESPONSES);
             if (restriction != null) {
@@ -175,9 +175,7 @@ final class ResponsesApiSupport {
             }
             ArrayNode openAiTools = openAi.putArray("tools");
             for (JsonNode tool : tools) {
-                if (!"function".equals(tool.path("type").asText(""))
-                        || (restriction != null
-                                && !restriction.forwards(tool.path("name").asText("")))) {
+                if (!"function".equals(tool.path("type").asText(""))) {
                     continue;
                 }
                 ObjectNode openAiTool = openAiTools.addObject();
@@ -199,11 +197,11 @@ final class ResponsesApiSupport {
             }
             // The Responses API uses the same tool_choice + parallel_tool_calls fields as chat; forward
             // them so the shared chat core honors them. The string form (auto/none/required) goes as is,
-            // an object as its mode with only the tools it allows forwarded above.
+            // an object in the chat shape, which nests a function's name.
             if (toolChoice.isTextual()) {
                 openAi.put("tool_choice", toolChoice.asText());
             } else if (restriction != null) {
-                openAi.put("tool_choice", restriction.mode());
+                openAi.set("tool_choice", restriction.toChatToolChoice());
             }
             if (request.path("parallel_tool_calls").isBoolean()) {
                 openAi.put(
@@ -623,8 +621,8 @@ final class ResponsesApiSupport {
 
     /**
      * Translate a non-streaming OpenAI {@code chat.completion} into a Responses API response object. A
-     * cut-off answer ({@code finish_reason} {@code "length"}) is {@code incomplete}, as is its message
-     * item (see {@link #markIncomplete}).
+     * cut-off answer ({@code finish_reason} {@code "length"}) is {@code incomplete}, as is the item the
+     * cut fell into (see {@link #terminate}): the last tool call, else the message, else the reasoning.
      *
      * @param openAiCompletionJson the OpenAI completion body
      * @param model the model id to echo
@@ -633,6 +631,7 @@ final class ResponsesApiSupport {
      */
     static String toResponsesResponse(String openAiCompletionJson, String model, String responseId) {
         ObjectNode root = newResponseShell(model, responseId, STATUS_COMPLETED);
+        terminate(root, false);
         ArrayNode output = root.putArray("output");
         ObjectNode usage = root.putObject("usage");
         usage.put("input_tokens", 0);
@@ -646,8 +645,11 @@ final class ResponsesApiSupport {
             boolean truncated = isTruncated(
                     completion.path("choices").path(0).path("finish_reason").asText(""));
             if (truncated) {
-                markIncomplete(root);
+                terminate(root, true);
             }
+            JsonNode toolCalls = message.path("tool_calls");
+            String text = message.path("content").asText("");
+            boolean messageCut = truncated && toolCalls.size() == 0;
             // As upstream's to_json_oaicompat_resp: the reasoning comes first, as a reasoning item.
             String reasoning = message.path("reasoning_content").asText("");
             if (!reasoning.isEmpty()) {
@@ -659,15 +661,14 @@ final class ResponsesApiSupport {
                 reasoningText.put("type", "reasoning_text");
                 reasoningText.put("text", reasoning);
                 reasoningItem.put("encrypted_content", "");
-                reasoningItem.put("status", "completed");
+                reasoningItem.put("status", itemStatus(messageCut && text.isEmpty()));
             }
             // As upstream (and the streamed form): a message item only when there is text.
-            String text = message.path("content").asText("");
             if (!text.isEmpty()) {
                 ObjectNode messageItem = output.addObject();
                 messageItem.put("type", "message");
                 messageItem.put("id", "msg_" + responseId);
-                messageItem.put("status", truncated ? STATUS_INCOMPLETE : STATUS_COMPLETED);
+                messageItem.put("status", itemStatus(messageCut));
                 messageItem.put("role", "assistant");
                 ArrayNode content = messageItem.putArray("content");
                 ObjectNode textPart = content.addObject();
@@ -675,11 +676,8 @@ final class ResponsesApiSupport {
                 textPart.put("text", text);
                 textPart.putArray("annotations");
             }
-            JsonNode toolCalls = message.path("tool_calls");
-            if (toolCalls.isArray()) {
-                for (JsonNode toolCall : toolCalls) {
-                    output.add(functionCallItem(toolCall));
-                }
+            for (int i = 0; i < toolCalls.size(); i++) {
+                output.add(functionCallItem(toolCalls.get(i), itemStatus(truncated && i + 1 == toolCalls.size())));
             }
             JsonNode openAiUsage = completion.path("usage");
             if (openAiUsage.isObject()) {
@@ -702,8 +700,18 @@ final class ResponsesApiSupport {
         return root.toString();
     }
 
+    /**
+     * The status of an output item.
+     *
+     * @param cut whether a limit cut the answer off inside the item
+     * @return {@code incomplete} or {@code completed}
+     */
+    static String itemStatus(boolean cut) {
+        return cut ? STATUS_INCOMPLETE : STATUS_COMPLETED;
+    }
+
     /** Build a Responses {@code function_call} output item from an OpenAI tool call. */
-    static ObjectNode functionCallItem(JsonNode openAiToolCall) {
+    static ObjectNode functionCallItem(JsonNode openAiToolCall, String status) {
         JsonNode function = openAiToolCall.path("function");
         ObjectNode item = OBJECT_MAPPER.createObjectNode();
         item.put("type", "function_call");
@@ -711,7 +719,7 @@ final class ResponsesApiSupport {
         item.put("call_id", openAiToolCall.path("id").asText(""));
         item.put("name", function.path("name").asText(""));
         item.put("arguments", function.path("arguments").asText(""));
-        item.put("status", "completed");
+        item.put("status", status);
         return item;
     }
 
@@ -731,14 +739,23 @@ final class ResponsesApiSupport {
     }
 
     /**
-     * Mark a response object as cut off: status {@code incomplete} with {@code incomplete_details.reason}
-     * {@code max_output_tokens} (see {@link #isTruncated}).
+     * Write how a response ended, as upstream's {@code /v1/responses} since llama.cpp b13236: a cut-off
+     * one is {@code incomplete} with {@code incomplete_details.reason} {@code max_output_tokens} (see
+     * {@link #isTruncated}) and no {@code completed_at}, a complete one {@code completed} with its time
+     * and {@code incomplete_details} null.
      *
-     * @param response the response object to mark
+     * @param response the response object to write into
+     * @param truncated whether a limit cut the answer off
      */
-    static void markIncomplete(ObjectNode response) {
-        response.put("status", STATUS_INCOMPLETE);
-        response.putObject("incomplete_details").put("reason", "max_output_tokens");
+    static void terminate(ObjectNode response, boolean truncated) {
+        response.put("status", itemStatus(truncated));
+        if (truncated) {
+            response.putNull("completed_at");
+            response.putObject("incomplete_details").put("reason", "max_output_tokens");
+        } else {
+            response.put("completed_at", System.currentTimeMillis() / 1000L);
+            response.putNull("incomplete_details");
+        }
     }
 
     /** A bare Responses API object shell (no output/usage), used by both the final reply and events. */

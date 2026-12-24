@@ -620,7 +620,7 @@ public class AnthropicApiSupportTest {
     public void toolChoiceNamingAToolForcesThatTool() throws IOException {
         // {"type":"tool","name":...} asks for that tool; "required" over every tool let the model call
         // another one. The translation names the function as OpenAI does, and the chat mapper forwards
-        // that tool alone with "required" (as for F227).
+        // the choice next to every tool (OpenAiRequestMapperTest).
         JsonNode openAi = AnthropicApiSupport.toOpenAiChatRequest(read("{\"max_tokens\":16,"
                 + "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
                 + "\"tools\":[{\"name\":\"f\",\"input_schema\":{\"type\":\"object\"}},"
@@ -631,9 +631,10 @@ public class AnthropicApiSupportTest {
         assertThat(openAi.path("parallel_tool_calls").asBoolean(true), is(false));
         JsonNode mapped = MAPPER.readTree(
                 new OpenAiRequestMapper().toInferenceParameters(openAi).toJson());
-        assertThat(mapped.path("tools").size(), is(1));
-        assertThat(mapped.path("tools").path(0).path("function").path("name").asText(), is("g"));
-        assertThat(mapped.path("tool_choice").asText(), is("required"));
+        assertThat(mapped.path("tools").size(), is(2));
+        assertThat(
+                mapped.path("tool_choice").toString(),
+                is(openAi.path("tool_choice").toString()));
     }
 
     @Test
