@@ -49,9 +49,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   fine-tuning refused for the experts.
 - **A generated PLaMo 2 for the C++ tests** (`tiny_model_spec::plamo2()`, `CApiPlamo2`): Mamba layers and an attention
   layer in turn, the first layer without attention heads, in the converter's layout. It answers and restores its hybrid
-  state, `-ub 1` and both attention paths answer alike, two slots answer as each alone, and RoPE rotates the whole head
-  unless the file says otherwise; red with llama.cpp b13689's fix taken out, where the process ended. Every tensor read
-  (`CApiEveryTensor`), fine-tuning refused for its state-space scan.
+  state, `-ub 1` and both attention paths answer alike, two slots answer as each alone (`patches/0117`), and RoPE rotates
+  the whole head unless the file says otherwise; red with llama.cpp b13689's fix taken out, where the process ended. Every tensor read
+  (`CApiEveryTensor`), fine-tuning refused for its one-matrix SwiGLU.
 - **A generated Quark for the C++ tests** (`tiny_model_spec::quark()`, `CApiQuark`, llama.cpp b13559, #34041): three
   local layers -- a sliding-window attention with a sink per head next to LFM2's gated short convolution, blended by
   `local_mix` -- and a global one, the value residual from layer 0's values, the hybrid iSWA memory. It answers and
@@ -777,7 +777,7 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   positions. GLM-5.4 loads (`glm-loop`, text only, #35707; see "Added"). In the WebUI, "Skip reasoning" works after a
   tool call too (#35777): it named the message before the call, and the model went on thinking. The Vulkan module
   multiplies quantized matrices with the integer matrix units of Intel's Xe2 GPUs (Arc B series, Lunar Lake) under Mesa
-  (#35560; not measured, TODO.md). The patch series applies unchanged; no source of this project changed.
+  (#35560; not measured, TODO.md). The patch series applies unchanged, and `patches/0117` is new (see "Fixed").
 - **llama.cpp b13685** (from b13683, two upstream commits). In the WebUI the sign-in to the Hugging Face MCP server
   asks for four scopes (`openid`, `profile`, `contribute-repos`, `read-mcp`) instead of everything that server lists,
   write access to every repository included, and a server that works without signing in offers its sign-in in its
@@ -2154,6 +2154,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **PLaMo 2 answers several requests at once.** Two requests a server evaluated in one decode were answered from each
+  other's tokens, and with a third slot in use before them the process ended at an assertion: llama.cpp's Mamba layer of
+  PLaMo 2 mixed up the sequences of a batch. `patches/0117` keeps them apart (`Plamo2`, `CApiPlamo2`, red without it).
 - `build-webui` refuses a WebUI bundle with sharing to Hugging Face again. Since llama.cpp b13347 it looked for a text
   upstream had reworded and passed every bundle. No bundle with sharing was shipped: the switch that leaves it out
   (`VITE_PUBLIC_HUGGING_FACE=false`) worked all the time.

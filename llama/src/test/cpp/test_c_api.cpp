@@ -28359,7 +28359,8 @@ TEST(CApiTrainer, AModelWhoseGraphHasAnOpWithoutABackwardPassIsRefusedByTheOpAnd
     } rows[] = {
         {"moe", moe, "MUL_MAT_ID"},
         {"mamba", tiny_model_spec::recurrent("jllama-c-api-train-mamba"), "SSM_SCAN"},
-        {"plamo2", tiny_model_spec::plamo2("jllama-c-api-train-plamo2"), "SSM_SCAN"},
+        // its feed-forward's SwiGLU of one matrix, which the walk meets before the scan of its Mamba layers
+        {"plamo2", tiny_model_spec::plamo2("jllama-c-api-train-plamo2"), "source 0 of SWIGLU"},
         // the TANH of its soft-capping until b12768, which gives TANH a backward pass
         {"gemma4", tiny_model_spec::gemma4(8, "jllama-c-api-train-gemma4"), "GEGLU"},
         {"qwen3next", tiny_model_spec::qwen3next("jllama-c-api-train-qwen3next"), "MUL_MAT_ID"},
