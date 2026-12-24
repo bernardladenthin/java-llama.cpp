@@ -5,12 +5,17 @@
 package net.ladenthin.llama.server;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.databind.node.TextNode;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import lombok.EqualsAndHashCode;
 import lombok.ToString;
+import net.ladenthin.llama.parameters.InferenceParameters;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -19,15 +24,16 @@ import org.jspecify.annotations.Nullable;
  * {@code required}, a subset). Shared by the chat mapping and the Responses translation, which write the
  * same choice in two shapes ({@link Shape}).
  *
- * <p>llama.cpp reads both objects itself since b12731 (#31564), but only the formats its automatic
- * parser handles restrict the grammar to the named tools; the specialized parsers (Qwen3-Coder, Inkling,
- * the Harmony formats, ...) take every tool offered (measured at b12731 with the Qwen3-Coder format).
- * The translators therefore forward the allowed tools alone with the mode as a string, which restricts
- * the call for every format; the chat template then does not render the other tool definitions either,
- * which the model may not call anyway (OpenAI keeps them visible and constrains only the output). The
- * validation is upstream's: the mode is {@code auto} or {@code required}, every entry a function that
- * names exactly one supplied tool, a required set not empty, and an empty {@code auto} set is
- * {@code none}.
+ * <p>The choice goes to llama.cpp as the chat API writes it ({@link #applyTo}, {@link #toChatToolChoice}),
+ * next to every tool of the request: llama.cpp restricts the call to the named tools for every chat format
+ * ({@code llama/patches/0048}; upstream's specialized parsers took every tool offered), renders all of them,
+ * so that a conversation whose turns name different tools keeps its cached prefix, and tells the model in
+ * the prompt what the choice allows (b13625, {@code prompt_hints}). Until 2026-12-24 the allowed tools were
+ * forwarded alone with the mode as a string, which had neither.
+ *
+ * <p>The validation is upstream's, with a message per defect: the mode is {@code auto} or
+ * {@code required}, every entry a function that names exactly one supplied tool, a required set not empty,
+ * and an empty {@code auto} set is {@code none}.
  */
 @EqualsAndHashCode
 @ToString
@@ -41,11 +47,15 @@ final class ToolChoiceRestriction {
         RESPONSES
     }
 
+    /** Whether the request names one function rather than a set of {@code allowed_tools}. */
+    private final boolean function;
+
     private final String mode;
     /** The names the choice allows, in the request's order; empty when it allows none. */
     private final Set<String> allowed;
 
-    private ToolChoiceRestriction(String mode, Set<String> allowed) {
+    private ToolChoiceRestriction(boolean function, String mode, Set<String> allowed) {
+        this.function = function;
         this.mode = mode;
         this.allowed = Collections.unmodifiableSet(allowed);
     }
@@ -76,7 +86,7 @@ final class ToolChoiceRestriction {
             }
             Set<String> named = new LinkedHashSet<>();
             named.add(name.asText());
-            return new ToolChoiceRestriction("required", named);
+            return new ToolChoiceRestriction(true, "required", named);
         }
         if (!"allowed_tools".equals(type)) {
             throw new IllegalArgumentException("tool_choice type '" + type
@@ -108,9 +118,9 @@ final class ToolChoiceRestriction {
                 throw new IllegalArgumentException(
                         "Required allowed_tools must contain at least one function (got " + toolChoice + ")");
             }
-            return new ToolChoiceRestriction("none", names);
+            return new ToolChoiceRestriction(false, "none", names);
         }
-        return new ToolChoiceRestriction(mode, names);
+        return new ToolChoiceRestriction(false, mode, names);
     }
 
     private static JsonNode functionName(JsonNode function, Shape shape) {
@@ -118,23 +128,47 @@ final class ToolChoiceRestriction {
     }
 
     /**
-     * The {@code tool_choice} string llama.cpp gets with the allowed tools.
+     * The choice as the chat API writes it: {@code "none"} for an empty set, a named function, or
+     * {@code allowed_tools} with its mode.
      *
-     * @return {@code required}, {@code auto} or {@code none}
+     * @return the {@code tool_choice} of a chat request
      */
-    String mode() {
-        return mode;
+    JsonNode toChatToolChoice() {
+        if (allowed.isEmpty()) {
+            return new TextNode(mode);
+        }
+        ObjectNode choice = JsonNodeFactory.instance.objectNode();
+        if (function) {
+            choice.put("type", "function");
+            choice.putObject("function").put("name", allowed.iterator().next());
+            return choice;
+        }
+        choice.put("type", "allowed_tools");
+        ObjectNode allowedTools = choice.putObject("allowed_tools");
+        allowedTools.put("mode", mode);
+        ArrayNode tools = allowedTools.putArray("tools");
+        for (String name : allowed) {
+            ObjectNode tool = tools.addObject();
+            tool.put("type", "function");
+            tool.putObject("function").put("name", name);
+        }
+        return choice;
     }
 
     /**
-     * Whether a tool goes to the model: one the choice names, or every tool when it names none (an
-     * empty {@code auto} set, which forbids every call).
+     * The parameters with this choice as their {@code tool_choice} (see {@link #toChatToolChoice}).
      *
-     * @param name the tool's name
-     * @return {@code true} when the tool is forwarded
+     * @param params the parameters to extend
+     * @return a new instance with the choice applied
      */
-    boolean forwards(String name) {
-        return allowed.isEmpty() || allowed.contains(name);
+    InferenceParameters applyTo(InferenceParameters params) {
+        if (allowed.isEmpty()) {
+            return params.withToolChoice(mode);
+        }
+        if (function) {
+            return params.withToolChoiceFunction(allowed.iterator().next());
+        }
+        return params.withAllowedTools(mode, allowed.toArray(new String[0]));
     }
 
     /**

@@ -332,3 +332,53 @@ TEST(GallocrGlu, ASplitGluTakesThePlaceOfAnInputNobodyReadsLater) {
         }
     }
 }
+
+// b13411 (#34898): a tensor of no elements takes no place, and freeing it inside a free block put an empty block there,
+// which kept the block from merging with its neighbours: a tensor that fits the freed space got a place after it.
+// Upstream's test_free_zero_size over the CPU's buffer type, whose alignment (32) is four times that of upstream's
+// stand-in, so every size here is four times its size there.
+TEST(GallocrZeroSize, FreeingATensorOfNoElementsLeavesTheFreeBlockWhole) {
+    ggml_backend_t backend = ggml_backend_cpu_init();
+    ASSERT_NE(backend, nullptr);
+    ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend);
+    const size_t unit = ggml_backend_buft_get_alignment(buft) / 2; // upstream: 4 bytes of an alignment of 8
+    const auto floats = static_cast<int64_t>(unit / sizeof(float));
+    ggml_context_ptr gctx = metadata_context(16 * ggml_tensor_overhead() + ggml_graph_overhead());
+    ggml_context *ctx = gctx.get();
+    const auto input = [&](const char *name, int64_t n) {
+        ggml_tensor *t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+        ggml_set_name(t, name);
+        ggml_set_input(t);
+        return t;
+    };
+    ggml_tensor *x0 = input("x0", 4 * floats);                              // units [0, 4)
+    ggml_tensor *x1 = input("x1", 0);                                       // no elements, at 4
+    ggml_tensor *x2 = input("x2", 4 * floats);                              // [4, 8)
+    ggml_tensor *x3 = ggml_pad(ctx, x0, static_cast<int>(floats), 0, 0, 0); // [8, 14), frees x0
+    ggml_tensor *x4 = ggml_cont(ctx, x1);                                   // meets x1 before x2, so x1 is placed at 4
+    ggml_tensor *x5 = ggml_pad(ctx, x2, static_cast<int>(floats), 0, 0, 0); // [14, 20), frees x2: [0, 8) is free
+    ggml_tensor *x6 = ggml_cont(ctx, x1);                                   // frees x1 inside the free block [0, 8)
+    ggml_tensor *x7 = ggml_concat(ctx, x3, x5, 0); // [20, 30), frees x3 and x5: [0, 20) is free
+    ggml_tensor *x8 = ggml_mean(ctx, x7);          // [0, 2), frees x7: all after it is free
+    // 32 units, which fit behind x8
+    ggml_tensor *x9 = ggml_pad(ctx, x8, static_cast<int>(32 * floats - 1), 0, 0, 0);
+    ggml_set_output(x9);
+    ggml_cgraph *graph = ggml_new_graph(ctx);
+    for (ggml_tensor *t : {x3, x4, x5, x6, x9}) {
+        ggml_build_forward_expand(graph, t);
+    }
+    ggml_gallocr_t galloc = ggml_gallocr_new(buft);
+    ASSERT_NE(galloc, nullptr);
+    ASSERT_TRUE(ggml_gallocr_alloc_graph(galloc, graph));
+    EXPECT_LE(ggml_gallocr_get_buffer_size(galloc, 0), 34 * unit) << "the freed space was not one block";
+
+    const std::vector<float> ones(4 * floats, 1.0f), threes(4 * floats, 3.0f);
+    ggml_backend_tensor_set(x0, ones.data(), 0, ggml_nbytes(x0));
+    ggml_backend_tensor_set(x2, threes.data(), 0, ggml_nbytes(x2));
+    ASSERT_EQ(ggml_backend_graph_compute(backend, graph), GGML_STATUS_SUCCESS);
+    float mean = 0.0f;
+    ggml_backend_tensor_get(x9, &mean, 0, sizeof(mean));
+    EXPECT_FLOAT_EQ(mean, 1.6f); // (4 * 1 + 4 * 3) units of 10
+    ggml_gallocr_free(galloc);
+    ggml_backend_free(backend);
+}

@@ -433,9 +433,7 @@ final class AnthropicApiSupport {
     /**
      * The OpenAI {@code tool_choice} for an Anthropic one: {@code auto}, {@code none} (upstream's
      * converter leaves it out and runs the request as {@code auto}), {@code any} as {@code required}, and
-     * {@code {"type":"tool","name":…}} as OpenAI's named function, which the chat mapper enforces by
-     * forwarding that tool alone with {@code required} (upstream makes it {@code required} over every
-     * tool). Any other type ({@code allowed_tools}, {@code mcp}, …) and a value that is no object are
+     * {@code {"type":"tool","name":…}} as OpenAI's named function. Any other type ({@code allowed_tools}, {@code mcp}, …) and a value that is no object are
      * refused, where upstream runs the request as {@code auto}.
      *
      * @param toolChoice the request's {@code tool_choice}

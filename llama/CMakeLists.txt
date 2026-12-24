@@ -1527,7 +1527,11 @@ if(JLLAMA_BACKEND_DL AND NOT JLLAMA_MODULE_ONLY AND JLLAMA_C_ABI_TEST
                 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${JLLAMA_DIR}")
         endif()
     endif()
-    set_tests_properties(c_abi c_abi_implicit PROPERTIES ENVIRONMENT "JLLAMA_C_ABI_MODEL=${JLLAMA_C_ABI_MODEL_FILE}")
+    # The user's llama.cpp configuration stays out of the test (test_user_config.cpp does it for jllama_test): a key
+    # of their config.ini is applied to every load.
+    set(JLLAMA_NO_USER_CONFIG "${CMAKE_CURRENT_BINARY_DIR}/no-user-config")
+    set_tests_properties(c_abi c_abi_implicit PROPERTIES ENVIRONMENT
+        "JLLAMA_C_ABI_MODEL=${JLLAMA_C_ABI_MODEL_FILE};XDG_CONFIG_HOME=${JLLAMA_NO_USER_CONFIG};APPDATA=${JLLAMA_NO_USER_CONFIG};LLAMA_HOME=${JLLAMA_NO_USER_CONFIG}")
 endif()
 
 # BUILD_TESTING is declared at the top of this file, before any subproject (see there).
@@ -1668,6 +1672,7 @@ if(BUILD_TESTING)
         src/test/cpp/test_cross_entropy_loss.cpp
         src/test/cpp/test_kv_rows_order.cpp
         src/test/cpp/test_gelu_erf.cpp
+        src/test/cpp/test_user_config.cpp
         ${llama.cpp_SOURCE_DIR}/tools/server/server-common.cpp
         ${llama.cpp_SOURCE_DIR}/tools/server/server-chat.cpp
         ${llama.cpp_SOURCE_DIR}/tools/server/server-context.cpp

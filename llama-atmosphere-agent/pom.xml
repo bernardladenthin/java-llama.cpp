@@ -302,6 +302,12 @@ SPDX-License-Identifier: MIT
 					     nothing. Keep the fork on the classpath (the core jar carries a module-info). -->
 					<useModulePath>false</useModulePath>
 					<trimStackTrace>false</trimStackTrace>
+					<!-- the user's llama.cpp config.ini is applied to every model load; as the reactor's root pom -->
+					<environmentVariables>
+						<XDG_CONFIG_HOME>${project.build.directory}/no-user-config</XDG_CONFIG_HOME>
+						<APPDATA>${project.build.directory}/no-user-config</APPDATA>
+						<LLAMA_HOME>${project.build.directory}/no-user-config</LLAMA_HOME>
+					</environmentVariables>
 				</configuration>
 			</plugin>
 			<!-- `mvn compile exec:java -Dexec.args="..."` runs the agent from the source tree. -->

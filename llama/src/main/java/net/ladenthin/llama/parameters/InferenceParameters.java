@@ -783,9 +783,9 @@ public final class InferenceParameters extends JsonParameters {
 
     /**
      * Returns a new request whose {@code tool_choice} names one function: the model must call it
-     * ({@code {"type":"function","function":{"name":...}}}). llama.cpp offers the model that tool alone
-     * and refuses the request when no supplied tool, or more than one, has the name. A chat field like
-     * {@link #withToolChoice(String)}, which it replaces.
+     * ({@code {"type":"function","function":{"name":...}}}). The prompt still lists every tool, so turns that
+     * name different ones keep the cached prefix; llama.cpp refuses the request when no supplied tool, or more
+     * than one, has the name. A chat field like {@link #withToolChoice(String)}, which it replaces.
      *
      * @param functionName the name of the tool to call
      * @return a new instance; this instance is unchanged
@@ -804,10 +804,10 @@ public final class InferenceParameters extends JsonParameters {
     /**
      * Returns a new request whose {@code tool_choice} is OpenAI's {@code allowed_tools}: the model may call
      * only the named tools, and with mode {@code required} must call one of them
-     * ({@code {"type":"allowed_tools","allowed_tools":{"mode":...,"tools":[...]}}}). llama.cpp offers the
-     * model those tools alone, refuses a name no supplied tool (or more than one) has, and treats an empty
-     * list in mode {@code auto} as {@code none}. A chat field like {@link #withToolChoice(String)}, which it
-     * replaces.
+     * ({@code {"type":"allowed_tools","allowed_tools":{"mode":...,"tools":[...]}}}). The prompt
+     * still lists every tool; llama.cpp refuses a name no supplied tool (or more than one) has, and treats an
+     * empty list in mode {@code auto} as {@code none}. A chat field like {@link #withToolChoice(String)}, which
+     * it replaces.
      *
      * @param mode {@code "auto"} or {@code "required"}
      * @param functionNames the names of the tools the model may call

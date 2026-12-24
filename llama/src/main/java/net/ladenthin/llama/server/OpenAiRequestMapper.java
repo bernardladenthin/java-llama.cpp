@@ -5,8 +5,6 @@
 package net.ladenthin.llama.server;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -29,9 +27,8 @@ import org.jspecify.annotations.Nullable;
  * so the full OpenAI shape (assistant {@code tool_calls}, {@code role:"tool"} results with
  * {@code tool_call_id}, and vision {@code image_url} content parts) round-trips untouched into the native
  * chat-template parser. {@code tool_choice} is forwarded in its string form ({@code auto}, {@code none},
- * {@code required}); a {@code tool_choice} naming one function, or OpenAI's {@code allowed_tools}, becomes
- * its mode with only the tools it allows forwarded, and any other object form ({@code custom},
- * {@code mcp}, ...) is refused (see {@link ToolChoiceRestriction}).
+ * {@code required}), as one named function or as OpenAI's {@code allowed_tools}, and any other object form
+ * ({@code custom}, {@code mcp}, ...) is refused (see {@link ToolChoiceRestriction}).
  * {@code parallel_tool_calls} and llama.cpp's {@code prompt_hints} are read as booleans. Sampling fields are translated to the
  * matching {@code InferenceParameters.with*} setter, as are the llama.cpp sampling extensions upstream's
  * request schema reads ({@code min_p}, {@code repeat_penalty}, {@code grammar}, ...) and the reasoning
@@ -89,8 +86,8 @@ final class OpenAiRequestMapper {
             JsonNode toolChoice = request.path("tool_choice");
             ToolChoiceRestriction restriction =
                     ToolChoiceRestriction.parse(toolChoice, ToolChoiceRestriction.Shape.CHAT);
+            params = params.withToolsJson(tools.toString());
             if (restriction == null) {
-                params = params.withToolsJson(tools.toString());
                 if (toolChoice.isTextual()) {
                     params = params.withToolChoice(toolChoice.asText());
                 }
@@ -100,13 +97,7 @@ final class OpenAiRequestMapper {
                     names.add(tool.path("function").path("name").asText(""));
                 }
                 restriction.checkAgainst(names);
-                ArrayNode forwarded = JsonNodeFactory.instance.arrayNode();
-                for (JsonNode tool : tools) {
-                    if (restriction.forwards(tool.path("function").path("name").asText(""))) {
-                        forwarded.add(tool);
-                    }
-                }
-                params = params.withToolsJson(forwarded.toString()).withToolChoice(restriction.mode());
+                params = restriction.applyTo(params);
             }
             JsonNode parallelToolCalls = request.path("parallel_tool_calls");
             if (parallelToolCalls.isBoolean()) {

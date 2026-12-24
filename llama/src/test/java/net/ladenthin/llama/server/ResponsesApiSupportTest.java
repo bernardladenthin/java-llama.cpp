@@ -567,33 +567,15 @@ public class ResponsesApiSupportTest {
     }
 
     @Test
-    public void toolChoiceNamingAFunctionRequiresAToolCall() throws IOException {
-        // Responses names a tool as {"type":"function","name":...}; the chat side gets "required".
-        JsonNode openAi = ResponsesApiSupport.toOpenAiChatRequest(read("{\"model\":\"m\",\"input\":\"hi\","
-                + "\"tools\":[{\"type\":\"function\",\"name\":\"f\",\"parameters\":{\"type\":\"object\"}}],"
-                + "\"tool_choice\":{\"type\":\"function\",\"name\":\"f\"}}"));
-        assertThat(openAi.path("tool_choice").asText(), is("required"));
-    }
-
-    @Test
-    public void toolChoiceNamingAFunctionForwardsOnlyThatTool() throws IOException {
-        // "required" over every tool lets the model call another one than the one named, and llama.cpp's
-        // specialized parsers do not restrict a named choice, so it is enforced by forwarding the tool alone.
+    public void toolChoiceNamingAFunctionIsForwardedInTheChatShapeNextToEveryTool() throws IOException {
+        // Responses names a tool as {"type":"function","name":...}; the chat side nests the name. Every tool
+        // goes along (see OpenAiRequestMapperTest).
         JsonNode openAi = ResponsesApiSupport.toOpenAiChatRequest(read("{\"model\":\"m\",\"input\":\"hi\","
                 + "\"tools\":[{\"type\":\"function\",\"name\":\"f\",\"parameters\":{\"type\":\"object\"}},"
-                + "{\"type\":\"function\",\"name\":\"g\",\"description\":\"gee\","
-                + "\"parameters\":{\"type\":\"object\"}}],"
+                + "{\"type\":\"function\",\"name\":\"g\",\"parameters\":{\"type\":\"object\"}}],"
                 + "\"tool_choice\":{\"type\":\"function\",\"name\":\"g\"}}"));
-        assertThat(openAi.path("tools").size(), is(1));
-        assertThat(openAi.path("tools").path(0).path("function").path("name").asText(), is("g"));
-        assertThat(
-                openAi.path("tools")
-                        .path(0)
-                        .path("function")
-                        .path("description")
-                        .asText(),
-                is("gee"));
-        assertThat(openAi.path("tool_choice").asText(), is("required"));
+        assertThat(openAi.path("tools").size(), is(2));
+        assertThat(openAi.path("tool_choice").toString(), is("{\"type\":\"function\",\"function\":{\"name\":\"g\"}}"));
     }
 
     @Test
@@ -635,17 +617,19 @@ public class ResponsesApiSupportTest {
     }
 
     @Test
-    public void allowedToolsForwardsTheToolsItNamesWithItsMode() throws IOException {
+    public void allowedToolsIsForwardedInTheChatShapeNextToEveryTool() throws IOException {
         // The Responses shape of allowed_tools: mode and tools at the top level, a tool named by "name".
         JsonNode openAi = ResponsesApiSupport.toOpenAiChatRequest(read("{\"model\":\"m\",\"input\":\"hi\","
                 + "\"tools\":[{\"type\":\"function\",\"name\":\"f\"},{\"type\":\"function\",\"name\":\"g\"},"
                 + "{\"type\":\"function\",\"name\":\"h\"}],"
                 + "\"tool_choice\":{\"type\":\"allowed_tools\",\"mode\":\"auto\","
                 + "\"tools\":[{\"type\":\"function\",\"name\":\"h\"},{\"type\":\"function\",\"name\":\"f\"}]}}"));
-        assertThat(openAi.path("tools").size(), is(2));
-        assertThat(openAi.path("tools").path(0).path("function").path("name").asText(), is("f"));
-        assertThat(openAi.path("tools").path(1).path("function").path("name").asText(), is("h"));
-        assertThat(openAi.path("tool_choice").asText(), is("auto"));
+        assertThat(openAi.path("tools").size(), is(3));
+        assertThat(
+                openAi.path("tool_choice").toString(),
+                is("{\"type\":\"allowed_tools\",\"allowed_tools\":{\"mode\":\"auto\",\"tools\":["
+                        + "{\"type\":\"function\",\"function\":{\"name\":\"h\"}},"
+                        + "{\"type\":\"function\",\"function\":{\"name\":\"f\"}}]}}"));
     }
 
     @Test
@@ -793,6 +777,43 @@ public class ResponsesApiSupportTest {
         assertThat(out.path("status").asText(), is("incomplete"));
         assertThat(out.path("incomplete_details").path("reason").asText(), is("max_output_tokens"));
         assertThat(out.path("output").path(0).path("status").asText(), is("incomplete"));
+        assertThat(out.has("completed_at") && out.path("completed_at").isNull(), is(true));
+    }
+
+    /** One tool call of a chat message. */
+    private static String toolCall(String id) {
+        return "{\"id\":\"" + id + "\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\"}}";
+    }
+
+    @Test
+    public void theItemACutFellIntoIsIncompleteAndTheOnesBeforeItAreCompleted() throws IOException {
+        // As upstream since b13236 (#31638): the message was incomplete also with tool calls after it, a tool
+        // call never and the reasoning never.
+        String[][] cases = {
+            {"\"reasoning_content\":\"r\"", "incomplete"},
+            {"\"reasoning_content\":\"r\",\"content\":\"hel\"", "completed incomplete"},
+            {
+                "\"reasoning_content\":\"r\",\"content\":\"hel\",\"tool_calls\":[" + toolCall("a") + "," + toolCall("b")
+                        + "]",
+                "completed completed completed incomplete"
+            }
+        };
+        for (String[] c : cases) {
+            for (String finish : new String[] {"length", "stop"}) {
+                JsonNode out = read(ResponsesApiSupport.toResponsesResponse(
+                        "{\"choices\":[{\"message\":{\"role\":\"assistant\"," + c[0] + "},\"finish_reason\":\"" + finish
+                                + "\"}]}",
+                        "m",
+                        "resp_1"));
+                StringBuilder statuses = new StringBuilder();
+                for (JsonNode item : out.path("output")) {
+                    statuses.append(statuses.length() == 0 ? "" : " ")
+                            .append(item.path("status").asText());
+                }
+                String expected = "length".equals(finish) ? c[1] : c[1].replace("incomplete", "completed");
+                assertThat(c[0] + " " + finish, statuses.toString(), is(expected));
+            }
+        }
     }
 
     @Test
@@ -803,7 +824,11 @@ public class ResponsesApiSupportTest {
         JsonNode out = read(ResponsesApiSupport.toResponsesResponse(openAi, "m", "resp_1"));
         assertThat(out.path("object").asText(), is("response"));
         assertThat(out.path("status").asText(), is("completed"));
-        assertThat(out.has("incomplete_details"), is(false));
+        assertThat(
+                out.has("incomplete_details") && out.path("incomplete_details").isNull(), is(true));
+        assertThat(
+                out.path("completed_at").asLong(),
+                greaterThanOrEqualTo(out.path("created_at").asLong()));
         JsonNode messageItem = out.path("output").get(0);
         assertThat(messageItem.path("type").asText(), is("message"));
         assertThat(messageItem.path("content").get(0).path("type").asText(), is("output_text"));

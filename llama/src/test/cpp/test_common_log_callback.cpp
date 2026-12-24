@@ -361,3 +361,35 @@ TEST(CommonLogCallback, TheWorkerExitHookRunsOnTheWorkerAfterItsLastEntryAndBefo
     common_log_set_callback(log, nullptr, nullptr);
     common_log_free(log);
 }
+
+TEST(CommonLogErrorObserver, SeesTheErrorsOfTheThreadThatLogsThem) {
+    // llama/patches/0119: common_log_add() hands every ERROR line to the observer on the thread that logs it, also
+    // while the log is paused, and every line to the log as before.
+    static thread_local entries *t_seen = nullptr;
+    common_log_set_error_observer([](const char *text) {
+        if (t_seen != nullptr) {
+            t_seen->emplace_back(GGML_LOG_LEVEL_ERROR, text);
+        }
+    });
+    entries seen;
+    t_seen = &seen;
+    recorder rec;
+    common_log *log = common_log_init();
+    common_log_set_callback(log, record, &rec);
+    common_log_add(log, GGML_LOG_LEVEL_ERROR, "reason %d of %s\n", 1, "this thread");
+    common_log_add(log, GGML_LOG_LEVEL_WARN, "a warning\n");
+    std::thread other([log] { common_log_add(log, GGML_LOG_LEVEL_ERROR, "another thread\n"); });
+    other.join();
+    common_log_flush(log);
+    common_log_pause(log);
+    common_log_add(log, GGML_LOG_LEVEL_ERROR, "paused\n");
+    common_log_set_error_observer(nullptr);
+    common_log_add(log, GGML_LOG_LEVEL_ERROR, "removed\n");
+    t_seen = nullptr;
+    EXPECT_EQ(seen, (entries{{GGML_LOG_LEVEL_ERROR, "reason 1 of this thread\n"}, {GGML_LOG_LEVEL_ERROR, "paused\n"}}));
+    EXPECT_EQ(snapshot(rec), (entries{{GGML_LOG_LEVEL_ERROR, "reason 1 of this thread\n"},
+                                      {GGML_LOG_LEVEL_WARN, "a warning\n"},
+                                      {GGML_LOG_LEVEL_ERROR, "another thread\n"}}));
+    common_log_set_callback(log, nullptr, nullptr);
+    common_log_free(log);
+}

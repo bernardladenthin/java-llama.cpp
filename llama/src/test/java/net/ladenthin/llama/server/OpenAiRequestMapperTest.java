@@ -371,29 +371,19 @@ public class OpenAiRequestMapperTest {
     }
 
     @Test
-    public void toolChoiceNamingAFunctionRequiresAToolCall() throws IOException {
-        // {"type":"function","function":{"name":...}} asks for that tool: "required", with that tool
-        // alone (next case), as for Anthropic's {"type":"tool"}.
-        JsonNode out = mapAndSerialize("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],"
-                + "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}],"
-                + "\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"f\"}}}");
-        assertThat(out.path("tool_choice").asText(), is("required"));
-    }
-
-    @Test
-    public void toolChoiceNamingAFunctionForwardsOnlyThatTool() throws IOException {
-        // "required" over every tool lets the model call another one than the one named, and llama.cpp's
-        // specialized parsers (Qwen3-Coder, Inkling, Harmony, measured at b12731) do not restrict a named
-        // choice, so it is enforced by forwarding the tool alone.
+    public void toolChoiceNamingAFunctionIsForwardedNextToEveryTool() throws IOException {
+        // llama.cpp restricts the call to the named tool itself (patches/0048), tells the model so in the
+        // prompt (b13625) and renders every tool, so the tool list stays in the cached prefix; the mapper
+        // forwarded the named tool alone with "required", which lost both.
         JsonNode out = mapAndSerialize("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],"
                 + "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}},"
                 + "{\"type\":\"function\",\"function\":{\"name\":\"g\",\"description\":\"gee\"}}],"
                 + "\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"g\"}}}");
-        assertThat(out.path("tools").size(), is(1));
-        assertThat(out.path("tools").path(0).path("function").path("name").asText(), is("g"));
         assertThat(
-                out.path("tools").path(0).path("function").path("description").asText(), is("gee"));
-        assertThat(out.path("tool_choice").asText(), is("required"));
+                out.path("tools").toString(),
+                is("[{\"type\":\"function\",\"function\":{\"name\":\"f\"}},"
+                        + "{\"type\":\"function\",\"function\":{\"name\":\"g\",\"description\":\"gee\"}}]"));
+        assertThat(out.path("tool_choice").toString(), is("{\"type\":\"function\",\"function\":{\"name\":\"g\"}}"));
     }
 
     @Test
@@ -451,21 +441,16 @@ public class OpenAiRequestMapperTest {
     }
 
     @Test
-    public void allowedToolsForwardsTheToolsItNamesWithItsMode() throws IOException {
-        // OpenAI's allowed_tools (llama.cpp reads it since b12731): the subset goes to the model, in the
-        // order of the request's tools, with the mode as tool_choice.
+    public void allowedToolsIsForwardedNextToEveryTool() throws IOException {
+        // OpenAI's allowed_tools (llama.cpp reads it since b12731), as a named function above
         for (String mode : new String[] {"auto", "required"}) {
             JsonNode out = mapAndSerialize(allowedToolsRequest(mode, "h", "f"));
-            assertThat(mode, out.path("tools").size(), is(2));
+            assertThat(mode, out.path("tools").size(), is(3));
             assertThat(
-                    mode,
-                    out.path("tools").path(0).path("function").path("name").asText(),
-                    is("f"));
-            assertThat(
-                    mode,
-                    out.path("tools").path(1).path("function").path("name").asText(),
-                    is("h"));
-            assertThat(mode, out.path("tool_choice").asText(), is(mode));
+                    out.path("tool_choice").toString(),
+                    is("{\"type\":\"allowed_tools\",\"allowed_tools\":{\"mode\":\"" + mode + "\",\"tools\":["
+                            + "{\"type\":\"function\",\"function\":{\"name\":\"h\"}},"
+                            + "{\"type\":\"function\",\"function\":{\"name\":\"f\"}}]}}"));
         }
     }
 

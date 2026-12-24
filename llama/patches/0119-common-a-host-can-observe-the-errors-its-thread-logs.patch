@@ -1,0 +1,89 @@
+common: a host can observe the errors its thread logs
+
+server_context::load_model() returns false and only logs why: a decision model whose tokens do not fit ("failed to
+init decision model: ..."), an encoder-decoder model with two slots, a chat template that does not parse, a projector
+that does not load. Those lines are common_log entries (SRV_ERR), which reach a sink on the log's worker thread, so a
+host cannot tell whose they are, and LlamaModel said "could not load model from given file path" alone.
+common_log_set_error_observer(fn) (common/log.{h,cpp}) names a function common_log_add() calls with the text of every
+ERROR line on the thread that logs it, before the line is queued and also while the log is paused (--log-disable).
+java-llama.cpp's engine sets it at every load and keeps the lines of that load in a thread-local scope (jllama_engine.cpp,
+server_error_scope), which it appends to its own error. A line the verbosity threshold drops (-lv 0) is not seen.
+
+Applies after 0014, 0027, 0040, 0081, 0100 and 0107 (same files).
+
+Guard: CommonLogErrorObserver.SeesTheErrorsOfTheThreadThatLogsThem (test_common_log_callback.cpp; does not compile
+without the patch) and CApiLoadErrors.ALoadTheServerRefusesNamesItsReason (test_c_api.cpp).
+
+Drop-check on every bump: read server_context::load_model() -- once it hands its caller the reason (an exception, an
+error string), drop the patch and read that in jllama_engine.cpp.
+
+diff --git a/common/log.cpp b/common/log.cpp
+index a2eac18..623345c 100644
+--- a/common/log.cpp
++++ b/common/log.cpp
+@@ -2,6 +2,7 @@
+ #include "log.h"
+ #include "json.h"
+ 
++#include <atomic>
+ #include <chrono>
+ #include <condition_variable>
+ #include <cstdarg>
+@@ -11,6 +12,7 @@
+ #include <cstring>
+ #include <mutex>
+ #include <sstream>
++#include <string>
+ #include <thread>
+ #include <vector>
+ #include <algorithm>
+@@ -647,7 +649,30 @@ void common_log_free(struct common_log * log) {
+     delete log;
+ }
+ 
++static std::atomic<common_log_error_observer_fn> common_log_error_observer{nullptr};
++
++void common_log_set_error_observer(common_log_error_observer_fn fn) {
++    common_log_error_observer.store(fn);
++}
++
+ void common_log_add(struct common_log * log, enum ggml_log_level level, const char * fmt, ...) {
++    if (level == GGML_LOG_LEVEL_ERROR) {
++        if (const common_log_error_observer_fn observer = common_log_error_observer.load()) {
++            va_list args;
++            va_start(args, fmt);
++            va_list args_copy;
++            va_copy(args_copy, args);
++            const int size = vsnprintf(nullptr, 0, fmt, args_copy);
++            va_end(args_copy);
++            if (size > 0) {
++                std::string text((size_t) size + 1, '\0');
++                vsnprintf(&text[0], text.size(), fmt, args);
++                observer(text.c_str());
++            }
++            va_end(args);
++        }
++    }
++
+     va_list args;
+     va_start(args, fmt);
+     log->add(level, fmt, args);
+diff --git a/common/log.h b/common/log.h
+index 7cf91f7..7786383 100644
+--- a/common/log.h
++++ b/common/log.h
+@@ -128,6 +128,14 @@ typedef void (*common_log_worker_exit_fn)(void * user_data);
+ 
+ void common_log_set_worker_exit(struct common_log * log, common_log_worker_exit_fn fn, void * user_data);
+ 
++// called for every ERROR line of common_log_add(), on the thread that logs it and before the line is
++// queued (also while the log is paused), with the bare text: a host whose call failed for a reason that
++// is only logged (server_context::load_model() returns false) can keep the errors of its thread.
++// One function for the process, NULL removes it; it must not log.
++typedef void (*common_log_error_observer_fn)(const char * text);
++
++void common_log_set_error_observer(common_log_error_observer_fn fn);
++
+ // helper macros for logging
+ // use these to avoid computing log arguments if the verbosity of the log is higher than the threshold
+ //

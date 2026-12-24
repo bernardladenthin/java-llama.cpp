@@ -2419,18 +2419,6 @@ public final class ModelParameters extends CliParameters {
     }
 
     /**
-     * Pass upstream's {@code --ui-agent} (llama.cpp b12724), which turned the WebUI's agent mode on
-     * without server tools and without the MCP proxy. Since llama.cpp b13110 the option is accepted
-     * and has no effect: every chat offers the tools that run in the browser and the MCP servers the
-     * browser reaches itself, and {@code GET /props} has no {@code ui_agent} any more.
-     *
-     * @return this builder
-     */
-    public ModelParameters enableUiAgent() {
-        return setFlag(ModelFlag.UI_AGENT);
-    }
-
-    /**
      * The WebUI's default settings, as JSON ({@code --ui-config}): what {@code GET /props} reports as
      * {@code ui_settings} and the WebUI starts from. An attached {@link net.ladenthin.llama.server.NativeServer}
      * reports the model's settings unless its own argv names others. Replaces an earlier
