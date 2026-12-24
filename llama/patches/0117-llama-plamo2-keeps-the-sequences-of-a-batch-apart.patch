@@ -1,0 +1,42 @@
+llama: PLaMo 2 keeps the sequences of a batch apart
+
+A ubatch of several sequences (n_seqs > 1: two slots of a server whose requests are evaluated in one decode) is laid
+out one sequence after the other. PLaMo 2's Mamba layer (build_plamo2_mamba_layer, src/models/plamo2.cpp) permuted the
+projected input to token by token and then read it with the shape of the first layout, so every sequence got tokens of
+the others: two requests answered at once were both answered wrong (the first token's logits up to 2.4 off, measured
+on the generated model), one after the other right. A single sequence has both layouts alike. And the scan's last
+states were written n_seqs times too far into the state cache (kv_head * n_seqs, where kv_head already counts the
+cells), so two sequences behind a third one -- three slots, the first one idle with its prompt kept -- ended the
+process at ggml_view_1d's assertion, or wrote another sequence's state where the cache was larger. The permutation is
+left out and the offset counts the cells once, as the convolution's state and llama.cpp's other Mamba layers do.
+
+Guard: Plamo2.SeveralSequencesInOneBatchAnswerAsEachAlone (test_plamo2.cpp; red with either half taken out: wrong
+logits, an abort of the test process) and CApiPlamo2.TwoSlotsAtOnceAnswerAsEachAlone.
+
+Drop-check on every bump: read build_plamo2_mamba_layer in src/models/plamo2.cpp -- drop the patch once zx keeps the
+sequences one after the other and the offset of ssm_states_all is kv_head without n_seqs.
+
+diff --git a/src/models/plamo2.cpp b/src/models/plamo2.cpp
+--- a/src/models/plamo2.cpp
++++ b/src/models/plamo2.cpp
+@@ -289,9 +289,8 @@
+     // in_proj: {n_embd, 2*d_inner} @ {n_embd, n_seq_tokens, n_seqs} => {2*d_inner, n_seq_tokens, n_seqs}
+     ggml_tensor * zx = build_lora_mm(model.layers[il].ssm_in, cur);
+     cb(zx, "mamba_in_proj", il);
+-    // {8192, 5, 1, 1} -> {8192, 1, 5, 1}
+-    zx = ggml_permute(ctx0, zx, 0, 2, 1, 3);
+-    zx = ggml_cont_4d(ctx0, zx, head_dim * 2, n_heads, n_seq_tokens, n_seqs);
++    // the rows stay in the order of the tokens of each sequence, one sequence after the other
++    zx = ggml_reshape_4d(ctx0, zx, head_dim * 2, n_heads, n_seq_tokens, n_seqs);
+     cb(zx, "mamba_in_proj_out", il);
+ 
+     // split into z and x
+@@ -391,7 +390,7 @@
+                     ggml_view_1d(ctx0, y_ssm, n_heads * head_dim * d_state * n_seqs,
+                                  n_heads * head_dim * n_seq_tokens * n_seqs * ggml_element_size(y_ssm)),
+                     ggml_view_1d(ctx0, ssm_states_all, n_heads * head_dim * d_state * n_seqs,
+-                                 kv_head * n_seqs * n_heads * head_dim * d_state * ggml_element_size(ssm_states_all))));
++                                 kv_head * n_heads * head_dim * d_state * ggml_element_size(ssm_states_all))));
+ 
+         ggml_tensor * y = ggml_view_4d(ctx0, y_ssm, head_dim, n_heads, n_seq_tokens, n_seqs,
+                                        head_dim * ggml_element_size(x), head_dim * n_heads * ggml_element_size(x),

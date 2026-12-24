@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**100 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**101 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -122,6 +122,7 @@ match a binary to this page.
 | 0114 | [`0114-server-the-service-stop-and-lease-threads-do-not-outlive-the-router.patch`](#0114-server-the-service-stop-and-lease-threads-do-not-outlive-the-routerpatch) | server: the service's stop and lease threads do not outlive the router | 2 | 8 |
 | 0115 | [`0115-common-an-encoder-decoder-contexts-memory-probe-needs-no-encoder-output.patch`](#0115-common-an-encoder-decoder-contexts-memory-probe-needs-no-encoder-outputpatch) | common: an encoder-decoder context's memory probe needs no encoder output | 1 | 1 |
 | 0116 | [`0116-common-a-parse-moves-none-of-the-users-config-files.patch`](#0116-common-a-parse-moves-none-of-the-users-config-filespatch) | common: a parse moves none of the user's config files | 1 | 2 |
+| 0117 | [`0117-llama-plamo2-keeps-the-sequences-of-a-batch-apart.patch`](#0117-llama-plamo2-keeps-the-sequences-of-a-batch-apartpatch) | llama: PLaMo 2 keeps the sequences of a batch apart | 1 | 2 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -4114,4 +4115,30 @@ moved without the patch).
 
 Drop-check on every bump: read common_params_apply_system_config in common/arg.cpp -- drop the patch once upstream
 moves no file in a parse, or an embedding host can turn the move off.
+```
+
+## 0117-llama-plamo2-keeps-the-sequences-of-a-batch-apart.patch
+
+**Files (1):** `src/models/plamo2.cpp`
+
+The patch's own header, verbatim:
+
+```text
+llama: PLaMo 2 keeps the sequences of a batch apart
+
+A ubatch of several sequences (n_seqs > 1: two slots of a server whose requests are evaluated in one decode) is laid
+out one sequence after the other. PLaMo 2's Mamba layer (build_plamo2_mamba_layer, src/models/plamo2.cpp) permuted the
+projected input to token by token and then read it with the shape of the first layout, so every sequence got tokens of
+the others: two requests answered at once were both answered wrong (the first token's logits up to 2.4 off, measured
+on the generated model), one after the other right. A single sequence has both layouts alike. And the scan's last
+states were written n_seqs times too far into the state cache (kv_head * n_seqs, where kv_head already counts the
+cells), so two sequences behind a third one -- three slots, the first one idle with its prompt kept -- ended the
+process at ggml_view_1d's assertion, or wrote another sequence's state where the cache was larger. The permutation is
+left out and the offset counts the cells once, as the convolution's state and llama.cpp's other Mamba layers do.
+
+Guard: Plamo2.SeveralSequencesInOneBatchAnswerAsEachAlone (test_plamo2.cpp; red with either half taken out: wrong
+logits, an abort of the test process) and CApiPlamo2.TwoSlotsAtOnceAnswerAsEachAlone.
+
+Drop-check on every bump: read build_plamo2_mamba_layer in src/models/plamo2.cpp -- drop the patch once zx keeps the
+sequences one after the other and the offset of ssm_states_all is kv_head without n_seqs.
 ```

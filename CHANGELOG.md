@@ -36,6 +36,22 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `docs/moe-cache.md` (#35385); on macOS the cache counts the free memory without the speculative pages twice
   (b13583, #34961), so it reads the experts with direct I/O earlier. The cache needs a GPU, so no test here runs it
   (TODO.md).
+- **Generated GLM-5.2 and GLM-5.4 models for the C++ tests** (`tiny_model_spec::glm_dsa()` and `glm_loop()`,
+  `CApiGlmDsa`, `CApiGlmLoop`): the first generated models of the DSA family -- latent attention whose keys a lightning
+  indexer picks, layers with an indexer and layers that share the last one's keys, an MTP block -- and llama.cpp
+  b13688's GLM-5.4 (#35707), whose middle layers run twice, the second pass over a sliding window next to the first
+  one's keys, each pass gated. Both answer and restore their slot (GLM-5.4 from a context checkpoint), `-ub 1` and both
+  attention paths answer alike, two slots answer as each alone with a cache per sequence and a unified one, the
+  indexer drops keys of a prompt longer than its `top_k`, the MTP block drafts and leaves the answer as it is, the
+  window limits what the second pass sees, a GLM-5.4 with its first gate open and its second closed answers as the
+  GLM-5.2 of the same weights, as does one with only its second pass open that sees every key, a loop llama.cpp does not run is refused by name, and the quantizer keeps the gates
+  F32. Every tensor read (`CApiEveryTensor`), the weight scales applied, `--kv-offload-dir` answers as without,
+  fine-tuning refused for the experts.
+- **A generated PLaMo 2 for the C++ tests** (`tiny_model_spec::plamo2()`, `CApiPlamo2`): Mamba layers and an attention
+  layer in turn, the first layer without attention heads, in the converter's layout. It answers and restores its hybrid
+  state, `-ub 1` and both attention paths answer alike, two slots answer as each alone (`patches/0117`), and RoPE rotates
+  the whole head unless the file says otherwise; red with llama.cpp b13689's fix taken out, where the process ended. Every tensor read
+  (`CApiEveryTensor`), fine-tuning refused for its one-matrix SwiGLU.
 - **A generated Quark for the C++ tests** (`tiny_model_spec::quark()`, `CApiQuark`, llama.cpp b13559, #34041): three
   local layers -- a sliding-window attention with a sink per head next to LFM2's gated short convolution, blended by
   `local_mix` -- and a global one, the value residual from layer 0's values, the hybrid iSWA memory. It answers and
@@ -756,6 +772,18 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13689** (from b13685, four upstream commits). A PLaMo 2 model answers again: its first decode ended the
+  process at an assertion (#35789), the JVM with it, since its first layer has no attention heads and no layer read the
+  positions. GLM-5.4 loads (`glm-loop`, text only, #35707; see "Added"). In the WebUI, "Skip reasoning" works after a
+  tool call too (#35777): it named the message before the call, and the model went on thinking. The Vulkan module
+  multiplies quantized matrices with the integer matrix units of Intel's Xe2 GPUs (Arc B series, Lunar Lake) under Mesa
+  (#35560; not measured, TODO.md). The patch series applies unchanged, and `patches/0117` is new (see "Fixed").
+- **llama.cpp b13685** (from b13683, two upstream commits). In the WebUI the sign-in to the Hugging Face MCP server
+  asks for four scopes (`openid`, `profile`, `contribute-repos`, `read-mcp`) instead of everything that server lists,
+  write access to every repository included, and a server that works without signing in offers its sign-in in its
+  details only (#35588). Upstream has a backend for Alibaba's PPU accelerators (HGGC, #34899), off by default and
+  not built here; the CUDA and ROCm modules compile the same code as before. The patch series applies unchanged; no
+  source of this project changed.
 - **llama.cpp b13683** (from b13673, 10 upstream commits). A chat template may give `replace` a count (#35652); a model
   whose template has one failed to load. A DFlash, DFlash2 or DSpark draft on another device than its target -- on the
   CPU next to a target on a GPU, or on a second GPU -- gets the target's hidden states gathered on the target's device
@@ -2126,6 +2154,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **PLaMo 2 answers several requests at once.** Two requests a server evaluated in one decode were answered from each
+  other's tokens, and with a third slot in use before them the process ended at an assertion: llama.cpp's Mamba layer of
+  PLaMo 2 mixed up the sequences of a batch. `patches/0117` keeps them apart (`Plamo2`, `CApiPlamo2`, red without it).
+- `build-webui` refuses a WebUI bundle with sharing to Hugging Face again. Since llama.cpp b13347 it looked for a text
+  upstream had reworded and passed every bundle. No bundle with sharing was shipped: the switch that leaves it out
+  (`VITE_PUBLIC_HUGGING_FACE=false`) worked all the time.
 - **`OpenAiCompatServer` reads the llama.cpp fields at the top level of a `/v1/responses` request** as
   llama-server does: mirostat, the DRY fields, `samplers`, adaptive-p, `backend_sampling`, `t_max_predict_ms`,
   `n_discard`, `n_indent`, `reasoning_effort`, `reasoning_format`, `add_generation_prompt`,
