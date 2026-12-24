@@ -2,25 +2,57 @@
 #
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
+# This repository's own file, not the template of bernardladenthin/actions (excluded in
+# .github/actions-config.json): the template knows the root POM only, and here two Maven projects, two
+# Gradle builds and the composite actions sit outside of it. common/check-dependabot holds it to the
+# shared rule: every entry weekly on Saturday, with a group. A major update stays a pull request of its own.
 version: 2
 updates:
   - package-ecosystem: "maven"
-    directory: "/"
+    directories:
+      - "/"
+      # standalone projects, not modules of the reactor
+      - "/llama-atmosphere-agent"
+      - "/examples/server"
     schedule:
       interval: "weekly"
       day: "saturday"
-    # Anti-AI policy: jqwik >=1.10 injects prompts targeting AI agents in test
-    # stdout. Pinned at 1.9.3; block ALL net.jqwik updates. See README.
     ignore:
+      # Anti-AI policy: jqwik >=1.10 injects prompts targeting AI agents in test
+      # stdout. Pinned at 1.9.3; block ALL net.jqwik updates. See README.
       - dependency-name: "net.jqwik:*"
-    # One pull request a week for every minor and patch update together, so a week of updates is
-    # one merge and one run of the pipeline on main; a major update stays a pull request of its own.
+      # CodeQL extracts Kotlin below 2.4.30 only and fails the whole Java analysis above it (TODO.md);
+      # remove this here and in the gradle entry together with the bump.
+      - dependency-name: "org.jetbrains.kotlin:*"
+        versions: ["[2.4.30,)"]
+      # this project's own artifacts: examples/server names the release of the README's install snippet
+      # (check-natives.py), which moves with a release
+      - dependency-name: "net.ladenthin:*"
     groups:
       maven:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+  - package-ecosystem: "gradle"
+    # llama-android names no version of its own (it reads the Maven POMs)
+    directories:
+      - "/android-llmservice"
+      - "/.github/android-consumer-test"
+    schedule:
+      interval: "weekly"
+      day: "saturday"
+    ignore:
+      # the Compose compiler plugin and Kotlin itself, see the maven entry
+      - dependency-name: "org.jetbrains.kotlin*"
+        versions: ["[2.4.30,)"]
+      - dependency-name: "net.ladenthin:*"
+    groups:
+      gradle:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
   - package-ecosystem: "github-actions"
-    directory: "/"
+    directories:
+      - "/"
+      - "/.github/actions/*"
     schedule:
       interval: "weekly"
       day: "saturday"

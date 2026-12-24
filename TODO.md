@@ -351,6 +351,17 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13666-b13673 bump (2026-12-23)**: not measured on a GPU -- the rows of an image that stay on the
+  projector's device until the decode (#35273: on the CPU the tests hold the rows a draft model and an MTP head get;
+  on a GPU `mtmd_batch_transfer_output` copies a tensor of another backend), CUDA's overlap of the shared expert with
+  the expert cache's fills (#35512, `--moe-cache-mib`) and GLU in place on CUDA, Vulkan and Metal (#34944; the fused
+  gate/up kernel of CUDA relies on new allocation rules).
+- **From the b13652-b13666 bump (2026-12-23)**: the GPU changes are not measured -- CUDA's CUMSUM over long rows (#35545),
+  its and HIP's argsort of rows wider than the shared memory (#35468), cuBLAS instead of MMQ on sm_80 (#35247: an A100
+  sweep at `-ub 512` against the b13652 module would show it), HIP's NVFP4 decode (#35594), Vulkan's workgroups on
+  RDNA3 (#35000) and Metal's tensor kernels without BF16 (#35077). And `str.isalnum()` is ASCII only upstream (#35654,
+  its own FIXME; Python's takes every letter), so a template that asks it about `name_ä` goes another way than in
+  Python: worth an upstream patch only when a template that asks it about user text turns up.
 - **From the b13646-b13652 bump (2026-12-23)**: the GPU changes are not measured -- the CUDA module's batched matmul and
   OUT_PROD over matrices that are not 16-byte aligned (#35567, #35572; upstream names Blackwell) and Metal's matmul over
   misaligned sources (#35659). Upstream's `test-backend-ops` has cases for all three; run it on such a GPU. The macOS
@@ -770,12 +781,12 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 - **From the CI run of 2026-12-05 (bernardladenthin/java-llama.cpp#642)**:
   - **Kotlin stays at 2.4.21 until CodeQL can extract 2.5**: CodeQL 2.27.6 refuses Kotlin 2.5.0 ("too
-    recent ... supports versions below 2.4.30") and fails the whole Java analysis. Dependabot's weekly
-    `maven` group will propose `kotlin-stdlib` / `kotlin-maven-plugin` 2.5.x again; leave it unmerged (or
-    take it together with a CodeQL release whose changelog names Kotlin 2.5) -- `llama-kotlin/pom.xml`
+    recent ... supports versions below 2.4.30") and fails the whole Java analysis. Take 2.5 together
+    with a CodeQL release whose changelog names it -- `llama-kotlin/pom.xml`
     says the same next to the version. It came back with the group merge of 2026-12-20 (bernardladenthin/java-llama.cpp#646, CodeQL red on `main`) and
-    was set back to 2.4.21 a second time; an `ignore` for `org.jetbrains.kotlin:*` >= 2.5 would need the template of
-    bernardladenthin/actions, or `.github/dependabot.yml` taken out of the templates here. The CodeQL workflow is the reusable one of bernardladenthin/actions.
+    was set back to 2.4.21 a second time; since 2026-12-23 `.github/dependabot.yml` (this repository's own file now)
+    ignores Kotlin from 2.4.30 on, for the POMs and the Compose compiler plugin -- remove both entries with the
+    bump. The CodeQL workflow is the reusable one of bernardladenthin/actions.
   - **GCC 15 drops stores before a throwing `new`** (`-fassume-sane-operators-new-delete`, its default):
     `patches/0051` relied on that and did nothing in a GCC 15 build, found on the `ubuntu-26.04` runner
     image. No other place of ours resets state before a throwing allocation on purpose (the review round
@@ -1177,14 +1188,12 @@ aarch64 (CI builds and runs it); the OpenCL changes of b13590-b13596 (contiguous
    already tries `libggml-vulkan.so` by soname, so it is one more module-only dockcross job plus the
    natives-jar wiring and an AAR flavor -- if anyone asks.
 
-### sccache — optional upstream and nvcc follow-ups
+### sccache — optional upstream follow-up
 
 - **After the release:** propose support for `-Xclang -flto-visibility-public-std` in sccache
   (`src/compiler/clang.rs`, `PassThroughFlag`, with a test of CMake's full sequence). The Windows
   workaround in `llama/cmake/msvc-runtime-gnu-clang.cmake` already permits caching; see CLAUDE.md
-  "sccache on every Windows Ninja job". This is independent of the nvcc issue below.
-- **Upstream sccache, open on their side:** mozilla/sccache#2809 (the `-virtual` arch fix, not ours;
-  not in 0.20.0).
+  "sccache on every Windows Ninja job".
 
 ### RPC backend — follow-ups
 
@@ -1369,7 +1378,7 @@ bump checklist once the pin is bumped past it.
 - **An upstream-only defect worth an issue on that day, no patch here:** a lost RPC server
   mid-inference still aborts the process (the ggml backend interface has no error return for a lost
   device; under "RPC backend" above). The separate sccache flag proposal is
-  listed under "sccache — optional upstream and nvcc follow-ups"; the local workaround already
+  listed under "sccache — optional upstream follow-up"; the local workaround already
   permits plain-clang Windows caching.
 - **Measured 2026-10-11 and again 2026-10-12: the Windows HIP build produces 83,362
   compiler warnings, and the Linux one produces 9.** The full measurement came from run

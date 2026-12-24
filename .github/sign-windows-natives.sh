@@ -25,8 +25,8 @@
 set -euo pipefail
 
 ROOT="${1:?natives root}"
-JSIGN_VERSION="7.6"
-JSIGN_SHA256="6cf58aa080e7ff82656f320cff8d4a3bff30408df8766806dcba3740dd839fa5"
+JSIGN_VERSION="7.7"
+JSIGN_SHA256="61045bff112a523422fc0a8aa90b45c3606666608ad07b180809adc25dea4db1"
 TSA_URL="http://ts.ssl.com"
 ES_ENDPOINT="${ES_ENDPOINT:-https://cs.ssl.com}"
 

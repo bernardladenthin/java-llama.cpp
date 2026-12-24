@@ -4,8 +4,8 @@ Thank you for your interest in contributing! This document explains how to build
 
 ## How to build and run
 
-Prerequisites: a JDK 21 to build (Temurin; the library itself runs on Java 8+), a JDK 22+ registered in
-`~/.m2/toolchains.xml` for the `llama-ffm` module, Maven 3.x, CMake 3.22+, and a C++17-capable compiler.
+Prerequisites: a JDK 25 to build (Temurin, `.java-version`; the library itself runs on Java 8+; with
+an older one the `llama-ffm` module needs a JDK 22+ registered in `~/.m2/toolchains.xml`), Maven 3.9+, CMake 3.22+, and a C++17-capable compiler.
 
 ```bash
 mvn -f llama/pom.xml compile                        # Java classes (src/main/cpp/jllama.h is kept by hand)

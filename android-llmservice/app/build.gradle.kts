@@ -40,10 +40,10 @@ val hasUploadKeystore: Boolean = !uploadStorePath.isNullOrBlank() && file(upload
 
 android {
     namespace = "net.ladenthin.android.llmservice"
-    // 37.1 (not 35): the AAR-metadata check fails otherwise — activity-compose 1.13.0 /
+    // 37.1 (not 35): the AAR-metadata check fails otherwise — activity-compose 1.13.1 /
     // androidx.core 1.18.0 / navigationevent 1.0.0 require compileSdk >= 36,
     // lifecycle-{viewmodel,runtime}-compose 2.11.1 require compileSdk >= 37, and Compose 1.13
-    // (BOM 2026.11.01) requires the minor API level 37.1, which only the compileSdk block can
+    // (BOM 2026.12.00) requires the minor API level 37.1, which only the compileSdk block can
     // name. targetSdk is 36, what Google Play requires of every app update since 2026-08-31
     // (it is bumped independently: compileSdk widens the compile-time API surface, targetSdk opts
     // into new runtime behavior -- for 36 the predictive back gesture and ignored orientation and
@@ -136,9 +136,9 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.8.0")
 
     // Jetpack Compose UI (BOM pins the mutually consistent runtime versions).
-    val composeBom = platform("androidx.compose:compose-bom:2026.11.01")
+    val composeBom = platform("androidx.compose:compose-bom:2026.12.00")
     implementation(composeBom)
-    implementation("androidx.activity:activity-compose:1.13.0")
+    implementation("androidx.activity:activity-compose:1.13.1")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-tooling-preview")

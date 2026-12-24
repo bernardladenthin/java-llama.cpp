@@ -554,6 +554,18 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `jllama_model_load` / `jllama_completions`, so each library jar is proven to load and generate from
   plain C before any Java runs; the model is written by a small helper against the shipped `ggml-base`
   (ctest fixture `c_abi_model`), no download.
+- **Dependabot reads every build of the repository**: the standalone projects `llama-atmosphere-agent` and
+  `examples/server`, the two Gradle builds (AGP, Compose, AndroidX) and the composite actions, next to the
+  reactor; it no longer proposes Kotlin 2.5, which CodeQL cannot extract yet. `.github/dependabot.yml` is
+  therefore no template of bernardladenthin/actions here any more.
+- **CI: sccache 0.23.0 (from 0.20.0).** 0.22.0 changed the cache version, so the first run after this compiles
+  everything once.
+- **CI: the Windows x86-64 jobs run on `windows-2025`.** GitHub deprecated the label `windows-2025-vs2026` on
+  2026-12-01 (actions/runner-images#15373); both name the same image today.
+- **Gradle 9.9.4 (`GRADLE_VERSION`), the Android Gradle Plugin 9.5.3 (`android-llmservice` and the AAR consumer
+  fixture), the Compose BOM 2026.12.00 and activity-compose 1.13.1 (`android-llmservice`), OpenCL-Headers and
+  OpenCL-ICD-Loader v2026.12.21 (the OpenCL modules' build), jsign 7.7 (the Windows signing step) and
+  clang-format 23.1.8** (no source reformatted).
 - **logback-classic 1.6.10 and Project Reactor 3.9.1 (both test scope), pitest-maven 1.31.1,
   maven-source-plugin 3.5.0, git-commit-id-maven-plugin 10.1.1 and `codecov/codecov-action` v7.2.0**, in step
   with the sibling repositories;
@@ -744,6 +756,20 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13673** (from b13666, 7 upstream commits). A chat template's `sort`, `min`, `max`, `unique` and
+  `dictsort` ignore the case of strings unless it asks for `case_sensitive`, as jinja2 does (#35691), so the prompt
+  of a template that sorts can change: Gemma 4's lists a tool's parameters that way. The server hands an image's or a clip's embeddings to
+  the model, and to a draft model or an MTP head next to it, without a copy through the host (#35273), and the
+  feed-forward's gated activation is computed in place, which needs less compute memory (#34944). The CUDA module
+  overlaps the shared expert of a mixture of experts with the filling of its expert cache (#35512). The patch series
+  applies unchanged; no source of this project changed.
+- **llama.cpp b13666** (from b13652, 14 upstream commits). A chat template may call `isalnum()` on a string (#35654),
+  as Relic-Y2K's does on the keys of a tool's schema; it failed the load or the request before. The CUDA module
+  computes a cumulative sum over a long row in segments (#35545), sorts a row that does not fit a GPU's shared memory
+  (#35468) and leaves the large quantized matmuls of an A100 to cuBLAS (#35247); the ROCm module reuses the decoded
+  NVFP4 weights of a matmul's columns (#35594), the Vulkan module takes larger workgroups on RDNA3 (#35000), and the
+  Metal library loads on a device without BF16 that has the tensor API (#35077). The WebUI's reasoning and microphone
+  controls are simpler (#35675). The patch series applies unchanged; no source of this project changed.
 - **llama.cpp b13652** (from b13646, 6 upstream commits, upstream master of 2026-12-23, pinned by its commit). The
   Metal library no longer loads a misaligned matrix in its matrix multiplication (#35659), and the CUDA module
   multiplies a batch whose matrices are not 16-byte aligned one by one: the batched call silently corrupted the result

@@ -2447,6 +2447,63 @@ TEST(CApiTemplate, ANumberAfterADotIsAMemberAndDictsortGivesTuples) {
     EXPECT_EQ(rendered_by_template("jllama-c-api-jinja-member-numerics", tmpl), "x|c|1.5|a33|amz|ba");
 }
 
+TEST(CApiTemplate, IsalnumIsTrueForLettersAndDigitsOnly) {
+    // Jinja of b13655 (#35654): str.isalnum(), which Relic-Y2K's template calls on the keys of a tool's schema; the
+    // method did not exist and the load failed. ASCII only upstream; an empty string is no alphanumeric one.
+    const std::string tmpl = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}|"
+                             "{%- for s in ['abc123', 'Z', '0', 'a_b', 'a b', '-', ''] -%}"
+                             "{{ 'y' if s.isalnum() else 'n' }}{%- endfor -%}";
+    EXPECT_EQ(rendered_by_template("jllama-c-api-jinja-isalnum", tmpl), "x|yyynnnn");
+}
+
+TEST(CApiTemplate, SortingComparesStringsWithoutTheirCaseUnlessAskedTo) {
+    // Jinja of b13670 (#35691): sort, min, max, unique and dictsort ignore the case of strings unless
+    // case_sensitive=true, as jinja2 does, and keep the order of equal elements; they always compared with the
+    // case, so a template that lists tools or parameters in jinja2's order listed capitals first.
+    const std::string tmpl = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}"
+                             "{%- set l = ['b', 'C', 'a', 'B'] -%}"
+                             "|{{ l|sort|join }}|{{ l|sort(case_sensitive=true)|join }}|{{ l|sort(reverse=true)|join }}"
+                             "|{{ l|min }}{{ l|max }}|{{ l|min(case_sensitive=true) }}{{ l|max(case_sensitive=true) }}"
+                             "|{{ l|unique|join }}|{{ l|unique(case_sensitive=true)|join }}"
+                             "|{%- for k, v in {'b': 1, 'C': 2, 'a': 3}|dictsort -%}{{ k }}{%- endfor -%}"
+                             "|{%- for k, v in {'b': 1, 'C': 2, 'a': 3}|dictsort(true) -%}{{ k }}{%- endfor -%}";
+    EXPECT_EQ(rendered_by_template("jllama-c-api-jinja-case", tmpl), "x|abBC|BCab|CbBa|aC|Bb|bCa|bCaB|abC|Cab");
+}
+
+TEST(CApiTemplate, Gemma4ListsTheParametersOfAToolWithoutTheirCase) {
+    // What b13670 (#35691) changes for a real model: Gemma 4's template lists a tool's parameters, and the
+    // arguments of a call in the history, with dictsort. The prompt had "Zulu" before "alpha"; it is the one
+    // the model was trained on now, jinja2's.
+    const std::string tmpl = upstream_template("google-gemma-4-31B-it.jinja");
+    ASSERT_FALSE(tmpl.empty());
+    const json schema = {
+        {"type", "object"},
+        {"properties",
+         {{"beta", {{"type", "string"}}}, {"Zulu", {{"type", "string"}}}, {"alpha", {{"type", "string"}}}}}};
+    const json tool = {{"type", "function"},
+                       {"function", {{"name", "pick"}, {"description", "Picks."}, {"parameters", schema}}}};
+    const json call = {{"type", "function"},
+                       {"id", "c1"},
+                       {"function", {{"name", "pick"}, {"arguments", R"({"Zulu":"1","alpha":"2"})"}}}};
+    const json request = {
+        {"messages", json::array({{{"role", "user"}, {"content", "x"}},
+                                  {{"role", "assistant"}, {"content", ""}, {"tool_calls", json::array({call})}},
+                                  {{"role", "tool"}, {"tool_call_id", "c1"}, {"content", "ok"}}})},
+        {"tools", json::array({tool})}};
+    const std::string prompt = rendered_by_template("jllama-c-api-gemma4-dictsort", tmpl, request.dump());
+    const size_t alpha = prompt.find("alpha:{");
+    const size_t beta = prompt.find("beta:{");
+    const size_t zulu = prompt.find("Zulu:{");
+    ASSERT_NE(alpha, std::string::npos) << prompt;
+    ASSERT_NE(beta, std::string::npos) << prompt;
+    ASSERT_NE(zulu, std::string::npos) << prompt;
+    EXPECT_LT(alpha, beta) << prompt;
+    EXPECT_LT(beta, zulu) << prompt;
+    const size_t made = prompt.find("call:pick{");
+    ASSERT_NE(made, std::string::npos) << prompt;
+    EXPECT_LT(prompt.find("alpha:", made), prompt.find("Zulu:", made)) << prompt;
+}
+
 TEST(CApiTemplate, TheIntFilterParsesAStringAsJinja2Does) {
     // Jinja of b13133 (#33880): |int read a string with std::stoi, so a number beyond 32 bits was the default 0,
     // "1e3" was 1, "12abc" was 12 and "0o17" in base 0 was 0. It reads the whole string now, as jinja2 does: 64
@@ -7523,6 +7580,157 @@ TEST_F(CApiVision, ATopDownBmpIsTheSamePictureAsABottomUpOne) {
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove_all(no_ffmpeg, ignored);
+}
+
+TEST(CApiVisionDraft, TheDraftModelSeesTheImagesOfThePromptAndTheAnswerIsTheModelsAlone) {
+    // b13673 (#35273): the server hands an image's rows to a speculative type as rows of the projector's output,
+    // copied into the draft's batch a range at a time, where it copied a host array of all of them. The draft is
+    // the model itself, so every token it proposes is the one the model samples as long as it has seen the same
+    // two pictures: a draft that got other rows, or none, is refused somewhere. With a batch of three tokens
+    // each picture's four rows cross a batch's end, for the model and for the draft.
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-vision-draft");
+    const std::string mmproj = write_tiny_mmproj_gguf("jllama-c-api-vision-draft-mmproj");
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(mmproj.empty());
+    const std::array<uint8_t, 3> red = {255, 0, 0};
+    const std::array<uint8_t, 3> blue = {0, 0, 255};
+    const json files = json::array({base64_of(bmp_1x2(2, blue, red)), base64_of(bmp_1x2(2, red, blue))});
+    const auto answer = [&](const std::vector<std::string> &extra) {
+        std::vector<std::string> args = {"--mmproj", mmproj};
+        args.insert(args.end(), extra.begin(), extra.end());
+        return with_loaded(path, args, [&](jllama_model *model) {
+            const std::string marker = media_marker_of(model);
+            const json request = {{"prompt", media_prompt("one " + marker + " two " + marker + " now", files)},
+                                  {"n_predict", 32},
+                                  {"n_probs", 2},
+                                  {"temperature", 0}};
+            return completion_of(model, request.dump());
+        });
+    };
+    const json alone = answer({});
+    ASSERT_FALSE(alone.empty());
+    EXPECT_FALSE(alone.at("timings").contains("draft_n")) << alone.at("timings").dump();
+    for (const char *batch : {"128", "3"}) {
+        SCOPED_TRACE(batch);
+        const json drafted = answer({"--spec-draft-model", path, "--spec-draft-ngl", "0", "-b", batch});
+        ASSERT_FALSE(drafted.empty());
+        EXPECT_EQ(drafted.at("tokens_evaluated"), alone.at("tokens_evaluated"));
+        expect_same_greedy_answer(alone, drafted);
+        const json &timings = drafted.at("timings");
+        ASSERT_TRUE(timings.contains("draft_n")) << timings.dump();
+        EXPECT_GT(timings.at("draft_n").get<int>(), 0);
+        EXPECT_EQ(timings.at("draft_n_accepted"), timings.at("draft_n")) << timings.dump();
+    }
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(mmproj, ignored);
+}
+
+TEST(CApiVisionDraft, AnMtpDraftTakesTheImagesOfThePromptAndTheAnswerIsTheModelsAlone) {
+    // The other speculative type that takes an image's rows from the projector's output (b13673, #35273): the
+    // multi-token-prediction block of the model, whose batch pairs each row with the hidden state before it.
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::mtp("jllama-c-api-vision-mtp"));
+    const std::string mmproj = write_tiny_mmproj_gguf("jllama-c-api-vision-mtp-mmproj");
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(mmproj.empty());
+    const auto answer = [&](const std::vector<std::string> &extra) {
+        std::vector<std::string> args = {"--mmproj", mmproj};
+        args.insert(args.end(), extra.begin(), extra.end());
+        return with_loaded(path, args, [&](jllama_model *model) {
+            json request =
+                json::parse(multimodal_prompt_request("see " + media_marker_of(model) + " now", 1, "n_predict"));
+            request["n_predict"] = 32;
+            request["n_probs"] = 2;
+            return completion_of(model, request.dump());
+        });
+    };
+    const json alone = answer({});
+    ASSERT_FALSE(alone.empty());
+    for (const char *batch : {"128", "3"}) {
+        SCOPED_TRACE(batch);
+        const json drafted = answer({"--spec-type", "draft-mtp", "-b", batch});
+        ASSERT_FALSE(drafted.empty());
+        expect_same_greedy_answer(alone, drafted);
+        ASSERT_TRUE(drafted.at("timings").contains("draft_n")) << drafted.at("timings").dump();
+        EXPECT_GT(drafted.at("timings").at("draft_n").get<int>(), 0);
+    }
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(mmproj, ignored);
+}
+
+TEST(CApiVisionBatch, ARequestSeesItsOwnImagesWhateverWasEncodedBeforeThem) {
+    // Since b13673 (#35273) a slot finds the encoded images of its prompt by their place in it, and encodes images
+    // of one size together: two pictures in one projector batch or each alone (--mtmd-batch-max-tokens 1), and a
+    // prompt whose picture sits where another one of the request before sat, give the probabilities a freshly
+    // loaded model gives. Other pictures give others, so the comparison can fail.
+    tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-vision-batch";
+    const std::string path = write_tiny_llama_gguf(spec);
+    ASSERT_FALSE(path.empty());
+    const std::array<uint8_t, 3> red = {255, 0, 0};
+    const std::array<uint8_t, 3> blue = {0, 0, 255};
+    const std::string a = base64_of(bmp_1x2(2, blue, red));
+    const std::string b = base64_of(bmp_1x2(2, red, blue));
+    const auto seen = [](jllama_model *model, const json &files) {
+        const std::string marker = media_marker_of(model);
+        std::string prompt = "look";
+        for (size_t i = 0; i < files.size(); ++i) {
+            prompt += " " + marker;
+        }
+        const json request = {{"prompt", media_prompt(prompt + " now", files)},
+                              {"n_predict", 1},
+                              {"n_probs", 4},
+                              {"cache_prompt", false},
+                              {"temperature", 0}};
+        const json answer = completion_of(model, request.dump());
+        std::vector<double> logprobs;
+        if (answer.contains("completion_probabilities")) {
+            // by token id, so that two orders of near-equal candidates compare
+            std::map<int, double> by_id;
+            for (const json &top : answer.at("completion_probabilities").at(0).at("top_logprobs")) {
+                by_id[top.at("id").get<int>()] = top.at("logprob").get<double>();
+            }
+            for (const auto &entry : by_id) {
+                logprobs.push_back(entry.second);
+            }
+        }
+        return logprobs;
+    };
+    const auto distance = [](const std::vector<double> &x, const std::vector<double> &y) {
+        double largest = x.size() == y.size() && !x.empty() ? 0.0 : 1e9;
+        for (size_t i = 0; i < x.size() && i < y.size(); ++i) {
+            largest = std::max(largest, std::abs(x[i] - y[i]));
+        }
+        return largest;
+    };
+    for (const bool gemma3 : {false, true}) {
+        SCOPED_TRACE(gemma3 ? "gemma3" : "llava");
+        const std::string mmproj = write_tiny_mmproj_gguf("jllama-c-api-vision-batch-mmproj", gemma3);
+        ASSERT_FALSE(mmproj.empty());
+        const auto fresh = [&](const std::vector<std::string> &extra, const json &files) {
+            std::vector<std::string> args = {"--mmproj", mmproj};
+            args.insert(args.end(), extra.begin(), extra.end());
+            return with_loaded(path, args, [&](jllama_model *model) { return seen(model, files); });
+        };
+        const std::vector<double> ab = fresh({"--mtmd-batch-max-tokens", "1"}, json::array({a, b}));
+        const std::vector<double> ba = fresh({"--mtmd-batch-max-tokens", "1"}, json::array({b, a}));
+        const std::vector<double> only_b = fresh({}, json::array({b}));
+        ASSERT_GT(distance(ab, ba), 1e-3);
+        EXPECT_LT(distance(fresh({}, json::array({a, b})), ab), 1e-4);
+        // one model, one slot: the picture of the last request stays in its place of the next one's prompt
+        jllama_model *model = load_tiny(path, {"--mmproj", mmproj, "-np", "1"});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        EXPECT_GT(distance(seen(model, json::array({a})), only_b), 1e-3);
+        EXPECT_LT(distance(seen(model, json::array({b})), only_b), 1e-4);
+        EXPECT_LT(distance(seen(model, json::array({b, a})), ba), 1e-4);
+        EXPECT_LT(distance(seen(model, json::array({a, b})), ab), 1e-4);
+        jllama_model_free(model);
+        std::error_code ignored;
+        std::filesystem::remove(mmproj, ignored);
+    }
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
 }
 
 TEST(CApiQwen3Audio, AClipCostsTheEmbeddingsOfItsFramesWithoutThePaddingOfItsLastChunk) {

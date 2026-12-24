@@ -22,9 +22,9 @@ texts are not needed here.
 
 | Component | Version | Compiled into | SPDX | Texts | Source |
 |---|---|---|---|---|---|
-| llama.cpp (ggml / llama / mtmd / llama-common / tools/server / CPU+Metal+GPU kernels / WebUI own code) | b12843 918fe468dbaae80bcdaf975c1b368023f2578ead (texts unchanged since fa3645feb) | all 23 jars + both AARs | MIT | `llama.cpp` | https://github.com/ggml-org/llama.cpp/blob/fa3645feb5f47cbb30df5e6d031c22543d43d240/LICENSE |
+| llama.cpp (ggml / llama / mtmd / llama-common / tools/server / CPU+Metal+GPU kernels / WebUI own code) | b13673 24cb0499694fbd7ebcbb48fc1e3e45ed79ee273b (texts unchanged since fa3645feb) | all 23 jars + both AARs | MIT | `llama.cpp` | https://github.com/ggml-org/llama.cpp/blob/fa3645feb5f47cbb30df5e6d031c22543d43d240/LICENSE |
 | nlohmann/json | 3.12.0 + vendor/nlohmann/json-deep-nesting.patch | library jars | MIT | `nlohmann-json` | https://github.com/ggml-org/llama.cpp/blob/fa3645feb5f47cbb30df5e6d031c22543d43d240/licenses/LICENSE-jsonhpp |
-| cpp-httplib | v0.71.0 | library jars | MIT | `cpp-httplib` | https://github.com/ggml-org/llama.cpp/blob/8ba0c502ef69b8dcce40a7cf9c1bba784af12913/vendor/cpp-httplib/LICENSE |
+| cpp-httplib | v0.72.0 | library jars | MIT | `cpp-httplib` | https://github.com/ggml-org/llama.cpp/blob/24cb0499694fbd7ebcbb48fc1e3e45ed79ee273b/vendor/cpp-httplib/LICENSE |
 | BoringSSL (ssl + crypto; static; OPENSSL_NO_ASM) | 0.20261208.0 = c7106ddc0d6b65b3bfbc82513f521ab7f53dbe94 | library jars except cpu-android-* and cpu-linux-s390x | Apache-2.0 | `boringssl` | https://boringssl.googlesource.com/boringssl/+/refs/tags/0.20261208.0/LICENSE |
 | BoringSSL third_party/fiat (fiat-crypto) | 6ccc6638716d4632304baf1adbb5c47c3a12ea6f | same as BoringSSL | Apache-2.0 (BoringSSL ships the Apache variant of MIT/Apache/BSD-1) | `boringssl/third_party-fiat` | https://boringssl.googlesource.com/boringssl/+/refs/tags/0.20261208.0/third_party/fiat/LICENSE |
 | BoringSSL Go-licensed TLS test code | n/a | not compiled (stated in BoringSSL LICENSE) | BSD-3-Clause | `(not shipped)` | - |
@@ -62,8 +62,8 @@ texts are not needed here.
 | Shaderc (libshaderc; static, compiles the Vulkan shaders at run time since b13265) | b64fd42c4a2a9d501c47aca5d3571f7673a5e9cc (ggml-vulkan cmake/shaderc/sources.json) | vulkan modules | Apache-2.0 | `shaderc` | https://github.com/google/shaderc/blob/b64fd42c4a2a9d501c47aca5d3571f7673a5e9cc/LICENSE |
 | glslang (GLSL front end and SPIR-V generator, built for Shaderc) | e1b562a8bed273a02f30b59b66a5d499793cede5 | vulkan modules | BSD-3-Clause AND BSD-2-Clause AND MIT AND Apache-2.0 AND GPL-3.0-or-later WITH Bison-exception-2.2 (its LICENSE.txt: the parts and their licenses) | `glslang` | https://github.com/KhronosGroup/glslang/blob/e1b562a8bed273a02f30b59b66a5d499793cede5/LICENSE.txt |
 | SPIRV-Tools (built for Shaderc) | ef96ed763b43b59b33b31b362f09a02b729fa1c9 | vulkan modules | Apache-2.0 | `spirv-tools` | https://github.com/KhronosGroup/SPIRV-Tools/blob/ef96ed763b43b59b33b31b362f09a02b729fa1c9/LICENSE |
-| OpenCL-Headers | v2026.05.29 (opencl jars); vcpkg / Ubuntu (openvino jars) | opencl-android-aarch64 + opencl-windows-{x86-64;aarch64} + openvino modules | Apache-2.0 | `opencl-headers` | https://github.com/KhronosGroup/OpenCL-Headers/blob/v2026.05.29/LICENSE |
-| OpenCL-ICD-Loader | v2026.05.29 | linked dynamically only; device/driver provides it; not shipped | Apache-2.0 | `(not shipped)` | - |
+| OpenCL-Headers | v2026.12.21 (opencl jars); vcpkg / Ubuntu (openvino jars) | opencl-android-aarch64 + opencl-windows-{x86-64;aarch64} + openvino modules | Apache-2.0 | `opencl-headers` | https://github.com/KhronosGroup/OpenCL-Headers/blob/v2026.12.21/LICENSE |
+| OpenCL-ICD-Loader | v2026.12.21 | linked dynamically only; device/driver provides it; not shipped | Apache-2.0 | `(not shipped)` | - |
 | OpenCL-CLHPP (CL/opencl.hpp via OpenVINO ocl.hpp) | vcpkg opencl port (Windows) / Ubuntu opencl-clhpp-headers (Linux) | openvino modules (version) | Apache-2.0 | `opencl-clhpp` | https://github.com/KhronosGroup/OpenCL-CLHPP/blob/v2026.05.29/LICENSE.txt |
 | OpenVINO runtime headers + ggml-openvino Intel Apache-2.0 files | 2026.5.1 | openvino-linux-x86-64 + openvino-windows-x86-64 | Apache-2.0 | `openvino` | https://github.com/openvinotoolkit/openvino/blob/2026.5.1/LICENSE |
 | Static libc++ / compiler-rt (Android); system C/C++ runtimes elsewhere | toolchain | Android libraries | Apache-2.0 WITH LLVM-exception / runtime exceptions | `(not shipped)` | - |
