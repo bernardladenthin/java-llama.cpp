@@ -20,8 +20,8 @@ configure_multimodal_task_impl); this patch covers the server's own routes, whic
 Guards in java-llama.cpp's src/test/cpp/test_c_api.cpp:
 CApiVisionTemplateServer.AnHttpChatPromptThatEndsWithItsMediaIsRefusedAndTheServerGoesOn (an attached server
 answers 400 to such a request and 200 to the same with text after the image; an abort of the test process
-without the patch) and CApiVisionEmbeddings.AModelWithoutCausalAttentionEmbedsAnImageAlone (the engine and an attached
-server's /embeddings embed an image without text; refused before). CApiSystemOne.AnLfm2D1OmniDecisionTakesAnImage (a
+without the patch) and CApiVisionTemplateServer.AModelWithoutCausalAttentionEmbedsAnImageAlone (the engine and an
+attached server's /v1/embeddings embed an image without text; refused before). CApiSystemOne.AnLfm2D1OmniDecisionTakesAnImage (a
 generated lfm2-d1-omni model with the random vision projector answers a decision with an image).
 
 Drop-check on every bump: read the GGML_ASSERT(batch.size() > 0) of update_slots -- once a prompt ending with media

@@ -574,7 +574,9 @@ def check_openvino_version(readme_text, workflow_text):
     """Both OpenVINO modules are built against one release, and the README's two rows name it: the Linux module
     asks for that release's versioned soname (libopenvino.so.2651 for 2026.5.1), so a user with another OpenVINO
     gets a module that does not open, without a word."""
-    built = re.findall(r"/openvino/packages/([0-9.]+)/(?:linux|windows)/openvino_toolkit_", workflow_text)
+    # from the archive's name: the directory of a .0 release has two parts (packages/2026.5/.../..._2026.5.0.23836)
+    built = re.findall(r"/openvino/packages/[0-9.]+/(?:linux|windows)/openvino_toolkit_[a-z0-9]+_(\d+\.\d+\.\d+)\.",
+                       workflow_text)
     if len(built) != 2:
         return [f"publish.yml must download the OpenVINO archive twice (Linux, Windows), found {len(built)}"]
     if built[0] != built[1]:

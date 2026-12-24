@@ -475,8 +475,8 @@ class OpenvinoVersionTest(unittest.TestCase):
     @staticmethod
     def workflow(linux, windows):
         base = "https://storage.openvinotoolkit.org/repositories/openvino/packages"
-        return (f'url="{base}/{linux}/linux/openvino_toolkit_ubuntu24_{linux}.1.tgz"\n'
-                f'$url = "{base}/{windows}/windows/openvino_toolkit_windows_{windows}.1.zip"\n')
+        return (f'url="{base}/{linux.removesuffix(".0")}/linux/openvino_toolkit_ubuntu24_{linux}.1.ab_x86_64.tgz"\n'
+                f'$url = "{base}/{windows.removesuffix(".0")}/windows/openvino_toolkit_windows_{windows}.1.ab_x86_64.zip"\n')
 
     README = ("| `openvino-linux-x86-64` | OpenVINO 2026.5.1, `libopenvino.so.2651` |\n"
               "| `openvino-windows-x86-64` | OpenVINO 2026.5.1 |\n")
@@ -487,6 +487,7 @@ class OpenvinoVersionTest(unittest.TestCase):
     def test_a_bump_the_readme_did_not_follow_is_named_with_its_soname(self):
         failures = natives.check_openvino_version(self.README, self.workflow("2027.0.0", "2027.0.0"))
         self.assertEqual(len(failures), 3, failures)
+        self.assertIn("'2027.0.0'", failures[0])
         self.assertIn("libopenvino.so.2700", failures[1])
 
     def test_two_releases_fail(self):
