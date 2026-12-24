@@ -58,7 +58,6 @@ public class ModelFlagTest {
             {ModelFlag.NO_MMPROJ_OFFLOAD, "--no-mmproj-offload"},
             {ModelFlag.MEDIA_ALLOW_PRIVATE_URLS, "--media-allow-private-urls"},
             {ModelFlag.ALLOW_UNAUTHENTICATED_TOOLS, "--allow-unauthenticated-tools"},
-            {ModelFlag.UI_AGENT, "--ui-agent"},
             {ModelFlag.OFFLINE, "--offline"},
             {ModelFlag.METRICS, "--metrics"},
             {ModelFlag.PROPS, "--props"},
@@ -105,7 +104,7 @@ public class ModelFlagTest {
         // NO_OP_OFFLOAD and BACKEND_SAMPLING (2026-12-07, TODO AB5); NO_CHAT_INPUT_SPECIAL (llama.cpp b13229);
         // KV_UNIFIED_PREEMPT / NO_KV_UNIFIED_PREEMPT (b13482) and MOE_CACHE_FIT (b13435).
         // src/test/cpp/test_model_flags.cpp enforces this against the real option table.
-        assertEquals(59, ModelFlag.values().length);
+        assertEquals(58, ModelFlag.values().length);
     }
 
     @ParameterizedTest(name = "{0} -> {1}")
