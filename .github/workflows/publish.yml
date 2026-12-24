@@ -643,8 +643,15 @@ jobs:
           npm ci --ignore-scripts
           npm run build
           test -f dist/index.html
-          # the variable above reached the build: a bundle with sharing carries its button's text
-          if grep -rqF 'Share to Hugging Face' dist; then
+          # The variable above reached the build: a bundle with sharing carries its dialog's title. The title
+          # has to be in upstream's source too: they reworded the text this step looked for before (#34115),
+          # and a text no bundle has passes every bundle.
+          MARKER='Share Llama Traces on Hugging Face'
+          if ! grep -qF "$MARKER" ../../lib/huggingface/src/svelte/HfShareDialog.svelte; then
+            echo "::error::upstream's share dialog no longer says '$MARKER': take another text of it that only a bundle with sharing has"
+            exit 1
+          fi
+          if grep -rqF "$MARKER" dist; then
             echo "::error::the WebUI bundle has sharing to Hugging Face, which VITE_PUBLIC_HUGGING_FACE=false turns off"
             exit 1
           fi

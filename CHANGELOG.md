@@ -2126,6 +2126,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- `build-webui` refuses a WebUI bundle with sharing to Hugging Face again. Since llama.cpp b13347 it looked for a text
+  upstream had reworded and passed every bundle. No bundle with sharing was shipped: the switch that leaves it out
+  (`VITE_PUBLIC_HUGGING_FACE=false`) worked all the time.
 - **`OpenAiCompatServer` reads the llama.cpp fields at the top level of a `/v1/responses` request** as
   llama-server does: mirostat, the DRY fields, `samplers`, adaptive-p, `backend_sampling`, `t_max_predict_ms`,
   `n_discard`, `n_indent`, `reasoning_effort`, `reasoning_format`, `add_generation_prompt`,
