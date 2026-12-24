@@ -7,10 +7,15 @@ and server_models::spawn() (which resolve a spawn request's relative paths again
 model by its file's stem), and the removal of the service socket. Upstream's reason is that its
 executables select UTF-8 as the process code page with an app manifest; a library loaded into java.exe
 cannot, so MSVC reads such a string in the active code page (1252 and the like) and a path outside
-ASCII names another file: the stem of a model under a non-ASCII name is mangled, two spellings of one
-model compare unequal, and a spawn's model under such a directory is not found. The patch puts back the
-u8path() calls #35218 removed, the identity where the narrow encoding is UTF-8 already. Same class as
-0024 to 0030 and 0039.
+ASCII names another file: two spellings of one model compare unequal and a socket a dead service left
+is not removed. The three sites that turn a path back into a string (an option's value and a spawn's
+model joined to its cwd, the stem a model is named by) decoded and encoded with the same code page,
+which keeps the UTF-8 bytes on a single-byte code page only (932 or 936 may refuse or change them).
+The patch puts back the u8path() calls #35218 removed and reads the three back with u8string(): with
+string(), as this patch had it until 2026-12-24, they came out in the code page, which the consumers
+of the value (ggml_fopen, the worker's command line, JSON) refuse as UTF-8, and a character the code
+page lacks threw. The identity where the narrow encoding is UTF-8 already. Same class as 0024 to 0030
+and 0039.
 
 Not measured on Windows: the service socket and its spawn route are reached only by
 CApiServer.AnEmbeddedRouterServesItsServiceSocketAndStopsThroughIt, which runs on POSIX, so no job can
@@ -37,7 +42,7 @@ index c62a9ac3a..411bd1352 100644
              for (auto & [opt, value] : source->options) {
                  if (!opts.cwd.empty() && !value.empty() && ROUTER_OPTIONS.at(opt.env).is_path) {
 -                    value = (std::filesystem::path(opts.cwd) / value).string();
-+                    value = (std::filesystem::u8path(opts.cwd) / std::filesystem::u8path(value)).string();
++                    value = (std::filesystem::u8path(opts.cwd) / std::filesystem::u8path(value)).u8string();
                  }
              }
              source->apply_to_params(wanted);
@@ -48,7 +53,7 @@ index c62a9ac3a..411bd1352 100644
 -            if (preset.get_option(key, val) && !val.empty() && std::filesystem::path(val).is_relative()) {
 -                preset.set_option(ctx_preset, key, (std::filesystem::path(opts.cwd) / val).string());
 +            if (preset.get_option(key, val) && !val.empty() && std::filesystem::u8path(val).is_relative()) {
-+                preset.set_option(ctx_preset, key, (std::filesystem::u8path(opts.cwd) / std::filesystem::u8path(val)).string());
++                preset.set_option(ctx_preset, key, (std::filesystem::u8path(opts.cwd) / std::filesystem::u8path(val)).u8string());
              }
          }
      }
@@ -57,7 +62,7 @@ index c62a9ac3a..411bd1352 100644
          name = p.model.get_name();
          if (p.model.hf_repo.empty() && p.model.docker_repo.empty() && !p.model.path.empty()) {
 -            name = std::filesystem::path(p.model.path).stem().string();
-+            name = std::filesystem::u8path(p.model.path).stem().string();
++            name = std::filesystem::u8path(p.model.path).stem().u8string();
          }
          if (name.empty()) {
              throw std::invalid_argument("no model specified, use -m or -hf");

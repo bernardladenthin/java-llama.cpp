@@ -2161,7 +2161,13 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
     params.load_progress_callback_user_data = nullptr;
     jctx->params = params;
 
-    jctx->vocab = llama_model_get_vocab(llama_get_model(jctx->server.get_llama_context()));
+    llama_context *const lctx = jctx->server.get_llama_context();
+    jctx->vocab = llama_model_get_vocab(llama_get_model(lctx));
+    // Read here and not per request: the inference thread turns causal attention off while it decodes the images
+    // of some projectors, and a wake from the idle sleep builds the context from the same parameters.
+    jctx->embeds_media_in_one_batch =
+        llama_get_memory(lctx) == nullptr ||
+        (!llama_get_causal_attn(lctx) && llama_pooling_type(lctx) != LLAMA_POOLING_TYPE_LAST);
     // The load's --reasoning-budget-message: the chat paths put it into the body of every request with a
     // thinking template, where the completion schema tokenizes it, so a character the vocabulary cannot spell
     // failed each such request as the request's fault. It is the load's, refused here by the option's name.
@@ -3457,8 +3463,9 @@ std::string embeddings(jllama_context *jctx, const std::string &body_text, bool 
         if (!inputs[i].files.empty()) {
             bool tokenized = false;
             try {
-                tokenized = configure_multimodal_task_impl(tasks.back(), meta.has_mtmd, inputs[i].media_prompt,
-                                                           inputs[i].files, nullptr, media_tokenizer_of(jctx));
+                tokenized =
+                    configure_multimodal_task_impl(tasks.back(), meta.has_mtmd, inputs[i].media_prompt, inputs[i].files,
+                                                   nullptr, media_tokenizer_of(jctx), jctx->embeds_media_in_one_batch);
             } catch (const std::exception &e) {
                 // the projector refused the media (a file it cannot read, markers that do not match), on the
                 // caller's thread now: the caller's mistake, as the worker answered it

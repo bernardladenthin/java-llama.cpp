@@ -31,7 +31,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "llama_direct_support.hpp"
@@ -230,5 +233,102 @@ TEST(GallocrViewParents, AParentWithAnotherViewIsNotOverwritten) {
     EXPECT_NE(n2->data, g.n1->data);
     for (size_t i = 0; i < out.size(); i++) {
         EXPECT_FLOAT_EQ(out[i], 8.0f * static_cast<float>(i)) << "at " << i; // 3 * 2x + 2x
+    }
+}
+
+// Since b13668 (#34944) a gated linear unit may be computed in the place of one of its two inputs: the
+// allocator lists it among the ops that can, so every gated feed-forward needs one buffer less. The value of
+// an answer cannot show that the reuse happens; the place can, and what must not be overwritten is held by
+// the values.
+namespace {
+
+struct glu_graph {
+    static constexpr int64_t n = 37; // no multiple of a SIMD width
+    ggml_backend_t backend = nullptr;
+    ggml_context_ptr ctx;
+    ggml_tensor *x = nullptr;
+    ggml_tensor *a = nullptr;
+    ggml_tensor *b = nullptr;
+    ggml_gallocr_t galloc = nullptr;
+
+    glu_graph() {
+        backend = ggml_backend_cpu_init();
+        ctx = metadata_context(16, GGML_DEFAULT_GRAPH_SIZE);
+        x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n, 3);
+        ggml_set_input(x);
+        a = ggml_scale(ctx.get(), x, 2.0f);
+        b = ggml_scale(ctx.get(), x, -0.5f);
+    }
+    ~glu_graph() {
+        if (galloc != nullptr) {
+            ggml_gallocr_free(galloc);
+        }
+        ggml_backend_free(backend);
+    }
+
+    static float input(size_t i) { return -1.0f + 2.0f * static_cast<float>(i) / static_cast<float>(3 * n); }
+
+    std::vector<float> compute(ggml_tensor *out) {
+        ggml_set_output(out);
+        ggml_cgraph *graph = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(graph, out);
+        galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        EXPECT_TRUE(ggml_gallocr_alloc_graph(galloc, graph));
+        std::vector<float> values(ggml_nelements(x));
+        for (size_t i = 0; i < values.size(); i++) {
+            values[i] = input(i);
+        }
+        ggml_backend_tensor_set(x, values.data(), 0, ggml_nbytes(x));
+        EXPECT_EQ(ggml_backend_graph_compute(backend, graph), GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_get(out, values.data(), 0, ggml_nbytes(out));
+        return values;
+    }
+};
+
+// the gate's activation of a value, and how far the CPU's table for GELU (F16) may be off
+float glu_activation(ggml_glu_op op, float v) {
+    switch (op) {
+    case GGML_GLU_OP_REGLU:
+        return std::max(v, 0.0f);
+    case GGML_GLU_OP_SWIGLU:
+        return v / (1.0f + std::exp(-v));
+    default:
+        return 0.5f * v * (1.0f + std::tanh(std::sqrt(2.0f / 3.14159265358979f) * v * (1.0f + 0.044715f * v * v)));
+    }
+}
+
+} // namespace
+
+TEST(GallocrGlu, ASplitGluTakesThePlaceOfAnInputNobodyReadsLater) {
+    for (const ggml_glu_op op : {GGML_GLU_OP_REGLU, GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU}) {
+        // read later: neither input, the gate's, both
+        for (int read_later = 0; read_later < 3; read_later++) {
+            SCOPED_TRACE(std::string(ggml_glu_op_name(op)) + ", inputs read later: " + std::to_string(read_later));
+            glu_graph g;
+            ggml_tensor *glu = ggml_glu_split(g.ctx.get(), g.a, g.b, op);
+            ggml_tensor *out = glu;
+            if (read_later > 0) {
+                out = ggml_add(g.ctx.get(), out, g.a);
+            }
+            if (read_later > 1) {
+                out = ggml_add(g.ctx.get(), out, g.b);
+            }
+            const std::vector<float> values = g.compute(out);
+            if (read_later == 0) {
+                EXPECT_EQ(glu->data, g.a->data) << "the unit got a place of its own";
+            } else if (read_later == 1) {
+                EXPECT_EQ(glu->data, g.b->data) << "the unit got a place of its own";
+            } else {
+                EXPECT_NE(glu->data, g.a->data);
+                EXPECT_NE(glu->data, g.b->data);
+            }
+            for (size_t i = 0; i < values.size(); i++) {
+                const float a = 2.0f * glu_graph::input(i);
+                const float b = -0.5f * glu_graph::input(i);
+                const float expected =
+                    glu_activation(op, a) * b + (read_later > 0 ? a : 0.0f) + (read_later > 1 ? b : 0.0f);
+                ASSERT_NEAR(values[i], expected, op == GGML_GLU_OP_GEGLU ? 5e-3f : 1e-5f) << "at " << i;
+            }
+        }
     }
 }

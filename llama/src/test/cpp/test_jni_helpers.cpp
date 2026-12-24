@@ -708,6 +708,10 @@ TEST(ConfigureMultimodalTask, APromptThatEndsWithItsMediaIsRefusedBeforeTheToken
                                                       nullptr, tokenizer.fn()),
                  std::invalid_argument);
     EXPECT_EQ(tokenizer.calls, 0);
+    // an input the server takes whole into one batch may
+    EXPECT_TRUE(configure_multimodal_task_impl(task, true, {{"prompt", "look " + get_media_marker()}}, {{0x01}},
+                                               nullptr, tokenizer.fn(), true));
+    EXPECT_EQ(tokenizer.calls, 1);
 }
 
 TEST(ConfigureTaskSlot, MissingIdUsesAutomaticSelection) {
