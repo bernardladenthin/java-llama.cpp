@@ -2355,11 +2355,26 @@ TEST(CApiTemplate, AReplaceWithACountOfZeroReplacesNothingAndANegativeIndexCount
     // Jinja of b12862 (#33319) and b12867 (#33370), as Python has it: str.replace with a count of 0
     // replaces nothing (it replaced every occurrence, as a negative count does), and a negative index into
     // a string counts from its end (it was refused, which failed the load of every template using one).
-    // A positive count stays unimplemented upstream: a template with one is refused.
     const std::string tmpl = "{%- for message in messages -%}{{ message.content }}{%- endfor -%}"
                              "|{{ 'aaa'.replace('a', 'b', 0) }},{{ 'aaa'.replace('a', 'b', -1) }}"
                              "|{{ 'abc'[-1] }}{{ 'abc'[-3] }}";
     EXPECT_EQ(rendered_by_template("jllama-c-api-jinja-b12867", tmpl), "x|aaa,bbb|ca");
+}
+
+TEST(CApiTemplate, AReplaceWithACountReplacesThatManyFromTheLeft) {
+    // Jinja of b13675 (#35652): str.replace and the filter take a positive count, which was "not implemented" and
+    // failed the load of a model whose template has one. The expectation is what jinja2 3.1.6 renders: from the
+    // left, the replacement is not searched again, a count above the matches replaces them all, and an empty
+    // string is found before every character and at the end. (Left out because llama.cpp still differs, TODO.md:
+    // the count as a keyword or none, and an empty string over text outside ASCII.)
+    const std::string tmpl =
+        "{%- for m in messages -%}{{ m.content }}{%- endfor -%}"
+        "|{{ 'banana'.replace('a', 'X', 2) }},{{ 'banana'|replace('a', 'X', 10) }},{{ 'banana'|replace('n', '', 1) }}"
+        "|{{ 'aaa'|replace('a', 'aa', 2) }},{{ 'aaaa'|replace('aa', 'b', 1) }}"
+        "|{{ 'abc'|replace('', '-', 2) }},{{ 'abc'|replace('', '-', 4) }},{{ 'abc'|replace('', '-', 10) }}"
+        ",{{ ''.replace('', '-', 1) }}";
+    EXPECT_EQ(rendered_by_template("jllama-c-api-jinja-replace-count", tmpl),
+              "x|bXnXna,bXnXnX,baana|aaaaa,baa|-a-bc,-a-b-c-,-a-b-c-,-");
 }
 
 TEST(CApiTemplate, ModuloLoopsTruthinessAndStripFollowPython) {
@@ -22724,6 +22739,72 @@ struct loopback_rpc_server {
 };
 
 } // namespace
+
+// The features a DFlash draft reads are rows of the target's own output buffer. Since b13681 (#35642) they are gathered
+// on the device that holds them when the draft's context runs on another one -- a target on a GPU, its draft on the CPU
+// or on a second GPU --, where the whole buffer went through host copies. A loopback RPC server (serving the CPU) is
+// such a device. The draft is sampled at a temperature, so its distributions reach the answer: rows of another token
+// change it, which a greedy answer, the target's alone, would hide.
+static void a_dspark_draft_without_a_device_reads_its_targets_features_on_the_targets_device() {
+    const std::string path = write_tiny_inkling2_gguf("jllama-c-api-dspark-rpc-target", 8, 160);
+    const std::string draft = write_tiny_inkling2_dspark_gguf("jllama-c-api-dspark-rpc", 160);
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(draft.empty());
+    loopback_rpc_server server;
+    ASSERT_NE(server.port, 0);
+    const std::vector<std::string> on_the_server = {"--rpc",
+                                                    server.endpoint(),
+                                                    "--device",
+                                                    "RPC0",
+                                                    "-ngl",
+                                                    "99",
+                                                    "--spec-draft-model",
+                                                    draft,
+                                                    "--spec-draft-device",
+                                                    "none",
+                                                    "--spec-type",
+                                                    "draft-dspark",
+                                                    "--spec-draft-sampling",
+                                                    "probabilistic"};
+    const auto answers = [&](const std::string &features_via) {
+        std::vector<std::string> contents;
+        std::string log;
+        jllama_model *model = load_with_log(path, on_the_server, log);
+        EXPECT_NE(model, nullptr) << jllama_last_error();
+        if (model == nullptr) {
+            return contents;
+        }
+        EXPECT_NE(log.find("DFlash target features via " + features_via), std::string::npos) << log;
+        for (const int seed : {7, 8, 9, 10}) {
+            const json request = without_prompt_cache(json{{"prompt", "Hello there"},
+                                                           {"temperature", 0.8},
+                                                           {"seed", seed},
+                                                           {"n_predict", 32},
+                                                           {"ignore_eos", true}});
+            contents.push_back(completion_of(model, request.dump()).value("content", std::string()));
+        }
+        EXPECT_GT(drafted_tokens(model), 0) << "the DSpark draft drafted nothing";
+        jllama_model_free(model);
+        return contents;
+    };
+    const std::vector<std::string> gathered = answers("device buffer");
+    std::vector<std::string> copied;
+    {
+        const scoped_env host_copies("LLAMA_DFLASH_DEV", "0");
+        copied = answers("host copies");
+    }
+    ASSERT_EQ(gathered.size(), 4u);
+    EXPECT_FALSE(gathered[0].empty());
+    EXPECT_EQ(gathered, copied);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(draft, ignored);
+}
+
+// In a process of its own, so that the server's device is RPC0 whatever ran before.
+TEST(CApiInkling2, ADSparkDraftWithoutADeviceReadsItsTargetsFeaturesOnTheTargetsDevice) {
+    in_a_process_of_its_own(&a_dspark_draft_without_a_device_reads_its_targets_features_on_the_targets_device);
+}
 
 TEST(CApiRpc, AThreadCountBelowOneIsRefused) {
     // ggml-rpc takes the CPU device's threads as a size_t: 0 and -1 became 0 and SIZE_MAX threads and the

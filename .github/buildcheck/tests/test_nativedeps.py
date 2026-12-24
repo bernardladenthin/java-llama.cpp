@@ -440,6 +440,34 @@ class ViolationsTest(unittest.TestCase):
         self.assertIn("libOpenCL.so", nativedeps.violations("x/Linux-Android/aarch64/cpu/libjllama.so",
                                                             ["libOpenCL.so"])[0])
 
+    def test_the_android_opencl_module_references_no_function_newer_than_opencl_2_0(self):
+        rel = "x/Linux-Android/aarch64/opencl/libggml-opencl.so"
+        self.assertEqual(nativedeps.opencl_violations(rel, ["clCreateBuffer", "memcpy"]), [])
+        for name in ("clCreateBufferWithProperties", "clGetKernelSubGroupInfo"):  # what b13673 called directly
+            failures = nativedeps.opencl_violations(rel, ["clCreateBuffer", name])
+            self.assertEqual(len(failures), 1, failures)
+            self.assertIn(name, failures[0])
+        # a symbol table that was not read is no pass
+        self.assertIn("could not be read", nativedeps.opencl_violations(rel, [])[0])
+        # a Windows module links the ICD loader, which exports every version
+        self.assertEqual(nativedeps.opencl_violations("x/Windows/aarch64/opencl/ggml-opencl.dll", []), [])
+        self.assertEqual(nativedeps.opencl_violations("x/Linux-Android/aarch64/cpu/libjllama.so", []), [])
+
+    def test_elf_undefined_are_the_references_of_dynsym(self):
+        data = elf64(["libOpenCL.so"], exports=["ggml_backend_init"], undefined=["clCreateBufferWithProperties"])
+        self.assertEqual(nativedeps.elf_undefined(data), ["clCreateBufferWithProperties"])
+        self.assertEqual(nativedeps.elf_exports(data), ["ggml_backend_init"])
+
+    def test_main_reads_the_references_of_the_android_opencl_module(self):
+        for undefined, code in ((["clCreateBuffer"], 0), (["clCreateBuffer", "clCreateBufferWithProperties"], 1)):
+            with tempfile.TemporaryDirectory() as root:
+                directory = os.path.join(root, "Linux-Android", "aarch64", "opencl")
+                os.makedirs(directory)
+                with open(os.path.join(directory, "libggml-opencl.so"), "wb") as f:
+                    f.write(elf64(["libOpenCL.so", "libggml-base.so"], undefined=undefined))
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(nativedeps.main(["verify", root]), code, undefined)
+
     def test_android_libraries_need_16_kb_aligned_segments(self):
         rel = "x/Linux-Android/x86_64/cpu/libjllama.so"
         self.assertEqual(nativedeps.violations(rel, ["libc.so"], [16384, 65536]), [])

@@ -756,6 +756,17 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13683** (from b13673, 10 upstream commits). A chat template may give `replace` a count (#35652); a model
+  whose template has one failed to load. A DFlash, DFlash2 or DSpark draft on another device than its target -- on the
+  CPU next to a target on a GPU, or on a second GPU -- gets the target's hidden states gathered on the target's device
+  instead of the whole buffer copied through the host (#35642). The Android OpenCL module (`opencl-android-aarch64`,
+  `llama-android-opencl`) no longer references two functions of OpenCL 2.1 and 3.0 (#35515): on a device whose
+  `libOpenCL.so` lacks them it did not open and the model ran on the CPU; `verify-native-deps.py` holds the module to
+  OpenCL 2.0 now (not run on a device). The OpenCL modules pad by reflection (#35692), compute a Q6_K matmul on an
+  Adreno 830 with a legal work group (#31485) and remember a flash-attention program the driver refused to build
+  (#35699, see the README); the Vulkan module gets a fix to its cooperative-matrix flash attention (#35717), and the
+  CUDA module is built with fewer flash-attention variants for five rare head sizes (#35697). The patch
+  series applies unchanged; no source of this project changed.
 - **llama.cpp b13673** (from b13666, 7 upstream commits). A chat template's `sort`, `min`, `max`, `unique` and
   `dictsort` ignore the case of strings unless it asks for `case_sensitive`, as jinja2 does (#35691), so the prompt
   of a template that sorts can change: Gemma 4's lists a tool's parameters that way. The server hands an image's or a clip's embeddings to
@@ -2119,9 +2130,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   llama-server does: mirostat, the DRY fields, `samplers`, adaptive-p, `backend_sampling`, `t_max_predict_ms`,
   `n_discard`, `n_indent`, `reasoning_effort`, `reasoning_format`, `add_generation_prompt`,
   `continue_final_message` and `lora` were dropped there without a word (only `extra_params` carried them), so such
-  a request sampled differently, ran past its time limit or without its LoRA scale. And every chat surface forwards
-  `reasoning_budget_message`, which none did. `ResponsesApiSupportTest` compares both routes over every field the
-  mapper reads, `OpenAiRequestMapperTest.theReasoningBudgetMessageIsForwarded`; both red before.
+  a request sampled differently, ran past its time limit or without its LoRA scale. Five stay out on purpose:
+  `post_sampling_probs`, `return_tokens` and `timings_per_token`, whose output the Responses format does not show,
+  `preserved_tokens`, which the chat parser sets itself, and `sse_ping_interval` (this server has its own heartbeat).
+  And `/v1/chat/completions` and `/v1/responses` forward `reasoning_budget_message`, `/v1/messages` in its
+  `extra_params`; no route did (Ollama's has no field for it). `ResponsesApiSupportTest` compares both routes over the
+  fields, `OpenAiRequestMapperTest.theReasoningBudgetMessageIsForwarded`; both red before.
 - **A model without causal attention embeds an image alone**: an embedding input that ends with an image or a clip was
   refused for every model ("a multimodal prompt must have text after its last media marker"), by the engine and by
   `patches/0054`, although such a model takes text and media in one batch. A model with causal attention still needs

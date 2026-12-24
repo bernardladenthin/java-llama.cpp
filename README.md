@@ -12,7 +12,7 @@
 **Build:**  
 ![Java 8+](https://img.shields.io/badge/Java-8%2B-informational)  
 ![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Android-lightgrey)  
-[![llama.cpp b13673](https://img.shields.io/badge/llama.cpp-%23b13673-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b13673)  
+[![llama.cpp b13683](https://img.shields.io/badge/llama.cpp-%23b13683-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b13683)  
 [![JPMS](https://img.shields.io/badge/JPMS-modular%20JAR-25A162)](https://openjdk.org/projects/jigsaw/)  
 ![JUnit](https://img.shields.io/badge/tested%20with-JUnit6-25A162)  
 [![JSpecify](https://img.shields.io/badge/JSpecify-1.0.1%20%40NullMarked-25A162)](https://jspecify.dev)  
@@ -278,7 +278,7 @@ iGPU, the example being a Core Ultra 7 165U).
 | `vulkan-windows-aarch64` | Vulkan | Windows on ARM (Snapdragon X) with a Vulkan 1.2+ GPU | A Vulkan runtime (`vulkan-1.dll`), which current GPU drivers install. Built natively on `windows-11-arm` with `clang-cl`, like upstream's Windows arm64 Vulkan release. |
 | `opencl-windows-x86-64` | OpenCL | Windows x86-64 with an OpenCL 2.0+ GPU | A vendor OpenCL ICD (`OpenCL.dll`). The GGML OpenCL backend is Adreno-tuned; on desktop GPUs CUDA or Vulkan are better supported. |
 | `opencl-windows-aarch64` | OpenCL (Adreno) | Windows on ARM (Snapdragon X) | The Adreno driver's OpenCL ICD (`OpenCL.dll`). Optional: Qualcomm's Adreno binary kernel library (`adreno-opencl-kernels.dll`, faster MoE kernels on X2 GPUs, from the Qualcomm Software Center under Qualcomm's license) on `PATH`, or next to `ggml-opencl.dll` when the natives come from a directory (`net.ladenthin.llama.lib.path`); it is not shipped, and without it the module runs its builtin kernels. |
-| `opencl-android-aarch64` | OpenCL (Adreno) | Android aarch64 with Adreno GPU | A device OpenCL ICD (`libOpenCL.so`); see also the `llama-android-opencl` AAR. Optional: an app may package Qualcomm's `libadreno-opencl-kernels.so` in its own `jniLibs/arm64-v8a`; it is not shipped, and without it the module runs its builtin kernels. |
+| `opencl-android-aarch64` | OpenCL (Adreno) | Android aarch64 with Adreno GPU | A device OpenCL ICD (`libOpenCL.so`), OpenCL 2.0 or newer; see also the `llama-android-opencl` AAR. Optional: an app may package Qualcomm's `libadreno-opencl-kernels.so` in its own `jniLibs/arm64-v8a`; it is not shipped, and without it the module runs its builtin kernels. |
 | `rocm-linux-x86-64` | ROCm / HIP | Linux x86-64 with AMD GPU | An AMD ROCm **10** runtime (`libamdhip64.so`, `librocblas.so`, `libhipblas.so`) — built against ROCm 10.0 (TheRock), like upstream llama.cpp; every GPU TheRock builds for Linux, Instinct included (gfx900/gfx906/gfx90c/gfx1153 best effort — built, but not release-ready in ROCm 10). |
 | `rocm-windows-x86-64` | ROCm / HIP | Windows x86-64 with AMD GPU | The AMD ROCm **10** runtime DLLs (`amdhip64_7.dll`, `hipblas.dll` and what they load, `rocblas.dll` among them) on `PATH`. **An installed Adrenalin driver has an `amdhip64_7.dll` of its own in `System32`, which Windows searches before `PATH`**; upstream therefore puts `amdhip64_7.dll`, `rocm_kpack.dll` and `amd_comgr.dll` of ROCm 10 next to its executables, which here is the directory of `java.exe` (llama.cpp issue 26929, not measured with this library); every Radeon target TheRock builds for Windows, gfx900 through RDNA4 (gfx900/gfx906/gfx90c/gfx1153 best effort). |
 | `sycl-linux-x86-64` | SYCL (Intel oneAPI, fp16) | Linux x86-64 with Intel GPU (Arc / iGPU) | The Intel oneAPI 2026 runtime (`setvars.sh`: SYCL, MKL, oneDNN, TBB) and the Level Zero loader (`libze_loader.so.1`, part of Intel's GPU driver stack). fp16 accumulation, as upstream's SYCL release builds. |
@@ -344,7 +344,9 @@ iGPU, the example being a Core Ultra 7 165U).
 > skips the driver's compile: under `%LOCALAPPDATA%\llama.cpp\cl-cache` on Windows (else `%APPDATA%`,
 > then `%TEMP%`), and below the temporary directory on Android (`<tmp>/llama.cpp/cl-cache`, no cache
 > when there is none). `GGML_OPENCL_KERNEL_CACHE_DIR` names another directory, and `0`, `off`, `none`,
-> `disable` or `disabled` turn the cache off. It concerns `opencl-windows-x86-64`,
+> `disable` or `disabled` turn the cache off. Since b13683 (upstream #35699) a flash-attention program the
+> driver could not build is remembered there too and not tried again until the driver changes; delete the
+> directory to retry it. It concerns `opencl-windows-x86-64`,
 > `opencl-windows-aarch64`, `opencl-android-aarch64` and the `llama-android-opencl` AAR.
 >
 > **Vulkan is the one that behaves exactly as designed** and is the recommended portable choice:

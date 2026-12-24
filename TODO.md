@@ -351,6 +351,14 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13673-b13683 bump (2026-12-24)**: not measured on a GPU -- the Android OpenCL module on a driver without
+  the OpenCL 2.1/3.0 entry points (#35515), OpenCL's PAD_REFLECT_1D (#35692), the Q6_K matmul on an Adreno 830 (#31485)
+  and its memory of failed builds (#35699), Vulkan's coopmat1 flash attention (#35717), CUDA's trimmed flash-attention
+  instances for head sizes 40, 72, 80, 96 and 112 (#35697), and what a draft on the CPU or a second GPU gains from
+  gathering the target's features on its GPU (#35642; the path is held over a loopback RPC server). And llama.cpp's
+  `replace` still differs from jinja2: a count given as a keyword (`count=2`) or as `none` is refused, and an empty
+  string over text outside ASCII is found between the bytes of a character. Worth an upstream patch only when a
+  template that does it turns up.
 - **From the b13666-b13673 bump (2026-12-23)**: not measured on a GPU -- the rows of an image that stay on the
   projector's device until the decode (#35273: on the CPU the tests hold the rows a draft model and an MTP head get;
   on a GPU `mtmd_batch_transfer_output` copies a tensor of another backend), CUDA's overlap of the shared expert with
