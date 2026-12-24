@@ -405,6 +405,9 @@ struct tiny_model_spec {
     // glm-dsa and glm-loop: per trunk layer, 1 scores the keys with an indexer of its own ("full"), 0 reads the keys
     // the last full layer kept ("shared").
     std::vector<uint32_t> indexer_types = {};
+    // glm-dsa and glm-loop: the width of the indexer's heads. 64 is the narrowest llama.cpp runs, the size of the
+    // smallest Hadamard matrix it rotates the indexer's queries and keys with; the released models have 128.
+    int indexer_key_length = 64;
     // glm-loop: the layers [loop_start, loop_end) run twice. Each pass is gated: the pass's output is its input plus
     // beta times what the pass changed, beta = sigmoid(gate . rms_norm(input) + bias), one gate and bias per pass.
     // The gates are alternating +-loop_gate_weight and draw no random numbers, so a glm-dsa of the same shape has the
@@ -2188,11 +2191,10 @@ class glm_dsa_writer : public deepseek2_writer {
     using deepseek2_writer::deepseek2_writer;
 
   protected:
-    // the indexer's heads: 64 is the narrowest llama.cpp runs, the size of the smallest Hadamard matrix it rotates
-    // the indexer's queries and keys with; and 16 of them, because a score is a weighted sum of ReLUs: with two
-    // heads a quarter of the keys scored exactly 0, and which of the tied keys the top_k kept depended on their
-    // cells, so the second sequence of a unified cache was answered otherwise than alone
-    static constexpr int IDX_HEADS = 16, IDX_DIM = 64;
+    // 16 indexer heads, because a score is a weighted sum of ReLUs: with two heads a quarter of the keys scored
+    // exactly 0, and which of the tied keys the top_k kept depended on their cells, so the second sequence of a
+    // unified cache was answered otherwise than alone
+    static constexpr int IDX_HEADS = 16;
     // the latent attention drawn larger than the other matrices, as for NemoChonk: at 0.1 the answer hardly depends
     // on which keys the attention sees, and neither the indexer's choice nor the loop's window would show
     static constexpr float ATTENTION = 5.0f;
@@ -2202,7 +2204,7 @@ class glm_dsa_writer : public deepseek2_writer {
     void arch_keys() override {
         deepseek2_writer::arch_keys();
         f.u32(f.key("attention.indexer.head_count"), IDX_HEADS);
-        f.u32(f.key("attention.indexer.key_length"), IDX_DIM);
+        f.u32(f.key("attention.indexer.key_length"), static_cast<uint32_t>(spec.indexer_key_length));
         f.u32(f.key("attention.indexer.top_k"), spec.indexer_top_k);
         // the converter writes booleans, which the loader reads into the same array
         std::vector<int8_t> types(spec.indexer_types.begin(), spec.indexer_types.end());
@@ -2235,11 +2237,11 @@ class glm_dsa_writer : public deepseek2_writer {
         scale_values(tensor(p + "attn_v_b.weight"), ATTENTION);
         scale_values(tensor(p + "attn_output.weight"), ATTENTION);
         if (trunk && spec.indexer_types[il] != 0) {
-            ones(p + "indexer.k_norm.weight", IDX_DIM);
-            ones(p + "indexer.k_norm.bias", IDX_DIM);
+            ones(p + "indexer.k_norm.weight", spec.indexer_key_length);
+            ones(p + "indexer.k_norm.bias", spec.indexer_key_length);
             random(p + "indexer.proj.weight", {spec.n_embd, IDX_HEADS}, 0.5f);
-            random(p + "indexer.attn_k.weight", {spec.n_embd, IDX_DIM}, 0.5f);
-            random(p + "indexer.attn_q_b.weight", {Q_LORA, IDX_HEADS * IDX_DIM}, 0.5f);
+            random(p + "indexer.attn_k.weight", {spec.n_embd, spec.indexer_key_length}, 0.5f);
+            random(p + "indexer.attn_q_b.weight", {Q_LORA, IDX_HEADS * spec.indexer_key_length}, 0.5f);
         }
     }
 };

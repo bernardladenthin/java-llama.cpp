@@ -295,18 +295,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   lost, measured by the review; `check-common-init.cmake` holds `common_init()`'s body to what the engine
   repeats). `CApiLoadErrors` (also with a second thread loading), `CApiFp8Weights` and `LoadRefusalTest`
   (over JNI, model-free).
-- **`ModelParameters.enableUiAgent()`** (`--ui-agent`, llama.cpp b12724, #33004): the WebUI's agent mode
-  with nothing enabled on the server -- the browser's own tools and the MCP servers the browser reaches
-  itself; `GET /props` reports it as `ui_agent`. A model parameter, since an attached `NativeServer`
-  serves the model's own routes (`CApiServer.TheAttachedServerReportsTheUiAgentModeOfTheModel`).
 - **`tool_choice` with `allowed_tools`** in `OpenAiCompatServer`'s chat and Responses translators
   (OpenAI's shapes: `{"type":"allowed_tools","allowed_tools":{"mode":...,"tools":[...]}}` and the flat
   Responses form), validated as llama.cpp b12731 (#31564) validates it: a name no supplied tool carries
   (also in a request without tools, which used to drop the choice) or two supplied tools carry, an empty
-  `required` set and another type are `400`; an empty `auto` set is `none`. The server
-  keeps enforcing a named or allowed choice by forwarding those tools alone, which restricts the call
-  for every chat format (`ToolChoiceRestriction`); llama.cpp's own reading restricts it only for the
-  formats its automatic parser handles, which `patches/0048` widens to every format (see below).
+  `required` set and another type are `400`; an empty `auto` set is `none`. The choice goes to llama.cpp
+  as it came, which holds the call to the named tools for every chat format (`patches/0048`, see below).
 - **A named tool choice for every chat format and route** (`patches/0048`). llama.cpp restricted the call
   to the named or allowed tools only for the formats its automatic parser handles; the specialized parsers
   (Qwen3-Coder, the Harmony formats, DeepSeek, Kimi, Gemma 4, Inkling, ...) offered every tool, so the C
@@ -1064,8 +1058,8 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   (b13117, #32981); neither measured on a GPU.
 - **llama.cpp b13115** (from b13101, 14 upstream commits; pinned by commit). `--ui-agent` has no effect any more
   and `GET /props` reports no `ui_agent` (b13110, #34107): every chat of the WebUI offers the tools that run in
-  the browser, a server's own tools come with `--agent`; `ModelParameters.enableUiAgent()` still passes the
-  option, which llama.cpp accepts and ignores. An attached server's `/props` (`patches/0084`) follows. An
+  the browser, a server's own tools come with `--agent`; `ModelParameters.enableUiAgent()`, which these snapshots
+  had since b12724 and no release, is removed. An attached server's `/props` (`patches/0084`) follows. An
   Anthropic message of one text block is rendered as its plain text, so the cached prompt prefix holds between
   requests that add `cache_control` (b13112, #33948). Qwen2-VL reads its RMS norm epsilon again (b13114,
   #34008; it normalized with 0). Qwen4 Exp takes a fused QKV weight (b13111, #33853), and Metal no longer fuses a
@@ -1405,7 +1399,7 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   (zDNN is not built here) and the WebUI (no npm package changed; it builds from CI's sparse checkout,
   293 assets). The 36 patches apply unchanged.
 - **llama.cpp b12818** (from b12723, 95 upstream commits in thirty-five steps; master, pinned by commit).
-  b12724 adds `--ui-agent` (`ModelParameters.enableUiAgent()`, see "Added"). b12729 accepts the boolean
+  b12724 adds `--ui-agent` (without effect again since b13110). b12729 accepts the boolean
   JSON schema `true` as any value and refuses `false` by name (#32908; `CApiStatic`, red before).
   b12731 reads a named `tool_choice` and `allowed_tools` (#31564; `CApiChatTokens`, red before; the
   Java server accepts `allowed_tools` now). b12746 reads the YaRN parameters of the GGUF for every
@@ -2154,6 +2148,26 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `post-release.yml` uses (see Added); nothing changes for the actions already in use.
 
 ### Fixed
+- **A model file whose indexer key length is no multiple of 64 fails its load by name** (`patches/0118`: DeepSeek-V3.2
+  and V4, GLM-5.2 and 5.4, dots3note, Mistral Large 4). llama.cpp ran into an assertion when it built the first graph,
+  and the JVM ended. `CApiGlmDsa.AnIndexerKeyLengthTheRotationCannotTakeFailsTheLoadByName`, an abort before.
+- **A load llama.cpp's server refuses names its reason** (`patches/0119`): "could not load model from given file path:
+  failed to init decision model: ..." for a decision model it cannot use, "failed to load multimodal model, '...'" for a
+  projector, "encoder-decoder models only support one slot (-np 1)" -- the message ended after "file path" before, and
+  the reason was in the log only. `CApiLoadErrors.ALoadTheServerRefusesNamesItsReason`.
+- **`OpenAiCompatServer`, a named tool or `allowed_tools`**: the choice goes to llama.cpp next to every tool of the
+  request instead of the allowed tools alone with `required` / `auto`. The prompt keeps the whole tool list, so a
+  conversation whose turns name different tools keeps its cached prefix, and carries llama.cpp's sentence about the
+  choice (b13625), as `NativeServer` and the native paths have both. What the choice itself refuses is
+  unchanged; a tool it does not name reaches llama.cpp now too, so one llama.cpp cannot take (a type other than `function`)
+  is a `400`, as with `auto`.
+- **`OpenAiCompatServer`'s `/v1/responses` after a cut-off** follows llama.cpp's (b13236): the item the limit fell into
+  is `incomplete` -- the last tool call, else the message, else the reasoning; the message was marked with tool calls
+  after it, and a tool call or the reasoning never. A cut-off tool call gets no `response.function_call_arguments.done`,
+  `completed_at` is set (null when cut off) and `incomplete_details` is null on a complete answer. A streamed tool call
+  opens `in_progress` with empty arguments and sends them as a `response.function_call_arguments.delta`.
+- **The project's tests read no llama.cpp configuration of the user**: a `config.ini` in the developer's home changed
+  what every model-backed test loads (`test_user_config.cpp`, surefire's `environmentVariables`).
 - **PLaMo 2 answers several requests at once.** Two requests a server evaluated in one decode were answered from each
   other's tokens, and with a third slot in use before them the process ended at an assertion: llama.cpp's Mamba layer of
   PLaMo 2 mixed up the sequences of a batch. `patches/0117` keeps them apart (`Plamo2`, `CApiPlamo2`, red without it).

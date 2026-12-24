@@ -386,12 +386,6 @@ Two checks outside the pipeline were red on this branch, none of them a required
   - **Inkling 2's depth mix without OUT_PROD** (b13638, #35255): where the layer's device does not run the op, the
     model falls back to the matmul over a transposed copy. The CPU runs it, so no test takes the fallback.
     Measured once with the fallback forced: the probabilities `CApiInkling2` records differ by at most 1e-6.
-  - **`OpenAiCompatServer` sends no prompt hint for a named tool** (b13625, #33394): the Java mapper turns a named
-    `tool_choice` or `allowed_tools` into its mode with only the allowed tools forwarded (`ToolChoiceRestriction`, from
-    before `patches/0048`), so llama.cpp sees plain `required` / `auto`, writes no hint, and the prompt lists the
-    allowed tools only -- a conversation whose turns name different tools loses its cached prefix there, which
-    `patches/0048` avoids on the native routes. Forwarding the choice as it came would give both; the refusals of
-    the Java side (its messages, its unknown names) have to stay.
   - **`ui.json` under a Windows profile outside ASCII** (b13630, #34711): `/storage/settings` answers the file's path
     through `path.string()`, the active code page, so the WebUI shows a mangled name; and `%APPDATA%` is read with the
     narrow `getenv` (`common_get_env`), so a profile name the code page cannot spell gives another path, which
@@ -426,12 +420,6 @@ Two checks outside the pipeline were red on this branch, none of them a required
   - **A `reasoning_effort` in `chat_template_kwargs` is not checked** against the levels (only the body's field is,
     `server-common.cpp`): it reaches the template as given (`ALevelOutsideTheCandidatesOrGivenAsATemplateKwargIsNotChecked`,
     coverage). Upstream's behaviour, not changed.
-  - **The tests read the developer's real config files** (`~/.config/llama[.cpp]/config.ini`,
-    `/etc/llama[.cpp]/config.ini`): only the tests that point `XDG_CONFIG_HOME` / `APPDATA` at a directory of their
-    own are isolated. Since `patches/0116` no test moves such a file, but a key there (an `alias`, a `ctx-size`)
-    changes what every other test loads. A global test environment (ctest `ENVIRONMENT`, surefire
-    `environmentVariables`: `XDG_CONFIG_HOME`, `APPDATA`, `LLAMA_HOME`) would isolate them; the system file needs
-    root and stays as it is.
   - **`service.lock` is created with mode 0664** (`common/file-lock.cpp`), inside the 0700 data directory and never
     removed; only `service.json` is the owner's alone. Harmless inside a private directory, noted only.
   - **The OpenCL program cache under a `%LOCALAPPDATA%` outside ASCII** (Windows, since b10121, the flash-attention
@@ -503,12 +491,6 @@ Two checks outside the pipeline were red on this branch, none of them a required
     expert layers in turn, the shared expert, and the real models' layout or `sliding_window` 0 / a `rope_pattern`.
     Not reached: the chunked attention and the temperature tuning act from position 8192 on, past any generated
     context, and the MobileLLM variant without experts is refused by llama.cpp at load.
-  - **A decision model the server refuses at load names no reason** (found 2026-12-21 with the generated Nemotron
-    Decision): `server_context::load_model` logs "failed to init decision model: <reason>" with `SRV_ERR`, a line of
-    `common_log`, and the engine's load keeps only llama.cpp's own log lines (`load_error_scope`), so the error is
-    "could not load model from given file path" alone (a state-end token that is the mask token, labels that are no
-    single tokens, a decision type llama.cpp does not know). The same holds for every other `SRV_ERR` refusal of
-    `load_model`. A fix would keep the first `SRV_ERR` line of the loading thread as well.
   - **A joint decision's span cap** (b13231, #34514): a decision head reads at most 1024 spans
     (`llama_n_spans_max`), and a clef / clef-omni request with more questions and options is refused. No generator
     writes clef; with one, 342 yes/no questions must be refused and the model answer afterwards.
@@ -518,12 +500,6 @@ Two checks outside the pipeline were red on this branch, none of them a required
     `OpenAiBackend.countTokens`) count `applyTemplate` + `tokenize`, which parses every special token: with the
     option set they count the user's special-token text as one token where the generation takes its bytes. A
     count through a session (a C API function over `tokenize_chat_prompt` with `is_placeholder`) would close it.
-  - **The Java server's Responses items after a cut-off** (b13236, #31638): upstream's `/v1/responses` marks the
-    message `incomplete` only without tool calls, the last `function_call` `incomplete` (and sends it no
-    `response.function_call_arguments.done`), sets `completed_at` null and `incomplete_details` null on a complete
-    answer. `OpenAiCompatServer`'s translator (`ResponsesApiSupport`, `ResponsesStreamTranslator`) sees only the chat
-    answer's `finish_reason` and keeps `max_output_tokens` for every limit; the item statuses and the
-    `arguments.done` rule could follow upstream's (`ResponsesApiSupportTest`).
   - **A DFlash draft over an M-RoPE target** (b13233, #34486): a draft without rope sections gets the degenerate
     sections `[n_rot/2, 0, 0, 0]` and follows the target's positions. A test would write a DFlash draft at the
     width of `tiny_model_spec::qwen3vl()` with and without the sections and compare the sampled answers.
@@ -578,10 +554,8 @@ Two checks outside the pipeline were red on this branch, none of them a required
     path through the active code page) -- the same class as `patches/0024`-`0030`, but `common_file_lock` is shared
     with the download cache, whose callers pass code-page strings; a patch needs both sides at once. The disk cache
     stores only states computed with the load's LoRA config, so after `setLoraAdapters` every save is skipped
-    (visible in `getPromptCacheDisk().getSkipsLoraTotal()`). One test saves and loads a prompt across two loads
-    (`CApiPromptCache.APromptCacheOnDiskKeepsAPromptForTheNextLoadAndCountsItInTheMetrics`); untested: the size
-    limit and its evictions, the minimum length, a partial prefix match, a file of another model in the directory,
-    and two processes sharing one directory (the lock).
+    (visible in `getPromptCacheDisk().getSkipsLoraTotal()`). Untested: two processes sharing one directory (the lock);
+    the rest is held by three `CApiPromptCache` tests.
   - **lfm3-d1's typed answers** (b13376, #33987): number, box, boxes and multiple-choice questions, the calibration
     tables and `score_readout` / `abstain_below` beyond their refusal are reached by no test; a box needs the
     LFM3-Omni vision encoder next to the d1 template, and a spoken lfm3-d1-omni question in a packed set
@@ -591,9 +565,6 @@ Two checks outside the pipeline were red on this branch, none of them a required
     `llama_model_quantize_params::dkl_probes`); `jllama_quantize_target` passes no probes, so one matrix gives
     another type mix than upstream, and `jllama_imatrix` writes none (the probe needs a writable, unmapped model).
     The loader now refuses a matrix whose probe arrays are partly missing or of unequal length -- untested here.
-  - **The graph allocator's zero-size free** (b13411, #34898): freeing a tensor of no elements inside a free block
-    no longer splits it; upstream's `test_free_zero_size` needs a buffer type of alignment 8, which no test here
-    has (the trainer's chunked buffer type could take it).
   - **Thin images** (b13404, #34952): the resizers of Qwen2/2.5-VL, Pixtral, MiniCPM-V and LFM2 cap the long edge of
     a very thin image; no generator writes one of those projectors.
   - **Prompt sharing across slots** (b13445, #32358): on by default for a model the engine loads with several
@@ -656,12 +627,6 @@ Two checks outside the pipeline were red on this branch, none of them a required
     next reused step. A projector on the RPC device does not reach it (the scheduler gives every split a new
     uid after a free). An end-to-end test needs a deterministic interleaving (a hook between two generation
     steps of A), so it is not written.
-  - **`enableUiAgent()` / `ModelFlag.UI_AGENT` write a no-op** (b13110, #34107): upstream keeps `--ui-agent`
-    as a deprecated option that only logs a warning, and `/props` has no `ui_agent` any more. By rule 2 of the
-    wire-name registries a name with no effect is deleted, never deprecated -- a public API removal
-    (`ModelParameters.enableUiAgent()`, `ModelFlag.UI_AGENT`, their rows in `ModelParametersExtendedTest` and
-    `ModelFlagTest`), to decide at the consolidation, once later bumps show whether upstream drops the option.
-    The Javadoc says it has no effect since b13110. `--agent` (`enableAgent()`) is what offers a server's tools.
   - **Qwen4 Exp with a fused `attn_qkv`** (b13111, #33853): the full-attention layers build Q, gate, K and V
     through `build_qkv` now, so a GGUF with a fused QKV weight runs (it crashed on null weights before) and
     separate Q/K/V files read optional biases. No generator writes `qwen4exp` (hyper-connections, the QSA indexer,
@@ -704,11 +669,6 @@ Two checks outside the pipeline were red on this branch, none of them a required
     before; whether the macOS Metal ctest job, or a loopback RPC device next to the CPU, builds it was not measured.
     Of the models with an indexer DeepSeek-V3.2, Mistral Large 4, HY-V4, dots3note, Kimi K3.1 and Qwen4 Exp have no
     generator (GLM-5.2 and GLM-5.4 have one since b13688).
-  - **An indexer key length below 64 ends the process** (read and measured at b13688 while writing the GLM generator):
-    `<arch>.attention.indexer.key_length` that is no multiple of 64 fails `ggml_mul_mat`'s assertion when the graph
-    of a DSA model is first built, since the Hadamard matrix it rotates the keys with is 64 wide at least
-    (`llama_kv_cache`, `n_rot_k`). Only a crafted or damaged GGUF has one (the real models: 128). A check in
-    `load_arch_hparams` like `patches/0067`'s would refuse it by name.
   - **The MoE cache's lookup within the CUDA graph** (b13146, #33963): with host experts in pinned memory
     (`-lm none|mlock|dio`) and batches of up to 8 tokens, the CUDA module looks up the cache and copies the
     missing experts on the device (`LLAMA_MOE_CACHE_IN_GRAPH=0` turns it off). The cache needs a GPU backend
@@ -749,9 +709,6 @@ Two checks outside the pipeline were red on this branch, none of them a required
     is not tested here: `CApiServerTools.TheShellToolRunsTheCommandAsAJobItEndsWithEverythingItStarted`
     is POSIX only. Upstream's own test runs `start /b ping -n 30 127.0.0.1 & echo started` on Windows;
     the timing half of the test could do the same, red-checked on a Windows machine first.
-  - **Jinja's `replace` with a positive count** is still `NotImplemented` upstream (b12862 only made 0 a
-    no-op): a chat template with `x.replace(a, b, 2)` fails to load. A small patch to
-    `common/jinja/value.cpp` if a real template needs it; none of the CI models does.
   - **An image stb refuses goes on to ffmpeg** (measured 2026-11-30): `mtmd_helper_bitmap_init_impl` hands
     every buffer stb_image cannot read to the video decoder, and with `ffmpeg`/`ffprobe` installed a GIF of
     LZW code size 9 is read after all, as a one-frame video -- `ffmpeg` parses whatever bytes an HTTP client

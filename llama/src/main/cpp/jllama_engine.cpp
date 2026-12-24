@@ -265,6 +265,53 @@ load_error_scope::~load_error_scope() { t_kept_error = previous_; }
 
 namespace {
 
+// The ERROR lines the server logs on this thread while it loads a model, joined: server_context::load_model()
+// returns false and only logs why (SRV_ERR, a line of common_log and none of llama's logger, so load_error_scope
+// does not see it) -- a decision model it cannot use, an encoder-decoder with two slots, a projector or a draft
+// that does not load. common_log hands each line over on the thread that logs it (llama/patches/0119).
+thread_local std::string *t_server_errors = nullptr;
+
+constexpr const char *SERVER_LINE_PREFIX = "srv "; // SRV_ERR: "srv  <function, right-aligned>: <text>"
+
+void keep_server_error(const char *line) {
+    if (t_server_errors == nullptr || std::strncmp(line, SERVER_LINE_PREFIX, std::strlen(SERVER_LINE_PREFIX)) != 0) {
+        return;
+    }
+    std::string text(line);
+    const size_t end_of_prefix = text.find(": ");
+    if (end_of_prefix == std::string::npos) {
+        return;
+    }
+    const size_t function = text.find_first_not_of(' ', std::strlen(SERVER_LINE_PREFIX));
+    const std::string named = text.substr(function, end_of_prefix + 2 - function); // "load_model: "
+    text.erase(0, end_of_prefix + 2);
+    if (text.compare(0, named.size(), named) == 0) {
+        text.erase(0, named.size()); // some lines name their function themselves as well
+    }
+    text.erase(text.find_last_not_of("\r\n") + 1);
+    // the file that did not load: what the engine's own message says
+    if (text.empty() || text.compare(0, std::strlen("failed to load model, '"), "failed to load model, '") == 0) {
+        return;
+    }
+    *t_server_errors += (t_server_errors->empty() ? "" : "; ") + text;
+}
+
+class server_error_scope {
+  public:
+    server_error_scope() : previous_(t_server_errors) {
+        common_log_set_error_observer(&keep_server_error);
+        t_server_errors = &text_;
+    }
+    ~server_error_scope() { t_server_errors = previous_; }
+    server_error_scope(const server_error_scope &) = delete;
+    server_error_scope &operator=(const server_error_scope &) = delete;
+    const std::string &text() const { return text_; }
+
+  private:
+    std::string *previous_;
+    std::string text_;
+};
+
 // Sentinel value used by llama.cpp (since b7433) to indicate that n_parallel should be resolved
 // automatically by the host application (common_params_parser_init() for LLAMA_EXAMPLE_SERVER).
 constexpr int N_PARALLEL_AUTO = -1;
@@ -2138,8 +2185,12 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
     std::string load_error_suffix;
     {
         load_error_scope load_error;
+        server_error_scope server_errors;
         loaded = jctx->server.load_model(params);
         load_error_suffix = load_error.suffix();
+        if (!server_errors.text().empty()) {
+            load_error_suffix += (load_error_suffix.empty() ? ": " : "; ") + server_errors.text();
+        }
     }
     if (progress_relay != nullptr) {
         progress_relay->active.store(false);
@@ -2147,7 +2198,7 @@ jllama_context *load(const std::vector<std::string> &argv_in, llama_progress_cal
     if (!loaded) {
         // The failed load may have left a vocab-only model? No: that is the other branch. Nothing
         // to free besides the context (the server owns what it loaded and frees it in its
-        // destructor). The loader's reason, when it logged one, follows the message.
+        // destructor). The loader's reason and the server's, when they logged one, follow the message.
         throw std::runtime_error("could not load model from given file path" + load_error_suffix);
     }
 

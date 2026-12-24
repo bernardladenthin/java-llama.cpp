@@ -4691,6 +4691,170 @@ TEST(CApiPromptCache, AUnifiedCacheRestoresAPromptAfterClearingTheIdleSlots) {
     std::filesystem::remove(path, ignored);
 }
 
+namespace {
+
+// The prompts a --cache-disk directory holds, by file name.
+std::vector<std::filesystem::path> prompt_cache_files(const std::filesystem::path &dir) {
+    std::vector<std::filesystem::path> files;
+    for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+        if (entry.path().extension() == ".cache") {
+            files.push_back(entry.path());
+        }
+    }
+    std::sort(files.begin(), files.end());
+    return files;
+}
+
+json prompt_cache_disk_metrics(jllama_model *model) {
+    Owned metrics;
+    EXPECT_EQ(jllama_metrics(model, &metrics.s), JLLAMA_STATUS_OK) << jllama_last_error();
+    return metrics.s == nullptr ? json::object() : json::parse(metrics.str()).at("prompt_cache_disk");
+}
+
+// A model with room for prompts of 3000 tokens whose KV cache holds 512 bytes a token (F32 K and V of two layers of
+// 32), so that two prompts of about 1200 tokens do not fit one MiB together and one of more than 2048 not at all.
+struct disk_cache_fixture {
+    std::string path;
+    std::filesystem::path dir;
+    explicit disk_cache_fixture(const std::string &name) {
+        tiny_model_spec spec;
+        spec.prefix = name;
+        spec.n_ctx_train = 4096;
+        path = write_tiny_llama_gguf(spec);
+        dir = jllama_test::unique_temp_path(name + "-dir");
+        std::filesystem::create_directories(dir);
+    }
+    ~disk_cache_fixture() {
+        std::error_code ignored;
+        std::filesystem::remove_all(dir, ignored);
+        std::filesystem::remove(path, ignored);
+    }
+    disk_cache_fixture(const disk_cache_fixture &) = delete;
+    disk_cache_fixture &operator=(const disk_cache_fixture &) = delete;
+    jllama_model *load_with(const std::filesystem::path &directory, const std::vector<std::string> &extra) const {
+        std::vector<std::string> args = {"-c",   "4096", "-np", "1",   "-ctk",         "f32",
+                                         "-ctv", "f32",  "-b",  "512", "--cache-disk", utf8_string(directory)};
+        args.insert(args.end(), extra.begin(), extra.end());
+        return load_tiny(path, args);
+    }
+    jllama_model *load(const std::vector<std::string> &extra) const { return load_with(dir, extra); }
+};
+
+// About `tokens` bytes (one token each) that share no prefix with the text of another letter.
+std::string cache_prompt(char letter, int tokens) {
+    return std::string(1, letter) + repeated(std::string("the slow river ") + letter + " ", tokens / 17);
+}
+
+} // namespace
+
+TEST(CApiPromptCache, ThePromptCacheOnDiskStaysBelowItsSizeAndSkipsShortAndOversizedPrompts) {
+    // Coverage of b13372 (#32303): --cache-disk-max-size removes the file that was used longest ago first, a prompt
+    // larger than it is not written, and --cache-disk-min-tokens keeps short prompts off the disk. The host-memory
+    // cache (1 MiB here) hands a prompt to the disk when it drops it for the next one.
+    disk_cache_fixture model_file("jllama-c-api-cache-disk-limit");
+    jllama_model *model =
+        model_file.load({"--cache-ram", "1", "--cache-disk-max-size", "2", "--cache-disk-min-tokens", "100"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    // the first prompt is still in the slot when the second starts and in the host memory when the third does
+    std::vector<std::filesystem::path> written; // of a, b and c, in this order
+    for (const char letter : {'a', 'b', 'c', 'd', 'e'}) {
+        evaluate_into_slot(model, cache_prompt(letter, 1200), 0);
+        for (const std::filesystem::path &file : prompt_cache_files(model_file.dir)) {
+            if (std::find(written.begin(), written.end(), file) == written.end()) {
+                written.push_back(file);
+            }
+        }
+    }
+    ASSERT_EQ(written.size(), 3u);
+    json disk = prompt_cache_disk_metrics(model);
+    EXPECT_EQ(disk.at("n_saves_total").get<int64_t>(), 3) << disk.dump();
+    EXPECT_EQ(disk.at("n_evictions_total").get<int64_t>(), 0) << disk.dump();
+
+    // b is the one used longest ago, whatever order the directory lists them in
+    const auto now = std::filesystem::file_time_type::clock::now();
+    std::filesystem::last_write_time(written[0], now - std::chrono::hours(1));
+    std::filesystem::last_write_time(written[1], now - std::chrono::hours(2));
+    evaluate_into_slot(model, cache_prompt('f', 1200), 0); // d to the disk, where a file makes room
+    disk = prompt_cache_disk_metrics(model);
+    EXPECT_EQ(disk.at("n_saves_total").get<int64_t>(), 4) << disk.dump();
+    EXPECT_EQ(disk.at("n_evictions_total").get<int64_t>(), 1) << disk.dump();
+    EXPECT_EQ(disk.at("n_files").get<int64_t>(), 3) << disk.dump();
+    EXPECT_LE(disk.at("bytes").get<int64_t>(), 2 * 1024 * 1024) << disk.dump();
+    EXPECT_TRUE(std::filesystem::exists(written[0]));
+    EXPECT_FALSE(std::filesystem::exists(written[1])) << "the file used longest ago stayed";
+    EXPECT_TRUE(std::filesystem::exists(written[2]));
+    jllama_model_free(model);
+
+    // without a limit of the host memory every prompt goes to the disk when the model is freed: the short one and
+    // the one above the limit do not
+    for (const auto &[tokens, name] : std::vector<std::pair<int, const char *>>{{60, "short"}, {2400, "oversized"}}) {
+        SCOPED_TRACE(name);
+        const std::vector<std::filesystem::path> before = prompt_cache_files(model_file.dir);
+        model = model_file.load({"--cache-ram", "-1", "--cache-disk-max-size", "1", "--cache-disk-min-tokens", "100"});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        evaluate_into_slot(model, cache_prompt('e', tokens), 0);
+        jllama_model_free(model);
+        EXPECT_EQ(prompt_cache_files(model_file.dir), before) << "the prompt was written";
+    }
+}
+
+TEST(CApiPromptCache, ThePromptCacheOnDiskGivesAPrefixAndLeavesTheFilesOfAnotherModelAlone) {
+    // Coverage of b13372 (#32303): a prompt that shares its first half with a saved one takes that half from the
+    // disk, unless it would gain fewer tokens than --cache-disk-min-tokens; a model of another file finds none of
+    // the first one's prompts, evaluates its prompt whole and keeps the files; and a file that was cut is removed, the
+    // prompt evaluated whole.
+    disk_cache_fixture model_file("jllama-c-api-cache-disk-prefix");
+    const std::vector<std::string> args = {"--cache-disk-min-tokens", "100"};
+    const std::string head = cache_prompt('a', 600);
+    jllama_model *model = model_file.load(args);
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const auto whole = evaluate_into_slot(model, head + cache_prompt('b', 400), 0);
+    ASSERT_GT(whole.first, 900);
+    jllama_model_free(model);
+    const std::vector<std::filesystem::path> saved = prompt_cache_files(model_file.dir);
+    ASSERT_EQ(saved.size(), 1u);
+
+    const std::string forked = head + cache_prompt('c', 400);
+    model = model_file.load(args);
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const auto fork = evaluate_into_slot(model, forked, 0);
+    EXPECT_GE(fork.second, static_cast<int>(head.size())) << "the shared half was evaluated again: " << fork.first;
+    EXPECT_EQ(prompt_cache_disk_metrics(model).at("n_loads_total").get<int64_t>(), 1);
+    jllama_model_free(model);
+
+    // more tokens than the shared half would have to be gained
+    model = model_file.load({"--cache-disk-min-tokens", "2000"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    EXPECT_EQ(evaluate_into_slot(model, forked, 0).second, 0);
+    EXPECT_EQ(prompt_cache_disk_metrics(model).at("n_loads_total").get<int64_t>(), 0);
+    jllama_model_free(model);
+
+    const std::vector<std::filesystem::path> of_the_first = prompt_cache_files(model_file.dir);
+    ASSERT_FALSE(of_the_first.empty());
+    disk_cache_fixture other_file("jllama-c-api-cache-disk-other"); // the same shape: its state would fit
+    jllama_model *other = other_file.load_with(model_file.dir, args);
+    ASSERT_NE(other, nullptr) << jllama_last_error();
+    EXPECT_EQ(evaluate_into_slot(other, forked, 0).second, 0) << "another model's state was taken";
+    const json disk = prompt_cache_disk_metrics(other);
+    EXPECT_EQ(disk.at("n_files").get<size_t>(), of_the_first.size()) << disk.dump();
+    EXPECT_EQ(disk.at("n_loads_total").get<int64_t>(), 0) << disk.dump();
+    jllama_model_free(other);
+    for (const std::filesystem::path &file : of_the_first) {
+        EXPECT_TRUE(std::filesystem::exists(file)) << file.filename();
+    }
+
+    for (const std::filesystem::path &file : of_the_first) {
+        std::filesystem::resize_file(file, std::filesystem::file_size(file) / 2);
+    }
+    model = model_file.load(args);
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    EXPECT_EQ(evaluate_into_slot(model, forked, 0).second, 0) << "a cut file was taken";
+    for (const std::filesystem::path &file : of_the_first) {
+        EXPECT_FALSE(std::filesystem::exists(file)) << file.filename();
+    }
+    jllama_model_free(model);
+}
+
 TEST(CApiPromptCache, APromptCacheOnDiskKeepsAPromptForTheNextLoadAndCountsItInTheMetrics) {
     // --cache-disk (llama.cpp b13372, #32303; ModelParameters.setCacheDiskPath): the prompts the
     // host-memory cache drops, and the idle slots when the model is freed, are saved into a directory
@@ -10442,6 +10606,36 @@ TEST(CApiGlmDsa, TheMtpBlockDraftsAndLeavesTheAnswerAsItIs) {
     expect_rejected_mtp_drafts_leave_the_answer(tiny_model_spec::glm_dsa("jllama-c-api-glm-dsa-mtp", 1), {});
 }
 
+TEST(CApiGlmDsa, AnIndexerKeyLengthTheRotationCannotTakeFailsTheLoadByName) {
+    // llama_kv_cache rotates the indexer's keys with a Hadamard matrix of 64 at least, so a file whose
+    // attention.indexer.key_length is no multiple of 64 failed ggml_mul_mat's assertion when the first graph was
+    // built, and the process ended. llama/patches/0118 refuses it at load, 0 as well.
+    for (const int length : {32, 96}) {
+        SCOPED_TRACE(length);
+        for (tiny_model_spec spec : {tiny_model_spec::glm_dsa("jllama-c-api-glm-dsa-key-length"),
+                                     tiny_model_spec::glm_loop(8, "jllama-c-api-glm-loop-key-length")}) {
+            SCOPED_TRACE(spec.arch);
+            spec.indexer_key_length = length;
+            const std::string bad = write_tiny_llama_gguf(spec);
+            ASSERT_FALSE(bad.empty());
+            expect_load_refused(bad, {},
+                                {"hyperparameters", spec.arch + ".attention.indexer.key_length: " +
+                                                        std::to_string(length) + " is not a multiple of 64"},
+                                reason_in::error);
+            std::error_code ignored;
+            std::filesystem::remove(bad, ignored);
+        }
+    }
+    const std::string path = write_tiny_llama_gguf(tiny_model_spec::glm_dsa("jllama-c-api-glm-dsa-key-length-64"));
+    ASSERT_FALSE(path.empty());
+    expect_load_refused(path, {"--override-kv", "glm-dsa.attention.indexer.key_length=int:0"},
+                        {"glm-dsa.attention.indexer.key_length: 0"}, reason_in::error);
+    // the process goes on
+    ASSERT_NO_FATAL_FAILURE(expect_loads_and_answers(path, {}, 4));
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 TEST(CApiGlmLoop, AGlmLoopModelAnswersAndRestoresItsSlotFromACheckpoint) {
     // The second pass's window cannot be rolled back, so the server keeps context checkpoints for the model: the
     // slot file carries them next to the three caches, and the request after the restore continues from one.
@@ -10925,6 +11119,54 @@ TEST(CApiLoadErrors, HyperparametersOutOfRangeFailTheLoadAndTheProcessGoesOn) {
     ASSERT_NO_FATAL_FAILURE(expect_loads_and_answers(path, {}, 0));
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
+}
+
+TEST(CApiLoadErrors, ALoadTheServerRefusesNamesItsReason) {
+    // server_context::load_model() returns false and only logs why (SRV_ERR, a line of common_log): the load said
+    // "could not load model from given file path" alone. The engine keeps the errors its thread logs during the load
+    // (llama/patches/0119): a decision model with a token it cannot use, a projector that is no projector, also
+    // with the log disabled, and a draft that is not there.
+    tiny_model_spec decision = tiny_model_spec::nemotron_decision("jllama-c-api-refused-decision");
+    decision.decision_state_end = "<mask>";
+    const std::string bad_decision = write_tiny_llama_gguf(decision);
+    const std::string path = write_tiny_llama_gguf("jllama-c-api-refused-plain");
+    ASSERT_FALSE(bad_decision.empty());
+    ASSERT_FALSE(path.empty());
+    ASSERT_EQ(load_tiny(bad_decision, {"-c", "1024"}), nullptr);
+    const std::string reason = jllama_last_error();
+    EXPECT_NE(reason.find("could not load model from given file path: failed to init decision model: "),
+              std::string::npos)
+        << reason;
+    EXPECT_NE(reason.find("invalid decision state-end token"), std::string::npos) << reason;
+    EXPECT_EQ(reason.find('\n'), std::string::npos) << "a line of the log, not its line break: " << reason;
+
+    expect_load_refused(path, {"--mmproj", path}, {"failed to load multimodal model, '" + path + "'"},
+                        reason_in::error);
+    expect_load_refused(path, {"--log-disable", "--mmproj", path}, {"failed to load multimodal model, '" + path + "'"},
+                        reason_in::error);
+    const std::string missing = path + ".missing";
+    expect_load_refused(path, {"-md", missing, "--spec-type", "draft-simple"}, {"draft model", missing},
+                        reason_in::error);
+
+    // another thread's errors are not this load's: loads refused for their projector next to loads refused for their
+    // decision token
+    std::atomic<bool> stop{false};
+    std::thread refused([&] {
+        while (!stop.load()) {
+            EXPECT_EQ(load_tiny(bad_decision, {"-c", "1024"}), nullptr);
+        }
+    });
+    for (int i = 0; i < 5; ++i) {
+        EXPECT_EQ(load_tiny(path, {"--mmproj", path}), nullptr);
+        const std::string own = jllama_last_error();
+        EXPECT_EQ(own.find("decision"), std::string::npos) << own;
+        EXPECT_NE(own.find("multimodal"), std::string::npos) << own;
+    }
+    stop.store(true);
+    refused.join();
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(bad_decision, ignored);
 }
 
 TEST(CApiLoadErrors, APoolingTypeSavedAsUnspecifiedLoadsAndOneOutOfRangeIsRefused) {
@@ -12976,12 +13218,7 @@ TEST(CApiSystemOne, ANemotronDecisionReadsTheSpellingOfItsControlTokensInTheRequ
     at_mask.decision_state_end = "<mask>";
     const std::string bad = write_tiny_llama_gguf(at_mask);
     ASSERT_FALSE(bad.empty());
-    LogCapture log;
-    EXPECT_EQ(load_tiny(bad, {"-c", "1024"}), nullptr);
-    log.stop();
-    // the reason is a line of the server's log; the load's error names no reason (TODO.md, "A decision model the
-    // server refuses at load")
-    EXPECT_NE(log.text().find("invalid decision state-end token"), std::string::npos) << log.text();
+    expect_load_refused(bad, {"-c", "1024"}, {"invalid decision state-end token"}, reason_in::error);
     jllama_model *after = load_tiny(path, {"-c", "1024", "-ub", "1024", "-b", "1024"});
     EXPECT_NE(after, nullptr) << jllama_last_error();
     jllama_model_free(after);

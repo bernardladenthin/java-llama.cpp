@@ -18,7 +18,7 @@ upstream-shaped, and dropped here the moment upstream carries the fix (the drop-
 in its `jllama-build.txt` (`patches=`) and a hash over the set (`patches.sha256=`), so a consumer can
 match a binary to this page.
 
-**101 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
+**103 patches.** Ids as `jllama-build.txt` lists them under `patches=`.
 
 | Id | Patch | Title | Files | Hunks |
 |---|---|---|---:|---:|
@@ -123,6 +123,8 @@ match a binary to this page.
 | 0115 | [`0115-common-an-encoder-decoder-contexts-memory-probe-needs-no-encoder-output.patch`](#0115-common-an-encoder-decoder-contexts-memory-probe-needs-no-encoder-outputpatch) | common: an encoder-decoder context's memory probe needs no encoder output | 1 | 1 |
 | 0116 | [`0116-common-a-parse-moves-none-of-the-users-config-files.patch`](#0116-common-a-parse-moves-none-of-the-users-config-filespatch) | common: a parse moves none of the user's config files | 1 | 2 |
 | 0117 | [`0117-llama-plamo2-keeps-the-sequences-of-a-batch-apart.patch`](#0117-llama-plamo2-keeps-the-sequences-of-a-batch-apartpatch) | llama: PLaMo 2 keeps the sequences of a batch apart | 1 | 2 |
+| 0118 | [`0118-llama-an-indexer-key-length-that-is-no-multiple-of-64-fails-the-load.patch`](#0118-llama-an-indexer-key-length-that-is-no-multiple-of-64-fails-the-loadpatch) | llama: an indexer key length that is no multiple of 64 fails the load | 1 | 1 |
+| 0119 | [`0119-common-a-host-can-observe-the-errors-its-thread-logs.patch`](#0119-common-a-host-can-observe-the-errors-its-thread-logspatch) | common: a host can observe the errors its thread logs | 2 | 4 |
 
 ## 0002-server-preserve-caller-load-progress-callback.patch
 
@@ -4141,4 +4143,57 @@ logits, an abort of the test process) and CApiPlamo2.TwoSlotsAtOnceAnswerAsEachA
 
 Drop-check on every bump: read build_plamo2_mamba_layer in src/models/plamo2.cpp -- drop the patch once zx keeps the
 sequences one after the other and the offset of ssm_states_all is kv_head without n_seqs.
+```
+
+## 0118-llama-an-indexer-key-length-that-is-no-multiple-of-64-fails-the-load.patch
+
+**Files (1):** `src/llama-model.cpp`
+
+The patch's own header, verbatim:
+
+```text
+llama: an indexer key length that is no multiple of 64 fails the load
+
+DeepSeek's sparse attention keeps the keys of its lightning indexer rotated by a Hadamard matrix (llama_kv_cache,
+model.lid_k_hdmd(): DeepSeek-V3.2 and V4, GLM-5.2 and 5.4, dots3note, Mistral Large 4), whose size is a power of two
+of 64 at least that divides the key length. <arch>.attention.indexer.key_length is read unchecked: a value that is no
+multiple of 64 failed ggml_mul_mat's assertion when the first graph was built, and 0 (0 % n == 0 for every n) doubled
+the matrix until its size overflowed, so a damaged GGUF ended the process -- the JVM, for LlamaModel -- at its load.
+load_hparams() (src/llama-model.cpp) throws after the architecture's hyperparameters are read, naming the key, which
+the load reports as "error loading model hyperparameters: ...". The real models have 128.
+
+Guard in java-llama.cpp's src/test/cpp/: CApiGlmDsa.AnIndexerKeyLengthTheRotationCannotTakeFailsTheLoadByName
+(test_c_api.cpp: generated GLM-5.2 and GLM-5.4 files whose indexer is 32 and 96 wide, an abort of the test process
+without the patch; and the 64 wide GLM-5.2 with its key length overridden to 0). A 64 wide file overridden to 32 is no
+guard: without the patch its tensors' shapes refuse it.
+
+Drop-check on every bump: read n_rot_k in llama_kv_cache's constructor (src/llama-kv-cache.cpp) and the indexer keys
+of the architectures whose lid_k_hdmd() is true -- once such a length is refused at load, drop the patch.
+```
+
+## 0119-common-a-host-can-observe-the-errors-its-thread-logs.patch
+
+**Files (2):** `common/log.cpp`, `common/log.h`
+
+The patch's own header, verbatim:
+
+```text
+common: a host can observe the errors its thread logs
+
+server_context::load_model() returns false and only logs why: a decision model whose tokens do not fit ("failed to
+init decision model: ..."), an encoder-decoder model with two slots, a chat template that does not parse, a projector
+that does not load. Those lines are common_log entries (SRV_ERR), which reach a sink on the log's worker thread, so a
+host cannot tell whose they are, and LlamaModel said "could not load model from given file path" alone.
+common_log_set_error_observer(fn) (common/log.{h,cpp}) names a function common_log_add() calls with the text of every
+ERROR line on the thread that logs it, before the line is queued and also while the log is paused (--log-disable).
+java-llama.cpp's engine sets it at every load and keeps the lines of that load in a thread-local scope (jllama_engine.cpp,
+server_error_scope), which it appends to its own error. A line the verbosity threshold drops (-lv 0) is not seen.
+
+Applies after 0014, 0027, 0040, 0081, 0100 and 0107 (same files).
+
+Guard: CommonLogErrorObserver.SeesTheErrorsOfTheThreadThatLogsThem (test_common_log_callback.cpp; does not compile
+without the patch) and CApiLoadErrors.ALoadTheServerRefusesNamesItsReason (test_c_api.cpp).
+
+Drop-check on every bump: read server_context::load_model() -- once it hands its caller the reason (an exception, an
+error string), drop the patch and read that in jllama_engine.cpp.
 ```
