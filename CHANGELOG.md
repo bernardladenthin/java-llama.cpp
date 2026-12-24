@@ -2228,7 +2228,7 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   of the directory loads libdl, and `jllama` links libdl itself now.
 - **CodeQL reads the Kotlin module again**: Kotlin is back at 2.4.21, since CodeQL refuses 2.5.0.
 - **An encoder-decoder model loads without the warmup** (`patches/0115`): with `--no-warmup`
-  (`ModelParameters.disableWarmup`) a Cohere Transcribe or T5 model ended the process at its load, since the
+  (`ModelParameters.skipWarmup`) a Cohere Transcribe or T5 model ended the process at its load, since the
   server's memory probe decoded before the model was encoded.
 - **Two ends of the JVM through llama.cpp's server and speculative decoding.** A DFlash draft with
   `dflash.hyper_connection.count` and a full-attention layer ended the process at the server's speculative set-up
