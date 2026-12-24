@@ -573,8 +573,10 @@ final class OpenAiRequestMapper {
     /**
      * Forward the reasoning controls that upstream's chat parser ({@code oaicompat_chat_params_parse})
      * reads from a chat request: the request's {@code chat_template_kwargs}, {@code reasoning_effort} and
-     * the reasoning budget ({@code reasoning_budget_tokens}, else {@code thinking_budget_tokens}). The
-     * Anthropic, Responses and Ollama translations produce the latter two. {@code reasoning_effort}
+     * the reasoning budget ({@code reasoning_budget_tokens}, else {@code thinking_budget_tokens}) with the
+     * text forced before the thought is closed ({@code reasoning_budget_message}; without it the model's
+     * {@code --reasoning-budget-message} applies, while an empty one overrides that). The
+     * Anthropic, Responses and Ollama translations produce the effort and the budget. {@code reasoning_effort}
      * travels as the field itself, so the parser applies its own rules to it: {@code "none"} turns
      * thinking off and reaches a template that renders it (b12624), a level the template raises on is
      * refused (b12431). Until 2026-11-22 this method translated it into {@code chat_template_kwargs}
@@ -607,6 +609,10 @@ final class OpenAiRequestMapper {
         }
         if (budget != null) {
             params = params.withReasoningBudgetTokens(budget.asInt());
+        }
+        JsonNode budgetMessage = request.path("reasoning_budget_message");
+        if (budgetMessage.isTextual()) {
+            params = params.withReasoningBudgetMessage(budgetMessage.asText());
         }
         return params;
     }

@@ -12,7 +12,7 @@
 **Build:**  
 ![Java 8+](https://img.shields.io/badge/Java-8%2B-informational)  
 ![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Android-lightgrey)  
-[![llama.cpp b13673](https://img.shields.io/badge/llama.cpp-%23b13673-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b13673)  
+[![llama.cpp b13683](https://img.shields.io/badge/llama.cpp-%23b13683-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b13683)  
 [![JPMS](https://img.shields.io/badge/JPMS-modular%20JAR-25A162)](https://openjdk.org/projects/jigsaw/)  
 ![JUnit](https://img.shields.io/badge/tested%20with-JUnit6-25A162)  
 [![JSpecify](https://img.shields.io/badge/JSpecify-1.0.1%20%40NullMarked-25A162)](https://jspecify.dev)  
@@ -277,14 +277,14 @@ iGPU, the example being a Core Ultra 7 165U).
 | `vulkan-windows-x86-64` | Vulkan | Windows x86-64 with a Vulkan 1.2+ GPU | A Vulkan runtime (`vulkan-1.dll`), which current GPU drivers install. The most portable Windows GPU option. |
 | `vulkan-windows-aarch64` | Vulkan | Windows on ARM (Snapdragon X) with a Vulkan 1.2+ GPU | A Vulkan runtime (`vulkan-1.dll`), which current GPU drivers install. Built natively on `windows-11-arm` with `clang-cl`, like upstream's Windows arm64 Vulkan release. |
 | `opencl-windows-x86-64` | OpenCL | Windows x86-64 with an OpenCL 2.0+ GPU | A vendor OpenCL ICD (`OpenCL.dll`). The GGML OpenCL backend is Adreno-tuned; on desktop GPUs CUDA or Vulkan are better supported. |
-| `opencl-windows-aarch64` | OpenCL (Adreno) | Windows on ARM (Snapdragon X) | The Adreno driver's OpenCL ICD (`OpenCL.dll`). Optional: Qualcomm's Adreno binary kernel library (`adreno-opencl-kernels.dll`, faster MoE kernels on X2 GPUs, from the Qualcomm Software Center under Qualcomm's license) on `PATH`; it is not shipped, and without it the module runs its builtin kernels. |
-| `opencl-android-aarch64` | OpenCL (Adreno) | Android aarch64 with Adreno GPU | A device OpenCL ICD (`libOpenCL.so`); see also the `llama-android-opencl` AAR. |
+| `opencl-windows-aarch64` | OpenCL (Adreno) | Windows on ARM (Snapdragon X) | The Adreno driver's OpenCL ICD (`OpenCL.dll`). Optional: Qualcomm's Adreno binary kernel library (`adreno-opencl-kernels.dll`, faster MoE kernels on X2 GPUs, from the Qualcomm Software Center under Qualcomm's license) on `PATH`, or next to `ggml-opencl.dll` when the natives come from a directory (`net.ladenthin.llama.lib.path`); it is not shipped, and without it the module runs its builtin kernels. |
+| `opencl-android-aarch64` | OpenCL (Adreno) | Android aarch64 with Adreno GPU | A device OpenCL ICD (`libOpenCL.so`), OpenCL 2.0 or newer; see also the `llama-android-opencl` AAR. Optional: an app may package Qualcomm's `libadreno-opencl-kernels.so` in its own `jniLibs/arm64-v8a`; it is not shipped, and without it the module runs its builtin kernels. |
 | `rocm-linux-x86-64` | ROCm / HIP | Linux x86-64 with AMD GPU | An AMD ROCm **10** runtime (`libamdhip64.so`, `librocblas.so`, `libhipblas.so`) — built against ROCm 10.0 (TheRock), like upstream llama.cpp; every GPU TheRock builds for Linux, Instinct included (gfx900/gfx906/gfx90c/gfx1153 best effort — built, but not release-ready in ROCm 10). |
-| `rocm-windows-x86-64` | ROCm / HIP | Windows x86-64 with AMD GPU | The AMD ROCm **10** runtime DLLs (`amdhip64.dll`, `rocblas.dll`, `hipblas.dll`) on `PATH`; every Radeon target TheRock builds for Windows, gfx900 through RDNA4 (gfx900/gfx906/gfx90c/gfx1153 best effort). |
+| `rocm-windows-x86-64` | ROCm / HIP | Windows x86-64 with AMD GPU | The AMD ROCm **10** runtime DLLs (`amdhip64_7.dll`, `hipblas.dll` and what they load, `rocblas.dll` among them) on `PATH`. **An installed Adrenalin driver has an `amdhip64_7.dll` of its own in `System32`, which Windows searches before `PATH`**; upstream therefore puts `amdhip64_7.dll`, `rocm_kpack.dll` and `amd_comgr.dll` of ROCm 10 next to its executables, which here is the directory of `java.exe` (llama.cpp issue 26929, not measured with this library); every Radeon target TheRock builds for Windows, gfx900 through RDNA4 (gfx900/gfx906/gfx90c/gfx1153 best effort). |
 | `sycl-linux-x86-64` | SYCL (Intel oneAPI, fp16) | Linux x86-64 with Intel GPU (Arc / iGPU) | The Intel oneAPI 2026 runtime (`setvars.sh`: SYCL, MKL, oneDNN, TBB) and the Level Zero loader (`libze_loader.so.1`, part of Intel's GPU driver stack). fp16 accumulation, as upstream's SYCL release builds. |
 | `sycl-windows-x86-64` | SYCL (Intel oneAPI, fp16) | Windows x86-64 with Intel GPU (Arc / iGPU) | The Intel oneAPI 2026 runtime DLLs on `PATH` (`sycl9.dll`, `mkl_sycl_blas.6.dll`, `dnnl.dll`, `tbb12.dll`) and `ze_loader.dll` from Intel's graphics driver. A 2025.x runtime (`sycl8.dll`) no longer loads the module. |
-| `openvino-linux-x86-64` | OpenVINO | Linux x86-64 with an Intel GPU or NPU | **Opt-in** (see the note below): the jar does nothing until `-Dnet.ladenthin.llama.backend=openvino` names it. An Intel OpenVINO runtime **and an OpenCL ICD loader** (`libOpenCL.so.1`, package `ocl-icd-libopencl1` -- the OpenVINO archive does not ship it; without it the module silently does not open). |
-| `openvino-windows-x86-64` | OpenVINO | Windows x86-64 with an Intel GPU or NPU | **Opt-in** (see the note below): the jar does nothing until `-Dnet.ladenthin.llama.backend=openvino` names it. The Intel OpenVINO runtime DLLs on `PATH` (the OS supplies `OpenCL.dll`). |
+| `openvino-linux-x86-64` | OpenVINO | Linux x86-64 with an Intel GPU or NPU | **Opt-in** (see the note below): the jar does nothing until `-Dnet.ladenthin.llama.backend=openvino` names it. The Intel OpenVINO **2026.5.1** runtime (`setupvars.sh`; the module asks for that release's `libopenvino.so.2651`, so another OpenVINO version does not open it; `toolkit=` in the jar's `jllama-build.txt` names the version a module was built with) **and an OpenCL ICD loader** (`libOpenCL.so.1`, package `ocl-icd-libopencl1` -- the OpenVINO archive does not ship it; without it the module silently does not open). |
+| `openvino-windows-x86-64` | OpenVINO | Windows x86-64 with an Intel GPU or NPU | **Opt-in** (see the note below): the jar does nothing until `-Dnet.ladenthin.llama.backend=openvino` names it. The Intel OpenVINO **2026.5.1** or later runtime DLLs on `PATH` (the OS supplies `OpenCL.dll`). |
 
 > [!NOTE]
 > No vendor runtime is bundled; it comes from the GPU driver or toolkit on the host. The GPU
@@ -344,7 +344,9 @@ iGPU, the example being a Core Ultra 7 165U).
 > skips the driver's compile: under `%LOCALAPPDATA%\llama.cpp\cl-cache` on Windows (else `%APPDATA%`,
 > then `%TEMP%`), and below the temporary directory on Android (`<tmp>/llama.cpp/cl-cache`, no cache
 > when there is none). `GGML_OPENCL_KERNEL_CACHE_DIR` names another directory, and `0`, `off`, `none`,
-> `disable` or `disabled` turn the cache off. It concerns `opencl-windows-x86-64`,
+> `disable` or `disabled` turn the cache off. Since b13683 (upstream #35699) a flash-attention program the
+> driver could not build is remembered there too and not tried again until the driver changes; delete the
+> directory to retry it. It concerns `opencl-windows-x86-64`,
 > `opencl-windows-aarch64`, `opencl-android-aarch64` and the `llama-android-opencl` AAR.
 >
 > **Vulkan is the one that behaves exactly as designed** and is the recommended portable choice:
@@ -904,6 +906,12 @@ rounds after it run with `auto`, so that the model can answer the tool results. 
 `parallel_tool_calls` to `false` when handlers should be issued one at a time. Handler failures and
 unknown tool names are returned to the model as valid `{"error":"..."}` tool-result JSON.
 
+With `none`, a named function or `allowed_tools`, llama.cpp also **tells the model** so: a sentence is appended to
+the last user message (b13625; plain `auto` and `required` leave the prompt as it was). It is not part of the
+conversation you send back, so the next turn evaluates the prompt again from that message on.
+`ModelParameters.setPromptHints(false)` turns it off for the model, `InferenceParameters.withPromptHints(false)` or
+the request field `prompt_hints` for one request.
+
 **Deferred tools** (llama.cpp b11940): `new ToolDefinition(name, description, schema, true)` withholds
 a tool from the system prompt (`"defer_loading": true`) until a message names it with
 `ContentPart.toolReference(name)`, typically the result of a tool-search tool,
@@ -1357,11 +1365,12 @@ where it does; where llama-server would drop part of a request without a word, t
   `required`, so the model can call no other, and OpenAI's `allowed_tools` (chat and Responses shapes)
   forwards the tools it names with its mode (`auto` or `required`; an empty `auto` set is `none`); a name
   that no tool or more than one carries is refused, also when the request carries no tools. llama-server
-  reads both chat objects itself since b12731; this project's `patches/0048` makes it offer the named tools
-  alone for every chat format (its Qwen3-Coder, Inkling and Harmony parsers offered every tool) and read
-  the Responses and Anthropic shapes on `/v1/responses` and `/v1/messages` (the first was a 400, the
-  second `required` over every tool), so `NativeServer`, the C API, JNI and FFM honour a named tool as this
-  server does. A
+  reads both chat objects itself since b12731; this project's `patches/0048` makes it hold the call to the
+  named tools for every chat format (several of its parsers allowed a call to any tool) and read
+  the Responses shape on `/v1/responses` (a 400 before), so `NativeServer`, the C API, JNI and FFM honour a
+  named tool too. Their prompt differs from this server's: it lists every tool, so that the tool list stays in
+  the cached prefix whichever tool a turn names, and carries llama.cpp's sentence about the choice (see
+  `setPromptHints` above), which a request to this server gets with `none` only. A
   `tool_choice` object of any other type (`custom`, `mcp`, a hosted tool) is refused, as llama-server
   refuses it; so is a value that is neither a string nor an object (on Anthropic, one that is no object,
   and `allowed_tools`, which the Messages API does not have).
@@ -1497,6 +1506,13 @@ try (NativeServer server = new NativeServer(
     Thread.currentThread().join();
 }
 ```
+
+**The WebUI can keep its settings in a file of the user.** A server that is not open to every origin
+(`--cors-origins` with anything but `*`, which `--tools`, MCP servers and `--ui-mcp-proxy` set by themselves) and
+that listens on loopback or has an API key answers `GET` / `POST /storage/settings`, through which the WebUI reads
+and saves its settings in `ui.json` of llama's config directory (b13630): `$XDG_CONFIG_HOME/llama`, else
+`~/.config/llama`, on Windows `%APPDATA%\llama`. Every llama-server of that user shares the file; it is written only
+when the WebUI saves a setting. A server with the default origins, and one attached to a `LlamaModel`, keeps none.
 
 Differences from `OpenAiCompatServer`: with the classic constructor it **loads its own model** from
 the arguments (an independent lifecycle, like `llama-server.exe`), it is **single-instance per

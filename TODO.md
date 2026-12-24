@@ -245,7 +245,7 @@ point at the first ID.
 
 #### AB -- After the b12844 bump: surface parity, guards, routes (agent "absolute state")
 
-- [ ] **AB5** not-exposed (decide + record): server options without a ModelOption/ModelFlag. Done 2026-12-07: `--override-tensor` (+draft), `--cpu-moe` (+draft, draft layers), `--fit-target`, `--fit-ctx`, `--no-host`, `--(no-)repack`, `--(no-)op-offload`, `--backend-sampling`, `--spec-draft-type-k/-v`, `--spec-draft-threads[-batch]`, `--spec-draft-n-ubatch`, `-r`, `-lcs/-lcd` (`CApiDraft.TheModelOptionsOfTheJavaApiLoadTheModelAndItAnswers`). Not exposed on purpose: `--spec-draft-p-split`, which the server parser takes and nothing of the server reads (`common_params_speculative::draft.p_split` is read by `examples/speculative` only, checked at b13019; a setter was added and removed again the same day, rule 2 of the wire registries). Left to decide: `--spec-draft-hf` (a second download path next to `--spec-draft-model`), the 12 `--spec-ngram-*` knobs (benchmark-oriented upstream), and the rest of the 271 options, most of them `llama-cli`-only or covered by an argv string.
+- [ ] **AB5** not-exposed (decide + record): server options without a ModelOption/ModelFlag. Done 2026-12-07: `--override-tensor` (+draft), `--cpu-moe` (+draft, draft layers), `--fit-target`, `--fit-ctx`, `--no-host`, `--(no-)repack`, `--(no-)op-offload`, `--backend-sampling`, `--spec-draft-type-k/-v`, `--spec-draft-threads[-batch]`, `--spec-draft-n-ubatch`, `-r`, `-lcs/-lcd` (`CApiDraft.TheModelOptionsOfTheJavaApiLoadTheModelAndItAnswers`). Not exposed on purpose: `--spec-draft-p-split`, which the server parser takes and nothing of the server reads (`common_params_speculative::draft.p_split` is read by `examples/speculative` only, checked at b13019; a setter was added and removed again the same day, rule 2 of the wire registries). Left to decide: `--spec-draft-hf` (a second download path next to `--spec-draft-model`), the 12 `--spec-ngram-*` knobs (benchmark-oriented upstream), and the rest of the 278 options, most of them `llama-cli`-only or covered by an argv string. Reviewed at b13673 and left out at load level because each has another form -- add one when somebody asks: `--reasoning-effort` (`setChatTemplateKwargs`), `--reasoning-budget-message`, `--top-nsigma`, `--adaptive-target`, `--adaptive-decay` and `--sse-ping-interval` (per request, `InferenceParameters`).
 
 #### LF -- Log-file holders, takeovers and log parts (review rounds of 2026-12-08 to 2026-12-15)
 
@@ -351,6 +351,14 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13673-b13683 bump (2026-12-24)**: not measured on a GPU -- the Android OpenCL module on a driver without
+  the OpenCL 2.1/3.0 entry points (#35515), OpenCL's PAD_REFLECT_1D (#35692), the Q6_K matmul on an Adreno 830 (#31485)
+  and its memory of failed builds (#35699), Vulkan's coopmat1 flash attention (#35717), CUDA's trimmed flash-attention
+  instances for head sizes 40, 72, 80, 96 and 112 (#35697), and what a draft on the CPU or a second GPU gains from
+  gathering the target's features on its GPU (#35642; the path is held over a loopback RPC server). And llama.cpp's
+  `replace` still differs from jinja2: a count given as a keyword (`count=2`) or as `none` is refused, and an empty
+  string over text outside ASCII is found between the bytes of a character. Worth an upstream patch only when a
+  template that does it turns up.
 - **From the b13666-b13673 bump (2026-12-23)**: not measured on a GPU -- the rows of an image that stay on the
   projector's device until the decode (#35273: on the CPU the tests hold the rows a draft model and an MTP head get;
   on a GPU `mtmd_batch_transfer_output` copies a tensor of another backend), CUDA's overlap of the shared expert with
@@ -394,12 +402,14 @@ Two checks outside the pipeline were red on this branch, none of them a required
     GPUs every graph allocation leaked compute views of the weights until ggml ran out of object space. No runner has
     two GPUs, and the meta backend is not reached on the CPU; not measured.
   - **The SVE i8mm Q8_0 dot product for two rows** (b13606, #33545) runs in the Linux aarch64 jar's SVE modules
-    (Graviton 3/4, Neoverse V1/V2/N2) and in no CI job: `test-cpp-linux-aarch64` builds `armv8.2-a+dotprod+fp16`, and
-    nothing model-backed runs on an aarch64 runner. Checked on 2026-12-22 with upstream's own `test-quantize-fns`,
+    (Graviton 3/4, Neoverse V1/V2/N2). At vector length 128 the `c_abi` matrix check of `crosscompile-linux-aarch64`
+    runs it whenever the arm64 runner has SVE and i8mm (Neoverse N2 and V3 seen: `MATMUL_INT8 = 1 | SVE_CNT = 16`, plain
+    Q8_0 over six rows and 2 and 8 columns), and the `linux-aarch64` row of `smoke-natives` answers a request there; at
+    256 (Graviton 3) no CI job does. Checked on 2026-12-22 with upstream's own `test-quantize-fns`,
     cross-built at b13609 for `armv8.6-a+sve+i8mm` and run under qemu-aarch64 (`-cpu max,sve-default-vector-length=16`
     and `32`, the kernel's two lengths): passed at both; with the scale indices of the new kernel swapped, both fail
     (`q8_0 dot product error (nrc=2): FAILED` and four cancellation cases), so the test reaches the path. Not measured
-    on hardware.
+    on hardware at 256.
   - **An accelerator device in a shipped jar**: none registers one (ggml-blas, ggml-zdnn and ggml-zendnn are not
     built), so b13602's fused-op probe (#35519) is held only by `CApiAccelDevice`'s device of its own.
 - **From the b13584-b13598 bump (2026-12-22)** -- what the bump's tests could not reach or leave open:
@@ -571,8 +581,7 @@ Two checks outside the pipeline were red on this branch, none of them a required
   - **lfm3-d1's typed answers** (b13376, #33987): number, box, boxes and multiple-choice questions, the calibration
     tables and `score_readout` / `abstain_below` beyond their refusal are reached by no test; a box needs the
     LFM3-Omni vision encoder next to the d1 template, and a spoken lfm3-d1-omni question in a packed set
-    (`fill_task_set`, which calls `process_mtmd_prompt` without `patches/0054`'s `media_may_end`) an lfm3-d1-omni
-    generator.
+    (`fill_task_set`) an lfm3-d1-omni generator.
   - **The quantizer's measured dKL scoring** (b13415, #33794): upstream's `llama-quantize` scores the search of a
     target size by the degrade-one dKL probe rows an importance matrix can carry (`llama-imatrix --dkl-probe`,
     `llama_model_quantize_params::dkl_probes`); `jllama_quantize_target` passes no probes, so one matrix gives
@@ -611,9 +620,11 @@ Two checks outside the pipeline were red on this branch, none of them a required
     picture, which a swap of the two rules would leave green -- a reference would need a position table with a known
     orientation and a picture whose patches differ.
   - **`patches/0111` has no Windows guard** (b13517, #35218): the router's spawn route and the service socket are
-    reached by `CApiServer.AnEmbeddedRouterServesItsServiceSocketAndStopsThroughIt` only, which runs on POSIX; a
-    Windows port of that test, with a model under a non-ASCII name spawned through `/service/spawn`, would turn
-    the patch red there.
+    reached by `CApiServer.AnEmbeddedRouterServesItsServiceSocketAndStopsThroughIt` only, which runs on POSIX. That is
+    how the patch could read three paths back with `string()` until 2026-12-24 (code-page bytes, or an exception)
+    unnoticed. A Windows port, with a worker that records its argv, would hold it: `/service/spawn` with a `cwd`
+    `d-ä-日` and `-m modell-日.gguf` answers the model `modell-日`, and the worker gets the UTF-8 path. It needs
+    AF_UNIX on the runner, which is not checked.
   - **NemoChonk, what `CApiNemoChonk` (2026-12-20) does not reach:** llama.cpp cannot save the architecture
     (`llama_arch_supports_save` false, and `llama_model_save_to_file` asserts on it); the trainer refuses NemoChonk
     today before its first step (`GATED_DELTA_NET` has no backward pass), but once ggml differentiates every op of its
@@ -754,7 +765,7 @@ Two checks outside the pipeline were red on this branch, none of them a required
     nothing filed.
   - **Jinja iterates a string by bytes** (b12907, #33433, upstream's FIXME): `{% for c in 'é' %}` gives two
     pieces of one character, where Python gives one. No CI template iterates over non-ASCII text.
-  - **RPC protocol 11** (b12931): an `RpcServer` of this release and a `--rpc` client of an older one (or
+  - **RPC protocol 12** (b13331; 11 since b12931): an `RpcServer` of this release and a `--rpc` client of an older one (or
     the reverse) refuse each other at HELLO, as at every major protocol bump; both ends need this llama.cpp.
     The per-op `SUPPORTS_OP` round trips during the first graph reserve are not measured over a real network.
   - **LFM3 `prism.hadamard` folded weights** (b12884, #33387) and qwen4exp's PLE convolution (b12892, #33380) change
@@ -1142,10 +1153,10 @@ the SYCL XMX (DPAS) code paths (b11980, #31125); the CUDA and HIP MMQ path re-qu
 Q8_0 on load (b13548, #35243; IQ2_S since b13551, #35307), the simplified MMVQ launches (b13550, #35142), the OpenCL
 Adreno kernels of b13554-b13556 (a residual add fused into the following RMS norm, #30184; Adreno 850 with an
 unparsed compiler version, #30555; the 32-bit transpose when restoring Q4_0 weights, #35298) and the launch bounds of CUDA's RMS norm (b13547, #34667); the OpenCL kernels of b13557-b13562 (the gated delta net's chunked prefill and recurrent-cache fusions and Mamba2's `ssm_scan` row fold, #30183; int8 attention scores for 512-wide heads on an Adreno 850, #35324; the Q5 noshuffle GEMM's output offset, #35278; `MUL_MAT_ID` for the IQ expert types, #34622; the decode GEMV over the resident slots, #35326), the CUDA `mul_mat` path for K <= 8 (b13565, #35314), the CUDA module's internal host call on a driver below 13.1 (b13566, #35378: the MoE cache's host call took `cudaLaunchHostFunc_v2`, which needs a 13.1 driver, and aborted with a 13.0 driver next to the 13.5 runtime; it falls back to `cudaLaunchHostFunc` now), the Vulkan BF16 and misaligned-batch-stride matmul fixes (b13579, #35244) and `--split-mode tensor` across two GPUs with a zero-sized slice (b13568, #35367: the meta backend's `graph_optimize` forwarding and its delayed AllReduce; one device is reached by the Metal jobs' `CApiEnumSweep` row). The cache size `--moe-cache-fit` picks with a projector and `--fit off` (b13564, #35356: the projector's measured memory is its margin per device; on the CPU only the measure is checked, `CApiMoe.MoeCacheFitWithFitOffKeepsTheProjectorsMemoryAsItsMargin`), and the split host copies of a partly offloaded `jllama_imatrix` run named as b13584 names them (#34482). Not benchmarked: the NEON 4x4 `sgemm` tile on
-aarch64 (CI builds and runs it); the OpenCL changes of b13590-b13596 (contiguous f32 LEAKY_RELU, #34465; the flash-attention programs in the on-disk program cache, #31484; the Q4_K scales' address space, #35252; the MoE dp4a kernels' host side for Q4_1, Q5_0, Q5_1 and Q5_K, #33640, effective only with Qualcomm's kernel library; Q4_0 and Q8_0 views through get_tensor and MUL_MAT, #35439 and #35441; the argsort pointer casts, #35477), the CUDA ssm_conv_state fusion along the tokens of a prompt batch (b13597, #34386), the Xe flash-attention prefill path of Vulkan on Intel Alchemist dGPUs (b13599, #34423), a fused op kept on a real accelerator device (b13602, #35519; held with an accelerator of the test's own, `CApiAccelDevice`), the CUDA dp4a MMQ path in the mma data layout (b13605, #35431) and the BF16 gated-delta-net decode fusions (b13607, #34787), Vulkan's multi_add fusion without RTE fp16 (b13604, #34494), and `--fit` / `--moe-cache-fit` measuring a DFlash, EAGLE-3 or Gemma 4 assistant draft with its target context and keeping the draft's ubatch (b13608, #35189; on a host without a GPU the fit changes nothing), and that the macOS dylib no longer links MetalKit (b13598, #34287), which only `verify-native-deps.py` over the real artifact in the `package` job proves.
+aarch64 (CI builds and runs it); the OpenCL changes of b13590-b13596 (contiguous f32 LEAKY_RELU, #34465; the flash-attention programs in the on-disk program cache, #31484; the Q4_K scales' address space, #35252; the MoE dp4a kernels' host side for Q4_1, Q5_0, Q5_1 and Q5_K, #33640, effective only with Qualcomm's kernel library; Q4_0 and Q8_0 views through get_tensor and MUL_MAT, #35439 and #35441; the argsort pointer casts, #35477), the CUDA ssm_conv_state fusion along the tokens of a prompt batch (b13597, #34386), the Xe flash-attention prefill path of Vulkan on Intel Alchemist dGPUs (b13599, #34423), a fused op kept on a real accelerator device (b13602, #35519; held with an accelerator of the test's own, `CApiAccelDevice`), the CUDA dp4a MMQ path in the mma data layout (b13605, #35431) and the BF16 gated-delta-net decode fusions (b13607, #34787), Vulkan's multi_add fusion without RTE fp16 (b13604, #34494), and `--fit` / `--moe-cache-fit` measuring a DFlash, EAGLE-3 or Gemma 4 assistant draft with its target context and keeping the draft's ubatch (b13608, #35189; `--fit`'s measurement is held on a CPU host, what it places on a GPU is not measured), and that the macOS dylib no longer links MetalKit (b13598, #34287), which only `verify-native-deps.py` over the real artifact in the `package` job proves.
 
 **Compatibility notes to carry into the release notes**
-- **RPC protocol 11** (b12931, `RPC_CMD_SUPPORTS_OP`; 10 since b12387, 9 since b12217): `RpcServer` and
+- **RPC protocol 12** (b13331, a `SUPPORTS_OP` of one op; 11 since b12931, 10 since b12387, 9 since b12217): `RpcServer` and
   a `--rpc` client must run the same version of this library.
 - **`TextToSpeech` voice handling** changed for models with predefined voices (first voice by
   default, voice + speaker reference refused).
@@ -1481,6 +1492,12 @@ plan), because the only AMD-GPU instance class has been withdrawn and never offi
 ROCm anyway. So this needs a real Radeon machine, or a deliberate decision to ship it on the strength
 of a green link plus `verify-native-deps.py`'s dependency allowlist. Do not quietly treat "the job is
 green" as the measurement.
+
+And the DLL the module gets: `ggml-hip.dll` imports `amdhip64_7.dll`, and an Adrenalin driver has one of its own in
+`System32`, which Windows searches before `PATH` (upstream issue 26929; its release puts `amdhip64_7.dll`,
+`rocm_kpack.dll` and `amd_comgr.dll` of ROCm 10 next to its executables). The README says to put them next to
+`java.exe`. On a Radeon machine, measure that, and whether `LlamaLoader` should load the three by full path from
+`HIP_PATH\bin` before the module, as it does with the files of `jllama-extras.txt`.
 
 ### Linux s390x -- open
 

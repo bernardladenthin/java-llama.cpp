@@ -41,6 +41,10 @@ struct jllama_context {
     std::unique_ptr<server_routes> routes;
     std::thread worker;
     bool vocab_only = false;
+    // Whether the server evaluates an embedding input whole in one batch, its media next to its text
+    // (use_mixed_batch() and !can_split() of server-context.cpp: no memory, or no causal attention and no
+    // last-token pooling): such an input may end with its media, any other may not (patches/0054).
+    bool embeds_media_in_one_batch = false;
     std::atomic<bool> worker_ready{false};
     // set by the worker once start_loop() has returned: free() terminates the loop until then (until
     // b13090 a terminate() before start_loop() set its running flag was lost; #33901 keeps it since b13091)

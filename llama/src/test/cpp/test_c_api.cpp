@@ -2355,11 +2355,26 @@ TEST(CApiTemplate, AReplaceWithACountOfZeroReplacesNothingAndANegativeIndexCount
     // Jinja of b12862 (#33319) and b12867 (#33370), as Python has it: str.replace with a count of 0
     // replaces nothing (it replaced every occurrence, as a negative count does), and a negative index into
     // a string counts from its end (it was refused, which failed the load of every template using one).
-    // A positive count stays unimplemented upstream: a template with one is refused.
     const std::string tmpl = "{%- for message in messages -%}{{ message.content }}{%- endfor -%}"
                              "|{{ 'aaa'.replace('a', 'b', 0) }},{{ 'aaa'.replace('a', 'b', -1) }}"
                              "|{{ 'abc'[-1] }}{{ 'abc'[-3] }}";
     EXPECT_EQ(rendered_by_template("jllama-c-api-jinja-b12867", tmpl), "x|aaa,bbb|ca");
+}
+
+TEST(CApiTemplate, AReplaceWithACountReplacesThatManyFromTheLeft) {
+    // Jinja of b13675 (#35652): str.replace and the filter take a positive count, which was "not implemented" and
+    // failed the load of a model whose template has one. The expectation is what jinja2 3.1.6 renders: from the
+    // left, the replacement is not searched again, a count above the matches replaces them all, and an empty
+    // string is found before every character and at the end. (Left out because llama.cpp still differs, TODO.md:
+    // the count as a keyword or none, and an empty string over text outside ASCII.)
+    const std::string tmpl =
+        "{%- for m in messages -%}{{ m.content }}{%- endfor -%}"
+        "|{{ 'banana'.replace('a', 'X', 2) }},{{ 'banana'|replace('a', 'X', 10) }},{{ 'banana'|replace('n', '', 1) }}"
+        "|{{ 'aaa'|replace('a', 'aa', 2) }},{{ 'aaaa'|replace('aa', 'b', 1) }}"
+        "|{{ 'abc'|replace('', '-', 2) }},{{ 'abc'|replace('', '-', 4) }},{{ 'abc'|replace('', '-', 10) }}"
+        ",{{ ''.replace('', '-', 1) }}";
+    EXPECT_EQ(rendered_by_template("jllama-c-api-jinja-replace-count", tmpl),
+              "x|bXnXna,bXnXnX,baana|aaaaa,baa|-a-bc,-a-b-c-,-a-b-c-,-");
 }
 
 TEST(CApiTemplate, ModuloLoopsTruthinessAndStripFollowPython) {
@@ -6435,6 +6450,14 @@ struct draft_run {
     std::string log;
 };
 
+// The fit of --fit (on by default) measures a draft that reads its target's features with the target's context since
+// b13608 (#35189), on a host without a GPU too; before, the measurement threw for such a draft, and the fit went on
+// without it. `run` is a load at -lv 4, where the measurement itself is logged.
+void expect_the_fit_measured_the_draft(const draft_run &run) {
+    EXPECT_NE(run.log.find("getting device memory data for the extra model"), std::string::npos) << run.log;
+    EXPECT_EQ(run.log.find("failed to measure the memory of the extra model"), std::string::npos) << run.log;
+}
+
 // Loads the file once per speculative type of `types` into `runs[type]`, each a fresh model that evaluates the whole
 // prompt (nothing is compared across a prompt-cache hit): "" without `draft_args`, "auto" with them and no
 // --spec-type, any other type with them and --spec-type <type> (with no draft arguments that is --spec-type <type>
@@ -8903,7 +8926,7 @@ void expect_dspark_drafts_and_answers_the_same(bool markov_context, const std::s
     ASSERT_FALSE(path.empty());
     ASSERT_FALSE(draft.empty());
     std::map<std::string, draft_run> runs;
-    ASSERT_NO_FATAL_FAILURE(run_spec_types(path, {"--spec-draft-model", draft, "--spec-draft-ngl", "0"},
+    ASSERT_NO_FATAL_FAILURE(run_spec_types(path, {"--spec-draft-model", draft, "--spec-draft-ngl", "0", "-lv", "4"},
                                            {"", "auto", "draft-dspark", "draft-dflash", "none"}, runs,
                                            load_log::checked));
     EXPECT_NE(runs["auto"].log.find("auto-detected speculative type 'draft-dflash'"), std::string::npos)
@@ -8912,6 +8935,7 @@ void expect_dspark_drafts_and_answers_the_same(bool markov_context, const std::s
     for (const char *type : {"auto", "draft-dspark", "draft-dflash"}) {
         SCOPED_TRACE(type);
         EXPECT_NE(runs[type].log.find(head), std::string::npos) << "the DSpark driver did not run";
+        expect_the_fit_measured_the_draft(runs[type]);
     }
     EXPECT_FALSE(runs[""].answer.at("content").get<std::string>().empty());
     for (const char *type : {"auto", "draft-dspark", "draft-dflash", "none"}) {
@@ -11846,6 +11870,76 @@ TEST(CApiVisionCheckpoints, AMultimodalChatKeepsACheckpointAtTheStartOfItsLastUs
     std::filesystem::remove(mmproj, ignored);
 }
 
+TEST(CApiVisionEmbeddings, AModelWithoutCausalAttentionEmbedsTheImagesOfSeveralInputsAsEachAlone) {
+    // Coverage: a model without causal attention takes text and image rows in one batch (server-context.cpp,
+    // add_prompt_mixed), and since b13671 (#35273) that batch holds ranges of the projector's output, one per
+    // picture, where it held a copy of the rows. Rows of another picture, or from another place in it, change the
+    // vector: red and blue differ, and so do two pictures and the same two in the other order. Together, in one
+    // request on two slots, the inputs get the vectors they get alone.
+    tiny_model_spec spec;
+    spec.prefix = "jllama-c-api-vision-embd-non-causal";
+    spec.causal = false;
+    const std::string path = write_tiny_llama_gguf(spec);
+    const std::string mmproj = write_tiny_mmproj_gguf("jllama-c-api-vision-embd-non-causal-mmproj");
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(mmproj.empty());
+    jllama_model *model = load_tiny(path, {"--mmproj", mmproj, "--embedding", "--pooling", "mean", "-c", "256", "-b",
+                                           "256", "-ub", "256", "-np", "2"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const std::array<uint8_t, 3> red = {255, 0, 0};
+    const std::array<uint8_t, 3> blue = {0, 0, 255};
+    const json red_part = image_url_part("data:image/bmp;base64," + base64_of(bmp_1x2(2, red, red)));
+    const json blue_part = image_url_part("data:image/bmp;base64," + base64_of(bmp_1x2(2, blue, blue)));
+    const json text = {{"type", "text"}, {"text", "Look: "}};
+    const json one_red = {{"content", json::array({text, red_part})}};
+    const json one_blue = {{"content", json::array({text, blue_part})}};
+    const json red_blue = {{"content", json::array({text, red_part, blue_part})}};
+    const json blue_red = {{"content", json::array({text, blue_part, red_part})}};
+    const auto embed = [model](const std::vector<json> &inputs) {
+        json input = json::array();
+        for (const json &one : inputs) {
+            input.push_back(one);
+        }
+        std::vector<std::vector<float>> vectors;
+        Owned response;
+        EXPECT_EQ(jllama_embeddings(model, json{{"input", input}}.dump().c_str(), true, &response.s), JLLAMA_STATUS_OK)
+            << jllama_last_error();
+        if (response.s != nullptr) {
+            const json answer = json::parse(response.str());
+            for (const json &row : answer.at("data")) {
+                vectors.push_back(row.at("embedding").get<std::vector<float>>());
+            }
+        }
+        return vectors;
+    };
+    const auto apart = [](const std::vector<float> &a, const std::vector<float> &b) {
+        EXPECT_EQ(a.size(), b.size());
+        float most = 0.0f;
+        for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
+            most = std::max(most, std::abs(a[i] - b[i]));
+        }
+        return most;
+    };
+    const std::vector<json> inputs = {one_red, one_blue, red_blue, blue_red};
+    std::vector<std::vector<float>> alone;
+    for (const json &one : inputs) {
+        const std::vector<std::vector<float>> vector = embed({one});
+        ASSERT_EQ(vector.size(), 1u);
+        alone.push_back(vector[0]);
+    }
+    EXPECT_GT(apart(alone[0], alone[1]), 0.05f) << "the picture does not reach the vector";
+    EXPECT_GT(apart(alone[2], alone[3]), 0.01f) << "the order of two pictures does not reach the vector";
+    const std::vector<std::vector<float>> together = embed(inputs);
+    ASSERT_EQ(together.size(), inputs.size());
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        EXPECT_LT(apart(together[i], alone[i]), 1e-4f) << "input " << i;
+    }
+    jllama_model_free(model);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(mmproj, ignored);
+}
+
 TEST(CApiVisionEmbeddings, TypedContentAndMultimodalPromptsAreEmbeddedAsUpstreamDoes) {
     // An embedding input may be upstream's typed content ({"content": [{"type": "text"|"image_url"|...}]},
     // #29556) or a raw multimodal prompt object, which upstream's handler tokenizes with the projector.
@@ -13285,7 +13379,7 @@ struct AttachedServer {
 // The engine refuses a chat prompt that ends with its media before it posts a task
 // (CApiVisionTemplate); the server's own routes, which an attached or classic NativeServer serves,
 // tokenized it and then asserted on the empty batch (GGML_ASSERT(batch.size() > 0)) -- the process
-// ended at the request of any HTTP client. patches/0054 refuses it in process_mtmd_prompt.
+// ended at the request of any HTTP client. patches/0054 refuses it when a slot starts it.
 TEST(CApiServer, ARouterAcceptsTheDeprecatedUiAgentAndReportsItsUiConfig) {
     // The router answers GET /props itself (server-models.cpp): role and ui_settings from its own argv. Since
     // b13110 (#34107) --ui-agent is a deprecated no-op and /props has no ui_agent any more (b12724 to b13109 it
@@ -13492,6 +13586,69 @@ TEST(CApiVisionTemplateServer, AnHttpChatPromptThatEndsWithItsMediaIsRefusedAndT
     jllama_model_free(model);
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
+    std::filesystem::remove(mmproj, ignored);
+}
+
+TEST(CApiVisionTemplateServer, AModelWithoutCausalAttentionEmbedsAnImageAlone) {
+    // The input of an image embedding is the image. A model without causal attention takes it whole into one
+    // batch, so nothing needs a text after it, as upstream's /embeddings answers it; patches/0054 and the engine
+    // refused every input that ends with its media until 2026-12-24. A model with causal attention still needs
+    // the text (its media are evaluated apart from the batch), and says so.
+    const std::string mmproj = write_tiny_mmproj_gguf("jllama-c-api-vision-embd-alone-mmproj");
+    ASSERT_FALSE(mmproj.empty());
+    const std::string red =
+        "data:image/bmp;base64," + base64_of(bmp_1x2(2, std::array<uint8_t, 3>{255, 0, 0}, {255, 0, 0}));
+    const std::string blue =
+        "data:image/bmp;base64," + base64_of(bmp_1x2(2, std::array<uint8_t, 3>{0, 0, 255}, {0, 0, 255}));
+    const auto request = [](const std::string &url) {
+        return json{{"input", {{"content", json::array({image_url_part(url)})}}}}.dump();
+    };
+    for (const bool causal : {false, true}) {
+        SCOPED_TRACE(causal ? "with causal attention" : "without causal attention");
+        tiny_model_spec spec;
+        spec.prefix = "jllama-c-api-vision-embd-alone";
+        spec.causal = causal;
+        const std::string path = write_tiny_llama_gguf(spec);
+        ASSERT_FALSE(path.empty());
+        jllama_model *model = load_tiny(path, {"--mmproj", mmproj, "--embedding", "--pooling", "mean"});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        {
+            AttachedServer server(model);
+            ASSERT_NE(server.server, nullptr);
+            httplib::Client client = server.client();
+            std::vector<std::vector<float>> vectors;
+            for (const std::string &url : {red, blue}) {
+                Owned response;
+                const jllama_status status = jllama_embeddings(model, request(url).c_str(), true, &response.s);
+                const auto answered = client.Post("/v1/embeddings", request(url), "application/json");
+                ASSERT_TRUE(answered) << "no answer: the server's process is gone";
+                if (causal) {
+                    expect_refused(status, JLLAMA_STATUS_INVALID_REQUEST, "after its last media");
+                    EXPECT_EQ(answered->status, 400) << answered->body;
+                    EXPECT_NE(answered->body.find("after its last media"), std::string::npos) << answered->body;
+                    continue;
+                }
+                ASSERT_EQ(status, JLLAMA_STATUS_OK) << jllama_last_error();
+                ASSERT_EQ(answered->status, 200) << answered->body;
+                const auto vector = [](const std::string &body) {
+                    return json::parse(body).at("data")[0].at("embedding").get<std::vector<float>>();
+                };
+                vectors.push_back(vector(response.str()));
+                const std::vector<float> of_the_route = vector(answered->body);
+                ASSERT_EQ(of_the_route.size(), vectors.back().size());
+                for (size_t i = 0; i < of_the_route.size(); ++i) {
+                    ASSERT_NEAR(of_the_route[i], vectors.back()[i], 1e-5f) << i;
+                }
+            }
+            if (!causal) {
+                EXPECT_NE(vectors.at(0), vectors.at(1)) << "the picture does not reach the vector";
+            }
+        }
+        jllama_model_free(model);
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+    }
+    std::error_code ignored;
     std::filesystem::remove(mmproj, ignored);
 }
 
@@ -22583,6 +22740,72 @@ struct loopback_rpc_server {
 
 } // namespace
 
+// The features a DFlash draft reads are rows of the target's own output buffer. Since b13681 (#35642) they are gathered
+// on the device that holds them when the draft's context runs on another one -- a target on a GPU, its draft on the CPU
+// or on a second GPU --, where the whole buffer went through host copies. A loopback RPC server (serving the CPU) is
+// such a device. The draft is sampled at a temperature, so its distributions reach the answer: rows of another token
+// change it, which a greedy answer, the target's alone, would hide.
+static void a_dspark_draft_without_a_device_reads_its_targets_features_on_the_targets_device() {
+    const std::string path = write_tiny_inkling2_gguf("jllama-c-api-dspark-rpc-target", 8, 160);
+    const std::string draft = write_tiny_inkling2_dspark_gguf("jllama-c-api-dspark-rpc", 160);
+    ASSERT_FALSE(path.empty());
+    ASSERT_FALSE(draft.empty());
+    loopback_rpc_server server;
+    ASSERT_NE(server.port, 0);
+    const std::vector<std::string> on_the_server = {"--rpc",
+                                                    server.endpoint(),
+                                                    "--device",
+                                                    "RPC0",
+                                                    "-ngl",
+                                                    "99",
+                                                    "--spec-draft-model",
+                                                    draft,
+                                                    "--spec-draft-device",
+                                                    "none",
+                                                    "--spec-type",
+                                                    "draft-dspark",
+                                                    "--spec-draft-sampling",
+                                                    "probabilistic"};
+    const auto answers = [&](const std::string &features_via) {
+        std::vector<std::string> contents;
+        std::string log;
+        jllama_model *model = load_with_log(path, on_the_server, log);
+        EXPECT_NE(model, nullptr) << jllama_last_error();
+        if (model == nullptr) {
+            return contents;
+        }
+        EXPECT_NE(log.find("DFlash target features via " + features_via), std::string::npos) << log;
+        for (const int seed : {7, 8, 9, 10}) {
+            const json request = without_prompt_cache(json{{"prompt", "Hello there"},
+                                                           {"temperature", 0.8},
+                                                           {"seed", seed},
+                                                           {"n_predict", 32},
+                                                           {"ignore_eos", true}});
+            contents.push_back(completion_of(model, request.dump()).value("content", std::string()));
+        }
+        EXPECT_GT(drafted_tokens(model), 0) << "the DSpark draft drafted nothing";
+        jllama_model_free(model);
+        return contents;
+    };
+    const std::vector<std::string> gathered = answers("device buffer");
+    std::vector<std::string> copied;
+    {
+        const scoped_env host_copies("LLAMA_DFLASH_DEV", "0");
+        copied = answers("host copies");
+    }
+    ASSERT_EQ(gathered.size(), 4u);
+    EXPECT_FALSE(gathered[0].empty());
+    EXPECT_EQ(gathered, copied);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(draft, ignored);
+}
+
+// In a process of its own, so that the server's device is RPC0 whatever ran before.
+TEST(CApiInkling2, ADSparkDraftWithoutADeviceReadsItsTargetsFeaturesOnTheTargetsDevice) {
+    in_a_process_of_its_own(&a_dspark_draft_without_a_device_reads_its_targets_features_on_the_targets_device);
+}
+
 TEST(CApiRpc, AThreadCountBelowOneIsRefused) {
     // ggml-rpc takes the CPU device's threads as a size_t: 0 and -1 became 0 and SIZE_MAX threads and the
     // server listened with them, where upstream's rpc-server and RpcServer refuse a count below 1 (TODO C13).
@@ -24420,7 +24643,7 @@ void expect_eagle3_drafts_and_answers_the_same(tiny_model_spec target, bool own_
     ASSERT_FALSE(draft.empty());
     std::map<std::string, draft_run> runs;
     // "auto": the draft without --spec-type, which the engine reads as draft-eagle3 from its file
-    ASSERT_NO_FATAL_FAILURE(run_spec_types(path, {"--spec-draft-model", draft, "--spec-draft-ngl", "0"},
+    ASSERT_NO_FATAL_FAILURE(run_spec_types(path, {"--spec-draft-model", draft, "--spec-draft-ngl", "0", "-lv", "4"},
                                            {"", "none", "draft-eagle3", "auto"}, runs, load_log::required));
     EXPECT_NE(runs["auto"].log.find("without --spec-type: using it as draft-eagle3"), std::string::npos)
         << "an EAGLE-3 draft run as draft-simple reads layer inputs nobody wrote";
@@ -24429,6 +24652,10 @@ void expect_eagle3_drafts_and_answers_the_same(tiny_model_spec target, bool own_
     for (const char *type : {"draft-eagle3", "auto", "none"}) {
         SCOPED_TRACE(type);
         expect_same_greedy_answer(runs[""].answer, runs[type].answer);
+    }
+    for (const char *type : {"draft-eagle3", "auto"}) {
+        SCOPED_TRACE(type);
+        expect_the_fit_measured_the_draft(runs[type]);
     }
     EXPECT_GT(runs["draft-eagle3"].drafted, 0) << "the EAGLE-3 draft drafted nothing";
     EXPECT_GT(runs["auto"].drafted, 0) << "the EAGLE-3 draft drafted nothing without --spec-type";

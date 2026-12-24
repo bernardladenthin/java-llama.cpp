@@ -63,7 +63,7 @@ match a binary to this page.
 | 0051 | [`0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twice.patch`](#0051-ggml-cpu-a-work-buffer-that-cannot-be-allocated-is-not-freed-twicepatch) | ggml-cpu : a work buffer that cannot be allocated is not freed twice | 1 | 2 |
 | 0052 | [`0052-mtmd-helper-an-audio-clip-of-fewer-than-two-samples-is-refused.patch`](#0052-mtmd-helper-an-audio-clip-of-fewer-than-two-samples-is-refusedpatch) | mtmd-helper : an audio clip of fewer than two samples is refused, not asserted on | 1 | 1 |
 | 0053 | [`0053-server-an-embedded-server-leaves-the-hosts-backend-alone-when-it-stops.patch`](#0053-server-an-embedded-server-leaves-the-hosts-backend-alone-when-it-stopspatch) | server : an embedded server leaves the host's backend alone when it stops | 1 | 2 |
-| 0054 | [`0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refused.patch`](#0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refusedpatch) | server : a multimodal prompt that ends with its media is refused, not asserted on | 3 | 6 |
+| 0054 | [`0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refused.patch`](#0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refusedpatch) | server : a multimodal prompt that ends with its media is refused, not asserted on | 1 | 1 |
 | 0055 | [`0055-ggml-opt-the-gradient-accumulators-of-a-graph-built-per-step-are-zeroed-every-period.patch`](#0055-ggml-opt-the-gradient-accumulators-of-a-graph-built-per-step-are-zeroed-every-periodpatch) | ggml-opt : the gradient accumulators of a graph built for every step are zeroed every period | 1 | 1 |
 | 0056 | [`0056-ggml-the-gradient-of-a-view-of-a-strided-tensor-lands-on-its-own-elements.patch`](#0056-ggml-the-gradient-of-a-view-of-a-strided-tensor-lands-on-its-own-elementspatch) | ggml : the gradient of a view of a tensor that is not contiguous lands on its own elements | 1 | 1 |
 | 0057 | [`0057-server-a-stop-cancels-the-stream-sessions-before-it-waits-for-their-workers.patch`](#0057-server-a-stop-cancels-the-stream-sessions-before-it-waits-for-their-workerspatch) | server : a stop cancels the stream sessions before it waits for their workers | 2 | 3 |
@@ -1998,37 +1998,39 @@ longer free the backend (or upstream leaves that to the caller), drop the patch;
 
 ## 0054-server-a-multimodal-prompt-that-ends-with-its-media-is-refused.patch
 
-**Files (3):** `tools/server/server-common.cpp`, `tools/server/server-common.h`, `tools/server/server-decision.cpp`
+**Files (1):** `tools/server/server-context.cpp`
 
 The patch's own header, verbatim:
 
 ```text
 server : a multimodal prompt that ends with its media is refused, not asserted on
 
-process_mtmd_prompt and, since b13000 (#33555), process_mtmd_chat_prompt -- merged into tokenize_chat_prompt at b13229
-(#32033) -- (tools/server/server-common.cpp) tokenized a prompt whose last chunk is an image or a clip, and the slot then had no text token to take the logits from: update_slots asserted on the empty batch
-(GGML_ASSERT(batch.size() > 0) in server-context.cpp). A chat template that renders nothing after the last
-message (a base model's, a user's own) ends the prompt of a message whose last part is an image with the
-media marker, so a chat request to the embedded server ended the process at the request of any client; the
-raw prompt object with a marker at its end did the same. The prompt is refused as an invalid request now
-(std::invalid_argument, answered 400). Token counting (is_placeholder) is left as it was. java-llama.cpp's
-engine refuses such a prompt before it posts a task (jllama_engine.hpp, configure_multimodal_task_impl); this
-patch covers the server's own routes, which a NativeServer serves. Both functions call one check,
-refuse_media_at_the_end(): the chat route tokenizes through the second since b13000 (tokenize_chat_prompt since
-b13229, which also tokenizes the prompts the engine's media tokenizer hands it, patches/0094). The decision code
-(tools/server/server-decision.cpp) tokenizes the media alone and appends the text after them -- the media
-markers of an lfm2-d1-omni prompt, the head of a clef prompt -- so those two calls pass media_may_end, a
-parameter this patch adds to process_mtmd_prompt; until 2026-12-05 the check refused every decision of an
-lfm2-d1-omni model with an image or a clip.
+A slot whose prompt ends with an image or a clip has no text token to take the logits from: update_slots
+(tools/server/server-context.cpp) evaluates the media apart from the batch, which is then empty, and asserted on it
+(GGML_ASSERT(batch.size() > 0)). A chat template that renders nothing after the last message (a base model's, a
+user's own) ends the prompt of a message whose last part is an image with the media marker, so a chat request to the
+embedded server ended the process at the request of any client; the raw prompt object with a marker at its end did
+the same. When a slot starts such a prompt it is refused as an invalid request now (answered 400), next to the
+server's other refusals of an input.
 
-Guard in java-llama.cpp's src/test/cpp/test_c_api.cpp:
+Not refused is a prompt whose media go into the batch with its text (add_prompt_mixed: a context without memory or
+without causal attention, for an input that is not split -- embeddings), which upstream evaluates whole: until
+2026-12-24 the patch refused every such prompt where it was tokenized (process_mtmd_prompt, tokenize_chat_prompt), so
+a model without causal attention could embed an image only with text after it, and the decision code, which tokenizes
+its media before it appends the text, needed an exemption.
+
+java-llama.cpp's engine refuses the same prompts before it posts a task (jllama_engine.hpp,
+configure_multimodal_task_impl); this patch covers the server's own routes, which a NativeServer serves.
+
+Guards in java-llama.cpp's src/test/cpp/test_c_api.cpp:
 CApiVisionTemplateServer.AnHttpChatPromptThatEndsWithItsMediaIsRefusedAndTheServerGoesOn (an attached server
 answers 400 to such a request and 200 to the same with text after the image; an abort of the test process
-without the patch). CApiSystemOne.AnLfm2D1OmniDecisionTakesAnImage (a generated lfm2-d1-omni model with the
-random vision projector answers a decision with an image; refused before media_may_end).
+without the patch) and CApiVisionTemplateServer.AModelWithoutCausalAttentionEmbedsAnImageAlone (the engine and an
+attached server's /v1/embeddings embed an image without text; refused before). CApiSystemOne.AnLfm2D1OmniDecisionTakesAnImage (a
+generated lfm2-d1-omni model with the random vision projector answers a decision with an image).
 
-Drop-check on every bump: read process_mtmd_prompt, tokenize_chat_prompt and the GGML_ASSERT(batch.size() > 0) of update_slots --
-once a prompt ending with media is refused or evaluated without the assertion, drop the patch.
+Drop-check on every bump: read the GGML_ASSERT(batch.size() > 0) of update_slots -- once a prompt ending with media
+is refused or evaluated without the assertion, drop the patch.
 ```
 
 ## 0055-ggml-opt-the-gradient-accumulators-of-a-graph-built-per-step-are-zeroed-every-period.patch
@@ -3965,10 +3967,15 @@ and server_models::spawn() (which resolve a spawn request's relative paths again
 model by its file's stem), and the removal of the service socket. Upstream's reason is that its
 executables select UTF-8 as the process code page with an app manifest; a library loaded into java.exe
 cannot, so MSVC reads such a string in the active code page (1252 and the like) and a path outside
-ASCII names another file: the stem of a model under a non-ASCII name is mangled, two spellings of one
-model compare unequal, and a spawn's model under such a directory is not found. The patch puts back the
-u8path() calls #35218 removed, the identity where the narrow encoding is UTF-8 already. Same class as
-0024 to 0030 and 0039.
+ASCII names another file: two spellings of one model compare unequal and a socket a dead service left
+is not removed. The three sites that turn a path back into a string (an option's value and a spawn's
+model joined to its cwd, the stem a model is named by) decoded and encoded with the same code page,
+which keeps the UTF-8 bytes on a single-byte code page only (932 or 936 may refuse or change them).
+The patch puts back the u8path() calls #35218 removed and reads the three back with u8string(): with
+string(), as this patch had it until 2026-12-24, they came out in the code page, which the consumers
+of the value (ggml_fopen, the worker's command line, JSON) refuse as UTF-8, and a character the code
+page lacks threw. The identity where the narrow encoding is UTF-8 already. Same class as 0024 to 0030
+and 0039.
 
 Not measured on Windows: the service socket and its spawn route are reached only by
 CApiServer.AnEmbeddedRouterServesItsServiceSocketAndStopsThroughIt, which runs on POSIX, so no job can

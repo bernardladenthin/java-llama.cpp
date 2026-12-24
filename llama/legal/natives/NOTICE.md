@@ -22,7 +22,7 @@ texts are not needed here.
 
 | Component | Version | Compiled into | SPDX | Texts | Source |
 |---|---|---|---|---|---|
-| llama.cpp (ggml / llama / mtmd / llama-common / tools/server / CPU+Metal+GPU kernels / WebUI own code) | b13673 24cb0499694fbd7ebcbb48fc1e3e45ed79ee273b (texts unchanged since fa3645feb) | all 23 jars + both AARs | MIT | `llama.cpp` | https://github.com/ggml-org/llama.cpp/blob/fa3645feb5f47cbb30df5e6d031c22543d43d240/LICENSE |
+| llama.cpp (ggml / llama / mtmd / llama-common / tools/server / CPU+Metal+GPU kernels / WebUI own code) | b13683 d5805a310531ead22814f7be4c148252bb0bcb4b (texts unchanged since fa3645feb) | all 23 jars + both AARs | MIT | `llama.cpp` | https://github.com/ggml-org/llama.cpp/blob/fa3645feb5f47cbb30df5e6d031c22543d43d240/LICENSE |
 | nlohmann/json | 3.12.0 + vendor/nlohmann/json-deep-nesting.patch | library jars | MIT | `nlohmann-json` | https://github.com/ggml-org/llama.cpp/blob/fa3645feb5f47cbb30df5e6d031c22543d43d240/licenses/LICENSE-jsonhpp |
 | cpp-httplib | v0.72.0 | library jars | MIT | `cpp-httplib` | https://github.com/ggml-org/llama.cpp/blob/24cb0499694fbd7ebcbb48fc1e3e45ed79ee273b/vendor/cpp-httplib/LICENSE |
 | BoringSSL (ssl + crypto; static; OPENSSL_NO_ASM) | 0.20261208.0 = c7106ddc0d6b65b3bfbc82513f521ab7f53dbe94 | library jars except cpu-android-* and cpu-linux-s390x | Apache-2.0 | `boringssl` | https://boringssl.googlesource.com/boringssl/+/refs/tags/0.20261208.0/LICENSE |
@@ -32,7 +32,7 @@ texts are not needed here.
 | sha256.c (jb55) | 5e637272c13f200872d55ff579f7e2ab6c3f252f | library jars (mtmd) | MIT (file header also says public domain / Igor Pavlov) | `sha256-jb55` | https://github.com/ggml-org/llama.cpp/blob/fa3645feb5f47cbb30df5e6d031c22543d43d240/vendor/hash/sha256/LICENSE |
 | rotate-bits.h | 27e784942f67db44abf2115c6638e735b579acd1 | library jars (mtmd) | MIT | `rotate-bits` | https://github.com/ggml-org/llama.cpp/blob/fa3645feb5f47cbb30df5e6d031c22543d43d240/vendor/hash/rotate-bits/LICENSE.md |
 | sha1.c (Steve Reid / clibs) | e1e2536fcf6a8f9703be8c85d58724b408552287 | library jars (mtmd) | LicenseRef-public-domain | `sha1-clibs` | vendor/hash/sha1/sha1.c lines 1-4 |
-| Wuffs (image decoders: BMP, GIF, JPEG, PNG, with their DEFLATE/ZLIB/LZW/CRC32/Adler-32 modules) | 0.4.0-alpha.12+4048.20261020 (wuffs-mirror-release-c c55c7ceba7ef6560f7f6154be7db1c3a181e1321, trimmed by scripts/sync_vendor.py) | library jars (mtmd) | Apache-2.0 OR MIT | `wuffs` | https://github.com/ggml-org/llama.cpp/blob/442cadfdc8172caac4c84efef515c4bccd912d40/vendor/wuffs/LICENSE |
+| Wuffs (image decoders: BMP, GIF, JPEG, PNG, PNM, TGA, with their DEFLATE/ZLIB/LZW/CRC32/Adler-32 modules) | 0.4.0-alpha.12+4048.20261020 (wuffs-mirror-release-c c55c7ceba7ef6560f7f6154be7db1c3a181e1321, trimmed by scripts/sync_vendor.py) | library jars (mtmd) | Apache-2.0 OR MIT | `wuffs` | https://github.com/ggml-org/llama.cpp/blob/442cadfdc8172caac4c84efef515c4bccd912d40/vendor/wuffs/LICENSE |
 | miniaudio (incl. dr_wav/dr_mp3/dr_flac) | 0.11.26 (877ea4a7c2601c7b0f2a44e83dfac42e6470fea6) | library jars (mtmd) | Unlicense OR MIT-0 | `miniaudio` | vendor/miniaudio/miniaudio.h lines 96901-96949 |
 | sheredom/subprocess.h | 0dccaa9aa176dd6d7ef8afeca3c18d6e80a32795 | library jars (mtmd-helper + common; server.cpp/-models/-tools/-mcp on non-Android) | Unlicense | `sheredom-subprocess` | vendor/sheredom/subprocess.h lines 1-31 |
 | common/base64.hpp | in tree | library jars (llama-common) | Unlicense | `base64-hpp` | common/base64.hpp lines 1-26 |

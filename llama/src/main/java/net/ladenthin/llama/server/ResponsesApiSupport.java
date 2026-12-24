@@ -56,7 +56,10 @@ final class ResponsesApiSupport {
      * object through JNI to be discarded; and chat's {@code logprobs} / {@code top_logprobs}, because
      * the Responses form of probabilities ({@code top_logprobs} with {@code include}) is not produced:
      * the output carries no logprobs, here or upstream. {@code n_probs} is forwarded as upstream would
-     * accept it, although the output does not show the probabilities either.
+     * accept it, although the output does not show the probabilities either. Of the mapper's other
+     * llama.cpp fields, {@code post_sampling_probs}, {@code return_tokens} and {@code timings_per_token}
+     * stay out because the Responses output does not show them, {@code preserved_tokens} because the chat
+     * parser sets its own over it, and {@code sse_ping_interval} because this server has its own heartbeat.
      */
     private static final List<String> CHAT_PASSTHROUGH_FIELDS = Collections.unmodifiableList(Arrays.asList(
             "top_k",
@@ -89,7 +92,28 @@ final class ResponsesApiSupport {
             "reasoning_budget_tokens",
             "thinking_budget_tokens",
             "logit_bias",
-            "n_probs"));
+            "n_probs",
+            "mirostat",
+            "mirostat_tau",
+            "mirostat_eta",
+            "dry_multiplier",
+            "dry_base",
+            "dry_allowed_length",
+            "dry_penalty_last_n",
+            "dry_sequence_breakers",
+            "samplers",
+            "adaptive_target",
+            "adaptive_decay",
+            "backend_sampling",
+            "t_max_predict_ms",
+            "n_discard",
+            "n_indent",
+            "reasoning_effort",
+            "reasoning_budget_message",
+            "reasoning_format",
+            "add_generation_prompt",
+            "continue_final_message",
+            "lora"));
 
     private ResponsesApiSupport() {}
 

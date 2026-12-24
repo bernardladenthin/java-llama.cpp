@@ -500,7 +500,7 @@ using media_tokenizer = std::function<server_tokens(const std::string &prompt, c
 [[nodiscard]] inline bool configure_multimodal_task_impl(server_task &task, bool has_mtmd, const json &data,
                                                          const std::vector<raw_buffer> &files,
                                                          const common_chat_session *session,
-                                                         const media_tokenizer &tokenize) {
+                                                         const media_tokenizer &tokenize, bool media_may_end = false) {
     if (files.empty()) {
         return false;
     }
@@ -514,7 +514,8 @@ using media_tokenizer = std::function<server_tokens(const std::string &prompt, c
     // A prompt that ends with its media leaves the slot no text token to take the logits from, and the server
     // ends the process on it (GGML_ASSERT(batch.size() > 0) in update_slots): a template without text after
     // the last message (a base model's, a user's own) rendered one from a chat whose last part is an image.
-    // Every path that tokenizes media comes through here.
+    // Every path that tokenizes media comes through here. `media_may_end` is for the inputs the server takes
+    // whole into one batch, media and text alike (jllama_context::embeds_media_in_one_batch).
     // A prompt rendered from a chat marks its media with a marker of the request's own (b13000), which
     // tokenize_chat_prompt finds in the session's media parts; a raw prompt carries the process-wide one.
     if (session != nullptr && !session->has_template()) {
@@ -522,7 +523,7 @@ using media_tokenizer = std::function<server_tokens(const std::string &prompt, c
     }
     const std::string marker = session != nullptr ? session->media_marker() : get_media_marker();
     const std::string rendered = prompt.get<std::string>();
-    if (string_ends_with(rendered, marker)) {
+    if (!media_may_end && string_ends_with(rendered, marker)) {
         throw std::invalid_argument("a multimodal prompt must have text after its last media marker (the chat "
                                     "template renders none after the last message)");
     }
