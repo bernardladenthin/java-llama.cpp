@@ -109,8 +109,8 @@ SPDX-License-Identifier: MIT
 	<!--
 	    Pin transitively-conflicting versions so maven-enforcer's
 	    dependencyConvergence rule passes. The direct slf4j-api version above
-	    must always win over the older 2.0.17 that logback-classic 1.5.32
-	    brings in transitively.
+	    must always win over the older one that logback-classic brings in
+	    transitively.
 
 	    jspecify and logback-classic are pinned defensively even though the
 	    conflicting transitive request (junit-jupiter -> junit-platform-commons
@@ -207,7 +207,7 @@ SPDX-License-Identifier: MIT
 		     org.checkerframework.framework.qual.DoesNotUnrefineReceiver". Processor and
 		     qualifiers must share a major version.
 
-		     provided scope resolves both constraints at once: 4.3.0 is on the compile
+		     provided scope resolves both constraints at once: 4.x is on the compile
 		     classpath where the checker needs it, and provided is excluded from consumers'
 		     transitive graph AND from a consumer's own jar-with-dependencies (which takes
 		     scope runtime), so no checker-qual class of any version reaches a consumer's JVM.

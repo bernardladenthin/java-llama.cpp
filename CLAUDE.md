@@ -3545,7 +3545,7 @@ easy to undo by accident:
   outright: the Nullness Checker resolves its own qualifiers through javac's symbol table, i.e. the
   *compile classpath*, so a 3.x checker-qual under the 4.x processor fails every build with
   `Could not load type: org.checkerframework.framework.qual.DoesNotUnrefineReceiver`. Processor and
-  qualifiers must share a major version. `provided` satisfies both constraints: 4.3.0 on the compile
+  qualifiers must share a major version. `provided` satisfies both constraints: 4.x (`checker.version`) on the compile
   classpath where the checker needs it, and excluded from consumers' graph (and from a consumer's
   own `jar-with-dependencies`, which takes scope `runtime`), so no checker-qual class of any version
   ships.

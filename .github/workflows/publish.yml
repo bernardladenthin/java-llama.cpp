@@ -3796,7 +3796,7 @@ jobs:
             if [ -e "smoke/$(basename "$jar")" ]; then rm -v "$jar"; fi
           done
       # The agent is Java 21 (Atmosphere's floor), unlike the Java 8 core: its ceiling is 65.
-      # One waiver: JLine ships its FFM terminal provider (org/jline/terminal/impl/ffm, 25 classes)
+      # One waiver: JLine ships its FFM terminal provider (org/jline/terminal/impl/ffm, 28 classes)
       # as Java 22 bytecode. It is discovered through META-INF/jline/providers/ffm, not loaded
       # eagerly: on Java 21 JLine picks its JNI provider, and a forced FFM provider falls back to a
       # dumb terminal instead of failing (verified on 21.0.10). Only that package is waived, so

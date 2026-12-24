@@ -48,7 +48,7 @@ artifact `llama-atmosphere-agent-jar`). **`smoke-agent-linux`** (`.github/smoke-
 directory on one classpath with the core's Linux x86-64 **smoke set** (`.github/package-smoke-sets.sh`:
 the classes jar, its dependencies, `cpu-linux-x86-64` and every GPU module jar of the platform, as a
 consumer's classpath resolves them), after dropping the jars the set already holds, and checks:
-bytecode ≤ 65 (Java 21, unlike the core's 52 — with one `--allow` for JLine's FFM terminal provider `org/jline/terminal/impl/ffm/*`, 25 classes shipped as Java 22 bytecode that JLine discovers through `META-INF/jline/providers/ffm` and never loads on 21, where it picks its JNI provider; the first CI run of the smoke caught them), that the agent directory started **alone** fails with
+bytecode ≤ 65 (Java 21, unlike the core's 52 — with one `--allow` for JLine's FFM terminal provider `org/jline/terminal/impl/ffm/*`, 28 classes shipped as Java 22 bytecode that JLine discovers through `META-INF/jline/providers/ffm` and never loads on 21, where it picks its JNI provider; the first CI run of the smoke caught them), that the agent directory started **alone** fails with
 `NoClassDefFoundError: net/ladenthin/llama/LlamaModel` (i.e. it really carries no core), `--help`, a
 one-shot `2 + 2` answer and a `read_file` round that must surface a marker from `--workspace`, all on
 the cached `TOOL_MODEL_NAME` with `--ngl 0`; then `--web` on port 0 (the console is `401` without the
