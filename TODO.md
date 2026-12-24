@@ -673,8 +673,8 @@ Two checks outside the pipeline were red on this branch, none of them a required
   - **Hugging Face sharing in the shipped WebUI** (b13125, #34178): upstream builds the WebUI with sharing
     conversations to Hugging Face datasets and its OAuth sign-in unless `VITE_PUBLIC_HUGGING_FACE=false`. It
     was off in every jar so far, and `build-webui` sets the variable to `false` to keep it so (measured at
-    b13129: the default build carries "Share to Hugging Face" and `oauth/authorize`, the build with `false`
-    neither). To decide: offer it (drop the variable; data leaves only when a user shares) or keep it off.
+    b13129, and again at b13685: the default build carries the share dialog and `oauth/authorize`, the build with
+    `false` neither). To decide: offer it (drop the variable; data leaves only when a user shares) or keep it off.
   - **Inkling 2's node order** (b13129, #33726): the relative-position bias and the sinks are expanded before the
     layer's KV stores, so CUDA can fuse PAD, MUL_MAT and SUB and the attention stays with its KV cache under
     partial offload; the CPU computes the same values. A guard would record the node order through

@@ -756,6 +756,12 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13685** (from b13683, two upstream commits). In the WebUI the sign-in to the Hugging Face MCP server
+  asks for four scopes (`openid`, `profile`, `contribute-repos`, `read-mcp`) instead of everything that server lists,
+  write access to every repository included, and a server that works without signing in offers its sign-in in its
+  details only (#35588). Upstream has a backend for Alibaba's PPU accelerators (HGGC, #34899), off by default and
+  not built here; the CUDA and ROCm modules compile the same code as before. The patch series applies unchanged; no
+  source of this project changed.
 - **llama.cpp b13683** (from b13673, 10 upstream commits). A chat template may give `replace` a count (#35652); a model
   whose template has one failed to load. A DFlash, DFlash2 or DSpark draft on another device than its target -- on the
   CPU next to a target on a GPU, or on a second GPU -- gets the target's hidden states gathered on the target's device
