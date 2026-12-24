@@ -10,6 +10,22 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
 ## [Unreleased]
 
 ### Added
+- **`LlamaModel.embedParts(String, List<TextPart>)`** and `value.TextPart`: the embeddings of several parts of one text,
+  each with the whole text as its context ("late chunking"), over the `pool_groups` below. The parts are ranges of the
+  text's characters (a part may have several); the byte offsets llama.cpp wants are computed here, and more than 32
+  ranges take several passes, since llama.cpp cuts a text into at most 64 pieces. Tests: `TextPartTest`,
+  `EmbeddingResponseParserTest`, `LlamaEmbeddingsTest#testEmbedPartsOfOneText` (nomic, in CI).
+- **A generated Pixtral vision projector for the C++ tests** (`write_tiny_pixtral_mmproj_gguf()`, `CApiPixtral`, a row
+  of `CApiEveryProjectorTensor`): Mistral Small 3.1's merger and the original without one.
+- **`pool_groups` and `pool_unit` in an embeddings request** (llama.cpp b13699, #34451): several parts of one text --
+  its sentences, say -- are embedded in one pass, each with the whole text as context. `LlamaModel.handleEmbeddings`,
+  `jllama_embeddings` and `FfmLlamaModel` answer one pooled row per group of `[start, end)` ranges, in tokens or in
+  bytes of the text, for a model with mean, cls or last pooling; at most 64 pieces a request, and not in the OpenAI
+  response format. What cannot be cut is refused with llama.cpp's message (`InvalidRequestException`). The engine
+  tokenizes embeddings itself, so without this it would have answered one row for the whole text and ignored the
+  field. Tests: `CApiBert.PoolGroupsAnswerOneRowPerGroupOfTokenRanges` (each row held to the token rows of
+  `--pooling none`), `CApiBert.PoolGroupsThatCannotBeCutAreTheCallersFaultAndTheServerRouteAnswersAlike` and
+  `CApiPooling.PoolGroupsOfADecoderAreCutIntoAtMostSixtyFourPieces`.
 - **`ModelParameters.setPromptHints(boolean)` and `InferenceParameters.withPromptHints(boolean)`** (llama.cpp
   b13625, #33394, `--prompt-hints`, the request field `prompt_hints`, which `OpenAiCompatServer` forwards): whether
   the prompt tells the model what `tool_choice` allows. On by default: with `none`, a named function or
@@ -766,6 +782,19 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13706** (from b13689, 17 upstream commits). `pool_groups` for embeddings (#34451, see "Added"). A tool
+  argument that may be a string or something else keeps its type with the Muse models (#35590): null, a number or an
+  object was handed over as its text (`MuseToolCalls.AnArgumentOfSeveralTypesKeepsTheTypeItsTextHas`). Pocket TTS and
+  Phonon split a long text at the sentence marks of Chinese, Japanese, Hindi and Arabic too, so the model no longer
+  skips words, and a Phonon GGUF converted with this llama.cpp or later spaces Japanese text as the model was trained
+  (#35380; `CApiPocketTtsText`; the language comes from the checkpoint or from `lang`). Youtu's tokenizer splits every
+  Hangul letter as its original does (#35714). The CPU's softmax takes one pass instead of three (#26468,
+  `test_soft_max.cpp`), and its Q4_K products on ARM with i8mm are the same with every compiler (#33543). A mixture of
+  experts whose experts stay on the CPU next to a GPU no longer reads its whole file at the start (#35518). The Vulkan
+  module gets back two optimisations on AMD's Windows driver 26.12.1 (#35074), works around Qualcomm's Android driver
+  (#34727) and uses fast device memory on NVIDIA's DGX and RTX Spark under Windows (#35049); the OpenCL module runs
+  GET_ROWS over Q8_0 and 2D pooling itself (#32204, #35763). None of the GPU changes was measured (TODO.md). The patch
+  series applies unchanged; the WebUI did not change.
 - **llama.cpp b13689** (from b13685, four upstream commits). A PLaMo 2 model answers again: its first decode ended the
   process at an assertion (#35789), the JVM with it, since its first layer has no attention heads and no layer read the
   positions. GLM-5.4 loads (`glm-loop`, text only, #35707; see "Added"). In the WebUI, "Skip reasoning" works after a

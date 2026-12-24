@@ -5822,6 +5822,12 @@ std::vector<generated_projector> generated_projectors() {
          },
          {"-c", "512"},
          []() { return base64_of(bmp_solid(64, 64, {200, 40, 90})); }},
+        // two rows of cells, so that a row ends with [IMG_BREAK]
+        {"pixtral",
+         model("jllama-c-api-every-projector-tensor-pixtral", 512),
+         []() { return write_tiny_pixtral_mmproj_gguf("jllama-c-api-every-projector-tensor-pixtral-mmproj"); },
+         {"-c", "512"},
+         []() { return base64_of(bmp_solid(64, 32, {200, 40, 90})); }},
     };
 }
 } // namespace
@@ -15879,6 +15885,72 @@ TEST_F(CApiPocketTts, ALongTextIsSpokenInChunksOfFiftyTokens) {
     EXPECT_EQ(frames_of(wav), 9);
 }
 
+TEST(CApiPocketTtsText, ALongTextIsSplitAtTheSentenceMarksOfOtherScripts) {
+    // b13701 (#35380): a text is split at the CJK, Devanagari and Arabic sentence marks too, each of which counts only
+    // when the vocabulary has a piece for it. 60 sentences "a" and the mark are 121 tokens, three chunks as with
+    // full stops above, three frames each; until b13700 they were one chunk of 121 tokens and three frames, in which
+    // the real model skips words.
+    const std::string full_stop = "\u3002"; // the ideographic full stop
+    const std::string backbone = jllama_test::write_tiny_pockettts_gguf("jllama-pockettts-cjk", {full_stop});
+    const std::string mmproj = jllama_test::write_tiny_pockettts_mmproj_gguf("jllama-pockettts-cjk-mmproj", 100.0f);
+    ASSERT_FALSE(backbone.empty());
+    ASSERT_FALSE(mmproj.empty());
+    jllama_tts_model *tts = nullptr;
+    ASSERT_EQ(jllama_tts_load(backbone.c_str(), mmproj.c_str(), 0, 2, &tts), JLLAMA_STATUS_OK) << jllama_last_error();
+    const auto frames = [&](const std::string &mark) {
+        std::string text;
+        for (int i = 0; i < 60; ++i) {
+            text += "a" + mark;
+        }
+        jllama_tts_options options = tts_options(7);
+        options.max_frames = 0;
+        std::vector<unsigned char> wav;
+        EXPECT_EQ(tts_synthesize(tts, text.c_str(), options, &wav), JLLAMA_STATUS_OK) << jllama_last_error();
+        return wav_frames(wav, 1920);
+    };
+    EXPECT_EQ(frames(full_stop), 9);
+    // a mark the vocabulary spells in bytes ends no sentence
+    EXPECT_EQ(frames("\u0964"), 3);
+    jllama_tts_free(tts);
+    std::error_code ec;
+    std::filesystem::remove(backbone, ec);
+    std::filesystem::remove(mmproj, ec);
+}
+
+TEST(CApiPocketTtsText, PhononsTemplateSpacesJapaneseText) {
+    // b13701 (#35380): the converter writes Phonon a "tts" template that puts a space between Japanese characters, as
+    // its checkpoints were trained, and a full stop at the end. A synthesis in Japanese is that of the spaced text;
+    // another language and none leave the text as it is.
+    const std::string tmpl = jllama_test::upstream_template("gradium-Phonon-tts.jinja");
+    ASSERT_FALSE(tmpl.empty()) << "gradium-Phonon-tts.jinja is not in the fetched llama.cpp tree";
+    const std::string backbone = jllama_test::write_tiny_pockettts_gguf("jllama-phonon-template", {}, tmpl);
+    const std::string mmproj = jllama_test::write_tiny_pockettts_mmproj_gguf("jllama-phonon-template-mmproj", 100.0f,
+                                                                             {"alba", "marius"}, "phonon");
+    ASSERT_FALSE(backbone.empty());
+    ASSERT_FALSE(mmproj.empty());
+    jllama_tts_model *tts = nullptr;
+    ASSERT_EQ(jllama_tts_load(backbone.c_str(), mmproj.c_str(), 0, 2, &tts), JLLAMA_STATUS_OK) << jllama_last_error();
+    const auto speak = [&](const std::string &text, const char *lang) {
+        jllama_tts_options options = tts_options(7);
+        options.max_frames = 0;
+        options.lang = lang;
+        std::vector<unsigned char> wav;
+        EXPECT_EQ(tts_synthesize(tts, text.c_str(), options, &wav), JLLAMA_STATUS_OK) << jllama_last_error();
+        return wav;
+    };
+    const std::string text = "\u4eca\u65e5\u306fTV";
+    const std::string spaced = "\u4eca \u65e5 \u306f TV \u3002";
+    const std::vector<unsigned char> japanese = speak(text, "ja");
+    EXPECT_FALSE(japanese.empty());
+    EXPECT_EQ(japanese, speak(spaced, "en"));
+    EXPECT_NE(japanese, speak(text, "en"));
+    EXPECT_EQ(speak(text, "en"), speak(text, nullptr));
+    jllama_tts_free(tts);
+    std::error_code ec;
+    std::filesystem::remove(backbone, ec);
+    std::filesystem::remove(mmproj, ec);
+}
+
 TEST_F(CApiPocketTts, AVoiceChangesTheAudioAndTheFirstIsTheDefault) {
     std::vector<unsigned char> own;
     std::vector<unsigned char> alba;
@@ -21406,6 +21478,34 @@ TEST(CApiMuseGlimmer, AnImageIsItsPatchesMergedTwoByTwoBetweenItsMarkers) {
     remove_glimmer(files);
 }
 
+TEST(CApiPixtral, AnImageIsItsCellsWithABreakAfterEveryRowButTheLast) {
+    // Mistral Small 3.1's Pixtral projector: patches of 8 merged two by two (an im2col whose kernel only names the
+    // block's size; b13706 gives it contiguous strides, #35525, which the CPU never read), so 64 x 64 pixels are
+    // 4 x 4 cells and three [IMG_BREAK] rows, 64 x 32 two rows of four and one break. The original Pixtral merges
+    // nothing: 8 x 8 cells and seven breaks. Red and blue are told apart.
+    const std::string text = write_tiny_llama_gguf("jllama-c-api-pixtral");
+    ASSERT_FALSE(text.empty());
+    std::map<bool, int> wide;
+    for (const bool merge : {true, false}) {
+        SCOPED_TRACE(merge ? "merged two by two" : "a row per patch");
+        const std::string mmproj = write_tiny_pixtral_mmproj_gguf("jllama-c-api-pixtral-mmproj", merge);
+        ASSERT_FALSE(mmproj.empty());
+        jllama_model *model = load_tiny(text, {"--mmproj", mmproj, "-c", "256"});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        wide[merge] = tokens_evaluated(model, media_prompt_request(model, bmp_solid(64, 32, {255, 0, 0})));
+        const int square = tokens_evaluated(model, media_prompt_request(model, bmp_solid(64, 64, {255, 0, 0})));
+        EXPECT_EQ(square - wide[merge], merge ? (16 + 3) - (8 + 1) : (64 + 7) - (32 + 3));
+        EXPECT_NE(first_step_of_media(model, bmp_solid(64, 64, {255, 0, 0})).dump(),
+                  first_step_of_media(model, bmp_solid(64, 64, {0, 0, 255})).dump());
+        jllama_model_free(model);
+        std::error_code ec;
+        std::filesystem::remove(mmproj, ec);
+    }
+    EXPECT_EQ(wide[false] - wide[true], (32 + 3) - (8 + 1));
+    std::error_code ec;
+    std::filesystem::remove(text, ec);
+}
+
 TEST(CApiMuseGlimmer, Version15And10ReadThePositionTableOfANonSquareGridOtherwise) {
     // b13489: Glimmer 1.5 interpolates its position table to the patch grid as it is, 1.0 to the grid with its width
     // and height swapped (and reads that row by row against the unswapped grid). The same weights as 1.0 and as 1.5
@@ -21965,6 +22065,204 @@ TEST(CApiBert, TheNormalisationOfTheLoadReachesEverySingleEmbedding) {
         expect_refused(jllama_embeddings(model, R"({"content":"hello","embd_normalize":"one"})", false, &refused.s),
                        JLLAMA_STATUS_INVALID_REQUEST, "embd_normalize");
     }
+    jllama_model_free(model);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+namespace {
+
+// The rows of an embedding request answered with pool_groups, not normalised unless `norm` says so.
+std::vector<std::vector<float>> pooled_groups(jllama_model *model, const json &content, const json &groups,
+                                              const char *unit = nullptr, int norm = -1) {
+    json request = {{"content", content}, {"pool_groups", groups}, {"embd_normalize", norm}};
+    if (unit != nullptr) {
+        request["pool_unit"] = unit;
+    }
+    Owned response;
+    EXPECT_EQ(jllama_embeddings(model, request.dump().c_str(), false, &response.s), JLLAMA_STATUS_OK)
+        << jllama_last_error();
+    std::vector<std::vector<float>> rows;
+    if (response.s != nullptr) {
+        const json answer = json::parse(response.str());
+        EXPECT_EQ(answer.size(), 1u) << "one result for the one input";
+        const json all = answer.at(0).at("embedding");
+        for (size_t i = 0; i < all.size(); ++i) {
+            const json row = all.at(i);
+            std::vector<float> values;
+            for (size_t j = 0; j < row.size(); ++j) {
+                values.push_back(row.at(j).get<float>());
+            }
+            rows.push_back(values);
+        }
+    }
+    return rows;
+}
+
+void expect_rows_near(const std::vector<float> &actual, const std::vector<float> &expected, const std::string &what) {
+    ASSERT_EQ(actual.size(), expected.size()) << what;
+    for (size_t j = 0; j < actual.size(); ++j) {
+        ASSERT_NEAR(actual[j], expected[j], 1e-4) << what << ", column " << j;
+    }
+}
+
+} // namespace
+
+// pool_groups (b13699, #34451): one text, evaluated once, answered with one pooled row per group of ranges.
+// Each group is held to the rows --pooling none answers for the tokens of its ranges: their mean, the first
+// one (cls) or the last one (last); ranges may overlap other groups and be apart within one.
+TEST(CApiBert, PoolGroupsAnswerOneRowPerGroupOfTokenRanges) {
+    const std::string path = write_tiny_bert_gguf(false, 2 /* LLAMA_POOLING_TYPE_CLS */);
+    ASSERT_FALSE(path.empty());
+    const std::string text = "hello there world"; // [CLS] hello there world [SEP]
+    std::vector<std::vector<float>> tokens;
+    {
+        jllama_model *model = load_tiny(path, {"--embedding", "--pooling", "none"});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        for (const std::string &row : embedding_rows(model, text, 32)) {
+            const json parsed = json::parse(row);
+            std::vector<float> values;
+            for (size_t j = 0; j < parsed.size(); ++j) {
+                values.push_back(parsed.at(j).get<float>());
+            }
+            tokens.push_back(values);
+        }
+        // a server that pools nothing has no groups to pool
+        Owned refused;
+        expect_refused(jllama_embeddings(model, R"({"content":"hello","pool_groups":[[[0,1]]]})", false, &refused.s),
+                       JLLAMA_STATUS_INVALID_REQUEST, "--pooling mean, cls or last");
+        jllama_model_free(model);
+    }
+    ASSERT_EQ(tokens.size(), 5u);
+    const json groups = json::parse(R"([[[1,2]], [[1,2],[3,4]], [[1,4]], [[2,3],[1,3]], [[0,5]]])");
+    const std::vector<std::vector<size_t>> members = {{1}, {1, 3}, {1, 2, 3}, {1, 2}, {0, 1, 2, 3, 4}};
+    // the same ranges in bytes; one that covers a part of a word takes the whole word
+    const json bytes = json::parse(R"([[[0,5]], [[1,4],[12,17]], [[0,17]], [[6,11],[2,8]]])");
+    for (const std::string pooling : {"mean", "cls", "last"}) {
+        SCOPED_TRACE(pooling);
+        jllama_model *model = load_tiny(path, {"--embedding", "--pooling", pooling});
+        ASSERT_NE(model, nullptr) << jllama_last_error();
+        const auto expected = [&](const std::vector<size_t> &ids) {
+            if (pooling == "cls") {
+                return tokens[ids.front()];
+            }
+            if (pooling == "last") {
+                return tokens[ids.back()];
+            }
+            std::vector<float> mean(32, 0.0f);
+            for (const size_t id : ids) {
+                for (size_t j = 0; j < mean.size(); ++j) {
+                    mean[j] += tokens[id][j] / static_cast<float>(ids.size());
+                }
+            }
+            return mean;
+        };
+        const auto rows = pooled_groups(model, text, groups);
+        ASSERT_EQ(rows.size(), members.size());
+        for (size_t i = 0; i < rows.size(); ++i) {
+            ASSERT_NO_FATAL_FAILURE(expect_rows_near(rows[i], expected(members[i]), "group " + std::to_string(i)));
+        }
+        // the tokens in another order of ranges, and the group of all tokens, are what a plain request pools
+        const auto plain = embedding_rows(model, text, 32);
+        ASSERT_EQ(plain.size(), 1u);
+        const auto normalised = pooled_groups(model, text, json::parse("[[[0,5]]]"), "token", 2);
+        ASSERT_EQ(normalised.size(), 1u);
+        const json whole = json::parse(plain.front());
+        for (size_t j = 0; j < whole.size(); ++j) {
+            ASSERT_NEAR(normalised[0][j], whole.at(j).get<float>(), 1e-5) << "column " << j;
+        }
+        const auto by_bytes = pooled_groups(model, text, bytes, "byte");
+        ASSERT_EQ(by_bytes.size(), 4u);
+        for (size_t i = 0; i < by_bytes.size(); ++i) {
+            ASSERT_NO_FATAL_FAILURE(expect_rows_near(by_bytes[i], rows[i], "byte group " + std::to_string(i)));
+        }
+        jllama_model_free(model);
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(CApiBert, PoolGroupsThatCannotBeCutAreTheCallersFaultAndTheServerRouteAnswersAlike) {
+    const std::string path = write_tiny_bert_gguf(false, 1 /* LLAMA_POOLING_TYPE_MEAN */);
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"--embedding"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const std::vector<std::pair<std::string, std::string>> refused = {
+        {R"({"content":"hello there","pool_groups":[]})", "non-empty array of groups"},
+        {R"({"content":"hello there","pool_groups":[[]]})", "non-empty array of [start, end) ranges"},
+        {R"({"content":"hello there","pool_groups":[[[2,2]]]})", "invalid range [2, 2)"},
+        {R"({"content":"hello there","pool_groups":[[[0,9]]]})", "invalid range [0, 9)"},
+        {R"({"content":"hello there","pool_groups":[[[-1,2]]]})", "start, end >= 0"},
+        {R"({"content":"hello there","pool_groups":[[[0,99]]],"pool_unit":"byte"})", "invalid range [0, 99)"},
+        {R"({"content":"hello there","pool_groups":[[[0,1]]],"pool_unit":"word"})", "\"pool_unit\" must be"},
+        {R"({"content":[5,6,7],"pool_groups":[[[0,1]]],"pool_unit":"byte"})", "needs the input to be a string"},
+        {R"({"content":["hello","there"],"pool_groups":[[[0,1]]]})", "exactly one text input"},
+        // the accent is not in the token, so its bytes cannot be mapped
+        {"{\"content\":\"h\\u00e9llo\",\"pool_groups\":[[[0,2]]],\"pool_unit\":\"byte\"}", "use token positions"},
+    };
+    {
+        AttachedServer attached(model);
+        httplib::Client client = attached.client();
+        for (const auto &[request, reason] : refused) {
+            SCOPED_TRACE(request);
+            Owned response;
+            expect_refused(jllama_embeddings(model, request.c_str(), false, &response.s), JLLAMA_STATUS_INVALID_REQUEST,
+                           reason);
+            const auto answer = client.Post("/embedding", request, "application/json");
+            ASSERT_TRUE(answer);
+            EXPECT_EQ(answer->status, 400) << answer->body;
+        }
+        {
+            // the OpenAI answer has one embedding per input
+            const char *request = R"({"input":"hello there","pool_groups":[[[0,1]]]})";
+            Owned response;
+            expect_refused(jllama_embeddings(model, request, true, &response.s), JLLAMA_STATUS_INVALID_REQUEST,
+                           "only supported by the /embedding endpoint");
+            const auto answer = client.Post("/v1/embeddings", request, "application/json");
+            ASSERT_TRUE(answer);
+            EXPECT_EQ(answer->status, 400) << answer->body;
+        }
+        // the engine and the route answer the same request with the same rows
+        const char *request = R"({"content":"hello there world","pool_groups":[[[0,5]],[[6,17]]],"pool_unit":"byte"})";
+        Owned response;
+        ASSERT_EQ(jllama_embeddings(model, request, false, &response.s), JLLAMA_STATUS_OK) << jllama_last_error();
+        const auto answer = client.Post("/embedding", request, "application/json");
+        ASSERT_TRUE(answer);
+        ASSERT_EQ(answer->status, 200) << answer->body;
+        const json rows = json::parse(response.str()).at(0).at("embedding");
+        EXPECT_EQ(rows.size(), 2u);
+        EXPECT_EQ(json::parse(answer->body).at(0).at("embedding").dump(), rows.dump());
+    }
+    jllama_model_free(model);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+TEST(CApiPooling, PoolGroupsOfADecoderAreCutIntoAtMostSixtyFourPieces) {
+    // A causal model whose pooling is the last token would evaluate its prompt in several batches; with pool_groups
+    // it takes it whole. 64 one-token ranges are answered, a 65th piece is refused.
+    const std::string path = write_tiny_llama_gguf("jllama-pool-groups-decoder");
+    ASSERT_FALSE(path.empty());
+    jllama_model *model = load_tiny(path, {"--embedding", "--pooling", "last", "-c", "128"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    const std::string text(80, 'a');
+    json groups = json::array();
+    for (int i = 0; i < 64; ++i) {
+        groups.push_back(json::array({json::array({i, i + 1})}));
+    }
+    const auto rows = pooled_groups(model, text, groups);
+    ASSERT_EQ(rows.size(), 64u);
+    EXPECT_NE(rows[0], rows[63]) << "every token has the same row: the ranges are not told apart";
+    // a causal model's row depends on the tokens before it only: a group that ends at a token is the text up to there
+    const auto prefix = pooled_groups(model, text, json::parse("[[[0,11]]]"));
+    ASSERT_EQ(prefix.size(), 1u);
+    ASSERT_NO_FATAL_FAILURE(expect_rows_near(prefix[0], rows[10], "the text up to the eleventh token"));
+    EXPECT_EQ(pooled_groups(model, text, groups).size(), 64u) << "the same request again";
+    groups.push_back(json::array({json::array({64, 65})}));
+    Owned refused;
+    expect_refused(
+        jllama_embeddings(model, json{{"content", text}, {"pool_groups", groups}}.dump().c_str(), false, &refused.s),
+        JLLAMA_STATUS_INVALID_REQUEST, "is cut into 65 spans, the max is 64");
     jllama_model_free(model);
     std::error_code ec;
     std::filesystem::remove(path, ec);
@@ -25459,6 +25757,15 @@ const std::vector<pre_tokenizer_split> PRE_TOKENIZER_SPLITS = {
      "a\u00c0b",
      {"a", "\xc3", "\x80", "b"},
      "a\u00c0b a\u01c5"},
+    // b13694 (#35714): Youtu's first regex takes every Hangul letter, \p{Hangul}, not the syllables and the
+    // compatibility letters only; a conjoining letter (U+1100, the bytes e1 84 80) next to a Latin one was one word
+    // with it, which the merges here spell.
+    {"YoutuSplitsAConjoiningHangulLetterFromALatinOne",
+     "youtu",
+     {"a \u00e1", "a\u00e1 \u0126"},
+     "a\u1100",
+     {"a", "\xe1", "\x84", "\x80"},
+     "a\u1100b \ua960\ud7b0"},
     // b13192 (#34408): the pre-tokenizer "bilge" is llama3's regex without the English contractions, so "'dan" of
     // "Ankara'dan" is one pre-token, where llama3 splits off "'d"; until b13191 the vocabulary did not load. The
     // merges build "'dan", which only a pre-token that holds it can use.

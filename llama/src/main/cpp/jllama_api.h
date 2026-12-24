@@ -441,7 +441,9 @@ JLLAMA_API jllama_status jllama_embed(jllama_model *model, const char *prompt, f
  * OpenAI /v1/embeddings response shape (`encoding_format` honoured), else the raw result array. An
  * input is a string, token ids, a raw multimodal prompt object or typed content
  * (`{"content": [{"type": "text" | "image_url" | "input_audio" | "input_video", ...}]}`), as for
- * llama-server; media need the model's projector (`--mmproj`).
+ * llama-server; media need the model's projector (`--mmproj`). `pool_groups` (llama.cpp b13699)
+ * answers one pooled row per group of `[start, end)` ranges of the one text input, in tokens or, with
+ * `"pool_unit": "byte"`, in bytes: mean, cls or last pooling, at most 64 pieces, oai_compat false.
  */
 JLLAMA_API jllama_status jllama_embeddings(jllama_model *model, const char *request_json, bool oai_compat,
                                            char **response_json);

@@ -9,11 +9,14 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import net.ladenthin.llama.ClaudeGenerated;
+import net.ladenthin.llama.value.TextPart;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -117,5 +120,96 @@ public class EmbeddingResponseParserTest {
     @Test
     public void testToBatchRequestJson_emptyCollection() {
         assertThat(parser.toBatchRequestJson(Collections.<String>emptyList()), is("{\"input\":[]}"));
+    }
+
+    // ------------------------------------------------------------------
+    // toPartsRequestJson / parseParts / passesOf
+    // ------------------------------------------------------------------
+
+    @Test
+    public void testToPartsRequestJson_countsBytesOfTheUtf8() {
+        // a 1 byte, \u00e4 2, \u20ac 3, the emoji 4 (two chars), b 1
+        String text = "a\u00e4\u20ac\ud83d\ude00b";
+        String json = parser.toPartsRequestJson(
+                text,
+                Arrays.asList(TextPart.of(0, 1).and(2, 3), TextPart.of(1, 2), TextPart.of(3, 5), TextPart.of(5, 6)));
+        assertThat(
+                json,
+                is("{\"content\":\"" + text
+                        + "\",\"pool_groups\":[[[0,1],[3,6]],[[1,3]],[[6,10]],[[10,11]]],\"pool_unit\":\"byte\"}"));
+    }
+
+    @Test
+    public void testToPartsRequestJson_takesACharacterWholeWhenABoundIsInsideIt() {
+        String text = "x\ud83d\ude00y";
+        String json = parser.toPartsRequestJson(text, Arrays.asList(TextPart.of(0, 2), TextPart.of(2, 4)));
+        assertThat(json.contains("\"pool_groups\":[[[0,5]],[[1,6]]]"), is(true));
+    }
+
+    @Test
+    public void testToPartsRequestJson_anUnpairedSurrogateIsTheOneByteJavaWrites() {
+        // String.getBytes(UTF_8) writes '?' for it, wherever it stands
+        for (String text : Arrays.asList("\ude00ab", "\ud83dab")) {
+            String json = parser.toPartsRequestJson(text, Arrays.asList(TextPart.of(0, 1), TextPart.of(1, 2)));
+            assertThat(json.contains("\"pool_groups\":[[[0,1]],[[1,2]]]"), is(true));
+        }
+        // a low surrogate behind a letter is no second half
+        String json = parser.toPartsRequestJson("a\ude00b", Collections.singletonList(TextPart.of(0, 1)));
+        assertThat(json.contains("\"pool_groups\":[[[0,1]]]"), is(true));
+    }
+
+    @Test
+    public void testToPartsRequestJson_refusesAPartThatEndsAfterTheText() {
+        IllegalArgumentException e = assertThrows(
+                IllegalArgumentException.class,
+                () -> parser.toPartsRequestJson("abc", Collections.singletonList(TextPart.of(1, 4))));
+        assertThat(e.getMessage(), is("the range [1, 4) ends after the text, which has 3 characters"));
+        assertThat(
+                parser.toPartsRequestJson("abc", Collections.singletonList(TextPart.of(1, 3)))
+                        .contains("[[[1,3]]]"),
+                is(true));
+    }
+
+    @Test
+    public void testParseParts_oneVectorPerRow() {
+        List<float[]> rows = parser.parseParts("[{\"index\":0,\"embedding\":[[0.5,1.5],[2.5,3.5]]}]");
+        assertThat(rows, hasSize(2));
+        assertArrayEquals(new float[] {0.5f, 1.5f}, rows.get(0), 0.0f);
+        assertArrayEquals(new float[] {2.5f, 3.5f}, rows.get(1), 0.0f);
+    }
+
+    @Test
+    public void testParseParts_anotherShapeHasNoRows() {
+        assertThat(parser.parseParts("{\"data\":[]}"), is(empty()));
+        assertThat(parser.parseParts("not json"), is(empty()));
+    }
+
+    @Test
+    public void testPassesOf_aPassTakesThirtyTwoRanges() {
+        List<TextPart> parts = new ArrayList<TextPart>();
+        for (int i = 0; i < 33; i++) {
+            parts.add(TextPart.of(i, i + 1));
+        }
+        List<List<TextPart>> passes = parser.passesOf(parts);
+        assertThat(passes, hasSize(2));
+        assertThat(passes.get(0), is(parts.subList(0, 32)));
+        assertThat(passes.get(1), is(parts.subList(32, 33)));
+        assertThat(parser.passesOf(parts.subList(0, 32)), hasSize(1));
+        assertThat(parser.passesOf(Collections.<TextPart>emptyList()), is(empty()));
+    }
+
+    @Test
+    public void testPassesOf_countsTheRangesOfAPartAndLeavesItWhole() {
+        TextPart many = TextPart.of(0, 1);
+        for (int i = 1; i < 40; i++) {
+            many = many.and(2 * i, 2 * i + 1);
+        }
+        TextPart one = TextPart.of(0, 9);
+        assertThat(
+                parser.passesOf(Arrays.asList(one, many, one)),
+                is(Arrays.asList(
+                        Collections.singletonList(one),
+                        Collections.singletonList(many),
+                        Collections.singletonList(one))));
     }
 }
