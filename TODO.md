@@ -351,6 +351,11 @@ Two checks outside the pipeline were red on this branch, none of them a required
 
 ### Open from the llama.cpp bumps (b11968 onward) -- to implement, to decide, to measure
 
+- **From the b13666-b13673 bump (2026-12-23)**: not measured on a GPU -- the rows of an image that stay on the
+  projector's device until the decode (#35273: on the CPU the tests hold the rows a draft model and an MTP head get;
+  on a GPU `mtmd_batch_transfer_output` copies a tensor of another backend), CUDA's overlap of the shared expert with
+  the expert cache's fills (#35512, `--moe-cache-mib`) and GLU in place on CUDA, Vulkan and Metal (#34944; the fused
+  gate/up kernel of CUDA relies on new allocation rules).
 - **From the b13652-b13666 bump (2026-12-23)**: the GPU changes are not measured -- CUDA's CUMSUM over long rows (#35545),
   its and HIP's argsort of rows wider than the shared memory (#35468), cuBLAS instead of MMQ on sm_80 (#35247: an A100
   sweep at `-ub 512` against the b13652 module would show it), HIP's NVFP4 decode (#35594), Vulkan's workgroups on

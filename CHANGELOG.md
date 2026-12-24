@@ -756,6 +756,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **llama.cpp b13673** (from b13666, 7 upstream commits). A chat template's `sort`, `min`, `max`, `unique` and
+  `dictsort` ignore the case of strings unless it asks for `case_sensitive`, as jinja2 does (#35691), so the prompt
+  of a template that sorts can change: Gemma 4's lists a tool's parameters that way. The server hands an image's or a clip's embeddings to
+  the model, and to a draft model or an MTP head next to it, without a copy through the host (#35273), and the
+  feed-forward's gated activation is computed in place, which needs less compute memory (#34944). The CUDA module
+  overlaps the shared expert of a mixture of experts with the filling of its expert cache (#35512). The patch series
+  applies unchanged; no source of this project changed.
 - **llama.cpp b13666** (from b13652, 14 upstream commits). A chat template may call `isalnum()` on a string (#35654),
   as Relic-Y2K's does on the keys of a tool's schema; it failed the load or the request before. The CUDA module
   computes a cumulative sum over a long row in segments (#35545), sorts a row that does not fit a GPU's shared memory
