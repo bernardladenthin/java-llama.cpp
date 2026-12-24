@@ -850,6 +850,38 @@ public class OpenAiRequestMapperTest {
         assertThat(out.has("some_future_field"), is(false));
     }
 
+    @Test
+    public void theReasoningBudgetMessageIsForwarded() throws IOException {
+        String head = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_budget_tokens\":1";
+        assertThat(
+                mapAndSerialize(head + ",\"reasoning_budget_message\":\"Time is up.\"}")
+                        .path("reasoning_budget_message")
+                        .asText(),
+                is("Time is up."));
+        // an empty one is a value: it overrides the model's --reasoning-budget-message
+        JsonNode empty =
+                mapAndSerialize(head + ",\"reasoning_budget_message\":\"\"}").path("reasoning_budget_message");
+        assertThat(empty.isTextual(), is(true));
+        assertThat(empty.asText(), is(""));
+        // null leaves the model's own
+        assertThat(
+                mapAndSerialize(head + ",\"reasoning_budget_message\":null}").has("reasoning_budget_message"),
+                is(false));
+    }
+
+    /** Every llama.cpp field {@code applyLlamaCppRequestFields} reads, each at a value of its own; the Responses test sends them too. */
+    static final String LLAMA_CPP_CHAT_FIELDS = "\"mirostat\":2,\"mirostat_tau\":4.5,\"mirostat_eta\":0.2,"
+            + "\"dry_multiplier\":0.8,\"dry_base\":1.5,\"dry_allowed_length\":3,\"dry_penalty_last_n\":64,"
+            + "\"dry_sequence_breakers\":[\"\\n\",\":\"],"
+            + "\"samplers\":[\"top_k\",\"temperature\"],"
+            + "\"adaptive_target\":0.6,\"adaptive_decay\":0.5,"
+            + "\"backend_sampling\":true,\"post_sampling_probs\":true,\"return_tokens\":true,"
+            + "\"timings_per_token\":true,"
+            + "\"t_max_predict_ms\":1500,\"n_discard\":4,\"n_indent\":2,\"sse_ping_interval\":7,"
+            + "\"reasoning_format\":\"deepseek\",\"continue_final_message\":true,"
+            + "\"add_generation_prompt\":false,\"preserved_tokens\":[\"<tool>\"],"
+            + "\"lora\":[{\"id\":0,\"scale\":0.5}]";
+
     /**
      * The llama.cpp fields upstream's chat parser copies from an OpenAI chat body into the request
      * (oaicompat_chat_params_parse: "This allows user to use llama.cpp-specific params like mirostat via
@@ -858,18 +890,8 @@ public class OpenAiRequestMapperTest {
      */
     @Test
     public void theLlamaCppFieldsOfAChatRequestAreForwarded() throws IOException {
-        JsonNode chat = mapAndSerialize("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
-                + "\"mirostat\":2,\"mirostat_tau\":4.5,\"mirostat_eta\":0.2,"
-                + "\"dry_multiplier\":0.8,\"dry_base\":1.5,\"dry_allowed_length\":3,\"dry_penalty_last_n\":64,"
-                + "\"dry_sequence_breakers\":[\"\\n\",\":\"],"
-                + "\"samplers\":[\"top_k\",\"temperature\"],"
-                + "\"adaptive_target\":0.6,\"adaptive_decay\":0.5,"
-                + "\"backend_sampling\":true,\"post_sampling_probs\":true,\"return_tokens\":true,"
-                + "\"timings_per_token\":true,"
-                + "\"t_max_predict_ms\":1500,\"n_discard\":4,\"n_indent\":2,\"sse_ping_interval\":7,"
-                + "\"reasoning_format\":\"deepseek\",\"continue_final_message\":true,"
-                + "\"add_generation_prompt\":false,\"preserved_tokens\":[\"<tool>\"],"
-                + "\"lora\":[{\"id\":0,\"scale\":0.5}]}");
+        JsonNode chat = mapAndSerialize(
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]," + LLAMA_CPP_CHAT_FIELDS + "}");
         assertThat(chat.path("mirostat").asInt(), is(2));
         assertThat(chat.path("mirostat_tau").asDouble(), closeTo(4.5, 1e-6));
         assertThat(chat.path("mirostat_eta").asDouble(), closeTo(0.2, 1e-6));

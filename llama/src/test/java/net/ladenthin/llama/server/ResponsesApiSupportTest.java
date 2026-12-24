@@ -419,7 +419,28 @@ public class ResponsesApiSupportTest {
                 "reasoning_budget_tokens|100",
                 "thinking_budget_tokens|100",
                 "logit_bias|{\"42\":-100}",
-                "n_probs|3"
+                "n_probs|3",
+                "mirostat|2",
+                "mirostat_tau|4.5",
+                "mirostat_eta|0.2",
+                "dry_multiplier|0.8",
+                "dry_base|1.5",
+                "dry_allowed_length|3",
+                "dry_penalty_last_n|64",
+                "dry_sequence_breakers|[\"END\"]",
+                "samplers|[\"top_k\"]",
+                "adaptive_target|0.6",
+                "adaptive_decay|0.5",
+                "backend_sampling|true",
+                "t_max_predict_ms|1500",
+                "n_discard|4",
+                "n_indent|2",
+                "reasoning_effort|\"low\"",
+                "reasoning_budget_message|\"Time is up.\"",
+                "reasoning_format|\"none\"",
+                "add_generation_prompt|false",
+                "continue_final_message|true",
+                "lora|[{\"id\":0,\"scale\":0.5}]"
             })
     public void requestFieldsTheChatMapperReadsPassThroughLikeUpstream(String field, String json) throws IOException {
         // upstream's convert_responses_to_chatcmpl copies the whole body into the chat request; the
@@ -429,6 +450,36 @@ public class ResponsesApiSupportTest {
                 (com.fasterxml.jackson.databind.node.ObjectNode) read("{\"model\":\"m\",\"input\":\"hi\"}");
         request.set(field, value);
         assertThat(ResponsesApiSupport.toOpenAiChatRequest(request).path(field), is(value));
+    }
+
+    @Test
+    public void theLlamaCppFieldsReachTheInferenceParametersAsOnTheChatRoute() throws IOException {
+        // the allowlist and the shared chat mapper are two lists: until 2026-12-24 a Responses request with
+        // mirostat, DRY, samplers, a time limit or a LoRA scale at its top level lost them without a word
+        com.fasterxml.jackson.databind.node.ObjectNode chat = (com.fasterxml.jackson.databind.node.ObjectNode)
+                read("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+                        + OpenAiRequestMapperTest.LLAMA_CPP_CHAT_FIELDS + "}");
+        com.fasterxml.jackson.databind.node.ObjectNode responses = (com.fasterxml.jackson.databind.node.ObjectNode)
+                read("{\"input\":\"hi\"," + OpenAiRequestMapperTest.LLAMA_CPP_CHAT_FIELDS + "}");
+        chat.remove(java.util.Arrays.asList(
+                "post_sampling_probs", "return_tokens", "timings_per_token", "sse_ping_interval", "preserved_tokens"));
+
+        OpenAiRequestMapper mapper = new OpenAiRequestMapper();
+        assertThat(
+                read(mapper.toInferenceParameters(ResponsesApiSupport.toOpenAiChatRequest(responses))
+                        .toJson()),
+                is(read(mapper.toInferenceParameters(chat).toJson())));
+    }
+
+    @Test
+    public void theReasoningObjectWinsOverTheChatField() throws IOException {
+        // as upstream, whose converter writes reasoning.effort over the copied body
+        assertThat(
+                ResponsesApiSupport.toOpenAiChatRequest(read(
+                                "{\"input\":\"hi\",\"reasoning_effort\":\"low\",\"reasoning\":{\"effort\":\"high\"}}"))
+                        .path("reasoning_effort")
+                        .asText(),
+                is("high"));
     }
 
     @Test
