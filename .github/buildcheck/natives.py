@@ -570,6 +570,25 @@ def check_cuda_architectures(linux_script_text, workflow_text):
     return []
 
 
+def check_openvino_version(readme_text, workflow_text):
+    """Both OpenVINO modules are built against one release, and the README's two rows name it: the Linux module
+    asks for that release's versioned soname (libopenvino.so.2651 for 2026.5.1), so a user with another OpenVINO
+    gets a module that does not open, without a word."""
+    built = re.findall(r"/openvino/packages/([0-9.]+)/(?:linux|windows)/openvino_toolkit_", workflow_text)
+    if len(built) != 2:
+        return [f"publish.yml must download the OpenVINO archive twice (Linux, Windows), found {len(built)}"]
+    if built[0] != built[1]:
+        return [f"the OpenVINO modules are built against different releases: {built[0]} and {built[1]}"]
+    major, minor, patch = built[0].split(".")
+    soname = f"libopenvino.so.{major[2:]}{minor}{patch}"
+    failures = []
+    for classifier, wanted in (("openvino-linux-x86-64", (built[0], soname)), ("openvino-windows-x86-64", (built[0],))):
+        row = next((line for line in readme_text.splitlines() if line.startswith(f"| `{classifier}` |")), "")
+        failures += [f"README.md, row {classifier}: names no '{w}', the release publish.yml builds the module with"
+                     for w in wanted if w not in row]
+    return failures
+
+
 def read(root, path):
     with open(os.path.join(root, path), encoding="utf-8") as f:
         return f.read()
@@ -594,4 +613,5 @@ def check(root):
             + check_module_readmes(readme, {p: read(root, p) for p in MODULE_READMES})
             + check_agent_version(read(root, "pom.xml"), read(root, "llama-atmosphere-agent/pom.xml"))
             + check_agent_license(read(root, "LICENSE"), read(root, "llama-atmosphere-agent/LICENSE"))
-            + check_cuda_architectures(read(root, CUDA_LINUX_SCRIPT), read(root, ".github/workflows/publish.yml")))
+            + check_cuda_architectures(read(root, CUDA_LINUX_SCRIPT), read(root, ".github/workflows/publish.yml"))
+            + check_openvino_version(readme, read(root, ".github/workflows/publish.yml")))

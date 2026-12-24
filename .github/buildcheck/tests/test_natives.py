@@ -469,6 +469,34 @@ class CudaArchitecturesTest(unittest.TestCase):
         self.assertIn("exactly once", natives.check_cuda_architectures(self.script(self.LIST), self.workflow())[0])
 
 
+class OpenvinoVersionTest(unittest.TestCase):
+    """The OpenVINO release of publish.yml's two archives is the one the README tells a user to install."""
+
+    @staticmethod
+    def workflow(linux, windows):
+        base = "https://storage.openvinotoolkit.org/repositories/openvino/packages"
+        return (f'url="{base}/{linux}/linux/openvino_toolkit_ubuntu24_{linux}.1.tgz"\n'
+                f'$url = "{base}/{windows}/windows/openvino_toolkit_windows_{windows}.1.zip"\n')
+
+    README = ("| `openvino-linux-x86-64` | OpenVINO 2026.5.1, `libopenvino.so.2651` |\n"
+              "| `openvino-windows-x86-64` | OpenVINO 2026.5.1 |\n")
+
+    def test_the_release_both_rows_name_passes(self):
+        self.assertEqual(natives.check_openvino_version(self.README, self.workflow("2026.5.1", "2026.5.1")), [])
+
+    def test_a_bump_the_readme_did_not_follow_is_named_with_its_soname(self):
+        failures = natives.check_openvino_version(self.README, self.workflow("2027.0.0", "2027.0.0"))
+        self.assertEqual(len(failures), 3, failures)
+        self.assertIn("libopenvino.so.2700", failures[1])
+
+    def test_two_releases_fail(self):
+        self.assertIn("different releases",
+                      natives.check_openvino_version(self.README, self.workflow("2026.5.1", "2026.5.0"))[0])
+
+    def test_an_archive_that_is_not_found_fails(self):
+        self.assertIn("found 0", natives.check_openvino_version(self.README, "")[0])
+
+
 class RepositoryTest(unittest.TestCase):
     """The checks over this repository: what code-style runs, so a red here is a red there."""
 

@@ -67,6 +67,14 @@ import org.jspecify.annotations.Nullable;
  * file-scope globals, so only one {@code NativeServer} may run at a time; {@link #start()} throws if
  * another instance is already running.</p>
  *
+ * <p><strong>A file of the user.</strong> A classic or router server whose origins are restricted
+ * ({@code --cors-origins} with anything but {@code *}, which {@code --tools}, MCP servers and
+ * {@code --ui-mcp-proxy} set by themselves) and which listens on loopback or has an API key lets the WebUI
+ * keep its settings in {@code ui.json} of llama's config directory of the user running the JVM
+ * ({@code $XDG_CONFIG_HOME/llama}, else {@code ~/.config/llama}; {@code %APPDATA%\llama} on Windows). It is
+ * written only when the WebUI saves a setting. A server with the default origins, and an attached one,
+ * keeps none.</p>
+ *
  * <p>Typical use:</p>
  * <pre>{@code
  * try (NativeServer server = new NativeServer(
