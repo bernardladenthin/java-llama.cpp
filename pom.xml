@@ -133,6 +133,19 @@ SPDX-License-Identifier: MIT
 					<groupId>org.apache.maven.plugins</groupId>
 					<artifactId>maven-surefire-plugin</artifactId>
 					<version>3.7.0</version>
+					<configuration>
+						<!--
+							Every model load applies the user's llama.cpp config.ini before its own arguments
+							($XDG_CONFIG_HOME/llama, %APPDATA%\llama), and an embedded router keeps files in
+							$LLAMA_HOME: a key of the developer's own file changed what the tests load. The
+							directory is never created. PIT reads none of this.
+						-->
+						<environmentVariables>
+							<XDG_CONFIG_HOME>${project.build.directory}/no-user-config</XDG_CONFIG_HOME>
+							<APPDATA>${project.build.directory}/no-user-config</APPDATA>
+							<LLAMA_HOME>${project.build.directory}/no-user-config</LLAMA_HOME>
+						</environmentVariables>
+					</configuration>
 				</plugin>
 				<!--
 					Bound by the clean and default lifecycles (clean, install, deploy) or invoked by prefix
