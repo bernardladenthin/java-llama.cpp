@@ -65,7 +65,7 @@ import org.slf4j.LoggerFactory;
  *       streaming (Server-Sent Events, upstream's own {@code text_completion} chunks with {@code usage}
  *       on the last) when {@code stream:true} and non-streaming otherwise.</li>
  *   <li>{@code POST /v1/embeddings} — embeddings (requires the model to be loaded in embedding
- *       mode).</li>
+ *       mode); {@code POST /embedding} answers in llama.cpp's own shape and takes {@code pool_groups}.</li>
  *   <li>{@code POST /v1/messages/count_tokens}, {@code POST /v1/responses/input_tokens} and
  *       {@code POST /v1/chat/completions/input_tokens} — the prompt tokens of the request of the route
  *       before them, counted without generating ({@link OpenAiBackend#countTokens}).</li>
@@ -115,6 +115,9 @@ public final class OpenAiCompatServer implements AutoCloseable {
 
     /** The text-completions route. */
     public static final String PATH_COMPLETIONS = "/v1/completions";
+
+    /** llama.cpp's own embeddings route, which answers its raw result array. */
+    public static final String PATH_EMBEDDING = "/embedding";
 
     /** The embeddings route. */
     public static final String PATH_EMBEDDINGS = "/v1/embeddings";
@@ -310,6 +313,7 @@ public final class OpenAiCompatServer implements AutoCloseable {
         register("/completions", this::handleCompletions);
         register(PATH_EMBEDDINGS, this::handleEmbeddings);
         register("/embeddings", this::handleEmbeddings);
+        register(PATH_EMBEDDING, this::handleNativeEmbedding);
         register(PATH_RERANK, this::handleRerank);
         register("/rerank", this::handleRerank);
         register("/reranking", this::handleRerank);
@@ -556,6 +560,26 @@ public final class OpenAiCompatServer implements AutoCloseable {
         try {
             JsonNode request = requirePostJson(exchange);
             if (request != null) {
+                completeNonStreaming(exchange, request, backend::embeddings);
+            }
+        } finally {
+            exchange.close();
+        }
+    }
+
+    /**
+     * llama.cpp's {@code /embedding}: the same request, answered in llama.cpp's shape whichever field names the
+     * text, and the route that takes {@code pool_groups}, which the OpenAI shape has no place for. The backend
+     * answers a request with {@code content} in that shape; {@code input} wins when both are there, as there.
+     */
+    private void handleNativeEmbedding(HttpExchange exchange) throws IOException {
+        try {
+            JsonNode request = requirePostJson(exchange);
+            if (request != null) {
+                if (request.isObject() && request.has("input")) {
+                    ObjectNode body = (ObjectNode) request;
+                    body.set("content", body.remove("input"));
+                }
                 completeNonStreaming(exchange, request, backend::embeddings);
             }
         } finally {

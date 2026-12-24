@@ -133,12 +133,12 @@ public class EmbeddingResponseParser {
      * @param parts the parts
      * @return the lists; empty for no parts
      */
-    public List<List<TextPart>> passesOf(List<TextPart> parts) {
+    public List<List<TextPart>> passesOf(Iterable<TextPart> parts) {
         List<List<TextPart>> passes = new ArrayList<List<TextPart>>();
         List<TextPart> pass = new ArrayList<TextPart>();
         int ranges = 0;
         for (TextPart part : parts) {
-            if (!pass.isEmpty() && ranges + part.getRangeCount() > RANGES_PER_PASS) {
+            if (ranges + part.getRangeCount() > RANGES_PER_PASS && !pass.isEmpty()) {
                 passes.add(pass);
                 pass = new ArrayList<TextPart>();
                 ranges = 0;
@@ -163,7 +163,8 @@ public class EmbeddingResponseParser {
      * @return the request JSON string
      * @throws IllegalArgumentException when a range ends after the text
      */
-    public String toPartsRequestJson(String text, List<TextPart> parts) {
+    public String toPartsRequestJson(String text, Iterable<TextPart> parts) {
+        int length = text.length();
         int[] byteOffsets = utf8Offsets(text);
         ObjectNode root = OBJECT_MAPPER.createObjectNode();
         root.put("content", text);
@@ -173,9 +174,9 @@ public class EmbeddingResponseParser {
             for (int range = 0; range < part.getRangeCount(); range++) {
                 int start = part.getStart(range);
                 int end = part.getEnd(range);
-                if (end > text.length()) {
+                if (end > length) {
                     throw new IllegalArgumentException("the range [" + start + ", " + end
-                            + ") ends after the text, which has " + text.length() + " characters");
+                            + ") ends after the text, which has " + length + " characters");
                 }
                 group.addArray().add(byteOffsets[start]).add(byteOffsets[splitsAPair(text, end) ? end + 1 : end]);
             }
@@ -185,7 +186,7 @@ public class EmbeddingResponseParser {
     }
 
     /**
-     * Parse the rows of a request {@link #toPartsRequestJson(String, List)} built: the raw (not OpenAI) response,
+     * Parse the rows of a request {@link #toPartsRequestJson(String, Iterable)} built: the raw (not OpenAI) response,
      * {@code [{"index": 0, "embedding": [[...], ...]}]}.
      *
      * @param json the response JSON
@@ -222,10 +223,11 @@ public class EmbeddingResponseParser {
      * has the offset of the first. An unpaired surrogate is the one byte {@code '?'} that Java's encoder writes.
      */
     private static int[] utf8Offsets(String text) {
-        int[] offsets = new int[text.length() + 1];
+        int length = text.length();
+        int[] offsets = new int[length + 1];
         int bytes = 0;
         int i = 0;
-        while (i < text.length()) {
+        while (i < length) {
             offsets[i] = bytes;
             int codePoint = text.codePointAt(i);
             if (Character.charCount(codePoint) == 2) {
@@ -237,7 +239,7 @@ public class EmbeddingResponseParser {
                 i++;
             }
         }
-        offsets[text.length()] = bytes;
+        offsets[length] = bytes;
         return offsets;
     }
 

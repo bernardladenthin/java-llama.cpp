@@ -24,6 +24,8 @@ import java.net.Socket;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import net.ladenthin.llama.exception.InvalidRequestException;
@@ -309,6 +311,38 @@ public class OpenAiCompatServerHttpTest extends OpenAiServerTestSupport {
             Response response = post(server.getPort(), "/v1/embeddings", "{\"input\":\"hi\"}", "");
             assertThat(response.code, is(200));
             assertThat(response.body, containsString("embedding"));
+        }
+    }
+
+    /**
+     * llama.cpp's /embedding answers in its own shape whichever field names the text, which the backend decides by
+     * the field, so the route passes the text on as {@code content}; /v1/embeddings passes the request as it is.
+     */
+    @Test
+    public void theNativeEmbeddingRoutePassesTheTextAsContent() throws IOException {
+        List<String> seen = new CopyOnWriteArrayList<>();
+        OpenAiBackend backend = new FakeBackend() {
+            @Override
+            public String embeddings(JsonNode request) {
+                seen.add(request.toString());
+                return "[]";
+            }
+        };
+        try (OpenAiCompatServer server = new OpenAiCompatServer(backend, config()).start()) {
+            int port = server.getPort();
+            String request = "{\"input\":\"hi\",\"pool_groups\":[[[0,1]]]}";
+            assertThat(post(port, "/embedding", request, "").code, is(200));
+            assertThat(post(port, "/embedding", "{\"content\":\"a\"}", "").code, is(200));
+            assertThat(post(port, "/embedding", "{\"content\":\"a\",\"input\":\"b\"}", "").code, is(200));
+            assertThat(post(port, "/v1/embeddings", request, "").code, is(200));
+            assertThat(
+                    seen,
+                    is(Arrays.asList(
+                            "{\"pool_groups\":[[[0,1]]],\"content\":\"hi\"}",
+                            "{\"content\":\"a\"}",
+                            "{\"content\":\"b\"}",
+                            request)));
+            assertThat(get(port, "/embedding", "").code, is(405));
         }
     }
 

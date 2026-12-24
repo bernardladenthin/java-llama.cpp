@@ -15,6 +15,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   text's characters (a part may have several); the byte offsets llama.cpp wants are computed here, and more than 32
   ranges take several passes, since llama.cpp cuts a text into at most 64 pieces. Tests: `TextPartTest`,
   `EmbeddingResponseParserTest`, `LlamaEmbeddingsTest#testEmbedPartsOfOneText` (nomic, in CI).
+- **`OpenAiCompatServer` serves `POST /embedding`**, llama.cpp's own embeddings route: its raw result array whichever of
+  `input` and `content` names the text, and `pool_groups`, which `/v1/embeddings` refuses as llama.cpp's does
+  (`OpenAiCompatServerHttpTest`).
 - **A generated Pixtral vision projector for the C++ tests** (`write_tiny_pixtral_mmproj_gguf()`, `CApiPixtral`, a row
   of `CApiEveryProjectorTensor`): Mistral Small 3.1's merger and the original without one.
 - **`pool_groups` and `pool_unit` in an embeddings request** (llama.cpp b13699, #34451): several parts of one text --
@@ -788,11 +791,10 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   Phonon split a long text at the sentence marks of Chinese, Japanese, Hindi and Arabic too, so the model no longer
   skips words, and a Phonon GGUF converted with this llama.cpp or later spaces Japanese text as the model was trained
   (#35380; `CApiPocketTtsText`; the language comes from the checkpoint or from `lang`). Youtu's tokenizer splits every
-  Hangul letter as its original does (#35714). The CPU's softmax takes one pass instead of three (#26468,
-  `test_soft_max.cpp`), and its Q4_K products on ARM with i8mm are the same with every compiler (#33543). A mixture of
+  Hangul letter as its original does (#35714). The CPU's softmax copies, scales and masks a row in one pass
+  instead of three (#26468, `test_soft_max.cpp`), and its Q4_K products on ARM with i8mm are the same with every compiler (#33543). A mixture of
   experts whose experts stay on the CPU next to a GPU no longer reads its whole file at the start (#35518). The Vulkan
-  module gets back two optimisations on AMD's Windows driver 26.12.1 (#35074), works around Qualcomm's Android driver
-  (#34727) and uses fast device memory on NVIDIA's DGX and RTX Spark under Windows (#35049); the OpenCL module runs
+  module gets back two optimisations on AMD's Windows driver 26.12.1 (#35074) and uses fast device memory on NVIDIA's DGX and RTX Spark under Windows (#35049); the OpenCL module runs
   GET_ROWS over Q8_0 and 2D pooling itself (#32204, #35763). None of the GPU changes was measured (TODO.md). The patch
   series applies unchanged; the WebUI did not change.
 - **llama.cpp b13689** (from b13685, four upstream commits). A PLaMo 2 model answers again: its first decode ended the

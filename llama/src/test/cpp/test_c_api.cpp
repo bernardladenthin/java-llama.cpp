@@ -5917,7 +5917,7 @@ TEST_P(CApiEveryProjectorTensor, ChangesTheAnswerToItsMediaWhenItChanges) {
 INSTANTIATE_TEST_SUITE_P(Projectors, CApiEveryProjectorTensor,
                          ::testing::Values(sweep_case{"llava"}, sweep_case{"gemma3"}, sweep_case{"ultravox"},
                                            sweep_case{"qwen3a"}, sweep_case{"lfm3vl"}, sweep_case{"lfm3a"},
-                                           sweep_case{"muse_glimmer_1_5"}),
+                                           sweep_case{"muse_glimmer_1_5"}, sweep_case{"pixtral"}),
                          sweep_case_name);
 
 TEST(CApiWeightScales, AScaleTensorIsTheSameModelAsTheScaledWeights) {
@@ -22239,20 +22239,32 @@ TEST(CApiBert, PoolGroupsThatCannotBeCutAreTheCallersFaultAndTheServerRouteAnswe
 }
 
 TEST(CApiPooling, PoolGroupsOfADecoderAreCutIntoAtMostSixtyFourPieces) {
-    // A causal model whose pooling is the last token would evaluate its prompt in several batches; with pool_groups
-    // it takes it whole. 64 one-token ranges are answered, a 65th piece is refused.
+    // 64 one-token ranges of a causal model with last pooling are answered, a 65th piece is refused.
     const std::string path = write_tiny_llama_gguf("jllama-pool-groups-decoder");
     ASSERT_FALSE(path.empty());
     jllama_model *model = load_tiny(path, {"--embedding", "--pooling", "last", "-c", "128"});
     ASSERT_NE(model, nullptr) << jllama_last_error();
-    const std::string text(80, 'a');
+    // letters that differ: the rows of a repeated one agree up to rounding
+    std::string text;
+    for (int i = 0; i < 80; ++i) {
+        text += static_cast<char>('a' + i * 7 % 26);
+    }
     json groups = json::array();
     for (int i = 0; i < 64; ++i) {
         groups.push_back(json::array({json::array({i, i + 1})}));
     }
     const auto rows = pooled_groups(model, text, groups);
     ASSERT_EQ(rows.size(), 64u);
-    EXPECT_NE(rows[0], rows[63]) << "every token has the same row: the ranges are not told apart";
+    const auto difference = [](const std::vector<float> &a, const std::vector<float> &b) {
+        float max = 0.0f;
+        for (size_t j = 0; j < a.size(); ++j) {
+            max = std::max(max, std::fabs(a[j] - b[j]));
+        }
+        return max;
+    };
+    for (size_t i = 1; i < rows.size(); ++i) {
+        ASSERT_GT(difference(rows[i - 1], rows[i]), 1e-2f) << "the rows of tokens " << i - 1 << " and " << i;
+    }
     // a causal model's row depends on the tokens before it only: a group that ends at a token is the text up to there
     const auto prefix = pooled_groups(model, text, json::parse("[[[0,11]]]"));
     ASSERT_EQ(prefix.size(), 1u);
@@ -22263,6 +22275,18 @@ TEST(CApiPooling, PoolGroupsOfADecoderAreCutIntoAtMostSixtyFourPieces) {
     expect_refused(
         jllama_embeddings(model, json{{"content", text}, {"pool_groups", groups}}.dump().c_str(), false, &refused.s),
         JLLAMA_STATUS_INVALID_REQUEST, "is cut into 65 spans, the max is 64");
+    jllama_model_free(model);
+
+    // Last pooling lets a prompt longer than the physical batch be evaluated in pieces, but the spans of a piece are
+    // gone with the next one: with pool_groups such a text is refused, where its one embedding is answered.
+    model = load_tiny(path, {"--embedding", "--pooling", "last", "-c", "128", "-b", "32", "-ub", "32"});
+    ASSERT_NE(model, nullptr) << jllama_last_error();
+    EXPECT_EQ(embedding_rows(model, text, 32).size(), 1u);
+    Owned too_large;
+    expect_refused(jllama_embeddings(model, json{{"content", text}, {"pool_groups", {{{0, 1}}}}}.dump().c_str(), false,
+                                     &too_large.s),
+                   JLLAMA_STATUS_INVALID_REQUEST, "too large to process");
+    EXPECT_EQ(pooled_groups(model, text.substr(0, 32), json::parse("[[[0,32]]]")).size(), 1u);
     jllama_model_free(model);
     std::error_code ec;
     std::filesystem::remove(path, ec);

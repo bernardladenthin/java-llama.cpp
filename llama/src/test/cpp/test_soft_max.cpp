@@ -3,10 +3,10 @@
 // SPDX-License-Identifier: MIT
 //
 // The CPU's softmax scales a row and adds the mask in one pass into its output (b13695, upstream #26468); until
-// b13694 it did so in a work buffer of its own, in two passes. Held to the rule in double -- exp(a * scale + slope *
-// mask), normalised over the row -- for rows of 1 to 259 values (whole SIMD blocks and a rest), without a mask, with
-// an F32 and an F16 one that also masks values out with -inf, with ALiBi's slope per head (max_bias), out of place and
-// in place, on 1 and 3 threads. Coverage of the new kernel; red with the rest after the last whole block left out,
+// b13694 it copied, scaled and masked the row in a work buffer, in three. Held to the rule in double -- exp(a * scale +
+// slope * mask), normalised over the row -- for rows of 1 to 259 values (whole SIMD blocks and a rest), without a mask,
+// with an F32 and an F16 one that also masks values out with -inf, with ALiBi's slope per head (max_bias), out of place
+// and in place, on 1 and 3 threads. Coverage of the new kernel; red with the rest after the last whole block left out,
 // and with the mask taken without its slope.
 
 #include "ggml-cpu.h"
