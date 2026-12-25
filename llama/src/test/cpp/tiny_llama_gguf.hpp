@@ -333,6 +333,10 @@ struct tiny_model_spec {
     // arch "gemma4": how many frequency pairs of a full-attention head RoPE rotates; rope_freqs holds 1 for
     // them and 1e30 for the rest, as the converter writes it for a partial rotation (-1: every pair, all ones).
     int rope_freqs_rotated = -1;
+    // arch "gemma4": the width of the per-layer embeddings (0: none), as the small models have them (E2B, E4B): an
+    // embedding table with a row of n_layer slices per token, a projection of the token embedding to the same shape,
+    // and in every layer a gate, a projection back and a norm.
+    int n_embd_per_layer = 0;
 
   private:
     // the spec a factory starts from: the defaults with its architecture and prefix
@@ -485,16 +489,24 @@ struct tiny_model_spec {
     // (n_head * head_dim, n_head_kv * head_dim) instead of per head.
     static tiny_model_spec olmo2(const std::string &prefix = "jllama-olmo2") { return of("olmo2", prefix); }
 
-    // Gemma 4, dense and without per-layer embeddings: sliding, full, sliding, full layer, the last two
-    // sharing the KV of the first two (layer 2 reads layer 0's, layer 3 layer 1's), the sliding-window
-    // heads half as wide; norms on the queries and keys, sandwich norms, a GELU feed-forward, the
-    // output tied to the token embedding.
+    // Gemma 4, dense and without per-layer embeddings (gemma4_ple has them): sliding, full, sliding, full layer, the
+    // last two sharing the KV of the first two (layer 2 reads layer 0's, layer 3 layer 1's), the sliding-window heads
+    // half as wide; norms on the queries and keys, sandwich norms, a GELU feed-forward, the output tied to the token
+    // embedding.
     static tiny_model_spec gemma4(int window = 8, const std::string &prefix = "jllama-gemma4") {
         tiny_model_spec spec = of("gemma4", prefix);
         spec.n_layer = 4;
         spec.sliding(window, {1, 0, 1, 0});
         spec.head_dim_swa = spec.head_dim / 2;
         spec.n_kv_shared = 2;
+        return spec;
+    }
+
+    // Gemma 4 with per-layer embeddings, the shape of the E2B and E4B models: gemma4() plus a slice of 8 values per
+    // token and layer. The matrices they add are drawn after the others of a layer, so it is another model.
+    static tiny_model_spec gemma4_ple(int window = 8, const std::string &prefix = "jllama-gemma4-ple") {
+        tiny_model_spec spec = gemma4(window, prefix);
+        spec.n_embd_per_layer = 8;
         return spec;
     }
 
@@ -1919,7 +1931,8 @@ class olmo2_writer : public decoder_writer {
 };
 
 // Gemma 4: sliding-window layers with heads of their own width, the last layers reading the KV of earlier ones,
-// sandwich norms, the token embedding as the output layer, and RoPE frequency factors for the full-attention layers.
+// sandwich norms, the token embedding as the output layer, RoPE frequency factors for the full-attention layers, and
+// the per-layer embeddings of the small models.
 class gemma4_writer : public decoder_writer {
   public:
     using decoder_writer::decoder_writer;
@@ -1931,11 +1944,19 @@ class gemma4_writer : public decoder_writer {
         f.u32(f.key("attention.shared_kv_layers"), static_cast<uint32_t>(spec.n_kv_shared));
         f.head_length(static_cast<uint32_t>(spec.head_dim_swa), "_swa");
         f.u32(f.key("rope.dimension_count_swa"), static_cast<uint32_t>(spec.head_dim_swa));
-        f.u32(f.key("embedding_length_per_layer_input"), 0); // no per-layer embeddings
+        f.u32(f.key("embedding_length_per_layer_input"), static_cast<uint32_t>(spec.n_embd_per_layer));
     }
     bool tied_output() const override { return true; }
-    // the frequency factors of the full-attention layers' RoPE
-    void output_extras() override { rope_freqs(); }
+    // the frequency factors of the full-attention layers' RoPE, and the model's half of the per-layer embeddings
+    void output_extras() override {
+        rope_freqs();
+        if (spec.n_embd_per_layer > 0) {
+            const int all_layers = spec.n_embd_per_layer * spec.n_layer;
+            random("per_layer_token_embd.weight", {all_layers, n_vocab}, 0.1f);
+            matrix("per_layer_model_proj.weight", {spec.n_embd, all_layers});
+            ones("per_layer_proj_norm.weight", spec.n_embd_per_layer);
+        }
+    }
     void layer(int il, const std::string &p) override {
         const int hd = spec.swa_pattern.at(il) != 0 ? spec.head_dim_swa : spec.head_dim;
         const bool has_kv = il < spec.n_layer - spec.n_kv_shared;
@@ -1952,6 +1973,11 @@ class gemma4_writer : public decoder_writer {
         ones(p + "ffn_norm.weight", spec.n_embd);
         gated_ffn(p, spec.n_ff);
         ones(p + "post_ffw_norm.weight", spec.n_embd);
+        if (spec.n_embd_per_layer > 0) {
+            matrix(p + "inp_gate.weight", {spec.n_embd, spec.n_embd_per_layer});
+            matrix(p + "proj.weight", {spec.n_embd_per_layer, spec.n_embd});
+            ones(p + "post_norm.weight", spec.n_embd);
+        }
     }
 };
 

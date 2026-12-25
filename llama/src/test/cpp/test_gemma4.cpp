@@ -44,7 +44,8 @@ using jllama_test::outputs_at;
 using jllama_test::tokens_of;
 
 struct gemma4_model : jllama_test::cpu_model {
-    gemma4_model() : cpu_model(jllama_test::write_tiny_llama_gguf(jllama_test::tiny_model_spec::gemma4())) {}
+    explicit gemma4_model(const jllama_test::tiny_model_spec &spec = jllama_test::tiny_model_spec::gemma4())
+        : cpu_model(jllama_test::write_tiny_llama_gguf(spec)) {}
 
     // a context of n_seq sequences; F32 cache and no flash attention, so the comparison is about the
     // graph and not about the cache's rounding
@@ -118,6 +119,15 @@ TEST(Gemma4, ThreeSequencesInOneBatchOfASplitCacheGetTheLogitsEachGetsAlone) {
 TEST(Gemma4, ThreeSequencesInOneBatchOfAUnifiedCacheGetTheLogitsEachGetsAlone) {
     gemma4_model m;
     ASSERT_NE(m.model, nullptr);
+    expect_each_sequence_as_alone(m, true);
+}
+
+// The small models (E2B, E4B) add per-layer embeddings, whose rows the pruning before the KV-shared layers has to take
+// with those of the residual stream: a row of another token would reach a sequence through them alone.
+TEST(Gemma4, ThreeSequencesWithPerLayerEmbeddingsGetTheLogitsEachGetsAlone) {
+    gemma4_model m(jllama_test::tiny_model_spec::gemma4_ple());
+    ASSERT_NE(m.model, nullptr);
+    expect_each_sequence_as_alone(m, false);
     expect_each_sequence_as_alone(m, true);
 }
 
