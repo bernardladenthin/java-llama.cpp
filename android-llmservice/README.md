@@ -21,8 +21,9 @@ what it says:
 - **applicationId / package:** `net.ladenthin.android.llmservice`
 - **No `INTERNET` permission, no storage permission** — nothing leaves the device.
 
-> Minimum Android API **28** (Android 9 Pie) — the AAR's floor. Ships native code for
-> `arm64-v8a` (phones) and `x86_64` (emulators / x86 Android).
+> Needs **Android 13** (API 33) or newer and targets Android 17: an example on the current
+> platform, without compatibility code for older versions. The AAR itself runs from API 28 on.
+> Ships native code for `arm64-v8a` (phones) and `x86_64` (emulators / x86 Android).
 
 ## Recommended model: Gemma 3 4B
 
@@ -38,9 +39,9 @@ behave like a chat assistant. (The CI on-device test uses a tiny draft model wit
 Every user-facing string is a resource; translations ship for **English, German, Spanish,
 French, Italian, Portuguese, Russian, Turkish, Arabic (RTL), Hindi, Chinese (Simplified),
 Japanese, Korean** (`app/src/main/res/values-*/strings.xml`). A flag-emoji dropdown in the
-top bar switches the language **in-app** using AndroidX per-app locales
-(`AppCompatDelegate.setApplicationLocales`), which persists the choice across restarts and
-integrates with the Android 13+ system per-app language setting (`res/xml/locales_config.xml`).
+top bar switches the language **in-app** using the platform's per-app languages
+(`LocaleManager.applicationLocales`): the system persists the choice across restarts, and it is
+the same setting as the app's language in the system settings (`res/xml/locales_config.xml`).
 The localized system prompt also nudges the model to answer in the chosen language.
 (Flags label languages for friendliness — a flag is a country, not a language.)
 
@@ -158,7 +159,8 @@ fails to parse.)
 
 ## CI: build, sign, and a **real** on-device test
 
-The `build-android-llmservice` job in `.github/workflows/publish.yml`:
+The jobs `build-android-llmservice` (1 and 2) and `test-android-llmservice` (1 and 3) in
+`.github/workflows/publish.yml`:
 
 1. Builds the core jar + installs `llama-kotlin` to mavenLocal, stages the CI-built Android
    natives, and publishes the `llama-android` AAR to mavenLocal.
@@ -170,11 +172,11 @@ The `build-android-llmservice` job in `.github/workflows/publish.yml`:
    (independent of any release) and sideload it with `adb install app-release.apk`. (The `.aab`
    is only for the Play Console — it is not directly installable; the `.apk` is the one to grab
    to try the app on a phone.)
-3. Runs the app's **instrumented UI test on a KVM-accelerated x86_64 emulator** (API 30): it
+3. Runs the app's **instrumented UI tests on a KVM-accelerated x86_64 emulator** (API 35): it
    adb-pushes the tiny cached draft model, then `connectedDebugAndroidTest` launches the app,
    **types a prompt, taps Send, and asserts a non-empty assistant reply** — exercising the
    Compose UI, the `ChatViewModel`, the `generateChatFlow` façade, and real native inference
-   together.
+   together. A second test switches the language with the flag picker.
 
 ### Why an instrumented (emulator) test, not Espresso-in-a-vacuum
 
@@ -193,7 +195,7 @@ Run the same test locally against a booted emulator/device:
 adb push <tiny-model>.gguf /data/local/tmp/jllama-test-model.gguf
 adb shell chmod 644 /data/local/tmp/jllama-test-model.gguf
 gradle -p android-llmservice connectedDebugAndroidTest -PjllamaVersion="$VERSION"
-# The test self-skips (JUnit Assume) if the model file is absent.
+# The chat test self-skips (JUnit Assume) if the model file is absent.
 ```
 
 ## Layout
@@ -205,11 +207,11 @@ android-llmservice/
 ├── requirements.md              # spec of record: every feature the app implements today (no unit tests)
 ├── TODO.md                      # roadmap: not-yet-built features
 └── app/
-    ├── build.gradle.kts         # minSdk 28, Compose, release signingConfig (upload key/debug fallback)
+    ├── build.gradle.kts         # minSdk 33, targetSdk 37, Compose, release signingConfig (upload key/debug fallback)
     ├── proguard-rules.pro       # stub — the AAR ships the JNI keep rules
     └── src/
         ├── main/AndroidManifest.xml
-        ├── main/res/values/{strings,themes}.xml + values-*/strings.xml (13 languages)
+        ├── main/res/values/{strings,themes,colors}.xml + values-*/strings.xml (13 languages)
         ├── main/res/xml/locales_config.xml
         ├── main/kotlin/net/ladenthin/android/llmservice/
         │   ├── MainActivity.kt      # Compose UI (two-row app bar) + SAF picker + flag menu + save/load + settings + log + chat actions + prompt chips + device card
@@ -219,5 +221,6 @@ android-llmservice/
         │   ├── Languages.kt         # the flag/language list
         │   └── SessionStore.kt      # private local JSON persistence (filesDir)
         └── androidTest/kotlin/net/ladenthin/android/llmservice/
-            └── ChatFlowInstrumentedTest.kt   # end-to-end on-device UI test
+            ├── ChatFlowInstrumentedTest.kt        # end-to-end on-device UI test
+            └── LanguagePickerInstrumentedTest.kt  # the flag picker switches the app language
 ```

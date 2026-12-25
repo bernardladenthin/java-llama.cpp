@@ -40,22 +40,27 @@ val hasUploadKeystore: Boolean = !uploadStorePath.isNullOrBlank() && file(upload
 
 android {
     namespace = "net.ladenthin.android.llmservice"
-    // 37.1 (not 35): the AAR-metadata check fails otherwise — activity-compose 1.13.1 /
-    // androidx.core 1.18.0 / navigationevent 1.0.0 require compileSdk >= 36,
-    // lifecycle-{viewmodel,runtime}-compose 2.11.1 require compileSdk >= 37, and Compose 1.13
-    // (BOM 2026.12.00) requires the minor API level 37.1, which only the compileSdk block can
-    // name. targetSdk is 36, what Google Play requires of every app update since 2026-08-31
-    // (it is bumped independently: compileSdk widens the compile-time API surface, targetSdk opts
-    // into new runtime behavior -- for 36 the predictive back gesture and ignored orientation and
-    // resizability limits on large screens, neither of which the app's code touches).
+    // The newest stable platform; Compose 1.13 (BOM 2026.12.00) needs at least 37.1. A minor API
+    // level can only be named in the compileSdk block.
     compileSdk {
-        version = release(37) { minorApiLevel = 1 }
+        version = release(37) { minorApiLevel = 2 }
     }
 
     defaultConfig {
         applicationId = "net.ladenthin.android.llmservice"
-        minSdk = 28 // AAR floor (bionic weak-symbol gate for posix_spawn); AGP enforces it.
-        targetSdk = 36
+        // Android 13: per-app languages (LocaleManager) and themed icons are part of the platform.
+        // The llama-android AAR itself runs from API 28 on.
+        minSdk = 33
+        // What targeting 37 changes, checked against this app:
+        // - System.load() refuses a writable native library: the AAR's come from the installed APK
+        //   through System.loadLibrary().
+        // - static final fields cannot be written, MessageQueue has no private state to reflect on:
+        //   nothing here does either; the UI test needs Espresso 3.7+, which Compose's brings.
+        // - No opt-out from resizing on large screens, a permission for the local network, stricter
+        //   background audio, TLS and SMS rules: the app limits no orientation, has no INTERNET
+        //   permission and uses none of the rest.
+        // https://developer.android.com/about/versions/17/behavior-changes-17
+        targetSdk = 37
         // Monotonic versionCode so Android accepts IN-PLACE UPGRADES: a new APK must advertise a
         // strictly higher code than the installed one, or the install is rejected. CI passes the
         // workflow run number (GITHUB_RUN_NUMBER, strictly increasing per run); `-PappVersionCode`
@@ -131,10 +136,6 @@ dependencies {
     // Coroutines (matches the facade's kotlinx-coroutines 1.11.0).
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
 
-    // AppCompat: only for its per-app language API (AppCompatDelegate.setApplicationLocales),
-    // which powers the in-app flag language picker and persists the choice across restarts.
-    implementation("androidx.appcompat:appcompat:1.8.0")
-
     // Jetpack Compose UI (BOM pins the mutually consistent runtime versions).
     val composeBom = platform("androidx.compose:compose-bom:2026.12.00")
     implementation(composeBom)
@@ -146,7 +147,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.1")
     debugImplementation("androidx.compose.ui:ui-tooling")
 
-    // On-emulator instrumentation (build-android-llmservice CI job).
+    // On-emulator instrumentation (test-android-llmservice CI job).
     androidTestImplementation(composeBom)
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     androidTestImplementation("androidx.test.ext:junit:1.3.0")

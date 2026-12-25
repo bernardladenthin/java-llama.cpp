@@ -5,22 +5,24 @@
 package net.ladenthin.android.llmservice
 
 import android.app.Activity
+import android.app.LocaleManager
+import android.content.ClipData
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
+import android.os.LocaleList
 import android.provider.OpenableColumns
 import android.widget.Toast
+import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.appcompat.app.AppCompatActivity
-import androidx.appcompat.app.AppCompatDelegate
-import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -44,55 +46,58 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderState
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.platform.toClipEntry
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import androidx.core.os.LocaleListCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.util.Locale
 import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
 
 /**
  * Single-screen KISS demo: pick a GGUF from the file system, then chat with it fully on-device.
  * All inference is in [ChatViewModel]; this file is UI + the SAF picker + the flag language
  * picker + Save/Load session buttons.
  */
-class MainActivity : AppCompatActivity() {
+class MainActivity : ComponentActivity() {
 
     val chatViewModel: ChatViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Edge-to-edge is forced from Android 15 on (targetSdk 35+); enable it explicitly on every version
-        // so window-inset handling is consistent. The bottom log strip then pads itself above the
-        // system navigation bar (see LogStrip) instead of being drawn behind it.
+        // Android 15+ draws edge-to-edge anyway; this does the same on Android 13 and 14 and sets the
+        // system bar icon colors on all of them. The bottom log strip pads itself above the
+        // navigation bar (see LogStrip).
         enableEdgeToEdge()
 
         // Test / automation hook: preload a model straight from an absolute path, bypassing the
@@ -103,7 +108,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         setContent {
-            MaterialTheme {
+            // MaterialTheme alone is always light; Theme.LlmService has the matching window backgrounds.
+            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     ChatScreen(chatViewModel)
                 }
@@ -131,7 +137,6 @@ class MainActivity : AppCompatActivity() {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ChatScreen(viewModel: ChatViewModel) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -349,10 +354,9 @@ private fun LogStrip(viewModel: ChatViewModel, onOpen: () -> Unit) {
 @Composable
 private fun LogDialog(viewModel: ChatViewModel, onClose: () -> Unit) {
     val context = LocalContext.current
-    val clipboard = LocalClipboardManager.current
+    val copy = rememberCopyAction(R.string.toast_log_copied)
     val log by viewModel.log.collectAsStateWithLifecycle()
     val text = log.joinToString("\n")
-    val copiedMsg = stringResource(R.string.toast_log_copied)
     val savedMsg = stringResource(R.string.toast_log_saved)
 
     val saver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri: Uri? ->
@@ -388,10 +392,7 @@ private fun LogDialog(viewModel: ChatViewModel, onClose: () -> Unit) {
                 ) {
                     TextButton(onClick = { viewModel.clearLog() }) { Text(stringResource(R.string.log_clear)) }
                     TextButton(
-                        onClick = {
-                            clipboard.setText(AnnotatedString(text))
-                            Toast.makeText(context, copiedMsg, Toast.LENGTH_SHORT).show()
-                        },
+                        onClick = { copy(text) },
                         enabled = text.isNotEmpty(),
                     ) {
                         Text(stringResource(R.string.log_copy_all))
@@ -470,7 +471,7 @@ private fun SettingsDialog(
 private fun FloatSetting(labelRes: Int, value: Float, range: ClosedFloatingPointRange<Float>, onChange: (Float) -> Unit) {
     Column(modifier = Modifier.padding(vertical = 4.dp)) {
         Text("${stringResource(labelRes)}: ${String.format(Locale.US, "%.2f", value)}", style = MaterialTheme.typography.bodyMedium)
-        Slider(value = value, onValueChange = onChange, valueRange = range)
+        ControlledSlider(value, range, onChange)
     }
 }
 
@@ -479,18 +480,38 @@ private fun FloatSetting(labelRes: Int, value: Float, range: ClosedFloatingPoint
 private fun IntSetting(labelRes: Int, value: Int, range: IntRange, onChange: (Int) -> Unit) {
     Column(modifier = Modifier.padding(vertical = 4.dp)) {
         Text("${stringResource(labelRes)}: $value", style = MaterialTheme.typography.bodyMedium)
-        Slider(
-            value = value.toFloat(),
-            onValueChange = { onChange(it.roundToInt()) },
-            valueRange = range.first.toFloat()..range.last.toFloat(),
-        )
+        ControlledSlider(value.toFloat(), range.first.toFloat()..range.last.toFloat()) { onChange(it.roundToInt()) }
+    }
+}
+
+/** A slider that shows [value], which the caller owns: a drag only reports through [onChange]. */
+@Composable
+private fun ControlledSlider(value: Float, range: ClosedFloatingPointRange<Float>, onChange: (Float) -> Unit) {
+    val state = remember(range) { SliderState(value, trackRange = range) }
+    state.value = value
+    Slider(state = state, onValueChange = onChange)
+}
+
+/** Returns an action that copies a text to the clipboard and confirms with the toast [toastRes]. */
+@Composable
+private fun rememberCopyAction(toastRes: Int): (String) -> Unit {
+    val context = LocalContext.current
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
+    val toast = stringResource(toastRes)
+    return { text ->
+        scope.launch {
+            clipboard.setClipEntry(ClipData.newPlainText(null, text).toClipEntry())
+            Toast.makeText(context, toast, Toast.LENGTH_SHORT).show()
+        }
     }
 }
 
 @Composable
 private fun LanguageMenu() {
     var expanded by remember { mutableStateOf(false) }
-    val activeFlag = flagForActiveTags(AppCompatDelegate.getApplicationLocales().toLanguageTags())
+    val localeManager = LocalContext.current.getSystemService(LocaleManager::class.java)
+    val activeFlag = flagForActiveTags(localeManager.applicationLocales.toLanguageTags())
     IconButton(onClick = { expanded = true }) {
         Text(activeFlag, modifier = Modifier.testTag("languageButton"))
     }
@@ -500,15 +521,10 @@ private fun LanguageMenu() {
                 text = { Text("${language.flag}  ${language.endonym}") },
                 onClick = {
                     expanded = false
-                    val locales =
-                        if (language.tag.isEmpty()) {
-                            LocaleListCompat.getEmptyLocaleList()
-                        } else {
-                            LocaleListCompat.forLanguageTags(language.tag)
-                        }
-                    // Recreates the activity in the chosen locale; the ViewModel (and the loaded
-                    // model) survive the recreation, so the chat is not lost.
-                    AppCompatDelegate.setApplicationLocales(locales)
+                    // The system stores the choice (an empty tag gives the empty list: follow the
+                    // device) and recreates the activity in the chosen locale; the ViewModel (and
+                    // the loaded model) survive the recreation, so the chat is not lost.
+                    localeManager.applicationLocales = LocaleList.forLanguageTags(language.tag)
                 },
             )
         }
@@ -636,9 +652,7 @@ private fun Conversation(
     onClearAttachment: () -> Unit,
 ) {
     val systemPrompt = stringResource(R.string.system_prompt)
-    val context = LocalContext.current
-    val clipboard = LocalClipboardManager.current
-    val copiedMsg = stringResource(R.string.toast_copied)
+    val copy = rememberCopyAction(R.string.toast_copied)
     Column(modifier = Modifier.fillMaxSize()) {
         val listState = rememberLazyListState()
         LaunchedEffect(state.messages.size, state.messages.lastOrNull()?.text) {
@@ -664,10 +678,7 @@ private fun Conversation(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 TextButton(
-                    onClick = {
-                        clipboard.setText(AnnotatedString(lastReply.text))
-                        Toast.makeText(context, copiedMsg, Toast.LENGTH_SHORT).show()
-                    },
+                    onClick = { copy(lastReply.text) },
                     modifier = Modifier.testTag("copyButton"),
                 ) {
                     Text(stringResource(R.string.action_copy))
@@ -813,15 +824,12 @@ private fun NotReadyBanner(modelState: ChatViewModel.ModelState, onChoose: () ->
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MessageBubble(message: ChatViewModel.Message) {
     val isUser = message.role == "user"
     val bubbleColor =
         if (isUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant
-    val context = LocalContext.current
-    val clipboard = LocalClipboardManager.current
-    val copiedMsg = stringResource(R.string.toast_copied)
+    val copy = rememberCopyAction(R.string.toast_copied)
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start,
@@ -836,8 +844,7 @@ private fun MessageBubble(message: ChatViewModel.Message) {
                     onClick = {},
                     onLongClick = {
                         if (message.text.isNotBlank()) {
-                            clipboard.setText(AnnotatedString(message.text))
-                            Toast.makeText(context, copiedMsg, Toast.LENGTH_SHORT).show()
+                            copy(message.text)
                         }
                     },
                 ),

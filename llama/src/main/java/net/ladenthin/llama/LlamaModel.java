@@ -798,7 +798,11 @@ public class LlamaModel implements AutoCloseable {
      * MiniCPM-OCR-Jev and LiquidAI's LFM3 d1 / d1-omni (upstream's {@code COMMON_DECISION_TYPE_*}
      * names every type it reads); any other model fails with a {@link LlamaException} saying it is not
      * a decision model. Which of them take images is upstream's decision too
-     * ({@code server_decision_context::can_use_images}).</p>
+     * ({@code server_decision_context::can_use_images}). vllm-d3 also reads videos (since b13707), in
+     * {@code "videos"} or as {@code video_url} parts of a state of chat messages, data URLs both: at most
+     * 32 frames, from the {@code ffmpeg} program or the
+     * {@link net.ladenthin.llama.callback.VideoDecoder} the model was loaded with; every other decision
+     * type refuses {@code "videos"} as an invalid request.</p>
      *
      * @param requestJson the request body as JSON
      * @return the response body as JSON

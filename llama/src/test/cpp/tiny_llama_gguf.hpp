@@ -706,6 +706,22 @@ struct tiny_model_spec {
         return spec;
     }
 
+    // vllm-sr's Decision 3.0 (decision type "vllm-d3"): a Qwen3.5 without causal attention, read at the last token over
+    // the logits of the option codes A, B, ...; its "systemone" template is upstream's (conversion/pplx_decider.py) in
+    // short: the media, the state, the question, the options. With a Qwen3-VL projector it takes images and, since
+    // b13707 (#35240), videos.
+    static tiny_model_spec vllm_d3(const std::string &prefix = "jllama-vllm-d3") {
+        tiny_model_spec spec = qwen35(prefix);
+        spec.decision_type = "vllm-d3";
+        spec.causal = false;
+        spec.n_ctx_train = 4096;
+        spec.systemone_template =
+            "{% for image in images %}{{ image }}{% endfor %}State: {{ state | tojson }}\n"
+            "Question: {{ instructions | tojson }}\nOptions:{% for o in options %}\n{{ o.label }}: "
+            "{{ o.key }}{% endfor %}\nAnswer: ";
+        return spec;
+    }
+
     // Nemotron 3.5 Decision (decision type "nvidia-nemotron-decision", b13205, #33620): the decoder without causal
     // attention, read at its mask token "<mask>" (a control token) over the logits of the label tokens A to D, after a
     // prompt the "systemone" template renders from the request as a JSON-like text (decision_content), the mask after
@@ -3477,6 +3493,51 @@ inline std::string write_tiny_audio_mmproj_gguf(const std::string &prefix = "jll
     return f.write(prefix);
 }
 
+// The Qwen3-VL vision encoder of write_tiny_qwen3a_mmproj_gguf and write_tiny_qwen3vl_mmproj_gguf: 16x16 patches merged
+// 2x2, two layers of width 16 with a fused QKV, M-RoPE and a learned position grid of 4x4; with `deepstack` its first
+// layer is a deepstack layer, whose rows go to the text model's first layer.
+template <typename Add> void add_tiny_qwen3vl_vision(gguf_file &f, const Add &add, bool deepstack) {
+    constexpr int IMG = 64, PATCH = 16, V_EMBD = 16, V_HEAD = 2, V_FF = 32, V_LAYER = 2, MERGED = 4 * V_EMBD;
+    constexpr int GRID = (IMG / PATCH) * (IMG / PATCH), HIDDEN = 32;
+    f.flag("clip.use_gelu", true);
+    f.u32("clip.vision.image_size", IMG);
+    f.u32("clip.vision.patch_size", PATCH);
+    clip_encoder_dims(f, "clip.vision", V_EMBD, V_FF, V_LAYER, N_EMBD, V_HEAD, 1e-6f);
+    clip_image_mean_std(f);
+    // the two frames of the temporal merge, a still image taken twice
+    add("v.patch_embd.weight", {PATCH, PATCH, 3, V_EMBD}, -1);
+    add("v.patch_embd.weight.1", {PATCH, PATCH, 3, V_EMBD}, -1);
+    add("v.patch_embd.bias", {V_EMBD}, -1);
+    add("v.position_embd.weight", {V_EMBD, GRID}, -1);
+    for (int il = 0; il < V_LAYER; ++il) {
+        add_vit_layer(add, "v.blk." + std::to_string(il) + ".", V_EMBD, V_FF, true, true);
+    }
+    if (deepstack) {
+        // the deepstack merger of layer 0: its output, merged 2x2, normed and projected to N_EMBD
+        add("v.deepstack.0.norm.weight", {MERGED}, 1.0f);
+        add("v.deepstack.0.norm.bias", {MERGED}, 0.0f);
+        add("v.deepstack.0.fc1.weight", {MERGED, HIDDEN}, -1);
+        add("v.deepstack.0.fc1.bias", {HIDDEN}, -1);
+        add("v.deepstack.0.fc2.weight", {HIDDEN, N_EMBD}, -1);
+        add("v.deepstack.0.fc2.bias", {N_EMBD}, -1);
+    }
+    add("mm.0.weight", {MERGED, HIDDEN}, -1);
+    add("mm.0.bias", {HIDDEN}, -1);
+    add("mm.2.weight", {HIDDEN, N_EMBD}, -1);
+    add("mm.2.bias", {N_EMBD}, -1);
+}
+
+// A random Qwen3.5 vision projector: Qwen3-VL's encoder alone and without a deepstack layer, so its rows are as wide as
+// the text model's (tiny_model_spec::qwen35, vllm_d3).
+inline std::string write_tiny_qwen3vl_mmproj_gguf(const std::string &prefix = "jllama-mmproj-qwen3vl") {
+    gguf_file f("clip", 17, 4u * 1024 * 1024);
+    f.str("clip.projector_type", "qwen3vl_merger");
+    f.flag("clip.has_vision_encoder", true);
+    const auto add = f.sigma_or_adder(0.1f);
+    add_tiny_qwen3vl_vision(f, add, false);
+    return f.write(prefix);
+}
+
 // A random Qwen3-Omni / Qwen3-ASR audio projector (projector type qwen3a) for the model above, in
 // the layout llama.cpp loads: three stride-2 convolutions over every 100-frame chunk of a 16-bin mel
 // spectrogram (100 -> 50 -> 25 -> 13 frames, 16 -> 8 -> 4 -> 2 bins), the projection of the flattened
@@ -3487,8 +3548,7 @@ inline std::string write_tiny_audio_mmproj_gguf(const std::string &prefix = "jll
 // with_vision makes it a Qwen3-Omni projector: the same audio encoder (the same keys and tensors, in the
 // same order and from the same random numbers) and, after it, a Qwen3-VL vision encoder (qwen3vl_merger)
 // in one file, the two projector types under clip.audio.projector_type and clip.vision.projector_type.
-// The vision encoder: 16x16 patches merged 2x2, two layers of width 16 with a fused QKV, M-RoPE and a
-// learned position grid of 4x4, its first layer a deepstack layer. Its rows are the projection's N_EMBD
+// The vision encoder is add_tiny_qwen3vl_vision's with its deepstack layer. Its rows are the projection's N_EMBD
 // values plus N_EMBD per deepstack layer -- twice the audio rows, which mtmd pads with zeros since b12851
 // (#33041) and refused as a "mismatch between vision and audio mmproj" before. The text model needs
 // n_deepstack 1 (tiny_model_spec::n_deepstack) to take them.
@@ -3523,35 +3583,10 @@ inline std::string write_tiny_qwen3a_mmproj_gguf(const std::string &prefix = "jl
     add("mm.a.mlp.2.weight", {HIDDEN, N_EMBD}, -1);
     add("mm.a.mlp.2.bias", {N_EMBD}, -1);
     if (with_vision) {
-        constexpr int IMG = 64, PATCH = 16, V_EMBD = 16, V_HEAD = 2, V_FF = 32, V_LAYER = 2, MERGED = 4 * V_EMBD;
-        constexpr int GRID = (IMG / PATCH) * (IMG / PATCH);
         f.rng.seed(17);
         f.flag("clip.has_vision_encoder", true);
         f.str("clip.vision.projector_type", "qwen3vl_merger");
-        f.flag("clip.use_gelu", true);
-        f.u32("clip.vision.image_size", IMG);
-        f.u32("clip.vision.patch_size", PATCH);
-        clip_encoder_dims(f, "clip.vision", V_EMBD, V_FF, V_LAYER, N_EMBD, V_HEAD, 1e-6f);
-        clip_image_mean_std(f);
-        // the two frames of the temporal merge, a still image taken twice
-        add("v.patch_embd.weight", {PATCH, PATCH, 3, V_EMBD}, -1);
-        add("v.patch_embd.weight.1", {PATCH, PATCH, 3, V_EMBD}, -1);
-        add("v.patch_embd.bias", {V_EMBD}, -1);
-        add("v.position_embd.weight", {V_EMBD, GRID}, -1);
-        for (int il = 0; il < V_LAYER; ++il) {
-            add_vit_layer(add, "v.blk." + std::to_string(il) + ".", V_EMBD, V_FF, true, true);
-        }
-        // the deepstack merger of layer 0: its output, merged 2x2, normed and projected to N_EMBD
-        add("v.deepstack.0.norm.weight", {MERGED}, 1.0f);
-        add("v.deepstack.0.norm.bias", {MERGED}, 0.0f);
-        add("v.deepstack.0.fc1.weight", {MERGED, HIDDEN}, -1);
-        add("v.deepstack.0.fc1.bias", {HIDDEN}, -1);
-        add("v.deepstack.0.fc2.weight", {HIDDEN, N_EMBD}, -1);
-        add("v.deepstack.0.fc2.bias", {N_EMBD}, -1);
-        add("mm.0.weight", {MERGED, HIDDEN}, -1);
-        add("mm.0.bias", {HIDDEN}, -1);
-        add("mm.2.weight", {HIDDEN, N_EMBD}, -1);
-        add("mm.2.bias", {N_EMBD}, -1);
+        add_tiny_qwen3vl_vision(f, add, true);
     }
     return f.write(prefix);
 }

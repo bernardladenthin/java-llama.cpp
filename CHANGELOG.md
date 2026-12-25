@@ -549,15 +549,13 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `<matrix>.scale` is a source of the matmul, whose backward pass ignores it: such a model (FP8 and NVFP4
   conversions carry scales) trained without an error and with every gradient through a scaled weight off by
   its scale. It is refused now, naming the matmul (`CApiTrainer`, red without the check).
-- **The LLM Service app targets API 36** (`targetSdk`, from 35), the level Google Play requires of
-  every app update since 2026-08-31 (the extension ran to 2026-11-01), so the app can be updated in
-  the Play Store again; the AAR consumer fixture follows. Of what API 36 changes for an app that
-  targets it -- the predictive back gesture, orientation and resizability limits ignored on large
-  screens, edge-to-edge without an opt-out -- the app's code meets none: it has no back handler of
-  its own, no orientation lock, and enables edge-to-edge itself. Both projects build locally with it
-  (AAB, release APK with R8, androidTest APK); the emulator jobs still boot API 30, where the
-  targetSdk changes nothing at run time. `app_name`, translated on purpose into no language, is
-  marked `translatable="false"`, the one error the app's full lint reported.
+- **The LLM Service app needs Android 13 and targets Android 17** (`minSdk` 33 from 28, `targetSdk` 37 from 35,
+  `compileSdk` 37.2): an example on the current platform, without compatibility code. The language picker uses the
+  platform's `LocaleManager` (a language chosen before stays), `androidx.appcompat` and the launcher icons of Android 7
+  are gone, the icon has a themed layer, the UI follows the device's dark mode (it was light in a dark window before),
+  and data extraction rules keep the chat out of device-to-device transfers as well. `app_name`, translated on purpose
+  into no language, is marked `translatable="false"`. The AAR keeps API 28, and so does its consumer fixture, which
+  compiles against 37.2 and targets 37; the app's emulator job boots API 35 and also tests the language picker.
 - **sccache 0.20.0** (from 0.19.0) on every cached build: `SCCACHE_DL_VERSION` in `build.sh` (the
   Linux and container builds) and the Windows action, each archive pinned by the SHA-256 mozilla
   publishes next to it (0.19.0 stays pinned as the one to fall back to with `SCCACHE_DL_VERSION`).
@@ -610,7 +608,7 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   `ossf/scorecard-action` v2.6.0, `github/codeql-action` v4.39.4 and `anthropics/claude-code-action`
   v1.0.286**, in step with the sibling repositories. The BOM brings Compose UI 1.13.0 and Material 3
   1.5.0, which need AGP 9.1 or newer and compile against the minor API level 37.1: `android-llmservice`
-  (and, to stay in step, the AAR consumer fixture) compile against 37.1 now, set with AGP's
+  (and, to stay in step, the AAR consumer fixture) compiled against 37.1 from then on (37.2 now, see above), set with AGP's
   `compileSdk { version = release(37) { minorApiLevel = 1 } }` block. That requirement was missed at
   first, and the app's two CI jobs failed their AAR-metadata check against 37.0 (run 45073054816).
 - **`anthropics/claude-code-action` v1.0.278**, in step with the sibling repositories.
@@ -785,6 +783,18 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   for vision and audio; no npm package changed). All 26
   patches applied unchanged at every step, the 31 of today at the last nine; `0037` came with the tests of the bump, `0038`-`0041` with the fourth review round
   (see "Fixed").
+- **Build toolchain:** the Windows CUDA module is built with the CUDA 13.5.1 archives (13.5.0 before; the Linux job
+  takes the newest 13.5 package by itself), and the Linux aarch64 and s390x libraries in the manylinux_2_28 images of
+  2026-12-19, which bring no new compiler or C library.
+- **llama.cpp b13710** (from b13706, four upstream commits). vllm-sr's Decision 3.0 (`vllm-d3`) reads videos in
+  `/v1/systemone` (#35240): `LlamaModel.handleSystemOne`, `jllama_systemone` and the native server take `"videos"`, or
+  `video_url` parts of a state of chat messages, decoded by `ffmpeg` or by the application's `VideoDecoder`
+  (`CApiVllmD3`, over a generated model and a generated Qwen3-VL projector). **The Android OpenCL module needs an
+  OpenCL 3.0 driver**: it references `clCreateBufferWithProperties` (#32269), and on a device whose `libOpenCL.so` lacks
+  it the module does not open and the model runs on the CPU. The SYCL module no longer writes past its local memory in
+  a softmax with a large work group (#35708), and two of its flash-attention paths for Intel's Xe2 GPUs can be turned
+  on with `GGML_SYCL_FA_DPAS_F16_KV` and `GGML_SYCL_FA_DPAS_Q8_0_RETILE` (#32486). None of the GPU changes was measured
+  (TODO.md). The patch series applies unchanged; the WebUI did not change.
 - **llama.cpp b13706** (from b13689, 17 upstream commits). `pool_groups` for embeddings (#34451, see "Added"). A tool
   argument that may be a string or something else keeps its type with the Muse models (#35590): null, a number or an
   object was handed over as its text (`MuseToolCalls.AnArgumentOfSeveralTypesKeepsTheTypeItsTextHas`). Pocket TTS and
@@ -813,10 +823,9 @@ from version 5.0.0 onward. Pre-fork releases (`1.x`–`4.2.0`) were authored by
   whose template has one failed to load. A DFlash, DFlash2 or DSpark draft on another device than its target -- on the
   CPU next to a target on a GPU, or on a second GPU -- gets the target's hidden states gathered on the target's device
   instead of the whole buffer copied through the host (#35642). The Android OpenCL module (`opencl-android-aarch64`,
-  `llama-android-opencl`) no longer references two functions of OpenCL 2.1 and 3.0 (#35515): on a device whose
-  `libOpenCL.so` lacks them it did not open and the model ran on the CPU; `verify-native-deps.py` holds the module to
-  OpenCL 2.0 now (not run on a device). The OpenCL modules pad by reflection (#35692), compute a Q6_K matmul on an
-  Adreno 830 with a legal work group (#31485) and remember a flash-attention program the driver refused to build
+  `llama-android-opencl`) no longer references two functions of OpenCL 2.1 and 3.0 (#35515); b13710 above
+  references one again, so the module needs an OpenCL 3.0 driver. The OpenCL modules pad by reflection (#35692),
+  compute a Q6_K matmul on an Adreno 830 with a legal work group (#31485) and remember a flash-attention program the driver refused to build
   (#35699, see the README); the Vulkan module gets a fix to its cooperative-matrix flash attention (#35717), and the
   CUDA module is built with fewer flash-attention variants for five rare head sizes (#35697). The patch
   series applies unchanged; no source of this project changed.

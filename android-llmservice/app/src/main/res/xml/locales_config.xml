@@ -5,8 +5,7 @@ SPDX-FileCopyrightText: 2026 Bernard Ladenthin <bernard.ladenthin@gmail.com>
 SPDX-License-Identifier: MIT
 -->
 <!-- Locales the app ships translations for. Kept in sync with the values-*/ dirs and the
-     APP_LANGUAGES list in Languages.kt. Used by Android 13+ per-app language settings and by
-     AppCompat's autoStoreLocales. -->
+     APP_LANGUAGES list in Languages.kt. Read by the system's per-app language settings. -->
 <locale-config xmlns:android="http://schemas.android.com/apk/res/android">
     <locale android:name="en" />
     <locale android:name="de" />

@@ -41,10 +41,10 @@ Everything else in the brief is feasible with standard AndroidX + the existing b
 |---|---|---|
 | On-device streaming chat (Compose) | ✅ | `generateChatFlow` façade; CPU inference |
 | Pick GGUF from file system (SAF) | ✅ | copied into private `filesDir` (llama.cpp mmaps a real path) |
-| 13-language i18n + in-app flag language picker | ✅ | AppCompat per-app locales, persisted |
+| 13-language i18n + in-app flag language picker | ✅ | the platform's per-app languages, persisted by the system |
 | Private local save / load session | ✅ | JSON in `filesDir`, app-private, nothing uploaded |
 | `allowBackup=false` (data stays on device) | ✅ | resolves CodeQL alert; privacy posture |
-| minSdk 28, arm64-v8a + x86_64, signed release `.aab`, on-device emulator UI test | ✅ | |
+| minSdk 33, arm64-v8a + x86_64, signed release `.aab`, on-device emulator UI test | ✅ | |
 | Generation settings sheet (temperature, Top-K/P, Min-P, **repeat penalty**, repeat range, max tokens) | ✅ | ⚙️ in the top bar; live sliders + reset. The repeat-penalty default (1.1) fixes the degenerate repetition loop on small models |
 | In-app log: always-visible one-line strip + full viewer (copy-all, save-as-txt via SAF, clear) | ✅ | 🧾 strip at the bottom; tap to open, ✕ to close |
 | Draggable (horizontally scrollable) model-name title | ✅ | long names can be dragged into view — no auto-marquee wobble |
@@ -56,8 +56,8 @@ Everything else in the brief is feasible with standard AndroidX + the existing b
 | Feature | Purpose | Effort | Status | Notes |
 |---|---|---|---|---|
 | Bottom navigation (Chat / Models / Server / Settings) | Core IA from the brief | M | ⬜ | restructures today's single screen into 4 destinations (Navigation-Compose) |
-| Material 3 theme + brand palette (indigo `#476EAC`, lavender, charcoal, cream) | Polished, on-brand look | S–M | 🔧 | currently default `MaterialTheme`; add color scheme + shapes/elevation |
-| Light + dark ("technical dark" / "soft light") | Brief's hybrid direction | S | 🔧 | Compose supports; wire dynamic + manual toggle |
+| Material 3 theme + brand palette (indigo `#476EAC`, lavender, charcoal, cream) | Polished, on-brand look | S–M | 🔧 | currently Material 3's default color schemes; add the brand scheme + shapes/elevation |
+| Light + dark ("technical dark" / "soft light") | Brief's hybrid direction | S | 🔧 | follows the device's mode; dynamic color + manual toggle todo |
 | Smooth transitions / motion polish | "more polished than a dev demo" | S | ⬜ | Compose animations, shared-element nav |
 | Optional 5th destination: Tools / Logs | Advanced users | S | 🔧 | **log** shipped as a bottom strip + full viewer (copy/save-txt/clear); a dedicated Tools destination is still todo |
 
@@ -161,7 +161,7 @@ See decision #1. All rows below assume a new in-app Ktor/NanoHTTPD HTTP layer wr
 
 | Feature | Purpose | Effort | Status | Notes |
 |---|---|---|---|---|
-| Adaptive launcher icon (AI-node + shield + device concept) | Recognizable brand | S–M | ⬜ | currently default icon; needs a designed adaptive icon (fg/bg layers) |
+| Adaptive launcher icon (AI-node + shield + device concept) | Recognizable brand | S–M | ⬜ | currently the logo's shard-`J` (adaptive + themed icon); the concept needs new artwork |
 | Play Store screenshots (5 brief messages) | Store listing | M | ⬜ | design task; drive from the finished screens |
 | Inline helper text / "?" tooltips for GGUF, quant, context, LAN | Make jargon approachable | S–M | ⬜ | cross-cutting UX; short localized explanations |
 

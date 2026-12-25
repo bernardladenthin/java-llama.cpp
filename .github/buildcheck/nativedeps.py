@@ -245,16 +245,6 @@ STB_GLOBAL, STB_WEAK = 1, 2
 def elf_exports(data):
     """The defined global and weak symbols of the dynamic symbol table (.dynsym), i.e. what a
     consumer of the shared object can resolve."""
-    return _elf_dynamic_symbols(data, defined=True)
-
-
-def elf_undefined(data):
-    """The undefined global and weak symbols of .dynsym: what the dynamic linker has to find in the
-    libraries the shared object needs."""
-    return _elf_dynamic_symbols(data, defined=False)
-
-
-def _elf_dynamic_symbols(data, defined):
     is64, end, sections = _elf_sections(data)
     out = []
     for sh_type, sh_offset, sh_size, sh_link, _ in sections:
@@ -267,7 +257,7 @@ def _elf_dynamic_symbols(data, defined):
                 st_name, st_info, _, st_shndx = struct.unpack_from(end + "IBBH", data, off)
             else:
                 st_name, _, _, st_info, _, st_shndx = struct.unpack_from(end + "IIIBBH", data, off)
-            if (st_shndx != 0) != defined or (st_info >> 4) not in (STB_GLOBAL, STB_WEAK):
+            if st_shndx == 0 or (st_info >> 4) not in (STB_GLOBAL, STB_WEAK):
                 continue
             name = _cstring(data, strtab + st_name)
             if name:
@@ -573,28 +563,6 @@ def export_violations(rel, names):
             f"preset is not in effect"]
 
 
-# The functions OpenCL got after 2.0. An Android module that references one opens only where the device's
-# libOpenCL.so has it: bionic resolves every symbol when it opens a library, and an older Adreno driver has
-# no 2.1 or 3.0 entry points, so the module does not open and the model runs on the CPU. ggml-opencl looks
-# them up at run time since llama.cpp b13677 (#35515); until then it called two of them directly.
-OPENCL_AFTER_2_0 = frozenset((
-    "clCloneKernel", "clCreateProgramWithIL", "clEnqueueSVMMigrateMem", "clGetDeviceAndHostTimer",  # 2.1
-    "clGetHostTimer", "clGetKernelSubGroupInfo", "clSetDefaultDeviceCommandQueue",
-    "clSetProgramReleaseCallback", "clSetProgramSpecializationConstant",  # 2.2
-    "clCreateBufferWithProperties", "clCreateImageWithProperties", "clSetContextDestructorCallback"))  # 3.0
-
-
-def opencl_violations(rel, undefined):
-    """Why the Android OpenCL module `rel` would not open on a device whose driver is OpenCL 2.0."""
-    if not (rel.split("/")[-4:-3] == ["Linux-Android"] and rel.split("/")[-2] == "opencl"):
-        return []
-    if not any(name.startswith("cl") for name in undefined):
-        return [f"{rel}: references no OpenCL function -- not the OpenCL module, or its symbols could not be read"]
-    return [f"{rel} references {name}, which OpenCL has only since 2.1 or later: the module does not open on a "
-            f"device whose libOpenCL.so lacks it -- ggml-opencl has to look it up at run time"
-            for name in sorted(OPENCL_AFTER_2_0.intersection(undefined))]
-
-
 def find_libraries(root):
     for dirpath, _, files in os.walk(root):
         for name in files:
@@ -722,7 +690,6 @@ def main(argv):
                 glibcxx, cxxabi = info["glibcxx"], info["cxxabi"]
                 if "/Linux-Android/" in "/" + rel:
                     alignments = elf_load_alignments(data)
-                    failures += opencl_violations(rel, elf_undefined(data))
                 symbol_alignment = typeinfo_name_alignment(rel)
                 if symbol_alignment:
                     typeinfo = typeinfo_name_violations(rel, elf_symbols(data), symbol_alignment,

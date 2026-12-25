@@ -7,8 +7,8 @@ package net.ladenthin.android.llmservice
 /**
  * One selectable UI language for the flag picker.
  *
- * @property tag BCP-47 language tag for [androidx.appcompat.app.AppCompatDelegate.setApplicationLocales]
- *   (empty string = follow the system language).
+ * @property tag BCP-47 language tag for [android.app.LocaleManager.setApplicationLocales] (empty string =
+ *   follow the system language).
  * @property endonym the language's own name, shown the same in every locale (e.g. "Deutsch").
  * @property flag a representative flag emoji. NOTE: a flag is a country, not a language — this is
  *   a pragmatic, friendly visual only, not a claim that the language belongs to that country.

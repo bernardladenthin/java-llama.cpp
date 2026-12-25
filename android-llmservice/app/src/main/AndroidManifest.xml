@@ -16,7 +16,9 @@ SPDX-License-Identifier: MIT
       allowBackup=false: this is a privacy app whose whole promise is that data stays on the
       device. The saved session (chat content) and the copied model live in private filesDir;
       disabling backup keeps them out of adb backup and cloud auto-backup so nothing leaves the
-      device that way. Also resolves the CodeQL "Application backup allowed" alert.
+      device that way. Also resolves the CodeQL "Application backup allowed" alert. Since Android 12
+      the attribute does not stop a device-to-device transfer on every device;
+      dataExtractionRules excludes everything from that as well.
     -->
     <!--
       android:name=".LlmServiceApp" wipes transient working data (the copied model + cache) on every
@@ -26,26 +28,12 @@ SPDX-License-Identifier: MIT
     <application
         android:name=".LlmServiceApp"
         android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_launcher"
-        android:roundIcon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:localeConfig="@xml/locales_config"
         android:supportsRtl="true"
         android:theme="@style/Theme.LlmService">
-
-        <!--
-          Enables AppCompat's per-app language persistence (AppCompatDelegate
-          .setApplicationLocales): the flag language picker's choice survives restarts and
-          integrates with the Android 13+ system per-app language setting.
-        -->
-        <service
-            android:name="androidx.appcompat.app.AppLocalesMetadataHolderService"
-            android:enabled="false"
-            android:exported="false">
-            <meta-data
-                android:name="autoStoreLocales"
-                android:value="true" />
-        </service>
 
         <activity
             android:name=".MainActivity"

@@ -5,7 +5,7 @@
 package net.ladenthin.android.llmservice
 
 import android.content.Intent
-import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
@@ -26,7 +26,7 @@ import org.junit.runner.RunWith
  * [ChatViewModel], the llama-kotlin generateChatFlow facade, and real native inference from the
  * AAR's jni/x86_64/libjllama.so together.
  *
- * The model is adb-pushed by the build-android-llmservice CI job; the test self-skips when it is
+ * The model is adb-pushed by the test-android-llmservice CI job; the test self-skips when it is
  * absent, so a local connectedAndroidTest against a bare emulator stays green.
  */
 @RunWith(AndroidJUnit4::class)

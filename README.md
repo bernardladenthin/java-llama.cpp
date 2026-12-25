@@ -12,7 +12,7 @@
 **Build:**  
 ![Java 8+](https://img.shields.io/badge/Java-8%2B-informational)  
 ![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Android-lightgrey)  
-[![llama.cpp b13706](https://img.shields.io/badge/llama.cpp-%23b13706-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b13706)  
+[![llama.cpp b13710](https://img.shields.io/badge/llama.cpp-%23b13710-informational)](https://github.com/ggml-org/llama.cpp/releases/tag/b13710)  
 [![JPMS](https://img.shields.io/badge/JPMS-modular%20JAR-25A162)](https://openjdk.org/projects/jigsaw/)  
 ![JUnit](https://img.shields.io/badge/tested%20with-JUnit6-25A162)  
 [![JSpecify](https://img.shields.io/badge/JSpecify-1.0.1%20%40NullMarked-25A162)](https://jspecify.dev)  
@@ -113,7 +113,7 @@ Inference of Meta's LLaMA model (and others) in pure C/C++.
 - **Text-to-speech** (`TextToSpeech`) over llama.cpp's Qwen3-TTS pipeline (`mtmd_helper::gen_audio`), returning WAV audio.
 - **In-JVM GGUF quantization** (`LlamaQuantizer`) over llama.cpp's `llama_model_quantize` — convert a GGUF to another quantization scheme without shelling out to `llama-quantize`.
 - **Kolibri-1** (Aleph Alpha's German/English reasoning MoE, architecture `kolibri1`), supported by llama.cpp itself since b11709; GGUFs converted with upstream's converter. See [Kolibri-1](#kolibri-1-aleph-alpha).
-- **Decision models** (`handleSystemOne`) — llama.cpp's TypeSafe-compatible `/v1/systemone` API: typed `choice` / `score` / `noul` questions about a state, answered with probabilities in one forward pass, no token generated (laya, julia-1, lev, openjev, kev, and since llama.cpp b11954 MiniCPM-OCR-Jev and LiquidAI's LFM3 d1 / d1-omni). See [Decision models](#decision-models-v1systemone).
+- **Decision models** (`handleSystemOne`) — llama.cpp's TypeSafe-compatible `/v1/systemone` API: typed `choice` / `score` / `noul` questions about a state, answered with probabilities in one forward pass, no token generated (laya, julia-1, lev, openjev, kev, and since llama.cpp b11954 MiniCPM-OCR-Jev and LiquidAI's LFM3 d1 / d1-omni; vllm-sr's Decision 3.0 reads videos as well). See [Decision models](#decision-models-v1systemone).
 - **Infilling** (fill-in-the-middle) for code models.
 - **Tokenize / detokenize** and **JSON-schema → grammar** conversion.
 - **Raw JSON endpoint handlers** mirroring the upstream llama.cpp HTTP server (`/completions`, `/v1/completions`, `/embeddings`, `/infill`, `/tokenize`, `/detokenize`).
@@ -278,7 +278,7 @@ iGPU, the example being a Core Ultra 7 165U).
 | `vulkan-windows-aarch64` | Vulkan | Windows on ARM (Snapdragon X) with a Vulkan 1.2+ GPU | A Vulkan runtime (`vulkan-1.dll`), which current GPU drivers install. Built natively on `windows-11-arm` with `clang-cl`, like upstream's Windows arm64 Vulkan release. |
 | `opencl-windows-x86-64` | OpenCL | Windows x86-64 with an OpenCL 2.0+ GPU | A vendor OpenCL ICD (`OpenCL.dll`). The GGML OpenCL backend is Adreno-tuned; on desktop GPUs CUDA or Vulkan are better supported. |
 | `opencl-windows-aarch64` | OpenCL (Adreno) | Windows on ARM (Snapdragon X) | The Adreno driver's OpenCL ICD (`OpenCL.dll`). Optional: Qualcomm's Adreno binary kernel library (`adreno-opencl-kernels.dll`, faster MoE kernels on X2 GPUs, from the Qualcomm Software Center under Qualcomm's license) on `PATH`, or next to `ggml-opencl.dll` when the natives come from a directory (`net.ladenthin.llama.lib.path`); it is not shipped, and without it the module runs its builtin kernels. |
-| `opencl-android-aarch64` | OpenCL (Adreno) | Android aarch64 with Adreno GPU | A device OpenCL ICD (`libOpenCL.so`), OpenCL 2.0 or newer; see also the `llama-android-opencl` AAR. Optional: an app may package Qualcomm's `libadreno-opencl-kernels.so` in its own `jniLibs/arm64-v8a`; it is not shipped, and without it the module runs its builtin kernels. |
+| `opencl-android-aarch64` | OpenCL (Adreno) | Android aarch64 with Adreno GPU | A device OpenCL ICD (`libOpenCL.so`) of OpenCL 3.0 (with an older driver the module does not load and the model runs on the CPU); see also the `llama-android-opencl` AAR. Optional: an app may package Qualcomm's `libadreno-opencl-kernels.so` in its own `jniLibs/arm64-v8a`; it is not shipped, and without it the module runs its builtin kernels. |
 | `rocm-linux-x86-64` | ROCm / HIP | Linux x86-64 with AMD GPU | An AMD ROCm **10** runtime (`libamdhip64.so`, `librocblas.so`, `libhipblas.so`) — built against ROCm 10.0 (TheRock), like upstream llama.cpp; every GPU TheRock builds for Linux, Instinct included (gfx900/gfx906/gfx90c/gfx1153 best effort — built, but not release-ready in ROCm 10). |
 | `rocm-windows-x86-64` | ROCm / HIP | Windows x86-64 with AMD GPU | The AMD ROCm **10** runtime DLLs (`amdhip64_7.dll`, `hipblas.dll` and what they load, `rocblas.dll` among them) on `PATH`. **An installed Adrenalin driver has an `amdhip64_7.dll` of its own in `System32`, which Windows searches before `PATH`**; upstream therefore puts `amdhip64_7.dll`, `rocm_kpack.dll` and `amd_comgr.dll` of ROCm 10 next to its executables, which here is the directory of `java.exe` (llama.cpp issue 26929, not measured with this library); every Radeon target TheRock builds for Windows, gfx900 through RDNA4 (gfx900/gfx906/gfx90c/gfx1153 best effort). |
 | `sycl-linux-x86-64` | SYCL (Intel oneAPI, fp16) | Linux x86-64 with Intel GPU (Arc / iGPU) | The Intel oneAPI 2026 runtime (`setvars.sh`: SYCL, MKL, oneDNN, TBB) and the Level Zero loader (`libze_loader.so.1`, part of Intel's GPU driver stack). fp16 accumulation, as upstream's SYCL release builds. |
@@ -1008,6 +1008,12 @@ try (LlamaModel model = new LlamaModel(new ModelParameters().setModel("/path/to/
 ```
 
 A model that is not a decision model throws a `LlamaException` ("This model is not a decision model").
+
+With a vision projector (`setMmproj`) many decision models look at images as well: `"images"` is an array of data
+URLs. vllm-sr's Decision 3.0 (`vllm-d3`) also reads videos, in `"videos"` or as `video_url` parts of a
+state made of chat messages: two frames a second, at most 32 over the whole video, at most 196 tokens for a pair of
+frames. The frames come from the `ffmpeg` program, or from the `VideoDecoder` the model was loaded with. The whole
+prompt of such a model has to fit into one physical batch (`setUbatchSize`).
 
 ### Runtime LoRA adapter control
 

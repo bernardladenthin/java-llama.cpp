@@ -6,9 +6,9 @@ SPDX-License-Identifier: MIT
 # LLM Service — requirements (current behavior)
 
 The **specification of record** for what the **LLM Service** Android app (`android-llmservice/`)
-does **today**. Because the app has **no unit tests** for its logic — the only automated check is
-the single on-device `ChatFlowInstrumentedTest`, which exercises just the core load→type→send→stream
-path — this file is the authoritative description of the app's behavior. Each requirement is written
+does **today**. Because the app has **no unit tests** for its logic — the only automated checks are
+two on-device tests, `ChatFlowInstrumentedTest` (the core load→type→send→stream path) and
+`LanguagePickerInstrumentedTest` (the language switch) — this file is the authoritative description of the app's behavior. Each requirement is written
 to be individually testable, so tests can later be written against these IDs.
 
 **Relationship to the other docs (keep all three in sync):**
@@ -23,7 +23,7 @@ to be individually testable, so tests can later be written against these IDs.
 it removed. Do not let a shipped behavior exist without a requirement here. IDs are **stable**: never
 renumber; retire a requirement by marking it ~~struck through~~ with a note rather than reusing its ID.
 
-**"Verified by" legend:** `instrumented` = covered by `ChatFlowInstrumentedTest`; `manual` = verified
+**"Verified by" legend:** `instrumented` = covered by an instrumented test (R11.2, R11.4); `manual` = verified
 by hand only (no automated test); `build` = enforced at build/resource-compile time.
 
 ---
@@ -34,18 +34,18 @@ by hand only (no automated test); `build` = enforced at build/resource-compile t
 |---|---|---|---|
 | R1.1 | The app label is **"LLM Service"** (not translated — same in every locale). | `values/strings.xml` `app_name`; `AndroidManifest.xml` | manual |
 | R1.2 | applicationId / namespace / Kotlin package is **`net.ladenthin.android.llmservice`**. | `app/build.gradle.kts` | build |
-| R1.3 | Minimum SDK is **28** (Android 9 Pie — the AAR floor); target SDK **36** (Google Play's floor for app updates since 2026-08-31); compile SDK **37.1** (Compose 1.13). | `app/build.gradle.kts` | build |
+| R1.3 | Minimum SDK is **33** (Android 13 — an example app on the current standard; the AAR itself runs from API 28 on); target SDK **37**; compile SDK **37.2**. | `app/build.gradle.kts` | build |
 | R1.4 | Native ABIs shipped: **`arm64-v8a`** (phones) and **`x86_64`** (emulators / x86 Android). | `app/build.gradle.kts` | build |
 | R1.5 | Depends on `net.ladenthin:llama-android` (AAR) + `net.ladenthin:llama-kotlin` (façade), version selectable via `-PjllamaVersion`. | `app/build.gradle.kts` | build |
 | R1.6 | It is a standalone plain-Gradle/AGP build (NOT a Maven reactor module) and is **not** published to Maven Central. | repo layout | manual |
-| R1.7 | The launcher icon is the **shard-`J`** of the java-llama.cpp logo (orange `#F65E00` on `#111111`), shipped as an **adaptive icon** (foreground + `@color/ic_launcher_background`) for API 26+ plus legacy `mipmap-*/ic_launcher.png` for older devices; wired via `android:icon`/`android:roundIcon`. Sourced from the shared `workspace` logo set. | `AndroidManifest.xml`; `res/mipmap-anydpi-v26/ic_launcher.xml`; `res/mipmap-*/ic_launcher*.png`; `res/values/ic_launcher_background.xml` | manual |
+| R1.7 | The launcher icon is the **shard-`J`** of the java-llama.cpp logo (orange `#F65E00` on `#111111`), shipped as an **adaptive icon** (foreground + `@color/ic_launcher_background`) whose foreground is also the **monochrome** layer of themed icons; wired via `android:icon`. Sourced from the shared `workspace` logo set. | `AndroidManifest.xml`; `res/mipmap-anydpi/ic_launcher.xml`; `res/mipmap-*/ic_launcher_foreground.png`; `res/values/ic_launcher_background.xml` | manual |
 
 ## R2 — Privacy & network posture
 
 | ID | Requirement | Source | Verified by |
 |---|---|---|---|
 | R2.1 | The app declares **no `INTERNET` permission** and **no storage permission** — nothing leaves the device. | `AndroidManifest.xml` | build |
-| R2.2 | `allowBackup=false` — conversation data is not included in system backups. | `AndroidManifest.xml` | build |
+| R2.2 | `allowBackup=false` plus `dataExtractionRules` that exclude everything — conversation data goes neither into a system backup nor into a device-to-device transfer, which on some devices ignores `allowBackup`. | `AndroidManifest.xml`; `res/xml/data_extraction_rules.xml` | build |
 | R2.3 | All inference runs **on-device** (CPU); no request is ever made to a remote server by the app. | `ChatViewModel` (no network calls) | manual |
 | R2.4 | A **"🔒 Offline · fully on-device"** badge is shown on the model-picker screen. | `MainActivity.OfflineBadge`; `badge_offline` | manual |
 | R2.5 | **Transient working data is ephemeral:** the copied model (`current-model.gguf`), the copied vision projector (`current-mmproj.gguf`, see R12), and the cache dir are **wiped on every cold start** (`LlmServiceApp.onCreate`) — guaranteeing a fresh start regardless of how the app was last killed — and best-effort on finish (`MainActivity.onDestroy` when `isFinishing`). The **only** data that persists is the user's **explicitly saved** session (`session.json`, opt-in). | `LlmServiceApp`; `MainActivity.onDestroy` | manual |
@@ -121,8 +121,8 @@ by hand only (no automated test); `build` = enforced at build/resource-compile t
 | ID | Requirement | Source | Verified by |
 |---|---|---|---|
 | R9.1 | Every user-facing string is a resource; translations ship for **13 languages** (en, de, es, fr, it, pt, ru, tr, ar, hi, zh-CN, ja, ko) plus a **System** (device-language) option. | `values/` + `values-*/strings.xml`; `Languages.kt` | build |
-| R9.2 | A **flag-emoji dropdown** in the top bar switches language **in-app** via AndroidX per-app locales (`AppCompatDelegate.setApplicationLocales`), persisted across restarts and integrated with the Android 13+ per-app language setting. | `MainActivity.LanguageMenu`; `res/xml/locales_config.xml` | manual |
-| R9.3 | The ViewModel **survives** the locale-change activity recreation, so the chat is not lost when switching language. | `MainActivity` (`by viewModels()`) | manual |
+| R9.2 | A **flag-emoji dropdown** in the top bar switches language **in-app** via the platform's per-app languages (`LocaleManager.applicationLocales`): the system persists the choice across restarts, and it is the same setting as the app's language in the system settings. | `MainActivity.LanguageMenu`; `res/xml/locales_config.xml` | instrumented |
+| R9.3 | The ViewModel **survives** the locale-change activity recreation, so the chat is not lost when switching language. | `MainActivity` (`by viewModels()`) | instrumented |
 | R9.4 | `app_name` ("LLM Service") is the one string deliberately **not** translated. | `values*/strings.xml` | manual |
 | R9.5 | The set of translated strings is **consistent across all locales** — every key in the default resources has a translation in each `values-*` file. | `strings.xml` files | build |
 
@@ -134,6 +134,7 @@ by hand only (no automated test); `build` = enforced at build/resource-compile t
 | R10.2 | The release `signingConfig` reads an **upload keystore** from env vars / `-P` props, and **falls back to debug signing** when none is set (so forks/PRs/local builds stay green). **Upgrade caveat:** the debug fallback uses an ephemeral per-runner key, so debug-signed CI APKs are **not** mutually upgradeable (a signer change is rejected → uninstall required); stable in-place upgrades need the upload-key secrets. | `app/build.gradle.kts` | build |
 | R10.3 | The build produces a release **`.aab`** (for Play) and an installable release **`.apk`** (sideload); the Maven Central GPG key cannot sign these — Android needs a Java keystore upload key. | `app/build.gradle.kts`; `README.md` | build |
 | R10.4 | `versionCode` is **monotonic** (derived from `GITHUB_RUN_NUMBER` in CI, strictly increasing per run; `-PappVersionCode` overrides; local hand builds use `1`), so successive release APKs advertise a higher version and Android accepts the in-place upgrade (given a stable signer, R10.2). | `app/build.gradle.kts` | build |
+| R10.5 | The UI follows the device's **light / dark** mode (Material 3's default color schemes; no in-app switch). The window background is that of the color scheme, so a start shows no other color before the first frame. | `MainActivity.onCreate`; `res/values/themes.xml`; `res/values{,-night}/colors.xml` | manual |
 
 ## R11 — Testing hooks & automated coverage
 
@@ -142,6 +143,7 @@ by hand only (no automated test); `build` = enforced at build/resource-compile t
 | R11.1 | `MainActivity` reads optional `EXTRA_MODEL_PATH` / `EXTRA_CHAT_TEMPLATE` intent extras to preload a model by absolute path, bypassing the SAF picker — a **test hook** the shipping UI never sets. | `MainActivity` companion | instrumented |
 | R11.2 | `ChatFlowInstrumentedTest` launches the app with a preloaded model, types a prompt, taps Send, and asserts a **non-empty streamed assistant reply**; it self-skips when the adb-pushed model is absent. | `androidTest/.../ChatFlowInstrumentedTest.kt` | instrumented |
 | R11.3 | **Coverage gap:** there are currently **no unit tests** for `ChatViewModel`, `SessionStore`, `Languages`, or the settings/log/chat-action logic. This file is the spec of record until such tests exist. | — | — |
+| R11.4 | `LanguagePickerInstrumentedTest` picks German in the flag menu and asserts that the system has the app language, that the recreated activity shows it and that the ViewModel is the same one. Needs no model. | `androidTest/.../LanguagePickerInstrumentedTest.kt` | instrumented |
 
 ## R12 — Vision (mmproj) model + image attachment
 
